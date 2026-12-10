@@ -9,7 +9,10 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
 export type MesaPresetId =
   | 'solar_1msun'
@@ -92,6 +95,7 @@ export interface MesaRunConfig {
 export interface MesaRunResponse {
   toolkit_id: string;
   engine_mode: string;
+  engine_label?: string;
   config: MesaRunConfig & { feh_dex: number; initial_y: number; initial_x: number };
   summary: MesaSummary;
   track: MesaTrackPoint[];
@@ -99,6 +103,27 @@ export interface MesaRunResponse {
   inlist_project: string;
   run_mesa_sh: string;
   bibtex: string;
+}
+
+export interface MesaHrdTarget {
+  label: string;
+  log_teff_k: number;
+  log_l_lsun: number;
+  log_g_cgs?: number | null;
+  age_yr?: number | null;
+}
+
+export interface MesaUploadResponse {
+  kind: 'mesa_history' | 'hrd_targets' | string;
+  engine_mode: string;
+  engine_label: string;
+  upstream_version: string | null;
+  filename: string;
+  columns: string[];
+  track: MesaTrackPoint[];
+  markers: MesaPhaseMarker[];
+  summary: MesaSummary | null;
+  targets: MesaHrdTarget[];
 }
 
 export interface MesaBridgeStatus {
@@ -113,6 +138,7 @@ export interface MesaBridgeStatus {
   external_bridge_ready: boolean;
   active_mode: string;
   install_hint: string;
+  env_group?: string | null;
 }
 
 export interface MesaToolkitModalOptions {
@@ -191,13 +217,101 @@ export function formatMesaLifetime(myr: number | null | undefined): string {
 }
 
 const MESA_WIND_SCHEMES: ReadonlySet<string> = new Set(['reimers', 'blocker', 'dutch', 'none']);
+const MESA_TABS: ReadonlySet<string> = new Set(['hr', 'kippenhahn', 'core', 'export']);
+const DEFAULT_MESA_STEPS = 140;
 
-export function buildMesaPopoutUrl(baseHref: string, config: MesaRunConfig): string {
+export const MESA_TRACK_CSV_COLUMNS = [
+  'model_number',
+  'age_yr',
+  'log_age_yr',
+  'phase',
+  'mass_msun',
+  'he_core_mass_msun',
+  'co_core_mass_msun',
+  'log_l_lsun',
+  'log_teff_k',
+  'log_r_rsun',
+  'log_g_cgs',
+  'log_tc_k',
+  'log_rhoc_cgs',
+  'center_h1',
+  'center_he4',
+  'center_c12',
+  'log_mdot_msun_yr',
+  'conv_core_top_msun',
+  'overshoot_top_msun',
+  'conv_env_bot_msun',
+  'h_burn_bot_msun',
+  'h_burn_top_msun',
+  'he_burn_bot_msun',
+  'he_burn_top_msun',
+  'log_eps_nuc_max',
+] as const;
+
+export function buildMesaTrackCsv(result: MesaRunResponse): string {
+  const header = MESA_TRACK_CSV_COLUMNS.join(',');
+  const rows = result.track.map((pt) =>
+    [
+      pt.model_number,
+      pt.age_yr,
+      pt.log_age_yr,
+      pt.phase,
+      pt.mass_msun,
+      pt.he_core_mass_msun,
+      pt.co_core_mass_msun,
+      pt.log_l_lsun,
+      pt.log_teff_k,
+      pt.log_r_rsun,
+      pt.log_g_cgs,
+      pt.log_tc_k,
+      pt.log_rhoc_cgs,
+      pt.center_h1,
+      pt.center_he4,
+      pt.center_c12,
+      pt.log_mdot_msun_yr,
+      pt.conv_core_top_msun,
+      pt.overshoot_top_msun,
+      pt.conv_env_bot_msun,
+      pt.h_burn_bot_msun,
+      pt.h_burn_top_msun,
+      pt.he_burn_bot_msun,
+      pt.he_burn_top_msun,
+      pt.log_eps_nuc_max,
+    ].join(','),
+  );
+  return `${header}\n${rows.join('\n')}\n`;
+}
+
+export function buildMesaResultJson(
+  result: MesaRunResponse,
+  uploadedTargets: MesaHrdTarget[] = [],
+): string {
+  return JSON.stringify(
+    {
+      toolkit_id: result.toolkit_id,
+      engine_mode: result.engine_mode,
+      engine_label: result.engine_label ?? 'Analytical Preview',
+      config: result.config,
+      summary: result.summary,
+      markers: result.markers,
+      track: result.track,
+      observed_hrd_targets: uploadedTargets,
+    },
+    null,
+    2,
+  );
+}
+
+export function buildMesaPopoutUrl(
+  baseHref: string,
+  config: MesaRunConfig,
+  activeTab: MesaTabId = 'hr',
+): string {
   const url = new URL(baseHref);
   url.searchParams.delete('toolkit');
   url.searchParams.set('lab', 'mesa');
   url.searchParams.set('popout', '1');
-  for (const key of ['preset', 'mass', 'z', 'fov', 'wind', 'eta', 'alpha', 'project']) {
+  for (const key of ['preset', 'mass', 'z', 'fov', 'wind', 'eta', 'alpha', 'steps', 'project', 'tab']) {
     url.searchParams.delete(key);
   }
   if (config.preset && config.preset in MESA_PRESETS) {
@@ -206,6 +320,9 @@ export function buildMesaPopoutUrl(baseHref: string, config: MesaRunConfig): str
     if (config.project_name && config.project_name !== basePreset.project_name) {
       url.searchParams.set('project', config.project_name);
     }
+    if (Number.isFinite(config.n_steps) && config.n_steps !== basePreset.n_steps) {
+      url.searchParams.set('steps', String(Math.round(config.n_steps)));
+    }
   } else {
     url.searchParams.set('mass', String(config.initial_mass_msun));
     url.searchParams.set('z', String(config.metallicity_z));
@@ -213,16 +330,22 @@ export function buildMesaPopoutUrl(baseHref: string, config: MesaRunConfig): str
     url.searchParams.set('wind', config.wind_scheme);
     url.searchParams.set('eta', String(config.wind_eta));
     url.searchParams.set('alpha', String(config.mixing_length_alpha));
+    if (Number.isFinite(config.n_steps) && config.n_steps !== DEFAULT_MESA_STEPS) {
+      url.searchParams.set('steps', String(Math.round(config.n_steps)));
+    }
     if (config.project_name) {
       url.searchParams.set('project', config.project_name);
     }
   }
+  if (activeTab !== 'hr') {
+    url.searchParams.set('tab', activeTab);
+  }
   return url.toString();
 }
 
-export function parseMesaUrlConfig(search: string): Partial<MesaRunConfig> | null {
+export function parseMesaUrlConfig(search: string): (Partial<MesaRunConfig> & { tab?: MesaTabId }) | null {
   const params = new URLSearchParams(search);
-  const out: Partial<MesaRunConfig> = {};
+  const out: Partial<MesaRunConfig> & { tab?: MesaTabId } = {};
   let hasAny = false;
   let hasCustomOverride = false;
 
@@ -276,9 +399,19 @@ export function parseMesaUrlConfig(search: string): Partial<MesaRunConfig> | nul
     hasAny = true;
     hasCustomOverride = true;
   }
+  const steps = readFinite('steps', 48, 240);
+  if (steps !== null) {
+    out.n_steps = Math.round(steps);
+    hasAny = true;
+  }
   const project = params.get('project')?.trim() ?? '';
   if (project) {
     out.project_name = project.slice(0, 48);
+    hasAny = true;
+  }
+  const rawTab = params.get('tab')?.trim().toLowerCase() ?? '';
+  if (rawTab && MESA_TABS.has(rawTab)) {
+    out.tab = rawTab as MesaTabId;
     hasAny = true;
   }
 
@@ -311,15 +444,19 @@ export class MesaToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: MesaTabId = 'hr';
-  private loading = false;
   private errorMsg: string | null = null;
   private result: MesaRunResponse | null = null;
   private bridgeStatus: MesaBridgeStatus | null = null;
   private bridgeProbed = false;
+  private uploadedHistory: MesaUploadResponse | null = null;
+  private uploadedTargets: MesaHrdTarget[] = [];
+  private inspectingUpload = false;
   private unsubTheme: (() => void) | null = null;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
+  private uploadAbortController: AbortController | null = null;
+  private installAbortController: AbortController | null = null;
   private runRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -338,6 +475,10 @@ export class MesaToolkitModal {
   private bibtexPreEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
+  private installEnvBtn: HTMLButtonElement | null = null;
+  private uploadSummaryEl: HTMLElement | null = null;
+  private uploadClearBtn: HTMLButtonElement | null = null;
+  private uploadInspectBtn: HTMLButtonElement | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openState && e.key === 'Escape' && !this.popoutMode) {
@@ -357,7 +498,7 @@ export class MesaToolkitModal {
     this.el.setAttribute('role', 'dialog');
     this.el.setAttribute('aria-modal', 'true');
     this.el.setAttribute('aria-hidden', 'true');
-    this.el.setAttribute('aria-label', 'MESA 1D Stellar Evolution and Kippenhahn Studio');
+    this.el.setAttribute('aria-label', 'MESA 1D Stellar Evolution and Kippenhahn');
     document.body.appendChild(this.el);
   }
 
@@ -401,6 +542,10 @@ export class MesaToolkitModal {
         this.config.mixing_length_alpha = urlConfig.mixing_length_alpha;
         configChanged = true;
       }
+      if (urlConfig.n_steps !== undefined) {
+        this.config.n_steps = urlConfig.n_steps;
+        configChanged = true;
+      }
       if (urlConfig.project_name !== undefined) {
         this.config.project_name = urlConfig.project_name;
         configChanged = true;
@@ -409,11 +554,15 @@ export class MesaToolkitModal {
         this.config.preset = null;
         configChanged = true;
       }
+      if (urlConfig.tab !== undefined) {
+        this.activeTab = urlConfig.tab;
+      }
     }
     this.ensureDom();
     if (configChanged) {
       this.syncInputsFromConfig();
     }
+    this.setActiveTab(this.activeTab);
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
@@ -437,9 +586,9 @@ export class MesaToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -455,8 +604,10 @@ export class MesaToolkitModal {
     this.runAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
-    this.loading = false;
-    this.el.setAttribute('aria-busy', 'false');
+    this.uploadAbortController?.abort();
+    this.uploadAbortController = null;
+    this.installAbortController?.abort();
+    this.installAbortController = null;
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
       this.previouslyFocused.focus();
     }
@@ -498,17 +649,68 @@ export class MesaToolkitModal {
   }
 
   private updateBridgeBadge(): void {
+    if (this.installEnvBtn) {
+      this.installEnvBtn.hidden = Boolean(this.bridgeStatus?.py_mesa_reader_available);
+    }
     if (!this.bridgeBadgeEl) return;
-    if (this.bridgeStatus?.mesa_dir_configured) {
-      const ver = this.bridgeStatus.mesa_version ? ` ${this.bridgeStatus.mesa_version}` : '';
-      this.bridgeBadgeEl.textContent = `Dual-Engine Ready (Native Rust + Local MESA${ver})`;
-    } else if (this.bridgeStatus?.py_mesa_reader_available) {
+    if (this.inspectingUpload && this.uploadedHistory) {
+      this.bridgeBadgeEl.textContent = this.uploadedHistory.engine_label;
+      this.bridgeBadgeEl.dataset.tooltip =
+        this.uploadedHistory.engine_mode === 'upstream_mesa_reader'
+          ? 'Viewing uploaded MESA history.data parsed by real upstream py_mesa_reader'
+          : 'Viewing uploaded MESA history.data parsed by built-in parser (install dyn env for py_mesa_reader)';
+      return;
+    }
+    if (this.bridgeStatus?.py_mesa_reader_available) {
       const ver = this.bridgeStatus.py_mesa_reader_version
         ? ` ${this.bridgeStatus.py_mesa_reader_version}`
         : '';
-      this.bridgeBadgeEl.textContent = `Dual-Engine Ready (Native Rust + py_mesa_reader${ver})`;
+      this.bridgeBadgeEl.textContent = `Analytical Preview, py_mesa_reader${ver} ready`;
+      this.bridgeBadgeEl.dataset.tooltip =
+        'Parametric tracks use the built-in Analytical Preview; uploaded MESA history.data files are parsed with upstream py_mesa_reader';
+    } else if (this.bridgeStatus?.mesa_dir_configured) {
+      const ver = this.bridgeStatus.mesa_version ? ` ${this.bridgeStatus.mesa_version}` : '';
+      setDetectedOnlyBadge(this.bridgeBadgeEl, `MESA${ver}`);
     } else {
-      this.bridgeBadgeEl.textContent = 'Native Rust Engine (Export inlist_project for local MESA)';
+      this.bridgeBadgeEl.textContent = 'Analytical Preview (Export inlist_project or upload history.data)';
+      this.bridgeBadgeEl.dataset.tooltip =
+        'Built-in parametric stellar evolution preview; install the managed dyn env for upstream py_mesa_reader history.data parsing';
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    this.installAbortController?.abort();
+    const controller = new AbortController();
+    this.installAbortController = controller;
+    if (this.installEnvBtn) this.installEnvBtn.disabled = true;
+    const envGroup = this.bridgeStatus?.env_group ?? 'dyn';
+    try {
+      const res = await triggerToolkitEnvInstall({
+        envGroup,
+        apiBase: API_BASE,
+        signal: controller.signal,
+        onProgress: (txt) => {
+          this.updateStatusLine(`Installing ${envGroup}: ${txt}`);
+        },
+      });
+      if (res.cancelled || !this.openState) return;
+      if (res.ok) {
+        this.opts.onNotify?.(
+          'Managed env ready',
+          `Installed HaloSight '${envGroup}' environment with py_mesa_reader`,
+        );
+        this.bridgeProbed = false;
+        await this.probeBridgeStatus();
+      } else {
+        const msg = res.error ?? `Failed to install managed '${envGroup}' environment`;
+        this.updateStatusLine(`Install error: ${msg}`);
+        this.opts.onNotify?.('Install failed', msg);
+      }
+    } finally {
+      if (this.installEnvBtn) this.installEnvBtn.disabled = false;
+      if (this.installAbortController === controller) {
+        this.installAbortController = null;
+      }
     }
   }
 
@@ -549,10 +751,11 @@ export class MesaToolkitModal {
     this.runAbortController?.abort();
     const controller = new AbortController();
     this.runAbortController = controller;
-    this.loading = true;
-    this.el.setAttribute('aria-busy', this.loading ? 'true' : 'false');
     this.errorMsg = null;
     this.updateStatusLine('Computing 1D stellar evolution track and Kippenhahn zones...');
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/mesa/run`, {
@@ -580,23 +783,219 @@ export class MesaToolkitModal {
       const data = (await resp.json()) as MesaRunResponse;
       if (gen !== this.runRequestGen) return;
       this.result = data;
-      this.loading = false;
-      this.el.setAttribute('aria-busy', 'false');
+      if (data.config?.project_name && data.config.project_name !== this.config.project_name) {
+        this.config.project_name = data.config.project_name;
+        const projInput = this.el.querySelector<HTMLInputElement>('#mesa-project-input');
+        if (projInput && document.activeElement !== projInput) {
+          projInput.value = data.config.project_name;
+        }
+      }
+      const modeTag =
+        data.engine_mode === 'upstream_mesa_reader'
+          ? `Upstream py_mesa_reader (${data.track.length} models)`
+          : `Analytical Preview (${data.track.length} steps)`;
       this.updateStatusLine(
-        `Converged ${data.track.length} models | ${data.summary.remnant_type} | ZAMS ${data.summary.spectral_type_zams}-type`,
+        `${modeTag} | ${data.summary.remnant_type} | ZAMS ${data.summary.spectral_type_zams}-type`,
       );
+      this.updateBridgeBadge();
       this.renderOutputs();
     } catch (err) {
       if (gen !== this.runRequestGen) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
-      this.loading = false;
-      this.el.setAttribute('aria-busy', 'false');
+      this.result = null;
       this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.clearColdSkeletons(this.errorMsg);
       this.updateStatusLine(`Error: ${this.errorMsg}`);
     } finally {
       if (this.runAbortController === controller) {
         this.runAbortController = null;
       }
+    }
+  }
+
+  private renderColdSkeletons(): void {
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading MESA stellar evolution summary KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 58], compact: true },
+          { titleWidth: 38, lineWidths: [72, 52], compact: true },
+        ],
+      })}</div>`;
+    }
+    if (this.markersTableEl) {
+      this.markersTableEl.innerHTML = renderSkeletonLines({
+        label: 'Loading MESA evolutionary phase milestones',
+        widths: [56, 86, 74, 66],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    if (this.inlistPreEl) {
+      this.inlistPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading MESA inlist_project Fortran namelist',
+        widths: [54, 84, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    if (this.scriptPreEl) {
+      this.scriptPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading MESA run_mesa.sh launcher script',
+        widths: [50, 80, 68],
+        includeTitle: false,
+        compact: true,
+      });
+    }
+    if (this.bibtexPreEl) {
+      this.bibtexPreEl.innerHTML = renderSkeletonLines({
+        label: 'Loading MESA BibTeX citations',
+        widths: [46, 76, 62],
+        includeTitle: false,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(errorMessage?: string): void {
+    this.clearOutputs(errorMessage);
+    if (errorMessage) {
+      if (this.inlistPreEl) this.inlistPreEl.textContent = 'MESA inlist_project unavailable.';
+      if (this.scriptPreEl) this.scriptPreEl.textContent = 'MESA run_mesa.sh unavailable.';
+      if (this.bibtexPreEl) this.bibtexPreEl.textContent = 'MESA BibTeX unavailable.';
+    }
+  }
+
+  private clearOutputs(errorMessage?: string): void {
+    if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+    if (this.markersTableEl) {
+      this.markersTableEl.innerHTML = errorMessage
+        ? `<div style="padding:10px;border-radius:8px;color:#fca5a5;font-size:0.8rem;">${escapeHtml(errorMessage)}</div>`
+        : '';
+    }
+    if (this.inlistPreEl) this.inlistPreEl.textContent = '';
+    if (this.scriptPreEl) this.scriptPreEl.textContent = '';
+    if (this.bibtexPreEl) this.bibtexPreEl.textContent = '';
+    this.setExportButtonsEnabled(false);
+
+    for (const canvas of [this.hrCanvas, this.kippCanvas, this.coreCanvas]) {
+      const setup = this.getCanvasContext(canvas);
+      if (!setup) continue;
+      const { ctx, w, h, isLight } = setup;
+      ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+      ctx.font = `500 13px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(
+        errorMessage ? 'Model computation failed (see status bar)' : 'No track data available',
+        w / 2,
+        h / 2,
+      );
+    }
+  }
+
+  private setExportButtonsEnabled(enabled: boolean): void {
+    this.el
+      .querySelectorAll<HTMLButtonElement>('[data-mesa-copy], [data-mesa-download]')
+      .forEach((btn) => {
+        btn.disabled = !enabled;
+      });
+  }
+
+  private getDisplayTrackAndSummary(): {
+    track: MesaTrackPoint[];
+    markers: MesaPhaseMarker[];
+    summary: MesaSummary;
+    initialMass: number;
+  } | null {
+    if (this.inspectingUpload && this.uploadedHistory && this.uploadedHistory.summary) {
+      const track = this.uploadedHistory.track;
+      const initialMass = track.length > 0 ? track[0].mass_msun : 1.0;
+      return {
+        track,
+        markers: this.uploadedHistory.markers,
+        summary: this.uploadedHistory.summary,
+        initialMass,
+      };
+    }
+    if (!this.result) return null;
+    return {
+      track: this.result.track,
+      markers: this.result.markers,
+      summary: this.result.summary,
+      initialMass: this.result.config.initial_mass_msun,
+    };
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    this.uploadAbortController?.abort();
+    const controller = new AbortController();
+    this.uploadAbortController = controller;
+    try {
+      const content = await file.text();
+      if (controller.signal.aborted) return;
+      const resp = await fetch(`${API_BASE}/api/toolkits/mesa/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, content }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(`Upload failed (${resp.status}): ${errText}`);
+      }
+      const parsed = (await resp.json()) as MesaUploadResponse;
+      if (controller.signal.aborted) return;
+      if (parsed.kind === 'mesa_history') {
+        this.uploadedHistory = parsed;
+        this.inspectingUpload = false;
+        this.opts.onNotify?.(
+          'Loaded MESA history.data',
+          `${parsed.track.length} models (${parsed.engine_label})`,
+        );
+      } else {
+        this.uploadedTargets = parsed.targets ?? [];
+        this.opts.onNotify?.(
+          'Loaded HRD targets',
+          `${this.uploadedTargets.length} stars from ${parsed.filename}`,
+        );
+      }
+      this.updateUploadSummary();
+      this.updateBridgeBadge();
+      this.renderOutputs();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.updateStatusLine(msg);
+      this.opts.onNotify?.('Upload error', msg);
+    } finally {
+      if (this.uploadAbortController === controller) {
+        this.uploadAbortController = null;
+      }
+    }
+  }
+
+  private updateUploadSummary(): void {
+    const parts: string[] = [];
+    if (this.uploadedHistory) {
+      parts.push(
+        `${this.uploadedHistory.filename}: ${this.uploadedHistory.track.length} models (${this.uploadedHistory.engine_label})`,
+      );
+    }
+    if (this.uploadedTargets.length > 0) {
+      parts.push(`${this.uploadedTargets.length} HRD targets overlaid`);
+    }
+    if (this.uploadSummaryEl) {
+      this.uploadSummaryEl.textContent =
+        parts.length > 0 ? parts.join(' | ') : 'No uploaded history.data or HRD CSV';
+    }
+    if (this.uploadClearBtn) {
+      this.uploadClearBtn.hidden = parts.length === 0;
+    }
+    if (this.uploadInspectBtn) {
+      this.uploadInspectBtn.hidden = !this.uploadedHistory;
+      this.uploadInspectBtn.textContent = this.inspectingUpload
+        ? 'Show Analytical Preview'
+        : 'Inspect Uploaded Track';
     }
   }
 
@@ -626,6 +1025,36 @@ export class MesaToolkitModal {
           grid-template-columns: repeat(6, minmax(0, 1fr));
           gap: 8px;
         }
+        .mesa-preset-btn,
+        .mesa-tabs [role="tab"],
+        .mesa-modal-card .btn-secondary {
+          min-height: 24px;
+          min-width: 24px;
+        }
+        #mesa-wind-select,
+        #mesa-project-input {
+          min-height: 24px;
+        }
+        [data-theme="light"] .mesa-modal-card {
+          background: #ffffff;
+          color: #0f172a;
+          border-color: rgba(15, 23, 42, 0.16);
+        }
+        [data-theme="light"] .mesa-inlist-pre,
+        [data-theme="light"] .mesa-script-pre,
+        [data-theme="light"] .mesa-bibtex-pre {
+          background: #f8fafc;
+          color: #0f172a;
+          border: 1px solid rgba(15, 23, 42, 0.14);
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .mesa-preset-btn,
+          .mesa-tabs [role="tab"],
+          .mesa-modal-card .btn-secondary {
+            transition: none;
+            animation: none;
+          }
+        }
         @media (max-width: 1120px) {
           .mesa-kpi-strip {
             grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -649,7 +1078,7 @@ export class MesaToolkitModal {
     const presetButtons = (Object.keys(MESA_PRESETS) as MesaPresetId[])
       .map(
         (id) =>
-          `<button type="button" class="mesa-preset-btn" data-mesa-preset="${id}">${escapeHtml(MESA_PRESETS[id].label)}</button>`,
+          `<button type="button" class="mesa-preset-btn" data-cursor="pointer" data-mesa-preset="${id}">${escapeHtml(MESA_PRESETS[id].label)}</button>`,
       )
       .join('');
 
@@ -658,14 +1087,15 @@ export class MesaToolkitModal {
         <header class="modal-header" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border-subtle,rgba(148,163,184,0.22));">
           <div style="display:flex;flex-direction:column;gap:3px;min-width:0;">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-              <h2 style="margin:0;font-size:1.08rem;font-weight:650;">MESA 1D Stellar Evolution &amp; Kippenhahn Studio</h2>
-              <span class="mesa-bridge-badge" style="font-size:0.74rem;padding:2px 8px;border-radius:999px;border:1px solid var(--border-subtle,rgba(148,163,184,0.3));opacity:0.9;">Native Rust Engine</span>
+              <h2 style="margin:0;font-size:1.08rem;font-weight:650;">MESA 1D Stellar Evolution &amp; Kippenhahn</h2>
+              <span class="mesa-bridge-badge" style="font-size:0.74rem;padding:2px 8px;border-radius:999px;border:1px solid var(--border-subtle,rgba(148,163,184,0.3));opacity:0.9;">Analytical Preview</span>
+              <button type="button" id="mesa-install-env-btn" class="btn-secondary" data-cursor="pointer" hidden style="font-size:0.74rem;padding:2px 8px;">Install py_mesa_reader (dyn)</button>
             </div>
             <div class="mesa-status-line" aria-live="polite" style="font-size:0.78rem;opacity:0.78;">Ready (Paxton et al. 2011, 2019)</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-            <button type="button" class="btn-secondary mesa-popout-btn" aria-label="Open MESA Studio in standalone window">Pop Out</button>
-            <button type="button" class="btn-secondary mesa-close-btn" aria-label="Close MESA Studio">Close</button>
+            <button type="button" class="btn-secondary mesa-popout-btn" data-cursor="pointer" aria-label="Open MESA Studio in standalone window">Pop Out</button>
+            <button type="button" class="btn-secondary mesa-close-btn" data-cursor="pointer" aria-label="Close MESA">Close</button>
           </div>
         </header>
 
@@ -683,7 +1113,7 @@ export class MesaToolkitModal {
                 <span>Initial Mass (M<sub>&#9737;</sub>)</span>
                 <span data-mesa-val="mass">1.00</span>
               </label>
-              <input id="mesa-mass-input" type="range" min="0.5" max="60" step="0.1" value="1.0" style="width:100%;" />
+              <input id="mesa-mass-input" type="range" min="0.5" max="60" step="0.1" value="1.0" data-cursor="pointer" style="width:100%;" />
             </div>
 
             <div class="mesa-control">
@@ -691,7 +1121,7 @@ export class MesaToolkitModal {
                 <span>Metallicity Z</span>
                 <span data-mesa-val="z">0.0142</span>
               </label>
-              <input id="mesa-z-input" type="range" min="0.0001" max="0.04" step="0.0001" value="0.0142" style="width:100%;" />
+              <input id="mesa-z-input" type="range" min="0.0001" max="0.04" step="0.0001" value="0.0142" data-cursor="pointer" style="width:100%;" />
             </div>
 
             <div class="mesa-control">
@@ -699,12 +1129,12 @@ export class MesaToolkitModal {
                 <span>Overshooting f<sub>ov</sub></span>
                 <span data-mesa-val="fov">0.016</span>
               </label>
-              <input id="mesa-fov-input" type="range" min="0" max="0.05" step="0.001" value="0.016" style="width:100%;" />
+              <input id="mesa-fov-input" type="range" min="0" max="0.05" step="0.001" value="0.016" data-cursor="pointer" style="width:100%;" />
             </div>
 
             <div class="mesa-control">
               <label for="mesa-wind-select" style="display:block;font-size:0.8rem;margin-bottom:4px;">Mass-Loss Wind Scheme</label>
-              <select id="mesa-wind-select" style="width:100%;padding:6px 8px;border-radius:6px;">
+              <select id="mesa-wind-select" data-cursor="pointer" style="width:100%;padding:6px 8px;border-radius:6px;">
                 <option value="reimers">Reimers (1975)</option>
                 <option value="blocker">Blocker (1995) AGB</option>
                 <option value="dutch">Dutch (Vink+01 / de Jager+88)</option>
@@ -717,7 +1147,7 @@ export class MesaToolkitModal {
                 <span>Wind Scaling &eta;</span>
                 <span data-mesa-val="eta">0.50</span>
               </label>
-              <input id="mesa-eta-input" type="range" min="0" max="3" step="0.05" value="0.5" style="width:100%;" />
+              <input id="mesa-eta-input" type="range" min="0" max="3" step="0.05" value="0.5" data-cursor="pointer" style="width:100%;" />
             </div>
 
             <div class="mesa-control">
@@ -725,12 +1155,30 @@ export class MesaToolkitModal {
                 <span>Mixing Length &alpha;<sub>MLT</sub></span>
                 <span data-mesa-val="alpha">1.82</span>
               </label>
-              <input id="mesa-alpha-input" type="range" min="1.0" max="2.5" step="0.02" value="1.82" style="width:100%;" />
+              <input id="mesa-alpha-input" type="range" min="1.0" max="2.5" step="0.02" value="1.82" data-cursor="pointer" style="width:100%;" />
+            </div>
+
+            <div class="mesa-control">
+              <label for="mesa-steps-input" style="display:flex;justify-content:space-between;font-size:0.8rem;margin-bottom:4px;">
+                <span>Track Steps</span>
+                <span data-mesa-val="steps">140</span>
+              </label>
+              <input id="mesa-steps-input" type="range" min="48" max="240" step="4" value="140" data-cursor="pointer" style="width:100%;" />
             </div>
 
             <div class="mesa-control">
               <label for="mesa-project-input" style="display:block;font-size:0.8rem;margin-bottom:4px;">Project Identifier</label>
               <input id="mesa-project-input" type="text" maxlength="48" value="solar_1msun_mesa" style="width:100%;padding:6px 8px;border-radius:6px;box-sizing:border-box;" />
+            </div>
+
+            <div class="mesa-control" style="border-top:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-top:10px;">
+              <label for="mesa-upload-input" style="display:block;font-size:0.78rem;font-weight:600;margin-bottom:4px;">Upload MESA history.data or HRD CSV</label>
+              <input id="mesa-upload-input" type="file" accept=".data,.dat,.csv,.tsv,.txt" data-cursor="pointer" style="width:100%;font-size:0.74rem;" />
+              <div id="mesa-upload-summary" class="mesa-upload-summary" style="font-size:0.72rem;opacity:0.78;margin-top:4px;word-break:break-word;">No uploaded history.data or HRD CSV</div>
+              <div style="display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;">
+                <button type="button" id="mesa-upload-inspect" class="btn-secondary" data-cursor="pointer" hidden style="font-size:0.74rem;padding:4px 8px;">Inspect Uploaded Track</button>
+                <button type="button" id="mesa-upload-clear" class="btn-secondary" data-cursor="pointer" hidden style="font-size:0.74rem;padding:4px 8px;">Clear Upload</button>
+              </div>
             </div>
           </aside>
 
@@ -738,33 +1186,41 @@ export class MesaToolkitModal {
             <div class="mesa-kpi-strip"></div>
 
             <div class="mesa-tabs" role="tablist" aria-label="MESA Studio views" style="display:flex;gap:6px;border-bottom:1px solid var(--border-subtle,rgba(148,163,184,0.2));padding-bottom:8px;">
-              <button type="button" role="tab" id="mesa-tab-hr" aria-controls="mesa-panel-hr" aria-selected="true" data-mesa-tab="hr" class="btn-secondary">HR Diagram</button>
-              <button type="button" role="tab" id="mesa-tab-kippenhahn" aria-controls="mesa-panel-kippenhahn" aria-selected="false" data-mesa-tab="kippenhahn" class="btn-secondary">Kippenhahn Zones</button>
-              <button type="button" role="tab" id="mesa-tab-core" aria-controls="mesa-panel-core" aria-selected="false" data-mesa-tab="core" class="btn-secondary">Core T<sub>c</sub> vs &rho;<sub>c</sub></button>
-              <button type="button" role="tab" id="mesa-tab-export" aria-controls="mesa-panel-export" aria-selected="false" data-mesa-tab="export" class="btn-secondary">inlist &amp; Scripts</button>
+              <button type="button" role="tab" tabindex="0" id="mesa-tab-hr" aria-controls="mesa-panel-hr" aria-selected="true" data-cursor="pointer" data-mesa-tab="hr" class="btn-secondary">HR Diagram</button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-kippenhahn" aria-controls="mesa-panel-kippenhahn" aria-selected="false" data-cursor="pointer" data-mesa-tab="kippenhahn" class="btn-secondary">Kippenhahn Zones</button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-core" aria-controls="mesa-panel-core" aria-selected="false" data-cursor="pointer" data-mesa-tab="core" class="btn-secondary">Core T<sub>c</sub> vs &rho;<sub>c</sub></button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-export" aria-controls="mesa-panel-export" aria-selected="false" data-cursor="pointer" data-mesa-tab="export" class="btn-secondary">inlist &amp; Scripts</button>
             </div>
 
             <div style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;">
               <section id="mesa-panel-hr" role="tabpanel" aria-labelledby="mesa-tab-hr" data-mesa-panel="hr" style="display:flex;flex-direction:column;gap:10px;flex:1;min-height:0;">
-                <canvas class="mesa-hr-canvas" width="840" height="400" style="width:100%;height:390px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-hr-canvas" data-cursor="crosshair" width="840" height="400" style="width:100%;height:390px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
                 <div class="mesa-markers-table" style="overflow-x:auto;"></div>
               </section>
 
               <section id="mesa-panel-kippenhahn" role="tabpanel" aria-labelledby="mesa-tab-kippenhahn" data-mesa-panel="kippenhahn" hidden style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;">
-                <canvas class="mesa-kipp-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-kipp-canvas" data-cursor="crosshair" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
               </section>
 
               <section id="mesa-panel-core" role="tabpanel" aria-labelledby="mesa-tab-core" data-mesa-panel="core" hidden style="display:flex;flex-direction:column;gap:8px;flex:1;min-height:0;">
-                <canvas class="mesa-core-canvas" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;"></canvas>
+                <canvas role="img" class="mesa-core-canvas" data-cursor="crosshair" width="840" height="440" style="width:100%;height:440px;border-radius:8px;display:block;" aria-label="Mesa diagnostic plot"></canvas>
               </section>
 
               <section id="mesa-panel-export" role="tabpanel" aria-labelledby="mesa-tab-export" data-mesa-panel="export" hidden style="display:flex;flex-direction:column;gap:12px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.22));">
+                  <strong style="font-size:0.85rem;">Track &amp; Kippenhahn Data Export</strong>
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-download="csv">Download Track CSV</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-download="json">Download Full JSON</button>
+                  </div>
+                </div>
+
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                     <strong style="font-size:0.85rem;">inlist_project (MESA Fortran Namelist)</strong>
                     <div style="display:flex;gap:6px;">
-                      <button type="button" class="btn-secondary" data-mesa-copy="inlist">Copy</button>
-                      <button type="button" class="btn-secondary" data-mesa-download="inlist">Download</button>
+                      <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-copy="inlist">Copy</button>
+                      <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-download="inlist">Download</button>
                     </div>
                   </div>
                   <pre class="mesa-inlist-pre" style="margin:0;padding:10px;border-radius:8px;overflow:auto;max-height:220px;font-family:${UI_MONO};font-size:0.76rem;"></pre>
@@ -774,8 +1230,8 @@ export class MesaToolkitModal {
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                     <strong style="font-size:0.85rem;">run_mesa.sh (MESA + py_mesa_reader Launcher)</strong>
                     <div style="display:flex;gap:6px;">
-                      <button type="button" class="btn-secondary" data-mesa-copy="script">Copy</button>
-                      <button type="button" class="btn-secondary" data-mesa-download="script">Download</button>
+                      <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-copy="script">Copy</button>
+                      <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-download="script">Download</button>
                     </div>
                   </div>
                   <pre class="mesa-script-pre" style="margin:0;padding:10px;border-radius:8px;overflow:auto;max-height:180px;font-family:${UI_MONO};font-size:0.76rem;"></pre>
@@ -784,7 +1240,7 @@ export class MesaToolkitModal {
                 <div>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                     <strong style="font-size:0.85rem;">BibTeX Citations (Paxton et al. 2011, 2019)</strong>
-                    <button type="button" class="btn-secondary" data-mesa-copy="bibtex">Copy BibTeX</button>
+                    <button type="button" class="btn-secondary" data-cursor="pointer" data-mesa-copy="bibtex">Copy BibTeX</button>
                   </div>
                   <pre class="mesa-bibtex-pre" style="margin:0;padding:10px;border-radius:8px;overflow:auto;max-height:160px;font-family:${UI_MONO};font-size:0.74rem;"></pre>
                 </div>
@@ -805,10 +1261,15 @@ export class MesaToolkitModal {
     this.bibtexPreEl = this.el.querySelector('.mesa-bibtex-pre');
     this.statusEl = this.el.querySelector('.mesa-status-line');
     this.bridgeBadgeEl = this.el.querySelector('.mesa-bridge-badge');
+    this.installEnvBtn = this.el.querySelector('#mesa-install-env-btn');
+    this.uploadSummaryEl = this.el.querySelector('#mesa-upload-summary');
+    this.uploadClearBtn = this.el.querySelector('#mesa-upload-clear');
+    this.uploadInspectBtn = this.el.querySelector('#mesa-upload-inspect');
 
     this.bindEvents();
     this.syncInputsFromConfig();
     this.setActiveTab(this.activeTab);
+    this.renderColdSkeletons();
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
@@ -836,8 +1297,12 @@ export class MesaToolkitModal {
     });
 
     this.el.querySelector('.mesa-popout-btn')?.addEventListener('click', () => {
-      const popoutUrl = buildMesaPopoutUrl(window.location.href, this.config);
+      const popoutUrl = buildMesaPopoutUrl(window.location.href, this.config, this.activeTab);
       window.open(popoutUrl, '_blank', 'noopener,noreferrer');
+    });
+
+    this.installEnvBtn?.addEventListener('click', () => {
+      void this.installManagedEnv();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-preset]').forEach((btn) => {
@@ -895,6 +1360,9 @@ export class MesaToolkitModal {
       this.config.mixing_length_alpha = v;
       this.config.preset = null;
     });
+    bindRange('#mesa-steps-input', 'steps', 0, (v) => {
+      this.config.n_steps = Math.round(v);
+    });
 
     const windSel = this.el.querySelector<HTMLSelectElement>('#mesa-wind-select');
     windSel?.addEventListener('change', () => {
@@ -908,6 +1376,38 @@ export class MesaToolkitModal {
     projInput?.addEventListener('input', () => {
       this.config.project_name = projInput.value;
       this.scheduleRun();
+    });
+    projInput?.addEventListener('blur', () => {
+      if (this.result?.config?.project_name) {
+        this.config.project_name = this.result.config.project_name;
+        projInput.value = this.result.config.project_name;
+      }
+    });
+
+    const uploadInput = this.el.querySelector<HTMLInputElement>('#mesa-upload-input');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) {
+        void this.handleFileUpload(file);
+      }
+    });
+
+    this.uploadInspectBtn?.addEventListener('click', () => {
+      if (!this.uploadedHistory) return;
+      this.inspectingUpload = !this.inspectingUpload;
+      this.updateUploadSummary();
+      this.updateBridgeBadge();
+      this.renderOutputs();
+    });
+
+    this.uploadClearBtn?.addEventListener('click', () => {
+      this.uploadedHistory = null;
+      this.uploadedTargets = [];
+      this.inspectingUpload = false;
+      if (uploadInput) uploadInput.value = '';
+      this.updateUploadSummary();
+      this.updateBridgeBadge();
+      this.renderOutputs();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-copy]').forEach((btn) => {
@@ -932,10 +1432,50 @@ export class MesaToolkitModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-download]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const kind = btn.dataset.mesaDownload;
-        const text = kind === 'inlist' ? this.result?.inlist_project : this.result?.run_mesa_sh;
-        const filename = kind === 'inlist' ? 'inlist_project' : 'run_mesa.sh';
+        if (!this.result) return;
+        const baseName = this.result.config.project_name || 'mesa_track';
+        let text: string | undefined;
+        let filename: string;
+        let mime = 'text/plain;charset=utf-8';
+        if (kind === 'csv') {
+          const activeResult =
+            this.inspectingUpload && this.uploadedHistory && this.uploadedHistory.summary
+              ? {
+                  ...this.result,
+                  engine_mode: this.uploadedHistory.engine_mode,
+                  engine_label: this.uploadedHistory.engine_label,
+                  summary: this.uploadedHistory.summary,
+                  track: this.uploadedHistory.track,
+                  markers: this.uploadedHistory.markers,
+                }
+              : this.result;
+          text = buildMesaTrackCsv(activeResult);
+          filename = `${baseName}_track.csv`;
+          mime = 'text/csv;charset=utf-8';
+        } else if (kind === 'json') {
+          const activeResult =
+            this.inspectingUpload && this.uploadedHistory && this.uploadedHistory.summary
+              ? {
+                  ...this.result,
+                  engine_mode: this.uploadedHistory.engine_mode,
+                  engine_label: this.uploadedHistory.engine_label,
+                  summary: this.uploadedHistory.summary,
+                  track: this.uploadedHistory.track,
+                  markers: this.uploadedHistory.markers,
+                }
+              : this.result;
+          text = buildMesaResultJson(activeResult, this.uploadedTargets);
+          filename = `${baseName}_mesa.json`;
+          mime = 'application/json;charset=utf-8';
+        } else if (kind === 'inlist') {
+          text = this.result.inlist_project;
+          filename = 'inlist_project';
+        } else {
+          text = this.result.run_mesa_sh;
+          filename = 'run_mesa.sh';
+        }
         if (!text) return;
-        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const blob = new Blob([text], { type: mime });
         triggerBlobDownload(blob, filename);
         this.opts.onNotify?.('Downloaded', filename);
       });
@@ -962,6 +1502,8 @@ export class MesaToolkitModal {
     setText('eta', this.config.wind_eta.toFixed(2));
     setVal('#mesa-alpha-input', String(this.config.mixing_length_alpha));
     setText('alpha', this.config.mixing_length_alpha.toFixed(2));
+    setVal('#mesa-steps-input', String(this.config.n_steps));
+    setText('steps', String(Math.round(this.config.n_steps)));
     setVal('#mesa-project-input', this.config.project_name);
 
     this.updatePresetButtonState();
@@ -976,10 +1518,7 @@ export class MesaToolkitModal {
 
   private setActiveTab(tab: MesaTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-tab]').forEach((btn) => {
-      const selected = btn.dataset.mesaTab === tab;
-      btn.setAttribute('aria-selected', selected ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-tab]')), (btn) => btn.dataset.mesaTab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-mesa-panel]').forEach((panel) => {
       const visible = panel.dataset.mesaPanel === tab;
       panel.hidden = !visible;
@@ -991,8 +1530,16 @@ export class MesaToolkitModal {
   }
 
   private renderOutputs(): void {
-    if (!this.result) return;
-    const { summary, markers, inlist_project, run_mesa_sh, bibtex } = this.result;
+    const view = this.getDisplayTrackAndSummary();
+    if (!view) {
+      this.clearOutputs();
+      return;
+    }
+    this.setExportButtonsEnabled(this.result !== null);
+    const { summary, markers } = view;
+    const inlist_project = this.result?.inlist_project ?? '';
+    const run_mesa_sh = this.result?.run_mesa_sh ?? '';
+    const bibtex = this.result?.bibtex ?? '';
 
     if (this.kpiStripEl) {
       const kpis: Array<{ labelHtml: string; value: string }> = [
@@ -1075,26 +1622,41 @@ export class MesaToolkitModal {
   }
 
   private drawHrDiagram(): void {
-    if (!this.result) return;
+    const view = this.getDisplayTrackAndSummary();
+    if (!view) return;
     const setup = this.getCanvasContext(this.hrCanvas);
     if (!setup) return;
     const { ctx, w, h, isLight } = setup;
-    const { track, markers } = this.result;
+    const { track, markers } = view;
+    if (track.length === 0) {
+      ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+      ctx.font = `500 13px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No track models to display', w / 2, h / 2);
+      return;
+    }
 
     const pad = { l: 64, r: 24, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
+    const overlayHistory = !this.inspectingUpload ? this.uploadedHistory : null;
     let minT = Infinity;
     let maxT = -Infinity;
     let minL = Infinity;
     let maxL = -Infinity;
-    for (const pt of track) {
-      if (pt.log_teff_k < minT) minT = pt.log_teff_k;
-      if (pt.log_teff_k > maxT) maxT = pt.log_teff_k;
-      if (pt.log_l_lsun < minL) minL = pt.log_l_lsun;
-      if (pt.log_l_lsun > maxL) maxL = pt.log_l_lsun;
+    const includePoint = (logT: number, logL: number) => {
+      if (!Number.isFinite(logT) || !Number.isFinite(logL)) return;
+      if (logT < minT) minT = logT;
+      if (logT > maxT) maxT = logT;
+      if (logL < minL) minL = logL;
+      if (logL > maxL) maxL = logL;
+    };
+    for (const pt of track) includePoint(pt.log_teff_k, pt.log_l_lsun);
+    if (overlayHistory) {
+      for (const pt of overlayHistory.track) includePoint(pt.log_teff_k, pt.log_l_lsun);
     }
+    for (const tgt of this.uploadedTargets) includePoint(tgt.log_teff_k, tgt.log_l_lsun);
     const tLo = Math.floor((minT - 0.12) * 10) / 10;
     const tHi = Math.ceil((maxT + 0.12) * 10) / 10;
     const lLo = Math.floor((minL - 0.35) * 2) / 2;
@@ -1167,6 +1729,50 @@ export class MesaToolkitModal {
       ctx.stroke();
     }
 
+    // Overlay uploaded MESA history.data track if present
+    if (overlayHistory && overlayHistory.track.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = '#e879f9';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      overlayHistory.track.forEach((pt, idx) => {
+        const x = xOf(pt.log_teff_k);
+        const y = yOf(pt.log_l_lsun);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Overlay uploaded observed HRD targets (CSV/TSV) as diamond markers
+    if (this.uploadedTargets.length > 0) {
+      ctx.save();
+      ctx.font = `600 10px ${UI_SANS}`;
+      for (const tgt of this.uploadedTargets) {
+        const x = xOf(tgt.log_teff_k);
+        const y = yOf(tgt.log_l_lsun);
+        ctx.fillStyle = '#34d399';
+        ctx.strokeStyle = isLight ? '#064e3b' : '#ecfdf5';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 5);
+        ctx.lineTo(x + 5, y);
+        ctx.lineTo(x, y + 5);
+        ctx.lineTo(x - 5, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        if (this.uploadedTargets.length <= 24) {
+          ctx.fillStyle = isLight ? '#065f46' : '#a7f3d0';
+          ctx.textAlign = 'left';
+          ctx.fillText(tgt.label, Math.min(x + 7, w - 75), Math.max(y - 4, pad.t + 10));
+        }
+      }
+      ctx.restore();
+    }
+
     // Phase markers
     ctx.font = `600 11px ${UI_SANS}`;
     for (const m of markers) {
@@ -1200,16 +1806,24 @@ export class MesaToolkitModal {
   }
 
   private drawKippenhahnDiagram(): void {
-    if (!this.result) return;
+    const view = this.getDisplayTrackAndSummary();
+    if (!view) return;
     const setup = this.getCanvasContext(this.kippCanvas);
     if (!setup) return;
     const { ctx, w, h, isLight } = setup;
-    const { track, config } = this.result;
+    const { track, initialMass } = view;
+    if (track.length === 0) {
+      ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+      ctx.font = `500 13px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No Kippenhahn track models to display', w / 2, h / 2);
+      return;
+    }
 
-    const pad = { l: 64, r: 24, t: 32, b: 44 };
+    const pad = { l: 64, r: 24, t: 48, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const mMax = Math.max(config.initial_mass_msun * 1.04, 0.6);
+    const mMax = Math.max(initialMass * 1.04, 0.6);
 
     const xOf = (idx: number) => pad.l + (idx / Math.max(track.length - 1, 1)) * pw;
     const yOf = (m: number) => pad.t + (1 - m / mMax) * ph;
@@ -1305,7 +1919,44 @@ export class MesaToolkitModal {
     ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Kippenhahn Interior Structure Diagram', pad.l + pw / 2, 18);
+    ctx.fillText('Kippenhahn Interior Structure Diagram', pad.l + pw / 2, 16);
+
+    const legendItems: Array<{ label: string; color: string; dashed?: boolean }> = [
+      { label: 'Conv. Core', color: 'rgba(56,189,248,0.85)' },
+      { label: 'Overshoot', color: 'rgba(34,211,238,0.65)' },
+      { label: 'Conv. Env', color: 'rgba(251,146,60,0.75)' },
+      { label: 'H-Burn', color: 'rgba(74,222,128,0.75)' },
+      { label: 'He-Burn', color: 'rgba(244,63,94,0.85)' },
+      { label: 'He Core', color: '#facc15', dashed: true },
+    ];
+    ctx.font = `500 10px ${UI_SANS}`;
+    ctx.textAlign = 'left';
+    let lx = pad.l;
+    const ly = 33;
+    for (const item of legendItems) {
+      if (item.dashed) {
+        ctx.save();
+        ctx.strokeStyle = item.color;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 2]);
+        ctx.beginPath();
+        ctx.moveTo(lx, ly - 3);
+        ctx.lineTo(lx + 12, ly - 3);
+        ctx.stroke();
+        ctx.restore();
+      } else {
+        ctx.fillStyle = item.color;
+        ctx.fillRect(lx, ly - 8, 10, 8);
+      }
+      ctx.fillStyle = isLight ? '#334155' : '#cbd5e1';
+      ctx.fillText(item.label, lx + 15, ly);
+      lx += ctx.measureText(item.label).width + 26;
+      if (lx > w - pad.r - 40) break;
+    }
+
+    ctx.fillStyle = isLight ? '#0f172a' : '#e2e8f0';
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.textAlign = 'center';
     ctx.fillText('Evolutionary Model Number (ZAMS to Terminal Phase)', pad.l + pw / 2, h - 8);
     ctx.save();
     ctx.translate(16, pad.t + ph / 2);
@@ -1315,11 +1966,19 @@ export class MesaToolkitModal {
   }
 
   private drawCoreTrack(): void {
-    if (!this.result) return;
+    const view = this.getDisplayTrackAndSummary();
+    if (!view) return;
     const setup = this.getCanvasContext(this.coreCanvas);
     if (!setup) return;
     const { ctx, w, h, isLight } = setup;
-    const { track, markers } = this.result;
+    const { track, markers } = view;
+    if (track.length === 0) {
+      ctx.fillStyle = isLight ? '#64748b' : '#94a3b8';
+      ctx.font = `500 13px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No core trajectory models to display', w / 2, h / 2);
+      return;
+    }
 
     const pad = { l: 64, r: 24, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
@@ -1389,6 +2048,24 @@ export class MesaToolkitModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    // Overlay uploaded MESA history.data core trajectory if present
+    const overlayHistory = !this.inspectingUpload ? this.uploadedHistory : null;
+    if (overlayHistory && overlayHistory.track.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = '#e879f9';
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      overlayHistory.track.forEach((pt, idx) => {
+        const x = xOf(pt.log_rhoc_cgs);
+        const y = yOf(pt.log_tc_k);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
 
     ctx.font = `600 11px ${UI_SANS}`;
     for (const m of markers) {

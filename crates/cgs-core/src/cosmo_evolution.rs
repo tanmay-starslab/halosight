@@ -892,7 +892,9 @@ fn simulate_single_history(p: &ResolvedCosmoParams) -> (Vec<CosmoEvoStep>, Optio
         let f_z_cgm = (mz_cgm * inv_mz_prod).clamp(0.0, 1.0);
         let f_z_retained = (f_z_stars + f_z_ism + f_z_cgm).clamp(0.0, 1.0);
         let f_z_lost = (1.0 - f_z_retained).clamp(0.0, 1.0);
-        let z_cgm_solar = ((mz_cgm / (m_cgm_cool + m_cgm_hot).max(1.0)) / 0.0134).clamp(1.0e-4, 5.0);
+        let z_cgm_solar = ((mz_cgm / (m_cgm_cool + m_cgm_hot).max(1.0))
+            / crate::cosmology::Z_SOLAR_ASPLUND09_PHOTOSPHERIC)
+            .clamp(1.0e-4, 5.0);
 
         CosmoEvoStep {
             step_idx: idx,

@@ -8,8 +8,8 @@ report.
 Checked endpoints (14):
   - /api/health
   - /
-  - /portals/unified3d/index.html   (verifies `data-cgs-unified-tooltip` marker)
-  - /portals/cgm/js/tips.js         (verifies unified no-op guard)
+  - /portals/unified3d/index.html   (verifies standalone unifiedTooltip module import)
+  - /portals/cgm/js/unifiedTooltip.js (verifies single unified tooltip module served)
   - /api/backends/status
   - /api/cluster/status
   - /api/orchestrator/templates
@@ -53,10 +53,8 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
 
 UNIFIED_TOOLTIP_ATTR = "data-cgs-unified-tooltip"
+UNIFIED_TOOLTIP_MODULE_MARKER = "installUnifiedTooltip"
 _HTML_MARKER_RE = re.compile(r"<!doctype\s+html|<html\b", re.IGNORECASE)
-_TIPS_NOOP_GUARD_RE = re.compile(
-    r"(?:if\s*\(\s*unifiedActive\s*\)|show\s*\(\s*\)\s*\{\s*\})"
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -210,18 +208,20 @@ def _validate_root_html(res: HttpFetchResult) -> Tuple[bool, str]:
 
 def _validate_unified3d_html(res: HttpFetchResult) -> Tuple[bool, str]:
     text = _decode_utf8(res.body)
-    if UNIFIED_TOOLTIP_ATTR not in text:
-        return False, f"missing required marker '{UNIFIED_TOOLTIP_ATTR}'"
-    return True, f"ok ('{UNIFIED_TOOLTIP_ATTR}' present)"
+    if "/portals/shared/js/unifiedTooltip.js" not in text or UNIFIED_TOOLTIP_MODULE_MARKER not in text:
+        return False, "missing standalone unifiedTooltip.js import/install"
+    if "cgs-v3d-unified-tooltip" in text:
+        return False, "unexpected inline #cgs-v3d-unified-tooltip engine remains"
+    return True, "ok (loads standalone unifiedTooltip.js)"
 
 
-def _validate_cgm_tips_js(res: HttpFetchResult) -> Tuple[bool, str]:
+def _validate_unified_tooltip_js(res: HttpFetchResult) -> Tuple[bool, str]:
     text = _decode_utf8(res.body)
     if UNIFIED_TOOLTIP_ATTR not in text:
-        return False, f"missing unified tooltip guard attribute '{UNIFIED_TOOLTIP_ATTR}'"
-    if not _TIPS_NOOP_GUARD_RE.search(text):
-        return False, "missing unified no-op guard in initTips"
-    return True, "ok (unified no-op guard present)"
+        return False, f"missing unified tooltip marker '{UNIFIED_TOOLTIP_ATTR}'"
+    if UNIFIED_TOOLTIP_MODULE_MARKER not in text:
+        return False, f"missing '{UNIFIED_TOOLTIP_MODULE_MARKER}' export"
+    return True, "ok (standalone unifiedTooltip.js served)"
 
 
 def _validate_json_object(res: HttpFetchResult) -> Tuple[bool, str]:
@@ -269,10 +269,10 @@ DEFAULT_CHECKS: Tuple[CheckSpec, ...] = (
         _validate_unified3d_html,
     ),
     CheckSpec(
-        "portal_cgm_tips_js",
-        "/portals/cgm/js/tips.js",
+        "portal_unified_tooltip_js",
+        "/portals/cgm/js/unifiedTooltip.js",
         "application/javascript, text/javascript, */*",
-        _validate_cgm_tips_js,
+        _validate_unified_tooltip_js,
     ),
     CheckSpec(
         "api_backends_status",

@@ -1,0 +1,81 @@
+/* Lazy-loaded by SpectraPane.ts when opening the Spectra Controls popover (Wave-107G) */
+
+.spectra-controls-popover {
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  left: auto;
+  width: min(372px, calc(100vw - 32px));
+  padding: 13px 14px 14px;
+  border-radius: 12px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  z-index: 65;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px) scale(0.99);
+  transform-origin: top right;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-crisp), transform 145ms var(--ease-crisp), visibility 130ms var(--ease-crisp);
+}
+
+.spectra-controls-popover.open {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.spectra-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.spectra-popover-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.spectra-popover-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.spectra-popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.spectra-sliders-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+@media (max-width: 1180px) {
+  .spectra-controls-popover {
+    width: min(340px, calc(100% - 16px));
+    top: calc(100% + 4px);
+    right: 8px;
+    left: auto;
+    transform-origin: top right;
+    visibility: hidden;
+  }
+
+  .spectra-controls-popover.open {
+    visibility: visible;
+  }
+}

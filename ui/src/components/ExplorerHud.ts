@@ -1,22 +1,48 @@
+import '../styles/explorer-mode-shell.css';
 import '../styles/explorer-hud.css';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { store } from '../state/store';
-import type { CosmicObject, FieldId, IonSpectrum, StudioState } from '../types';
+import {
+  activityStore,
+  BACKGROUND_ACTIVITY_DRAWER_ID,
+  type ActivitySnapshot,
+} from '../state/activityStore';
+import type { CosmicObject, FieldId, StudioState } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
+import {
+  gateControl,
+  latestView3dRules,
+  VIEW3D_RULES_EVENT,
+  type View3dRulesMessage,
+  type View3dView,
+} from '../lib/controlGate';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import type { CameraPreset, ExplorerLayerId } from './Viewport3D';
+import {
+  beamCardState,
+  buildActivityChipReadout,
+  buildBeamReadout,
+  buildLayerLegendReadout,
+  EXPLORER_LAYER_STORE_FIELD,
+  explorerEntryLayer,
+  nextPickerOptionIndex,
+  SPECTRA_CAST_EVENT,
+  type SpectraCastDetail,
+} from './explorerHudModel';
+import { setInlineParts } from '../lib/inlineParts';
 
 export interface ExplorerHudActions {
   onCameraPreset: (preset: CameraPreset) => void;
   onExplorerLayer: (layer: ExplorerLayerId) => void;
+  /** Starts a cast; the beam card fills from the SPECTRA_CAST_EVENT it settles with. */
   onShootBeam: () => void;
   onInspectInResearch: () => void;
   onSwitchToResearch: () => void;
   onOpenWorkflows?: () => void;
   onOpenScaleLadder?: () => void;
   onOpenProjectBundler?: () => void;
-  getActiveSpectra: () => IonSpectrum[];
 }
 
 interface CuratedStop {
@@ -33,10 +59,6 @@ interface CuratedStop {
 interface LayerSpec {
   id: ExplorerLayerId;
   label: string;
-  fieldId: FieldId;
-  lowLabel: string;
-  highLabel: string;
-  gradient: string;
   blurb: string;
 }
 
@@ -122,58 +144,42 @@ const LAYER_SPECS: readonly LayerSpec[] = [
   {
     id: 'density',
     label: 'Gas Density',
-    fieldId: 'nH',
-    lowLabel: 'Wispy Outer Halo',
-    highLabel: 'Dense Star-Forming Clouds',
-    gradient: 'linear-gradient(90deg, #1b0c41 0%, #641a80 30%, #b73779 58%, #f7705c 80%, #fcfdbf 100%)',
     blurb: 'Bright knots trace cold, dense clouds where new stars are born; softer curtains reveal the diffuse halo.',
   },
   {
     id: 'temperature',
     label: 'Temperature',
-    fieldId: 'T',
-    lowLabel: 'Cool 10,000 K Clouds',
-    highLabel: 'Hot Million-Degree Halo',
-    gradient: 'linear-gradient(90deg, #0b0724 0%, #57106e 28%, #bb3754 58%, #f98e09 82%, #fcffa4 100%)',
     blurb: 'Dark cool pockets hold star-forming fuel, while glowing amber regions are heated above a million degrees.',
   },
   {
     id: 'starlight',
     label: 'Starlight',
-    fieldId: 'nH',
-    lowLabel: 'Faint Outer Stars',
-    highLabel: 'Bright Galactic Core & Dust',
-    gradient: 'linear-gradient(90deg, #1b2a4a 0%, #5273a8 38%, #d7c7a2 72%, #fff3cf 100%)',
     blurb: 'Shows the golden spiral arms, young blue star clusters, and dark cosmic dust lanes in optical light.',
   },
   {
     id: 'metals',
     label: 'Heavy Elements',
-    fieldId: 'Z',
-    lowLabel: 'Pristine Hydrogen Gas',
-    highLabel: 'Enriched Oxygen & Iron',
-    gradient: 'linear-gradient(90deg, #0d0887 0%, #7e03a8 32%, #cc4778 62%, #f89540 84%, #f0f921 100%)',
     blurb: 'Highlights oxygen, carbon, and iron forged inside stars and blown outward into the surrounding halo.',
   },
   {
     id: 'velocity',
     label: 'Gas Velocity',
-    fieldId: 'OVI',
-    lowLabel: 'Calm Drifting Gas',
-    highLabel: 'Fast Galactic Winds',
-    gradient: 'linear-gradient(90deg, #2b6cb0 0%, #63b3ed 34%, #cbd5e1 52%, #f6ad55 76%, #dd6b20 100%)',
     blurb: 'Reveals how fast cosmic gas rotates in the disk, falls inward along streams, or rockets out in galactic winds.',
   },
   {
     id: 'magnetic',
     label: 'Magnetic Fields',
-    fieldId: 'Pth',
-    lowLabel: 'Gentle Halo Pressure',
-    highLabel: 'Magnetized Filaments',
-    gradient: 'linear-gradient(90deg, #0b0820 0%, #51127c 32%, #b73779 62%, #fb8861 84%, #fcfdbf 100%)',
     blurb: 'Traces pressurized and magnetized structures that thread through spiral arms and support cosmic gas clouds.',
   },
 ];
+
+// Each scale names its own close and wide framings (an ISM patch has no halo); the preset ids stay the same.
+const CAMERA_LABELS: Record<CosmicObject['scale'], { 'zoom-core': string; 'wide-halo': string }> = {
+  ISM: { 'zoom-core': 'Zoom In', 'wide-halo': 'Whole Patch' },
+  CGM: { 'zoom-core': 'Zoom to Core', 'wide-halo': 'Wide Halo' },
+  ICM: { 'zoom-core': 'Cluster Core', 'wide-halo': 'Whole Cluster' },
+  IGM: { 'zoom-core': 'Zoom In', 'wide-halo': 'Whole Box' },
+};
 
 const TOUR_STEPS: readonly TourStep[] = [
   {
@@ -191,7 +197,7 @@ const TOUR_STEPS: readonly TourStep[] = [
   },
   {
     title: 'Hot halo gas',
-    body: 'Edge-on, the temperature map shows gas at about a million kelvin around the cooler disk.',
+    body: 'Edge-on, the temperature map shows the hot halo around the cooler disk.',
     layer: 'temperature',
     camera: 'edge-on',
   },
@@ -203,31 +209,12 @@ const TOUR_STEPS: readonly TourStep[] = [
   },
   {
     title: 'Sightline through the halo',
-    body: 'A sightline has been cast through the galaxy. Its spectrum is shown below.',
+    body: 'A sightline has been cast through the galaxy. The beam card lists the strongest ion columns along it.',
     layer: 'density',
     camera: 'iso',
     shootBeam: true,
   },
 ];
-
-const ELEMENT_PLAIN_NAME: Record<string, string> = {
-  HI: 'Hydrogen',
-  MgII: 'Magnesium',
-  SiII: 'Silicon',
-  SiIII: 'Silicon',
-  SiIV: 'Silicon',
-  CII: 'Carbon',
-  CIII: 'Carbon',
-  CIV: 'Carbon',
-  NV: 'Nitrogen',
-  OVI: 'Oxygen',
-  OVII: 'Hot Oxygen',
-  OVIII: 'Hot Oxygen',
-  NeVIII: 'Neon',
-  NeIX: 'Neon',
-  MgX: 'Magnesium',
-  FeXVII: 'Iron',
-};
 
 const BEAM_PRESETS: ReadonlyArray<{ impactB: number; azimuthDeg: number; inclinationDeg: number }> = [
   { impactB: 0.24, azimuthDeg: 38, inclinationDeg: 64 },
@@ -252,10 +239,10 @@ function unitToKpc(value: number, unit: CosmicObject['unit']): number {
 }
 
 function formatLightYears(ly: number): string {
-  if (!Number.isFinite(ly) || ly <= 0) return '100,000 light-years';
+  if (!Number.isFinite(ly) || ly <= 0) return 'unknown distance';
   if (ly >= 1e9) return `${(ly / 1e9).toFixed(2)} billion light-years`;
   if (ly >= 1e6) return `${(ly / 1e6).toFixed(ly >= 1e7 ? 1 : 2)} million light-years`;
-  if (ly >= 1e3) return `${Math.round(ly / 100) * 100 >= 10000 ? Math.round(ly).toLocaleString() : Math.round(ly).toLocaleString()} light-years`;
+  if (ly >= 1e3) return `${Math.round(ly).toLocaleString()} light-years`;
   return `${ly.toFixed(1)} light-years`;
 }
 
@@ -322,11 +309,18 @@ export class ExplorerHud {
   private tourStepIndex = 0;
   private beamCardOpen = false;
   private beamStepIndex = 0;
+  /** activeField when the current layer was picked; a later research-side change re-derives the layer on entry. */
+  private fieldAtLayerSelect: FieldId | null = null;
+  /** Last settled cast; the beam card shows it only while it belongs to the active object. */
+  private lastCast: SpectraCastDetail | null = null;
+  private beamPending = false;
 
+  private pickerWrapEl!: HTMLElement;
   private pickerTriggerEl!: HTMLButtonElement;
   private pickerTitleEl!: HTMLElement;
   private pickerSubEl!: HTMLElement;
   private pickerPopoverEl!: HTMLElement;
+  private pickerItems: HTMLButtonElement[] = [];
   private storyCardEl!: HTMLElement;
   private storyCollapseBtn!: HTMLButtonElement;
   private storyBodyEl!: HTMLElement;
@@ -347,21 +341,52 @@ export class ExplorerHud {
   private beamCardEl!: HTMLElement;
   private beamSummaryEl!: HTMLElement;
   private beamTempEl!: HTMLElement;
+  private beamSourceEl!: HTMLElement;
   private beamElementsEl!: HTMLElement;
+  private legendStripEl!: HTMLElement;
   private legendLowEl!: HTMLElement;
   private legendHighEl!: HTMLElement;
+  private legendUnitEl!: HTMLElement;
   private legendBarEl!: HTMLElement;
+  private activityChipBtn!: HTMLButtonElement;
+  private activityLabelEl!: HTMLElement;
+  private activityFillEl!: HTMLElement;
   private orbitBtn!: HTMLButtonElement;
   private camButtons = new Map<CameraPreset, HTMLButtonElement>();
   private layerButtons = new Map<ExplorerLayerId, HTMLButtonElement>();
+  private view3dView: View3dView | null = null;
   private unsubStore: (() => void) | null = null;
-  private beamRefreshTimer: number | null = null;
+  private unsubActivity: (() => void) | null = null;
+  private activityPollTimer: number | null = null;
+  private readonly onSpectraCast = (ev: Event): void => {
+    const detail = (ev as CustomEvent<SpectraCastDetail>).detail;
+    if (!detail) return;
+    this.lastCast = detail;
+    this.beamPending = false;
+    if (this.beamCardOpen) this.refreshBeamReadout();
+  };
+  /** Disable layers whose quantity this dataset lacks (view3d_rules "explorer:<layer>"); none is shown as another. */
+  private readonly onView3dRules = (ev: Event): void => {
+    const detail = (ev as CustomEvent<View3dRulesMessage>).detail;
+    if (!detail?.rules) return;
+    this.view3dView = detail.view ?? null;
+    for (const [id, btn] of this.layerButtons) gateControl(btn, detail.rules[`explorer:${id}`]);
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => gateControl(btn, detail.rules.halo));
+    this.syncLayerUi();
+  };
+
   private readonly onWindowClick = (ev: MouseEvent): void => {
     if (!this.pickerOpen) return;
     const target = ev.target as Node | null;
-    if (target && !this.el.querySelector('.exp-picker-wrap')?.contains(target)) {
+    if (target && !this.pickerWrapEl?.contains(target)) {
       this.setPickerOpen(false);
     }
+  };
+
+  private readonly onWindowKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== 'Escape' || !this.pickerOpen || ev.defaultPrevented || hasOpenModalOverlay()) return;
+    consumeEscapeEvent(ev);
+    this.setPickerOpen(false, { restoreFocus: true });
   };
 
   constructor(actions: ExplorerHudActions) {
@@ -372,36 +397,44 @@ export class ExplorerHud {
     this.el.setAttribute('aria-label', 'Explorer Mode Controls');
     this.render();
     this.sync(store.get());
+    this.syncActivity(activityStore.get());
 
     this.unsubStore = store.subscribe((state, changed) => {
       this.sync(state);
-      if (changed.has('ray') && this.beamCardOpen) {
-        this.scheduleBeamRefresh(140);
+      // The ray or object moved: the shown ions belong to the old sightline until the recast settles.
+      if ((changed.has('ray') || changed.has('activeObject')) && this.beamCardOpen) {
+        this.beamPending = true;
+        this.refreshBeamReadout();
       }
-      if (changed.has('uiMode') && state.uiMode === 'explorer') {
-        this.pickerOpen = false;
-        this.pickerPopoverEl.hidden = true;
-        this.pickerTriggerEl.setAttribute('aria-expanded', 'false');
+      if (changed.has('uiMode')) {
+        if (state.uiMode === 'explorer') {
+          this.setPickerOpen(false);
+          this.applyEntryLayer();
+          void activityStore.pollNow();
+        } else {
+          this.clearActivityPollTimer();
+        }
       }
     });
-
-    window.addEventListener('click', this.onWindowClick);
-  }
-
-  private scheduleBeamRefresh(delayMs: number): void {
-    if (this.beamRefreshTimer !== null) {
-      window.clearTimeout(this.beamRefreshTimer);
+    this.unsubActivity = activityStore.subscribe((snap) => this.syncActivity(snap));
+    // Mounted after uiMode already flipped (hash, mission, ?mode=explorer): no uiMode change will follow.
+    if (store.get().uiMode === 'explorer') {
+      this.applyEntryLayer();
+      void activityStore.pollNow();
     }
-    this.beamRefreshTimer = window.setTimeout(() => {
-      this.beamRefreshTimer = null;
-      this.refreshBeamReadout();
-    }, delayMs);
+
+    window.addEventListener(SPECTRA_CAST_EVENT, this.onSpectraCast);
+    window.addEventListener('click', this.onWindowClick);
+    window.addEventListener('keydown', this.onWindowKeyDown);
+    window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
+    const rules = latestView3dRules();
+    if (rules) this.onView3dRules(new CustomEvent(VIEW3D_RULES_EVENT, { detail: rules }));
   }
 
   private render(): void {
     const curatedRows = CURATED_STOPS.map((stop) => {
       return `
-        <button type="button" class="exp-picker-item" data-exp-stop="${escapeHtml(stop.key)}">
+        <button type="button" role="option" aria-selected="false" class="exp-picker-item" data-exp-stop="${escapeHtml(stop.key)}">
           <div class="exp-picker-item-head">
             <span class="exp-picker-item-title">${escapeHtml(stop.title)}</span>
             <span class="exp-picker-item-scale mono">${escapeHtml(stop.scaleSummary)}</span>
@@ -425,28 +458,45 @@ export class ExplorerHud {
 
     this.el.innerHTML = `
       <!-- Top-Left: Friendly Galaxy & Universe Picker -->
-      <div class="exp-picker-wrap">
+      <div class="exp-picker-wrap" data-slot="picker-wrap">
         <button
           type="button"
           class="exp-glass exp-picker-trigger"
           data-slot="picker-trigger"
           aria-haspopup="listbox"
+          aria-controls="exp-picker-listbox"
           aria-expanded="false"
         >
           <span class="exp-picker-dot" aria-hidden="true"></span>
           <span class="exp-picker-labels">
             <span class="exp-picker-title" data-slot="picker-title">Milky Way Analog</span>
-            <span class="exp-picker-sub mono" data-slot="picker-sub">TNG50 Spiral Galaxy | 1.6M ly across</span>
+            <span class="exp-picker-sub mono cgs-parts" data-slot="picker-sub"><span>TNG50 Spiral Galaxy</span> <span>1.6M ly across</span></span>
           </span>
           <svg class="exp-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M4 6l4 4 4-4"/>
           </svg>
         </button>
 
-        <div class="exp-glass exp-picker-popover" data-slot="picker-popover" role="listbox" aria-label="Choose a cosmic destination" hidden>
-          <div class="exp-picker-list">${curatedRows}</div>
+        <div class="exp-glass exp-picker-popover" data-slot="picker-popover" hidden>
+          <div id="exp-picker-listbox" class="exp-picker-list" role="listbox" aria-label="Choose a cosmic destination">${curatedRows}</div>
         </div>
       </div>
+
+      <!-- Background Jobs Progress Chip (visible while jobs are running or drawer is open) -->
+      <button
+        type="button"
+        class="exp-glass exp-activity-chip"
+        data-slot="activity-chip"
+        data-action="toggle-activity"
+        aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
+        aria-expanded="false"
+        data-tooltip="Background activity"
+        hidden
+      >
+        <span class="exp-activity-dot" aria-hidden="true"></span>
+        <span class="exp-activity-label" data-slot="activity-label">Activity</span>
+        <span class="exp-activity-track" aria-hidden="true"><span class="exp-activity-fill" data-slot="activity-fill"></span></span>
+      </button>
 
       <!-- Top-Right: Collapsible "What Am I Seeing?" Story Card & 5-Step Guided Tour -->
       <aside class="exp-glass exp-story-card" data-slot="story-card" aria-label="What am I seeing guide">
@@ -468,7 +518,7 @@ export class ExplorerHud {
         <div class="exp-story-body" data-slot="story-body">
           <div class="exp-story-world-name" data-slot="story-heading">Milky Way Analog</div>
           <p class="exp-story-text" data-slot="story-text"></p>
-          <p class="exp-story-layer-note beginner-callout" data-slot="story-layer-blurb" data-beginner-callout="explorer-layer"></p>
+          <p class="exp-story-layer-note" data-slot="story-layer-blurb"></p>
 
           <div class="exp-scale-box" aria-label="Physical scale">
             <div class="exp-scale-labels">
@@ -484,7 +534,7 @@ export class ExplorerHud {
 
           <div class="exp-tour-start-wrap" data-slot="tour-start-wrap">
             <button type="button" class="exp-tour-start-btn" data-action="start-tour">
-              <span>Take a 60s Guided Tour</span>
+              <span data-slot="tour-start-label">Take a 60s Guided Tour</span>
               <span class="exp-tour-steps-tag">5 steps</span>
             </button>
           </div>
@@ -525,11 +575,12 @@ export class ExplorerHud {
           <button type="button" class="exp-icon-btn" data-action="close-beam" aria-label="Close starlight beam card">×</button>
         </div>
         <p class="exp-beam-summary" data-slot="beam-summary"></p>
-        <div class="exp-beam-temp" data-slot="beam-temp"></div>
+        <div class="exp-beam-temp" data-slot="beam-temp" hidden></div>
         <div class="exp-beam-elements-wrap">
-          <span class="exp-beam-elements-label">Detected Elements</span>
+          <span class="exp-beam-elements-label">Strongest columns</span>
           <div class="exp-beam-elements" data-slot="beam-elements"></div>
         </div>
+        <p class="exp-beam-source mono" data-slot="beam-source"></p>
         <div class="exp-beam-actions">
           <button type="button" class="exp-btn-ghost" data-action="fire-another-beam">Fire Another Beam</button>
           <button type="button" class="exp-btn-gold" data-action="inspect-research">
@@ -570,19 +621,22 @@ export class ExplorerHud {
           <div class="exp-layer-pills" role="group" aria-label="Choose what to see">
             ${layerPills}
           </div>
-          <div class="exp-legend-strip">
-            <span class="exp-legend-label" data-slot="legend-low">Wispy Outer Halo</span>
+          <div class="exp-legend-strip" data-slot="legend-strip">
+            <span class="exp-legend-label mono" data-slot="legend-low">—</span>
             <span class="exp-legend-bar" data-slot="legend-bar" aria-hidden="true"></span>
-            <span class="exp-legend-label exp-legend-label-hi" data-slot="legend-high">Dense Star-Forming Clouds</span>
+            <span class="exp-legend-label exp-legend-label-hi mono" data-slot="legend-high">—</span>
+            <span class="exp-legend-unit" data-slot="legend-unit"></span>
           </div>
         </div>
       </div>
     `;
 
+    this.pickerWrapEl = this.el.querySelector('[data-slot="picker-wrap"]')!;
     this.pickerTriggerEl = this.el.querySelector('[data-slot="picker-trigger"]')!;
     this.pickerTitleEl = this.el.querySelector('[data-slot="picker-title"]')!;
     this.pickerSubEl = this.el.querySelector('[data-slot="picker-sub"]')!;
     this.pickerPopoverEl = this.el.querySelector('[data-slot="picker-popover"]')!;
+    this.pickerItems = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]'));
     this.storyCardEl = this.el.querySelector('[data-slot="story-card"]')!;
     this.storyCollapseBtn = this.el.querySelector('[data-slot="story-collapse"]')!;
     this.storyBodyEl = this.el.querySelector('[data-slot="story-body"]')!;
@@ -603,10 +657,16 @@ export class ExplorerHud {
     this.beamCardEl = this.el.querySelector('[data-slot="beam-card"]')!;
     this.beamSummaryEl = this.el.querySelector('[data-slot="beam-summary"]')!;
     this.beamTempEl = this.el.querySelector('[data-slot="beam-temp"]')!;
+    this.beamSourceEl = this.el.querySelector('[data-slot="beam-source"]')!;
     this.beamElementsEl = this.el.querySelector('[data-slot="beam-elements"]')!;
+    this.legendStripEl = this.el.querySelector('[data-slot="legend-strip"]')!;
     this.legendLowEl = this.el.querySelector('[data-slot="legend-low"]')!;
     this.legendHighEl = this.el.querySelector('[data-slot="legend-high"]')!;
+    this.legendUnitEl = this.el.querySelector('[data-slot="legend-unit"]')!;
     this.legendBarEl = this.el.querySelector('[data-slot="legend-bar"]')!;
+    this.activityChipBtn = this.el.querySelector('[data-slot="activity-chip"]')!;
+    this.activityLabelEl = this.el.querySelector('[data-slot="activity-label"]')!;
+    this.activityFillEl = this.el.querySelector('[data-slot="activity-fill"]')!;
     this.orbitBtn = this.el.querySelector('[data-slot="orbit-btn"]')!;
 
     this.pickerTriggerEl.addEventListener('click', (ev) => {
@@ -615,7 +675,50 @@ export class ExplorerHud {
       this.setPickerOpen(!this.pickerOpen);
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
+    this.pickerTriggerEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!this.pickerOpen) {
+          uisfx.play('click');
+          this.setPickerOpen(true, { focusEdge: ev.key === 'ArrowUp' ? 'last' : 'first' });
+        } else {
+          this.focusPickerOption(ev.key === 'ArrowUp' ? this.pickerItems.length - 1 : 0);
+        }
+      }
+    });
+
+    this.pickerWrapEl.addEventListener('keydown', (ev) => {
+      if (!this.pickerOpen) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setPickerOpen(false, { restoreFocus: true });
+        return;
+      }
+      if (this.pickerItems.length === 0) return;
+      const activeIdx = this.pickerItems.findIndex((item) => item === document.activeElement);
+      if (
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowUp' ||
+        ev.key === 'Home' ||
+        ev.key === 'End'
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.focusPickerOption(nextPickerOptionIndex(activeIdx, this.pickerItems.length, ev.key));
+      }
+    });
+
+    this.pickerWrapEl.addEventListener('focusout', (ev) => {
+      if (!this.pickerOpen) return;
+      const next = ev.relatedTarget as Node | null;
+      if (next && !this.pickerWrapEl.contains(next)) {
+        this.setPickerOpen(false);
+      }
+    });
+
+    this.pickerItems.forEach((btn) => {
       const key = btn.dataset.expStop!;
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -624,11 +727,13 @@ export class ExplorerHud {
         uisfx.play('select');
         const targetObj = resolveCuratedObject(stop);
         store.selectObject(targetObj);
-        this.setPickerOpen(false);
-        if (this.beamCardOpen) {
-          this.scheduleBeamRefresh(180);
-        }
+        this.setPickerOpen(false, { restoreFocus: true });
       });
+    });
+
+    this.activityChipBtn.addEventListener('click', () => {
+      const opened = activityStore.toggle();
+      uisfx.play(opened ? 'popover-open' : 'click');
     });
 
     this.storyCollapseBtn.addEventListener('click', () => {
@@ -740,19 +845,51 @@ export class ExplorerHud {
     this.syncLayerUi();
   }
 
-  private setPickerOpen(open: boolean): void {
+  private focusPickerOption(index: number): void {
+    const target = this.pickerItems[index];
+    target?.focus({ preventScroll: true });
+  }
+
+  private setPickerOpen(
+    open: boolean,
+    opts?: { restoreFocus?: boolean; focusEdge?: 'first' | 'last' },
+  ): void {
     this.pickerOpen = open;
     this.pickerPopoverEl.hidden = !open;
+    // The popover drops over the beam card at 1280x720; hide the card while choosing.
+    this.beamCardEl.hidden = open || !this.beamCardOpen;
     this.pickerTriggerEl.setAttribute('aria-expanded', String(open));
     this.pickerTriggerEl.classList.toggle('open', open);
+    if (open && this.pickerItems.length > 0) {
+      let targetIdx = this.pickerItems.findIndex((btn) => btn.getAttribute('aria-selected') === 'true');
+      if (opts?.focusEdge === 'last') targetIdx = this.pickerItems.length - 1;
+      else if (opts?.focusEdge === 'first' && targetIdx < 0) targetIdx = 0;
+      if (targetIdx < 0) targetIdx = 0;
+      this.focusPickerOption(targetIdx);
+    } else if (!open && opts?.restoreFocus) {
+      this.pickerTriggerEl.focus({ preventScroll: true });
+    }
   }
 
   selectLayer(layerId: ExplorerLayerId): void {
     this.activeLayer = layerId;
-    const spec = LAYER_SPECS.find((l) => l.id === layerId) ?? LAYER_SPECS[0];
     this.syncLayerUi();
-    store.patch({ activeField: spec.fieldId });
-    this.actions.onExplorerLayer(layerId);
+    const field = EXPLORER_LAYER_STORE_FIELD[layerId];
+    // Velocity and magnetic layers have no store FieldId: leave activeField alone, never write a stand-in.
+    if (field && store.get().activeField !== field) store.patch({ activeField: field });
+    this.fieldAtLayerSelect = store.get().activeField;
+    // Outside explorer (a ?layer= deep link in research) only the pill is set; entry applies it.
+    if (store.get().uiMode === 'explorer') this.actions.onExplorerLayer(layerId);
+  }
+
+  /** On entry, match the pill to what research left in activeField, then show that layer. */
+  private applyEntryLayer(): void {
+    const st = store.get();
+    const next = explorerEntryLayer(this.activeLayer, st.activeField, this.fieldAtLayerSelect);
+    this.activeLayer = next;
+    this.fieldAtLayerSelect = st.activeField;
+    this.syncLayerUi();
+    this.actions.onExplorerLayer(next);
   }
 
   private syncLayerUi(): void {
@@ -762,10 +899,44 @@ export class ExplorerHud {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
-    this.legendLowEl.textContent = spec.lowLabel;
-    this.legendHighEl.textContent = spec.highLabel;
-    this.legendBarEl.style.background = spec.gradient;
+    const legend = buildLayerLegendReadout(spec.id, this.view3dView);
+    this.legendLowEl.textContent = legend.lowLabel;
+    this.legendHighEl.textContent = legend.highLabel;
+    this.legendUnitEl.textContent = legend.unitLabel;
+    this.legendUnitEl.hidden = !legend.unitLabel;
+    this.legendBarEl.style.background = legend.gradient;
+    this.legendBarEl.classList.toggle('is-empty', !legend.hasData);
+    this.legendStripEl.setAttribute('data-tooltip', legend.tooltip);
     this.storyLayerBlurbEl.textContent = spec.blurb;
+  }
+
+  private clearActivityPollTimer(): void {
+    if (this.activityPollTimer !== null) {
+      window.clearInterval(this.activityPollTimer);
+      this.activityPollTimer = null;
+    }
+  }
+
+  private syncActivity(snap: ActivitySnapshot): void {
+    const readout = buildActivityChipReadout(snap);
+    this.activityChipBtn.hidden = !readout.visible;
+    this.activityChipBtn.setAttribute('aria-expanded', String(snap.isOpen));
+    this.activityChipBtn.classList.toggle('is-busy', readout.busy);
+    this.activityChipBtn.setAttribute('data-tooltip', readout.tooltip);
+    this.activityLabelEl.textContent = readout.label || 'Activity';
+    this.activityFillEl.classList.toggle('is-indeterminate', readout.busy && readout.progressPct === null);
+    this.activityFillEl.style.width =
+      readout.progressPct !== null ? `${readout.progressPct}%` : readout.busy ? '35%' : '0%';
+
+    if (store.get().uiMode === 'explorer' && snap.totalActiveCount > 0 && !snap.isOpen) {
+      if (this.activityPollTimer === null) {
+        this.activityPollTimer = window.setInterval(() => {
+          void activityStore.pollNow();
+        }, 3000);
+      }
+    } else {
+      this.clearActivityPollTimer();
+    }
   }
 
   private syncCameraButtons(): void {
@@ -800,7 +971,6 @@ export class ExplorerHud {
     this.tourStepLabelEl.textContent = `Step ${clamped + 1} of ${TOUR_STEPS.length}`;
     this.tourProgressFillEl.style.width = `${((clamped + 1) / TOUR_STEPS.length) * 100}%`;
     this.tourTitleEl.textContent = step.title;
-    this.tourBodyEl.textContent = step.body;
     this.tourBackBtn.disabled = clamped === 0;
     this.tourNextBtn.textContent = clamped === TOUR_STEPS.length - 1 ? 'Finish Tour' : 'Next';
 
@@ -811,10 +981,16 @@ export class ExplorerHud {
       }
     }
 
-    this.selectLayer(step.layer);
-    this.activeCamera = step.camera;
-    this.syncCameraButtons();
-    this.actions.onCameraPreset(step.camera);
+    // view3d_rules gates layers and halo cameras per dataset; a gated step is annotated, not forced.
+    const layerGated = Boolean(this.layerButtons.get(step.layer)?.disabled);
+    const cameraGated = Boolean(this.camButtons.get(step.camera)?.disabled);
+    this.tourBodyEl.textContent = layerGated ? `${step.body} This simulation has no data for this layer.` : step.body;
+    if (!layerGated) this.selectLayer(step.layer);
+    if (!cameraGated) {
+      this.activeCamera = step.camera;
+      this.syncCameraButtons();
+      this.actions.onCameraPreset(step.camera);
+    }
 
     if (step.shootBeam) {
       this.shootStarlightBeam();
@@ -833,76 +1009,48 @@ export class ExplorerHud {
       azimuthDeg: preset.azimuthDeg,
       inclinationDeg: preset.inclinationDeg,
     });
-    this.actions.onShootBeam();
-
     this.beamCardOpen = true;
-    this.beamCardEl.hidden = false;
+    this.beamCardEl.hidden = this.pickerOpen;
+    this.beamPending = true;
     this.refreshBeamReadout();
-    this.scheduleBeamRefresh(260);
+    this.actions.onShootBeam();
   }
 
   private refreshBeamReadout(): void {
-    const state = store.get();
-    const obj = state.activeObject;
-    const halfBox = obj.boxSize * 0.5;
-    const impactPhys = Math.max(0.01, state.ray.impactB * halfBox);
-    const impactLy = unitToLightYears(impactPhys, obj.unit);
-    const pathLy = unitToLightYears(obj.boxSize, obj.unit);
-    const impactSpan = formatPhysicalSpan(impactPhys, obj.unit);
-
-    const spectra = this.actions.getActiveSpectra();
-    const detected = new Set<string>();
-    let hasHotIon = false;
-    let hasCoolIon = false;
-
-    for (const sp of spectra) {
-      if (!Number.isFinite(sp.logNTotal) || sp.logNTotal < 11.8) continue;
-      const ionPrefix = sp.ionId.split('_')[0];
-      const plain = ELEMENT_PLAIN_NAME[ionPrefix];
-      if (plain) detected.add(plain);
-      if (ionPrefix === 'OVI' || ionPrefix === 'OVII' || ionPrefix === 'OVIII' || ionPrefix === 'FeXVII') {
-        hasHotIon = true;
-      }
-      if (ionPrefix === 'HI' || ionPrefix === 'MgII' || ionPrefix === 'SiII' || ionPrefix === 'CII') {
-        hasCoolIon = true;
-      }
-    }
-
-    if (detected.size === 0) {
-      detected.add('Hydrogen');
-      detected.add('Oxygen');
-      if (obj.scale !== 'IGM') detected.add('Carbon');
-      if (obj.scale === 'CGM' || obj.scale === 'ISM') detected.add('Magnesium');
-    }
-
+    const obj = store.get().activeObject;
+    const cast = this.lastCast;
     const stop = findStopForObject(obj);
     const friendlyName = stop ? stop.title : obj.name;
-    this.beamSummaryEl.textContent = `Your starlight beam traveled ${formatLightYears(pathLy)}, grazing ${formatLightYears(impactLy)} (${impactSpan}) from the heart of ${friendlyName}.`;
-
-    if (obj.scale === 'ICM') {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Blazing 30 to 60 million K cluster plasma glowing brightly in X-rays.';
-    } else if (obj.scale === 'IGM') {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Diffuse 10,000 to 100,000 K intergalactic filaments spanning cosmic voids.';
-    } else if (obj.scale === 'ISM') {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Cold star-forming knots (~100 to 10,000 K) next to million-degree supernova bubbles.';
-    } else if (hasCoolIon && hasHotIon) {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Cool 15,000 K star-forming clouds woven through a 1.2 million K glowing halo.';
-    } else if (hasHotIon) {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Thin 1 to 2 million K coronal halo heated by gravity and galactic winds.';
-    } else {
-      this.beamTempEl.textContent =
-        'Gas Clouds: Warm 10,000 to 50,000 K hydrogen and metal-enriched streams circling the disk.';
+    // Only a settled cast of this object fills the card; anything else is the previous sightline.
+    const cardState = beamCardState(this.beamPending, cast, obj.id);
+    if (cardState === 'pending' || !cast) {
+      this.beamSummaryEl.textContent = 'Casting the beam…';
+      this.beamTempEl.hidden = true;
+      this.beamElementsEl.innerHTML = '';
+      this.beamSourceEl.textContent = '';
+      return;
     }
+    if (cardState === 'error') {
+      this.beamSummaryEl.textContent = `No spectrum for this beam: ${cast.error}`.slice(0, 120);
+      this.beamTempEl.hidden = true;
+      this.beamElementsEl.innerHTML = '';
+      this.beamSourceEl.textContent = '';
+      return;
+    }
+    const impactKpc =
+      cast.hostedImpactKpc ?? unitToKpc(Math.max(0.01, store.get().ray.impactB * obj.boxSize * 0.5), obj.unit);
+    const impactLy = unitToLightYears(impactKpc, 'kpc');
+    this.beamSummaryEl.textContent = `Your beam passes ${formatLightYears(impactLy)} (${formatPhysicalSpan(impactKpc, 'kpc')}) from the centre of ${friendlyName}.`;
 
-    this.beamElementsEl.innerHTML = Array.from(detected)
-      .slice(0, 5)
-      .map((el) => `<span class="exp-el-chip">${escapeHtml(el)}</span>`)
-      .join('');
+    const readout = buildBeamReadout(cast);
+    this.beamTempEl.hidden = readout.temperature === null;
+    this.beamTempEl.textContent = readout.temperature ? `Gas temperature along the beam: ${readout.temperature}` : '';
+    this.beamElementsEl.innerHTML = readout.chips.length
+      ? readout.chips
+          .map((c) => `<span class="exp-el-chip" data-tooltip="${escapeHtml(c.tooltip)}">${escapeHtml(c.name)}</span>`)
+          .join('')
+      : '<span class="exp-beam-empty">No ion columns in this cast</span>';
+    this.beamSourceEl.textContent = readout.sourceLabel;
   }
 
   private sync(state: StudioState): void {
@@ -918,13 +1066,18 @@ export class ExplorerHud {
         : `${Math.round(spanLy).toLocaleString()} ly across`;
 
     this.pickerTitleEl.textContent = stop ? stop.title : fallback.title;
-    this.pickerSubEl.textContent = `${stop ? stop.subtitle : obj.suite} | ${shortLy}`;
+    setInlineParts(this.pickerSubEl, [stop ? stop.subtitle : obj.suite, shortLy]);
 
     this.storyTagEl.textContent = stop ? stop.environmentTag : fallback.tag;
     this.storyHeadingEl.textContent = stop ? stop.title : fallback.title;
     this.storyTextEl.textContent = stop ? stop.story : fallback.story;
     this.scaleLyEl.textContent = formatLightYears(spanLy);
     this.scaleKpcEl.textContent = spanPhys;
+    const camLabels = CAMERA_LABELS[obj.scale] ?? CAMERA_LABELS.CGM;
+    for (const preset of ['zoom-core', 'wide-halo'] as const) {
+      const btn = this.camButtons.get(preset);
+      if (btn && btn.textContent !== camLabels[preset]) btn.textContent = camLabels[preset];
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
       const isCurrent = Boolean(stop && btn.dataset.expStop === stop.key);
@@ -934,16 +1087,24 @@ export class ExplorerHud {
 
     this.orbitBtn.classList.toggle('active', state.autoOrbit);
     this.orbitBtn.setAttribute('aria-pressed', String(state.autoOrbit));
+    // The tour opens the Milky Way analog; say so when that would replace the open object.
+    const tourLabel = this.el.querySelector<HTMLElement>('[data-slot="tour-start-label"]');
+    const tourStop = CURATED_STOPS.find((s) => s.key === TOUR_STEPS[0].stopKey);
+    if (tourLabel && tourStop) {
+      tourLabel.textContent = obj.id === tourStop.objectId ? 'Take a 60s Guided Tour' : `Tour the ${tourStop.title}`;
+    }
   }
 
   destroy(): void {
-    if (this.beamRefreshTimer !== null) {
-      window.clearTimeout(this.beamRefreshTimer);
-      this.beamRefreshTimer = null;
-    }
+    this.clearActivityPollTimer();
+    this.unsubActivity?.();
+    this.unsubActivity = null;
+    window.removeEventListener(SPECTRA_CAST_EVENT, this.onSpectraCast);
     this.unsubStore?.();
     this.unsubStore = null;
     window.removeEventListener('click', this.onWindowClick);
+    window.removeEventListener('keydown', this.onWindowKeyDown);
+    window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.el.remove();
   }
 }

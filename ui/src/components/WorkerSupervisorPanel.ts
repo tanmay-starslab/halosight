@@ -370,6 +370,8 @@ export class WorkerSupervisorPanel {
 
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private activeAbort: AbortController | null = null;
+  private mutationAborts = new Set<AbortController>();
+  private mountEpoch = 0;
 
   constructor(options: WorkerSupervisorPanelOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/$/, '');
@@ -384,6 +386,7 @@ export class WorkerSupervisorPanel {
     if (this.destroyed) {
       return;
     }
+    this.mountEpoch += 1;
     this.container = container;
     this.mounted = true;
     this.render();
@@ -391,7 +394,17 @@ export class WorkerSupervisorPanel {
     this.startPolling();
   }
 
+  public isMountedIn(container: HTMLElement): boolean {
+    return (
+      this.mounted &&
+      !this.destroyed &&
+      this.container === container &&
+      container.querySelector('[data-worker-supervisor-panel]') !== null
+    );
+  }
+
   public unmount(): void {
+    this.mountEpoch += 1;
     this.mounted = false;
     this.stopPolling();
     this.abortInFlight();
@@ -474,6 +487,10 @@ export class WorkerSupervisorPanel {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
+    for (const ctrl of this.mutationAborts) {
+      ctrl.abort();
+    }
+    this.mutationAborts.clear();
   }
 
   public async refreshAll(silent = false): Promise<void> {
@@ -571,6 +588,9 @@ export class WorkerSupervisorPanel {
       return null;
     }
 
+    const ctrl = new AbortController();
+    this.mutationAborts.add(ctrl);
+    const epoch = this.mountEpoch;
     this.spawning = true;
     this.errorBanner = null;
     this.render();
@@ -580,13 +600,20 @@ export class WorkerSupervisorPanel {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return null;
+      }
       if (!res.ok) {
         const errText = await readErrorText(res);
         this.errorBanner = `Spawn failed (${res.status}): ${errText}`;
         return null;
       }
       const created = (await res.json()) as WorkerRecord;
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return null;
+      }
       this.selectedWorkerId = created.id;
       this.selectedDetail = created;
       this.spawnDialogOpen = false;
@@ -595,9 +622,13 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return created;
     } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return null;
+      }
       this.errorBanner = `Spawn error: ${err instanceof Error ? err.message : String(err)}`;
       return null;
     } finally {
+      this.mutationAborts.delete(ctrl);
       this.spawning = false;
       if (this.mounted && !this.destroyed) {
         this.render();
@@ -609,6 +640,9 @@ export class WorkerSupervisorPanel {
     if (this.destroyed || this.killingIds.has(id)) {
       return false;
     }
+    const ctrl = new AbortController();
+    this.mutationAborts.add(ctrl);
+    const epoch = this.mountEpoch;
     this.killingIds.add(id);
     this.errorBanner = null;
     this.render();
@@ -616,14 +650,20 @@ export class WorkerSupervisorPanel {
     try {
       const res = await this.fetchFn(
         `${this.apiBase}/api/workers/${encodeURIComponent(id)}/kill`,
-        { method: 'POST' },
+        { method: 'POST', signal: ctrl.signal },
       );
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return false;
+      }
       if (!res.ok) {
         const errText = await readErrorText(res);
         this.errorBanner = `Kill failed (${res.status}): ${errText}`;
         return false;
       }
       const updated = (await res.json()) as WorkerRecord;
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return false;
+      }
       if (this.selectedWorkerId === id) {
         this.selectedDetail = updated;
       }
@@ -631,9 +671,13 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return true;
     } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return false;
+      }
       this.errorBanner = `Kill error: ${err instanceof Error ? err.message : String(err)}`;
       return false;
     } finally {
+      this.mutationAborts.delete(ctrl);
       this.killingIds.delete(id);
       if (this.mounted && !this.destroyed) {
         this.render();
@@ -652,6 +696,9 @@ export class WorkerSupervisorPanel {
       return false;
     }
 
+    const ctrl = new AbortController();
+    this.mutationAborts.add(ctrl);
+    const epoch = this.mountEpoch;
     this.sendingMessage = true;
     this.errorBanner = null;
     this.render();
@@ -666,8 +713,12 @@ export class WorkerSupervisorPanel {
             sender: sender.trim() || 'supervisor',
             body: trimmedBody,
           }),
+          signal: ctrl.signal,
         },
       );
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return false;
+      }
       if (!res.ok) {
         const errText = await readErrorText(res);
         this.errorBanner = `Message delivery failed (${res.status}): ${errText}`;
@@ -680,6 +731,9 @@ export class WorkerSupervisorPanel {
       } catch {
         // Ignore parse failures and default to buffered wording
       }
+      if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return false;
+      }
       this.messageBody = '';
       this.onStatusToast?.(
         delivered ? `Message delivered to ${id}` : `Message buffered for ${id}`,
@@ -687,9 +741,13 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return true;
     } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return false;
+      }
       this.errorBanner = `Message error: ${err instanceof Error ? err.message : String(err)}`;
       return false;
     } finally {
+      this.mutationAborts.delete(ctrl);
       this.sendingMessage = false;
       if (this.mounted && !this.destroyed) {
         this.render();
@@ -710,13 +768,35 @@ export class WorkerSupervisorPanel {
   }
 
   /**
-   * Incrementally patch health metrics, roster cards, and live log tail during background
-   * polling without detaching focused form inputs or resetting log scroll position.
+   * Incrementally patch alerts, health metrics, roster cards, and inspector live regions
+   * during background polling without detaching focused form inputs or resetting scroll positions.
    */
   private patchLiveRegionsWithoutLosingFocus(): void {
     if (!this.container || !this.mounted || this.destroyed) {
       return;
     }
+    const root = this.container.querySelector<HTMLElement>('[data-worker-supervisor-panel]');
+    const existingAlert = root?.querySelector<HTMLElement>('[data-worker-banner-alert]') ?? null;
+    if (this.errorBanner) {
+      if (existingAlert) {
+        existingAlert.textContent = this.errorBanner;
+      } else if (root) {
+        const alert = document.createElement('div');
+        alert.className = 'worker-sup-alert';
+        alert.setAttribute('role', 'alert');
+        alert.setAttribute('data-worker-banner-alert', '');
+        alert.textContent = this.errorBanner;
+        const toolbar = root.querySelector('.worker-sup-toolbar');
+        if (toolbar) {
+          toolbar.insertAdjacentElement('afterend', alert);
+        } else {
+          root.prepend(alert);
+        }
+      }
+    } else if (existingAlert) {
+      existingAlert.remove();
+    }
+
     const existingHealth = this.container.querySelector('.worker-sup-health-strip');
     if (existingHealth) {
       existingHealth.replaceWith(this.buildHealthStrip());
@@ -725,17 +805,94 @@ export class WorkerSupervisorPanel {
     if (existingRoster) {
       existingRoster.replaceWith(this.buildRosterColumn());
     }
-    const existingLog = this.container.querySelector<HTMLElement>('[data-worker-log-tail]');
-    if (existingLog && this.selectedDetail) {
+
+    const existingInspector = this.container.querySelector<HTMLElement>('.worker-sup-inspector');
+    if (!existingInspector) {
+      return;
+    }
+    const activeEl = document.activeElement;
+    const editingInspector = Boolean(activeEl && existingInspector.contains(activeEl));
+    const sameWorker =
+      existingInspector.getAttribute('data-worker-inspector-id') === (this.selectedWorkerId ?? '');
+    const canKeepComposer = Boolean(
+      this.selectedDetail && canMessageWorker(this.selectedDetail.status),
+    );
+
+    if (!editingInspector || !sameWorker || !canKeepComposer) {
+      existingInspector.replaceWith(this.buildInspectorColumn());
+      return;
+    }
+
+    const w = this.selectedDetail;
+    if (!w) return;
+
+    const existingStatus = existingInspector.querySelector<HTMLElement>('[data-worker-detail-status]');
+    if (existingStatus) {
+      existingStatus.className = `worker-sup-pill is-${w.status}`;
+      existingStatus.textContent = WORKER_STATUS_LABELS[w.status];
+    }
+
+    const existingActions = existingInspector.querySelector<HTMLElement>('[data-worker-detail-actions]');
+    if (existingActions) {
+      existingActions.replaceWith(this.buildInspectorHeaderActions(w));
+    }
+
+    const existingDetailErr = existingInspector.querySelector<HTMLElement>('[data-worker-detail-error]');
+    if (w.error) {
+      if (existingDetailErr) {
+        existingDetailErr.textContent = w.error;
+      } else {
+        const errBox = document.createElement('div');
+        errBox.className = 'worker-sup-alert';
+        errBox.setAttribute('data-worker-detail-error', w.id);
+        errBox.textContent = w.error;
+        const header = existingInspector.querySelector('.worker-sup-detail-header');
+        if (header) {
+          header.insertAdjacentElement('afterend', errBox);
+        }
+      }
+    } else if (existingDetailErr) {
+      existingDetailErr.remove();
+    }
+
+    const logTitle = existingInspector.querySelector<HTMLElement>('[data-worker-log-title]');
+    if (logTitle) {
+      logTitle.textContent = `Live Log Tail (${w.stdout_tail.length} lines)`;
+    }
+    const existingLog = existingInspector.querySelector<HTMLElement>('[data-worker-log-tail]');
+    if (existingLog) {
       const prevScrollTop = existingLog.scrollTop;
       const tailText =
-        this.selectedDetail.stdout_tail.length > 0
-          ? this.selectedDetail.stdout_tail.join('\n')
+        w.stdout_tail.length > 0
+          ? w.stdout_tail.join('\n')
           : 'No stdout or stderr lines recorded yet.';
       if (existingLog.textContent !== tailText) {
         existingLog.textContent = tailText;
       }
       existingLog.scrollTop = prevScrollTop;
+    }
+
+    const msgTitle = existingInspector.querySelector<HTMLElement>('[data-worker-message-title]');
+    if (msgTitle) {
+      msgTitle.textContent = `Inter-Agent Message Feed (${w.messages.length})`;
+    }
+    const existingFeed = existingInspector.querySelector<HTMLElement>('[data-worker-message-feed]');
+    if (existingFeed) {
+      const prevFeedScrollTop = existingFeed.scrollTop;
+      this.populateMessageFeed(existingFeed, w.messages);
+      existingFeed.scrollTop = prevFeedScrollTop;
+    }
+
+    const existingArtifacts = existingInspector.querySelector<HTMLElement>(
+      '[data-worker-artifacts-section]',
+    );
+    const nextArtifacts = this.buildArtifactsSection(w);
+    if (existingArtifacts && nextArtifacts) {
+      existingArtifacts.replaceWith(nextArtifacts);
+    } else if (existingArtifacts && !nextArtifacts) {
+      existingArtifacts.remove();
+    } else if (!existingArtifacts && nextArtifacts) {
+      existingInspector.append(nextArtifacts);
     }
   }
 
@@ -758,6 +915,7 @@ export class WorkerSupervisorPanel {
       const alert = document.createElement('div');
       alert.className = 'worker-sup-alert';
       alert.setAttribute('role', 'alert');
+      alert.setAttribute('data-worker-banner-alert', '');
       alert.textContent = this.errorBanner;
       root.append(alert);
     }
@@ -1131,19 +1289,31 @@ export class WorkerSupervisorPanel {
       const isSelected = worker.id === this.selectedWorkerId;
       card.className = `worker-sup-card${isSelected ? ' is-selected' : ''} is-${worker.status}`;
       card.setAttribute('data-worker-card', worker.id);
-      card.tabIndex = 0;
 
       const selectWorker = () => {
         this.selectedWorkerId = worker.id;
         this.selectedDetail = worker;
         this.render();
       };
-      card.addEventListener('click', selectWorker);
-      card.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          selectWorker();
+      card.addEventListener('click', (ev) => {
+        if (ev.target instanceof HTMLElement && ev.target.closest('button')) {
+          return;
         }
+        selectWorker();
+      });
+
+      const selectBtn = document.createElement('button');
+      selectBtn.type = 'button';
+      selectBtn.className = 'worker-sup-card-select';
+      selectBtn.setAttribute('data-worker-select', worker.id);
+      selectBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+      selectBtn.setAttribute(
+        'aria-label',
+        `Select worker ${worker.name}, status ${WORKER_STATUS_LABELS[worker.status]}, role ${worker.role}`,
+      );
+      selectBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        selectWorker();
       });
 
       const topRow = document.createElement('div');
@@ -1181,7 +1351,8 @@ export class WorkerSupervisorPanel {
       cmdLine.className = 'worker-sup-card-cmd';
       cmdLine.textContent = worker.command_preview;
 
-      card.append(topRow, metaRow, cmdLine);
+      selectBtn.append(topRow, metaRow, cmdLine);
+      card.append(selectBtn);
 
       const cardActions = document.createElement('div');
       cardActions.className = 'worker-sup-card-actions';
@@ -1230,39 +1401,13 @@ export class WorkerSupervisorPanel {
     return col;
   }
 
-  private buildInspectorColumn(): HTMLElement {
-    const col = document.createElement('section');
-    col.className = 'worker-sup-inspector';
-    col.setAttribute('aria-label', 'Selected Worker Inspector');
-
-    const w = this.selectedDetail;
-    if (!w) {
-      const empty = document.createElement('div');
-      empty.className = 'worker-sup-empty';
-      empty.textContent = 'Select a worker from the roster to inspect live logs, artifacts, and inter-agent messages.';
-      col.append(empty);
-      return col;
-    }
-
-    // Detail Header
-    const header = document.createElement('div');
-    header.className = 'worker-sup-detail-header';
-
-    const info = document.createElement('div');
-    const h4 = document.createElement('h4');
-    h4.className = 'worker-sup-subhead';
-    h4.textContent = `${w.name} (${w.id})`;
-
-    const meta = document.createElement('div');
-    meta.className = 'worker-sup-muted';
-    const pidLabel = w.pid != null ? `PID ${w.pid}` : 'No active PID';
-    meta.textContent = `${WORKER_KIND_LABELS[w.kind]} | Role: ${w.role} | ${pidLabel} | Workdir: ${w.workdir}`;
-    info.append(h4, meta);
-
+  private buildInspectorHeaderActions(w: WorkerRecord): HTMLElement {
     const rightBox = document.createElement('div');
     rightBox.className = 'worker-sup-actions';
+    rightBox.setAttribute('data-worker-detail-actions', w.id);
     const statusPill = document.createElement('span');
     statusPill.className = `worker-sup-pill is-${w.status}`;
+    statusPill.setAttribute('data-worker-detail-status', w.id);
     statusPill.textContent = WORKER_STATUS_LABELS[w.status];
     rightBox.append(statusPill);
 
@@ -1294,12 +1439,96 @@ export class WorkerSupervisorPanel {
       rightBox.append(killBtn);
     }
 
-    header.append(info, rightBox);
+    return rightBox;
+  }
+
+  private populateMessageFeed(feed: HTMLElement, messages: readonly WorkerMessage[]): void {
+    feed.innerHTML = '';
+    if (messages.length === 0) {
+      const emptyMsg = document.createElement('div');
+      emptyMsg.className = 'worker-sup-muted';
+      emptyMsg.textContent = 'No messages exchanged with this worker yet.';
+      feed.append(emptyMsg);
+      return;
+    }
+    for (const m of messages) {
+      const item = document.createElement('div');
+      item.className = 'worker-sup-message-item';
+      const mHead = document.createElement('div');
+      mHead.className = 'worker-sup-message-head';
+      const fromEl = document.createElement('strong');
+      fromEl.textContent = m.sender;
+      const deliveryEl = document.createElement('span');
+      deliveryEl.className = 'worker-sup-muted';
+      deliveryEl.textContent = m.delivered ? 'Delivered' : 'Buffered';
+      mHead.append(fromEl, deliveryEl);
+
+      const mBody = document.createElement('div');
+      mBody.className = 'worker-sup-message-body';
+      mBody.textContent = m.body;
+      item.append(mHead, mBody);
+      feed.append(item);
+    }
+  }
+
+  private buildArtifactsSection(w: WorkerRecord): HTMLElement | null {
+    if (w.artifacts.length === 0) {
+      return null;
+    }
+    const artSection = document.createElement('div');
+    artSection.className = 'worker-sup-section';
+    artSection.setAttribute('data-worker-artifacts-section', w.id);
+    const artTitle = document.createElement('h5');
+    artTitle.className = 'worker-sup-section-title';
+    artTitle.textContent = `Workdir Artifacts (${w.artifacts.length})`;
+    const artList = document.createElement('ul');
+    artList.className = 'worker-sup-artifact-list';
+    for (const a of w.artifacts) {
+      const li = document.createElement('li');
+      li.textContent = `${a.name} (${a.size_bytes} B)`;
+      artList.append(li);
+    }
+    artSection.append(artTitle, artList);
+    return artSection;
+  }
+
+  private buildInspectorColumn(): HTMLElement {
+    const col = document.createElement('section');
+    col.className = 'worker-sup-inspector';
+    col.setAttribute('aria-label', 'Selected Worker Inspector');
+
+    const w = this.selectedDetail;
+    col.setAttribute('data-worker-inspector-id', w?.id ?? '');
+    if (!w) {
+      const empty = document.createElement('div');
+      empty.className = 'worker-sup-empty';
+      empty.textContent = 'Select a worker from the roster to inspect live logs, artifacts, and inter-agent messages.';
+      col.append(empty);
+      return col;
+    }
+
+    // Detail Header
+    const header = document.createElement('div');
+    header.className = 'worker-sup-detail-header';
+
+    const info = document.createElement('div');
+    const h4 = document.createElement('h4');
+    h4.className = 'worker-sup-subhead';
+    h4.textContent = `${w.name} (${w.id})`;
+
+    const meta = document.createElement('div');
+    meta.className = 'worker-sup-muted';
+    const pidLabel = w.pid != null ? `PID ${w.pid}` : 'No active PID';
+    meta.textContent = `${WORKER_KIND_LABELS[w.kind]} | Role: ${w.role} | ${pidLabel} | Workdir: ${w.workdir}`;
+    info.append(h4, meta);
+
+    header.append(info, this.buildInspectorHeaderActions(w));
     col.append(header);
 
     if (w.error) {
       const errBox = document.createElement('div');
       errBox.className = 'worker-sup-alert';
+      errBox.setAttribute('data-worker-detail-error', w.id);
       errBox.textContent = w.error;
       col.append(errBox);
     }
@@ -1309,6 +1538,7 @@ export class WorkerSupervisorPanel {
     logSection.className = 'worker-sup-section';
     const logTitle = document.createElement('h5');
     logTitle.className = 'worker-sup-section-title';
+    logTitle.setAttribute('data-worker-log-title', w.id);
     logTitle.textContent = `Live Log Tail (${w.stdout_tail.length} lines)`;
     const logPre = document.createElement('pre');
     logPre.className = 'worker-sup-log-tail';
@@ -1325,37 +1555,14 @@ export class WorkerSupervisorPanel {
     msgSection.className = 'worker-sup-section';
     const msgTitle = document.createElement('h5');
     msgTitle.className = 'worker-sup-section-title';
+    msgTitle.setAttribute('data-worker-message-title', w.id);
     msgTitle.textContent = `Inter-Agent Message Feed (${w.messages.length})`;
     msgSection.append(msgTitle);
 
     const feed = document.createElement('div');
     feed.className = 'worker-sup-message-feed';
     feed.setAttribute('data-worker-message-feed', '');
-    if (w.messages.length === 0) {
-      const emptyMsg = document.createElement('div');
-      emptyMsg.className = 'worker-sup-muted';
-      emptyMsg.textContent = 'No messages exchanged with this worker yet.';
-      feed.append(emptyMsg);
-    } else {
-      for (const m of w.messages) {
-        const item = document.createElement('div');
-        item.className = 'worker-sup-message-item';
-        const mHead = document.createElement('div');
-        mHead.className = 'worker-sup-message-head';
-        const fromEl = document.createElement('strong');
-        fromEl.textContent = m.sender;
-        const deliveryEl = document.createElement('span');
-        deliveryEl.className = 'worker-sup-muted';
-        deliveryEl.textContent = m.delivered ? 'Delivered' : 'Buffered';
-        mHead.append(fromEl, deliveryEl);
-
-        const mBody = document.createElement('div');
-        mBody.className = 'worker-sup-message-body';
-        mBody.textContent = m.body;
-        item.append(mHead, mBody);
-        feed.append(item);
-      }
-    }
+    this.populateMessageFeed(feed, w.messages);
     msgSection.append(feed);
 
     if (canMessageWorker(w.status)) {
@@ -1402,20 +1609,8 @@ export class WorkerSupervisorPanel {
     col.append(msgSection);
 
     // Artifacts
-    if (w.artifacts.length > 0) {
-      const artSection = document.createElement('div');
-      artSection.className = 'worker-sup-section';
-      const artTitle = document.createElement('h5');
-      artTitle.className = 'worker-sup-section-title';
-      artTitle.textContent = `Workdir Artifacts (${w.artifacts.length})`;
-      const artList = document.createElement('ul');
-      artList.className = 'worker-sup-artifact-list';
-      for (const a of w.artifacts) {
-        const li = document.createElement('li');
-        li.textContent = `${a.name} (${a.size_bytes} B)`;
-        artList.append(li);
-      }
-      artSection.append(artTitle, artList);
+    const artSection = this.buildArtifactsSection(w);
+    if (artSection) {
       col.append(artSection);
     }
 

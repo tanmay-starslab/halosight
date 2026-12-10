@@ -1,3 +1,4 @@
+import '../styles/ion-zoom-export-glass.css';
 import '../styles/ion-zoom-modal.css';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import {
@@ -15,6 +16,7 @@ import {
   computeSembachSavageKinematics,
   drawContinuumOverlay,
   fitLegendreContinuum,
+  resolveContinuumFluxErr,
   suggestContinuumWindows,
   type ContinuumFitResult,
   type ContinuumWindow,
@@ -68,6 +70,7 @@ import {
   type OffscreenStaticLayer,
   type RafScheduler,
 } from '../utils/canvasPerf';
+import { formatLutOutOfRangeAxes } from '../lib/lutClampNotice';
 import type {
   IonSpectrum,
   SightlineAnomalyFlag,
@@ -77,7 +80,7 @@ import type {
   VoigtComponent,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, spaceIonLabel } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
@@ -253,6 +256,7 @@ const PREFERRED_METAL_PARTNERS: ReadonlyArray<string> = [
   'OVI_1032',
   'MgII_2796',
   'SiIV_1394',
+  'SiIV_1403',
   'SiIII_1206',
   'CIII_977',
   'CII_1335',
@@ -859,8 +863,8 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-card {
       width: min(1040px, calc(100vw - 32px));
-      height: min(760px, calc(100vh - 32px));
-      max-height: calc(100vh - 32px);
+      height: min(760px, calc(var(--vh, 100vh) - 32px));
+      max-height: calc(var(--vh, 100vh) - 32px);
       display: flex;
       flex-direction: column;
       border-radius: 15px;
@@ -1020,11 +1024,11 @@ function ensureZoomStyles(): void {
       flex-wrap: wrap;
     }
     .ion-zoom-toggles .segmented {
-      height: 26px;
+      height: 30px;
       padding: 2px;
     }
     .ion-zoom-toggles .segmented-btn {
-      height: 20px;
+      height: 24px;
       padding: 0 9px;
       font-size: 11.5px;
       line-height: 1;
@@ -1103,6 +1107,17 @@ function ensureZoomStyles(): void {
       min-height: 240px;
       background: var(--canvas-bg);
       overflow: hidden;
+    }
+    .ion-zoom-cold-skeleton {
+      position: absolute;
+      inset: 0;
+      z-index: 15;
+      padding: 18px;
+      background: var(--canvas-bg);
+      pointer-events: none;
+    }
+    .ion-zoom-cold-skeleton[hidden] {
+      display: none !important;
     }
     .ion-zoom-canvas {
       display: block;
@@ -1256,8 +1271,8 @@ function ensureZoomStyles(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 22px;
-      height: 22px;
+      width: 24px;
+      height: 24px;
       padding: 0;
       border: none;
       background: transparent;
@@ -1372,7 +1387,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-caliper-btn {
-      height: 21px;
+      height: 24px;
       padding: 0 8px;
       font-size: 10.5px;
       font-weight: 600;
@@ -1448,7 +1463,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-continuum-deg-btn {
       min-width: 22px;
-      height: 20px;
+      height: 24px;
       padding: 0 5px;
       border: none;
       border-radius: 4px;
@@ -1534,7 +1549,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-lines-select {
-      height: 22px;
+      height: 24px;
       padding: 0 6px;
       border-radius: 5px;
       border: 1px solid var(--border-strong);
@@ -1565,7 +1580,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-lines-pill {
-      height: 21px;
+      height: 24px;
       padding: 0 7px;
       border: none;
       background: transparent;
@@ -1576,7 +1591,9 @@ function ensureZoomStyles(): void {
       transition: background-color 120ms ease, color 120ms ease;
     }
     @media (prefers-reduced-motion: reduce) {
-      .ion-zoom-lines-pill {
+      .ion-zoom-lines-pill,
+      .ion-zoom-blink-btn,
+      .ion-zoom-hud {
         transition: none;
       }
     }
@@ -1611,7 +1628,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-lines-z-input {
       width: 76px;
-      height: 22px;
+      height: 24px;
       padding: 0 6px;
       border-radius: 5px;
       border: 1px solid var(--border-strong);
@@ -1639,7 +1656,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-lines-slider {
       width: 112px;
-      height: 18px;
+      height: 24px;
       margin: 0;
       accent-color: #38bdf8;
       cursor: ew-resize;
@@ -1686,7 +1703,7 @@ function ensureZoomStyles(): void {
       min-width: 0;
     }
     .ion-zoom-thermal-latex-btn {
-      height: 22px;
+      height: 24px;
       padding: 0 8px;
       font-size: 10.5px;
       font-weight: 600;
@@ -1769,28 +1786,9 @@ function ensureZoomStyles(): void {
 }
 
 function getAtomicParams(spec: IonSpectrum): AtomicParams {
-  const exact = IONS_16.find((ion) => ion.id === spec.ionId);
-  if (exact) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : exact.wavelengthA,
-      fOsc: exact.fOsc,
-      gammaS: exact.gamma,
-    };
-  }
-  const ionKey = spec.label.split(/\s+/)[0] || spec.ionId.split('_')[0];
-  const byIon = IONS_16.find((ion) => ion.ion.toLowerCase() === ionKey.toLowerCase());
-  if (byIon) {
-    return {
-      lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : byIon.wavelengthA,
-      fOsc: byIon.fOsc,
-      gammaS: byIon.gamma,
-    };
-  }
-  return {
-    lam0A: Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : 1215.67,
-    fOsc: 0.25,
-    gammaS: 3e8,
-  };
+  // Resolve by id and rest wavelength so a hosted 1403 line never picks up the 1394 f and gamma.
+  const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+  return { lam0A: atom.lambda0A, fOsc: atom.fOsc, gammaS: atom.gammaS };
 }
 
 const cachedZoomPalette = createCachedThemePalette<ZoomPalette>((isLight, colorblindSafe) => {
@@ -2346,17 +2344,44 @@ function sampleFluxAtVelocity(
   return fArr[lo] + (fArr[hi] - fArr[lo]) * t;
 }
 
-function sliceSpectrumWindow(
+export function sliceSpectrumWindow(
   vArr: ArrayLike<number>,
   fArr: ArrayLike<number>,
   vMin: number,
   vMax: number,
 ): { vSlice: number[]; fSlice: number[] } {
-  const n = Math.min(vArr.length, fArr.length);
+  const rawN = Math.min(vArr.length, fArr.length);
+  if (rawN < 2 || !Number.isFinite(vMin) || !Number.isFinite(vMax)) {
+    return { vSlice: [], fSlice: [] };
+  }
+
+  // Filter non-finite velocities BEFORE detecting descending/non-monotonic order
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < rawN; i++) {
+    const vi = Number(vArr[i]);
+    if (!Number.isFinite(vi)) continue;
+    const fiRaw = Number(fArr[i]);
+    pairs.push([vi, Number.isFinite(fiRaw) ? fiRaw : 1.0]);
+  }
+  const n = pairs.length;
   if (n < 2) return { vSlice: [], fSlice: [] };
-  const isDesc = vArr[n - 1] < vArr[0];
-  const vAsc = isDesc ? Array.from({ length: n }, (_, i) => vArr[n - 1 - i]) : vArr;
-  const fAsc = isDesc ? Array.from({ length: n }, (_, i) => fArr[n - 1 - i]) : fArr;
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < n; i++) {
+    if (pairs[i][0] < pairs[i - 1][0]) ascending = false;
+    if (pairs[i][0] > pairs[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      pairs.reverse();
+    } else {
+      pairs.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  const vAsc = pairs.map((p) => p[0]);
+  const fAsc = pairs.map((p) => p[1]);
 
   const lo = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.min(vMin, vMax)));
   const hi = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.max(vMin, vMax)));
@@ -2419,9 +2444,14 @@ export class IonZoomModal {
   private exportAsciiBtn!: HTMLButtonElement;
   private canvasWrap!: HTMLElement;
   private canvas!: HTMLCanvasElement;
+  private loadingHairlineEl!: HTMLElement;
+  private computingPillEl!: HTMLElement;
+  private computingTextEl!: HTMLElement;
+  private coldSkeletonEl!: HTMLElement;
   private ctx!: CanvasRenderingContext2D;
   private hudEl!: HTMLElement;
   private resetZoomBtn!: HTMLButtonElement;
+  private activeAsyncTasks = new Map<string, string>();
   private tableTitleEl!: HTMLElement;
   private tableMetaEl!: HTMLElement;
   private tableHeadEl!: HTMLElement;
@@ -2761,7 +2791,8 @@ export class IonZoomModal {
                   type="button"
                   class="ion-zoom-blink-btn"
                   data-zoom-prev-ion
-                  title="Previous ion (ArrowLeft) — preserves zoom &amp; caliper"
+                  data-cursor="pointer"
+                  data-tooltip="Previous ion (ArrowLeft) — preserves zoom &amp; caliper"
                   aria-label="Previous ion"
                   disabled
                 >‹</button>
@@ -2769,7 +2800,8 @@ export class IonZoomModal {
                   type="button"
                   class="ion-zoom-blink-btn"
                   data-zoom-next-ion
-                  title="Next ion (ArrowRight) — preserves zoom &amp; caliper"
+                  data-cursor="pointer"
+                  data-tooltip="Next ion (ArrowRight) — preserves zoom &amp; caliper"
                   aria-label="Next ion"
                   disabled
                 >›</button>
@@ -2786,7 +2818,8 @@ export class IonZoomModal {
               type="button"
               class="primary-btn"
               data-action="refit-voigt"
-              title="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
+              data-cursor="pointer"
+              data-tooltip="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
               style="height:28px;padding:0 10px;font-size:12px;"
             >
               ${iconSvg('refresh', 12)}
@@ -2796,49 +2829,56 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn"
               data-action="open-voigt-lab"
-              title="Open this spectrum in the Interactive Voigt &amp; AOD Fitting Lab (LM + Jacobian 1-sigma + N_a(v))"
+              data-cursor="pointer"
+              data-tooltip="Open this spectrum in the Interactive Voigt &amp; AOD Fitting Lab (LM + Jacobian 1-sigma + N_a(v))"
               style="height:28px;padding:0 9px;font-size:12px;"
             >Open in Voigt Lab</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-zoom-copy-latex
-              title="Copy publication-ready LaTeX kinematics table row for this ion"
+              data-cursor="pointer"
+              data-tooltip="Copy publication-ready LaTeX kinematics table row for this ion"
               style="height:28px;padding:0 9px;font-size:12px;"
             >LaTeX</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-png"
-              title="Export 2x Retina publication-grade PNG"
+              data-cursor="pointer"
+              data-tooltip="Export 2x Retina publication-grade PNG"
               style="height:28px;padding:0 9px;font-size:12px;"
             >PNG</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-csv"
-              title="Export velocity, flux, Voigt model & O−C residual CSV"
+              data-cursor="pointer"
+              data-tooltip="Export velocity, flux, Voigt model & O−C residual CSV"
               style="height:28px;padding:0 9px;font-size:12px;"
             >CSV</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-fits"
-              title="Download observer-ready 1D FITS spectrum (WAVE_OBS_A, FLUX, ERROR, TAU)"
+              data-cursor="pointer"
+              data-tooltip="Download observer-ready 1D FITS spectrum (WAVE_OBS_A, FLUX, ERROR, TAU)"
               style="height:28px;padding:0 9px;font-size:12px;"
             >FITS</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-ascii"
-              title="Download VPFIT / linetools-ready ASCII (.dat) 1D spectrum"
+              data-cursor="pointer"
+              data-tooltip="Download VPFIT / linetools-ready ASCII (.dat) 1D spectrum"
               style="height:28px;padding:0 9px;font-size:12px;"
             >ASCII</button>
             <button
               type="button"
               class="icon-btn"
               data-action="close"
-              title="Close (Esc)"
+              data-cursor="pointer"
+              data-tooltip="Close (Esc)"
               aria-label="Close ion zoom modal"
             >${iconSvg('close', 14)}</button>
           </div>
@@ -2853,61 +2893,66 @@ export class IonZoomModal {
               class="toggle-chip"
               data-zoom-measure
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
-              title="Drag across flux plot to measure EW/AOD velocity window (or hold Shift+Drag anytime)"
+              data-tooltip="Drag across flux plot to measure EW/AOD velocity window (or hold Shift+Drag anytime)"
             >Measure</button>
             <button
               type="button"
               class="toggle-chip"
               data-zoom-continuum
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
-              title="Fit local Legendre continuum (order 0-4) with Sembach &amp; Savage (1992) error propagation"
+              data-tooltip="Fit local Legendre continuum (order 0-4) with Sembach &amp; Savage (1992) error propagation"
             >Continuum</button>
             <button
               type="button"
               class="toggle-chip"
               data-zoom-lines
               data-voigt-only
+              data-cursor="pointer"
               aria-pressed="false"
-              title="Overlay curated rest-frame spectral line lists with snap-back redshift slider"
+              data-tooltip="Overlay curated rest-frame spectral line lists with snap-back redshift slider"
             >Lines</button>
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
-              <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
-              <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
-              <button type="button" class="segmented-btn" data-zoom-view="thermal" aria-pressed="false">${formatMathHtml('T / b_nt')}</button>
+              <button type="button" class="segmented-btn active" data-zoom-view="voigt" data-cursor="pointer" aria-pressed="true">Voigt Profile</button>
+              <button type="button" class="segmented-btn" data-zoom-view="cog" data-cursor="pointer" aria-pressed="false">Curve of Growth</button>
+              <button type="button" class="segmented-btn" data-zoom-view="thermal" data-cursor="pointer" aria-pressed="false">${formatMathHtml('T / b_nt')}</button>
             </div>
             <label
               class="ion-zoom-lsf-picker ion-zoom-partner-picker"
               data-thermal-only
               hidden
-              title="Select partner ion for multi-element T / b_nt thermal vs non-thermal decomposition (|Δv| <= 20 km/s)"
+              data-tooltip="Select partner ion for multi-element T / b_nt thermal vs non-thermal decomposition (|Δv| <= 20 km/s)"
             >
               <span class="ion-zoom-lsf-label">Partner:</span>
               <select
                 class="ion-zoom-lsf-select mono"
                 data-zoom-thermal-partner
+                data-cursor="pointer"
                 aria-label="Partner ion for thermal vs non-thermal decomposition"
               ></select>
             </label>
             <div class="segmented" role="group" aria-label="X-axis coordinate" data-voigt-only>
-              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">${formatMathHtml('v [km s^-1]')}</button>
-              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">${formatMathHtml('λ_rest [Å]')}</button>
+              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" data-cursor="pointer" aria-pressed="true">${formatMathHtml('v [km s^-1]')}</button>
+              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" data-cursor="pointer" aria-pressed="false">${formatMathHtml('λ_rest [Å]')}</button>
             </div>
-            <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only title="Toggle observed steps-mid histogram">Obs</button>
-            <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only title="Toggle unconvolved intrinsic profile">Intrinsic</button>
-            <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only title="Toggle composite Voigt model">Voigt</button>
-            <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only title="Toggle dashed individual components">Comps</button>
+            <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only data-cursor="pointer" data-tooltip="Toggle observed steps-mid histogram">Obs</button>
+            <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only data-cursor="pointer" data-tooltip="Toggle unconvolved intrinsic profile">Intrinsic</button>
+            <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only data-cursor="pointer" data-tooltip="Toggle composite Voigt model">Voigt</button>
+            <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only data-cursor="pointer" data-tooltip="Toggle dashed individual components">Comps</button>
             <label
               class="ion-zoom-lsf-picker"
               data-zoom-lsf-picker
               data-voigt-only
-              title="Convolve exact intrinsic absorption flux with another spectrograph LSF resolving power"
+              data-tooltip="Convolve exact intrinsic absorption flux with another spectrograph LSF resolving power"
             >
               <span class="ion-zoom-lsf-label">Compare R:</span>
               <select
                 class="ion-zoom-lsf-select mono"
                 data-zoom-lsf-compare
+                data-cursor="pointer"
                 aria-label="Compare instrument LSF resolving power"
               >
                 ${LSF_COMPARE_PRESETS.map(
@@ -2926,7 +2971,8 @@ export class IonZoomModal {
             type="button"
             class="ion-zoom-lsf-clear"
             data-zoom-lsf-clear
-            title="Clear LSF resolution comparison overlay"
+            data-cursor="pointer"
+            data-tooltip="Clear LSF resolution comparison overlay"
           >Off ×</button>
         </div>
 
@@ -2937,13 +2983,15 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-copy-caliper
-              title="Copy caliper window EW and AOD measurement row"
+              data-cursor="pointer"
+              data-tooltip="Copy caliper window EW and AOD measurement row"
             >Copy Row</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-clear-caliper
-              title="Clear velocity caliper window"
+              data-cursor="pointer"
+              data-tooltip="Clear velocity caliper window"
             >Clear ×</button>
           </div>
         </div>
@@ -2953,11 +3001,11 @@ export class IonZoomModal {
             <span class="ion-zoom-continuum-tag">CONTINUUM</span>
             <span>Order</span>
             <span class="ion-zoom-continuum-deg-group" role="group" aria-label="Legendre polynomial degree">
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="0" aria-pressed="false">0</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn active" data-cont-deg="1" aria-pressed="true">1</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="2" aria-pressed="false">2</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="3" aria-pressed="false">3</button>
-              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="4" aria-pressed="false">4</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="0" data-cursor="pointer" aria-pressed="false">0</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn active" data-cont-deg="1" data-cursor="pointer" aria-pressed="true">1</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="2" data-cursor="pointer" aria-pressed="false">2</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="3" data-cursor="pointer" aria-pressed="false">3</button>
+              <button type="button" class="ion-zoom-continuum-deg-btn" data-cont-deg="4" data-cursor="pointer" aria-pressed="false">4</button>
             </span>
             <div class="ion-zoom-continuum-metrics" data-slot="continuum-metrics"></div>
           </div>
@@ -2966,26 +3014,30 @@ export class IonZoomModal {
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-norm
+              data-cursor="pointer"
               aria-pressed="false"
-              title="Toggle normalized flux F/C view"
+              data-tooltip="Toggle normalized flux F/C view"
             >Norm F/C</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-auto
-              title="Reset continuum anchor windows to automatic sidebands"
+              data-cursor="pointer"
+              data-tooltip="Reset continuum anchor windows to automatic sidebands"
             >Auto</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-apply
-              title="Apply continuum normalization and refit Voigt components"
+              data-cursor="pointer"
+              data-tooltip="Apply continuum normalization and refit Voigt components"
             >Apply &amp; Refit</button>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-cont-clear
-              title="Clear continuum fit and restore original flux"
+              data-cursor="pointer"
+              data-tooltip="Clear continuum fit and restore original flux"
             >Clear ×</button>
           </div>
         </div>
@@ -2995,6 +3047,7 @@ export class IonZoomModal {
             <select
               class="ion-zoom-lines-select mono"
               data-zoom-lines-preset
+              data-cursor="pointer"
               aria-label="Rest-frame spectral line-list preset"
             >
               ${LINE_LIST_PRESETS.map(
@@ -3002,9 +3055,9 @@ export class IonZoomModal {
               ).join('')}
             </select>
             <div class="ion-zoom-lines-pills" role="group" aria-label="Line-list redshift anchor">
-              <button type="button" class="ion-zoom-lines-pill active" data-lines-anchor="host" aria-pressed="true">Host z</button>
-              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="mw" aria-pressed="false">MW z=0</button>
-              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="custom" aria-pressed="false">Custom z</button>
+              <button type="button" class="ion-zoom-lines-pill active" data-lines-anchor="host" data-cursor="pointer" aria-pressed="true">Host z</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="mw" data-cursor="pointer" aria-pressed="false">MW z=0</button>
+              <button type="button" class="ion-zoom-lines-pill" data-lines-anchor="custom" data-cursor="pointer" aria-pressed="false">Custom z</button>
             </div>
             <label class="ion-zoom-lines-z-label">
               <span>z</span>
@@ -3031,27 +3084,60 @@ export class IonZoomModal {
               step="5"
               value="0"
               aria-label="Snap-back velocity offset slider (km/s)"
-              title="Drag to shift line markers; releases back to center while updating z_list"
+              data-tooltip="Drag to shift line markers; releases back to center while updating z_list"
             />
             <span class="ion-zoom-lines-readout" data-slot="lines-readout"></span>
             <button
               type="button"
               class="mini-pill-btn ion-zoom-caliper-btn"
               data-zoom-lines-reset
-              title="Reset line-list shift back to 0 km/s"
+              data-cursor="pointer"
+              data-tooltip="Reset line-list shift back to 0 km/s"
             >0 km/s</button>
           </div>
         </div>
 
-        <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
+        <div class="ion-zoom-canvas-wrap cgs-stale-surface" data-slot="canvas-wrap">
+          <div class="cgs-loading-hairline" data-slot="zoom-loading-hairline" hidden></div>
+          <div
+            class="cgs-computing-pill"
+            data-slot="zoom-computing-pill"
+            role="status"
+            aria-live="polite"
+            hidden
+          >
+            <span class="cgs-computing-dot" aria-hidden="true"></span>
+            <span data-slot="zoom-computing-text">Computing…</span>
+          </div>
+          <div
+            class="ion-zoom-cold-skeleton"
+            data-slot="zoom-cold-skeleton"
+            role="status"
+            aria-busy="false"
+            aria-label="Loading ion velocity profile"
+            hidden
+          >
+            <div class="cgs-skeleton-stack">
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:40%"></div>
+                <div class="cgs-skeleton-line" style="width:96%;height:150px"></div>
+                <div class="cgs-skeleton-line cgs-skeleton-line--sm" style="width:62%"></div>
+              </div>
+              <div class="cgs-skeleton-card">
+                <div class="cgs-skeleton-line cgs-skeleton-line--title" style="width:30%"></div>
+                <div class="cgs-skeleton-line" style="width:92%;height:64px"></div>
+              </div>
+            </div>
+          </div>
           <canvas
             class="ion-zoom-canvas"
             data-slot="canvas"
+            data-cursor="crosshair"
             tabindex="0"
             role="application"
             aria-label="Single-ion velocity profile canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to highlight in 3D."
           ></canvas>
-          <button type="button" class="ion-zoom-reset-btn mono" data-action="reset-zoom" hidden>↺ Reset Zoom</button>
+          <button type="button" class="ion-zoom-reset-btn mono" data-action="reset-zoom" data-cursor="pointer" hidden>↺ Reset Zoom</button>
           <div class="ion-zoom-hud mono" data-slot="hud"></div>
         </div>
 
@@ -3065,8 +3151,9 @@ export class IonZoomModal {
                 class="mini-pill-btn ion-zoom-thermal-latex-btn"
                 data-zoom-copy-thermal-latex
                 data-thermal-only
+                data-cursor="pointer"
                 hidden
-                title="Copy publication-ready LaTeX table for matched T / b_nt cloud thermometer"
+                data-tooltip="Copy publication-ready LaTeX table for matched T / b_nt cloud thermometer"
               >Copy LaTeX</button>
             </div>
           </div>
@@ -3130,6 +3217,10 @@ export class IonZoomModal {
     this.exportAsciiBtn = this.el.querySelector('[data-action="export-ascii"]')!;
     this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="zoom-loading-hairline"]')!;
+    this.computingPillEl = this.el.querySelector('[data-slot="zoom-computing-pill"]')!;
+    this.computingTextEl = this.el.querySelector('[data-slot="zoom-computing-text"]')!;
+    this.coldSkeletonEl = this.el.querySelector('[data-slot="zoom-cold-skeleton"]')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.hudEl = this.el.querySelector('[data-slot="hud"]')!;
     this.resetZoomBtn = this.el.querySelector('[data-action="reset-zoom"]')!;
@@ -3913,8 +4004,8 @@ export class IonZoomModal {
     this.draw();
   }
 
-  close(): void {
-    this._focusTrap?.deactivate();
+  close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.pointerMoveScheduler?.cancel();
     this.sliderDrawScheduler?.cancel();
@@ -3935,6 +4026,8 @@ export class IonZoomModal {
     this.setMeasureMode(false);
     this.hudEl.classList.remove('visible');
     this.canvas.classList.remove('is-handle-hover');
+    this.activeAsyncTasks?.clear();
+    this.syncLoadingUi();
     const opener = this.openerEl;
     this.openerEl = null;
     if (opener && document.contains(opener)) {
@@ -4099,32 +4192,80 @@ export class IonZoomModal {
     this.linesResetBtn.disabled = Math.abs(totalDv) < 0.05 && this.lineOverlayScrubDvKms === 0;
   }
 
+  private beginAsyncTask(key: string, label: string): void {
+    if (!this.activeAsyncTasks) this.activeAsyncTasks = new Map<string, string>();
+    this.activeAsyncTasks.set(key, label);
+    this.syncLoadingUi();
+  }
+
+  private endAsyncTask(key: string): void {
+    this.activeAsyncTasks?.delete(key);
+    this.syncLoadingUi();
+  }
+
+  private syncLoadingUi(): void {
+    const tasks = this.activeAsyncTasks;
+    const busy = Boolean(tasks && tasks.size > 0);
+    const labels = tasks ? Array.from(tasks.values()) : [];
+    const activeLabel = labels.length > 0 ? labels[labels.length - 1] : '';
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !busy;
+    if (this.computingPillEl) this.computingPillEl.hidden = !busy;
+    if (activeLabel && this.computingTextEl) {
+      this.computingTextEl.textContent = activeLabel;
+    }
+    const showColdSkeleton = busy && this.context === null;
+    if (this.coldSkeletonEl) {
+      this.coldSkeletonEl.hidden = !showColdSkeleton;
+      this.coldSkeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
+    }
+    if (this.canvasWrap) {
+      this.canvasWrap.classList.toggle('is-stale-loading', busy && this.context !== null);
+    }
+  }
+
   private ensureCogDataForActiveIon(): void {
     if (!this.context) return;
     const { spec } = this.context;
     const ionKey = getCanonicalIonKey(spec);
     const atom = getAtomicParams(spec);
+    // The server CoG has one line per species (Si IV is 1394); another member such as hosted Si IV 1403 uses the TS integrator.
+    const catalogRow = IONS_16.find((ion) => ion.ion === ionKey);
+    const serverLine = catalogRow !== undefined && Math.abs(catalogRow.wavelengthA - atom.lam0A) <= 0.5;
+    const cacheKey = serverLine ? ionKey : `${ionKey}@${atom.lam0A.toFixed(2)}`;
 
-    const cached = cogDatasetCache.get(ionKey);
+    const cached = cogDatasetCache.get(cacheKey);
     if (cached) {
       this.cogDataset = cached;
-      if (cached.source === 'rust') return;
+      if (cached.source === 'rust') {
+        ++this.cogFetchToken;
+        this.endAsyncTask('cog');
+        return;
+      }
     } else {
       // Immediate fast numerical fallback so Curve of Growth draws with zero blank frames
       const fallback = buildFallbackCogDataset(ionKey, atom);
-      cogDatasetCache.set(ionKey, fallback);
+      cogDatasetCache.set(cacheKey, fallback);
       this.cogDataset = fallback;
     }
 
+    this.endAsyncTask('cog');
     const token = ++this.cogFetchToken;
-    void fetchCogDataset(ionKey, atom).then((dataset) => {
-      if (token !== this.cogFetchToken || !this.openState || !this.context) return;
-      if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
-      this.cogDataset = dataset;
-      if (this.viewMode === 'cog') {
-        this.draw();
-      }
-    });
+    if (!serverLine) return;
+    this.beginAsyncTask('cog', 'Syncing Curve of Growth…');
+    void fetchCogDataset(ionKey, atom)
+      .then((dataset) => {
+        if (token !== this.cogFetchToken || !this.openState || !this.context) return;
+        if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
+        this.cogDataset = dataset;
+        if (this.viewMode === 'cog') {
+          this.draw();
+        }
+      })
+      .finally(() => {
+        if (token === this.cogFetchToken) {
+          this.endAsyncTask('cog');
+        }
+      });
   }
 
   private syncTableRowHighlight(): void {
@@ -4470,13 +4611,9 @@ export class IonZoomModal {
       this.continuumFit = null;
       return;
     }
-    const { spec, state } = this.context;
+    const { spec } = this.context;
     const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
-    const snr = Number.isFinite(state.spectraControls.snr) && state.spectraControls.snr > 0
-      ? state.spectraControls.snr
-      : 25;
-    const sigma = 1.0 / snr;
-    const fluxErr = new Float64Array(obs.length).fill(sigma);
+    const fluxErr = resolveContinuumFluxErr(obs.length, spec.fluxErr, this.pixelSnr(this.activeR));
     this.continuumFit = fitLegendreContinuum(
       spec.velocity,
       obs,
@@ -4539,11 +4676,13 @@ export class IonZoomModal {
     const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const fluxSource = this.getActiveFluxSource(spec);
-    const contRelErr =
-      this.continuumFit && (this.continuumMode || this.continuumApplied)
-        ? this.continuumFit.continuumRelErr
-        : null;
+    const hasContFit = Boolean(
+      this.continuumFit &&
+        (this.continuumMode || this.continuumApplied) &&
+        this.continuumFit.normalizedFlux.length === spec.velocity.length,
+    );
+    const contRelErr = hasContFit ? this.continuumFit!.continuumRelErr : null;
+    const fluxSource = hasContFit ? this.continuumFit!.normalizedFlux : this.getActiveFluxSource(spec);
     const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
@@ -4575,12 +4714,14 @@ export class IonZoomModal {
     const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const fluxSource = this.getActiveFluxSource(spec);
     const [vMin, vMax] = this.caliperWindow;
-    const contRelErr =
-      this.continuumFit && (this.continuumMode || this.continuumApplied)
-        ? this.continuumFit.continuumRelErr
-        : null;
+    const hasContFit = Boolean(
+      this.continuumFit &&
+        (this.continuumMode || this.continuumApplied) &&
+        this.continuumFit.normalizedFlux.length === spec.velocity.length,
+    );
+    const contRelErr = hasContFit ? this.continuumFit!.continuumRelErr : null;
+    const fluxSource = hasContFit ? this.continuumFit!.normalizedFlux : this.getActiveFluxSource(spec);
     const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
@@ -4694,15 +4835,15 @@ export class IonZoomModal {
       if (idx >= 0) {
         const prev = this.ionList[(idx - 1 + this.ionList.length) % this.ionList.length];
         const next = this.ionList[(idx + 1) % this.ionList.length];
-        this.prevIonBtn.title = `Previous ion: ${prev.label} (←) — preserves zoom & caliper`;
-        this.nextIonBtn.title = `Next ion: ${next.label} (→) — preserves zoom & caliper`;
+        this.prevIonBtn.dataset.tooltip = `Previous ion: ${prev.label} (←) — preserves zoom & caliper`;
+        this.nextIonBtn.dataset.tooltip = `Next ion: ${next.label} (→) — preserves zoom & caliper`;
         return;
       }
     }
-    this.prevIonBtn.title = canStep
+    this.prevIonBtn.dataset.tooltip = canStep
       ? 'Previous ion (←) — preserves zoom & caliper'
       : 'No sibling ions available';
-    this.nextIonBtn.title = canStep
+    this.nextIonBtn.dataset.tooltip = canStep
       ? 'Next ion (→) — preserves zoom & caliper'
       : 'No sibling ions available';
   }
@@ -4824,6 +4965,7 @@ export class IonZoomModal {
     this.refitBtn.classList.add('ion-zoom-btn-busy');
     const origHtml = this.refitBtn.innerHTML;
     this.refitBtn.innerHTML = '<span>Refitting…</span>';
+    this.beginAsyncTask('refit', 'Refitting Voigt profile…');
 
     requestAnimationFrame(() => {
       try {
@@ -4896,6 +5038,7 @@ export class IonZoomModal {
       } finally {
         this.refitBtn.classList.remove('ion-zoom-btn-busy');
         this.refitBtn.innerHTML = origHtml;
+        this.endAsyncTask('refit');
       }
     });
   }
@@ -4923,7 +5066,7 @@ export class IonZoomModal {
     const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
 
     this.titleDotEl.style.background = bandCol;
-    this.titleLabelEl.textContent = spec.label;
+    this.titleLabelEl.textContent = spaceIonLabel(spec.label);
     this.syncBlinkControls();
     this.bandPillEl.textContent = spec.band;
     this.wavePillEl.textContent = `λ ${waveStr} Å`;
@@ -4933,7 +5076,7 @@ export class IonZoomModal {
     const inBand = isInObservatoryBand(lamObsA, obsState.preset);
     if (obsState.zObs > 0.001) {
       this.obsWavePillEl.hidden = false;
-      this.obsWavePillEl.textContent = `λ_obs ${formatObservedWavelengthA(lamObsA)} Å (z=${obsState.zObs.toFixed(2)})`;
+      this.obsWavePillEl.innerHTML = `λ<sub>obs</sub> ${formatObservedWavelengthA(lamObsA)} Å (z = ${obsState.zObs.toFixed(2)})`;
     } else {
       this.obsWavePillEl.hidden = true;
       this.obsWavePillEl.textContent = '';
@@ -4943,7 +5086,7 @@ export class IonZoomModal {
     this.obsStatusPillEl.setAttribute('data-obs-in-band', String(inBand));
     this.obsStatusPillEl.classList.toggle('is-in', inBand);
     this.obsStatusPillEl.classList.toggle('is-out', !inBand);
-    this.obsStatusPillEl.title = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
+    this.obsStatusPillEl.dataset.tooltip = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
 
     this.subtitleEl.innerHTML = `<span>${escapeHtml(state.activeObject.name)}</span> <span>${escapeHtml(this.formatImpactForContext())}</span> <span>${escapeHtml(cleanSource)}</span>`;
     this.statusPillEl.textContent = this.fitSourceBadge;
@@ -4959,12 +5102,21 @@ export class IonZoomModal {
         spec.label.toLowerCase().includes(a.ion.toLowerCase()) ||
         spec.ionId.toLowerCase().includes(a.ion.toLowerCase()),
     );
+    const isSynthCap = Boolean(cap && /^synthetic$/i.test(cap.snapshot_format));
+    const lutAxes = cap ? formatLutOutOfRangeAxes(cap.lut_out_of_range) : [];
+    const lutTip = cap
+      ? lutAxes.length > 0
+        ? `${((cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction) * 100).toFixed(1)}% path (${lutAxes.join(', ')})`
+        : cap.lut_z_clamped
+          ? `${(cap.lut_clamped_fraction * 100).toFixed(1)}% (z-clamped)`
+          : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`
+      : '';
     const provTag = cap
-      ? `<span title="CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)} | CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0
-        ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" title="${escapeHtml(matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n'))}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
+        ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" data-tooltip="${escapeHtml(matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n'))}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
         : '';
     this.metricsEl.innerHTML = `
       <span>${formatMathHtml('R')} <strong>${this.activeR.toLocaleString()}</strong></span>
@@ -5540,6 +5692,8 @@ export class IonZoomModal {
     }
 
     if (!chosen || activeMass === null) {
+      ++this.thermalFetchToken;
+      this.endAsyncTask('thermal');
       this.thermalMatches = [];
       this.thermalLightLabel = activeSpec.label;
       this.thermalHeavyLabel = 'Partner';
@@ -5558,6 +5712,9 @@ export class IonZoomModal {
     // Non-blocking sync with authoritative Rust POST /api/kinematics/thermal-decomp endpoint
     if (chosen.matches.length > 0) {
       this.syncThermalDecompWithRust(chosen.matches);
+    } else {
+      ++this.thermalFetchToken;
+      this.endAsyncTask('thermal');
     }
   }
 
@@ -5578,6 +5735,7 @@ export class IonZoomModal {
       })),
     };
 
+    this.beginAsyncTask('thermal', 'Computing thermal decomposition…');
     void fetch(`${API_BASE}/api/kinematics/thermal-decomp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5630,6 +5788,11 @@ export class IonZoomModal {
       })
       .catch(() => {
         // Offline / client-only fallback is already exact
+      })
+      .finally(() => {
+        if (token === this.thermalFetchToken) {
+          this.endAsyncTask('thermal');
+        }
       });
   }
 
@@ -5930,8 +6093,9 @@ export class IonZoomModal {
       ctx.font = `500 11.5px ${UI_MONO}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
-      ctx.fillText(
-        `Matched = ${this.thermalMatches.length}   m_light = ${m1.toFixed(3)} amu   m_heavy = ${m2.toFixed(3)} amu`,
+      drawMathText(
+        ctx,
+        `Matched = ${this.thermalMatches.length}   m_{light} = ${m1.toFixed(3)} amu   m_{heavy} = ${m2.toFixed(3)} amu`,
         plotX,
         h - 11,
       );
@@ -8410,6 +8574,7 @@ export class IonZoomModal {
     const idleLabel = format === 'fits' ? 'FITS' : 'ASCII';
     btn.disabled = true;
     btn.classList.add('ion-zoom-btn-busy');
+    this.beginAsyncTask('export', `Exporting ${idleLabel} spectrum…`);
 
     try {
       const obsState = getObservatoryState();
@@ -8466,6 +8631,7 @@ export class IonZoomModal {
     } finally {
       btn.disabled = false;
       btn.classList.remove('ion-zoom-btn-busy');
+      this.endAsyncTask('export');
     }
   }
 

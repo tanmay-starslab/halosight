@@ -281,4 +281,19 @@ describe('Wave 87B TNG API Persistence, Multi-Field Search & SALSA Catalog Parit
     assert.equal(src.includes('\u00b7'), false, 'TngApiTab.ts must not contain middle dot');
     assert.equal(src.includes('\u2022'), false, 'TngApiTab.ts must not contain bullet');
   });
+
+  it('keeps the TngApiTab fallback search fields identical to the server allowlist', () => {
+    const ui = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
+    const rs = readFileSync(resolve(process.cwd(), '../crates/cgs-server/src/tng_api.rs'), 'utf8');
+    const uiBlock = ui.slice(ui.indexOf('const FALLBACK_SEARCH_FIELDS'), ui.indexOf('interface ScienceSearchPreset'));
+    const rsBlock = rs.slice(rs.indexOf('pub const TNG_SEARCH_FIELDS'), rs.indexOf('pub fn lookup_search_field'));
+    const uiKeys = [...uiBlock.matchAll(/\{ key: '(\w+)'/g)].map((m) => m[1]);
+    const rsKeys = [...rsBlock.matchAll(/key: "(\w+)"/g)].map((m) => m[1]);
+    assert.ok(rsKeys.length >= 79, `expected the full API field list, got ${rsKeys.length}`);
+    assert.deepEqual([...uiKeys].sort(), [...rsKeys].sort());
+    // Keys tng-project.org silently ignores must not come back.
+    for (const dead of ['bhmass', 'gasmetallicityhalf', 'starmetallicityhalf']) {
+      assert.ok(!uiKeys.includes(dead), dead);
+    }
+  });
 });

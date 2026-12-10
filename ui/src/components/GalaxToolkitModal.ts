@@ -1,4 +1,12 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import {
+  buildCsvContent,
+  downloadCsvFile,
+  downloadJsonFile,
+  downloadPythonFile,
+  downloadTextFile,
+  escapeLatex,
+  triggerBlobDownload,
+} from '../lib/exportUtils';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { workspaceRouter } from '../state/workspaceRouter';
@@ -9,7 +17,9 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
 
@@ -138,6 +148,10 @@ export interface GalaxBridgeStatus {
 
 export interface GalaxToolkitResponse {
   engine: string;
+  engine_mode?: string;
+  engine_used?: string;
+  upstream_version?: string;
+  env_group?: string | null;
   preset_id: string;
   integrator: GalaxIntegratorKind;
   stream_method: GalaxStreamMethod;
@@ -756,6 +770,383 @@ function injectGalaxStyles(): void {
   document.head.appendChild(style);
 }
 
+export interface GalaxIcRow extends GalaxInitialPhaseSpace {
+  label: string;
+}
+
+export type GalaxParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/**
+ * Parse a user-uploaded 6D initial-condition file (`.csv`, `.tsv`, or `.json`).
+ * Returns one or more validated Galactocentric `(x, y, z, vx, vy, vz)` rows.
+ */
+export function parseGalaxIcFile(text: string): GalaxParseResult<GalaxIcRow[]> {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Uploaded 6D IC file is empty.' };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      if (items.length === 0) {
+        return { ok: false, error: 'JSON 6D IC array is empty.' };
+      }
+      const rows: GalaxIcRow[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const obj = items[i];
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          return { ok: false, error: `JSON entry ${i + 1} must be an object.` };
+        }
+        const rec = obj as Record<string, unknown>;
+        const readNum = (keys: string[]): number | null => {
+          for (const k of keys) {
+            if (rec[k] !== undefined && rec[k] !== null && rec[k] !== '') {
+              const v = Number(rec[k]);
+              return Number.isFinite(v) ? v : null;
+            }
+          }
+          return null;
+        };
+        const x = readNum(['x_kpc', 'x']);
+        const y = readNum(['y_kpc', 'y']);
+        const z = readNum(['z_kpc', 'z']);
+        const vx = readNum(['vx_kms', 'vx']);
+        const vy = readNum(['vy_kms', 'vy']);
+        const vz = readNum(['vz_kms', 'vz']);
+        if (x === null || y === null || z === null || vx === null || vy === null || vz === null) {
+          return {
+            ok: false,
+            error: `JSON entry ${i + 1} is missing one or more finite 6D IC keys (x, y, z, vx, vy, vz).`,
+          };
+        }
+        const labelRaw = rec.label ?? rec.name ?? `row_${i + 1}`;
+        rows.push({
+          label: String(labelRaw).trim() || `row_${i + 1}`,
+          x_kpc: x,
+          y_kpc: y,
+          z_kpc: z,
+          vx_kms: vx,
+          vy_kms: vy,
+          vz_kms: vz,
+        });
+      }
+      return { ok: true, value: rows };
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Invalid JSON in 6D IC file: ${(err as Error)?.message ?? 'parse error'}`,
+      };
+    }
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  if (lines.length < 2) {
+    return {
+      ok: false,
+      error: 'CSV/TSV 6D IC file must include a header row and at least one data row.',
+    };
+  }
+  const splitRow = (line: string): string[] => {
+    if (line.includes('\t')) return line.split('\t').map((c) => c.trim().replace(/^"|"$/g, ''));
+    if (line.includes(',')) return line.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+    return line.split(/\s+/).map((c) => c.trim().replace(/^"|"$/g, ''));
+  };
+  const headers = splitRow(lines[0]).map((h) => h.toLowerCase());
+  const findCol = (names: string[]) => headers.findIndex((h) => names.includes(h));
+  const ix = findCol(['x_kpc', 'x']);
+  const iy = findCol(['y_kpc', 'y']);
+  const iz = findCol(['z_kpc', 'z']);
+  const ivx = findCol(['vx_kms', 'vx']);
+  const ivy = findCol(['vy_kms', 'vy']);
+  const ivz = findCol(['vz_kms', 'vz']);
+  const ilabel = findCol(['label', 'name', 'id', 'star']);
+  if (ix < 0 || iy < 0 || iz < 0 || ivx < 0 || ivy < 0 || ivz < 0) {
+    return {
+      ok: false,
+      error:
+        'CSV/TSV header must include columns x, y, z, vx, vy, vz (or x_kpc, y_kpc, z_kpc, vx_kms, vy_kms, vz_kms).',
+    };
+  }
+
+  const rows: GalaxIcRow[] = [];
+  for (let r = 1; r < lines.length; r++) {
+    const cells = splitRow(lines[r]);
+    const parseCell = (idx: number): number | null => {
+      const raw = cells[idx];
+      if (raw === undefined || raw === '') return null;
+      const v = Number(raw);
+      return Number.isFinite(v) ? v : null;
+    };
+    const x = parseCell(ix);
+    const y = parseCell(iy);
+    const z = parseCell(iz);
+    const vx = parseCell(ivx);
+    const vy = parseCell(ivy);
+    const vz = parseCell(ivz);
+    if (x === null || y === null || z === null || vx === null || vy === null || vz === null) {
+      return {
+        ok: false,
+        error: `Row ${r + 1} has blank or non-finite 6D initial-condition values.`,
+      };
+    }
+    rows.push({
+      label: ilabel >= 0 && cells[ilabel] ? cells[ilabel] : `star_${r}`,
+      x_kpc: x,
+      y_kpc: y,
+      z_kpc: z,
+      vx_kms: vx,
+      vy_kms: vy,
+      vz_kms: vz,
+    });
+  }
+  return { ok: true, value: rows };
+}
+
+/**
+ * Strictly validate raw string inputs for `GalaxToolkitRequest` without silent blank-to-0 coercion
+ * or silent odd-particle rounding. Marks `preset_id` as `'custom'` if values diverge from the preset.
+ */
+export function validateGalaxRawInputs(
+  raw: Readonly<Record<string, string>>,
+  base: GalaxToolkitRequest,
+  flags: {
+    integrator: string;
+    streamMethod: string;
+    streamEnabled: boolean;
+    computeGradients: boolean;
+  },
+): GalaxParseResult<GalaxToolkitRequest> {
+  const parseStrict = (key: string, label: string, min: number, max: number): GalaxParseResult<number> => {
+    const text = (raw[key] ?? '').trim();
+    if (!text) {
+      return { ok: false, error: `${label} is required and cannot be blank.` };
+    }
+    const v = Number(text);
+    if (!Number.isFinite(v)) {
+      return { ok: false, error: `${label} must be a finite number.` };
+    }
+    if (v < min || v > max) {
+      return { ok: false, error: `${label} must be between ${min} and ${max}.` };
+    }
+    return { ok: true, value: v };
+  };
+
+  const fields = {
+    halo_mvir_1e12: parseStrict('halo_mvir_1e12', 'Halo M_vir', 0.05, 20),
+    halo_rs_kpc: parseStrict('halo_rs_kpc', 'Halo R_s', 1, 120),
+    halo_c_vir: parseStrict('halo_c_vir', 'Halo c_vir', 1, 60),
+    halo_qy: parseStrict('halo_qy', 'Halo q_y', 0.5, 1.5),
+    halo_qz: parseStrict('halo_qz', 'Halo q_z', 0.5, 1.5),
+    disk_mass_1e10: parseStrict('disk_mass_1e10', 'Disk mass', 0, 50),
+    disk_a_kpc: parseStrict('disk_a_kpc', 'Disk scale a_d', 0.05, 30),
+    disk_b_kpc: parseStrict('disk_b_kpc', 'Disk scale height b_d', 0.01, 10),
+    bulge_mass_1e10: parseStrict('bulge_mass_1e10', 'Bulge mass', 0, 20),
+    bulge_a_kpc: parseStrict('bulge_a_kpc', 'Bulge scale a_b', 0.02, 15),
+    x_kpc: parseStrict('x_kpc', 'Initial x', -500, 500),
+    y_kpc: parseStrict('y_kpc', 'Initial y', -500, 500),
+    z_kpc: parseStrict('z_kpc', 'Initial z', -500, 500),
+    vx_kms: parseStrict('vx_kms', 'Initial vx', -2000, 2000),
+    vy_kms: parseStrict('vy_kms', 'Initial vy', -2000, 2000),
+    vz_kms: parseStrict('vz_kms', 'Initial vz', -2000, 2000),
+    t_total_gyr: parseStrict('t_total_gyr', 'Duration (Gyr)', 0.05, 10),
+    n_steps: parseStrict('n_steps', 'Integration steps', 50, 4000),
+    progenitor_mass_msun: parseStrict('progenitor_mass_msun', 'Progenitor mass', 100, 1e11),
+    n_particles: parseStrict('n_particles', 'Stream particles N', 2, 240),
+    seed: parseStrict('seed', 'Stream seed', 0, 999999999),
+  };
+
+  for (const res of Object.values(fields)) {
+    if (!res.ok) return res;
+  }
+
+  const nSteps = (fields.n_steps as { ok: true; value: number }).value;
+  if (!Number.isInteger(nSteps)) {
+    return { ok: false, error: 'Integration steps must be an integer.' };
+  }
+  const nParticles = (fields.n_particles as { ok: true; value: number }).value;
+  if (!Number.isInteger(nParticles)) {
+    return { ok: false, error: 'Stream particles N must be an integer.' };
+  }
+  if (flags.streamEnabled && nParticles % 2 !== 0) {
+    return { ok: false, error: 'Stream particles N must be an even integer (leading/trailing pairs).' };
+  }
+  const seed = (fields.seed as { ok: true; value: number }).value;
+  if (!Number.isInteger(seed)) {
+    return { ok: false, error: 'Stream seed must be an integer.' };
+  }
+
+  const integrator: GalaxIntegratorKind =
+    flags.integrator === 'leapfrog' ? 'leapfrog' : 'yoshida4';
+  const method: GalaxStreamMethod =
+    flags.streamMethod === 'fardal15' ? 'fardal15' : 'chen25';
+
+  const next: GalaxToolkitRequest = {
+    preset_id: base.preset_id,
+    potential: {
+      bulge_mass_1e10: (fields.bulge_mass_1e10 as { ok: true; value: number }).value,
+      bulge_a_kpc: (fields.bulge_a_kpc as { ok: true; value: number }).value,
+      disk_mass_1e10: (fields.disk_mass_1e10 as { ok: true; value: number }).value,
+      disk_a_kpc: (fields.disk_a_kpc as { ok: true; value: number }).value,
+      disk_b_kpc: (fields.disk_b_kpc as { ok: true; value: number }).value,
+      halo_mvir_1e12: (fields.halo_mvir_1e12 as { ok: true; value: number }).value,
+      halo_rs_kpc: (fields.halo_rs_kpc as { ok: true; value: number }).value,
+      halo_c_vir: (fields.halo_c_vir as { ok: true; value: number }).value,
+      halo_qy: (fields.halo_qy as { ok: true; value: number }).value,
+      halo_qz: (fields.halo_qz as { ok: true; value: number }).value,
+    },
+    initial: {
+      x_kpc: (fields.x_kpc as { ok: true; value: number }).value,
+      y_kpc: (fields.y_kpc as { ok: true; value: number }).value,
+      z_kpc: (fields.z_kpc as { ok: true; value: number }).value,
+      vx_kms: (fields.vx_kms as { ok: true; value: number }).value,
+      vy_kms: (fields.vy_kms as { ok: true; value: number }).value,
+      vz_kms: (fields.vz_kms as { ok: true; value: number }).value,
+    },
+    integrator,
+    t_total_gyr: (fields.t_total_gyr as { ok: true; value: number }).value,
+    n_steps: nSteps,
+    stream: {
+      enabled: flags.streamEnabled,
+      method,
+      progenitor_mass_msun: (fields.progenitor_mass_msun as { ok: true; value: number }).value,
+      n_particles: nParticles,
+      seed,
+    },
+    compute_gradients: flags.computeGradients,
+  };
+
+  const presetEntry = PRESET_CONFIGS[base.preset_id as GalaxPresetId];
+  if (presetEntry) {
+    const p = presetEntry.request;
+    const matchesPreset =
+      JSON.stringify({ ...p, preset_id: '' }) === JSON.stringify({ ...next, preset_id: '' });
+    if (!matchesPreset) {
+      next.preset_id = 'custom';
+    }
+  } else {
+    next.preset_id = 'custom';
+  }
+
+  return { ok: true, value: next };
+}
+
+/**
+ * Format orbit (and optional forward-mode gradients) as RFC-4180 CSV with full unit headers.
+ * Omits gradient columns when `res.gradients` is empty (never fabricates `0`).
+ */
+export function formatGalaxOrbitCsv(res: GalaxToolkitResponse): string {
+  const hasGradients = res.gradients.length > 0;
+  const headers = hasGradients
+    ? [
+        't_gyr',
+        'x_kpc',
+        'y_kpc',
+        'z_kpc',
+        'r_cyl_kpc',
+        'vx_kms',
+        'vy_kms',
+        'vz_kms',
+        'energy_kms2',
+        'lz_kpc_kms',
+        'rel_energy_drift',
+        'dr_dmvir_kpc_per_1e12',
+        'dr_drs_kpc_per_kpc',
+      ]
+    : [
+        't_gyr',
+        'x_kpc',
+        'y_kpc',
+        'z_kpc',
+        'r_cyl_kpc',
+        'vx_kms',
+        'vy_kms',
+        'vz_kms',
+        'energy_kms2',
+        'lz_kpc_kms',
+        'rel_energy_drift',
+      ];
+  const rows = res.orbit.map((p, idx) => {
+    const baseRow: (number | string)[] = [
+      p.t_gyr,
+      p.x_kpc,
+      p.y_kpc,
+      p.z_kpc,
+      p.r_cyl_kpc,
+      p.vx_kms,
+      p.vy_kms,
+      p.vz_kms,
+      p.energy_kms2,
+      p.lz_kpc_kms,
+      p.rel_energy_drift,
+    ];
+    if (hasGradients) {
+      const g = res.gradients[idx];
+      baseRow.push(g ? g.dr_dmvir_kpc_per_1e12 : '', g ? g.dr_drs_kpc_per_kpc : '');
+    }
+    return baseRow;
+  });
+  return buildCsvContent(headers, rows);
+}
+
+export function formatGalaxStreamCsv(res: GalaxToolkitResponse): string {
+  return buildCsvContent(
+    ['x_kpc', 'y_kpc', 'z_kpc', 'r_cyl_kpc', 'vx_kms', 'vy_kms', 'vz_kms', 't_release_gyr', 'arm'],
+    res.stream_particles.map((p) => [
+      p.x_kpc,
+      p.y_kpc,
+      p.z_kpc,
+      p.r_cyl_kpc,
+      p.vx_kms,
+      p.vy_kms,
+      p.vz_kms,
+      p.t_release_gyr,
+      p.leading ? 'leading' : 'trailing',
+    ]),
+  );
+}
+
+export function formatGalaxRotationCurveCsv(res: GalaxToolkitResponse): string {
+  return buildCsvContent(
+    ['r_kpc', 'v_total_kms', 'v_bulge_kms', 'v_disk_kms', 'v_halo_kms'],
+    res.rotation_curve.map((pt) => [
+      pt.r_kpc,
+      pt.v_total_kms,
+      pt.v_bulge_kms,
+      pt.v_disk_kms,
+      pt.v_halo_kms,
+    ]),
+  );
+}
+
+export function formatGalaxLatexTable(res: GalaxToolkitResponse): string {
+  const s = res.summary;
+  const preset = escapeLatex(res.preset_id);
+  const integ = escapeLatex(res.integrator);
+  return [
+    '\\begin{table}[t]',
+    '  \\centering',
+    `  \\caption{HaloSight galax symplectic summary (${preset}, ${integ}).}`,
+    '  \\begin{tabular}{lr}',
+    '    \\hline',
+    '    Diagnostic & Value \\\\',
+    '    \\hline',
+    `    $r_{\\mathrm{peri}}$ / $r_{\\mathrm{apo}}$ (kpc) & ${fmtGalaxFinite(s.r_peri_kpc, 2)} / ${fmtGalaxFinite(s.r_apo_kpc, 2)} \\\\`,
+    `    Eccentricity $e$ & ${fmtGalaxFinite(s.eccentricity, 4)} \\\\`,
+    `    $\\max |\\Delta E / E_0|$ & ${fmtGalaxSci(s.max_rel_energy_drift, 2)} \\\\`,
+    `    $\\max |\\Delta L_z / L_{z,0}|$ & ${fmtGalaxSci(s.max_rel_lz_drift, 2)} \\\\`,
+    `    Stream particles & ${res.stream_particles.length} \\\\`,
+    '    \\hline',
+    '  \\end{tabular}',
+    '\\end{table}',
+    '',
+  ].join('\n');
+}
+
 export class GalaxToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -781,6 +1172,7 @@ export class GalaxToolkitModal {
   private request: GalaxToolkitRequest = defaultGalaxRequest();
   private lastResult: GalaxToolkitResponse | null = null;
   private bridgeStatus: GalaxBridgeStatus | null = null;
+  private uploadedIcs: GalaxIcRow[] = [];
 
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
@@ -831,9 +1223,9 @@ export class GalaxToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.openState = false;
     if (typeof document !== 'undefined') {
@@ -875,21 +1267,22 @@ export class GalaxToolkitModal {
   private mount(): void {
     const backdrop = this.el;
 
-    const presetOptions = GALAX_PRESET_IDS.map(
-      (id) => `<option value="${id}">${escapeHtml(PRESET_CONFIGS[id].label)}</option>`,
-    ).join('');
+    const presetOptions =
+      GALAX_PRESET_IDS.map(
+        (id) => `<option value="${id}">${escapeHtml(PRESET_CONFIGS[id].label)}</option>`,
+      ).join('') + '<option value="custom" hidden>Custom (Modified / Uploaded)</option>';
 
     backdrop.innerHTML = `
       <div class="galax-tk-dialog" role="dialog" aria-modal="true" aria-labelledby="galax-tk-heading">
         <div class="galax-tk-header">
           <div class="galax-tk-title-wrap"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galax', 30)}</span>
             <h2 id="galax-tk-heading" class="galax-tk-title">galax Differentiable Galactic Dynamics</h2>
-            <span class="galax-tk-badge" data-galax-badge>Rust Symplectic Dual Engine</span>
+            <span class="galax-tk-badge" data-galax-badge data-tooltip="Runs native Rust symplectic analytical preview; use Dynamics Workbench or exported run_galax.py for upstream JAX galax">Analytical Preview (Rust)</span>
           </div>
           <div class="galax-tk-header-actions">
-            <button type="button" class="galax-tk-btn primary" data-galax-run data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run Integration</button>
-            <button type="button" class="galax-tk-btn" data-galax-popout data-tooltip="Open galax studio in a dedicated browser window">Pop Out</button>
-            <button type="button" class="galax-tk-btn" data-galax-close data-tooltip="Close galax studio (Escape)" aria-label="Close">Close</button>
+            <button type="button" class="galax-tk-btn primary" data-galax-run data-cursor="pointer" data-tooltip="Integrate orbit, tidal stream spray, and forward-mode gradients">Run Integration</button>
+            <button type="button" class="galax-tk-btn" data-galax-popout data-cursor="pointer" data-tooltip="Open galax studio in a dedicated browser window">Pop Out</button>
+            <button type="button" class="galax-tk-btn" data-galax-close data-cursor="pointer" data-tooltip="Close galax studio (Escape)" aria-label="Close">Close</button>
           </div>
         </div>
 
@@ -897,23 +1290,58 @@ export class GalaxToolkitModal {
           <aside class="galax-tk-sidebar">
             <div class="galax-tk-field">
               <label class="galax-tk-label" for="galax-preset">Preset Scenario</label>
-              <select id="galax-preset" class="galax-tk-select" data-galax-preset>${presetOptions}</select>
+              <select id="galax-preset" class="galax-tk-select" data-galax-preset data-cursor="pointer">${presetOptions}</select>
             </div>
 
             <div class="galax-tk-field-row">
               <div class="galax-tk-field">
                 <label class="galax-tk-label" for="galax-integrator">Integrator</label>
-                <select id="galax-integrator" class="galax-tk-select" data-galax-integrator>
+                <select id="galax-integrator" class="galax-tk-select" data-galax-integrator data-cursor="pointer">
                   <option value="yoshida4">Yoshida4 (4th)</option>
                   <option value="leapfrog">Leapfrog (2nd)</option>
                 </select>
               </div>
               <div class="galax-tk-field">
                 <label class="galax-tk-label" for="galax-spray-method">Stream Spray</label>
-                <select id="galax-spray-method" class="galax-tk-select" data-galax-spray-method>
+                <select id="galax-spray-method" class="galax-tk-select" data-galax-spray-method data-cursor="pointer">
                   <option value="chen25">Chen+25</option>
                   <option value="fardal15">Fardal+15</option>
                 </select>
+              </div>
+            </div>
+
+            <div class="galax-tk-section-title">6D Initial Conditions (kpc, km/s)</div>
+            <div class="galax-tk-field-row">
+              <button type="button" class="galax-tk-btn" data-galax-ic-upload-btn data-cursor="pointer" data-tooltip="Upload 6D initial conditions from CSV, TXT, DAT, TSV, or JSON">Load 6D IC File</button>
+              <input type="file" accept=".csv,.txt,.dat,.tsv,.json" data-galax-ic-file style="display:none">
+              <select class="galax-tk-select" data-galax-ic-row-select data-cursor="pointer" aria-label="Uploaded 6D IC row" style="display:none"></select>
+            </div>
+            <div class="galax-tk-field-row">
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-x">x (kpc)</label>
+                <input id="galax-x" class="galax-tk-input" type="number" step="0.1" min="-500" max="500" data-galax-field="x_kpc">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-y">y (kpc)</label>
+                <input id="galax-y" class="galax-tk-input" type="number" step="0.1" min="-500" max="500" data-galax-field="y_kpc">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-z">z (kpc)</label>
+                <input id="galax-z" class="galax-tk-input" type="number" step="0.1" min="-500" max="500" data-galax-field="z_kpc">
+              </div>
+            </div>
+            <div class="galax-tk-field-row">
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-vx">v<sub>x</sub> (km/s)</label>
+                <input id="galax-vx" class="galax-tk-input" type="number" step="1" min="-2000" max="2000" data-galax-field="vx_kms">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-vy">v<sub>y</sub> (km/s)</label>
+                <input id="galax-vy" class="galax-tk-input" type="number" step="1" min="-2000" max="2000" data-galax-field="vy_kms">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-vz">v<sub>z</sub> (km/s)</label>
+                <input id="galax-vz" class="galax-tk-input" type="number" step="1" min="-2000" max="2000" data-galax-field="vz_kms">
               </div>
             </div>
 
@@ -930,6 +1358,10 @@ export class GalaxToolkitModal {
             </div>
             <div class="galax-tk-field-row">
               <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-cvir">Halo c<sub>vir</sub></label>
+                <input id="galax-cvir" class="galax-tk-input" type="number" step="0.5" min="1" max="60" data-galax-field="halo_c_vir">
+              </div>
+              <div class="galax-tk-field">
                 <label class="galax-tk-label" for="galax-qy">Halo q<sub>y</sub></label>
                 <input id="galax-qy" class="galax-tk-input" type="number" step="0.02" min="0.5" max="1.5" data-galax-field="halo_qy">
               </div>
@@ -944,8 +1376,22 @@ export class GalaxToolkitModal {
                 <input id="galax-mdisk" class="galax-tk-input" type="number" step="0.2" min="0" max="50" data-galax-field="disk_mass_1e10">
               </div>
               <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-diska">Disk a<sub>d</sub> (kpc)</label>
+                <input id="galax-diska" class="galax-tk-input" type="number" step="0.1" min="0.05" max="30" data-galax-field="disk_a_kpc">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-diskb">Disk b<sub>d</sub> (kpc)</label>
+                <input id="galax-diskb" class="galax-tk-input" type="number" step="0.02" min="0.01" max="10" data-galax-field="disk_b_kpc">
+              </div>
+            </div>
+            <div class="galax-tk-field-row">
+              <div class="galax-tk-field">
                 <label class="galax-tk-label" for="galax-mbulge">M<sub>bulge</sub> (10<sup>10</sup> M&#9737;)</label>
                 <input id="galax-mbulge" class="galax-tk-input" type="number" step="0.1" min="0" max="20" data-galax-field="bulge_mass_1e10">
+              </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-bulgea">Bulge a<sub>b</sub> (kpc)</label>
+                <input id="galax-bulgea" class="galax-tk-input" type="number" step="0.05" min="0.02" max="15" data-galax-field="bulge_a_kpc">
               </div>
             </div>
 
@@ -969,13 +1415,17 @@ export class GalaxToolkitModal {
                 <label class="galax-tk-label" for="galax-npart">Stream N (even)</label>
                 <input id="galax-npart" class="galax-tk-input" type="number" step="20" min="2" max="240" data-galax-field="n_particles">
               </div>
+              <div class="galax-tk-field">
+                <label class="galax-tk-label" for="galax-seed">Seed</label>
+                <input id="galax-seed" class="galax-tk-input" type="number" step="1" min="0" max="999999999" data-galax-field="seed">
+              </div>
             </div>
 
-            <label class="galax-tk-check">
+            <label class="galax-tk-check" data-cursor="pointer">
               <input type="checkbox" data-galax-stream-enabled checked>
               Enable mock tidal stellar stream spray
             </label>
-            <label class="galax-tk-check">
+            <label class="galax-tk-check" data-cursor="pointer">
               <input type="checkbox" data-galax-grad-enabled checked>
               Compute forward-mode &part;(orbit)/&part;(M<sub>vir</sub>, R<sub>s</sub>)
             </label>
@@ -983,6 +1433,13 @@ export class GalaxToolkitModal {
 
           <section class="galax-tk-main">
             <div class="galax-tk-error" role="alert" data-galax-error></div>
+            <div class="galax-tk-loading" data-galax-loading hidden>${renderSkeletonCardStack({
+              label: 'Integrating galax orbit and tidal stream',
+              cards: [
+                { titleWidth: 46, lineWidths: [82, 60] },
+                { titleWidth: 38, lineWidths: [74, 52] },
+              ],
+            })}</div>
 
             <div class="galax-tk-kpi-grid" data-galax-kpis>
               <div class="galax-tk-kpi"><span class="galax-tk-kpi-lbl">r<sub>peri</sub> / r<sub>apo</sub> (kpc)</span><span class="galax-tk-kpi-val" data-kpi="rperi_apo">--</span></div>
@@ -994,42 +1451,42 @@ export class GalaxToolkitModal {
             </div>
 
             <div class="galax-tk-tabs" role="tablist" aria-label="galax views">
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="true" data-galax-tab="orbits">XY / RZ Orbit &amp; Stream</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="conservation">Energy Drift &amp; Rotation Curve</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="gradients">Autodiff Gradients</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="export">Python / JAX &amp; Export</button>
+              <button type="button" id="galax-tk-tab-orbits" class="galax-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="galax-tk-panel-orbits" data-galax-tab="orbits" data-cursor="pointer">XY / RZ Orbit &amp; Stream</button>
+              <button type="button" id="galax-tk-tab-conservation" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-conservation" data-galax-tab="conservation" data-cursor="pointer">Energy Drift &amp; Rotation Curve</button>
+              <button type="button" id="galax-tk-tab-gradients" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-gradients" data-galax-tab="gradients" data-cursor="pointer">Autodiff Gradients</button>
+              <button type="button" id="galax-tk-tab-export" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-export" data-galax-tab="export" data-cursor="pointer">Python / JAX &amp; Export</button>
             </div>
 
-            <div class="galax-tk-panel active" data-galax-panel="orbits">
+            <div id="galax-tk-panel-orbits" class="galax-tk-panel active" data-galax-panel="orbits" role="tabpanel" aria-labelledby="galax-tk-tab-orbits">
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Galactocentric XY Projection (Orbit + Leading/Trailing Stream)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="xy"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="xy" data-cursor="crosshair" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Meridional RZ Projection (Cylindrical R vs Vertical z)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="rz"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="rz" data-cursor="crosshair" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
               </div>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="conservation">
+            <div id="galax-tk-panel-conservation" class="galax-tk-panel" data-galax-panel="conservation" role="tabpanel" aria-labelledby="galax-tk-tab-conservation">
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Symplectic Conservation: log<sub>10</sub>|&Delta;E/E<sub>0</sub>| and log<sub>10</sub>|&Delta;L<sub>z</sub>/L<sub>z,0</sub>|</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="drift"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="drift" data-cursor="crosshair" aria-label="Symplectic Conservation: log 10 |ΔE/E 0 | and log 10 |ΔL z /L z,0 | plot"></canvas></div>
                 </div>
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Composite Milky Way Rotation Curve v<sub>c</sub>(R)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="rotcurve"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="rotcurve" data-cursor="crosshair" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
               </div>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="gradients">
+            <div id="galax-tk-panel-gradients" class="galax-tk-panel" data-galax-panel="gradients" role="tabpanel" aria-labelledby="galax-tk-tab-gradients">
               <div class="galax-tk-canvas-card">
                 <div class="galax-tk-canvas-title">Forward-Mode Analytic Parameter Sensitivities |&part;r/&part;M<sub>vir</sub>| and |&part;r/&part;R<sub>s</sub>|</div>
-                <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="grad"></canvas></div>
+                <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="grad" data-cursor="crosshair" aria-label="Galax diagnostic plot"></canvas></div>
               </div>
               <table class="galax-tk-grad-table" data-galax-grad-table>
                 <thead>
@@ -1042,16 +1499,23 @@ export class GalaxToolkitModal {
                     <th>|&part;v / &part;&theta;|</th>
                   </tr>
                 </thead>
-                <tbody data-galax-grad-tbody></tbody>
+                <tbody data-galax-grad-tbody><tr><td colspan="6">${renderSkeletonLines({
+                  label: 'Loading forward-mode autodiff gradients',
+                  widths: [68, 84],
+                })}</td></tr></tbody>
               </table>
             </div>
 
-            <div class="galax-tk-panel" data-galax-panel="export">
+            <div id="galax-tk-panel-export" class="galax-tk-panel" data-galax-panel="export" role="tabpanel" aria-labelledby="galax-tk-tab-export">
               <div class="galax-tk-export-bar">
-                <button type="button" class="galax-tk-btn" data-galax-export="csv" data-tooltip="Download orbit and forward-mode gradient table as CSV">Download CSV</button>
-                <button type="button" class="galax-tk-btn" data-galax-export="json" data-tooltip="Download full simulation payload as JSON">Download JSON</button>
-                <button type="button" class="galax-tk-btn" data-galax-export="py" data-tooltip="Download runnable Python/JAX galax reproduction script">Download run_galax.py</button>
-                <button type="button" class="galax-tk-btn" data-galax-export="bib" data-tooltip="Download BibTeX citations for galax, Chen+25, Fardal+15, Yoshida4">Download BibTeX</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="csv" data-cursor="pointer" data-tooltip="Download orbit and forward-mode gradient table as CSV">Orbit CSV</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="stream_csv" data-cursor="pointer" data-tooltip="Download mock tidal stream particles as CSV">Stream CSV</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="rotcurve_csv" data-cursor="pointer" data-tooltip="Download Milky Way rotation curve as CSV">Rotation CSV</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="latex" data-cursor="pointer" data-tooltip="Download publication-ready LaTeX summary table">LaTeX Table</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="png" data-cursor="pointer" data-tooltip="Download XY orbit projection as PNG">Plot PNG</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="json" data-cursor="pointer" data-tooltip="Download full simulation payload as JSON">JSON</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="py" data-cursor="pointer" data-tooltip="Download runnable Python/JAX galax 0.1.0 reproduction script">run_galax.py</button>
+                <button type="button" class="galax-tk-btn" data-galax-export="bib" data-cursor="pointer" data-tooltip="Download BibTeX citations for galax, Chen+25, Fardal+15, Yoshida4">BibTeX</button>
               </div>
               <div class="galax-tk-section-title">Canonical Python / JAX galax Script</div>
               <pre class="galax-tk-code" data-galax-py-code># Run integration to generate script...</pre>
@@ -1083,8 +1547,41 @@ export class GalaxToolkitModal {
     root.querySelector('[data-galax-close]')?.addEventListener('click', () => this.close());
     root.querySelector('[data-galax-run]')?.addEventListener('click', () => {
       uisfx.play('click');
-      this.readRequestFromInputs();
+      if (!this.readRequestFromInputs()) return;
       void this.runSimulation();
+    });
+    const icUploadBtn = root.querySelector<HTMLButtonElement>('[data-galax-ic-upload-btn]');
+    const icFileInput = root.querySelector<HTMLInputElement>('[data-galax-ic-file]');
+    const icRowSelect = root.querySelector<HTMLSelectElement>('[data-galax-ic-row-select]');
+    icUploadBtn?.addEventListener('click', () => icFileInput?.click());
+    icFileInput?.addEventListener('change', () => {
+      const file = icFileInput.files?.[0];
+      if (!file) return;
+      void file.text().then((text) => {
+        const parsed = parseGalaxIcFile(text);
+        if (!parsed.ok) {
+          this.setError(parsed.error);
+          return;
+        }
+        this.setError(null);
+        this.uploadedIcs = parsed.value;
+        if (icRowSelect) {
+          icRowSelect.innerHTML = parsed.value
+            .map((row, idx) => `<option value="${idx}">${escapeHtml(row.label)}</option>`)
+            .join('');
+          icRowSelect.style.display = parsed.value.length > 1 ? '' : 'none';
+        }
+        this.applyUploadedIcRow(0);
+        void this.runSimulation();
+      });
+      icFileInput.value = '';
+    });
+    icRowSelect?.addEventListener('change', () => {
+      const idx = Number(icRowSelect.value);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.uploadedIcs.length) {
+        this.applyUploadedIcRow(idx);
+        void this.runSimulation();
+      }
     });
     root.querySelector('[data-galax-popout]')?.addEventListener('click', () => {
       if (this.opts.onPopOut) {
@@ -1121,6 +1618,10 @@ export class GalaxToolkitModal {
       btn.addEventListener('click', () => {
         const kind = btn.dataset.galaxExport;
         if (kind === 'csv') this.exportCsv();
+        else if (kind === 'stream_csv') this.exportStreamCsv();
+        else if (kind === 'rotcurve_csv') this.exportRotationCurveCsv();
+        else if (kind === 'latex') this.exportLatex();
+        else if (kind === 'png') this.exportPng();
         else if (kind === 'json') this.exportJson();
         else if (kind === 'py') this.exportPython();
         else if (kind === 'bib') this.exportBibtex();
@@ -1145,15 +1646,28 @@ export class GalaxToolkitModal {
     this.activeTab = tab;
     const root = this.backdrop;
     if (!root) return;
-    root.querySelectorAll<HTMLButtonElement>('[data-galax-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.galaxTab === tab ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[data-galax-tab]')), (btn) => btn.dataset.galaxTab === tab);
     root.querySelectorAll<HTMLElement>('[data-galax-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.galaxPanel === tab);
     });
     if (this.lastResult) {
       requestAnimationFrame(() => this.redrawCanvases());
     }
+  }
+
+  private applyUploadedIcRow(index: number): void {
+    const row = this.uploadedIcs[index];
+    if (!row) return;
+    this.request.preset_id = 'custom';
+    this.request.initial = {
+      x_kpc: row.x_kpc,
+      y_kpc: row.y_kpc,
+      z_kpc: row.z_kpc,
+      vx_kms: row.vx_kms,
+      vy_kms: row.vy_kms,
+      vz_kms: row.vz_kms,
+    };
+    this.syncInputsFromRequest();
   }
 
   private syncInputsFromRequest(): void {
@@ -1166,16 +1680,27 @@ export class GalaxToolkitModal {
     setVal('[data-galax-preset]', this.request.preset_id);
     setVal('[data-galax-integrator]', this.request.integrator);
     setVal('[data-galax-spray-method]', this.request.stream.method);
+    setVal('[data-galax-field="x_kpc"]', this.request.initial.x_kpc);
+    setVal('[data-galax-field="y_kpc"]', this.request.initial.y_kpc);
+    setVal('[data-galax-field="z_kpc"]', this.request.initial.z_kpc);
+    setVal('[data-galax-field="vx_kms"]', this.request.initial.vx_kms);
+    setVal('[data-galax-field="vy_kms"]', this.request.initial.vy_kms);
+    setVal('[data-galax-field="vz_kms"]', this.request.initial.vz_kms);
     setVal('[data-galax-field="halo_mvir_1e12"]', this.request.potential.halo_mvir_1e12);
     setVal('[data-galax-field="halo_rs_kpc"]', this.request.potential.halo_rs_kpc);
+    setVal('[data-galax-field="halo_c_vir"]', this.request.potential.halo_c_vir);
     setVal('[data-galax-field="halo_qy"]', this.request.potential.halo_qy);
     setVal('[data-galax-field="halo_qz"]', this.request.potential.halo_qz);
     setVal('[data-galax-field="disk_mass_1e10"]', this.request.potential.disk_mass_1e10);
+    setVal('[data-galax-field="disk_a_kpc"]', this.request.potential.disk_a_kpc);
+    setVal('[data-galax-field="disk_b_kpc"]', this.request.potential.disk_b_kpc);
     setVal('[data-galax-field="bulge_mass_1e10"]', this.request.potential.bulge_mass_1e10);
+    setVal('[data-galax-field="bulge_a_kpc"]', this.request.potential.bulge_a_kpc);
     setVal('[data-galax-field="t_total_gyr"]', this.request.t_total_gyr);
     setVal('[data-galax-field="n_steps"]', this.request.n_steps);
     setVal('[data-galax-field="progenitor_mass_msun"]', this.request.stream.progenitor_mass_msun);
     setVal('[data-galax-field="n_particles"]', this.request.stream.n_particles);
+    setVal('[data-galax-field="seed"]', this.request.stream.seed);
 
     const streamChk = root.querySelector<HTMLInputElement>('[data-galax-stream-enabled]');
     if (streamChk) streamChk.checked = this.request.stream.enabled;
@@ -1183,37 +1708,42 @@ export class GalaxToolkitModal {
     if (gradChk) gradChk.checked = this.request.compute_gradients;
   }
 
-  private readRequestFromInputs(): void {
+  private readRequestFromInputs(): boolean {
     const root = this.backdrop;
-    if (!root) return;
-    const num = (sel: string, fallback: number): number => {
-      const el = root.querySelector<HTMLInputElement>(sel);
-      if (!el) return fallback;
-      const v = Number(el.value);
-      return Number.isFinite(v) ? v : fallback;
-    };
-    const integ = root.querySelector<HTMLSelectElement>('[data-galax-integrator]')?.value;
-    if (integ === 'yoshida4' || integ === 'leapfrog') this.request.integrator = integ;
-    const method = root.querySelector<HTMLSelectElement>('[data-galax-spray-method]')?.value;
-    if (method === 'chen25' || method === 'fardal15') this.request.stream.method = method;
+    if (!root) return false;
+    const raw: Record<string, string> = {};
+    root.querySelectorAll<HTMLInputElement>('[data-galax-field]').forEach((el) => {
+      const key = el.dataset.galaxField;
+      if (key) raw[key] = el.value;
+    });
+    const integrator =
+      root.querySelector<HTMLSelectElement>('[data-galax-integrator]')?.value ??
+      this.request.integrator;
+    const streamMethod =
+      root.querySelector<HTMLSelectElement>('[data-galax-spray-method]')?.value ??
+      this.request.stream.method;
+    const streamEnabled =
+      root.querySelector<HTMLInputElement>('[data-galax-stream-enabled]')?.checked ??
+      this.request.stream.enabled;
+    const computeGradients =
+      root.querySelector<HTMLInputElement>('[data-galax-grad-enabled]')?.checked ??
+      this.request.compute_gradients;
 
-    this.request.potential.halo_mvir_1e12 = num('[data-galax-field="halo_mvir_1e12"]', 1.0);
-    this.request.potential.halo_rs_kpc = num('[data-galax-field="halo_rs_kpc"]', 16.0);
-    this.request.potential.halo_qy = num('[data-galax-field="halo_qy"]', 1.0);
-    this.request.potential.halo_qz = num('[data-galax-field="halo_qz"]', 1.0);
-    this.request.potential.disk_mass_1e10 = num('[data-galax-field="disk_mass_1e10"]', 6.8);
-    this.request.potential.bulge_mass_1e10 = num('[data-galax-field="bulge_mass_1e10"]', 0.5);
-    this.request.t_total_gyr = num('[data-galax-field="t_total_gyr"]', 1.5);
-    this.request.n_steps = Math.round(num('[data-galax-field="n_steps"]', 800));
-    this.request.stream.progenitor_mass_msun = num('[data-galax-field="progenitor_mass_msun"]', 20000);
-    let np = Math.round(num('[data-galax-field="n_particles"]', 120));
-    if (np % 2 !== 0) np += 1;
-    this.request.stream.n_particles = Math.max(2, Math.min(240, np));
-
-    const streamChk = root.querySelector<HTMLInputElement>('[data-galax-stream-enabled]');
-    if (streamChk) this.request.stream.enabled = streamChk.checked;
-    const gradChk = root.querySelector<HTMLInputElement>('[data-galax-grad-enabled]');
-    if (gradChk) this.request.compute_gradients = gradChk.checked;
+    const validated = validateGalaxRawInputs(raw, this.request, {
+      integrator,
+      streamMethod,
+      streamEnabled,
+      computeGradients,
+    });
+    if (!validated.ok) {
+      this.setError(validated.error);
+      return false;
+    }
+    this.setError(null);
+    this.request = validated.value;
+    const presetSel = root.querySelector<HTMLSelectElement>('[data-galax-preset]');
+    if (presetSel) presetSel.value = this.request.preset_id;
+    return true;
   }
 
   private setError(msg: string | null): void {
@@ -1253,14 +1783,27 @@ export class GalaxToolkitModal {
     if (!badge || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
     if (s.galax_installed && s.jax_installed) {
-      badge.textContent = `Rust + JAX galax ${s.galax_version ?? ''} (Py ${s.python_version ?? ''})`.trim();
+      setDetectedOnlyBadge(badge, `galax ${s.galax_version ?? ''}`);
       badge.classList.add('bridge-ready');
     } else {
-      badge.textContent = s.python_version
-        ? `Rust Symplectic Dual Engine (Python ${s.python_version})`
-        : 'Rust Symplectic Dual Engine';
+      badge.textContent = 'Analytical Preview (Rust)';
+      badge.dataset.tooltip =
+        'Managed jax/galax environment not detected; running built-in Rust symplectic analytical preview';
       badge.classList.remove('bridge-ready');
     }
+  }
+
+  private setColdLoadingVisible(visible: boolean): void {
+    const loadingEl = this.backdrop?.querySelector<HTMLElement>('[data-galax-loading]');
+    if (loadingEl) {
+      loadingEl.hidden = !visible;
+    }
+  }
+
+  private clearColdLoadingGradSkeleton(): void {
+    if (this.lastResult) return;
+    const tbody = this.backdrop?.querySelector<HTMLElement>('[data-galax-grad-tbody]');
+    if (tbody) tbody.innerHTML = '';
   }
 
   private async runSimulation(): Promise<void> {
@@ -1269,6 +1812,9 @@ export class GalaxToolkitModal {
     this.runAbort = ctrl;
     const gen = ++this.runRequestGen;
     this.setError(null);
+    if (!this.lastResult) {
+      this.setColdLoadingVisible(true);
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/galax/run`, {
@@ -1280,14 +1826,19 @@ export class GalaxToolkitModal {
       const payload = (await resp.json()) as GalaxToolkitResponse & { error?: string };
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
+        this.setColdLoadingVisible(false);
+        this.clearColdLoadingGradSkeleton();
         this.setError(payload.error || `galax request failed (${resp.status})`);
         return;
       }
       this.lastResult = payload;
+      this.setColdLoadingVisible(false);
       this.renderResults();
     } catch (err) {
       if (gen !== this.runRequestGen) return;
       if ((err as Error)?.name === 'AbortError') return;
+      this.setColdLoadingVisible(false);
+      this.clearColdLoadingGradSkeleton();
       this.setError(`Failed to run galax simulation: ${(err as Error)?.message ?? 'network error'}`);
     }
   }
@@ -1665,7 +2216,7 @@ export class GalaxToolkitModal {
   private drawGradients(): void {
     const canvas = this.backdrop?.querySelector<HTMLCanvasElement>('[data-galax-canvas="grad"]');
     const res = this.lastResult;
-    if (!canvas || !res || res.gradients.length < 2) return;
+    if (!canvas || !res) return;
     const prep = prepareHiDpiCanvas(canvas);
     if (!prep) return;
     const { ctx, w, h } = prep;
@@ -1673,6 +2224,15 @@ export class GalaxToolkitModal {
 
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
+
+    if (res.gradients.length < 2) {
+      ctx.fillStyle = pal.text;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Forward-mode gradients disabled for this run', w * 0.5, h * 0.5);
+      ctx.textAlign = 'left';
+      return;
+    }
 
     const padL = 48;
     const padR = 16;
@@ -1725,59 +2285,73 @@ export class GalaxToolkitModal {
   private exportCsv(): void {
     const res = this.lastResult;
     if (!res) return;
-    const lines = [
-      't_gyr,x_kpc,y_kpc,z_kpc,r_cyl_kpc,vx_kms,vy_kms,vz_kms,energy_kms2,lz_kpc_kms,rel_energy_drift,dr_dmvir,dr_drs',
-    ];
-    res.orbit.forEach((p, idx) => {
-      const g = res.gradients[idx];
-      lines.push(
-        [
-          p.t_gyr,
-          p.x_kpc,
-          p.y_kpc,
-          p.z_kpc,
-          p.r_cyl_kpc,
-          p.vx_kms,
-          p.vy_kms,
-          p.vz_kms,
-          p.energy_kms2,
-          p.lz_kpc_kms,
-          p.rel_energy_drift,
-          g ? g.dr_dmvir_kpc_per_1e12 : 0,
-          g ? g.dr_drs_kpc_per_kpc : 0,
-        ].join(','),
-      );
-    });
-    triggerBlobDownload(
-      new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' }),
+    downloadTextFile(
+      formatGalaxOrbitCsv(res),
       `galax_${res.preset_id}_orbit.csv`,
+      'text/csv;charset=utf-8',
     );
+  }
+
+  private exportStreamCsv(): void {
+    const res = this.lastResult;
+    if (!res) return;
+    downloadTextFile(
+      formatGalaxStreamCsv(res),
+      `galax_${res.preset_id}_stream.csv`,
+      'text/csv;charset=utf-8',
+    );
+  }
+
+  private exportRotationCurveCsv(): void {
+    const res = this.lastResult;
+    if (!res) return;
+    downloadCsvFile(
+      ['r_kpc', 'v_total_kms', 'v_bulge_kms', 'v_disk_kms', 'v_halo_kms'],
+      res.rotation_curve.map((pt) => [
+        pt.r_kpc,
+        pt.v_total_kms,
+        pt.v_bulge_kms,
+        pt.v_disk_kms,
+        pt.v_halo_kms,
+      ]),
+      `galax_${res.preset_id}_rotation_curve.csv`,
+    );
+  }
+
+  private exportLatex(): void {
+    const res = this.lastResult;
+    if (!res) return;
+    downloadTextFile(
+      formatGalaxLatexTable(res),
+      `galax_${res.preset_id}_summary.tex`,
+      'application/x-tex;charset=utf-8',
+    );
+  }
+
+  private exportPng(): void {
+    const res = this.lastResult;
+    const canvas = this.backdrop?.querySelector<HTMLCanvasElement>('[data-galax-canvas="xy"]');
+    if (!res || !canvas) return;
+    canvas.toBlob((blob) => {
+      if (blob) triggerBlobDownload(blob, `galax_${res.preset_id}_xy.png`);
+    }, 'image/png');
   }
 
   private exportJson(): void {
     const res = this.lastResult;
     if (!res) return;
-    triggerBlobDownload(
-      new Blob([JSON.stringify(res, null, 2)], { type: 'application/json;charset=utf-8' }),
-      `galax_${res.preset_id}.json`,
-    );
+    downloadJsonFile(res, `galax_${res.preset_id}.json`);
   }
 
   private exportPython(): void {
     const res = this.lastResult;
     if (!res) return;
-    triggerBlobDownload(
-      new Blob([res.run_galax_py], { type: 'text/x-python;charset=utf-8' }),
-      `run_galax_${res.preset_id}.py`,
-    );
+    downloadPythonFile(res.run_galax_py, `run_galax_${res.preset_id}.py`);
   }
 
   private exportBibtex(): void {
     const res = this.lastResult;
     if (!res) return;
-    triggerBlobDownload(
-      new Blob([res.bibtex], { type: 'application/x-bibtex;charset=utf-8' }),
-      'galax_citations.bib',
-    );
+    downloadTextFile(res.bibtex, 'galax_citations.bib', 'application/x-bibtex;charset=utf-8');
   }
 }

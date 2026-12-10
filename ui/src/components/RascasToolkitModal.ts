@@ -7,13 +7,22 @@
  * radial SB profile, and CSV / JSON / Python / RASCAS namelist export.
  */
 
+import { API_BASE } from '../api/coreClient';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type RascasResonantLine = 'lya' | 'mgii' | 'civ';
 export type RascasIfuInstrument = 'muse_wide' | 'muse_deep' | 'kcwi_medium' | 'kcwi_small';
 
@@ -683,6 +692,7 @@ export class RascasToolkitModal {
   private statusController: AbortController | null = null;
   private runRequestGen = 0;
   private statusRequestGen = 0;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'Escape' && this.openState) {
       consumeEscapeEvent(e);
@@ -708,7 +718,13 @@ export class RascasToolkitModal {
       return;
     }
     ensureStyles();
-    this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const activeEl = document.activeElement;
+    this.previouslyFocused =
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement
+        ? activeEl
+        : null;
     if (!this.backdrop) {
       this.buildDom();
     }
@@ -722,21 +738,22 @@ export class RascasToolkitModal {
     }
     if (this.backdrop) {
       this.backdrop.hidden = false;
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
       this.backdrop.setAttribute('aria-hidden', 'false');
+      const dialogEl = this.backdrop.querySelector<HTMLElement>('.rascas-tk-dialog') ?? this.el;
+      (this.focusTrap ??= new ModalFocusTrap(dialogEl)).activate();
     }
     this.openState = true;
     window.addEventListener('keydown', this.onKeyDown);
-    const closeBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="close"]');
-    closeBtn?.focus();
+    this._syncTablistState();
+    this._bindRovingTablists();
+    // Focus the first control, not Close: focus shows Close's tooltip over the bridge summary.
+    this.backdrop?.querySelector<HTMLElement>('#rascas-preset')?.focus();
     void this.fetchStatus();
     void this.runSimulation();
-      this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
     this.openState = false;
     this.abortPendingRequests();
     window.removeEventListener('keydown', this.onKeyDown);
@@ -744,7 +761,17 @@ export class RascasToolkitModal {
       this.backdrop.hidden = true;
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+    if (this.focusTrap) {
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
+      this.previouslyFocused = null;
+    } else if (
+      !opts?.silent &&
+      this.previouslyFocused &&
+      this.previouslyFocused.isConnected &&
+      this.previouslyFocused !== document.body &&
+      this.previouslyFocused !== document.documentElement &&
+      typeof this.previouslyFocused.focus === 'function'
+    ) {
       this.previouslyFocused.focus();
       this.previouslyFocused = null;
     }
@@ -753,7 +780,9 @@ export class RascasToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
-    this.close();
+    this.realBridge?.destroy();
+    this.realBridge = null;
+    this.close({ silent: true });
     this.backdrop?.remove();
     this.backdrop = null;
   }
@@ -786,25 +815,25 @@ export class RascasToolkitModal {
           <div class="rascas-tk-title-wrap">
             <div>${iconHtml}</div>
             <div>
-              <h2 class="rascas-tk-title" id="rascas-tk-title">RASCAS / COLT Resonant-Line MCRT &amp; Mock IFU Studio</h2>
+              <h2 class="rascas-tk-title" id="rascas-tk-title">RASCAS / COLT Resonant-Line MCRT &amp; Mock IFU</h2>
               <p class="rascas-tk-subtitle">Michel-Dansac+20 / Smith+15 CGM emission halos and mock VLT/MUSE &amp; Keck/KCWI 3D cubes</p>
             </div>
           </div>
           <div class="rascas-tk-header-actions">
-            <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Native Rust MCRT engine readiness and optional local RASCAS/COLT bridge">Rust MCRT Ready</span>
-            <button type="button" class="rascas-tk-btn" data-action="popout" data-tooltip="Open RASCAS/COLT Studio in a detached window">Pop Out</button>
-            <button type="button" class="rascas-tk-btn" data-action="close" aria-label="Close RASCAS/COLT Studio" data-tooltip="Close modal (Esc)">Close</button>
+            <span class="rascas-tk-badge" data-role="bridge-badge" data-tooltip="Built-in Rust Analytical Preview readiness and optional local RASCAS/COLT bridge">Analytical Preview</span>
+            <button type="button" class="rascas-tk-btn" data-action="popout" data-cursor="pointer" data-tooltip="Open RASCAS/COLT in a detached window">Pop Out</button>
+            <button type="button" class="rascas-tk-btn" data-action="close" data-cursor="pointer" aria-label="Close RASCAS/COLT" data-tooltip="Close modal (Esc)">Close</button>
           </div>
         </div>
         <div class="rascas-tk-body">
           <aside class="rascas-tk-controls" aria-label="RASCAS/COLT physical parameters">
             <div class="rascas-tk-field">
               <label for="rascas-preset">Astrophysical Preset</label>
-              <select id="rascas-preset" data-field="preset_id">${presetOptions}</select>
+              <select id="rascas-preset" data-field="preset_id" data-cursor="pointer">${presetOptions}</select>
             </div>
             <div class="rascas-tk-field">
               <label for="rascas-line">Resonant Transition</label>
-              <select id="rascas-line" data-field="line">
+              <select id="rascas-line" data-field="line" data-cursor="pointer">
                 <option value="lya">H I Lyα 1215.67 Å</option>
                 <option value="mgii">Mg II 2796 / 2803 Å</option>
                 <option value="civ">C IV 1548 / 1550 Å</option>
@@ -812,7 +841,7 @@ export class RascasToolkitModal {
             </div>
             <div class="rascas-tk-field">
               <label for="rascas-inst">IFU Instrument (PSF / LSF)</label>
-              <select id="rascas-inst" data-field="instrument">
+              <select id="rascas-inst" data-field="instrument" data-cursor="pointer">
                 <option value="muse_wide">VLT/MUSE WFM-AO (0.65", 115 km/s)</option>
                 <option value="muse_deep">VLT/MUSE MXDF Deep (0.55", 105 km/s)</option>
                 <option value="kcwi_medium">Keck/KCWI Medium BM (0.80", 75 km/s)</option>
@@ -824,19 +853,19 @@ export class RascasToolkitModal {
               <input id="rascas-z" type="number" step="0.05" min="0.05" max="10" data-field="redshift" value="3.15" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-nhi">log₁₀(N_HI / cm⁻²) <span data-val="log_nhi_cm2">19.60</span></label>
+              <label for="rascas-nhi">log₁₀(N<sub>HI</sub> / cm⁻²) <span data-val="log_nhi_cm2">19.60</span></label>
               <input id="rascas-nhi" type="number" step="0.1" min="16" max="22" data-field="log_nhi_cm2" value="19.6" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vexp">Radial v_exp (km/s, &gt;0 outflow) <span data-val="v_exp_kms">160</span></label>
+              <label for="rascas-vexp">Radial v<sub>exp</sub> (km/s, &gt;0 outflow) <span data-val="v_exp_kms">160</span></label>
               <input id="rascas-vexp" type="number" step="10" min="-500" max="500" data-field="v_exp_kms" value="160" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vturb">Turbulent b_turb (km/s) <span data-val="v_turb_kms">45</span></label>
+              <label for="rascas-vturb">Turbulent b<sub>turb</sub> (km/s) <span data-val="v_turb_kms">45</span></label>
               <input id="rascas-vturb" type="number" step="5" min="5" max="250" data-field="v_turb_kms" value="45" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-tdust">Dust Optical Depth τ_dust <span data-val="tau_dust">0.35</span></label>
+              <label for="rascas-tdust">Dust Optical Depth τ<sub>dust</sub> <span data-val="tau_dust">0.35</span></label>
               <input id="rascas-tdust" type="number" step="0.05" min="0" max="5" data-field="tau_dust" value="0.35" />
             </div>
             <div class="rascas-tk-field">
@@ -844,62 +873,82 @@ export class RascasToolkitModal {
               <input id="rascas-scale" type="number" step="1" min="2" max="80" data-field="halo_scale_kpc" value="18" />
             </div>
             <div class="rascas-tk-field">
-              <label for="rascas-vrot">CGM Rotation v_rot (km/s) <span data-val="v_rot_kms">95</span></label>
+              <label for="rascas-vrot">CGM Rotation v<sub>rot</sub> (km/s) <span data-val="v_rot_kms">95</span></label>
               <input id="rascas-vrot" type="number" step="10" min="0" max="350" data-field="v_rot_kms" value="95" />
             </div>
-            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
+            <div class="rascas-tk-field">
+              <label for="rascas-temp">Gas Temp T (K) <span data-val="temperature_k">15000</span></label>
+              <input id="rascas-temp" type="number" step="1000" min="3000" max="300000" data-field="temperature_k" value="15000" />
+            </div>
+            <div class="rascas-tk-field">
+              <label for="rascas-inc">Inclination (deg) <span data-val="inclination_deg">55</span></label>
+              <input id="rascas-inc" type="number" step="5" min="0" max="90" data-field="inclination_deg" value="55" />
+            </div>
+            <div class="rascas-tk-field">
+              <label for="rascas-fov">IFU FOV (arcsec) <span data-val="fov_arcsec">10</span></label>
+              <input id="rascas-fov" type="number" step="1" min="2" max="24" data-field="fov_arcsec" value="10" />
+            </div>
+            <div class="rascas-tk-field">
+              <label for="rascas-vhalf">Vel Half-Window (km/s) <span data-val="v_half_window_kms">900</span></label>
+              <input id="rascas-vhalf" type="number" step="50" min="200" max="1800" data-field="v_half_window_kms" value="900" />
+            </div>
+            <div class="rascas-tk-field">
+              <label for="rascas-nphot">Photon Packets <span data-val="n_photons">4000</span></label>
+              <input id="rascas-nphot" type="number" step="200" min="200" max="50000" data-field="n_photons" value="4000" />
+            </div>
+            <button type="button" class="rascas-tk-btn rascas-tk-btn-primary" data-action="run" data-cursor="pointer" data-tooltip="Synthesize 3D mock IFU cube and resonant-line MCRT diagnostics">Run MCRT Synthesis</button>
           </aside>
           <section class="rascas-tk-main">
             <div class="rascas-tk-error" data-role="error" role="alert" hidden></div>
             <div class="rascas-tk-kpis" data-role="kpis"></div>
             <div class="rascas-tk-tabs" role="tablist" aria-label="RASCAS/COLT views">
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="true" data-tab="maps">2D IFU Maps</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="spectrum">Integrated Spectrum</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="radial">Radial SB Profile</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="export">Export &amp; Code</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-maps" aria-controls="rascas-panel-maps" aria-selected="true" tabindex="0" data-tab="maps" data-cursor="pointer">2D IFU Maps</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-spectrum" aria-controls="rascas-panel-spectrum" aria-selected="false" tabindex="-1" data-tab="spectrum" data-cursor="pointer">Integrated Spectrum</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-radial" aria-controls="rascas-panel-radial" aria-selected="false" tabindex="-1" data-tab="radial" data-cursor="pointer">Radial SB Profile</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-export" aria-controls="rascas-panel-export" aria-selected="false" tabindex="-1" data-tab="export" data-cursor="pointer">Export &amp; Code</button>
             </div>
-            <div data-tabpanel="maps">
+            <div role="tabpanel" id="rascas-panel-maps" aria-labelledby="rascas-tab-maps" tabindex="0" data-tabpanel="maps">
               <div class="rascas-tk-canvas-grid">
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Narrowband Surface Brightness</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="sb"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="sb" data-cursor="crosshair" aria-label="Narrowband Surface Brightness plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-1 Velocity (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m1"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m1" data-cursor="crosshair" aria-label="Rascas m1 plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-2 Dispersion (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m2"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m2" data-cursor="crosshair" aria-label="Rascas m2 plot"></canvas>
                 </div>
               </div>
             </div>
-            <div data-tabpanel="spectrum" hidden>
+            <div role="tabpanel" id="rascas-panel-spectrum" aria-labelledby="rascas-tab-spectrum" tabindex="0" data-tabpanel="spectrum" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Spatially Integrated Resonant-Line Profile (Observed LSF vs Intrinsic MCRT)</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="spectrum" data-cursor="crosshair" aria-label="Rascas spectrum plot"></canvas>
               </div>
             </div>
-            <div data-tabpanel="radial" hidden>
+            <div role="tabpanel" id="rascas-panel-radial" aria-labelledby="rascas-tab-radial" tabindex="0" data-tabpanel="radial" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Azimuthally Averaged Radial Surface Brightness Profile</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="radial"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="radial" data-cursor="crosshair" aria-label="Azimuthally Averaged Radial Surface Brightness Profile plot"></canvas>
               </div>
             </div>
-            <div data-tabpanel="export" hidden>
+            <div role="tabpanel" id="rascas-panel-export" aria-labelledby="rascas-tab-export" tabindex="0" data-tabpanel="export" hidden>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-                <button type="button" class="rascas-tk-btn" data-export="csv" data-tooltip="Download integrated spectrum and radial profile as CSV">Download CSV</button>
-                <button type="button" class="rascas-tk-btn" data-export="json" data-tooltip="Download full 2D maps, spectrum, and diagnostics JSON">Download JSON</button>
-                <button type="button" class="rascas-tk-btn" data-export="python" data-tooltip="Download reproducible Python RASCAS/COLT script">Download Python</button>
-                <button type="button" class="rascas-tk-btn" data-export="cfg" data-tooltip="Download RASCAS params_RASCAS.cfg namelist">Download RASCAS .cfg</button>
+                <button type="button" class="rascas-tk-btn" data-export="csv" data-cursor="pointer" data-tooltip="Download integrated spectrum and radial profile as CSV">Download CSV</button>
+                <button type="button" class="rascas-tk-btn" data-export="json" data-cursor="pointer" data-tooltip="Download full 2D maps, spectrum, and diagnostics JSON">Download JSON</button>
+                <button type="button" class="rascas-tk-btn" data-export="python" data-cursor="pointer" data-tooltip="Download reproducible Python RASCAS/COLT script">Download Python</button>
+                <button type="button" class="rascas-tk-btn" data-export="cfg" data-cursor="pointer" data-tooltip="Download RASCAS params_RASCAS.cfg namelist">Download RASCAS .cfg</button>
               </div>
               <div class="rascas-tk-panel" style="margin-bottom:10px;">
                 <div class="rascas-tk-panel-title">Reproducible Python Script (run_rascas_colt.py)</div>
-                <pre class="rascas-tk-code" data-code="python"></pre>
+                <pre class="rascas-tk-code" tabindex="0" data-code="python"></pre>
               </div>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Canonical RASCAS Namelist (params_RASCAS.cfg)</div>
-                <pre class="rascas-tk-code" data-code="cfg"></pre>
+                <pre class="rascas-tk-code" tabindex="0" data-code="cfg"></pre>
               </div>
             </div>
           </section>
@@ -925,14 +974,24 @@ export class RascasToolkitModal {
       }
     });
 
-    const bindField = (field: keyof RascasToolkitRequest, isNumeric: boolean) => {
+    const bindField = (field: keyof RascasToolkitRequest, isNumeric: boolean, isInt = false) => {
       const el = backdrop.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-field="${field}"]`);
       el?.addEventListener('change', () => {
         if (isNumeric) {
-          const val = Number(el.value);
-          if (Number.isFinite(val)) {
-            (this.req as unknown as Record<string, unknown>)[field] = val;
+          const raw = el.value.trim();
+          if (raw === '') {
+            this.syncControlsFromRequest();
+            return;
           }
+          const parsed = Number(raw);
+          const inputEl = el as HTMLInputElement;
+          const min = inputEl.min !== '' ? Number(inputEl.min) : -Infinity;
+          const max = inputEl.max !== '' ? Number(inputEl.max) : Infinity;
+          if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+            this.syncControlsFromRequest();
+            return;
+          }
+          (this.req as unknown as Record<string, unknown>)[field] = isInt ? Math.round(parsed) : parsed;
         } else {
           (this.req as unknown as Record<string, unknown>)[field] = el.value;
         }
@@ -950,6 +1009,11 @@ export class RascasToolkitModal {
     bindField('tau_dust', true);
     bindField('halo_scale_kpc', true);
     bindField('v_rot_kms', true);
+    bindField('temperature_k', true);
+    bindField('inclination_deg', true);
+    bindField('fov_arcsec', true);
+    bindField('v_half_window_kms', true);
+    bindField('n_photons', true, true);
 
     backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -967,7 +1031,87 @@ export class RascasToolkitModal {
 
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
+    const dialogEl = backdrop.querySelector<HTMLElement>('.rascas-tk-dialog');
+    const bodyEl = backdrop.querySelector<HTMLElement>('.rascas-tk-body');
+    if (dialogEl && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'rascas',
+        toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+        upstreamLabel: 'RASCAS / COLT',
+        envGroup: null,
+        externalInstallHint: 'External binaries: RASCAS (Fortran/MPI) or COLT (C++/MPI)',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.req.redshift = Math.max(0.05, Math.min(10, dp.redshift));
+            changed = true;
+          }
+          if (typeof dp.tau_dust === 'number' && Number.isFinite(dp.tau_dust)) {
+            this.req.tau_dust = Math.max(0, Math.min(5, dp.tau_dust));
+            changed = true;
+          }
+          if (typeof dp.v_exp_kms === 'number' && Number.isFinite(dp.v_exp_kms)) {
+            this.req.v_exp_kms = Math.max(-500, Math.min(500, dp.v_exp_kms));
+            changed = true;
+          }
+          if (typeof dp.log_nhi_cm2 === 'number' && Number.isFinite(dp.log_nhi_cm2)) {
+            this.req.log_nhi_cm2 = Math.max(16, Math.min(22, dp.log_nhi_cm2));
+            changed = true;
+          }
+          if (typeof dp.v_turb_kms === 'number' && Number.isFinite(dp.v_turb_kms)) {
+            this.req.v_turb_kms = Math.max(5, Math.min(250, dp.v_turb_kms));
+            changed = true;
+          }
+          if (typeof dp.temperature_k === 'number' && Number.isFinite(dp.temperature_k)) {
+            this.req.temperature_k = Math.max(3000, Math.min(300000, dp.temperature_k));
+            changed = true;
+          }
+          if (typeof dp.inclination_deg === 'number' && Number.isFinite(dp.inclination_deg)) {
+            this.req.inclination_deg = Math.max(0, Math.min(90, dp.inclination_deg));
+            changed = true;
+          }
+          if (typeof dp.n_photons === 'number' && Number.isFinite(dp.n_photons)) {
+            this.req.n_photons = Math.round(Math.max(200, Math.min(50000, dp.n_photons)));
+            changed = true;
+          }
+          this.renderCodeExports();
+          if (changed) {
+            this.syncControlsFromRequest();
+            void this.runSimulation();
+          }
+        },
+        onUploadCleared: () => {
+          this.renderCodeExports();
+        },
+        onEnvReady: () => {
+          void this.fetchStatus();
+        },
+        onExportHandoff: () => {
+          if (!this.result) return null;
+          return {
+            toolkit: 'rascas',
+            toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: null,
+            params: { ...this.req },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_rascas_colt.py',
+            scriptContent: augmentScriptWithUpload(
+              this.result.run_rascas_colt_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.result.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.options.onNotify?.(title, subtitle),
+      });
+      dialogEl.insertBefore(this.realBridge.element, bodyEl);
+    }
     this.syncControlsFromRequest();
+    this.renderColdSkeletons();
   }
 
   private syncControlsFromRequest(): void {
@@ -988,18 +1132,51 @@ export class RascasToolkitModal {
     setVal('tau_dust', this.req.tau_dust);
     setVal('halo_scale_kpc', this.req.halo_scale_kpc);
     setVal('v_rot_kms', this.req.v_rot_kms);
+    setVal('temperature_k', this.req.temperature_k);
+    setVal('inclination_deg', this.req.inclination_deg);
+    setVal('fov_arcsec', this.req.fov_arcsec);
+    setVal('v_half_window_kms', this.req.v_half_window_kms);
+    setVal('n_photons', this.req.n_photons);
+  }
+
+  private _syncTablistState(): void {
+    if (!this.backdrop) return;
+    const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    if (tabs.length) {
+      syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
+    }
   }
 
   private setTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    this._syncTablistState();
     this.backdrop.querySelectorAll<HTMLElement>('[data-tabpanel]').forEach((panel) => {
       panel.hidden = panel.dataset.tabpanel !== tab;
     });
     this.renderVisuals();
+  }
+
+  private updateProvenanceBadge(): void {
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
+    if (!badge) return;
+    const st = this.bridgeStatus;
+    const anyUpstream = Boolean(
+      st && (st.rascas_binary_available || st.colt_binary_available || st.mpdaf_version),
+    );
+    const upstreamExecuted = Boolean(this.result?.engine_used?.startsWith('upstream'));
+    const prov = resolveHonestEngineProvenance({
+      upstreamLabel: 'RASCAS / COLT',
+      upstreamExecuted,
+      upstreamDetected: anyUpstream,
+      envGroup: null,
+    });
+    badge.textContent = prov.badgeText;
+    badge.dataset.tooltip = prov.tooltip;
+    this.realBridge?.setProvenance({
+      upstreamExecuted,
+      upstreamDetected: anyUpstream,
+    });
   }
 
   private async fetchStatus(): Promise<void> {
@@ -1008,17 +1185,11 @@ export class RascasToolkitModal {
     const ctrl = new AbortController();
     this.statusController = ctrl;
     try {
-      const resp = await fetch('/api/toolkits/rascas/status', { signal: ctrl.signal });
+      const resp = await fetch(`${API_BASE}/api/toolkits/rascas/status`, { signal: ctrl.signal });
       if (!resp.ok || gen !== this.statusRequestGen) return;
       this.bridgeStatus = (await resp.json()) as RascasBridgeStatus;
-      const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
-      if (badge && this.bridgeStatus) {
-        badge.textContent = this.bridgeStatus.rascas_binary_available
-          ? 'Rust + Native RASCAS'
-          : this.bridgeStatus.python_bridge_available
-            ? 'Rust + Python Bridge'
-            : 'Rust MCRT Ready';
-      }
+      this.updateProvenanceBadge();
+      void this.realBridge?.refreshEnvStatus();
     } catch {
       // Ignore abort / network errors on passive status probe
     }
@@ -1030,8 +1201,9 @@ export class RascasToolkitModal {
     const ctrl = new AbortController();
     this.runController = ctrl;
     this.setError(null);
+    this.renderColdSkeletons();
     try {
-      const resp = await fetch('/api/toolkits/rascas/run', {
+      const resp = await fetch(`${API_BASE}/api/toolkits/rascas/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
@@ -1040,17 +1212,64 @@ export class RascasToolkitModal {
       if (gen !== this.runRequestGen) return;
       if (!resp.ok) {
         const errPayload = (await resp.json().catch(() => ({}))) as { error?: string };
+        if (gen !== this.runRequestGen) return; // a newer run owns the placeholders
+        this.clearColdSkeletons();
         this.setError(errPayload.error ?? `Request failed with HTTP ${resp.status}`);
         return;
       }
-      this.result = (await resp.json()) as RascasToolkitResult;
+      const parsed = (await resp.json()) as RascasToolkitResult;
+      if (gen !== this.runRequestGen) return;
+      this.result = parsed;
+      this.updateProvenanceBadge();
       this.renderKpis();
       this.renderCodeExports();
       this.renderVisuals();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || gen !== this.runRequestGen) return;
+      this.clearColdSkeletons();
       this.setError(err instanceof Error ? err.message : 'Failed to run RASCAS/COLT synthesis');
+    } finally {
+      if (this.runController === ctrl) {
+        this.runController = null;
+      }
     }
+  }
+
+  private renderColdSkeletons(): void {
+    if (!this.backdrop || this.result) return;
+    const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-role="kpis"]');
+    if (kpisEl) {
+      kpisEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+        label: 'Loading RASCAS/COLT resonant-line MCRT telemetry',
+        cards: [{ titleWidth: 44, lineWidths: [78, 56], compact: true }],
+      })}</div>`;
+    }
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-code="python"]');
+    if (pyEl) {
+      pyEl.innerHTML = renderSkeletonLines({
+        label: 'Generating run_rascas_colt.py script',
+        widths: [56, 86, 74, 62],
+        includeTitle: true,
+      });
+    }
+    const cfgEl = this.backdrop.querySelector<HTMLElement>('[data-code="cfg"]');
+    if (cfgEl) {
+      cfgEl.innerHTML = renderSkeletonLines({
+        label: 'Generating params_RASCAS.cfg namelist',
+        widths: [52, 82, 68, 58],
+        includeTitle: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    if (!this.backdrop || this.result) return;
+    const kpisEl = this.backdrop.querySelector<HTMLElement>('[data-role="kpis"]');
+    if (kpisEl) kpisEl.innerHTML = '';
+    const pyEl = this.backdrop.querySelector<HTMLElement>('[data-code="python"]');
+    if (pyEl) pyEl.textContent = '';
+    const cfgEl = this.backdrop.querySelector<HTMLElement>('[data-code="cfg"]');
+    if (cfgEl) cfgEl.textContent = '';
   }
 
   private setError(msg: string | null): void {
@@ -1092,7 +1311,13 @@ export class RascasToolkitModal {
   private renderCodeExports(): void {
     if (!this.backdrop || !this.result) return;
     const pyEl = this.backdrop.querySelector<HTMLElement>('[data-code="python"]');
-    if (pyEl) pyEl.textContent = this.result.run_rascas_colt_py;
+    if (pyEl) {
+      pyEl.textContent = augmentScriptWithUpload(
+        this.result.run_rascas_colt_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
     const cfgEl = this.backdrop.querySelector<HTMLElement>('[data-code="cfg"]');
     if (cfgEl) cfgEl.textContent = this.result.rascas_params_cfg;
   }
@@ -1141,18 +1366,26 @@ export class RascasToolkitModal {
     }
     const vAbs = Math.max(Math.abs(vmin), Math.abs(vmax), 1e-6);
 
-    const padL = 12;
+    const padL = 28;
     const padT = 10;
-    const padB = 26;
-    const size = Math.min(w - padL * 2, h - padT - padB);
-    const ox = Math.round((w - size) / 2);
+    const padB = 34;
+    const size = Math.min(w - padL - 12, h - padT - padB);
+    const ox = Math.max(padL, Math.round((w - size) / 2));
     const oy = padT;
     const cellW = size / nx;
     const cellH = size / ny;
+    const sbMap = this.result?.narrowband_sb_map;
+    const sbFloor = (this.result?.diagnostics.peak_sb_1e18 ?? 0) * 0.025;
 
     for (let y = 0; y < ny; y++) {
       for (let x = 0; x < nx; x++) {
-        const val = grid[ny - 1 - y][x];
+        const srcY = ny - 1 - y;
+        const val = grid[srcY][x];
+        if (cmap === 'diverging' && val === 0 && sbMap && sbMap[srcY]?.[x] <= sbFloor) {
+          ctx.fillStyle = light ? '#e2e8f0' : '#111827';
+          ctx.fillRect(ox + x * cellW, oy + y * cellH, Math.ceil(cellW), Math.ceil(cellH));
+          continue;
+        }
         let rgb: [number, number, number];
         if (cmap === 'diverging') {
           rgb = sampleDivergingBlueRed(val / vAbs);
@@ -1171,13 +1404,21 @@ export class RascasToolkitModal {
     ctx.strokeStyle = light ? 'rgba(15,23,42,0.28)' : 'rgba(148,163,184,0.32)';
     ctx.strokeRect(ox, oy, size, size);
 
+    // FOV spatial axis ticks (-fov/2, 0, +fov/2 arcsec)
+    const halfFov = (this.result?.cube_summary.fov_arcsec ?? this.req.fov_arcsec) * 0.5;
+    ctx.fillStyle = light ? '#475569' : '#94a3b8';
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.fillText(`\u2212${fmtFinite(halfFov, 1)}"`, ox, oy + size + 11);
+    ctx.fillText('0"', ox + size / 2 - 4, oy + size + 11);
+    ctx.fillText(`+${fmtFinite(halfFov, 1)}"`, ox + size - 24, oy + size + 11);
+
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
     ctx.font = `11px ${UI_SANS}`;
     const rangeTxt =
       cmap === 'diverging'
         ? `Range: \u2212${fmtFinite(vAbs, 0)} to +${fmtFinite(vAbs, 0)} ${unitLabel}`
         : `Peak: ${fmtFinite(vmax, 2)} ${unitLabel}`;
-    ctx.fillText(rangeTxt, ox, oy + size + 16);
+    ctx.fillText(rangeTxt, ox, oy + size + 25);
   }
 
   private drawSpectrumCanvas(): void {
@@ -1248,14 +1489,39 @@ export class RascasToolkitModal {
     });
     ctx.stroke();
 
-    // Axis labels
+    // Axis labels & Y numeric ticks
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Rest-Frame Velocity (km/s)', pad.l + pw / 2 - 70, h - 10);
-    ctx.fillText('Flux (10⁻¹⁸)', 6, pad.t + 12);
+    ctx.fillText('Flux (10⁻¹⁸)', 6, pad.t - 6);
+    ctx.fillText(`${fmtFinite(fMax, 2)}`, 6, pad.t + 10);
+    ctx.fillText(`${fmtFinite(0.5 * fMax, 2)}`, 6, pad.t + ph / 2 + 4);
+    ctx.fillText('0', 22, pad.t + ph);
     ctx.fillText(`${fmtFinite(vMin, 0)}`, pad.l, pad.t + ph + 14);
     ctx.fillText('0', toX(0) - 3, pad.t + ph + 14);
     ctx.fillText(`${fmtFinite(vMax, 0)}`, pad.l + pw - 26, pad.t + ph + 14);
+
+    // Legend (Observed PSF+LSF vs Intrinsic MCRT)
+    const legX = pad.l + pw - 160;
+    const legY = pad.t + 12;
+    ctx.strokeStyle = light ? '#0369a1' : '#38bdf8';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(legX, legY);
+    ctx.lineTo(legX + 18, legY);
+    ctx.stroke();
+    ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
+    ctx.fillText('Observed (PSF+LSF)', legX + 24, legY + 4);
+
+    ctx.strokeStyle = light ? '#d97706' : '#fbbf24';
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    ctx.moveTo(legX, legY + 16);
+    ctx.lineTo(legX + 18, legY + 16);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillText('Intrinsic MCRT', legX + 24, legY + 20);
   }
 
   private drawRadialCanvas(): void {
@@ -1277,7 +1543,7 @@ export class RascasToolkitModal {
     const ph = h - pad.t - pad.b;
 
     const rMax = Math.max(...bins.map((b) => b.r_kpc), 1);
-    const sbMax = Math.max(...bins.map((b) => b.sb_1e18), 1e-4) * 1.15;
+    const sbMax = Math.max(...bins.map((b) => b.sb_1e18 + Math.max(0, b.sb_err_1e18 || 0)), 1e-4) * 1.15;
 
     const toX = (r: number) => pad.l + (r / rMax) * pw;
     const toY = (sb: number) => pad.t + ph - (Math.max(0, sb) / sbMax) * ph;
@@ -1296,10 +1562,25 @@ export class RascasToolkitModal {
     });
     ctx.stroke();
 
+    // 1-sigma SB error bars and data points
+    ctx.strokeStyle = light ? 'rgba(15,118,110,0.65)' : 'rgba(94,234,212,0.7)';
+    ctx.lineWidth = 1.2;
     ctx.fillStyle = light ? '#0f766e' : '#5eead4';
     for (const b of bins) {
       const x = toX(b.r_kpc);
       const y = toY(b.sb_1e18);
+      if (Number.isFinite(b.sb_err_1e18) && b.sb_err_1e18 > 0) {
+        const yHi = toY(b.sb_1e18 + b.sb_err_1e18);
+        const yLo = toY(Math.max(0, b.sb_1e18 - b.sb_err_1e18));
+        ctx.beginPath();
+        ctx.moveTo(x, yHi);
+        ctx.lineTo(x, yLo);
+        ctx.moveTo(x - 3, yHi);
+        ctx.lineTo(x + 3, yHi);
+        ctx.moveTo(x - 3, yLo);
+        ctx.lineTo(x + 3, yLo);
+        ctx.stroke();
+      }
       ctx.beginPath();
       ctx.arc(x, y, 3.5, 0, Math.PI * 2);
       ctx.fill();
@@ -1320,7 +1601,15 @@ export class RascasToolkitModal {
     ctx.fillStyle = light ? '#1e293b' : '#cbd5e1';
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillText('Projected Radius (kpc)', pad.l + pw / 2 - 55, h - 10);
-    ctx.fillText('SB (10⁻¹⁸)', 6, pad.t + 12);
+    ctx.fillText('SB (10⁻¹⁸)', 6, pad.t - 6);
+    // Y-axis numeric ticks
+    ctx.fillText(`${fmtFinite(sbMax, 2)}`, 6, pad.t + 10);
+    ctx.fillText(`${fmtFinite(0.5 * sbMax, 2)}`, 6, pad.t + ph / 2 + 4);
+    ctx.fillText('0', 22, pad.t + ph);
+    // X-axis numeric ticks
+    ctx.fillText('0', pad.l, pad.t + ph + 14);
+    ctx.fillText(`${fmtFinite(0.5 * rMax, 1)}`, pad.l + pw / 2 - 12, pad.t + ph + 14);
+    ctx.fillText(`${fmtFinite(rMax, 1)}`, pad.l + pw - 24, pad.t + ph + 14);
     ctx.fillText(`R₅₀ = ${fmtFinite(r50, 1)} kpc`, pad.l + 8, pad.t + 14);
   }
 
@@ -1335,7 +1624,11 @@ export class RascasToolkitModal {
       filename = `rascas_${this.result.preset_id}.json`;
       mime = 'application/json;charset=utf-8';
     } else if (kind === 'python') {
-      content = this.result.run_rascas_colt_py;
+      content = augmentScriptWithUpload(
+        this.result.run_rascas_colt_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
       filename = 'run_rascas_colt.py';
     } else if (kind === 'cfg') {
       content = this.result.rascas_params_cfg;

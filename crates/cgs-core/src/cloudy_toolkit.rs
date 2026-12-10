@@ -18,13 +18,32 @@ use crate::ionization::{
     ion_fraction_cloudy_with_model, IonId, IonizationModel, NH_MAX, NH_MIN, T_MAX, T_MIN, Z_MAX,
     Z_MIN,
 };
+use crate::subprocess_probe::{
+    path_free_binary_label, probe_external_binary, read_confined_text_file,
+    run_bounded_command_timeout, sanitized_stderr_snippet, BoundedProbeError, IsolatedTempDir,
+    DEFAULT_CONFINED_OUTPUT_MAX_BYTES, DEFAULT_PROBE_MAX_STDERR_BYTES,
+    DEFAULT_PROBE_MAX_STDOUT_BYTES,
+};
 use crate::volume::cooling_lambda_cgs;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::time::Instant;
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Default wall-clock timeout for local CLOUDY binary execution.
+pub const CLOUDY_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
 const LN_10: f64 = std::f64::consts::LN_10;
+const INV_0P7: f64 = 1.0 / 0.7;
+const INV_0P55: f64 = 1.0 / 0.55;
+const INV_0P45: f64 = 1.0 / 0.45;
+
+const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+type BridgeCacheKey = (Option<OsString>, Option<OsString>);
+type BridgeCacheEntry = (BridgeCacheKey, Instant, CloudyExternalBridgeStatus);
+static CLOUDY_BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is `NaN` or infinite.
 use crate::math_util::finite_clamp;
@@ -79,8 +98,10 @@ pub const CLOUDY_BIBTEX: &str = r#"@ARTICLE{Chatzikos2023RMxAA..59..327C,
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloudySedKind {
-    /// Haardt & Madau (2012) extragalactic UV/X-ray background.
+    /// Faucher-Giguere et al. (2009, Dec 2011 update) extragalactic UV/X-ray background.
     #[default]
+    Fg11,
+    /// Haardt & Madau (2012) extragalactic UV/X-ray background (`.in` deck uses `table HM12`).
     Hm12,
     /// Faucher-Giguere (2020) extragalactic UV/X-ray background.
     Fg20,
@@ -95,6 +116,7 @@ pub enum CloudySedKind {
 impl CloudySedKind {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Fg11 => "FG11 UVB (Faucher-Giguere et al. 2009 / Dec 2011)",
             Self::Hm12 => "HM12 UVB (Haardt & Madau 2012)",
             Self::Fg20 => "FG20 UVB (Faucher-Giguere 2020)",
             Self::AgnPowerLaw => "AGN Power-Law Continuum",
@@ -105,6 +127,7 @@ impl CloudySedKind {
 
     pub const fn short_id(self) -> &'static str {
         match self {
+            Self::Fg11 => "fg11",
             Self::Hm12 => "hm12",
             Self::Fg20 => "fg20",
             Self::AgnPowerLaw => "agn_power_law",
@@ -150,13 +173,17 @@ pub struct CloudyToolkitRequest {
     pub constant_temperature_log: Option<f64>,
     /// Number of temperature grid points across log10(T / K) in [3.5, 8.5].
     pub t_grid_points: usize,
+    /// When true, attempt bounded local execution of an installed `cloudy`/`cloudy.exe` binary
+    /// on the generated `halosight_cloudy.in` deck instead of returning only the Analytical Preview.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for CloudyToolkitRequest {
     fn default() -> Self {
         Self {
             title: "HaloSight CGM Photoionization Model".to_string(),
-            sed: CloudySedKind::Hm12,
+            sed: CloudySedKind::Fg11,
             redshift: 0.2,
             log_nh: -3.0,
             log_z_sun: -0.5,
@@ -171,6 +198,7 @@ impl Default for CloudyToolkitRequest {
             agn_alpha_ox: -1.4,
             constant_temperature_log: None,
             t_grid_points: 61,
+            prefer_upstream: false,
         }
     }
 }
@@ -227,45 +255,58 @@ pub struct CloudyExternalBridgeStatus {
     pub engine_mode: String,
     /// Canonical installation reference for full local CLOUDY c23.01 runs.
     pub install_hint: String,
+    /// True ONLY when this response incorporated results computed by a local CLOUDY binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Detected local CLOUDY version string when available.
+    #[serde(default)]
+    pub upstream_version: Option<String>,
+    /// Optional provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
 }
 
-/// Safely detect a local CLOUDY executable from `CLOUDY_EXE` or `PATH` without spawning processes.
+/// Safely detect a local CLOUDY executable from `CLOUDY_EXE` or `PATH` without spawning processes
+/// (cached for 60 s per `(CLOUDY_EXE, PATH)` to avoid repeated `$PATH` filesystem scans while
+/// immediately reflecting environment changes).
 pub fn detect_local_cloudy_bridge() -> CloudyExternalBridgeStatus {
-    let mut found: Option<PathBuf> = None;
-
-    if let Some(env_exe) = std::env::var_os("CLOUDY_EXE") {
-        let p = PathBuf::from(env_exe);
-        if p.is_file() {
-            found = Some(p);
-        }
-    }
-
-    if found.is_none() {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            'outer: for dir in std::env::split_paths(&path_var) {
-                for name in ["cloudy", "cloudy.exe"] {
-                    let cand = dir.join(name);
-                    if cand.is_file() {
-                        found = Some(cand);
-                        break 'outer;
-                    }
-                }
+    let key: BridgeCacheKey = (std::env::var_os("CLOUDY_EXE"), std::env::var_os("PATH"));
+    let lock = CLOUDY_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((cached_key, ts, cached)) = guard.as_ref() {
+            if *cached_key == key && ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
             }
         }
     }
+    let status = detect_local_cloudy_bridge_uncached();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((key, Instant::now(), status.clone()));
+    }
+    status
+}
+
+fn detect_local_cloudy_bridge_uncached() -> CloudyExternalBridgeStatus {
+    let found = probe_external_binary(Some("CLOUDY_EXE"), &["cloudy", "cloudy.exe"]);
 
     match found {
         Some(path) => CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some(path.to_string_lossy().into_owned()),
-            engine_mode: "Native Rust + Local CLOUDY Bridge".to_string(),
-            install_hint: "Local CLOUDY binary detected; export halosight_cloudy.in + run_cloudy.sh for full 1D radiative transfer.".to_string(),
+            engine_mode: "Analytical Preview (CLOUDY detected)".to_string(),
+            install_hint: "Local CLOUDY binary detected; run local CLOUDY or export halosight_cloudy.in + run_cloudy.sh for full 1D radiative transfer.".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         },
         None => CloudyExternalBridgeStatus {
             available: false,
             binary_path: None,
-            engine_mode: "Native Rust Engine".to_string(),
-            install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+            engine_mode: "Analytical Preview".to_string(),
+            install_hint: "Install CLOUDY c23.01 (mamba install -c conda-forge cloudy or https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local runs.".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         },
     }
 }
@@ -311,16 +352,16 @@ pub struct CloudyToolkitResponse {
     pub elapsed_ms: f64,
 }
 
-/// Approximate extragalactic UVB ionizing photon number density log10(n_gamma / cm^-3)
-/// as a function of redshift z (Haardt & Madau 2012 / Faucher-Giguere 2020 parameterization).
+/// Extragalactic UVB ionizing photon number density log10(n_gamma / cm^-3)
+/// = log10(Phi_H / c) derived from the exact integrated UVB photon fluxes in
+/// [`crate::bayesian_absorber::log10_uvb_phi_h`] (`FG11` for `c17-fg11`, `FG20` for `c23-fg20`).
 fn uvb_log10_n_gamma(redshift: f64, sed: CloudySedKind) -> f64 {
     let z = finite_clamp(redshift, 0.0, 6.0, 0.2);
-    // Peaks near z ~ 2.0 (cosmic noon) at ~10^-4.3 cm^-3, ~10^-5.5 cm^-3 at z = 0.
-    let z_shape = -5.50 + 1.25 * (-(z - 2.0).powi(2) / 3.2).exp() + 0.15 * (1.0 + z).ln();
-    match sed {
-        CloudySedKind::Fg20 => z_shape - 0.12,
-        _ => z_shape,
-    }
+    let model = match sed {
+        CloudySedKind::Fg20 => IonizationModel::Cloudy23Fg20,
+        _ => IonizationModel::Cloudy17Fg11,
+    };
+    crate::bayesian_absorber::log10_ionization_param(0.0, z, model)
 }
 
 /// Sanitize a request title for safe inclusion inside a CLOUDY `title "..."` card.
@@ -344,10 +385,10 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
         CloudyPreset {
             id: "cgm_cool_cloud".to_string(),
             name: "Cool CGM Absorber".to_string(),
-            regime: "Photoionized CGM (z = 0.2, HM12)".to_string(),
+            regime: "Photoionized CGM (z = 0.2, FG11)".to_string(),
             params: CloudyToolkitRequest {
-                title: "HaloSight Cool CGM Absorber (HM12 z=0.2)".to_string(),
-                sed: CloudySedKind::Hm12,
+                title: "HaloSight Cool CGM Absorber (FG11 z=0.2)".to_string(),
+                sed: CloudySedKind::Fg11,
                 redshift: 0.2,
                 log_nh: -3.0,
                 log_z_sun: -0.5,
@@ -362,6 +403,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -385,6 +427,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -408,6 +451,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -431,6 +475,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -454,16 +499,53 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
     ]
 }
 
 /// Write inline CLOUDY `interpolate` + `continue` continuum cards for the
+/// Faucher-Giguere et al. (2009, ApJ 703, 1416; Dec 2011 update) extragalactic UV/X-ray
+/// background at redshift `z` directly into `out`.
+fn write_fg11_interpolate_cards(out: &mut String, z: f64) {
+    let z_c = finite_clamp(z, 0.0, 6.0, 0.2);
+    let z4 = z_c.min(4.0);
+    let f_101 = -(0.06 + 0.09 * z4);
+    let f_200 = -(0.52 + 0.15 * z4);
+    let f_395 = -(1.02 + 0.23 * z4);
+    let he2_drop = 0.40 + 0.35 * z_c.clamp(0.0, 4.5);
+    let f_405 = f_395 - he2_drop;
+    let f_10 = f_405 - 0.68;
+    let f_30 = f_405 - 1.35;
+    let f_100 = f_405 - 1.95;
+    let f_735 = f_405 - 2.70;
+    let f_7350 = f_405 - 4.00;
+
+    let _ = writeln!(
+        out,
+        "# FG11 extragalactic UVB continuum at z = {z_c:.3} (Faucher-Giguere et al. 2009, ApJ 703, 1416; Dec 2011 update)"
+    );
+    let _ = writeln!(
+        out,
+        "# Inline SED table (Ryd, log10 f_nu); or substitute: table SED \"fg_uvb_dec11_z_{z_c:.2}.dat\""
+    );
+    out.push_str("interpolate (0.0001 -5.00) (0.10 0.40) (0.75 0.15) (0.99 0.05)\n");
+    let _ = writeln!(
+        out,
+        "continue (1.01 {f_101:.2}) (2.00 {f_200:.2}) (3.95 {f_395:.2}) (4.05 {f_405:.2})"
+    );
+    let _ = writeln!(
+        out,
+        "continue (10.0 {f_10:.2}) (30.0 {f_30:.2}) (100.0 {f_100:.2}) (735.0 {f_735:.2}) (7350.0 {f_7350:.2})"
+    );
+}
+
+/// Write inline CLOUDY `interpolate` + `continue` continuum cards for the
 /// Faucher-Giguere (2020, MNRAS 493, 1614) extragalactic UV/X-ray background at redshift `z`
 /// directly into `out` without intermediate `String` allocations.
 fn write_fg20_interpolate_cards(out: &mut String, z: f64) {
-    let z_c = z.clamp(0.0, 6.0);
+    let z_c = finite_clamp(z, 0.0, 6.0, 0.2);
     let z4 = z_c.min(4.0);
     // H I Lyman-limit (1 Ryd) and He II (4 Ryd) breaks deepen with redshift as IGM opacity increases.
     let f_101 = -(0.05 + 0.08 * z4);
@@ -516,6 +598,10 @@ pub fn generate_cloudy_in_deck(req: &CloudyToolkitRequest, log_u_effective: f64)
 
     // Incident continuum / SED
     match req.sed {
+        CloudySedKind::Fg11 => {
+            write_fg11_interpolate_cards(&mut out, z);
+            let _ = writeln!(out, "ionization parameter {log_u_eff:.2}");
+        }
         CloudySedKind::Hm12 => {
             if let Some(u) = req.log_u {
                 let baseline_u = uvb_log10_n_gamma(z, CloudySedKind::Hm12) - log_nh;
@@ -627,7 +713,6 @@ struct CloudyEvalContext {
     n_h: f64,
     stop_nh: f64,
     cosmic_rays: bool,
-    grains: bool,
     include_cmb: bool,
     log_nh_eff: f64,
     nh_cie: f64,
@@ -643,6 +728,7 @@ struct CloudyEvalContext {
     gamma_pi_prefactor: f64,
     gamma_cr: f64,
     gamma_grain_prefactor: f64,
+    grain_cool_prefactor: f64,
 }
 
 impl CloudyEvalContext {
@@ -697,7 +783,7 @@ impl CloudyEvalContext {
         let sed_e_factor = match req.sed {
             CloudySedKind::AgnPowerLaw => 1.85,
             CloudySedKind::Fg20 => 1.05,
-            CloudySedKind::Hm12 => 1.00,
+            CloudySedKind::Fg11 | CloudySedKind::Hm12 => 1.00,
             CloudySedKind::Blackbody => (bb_t / 40_000.0).powf(0.45).clamp(0.4, 2.2),
             CloudySedKind::Cie => 0.0,
         };
@@ -717,6 +803,7 @@ impl CloudyEvalContext {
         } else {
             0.0
         };
+        let grain_cool_prefactor = if req.grains { z_zsun * 4.0e-23 } else { 0.0 };
 
         Self {
             sed: req.sed,
@@ -726,7 +813,6 @@ impl CloudyEvalContext {
             n_h,
             stop_nh,
             cosmic_rays: req.cosmic_rays,
-            grains: req.grains,
             include_cmb: req.include_cmb,
             log_nh_eff,
             nh_cie,
@@ -742,6 +828,7 @@ impl CloudyEvalContext {
             gamma_pi_prefactor,
             gamma_cr,
             gamma_grain_prefactor,
+            grain_cool_prefactor,
         }
     }
 }
@@ -753,48 +840,65 @@ fn evaluate_studio_ions_ctx(
     log_t_clamped: f64,
     t_k: f64,
 ) -> [f64; 10] {
-    // SED hardness adjustment in the photoionized regime (fades smoothly to 0 in CIE at T > 10^5.3 K).
-    let pie_weight = 1.0 / (1.0 + ((log_t_clamped - 5.25) * 4.0).exp());
     let mut fracs = [0.0_f64; 10];
     let is_cie = ctx.sed == CloudySedKind::Cie;
+    let needs_cr_hi = ctx.cosmic_rays && !is_cie && log_t_clamped < 4.3;
+    let needs_pie =
+        matches!(ctx.sed, CloudySedKind::AgnPowerLaw | CloudySedKind::Blackbody) || needs_cr_hi;
+    // SED hardness adjustment in the photoionized regime (fades smoothly to 0 in CIE at T > 10^5.3 K).
+    let pie_weight = if needs_pie {
+        1.0 / (1.0 + ((log_t_clamped - 5.25) * 4.0).exp())
+    } else {
+        0.0
+    };
+
+    // Hoist shifted n_H queries once per temperature point instead of repeating exp() per ion.
+    let (nh_hi_ion, nh_mid_ion) = match ctx.sed {
+        CloudySedKind::AgnPowerLaw => (
+            (LN_10 * (ctx.log_nh_eff + ctx.agn_hi_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+            (LN_10 * (ctx.log_nh_eff + ctx.agn_mid_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+        ),
+        CloudySedKind::Blackbody => (
+            (LN_10 * (ctx.log_nh_eff + ctx.bb_hi_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+            (LN_10 * (ctx.log_nh_eff + ctx.bb_civ_coeff * pie_weight).clamp(NH_MIN, NH_MAX)).exp(),
+        ),
+        CloudySedKind::Fg11 | CloudySedKind::Hm12 | CloudySedKind::Fg20 | CloudySedKind::Cie => {
+            (ctx.nh_base, ctx.nh_base)
+        }
+    };
+    let nh_cr_hi = if needs_cr_hi {
+        (LN_10 * (ctx.log_nh_eff - 0.08 * pie_weight).clamp(NH_MIN, NH_MAX)).exp()
+    } else {
+        ctx.nh_base
+    };
 
     for (idx, &ion) in STUDIO_IONS.iter().enumerate() {
-        let ion_shift = match ctx.sed {
-            CloudySedKind::AgnPowerLaw => match ion {
-                IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
-                    ctx.agn_hi_coeff * pie_weight
-                }
-                IonId::CIV | IonId::SiIV => ctx.agn_mid_coeff * pie_weight,
-                _ => 0.0,
-            },
-            CloudySedKind::Blackbody => match ion {
-                IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
-                    ctx.bb_hi_coeff * pie_weight
-                }
-                IonId::CIV => ctx.bb_civ_coeff * pie_weight,
-                _ => 0.0,
-            },
-            CloudySedKind::Hm12 | CloudySedKind::Fg20 | CloudySedKind::Cie => 0.0,
-        };
-
-        // Optional cosmic rays mildly boost low-temperature ionization of H I.
-        let cr_shift = if ctx.cosmic_rays
-            && !is_cie
-            && matches!(ion, IonId::HI)
-            && log_t_clamped < 4.3
-        {
-            -0.08 * pie_weight
-        } else {
-            0.0
-        };
-
         // In pure CIE, evaluate in the high-density collisional limit (U -> 0) so UVB photoionization vanishes.
         let nh_query = if is_cie {
             ctx.nh_cie
-        } else if ion_shift == 0.0 && cr_shift == 0.0 {
-            ctx.nh_base
         } else {
-            (LN_10 * (ctx.log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX)).exp()
+            match ctx.sed {
+                CloudySedKind::AgnPowerLaw => match ion {
+                    IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => nh_hi_ion,
+                    IonId::CIV | IonId::SiIV => nh_mid_ion,
+                    IonId::HI if needs_cr_hi => nh_cr_hi,
+                    _ => ctx.nh_base,
+                },
+                CloudySedKind::Blackbody => match ion {
+                    IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => nh_hi_ion,
+                    IonId::CIV => nh_mid_ion,
+                    IonId::HI if needs_cr_hi => nh_cr_hi,
+                    _ => ctx.nh_base,
+                },
+                CloudySedKind::Fg11 | CloudySedKind::Hm12 | CloudySedKind::Fg20 => {
+                    if needs_cr_hi && matches!(ion, IonId::HI) {
+                        nh_cr_hi
+                    } else {
+                        ctx.nh_base
+                    }
+                }
+                CloudySedKind::Cie => ctx.nh_cie,
+            }
         };
         let mut f = ion_fraction_cloudy_with_model(
             ion,
@@ -807,7 +911,7 @@ fn evaluate_studio_ions_ctx(
 
         // Self-shielding boost for H I at high stopping column density (log N_H > 19.5) and cool T.
         if ctx.shield_nh_factor > 0.0 && matches!(ion, IonId::HI) && log_t_clamped < 4.2 {
-            let shield = ctx.shield_nh_factor * ((4.2 - log_t_clamped) / 0.7).clamp(0.0, 1.0);
+            let shield = ctx.shield_nh_factor * ((4.2 - log_t_clamped) * INV_0P7).clamp(0.0, 1.0);
             f = (f + shield * (1.0 - f) * 0.65).clamp(0.0, 1.0);
         }
 
@@ -860,13 +964,13 @@ fn evaluate_cooling_point_ctx(
         1.0
     } else {
         let dt = log_t_c - 4.45;
-        let t_window = (-dt * dt / 0.55).exp();
+        let t_window = (-dt * dt * INV_0P55).exp();
         1.0 / (1.0 + ctx.pie_u_coeff * t_window)
     };
 
     // Dust-grain collisional cooling at high T > 10^5.5 K when grains are enabled
-    let lambda_grain_cool = if ctx.grains && log_t_c > 5.2 {
-        ctx.z_zsun * 4.0e-23 * ((t_k * 1.0e-6).powf(1.2)).min(2.5)
+    let lambda_grain_cool = if ctx.grain_cool_prefactor > 0.0 && log_t_c > 5.2 {
+        ctx.grain_cool_prefactor * ((t_k * 1.0e-6).powf(1.2)).min(2.5)
     } else {
         0.0
     };
@@ -895,7 +999,7 @@ fn evaluate_cooling_point_ctx(
         let t4_sqrt = (t_k * 1.0e-4).sqrt();
         let alpha_b_scale = 1.0 / (t4_sqrt * t4_sqrt.sqrt());
         let hi_ceiling =
-            (0.05 + 0.95 / (1.0 + ((log_t_c - 5.0) / 0.45).exp())).clamp(0.02, 1.0);
+            (0.05 + 0.95 / (1.0 + ((log_t_c - 5.0) * INV_0P45).exp())).clamp(0.02, 1.0);
         ctx.gamma_pi_prefactor * alpha_b_scale * hi_ceiling * x_e
     };
 
@@ -1020,7 +1124,9 @@ pub fn run_cloudy_toolkit(req: &CloudyToolkitRequest) -> CloudyToolkitResponse {
     let t_cool_myr = (t_cool_sec / SEC_PER_MYR).clamp(1.0e-6, 1.0e9);
 
     let ionization_model = match req.sed {
+        CloudySedKind::Fg11 => IonizationModel::Cloudy17Fg11.label().to_string(),
         CloudySedKind::Fg20 => IonizationModel::Cloudy23Fg20.label().to_string(),
+        CloudySedKind::Hm12 => "CLOUDY c17.03 / FG11 (native preview; deck uses HM12)".to_string(),
         CloudySedKind::Cie => "CIE (Collisional Ionization Equilibrium)".to_string(),
         _ => IonizationModel::Cloudy17Fg11.label().to_string(),
     };
@@ -1052,6 +1158,216 @@ pub fn run_cloudy_toolkit(req: &CloudyToolkitRequest) -> CloudyToolkitResponse {
         external_bridge: detect_local_cloudy_bridge(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     }
+}
+
+/// Parse CLOUDY `.ovr` (overview) text into `(mean_te_k, mean_electron_fraction)` if at least
+/// one valid finite row is present. Accepts both tab-delimited and whitespace-delimited columns.
+fn parse_cloudy_ovr(ovr_text: &str) -> Option<(f64, Option<f64>)> {
+    let mut te_sum = 0.0_f64;
+    let mut ne_sum = 0.0_f64;
+    let mut nh_sum = 0.0_f64;
+    let mut n_rows = 0_usize;
+    for line in ovr_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 5 {
+            if let (Ok(te), Ok(nh), Ok(ne)) = (
+                cols[1].parse::<f64>(),
+                cols[3].parse::<f64>(),
+                cols[4].parse::<f64>(),
+            ) {
+                if te.is_finite() && te > 0.0 && ne.is_finite() && ne >= 0.0 {
+                    te_sum += te;
+                    ne_sum += ne;
+                    if nh.is_finite() && nh > 0.0 {
+                        nh_sum += nh;
+                    }
+                    n_rows += 1;
+                }
+            }
+        }
+    }
+    if n_rows == 0 {
+        return None;
+    }
+    let te_mean = te_sum / (n_rows as f64);
+    let xe = if nh_sum > 0.0 {
+        Some((ne_sum / nh_sum).clamp(1.0e-4, 1.5))
+    } else {
+        None
+    };
+    Some((te_mean, xe))
+}
+
+/// Parse CLOUDY `.cool` (cooling) text into mean net cooling rate `Lambda_net [erg cm^3 s^-1]`.
+fn parse_cloudy_cool(cool_text: &str, log_nh: f64) -> Option<f64> {
+    let mut net_sum = 0.0_f64;
+    let mut n_rows = 0_usize;
+    let n_h_sq = 10_f64.powf(2.0 * log_nh).max(1.0e-30);
+    for line in cool_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() >= 4 {
+            if let (Ok(htot), Ok(ctot)) = (cols[2].parse::<f64>(), cols[3].parse::<f64>()) {
+                if htot.is_finite() && ctot.is_finite() {
+                    net_sum += (ctot - htot) / n_h_sq;
+                    n_rows += 1;
+                }
+            }
+        }
+    }
+    if n_rows > 0 {
+        Some(net_sum / (n_rows as f64))
+    } else {
+        None
+    }
+}
+
+/// Run the CLOUDY toolkit, optionally executing a local `cloudy` binary in an isolated temporary
+/// directory with bounded wall-clock timeout and memory-capped stdout/stderr capture.
+///
+/// Falls back cleanly to `"Analytical Preview"` whenever no local binary is installed or
+/// execution fails, times out, or produces no parseable `.ovr`/`.cool` outputs.
+pub fn run_cloudy_toolkit_with_mode(
+    req: &CloudyToolkitRequest,
+    allow_upstream: bool,
+) -> CloudyToolkitResponse {
+    run_cloudy_toolkit_with_timeout(req, allow_upstream, CLOUDY_UPSTREAM_TIMEOUT)
+}
+
+/// Timeout-parameterized variant of [`run_cloudy_toolkit_with_mode`] for deterministic testing.
+pub fn run_cloudy_toolkit_with_timeout(
+    req: &CloudyToolkitRequest,
+    allow_upstream: bool,
+    timeout: Duration,
+) -> CloudyToolkitResponse {
+    let mut resp = run_cloudy_toolkit(req);
+    if !allow_upstream && !req.prefer_upstream {
+        return resp;
+    }
+
+    let Some(bin_path) = probe_external_binary(Some("CLOUDY_EXE"), &["cloudy", "cloudy.exe"])
+    else {
+        resp.external_bridge.available = false;
+        resp.external_bridge.binary_path = None;
+        resp.external_bridge.engine_mode = "Analytical Preview".to_string();
+        resp.external_bridge.upstream_executed = false;
+        resp.external_bridge.upstream_note = Some(
+            "No local CLOUDY binary detected on CLOUDY_EXE or PATH; showing Analytical Preview."
+                .to_string(),
+        );
+        return resp;
+    };
+
+    let bin_label = path_free_binary_label(&bin_path, "cloudy");
+    resp.external_bridge.available = true;
+    resp.external_bridge.binary_path = Some(bin_path.to_string_lossy().into_owned());
+
+    let tmp_dir = match IsolatedTempDir::new("cloudy-upstream") {
+        Ok(dir) => dir,
+        Err(e) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Could not create temp workspace for local {bin_label} ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    let deck_path = tmp_dir.path().join("halosight_cloudy.in");
+    if let Err(e) = std::fs::write(&deck_path, &resp.cloudy_in_deck) {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not write halosight_cloudy.in ({e}); showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut cmd = Command::new(&bin_path);
+    cmd.args(["-r", "halosight_cloudy"])
+        .current_dir(tmp_dir.path());
+
+    let output = match run_bounded_command_timeout(
+        &mut cmd,
+        timeout,
+        DEFAULT_PROBE_MAX_STDOUT_BYTES,
+        DEFAULT_PROBE_MAX_STDERR_BYTES,
+    ) {
+        Ok(out) => out,
+        Err(BoundedProbeError::Timeout) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Local {bin_label} run timed out after {} s; showing Analytical Preview.",
+                timeout.as_secs().max(1)
+            ));
+            return resp;
+        }
+        Err(BoundedProbeError::Spawn(e)) | Err(BoundedProbeError::Io(e)) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Failed to execute local {bin_label} binary ({e}); showing Analytical Preview."
+            ));
+            return resp;
+        }
+    };
+
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let detail = sanitized_stderr_snippet(&output.stderr, 160)
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local {bin_label} exited with status {code}{detail}; showing Analytical Preview."
+        ));
+        return resp;
+    }
+
+    let mut parsed_any = false;
+    if let Some(ovr_text) = read_confined_text_file(
+        tmp_dir.path(),
+        "halosight_cloudy.ovr",
+        DEFAULT_CONFINED_OUTPUT_MAX_BYTES,
+    ) {
+        if let Some((te_mean, xe_opt)) = parse_cloudy_ovr(&ovr_text) {
+            resp.log_t_eq = Some(te_mean.log10());
+            if let Some(xe) = xe_opt {
+                resp.electron_fraction_eval = xe;
+            }
+            parsed_any = true;
+        }
+    }
+
+    if let Some(cool_text) = read_confined_text_file(
+        tmp_dir.path(),
+        "halosight_cloudy.cool",
+        DEFAULT_CONFINED_OUTPUT_MAX_BYTES,
+    ) {
+        if let Some(lambda_net) = parse_cloudy_cool(&cool_text, resp.log_nh) {
+            resp.lambda_net_eval = lambda_net;
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        resp.external_bridge.upstream_executed = true;
+        resp.external_bridge.engine_mode = format!("Real Upstream ({bin_label})");
+        resp.external_bridge.upstream_version = Some("local".to_string());
+        resp.external_bridge.upstream_note = Some(format!(
+            "Executed local {bin_label} binary on halosight_cloudy.in and parsed equilibrium outputs."
+        ));
+    } else {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local {bin_label} exited 0 without parseable confined .ovr/.cool outputs; showing Analytical Preview."
+        ));
+    }
+
+    resp
 }
 
 #[cfg(test)]
@@ -1094,6 +1410,7 @@ mod tests {
     #[test]
     fn test_all_four_seds_emit_valid_cloudy_cards() {
         for (sed, expected_card) in [
+            (CloudySedKind::Fg11, "fg_uvb_dec11_z_"),
             (CloudySedKind::Hm12, "table HM12 redshift"),
             (CloudySedKind::Fg20, "interpolate (0.0001 -5.00)"),
             (CloudySedKind::AgnPowerLaw, "AGN T = 1.5e5 k"),
@@ -1110,10 +1427,10 @@ mod tests {
                 sed,
                 expected_card
             );
-            if sed == CloudySedKind::Fg20 {
+            if matches!(sed, CloudySedKind::Fg11 | CloudySedKind::Fg20) {
                 assert!(
                     !resp.cloudy_in_deck.contains("table HM12"),
-                    "FG20 deck must not emit table HM12:\n{}",
+                    "{sed:?} deck must not emit table HM12:\n{}",
                     resp.cloudy_in_deck
                 );
                 assert!(resp.cloudy_in_deck.contains("continue (1.01"));
@@ -1447,7 +1764,7 @@ mod tests {
             let sed_e = match req.sed {
                 CloudySedKind::AgnPowerLaw => 1.85,
                 CloudySedKind::Fg20 => 1.05,
-                CloudySedKind::Hm12 => 1.00,
+                CloudySedKind::Fg11 | CloudySedKind::Hm12 => 1.00,
                 CloudySedKind::Blackbody => (req.blackbody_temp_k / 40_000.0).powf(0.45).clamp(0.4, 2.2),
                 CloudySedKind::Cie => 0.0,
             };
@@ -1485,5 +1802,251 @@ mod tests {
             assert!(resp.cloudy_in_deck.ends_with('\n'));
             assert!(resp.cloudy_in_deck.contains("iterate to convergence\n"));
         }
+    }
+
+    #[test]
+    fn wave109e_batch68_cloudy_golden_parity() {
+        // Verify hoisted per-temperature shifted n_H queries & reciprocal constants match
+        // direct unhoisted ion-by-ion evaluation across AGN, Blackbody, HM12, FG20, and CIE.
+        for preset in cloudy_presets() {
+            let req = &preset.params;
+            let resp = run_cloudy_toolkit(req);
+            let ctx = CloudyEvalContext::new(req, resp.log_u_effective);
+            for &t_idx in &[0usize, resp.log_t_grid.len() / 3, resp.log_t_grid.len() - 1] {
+                let lt = finite_clamp(resp.log_t_grid[t_idx], T_MIN, T_MAX, 4.3);
+                let t_k = 10.0_f64.powf(lt);
+                let pie_w = 1.0 / (1.0 + ((lt - 5.25) * 4.0).exp());
+                let is_cie = req.sed == CloudySedKind::Cie;
+
+                let mut ref_fracs = [0.0_f64; 10];
+                for (i, &ion) in STUDIO_IONS.iter().enumerate() {
+                    let ion_shift = match req.sed {
+                        CloudySedKind::AgnPowerLaw => match ion {
+                            IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
+                                ctx.agn_hi_coeff * pie_w
+                            }
+                            IonId::CIV | IonId::SiIV => ctx.agn_mid_coeff * pie_w,
+                            _ => 0.0,
+                        },
+                        CloudySedKind::Blackbody => match ion {
+                            IonId::OVI | IonId::OVII | IonId::OVIII | IonId::NV => {
+                                ctx.bb_hi_coeff * pie_w
+                            }
+                            IonId::CIV => ctx.bb_civ_coeff * pie_w,
+                            _ => 0.0,
+                        },
+                        _ => 0.0,
+                    };
+                    let cr_shift = if req.cosmic_rays && !is_cie && matches!(ion, IonId::HI) && lt < 4.3 {
+                        -0.08 * pie_w
+                    } else {
+                        0.0
+                    };
+                    let nh_q = if is_cie {
+                        10.0_f64.powf(NH_MAX)
+                    } else {
+                        10.0_f64.powf((ctx.log_nh_eff + ion_shift + cr_shift).clamp(NH_MIN, NH_MAX))
+                    };
+                    let mut f = ion_fraction_cloudy_with_model(
+                        ion,
+                        nh_q,
+                        t_k,
+                        ctx.z_zsun,
+                        ctx.z_cloudy,
+                        ctx.model,
+                    );
+                    if ctx.shield_nh_factor > 0.0 && matches!(ion, IonId::HI) && lt < 4.2 {
+                        let shield = ctx.shield_nh_factor * ((4.2 - lt) / 0.7).clamp(0.0, 1.0);
+                        f = (f + shield * (1.0 - f) * 0.65).clamp(0.0, 1.0);
+                    }
+                    ref_fracs[i] = finite_clamp(f, 0.0, 1.0, 0.0);
+                }
+                for group in [&[1usize, 2][..], &[3, 4][..], &[7, 8, 9][..]] {
+                    let s: f64 = group.iter().map(|&idx| ref_fracs[idx]).sum();
+                    if s > 1.0 {
+                        for &idx in group {
+                            ref_fracs[idx] /= s;
+                        }
+                    }
+                }
+                for (i, &exp_f) in ref_fracs.iter().enumerate() {
+                    let got_f = resp.ion_curves[i].fractions[t_idx];
+                    let rel = (got_f - exp_f).abs() / exp_f.abs().max(1.0e-30);
+                    assert!(
+                        rel <= 1.0e-12,
+                        "CLOUDY preset {} ion {} at t_idx={} parity mismatch: got={:.15e} exp={:.15e} rel={:.3e}",
+                        preset.id,
+                        STUDIO_ION_LABELS[i],
+                        t_idx,
+                        got_f,
+                        exp_f,
+                        rel
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_uvb_log_u_matches_bayesian_absorber_fg11_and_fg20() {
+        let log_nh = -3.0;
+        for z in [0.0, 0.5, 1.0, 2.0, 3.0] {
+            let fg11 = run_cloudy_toolkit(&CloudyToolkitRequest {
+                sed: CloudySedKind::Fg11,
+                redshift: z,
+                log_nh,
+                log_u: None,
+                ..Default::default()
+            });
+            let fg20 = run_cloudy_toolkit(&CloudyToolkitRequest {
+                sed: CloudySedKind::Fg20,
+                redshift: z,
+                log_nh,
+                log_u: None,
+                ..Default::default()
+            });
+            let exp_fg11 = crate::bayesian_absorber::log10_ionization_param(
+                log_nh,
+                z,
+                IonizationModel::Cloudy17Fg11,
+            );
+            let exp_fg20 = crate::bayesian_absorber::log10_ionization_param(
+                log_nh,
+                z,
+                IonizationModel::Cloudy23Fg20,
+            );
+            assert!(
+                (fg11.log_u_effective - exp_fg11).abs() < 1e-12,
+                "z={z} FG11 log_u_effective={} vs bayesian_absorber={}",
+                fg11.log_u_effective,
+                exp_fg11
+            );
+            assert!(
+                (fg20.log_u_effective - exp_fg20).abs() < 1e-12,
+                "z={z} FG20 log_u_effective={} vs bayesian_absorber={}",
+                fg20.log_u_effective,
+                exp_fg20
+            );
+            if z >= 0.5 {
+                assert!(
+                    fg20.log_u_effective > fg11.log_u_effective,
+                    "At z={z}, FG20 ionizing flux must exceed FG11: {} vs {}",
+                    fg20.log_u_effective,
+                    fg11.log_u_effective
+                );
+            }
+            assert!(fg11.sed_label.contains("FG11"));
+            assert!(!fg11.sed_label.contains("HM12"));
+            assert_eq!(fg11.ionization_model, IonizationModel::Cloudy17Fg11.label());
+            assert_eq!(fg20.ionization_model, IonizationModel::Cloudy23Fg20.label());
+        }
+    }
+
+    #[test]
+    fn test_constant_temperature_log_deck_emission() {
+        let req_photo = CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            constant_temperature_log: Some(4.65),
+            ..Default::default()
+        };
+        let deck_photo = generate_cloudy_in_deck(&req_photo, -2.0);
+        assert!(
+            deck_photo.contains("constant temperature 4.650 log"),
+            "non-CIE isothermal request must emit constant temperature card:\n{deck_photo}"
+        );
+
+        let req_cie = CloudyToolkitRequest {
+            sed: CloudySedKind::Cie,
+            log_t_eval: 5.4,
+            constant_temperature_log: Some(5.8),
+            ..Default::default()
+        };
+        let deck_cie = generate_cloudy_in_deck(&req_cie, -2.0);
+        assert!(deck_cie.contains("coronal 5.800 log"));
+        assert!(!deck_cie.contains("constant temperature"));
+    }
+
+    #[test]
+    fn test_blackbody_temp_grains_and_hi_self_shielding_physics() {
+        // 1. Hotter Blackbody increases photoheating and high-ion fraction
+        let bb_cool = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Blackbody,
+            blackbody_temp_k: 20_000.0,
+            log_nh: -2.0,
+            log_t_eval: 4.1,
+            log_u: Some(-2.0),
+            ..Default::default()
+        });
+        let bb_hot = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Blackbody,
+            blackbody_temp_k: 120_000.0,
+            log_nh: -2.0,
+            log_t_eval: 4.1,
+            log_u: Some(-2.0),
+            ..Default::default()
+        });
+        assert!(bb_hot.cloudy_in_deck.contains("blackbody 120000 K"));
+        assert!(
+            bb_hot.lambda_net_eval < bb_cool.lambda_net_eval,
+            "Hotter blackbody must deliver stronger photoheating (lower lambda_net): {} vs {}",
+            bb_hot.lambda_net_eval,
+            bb_cool.lambda_net_eval
+        );
+
+        // 2. ISM grains boost dust collisional cooling at high T (>10^5.2 K) and photoelectric heating at low T
+        let no_grains = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.0,
+            log_z_sun: 0.0,
+            log_t_eval: 4.0,
+            grains: false,
+            ..Default::default()
+        });
+        let with_grains = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.0,
+            log_z_sun: 0.0,
+            log_t_eval: 4.0,
+            grains: true,
+            ..Default::default()
+        });
+        let low_t_no = no_grains.cooling_curve.iter().find(|p| p.log_t >= 3.95).unwrap();
+        let low_t_gr = with_grains.cooling_curve.iter().find(|p| p.log_t >= 3.95).unwrap();
+        assert!(
+            low_t_gr.gamma_heat > low_t_no.gamma_heat,
+            "Grains must add photoelectric heating at low T: {} vs {}",
+            low_t_gr.gamma_heat,
+            low_t_no.gamma_heat
+        );
+        let hi_t_no = no_grains.cooling_curve.iter().find(|p| p.log_t >= 6.0).unwrap();
+        let hi_t_gr = with_grains.cooling_curve.iter().find(|p| p.log_t >= 6.0).unwrap();
+        assert!(
+            hi_t_gr.lambda_cool > hi_t_no.lambda_cool,
+            "Grains must add dust collisional cooling at high T: {} vs {}",
+            hi_t_gr.lambda_cool,
+            hi_t_no.lambda_cool
+        );
+
+        // 3. High stopping column density (> 19.5) activates H I self-shielding at cool T
+        let optically_thin = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.5,
+            log_t_eval: 3.8,
+            stop_column_density: 18.0,
+            ..Default::default()
+        });
+        let self_shielded = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.5,
+            log_t_eval: 3.8,
+            stop_column_density: 21.5,
+            ..Default::default()
+        });
+        let hi_thin = optically_thin.ions_at_eval[0].fraction;
+        let hi_shield = self_shielded.ions_at_eval[0].fraction;
+        assert!(
+            hi_shield > hi_thin,
+            "stop_column_density=21.5 must boost cool H I fraction via self-shielding: {hi_shield:.4e} vs {hi_thin:.4e}"
+        );
     }
 }

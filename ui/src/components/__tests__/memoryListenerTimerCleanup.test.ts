@@ -45,44 +45,7 @@ describe('Wave 66D — Frontend Memory, Listener, Timer & Subscription Cleanup',
     assert.match(src, /window\.removeEventListener\('keydown',\s*onKeyDown,\s*true\)/);
   });
 
-  it('Finding #4: All 10 science modals clear their debounced fetch timers on close() and destroy()', () => {
-    const cases: Array<{ file: string; timers: string[]; destroyCallsClose: boolean }> = [
-      { file: 'DustPolarizationModal.ts', timers: ['fetchTimer'], destroyCallsClose: true },
-      { file: 'FrbTomographyModal.ts', timers: ['debounceTimer'], destroyCallsClose: true },
-      { file: 'GalacticDynamicsModal.ts', timers: ['fetchTimer'], destroyCallsClose: true },
-      { file: 'IgmEorModal.ts', timers: ['debounceTimer'], destroyCallsClose: false },
-      { file: 'LyaMcrtModal.ts', timers: ['debounceTimer'], destroyCallsClose: true },
-      { file: 'MockSpsModal.ts', timers: ['fetchTimer', 'sspTimer'], destroyCallsClose: true },
-      { file: 'DmHaloLabModal.ts', timers: ['mlDebounceTimer'], destroyCallsClose: false },
-      { file: 'JwstAlmaModal.ts', timers: ['zDebounceTimer'], destroyCallsClose: false },
-      { file: 'LensingPhaseSpaceModal.ts', timers: ['lensDebounceTimer'], destroyCallsClose: false },
-      { file: 'ShocksCavitiesModal.ts', timers: ['cavDebounceTimer', 'rpsDebounceTimer'], destroyCallsClose: false },
-    ];
-
-    for (const c of cases) {
-      const src = readComponent(c.file);
-      const closeMatch = src.match(/(?:public\s+)?close\([^)]*\):\s*void\s*\{([\s\S]*?)\n  \}/);
-      assert.ok(closeMatch, `${c.file}: expected close() method`);
-      const closeBody = closeMatch[1];
-
-      const destroyMatch = src.match(/(?:public\s+)?destroy\(\):\s*void\s*\{([\s\S]*?)\n  \}/);
-      assert.ok(destroyMatch, `${c.file}: expected destroy() method`);
-      const destroyBody = destroyMatch[1];
-
-      for (const timer of c.timers) {
-        const clearRe = new RegExp(`window\\.clearTimeout\\(this\\.${timer}\\)`);
-        const nullRe = new RegExp(`this\\.${timer}\\s*=\\s*null`);
-        assert.match(closeBody, clearRe, `${c.file}: close() must clearTimeout(this.${timer})`);
-        assert.match(closeBody, nullRe, `${c.file}: close() must reset this.${timer} = null`);
-        if (c.destroyCallsClose) {
-          assert.match(destroyBody, /this\.close\(\{\s*silent:\s*true\s*\}\)/, `${c.file}: destroy() must call close()`);
-        } else {
-          assert.match(destroyBody, clearRe, `${c.file}: destroy() must clearTimeout(this.${timer})`);
-          assert.match(destroyBody, nullRe, `${c.file}: destroy() must reset this.${timer} = null`);
-        }
-      }
-    }
-  });
+  // Finding #4 (science modal debounce timers cleared on close/destroy) is covered by the mounted modalLifecycleCleanup.test.ts.
 
   it('Finding #5: TopHeader retains all store subscriptions, uses removable window listeners, and implements destroy()', () => {
     const src = readComponent('TopHeader.ts');
@@ -125,9 +88,11 @@ describe('Wave 66D — Frontend Memory, Listener, Timer & Subscription Cleanup',
     const hud = readComponent('ExplorerHud.ts');
     assert.ok(!/window\.addEventListener\(\s*'click'\s*,\s*\(/.test(hud), 'ExplorerHud must not attach anonymous window click listener');
     assert.match(hud, /this\.unsubStore\s*=\s*store\.subscribe\(/);
-    assert.match(hud, /private beamRefreshTimer:\s*number\s*\|\s*null\s*=\s*null/);
+    // The beam card is event-driven (SPECTRA_CAST_EVENT) and has no refresh timer to clear.
+    assert.doesNotMatch(hud, /beamRefreshTimer/);
     assert.match(hud, /window\.addEventListener\('click',\s*this\.onWindowClick\)/);
-    assert.match(hud, /destroy\(\):\s*void\s*\{[\s\S]*?window\.clearTimeout\(this\.beamRefreshTimer\)[\s\S]*?this\.unsubStore\?\.\(\)[\s\S]*?window\.removeEventListener\('click',\s*this\.onWindowClick\)[\s\S]*?this\.el\.remove\(\)/);
+    assert.match(hud, /window\.addEventListener\(SPECTRA_CAST_EVENT,\s*this\.onSpectraCast\)/);
+    assert.match(hud, /destroy\(\):\s*void\s*\{[\s\S]*?window\.removeEventListener\(SPECTRA_CAST_EVENT,\s*this\.onSpectraCast\)[\s\S]*?this\.unsubStore\?\.\(\)[\s\S]*?window\.removeEventListener\('click',\s*this\.onWindowClick\)[\s\S]*?this\.el\.remove\(\)/);
 
     const rail = readComponent('ScaleRail.ts');
     assert.ok(!/window\.addEventListener\(\s*'storage'\s*,\s*\(/.test(rail), 'ScaleRail must not attach anonymous window storage listener');

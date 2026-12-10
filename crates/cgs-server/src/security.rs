@@ -12,10 +12,14 @@ use std::sync::{Arc, OnceLock};
 /// Returns `true` iff `ip` is a publicly routable global unicast address.
 ///
 /// Rejects loopback, RFC1918 private, link-local (including cloud metadata `169.254.169.254`),
-/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation, benchmarking,
-/// multicast, reserved/broadcast, IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`),
-/// discard-only (`100::/64`), IPv4-mapped IPv6 (`::ffff:0:0/96` with non-global v4), and
-/// NAT64 (`64:ff9b::/96` with non-global embedded v4).
+/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation, benchmarking
+/// (`198.18.0.0/15`, `2001:2::/48`), multicast, reserved/broadcast, IPv6 ULA (`fc00::/7`),
+/// IPv6 link-local (`fe80::/10`), discard-only (`100::/64`), Teredo (`2001::/32`), ORCHID /
+/// ORCHIDv2 (`2001:10::/28`, `2001:20::/28`), deprecated 6bone (`3ffe::/16`), IPv4-mapped IPv6
+/// (`::ffff:0:0/96` with non-global v4), deprecated SIIT IPv4-translated (`::ffff:0:0:0/96`),
+/// NAT64 (`64:ff9b::/96` with non-global embedded v4), 6to4 (`2002::/16` with non-global
+/// embedded v4), and ISATAP (`*::0000:5efe:a.b.c.d` / `*::0200:5efe:a.b.c.d` with non-global
+/// embedded v4).
 pub fn is_global_unicast_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_global_unicast_v4(v4),
@@ -81,6 +85,10 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         return false;
     }
+    // Deprecated SIIT IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return false;
+    }
     // NAT64 well-known prefix (64:ff9b::/96)
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         let v4 = Ipv4Addr::new(
@@ -104,6 +112,35 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
             (s[2] & 0xff) as u8,
         );
         return is_global_unicast_v4(v4);
+    }
+    // Teredo tunneling (2001::/32, RFC 4380)
+    if s[0] == 0x2001 && s[1] == 0 {
+        return false;
+    }
+    // IPv6 Benchmarking (2001:2::/48, RFC 5180)
+    if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0 {
+        return false;
+    }
+    // ORCHID (2001:10::/28, RFC 4843) and ORCHIDv2 (2001:20::/28, RFC 7343)
+    if s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020) {
+        return false;
+    }
+    // Deprecated 6bone (3ffe::/16, RFC 3701)
+    if s[0] == 0x3ffe {
+        return false;
+    }
+    // ISATAP (RFC 5214): interface identifier 0000:5efe:a.b.c.d or 0200:5efe:a.b.c.d
+    // (u/g bits in s[4], 0x5efe in s[5]) embeds an IPv4 address in s[6..=7].
+    if s[5] == 0x5efe && (s[4] & 0xfcff) == 0 {
+        let v4 = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        if !is_global_unicast_v4(v4) {
+            return false;
+        }
     }
     // Unique local (fc00::/7)
     if (s[0] & 0xfe00) == 0xfc00 {
@@ -202,11 +239,22 @@ fn push_canonical_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candi
 ///   `true`, used by the interactive file browsers and local workbench loaders) `$SCRATCH`,
 ///   `$HOME`, `/scratch/$USER`, and `/tmp`.
 pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool) -> Vec<PathBuf> {
+    let raw_roots = std::env::var_os("CGS_DATA_ROOTS");
+    allowed_data_roots_with_override(raw_roots.as_deref(), cache_root, include_user_fs_roots)
+}
+
+/// Same as [`allowed_data_roots`], using an explicit `raw_data_roots` value instead of reading
+/// process-global `CGS_DATA_ROOTS` (useful for deterministic parallel unit tests).
+pub fn allowed_data_roots_with_override(
+    raw_data_roots: Option<&std::ffi::OsStr>,
+    cache_root: Option<&Path>,
+    include_user_fs_roots: bool,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(raw_roots) = std::env::var_os("CGS_DATA_ROOTS") {
-        let parsed: Vec<PathBuf> = std::env::split_paths(&raw_roots)
+    if let Some(raw_roots) = raw_data_roots {
+        let parsed: Vec<PathBuf> = std::env::split_paths(raw_roots)
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
         if !parsed.is_empty() {
@@ -246,11 +294,8 @@ pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool
                 }
             }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                push_canonical_dir(&mut roots, &mut seen, PathBuf::from(trimmed));
-            }
+        if let Some(home) = resolve_user_home_env() {
+            push_canonical_dir(&mut roots, &mut seen, PathBuf::from(home.trim()));
         }
         let scratch_root = Path::new("/scratch");
         if scratch_root.is_dir() {
@@ -269,13 +314,158 @@ pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool
 
 /// Returns `true` iff `canonical_path` is equal to or nested inside one of `allowed_roots`.
 pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf]) -> bool {
-    allowed_roots
-        .iter()
-        .any(|root| canonical_path.starts_with(root))
+    #[cfg(windows)]
+    {
+        let norm_path = strip_windows_verbatim_prefix(canonical_path.to_path_buf());
+        allowed_roots.iter().any(|root| {
+            let norm_root = strip_windows_verbatim_prefix(root.clone());
+            norm_path.starts_with(&norm_root)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        allowed_roots
+            .iter()
+            .any(|root| canonical_path.starts_with(root))
+    }
 }
 
-/// Expand leading `~` or `~/...` against `$HOME`, rejecting empty inputs, NUL bytes,
-/// optional leading `-` (for CLI option-confusion defense), and `..` traversal components.
+/// Returns `true` if `canon` points into a sensitive hidden directory or credential file
+/// under `$HOME` (e.g. `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gcloud`).
+pub fn is_sensitive_home_path(canon: &Path) -> bool {
+    const SENSITIVE_HOME_ENTRIES: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".netrc",
+        ".docker",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".my.cnf",
+        ".env",
+        ".azure",
+        ".boto",
+        ".s3cfg",
+        ".vault-token",
+    ];
+    let Ok(home_str) = std::env::var("HOME") else {
+        return false;
+    };
+    let trimmed = home_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(canon_home) = std::fs::canonicalize(trimmed) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(&canon_home) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if SENSITIVE_HOME_ENTRIES.contains(&first_str.as_ref()) {
+        return true;
+    }
+    if first_str == ".config" {
+        if let Some(second) = comps.next() {
+            let second_str = second.as_os_str().to_string_lossy();
+            if matches!(second_str.as_ref(), "gcloud" | "gh" | "aws" | "stripe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `raw` or `expanded` uses a Windows UNC (`\\server\share`), verbatim
+/// (`\\?\...`), NT object namespace (`\??\...`), or device (`\\.\...`) prefix.
+///
+/// Checked before `std::fs::canonicalize()` so Windows cannot issue an outbound SMB/NTLM
+/// lookup prior to allowed-root confinement.
+fn has_disallowed_windows_prefix(raw: &str, expanded: &Path) -> bool {
+    if raw.starts_with(r"\\")
+        || raw.starts_with(r"\??\")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//./")
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if raw.starts_with("//") {
+            return true;
+        }
+        for comp in expanded.components() {
+            if let Component::Prefix(prefix) = comp {
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(..)
+                        | Prefix::VerbatimUNC(..)
+                        | Prefix::DeviceNS(..)
+                        | Prefix::Verbatim(..)
+                        | Prefix::VerbatimDisk(..)
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expanded;
+    }
+    false
+}
+
+/// Strip Windows verbatim disk prefix (`\\?\C:\...` -> `C:\...`) from an already
+/// canonicalized path while preserving `\\?\UNC\...` and non-Windows paths untouched.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut comps = path.components();
+        if let Some(Component::Prefix(prefix)) = comps.next() {
+            if let Prefix::VerbatimDisk(drive) = prefix.kind() {
+                let mut clean = PathBuf::from(format!("{}:", drive as char));
+                for c in comps {
+                    clean.push(c.as_os_str());
+                }
+                return clean;
+            }
+        }
+    }
+    path
+}
+
+pub(crate) fn resolve_user_home_env() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return Some(home);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            return Some(profile);
+        }
+    }
+    None
+}
+
+fn resolve_home_dir_for_tilde() -> Result<String, String> {
+    resolve_user_home_env().ok_or_else(|| "HOME environment variable is not set".to_string())
+}
+
+/// Expand leading `~` or `~/...` against `$HOME` (or `%USERPROFILE%` on Windows), rejecting
+/// empty inputs, NUL bytes, Windows UNC/verbatim/device prefixes, optional leading `-` (for CLI
+/// option-confusion defense), and `..` traversal components.
 pub fn sanitize_and_expand_local_path(
     raw: &str,
     reject_leading_dash: bool,
@@ -292,16 +482,18 @@ pub fn sanitize_and_expand_local_path(
     }
 
     let expanded = if trimmed == "~" {
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME environment variable is not set".to_string())?;
-        PathBuf::from(home)
+        PathBuf::from(resolve_home_dir_for_tilde()?)
     } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var("HOME")
-            .map_err(|_| "HOME environment variable is not set".to_string())?;
-        PathBuf::from(home).join(rest)
+        PathBuf::from(resolve_home_dir_for_tilde()?).join(rest)
     } else {
         PathBuf::from(trimmed)
     };
+
+    if has_disallowed_windows_prefix(trimmed, &expanded) {
+        return Err(
+            "Invalid path: Windows UNC, verbatim, or device prefixes are not permitted".to_string(),
+        );
+    }
 
     for comp in expanded.components() {
         if matches!(comp, Component::ParentDir) {
@@ -334,6 +526,12 @@ pub fn validate_confined_local_path(
         ));
     }
 
+    if is_sensitive_home_path(&canonical) {
+        return Err(format!(
+            "Path '{label}' is in a restricted sensitive location"
+        ));
+    }
+
     if reject_leading_dash
         && canonical
             .file_name()
@@ -348,6 +546,170 @@ pub fn validate_confined_local_path(
     Ok(canonical)
 }
 
+/// Validate that an existing filesystem path (following symlinks via `canonicalize`)
+/// resolves inside `allowed_roots` and does not have a leading `-` filename.
+pub fn validate_existing_path_confined(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    reject_leading_dash: bool,
+) -> Result<PathBuf, String> {
+    let label = sanitized_path_label(path);
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Path '{label}' not found or inaccessible: {e}"))?;
+
+    if !is_within_allowed_roots(&canonical, allowed_roots) {
+        return Err(format!("Path '{label}' is outside allowed data roots"));
+    }
+
+    if is_sensitive_home_path(&canonical) {
+        return Err(format!(
+            "Path '{label}' is in a restricted sensitive location"
+        ));
+    }
+
+    if reject_leading_dash
+        && canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
+
+    Ok(canonical)
+}
+
+fn is_ramses_amr_sibling_name(name_lower: &str) -> bool {
+    name_lower == "hydro_file_descriptor.txt"
+        || name_lower == "namelist.txt"
+        || name_lower == "compilation.txt"
+        || name_lower.starts_with("info_")
+        || name_lower.starts_with("amr_")
+        || name_lower.starts_with("hydro_")
+        || name_lower.starts_with("part_")
+        || name_lower.starts_with("sink_")
+        || name_lower.starts_with("grav_")
+        || name_lower.starts_with("rt_")
+        || name_lower.starts_with("cooling_")
+}
+
+/// Canonicalize and confine all inner/sibling entries of an `AmrYt` directory or native AMR
+/// descriptor file (`info_XXXXX.txt`, Enzo parameter file) to `allowed_roots`, rejecting any
+/// symlink escape or broken symlink inside the dataset directory.
+pub fn confine_amr_targets(path: &Path, allowed_roots: &[PathBuf]) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 65_536;
+    let check_entry = |ep: &Path, ctx: &Path| -> Result<PathBuf, String> {
+        let canon = std::fs::canonicalize(ep).map_err(|e| {
+            format!(
+                "Cannot access '{}' inside '{}': {e}",
+                sanitized_path_label(ep),
+                sanitized_path_label(ctx)
+            )
+        })?;
+        if !is_within_allowed_roots(&canon, allowed_roots) {
+            return Err(format!(
+                "Path '{}' inside '{}' is outside allowed data roots",
+                sanitized_path_label(ep),
+                sanitized_path_label(ctx)
+            ));
+        }
+        Ok(canon)
+    };
+
+    if path.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).map_err(|e| {
+                format!(
+                    "Cannot read AMR directory '{}': {e}",
+                    sanitized_path_label(&dir)
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!(
+                        "Cannot inspect entry in '{}': {e}",
+                        sanitized_path_label(&dir)
+                    )
+                })?;
+                visited += 1;
+                if visited > MAX_ENTRIES {
+                    return Err(format!(
+                        "AMR directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                        sanitized_path_label(path)
+                    ));
+                }
+                let ep = entry.path();
+                let canon = check_entry(&ep, path)?;
+                let is_symlink = ep
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink());
+                if !is_symlink && canon.is_dir() {
+                    stack.push(ep);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    check_entry(path, path)?;
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let Some(fname_lower) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return Ok(());
+    };
+    let is_ramses_info = fname_lower
+        .strip_prefix("info_")
+        .and_then(|r| r.strip_suffix(".txt"))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+
+    if is_ramses_info {
+        let entries = std::fs::read_dir(parent).map_err(|e| {
+            format!(
+                "Cannot read RAMSES directory '{}': {e}",
+                sanitized_path_label(parent)
+            )
+        })?;
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if let Some(name) = ep.file_name().and_then(|s| s.to_str()) {
+                if is_ramses_amr_sibling_name(&name.to_ascii_lowercase()) {
+                    check_entry(&ep, parent)?;
+                }
+            }
+        }
+    } else if let Some(stem) = path.file_name().and_then(|s| s.to_str()) {
+        let enzo_stem = stem.strip_suffix(".hierarchy").unwrap_or(stem);
+        let entries = std::fs::read_dir(parent).map_err(|e| {
+            format!(
+                "Cannot read AMR directory '{}': {e}",
+                sanitized_path_label(parent)
+            )
+        })?;
+        for entry in entries.flatten() {
+            let ep = entry.path();
+            if let Some(name) = ep.file_name().and_then(|s| s.to_str()) {
+                if name == enzo_stem
+                    || (name.len() > enzo_stem.len()
+                        && name.starts_with(enzo_stem)
+                        && name.as_bytes()[enzo_stem.len()] == b'.')
+                {
+                    check_entry(&ep, parent)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
 /// credentials) from a child `tokio::process::Command` before spawning.
 pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {
@@ -359,23 +721,208 @@ pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Place a child `tokio::process::Command` into its own Unix process group (`pgid == child_pid`)
-/// so timeout, cancellation, or drop cleanup can `SIGKILL` the entire descendant tree (`-pgid`).
+/// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
+/// credentials) from a child `std::process::Command` before spawning.
+pub fn scrub_std_command_secrets(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if crate::terminal_api::should_redact_env_key(&key_str) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+/// Place a child `tokio::process::Command` into its own process group (`pgid == child_pid` on
+/// Unix; `CREATE_NEW_PROCESS_GROUP` on Windows) so timeout, cancellation, or drop cleanup can
+/// terminate the entire descendant tree.
 pub fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
         cmd.process_group(0);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
     }
 }
 
-/// Apply both secret-env scrubbing and Unix process-group isolation to a subprocess command.
+/// Place a child `std::process::Command` into its own process group (`pgid == child_pid` on
+/// Unix; `CREATE_NEW_PROCESS_GROUP` on Windows) so timeout, cancellation, or drop cleanup can
+/// terminate the entire descendant tree.
+pub fn configure_isolated_std_process_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply both secret-env scrubbing and process-group isolation to a `tokio::process::Command`.
 pub fn prepare_isolated_subprocess(cmd: &mut tokio::process::Command) {
     scrub_command_secrets(cmd);
     configure_isolated_process_group(cmd);
+}
+
+/// Apply both secret-env scrubbing and process-group isolation to a `std::process::Command`.
+pub fn prepare_isolated_std_subprocess(cmd: &mut std::process::Command) {
+    scrub_std_command_secrets(cmd);
+    configure_isolated_std_process_group(cmd);
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WindowsJobObject {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: Win32 Job Object handles are process-wide kernel handles and may be safely
+    // terminated or closed from any thread in the owning process.
+    unsafe impl Send for WindowsJobObject {}
+    unsafe impl Sync for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        pub(super) fn attach_pid(pid: u32) -> Option<Self> {
+            if pid == 0 {
+                return None;
+            }
+            unsafe {
+                let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc_handle.is_null() {
+                    return None;
+                }
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    let _ = CloseHandle(proc_handle);
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set_ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if set_ok == 0 {
+                    let _ = CloseHandle(job);
+                    let _ = CloseHandle(proc_handle);
+                    return None;
+                }
+                let assign_ok = AssignProcessToJobObject(job, proc_handle);
+                let _ = CloseHandle(proc_handle);
+                if assign_ok == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub(super) fn terminate_process_by_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !proc_handle.is_null() {
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = CloseHandle(proc_handle);
+            }
+        }
+    }
 }
 
 /// Send `SIGKILL` to the dedicated Unix process group (`-pgid`) created via `process_group(0)`.
@@ -397,35 +944,61 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// Terminate the target process on Windows (fallback when a Job Object handle is unavailable).
+#[cfg(windows)]
+pub fn kill_process_group(pid: u32) {
+    windows_job::terminate_process_by_pid(pid);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn kill_process_group(_pid: u32) {}
 
-/// RAII guard that sends `SIGKILL` to the child's entire Unix process group on drop unless
-/// explicitly disarmed after the child has cleanly exited.
+/// RAII guard that terminates the child's entire process tree (Unix process group `-pgid` or
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on drop unless explicitly
+/// disarmed after the child has cleanly exited.
 pub struct ChildProcessGroupGuard {
     pgid: Option<u32>,
-    active: bool,
+    #[cfg(windows)]
+    job: Option<windows_job::WindowsJobObject>,
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl ChildProcessGroupGuard {
     pub fn new(pgid: Option<u32>) -> Self {
-        Self { pgid, active: true }
+        #[cfg(windows)]
+        let job = pgid.and_then(windows_job::WindowsJobObject::attach_pid);
+        Self {
+            pgid,
+            #[cfg(windows)]
+            job,
+            active: std::sync::atomic::AtomicBool::new(true),
+        }
     }
 
     pub fn kill_now(&self) {
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.terminate();
+            return;
+        }
         if let Some(pid) = self.pgid {
             kill_process_group(pid);
         }
     }
 
     pub fn disarm(&mut self) {
-        self.active = false;
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Disarm the guard through a shared reference (e.g. when wrapped in `Arc`).
+    pub fn disarm_shared(&self) {
+        self.active.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
 impl Drop for ChildProcessGroupGuard {
     fn drop(&mut self) {
-        if self.active {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) {
             self.kill_now();
         }
     }
@@ -476,17 +1049,31 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:1.1.1.1",
             "fc00::1",
             "fd12:3456:789a::1",
             "fe80::1",
             "ff02::1",
+            "2001::1",
+            "2001::ffff:7f00:1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
             "2001:db8::1",
+            "3ffe::1",
             "100::1",
             "64:ff9b::127.0.0.1",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::1",
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
+            "2000::5efe:127.0.0.1",
+            "2000::5efe:169.254.169.254",
+            "2000::0200:5efe:10.0.0.1",
+            "fc00::5efe:1.1.1.1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(!is_global_unicast_ip(parsed), "must block {ip}");
@@ -496,8 +1083,11 @@ mod tests {
         for ip in [
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
+            "2001:2:1::1",
+            "2001:30::1",
             "::ffff:1.1.1.1",
             "2002:0101:0101::1",
+            "2000::5efe:1.1.1.1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(is_global_unicast_ip(parsed), "must allow {ip}");
@@ -771,6 +1361,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_deblend.status(), StatusCode::BAD_REQUEST);
+        // ... and > MAX_VOIGT_FIT_TRANSITIONS velocity-space transitions
+        let (vel, flux, err) = (vec![0.0; 8], vec![1.0; 8], vec![0.1; 8]);
+        let tr = serde_json::json!({"vel_kms": vel, "flux": flux, "flux_err": err,
+            "lambda_rest_a": 1031.9261, "f_osc": 0.1325});
+        let too_many_tr = vec![tr; cgs_core::voigt_fit::MAX_VOIGT_FIT_TRANSITIONS + 1];
+        let resp_deblend_tr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectra/auto-deblend")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"line_ids": [], "transitions": too_many_tr}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_deblend_tr.status(), StatusCode::BAD_REQUEST);
 
         // 5. /api/simulation/inspect and /api/simulation/open: reject traversal, leading '-', and outside roots
         for bad_path in ["../etc/passwd", "-inspect.hdf5", "/etc/hosts"] {
@@ -924,6 +1534,135 @@ mod tests {
         assert!(
             !alive,
             "grandchild pid {grandchild_pid} must be terminated when ChildProcessGroupGuard drops"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_and_expand_local_path_rejects_windows_unc_and_device_prefixes() {
+        for bad in [
+            r"\\server\share\file.hdf5",
+            r"\\?\C:\file.hdf5",
+            r"\\?\UNC\server\share\file.hdf5",
+            r"\\.\pipe\halosight",
+            r"\??\C:\Windows\System32\drivers\etc\hosts",
+            "//?/C:/file.hdf5",
+            "//./COM1",
+        ] {
+            let err = sanitize_and_expand_local_path(bad, true).unwrap_err();
+            assert!(
+                err.contains("Windows UNC, verbatim, or device prefixes"),
+                "expected UNC/device rejection for {bad}, got: {err}"
+            );
+            // validate_confined_local_path must reject before canonicalize() is ever called
+            let err2 = validate_confined_local_path(bad, &[], true).unwrap_err();
+            assert!(
+                err2.contains("Windows UNC, verbatim, or device prefixes"),
+                "expected pre-canonicalize rejection for {bad}, got: {err2}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_windows_verbatim_prefix_preserves_normal_and_unc_paths() {
+        let normal = std::env::temp_dir().join("halosight_verbatim_check");
+        assert_eq!(strip_windows_verbatim_prefix(normal.clone()), normal);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Users\alice\data")),
+                PathBuf::from(r"C:\Users\alice\data")
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\file.h5")),
+                PathBuf::from(r"\\?\UNC\server\share\file.h5")
+            );
+            assert!(is_within_allowed_roots(
+                Path::new(r"C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"\\?\C:\Users\alice\data")]
+            ));
+            assert!(is_within_allowed_roots(
+                Path::new(r"\\?\C:\Users\alice\data\run1"),
+                &[PathBuf::from(r"C:\Users\alice\data")]
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_prepare_isolated_std_subprocess_scrubs_secrets_and_kills_group() {
+        use std::io::Read;
+
+        // Set a unique redacted env var in the parent process and verify
+        // prepare_isolated_std_subprocess scrubs it before the child sees it.
+        const TEST_SECRET_KEY: &str = "CGS_R5_STD_SECRET_TOKEN";
+        assert!(crate::terminal_api::should_redact_env_key(TEST_SECRET_KEY));
+        std::env::set_var(TEST_SECRET_KEY, "r5-super-secret");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("printf '%s' \"${CGS_R5_STD_SECRET_TOKEN:-unset}\"");
+        prepare_isolated_std_subprocess(&mut cmd);
+        let out = cmd.output().unwrap();
+        std::env::remove_var(TEST_SECRET_KEY);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset");
+
+        // Verify process_group(0) + ChildProcessGroupGuard terminates std::process::Child grandchild
+        let mut sleep_cmd = std::process::Command::new("sh");
+        sleep_cmd
+            .arg("-c")
+            .arg("sleep 30 & child=$!; echo $child; wait")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        prepare_isolated_std_subprocess(&mut sleep_cmd);
+        let mut child = sleep_cmd.spawn().unwrap();
+        let guard = ChildProcessGroupGuard::new(Some(child.id()));
+
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let n = stdout.read(&mut buf).unwrap();
+        let grandchild_pid: i32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("expected numeric grandchild pid");
+
+        drop(guard);
+        let _ = child.wait();
+
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut alive = true;
+        for _ in 0..20 {
+            let rc = unsafe { kill(grandchild_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "grandchild pid {grandchild_pid} must be terminated when std ChildProcessGroupGuard drops"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_job_object_guard_terminates_process_tree() {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        prepare_isolated_std_subprocess(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let guard = ChildProcessGroupGuard::new(Some(child.id()));
+        drop(guard);
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "child must be terminated when Windows Job Object guard drops"
         );
     }
 }

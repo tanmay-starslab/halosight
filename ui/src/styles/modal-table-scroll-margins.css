@@ -1,0 +1,45 @@
+/* WCAG 2.2 AA SC 2.4.11 Lazy Modal, Drawer & Table Scroll Margins (extracted from studio.css in Wave 109F, lazy-loaded by modalManager.ts, AnalysisView.ts & AskChatDrawer.ts) */
+
+.analysis-root {
+  scroll-padding-top: 56px;
+  scroll-padding-bottom: 44px;
+}
+
+.analysis-root button,
+.analysis-root select,
+.analysis-root input,
+.analysis-root [tabindex],
+.ask-drawer button,
+.ask-drawer textarea,
+.ask-drawer a,
+.ask-drawer [tabindex] {
+  scroll-margin-top: 56px;
+  scroll-margin-bottom: 44px;
+}
+
+/* WCAG 2.2 AA SC 2.4.11: keep focused table rows and controls clear of sticky <thead> bars */
+.tng-table-wrap,
+.ja-table-scroll,
+.dmh-table-scroll,
+.sub-table-scroll,
+.uimp-table-wrap,
+.mlps-table-scroll,
+.gal-dyn-table-scroll,
+.swind-table-scroll {
+  scroll-padding-top: 36px;
+  scroll-padding-bottom: 12px;
+}
+
+:is(
+  .tng-results-table,
+  .ja-phot-table,
+  .dmh-score-table,
+  .sub-sat-table,
+  .uimp-table,
+  .mlps-table,
+  .gal-dyn-table,
+  .swind-table
+) tbody :is(tr, td, button, a, input, select, [tabindex]) {
+  scroll-margin-top: 36px;
+  scroll-margin-bottom: 12px;
+}

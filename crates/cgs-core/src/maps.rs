@@ -16,9 +16,10 @@ use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
 use crate::snapshot::GasSnapshot;
+use crate::sph_deposit::{pixel_fractions, Deposition};
 use crate::volume::VolumeField;
 use crate::xray::{
-    cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
+    xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
     XRAY_T_MIN_K,
 };
 use rayon::prelude::*;
@@ -211,6 +212,10 @@ pub struct MapRequest {
     /// Full LOS depth kept around the centre [kpc]; `None` = whole snapshot.
     pub depth_kpc: Option<f64>,
     pub n_pix: usize,
+    /// Kernel deposition for column / weighted / slice maps (`Fast` = pixel-centre sampling).
+    pub deposition: Deposition,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Alias for [`MapRequest`] matching the field-map API naming.
@@ -231,8 +236,8 @@ pub fn resolve_half_extent_kpc(
         }
         let rvir = if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
             snap.meta.rvir_kpc
-        } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-            (snap.meta.box_size_kpc * 0.5).max(1.0)
+        } else if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+            (snap.meta.view_extent_kpc() * 0.5).max(1.0)
         } else {
             1.0
         };
@@ -246,8 +251,8 @@ pub fn resolve_half_extent_kpc(
         } else {
             0.0
         };
-        let half_box = if snap.meta.box_size_kpc.is_finite() {
-            snap.meta.box_size_kpc * 0.5
+        let half_box = if snap.meta.view_extent_kpc().is_finite() {
+            snap.meta.view_extent_kpc() * 0.5
         } else {
             0.0
         };
@@ -261,6 +266,8 @@ pub struct FieldMap {
     pub field: String,
     pub weight: String,
     pub method: String,
+    /// Kernel deposition used (`fast`, `exact_cubic` or `exact_wendland`).
+    pub deposition: String,
     pub unit: String,
     pub log: bool,
     pub view: String,
@@ -279,6 +286,20 @@ pub struct FieldMap {
     /// Row-major (`y * width + x`); NaN where no cell covers the pixel.
     pub values: Vec<f32>,
     pub elapsed_ms: f64,
+    /// CLOUDY grid used for ion fields (`c17-fg11` / `c23-fg20`) and its display label.
+    pub model: &'static str,
+    pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
+    /// Explicit warning when an emission-line surface brightness map uses the embedded `z = 0`
+    /// FG11 UVB CLOUDY emissivity table at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
+    /// Per-axis path-weighted CLOUDY LUT out-of-range clamp fractions for ion maps that query the
+    /// CLOUDY ionization table (`None` for pure hydrodynamic/stellar fields or HI maps using
+    /// snapshot `x_HI` directly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -293,62 +314,15 @@ struct Grids {
     b: Vec<f64>,
     c: Vec<f64>,
     cells: usize,
+    lut_acc: crate::diagnostics::LutOutOfRangeAcc,
     stencil: Vec<(usize, f64)>,
 }
 
-/// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside).
+/// Mass-weighted gas velocity inside `r_vir` of the centre (all cells if none fall inside),
+/// or `meta.vsys_kms` when explicitly stored.
 /// Loaders keep box-frame velocities, so kinematic maps subtract this to work in the halo frame.
 pub fn gas_bulk_velocity(snap: &GasSnapshot) -> [f64; 3] {
-    let c = snap.effective_center_kpc();
-    let r2_max = if snap.meta.rvir_kpc > 0.0 {
-        snap.meta.rvir_kpc.powi(2)
-    } else {
-        f64::INFINITY
-    };
-    let sum = |r2_max: f64| {
-        (0..snap.len())
-            .into_par_iter()
-            .fold(
-                || [0.0_f64; 4],
-                |mut a, i| {
-                    let m = snap.mass_msun[i] as f64;
-                    let (dx, dy, dz) = (
-                        snap.x_kpc[i] as f64 - c[0],
-                        snap.y_kpc[i] as f64 - c[1],
-                        snap.z_kpc[i] as f64 - c[2],
-                    );
-                    let v = [
-                        snap.vx_kms[i] as f64,
-                        snap.vy_kms[i] as f64,
-                        snap.vz_kms[i] as f64,
-                    ];
-                    if m > 0.0
-                        && m.is_finite()
-                        && v.iter().all(|x| x.is_finite())
-                        && dx * dx + dy * dy + dz * dz <= r2_max
-                    {
-                        for k in 0..3 {
-                            a[k] += m * v[k];
-                        }
-                        a[3] += m;
-                    }
-                    a
-                },
-            )
-            .reduce(
-                || [0.0; 4],
-                |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
-            )
-    };
-    let mut a = sum(r2_max);
-    if a[3] <= 0.0 {
-        a = sum(f64::INFINITY);
-    }
-    if a[3] > 0.0 {
-        [a[0] / a[3], a[1] / a[3], a[2] / a[3]]
-    } else {
-        [0.0; 3]
-    }
+    snap.bulk_velocity_kms()
 }
 
 /// Render one map. Errors describe invalid field/method combinations.
@@ -439,6 +413,10 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     };
     let is_column = column.is_some();
     let weighted = acc == Acc::Sum && !is_column;
+    let exact = match req.deposition {
+        Deposition::Exact(k) if acc == Acc::Sum => Some(k),
+        _ => None,
+    };
     let init_a = match acc {
         Acc::Sum => 0.0,
         Acc::Max => f64::NEG_INFINITY,
@@ -449,60 +427,117 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
         c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
         cells: 0,
+        lut_acc: crate::diagnostics::LutOutOfRangeAcc::new(),
         stencil: Vec::with_capacity(128),
     };
     // Pre-slice 4D CLOUDY LUT once at snapshot redshift if field or weight queries a non-HI ion
-    let cloudy_lut = {
+    let (cloudy_lut, uses_cloudy_lut) = {
         let mut ions = Vec::with_capacity(2);
         if let MapField::Cell(VolumeField::Ion(ion)) = field {
-            if ion != crate::ionization::IonId::HI {
-                ions.push(ion);
-            }
+            ions.push(ion);
         }
         if weighted {
             if let MapWeight::Field(VolumeField::Ion(ion)) = req.weight {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
         }
+        let uses = !ions.is_empty()
+            && !(ions.as_slice() == [crate::ionization::IonId::HI]
+                && snap.hi_source() == "snapshot_x_HI");
         if ions.is_empty() {
-            None
+            (None, false)
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            (
+                Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions)),
+                uses,
+            )
         }
     };
 
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
     let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
 
+    if exact.is_some() {
+        let evals: u64 = (0..snap.len())
+            .into_par_iter()
+            .with_min_len(min_len)
+            .map(|i| {
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
+                let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                );
+                let d_los = dx * los[0] + dy * los[1] + dz * los[2];
+                if d_los.abs() - h_kpc > half_depth {
+                    return 0;
+                }
+                let u = dx * right[0] + dy * right[1] + dz * right[2];
+                let v = dx * up[0] + dy * up[1] + dz * up[2];
+                if u + h_kpc < -half || u - h_kpc > half || v + h_kpc < -half || v - h_kpc > half {
+                    return 0;
+                }
+                crate::sph_deposit::exact_2d_pixel_evals(
+                    (u + half) * inv_pix,
+                    (v + half) * inv_pix,
+                    h_kpc * inv_pix,
+                    n,
+                )
+            })
+            .reduce(|| 0u64, u64::saturating_add);
+        crate::sph_deposit::check_exact_2d_budget(
+            evals,
+            crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+        )?;
+    }
+
     let g = (0..snap.len())
         .into_par_iter()
         .with_min_len(min_len)
         .fold(make, |mut g, i| {
-            let dx = snap.x_kpc[i] as f64 - center[0];
-            let dy = snap.y_kpc[i] as f64 - center[1];
-            let dz = snap.z_kpc[i] as f64 - center[2];
-            let h = snap.hsml_kpc[i] as f64;
+            let [dx, dy, dz] = snap.delta_kpc(
+                [
+                    snap.x_kpc[i] as f64,
+                    snap.y_kpc[i] as f64,
+                    snap.z_kpc[i] as f64,
+                ],
+                center,
+            );
+            let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                snap.mass_msun[i],
+                snap.nh_cm3[i],
+                snap.hsml_kpc[i],
+            );
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
             // shortcut: cells straddling the depth edge count fully; fine while depth >> hsml.
-            if d_los.abs() - h.max(0.0) > half_depth {
+            if d_los.abs() - h_kpc > half_depth {
                 return g;
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
-            let r_max = (2.0 * h.max(0.5 * pix))
+            // Support convention reconciled with `volume::cell_volume_and_h_kpc` (full support
+            // radius H = max(2 r_cell, hsml)). Exact deposition uses H directly with no pixel floor
+            // or cap.
+            let r_max = h_kpc
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
-            if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
+            let r_cull = match exact {
+                Some(_) => h_kpc,
+                None => r_max,
+            };
+            if u + r_cull < -half || u - r_cull > half || v + r_cull < -half || v - r_cull > half {
                 return g;
             }
 
-            let vol = cell_volume_kpc3(snap, i);
             let vel = [
                 snap.vx_kms[i] as f64 - bulk[0],
                 snap.vy_kms[i] as f64 - bulk[1],
@@ -529,25 +564,45 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
                 MapField::VelLos | MapField::VelSigmaLos => v_los,
                 MapField::XraySoftSb => {
-                    let t = (snap.temp_k[i] as f64).max(0.0);
-                    if t >= XRAY_T_MIN_K {
-                        let nh = (snap.nh_cm3[i] as f64).max(0.0);
-                        let ne = snap.electron_density(i);
-                        let z_met = (snap.metallicity_zsun[i] as f64).max(0.0);
-                        ne * nh * xray_cooling_soft_cgs(t, z_met)
+                    let t_raw = snap.temp_k[i] as f64;
+                    let nh_raw = snap.nh_cm3[i] as f64;
+                    let z_raw = snap.metallicity_zsun[i] as f64;
+                    if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
+                        f64::NAN
                     } else {
-                        0.0
+                        let t = t_raw.max(0.0);
+                        if t >= XRAY_T_MIN_K {
+                            let nh = nh_raw.max(0.0);
+                            let ne = snap.electron_density(i);
+                            if ne.is_finite() {
+                                ne * nh * xray_cooling_soft_cgs(t, z_raw.max(0.0))
+                            } else {
+                                f64::NAN
+                            }
+                        } else {
+                            0.0
+                        }
                     }
                 }
                 MapField::XrayHardSb => {
-                    let t = (snap.temp_k[i] as f64).max(0.0);
-                    if t >= XRAY_T_MIN_K {
-                        let nh = (snap.nh_cm3[i] as f64).max(0.0);
-                        let ne = snap.electron_density(i);
-                        let z_met = (snap.metallicity_zsun[i] as f64).max(0.0);
-                        ne * nh * xray_cooling_hard_cgs(t, z_met)
+                    let t_raw = snap.temp_k[i] as f64;
+                    let nh_raw = snap.nh_cm3[i] as f64;
+                    let z_raw = snap.metallicity_zsun[i] as f64;
+                    if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
+                        f64::NAN
                     } else {
-                        0.0
+                        let t = t_raw.max(0.0);
+                        if t >= XRAY_T_MIN_K {
+                            let nh = nh_raw.max(0.0);
+                            let ne = snap.electron_density(i);
+                            if ne.is_finite() {
+                                ne * nh * xray_cooling_hard_cgs(t, z_raw.max(0.0))
+                            } else {
+                                f64::NAN
+                            }
+                        } else {
+                            0.0
+                        }
                     }
                 }
             };
@@ -594,6 +649,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     return g;
                 }
                 g.cells += 1;
+                if uses_cloudy_lut {
+                    g.lut_acc.push(
+                        h_kpc,
+                        z,
+                        snap.nh_cm3[i] as f64,
+                        snap.temp_k[i] as f64,
+                        snap.metallicity_zsun[i] as f64,
+                    );
+                }
                 let y0 = (cy - r_pix).max(0);
                 let y1 = (cy + r_pix).min(last);
                 let x_min = (cx - r_pix).max(0);
@@ -632,7 +696,13 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             // chord bounds (avoids recomputing sqrt() and m4_kernel_weight() in Pass 2).
             g.stencil.clear();
             let mut w_sum = 0.0;
-            for oy in -r_pix..=r_pix {
+            if let Some(kernel) = exact {
+                // fractions already sum to 1 for cells wholly inside the map
+                let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
+                pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
+                w_sum = 1.0;
+            }
+            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none()) {
                 let iy = cy + oy;
                 let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
@@ -658,7 +728,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     }
                 }
             }
-            if w_sum <= 1e-18 {
+            if w_sum <= 1e-18 || (exact.is_some() && g.stencil.is_empty()) {
                 return g;
             }
             let (num, den) = match column {
@@ -669,6 +739,15 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
             let num_s = num * inv_w_sum;
             let den_s = den * inv_w_sum;
             g.cells += 1;
+            if uses_cloudy_lut {
+                g.lut_acc.push(
+                    h_kpc,
+                    z,
+                    snap.nh_cm3[i] as f64,
+                    snap.temp_k[i] as f64,
+                    snap.metallicity_zsun[i] as f64,
+                );
+            }
 
             if column.is_some() {
                 for &(p, k) in &g.stencil {
@@ -713,6 +792,9 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 }
             }
             x.cells += y.cells;
+            if uses_cloudy_lut {
+                x.lut_acc.merge(y.lut_acc);
+            }
             x
         })
         .unwrap_or_else(make);
@@ -782,11 +864,19 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let (p5, p99) = scale_invariant_percentiles(&values, 5.0, 99.0);
     let unit = column.map_or(field.weighted_unit(), |(_, u)| u).to_string();
 
+    let effective_model = if is_sb {
+        crate::ionization::IonizationModel::Cloudy17Fg11
+    } else {
+        req.model
+    };
     Ok(FieldMap {
         snapshot_name: snap.meta.name.clone(),
         field: field.name(),
         weight: req.weight.name(),
         method: req.method.name().to_string(),
+        deposition: if exact.is_some() { req.deposition } else { Deposition::Fast }
+            .name()
+            .to_string(),
         unit,
         log: is_log,
         view: req.camera.view_label.to_string(),
@@ -804,6 +894,16 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         p99,
         values,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        model: effective_model.id(),
+        model_label: effective_model.label(),
+        hi_source: snap.hi_source(),
+        uvb_warning: if is_sb {
+            crate::emissivity::sb_line_warning(z, req.model)
+        } else {
+            None
+        },
+        lut_out_of_range: uses_cloudy_lut
+            .then(|| g.lut_acc.finish(g.lut_acc.is_z_outside(z))),
     })
 }
 
@@ -825,6 +925,7 @@ pub fn export_field_map_fits(map: &FieldMap) -> Vec<u8> {
         redshift: map.redshift,
         map_kind: format!("{}_{}_{}", map.field, map.method, map.weight),
         view: map.view.clone(),
+        deposition: (map.deposition != "fast").then(|| map.deposition.clone()),
     };
     write_image_fits_2d(&map.values, map.width, map.height, &meta)
 }
@@ -973,9 +1074,14 @@ pub fn render_stellar_composite(
         .into_par_iter()
         .with_min_len(min_len)
         .fold(make_star_acc, |mut a, j| {
-            let dx = stars.x_kpc[j] as f64 - center[0];
-            let dy = stars.y_kpc[j] as f64 - center[1];
-            let dz = stars.z_kpc[j] as f64 - center[2];
+            let [dx, dy, dz] = snap.delta_kpc(
+                [
+                    stars.x_kpc[j] as f64,
+                    stars.y_kpc[j] as f64,
+                    stars.z_kpc[j] as f64,
+                ],
+                center,
+            );
             if !(dx.is_finite() && dy.is_finite() && dz.is_finite()) {
                 return a;
             }
@@ -1078,17 +1184,26 @@ pub fn render_stellar_composite(
                     if !(nh.is_finite() && nh > 0.0 && z_met.is_finite() && z_met > 0.0) {
                         return (col, stencil);
                     }
-                    let dx = snap.x_kpc[i] as f64 - center[0];
-                    let dy = snap.y_kpc[i] as f64 - center[1];
-                    let dz = snap.z_kpc[i] as f64 - center[2];
-                    let h = (snap.hsml_kpc[i] as f64).max(0.0);
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            snap.x_kpc[i] as f64,
+                            snap.y_kpc[i] as f64,
+                            snap.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
+                    let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                        snap.mass_msun[i],
+                        snap.nh_cm3[i],
+                        snap.hsml_kpc[i],
+                    );
                     let d_los = dx * los[0] + dy * los[1] + dz * los[2];
-                    if d_los.abs() - h > half_depth {
+                    if d_los.abs() - h_kpc > half_depth {
                         return (col, stencil);
                     }
                     let u = dx * right[0] + dy * right[1] + dz * right[2];
                     let v = dx * up[0] + dy * up[1] + dz * up[2];
-                    let r_max = (2.0 * h.max(0.5 * pix))
+                    let r_max = h_kpc
                         .max(1.35 * pix)
                         .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
                     if u + r_max < -half
@@ -1098,7 +1213,6 @@ pub fn render_stellar_composite(
                     {
                         return (col, stencil);
                     }
-                    let vol = cell_volume_kpc3(snap, i);
                     let px = (u + half) * inv_pix - 0.5;
                     let py = (v + half) * inv_pix - 0.5;
                     let r_max_pix = r_max * inv_pix;
@@ -1286,6 +1400,10 @@ pub struct PanelGridRequest {
     pub depth_kpc: Option<f64>,
     /// Side length in pixels (`16..=512`); out-of-range values return an error.
     pub resolution: usize,
+    /// Kernel deposition for additive panels (`Fast` = pixel-centre sampling).
+    pub deposition: Deposition,
+    /// CLOUDY grid for ion fields and ion weights.
+    pub model: crate::ionization::IonizationModel,
 }
 
 /// Single rendered panel inside a [`PanelGridResult`].
@@ -1350,25 +1468,45 @@ fn eval_map_field_cell(
         MapField::VelLos => v_los_bulk,
         MapField::VelSigmaLos => v_los_raw,
         MapField::XraySoftSb => {
-            let t = (snap.temp_k[i] as f64).max(0.0);
-            if t >= XRAY_T_MIN_K {
-                let nh = (snap.nh_cm3[i] as f64).max(0.0);
-                let ne = snap.electron_density(i);
-                let z_met = (snap.metallicity_zsun[i] as f64).max(0.0);
-                ne * nh * xray_cooling_soft_cgs(t, z_met)
+            let t_raw = snap.temp_k[i] as f64;
+            let nh_raw = snap.nh_cm3[i] as f64;
+            let z_raw = snap.metallicity_zsun[i] as f64;
+            if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
+                f64::NAN
             } else {
-                0.0
+                let t = t_raw.max(0.0);
+                if t >= XRAY_T_MIN_K {
+                    let nh = nh_raw.max(0.0);
+                    let ne = snap.electron_density(i);
+                    if ne.is_finite() {
+                        ne * nh * xray_cooling_soft_cgs(t, z_raw.max(0.0))
+                    } else {
+                        f64::NAN
+                    }
+                } else {
+                    0.0
+                }
             }
         }
         MapField::XrayHardSb => {
-            let t = (snap.temp_k[i] as f64).max(0.0);
-            if t >= XRAY_T_MIN_K {
-                let nh = (snap.nh_cm3[i] as f64).max(0.0);
-                let ne = snap.electron_density(i);
-                let z_met = (snap.metallicity_zsun[i] as f64).max(0.0);
-                ne * nh * xray_cooling_hard_cgs(t, z_met)
+            let t_raw = snap.temp_k[i] as f64;
+            let nh_raw = snap.nh_cm3[i] as f64;
+            let z_raw = snap.metallicity_zsun[i] as f64;
+            if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
+                f64::NAN
             } else {
-                0.0
+                let t = t_raw.max(0.0);
+                if t >= XRAY_T_MIN_K {
+                    let nh = nh_raw.max(0.0);
+                    let ne = snap.electron_density(i);
+                    if ne.is_finite() {
+                        ne * nh * xray_cooling_hard_cgs(t, z_raw.max(0.0))
+                    } else {
+                        f64::NAN
+                    }
+                } else {
+                    0.0
+                }
             }
         }
     }
@@ -1567,6 +1705,7 @@ pub fn render_panel_grid(
     let depth_kpc = req.depth_kpc.filter(|d| d.is_finite() && *d > 0.0);
     let default_half_depth = depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d);
     let z = snap.meta.redshift.max(0.0);
+    let hi_source = snap.hi_source();
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
     let center = snap.effective_center_kpc();
     let has_stars = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
@@ -1683,18 +1822,18 @@ pub fn render_panel_grid(
         [0.0; 3]
     };
 
-    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all non-HI ions across all panels.
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for all ions across all panels.
     let cloudy_lut = {
         let mut ions = Vec::with_capacity(field_plans.len() * 2);
         for fp in &field_plans {
             if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
-                if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                if !ions.contains(&ion) {
                     ions.push(ion);
                 }
             }
             if fp.acc == Acc::Sum && fp.column.is_none() {
                 if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
-                    if ion != crate::ionization::IonId::HI && !ions.contains(&ion) {
+                    if !ions.contains(&ion) {
                         ions.push(ion);
                     }
                 }
@@ -1703,13 +1842,27 @@ pub fn render_panel_grid(
         if ions.is_empty() {
             None
         } else {
-            Some(crate::ionization::FixedRedshiftCloudyLut::new(
-                z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
-                &ions,
-            ))
+            Some(crate::ionization::FixedRedshiftCloudyLut::new(z, req.model, &ions))
         }
     };
+
+    let mut panel_uses_cloudy_lut = [false; MAX_PANEL_GRID_PANELS];
+    for (f_idx, fp) in field_plans.iter().enumerate() {
+        let mut panel_ions = Vec::with_capacity(2);
+        if let MapField::Cell(VolumeField::Ion(ion)) = fp.field {
+            panel_ions.push(ion);
+        }
+        if fp.acc == Acc::Sum && fp.column.is_none() {
+            if let MapWeight::Field(VolumeField::Ion(ion)) = fp.weight {
+                if !panel_ions.contains(&ion) {
+                    panel_ions.push(ion);
+                }
+            }
+        }
+        panel_uses_cloudy_lut[f_idx] = !panel_ions.is_empty()
+            && !(panel_ions.as_slice() == [crate::ionization::IonId::HI]
+                && snap.hi_source() == "snapshot_x_HI");
+    }
 
     // Pass A: single fused Rayon pass over gas cells for all Field panels + optional dust screen.
     struct FusedGasAcc {
@@ -1720,6 +1873,7 @@ pub fn render_panel_grid(
         ext_a: Vec<f64>,
         ext_b: Vec<f64>,
         cells_used: [usize; MAX_PANEL_GRID_PANELS],
+        lut_acc: [crate::diagnostics::LutOutOfRangeAcc; MAX_PANEL_GRID_PANELS],
         stencil: Vec<(usize, f64)>,
     }
 
@@ -1752,40 +1906,103 @@ pub fn render_panel_grid(
                 ext_a,
                 ext_b: vec![0.0_f64; n_ext * n_pix],
                 cells_used: [0; MAX_PANEL_GRID_PANELS],
+                lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
                 stencil: Vec::with_capacity(256),
             }
         };
 
         let last = n as i32 - 1;
         let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
+        let exact = match req.deposition {
+            Deposition::Exact(k) if n_sum_slots > 0 || n_sigma > 0 => Some(k),
+            _ => None,
+        };
+
+        if exact.is_some() {
+            let evals: u64 = (0..snap.len())
+                .into_par_iter()
+                .with_min_len(min_len)
+                .map(|i| {
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [
+                            snap.x_kpc[i] as f64,
+                            snap.y_kpc[i] as f64,
+                            snap.z_kpc[i] as f64,
+                        ],
+                        center,
+                    );
+                    let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                        snap.mass_msun[i],
+                        snap.nh_cm3[i],
+                        snap.hsml_kpc[i],
+                    );
+                    let d_los = dx * los[0] + dy * los[1] + dz * los[2];
+                    if d_los.abs() - h_kpc > max_half_depth {
+                        return 0;
+                    }
+                    let u = dx * right[0] + dy * right[1] + dz * right[2];
+                    let v = dx * up[0] + dy * up[1] + dz * up[2];
+                    if u + h_kpc < -half
+                        || u - h_kpc > half
+                        || v + h_kpc < -half
+                        || v - h_kpc > half
+                    {
+                        return 0;
+                    }
+                    crate::sph_deposit::exact_2d_pixel_evals(
+                        (u + half) * inv_pix,
+                        (v + half) * inv_pix,
+                        h_kpc * inv_pix,
+                        n,
+                    )
+                })
+                .reduce(|| 0u64, u64::saturating_add);
+            crate::sph_deposit::check_exact_2d_budget(
+                evals,
+                crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+            )?;
+        }
 
         (0..snap.len())
             .into_par_iter()
             .with_min_len(min_len)
             .fold(make_gas_acc, |mut g, i| {
-                let dx = snap.x_kpc[i] as f64 - center[0];
-                let dy = snap.y_kpc[i] as f64 - center[1];
-                let dz = snap.z_kpc[i] as f64 - center[2];
-                let h = snap.hsml_kpc[i] as f64;
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
+                let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                );
                 let d_los = dx * los[0] + dy * los[1] + dz * los[2];
-                let d_los_edge = d_los.abs() - h.max(0.0);
+                let d_los_edge = d_los.abs() - h_kpc;
                 if d_los_edge > max_half_depth {
                     return g;
                 }
                 let u = dx * right[0] + dy * right[1] + dz * right[2];
                 let v = dx * up[0] + dy * up[1] + dz * up[2];
-                let r_max = (2.0 * h.max(0.5 * pix))
+                let r_max = h_kpc
                     .max(1.35 * pix)
                     .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
-                if u + r_max < -half
-                    || u - r_max > half
-                    || v + r_max < -half
-                    || v - r_max > half
+                let r_cull = match exact {
+                    Some(_) if n_ext > 0 => h_kpc.max(r_max),
+                    Some(_) => h_kpc,
+                    None => r_max,
+                };
+                if u + r_cull < -half
+                    || u - r_cull > half
+                    || v + r_cull < -half
+                    || v - r_cull > half
                 {
                     return g;
                 }
 
-                let vol = cell_volume_kpc3(snap, i);
                 let vx = snap.vx_kms[i] as f64;
                 let vy = snap.vy_kms[i] as f64;
                 let vz = snap.vz_kms[i] as f64;
@@ -1885,6 +2102,110 @@ pub fn render_panel_grid(
                 let inv_r2 = inv_r * inv_r;
 
                 g.stencil.clear();
+                if let Some(kernel) = exact {
+                    // Additive/sigma panels use exact pixel_fractions over h_kpc;
+                    // MaxIp/MinIp panels always use Fast circular-chord support over r_max,
+                    // matching render_field_map.
+                    if any_sum_active || n_sigma_active > 0 {
+                        let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
+                        pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
+                        if !g.stencil.is_empty() {
+                            for (f_idx, (count, fp)) in g
+                                .cells_used
+                                .iter_mut()
+                                .zip(field_plans.iter())
+                                .enumerate()
+                            {
+                                if fp.ext_idx.is_none() && (active_field_mask & (1u8 << f_idx)) != 0 {
+                                    *count += 1;
+                                }
+                            }
+                            if any_sum_active {
+                                let vals = &sum_raw[..n_sum_slots];
+                                for &(p, k) in &g.stencil {
+                                    let dst = &mut g.sum_grids[p * n_sum_slots..(p + 1) * n_sum_slots];
+                                    for (d, &v) in dst.iter_mut().zip(vals) {
+                                        *d += v * k;
+                                    }
+                                }
+                            }
+                            for &(sidx, w, val) in &sigma_vals[..n_sigma_active] {
+                                let base = sidx * n_pix;
+                                let sw = &mut g.sigma_w[base..base + n_pix];
+                                let sm = &mut g.sigma_m[base..base + n_pix];
+                                let sm2 = &mut g.sigma_m2[base..base + n_pix];
+                                for &(p, k) in &g.stencil {
+                                    weighted_welford_push(
+                                        &mut sw[p],
+                                        &mut sm[p],
+                                        &mut sm2[p],
+                                        w * k,
+                                        val,
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if n_ext_active > 0
+                        && u + r_max >= -half
+                        && u - r_max <= half
+                        && v + r_max >= -half
+                        && v - r_max <= half
+                    {
+                        let dcx = cx as f64 - px;
+                        let dcy = cy as f64 - py;
+                        if (dcx * dcx + dcy * dcy) * inv_r2 < 1.0 {
+                            for (f_idx, (count, fp)) in g
+                                .cells_used
+                                .iter_mut()
+                                .zip(field_plans.iter())
+                                .enumerate()
+                            {
+                                if fp.ext_idx.is_some() && (active_field_mask & (1u8 << f_idx)) != 0 {
+                                    *count += 1;
+                                }
+                            }
+                            let y0 = (cy - r_pix).max(0);
+                            let y1 = (cy + r_pix).min(last);
+                            let x_min = (cx - r_pix).max(0);
+                            let x_max = (cx + r_pix).min(last);
+                            for iy in y0..=y1 {
+                                let ddy = iy as f64 - py;
+                                let ddy2 = (ddy * ddy) * inv_r2;
+                                if ddy2 >= 1.0 {
+                                    continue;
+                                }
+                                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                                let ix0 = ((px - x_half).floor() as i32).max(x_min);
+                                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
+                                if ix0 > ix1 {
+                                    continue;
+                                }
+                                let row_off = iy as usize * n;
+                                for ix in ix0..=ix1 {
+                                    let ddx = ix as f64 - px;
+                                    if ddy2 + (ddx * ddx) * inv_r2 >= 1.0 {
+                                        continue;
+                                    }
+                                    let p = row_off + ix as usize;
+                                    for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
+                                        let idx = eidx * n_pix + p;
+                                        if ek == Acc::Max {
+                                            g.ext_a[idx] = g.ext_a[idx].max(val);
+                                        } else {
+                                            g.ext_a[idx] = g.ext_a[idx].min(val);
+                                        }
+                                        g.ext_b[idx] = 1.0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    return g;
+                }
+
                 let inv_w_sum = if any_sum_active || n_sigma_active > 0 {
                     let mut w_sum = 0.0_f64;
                     for oy in -r_pix..=r_pix {
@@ -1950,6 +2271,15 @@ pub fn render_panel_grid(
                 for (f_idx, count) in g.cells_used.iter_mut().enumerate().take(field_plans.len()) {
                     if (active_field_mask & (1u8 << f_idx)) != 0 {
                         *count += 1;
+                        if panel_uses_cloudy_lut[f_idx] {
+                            g.lut_acc[f_idx].push(
+                                h_kpc,
+                                z,
+                                snap.nh_cm3[i] as f64,
+                                snap.temp_k[i] as f64,
+                                snap.metallicity_zsun[i] as f64,
+                            );
+                        }
                     }
                 }
 
@@ -2040,6 +2370,9 @@ pub fn render_panel_grid(
                 }
                 for k in 0..field_plans.len() {
                     x.cells_used[k] += y.cells_used[k];
+                    if panel_uses_cloudy_lut[k] {
+                        x.lut_acc[k].merge(y.lut_acc[k]);
+                    }
                 }
                 x
             })
@@ -2053,6 +2386,7 @@ pub fn render_panel_grid(
             ext_a: Vec::new(),
             ext_b: Vec::new(),
             cells_used: [0; MAX_PANEL_GRID_PANELS],
+            lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
             stencil: Vec::new(),
         }
     };
@@ -2087,9 +2421,14 @@ pub fn render_panel_grid(
             .into_par_iter()
             .with_min_len(star_min_len)
             .fold(make_star_acc, |mut a, j| {
-                let dx = stars.x_kpc[j] as f64 - center[0];
-                let dy = stars.y_kpc[j] as f64 - center[1];
-                let dz = stars.z_kpc[j] as f64 - center[2];
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        stars.x_kpc[j] as f64,
+                        stars.y_kpc[j] as f64,
+                        stars.z_kpc[j] as f64,
+                    ],
+                    center,
+                );
                 if !(dx.is_finite() && dy.is_finite() && dz.is_finite()) {
                     return a;
                 }
@@ -2261,6 +2600,13 @@ pub fn render_panel_grid(
                     field: fp.field.name(),
                     weight: fp.weight.name(),
                     method: fp.method.name().to_string(),
+                    deposition: if fp.acc == Acc::Sum {
+                        req.deposition
+                    } else {
+                        Deposition::Fast
+                    }
+                    .name()
+                    .to_string(),
                     unit,
                     log: is_log,
                     view: req.camera.view_label.to_string(),
@@ -2278,6 +2624,24 @@ pub fn render_panel_grid(
                     p99,
                     values,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    model: if is_sb {
+                        crate::ionization::IonizationModel::Cloudy17Fg11.id()
+                    } else {
+                        req.model.id()
+                    },
+                    model_label: if is_sb {
+                        crate::ionization::IonizationModel::Cloudy17Fg11.label()
+                    } else {
+                        req.model.label()
+                    },
+                    hi_source,
+                    uvb_warning: if is_sb {
+                        crate::emissivity::sb_line_warning(z, req.model)
+                    } else {
+                        None
+                    },
+                    lut_out_of_range: panel_uses_cloudy_lut[f_idx]
+                        .then(|| gas_acc.lut_acc[f_idx].finish(gas_acc.lut_acc[f_idx].is_z_outside(z))),
                 }));
             }
             PanelKind::StarsGri {
@@ -2521,6 +2885,9 @@ mod tests {
         let n = x.len();
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: "slab".to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: n,
@@ -2533,6 +2900,10 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: x,
             y_kpc: y,
@@ -2543,7 +2914,11 @@ mod tests {
             nh_cm3: vec![nh as f32; n],
             temp_k: t,
             metallicity_zsun: vec![0.3; n],
-            hsml_kpc: vec![(dx.max(dz) * 0.75) as f32; n],
+            // `hsml_kpc` is the full compact support radius H (~3 r_cell for ~27-32 SPH neighbors).
+            hsml_kpc: vec![
+                (3.0 * (3.0 * (dx * dx * dz) / (4.0 * std::f64::consts::PI)).cbrt()) as f32;
+                n
+            ],
             mass_msun: vec![m; n],
             x_hi: vec![1e-4; n],
             bx_ug: vec![0.0; n],
@@ -2568,6 +2943,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: 64,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         }
     }
 
@@ -2587,6 +2964,235 @@ mod tests {
         for v in inner {
             assert!((v as f64 - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
         }
+    }
+
+    #[test]
+    fn exact_column_conserves_volume_integral_for_any_kernel_size() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        let expect = 1e-3 * (100.0 * 100.0 * 80.0) * crate::xray::KPC3_TO_CM3;
+        // pixel = 2.5 kpc: support 2h from 0.04 kpc (sub-pixel) to 24 kpc (~10 pixels)
+        for hsml in [0.02_f32, 0.6, 3.0, 12.0] {
+            let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+            snap.hsml_kpc.iter_mut().for_each(|h| *h = hsml);
+            for kernel in [SphKernel::CubicSpline, SphKernel::WendlandC2] {
+                let mut r = req(&snap, "nH", MapMethod::Column);
+                r.half_extent_kpc = 80.0;
+                r.deposition = Deposition::Exact(kernel);
+                let m = render_field_map(&snap, &r).unwrap();
+                assert_eq!(m.deposition, Deposition::Exact(kernel).name());
+                let area_cm2 = (m.pixel_scale_kpc * KPC_TO_CM).powi(2);
+                let total: f64 = m
+                    .values
+                    .iter()
+                    .filter(|v| v.is_finite())
+                    .map(|&v| 10f64.powf(v as f64) * area_cm2)
+                    .sum();
+                // limited by the f32 log10 pixel storage, not by the deposition
+                let rel = ((total - expect) / expect).abs();
+                assert!(rel < 1e-5, "h={hsml} {kernel:?}: {total} vs {expect} ({rel:.2e})");
+            }
+        }
+        // weighted maps of a uniform field stay uniform with exact deposition
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "T", MapMethod::Weighted);
+        r.deposition = Deposition::Exact(SphKernel::WendlandC2);
+        let m = render_field_map(&snap, &r).unwrap();
+        for y in 16..48 {
+            for x in 16..48 {
+                let v = m.values[y * 64 + x] as f64;
+                assert!((v - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn exact_2d_map_matches_z_integral_of_exact_3d_cube() {
+        use crate::raycast::SpatialIndex;
+        use crate::sph_deposit::{Deposition, SphKernel};
+        use crate::volume::{voxelize_cube_raw_with, VolumeField, VolumeRequest};
+
+        // Reconciled support H = max(2 r_cell, hsml) means the Z-integral of the exact 3D cube
+        // equals the exact 2D column map pixel-for-pixel.
+        let mut snap = slab(4, 4, 20.0, 20.0, |_| 1.0e5);
+        for (i, h) in snap.hsml_kpc.iter_mut().enumerate() {
+            *h = if i % 2 == 0 { 12.0 } else { 2.0 }; // tests both hsml > 2 r_cell and 2 r_cell floor
+        }
+        let idx = SpatialIndex::build(&snap);
+        let n = 16usize;
+        let half = 40.0_f64;
+        let dz_cm = (2.0 * half / n as f64) * KPC_TO_CM;
+
+        for kernel in [SphKernel::CubicSpline, SphKernel::WendlandC2] {
+            let dep = Deposition::Exact(kernel);
+            let mut mreq = req(&snap, "nH", MapMethod::Column);
+            mreq.camera = ProjectionCamera::from_view_name(&snap, "xy");
+            mreq.half_extent_kpc = half;
+            mreq.n_pix = n;
+            mreq.deposition = dep;
+            let map2d = render_field_map(&snap, &mreq).unwrap();
+
+            let vreq = VolumeRequest {
+                center_kpc: snap.effective_center_kpc(),
+                half_width_kpc: half,
+                resolution: n,
+                field: VolumeField::NH,
+                redshift: Some(snap.meta.redshift),
+                model: Default::default(),
+            };
+            let cube = voxelize_cube_raw_with(&snap, &idx, &vreq, dep);
+
+            let mut checked = 0usize;
+            for iy in 0..n {
+                for ix in 0..n {
+                    let mut col_3d = 0.0_f64;
+                    for iz in 0..n {
+                        let v = cube.data[ix + n * (iy + n * iz)];
+                        if v.is_finite() {
+                            col_3d += 10_f64.powf(v as f64) * dz_cm;
+                        }
+                    }
+                    let v2d = map2d.values[iy * n + ix];
+                    if col_3d > 1e16 && v2d.is_finite() {
+                        let col_2d = 10_f64.powf(v2d as f64);
+                        let rel = ((col_2d - col_3d) / col_3d).abs();
+                        assert!(
+                            rel < 2e-3,
+                            "{kernel:?} ({ix},{iy}): 2D={col_2d:.6e} vs 3D_z={col_3d:.6e} (rel={rel:.2e})"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+            assert!(checked >= 32, "expected >= 32 active pixels, got {checked}");
+        }
+    }
+
+    #[test]
+    fn exact_panel_grid_and_fits_provenance_parity() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+
+        let snap = slab(8, 4, 30.0, 20.0, |z| if z > 0.0 { 4.0e5 } else { 1.0e5 });
+        let cam = ProjectionCamera::from_view_name(&snap, "face");
+        let dep = Deposition::Exact(SphKernel::CubicSpline);
+
+        let mut single_req = req(&snap, "nH", MapMethod::Column);
+        single_req.camera = cam;
+        single_req.half_extent_kpc = 50.0;
+        single_req.n_pix = 24;
+        single_req.deposition = dep;
+        let single_nh = render_field_map(&snap, &single_req).unwrap();
+
+        // Include sub-pixel (h_kpc < 0.5 * pix) and very large (h_kpc > MAX_KERNEL_RADIUS_PIX * pix)
+        // cells to catch Exact pixel_fractions vs Fast r_max divergence in MaxIp/MinIp.
+        let mut mixed_snap = snap.clone();
+        let pix = 100.0 / 24.0;
+        mixed_snap.hsml_kpc[0] = (0.1 * pix) as f32;
+        mixed_snap.mass_msun[0] = 1.0e-3;
+        mixed_snap.temp_k[0] = 9.5e6;
+        let last_cell = mixed_snap.len() - 1;
+        mixed_snap.hsml_kpc[last_cell] = ((MAX_KERNEL_RADIUS_PIX as f64 + 6.0) * pix) as f32;
+        mixed_snap.temp_k[last_cell] = 5.0e6;
+
+        let mut single_max_req = req(&mixed_snap, "T", MapMethod::MaxIp);
+        single_max_req.camera = cam;
+        single_max_req.half_extent_kpc = 50.0;
+        single_max_req.n_pix = 24;
+        single_max_req.deposition = dep;
+        let single_max = render_field_map(&mixed_snap, &single_max_req).unwrap();
+
+        let mut single_min_req = single_max_req.clone();
+        single_min_req.method = MapMethod::MinIp;
+        let single_min = render_field_map(&mixed_snap, &single_min_req).unwrap();
+
+        let mut single_nh_mixed_req = single_req.clone();
+        let single_nh_mixed = render_field_map(&mixed_snap, &single_nh_mixed_req).unwrap();
+        let _ = &mut single_nh_mixed_req;
+
+        let grid = render_panel_grid(
+            &mixed_snap,
+            &PanelGridRequest {
+                panels: vec![
+                    PanelKind::Field {
+                        field: MapField::Cell(VolumeField::NH),
+                        weight: MapWeight::Mass,
+                        method: MapMethod::Column,
+                    },
+                    PanelKind::Field {
+                        field: MapField::from_name("T").unwrap(),
+                        weight: MapWeight::Mass,
+                        method: MapMethod::MaxIp,
+                    },
+                    PanelKind::Field {
+                        field: MapField::from_name("T").unwrap(),
+                        weight: MapWeight::Mass,
+                        method: MapMethod::MinIp,
+                    },
+                ],
+                camera: cam,
+                half_extent_kpc: 50.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 24,
+                deposition: dep,
+                model: Default::default(),
+            },
+        )
+        .unwrap();
+
+        let PanelGridItem::Field(grid_nh) = &grid.panels[0] else {
+            panic!("expected field panel");
+        };
+        let PanelGridItem::Field(grid_max) = &grid.panels[1] else {
+            panic!("expected field panel");
+        };
+        let PanelGridItem::Field(grid_min) = &grid.panels[2] else {
+            panic!("expected field panel");
+        };
+        assert_eq!(grid_nh.deposition, "exact_cubic");
+        assert_eq!(grid_max.deposition, "fast");
+        assert_eq!(grid_min.deposition, "fast");
+        assert_eq!(grid_max.cells_used, single_max.cells_used);
+        assert_eq!(grid_min.cells_used, single_min.cells_used);
+        for (a, b) in single_nh_mixed.values.iter().zip(&grid_nh.values) {
+            if a.is_finite() || b.is_finite() {
+                assert!((*a - *b).abs() < 1e-5, "{a} vs {b}");
+            }
+        }
+        for (p, (a, b)) in single_max.values.iter().zip(&grid_max.values).enumerate() {
+            assert_eq!(
+                a.is_finite(),
+                b.is_finite(),
+                "MaxIp pixel {p} finiteness mismatch: {a} vs {b}"
+            );
+            if a.is_finite() {
+                assert!((*a - *b).abs() < 1e-6, "MaxIp pixel {p}: {a} vs {b}");
+            }
+        }
+        for (p, (a, b)) in single_min.values.iter().zip(&grid_min.values).enumerate() {
+            assert_eq!(
+                a.is_finite(),
+                b.is_finite(),
+                "MinIp pixel {p} finiteness mismatch: {a} vs {b}"
+            );
+            if a.is_finite() {
+                assert!((*a - *b).abs() < 1e-6, "MinIp pixel {p}: {a} vs {b}");
+            }
+        }
+
+        // FITS provenance: fast omits DEPOSIT (byte-identical), exact emits DEPOSIT card.
+        let mut fast_req = single_req.clone();
+        fast_req.deposition = Deposition::Fast;
+        let fast_map = render_field_map(&snap, &fast_req).unwrap();
+        let fast_fits = export_field_map_fits(&fast_map);
+        let fast_hdr = String::from_utf8_lossy(&fast_fits[..2880]);
+        assert!(!fast_hdr.contains("DEPOSIT "), "fast FITS must omit DEPOSIT card");
+
+        let exact_fits = export_field_map_fits(&single_nh);
+        let exact_hdr = String::from_utf8_lossy(&exact_fits[..2880]);
+        assert!(
+            exact_hdr.contains("DEPOSIT = 'exact_cubic'"),
+            "exact FITS must record DEPOSIT card, got:\n{exact_hdr}"
+        );
     }
 
     #[test]
@@ -2674,7 +3280,7 @@ mod tests {
 
     #[test]
     fn edge_on_view_puts_the_slab_axis_vertical() {
-        let snap = slab(20, 8, 50.0, 40.0, |z| if z > 0.0 { 1e6 } else { 1e4 });
+        let snap = slab(20, 16, 50.0, 40.0, |z| if z > 0.0 { 1e6 } else { 1e4 });
         let mut r = req(&snap, "T", MapMethod::Weighted);
         r.camera = ProjectionCamera::from_view_name(&snap, "edge");
         let m = render_field_map(&snap, &r).unwrap();
@@ -2713,6 +3319,14 @@ mod tests {
             "{} vs {expect}",
             centre(&m)
         );
+
+        // Requesting c23-fg20 for SB_<line> must honestly report c17-fg11 and warn.
+        let mut r23 = req(&snap, "SB_OVI_1032", MapMethod::Column);
+        r23.model = crate::ionization::IonizationModel::Cloudy23Fg20;
+        let m23 = render_field_map(&snap, &r23).unwrap();
+        assert_eq!(m23.model, "c17-fg11");
+        let warn = m23.uvb_warning.as_deref().expect("expected SbLine c23-fg20 warning");
+        assert!(warn.contains("c23-fg20") && warn.contains("c17.03"), "warn={warn}");
     }
 
     #[test]
@@ -3039,6 +3653,8 @@ mod tests {
             box_rvir: Some(1.5),
             depth_kpc: None,
             resolution: 32,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
         let grid = render_panel_grid(&snap, &greq).unwrap();
         assert_eq!(grid.panels.len(), 6);
@@ -3083,19 +3699,27 @@ mod tests {
         let mut ref_cells = 0usize;
 
         for i in 0..snap.len() {
-            let dx = snap.x_kpc[i] as f64 - center[0];
-            let dy = snap.y_kpc[i] as f64 - center[1];
-            let dz = snap.z_kpc[i] as f64 - center[2];
-            let h = snap.hsml_kpc[i] as f64;
+            let [dx, dy, dz] = snap.delta_kpc(
+                [
+                    snap.x_kpc[i] as f64,
+                    snap.y_kpc[i] as f64,
+                    snap.z_kpc[i] as f64,
+                ],
+                center,
+            );
+            let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                snap.mass_msun[i],
+                snap.nh_cm3[i],
+                snap.hsml_kpc[i],
+            );
             let u = dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2];
             let v = dx * cam.up[0] + dy * cam.up[1] + dz * cam.up[2];
-            let r_max = (2.0 * h.max(0.5 * pix))
+            let r_max = h_kpc
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
             if u + r_max < -half || u - r_max > half || v + r_max < -half || v - r_max > half {
                 continue;
             }
-            let vol = cell_volume_kpc3(&snap, i);
             let nh = snap.nh_cm3[i] as f64;
             let temp = snap.temp_k[i] as f64;
             let mass = snap.mass_msun[i] as f64;
@@ -3146,6 +3770,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix: n,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
 
         let col_map = render_field_map(&snap, &make_req("nh", MapMethod::Column)).unwrap();
@@ -3291,6 +3917,8 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: Some(80.0),
                 resolution: n,
+                deposition: crate::sph_deposit::Deposition::Fast,
+                model: Default::default(),
             };
             let grid = render_panel_grid(&snap, &greq).unwrap();
             assert_eq!(grid.panels.len(), panels.len());
@@ -3314,6 +3942,8 @@ mod tests {
                             box_rvir: None,
                             depth_kpc: Some(80.0),
                             n_pix: n,
+                            deposition: crate::sph_deposit::Deposition::Fast,
+                            model: Default::default(),
                         };
                         let ref_m = render_field_map(&snap, &mreq).unwrap();
                         assert_eq!(gm.cells_used, ref_m.cells_used, "panel {idx} cells_used");
@@ -3545,6 +4175,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
         let req_t_ovi = MapRequest {
             field: MapField::Cell(VolumeField::T),
@@ -3555,6 +4187,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
         let req_civ = MapRequest {
             field: MapField::Cell(VolumeField::Ion(IonId::CIV)),
@@ -3565,6 +4199,8 @@ mod tests {
             box_rvir: None,
             depth_kpc: None,
             n_pix,
+            deposition: crate::sph_deposit::Deposition::Fast,
+            model: Default::default(),
         };
 
         let single_ovi = render_field_map(&snap, &req_ovi).unwrap();
@@ -3596,6 +4232,8 @@ mod tests {
                 box_rvir: None,
                 depth_kpc: None,
                 resolution: n_pix,
+                deposition: crate::sph_deposit::Deposition::Fast,
+                model: Default::default(),
             },
         )
         .unwrap();
@@ -3657,6 +4295,8 @@ mod tests {
                     box_rvir: None,
                     depth_kpc: None,
                     resolution: n_pix,
+                    deposition: crate::sph_deposit::Deposition::Fast,
+                    model: Default::default(),
                 },
             )
             .unwrap();
@@ -3703,5 +4343,328 @@ mod tests {
         let rgba_flat = colorize_field_map_rgba(&vals, 1.0, 1.0, "inferno");
         assert_eq!(&rgba_flat[0..4], &rgba_flat[4..8]);
         assert_eq!(&rgba_flat[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn periodic_seam_maps_match_centered_halo() {
+        let box_l = 100.0_f64;
+        let build = |center: [f64; 3]| {
+            let mut snap = slab(6, 4, 12.0, 10.0, |_| 1.5e5);
+            snap.meta.periodic = true;
+            snap.meta.box_size_kpc = box_l;
+            snap.meta.rvir_kpc = 20.0;
+            snap.meta.center_kpc = center;
+            for i in 0..snap.len() {
+                snap.x_kpc[i] = ((snap.x_kpc[i] as f64 + center[0]).rem_euclid(box_l)) as f32;
+                snap.y_kpc[i] = ((snap.y_kpc[i] as f64 + center[1]).rem_euclid(box_l)) as f32;
+                snap.z_kpc[i] = ((snap.z_kpc[i] as f64 + center[2]).rem_euclid(box_l)) as f32;
+            }
+            snap
+        };
+
+        let centered = build([50.0, 50.0, 50.0]);
+        let seam = build([1.0, 50.0, 1.0]);
+        let cam = ProjectionCamera::from_view_name(&centered, "xy");
+
+        let mut r_c = req(&centered, "nH", MapMethod::Column);
+        r_c.camera = cam;
+        r_c.half_extent_kpc = 20.0;
+        r_c.n_pix = 32;
+        let mut r_s = r_c.clone();
+        r_s.camera = cam;
+
+        let m_c = render_field_map(&centered, &r_c).unwrap();
+        let m_s = render_field_map(&seam, &r_s).unwrap();
+        assert_eq!(m_c.cells_used, m_s.cells_used);
+        for (p, (&a, &b)) in m_c.values.iter().zip(&m_s.values).enumerate() {
+            assert_eq!(a.is_finite(), b.is_finite(), "pixel {p}: {a} vs {b}");
+            if a.is_finite() {
+                assert!((a - b).abs() < 1e-4, "pixel {p}: {a} vs {b}");
+            }
+        }
+
+        let g_c = render_panel_grid(
+            &centered,
+            &PanelGridRequest {
+                panels: vec![PanelKind::Field {
+                    field: MapField::Cell(VolumeField::NH),
+                    weight: MapWeight::Mass,
+                    method: MapMethod::Column,
+                }],
+                camera: cam,
+                half_extent_kpc: 20.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 32,
+                deposition: Deposition::Fast,
+                model: Default::default(),
+            },
+        )
+        .unwrap();
+        let g_s = render_panel_grid(
+            &seam,
+            &PanelGridRequest {
+                panels: vec![PanelKind::Field {
+                    field: MapField::Cell(VolumeField::NH),
+                    weight: MapWeight::Mass,
+                    method: MapMethod::Column,
+                }],
+                camera: cam,
+                half_extent_kpc: 20.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 32,
+                deposition: Deposition::Fast,
+                model: Default::default(),
+            },
+        )
+        .unwrap();
+        let PanelGridItem::Field(pf_c) = &g_c.panels[0] else { panic!() };
+        let PanelGridItem::Field(pf_s) = &g_s.panels[0] else { panic!() };
+        assert_eq!(pf_c.cells_used, pf_s.cells_used);
+        for (p, (&a, &b)) in pf_c.values.iter().zip(&pf_s.values).enumerate() {
+            assert_eq!(a.is_finite(), b.is_finite(), "grid pixel {p}: {a} vs {b}");
+            if a.is_finite() {
+                assert!((a - b).abs() < 1e-4, "grid pixel {p}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn xray_sb_skips_nan_thermo_and_metallicity_without_dilution() {
+        let mut clean = slab(6, 4, 20.0, 20.0, |_| 3.0e7);
+        clean.metallicity_zsun.fill(0.5);
+        clean.ne_cm3 = vec![1.16e-3; clean.len()];
+
+        // Append 3 corrupt cells with NaN T, NaN nH, and NaN Z at the same center.
+        let mut dirty = clean.clone();
+        for &(t, nh, z_met) in &[
+            (f32::NAN, 1e-3_f32, 0.5_f32),
+            (3.0e7_f32, f32::NAN, 0.5_f32),
+            (3.0e7_f32, 1e-3_f32, f32::NAN),
+        ] {
+            dirty.x_kpc.push(0.0);
+            dirty.y_kpc.push(0.0);
+            dirty.z_kpc.push(0.0);
+            dirty.vx_kms.push(0.0);
+            dirty.vy_kms.push(0.0);
+            dirty.vz_kms.push(0.0);
+            dirty.nh_cm3.push(nh);
+            dirty.temp_k.push(t);
+            dirty.metallicity_zsun.push(z_met);
+            dirty.hsml_kpc.push(4.0);
+            dirty.mass_msun.push(1.0e8);
+            dirty.x_hi.push(0.0);
+            dirty.ne_cm3.push(1.16e-3);
+        }
+        dirty.meta.num_cells = dirty.len();
+
+        let cam = ProjectionCamera::from_view_name(&clean, "xy");
+        for field_name in ["xray_soft_sb", "xray_hard_sb"] {
+            let mut r = req(&clean, field_name, MapMethod::Weighted);
+            r.camera = cam;
+            r.half_extent_kpc = 20.0;
+            r.n_pix = 24;
+            let m_clean = render_field_map(&clean, &r).unwrap();
+            let m_dirty = render_field_map(&dirty, &r).unwrap();
+            assert_eq!(
+                m_clean.cells_used, m_dirty.cells_used,
+                "{field_name}: NaN cells must not increment cells_used"
+            );
+            assert_eq!(
+                m_clean.values, m_dirty.values,
+                "{field_name}: NaN cells must not dilute weighted map"
+            );
+        }
+
+        // Also verify render_panel_grid skips NaN cells identically.
+        let grid_req = PanelGridRequest {
+            panels: vec![
+                PanelKind::Field {
+                    field: MapField::XraySoftSb,
+                    weight: MapWeight::Mass,
+                    method: MapMethod::Weighted,
+                },
+                PanelKind::Field {
+                    field: MapField::XrayHardSb,
+                    weight: MapWeight::Mass,
+                    method: MapMethod::Weighted,
+                },
+            ],
+            camera: cam,
+            half_extent_kpc: 20.0,
+            box_rvir: None,
+            depth_kpc: None,
+            resolution: 24,
+            deposition: Deposition::Fast,
+            model: Default::default(),
+        };
+        let g_clean = render_panel_grid(&clean, &grid_req).unwrap();
+        let g_dirty = render_panel_grid(&dirty, &grid_req).unwrap();
+        for idx in 0..2 {
+            let PanelGridItem::Field(fc) = &g_clean.panels[idx] else { panic!() };
+            let PanelGridItem::Field(fd) = &g_dirty.panels[idx] else { panic!() };
+            assert_eq!(fc.cells_used, fd.cells_used);
+            assert_eq!(fc.values, fd.values);
+        }
+    }
+
+    #[test]
+    fn xray_sb_column_matches_closed_form_slab() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 3.5e7);
+        snap.metallicity_zsun.fill(0.5);
+        snap.ne_cm3 = vec![1.16e-3; snap.len()];
+        let length_kpc = 80.0;
+        let sb_pref = 1.0 / (4.0 * std::f64::consts::PI * crate::xray::ARCMIN2_PER_SR);
+
+        for (field_name, cool) in [
+            ("xray_soft_sb", xray_cooling_soft_cgs(3.5e7, 0.5)),
+            ("xray_hard_sb", xray_cooling_hard_cgs(3.5e7, 0.5)),
+        ] {
+            let mut r = req(&snap, field_name, MapMethod::Column);
+            r.half_extent_kpc = 50.0;
+            r.n_pix = 32;
+            let m = render_field_map(&snap, &r).unwrap();
+            let mid = 16 * 32 + 16;
+            let got = 10f64.powf(m.values[mid] as f64);
+            let expect = 1.16e-3 * 1e-3 * cool * (length_kpc * KPC_TO_CM) * sb_pref;
+            assert!(
+                ((got - expect) / expect).abs() < 0.03,
+                "{field_name}: got={got:.4e}, expect={expect:.4e}"
+            );
+        }
+    }
+
+    #[test]
+    fn xray_sb_tolman_dimming_exact_deposition_and_panel_grid_parity() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 3.5e7);
+        snap.metallicity_zsun.fill(0.5);
+        snap.ne_cm3 = vec![1.16e-3; snap.len()];
+        snap.meta.redshift = 0.4;
+        let length_kpc = 80.0;
+        let z_obs = snap.meta.redshift;
+        let sb_pref = 1.0
+            / (4.0 * std::f64::consts::PI * (1.0 + z_obs).powi(4) * crate::xray::ARCMIN2_PER_SR);
+
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let n_pix = 32usize;
+        let mid = 16 * n_pix + 16;
+
+        for (field_name, map_field, cool) in [
+            ("xray_soft_sb", MapField::XraySoftSb, xray_cooling_soft_cgs(3.5e7, 0.5)),
+            ("xray_hard_sb", MapField::XrayHardSb, xray_cooling_hard_cgs(3.5e7, 0.5)),
+        ] {
+            let expect = 1.16e-3 * 1e-3 * cool * (length_kpc * KPC_TO_CM) * sb_pref;
+            for dep in [
+                Deposition::Fast,
+                Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline),
+                Deposition::Exact(crate::sph_deposit::SphKernel::WendlandC2),
+            ] {
+                let mut r = req(&snap, field_name, MapMethod::Column);
+                r.camera = cam;
+                r.half_extent_kpc = 50.0;
+                r.n_pix = n_pix;
+                r.deposition = dep;
+                let m = render_field_map(&snap, &r).unwrap();
+                assert_eq!(m.deposition, dep.name());
+                let got = 10f64.powf(m.values[mid] as f64);
+                assert!(
+                    ((got - expect) / expect).abs() < 0.05,
+                    "{field_name} ({}): got={got:.4e}, expect={expect:.4e}",
+                    dep.name()
+                );
+
+                let grid = render_panel_grid(
+                    &snap,
+                    &PanelGridRequest {
+                        panels: vec![PanelKind::Field {
+                            field: map_field,
+                            weight: MapWeight::Mass,
+                            method: MapMethod::Column,
+                        }],
+                        camera: cam,
+                        half_extent_kpc: 50.0,
+                        box_rvir: None,
+                        depth_kpc: None,
+                        resolution: n_pix,
+                        deposition: dep,
+                        model: Default::default(),
+                    },
+                )
+                .unwrap();
+                let PanelGridItem::Field(pf) = &grid.panels[0] else { panic!() };
+                assert_eq!(pf.deposition, dep.name());
+                let got_grid = 10f64.powf(pf.values[mid] as f64);
+                assert!(
+                    ((got_grid - got) / got).abs() < 1e-5,
+                    "panel_grid vs render_field_map mismatch for {field_name} ({}): {got_grid:.4e} vs {got:.4e}",
+                    dep.name()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_maps_and_panel_grid_report_lut_out_of_range_for_ion_fields() {
+        let mut snap = slab(8, 4, 40.0, 20.0, |_| 1e5);
+        snap.metallicity_zsun.fill(0.3);
+        snap.meta.redshift = 3.5; // above REDSHIFT_GRID max (3.0) -> z_clamped
+        // Set half of cells to n_H below NH_MIN (1e-7), scaling mass_msun so all cells keep
+        // identical volume/h_kpc and path-weighted fraction equals 0.5.
+        let half_n = snap.len() / 2;
+        for i in 0..half_n {
+            let ratio = 1e-9_f32 / snap.nh_cm3[i].max(1e-30);
+            snap.nh_cm3[i] = 1e-9;
+            snap.mass_msun[i] *= ratio;
+        }
+
+        // Pure hydro map must not report CLOUDY LUT clamping
+        let hydro = render_field_map(&snap, &req(&snap, "nh", MapMethod::Column)).unwrap();
+        assert!(hydro.lut_out_of_range.is_none());
+
+        // Ion map must report per-axis path-weighted LUT clamping
+        let ovi = render_field_map(&snap, &req(&snap, "ovi", MapMethod::Column)).unwrap();
+        let oor = ovi.lut_out_of_range.expect("ion map must carry lut_out_of_range");
+        assert!(oor.z_clamped);
+        assert!((oor.frac_path_z - 1.0).abs() < 1e-5);
+        assert!(
+            (oor.frac_path_nh_low - 0.5).abs() < 0.05,
+            "expected ~0.5, got {}",
+            oor.frac_path_nh_low
+        );
+        assert!((oor.frac_path_any - 1.0).abs() < 1e-5);
+
+        // Panel grid must match single-map lut_out_of_range for ion panels and None for hydro
+        let grid = render_panel_grid(
+            &snap,
+            &PanelGridRequest {
+                panels: vec![
+                    PanelKind::Field {
+                        field: MapField::Cell(VolumeField::NH),
+                        method: MapMethod::Column,
+                        weight: MapWeight::Mass,
+                    },
+                    PanelKind::Field {
+                        field: MapField::Cell(VolumeField::Ion(crate::ionization::IonId::OVI)),
+                        method: MapMethod::Column,
+                        weight: MapWeight::Mass,
+                    },
+                ],
+                camera: ProjectionCamera::from_view_name(&snap, "xy"),
+                half_extent_kpc: 40.0,
+                box_rvir: None,
+                depth_kpc: None,
+                resolution: 32,
+                deposition: Deposition::Fast,
+                model: Default::default(),
+            },
+        )
+        .unwrap();
+        let PanelGridItem::Field(p_hydro) = &grid.panels[0] else { panic!() };
+        let PanelGridItem::Field(p_ovi) = &grid.panels[1] else { panic!() };
+        assert!(p_hydro.lut_out_of_range.is_none());
+        let p_oor = p_ovi.lut_out_of_range.expect("ion panel must carry lut_out_of_range");
+        assert!(p_oor.z_clamped);
+        assert!((p_oor.frac_path_nh_low - oor.frac_path_nh_low).abs() < 1e-5);
     }
 }

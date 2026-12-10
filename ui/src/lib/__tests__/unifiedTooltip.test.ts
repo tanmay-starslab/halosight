@@ -1,13 +1,22 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { settingsStore } from '../../state/settings';
+import { getDefaultSettings, settingsStore } from '../../state/settings';
+import {
+  applyStandaloneTooltipSettings,
+  standaloneTooltipSettings,
+} from '../standaloneTooltipSettings';
 import {
   UnifiedTooltipController,
+  anchorPopupOpen,
+  menuOpenElsewhere,
   parseTooltipPayload,
   promoteAncestorTitles,
   promoteNativeTitle,
+  syncTooltipAriaLabel,
+  tooltipSlots,
 } from '../unifiedTooltip';
 
 class MockClassList {
@@ -62,8 +71,24 @@ class MockElement {
   classList = new MockClassList();
   offsetWidth = 180;
   offsetHeight = 36;
+  disabled = false;
   private attrs = new Map<string, string>();
   private rect = { left: 100, top: 80, right: 180, bottom: 110, width: 80, height: 30 };
+
+  setRect(next: Partial<{ left: number; top: number; right: number; bottom: number; width: number; height: number }>): void {
+    const width = next.width ?? this.rect.width;
+    const height = next.height ?? this.rect.height;
+    const left = next.left ?? this.rect.left;
+    const top = next.top ?? this.rect.top;
+    this.rect = {
+      left,
+      top,
+      width,
+      height,
+      right: next.right ?? left + width,
+      bottom: next.bottom ?? top + height,
+    };
+  }
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase();
@@ -153,6 +178,7 @@ class MockElement {
 class MockDocument {
   documentElement: MockElement;
   body: MockElement;
+  referrer = '';
   private listeners = new Map<string, Set<(e: unknown) => void>>();
 
   constructor() {
@@ -194,7 +220,14 @@ class MockDocument {
 class MockWindow {
   innerWidth = 1280;
   innerHeight = 720;
+  computedZoom = '1';
+  location?: Record<string, unknown>;
+  parent?: unknown;
   private listeners = new Map<string, Set<(e: unknown) => void>>();
+
+  getComputedStyle(): { zoom: string } {
+    return { zoom: this.computedZoom };
+  }
 
   addEventListener(type: string, fn: (e: unknown) => void): void {
     let set = this.listeners.get(type);
@@ -222,14 +255,16 @@ class MockMutationObserver {
   static instances: MockMutationObserver[] = [];
   private cb: (records: unknown[]) => void;
   disconnected = false;
+  lastOptions: Record<string, unknown> | null = null;
 
   constructor(cb: (records: unknown[]) => void) {
     this.cb = cb;
     MockMutationObserver.instances.push(this);
   }
 
-  observe(): void {
+  observe(_target?: unknown, options?: Record<string, unknown>): void {
     this.disconnected = false;
+    this.lastOptions = options ?? null;
   }
 
   disconnect(): void {
@@ -276,6 +311,45 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     (globalThis as Record<string, unknown>).document = prevDocument;
     (globalThis as Record<string, unknown>).window = prevWindow;
     (globalThis as Record<string, unknown>).MutationObserver = prevMutationObserver;
+  });
+
+  it('shows no tooltip over an open menu, except on items inside that menu', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const trigger = mockDoc.createElement('button');
+    trigger.setAttribute('data-tip-title', 'View Menu');
+    trigger.setAttribute('aria-haspopup', 'menu');
+    trigger.setAttribute('aria-expanded', 'false');
+    const menu = mockDoc.createElement('div');
+    menu.setAttribute('role', 'menu');
+    const item = mockDoc.createElement('button');
+    item.setAttribute('data-tooltip', 'Atlas Sidebar');
+    menu.appendChild(item);
+    const other = mockDoc.createElement('button');
+    other.setAttribute('data-tooltip', '2D Maps');
+    mockDoc.body.appendChild(trigger);
+    mockDoc.body.appendChild(menu);
+    mockDoc.body.appendChild(other);
+    controller.install();
+
+    mockDoc.dispatch('pointerover', { target: other, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'closed menu: tooltips behave normally');
+    mockDoc.dispatch('pointerout', { target: other, relatedTarget: null, pointerType: 'mouse' });
+    t.mock.timers.tick(400);
+
+    trigger.setAttribute('aria-expanded', 'true');
+    assert.equal(menuOpenElsewhere(other as unknown as Element), true);
+    assert.equal(menuOpenElsewhere(item as unknown as Element), false);
+    mockDoc.dispatch('pointerover', { target: other, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), false, 'open menu: no second popup on other controls');
+    mockDoc.dispatch('pointerover', { target: item, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'items inside the open menu keep their tooltip');
+
+    // an opener left expanded inside a hidden pane renders no boxes and must not silence tooltips
+    (trigger as unknown as { getClientRects: () => unknown[] }).getClientRects = () => [];
+    assert.equal(menuOpenElsewhere(other as unknown as Element), false);
   });
 
   it('strips native title from elements with both title and data-tooltip and renders exactly ONE tooltip', (t) => {
@@ -493,6 +567,67 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     authoredBtn.setAttribute('title', '');
     promoteNativeTitle(authoredBtn as unknown as Element);
     assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Custom Label');
+  });
+
+  it('names text-less data-tooltip controls like a native title did, never overriding text or authored labels', () => {
+    const iconBtn = mockDoc.createElement('button');
+    iconBtn.setAttribute('data-tooltip', 'Close (Esc)');
+    const textBtn = mockDoc.createElement('button');
+    textBtn.textContent = 'Run';
+    textBtn.setAttribute('data-tooltip', 'Run the fit');
+    const authoredBtn = mockDoc.createElement('button');
+    authoredBtn.setAttribute('aria-label', 'Author Label');
+    authoredBtn.setAttribute('data-tooltip', 'Hint');
+    for (const el of [iconBtn, textBtn, authoredBtn]) syncTooltipAriaLabel(el as unknown as Element);
+
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Close (Esc)');
+    assert.equal(iconBtn.getAttribute('data-cgs-auto-aria-label'), '1');
+    assert.equal(textBtn.hasAttribute('aria-label'), false);
+    assert.equal(authoredBtn.getAttribute('aria-label'), 'Author Label');
+
+    // dynamic update keeps the synthesized name in step; text appearing later drops it
+    iconBtn.setAttribute('data-tooltip', 'Pause');
+    syncTooltipAriaLabel(iconBtn as unknown as Element);
+    assert.equal(iconBtn.getAttribute('aria-label'), 'Pause');
+    iconBtn.textContent = 'Pause';
+    syncTooltipAriaLabel(iconBtn as unknown as Element);
+    assert.equal(iconBtn.hasAttribute('aria-label'), false);
+    assert.equal(iconBtn.hasAttribute('data-cgs-auto-aria-label'), false);
+
+    // removing the tooltip drops the synthesized name instead of leaving it stale
+    const toggle = mockDoc.createElement('button');
+    toggle.setAttribute('data-tooltip', 'Mute');
+    syncTooltipAriaLabel(toggle as unknown as Element);
+    toggle.removeAttribute('data-tooltip');
+    syncTooltipAriaLabel(toggle as unknown as Element);
+    assert.equal(toggle.hasAttribute('aria-label'), false);
+
+    // a control inside a <label> keeps the label as its name
+    const label = mockDoc.createElement('label');
+    const input = mockDoc.createElement('input');
+    input.setAttribute('data-tooltip', 'Redshift range');
+    label.appendChild(input);
+    syncTooltipAriaLabel(input as unknown as Element);
+    assert.equal(input.hasAttribute('aria-label'), false);
+  });
+
+  it('re-renders the visible tooltip and aria-label on a dynamic data-tooltip mutation', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', 'Play');
+    mockDoc.body.appendChild(btn);
+    controller.install();
+    assert.equal(btn.getAttribute('aria-label'), 'Play', 'install names existing icon-only anchors');
+    const observer = MockMutationObserver.instances[0];
+    const titleSlot = (controller.getTooltipElement() as unknown as MockElement).children[0].children[0];
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(titleSlot.textContent, 'Play');
+    btn.setAttribute('data-tooltip', 'Pause');
+    observer.emit([{ type: 'attributes', attributeName: 'data-tooltip', target: btn }]);
+    assert.equal(titleSlot.textContent, 'Pause');
+    assert.equal(btn.getAttribute('aria-label'), 'Pause');
   });
 
   it('shows tooltip on focusin and hides/restores aria-describedby on focusout', (t) => {
@@ -825,6 +960,53 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     }
   });
 
+  it('keeps one tooltip when the standalone bundle is loaded under two URLs (unified3d + viewer3d)', async (t) => {
+    // unified3d imports /portals/shared/js/unifiedTooltip.js, viewer3d.js imports ./unifiedTooltip.js, which the
+    // server serves from the same file: two URLs are two module instances in one document (#2776).
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const bundleUrl = pathToFileURL(resolve(process.cwd(), '..', 'portals', 'shared', 'js', 'unifiedTooltip.js')).href;
+    type Bundle = {
+      installUnifiedTooltip: () => void;
+      applyStandaloneTooltipSettings: (patch: unknown) => void;
+      unifiedTooltip: UnifiedTooltipController;
+    };
+    const a = (await import(`${bundleUrl}?instance=shared`)) as Bundle;
+    const b = (await import(`${bundleUrl}?instance=cgm`)) as Bundle;
+    assert.notEqual(a.unifiedTooltip, b.unifiedTooltip, 'the two URLs must be two module instances');
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tip-title', 'Open Full 3D Controls');
+    mockDoc.body.appendChild(btn);
+    // a cgs-settings-sync message reaches every instance's own window listener
+    for (const m of [a, b]) m.applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipDelayMs: 50 });
+    try {
+      a.installUnifiedTooltip();
+      b.installUnifiedTooltip();
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(50);
+      const shown = mockDoc
+        .querySelectorAll('#cgs-unified-tooltip')
+        .filter((el) => el.isConnected && el.classList.contains('visible'));
+      assert.equal(shown.length, 1, 'exactly one visible tooltip card per document');
+      assert.equal(
+        Number(a.unifiedTooltip.isVisible()) + Number(b.unifiedTooltip.isVisible()),
+        1,
+        'only one controller may be live in a document',
+      );
+
+      // unified3d forwards Settings through its own instance: the live controller must follow it
+      a.applyStandaloneTooltipSettings({ tooltipsEnabled: false });
+      mockDoc.dispatch('pointerover', { target: mockDoc.body, pointerType: 'mouse' });
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(50);
+      assert.equal(a.unifiedTooltip.isVisible() || b.unifiedTooltip.isVisible(), false, 'tooltips off hides every card');
+    } finally {
+      for (const m of [a, b]) m.applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipDelayMs: 350 });
+      a.unifiedTooltip.dispose();
+      b.unifiedTooltip.dispose();
+    }
+  });
+
   it('has zero competing [data-tooltip]::after or [data-tip]::after CSS tooltip rules in ui/src/styles/ and zero dual-attribute conflicts on shell controls', () => {
     const stylesDir = resolve(process.cwd(), 'src', 'styles');
     const cssFiles = readdirSync(stylesDir).filter((f) => f.endsWith('.css'));
@@ -868,128 +1050,65 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     }
   });
 
-  it('portals/shared/js/tips.js initTips(doc) is a strict no-op when unified tooltip is active (zero #tip nodes, zero listeners)', async () => {
-    const tipsPath = resolve(process.cwd(), '..', 'portals', 'shared', 'js', 'tips.js');
-    const tipsMod = (await import(`file://${tipsPath}`)) as {
-      initTips: (doc?: unknown) => {
-        show: (...args: unknown[]) => void;
-        hide: () => void;
-        readonly current: unknown;
-        el: unknown;
-      };
+  it('ships standalone unifiedTooltip.js matching ui/src/lib/unifiedTooltip.ts with zero legacy tips.js or inline unified3d engine', async () => {
+    const repoRoot = resolve(process.cwd(), '..');
+    const tipsPath = resolve(repoRoot, 'portals', 'shared', 'js', 'tips.js');
+    assert.equal(existsSync(tipsPath), false, 'portals/shared/js/tips.js must be removed');
+
+    const standalonePath = resolve(repoRoot, 'portals', 'shared', 'js', 'unifiedTooltip.js');
+    assert.equal(existsSync(standalonePath), true, 'portals/shared/js/unifiedTooltip.js must exist');
+
+    const buildScriptPath = resolve(process.cwd(), 'scripts', 'build-standalone-tooltip.mjs');
+    const { generateStandaloneTooltipJs } = (await import(`file://${buildScriptPath}`)) as {
+      generateStandaloneTooltipJs: () => Promise<string>;
     };
+    const expectedJs = await generateStandaloneTooltipJs();
+    const actualJs = readFileSync(standalonePath, 'utf8');
+    assert.equal(
+      actualJs,
+      expectedJs,
+      'portals/shared/js/unifiedTooltip.js is out of date; run `npm run build:tooltip` in ui/',
+    );
 
-    const makeFakeDoc = (opts: {
-      hasAttr?: boolean;
-      hasUnifiedNode?: boolean;
-      strayTipCount?: number;
-    }) => {
-      let createdTip = 0;
-      let listenerCount = 0;
-      let removedStray = 0;
-      const strayNodes = Array.from({ length: opts.strayTipCount ?? 0 }, () => ({
-        remove: () => {
-          removedStray++;
-        },
-      }));
-      return {
-        documentElement: {
-          hasAttribute: (name: string) =>
-            Boolean(opts.hasAttr && name === 'data-cgs-unified-tooltip'),
-        },
-        body: {
-          append: () => {
-            createdTip++;
-          },
-        },
-        defaultView: {
-          addEventListener: () => {
-            listenerCount++;
-          },
-        },
-        createElement: () => {
-          createdTip++;
-          return {};
-        },
-        addEventListener: () => {
-          listenerCount++;
-        },
-        querySelector: (sel: string) => {
-          if (
-            opts.hasUnifiedNode &&
-            (sel.includes('[data-cgs-tooltip]') ||
-              sel.includes('#cgs-v3d-unified-tooltip') ||
-              sel.includes('#cgs-unified-tooltip'))
-          ) {
-            return { id: 'cgs-v3d-unified-tooltip' };
-          }
-          return null;
-        },
-        querySelectorAll: (sel: string) => {
-          if (sel.includes('#tip') || sel.includes('.tip')) {
-            return strayNodes;
-          }
-          return [];
-        },
-        get stats() {
-          return { createdTip, listenerCount, removedStray };
-        },
-      };
-    };
-
-    // Case 1: documentElement carries data-cgs-unified-tooltip="1" (plus stray #tip cleanup)
-    const docByAttr = makeFakeDoc({ hasAttr: true, strayTipCount: 2 });
-    const api1 = tipsMod.initTips(docByAttr);
-    assert.equal(api1.el, null, 'initTips must not create #tip when data-cgs-unified-tooltip is set');
-    assert.equal(api1.current, null);
-    api1.show();
-    api1.hide();
-    assert.equal(docByAttr.stats.createdTip, 0, 'zero legacy #tip nodes created');
-    assert.equal(docByAttr.stats.listenerCount, 0, 'zero legacy tooltip listeners attached');
-    assert.equal(docByAttr.stats.removedStray, 2, 'stray #tip elements must be removed');
-
-    // Case 2: document already contains [data-cgs-tooltip] / #cgs-v3d-unified-tooltip
-    const docByNode = makeFakeDoc({ hasUnifiedNode: true, strayTipCount: 1 });
-    const api2 = tipsMod.initTips(docByNode);
-    assert.equal(api2.el, null, 'initTips must not create #tip when unified tooltip node exists');
-    assert.equal(docByNode.stats.createdTip, 0);
-    assert.equal(docByNode.stats.listenerCount, 0);
-    assert.equal(docByNode.stats.removedStray, 1);
-  });
-
-  it('portals/unified3d/index.html enforces single unified tooltip, suppresses legacy #tip.tip, resolves label controls, and syncs tooltipShowDetails', () => {
-    const unified3dPath = resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html');
-    const html = readFileSync(unified3dPath, 'utf8');
-
+    const unified3dHtml = readFileSync(resolve(repoRoot, 'portals', 'unified3d', 'index.html'), 'utf8');
     assert.match(
-      html,
-      /document\.documentElement\.setAttribute\(["']data-cgs-unified-tooltip["'],\s*["']1["']\)/,
-      'unified3d/index.html must set data-cgs-unified-tooltip="1" before viewer3d.mount',
+      unified3dHtml,
+      /from\s+["']\/portals\/shared\/js\/unifiedTooltip\.js["']/,
+      'unified3d/index.html must import standalone unifiedTooltip.js',
     );
     assert.match(
-      html,
-      /#tip\.tip,\s*\.tip\[role="tooltip"\]\s*\{[^}]*display:\s*none\s*!important;[^}]*visibility:\s*hidden\s*!important;[^}]*pointer-events:\s*none\s*!important;/s,
-      'unified3d/index.html must defensively hide legacy #tip.tip and .tip[role="tooltip"] via CSS',
+      unified3dHtml,
+      /installUnifiedTooltip\(\)/,
+      'unified3d/index.html must call installUnifiedTooltip()',
     );
     assert.match(
-      html,
-      /querySelectorAll\(["']#tip,\s*\.tip\[role='tooltip'\]["']\)/,
-      'unified3d/index.html must remove any stray #tip elements on boot',
+      unified3dHtml,
+      /applyStandaloneTooltipSettings\(msg\)/,
+      'unified3d/index.html must forward cgs-settings-sync to applyStandaloneTooltipSettings',
+    );
+    assert.equal(
+      unified3dHtml.includes('cgs-v3d-unified-tooltip'),
+      false,
+      'unified3d/index.html must not keep its inline #cgs-v3d-unified-tooltip engine',
+    );
+
+    for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+      const appJs = readFileSync(resolve(repoRoot, 'portals', portal, 'js', 'app.js'), 'utf8');
+      const v3dJs = readFileSync(resolve(repoRoot, 'portals', portal, 'js', 'viewer3d.js'), 'utf8');
+      assert.equal(appJs.includes('tips.js'), false, `${portal}/js/app.js must not import tips.js`);
+      assert.equal(v3dJs.includes('tips.js'), false, `${portal}/js/viewer3d.js must not import tips.js`);
+      assert.match(appJs, /installUnifiedTooltip\(\)/, `${portal}/js/app.js must start unifiedTooltip`);
+      assert.match(v3dJs, /installUnifiedTooltip\(\)/, `${portal}/js/viewer3d.js must start unifiedTooltip`);
+    }
+
+    const learnMainJs = readFileSync(
+      resolve(repoRoot, 'portals', 'learn', 'how-a-spectrum-is-made', 'js', 'main.js'),
+      'utf8',
     );
     assert.match(
-      html,
-      /tooltipShowDetails/,
-      'unified3d/index.html must support and sync tooltipShowDetails',
-    );
-    assert.match(
-      html,
-      /target\.closest\(["']label["']\)/,
-      'findV3dTooltipAnchor must resolve <label> hover targets to their associated control',
-    );
-    assert.match(
-      html,
-      /findV3dTooltipAnchor\(e\.target\)\s*===\s*v3dTipAnchor/,
-      'pointerout must hide tooltip when leaving a <label> that resolved to v3dTipAnchor',
+      learnMainJs,
+      /installUnifiedTooltip\(\)/,
+      'portals/learn main.js must install unifiedTooltip',
     );
 
     const payload = settingsStore.getIframeSyncPayload();
@@ -998,5 +1117,442 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       'boolean',
       'settingsStore.getIframeSyncPayload() must include tooltipShowDetails',
     );
+  });
+
+  it('resolves <label> hover targets to their associated control, uses label rect when input is 0x0, and hides on pointerout', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const label = mockDoc.createElement('label') as MockElement & { control?: MockElement };
+    const span = mockDoc.createElement('span');
+    span.textContent = 'Single';
+    const input = mockDoc.createElement('input');
+    input.setAttribute('type', 'radio');
+    input.setAttribute('data-tooltip', 'One panel per line');
+    // Hidden radio input inside .seg label has 0x0 bounding rect while <label> has layout rect
+    (input as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      width: 0,
+      height: 0,
+    });
+    label.control = input;
+    label.appendChild(input);
+    label.appendChild(span);
+    mockDoc.body.appendChild(label);
+
+    controller.install();
+    mockDoc.dispatch('pointerover', { target: span, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'hovering label text must show control tooltip');
+
+    mockDoc.dispatch('pointerout', { target: span, relatedTarget: null, pointerType: 'mouse' });
+    t.mock.timers.tick(200);
+    assert.equal(controller.isVisible(), false, 'leaving label must hide control tooltip');
+  });
+
+  it('suppresses tooltip while anchor popover (.pop) is open and hides if popover opens while visible', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pop = mockDoc.createElement('div');
+    pop.id = 'pop-read';
+    pop.className = 'pop';
+    (pop as unknown as { classList: MockClassList }).classList.add('pop');
+    pop.hidden = true;
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('aria-controls', 'pop-read');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('data-tooltip', 'How to read the panels');
+    mockDoc.body.appendChild(btn);
+    mockDoc.body.appendChild(pop);
+    (mockDoc as unknown as { getElementById?: (id: string) => MockElement | null }).getElementById = (id: string) =>
+      id === 'pop-read' ? pop : null;
+
+    controller.install();
+    assert.equal(anchorPopupOpen(btn as unknown as Element), false);
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+
+    pop.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    assert.equal(anchorPopupOpen(btn as unknown as Element), true);
+    MockMutationObserver.instances[0].emit([
+      { type: 'attributes', attributeName: 'aria-expanded', target: btn },
+    ]);
+    assert.equal(controller.isVisible(), false, 'tooltip must hide when its .pop opens');
+  });
+
+  it('menuOpenElsewhere respects open menus in same-origin parent frames and ignores cross-origin errors', () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', '3D Control');
+    mockDoc.body.appendChild(btn);
+
+    const parentMenuTrigger = mockDoc.createElement('button');
+    parentMenuTrigger.setAttribute('aria-haspopup', 'menu');
+    parentMenuTrigger.setAttribute('aria-expanded', 'true');
+    const fakeParentDoc = {
+      querySelectorAll: (sel: string) => (sel.includes('aria-haspopup') ? [parentMenuTrigger] : []),
+    };
+    (mockWin as unknown as Record<string, unknown>).parent = { document: fakeParentDoc };
+    assert.equal(
+      menuOpenElsewhere(btn as unknown as Element),
+      true,
+      'open menu in same-origin parent document must suppress child iframe tooltip',
+    );
+
+    (mockWin as unknown as Record<string, unknown>).parent = {
+      get document() {
+        throw new Error('SecurityError');
+      },
+    };
+    assert.equal(
+      menuOpenElsewhere(btn as unknown as Element),
+      false,
+      'cross-origin parent access error must fail closed to false',
+    );
+  });
+
+  it('standaloneTooltipSettings reads settings, honors ?tooltips=0, and updates via applyStandaloneTooltipSettings', () => {
+    applyStandaloneTooltipSettings({
+      tooltipsEnabled: true,
+      tooltipDelayMs: 350,
+      tooltipShowDetails: false,
+      mathTypography: 'latex',
+    });
+    assert.equal(standaloneTooltipSettings.get().tooltipsEnabled, true);
+    applyStandaloneTooltipSettings({ tooltipsEnabled: false, tooltipShowDetails: true, mathTypography: 'plain' });
+    const snap = standaloneTooltipSettings.get();
+    assert.equal(snap.tooltipsEnabled, false);
+    assert.equal(snap.tooltipShowDetails, true);
+    assert.equal(snap.mathTypography, 'plain');
+    assert.equal(mockDoc.documentElement.dataset.tooltipsEnabled, 'false');
+    assert.equal(mockDoc.documentElement.dataset.mathMode, 'plain');
+    applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipShowDetails: false, mathTypography: 'latex' });
+  });
+
+  it('standaloneTooltipSettings defaults match settingsStore defaults (including tooltipShowPhysics: false)', () => {
+    const storeDefaults = getDefaultSettings();
+    const fresh = standaloneTooltipSettings.get();
+    // Ensure fresh defaults align when no localStorage override has changed them
+    applyStandaloneTooltipSettings({
+      tooltipsEnabled: storeDefaults.tooltipsEnabled,
+      tooltipDelayMs: storeDefaults.tooltipDelayMs,
+      tooltipShowShortcuts: storeDefaults.tooltipShowShortcuts,
+      tooltipShowPhysics: storeDefaults.tooltipShowPhysics,
+      tooltipShowDetails: storeDefaults.tooltipShowDetails,
+      mathTypography: storeDefaults.mathTypography,
+    });
+    assert.equal(fresh.tooltipShowPhysics, storeDefaults.tooltipShowPhysics);
+    assert.equal(storeDefaults.tooltipShowPhysics, false);
+    // Verify the compiled standalone source file directly declares tooltipShowPhysics: false
+    const standaloneSrc = readFileSync(
+      resolve(process.cwd(), 'src', 'lib', 'standaloneTooltipSettings.ts'),
+      'utf8',
+    );
+    assert.match(standaloneSrc, /tooltipShowPhysics:\s*false\b/);
+    assert.match(standaloneSrc, /tooltipShowDetails:\s*false\b/);
+    assert.match(standaloneSrc, /tooltipShowShortcuts:\s*true\b/);
+  });
+
+  it('renders colon- and em-dash-separated single-line data-tooltip values intact under default tooltipShowDetails: false', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipShowDetails: false, tooltipShowShortcuts: true, tooltipDelayMs: 120 });
+    controller.install();
+
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    const titleSlot = tipEl.children[0].children[0];
+    const bodySlot = tipEl.children[1];
+
+    const samples = [
+      'Format: HDF5 | CLOUDY table: hm12 | Stars: parttype4 | eEOS: on | LUT clamped: 0.0%',
+      'Max time: 1-00:00:00 | GRES: gpu:2',
+      'O VI: 42.3%',
+      'PartType0 Gas particles: 128,450',
+      'Step 1: Inspect Sightline (CGM)',
+      'Jump to Step 1: Inspect Sightline — Load sightline spectrum',
+      'Blocked by AI tool allowlist: shell, write',
+      'M₀ normalises the untruncated profile (NFW: mass inside 10 rₛ); the delivered mass after the taper is shown as Total Mass',
+    ];
+
+    for (const raw of samples) {
+      const btn = mockDoc.createElement('button');
+      btn.setAttribute('data-tooltip', raw);
+      mockDoc.body.appendChild(btn);
+
+      mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+      t.mock.timers.tick(120);
+      assert.equal(controller.isVisible(), true);
+      const rendered = [!titleSlot.hidden ? titleSlot.textContent : '', !bodySlot.hidden ? bodySlot.textContent : '']
+        .filter(Boolean)
+        .join(' ');
+      // `a | b` lists render one item per line (<br>), never a visible pipe.
+      const expected = raw.split(' | ').join('');
+      assert.equal(rendered, expected, `Expected full tooltip text under tooltipShowDetails: false for "${raw}", got "${rendered}"`);
+      if (raw.includes(' | ')) {
+        const slot = !titleSlot.hidden ? titleSlot : bodySlot;
+        assert.equal((slot.innerHTML.match(/<br>/g) ?? []).length, raw.split(' | ').length - 1);
+      }
+      mockDoc.dispatch('keydown', { key: 'Escape' });
+    }
+
+    // Structured data-tip-title + data-tip and multiline data-tooltip still honor tooltipShowDetails: false
+    const structured = mockDoc.createElement('button');
+    structured.setAttribute('data-tip-title', 'Split');
+    structured.setAttribute('data-tip', 'Long explanation');
+    mockDoc.body.appendChild(structured);
+    mockDoc.dispatch('pointerover', { target: structured, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(titleSlot.hidden, false);
+    assert.equal(titleSlot.textContent, 'Split');
+    assert.equal(bodySlot.hidden, true);
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+
+    const multiline = mockDoc.createElement('button');
+    multiline.setAttribute('data-tooltip', 'Title Line\nDetailed second line');
+    mockDoc.body.appendChild(multiline);
+    mockDoc.dispatch('pointerover', { target: multiline, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(titleSlot.textContent, 'Title Line');
+    assert.equal(bodySlot.hidden, true);
+  });
+
+  it('preserves P(k), (ms), (/docs), (0-99), (JSON) and only extracts real keyboard shortcuts', () => {
+    const nonShortcuts = [
+      'Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)',
+      'Rolling frame time (ms)',
+      'Open Searchable Documentation (/docs)',
+      'Snapshot number (0-99)',
+      'Download FITS-compatible spectral product bundle (JSON)',
+      'Scale Radius (kpc)',
+      'Download table (CSV)',
+      'Catalog summary (901 objects)',
+    ];
+
+    for (const text of nonShortcuts) {
+      const el = mockDoc.createElement('button');
+      el.setAttribute('data-tooltip', text);
+      const payload = parseTooltipPayload(el as unknown as Element)!;
+      assert.equal(payload.shortcut, '', `Must not extract shortcut from "${text}"`);
+      const slots = tooltipSlots(payload, {
+        tooltipShowShortcuts: false,
+        tooltipShowPhysics: false,
+        tooltipShowDetails: false,
+      });
+      const shown = [slots.showTitle ? payload.title : '', slots.showBody ? payload.body : '']
+        .filter(Boolean)
+        .join(' ');
+      assert.equal(shown, text, `Must preserve "${text}" intact even when tooltipShowShortcuts is false`);
+    }
+
+    const realShortcuts: Array<[string, string, string]> = [
+      ['Close (Esc)', 'Close', 'Esc'],
+      ['Close workbench (Escape)', 'Close workbench', 'Escape'],
+      ['Play or Pause (Space)', 'Play or Pause', 'Space'],
+      ['Execute Python cell (Shift+Enter)', 'Execute Python cell', 'Shift+Enter'],
+      ['Reset 3D Camera (R)', 'Reset 3D Camera', 'R'],
+      ['Quick Command (⌘K)', 'Quick Command', '⌘K'],
+      ['Toggle Sidebar (\\ or ⌘B)', 'Toggle Sidebar', '\\ or ⌘B'],
+      ['Split (Alt+1)', 'Split', 'Alt+1'],
+    ];
+    for (const [raw, expectedText, expectedShortcut] of realShortcuts) {
+      const el = mockDoc.createElement('button');
+      el.setAttribute('data-tooltip', raw);
+      const payload = parseTooltipPayload(el as unknown as Element)!;
+      assert.equal(payload.shortcut, expectedShortcut, `Expected shortcut "${expectedShortcut}" from "${raw}"`);
+      assert.equal(payload.title || payload.body, expectedText);
+    }
+  });
+
+  it('uses ancestorOrigins[0] and verified parent origin for iframe->parent cgs-hide-tooltip in Tauri when document.referrer is empty', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipDelayMs: 120 });
+    const sentToParent: Array<{ msg: unknown; targetOrigin: string }> = [];
+    mockDoc.referrer = '';
+    mockWin.location = {
+      origin: 'http://127.0.0.1:8790',
+      hostname: '127.0.0.1',
+      href: 'http://127.0.0.1:8790/portals/unified3d/index.html',
+      ancestorOrigins: ['tauri://localhost'],
+    };
+    mockWin.parent = {
+      postMessage: (msg: unknown, targetOrigin: string) => {
+        sentToParent.push({ msg, targetOrigin });
+      },
+    };
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', '3D Control');
+    mockDoc.body.appendChild(btn);
+
+    controller.install();
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+    assert.deepEqual(sentToParent[sentToParent.length - 1], {
+      msg: { type: 'cgs-hide-tooltip' },
+      targetOrigin: 'tauri://localhost',
+    });
+
+    // Disallowed ancestorOrigins must never be used as postMessage targetOrigin; falls back to verified cgs-settings-sync origin
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+    mockWin.location.ancestorOrigins = ['https://untrusted.example'];
+    mockWin.dispatch('message', {
+      origin: 'https://tauri.localhost',
+      source: mockWin.parent,
+      data: { type: 'cgs-settings-sync', tooltipsEnabled: true },
+    });
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.deepEqual(sentToParent[sentToParent.length - 1], {
+      msg: { type: 'cgs-hide-tooltip' },
+      targetOrigin: 'https://tauri.localhost',
+    });
+  });
+
+  it('clamps right-placed tooltips inside viewport bounds, flips at edges, and scales with CSS zoom', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipDelayMs: 120 });
+    controller.install();
+    const tipEl = controller.getTooltipElement() as unknown as MockElement;
+    tipEl.offsetWidth = 180;
+    tipEl.offsetHeight = 40;
+
+    // Right placement near right edge when all 4 placements fail fitsVert/fitsHoriz (short narrow viewport)
+    mockWin.innerWidth = 220;
+    mockWin.innerHeight = 60;
+    const edgeBtn = mockDoc.createElement('button');
+    edgeBtn.setAttribute('data-tip-title', 'Right Rail Control');
+    edgeBtn.setAttribute('data-tip-placement', 'right');
+    edgeBtn.setRect({ left: 100, top: 15, width: 100, height: 30 });
+    mockDoc.body.appendChild(edgeBtn);
+
+    mockDoc.dispatch('pointerover', { target: edgeBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(tipEl.getAttribute('data-placement'), 'right');
+    const clampedLeft = parseInt(tipEl.style.left, 10);
+    assert.ok(
+      clampedLeft + tipEl.offsetWidth <= mockWin.innerWidth - 10,
+      `Right-placed tooltip (${clampedLeft} + ${tipEl.offsetWidth}) must stay within viewport (${mockWin.innerWidth - 10})`,
+    );
+    assert.equal(clampedLeft, 30);
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+
+    // Bottom placement near bottom edge flips to top
+    mockWin.innerWidth = 1280;
+    mockWin.innerHeight = 200;
+    const bottomBtn = mockDoc.createElement('button');
+    bottomBtn.setAttribute('data-tip-title', 'Bottom Control');
+    bottomBtn.setRect({ left: 200, top: 165, width: 80, height: 28 });
+    mockDoc.body.appendChild(bottomBtn);
+    mockDoc.dispatch('pointerover', { target: bottomBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(tipEl.getAttribute('data-placement'), 'top');
+    assert.equal(parseInt(tipEl.style.top, 10), 165 - 40 - 8);
+    mockDoc.dispatch('keydown', { key: 'Escape' });
+
+    // CSS zoom = 1.12 scales tip dimensions and divides CSS left/top coordinates by zoom
+    mockWin.computedZoom = '1.12';
+    const zoomBtn = mockDoc.createElement('button');
+    zoomBtn.setAttribute('data-tip-title', 'Zoomed Control');
+    zoomBtn.setRect({ left: 100, top: 80, width: 80, height: 30 });
+    mockDoc.body.appendChild(zoomBtn);
+    mockDoc.dispatch('pointerover', { target: zoomBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    const expectedRawLeft = Math.round(100 + 80 / 2 - (180 * 1.12) / 2);
+    const expectedRawTop = Math.round(80 + 30 + 8);
+    assert.equal(parseInt(tipEl.style.left, 10), Math.round(expectedRawLeft / 1.12));
+    assert.equal(parseInt(tipEl.style.top, 10), Math.round(expectedRawTop / 1.12));
+  });
+
+  it('suppresses touch pointerover, ignores unrelated focusout, and hides on disabled/hidden/data-tip-ignore mutations', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    settingsStore.update({ tooltipDelayMs: 120 });
+    controller.install();
+    const observer = MockMutationObserver.instances[0];
+    const observedAttrs = (observer.lastOptions?.attributeFilter as string[]) ?? [];
+    assert.ok(observedAttrs.includes('disabled'));
+    assert.ok(observedAttrs.includes('hidden'));
+    assert.ok(observedAttrs.includes('data-tip-ignore'));
+
+    const hoverBtn = mockDoc.createElement('button');
+    hoverBtn.setAttribute('data-tooltip', 'Hover Target');
+    const unrelatedInput = mockDoc.createElement('input');
+    mockDoc.body.appendChild(hoverBtn);
+    mockDoc.body.appendChild(unrelatedInput);
+
+    // Touch pointerover must be ignored
+    mockDoc.dispatch('pointerover', { target: hoverBtn, pointerType: 'touch' });
+    t.mock.timers.tick(150);
+    assert.equal(controller.isVisible(), false, 'touch pointerover must not show tooltip');
+
+    // Mouse hover shows tooltip, and blurring an unrelated input must NOT hide it
+    mockDoc.dispatch('pointerover', { target: hoverBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+    mockDoc.dispatch('focusout', { target: unrelatedInput, relatedTarget: mockDoc.body });
+    assert.equal(controller.isVisible(), true, 'unrelated focusout must not hide hover tooltip');
+
+    // Dynamic disabled=true hides active tooltip
+    hoverBtn.setAttribute('disabled', '');
+    hoverBtn.disabled = true;
+    observer.emit([{ type: 'attributes', attributeName: 'disabled', target: hoverBtn }]);
+    assert.equal(controller.isVisible(), false, 'setting disabled on activeAnchor must hide tooltip');
+
+    // Already-disabled controls still show their reason tooltip on hover
+    mockDoc.dispatch('pointerover', { target: hoverBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+
+    // Dynamic hidden=true hides active tooltip
+    hoverBtn.setAttribute('hidden', '');
+    hoverBtn.hidden = true;
+    observer.emit([{ type: 'attributes', attributeName: 'hidden', target: hoverBtn }]);
+    assert.equal(controller.isVisible(), false, 'setting hidden on activeAnchor must hide tooltip');
+
+    // Dynamic data-tip-ignore hides active tooltip
+    hoverBtn.removeAttribute('hidden');
+    hoverBtn.hidden = false;
+    hoverBtn.removeAttribute('disabled');
+    hoverBtn.disabled = false;
+    mockDoc.dispatch('pointerover', { target: hoverBtn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+    hoverBtn.setAttribute('data-tip-ignore', '');
+    observer.emit([{ type: 'attributes', attributeName: 'data-tip-ignore', target: hoverBtn }]);
+    assert.equal(controller.isVisible(), false, 'setting data-tip-ignore on activeAnchor must hide tooltip');
+  });
+
+  it('re-renders visible tooltip asynchronously when ensureTooltipCss resolves', async (t) => {
+    const baseSettings = settingsStore.get();
+    t.mock.method(settingsStore, 'get', () => ({ ...baseSettings, tooltipDelayMs: 0 }));
+    const asyncBtn = mockDoc.createElement('button');
+    asyncBtn.setAttribute('data-tooltip', 'Async CSS Anchor');
+    asyncBtn.setRect({ left: 300, top: 200, width: 80, height: 30 });
+    mockDoc.body.appendChild(asyncBtn);
+    const freshCtrl = new UnifiedTooltipController();
+    freshCtrl.install();
+    try {
+      const freshTip = freshCtrl.getTooltipElement() as unknown as MockElement;
+      mockDoc.dispatch('pointerover', { target: asyncBtn, pointerType: 'mouse' });
+      assert.equal(freshCtrl.isVisible(), true);
+      assert.equal(freshTip.style.left, '250px');
+      freshTip.offsetWidth = 260;
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(freshTip.style.left, '210px', 'async CSS load must re-render and reposition visible tooltip');
+    } finally {
+      freshCtrl.dispose();
+    }
+  });
+});
+
+describe('tipLinesHtml', () => {
+  it('puts each `a | b` item on its own line but keeps pipes inside brackets', async () => {
+    const { tipLinesHtml } = await import('../unifiedTooltip');
+    assert.equal(tipLinesHtml('Max time: 1-00:00:00 | GRES: gpu:2').split('<br>').length, 2);
+    assert.equal(tipLinesHtml('HIT (c17-fg11 | Planck 18) | rest frame').split('<br>').length, 2);
+    assert.ok(tipLinesHtml('P(k | z) given').includes('|'));
+    assert.equal(tipLinesHtml('no list here'), tipLinesHtml('no list here').replace('<br>', ''));
   });
 });

@@ -31,7 +31,7 @@
 }
 
 .arepo-card:focus {
-  outline: 2px solid var(--accent-primary);
+  outline: 2px solid var(--accent-primary-text);
   outline-offset: -2px;
 }
 
@@ -71,13 +71,30 @@
   height: 30px;
   border-radius: 8px;
   background: var(--bg-elevated);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .arepo-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.arepo-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .arepo-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
 }
 
 .arepo-btn {
@@ -91,7 +108,7 @@
 }
 
 .arepo-btn:hover {
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
 }
 
 .arepo-btn-primary {
@@ -114,7 +131,7 @@
 
 .arepo-close:hover {
   color: var(--text-primary);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
 }
 
 .arepo-body {
@@ -145,13 +162,50 @@
   color: var(--text-secondary);
 }
 
-.arepo-field select {
+.arepo-field select,
+.arepo-field input[type="text"],
+.arepo-field input[type="number"] {
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-size: var(--fs-xs);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.arepo-upstream-box {
+  margin-top: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.arepo-upstream-box h4 {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+}
+
+.arepo-upstream-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.arepo-upstream-result {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 84px;
+  overflow-y: auto;
 }
 
 .arepo-slider-group {
@@ -231,7 +285,7 @@
 
 .arepo-tab.active {
   background: var(--bg-elevated);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -299,7 +353,7 @@
 
 .arepo-mini-tab.active {
   background: var(--bg-canvas);
-  border-color: var(--accent-primary);
+  border-color: var(--accent-primary-text);
   color: var(--text-primary);
 }
 

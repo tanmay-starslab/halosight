@@ -1,5 +1,24 @@
+import '../styles/lab-modal-scrollability.css';
+import '../styles/modal-table-scroll-margins.css';
 import '../styles/analysis-view.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { resolveAnalysisCursor, setElementCursor } from '../lib/cursorState';
+import { inFlightTracker } from '../api/requestScheduler';
+import {
+  COLORMAP_2D_CATEGORIES,
+  clampVminVmax,
+  colormap2DCssGradient,
+  computeDataRange,
+  getColormap2DLut,
+  isColormap2DId,
+  type Colormap2DId,
+} from '../lib/colormaps2d';
+import {
+  AnalysisHistory,
+  DEFAULT_ANALYSIS_HISTORY_LIMIT,
+  resolveAnalysisHistoryShortcut,
+  type AnalysisHistorySnapshot,
+} from '../lib/analysisHistory';
 import {
   API_BASE,
   computeAzimuthalProfileLocal,
@@ -23,6 +42,7 @@ import { IONS_16 } from '../data/catalog';
 import { coveringCurveKpc } from '../lib/columnStats';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { getCappedDpr } from '../utils/canvasHiDpi';
 import {
   createCachedThemePalette,
   createRafScheduler,
@@ -47,6 +67,7 @@ import {
 } from '../state/comparison';
 import { store } from '../state/store';
 import {
+  evaluateSubsetsOnPoints,
   selectionStore,
   type EvaluateContext,
   type LosParcelPayload,
@@ -74,6 +95,7 @@ import { RadialProfilesPanel } from './RadialProfilesPanel';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import {
   computeTooltipPosition,
+  createPlotMappers,
   getPhaseBoundsForScale,
   mapObsXToPhysB as mapObsXToPhysBHelper,
 } from './analysis/analysisPlotLayout';
@@ -204,6 +226,7 @@ import {
   renderAzimuthalBimodalityProfile,
   renderAzimuthalPolarMap,
 } from './analysis/analysisAzimuthal';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 export {
   ANALYSIS_IONS,
@@ -223,6 +246,8 @@ export {
 };
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
+// logTpeak belongs to the ion stage, so the hosted Si IV 1403 member shares the 1394 row.
+ION_META_BY_ID.set('SiIV_1403', ION_META_BY_ID.get('SiIV_1394')!);
 
 const ANALYSIS_STYLES_ID = 'cgs-analysis-wave10-styles';
 
@@ -235,6 +260,8 @@ function ensureAnalysisStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: stretch;
+      min-width: 0;
+      max-width: 100%;
       gap: 4px;
       padding: 4px 10px;
       font-family: ${UI_SANS};
@@ -260,13 +287,15 @@ function ensureAnalysisStyles(): void {
       min-width: 0;
     }
     .analysis-root .analysis-toolbar .segmented {
-      height: 25px;
+      height: 30px;
       padding: 2px;
       border-radius: 7px;
       flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
-      height: 19px;
+      min-width: 24px;
+      min-height: 24px;
+      height: 24px;
       padding: 0 6.5px;
       font-size: 11.5px;
       font-weight: 500;
@@ -296,6 +325,8 @@ function ensureAnalysisStyles(): void {
       flex-shrink: 0;
     }
     .analysis-root .analysis-chip {
+      min-width: 24px;
+      min-height: 24px;
       height: 24px;
       padding: 0 7px;
       font-size: 11.5px;
@@ -366,10 +397,12 @@ function ensureAnalysisStyles(): void {
         gap: 3px;
       }
       .analysis-root .analysis-toolbar .segmented {
-        height: 22px;
+        height: 30px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
-        height: 16px;
+        min-width: 24px;
+        min-height: 24px;
+        height: 24px;
         padding: 0 3.5px;
         font-size: 9.5px;
       }
@@ -378,7 +411,7 @@ function ensureAnalysisStyles(): void {
         font-size: 10px;
       }
       .analysis-root .analysis-select {
-        height: 22px;
+        height: 24px;
         max-width: 68px;
         padding: 0 3px;
         font-size: 10px;
@@ -389,13 +422,13 @@ function ensureAnalysisStyles(): void {
         font-size: 9.5px;
       }
       .analysis-root .analysis-chip {
-        height: 22px;
+        height: 24px;
         padding: 0 4.5px;
         font-size: 9.5px;
         gap: 2.5px;
       }
       .analysis-root button.obs-picker-btn {
-        height: 22px;
+        height: 24px;
         padding: 0 5px;
         font-size: 10px;
         box-sizing: border-box;
@@ -464,7 +497,14 @@ function ensureAnalysisStyles(): void {
       }
     }
     @container (max-width: 440px) {
+      .analysis-root .analysis-toolbar-row,
+      .analysis-root .analysis-toolbar-row.is-secondary,
+      .analysis-root .analysis-toolbar-group {
+        flex-wrap: wrap;
+      }
       .analysis-root .analysis-toolbar .segmented-btn {
+        min-width: 24px;
+        min-height: 24px;
         padding: 0 2px;
         font-size: 8.5px;
         letter-spacing: -0.03em;
@@ -500,9 +540,9 @@ const CLOUDY_MODEL_SPECS: Record<CloudyModelId, CloudyModelSpec> = {
   },
   'c23-fg20': {
     id: 'c23-fg20',
-    selectLabel: 'FG20 approx.',
-    badgeLong: 'FG20 approx. (c17.03 + offsets)',
-    badgeShort: 'FG20 approx.',
+    selectLabel: 'c23.01 FG20',
+    badgeLong: 'CLOUDY c23.01 FG20',
+    badgeShort: 'CLOUDY c23.01',
   },
 };
 
@@ -749,6 +789,28 @@ async function fetchCatalogCached(
  *                   metallicity log10(Z/Zsun) with colorbar and v = 0 systemic reference line.
  *  - 1-Click 2x Retina PNG export for whichever sub-mode is active.
  */
+function samplePhaseLutColor(
+  lut: Uint8Array<ArrayBuffer>,
+  value: number,
+  vmin: number,
+  vmax: number,
+): string {
+  const span = vmax - vmin;
+  const rawT = span > 0 && Number.isFinite(value) ? (value - vmin) / span : 0.5;
+  const t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT;
+  const idx = Math.round(t * 255) * 4;
+  return `rgb(${lut[idx]}, ${lut[idx + 1]}, ${lut[idx + 2]})`;
+}
+
+function isEditableEventTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as Partial<HTMLElement>;
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  return false;
+}
+
 export class AnalysisView {
   readonly el: HTMLElement;
   private ionFieldEl!: HTMLElement;
@@ -765,6 +827,19 @@ export class AnalysisView {
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
+  private phaseStyleGroupEl!: HTMLElement;
+  private phaseCmapSelect!: HTMLSelectElement;
+  private phaseCmapSwatchEl!: HTMLElement;
+  private phaseCmapInvertBtn!: HTMLButtonElement;
+  private phaseVminInput!: HTMLInputElement;
+  private phaseVmaxInput!: HTMLInputElement;
+  private phaseRangeAutoBtn!: HTMLButtonElement;
+  private undoBtn!: HTMLButtonElement;
+  private redoBtn!: HTMLButtonElement;
+  private loadingHairlineEl: HTMLElement | null = null;
+  private computingPillEl: HTMLElement | null = null;
+  private computingTextEl: HTMLElement | null = null;
+  private activeLoadingJobs = new Map<string, { label: string; done: () => void }>();
   private losControlsGroupEl!: HTMLElement;
   private losSourceBadgeEl!: HTMLElement;
   private losSourceTextEl!: HTMLElement;
@@ -799,6 +874,7 @@ export class AnalysisView {
   private radialMoveScheduler!: RafScheduler;
   private phaseMoveScheduler!: RafScheduler;
   private fcSliderScheduler!: RafScheduler;
+  private phaseStyleScheduler!: RafScheduler;
 
   private callbacks: AnalysisViewCallbacks;
   private analysisMode: AnalysisSubMode = 'radial-phase';
@@ -809,6 +885,12 @@ export class AnalysisView {
   );
   private fcThreshold: number = DEFAULT_FC_THRESH.OVI;
   private phaseColorMode: AnalysisPhaseColorMode = 'metallicity';
+  private phaseColormap: Colormap2DId = 'viridis';
+  private phaseColormapInverted = false;
+  private phaseVmin: number | null = null;
+  private phaseVmax: number | null = null;
+  private history!: AnalysisHistory;
+  private isApplyingHistory = false;
   private showCloudyContours = true;
   private showCloudyRatio = true;
   private selectedCloudyModel: CloudyModelId = 'c17-fg11';
@@ -896,12 +978,22 @@ export class AnalysisView {
   private radialBrushOverlay: BrushOverlay | null = null;
   private unsubSelection: (() => void) | null = null;
   private onBrushKeyDownBound: (e: KeyboardEvent) => void;
+  private onHistoryKeyDownBound: (e: KeyboardEvent) => void;
+  private destroyed = false;
+  private resizeRafId: number | null = null;
+  private profilesResizeRafId: number | null = null;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     ensureAnalysisStyles();
     this.callbacks = callbacks;
     this.el = document.createElement('div');
     this.el.className = 'analysis-root';
+    this.el.tabIndex = -1;
+
+    this.history = new AnalysisHistory(
+      this.captureHistorySnapshot(),
+      DEFAULT_ANALYSIS_HISTORY_LIMIT,
+    );
 
     this.onBrushKeyDownBound = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || hasOpenModalOverlay()) return;
@@ -915,10 +1007,31 @@ export class AnalysisView {
       }
     };
 
+    this.onHistoryKeyDownBound = (e: KeyboardEvent) => {
+      const action = resolveAnalysisHistoryShortcut(e, {
+        isVisible: this.isVisible && !this.destroyed,
+        hasFocusInsidePane: this.hasAnalysisFocus(),
+        isTextInputTarget: isEditableEventTarget(e.target),
+        hasOpenModalOverlay: hasOpenModalOverlay(),
+      });
+      if (!action) return;
+      if (action === 'undo' && this.undoAnalysisState()) {
+        e.preventDefault();
+        e.stopPropagation();
+        uisfx.play('click');
+      } else if (action === 'redo' && this.redoAnalysisState()) {
+        e.preventDefault();
+        e.stopPropagation();
+        uisfx.play('click');
+      }
+    };
+
     this.render();
     this.bindEvents();
     this.syncComparisonUi();
     this.syncCloudyToggleUi();
+    this.syncPhaseStyleUi();
+    this.syncHistoryUi();
 
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
@@ -941,6 +1054,7 @@ export class AnalysisView {
       }
     });
     window.addEventListener('keydown', this.onBrushKeyDownBound);
+    window.addEventListener('keydown', this.onHistoryKeyDownBound);
 
     this.resizeObserver = new ResizeObserver(() => {
       if (this.isVisible) this.resize();
@@ -1048,6 +1162,7 @@ export class AnalysisView {
     this.rebuildRadialPoints();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
+    this.syncHistoryAfterExternalChange();
     if (this.isVisible) {
       this.draw();
     }
@@ -1097,10 +1212,323 @@ export class AnalysisView {
       this.cloudyModelSelect.value = nextModel;
     }
     this.syncCloudyToggleUi();
+    this.syncMapPanel();
     this.ensureCloudyLocusLoaded();
     this.ensureCloudyRatioLoaded();
+    this.ensureMapFcLoaded();
+    this.syncHistoryAfterExternalChange();
     this.draw();
     return true;
+  }
+
+  private syncHistoryAfterExternalChange(): void {
+    if (this.isApplyingHistory || !this.history) return;
+    const snap = this.captureHistorySnapshot();
+    if (!this.history.canUndo && !this.history.canRedo) {
+      this.history.reset(snap);
+    } else {
+      this.history.commit(snap);
+    }
+    this.syncHistoryUi();
+  }
+
+  private hasAnalysisFocus(): boolean {
+    if (typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!active) return false;
+    return active === this.el || this.el.contains(active);
+  }
+
+  private captureHistorySnapshot(): AnalysisHistorySnapshot {
+    return {
+      analysisMode: this.analysisMode,
+      selectedIon: this.selectedIon,
+      selectedIonX: this.selectedIonX,
+      fcThreshold: this.fcThreshold,
+      phaseColorMode: this.phaseColorMode,
+      phaseColormap: this.phaseColormap,
+      phaseColormapInverted: this.phaseColormapInverted,
+      phaseVmin: this.phaseVmin,
+      phaseVmax: this.phaseVmax,
+      showCloudyContours: this.showCloudyContours,
+      showCloudyRatio: this.showCloudyRatio,
+      selectedCloudyModel: this.selectedCloudyModel,
+      showMapFc: this.showMapFc,
+    };
+  }
+
+  private recordHistory(): void {
+    if (this.isApplyingHistory || !this.history) return;
+    this.history.commit(this.captureHistorySnapshot());
+    this.syncHistoryUi();
+  }
+
+  private syncHistoryUi(): void {
+    if (!this.undoBtn || !this.redoBtn || !this.history) return;
+    this.undoBtn.disabled = !this.history.canUndo;
+    this.redoBtn.disabled = !this.history.canRedo;
+    setElementCursor(this.undoBtn, this.history.canUndo ? 'pointer' : 'not-allowed');
+    setElementCursor(this.redoBtn, this.history.canRedo ? 'pointer' : 'not-allowed');
+  }
+
+  undoAnalysisState(): boolean {
+    if (!this.history) return false;
+    const snap = this.history.undo();
+    if (!snap) return false;
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  redoAnalysisState(): boolean {
+    if (!this.history) return false;
+    const snap = this.history.redo();
+    if (!snap) return false;
+    this.applyHistorySnapshot(snap);
+    return true;
+  }
+
+  private applyHistorySnapshot(snap: AnalysisHistorySnapshot): void {
+    this.isApplyingHistory = true;
+    try {
+      const modeChanged = this.analysisMode !== snap.analysisMode;
+      const ionChanged = this.selectedIon !== snap.selectedIon;
+      const ionXChanged = this.selectedIonX !== snap.selectedIonX;
+      const modelChanged = this.selectedCloudyModel !== snap.selectedCloudyModel;
+      const threshChanged = Math.abs(this.fcThreshold - snap.fcThreshold) > 1e-6;
+
+      this.analysisMode = snap.analysisMode;
+      this.selectedIon = snap.selectedIon;
+      this.selectedIonX = snap.selectedIonX;
+      this.fcThreshold = snap.fcThreshold;
+      this.fcThresholds.set(this.selectedIon, this.fcThreshold);
+      this.phaseColorMode = snap.phaseColorMode;
+      this.phaseColormap = isColormap2DId(snap.phaseColormap) ? snap.phaseColormap : 'viridis';
+      this.phaseColormapInverted = Boolean(snap.phaseColormapInverted);
+      this.phaseVmin = snap.phaseVmin;
+      this.phaseVmax = snap.phaseVmax;
+      this.showCloudyContours = Boolean(snap.showCloudyContours);
+      this.showCloudyRatio = Boolean(snap.showCloudyRatio);
+      this.selectedCloudyModel = normalizeCloudyModelId(snap.selectedCloudyModel);
+      this.showMapFc = Boolean(snap.showMapFc);
+
+      if (this.ionSelect) this.ionSelect.value = this.selectedIon;
+      if (this.ionXSelect) this.ionXSelect.value = this.selectedIonX;
+      if (this.cloudyModelSelect) this.cloudyModelSelect.value = this.selectedCloudyModel;
+      if (this.mapFcToggleBtn) {
+        this.mapFcToggleBtn.classList.toggle('active', this.showMapFc);
+        this.mapFcToggleBtn.setAttribute('aria-pressed', this.showMapFc ? 'true' : 'false');
+      }
+      this.el.querySelectorAll<HTMLButtonElement>('[data-phase-color]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.phaseColor === this.phaseColorMode);
+      });
+
+      this.hoveredRadialIdx = null;
+      this.hoveredPhaseIdx = null;
+      this.hoveredFcBinIdx = null;
+      this.hoveredIonIonIdx = null;
+      this.hoveredLosIdx = null;
+      this.hoveredAzPolarIdx = null;
+      this.hoveredAzBinIdx = null;
+      this.hideTooltip();
+
+      this.syncCloudyToggleUi();
+      this.syncPhaseStyleUi();
+      this.syncToolbarForMode();
+      this.syncThresholdSliderBounds();
+      this.syncHistoryUi();
+
+      if (ionChanged) {
+        this.rebuildRadialPoints();
+      } else if (ionXChanged) {
+        this.rebuildIonIonPoints();
+      }
+      if (modelChanged) {
+        this.syncMapPanel();
+        this.callbacks.onCloudyModelChange?.(this.selectedCloudyModel);
+      }
+      if (ionChanged || modelChanged || this.phaseColorMode === 'fion' || this.showCloudyContours) {
+        this.ensureCloudyLocusLoaded();
+      }
+      if (ionChanged || ionXChanged || modelChanged || this.showCloudyRatio) {
+        this.ensureCloudyRatioLoaded();
+      }
+      if (ionChanged || modelChanged || threshChanged || this.showMapFc) {
+        this.ensureMapFcLoaded();
+      }
+      if (this.analysisMode === 'azimuthal' && (modeChanged || ionChanged || threshChanged)) {
+        this.refreshAzimuthalProfile();
+      } else if (this.analysisMode === 'los' && modeChanged) {
+        this.rebuildLosProfile();
+      }
+      if (modeChanged) {
+        this.scheduleResize();
+      } else if (this.isVisible) {
+        this.draw();
+      }
+    } finally {
+      this.isApplyingHistory = false;
+    }
+  }
+
+  private getPhaseDefaultRange(): [number, number] {
+    if (this.phaseColorMode === 'fion') {
+      const fIonMax = Math.max(0.25, this.activeCloudySlice?.fMax ?? 0.25);
+      return [0, fIonMax];
+    }
+    return [-2.5, 0.3];
+  }
+
+  private getEffectivePhaseColorRange(): [number, number] {
+    const [defLo, defHi] = this.getPhaseDefaultRange();
+    const lo = this.phaseVmin !== null && Number.isFinite(this.phaseVmin) ? this.phaseVmin : defLo;
+    const hi = this.phaseVmax !== null && Number.isFinite(this.phaseVmax) ? this.phaseVmax : defHi;
+    return clampVminVmax(lo, hi, defLo, defHi);
+  }
+
+  private syncPhaseStyleUi(): void {
+    const showContinuous =
+      this.analysisMode === 'radial-phase' &&
+      (this.phaseColorMode === 'metallicity' || this.phaseColorMode === 'fion');
+    if (this.phaseStyleGroupEl) {
+      this.phaseStyleGroupEl.hidden = !showContinuous;
+      this.phaseStyleGroupEl.style.display = showContinuous ? 'inline-flex' : 'none';
+    }
+    if (this.phaseCmapSelect && this.phaseCmapSelect.value !== this.phaseColormap) {
+      this.phaseCmapSelect.value = this.phaseColormap;
+    }
+    if (this.phaseCmapSwatchEl) {
+      this.phaseCmapSwatchEl.style.background = colormap2DCssGradient(
+        this.phaseColormap,
+        this.phaseColormapInverted,
+      );
+    }
+    if (this.phaseCmapInvertBtn) {
+      this.phaseCmapInvertBtn.classList.toggle('active', this.phaseColormapInverted);
+      this.phaseCmapInvertBtn.setAttribute('aria-pressed', this.phaseColormapInverted ? 'true' : 'false');
+    }
+    const [defLo, defHi] = this.getPhaseDefaultRange();
+    if (this.phaseVminInput) {
+      this.phaseVminInput.placeholder = defLo.toFixed(1);
+      const nextVal = this.phaseVmin !== null ? String(this.phaseVmin) : '';
+      if (this.phaseVminInput.value !== nextVal) {
+        this.phaseVminInput.value = nextVal;
+      }
+    }
+    if (this.phaseVmaxInput) {
+      this.phaseVmaxInput.placeholder = defHi.toFixed(1);
+      const nextVal = this.phaseVmax !== null ? String(this.phaseVmax) : '';
+      if (this.phaseVmaxInput.value !== nextVal) {
+        this.phaseVmaxInput.value = nextVal;
+      }
+    }
+  }
+
+  private autoRangePhaseColorbar(): void {
+    const values: number[] = [];
+    if (this.phaseColorMode === 'fion') {
+      for (const p of this.phaseParcels) {
+        const f = sampleCloudyFion(this.activeCloudySlice, p.logNh, p.logT);
+        if (f !== null) values.push(f);
+      }
+    } else if (this.phaseColorMode === 'metallicity') {
+      for (const p of this.phaseParcels) {
+        values.push(p.logZ);
+      }
+    }
+    const dataRange = computeDataRange(values);
+    const span = dataRange.max - dataRange.min;
+    if (dataRange.finiteCount > 0 && span > 1e-12) {
+      const decimals = Math.max(2, Math.min(6, Math.ceil(-Math.log10(span)) + 1));
+      const factor = Math.pow(10, decimals);
+      let nextLo = Math.floor(dataRange.min * factor) / factor;
+      let nextHi = Math.ceil(dataRange.max * factor) / factor;
+      if (!(nextHi > nextLo)) {
+        nextLo = dataRange.min;
+        nextHi = dataRange.max;
+      }
+      const tol = Math.max(span * 1e-3, 1e-9);
+      const alreadyAutoData =
+        this.phaseVmin !== null &&
+        this.phaseVmax !== null &&
+        Math.abs(this.phaseVmin - nextLo) <= tol &&
+        Math.abs(this.phaseVmax - nextHi) <= tol;
+      if (alreadyAutoData) {
+        this.phaseVmin = null;
+        this.phaseVmax = null;
+      } else {
+        this.phaseVmin = nextLo;
+        this.phaseVmax = nextHi;
+      }
+    } else {
+      this.phaseVmin = null;
+      this.phaseVmax = null;
+    }
+    this.syncPhaseStyleUi();
+    this.recordHistory();
+    this.phaseStyleScheduler.schedule();
+  }
+
+  private beginAnalysisLoading(key: string, label: string): () => void {
+    const existing = this.activeLoadingJobs.get(key);
+    if (existing) {
+      existing.done();
+      this.activeLoadingJobs.delete(key);
+    }
+    const doneTracker = inFlightTracker.begin({
+      key: `analysis:${key}`,
+      label,
+      workspace: 'studio',
+    });
+    const entry = { label, done: doneTracker };
+    this.activeLoadingJobs.set(key, entry);
+    this.syncStaleLoadingUi();
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      doneTracker();
+      if (this.activeLoadingJobs.get(key) === entry) {
+        this.activeLoadingJobs.delete(key);
+      }
+      this.syncStaleLoadingUi();
+    };
+  }
+
+  private syncStaleLoadingUi(): void {
+    const active = !this.destroyed && this.activeLoadingJobs.size > 0;
+    let latestLabel = 'Updating analysis…';
+    for (const job of this.activeLoadingJobs.values()) {
+      latestLabel = job.label;
+    }
+    if (this.loadingHairlineEl) {
+      this.loadingHairlineEl.hidden = !active;
+    }
+    if (this.computingPillEl) {
+      this.computingPillEl.hidden = !active;
+    }
+    if (this.computingTextEl && active) {
+      this.computingTextEl.textContent = latestLabel;
+    }
+    if (this.gridEl) {
+      this.gridEl.classList.toggle('is-stale-loading', active);
+      if (active) {
+        this.gridEl.setAttribute('aria-busy', 'true');
+      } else {
+        this.gridEl.removeAttribute('aria-busy');
+      }
+      this.gridEl.querySelectorAll<HTMLElement>('.analysis-panel').forEach((panel) => {
+        panel.classList.toggle('is-stale-loading', active);
+      });
+    }
+  }
+
+  private clearAllLoadingJobs(): void {
+    for (const job of this.activeLoadingJobs.values()) {
+      job.done();
+    }
+    this.activeLoadingJobs.clear();
+    this.syncStaleLoadingUi();
   }
 
   /**
@@ -1342,11 +1770,11 @@ export class AnalysisView {
             lastSource: this.lastUpdate.lastSource,
           });
         }
-        requestAnimationFrame(() => this.profilesPanel.resize());
+        this.scheduleProfilesResize();
       } else {
         this.ensureDataLoaded();
         this.rebuildPlotsData();
-        requestAnimationFrame(() => this.resize());
+        this.scheduleResize();
       }
     } else {
       this.hoveredLosIdx = null;
@@ -1439,7 +1867,24 @@ export class AnalysisView {
       scale: u.state.activeObject.scale,
       lastSource: u.lastSource,
       theme: u.state.theme,
+      model: this.selectedCloudyModel,
     });
+  }
+
+  private syncCanvasBackingStore(
+    canvas: HTMLCanvasElement,
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number,
+    dpr: number,
+  ): void {
+    const targetW = Math.round(cssW * dpr);
+    const targetH = Math.round(cssH * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
   resize(): void {
@@ -1452,24 +1897,20 @@ export class AnalysisView {
       this.profilesPanel.resize();
       return;
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const dpr = getCappedDpr();
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
     if (rw > 0 && rh > 0) {
       this.radialCssW = rw;
       this.radialCssH = rh;
-      this.radialCanvas.width = Math.round(rw * dpr);
-      this.radialCanvas.height = Math.round(rh * dpr);
-      this.radialCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.syncCanvasBackingStore(this.radialCanvas, this.radialCtx, rw, rh, dpr);
     }
     const pw = this.phaseCanvas.clientWidth;
     const ph = this.phaseCanvas.clientHeight;
     if (pw > 0 && ph > 0) {
       this.phaseCssW = pw;
       this.phaseCssH = ph;
-      this.phaseCanvas.width = Math.round(pw * dpr);
-      this.phaseCanvas.height = Math.round(ph * dpr);
-      this.phaseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.syncCanvasBackingStore(this.phaseCanvas, this.phaseCtx, pw, ph, dpr);
     }
     this.gridCssW = this.gridEl.clientWidth;
     this.gridCssH = this.gridEl.clientHeight;
@@ -1492,6 +1933,15 @@ export class AnalysisView {
     const optionsXHtml = ANALYSIS_IONS.map(
       (ion) =>
         `<option value="${ion.key}"${ion.key === this.selectedIonX ? ' selected' : ''}>${ion.label}</option>`,
+    ).join('');
+    const cmapOptionsHtml = COLORMAP_2D_CATEGORIES.map(
+      (group) =>
+        `<optgroup label="${group.label}">${group.maps
+          .map(
+            (m) =>
+              `<option value="${m.id}"${m.id === this.phaseColormap ? ' selected' : ''}>${m.label}</option>`,
+          )
+          .join('')}</optgroup>`,
     ).join('');
     const [initMin, initMax] = FC_THRESH_BASE_RANGE[this.selectedIon];
 
@@ -1569,10 +2019,36 @@ export class AnalysisView {
           </div>
 
           <div class="analysis-toolbar-group" style="flex-shrink:1;min-width:0;">
+            <div class="analysis-history-group" role="group" aria-label="Analysis view history">
+              <button
+                type="button"
+                class="analysis-chip analysis-history-btn"
+                data-analysis-undo
+                data-cursor="not-allowed"
+                disabled
+                aria-label="Undo Analysis View Change"
+                data-tip-title="Undo View Change"
+                data-tip="Revert the last Analysis tab, ion, colormap, range, or filter change."
+                data-tip-shortcut="Ctrl/⌘+Z"
+              ><span aria-hidden="true">↩</span></button>
+              <button
+                type="button"
+                class="analysis-chip analysis-history-btn"
+                data-analysis-redo
+                data-cursor="not-allowed"
+                disabled
+                aria-label="Redo Analysis View Change"
+                data-tip-title="Redo View Change"
+                data-tip="Re-apply the last undone Analysis view change."
+                data-tip-shortcut="Ctrl/⌘+Shift+Z"
+              ><span aria-hidden="true">↪</span></button>
+            </div>
             <button
               type="button"
               class="analysis-chip"
               data-compare-pin
+              data-cursor="pointer"
+              aria-label="Pin Ref"
               data-tip-title="Pin Analysis Reference"
               data-tip="Pin the current halo's radial profile and covering fraction to compare across galaxies or suites."
               data-tip-shortcut="P"
@@ -1667,6 +2143,7 @@ export class AnalysisView {
               type="button"
               class="analysis-chip active mono"
               data-cloudy-contour-toggle
+              data-cursor="pointer"
               aria-pressed="true"
               data-tip-title="CLOUDY Ionization Contours"
               data-tip="Overlay 5%, 25%, and 50% peak f(ion) contours from the active CLOUDY photo+collisional ionization grid."
@@ -1675,6 +2152,76 @@ export class AnalysisView {
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
               <span>${formatMathHtml('CLOUDY f_ion')}</span>
             </button>
+
+            <div
+              class="analysis-toolbar-group analysis-phase-style-group"
+              data-slot="phase-style-group"
+              role="group"
+              aria-label="Phase diagram colormap and range"
+            >
+              <span
+                class="analysis-cmap-swatch"
+                data-slot="phase-cmap-swatch"
+                aria-hidden="true"
+              ></span>
+              <select
+                data-slot="phase-cmap-select"
+                data-cursor="pointer"
+                aria-label="Phase diagram colormap"
+                class="analysis-select analysis-cmap-select mono"
+                data-tip-title="Phase Diagram Colormap"
+                data-tip="Switch 2D T–nH phase colormap client-side at 60 fps (perceptual, astronomy, or diverging)."
+              >${cmapOptionsHtml}</select>
+              <button
+                type="button"
+                class="analysis-chip analysis-cmap-invert-btn mono"
+                data-phase-cmap-invert
+                data-cursor="pointer"
+                aria-pressed="false"
+                aria-label="Invert phase colormap"
+                data-tip-title="Invert Colormap (_r)"
+                data-tip="Reverse the active phase-diagram colormap direction."
+              >_r</button>
+              <label
+                class="analysis-field analysis-range-field"
+                data-tip-title="Colorbar Minimum (vmin)"
+                data-tip="Lower bound of the phase-diagram color scale (client-side)."
+              >
+                <span class="mono">min</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  class="analysis-range-input mono"
+                  data-slot="phase-vmin"
+                  aria-label="Phase color scale minimum (vmin)"
+                  placeholder="-2.5"
+                />
+              </label>
+              <label
+                class="analysis-field analysis-range-field"
+                data-tip-title="Colorbar Maximum (vmax)"
+                data-tip="Upper bound of the phase-diagram color scale (client-side)."
+              >
+                <span class="mono">max</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  class="analysis-range-input mono"
+                  data-slot="phase-vmax"
+                  aria-label="Phase color scale maximum (vmax)"
+                  placeholder="0.3"
+                />
+              </label>
+              <button
+                type="button"
+                class="analysis-chip analysis-range-auto-btn mono"
+                data-phase-range-auto
+                data-cursor="pointer"
+                aria-label="Auto-range phase colorbar"
+                data-tip-title="Auto-Range vmin / vmax"
+                data-tip="Fit vmin and vmax to the active sightline parcel data range (click again to reset to physical defaults)."
+              >Auto</button>
+            </div>
 
             <label
               class="analysis-field"
@@ -1753,11 +2300,11 @@ export class AnalysisView {
               aria-label="CLOUDY ionization grid model"
               class="analysis-select analysis-cloudy-model mono"
               data-tip-title="CLOUDY Ionization Grid &amp; UVB"
-              data-tip="Switch between CLOUDY c17.03 (FG11 UVB, TNG/THOR baseline) and FG20 approx. (c17.03 table + hand-set offsets)."
+              data-tip="Switch between CLOUDY c17.03 (FG11 UVB, TNG/THOR baseline) and CLOUDY c23.01 (FG20 UVB)."
               data-tip-physics="Faucher-Giguère 2011 vs 2020 UV Background"
             >
               <option value="c17-fg11"${this.selectedCloudyModel === 'c17-fg11' ? ' selected' : ''}>c17.03 FG11</option>
-              <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>FG20 approx.</option>
+              <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>c23.01 FG20</option>
             </select>
             <span data-slot="obs-picker-slot" style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
 
@@ -1789,15 +2336,24 @@ export class AnalysisView {
         </div>
       </div>
 
-      <div class="analysis-grid" data-slot="analysis-grid">
+      <div class="analysis-grid cgs-stale-surface" data-slot="analysis-grid">
+        <div class="cgs-loading-hairline" data-slot="analysis-loading-hairline" hidden aria-hidden="true"></div>
+        <div class="cgs-computing-pill" data-slot="analysis-computing-pill" role="status" aria-live="polite" hidden>
+          <span class="cgs-computing-dot" aria-hidden="true"></span>
+          <span data-slot="analysis-computing-text">Updating analysis…</span>
+        </div>
         <section class="analysis-panel" data-panel="radial" style="position:relative;">
           <canvas
             class="analysis-canvas"
             data-slot="radial-canvas"
             data-panel="radial"
             data-chart="radial-profile"
+            data-cursor="crosshair"
+            role="img"
             aria-label="Radial N_ion(b) Profile"
+            aria-describedby="cgs-analysis-radial-summary"
           ></canvas>
+          <p id="cgs-analysis-radial-summary" class="sr-only" data-slot="radial-summary">Radial column density profile chart across impact parameter b.</p>
           <div
             class="obs-scorecard-pill"
             data-slot="obs-scorecard"
@@ -1811,8 +2367,12 @@ export class AnalysisView {
             data-slot="phase-canvas"
             data-panel="phase"
             data-chart="phase-diagram"
+            data-cursor="crosshair"
+            role="img"
             aria-label="Sightline T-n_H Phase Diagram"
+            aria-describedby="cgs-analysis-phase-summary"
           ></canvas>
+          <p id="cgs-analysis-phase-summary" class="sr-only" data-slot="phase-summary">Temperature versus hydrogen number density phase diagram chart.</p>
         </section>
         <div
           data-slot="analysis-tooltip"
@@ -1843,6 +2403,18 @@ export class AnalysisView {
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
+    this.phaseStyleGroupEl = this.el.querySelector('[data-slot="phase-style-group"]')!;
+    this.phaseCmapSelect = this.el.querySelector('[data-slot="phase-cmap-select"]')!;
+    this.phaseCmapSwatchEl = this.el.querySelector('[data-slot="phase-cmap-swatch"]')!;
+    this.phaseCmapInvertBtn = this.el.querySelector('[data-phase-cmap-invert]')!;
+    this.phaseVminInput = this.el.querySelector('[data-slot="phase-vmin"]')!;
+    this.phaseVmaxInput = this.el.querySelector('[data-slot="phase-vmax"]')!;
+    this.phaseRangeAutoBtn = this.el.querySelector('[data-phase-range-auto]')!;
+    this.undoBtn = this.el.querySelector('[data-analysis-undo]')!;
+    this.redoBtn = this.el.querySelector('[data-analysis-redo]')!;
+    this.loadingHairlineEl = this.el.querySelector('[data-slot="analysis-loading-hairline"]');
+    this.computingPillEl = this.el.querySelector('[data-slot="analysis-computing-pill"]');
+    this.computingTextEl = this.el.querySelector('[data-slot="analysis-computing-text"]');
     this.losControlsGroupEl = this.el.querySelector('[data-slot="los-controls"]')!;
     this.losSourceBadgeEl = this.el.querySelector('[data-slot="los-source-badge"]')!;
     this.losSourceTextEl = this.el.querySelector('[data-slot="los-source-text"]')!;
@@ -2062,6 +2634,7 @@ export class AnalysisView {
     this.phaseColorGroupEl.style.display = isRadial ? 'inline-flex' : 'none';
     this.cloudyContourToggleBtn.hidden = !isRadial;
     this.cloudyContourToggleBtn.style.display = isRadial ? 'inline-flex' : 'none';
+    this.syncPhaseStyleUi();
     if (this.subsetTray) {
       this.subsetTray.el.hidden = !isRadial;
     }
@@ -2095,6 +2668,17 @@ export class AnalysisView {
             ? 'Radial Covering Fraction f_c(b; > N_thresh)'
             : 'Radial N_ion(b) Profile',
     );
+    const radialSummaryEl = this.el.querySelector<HTMLElement>('[data-slot="radial-summary"]');
+    if (radialSummaryEl) {
+      const nPts = this.radialPoints.length;
+      radialSummaryEl.textContent = isAz
+        ? `2D polar sky-projection map for ${this.selectedIon} across ${nPts} sightlines.`
+        : isLos
+          ? `1D line-of-sight gas density and temperature profile along path length s.`
+          : isFc
+            ? `Radial covering fraction f_c(b) above threshold for ${this.selectedIon} across ${nPts} sightlines.`
+            : `Radial column density profile N(b) for ${this.selectedIon} across ${nPts} sightlines.`;
+    }
     this.phaseCanvas.dataset.chart = isAz
       ? 'azimuthal-profile'
       : isLos
@@ -2112,6 +2696,17 @@ export class AnalysisView {
             ? 'Ion-to-Ion Column Density Diagnostic'
             : 'Sightline T-n_H Phase Diagram',
     );
+    const phaseSummaryEl = this.el.querySelector<HTMLElement>('[data-slot="phase-summary"]');
+    if (phaseSummaryEl) {
+      const nPts = this.radialPoints.length;
+      phaseSummaryEl.textContent = isAz
+        ? `Azimuthal column density and covering fraction bimodality profile for ${this.selectedIon}.`
+        : isLos
+          ? `1D line-of-sight velocity and metallicity profile along path length s.`
+          : isFc
+            ? `Ion-to-ion column density correlation diagnostic across ${nPts} sightlines.`
+            : `Gas temperature versus hydrogen density phase diagram for active sightline.`;
+    }
     this.syncLosToolbarMeta();
   }
 
@@ -2139,6 +2734,80 @@ export class AnalysisView {
   }
 
   private bindEvents(): void {
+    this.el.addEventListener('pointerdown', (e) => {
+      if (!isEditableEventTarget(e.target) && !this.hasAnalysisFocus()) {
+        this.el.focus({ preventScroll: true });
+      }
+    });
+
+    this.undoBtn.addEventListener('click', () => {
+      if (this.undoAnalysisState()) {
+        uisfx.play('click');
+      }
+    });
+
+    this.redoBtn.addEventListener('click', () => {
+      if (this.redoAnalysisState()) {
+        uisfx.play('click');
+      }
+    });
+
+    this.phaseStyleScheduler = createRafScheduler(() => {
+      if (this.isVisible && this.analysisMode === 'radial-phase') {
+        this.draw('phase');
+      }
+    });
+
+    this.phaseCmapSelect.addEventListener('change', () => {
+      const next = this.phaseCmapSelect.value;
+      if (!isColormap2DId(next) || next === this.phaseColormap) return;
+      uisfx.play('select');
+      this.phaseColormap = next;
+      this.syncPhaseStyleUi();
+      this.recordHistory();
+      this.phaseStyleScheduler.schedule();
+    });
+
+    this.phaseCmapInvertBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.phaseColormapInverted = !this.phaseColormapInverted;
+      this.syncPhaseStyleUi();
+      this.recordHistory();
+      this.phaseStyleScheduler.schedule();
+    });
+
+    const parseRangeInput = (raw: string): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const num = Number(trimmed);
+      return Number.isFinite(num) ? num : null;
+    };
+
+    this.phaseVminInput.addEventListener('input', () => {
+      this.phaseVmin = parseRangeInput(this.phaseVminInput.value);
+      this.phaseStyleScheduler.schedule();
+    });
+    this.phaseVminInput.addEventListener('change', () => {
+      this.phaseVmin = parseRangeInput(this.phaseVminInput.value);
+      this.recordHistory();
+      this.phaseStyleScheduler.schedule();
+    });
+
+    this.phaseVmaxInput.addEventListener('input', () => {
+      this.phaseVmax = parseRangeInput(this.phaseVmaxInput.value);
+      this.phaseStyleScheduler.schedule();
+    });
+    this.phaseVmaxInput.addEventListener('change', () => {
+      this.phaseVmax = parseRangeInput(this.phaseVmaxInput.value);
+      this.recordHistory();
+      this.phaseStyleScheduler.schedule();
+    });
+
+    this.phaseRangeAutoBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.autoRangePhaseColorbar();
+    });
+
     bindRovingTablist(
       this.el.querySelector<HTMLElement>('[data-slot="analysis-mode-tablist"]'),
       '[data-analysis-mode]',
@@ -2170,11 +2839,12 @@ export class AnalysisView {
         this.hoveredAzBinIdx = null;
         this.clearLosVelocityHighlight();
         this.clearPhaseVelocityHighlight();
-        this.radialCanvas.style.cursor = 'default';
-        this.phaseCanvas.style.cursor = 'default';
+        setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
+        setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
         this.hideTooltip();
         this.syncToolbarForMode();
         this.syncThresholdSliderBounds();
+        this.recordHistory();
         if (mode === 'map') return;
         if (mode === 'profiles') {
           if (this.lastUpdate) {
@@ -2185,7 +2855,7 @@ export class AnalysisView {
               lastSource: this.lastUpdate.lastSource,
             });
           }
-          requestAnimationFrame(() => this.profilesPanel.resize());
+          this.scheduleProfilesResize();
           return;
         }
         if (mode === 'azimuthal') {
@@ -2198,7 +2868,7 @@ export class AnalysisView {
         } else {
           this.ensureCloudyLocusLoaded();
         }
-        requestAnimationFrame(() => this.resize());
+        this.scheduleResize();
       });
     });
 
@@ -2222,6 +2892,7 @@ export class AnalysisView {
         this.ensureCloudyRatioLoaded();
         this.ensureMapFcLoaded();
         this.refreshObsCrossmatch();
+        this.recordHistory();
         this.draw();
       }
     });
@@ -2235,6 +2906,7 @@ export class AnalysisView {
         this.hideTooltip();
         this.rebuildIonIonPoints();
         this.ensureCloudyRatioLoaded();
+        this.recordHistory();
         this.draw();
       }
     });
@@ -2259,6 +2931,9 @@ export class AnalysisView {
       this.hideTooltip();
       this.fcSliderScheduler.schedule();
     });
+    this.fcThreshSlider.addEventListener('change', () => {
+      this.recordHistory();
+    });
 
     this.mapFcToggleBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -2268,6 +2943,7 @@ export class AnalysisView {
       this.mapFcToggleBtn.classList.toggle('active', this.showMapFc);
       this.mapFcToggleBtn.setAttribute('aria-pressed', this.showMapFc ? 'true' : 'false');
       this.ensureMapFcLoaded();
+      this.recordHistory();
       this.draw();
     });
 
@@ -2276,13 +2952,23 @@ export class AnalysisView {
         const rawMode = btn.dataset.phaseColor;
         const mode: AnalysisPhaseColorMode =
           rawMode === 'phase' ? 'phase' : rawMode === 'fion' ? 'fion' : 'metallicity';
-        if (mode !== this.phaseColorMode) uisfx.play('select');
+        const changed = mode !== this.phaseColorMode;
+        if (changed) {
+          uisfx.play('select');
+          // Reset custom vmin/vmax when switching between physical units (logZ vs f_ion)
+          this.phaseVmin = null;
+          this.phaseVmax = null;
+        }
         this.phaseColorMode = mode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-phase-color]').forEach((b) => {
           b.classList.toggle('active', b.dataset.phaseColor === mode);
         });
+        this.syncPhaseStyleUi();
         if (mode === 'fion') {
           this.ensureCloudyLocusLoaded();
+        }
+        if (changed) {
+          this.recordHistory();
         }
         this.draw();
       });
@@ -2295,6 +2981,7 @@ export class AnalysisView {
       if (this.showCloudyContours) {
         this.ensureCloudyLocusLoaded();
       }
+      this.recordHistory();
       this.draw();
     });
 
@@ -2305,6 +2992,7 @@ export class AnalysisView {
       if (this.showCloudyRatio) {
         this.ensureCloudyRatioLoaded();
       }
+      this.recordHistory();
       this.draw();
     });
 
@@ -2314,8 +3002,11 @@ export class AnalysisView {
       uisfx.play('select');
       this.selectedCloudyModel = nextModel;
       this.syncCloudyToggleUi();
+      this.syncMapPanel();
       this.ensureCloudyLocusLoaded();
       this.ensureCloudyRatioLoaded();
+      this.ensureMapFcLoaded();
+      this.recordHistory();
       this.draw();
       this.callbacks.onCloudyModelChange?.(nextModel);
     });
@@ -2370,7 +3061,7 @@ export class AnalysisView {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
       }
-      this.radialCanvas.style.cursor = 'default';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
       if (hadHover) {
         this.hideTooltip();
         this.draw(wasLos ? 'both' : 'radial');
@@ -2420,7 +3111,7 @@ export class AnalysisView {
         this.clearLosVelocityHighlight();
       }
       this.clearPhaseVelocityHighlight();
-      this.phaseCanvas.style.cursor = 'default';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
       if (hadHover) {
         this.hideTooltip();
         this.draw(wasLos ? 'both' : 'phase');
@@ -2479,18 +3170,23 @@ export class AnalysisView {
     this.cloudyAbort?.abort();
     const ctrl = new AbortController();
     this.cloudyAbort = ctrl;
+    const doneLoading = this.beginAnalysisLoading('cloudy-locus', 'Updating CLOUDY locus…');
 
     void fetchCloudyIonLocusCached(normIon, z, modelId, ctrl.signal)
       .then((slice) => {
         if (ctrl.signal.aborted) return;
         if (this.activeCloudySliceKey !== reqKey) return;
         this.activeCloudySlice = slice;
+        this.syncPhaseStyleUi();
         if (this.isVisible && this.needsCloudyLocus()) {
           this.draw();
         }
       })
       .catch(() => {
         // aborted or offline — fail silently without blocking phase diagram
+      })
+      .finally(() => {
+        doneLoading();
       });
   }
 
@@ -2524,6 +3220,7 @@ export class AnalysisView {
     this.cloudyRatioAbort?.abort();
     const ctrl = new AbortController();
     this.cloudyRatioAbort = ctrl;
+    const doneLoading = this.beginAnalysisLoading('cloudy-ratio', 'Updating CLOUDY ratios…');
 
     void fetchCloudyIonRatioCached(normNum, normDen, z, modelId, ctrl.signal)
       .then((ratio) => {
@@ -2536,6 +3233,9 @@ export class AnalysisView {
       })
       .catch(() => {
         // aborted or offline — fail silently without blocking Ion–Ion diagnostic
+      })
+      .finally(() => {
+        doneLoading();
       });
   }
 
@@ -2550,18 +3250,13 @@ export class AnalysisView {
       this.catalogAbort?.abort();
       const ctrl = new AbortController();
       this.catalogAbort = ctrl;
-      if (this.radialPoints.length > 0) {
-        this.gridEl.style.opacity = '0.55';
-        this.gridEl.setAttribute('aria-busy', 'true');
-      }
+      const doneLoading = this.beginAnalysisLoading('catalog', 'Updating sightline catalog…');
       if (this.analysisRetryBarEl) this.analysisRetryBarEl.hidden = true;
       void fetchCatalogCached(baseUrl, ctrl.signal)
         .then((cat) => {
           if (ctrl.signal.aborted) return;
           if (this.lastUpdate?.state.activeObject.id !== obj.id) return;
           this.activeCatalog = cat;
-          this.gridEl.style.opacity = '';
-          this.gridEl.removeAttribute('aria-busy');
           this.rebuildRadialPoints();
           this.ensureCloudyLocusLoaded();
           this.ensureCloudyRatioLoaded();
@@ -2570,12 +3265,13 @@ export class AnalysisView {
         })
         .catch(() => {
           if (ctrl.signal.aborted) return;
-          this.gridEl.style.opacity = '';
-          this.gridEl.removeAttribute('aria-busy');
           if (this.analysisRetryBarEl && this.analysisRetryMsgEl) {
             this.analysisRetryMsgEl.textContent = 'Catalog fetch failed — click Retry.';
             this.analysisRetryBarEl.hidden = false;
           }
+        })
+        .finally(() => {
+          doneLoading();
         });
     } else if (!baseUrl) {
       if (this.localSurveyCatalog && this.localSurveyObjectId === obj.id) {
@@ -2614,7 +3310,7 @@ export class AnalysisView {
 
   private currentMapFcKey(): string {
     const objId = this.lastUpdate?.state.activeObject.id ?? '';
-    return `${objId}|${this.selectedIon}|${this.fcThreshold.toFixed(1)}`;
+    return `${objId}|${this.selectedIon}|${this.selectedCloudyModel}|${this.fcThreshold.toFixed(1)}`;
   }
 
   /** Debounced fetch of pixel f_c(R) from the server's full-precision ion column map. */
@@ -2632,12 +3328,19 @@ export class AnalysisView {
     if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
     this.mapFcTimer = setTimeout(() => {
       this.mapFcTimer = null;
+      if (this.destroyed) return;
       this.mapFcAbort?.abort();
       const ctrl = new AbortController();
       this.mapFcAbort = ctrl;
-      fetchColumnStats({ ion: this.selectedIon, thresholds: [this.fcThreshold], signal: ctrl.signal })
+      const doneLoading = this.beginAnalysisLoading('map-fc', 'Computing column map f_c…');
+      fetchColumnStats({
+        ion: this.selectedIon,
+        thresholds: [this.fcThreshold],
+        model: this.selectedCloudyModel,
+        signal: ctrl.signal,
+      })
         .then((res) => {
-          if (ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
+          if (this.destroyed || ctrl.signal.aborted || this.mapFcRequestKey !== key) return;
           // Only the loaded snapshot belongs on this object's plot, never a demo halo.
           if (res.source !== 'active') {
             this.mapFcStats = null;
@@ -2650,6 +3353,9 @@ export class AnalysisView {
         .catch(() => {
           // Keep the request key so a failing server is not polled on every update.
           if (!ctrl.signal.aborted) this.mapFcStats = null;
+        })
+        .finally(() => {
+          doneLoading();
         });
     }, 250);
   }
@@ -2680,6 +3386,7 @@ export class AnalysisView {
     this.samplesAbort?.abort();
     const ctrl = new AbortController();
     this.samplesAbort = ctrl;
+    const doneLoading = this.beginAnalysisLoading('ray-samples', 'Sampling Voronoi sightline…');
 
     const geometry = computeRayCastGeometry({
       update: u,
@@ -2696,12 +3403,12 @@ export class AnalysisView {
     try {
       const res = await fetch(`${API_BASE}/api/ray/cast`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
         body: JSON.stringify(requestPayload),
         signal: ctrl.signal,
       });
       if (!res.ok || ctrl.signal.aborted) return;
-      const json = (await res.json()) as {
+      const json = (await readPayload(res)) as {
         samples?: RawRayCellSample[];
         los_profile?: Array<{
           s_kpc: number;
@@ -2734,6 +3441,8 @@ export class AnalysisView {
       }
     } catch {
       // fallback to synthesized multiphase locus from Voigt spectra
+    } finally {
+      doneLoading();
     }
   }
 
@@ -2895,6 +3604,7 @@ export class AnalysisView {
     this.azimuthalAbort?.abort();
     const ctrl = new AbortController();
     this.azimuthalAbort = ctrl;
+    const doneLoading = this.beginAnalysisLoading('azimuthal', 'Verifying azimuthal profile…');
     void fetchAzimuthalProfile({
       az_deg: azDeg,
       log_n: logN,
@@ -2911,6 +3621,9 @@ export class AnalysisView {
       })
       .catch(() => {
         // Offline or aborted; synchronous local mirror already rendered cleanly
+      })
+      .finally(() => {
+        doneLoading();
       });
   }
 
@@ -3012,6 +3725,8 @@ export class AnalysisView {
     const isLos = this.analysisMode === 'los';
     const isAz = this.analysisMode === 'azimuthal';
 
+    const dpr = getCappedDpr();
+
     if (target === 'both' || target === 'radial') {
       if (this.radialCssW <= 0 || this.radialCssH <= 0) {
         this.radialCssW = this.radialCanvas.clientWidth;
@@ -3020,6 +3735,7 @@ export class AnalysisView {
       const rw = this.radialCssW;
       const rh = this.radialCssH;
       if (rw > 0 && rh > 0) {
+        this.syncCanvasBackingStore(this.radialCanvas, this.radialCtx, rw, rh, dpr);
         this.radialCtx.save();
         this.radialCtx.clearRect(0, 0, rw, rh);
         this.radialCtx.fillStyle = pal.cardBg;
@@ -3076,6 +3792,7 @@ export class AnalysisView {
       const pw = this.phaseCssW;
       const ph = this.phaseCssH;
       if (pw > 0 && ph > 0) {
+        this.syncCanvasBackingStore(this.phaseCanvas, this.phaseCtx, pw, ph, dpr);
         this.phaseCtx.save();
         this.phaseCtx.clearRect(0, 0, pw, ph);
         this.phaseCtx.fillStyle = pal.cardBg;
@@ -3318,6 +4035,8 @@ export class AnalysisView {
     isExport: boolean,
     drawCardFrame = true,
   ): PhasePlotCache {
+    const isContinuous =
+      this.phaseColorMode === 'metallicity' || this.phaseColorMode === 'fion';
     const { cache, cloudyBadge } = renderPhaseDiagram({
       ctx,
       card,
@@ -3329,7 +4048,9 @@ export class AnalysisView {
       selectedIon: this.selectedIon,
       phaseColorMode: this.phaseColorMode,
       phaseFromRustSamples: this.phaseFromRustSamples,
-      phaseParcels: this.phaseParcels,
+      // For continuous modes, render parcels & colorbar client-side with the selected
+      // publication colormap LUT and interactive vmin/vmax bounds at 60 fps.
+      phaseParcels: isContinuous ? [] : this.phaseParcels,
       hoveredPhaseIdx: this.hoveredPhaseIdx,
       showCloudyContours: this.showCloudyContours,
       activeCloudySlice: this.activeCloudySlice,
@@ -3337,9 +4058,198 @@ export class AnalysisView {
       selectedCloudyModel: this.selectedCloudyModel,
       cloudyModelSpecs: CLOUDY_MODEL_SPECS,
     });
+
+    if (isContinuous) {
+      const plot = cache.rect;
+      const { mapX, mapY } = createPlotMappers(plot, cache.xMin, cache.xMax, cache.yMin, cache.yMax);
+      const lut = getColormap2DLut(this.phaseColormap, this.phaseColormapInverted, 256);
+      const [vmin, vmax] = this.getEffectivePhaseColorRange();
+      const activeLocus = this.activeCloudySlice;
+      const fIonKey = activeLocus?.ion ?? normalizeCloudyIonKey(this.selectedIon);
+
+      const parcelValue = (parcel: PhaseParcelPoint): number =>
+        this.phaseColorMode === 'fion'
+          ? (sampleCloudyFion(activeLocus, parcel.logNh, parcel.logT) ?? 0)
+          : parcel.logZ;
+
+      const selState = selectionStore.get();
+      const hasPhaseSubset = !isExport && selState.subsets.some((s) => s.enabled);
+      const activePhaseSubsetColor =
+        selState.subsets.filter((s) => s.enabled).slice(-1)[0]?.color ?? '#38bdf8';
+      const phaseMatchMask = hasPhaseSubset
+        ? evaluateSubsetsOnPoints(selState.subsets, this.phaseParcels, (parcel) => ({
+            log10_nh: parcel.logNh,
+            log10_t: parcel.logT,
+            log10_z: parcel.logZ,
+            vlos_kms: parcel.vLosKms ?? 0,
+          }))
+        : null;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+      ctx.clip();
+
+      const screenPts: PhasePlotCache['screenPts'] = [];
+      for (let i = 0; i < this.phaseParcels.length; i++) {
+        const parcel = this.phaseParcels[i];
+        const sx = mapX(parcel.logNh);
+        const sy = mapY(parcel.logT);
+        screenPts.push({ parcel, sx, sy });
+        if (parcel.isComponent) continue;
+
+        const isHov = !isExport && this.hoveredPhaseIdx === i;
+        const isMatched = !hasPhaseSubset || Boolean(phaseMatchMask?.[i]);
+        const col = samplePhaseLutColor(lut, parcelValue(parcel), vmin, vmax);
+        const rad =
+          2.2 + parcel.weight * 2.2 + (isHov ? 2.2 : hasPhaseSubset && isMatched ? 1.1 : 0);
+
+        ctx.save();
+        ctx.globalAlpha = isHov
+          ? 1.0
+          : hasPhaseSubset
+            ? isMatched
+              ? 0.96
+              : 0.16
+            : this.phaseColorMode === 'fion'
+              ? pal.isLight
+                ? 0.80
+                : 0.86
+              : pal.isLight
+                ? 0.76
+                : 0.82;
+        ctx.fillStyle = col;
+        ctx.beginPath();
+        ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+        ctx.fill();
+        if (isHov) {
+          ctx.strokeStyle = pal.textPrimary;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        } else if (hasPhaseSubset && isMatched) {
+          ctx.strokeStyle = activePhaseSubsetColor;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      for (let i = 0; i < screenPts.length; i++) {
+        const { parcel, sx, sy } = screenPts[i];
+        if (!parcel.isComponent) continue;
+        const isHov = !isExport && this.hoveredPhaseIdx === i;
+        const isMatched = !hasPhaseSubset || Boolean(phaseMatchMask?.[i]);
+        const col = samplePhaseLutColor(lut, parcelValue(parcel), vmin, vmax);
+        const r = isHov ? 6.2 : hasPhaseSubset && isMatched ? 5.2 : 4.4;
+
+        ctx.save();
+        if (hasPhaseSubset && !isMatched && !isHov) {
+          ctx.globalAlpha = 0.2;
+        }
+        ctx.fillStyle = col;
+        ctx.strokeStyle = isHov
+          ? pal.goldBright
+          : hasPhaseSubset && isMatched
+            ? activePhaseSubsetColor
+            : pal.cardBg;
+        ctx.lineWidth = isHov ? 1.8 : hasPhaseSubset && isMatched ? 1.7 : 1.3;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r);
+        ctx.lineTo(sx + r, sy);
+        ctx.lineTo(sx, sy + r);
+        ctx.lineTo(sx - r, sy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+      ctx.restore();
+
+      cache.screenPts = screenPts;
+
+      // Repaint the vertical colorbar with the active publication colormap LUT & [vmin, vmax] ticks
+      if (card.w >= 320) {
+        const cbX = plot.x + plot.w + 9;
+        const cbW = 8;
+        const clearX = plot.x + plot.w + 2;
+        const clearW = Math.max(0, card.x + card.w - clearX - 2);
+        if (clearW > 0) {
+          ctx.save();
+          ctx.fillStyle = pal.cardBg;
+          ctx.fillRect(clearX, plot.y - 2, clearW, plot.h + 4);
+          ctx.restore();
+        }
+        const rangeSpan = Math.abs(vmax - vmin);
+        const fmtBound = (v: number): string => {
+          if (this.phaseColorMode === 'fion') {
+            if (rangeSpan < 0.005) return v.toExponential(1);
+            if (rangeSpan < 0.05) return v.toFixed(3);
+            return v.toFixed(2);
+          }
+          const digits = rangeSpan < 0.2 ? 2 : 1;
+          return `${v > 0 ? '+' : ''}${v.toFixed(digits)}`;
+        };
+        const vmid = 0.5 * (vmin + vmax);
+        if (this.phaseColorMode === 'fion') {
+          const cbY = plot.y + 18;
+          const cbH = Math.max(24, plot.h - 22);
+          const labels = [
+            { text: fmtBound(vmax), y: cbY + 5 },
+            ...(cbH >= 44 ? [{ text: fmtBound(vmid), y: cbY + cbH * 0.5 }] : []),
+            { text: fmtBound(vmin), y: cbY + cbH - 5 },
+          ];
+          drawVerticalColorbar(ctx, {
+            x: cbX,
+            y: cbY,
+            w: cbW,
+            h: cbH,
+            mode: 'gradient',
+            steps: 12,
+            colorAt: (frac) => samplePhaseLutColor(lut, frac, 0, 1),
+            borderColor: pal.borderHairline,
+            title: {
+              text: `f(${fIonKey})`,
+              x: cbX,
+              y: plot.y + 2,
+              maxWidth: Math.max(36, card.x + card.w - cbX - 4),
+              color: pal.textSecondary,
+            },
+            labels,
+            labelFont: `500 11px ${UI_MONO}`,
+            labelColor: pal.textMuted,
+          });
+        } else {
+          const cbY = plot.y + 4;
+          const cbH = Math.max(24, plot.h - 8);
+          drawVerticalColorbar(ctx, {
+            x: cbX,
+            y: cbY,
+            w: cbW,
+            h: cbH,
+            mode: 'gradient',
+            steps: 12,
+            colorAt: (frac) => samplePhaseLutColor(lut, frac, 0, 1),
+            borderColor: pal.borderHairline,
+            labels: [
+              { text: fmtBound(vmax), y: cbY + 5 },
+              { text: fmtBound(vmid), y: cbY + cbH * 0.5 },
+              { text: fmtBound(vmin), y: cbY + cbH - 5 },
+            ],
+            labelFont: `500 11.5px ${UI_MONO}`,
+            labelColor: pal.textMuted,
+          });
+        }
+      }
+    }
+
     if (!isExport && cloudyBadge) {
       this.phaseCanvas.dataset.activeCloudyModel = cloudyBadge.modelId;
       this.phaseCanvas.dataset.cloudyBadgeLabel = cloudyBadge.label;
+    }
+    if (!isExport) {
+      this.phaseCanvas.dataset.phaseColormap = this.phaseColormapInverted
+        ? `${this.phaseColormap}_r`
+        : this.phaseColormap;
     }
     return cache;
   }
@@ -4421,7 +5331,7 @@ export class AnalysisView {
       const pt = hit.pt;
       const changed = this.hoveredAzPolarIdx !== idx;
       this.hoveredAzPolarIdx = idx;
-      this.radialCanvas.style.cursor = 'pointer';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -4441,10 +5351,14 @@ export class AnalysisView {
 
     if (this.hoveredAzPolarIdx !== null) {
       this.hoveredAzPolarIdx = null;
-      this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw();
     }
+    const azCard = this.azPolarCache?.card;
+    const inAzPlot = Boolean(
+      azCard && x >= azCard.x && x <= azCard.x + azCard.w && y >= azCard.y && y <= azCard.y + azCard.h,
+    );
+    setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: inAzPlot }));
   }
 
   private handleAzPolarClick(e: MouseEvent): void {
@@ -4499,7 +5413,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredAzBinIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredAzBinIdx = null;
-      this.phaseCanvas.style.cursor = 'help';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.phaseCanvas,
         obsHit.sx,
@@ -4518,7 +5432,7 @@ export class AnalysisView {
       const changed = this.hoveredAzBinIdx !== bIdx || this.hoveredObsPoint !== null;
       this.hoveredObsPoint = null;
       this.hoveredAzBinIdx = bIdx;
-      this.phaseCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: true }));
 
       const anchorY = hit.syMed ?? hit.syFc;
       this.showTooltip(
@@ -4534,7 +5448,7 @@ export class AnalysisView {
 
     if (this.hoveredAzBinIdx !== null) {
       this.hoveredAzBinIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
     }
@@ -4581,7 +5495,7 @@ export class AnalysisView {
       const sample = this.losSamples[idx];
       const changed = this.hoveredLosIdx !== idx;
       this.hoveredLosIdx = idx;
-      canvasEl.style.cursor = 'crosshair';
+      setElementCursor(canvasEl, resolveAnalysisCursor({ inPlot: true }));
 
       const isTop = canvasEl === this.radialCanvas;
       const sx = isTop
@@ -4607,7 +5521,7 @@ export class AnalysisView {
 
     if (this.hoveredLosIdx !== null) {
       this.hoveredLosIdx = null;
-      canvasEl.style.cursor = 'default';
+      setElementCursor(canvasEl, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.clearLosVelocityHighlight();
       this.draw();
@@ -4654,7 +5568,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredFcBinIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredFcBinIdx = null;
-      this.radialCanvas.style.cursor = 'help';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.radialCanvas,
         obsHit.sx,
@@ -4677,7 +5591,7 @@ export class AnalysisView {
       this.hoveredObsPoint = null;
       this.hoveredFcBinIdx = bIdx;
       this.hoveredIonIonIdx = null;
-      this.radialCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -4696,7 +5610,7 @@ export class AnalysisView {
 
     if (this.hoveredFcBinIdx !== null) {
       this.hoveredFcBinIdx = null;
-      this.radialCanvas.style.cursor = 'default';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
     }
@@ -4713,7 +5627,7 @@ export class AnalysisView {
       const changed = this.hoveredIonIonIdx !== idx || this.hoveredFcBinIdx !== null;
       this.hoveredIonIonIdx = idx;
       this.hoveredFcBinIdx = null;
-      this.phaseCanvas.style.cursor = 'pointer';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.phaseCanvas,
@@ -4734,10 +5648,14 @@ export class AnalysisView {
 
     if (this.hoveredIonIonIdx !== null) {
       this.hoveredIonIonIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw();
     }
+    const iiRect = this.ionIonCache?.rect;
+    const inIonIonPlot = Boolean(
+      iiRect && x >= iiRect.x && x <= iiRect.x + iiRect.w && y >= iiRect.y && y <= iiRect.y + iiRect.h,
+    );
+    setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: inIonIonPlot }));
   }
 
   private handleIonIonClick(e: MouseEvent): void {
@@ -4903,12 +5821,12 @@ export class AnalysisView {
       ctrl.signal,
     )
       .then((res) => {
-        if (ctrl.signal.aborted || this.obsCrossmatchKey !== reqKey) return;
+        if (this.destroyed || ctrl.signal.aborted || this.obsCrossmatchKey !== reqKey) return;
         this.activeObsCrossmatch = res;
         renderScorecardIntoElement(this.obsScorecardEl, res, unitSuffix);
       })
       .catch(() => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted) return;
         renderScorecardIntoElement(this.obsScorecardEl, null);
       });
   }
@@ -4933,7 +5851,7 @@ export class AnalysisView {
       const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredRadialIdx !== null;
       this.hoveredObsPoint = obsHit.pt;
       this.hoveredRadialIdx = null;
-      this.radialCanvas.style.cursor = 'help';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringInfo: true }));
       this.showTooltip(
         this.radialCanvas,
         obsHit.sx,
@@ -4958,7 +5876,7 @@ export class AnalysisView {
       this.hoveredRadialIdx = rIdx;
       this.hoveredPhaseIdx = null;
       this.clearPhaseVelocityHighlight();
-      this.radialCanvas.style.cursor = 'pointer';
+      setElementCursor(this.radialCanvas, resolveAnalysisCursor({ hoveringClickable: true }));
 
       this.showTooltip(
         this.radialCanvas,
@@ -4977,10 +5895,14 @@ export class AnalysisView {
     if (this.hoveredRadialIdx !== null || this.hoveredObsPoint !== null) {
       this.hoveredRadialIdx = null;
       this.hoveredObsPoint = null;
-      this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw('radial');
     }
+    const rRect = this.radialCache?.rect;
+    const inRadialPlot = Boolean(
+      rRect && x >= rRect.x && x <= rRect.x + rRect.w && y >= rRect.y && y <= rRect.y + rRect.h,
+    );
+    setElementCursor(this.radialCanvas, resolveAnalysisCursor({ inPlot: inRadialPlot }));
   }
 
   private handlePhasePointerMove(e: PointerEvent): void {
@@ -4996,7 +5918,7 @@ export class AnalysisView {
       const changed = this.hoveredPhaseIdx !== pIdx || hadOtherHover;
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = pIdx;
-      this.phaseCanvas.style.cursor = 'crosshair';
+      setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: true }));
       this.emitPhaseVelocityHighlight(parcel);
 
       this.showTooltip(
@@ -5016,11 +5938,15 @@ export class AnalysisView {
 
     if (this.hoveredPhaseIdx !== null) {
       this.hoveredPhaseIdx = null;
-      this.phaseCanvas.style.cursor = 'default';
       this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.draw('phase');
     }
+    const pRect = this.phaseCache?.rect;
+    const inPhasePlot = Boolean(
+      pRect && x >= pRect.x && x <= pRect.x + pRect.w && y >= pRect.y && y <= pRect.y + pRect.h,
+    );
+    setElementCursor(this.phaseCanvas, resolveAnalysisCursor({ inPlot: inPhasePlot }));
   }
 
   private handleRadialClick(e: MouseEvent): void {
@@ -5179,12 +6105,49 @@ export class AnalysisView {
     }, 'image/png');
   }
 
+  private scheduleResize(): void {
+    if (this.destroyed) return;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      if (this.destroyed) return;
+      this.resize();
+    });
+  }
+
+  private scheduleProfilesResize(): void {
+    if (this.destroyed) return;
+    if (this.profilesResizeRafId !== null) {
+      cancelAnimationFrame(this.profilesResizeRafId);
+      this.profilesResizeRafId = null;
+    }
+    this.profilesResizeRafId = requestAnimationFrame(() => {
+      this.profilesResizeRafId = null;
+      if (this.destroyed) return;
+      this.profilesPanel.resize();
+    });
+  }
+
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    if (this.profilesResizeRafId !== null) {
+      cancelAnimationFrame(this.profilesResizeRafId);
+      this.profilesResizeRafId = null;
+    }
     this.radialMoveScheduler?.cancel();
     this.phaseMoveScheduler?.cancel();
     this.fcSliderScheduler?.cancel();
+    this.phaseStyleScheduler?.cancel();
     this.pendingRadialMoveEv = null;
     this.pendingPhaseMoveEv = null;
+    this.clearAllLoadingJobs();
     this.clearLosVelocityHighlight();
     this.clearPhaseVelocityHighlight();
     this.unsubComparison();
@@ -5192,16 +6155,29 @@ export class AnalysisView {
     this.unsubSelection?.();
     this.unsubSelection = null;
     window.removeEventListener('keydown', this.onBrushKeyDownBound);
+    window.removeEventListener('keydown', this.onHistoryKeyDownBound);
     this.phaseBrushOverlay?.dispose();
     this.radialBrushOverlay?.dispose();
     this.subsetTray?.dispose();
+    this.obsPicker?.dispose();
     this.catalogAbort?.abort();
+    this.catalogAbort = null;
     this.samplesAbort?.abort();
+    this.samplesAbort = null;
     this.cloudyAbort?.abort();
+    this.cloudyAbort = null;
     this.cloudyRatioAbort?.abort();
+    this.cloudyRatioAbort = null;
     this.mapFcAbort?.abort();
-    if (this.mapFcTimer) clearTimeout(this.mapFcTimer);
+    this.mapFcAbort = null;
+    if (this.mapFcTimer !== null) {
+      clearTimeout(this.mapFcTimer);
+      this.mapFcTimer = null;
+    }
+    this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
     this.azimuthalAbort?.abort();
+    this.azimuthalAbort = null;
     this.mapPanel.destroy();
     this.profilesPanel.destroy();
     this.resizeObserver.disconnect();

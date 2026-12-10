@@ -1,7 +1,8 @@
 import { API_BASE, getDesktopAuthToken } from '../api/client';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { openPtyTerminal, type PtyTerminalHandle } from '../lib/ptyTerminal';
+import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import {
@@ -437,11 +438,96 @@ export interface AnsiSegment {
   classes: string[];
 }
 
-// Matches ANSI OSC, DCS/APC/PM/SOS, CSI (SGR + cursor/erase), and 2-byte ESC sequences.
+export interface AnsiParserState {
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  tone: string;
+  bgTone: string;
+  pendingEscape: string;
+}
+
+export function createAnsiParserState(): AnsiParserState {
+  return {
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+    strike: false,
+    tone: '',
+    bgTone: '',
+    pendingEscape: '',
+  };
+}
+
+function cloneAnsiParserState(s: AnsiParserState): AnsiParserState {
+  return { ...s };
+}
+
+function resetAnsiStyleState(state: AnsiParserState): void {
+  state.bold = false;
+  state.dim = false;
+  state.italic = false;
+  state.underline = false;
+  state.strike = false;
+  state.tone = '';
+  state.bgTone = '';
+}
+
+function ansiClassesFromState(state: AnsiParserState): string[] {
+  const cls: string[] = [];
+  if (state.bold) cls.push('tw-ansi-bold');
+  if (state.dim) cls.push('tw-ansi-dim');
+  if (state.italic) cls.push('tw-ansi-italic');
+  if (state.underline) cls.push('tw-ansi-underline');
+  if (state.strike) cls.push('tw-ansi-strike');
+  if (state.tone) cls.push(state.tone);
+  if (state.bgTone) cls.push(state.bgTone);
+  return cls;
+}
+
+// Matches ANSI OSC, DCS/SOS/PM/APC, charset designations, full ECMA-48 CSI, and standalone ESC sequences.
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_DCS_RE = /\x1b[PX^_][\s\S]*?\x1b\\/g;
-const ANSI_CHARSET_ESC_RE = /\x1b[()#][A-Za-z0-9]/g;
-const ANSI_CSI_RE = /\x1b\[([0-9;?]*)([A-Za-z])/g;
+const ANSI_CHARSET_ESC_RE = /\x1b[()*+\-./][ -~]/g;
+const ANSI_CSI_RE = /\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])/g;
+const ANSI_STANDALONE_ESC_RE = /\x1b(?:[ -/]*[0-~])?/g;
+
+function clampAnsiByte(n: number): number {
+  return Math.max(0, Math.min(255, Math.trunc(n)));
+}
+
+function parseStrictAnsiInt(token: string, emptyAsZero = true): number {
+  if (token === '') return emptyAsZero ? 0 : Number.NaN;
+  if (!/^\d+$/.test(token)) return Number.NaN;
+  return Number.parseInt(token, 10);
+}
+
+function trailingIncompleteEscapeIndex(input: string): number {
+  const lastEsc = input.lastIndexOf('\x1b');
+  if (lastEsc < 0) return -1;
+  const tail = input.slice(lastEsc);
+  if (tail === '\x1b') {
+    const prevEsc = lastEsc > 0 ? input.lastIndexOf('\x1b', lastEsc - 1) : -1;
+    if (prevEsc >= 0) {
+      const prevTail = input.slice(prevEsc);
+      if (
+        /^\x1b\][^\x07\x1b]*\x1b$/.test(prevTail) ||
+        /^\x1b[PX^_](?:[^\x1b]|\x1b(?!\\))*\x1b$/.test(prevTail)
+      ) {
+        return prevEsc;
+      }
+    }
+    return lastEsc;
+  }
+  if (/^\x1b\[[0-9:;<=>? -/]*$/.test(tail)) return lastEsc;
+  if (/^\x1b\][^\x07\x1b]*(?:\x1b)?$/.test(tail)) return lastEsc;
+  if (/^\x1b[PX^_](?:[^\x1b]|\x1b(?!\\))*$/.test(tail)) return lastEsc;
+  if (/^\x1b[ -/]+$/.test(tail)) return lastEsc;
+  return -1;
+}
 
 function mapRgbToSemanticClass(r: number, g: number, b: number, isBg: boolean): string {
   const prefix = isBg ? 'tw-ansi-bg-' : 'tw-ansi-';
@@ -465,6 +551,9 @@ function mapRgbToSemanticClass(r: number, g: number, b: number, isBg: boolean): 
 }
 
 function map256ColorToSemanticClass(idx: number, isBg: boolean): string {
+  if (!Number.isFinite(idx)) {
+    return isBg ? 'tw-ansi-bg-dim' : 'tw-ansi-dim';
+  }
   const n = Math.max(0, Math.min(255, Math.trunc(idx)));
   const prefix = isBg ? 'tw-ansi-bg-' : 'tw-ansi-';
   if (n === 0 || n === 8) return `${prefix}dim`;
@@ -484,34 +573,213 @@ function map256ColorToSemanticClass(idx: number, isBg: boolean): string {
   return mapRgbToSemanticClass(r, g, b, isBg);
 }
 
+function applyColonSgrToken(token: string, state: AnsiParserState): void {
+  const sub = token.split(':');
+  const head = parseStrictAnsiInt(sub[0] ?? '', true);
+  if (!Number.isFinite(head)) return;
+  if (head === 0) {
+    resetAnsiStyleState(state);
+    return;
+  }
+  if (head === 4) {
+    const uStyle = sub.length > 1 ? parseStrictAnsiInt(sub[1] ?? '', false) : 1;
+    if (Number.isFinite(uStyle)) {
+      state.underline = uStyle !== 0;
+    }
+    return;
+  }
+  if (head === 38 || head === 48) {
+    const isBg = head === 48;
+    const mode = sub.length > 1 ? parseStrictAnsiInt(sub[1] ?? '', false) : Number.NaN;
+    if (mode === 5 && sub.length >= 3) {
+      const idx = parseStrictAnsiInt(sub[2] ?? '', false);
+      if (Number.isFinite(idx)) {
+        const mapped = map256ColorToSemanticClass(idx, isBg);
+        if (isBg) state.bgTone = mapped;
+        else state.tone = mapped;
+      }
+    } else if (mode === 2) {
+      let r = Number.NaN;
+      let g = Number.NaN;
+      let b = Number.NaN;
+      if (sub.length >= 6) {
+        r = parseStrictAnsiInt(sub[3] ?? '', true);
+        g = parseStrictAnsiInt(sub[4] ?? '', true);
+        b = parseStrictAnsiInt(sub[5] ?? '', true);
+      } else if (sub.length === 5) {
+        r = parseStrictAnsiInt(sub[2] ?? '', true);
+        g = parseStrictAnsiInt(sub[3] ?? '', true);
+        b = parseStrictAnsiInt(sub[4] ?? '', true);
+      }
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        const mapped = mapRgbToSemanticClass(
+          clampAnsiByte(r),
+          clampAnsiByte(g),
+          clampAnsiByte(b),
+          isBg,
+        );
+        if (isBg) state.bgTone = mapped;
+        else state.tone = mapped;
+      }
+    }
+  }
+}
+
+function applySgrParams(params: string, state: AnsiParserState): void {
+  if (/[<=>?]/.test(params)) {
+    return;
+  }
+  const tokens = params === '' ? ['0'] : params.split(';');
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] ?? '';
+    if (tok.includes(':')) {
+      applyColonSgrToken(tok, state);
+      continue;
+    }
+    const code = parseStrictAnsiInt(tok, true);
+    if (!Number.isFinite(code)) {
+      continue;
+    }
+    if (code === 0) {
+      resetAnsiStyleState(state);
+    } else if (code === 1) {
+      state.bold = true;
+    } else if (code === 2) {
+      state.dim = true;
+    } else if (code === 3) {
+      state.italic = true;
+    } else if (code === 4) {
+      state.underline = true;
+    } else if (code === 9) {
+      state.strike = true;
+    } else if (code === 22) {
+      state.bold = false;
+      state.dim = false;
+    } else if (code === 23) {
+      state.italic = false;
+    } else if (code === 24) {
+      state.underline = false;
+    } else if (code === 29) {
+      state.strike = false;
+    } else if (code === 39) {
+      state.tone = '';
+    } else if (code === 49) {
+      state.bgTone = '';
+    } else if (code === 31 || code === 91) {
+      state.tone = 'tw-ansi-err';
+    } else if (code === 32 || code === 92) {
+      state.tone = 'tw-ansi-ok';
+    } else if (code === 33 || code === 93) {
+      state.tone = 'tw-ansi-warn';
+    } else if (code === 34 || code === 36 || code === 94 || code === 96) {
+      state.tone = 'tw-ansi-accent';
+    } else if (code === 35 || code === 95) {
+      state.tone = 'tw-ansi-magenta';
+    } else if (code === 37 || code === 97) {
+      state.tone = 'tw-ansi-bright';
+    } else if (code === 30 || code === 90) {
+      state.tone = 'tw-ansi-dim';
+    } else if (code === 41 || code === 101) {
+      state.bgTone = 'tw-ansi-bg-err';
+    } else if (code === 42 || code === 102) {
+      state.bgTone = 'tw-ansi-bg-ok';
+    } else if (code === 43 || code === 103) {
+      state.bgTone = 'tw-ansi-bg-warn';
+    } else if (code === 44 || code === 46 || code === 104 || code === 106) {
+      state.bgTone = 'tw-ansi-bg-accent';
+    } else if (code === 45 || code === 105) {
+      state.bgTone = 'tw-ansi-bg-magenta';
+    } else if (code === 40 || code === 47 || code === 100 || code === 107) {
+      state.bgTone = 'tw-ansi-bg-dim';
+    } else if (code === 38 || code === 48) {
+      const isBg = code === 48;
+      const mode = i + 1 < tokens.length ? parseStrictAnsiInt(tokens[i + 1] ?? '', false) : Number.NaN;
+      if (mode === 5 && i + 2 < tokens.length) {
+        const idx = parseStrictAnsiInt(tokens[i + 2] ?? '', false);
+        if (Number.isFinite(idx)) {
+          const mapped = map256ColorToSemanticClass(idx, isBg);
+          if (isBg) state.bgTone = mapped;
+          else state.tone = mapped;
+        }
+        i += 2;
+      } else if (mode === 2) {
+        if ((tokens[i + 2] ?? '') === '' && i + 5 < tokens.length) {
+          const r = parseStrictAnsiInt(tokens[i + 3] ?? '', true);
+          const g = parseStrictAnsiInt(tokens[i + 4] ?? '', true);
+          const b = parseStrictAnsiInt(tokens[i + 5] ?? '', true);
+          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+            const mapped = mapRgbToSemanticClass(
+              clampAnsiByte(r),
+              clampAnsiByte(g),
+              clampAnsiByte(b),
+              isBg,
+            );
+            if (isBg) state.bgTone = mapped;
+            else state.tone = mapped;
+          }
+          i += 5;
+        } else if (i + 4 < tokens.length) {
+          const r = parseStrictAnsiInt(tokens[i + 2] ?? '', true);
+          const g = parseStrictAnsiInt(tokens[i + 3] ?? '', true);
+          const b = parseStrictAnsiInt(tokens[i + 4] ?? '', true);
+          if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+            const mapped = mapRgbToSemanticClass(
+              clampAnsiByte(r),
+              clampAnsiByte(g),
+              clampAnsiByte(b),
+              isBg,
+            );
+            if (isBg) state.bgTone = mapped;
+            else state.tone = mapped;
+          }
+          i += 4;
+        }
+      }
+    }
+  }
+}
+
 /**
- * Strip unsafe terminal escape sequences and parse SGR color/style codes into
- * allowlisted semantic CSS classes with WCAG 2.2 AA contrast and zero XSS risk.
+ * Streaming-capable ANSI parser that carries SGR styles and incomplete trailing
+ * escape sequences across consecutive 8 KiB output chunks.
  */
-export function parseAnsiSegments(raw: string): AnsiSegment[] {
-  const cleaned = raw
+export function parseAnsiSegmentsWithState(
+  raw: string,
+  state: AnsiParserState,
+  opts?: { flush?: boolean },
+): AnsiSegment[] {
+  const flush = opts?.flush ?? false;
+  let input = state.pendingEscape ? `${state.pendingEscape}${raw}` : raw;
+  state.pendingEscape = '';
+
+  const incompleteIdx = trailingIncompleteEscapeIndex(input);
+  if (incompleteIdx >= 0) {
+    if (!flush) {
+      state.pendingEscape = input.slice(incompleteIdx);
+    }
+    input = input.slice(0, incompleteIdx);
+  }
+
+  const cleaned = input
     .replace(ANSI_OSC_RE, '')
     .replace(ANSI_DCS_RE, '')
     .replace(ANSI_CHARSET_ESC_RE, '');
-  const segments: AnsiSegment[] = [];
-  let bold = false;
-  let dim = false;
-  let italic = false;
-  let underline = false;
-  let strike = false;
-  let tone = '';
-  let bgTone = '';
 
-  const currentClasses = (): string[] => {
-    const cls: string[] = [];
-    if (bold) cls.push('tw-ansi-bold');
-    if (dim) cls.push('tw-ansi-dim');
-    if (italic) cls.push('tw-ansi-italic');
-    if (underline) cls.push('tw-ansi-underline');
-    if (strike) cls.push('tw-ansi-strike');
-    if (tone) cls.push(tone);
-    if (bgTone) cls.push(bgTone);
-    return cls;
+  const segments: AnsiSegment[] = [];
+  const pushPlain = (slice: string) => {
+    const cleanText = slice.includes('\x1b') ? slice.replace(ANSI_STANDALONE_ESC_RE, '') : slice;
+    if (!cleanText) return;
+    const classes = ansiClassesFromState(state);
+    const prev = segments[segments.length - 1];
+    if (
+      prev &&
+      prev.classes.length === classes.length &&
+      prev.classes.every((c, idx) => c === classes[idx])
+    ) {
+      prev.text += cleanText;
+      return;
+    }
+    segments.push({ text: cleanText, classes });
   };
 
   let lastIdx = 0;
@@ -519,111 +787,39 @@ export function parseAnsiSegments(raw: string): AnsiSegment[] {
   let match: RegExpExecArray | null;
   while ((match = ANSI_CSI_RE.exec(cleaned)) !== null) {
     if (match.index > lastIdx) {
-      segments.push({
-        text: cleaned.slice(lastIdx, match.index),
-        classes: currentClasses(),
-      });
+      pushPlain(cleaned.slice(lastIdx, match.index));
     }
     lastIdx = match.index + match[0].length;
 
     const params = match[1] ?? '';
-    const finalByte = match[2] ?? '';
-    if (finalByte !== 'm') {
+    const intermediate = match[2] ?? '';
+    const finalByte = match[3] ?? '';
+    if (finalByte !== 'm' || intermediate !== '') {
       continue;
     }
-
-    const codes = params === '' ? [0] : params.split(';').map((n) => (n === '' ? 0 : Number.parseInt(n, 10)));
-    for (let i = 0; i < codes.length; i += 1) {
-      const code = codes[i];
-      if (!Number.isFinite(code) || code === 0) {
-        bold = false;
-        dim = false;
-        italic = false;
-        underline = false;
-        strike = false;
-        tone = '';
-        bgTone = '';
-      } else if (code === 1) {
-        bold = true;
-      } else if (code === 2) {
-        dim = true;
-      } else if (code === 3) {
-        italic = true;
-      } else if (code === 4) {
-        underline = true;
-      } else if (code === 9) {
-        strike = true;
-      } else if (code === 22) {
-        bold = false;
-        dim = false;
-      } else if (code === 23) {
-        italic = false;
-      } else if (code === 24) {
-        underline = false;
-      } else if (code === 29) {
-        strike = false;
-      } else if (code === 39) {
-        tone = '';
-      } else if (code === 49) {
-        bgTone = '';
-      } else if (code === 31 || code === 91) {
-        tone = 'tw-ansi-err';
-      } else if (code === 32 || code === 92) {
-        tone = 'tw-ansi-ok';
-      } else if (code === 33 || code === 93) {
-        tone = 'tw-ansi-warn';
-      } else if (code === 34 || code === 36 || code === 94 || code === 96) {
-        tone = 'tw-ansi-accent';
-      } else if (code === 35 || code === 95) {
-        tone = 'tw-ansi-magenta';
-      } else if (code === 37 || code === 97) {
-        tone = 'tw-ansi-bright';
-      } else if (code === 30 || code === 90) {
-        tone = 'tw-ansi-dim';
-      } else if (code === 41 || code === 101) {
-        bgTone = 'tw-ansi-bg-err';
-      } else if (code === 42 || code === 102) {
-        bgTone = 'tw-ansi-bg-ok';
-      } else if (code === 43 || code === 103) {
-        bgTone = 'tw-ansi-bg-warn';
-      } else if (code === 44 || code === 46 || code === 104 || code === 106) {
-        bgTone = 'tw-ansi-bg-accent';
-      } else if (code === 45 || code === 105) {
-        bgTone = 'tw-ansi-bg-magenta';
-      } else if (code === 40 || code === 47 || code === 100 || code === 107) {
-        bgTone = 'tw-ansi-bg-dim';
-      } else if (code === 38 || code === 48) {
-        const isBg = code === 48;
-        const mode = codes[i + 1];
-        if (mode === 5 && i + 2 < codes.length) {
-          const mapped = map256ColorToSemanticClass(codes[i + 2], isBg);
-          if (isBg) bgTone = mapped;
-          else tone = mapped;
-          i += 2;
-        } else if (mode === 2 && i + 4 < codes.length) {
-          const r = Math.max(0, Math.min(255, Math.trunc(codes[i + 2] || 0)));
-          const g = Math.max(0, Math.min(255, Math.trunc(codes[i + 3] || 0)));
-          const b = Math.max(0, Math.min(255, Math.trunc(codes[i + 4] || 0)));
-          const mapped = mapRgbToSemanticClass(r, g, b, isBg);
-          if (isBg) bgTone = mapped;
-          else tone = mapped;
-          i += 4;
-        }
-      }
-    }
+    applySgrParams(params, state);
   }
 
   if (lastIdx < cleaned.length) {
-    segments.push({
-      text: cleaned.slice(lastIdx),
-      classes: currentClasses(),
-    });
+    pushPlain(cleaned.slice(lastIdx));
   }
   return segments;
 }
 
-export function renderAnsiToHtml(raw: string): string {
-  const segments = parseAnsiSegments(raw);
+/**
+ * Strip unsafe terminal escape sequences and parse SGR color/style codes into
+ * allowlisted semantic CSS classes with WCAG 2.2 AA contrast and zero XSS risk.
+ */
+export function parseAnsiSegments(raw: string): AnsiSegment[] {
+  return parseAnsiSegmentsWithState(raw, createAnsiParserState(), { flush: true });
+}
+
+export function renderAnsiToHtmlWithState(
+  raw: string,
+  state: AnsiParserState,
+  opts?: { flush?: boolean },
+): string {
+  const segments = parseAnsiSegmentsWithState(raw, state, opts);
   if (segments.length === 0) return '';
   return segments
     .map((seg) => {
@@ -632,6 +828,10 @@ export function renderAnsiToHtml(raw: string): string {
       return `<span class="${seg.classes.join(' ')}">${safe}</span>`;
     })
     .join('');
+}
+
+export function renderAnsiToHtml(raw: string): string {
+  return renderAnsiToHtmlWithState(raw, createAnsiParserState(), { flush: true });
 }
 
 export function stripAnsiPlainText(raw: string): string {
@@ -648,6 +848,14 @@ export interface BreadcrumbCrumb {
 /**
  * Split a working-directory path into navigable breadcrumb crumbs.
  */
+/**
+ * POSIX-single-quote a filesystem path for safe interpolation into a shell command.
+ * Prevents `$()`, backtick, `$VAR`, and double-quote expansion/breakout.
+ */
+export function shellQuotePosixPath(path: string): string {
+  return `'${path.replace(/'/g, `'\\''`)}'`;
+}
+
 export function buildCwdBreadcrumbs(cwd: string): BreadcrumbCrumb[] {
   const normalized = cwd.trim().replace(/\\/g, '/');
   if (!normalized) return [];
@@ -683,8 +891,12 @@ export interface TerminalWorkbenchPanelOptions {
   floatingWindowManager?: FloatingWindowManager;
   mode?: 'embedded' | 'drawer';
   onNotify?: (title: string, subtitle?: string) => void;
+  onBeforeFloat?: () => void;
+  onFloatChange?: (floated: boolean) => void;
   onToggleFloatingDrawer?: () => void;
   onCloseDrawer?: () => void;
+  /** Opens the PTY shell view; injectable for tests. */
+  ptyOpener?: typeof openPtyTerminal;
 }
 
 const MAX_UI_CHUNKS = 512;
@@ -715,6 +927,16 @@ async function copyTextSafe(text: string): Promise<boolean> {
   }
 }
 
+interface RenderedChunkMeta {
+  seq: number;
+  stream: string;
+  text: string;
+  el: HTMLElement;
+  endStdoutState: AnsiParserState;
+  endStderrState: AnsiParserState;
+  hadPendingAtEnd: boolean;
+}
+
 export class TerminalWorkbenchPanel {
   readonly el: HTMLElement;
   private readonly apiBase: string;
@@ -723,6 +945,8 @@ export class TerminalWorkbenchPanel {
   private readonly windowManager: FloatingWindowManager;
   private readonly mode: 'embedded' | 'drawer';
   private readonly onNotify?: (title: string, subtitle?: string) => void;
+  private readonly onBeforeFloat?: () => void;
+  private readonly onFloatChange?: (floated: boolean) => void;
   private readonly onToggleFloatingDrawer?: () => void;
   private readonly onCloseDrawer?: () => void;
 
@@ -730,6 +954,11 @@ export class TerminalWorkbenchPanel {
   private readonly envBadgeEl: HTMLSpanElement;
   private readonly tabListEl: HTMLDivElement;
   private readonly newTabBtn: HTMLButtonElement;
+  private readonly shellBtn: HTMLButtonElement;
+  private readonly ptyHostEl: HTMLDivElement;
+  private readonly ptyOpener: typeof openPtyTerminal;
+  private pty: PtyTerminalHandle | null = null;
+  private ptyOpenSeq = 0;
   private readonly clearBtn: HTMLButtonElement;
   private readonly interruptBtn: HTMLButtonElement;
   private readonly killBtn: HTMLButtonElement;
@@ -757,6 +986,10 @@ export class TerminalWorkbenchPanel {
   private activeAbortCtrls = new Map<string, AbortController>();
   private streams = new Map<string, TerminalEventSourceLike>();
   private streamConnected = new Set<string>();
+  private reconnectEligible = new Set<string>();
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollingPaused = false;
+  private selectTabSeq = 0;
   private floatingHandle: FloatingWindowHandle | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight = false;
@@ -764,6 +997,9 @@ export class TerminalWorkbenchPanel {
   private attachedContext: TerminalAttachContext | null = null;
   private attachedSessionId: string | null = null;
   private attachInFlight = false;
+  private renderedSessionId: string | null = null;
+  private renderedChunkMeta: RenderedChunkMeta[] = [];
+  private outputEmptyEl: HTMLElement | null = null;
 
   constructor(opts: TerminalWorkbenchPanelOptions = {}) {
     this.apiBase = opts.apiBase ?? API_BASE;
@@ -774,17 +1010,27 @@ export class TerminalWorkbenchPanel {
     this.windowManager = opts.floatingWindowManager ?? defaultFloatingWindowManager;
     this.mode = opts.mode ?? 'embedded';
     this.onNotify = opts.onNotify;
+    this.onBeforeFloat = opts.onBeforeFloat;
+    this.onFloatChange = opts.onFloatChange;
     this.onToggleFloatingDrawer = opts.onToggleFloatingDrawer;
     this.onCloseDrawer = opts.onCloseDrawer;
+    this.ptyOpener = opts.ptyOpener ?? openPtyTerminal;
 
     this.el = document.createElement('section');
     this.el.className = `tw-panel tw-mode-${this.mode}`;
     this.el.setAttribute('aria-label', 'Science Terminal Workbench');
     this.el.addEventListener('keydown', (ev) => {
+      // In shell mode xterm.js owns every key, Ctrl+C included.
+      if (this.isShellOpen()) return;
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') {
         const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
         const selection = typeof window !== 'undefined' ? window.getSelection?.()?.toString() ?? '' : '';
-        if (this.interruptSupported && tab?.running && !selection) {
+        const targetEl = ev.target as { selectionStart?: number | null; selectionEnd?: number | null } | null;
+        const hasInputSelection =
+          typeof targetEl?.selectionStart === 'number' &&
+          typeof targetEl?.selectionEnd === 'number' &&
+          targetEl.selectionStart !== targetEl.selectionEnd;
+        if (this.interruptSupported && tab?.running && !selection && !hasInputSelection) {
           ev.preventDefault();
           void this.interruptActiveCommand();
         }
@@ -815,7 +1061,19 @@ export class TerminalWorkbenchPanel {
       void this.createSession();
     });
 
-    tabsWrap.append(this.tabListEl, this.newTabBtn);
+    this.shellBtn = document.createElement('button');
+    this.shellBtn.type = 'button';
+    this.shellBtn.className = 'tw-btn tw-btn-ghost';
+    this.shellBtn.textContent = 'Shell';
+    this.shellBtn.setAttribute('data-action', 'pty-shell');
+    this.shellBtn.setAttribute('aria-pressed', 'false');
+    this.shellBtn.setAttribute('data-tooltip', 'Interactive shell on a real terminal');
+    this.shellBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.toggleShell();
+    });
+
+    tabsWrap.append(this.tabListEl, this.newTabBtn, this.shellBtn);
 
     const controls = document.createElement('div');
     controls.className = 'tw-controls';
@@ -986,16 +1244,84 @@ export class TerminalWorkbenchPanel {
 
     this.formEl.append(this.promptEl, this.inputEl, this.runBtn);
 
+    // PTY shell view (xterm.js), shown in place of the command log while the shell is open
+    this.ptyHostEl = document.createElement('div');
+    this.ptyHostEl.className = 'tw-pty';
+    this.ptyHostEl.setAttribute('aria-label', 'Interactive shell');
+    this.ptyHostEl.hidden = true;
+    this.ptyHostEl.addEventListener('keydown', (ev) => {
+      // Shield Escape from ancestor modal/drawer/floating-window listeners once xterm receives it.
+      if (ev.key === 'Escape' && this.isShellOpen()) {
+        ev.stopPropagation();
+      }
+    });
+
     this.el.append(
       topBar,
       this.breadcrumbEl,
       this.bannerEl,
       this.snippetsEl,
       this.outputEl,
+      this.ptyHostEl,
       this.formEl,
     );
 
     this.renderSnippets();
+    this.renderAll();
+  }
+
+  isShellOpen(): boolean {
+    return !this.ptyHostEl.hidden;
+  }
+
+  /** Open or close the PTY shell view. Resolves to whether the shell is open afterwards. */
+  async toggleShell(): Promise<boolean> {
+    if (this.isShellOpen()) {
+      this.closeShell();
+      return false;
+    }
+    if (!this.enabled || this.destroyed) return false;
+    const seq = ++this.ptyOpenSeq;
+    this.setShellMode(true);
+    try {
+      const handle = await this.ptyOpener(this.ptyHostEl, {
+        apiBase: this.apiBase,
+        onExit: (message) => {
+          if (this.ptyOpenSeq !== seq) return;
+          this.closeShell();
+          this.onNotify?.(message);
+        },
+      });
+      if (this.ptyOpenSeq !== seq || this.destroyed) {
+        handle.dispose();
+        return false;
+      }
+      this.pty = handle;
+      handle.focus();
+      return true;
+    } catch (err) {
+      if (this.ptyOpenSeq === seq) this.closeShell();
+      this.onNotify?.('Shell unavailable', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  closeShell(): void {
+    this.ptyOpenSeq += 1;
+    const handle = this.pty;
+    this.pty = null;
+    handle?.dispose();
+    this.ptyHostEl.innerHTML = '';
+    this.setShellMode(false);
+  }
+
+  private setShellMode(on: boolean): void {
+    this.ptyHostEl.hidden = !on;
+    this.outputEl.hidden = on;
+    this.formEl.hidden = on;
+    this.snippetsEl.hidden = on;
+    this.breadcrumbEl.hidden = on;
+    this.shellBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     this.renderAll();
   }
 
@@ -1012,14 +1338,23 @@ export class TerminalWorkbenchPanel {
     return id !== null && this.streamConnected.has(id);
   }
 
+  focusFloatingWindow(): boolean {
+    if (!this.floatingHandle) return false;
+    this.onBeforeFloat?.();
+    this.floatingHandle.restore();
+    return this.floatingHandle.focus();
+  }
+
   toggleFloatWindow(): boolean {
     if (this.destroyed) return false;
     if (this.floatingHandle) {
       const id = this.floatingHandle.id;
       this.windowManager.dockWindow(id);
       this.syncFloatButtonState(false);
+      this.onFloatChange?.(false);
       return false;
     }
+    this.onBeforeFloat?.();
     const handle = this.windowManager.floatElement(this.el, {
       id: 'terminal-workbench',
       title: 'Science Terminal Workbench',
@@ -1033,14 +1368,19 @@ export class TerminalWorkbenchPanel {
       onDock: () => {
         this.floatingHandle = null;
         this.syncFloatButtonState(false);
+        this.onFloatChange?.(false);
       },
       onClose: () => {
         this.floatingHandle = null;
         this.syncFloatButtonState(false);
+        this.pausePolling();
+        this.closeShell();
+        this.onFloatChange?.(false);
       },
     });
     this.floatingHandle = handle;
     this.syncFloatButtonState(true);
+    this.onFloatChange?.(true);
     this.focusInput();
     return true;
   }
@@ -1082,7 +1422,12 @@ export class TerminalWorkbenchPanel {
     }
     if (!es) return;
 
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.streams.set(sessionId, es);
+    this.reconnectEligible.add(sessionId);
 
     es.addEventListener('snapshot', (ev) => {
       if (this.destroyed) return;
@@ -1160,6 +1505,7 @@ export class TerminalWorkbenchPanel {
     });
 
     es.addEventListener('closed', () => {
+      this.reconnectEligible.delete(sessionId);
       this.disconnectSessionStream(sessionId);
     });
 
@@ -1229,6 +1575,7 @@ export class TerminalWorkbenchPanel {
 
   async refresh(opts?: { autoCreateIfEmpty?: boolean }): Promise<void> {
     if (this.destroyed) return;
+    this.pollingPaused = false;
     const autoCreateIfEmpty = (opts?.autoCreateIfEmpty ?? true) && !this.attachInFlight;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
@@ -1248,7 +1595,9 @@ export class TerminalWorkbenchPanel {
         this.snippets = data.snippets;
       }
 
-      if (this.enabled) {
+      if (!this.enabled) {
+        this.disconnectAllStreams();
+      } else {
         const seen = new Set<string>();
         for (const sess of data.sessions ?? []) {
           seen.add(sess.id);
@@ -1271,12 +1620,14 @@ export class TerminalWorkbenchPanel {
         }
         for (const id of [...this.tabOrder]) {
           if (!seen.has(id)) {
+            this.reconnectEligible.delete(id);
             this.disconnectSessionStream(id);
             this.tabs.delete(id);
             this.tabOrder = this.tabOrder.filter((x) => x !== id);
           }
         }
         if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+          this.selectTabSeq += 1;
           this.activeTabId = this.tabOrder[0] ?? null;
         }
         if (this.tabOrder.length === 0 && autoCreateIfEmpty) {
@@ -1284,14 +1635,17 @@ export class TerminalWorkbenchPanel {
           return;
         }
         if (this.activeTabId) {
-          await this.fetchSessionOutput(this.activeTabId);
-          this.connectSessionStream(this.activeTabId);
+          const targetId = this.activeTabId;
+          await this.fetchSessionOutput(targetId);
+          if (this.destroyed || this.activeTabId !== targetId) return;
+          this.connectSessionStream(targetId);
         }
       }
     } catch (err) {
       if (this.destroyed) return;
       this.enabled = false;
       this.disabledReason = `Unable to reach terminal workbench API (${err instanceof Error ? err.message : String(err)}).`;
+      this.disconnectAllStreams();
     }
     this.renderSnippets();
     this.renderAll();
@@ -1304,6 +1658,8 @@ export class TerminalWorkbenchPanel {
    */
   async attachToWorkdir(ctx: TerminalAttachContext): Promise<TerminalSessionSummary | null> {
     if (this.destroyed) return null;
+    // The attached session runs in the command log, so leave shell mode.
+    if (this.isShellOpen()) this.closeShell();
     this.attachInFlight = true;
     try {
       const cleanCwd = ctx.cwd.trim();
@@ -1347,6 +1703,7 @@ export class TerminalWorkbenchPanel {
       }
 
       if (matchedId) {
+        this.selectTabSeq += 1;
         this.attachedSessionId = matchedId;
         this.activeTabId = matchedId;
         const tab = this.tabs.get(matchedId);
@@ -1355,6 +1712,7 @@ export class TerminalWorkbenchPanel {
         }
         await this.fetchSessionOutput(matchedId);
         if (this.destroyed) return null;
+        this.connectSessionStream(matchedId);
         this.renderSnippets();
         this.renderAll();
         this.syncPolling();
@@ -1381,9 +1739,15 @@ export class TerminalWorkbenchPanel {
   }
 
   pausePolling(): void {
+    this.pollingPaused = true;
+    this.reconnectEligible.clear();
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     this.disconnectAllStreams();
   }
@@ -1396,7 +1760,40 @@ export class TerminalWorkbenchPanel {
   }
 
   private syncPolling(): void {
-    if (this.destroyed || !this.enabled || !this.hasUnstreamedRunningTab()) {
+    if (this.destroyed || !this.enabled || this.pollingPaused) {
+      if (this.pollTimer !== null) {
+        clearTimeout(this.pollTimer);
+        this.pollTimer = null;
+      }
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      return;
+    }
+
+    if (
+      this.activeTabId &&
+      this.reconnectEligible.has(this.activeTabId) &&
+      !this.streams.has(this.activeTabId) &&
+      this.reconnectTimer === null
+    ) {
+      const targetId = this.activeTabId;
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        if (
+          !this.destroyed &&
+          this.enabled &&
+          !this.pollingPaused &&
+          this.activeTabId === targetId &&
+          this.reconnectEligible.has(targetId)
+        ) {
+          this.connectSessionStream(targetId);
+        }
+      }, 1500);
+    }
+
+    if (!this.hasUnstreamedRunningTab()) {
       if (this.pollTimer !== null) {
         clearTimeout(this.pollTimer);
         this.pollTimer = null;
@@ -1480,6 +1877,8 @@ export class TerminalWorkbenchPanel {
       if (!this.tabOrder.includes(summary.id)) {
         this.tabOrder.push(summary.id);
       }
+      this.pollingPaused = false;
+      this.selectTabSeq += 1;
       this.activeTabId = summary.id;
       this.connectSessionStream(summary.id);
       this.renderAll();
@@ -1493,6 +1892,7 @@ export class TerminalWorkbenchPanel {
 
   async closeSession(sessionId: string): Promise<void> {
     if (this.destroyed) return;
+    this.reconnectEligible.delete(sessionId);
     this.disconnectSessionStream(sessionId);
     const ctrl = this.activeAbortCtrls.get(sessionId);
     if (ctrl) {
@@ -1511,11 +1911,14 @@ export class TerminalWorkbenchPanel {
     this.tabs.delete(sessionId);
     this.tabOrder = this.tabOrder.filter((id) => id !== sessionId);
     if (this.activeTabId === sessionId) {
+      this.selectTabSeq += 1;
       this.activeTabId = this.tabOrder[this.tabOrder.length - 1] ?? null;
     }
     if (this.activeTabId) {
-      await this.fetchSessionOutput(this.activeTabId);
-      this.connectSessionStream(this.activeTabId);
+      const nextId = this.activeTabId;
+      await this.fetchSessionOutput(nextId);
+      if (this.destroyed || this.activeTabId !== nextId) return;
+      this.connectSessionStream(nextId);
     }
     this.renderAll();
     this.syncPolling();
@@ -1523,12 +1926,17 @@ export class TerminalWorkbenchPanel {
 
   async selectTab(sessionId: string): Promise<void> {
     if (!this.tabs.has(sessionId) || this.activeTabId === sessionId) return;
+    this.pollingPaused = false;
+    const seq = ++this.selectTabSeq;
     this.activeTabId = sessionId;
     const tab = this.tabs.get(sessionId);
     if (tab) {
       this.inputEl.value = tab.historyDraft;
     }
+    this.renderSnippets();
+    this.renderAll();
     await this.fetchSessionOutput(sessionId);
+    if (this.destroyed || seq !== this.selectTabSeq || this.activeTabId !== sessionId) return;
     this.connectSessionStream(sessionId);
     this.renderSnippets();
     this.renderAll();
@@ -1566,6 +1974,7 @@ export class TerminalWorkbenchPanel {
 
   async runCommand(rawCommand: string): Promise<void> {
     if (this.destroyed || !this.enabled) return;
+    this.pollingPaused = false;
     const command = rawCommand.trim();
     if (!command) return;
 
@@ -1614,10 +2023,20 @@ export class TerminalWorkbenchPanel {
           signal: ctrl.signal,
         },
       );
-      const data = await resp.json();
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = (await resp.json()) as Record<string, unknown>;
+      } catch {
+        data = null;
+      }
       if (this.destroyed) return;
-      if (!resp.ok) {
-        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      if (!resp.ok || !data) {
+        const msg =
+          typeof data?.error === 'string'
+            ? data.error
+            : resp.ok
+              ? 'Invalid JSON response from terminal server'
+              : `HTTP ${resp.status}`;
         tab.lastError = msg;
         tab.chunks.push({
           seq: optimisticSeq + 1,
@@ -1627,7 +2046,7 @@ export class TerminalWorkbenchPanel {
           timestamp_ms: Date.now(),
         });
       } else {
-        const result = data as SessionExecPayload;
+        const result = data as unknown as SessionExecPayload;
         tab.session.cwd = result.cwd;
         tab.session.active_env = result.active_env;
         tab.session.last_exit_code = result.exit_code;
@@ -1742,10 +2161,27 @@ export class TerminalWorkbenchPanel {
       this.onNotify?.('Nothing to copy', 'Run a command to capture output first.');
       return;
     }
+    const stdoutState = createAnsiParserState();
+    const stderrState = createAnsiParserState();
     const plain = tab.chunks
-      .map((chunk) => {
-        const clean = stripAnsiPlainText(chunk.text);
-        return chunk.stream === 'command' ? `$ ${clean}` : clean;
+      .map((chunk, idx) => {
+        if (chunk.stream === 'command') {
+          Object.assign(stdoutState, createAnsiParserState());
+          Object.assign(stderrState, createAnsiParserState());
+          return `$ ${stripAnsiPlainText(chunk.text)}`;
+        }
+        const flush = !tab.running && idx === tab.chunks.length - 1;
+        if (chunk.stream === 'stdout') {
+          return parseAnsiSegmentsWithState(chunk.text, stdoutState, { flush })
+            .map((s) => s.text)
+            .join('');
+        }
+        if (chunk.stream === 'stderr') {
+          return parseAnsiSegmentsWithState(chunk.text, stderrState, { flush })
+            .map((s) => s.text)
+            .join('');
+        }
+        return stripAnsiPlainText(chunk.text);
       })
       .join('\n');
     const ok = await copyTextSafe(plain);
@@ -1835,6 +2271,7 @@ export class TerminalWorkbenchPanel {
 
   private renderTabs(): void {
     this.tabListEl.innerHTML = '';
+    const tabButtons: HTMLButtonElement[] = [];
     for (const id of this.tabOrder) {
       const tab = this.tabs.get(id);
       if (!tab) continue;
@@ -1848,12 +2285,15 @@ export class TerminalWorkbenchPanel {
       btn.className = 'tw-tab-btn';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
+      btn.setAttribute('tabindex', active ? '0' : '-1');
       btn.setAttribute('data-session-id', id);
       btn.textContent = tab.running ? `${tab.session.label} [running]` : tab.session.label;
       btn.addEventListener('click', () => {
         uisfx.play('click');
         void this.selectTab(id);
       });
+      tabButtons.push(btn);
 
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
@@ -1870,6 +2310,7 @@ export class TerminalWorkbenchPanel {
       wrap.append(btn, closeBtn);
       this.tabListEl.append(wrap);
     }
+    syncRovingTablistState(tabButtons, (btn) => btn.getAttribute('data-session-id') === this.activeTabId);
   }
 
   private renderBreadcrumb(): void {
@@ -1920,42 +2361,144 @@ export class TerminalWorkbenchPanel {
       btn.disabled = tab.running;
       btn.addEventListener('click', () => {
         uisfx.play('click');
-        void this.runCommand(`cd "${crumb.fullPath}"`);
+        void this.runCommand(`cd ${shellQuotePosixPath(crumb.fullPath)}`);
       });
       this.breadcrumbEl.append(btn);
     });
   }
 
+  private resetRenderedOutput(): void {
+    this.outputEl.innerHTML = '';
+    for (const meta of this.renderedChunkMeta) {
+      meta.el.remove();
+    }
+    this.renderedChunkMeta = [];
+    this.outputEmptyEl?.remove();
+    this.outputEmptyEl = null;
+  }
+
   private renderOutput(): void {
     const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
-    this.outputEl.innerHTML = '';
 
     if (!this.enabled) {
+      this.resetRenderedOutput();
+      this.renderedSessionId = null;
       const empty = document.createElement('div');
       empty.className = 'tw-empty';
       empty.textContent = `Enable loopback terminal with ${WORKBENCH_OPT_IN_SNIPPET} to launch interactive sessions.`;
+      this.outputEmptyEl = empty;
       this.outputEl.append(empty);
       return;
     }
 
     if (!tab || tab.chunks.length === 0) {
+      this.resetRenderedOutput();
+      this.renderedSessionId = this.activeTabId;
       const empty = document.createElement('div');
       empty.className = 'tw-empty';
       empty.textContent =
         'Ready. Select an astrophysics or Slurm snippet above or type a shell command below.';
+      this.outputEmptyEl = empty;
       this.outputEl.append(empty);
       return;
     }
 
-    for (const chunk of tab.chunks) {
+    if (this.renderedSessionId !== this.activeTabId) {
+      this.resetRenderedOutput();
+      this.renderedSessionId = this.activeTabId;
+    } else if (this.outputEmptyEl) {
+      this.outputEmptyEl.remove();
+      this.outputEmptyEl = null;
+    }
+
+    const chunks = tab.chunks;
+    const isSameChunk = (m: RenderedChunkMeta, c: TerminalOutputChunk): boolean =>
+      m.seq === c.seq && m.stream === c.stream && m.text === c.text;
+
+    // Handle ring-buffer front eviction without re-rendering surviving chunks.
+    if (
+      this.renderedChunkMeta.length > 0 &&
+      !isSameChunk(this.renderedChunkMeta[0], chunks[0])
+    ) {
+      const firstMatch = this.renderedChunkMeta.findIndex((m) => isSameChunk(m, chunks[0]));
+      if (firstMatch > 0) {
+        for (let i = 0; i < firstMatch; i += 1) {
+          this.renderedChunkMeta[i].el.remove();
+        }
+        this.renderedChunkMeta.splice(0, firstMatch);
+      } else {
+        this.resetRenderedOutput();
+      }
+    }
+
+    let prefix = 0;
+    while (
+      prefix < this.renderedChunkMeta.length &&
+      prefix < chunks.length &&
+      isSameChunk(this.renderedChunkMeta[prefix], chunks[prefix])
+    ) {
+      prefix += 1;
+    }
+
+    // If the previously last chunk held an incomplete escape while running and execution finished, re-render it with flush.
+    if (
+      prefix > 0 &&
+      prefix === this.renderedChunkMeta.length &&
+      prefix === chunks.length &&
+      !tab.running &&
+      this.renderedChunkMeta[prefix - 1].hadPendingAtEnd
+    ) {
+      prefix -= 1;
+    }
+
+    if (prefix < this.renderedChunkMeta.length) {
+      for (let i = prefix; i < this.renderedChunkMeta.length; i += 1) {
+        this.renderedChunkMeta[i].el.remove();
+      }
+      this.renderedChunkMeta.length = prefix;
+    }
+
+    if (prefix === chunks.length) {
+      return;
+    }
+
+    const stdoutState =
+      prefix > 0
+        ? cloneAnsiParserState(this.renderedChunkMeta[prefix - 1].endStdoutState)
+        : createAnsiParserState();
+    const stderrState =
+      prefix > 0
+        ? cloneAnsiParserState(this.renderedChunkMeta[prefix - 1].endStderrState)
+        : createAnsiParserState();
+
+    for (let i = prefix; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
       const line = document.createElement('pre');
       line.className = `tw-chunk tw-stream-${chunk.stream}`;
+      const flush = !tab.running && i === chunks.length - 1;
       if (chunk.stream === 'command') {
+        resetAnsiStyleState(stdoutState);
+        stdoutState.pendingEscape = '';
+        resetAnsiStyleState(stderrState);
+        stderrState.pendingEscape = '';
         line.innerHTML = `<span class="tw-chunk-prompt">$ </span>${escapeHtml(chunk.text)}`;
+      } else if (chunk.stream === 'stdout') {
+        line.innerHTML = renderAnsiToHtmlWithState(chunk.text, stdoutState, { flush });
+      } else if (chunk.stream === 'stderr') {
+        line.innerHTML = renderAnsiToHtmlWithState(chunk.text, stderrState, { flush });
       } else {
         line.innerHTML = renderAnsiToHtml(chunk.text);
       }
       this.outputEl.append(line);
+      this.renderedChunkMeta.push({
+        seq: chunk.seq,
+        stream: chunk.stream,
+        text: chunk.text,
+        el: line,
+        endStdoutState: cloneAnsiParserState(stdoutState),
+        endStderrState: cloneAnsiParserState(stderrState),
+        hadPendingAtEnd: Boolean(stdoutState.pendingEscape || stderrState.pendingEscape),
+      });
     }
 
     this.outputEl.scrollTop = this.outputEl.scrollHeight;
@@ -2002,7 +2545,11 @@ export class TerminalWorkbenchPanel {
       this.bannerEl.innerHTML = '';
     }
 
-    this.newTabBtn.disabled = !this.enabled;
+    const shellOpen = this.isShellOpen();
+    this.newTabBtn.disabled = !this.enabled || shellOpen;
+    // The command tabs are hidden behind the shell, so their strip is greyed out and inert.
+    this.tabListEl.inert = shellOpen;
+    this.shellBtn.disabled = !this.enabled && !shellOpen;
     this.interruptBtn.disabled = !this.enabled || !this.interruptSupported || !tab?.running;
     this.interruptBtn.setAttribute(
       'data-tooltip',
@@ -2010,9 +2557,11 @@ export class TerminalWorkbenchPanel {
         ? 'Send SIGINT (Ctrl+C) to interrupt running command'
         : 'SIGINT interrupt is not supported on this platform; use Kill instead',
     );
-    this.killBtn.disabled = !this.enabled || !tab?.running;
-    this.clearBtn.disabled = !this.enabled || !tab;
-    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0;
+    // Shell mode: these act on the hidden command tab, so they are greyed out.
+    if (shellOpen) this.interruptBtn.disabled = true;
+    this.killBtn.disabled = !this.enabled || !tab?.running || shellOpen;
+    this.clearBtn.disabled = !this.enabled || !tab || shellOpen;
+    this.copyBtn.disabled = !this.enabled || !tab || tab.chunks.length === 0 || shellOpen;
     this.inputEl.disabled = !this.enabled || Boolean(tab?.running);
     this.runBtn.disabled = !this.enabled || Boolean(tab?.running);
 
@@ -2029,6 +2578,7 @@ export class TerminalWorkbenchPanel {
 
   destroy(): void {
     this.destroyed = true;
+    this.closeShell();
     this.unbindTablist?.();
     this.unbindTablist = null;
     this.pausePolling();
@@ -2041,6 +2591,8 @@ export class TerminalWorkbenchPanel {
       ctrl.abort();
     }
     this.activeAbortCtrls.clear();
+    this.renderedChunkMeta = [];
+    this.outputEmptyEl = null;
     this.el.remove();
   }
 }
@@ -2059,9 +2611,9 @@ export class TerminalWorkbenchDrawer {
   readonly el: HTMLElement;
   readonly panel: TerminalWorkbenchPanel;
   private openState = false;
+  private returnFocusEl: HTMLElement | null = null;
   private readonly onClose?: () => void;
   private readonly onKeydown: (ev: KeyboardEvent) => void;
-  private focusTrap: ModalFocusTrap | null = null;
 
   constructor(opts: TerminalWorkbenchDrawerOptions = {}) {
     this.onClose = opts.onClose;
@@ -2083,6 +2635,7 @@ export class TerminalWorkbenchDrawer {
 
     this.onKeydown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && this.openState) {
+        if (isPtyShellTarget(ev.target)) return;
         consumeEscapeEvent(ev);
         this.close();
       }
@@ -2098,22 +2651,39 @@ export class TerminalWorkbenchDrawer {
 
   open(): void {
     if (this.openState) return;
+    if (typeof document !== 'undefined') {
+      const active = document.activeElement;
+      this.returnFocusEl =
+        typeof HTMLElement !== 'undefined' && active instanceof HTMLElement ? active : null;
+    }
     this.openState = true;
     this.el.hidden = false;
     this.el.classList.add('is-open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     void this.panel.refresh();
     this.panel.focusInput();
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     if (!this.openState) return;
-    this.focusTrap?.deactivate();
     this.openState = false;
     this.panel.pausePolling();
+    this.panel.closeShell();
     this.el.classList.remove('is-open');
     this.el.hidden = true;
-    this.onClose?.();
+    const focusTarget = this.returnFocusEl;
+    this.returnFocusEl = null;
+    if (!opts?.silent) {
+      this.onClose?.();
+    }
+    if (
+      !opts?.silent &&
+      opts?.restoreFocus !== false &&
+      focusTarget &&
+      typeof document !== 'undefined' &&
+      document.contains(focusTarget)
+    ) {
+      focusTarget.focus();
+    }
   }
 
   toggle(): void {
@@ -2125,7 +2695,10 @@ export class TerminalWorkbenchDrawer {
   }
 
   destroy(): void {
-    this.focusTrap?.destroy();
+    this.openState = false;
+    this.returnFocusEl = null;
+    this.el.classList.remove('is-open');
+    this.el.hidden = true;
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('keydown', this.onKeydown);
     }

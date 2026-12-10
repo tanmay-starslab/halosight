@@ -273,6 +273,14 @@ function parseTelemetryPayload(raw: Record<string, unknown>): TelemetryActivity 
   };
 }
 
+function isActiveArchiveStatus(status: ArchiveJobStatus): boolean {
+  return status === 'pending' || status === 'downloading';
+}
+
+function isActiveTaskStatus(status: AgentTaskStatus): boolean {
+  return status === 'running' || status === 'queued' || status === 'pending';
+}
+
 function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
   const list = Array.isArray(raw)
     ? raw
@@ -314,6 +322,9 @@ function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
       updatedAtMs: updatedUnixS > 0 ? updatedUnixS * 1000 : 0,
     });
   }
+  parsed.sort(
+    (a, b) => Number(isActiveArchiveStatus(b.status)) - Number(isActiveArchiveStatus(a.status)),
+  );
   return parsed;
 }
 
@@ -346,7 +357,11 @@ function parseAgentTasksPayload(raw: unknown): AgentTaskActivity[] {
       updatedAtMs: finiteNum(rec.updated_at_ms),
     });
   }
-  parsed.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  parsed.sort((a, b) => {
+    const activeDiff = Number(isActiveTaskStatus(b.status)) - Number(isActiveTaskStatus(a.status));
+    if (activeDiff !== 0) return activeDiff;
+    return b.updatedAtMs - a.updatedAtMs;
+  });
   return parsed;
 }
 
@@ -485,12 +500,16 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
 
       const nextTasks = tasksRes.ok ? parseAgentTasksPayload(tasksRes.data) : state.agentTasks;
 
-      const activeArchiveCount = nextArchives.filter(
-        (j) => j.status === 'pending' || j.status === 'downloading',
-      ).length;
-      const activeTaskCount = nextTasks.filter(
-        (t) => t.status === 'running' || t.status === 'queued' || t.status === 'pending',
-      ).length;
+      const anyOk = telRes.ok || archRes.ok || tasksRes.ok;
+
+      const activeArchiveCount =
+        anyOk && archRes.ok
+          ? nextArchives.filter((j) => isActiveArchiveStatus(j.status)).length
+          : 0;
+      const activeTaskCount =
+        anyOk && tasksRes.ok
+          ? nextTasks.filter((t) => isActiveTaskStatus(t.status)).length
+          : 0;
 
       let nextTimings = state.apiTimings;
       for (const r of [telRes, archRes, tasksRes]) {
@@ -499,8 +518,6 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
           ...nextTimings,
         ].slice(0, maxApiTimings);
       }
-
-      const anyOk = telRes.ok || archRes.ok || tasksRes.ok;
 
       state = {
         ...state,

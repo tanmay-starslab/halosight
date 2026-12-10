@@ -5,9 +5,12 @@ import {
   DEFAULT_MAP_STATE,
   buildMapFields,
   buildMapRequest,
+  depositionApplies,
+  ionSourceTag,
   lutOffset,
   mapErrorText,
   weightApplies,
+  type MapDepositionUi,
   type MapMethodUi,
   type MapRenderBody,
   type MapUiState,
@@ -16,6 +19,7 @@ import {
 } from '../lib/mapRequest';
 import { formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
 /** Subset of the `FieldMap` JSON returned by `POST /api/maps/render`. */
 interface FieldMapResponse {
@@ -28,7 +32,11 @@ interface FieldMapResponse {
   half_extent_kpc: number;
   p5: number;
   p99: number;
-  values: Array<number | null>;
+  values: ArrayLike<number | null>;
+  /** CLOUDY grid used for ion fields, e.g. `c23-fg20`. */
+  model?: string;
+  /** `snapshot_x_HI` when H I comes from the snapshot's own neutral fraction. */
+  hi_source?: string;
 }
 
 export interface MapPanelUpdate {
@@ -37,6 +45,8 @@ export interface MapPanelUpdate {
   scale: string;
   lastSource: string;
   theme: string;
+  /** Selected CLOUDY grid (`c17-fg11` or `c23-fg20`) for ion fields. */
+  model: string;
 }
 
 const FIELDS = buildMapFields(IONS_16.map((t) => t.ion));
@@ -110,11 +120,16 @@ export class MapPanel {
   private data: FieldMapResponse | null = null;
   private error: string | null = null;
   private abort: AbortController | null = null;
+  private fitsDownloadAbort: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private resizeRafId: number | null = null;
+  private errorFlashTimer: number | null = null;
+  private destroyed = false;
   private image: HTMLCanvasElement | null = null;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private weightSel!: HTMLSelectElement;
+  private depositionSel!: HTMLSelectElement;
   private widthVal!: HTMLElement;
 
   constructor() {
@@ -171,6 +186,16 @@ export class MapPanel {
             s.view,
           )}</select>
         </label>
+        <label class="analysis-field" data-tooltip="Kernel deposition">
+          <select class="analysis-select" data-map="deposition" aria-label="Kernel deposition">${opts(
+            [
+              ['fast', 'Fast'],
+              ['exact_cubic', 'Exact M4'],
+              ['exact_wendland', 'Exact C2'],
+            ],
+            s.deposition,
+          )}</select>
+        </label>
         <label class="analysis-field" data-tooltip="Width in virial radii">
           <input type="range" class="studio-range" data-map="width" aria-label="Map width in virial radii"
             min="0.25" max="4" step="0.25" value="${s.widthRvir}" style="width:72px;" />
@@ -192,21 +217,23 @@ export class MapPanel {
     this.canvas = this.el.querySelector('canvas')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.weightSel = this.el.querySelector('[data-map="weight"]')!;
+    this.depositionSel = this.el.querySelector('[data-map="deposition"]')!;
     this.widthVal = this.el.querySelector('[data-map="width-val"]')!;
     this.syncControls();
 
-    const bindSelect = (key: 'field' | 'method' | 'weight' | 'view') => {
+    const bindSelect = (key: 'field' | 'method' | 'weight' | 'view' | 'deposition') => {
       const sel = this.el.querySelector<HTMLSelectElement>(`[data-map="${key}"]`)!;
       sel.addEventListener('change', () => {
         if (key === 'field') this.state.field = sel.value;
         if (key === 'method') this.state.method = sel.value as MapMethodUi;
         if (key === 'weight') this.state.weight = sel.value as MapWeightUi;
         if (key === 'view') this.state.view = sel.value as MapViewUi;
+        if (key === 'deposition') this.state.deposition = sel.value as MapDepositionUi;
         this.syncControls();
         this.refresh();
       });
     };
-    (['field', 'method', 'weight', 'view'] as const).forEach(bindSelect);
+    (['field', 'method', 'weight', 'view', 'deposition'] as const).forEach(bindSelect);
     const width = this.el.querySelector<HTMLInputElement>('[data-map="width"]')!;
     width.addEventListener('input', () => {
       this.state.widthRvir = Number(width.value);
@@ -219,19 +246,29 @@ export class MapPanel {
   }
 
   private body(): MapRenderBody {
-    return buildMapRequest(this.state, FIELDS, this.last?.scale);
+    return { ...buildMapRequest(this.state, FIELDS, this.last?.scale), model: this.last?.model };
   }
 
   private syncControls(): void {
-    this.weightSel.disabled = !weightApplies(this.body());
+    const body = this.body();
+    this.weightSel.disabled = !weightApplies(body);
+    this.depositionSel.disabled = !depositionApplies(body);
     this.widthVal.innerHTML = `${this.state.widthRvir.toFixed(2)} R<sub>vir</sub>`;
   }
 
   setVisible(visible: boolean): void {
     this.isVisible = visible;
-    if (!visible) return;
+    if (!visible || this.destroyed) return;
     this.refresh();
-    requestAnimationFrame(() => this.resize());
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    this.resizeRafId = requestAnimationFrame(() => {
+      this.resizeRafId = null;
+      if (this.destroyed) return;
+      this.resize();
+    });
   }
 
   update(u: MapPanelUpdate): void {
@@ -254,12 +291,12 @@ export class MapPanel {
     this.el.classList.add('is-loading');
     fetch(`${API_BASE}/api/maps/render`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     })
       .then(async (res) => {
-        const json = await res.json();
+        const json = await readPayload<FieldMapResponse & { error?: string }>(res);
         if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
         return json as FieldMapResponse;
       })
@@ -409,7 +446,11 @@ export class MapPanel {
         : '— kpc';
     ctx.fillText(extentLabel, x0, y0 + side + 3);
     ctx.textAlign = 'right';
-    ctx.fillText(this.data.snapshot_name, x0 + side, y0 + side + 3);
+    ctx.fillText(
+      [this.data.snapshot_name, ionSourceTag(this.data)].filter(Boolean).join('  '),
+      x0 + side,
+      y0 + side + 3,
+    );
 
     // colorbar
     const cbX = x0 + side + 12;
@@ -457,21 +498,40 @@ export class MapPanel {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    if (this.resizeRafId !== null) {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
+    if (this.errorFlashTimer !== null) {
+      window.clearTimeout(this.errorFlashTimer);
+      this.errorFlashTimer = null;
+    }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.abort?.abort();
     this.abort = null;
+    this.fitsDownloadAbort?.abort();
+    this.fitsDownloadAbort = null;
   }
 
   private async downloadFits(): Promise<void> {
+    if (this.destroyed) return;
+    this.fitsDownloadAbort?.abort();
+    const ctrl = new AbortController();
+    this.fitsDownloadAbort = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/maps/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.body()),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const url = URL.createObjectURL(await res.blob());
+      const blob = await res.blob();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
       a.download = `halosight_map_${this.state.field}_${this.state.method}.fits`;
@@ -480,16 +540,26 @@ export class MapPanel {
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 4000);
     } catch (err) {
+      if (this.destroyed || ctrl.signal.aborted) return;
       // a failed download only flashes its error; the map stays usable
       const msg = mapErrorText(err);
       this.error = msg;
       this.draw();
-      window.setTimeout(() => {
+      if (this.errorFlashTimer !== null) {
+        window.clearTimeout(this.errorFlashTimer);
+      }
+      this.errorFlashTimer = window.setTimeout(() => {
+        this.errorFlashTimer = null;
+        if (this.destroyed) return;
         if (this.error === msg && this.data) {
           this.error = null;
           this.draw();
         }
       }, 4000);
+    } finally {
+      if (this.fitsDownloadAbort === ctrl) {
+        this.fitsDownloadAbort = null;
+      }
     }
   }
 }

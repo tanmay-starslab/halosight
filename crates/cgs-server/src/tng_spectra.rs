@@ -878,7 +878,7 @@ fn resolve_epoch(
             return Ok((Some(s), z, tag));
         }
         return Err(ApiError::bad_request(format!(
-            "Snapshot {s} is not a standard SALSA epoch; provide `redshift` explicitly or use one of the 14 published SALSA snapshots"
+            "Snapshot {s} is not a standard SALSA epoch; provide `redshift` explicitly or use one of the 15 published SALSA snapshots"
         )));
     }
 
@@ -1446,7 +1446,7 @@ fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
         return Ok(client);
     }
     let client = reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .user_agent(format!("halosight/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(crate::security::global_ip_dns_resolver())
         .build()
@@ -1464,7 +1464,7 @@ fn shared_no_redirect_client() -> Result<&'static reqwest::Client, ApiError> {
 
 fn build_loopback_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
+        .user_agent(format!("halosight/{ENGINE_VERSION}"))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(timeout)
@@ -1573,6 +1573,13 @@ pub fn classify_salsa_upstream_http_error(
             user_message: "IllustrisTNG SALSA upstream returned HTTP 502 Bad Gateway.",
             diagnostic_hint: "Transient upstream gateway failure; retry shortly.",
         },
+        500 => SalsaHttpErrorClassification {
+            response_status: 502,
+            category: "internal_server_error",
+            retryable: true,
+            user_message: "IllustrisTNG SALSA upstream returned HTTP 500 Internal Server Error.",
+            diagnostic_hint: "Transient upstream server error; automatic backoff retry will re-attempt or retry shortly.",
+        },
         _ => SalsaHttpErrorClassification {
             response_status: 502,
             category: "upstream_error",
@@ -1603,10 +1610,15 @@ async fn send_tng_get_single_attempt(
     relative_path: &str,
     api_key: Option<&str>,
     timeout: Duration,
-) -> Result<reqwest::Response, (ApiError, bool)> {
+) -> Result<reqwest::Response, (ApiError, bool, Option<Duration>)> {
     let base = cfg.api_base.trim_end_matches('/');
-    let allowed_base = reqwest::Url::parse(base)
-        .map_err(|_| (ApiError::internal("Invalid configured TNG API base URL"), false))?;
+    let allowed_base = reqwest::Url::parse(base).map_err(|_| {
+        (
+            ApiError::internal("Invalid configured TNG API base URL"),
+            false,
+            None,
+        )
+    })?;
 
     // `relative_path` may start with `/api/...` while `api_base` already ends in `/api`.
     let rel = if base.ends_with("/api") {
@@ -1626,13 +1638,14 @@ async fn send_tng_get_single_attempt(
         (
             ApiError::bad_request("Failed to construct TNG spectra API URL"),
             false,
+            None,
         )
     })?;
 
-    let client = shared_no_redirect_client().map_err(|e| (e, false))?;
+    let client = shared_no_redirect_client().map_err(|e| (e, false, None))?;
     let loopback_base = crate::security::is_loopback_url(&allowed_base);
     let loopback_client = if loopback_base {
-        Some(build_loopback_no_redirect_client(timeout).map_err(|e| (e, false))?)
+        Some(build_loopback_no_redirect_client(timeout).map_err(|e| (e, false, None))?)
     } else {
         None
     };
@@ -1679,6 +1692,7 @@ async fn send_tng_get_single_attempt(
                         json!("Upstream TNG/SALSA server timed out; retry shortly or load from local SSD cache."),
                     ),
                     true,
+                    None,
                 )
             } else {
                 (
@@ -1689,6 +1703,7 @@ async fn send_tng_get_single_attempt(
                             json!("Network or TLS error reaching tng-project.org; check connectivity and retry."),
                         ),
                     true,
+                    None,
                 )
             }
         })?;
@@ -1708,6 +1723,7 @@ async fn send_tng_get_single_attempt(
                             "IllustrisTNG SALSA API unreachable: {clean}"
                         )),
                         true,
+                        None,
                     )
                 })?;
                 status = resp.status();
@@ -1720,6 +1736,7 @@ async fn send_tng_get_single_attempt(
                             "IllustrisTNG SALSA API unreachable: {clean}"
                         )),
                         true,
+                        None,
                     )
                 })?;
                 status = resp.status();
@@ -1735,30 +1752,40 @@ async fn send_tng_get_single_attempt(
                 return Err((
                     ApiError::bad_gateway("Upstream redirect missing Location header"),
                     false,
+                    None,
                 ));
             };
-            current =
-                validate_redirect_target(&current, loc, &allowed_base).map_err(|e| (e, false))?;
+            current = validate_redirect_target(&current, loc, &allowed_base)
+                .map_err(|e| (e, false, None))?;
             continue;
         }
 
         if !status.is_success() {
-            let axum_raw = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status_u16 = status.as_u16();
+            let retry_after = if matches!(status_u16, 429 | 503) {
+                crate::tng_api::parse_retry_after_header(resp.headers())
+            } else {
+                None
+            };
+            let axum_raw = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
             let cls = classify_salsa_upstream_http_error(axum_raw, api_key.is_some(), hop);
             let resp_status =
                 StatusCode::from_u16(cls.response_status).unwrap_or(StatusCode::BAD_GATEWAY);
-            let msg = if cls.category == "upstream_error" {
-                format!(
-                    "IllustrisTNG SALSA API returned unexpected status HTTP {}",
-                    status.as_u16()
-                )
+            let detail = crate::tng_api::read_upstream_error_detail(resp, api_key).await;
+            let base_msg = if cls.category == "upstream_error" {
+                format!("IllustrisTNG SALSA API returned unexpected status HTTP {status_u16}")
             } else {
                 cls.user_message.to_string()
+            };
+            let msg = if detail.is_empty() {
+                base_msg
+            } else {
+                format!("{base_msg}: {detail}")
             };
             let err = ApiError::new(resp_status, msg)
                 .with_extra("error_category", json!(cls.category))
                 .with_extra("diagnostic_hint", json!(cls.diagnostic_hint));
-            return Err((err, cls.retryable));
+            return Err((err, cls.retryable, retry_after));
         }
 
         return Ok(resp);
@@ -1767,12 +1794,13 @@ async fn send_tng_get_single_attempt(
     Err((
         ApiError::bad_gateway("IllustrisTNG SALSA API exceeded maximum redirect hops"),
         false,
+        None,
     ))
 }
 
 /// Perform an authenticated GET to the TNG Web API with manual allowlisted redirect
 /// handling, strict `api-key` stripping on cross-host/signed redirects, and exponential
-/// backoff retry on transient upstream errors (HTTP 429/502/503/504, timeouts, network
+/// backoff retry on transient upstream errors (HTTP 429/500/502/503/504, timeouts, network
 /// errors, and hop > 0 HTTP 403).
 /// Returns the final 2xx `reqwest::Response` ready for bounded streaming.
 async fn send_tng_get_following_allowlisted_redirects(
@@ -1785,10 +1813,11 @@ async fn send_tng_get_following_allowlisted_redirects(
     for attempt in 0..total_attempts {
         match send_tng_get_single_attempt(cfg, relative_path, api_key, timeout).await {
             Ok(resp) => return Ok(resp),
-            Err((mut err, retryable)) => {
+            Err((mut err, retryable, retry_after)) => {
                 if retryable {
                     if let Some(&base_delay_ms) = cfg.retry_delays_ms.get(attempt) {
-                        let delay = salsa_backoff_duration_with_jitter(base_delay_ms);
+                        let delay = salsa_backoff_duration_with_jitter(base_delay_ms)
+                            .max(retry_after.unwrap_or_default());
                         tracing::warn!(
                             attempt = attempt + 1,
                             total_attempts,
@@ -1875,13 +1904,7 @@ fn locate_tng_spectra_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("scripts/tng_spectra_bridge.py"),
-        PathBuf::from("../scripts/tng_spectra_bridge.py"),
-        PathBuf::from("../../scripts/tng_spectra_bridge.py"),
-    ];
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../scripts/tng_spectra_bridge.py"));
+    let candidates = crate::api_helpers::script_candidates("tng_spectra_bridge.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 
@@ -1938,6 +1961,7 @@ fn run_spectra_bridge_blocking(args: &[String]) -> Result<String, ApiError> {
     })?;
     let python = resolve_python_executable();
     let mut cmd = std::process::Command::new(&python);
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.arg(&bridge).args(args);
     let output = cgs_core::run_bounded_command_timeout(
         &mut cmd,
@@ -2336,8 +2360,26 @@ pub async fn tng_spectra_files_handler(
         )
         .await?;
 
-        let raw_entries = parse_tng_files_listing(&raw_json)?;
+        let mut raw_entries = parse_tng_files_listing(&raw_json)?;
+        if query.include_integrals {
+            // LOS integrals are listed under `/files/abs_integrals/`, not `/files/abs_spectra/`.
+            // Best effort: a missing or failing integrals listing must not break the spectra list.
+            let int_path = format!("/api/{sim}/files/abs_integrals/");
+            if let Ok(int_json) = fetch_tng_json_capped(
+                &state.tng_api,
+                &int_path,
+                api_key.as_deref(),
+                MAX_SPECTRUM_JSON_BYTES,
+            )
+            .await
+            {
+                raw_entries.extend(parse_tng_files_listing(&int_json).unwrap_or_default());
+            }
+        }
         for (fname, url, size_bytes) in raw_entries {
+            if seen_names.contains(&fname) {
+                continue;
+            }
             let Some(parsed) = parse_salsa_filename(&fname) else {
                 continue;
             };
@@ -2570,8 +2612,7 @@ pub async fn tng_spectra_fetch_handler(
                     let nearest_idx = tokio::task::spawn_blocking(move || {
                         let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
-                            "--match-subhalo".to_string(),
-                            canonical.display().to_string(),
+                            format!("--match-subhalo={}", canonical.display()),
                             "--pos".to_string(),
                             format!("{},{},{}", sub[0], sub[1], sub[2]),
                             "--box-size".to_string(),
@@ -2660,8 +2701,7 @@ pub async fn tng_spectra_fetch_handler(
                     let nearest_idx = tokio::task::spawn_blocking(move || {
                         let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
-                            "--match-subhalo".to_string(),
-                            canonical.display().to_string(),
+                            format!("--match-subhalo={}", canonical.display()),
                             "--pos".to_string(),
                             format!("{},{},{}", sub[0], sub[1], sub[2]),
                             "--box-size".to_string(),
@@ -2714,8 +2754,7 @@ pub async fn tng_spectra_fetch_handler(
         let raw_json = tokio::task::spawn_blocking(move || {
             let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
             let args = vec![
-                "--extract".to_string(),
-                canonical.display().to_string(),
+                format!("--extract={}", canonical.display()),
                 "--index".to_string(),
                 idx.to_string(),
             ];
@@ -2995,8 +3034,7 @@ async fn compute_tng_spectra_sightlines(
         let hdf5_str = hdf5_path.display().to_string();
         let raw_json = tokio::task::spawn_blocking(move || {
             let args = vec![
-                "--match-subhalo".to_string(),
-                hdf5_str,
+                format!("--match-subhalo={hdf5_str}"),
                 "--pos".to_string(),
                 format!("{},{},{}", sub_pos[0], sub_pos[1], sub_pos[2]),
                 "--box-size".to_string(),
@@ -3268,7 +3306,7 @@ pub async fn tng_spectra_load_local_handler(
         "inspect" => {
             let path_str = canonical.display().to_string();
             let raw_json = tokio::task::spawn_blocking(move || {
-                run_spectra_bridge_blocking(&["--inspect".to_string(), path_str])
+                run_spectra_bridge_blocking(&[format!("--inspect={path_str}")])
             })
             .await
             .map_err(|e| ApiError::internal(format!("Bridge inspect task failed: {e}")))??;
@@ -3301,8 +3339,7 @@ pub async fn tng_spectra_load_local_handler(
                 .to_string();
             let raw_json = tokio::task::spawn_blocking(move || {
                 run_spectra_bridge_blocking(&[
-                    "--extract".to_string(),
-                    path_str,
+                    format!("--extract={path_str}"),
                     "--index".to_string(),
                     idx.to_string(),
                 ])
@@ -3390,8 +3427,7 @@ pub async fn tng_spectra_load_local_handler(
 
             let path_str = canonical.display().to_string();
             let mut args = vec![
-                "--match-subhalo".to_string(),
-                path_str,
+                format!("--match-subhalo={path_str}"),
                 "--pos".to_string(),
                 format!("{},{},{}", sub_pos[0], sub_pos[1], sub_pos[2]),
                 "--max-b-kpc".to_string(),
@@ -4394,7 +4430,7 @@ mod tests {
         let (status, body) = read_json_body(resp).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["simulations"].as_array().unwrap().len(), 4);
-        assert_eq!(body["redshifts"].as_array().unwrap().len(), 14);
+        assert_eq!(body["redshifts"].as_array().unwrap().len(), 15);
         assert_eq!(body["instruments"].as_array().unwrap().len(), 9);
         assert_eq!(body["ions"].as_array().unwrap().len(), 22);
         assert_eq!(body["sightline_configs"].as_array().unwrap().len(), 3);
@@ -5089,6 +5125,8 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
 
         // Non-HDF5 local file rejected
+        let non_hdf5_file = cache_dir.join("not_hdf5.txt");
+        std::fs::write(&non_hdf5_file, "plain text").unwrap();
         let r2 = app
             .clone()
             .oneshot(
@@ -5096,7 +5134,9 @@ with h5py.File({:?}, "w") as f:
                     .method("POST")
                     .uri("/api/tng/spectra/load-local")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(json!({"path": "/etc/passwd"}).to_string()))
+                    .body(Body::from(
+                        json!({"path": non_hdf5_file.to_string_lossy()}).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -6306,6 +6346,62 @@ with h5py.File({:?}, "w") as f:
     }
 
     #[tokio::test]
+    async fn files_listing_reads_integrals_from_abs_integrals_endpoint() {
+        // Mirrors the live layout: integrals are only in `/files/abs_integrals/`.
+        let upstream = Router::new()
+            .route(
+                "/api/TNG50-1/files/abs_spectra/",
+                get(|| async {
+                    Json(json!({"files": [
+                        "https://www.tng-project.org/api/TNG50-1/files/abs_spectra_TNG50-1_z7.0_n1000d2-fullbox_XSHOOTER-NIR-04_MgII.hdf5"
+                    ]}))
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/abs_integrals/",
+                get(|| async {
+                    Json(json!({"files": [
+                        "https://www.tng-project.org/api/TNG50-1/files/integral_TNG50-1_z0.0_n1000d2-fullbox_dm.hdf5"
+                    ]}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+        let (app, cache_dir) = make_test_app(format!("http://{addr}/api"));
+
+        for (include, expected) in [(false, 1), (true, 2)] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!(
+                            "/api/tng/spectra/files?sim=TNG50-1&source=remote&include_integrals={include}"
+                        ))
+                        .header("x-tng-api-key", "test-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (st, body) = read_json_body(resp).await;
+            assert_eq!(st, StatusCode::OK, "body={body}");
+            assert_eq!(body["total_files"], expected, "include_integrals={include}: {body}");
+            let files = body["files"].as_array().unwrap();
+            let z7 = files.iter().find(|f| f["z_tag"] == "7.0").expect("z=7.0 file listed");
+            assert_eq!(z7["snapshot"], 11);
+            assert_eq!(
+                files.iter().any(|f| f["is_integral"] == true && f["ion"] == "dm"),
+                include
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
     async fn fetch_all_four_sims_and_three_configs_zero_404() {
         let make_spec_json = |sim: &str, z: f64, snap: u32| {
             json!({
@@ -6666,6 +6762,89 @@ with h5py.File({:?}, "w") as f:
         assert_eq!(err404.status, StatusCode::NOT_FOUND);
         assert_eq!(hits_404.load(Ordering::SeqCst), 1);
         assert!(err404.message.contains("HTTP 404"));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_salsa_fetch_retries_429_retry_after_and_500_and_surfaces_error_body() {
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let mock_app = axum::Router::new()
+            .route(
+                "/api/TNG50-1/files/retry_429_500.json",
+                axum::routing::get(move || {
+                    let c = Arc::clone(&attempts_clone);
+                    async move {
+                        match c.fetch_add(1, Ordering::SeqCst) {
+                            0 => (
+                                StatusCode::TOO_MANY_REQUESTS,
+                                [(axum::http::header::RETRY_AFTER, "0.02")],
+                                r#"{"detail":"slow down"}"#,
+                            )
+                                .into_response(),
+                            1 => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                r#"{"detail":"worker crashed"}"#,
+                            )
+                                .into_response(),
+                            _ => (StatusCode::OK, r#"{"ok":true}"#).into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/TNG50-1/files/error_detail.json",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        r#"{"detail":"invalid ion filter for SALSA archive"}"#,
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let cfg = TngApiConfig {
+            api_base: format!("http://{addr}/api"),
+            retry_delays_ms: vec![1, 1],
+            request_timeout: Duration::from_secs(5),
+            ..TngApiConfig::default()
+        };
+
+        let t0 = std::time::Instant::now();
+        let body = fetch_tng_json_capped(
+            &cfg,
+            "/api/TNG50-1/files/retry_429_500.json",
+            Some("test-key-123"),
+            1024 * 1024,
+        )
+        .await
+        .ok()
+        .expect("should succeed on 3rd attempt after 429 (Retry-After) and 500");
+        assert_eq!(body, r#"{"ok":true}"#);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+
+        let err400 = fetch_tng_json_capped(
+            &cfg,
+            "/api/TNG50-1/files/error_detail.json",
+            Some("test-key-123"),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("400 should surface upstream detail");
+        assert!(
+            err400.message.contains("invalid ion filter for SALSA archive"),
+            "expected upstream body detail in error message, got: {}",
+            err400.message
+        );
 
         handle.abort();
     }

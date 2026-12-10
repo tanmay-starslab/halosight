@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { queuedJobLabel, resolveRemoteDisplayTarget, validateRemoteResources } from '../remoteQueue';
+import {
+  parseSlurmGpuTypeFromGres,
+  queuedJobLabel,
+  resolveRemoteDisplayTarget,
+  validateRemoteResources,
+} from '../remoteQueue';
 
 describe('queuedJobLabel', () => {
   it('shows the scheduler state while a batch job queues', () => {
@@ -89,16 +94,16 @@ describe('resolveRemoteDisplayTarget', () => {
       resolveRemoteDisplayTarget({
         mode: 'remote',
         state: 'connected',
-        remote_node: 'c042.sol.asu.edu',
+        remote_node: 'c042.hpc.example.edu',
         profile: { ssh_host: 'sol' },
       }),
-      { mode: 'remote', host: 'c042.sol.asu.edu' },
+      { mode: 'remote', host: 'c042.hpc.example.edu' },
     );
     assert.deepEqual(
       resolveRemoteDisplayTarget({
         mode: 'remote',
         state: 'error',
-        remote_node: 'c042.sol.asu.edu',
+        remote_node: 'c042.hpc.example.edu',
       }),
       { mode: 'local', host: null },
     );
@@ -106,5 +111,17 @@ describe('resolveRemoteDisplayTarget', () => {
       mode: 'local',
       host: null,
     });
+  });
+});
+
+describe('parseSlurmGpuTypeFromGres', () => {
+  it('strips topology suffixes and ignores bare numeric GPU counts', () => {
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:2(S:0-1)'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:2'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:a100:4(S:0-1)'), 'a100');
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:H100_SXM:8'), 'h100_sxm');
+    assert.equal(parseSlurmGpuTypeFromGres('tmp:500g,gpu:l40s:2(S:0)'), 'l40s');
+    assert.equal(parseSlurmGpuTypeFromGres('gpu:bad;rm:1'), null);
+    assert.equal(parseSlurmGpuTypeFromGres('(null)'), null);
   });
 });

@@ -2,6 +2,20 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { Window } from 'happy-dom';
+
+const stylesDir = resolve(process.cwd(), 'src/styles');
+const allStyleFiles = readdirSync(stylesDir)
+  .filter((name) => name.endsWith('.css'))
+  .sort();
+const allStylesByName = new Map<string, string>(
+  allStyleFiles.map((name) => [name, readFileSync(resolve(stylesDir, name), 'utf8')]),
+);
+const readStyle = (name: string): string => {
+  const css = allStylesByName.get(name);
+  assert.ok(css !== undefined, `Expected stylesheet src/styles/${name} to exist`);
+  return css;
+};
 
 const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
 const hdf5ModalCss = readFileSync(resolve(process.cwd(), 'src/styles/hdf5-modal.css'), 'utf8');
@@ -63,78 +77,33 @@ const workflowWorkbenchModalCss = readFileSync(resolve(process.cwd(), 'src/style
 const workflowStepperCss = readFileSync(resolve(process.cwd(), 'src/styles/workflow-stepper.css'), 'utf8');
 const lssBaoModalCss = readFileSync(resolve(process.cwd(), 'src/styles/lss-bao-modal.css'), 'utf8');
 const handsFreeCardCss = readFileSync(resolve(process.cwd(), 'src/styles/hands-free-card.css'), 'utf8');
+const tngSalsaBannerCss = readFileSync(resolve(process.cwd(), 'src/styles/tng-salsa-banner.css'), 'utf8');
+const dndOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles/dnd-overlay.css'), 'utf8');
+const localSurveyControlCss = readFileSync(resolve(process.cwd(), 'src/styles/local-survey-control.css'), 'utf8');
+const settingsAccentThemeCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-accent-theme.css'), 'utf8');
+const physicalIntuitionStripCss = readFileSync(resolve(process.cwd(), 'src/styles/physical-intuition-strip.css'), 'utf8');
+const spectraCaliperOverlayCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-caliper-overlay.css'), 'utf8');
+const detectabilityStripCss = readFileSync(resolve(process.cwd(), 'src/styles/detectability-strip.css'), 'utf8');
+const velocityStackXcorrCss = readFileSync(resolve(process.cwd(), 'src/styles/velocity-stack-xcorr.css'), 'utf8');
+const sightlineFinderPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/sightline-finder-popover.css'), 'utf8');
+const obsDetectabilityControlsCss = readFileSync(resolve(process.cwd(), 'src/styles/obs-detectability-controls.css'), 'utf8');
+const unifiedTooltipCss = readFileSync(resolve(process.cwd(), 'src/styles/unified-tooltip.css'), 'utf8');
+const railShortcutsCustomizerCss = readFileSync(resolve(process.cwd(), 'src/styles/rail-shortcuts-customizer.css'), 'utf8');
+const spectraControlsPopoverCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-controls-popover.css'), 'utf8');
+const cgsToastCss = readFileSync(resolve(process.cwd(), 'src/styles/cgs-toast.css'), 'utf8');
+const topHeaderMenuDropdownCss = readFileSync(resolve(process.cwd(), 'src/styles/top-header-menu-dropdown.css'), 'utf8');
+const spectraInspectorBarCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-inspector-bar.css'), 'utf8');
+const paletteCardShellCss = readFileSync(resolve(process.cwd(), 'src/styles/palette-card-shell.css'), 'utf8');
+const explorerModeShellCss = readFileSync(resolve(process.cwd(), 'src/styles/explorer-mode-shell.css'), 'utf8');
+const labModalScrollabilityCss = readFileSync(resolve(process.cwd(), 'src/styles/lab-modal-scrollability.css'), 'utf8');
+const modalBackdropShellCss = readFileSync(resolve(process.cwd(), 'src/styles/modal-backdrop-shell.css'), 'utf8');
+const accentThemesOptionalCss = readFileSync(resolve(process.cwd(), 'src/styles/accent-themes-optional.css'), 'utf8');
+const modalTableScrollMarginsCss = readFileSync(resolve(process.cwd(), 'src/styles/modal-table-scroll-margins.css'), 'utf8');
+const spectraDockPopoverControlsCss = readFileSync(resolve(process.cwd(), 'src/styles/spectra-dock-popover-controls.css'), 'utf8');
+const ionZoomExportGlassCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom-export-glass.css'), 'utf8');
 const allModalCss = [
   studioCss,
-  readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/remote-compute-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/notebook-console-drawer.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/universal-importer-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8'),
-  hdf5ModalCss,
-  ionZoomModalCss,
-  exportModalCss,
-  askChatDrawerCss,
-  labsHubModalCss,
-  readFileSync(resolve(process.cwd(), 'src/styles/observatory-2d-inspector.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/archive-collector-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/voigt-lab-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/bayesian-absorber-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/scaling-explorer-modal.css'), 'utf8'),
-  projectBundleModalCss,
-  commandPaletteCss,
-  perfProfilerModalCss,
-  helpModalCss,
-  dmHaloLabModalCss,
-  starforgeGmcModalCss,
-  mlPhaseSpaceModalCss,
-  exoplanetSpecModalCss,
-  cosmoEvolutionModalCss,
-  xrayBinaryModalCss,
-  grbAfterglowModalCss,
-  blazarNeutrinoModalCss,
-  pdrAstrochemModalCss,
-  habitabilityEbmModalCss,
-  dustPolarizationModalCss,
-  protoDiskModalCss,
-  transientsModalCss,
-  reionizationModalCss,
-  stellarEvoModalCss,
-  chemEvoModalCss,
-  gwSmbhModalCss,
-  cmbSpectraModalCss,
-  galacticDynamicsModalCss,
-  stellarWindModalCss,
-  athenaToolkitModalCss,
-  cigaleToolkitModalCss,
-  arepoSublinkToolkitModalCss,
-  radexToolkitModalCss,
-  enzoGrackleToolkitModalCss,
-  radioObservatoryModalCss,
-  jwstAlmaModalCss,
-  xrismSzModalCss,
-  agnSmbhModalCss,
-  neutronStarModalCss,
-  mockSpsModalCss,
-  camelsSuiteModalCss,
-  prospectorToolkitModalCss,
-  lenstronomyToolkitModalCss,
-  emceeDynestyToolkitModalCss,
-  multiMessengerModalCss,
-  multiSimCompareModalCss,
-  outflowsLabModalCss,
-  mhdTopologyModalCss,
-  substructureLabModalCss,
-  analysisViewCss,
-  perfHudCss,
-  shortcutsModalCss,
-  roiBundlePanelCss,
-  spectrumExplainerModalCss,
-  explorerHudCss,
-  workflowWorkbenchModalCss,
-  workflowStepperCss,
-  lssBaoModalCss,
-  handsFreeCardCss,
+  ...allStyleFiles.filter((name) => name !== 'studio.css').map((name) => readStyle(name)),
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -256,7 +225,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
       assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-drawer\);/);
     }
-    assert.match(extractRuleBody(studioCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
+    assert.match(extractRuleBody(allModalCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
 
     const modalSelectors = [
       '.modal-backdrop',
@@ -292,9 +261,9 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /this\.el\.className\s*=\s*['"][^'"]*\bpalette-backdrop\b[^'"]*['"]/,
       'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
     );
-    assert.match(extractRuleBody(studioCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
-    assert.match(extractRuleBody(studioCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
-    assert.match(extractRuleBody(studioCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
+    assert.match(extractRuleBody(allModalCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
 
   it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode --gold and --emerald tokens', () => {
@@ -395,8 +364,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.ok(msRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .ms-header-icon, got ${msRatio.toFixed(2)}:1`);
   });
 
-  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in studio.css', () => {
-    const modalCard = extractRuleBody(studioCss, '.modal-card');
+  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in modal-backdrop-shell.css', () => {
+    const modalCard = extractRuleBody(modalBackdropShellCss, '.modal-card');
     assert.match(modalCard, /background:\s*var\(--bg-surface-solid\);/);
     assert.match(modalCard, /color:\s*var\(--text-primary\);/);
     assert.match(modalCard, /border:\s*1px solid var\(--border-strong\);/);
@@ -404,7 +373,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(modalCard, /box-shadow:\s*var\(--shadow-modal\);/);
     assert.match(modalCard, /overflow:\s*hidden;/);
 
-    const modalHeader = extractRuleBody(studioCss, '.modal-card > .modal-header');
+    const modalHeader = extractRuleBody(modalBackdropShellCss, '.modal-card > .modal-header');
     assert.match(modalHeader, /background:\s*var\(--bg-chrome\);/);
     assert.match(modalHeader, /padding:\s*12px 16px;/);
     assert.match(modalHeader, /border-bottom:\s*1px solid var\(--border-hairline\);/);
@@ -490,6 +459,88 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ezsRatio >= 4.5,
       `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1 against --accent-primary, got ${ezsRatio.toFixed(2)}:1`,
     );
+
+    // Foreground --accent-primary-text must achieve >= 4.5:1 on all Dark & Light surfaces
+    const calmGraphiteCss = readFileSync(resolve(process.cwd(), 'src/styles/home-calm-graphite.css'), 'utf8');
+    const calmDarkBlock = extractRuleBody(calmGraphiteCss, ":root,\n[data-theme='dark']");
+    const darkAccentText = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary-text'));
+    const lightAccentText = parseHexRgb(getVarValue(lightThemeBlock, '--accent-primary-text'));
+
+    for (const [label, bgHex] of [
+      ['--bg-card', getVarValue(darkThemeBlock, '--bg-card')],
+      ['--bg-surface', getVarValue(darkThemeBlock, '--bg-surface')],
+      ['--bg-rail', getVarValue(darkThemeBlock, '--bg-rail')],
+      ['--calm-surface', getVarValue(calmDarkBlock, '--calm-surface')],
+    ] as const) {
+      const ratio = contrastRatio(darkAccentText, parseHexRgb(bgHex));
+      assert.ok(
+        ratio >= 4.5,
+        `Expected Dark Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    for (const [label, bgHex] of [
+      ['--bg-card', getVarValue(lightThemeBlock, '--bg-card')],
+      ['--bg-surface', getVarValue(lightThemeBlock, '--bg-surface')],
+      ['--bg-rail', getVarValue(lightThemeBlock, '--bg-rail')],
+    ] as const) {
+      const ratio = contrastRatio(lightAccentText, parseHexRgb(bgHex));
+      assert.ok(
+        ratio >= 4.5,
+        `Expected Light Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
+      );
+    }
+
+    // Ensure no foreground color: or outline: uses --accent-primary directly across styles/components
+    const cssSources = [
+      allModalCss,
+      readFileSync(resolve(process.cwd(), 'src/components/LocalDataBrowserModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/HalotoolsToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/LabView.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/PynebToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/ReboundToolkitModal.ts'), 'utf8'),
+      readFileSync(resolve(process.cwd(), 'src/components/YtWorkbenchModal.ts'), 'utf8'),
+    ].join('\n');
+    assert.doesNotMatch(
+      cssSources,
+      /(?:^|[{;\s])color:\s*var\(--accent-primary(?:,|\))/m,
+      'Foreground color: must use --accent-primary-text (not --accent-primary) for Dark Mode WCAG AA >= 4.5:1',
+    );
+    assert.doesNotMatch(
+      cssSources,
+      /outline:\s*[^;]*var\(--accent-primary(?:,|\))/,
+      'Focus outline: must use --accent-primary-text or --focus-ring (not --accent-primary)',
+    );
+
+    // Complete [data-cvd='true'] Okabe-Ito overrides in both Dark and Light modes
+    const darkCvdBlock = extractRuleBody(studioCss, "[data-cvd='true']");
+    const lightCvdBlock = extractRuleBody(studioCss, "[data-theme='light'][data-cvd='true']");
+    for (const [label, block] of [
+      ['dark CVD', darkCvdBlock],
+      ['light CVD', lightCvdBlock],
+    ] as const) {
+      for (const token of [
+        '--gold',
+        '--accent',
+        '--accent-primary',
+        '--accent-primary-text',
+        '--accent-text',
+        '--accent-border',
+        '--accent-soft',
+        '--emerald',
+        '--focus-ring',
+        '--focus-ring-soft',
+      ]) {
+        assert.ok(block.includes(`${token}:`), `Expected ${token} in ${label} block`);
+      }
+      const cvdBtnRatio = contrastRatio(white, parseHexRgb(getVarValue(block, '--accent-primary')));
+      assert.ok(cvdBtnRatio >= 4.5, `Expected ${label} --accent-primary white text >= 4.5:1, got ${cvdBtnRatio.toFixed(2)}:1`);
+    }
+    const darkCvdFgRatio = contrastRatio(
+      parseHexRgb(getVarValue(darkCvdBlock, '--accent-primary-text')),
+      parseHexRgb(getVarValue(darkThemeBlock, '--bg-card')),
+    );
+    assert.ok(darkCvdFgRatio >= 4.5, `Expected dark CVD --accent-primary-text >= 4.5:1 on --bg-card, got ${darkCvdFgRatio.toFixed(2)}:1`);
   });
 
   it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
@@ -634,7 +685,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   it('unifies modal/popover z-indices across studio.css and all component stylesheets on the monotonic scale', () => {
-    assert.match(extractRuleBody(studioCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
+    assert.match(extractRuleBody(modalBackdropShellCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
 
     const ramsesSrc = readFileSync(
       resolve(process.cwd(), 'src/components/RamsesToolkitModal.ts'),
@@ -877,9 +928,9 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Shared eager SpectraPane classes must remain in studio.css
-    assert.ok(studioCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner to remain in studio.css');
-    assert.ok(studioCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap to remain in studio.css');
+    // TNG SALSA banner & popover classes were extracted to tng-salsa-banner.css in Wave-106C
+    assert.ok(tngSalsaBannerCss.includes('.spectra-salsa-banner {'), 'Expected .spectra-salsa-banner in tng-salsa-banner.css');
+    assert.ok(tngSalsaBannerCss.includes('.tng-info-wrap {'), 'Expected .tng-info-wrap in tng-salsa-banner.css');
   });
 
   it('keeps Wave-82B lazy-modal stylesheets modular, imported by their modals, and non-duplicated in studio.css', () => {
@@ -915,20 +966,20 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Global modal scrollability rule must retain :not(.palette-backdrop) in studio.css
+    // Global modal scrollability rule must retain :not(.palette-backdrop) in lab-modal-scrollability.css
     assert.ok(
-      studioCss.includes('.modal-backdrop:not(.palette-backdrop)'),
-      'Expected global .modal-backdrop:not(.palette-backdrop) rule to remain in studio.css',
+      labModalScrollabilityCss.includes('.modal-backdrop:not(.palette-backdrop)'),
+      'Expected global .modal-backdrop:not(.palette-backdrop) rule in lab-modal-scrollability.css',
     );
     // Shared .palette-card shell (used by Hdf5Modal, HelpModal update dialog, and CommandPalette)
-    // must remain in studio.css so modals opened before CommandPalette stay styled
+    // is extracted to palette-card-shell.css and imported directly by all three lazy modals
     assert.ok(
-      studioCss.includes('.palette-card {'),
-      'Expected shared .palette-card shell rule to remain in studio.css',
+      paletteCardShellCss.includes('.palette-card {'),
+      'Expected shared .palette-card shell rule in palette-card-shell.css',
     );
     assert.ok(
-      studioCss.includes('.modal-backdrop.open .palette-card'),
-      'Expected shared .modal-backdrop.open .palette-card animation rule to remain in studio.css',
+      paletteCardShellCss.includes('.modal-backdrop.open .palette-card'),
+      'Expected shared .modal-backdrop.open .palette-card animation rule in palette-card-shell.css',
     );
     assert.ok(
       !commandPaletteCss.includes('.palette-card {'),
@@ -1429,5 +1480,627 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       lssImportIdx !== -1 && camelsImportIdx !== -1 && lssImportIdx < camelsImportIdx,
       'Expected CamelsSuiteModal.ts to import ../styles/lss-bao-modal.css before ../styles/camels-suite-modal.css so CAMELS overrides win the cascade',
     );
+  });
+
+  it('keeps Wave-106C lazy-component stylesheets modular, imported by their components, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/lib/tngSpectraClient.ts', '../styles/tng-salsa-banner.css', tngSalsaBannerCss, '.spectra-salsa-banner'],
+      ['src/components/TngApiTab.ts', '../styles/tng-salsa-banner.css', tngSalsaBannerCss, '.tng-info-wrap'],
+      ['src/lib/dndOverlay.ts', '../styles/dnd-overlay.css', dndOverlayCss, '.cgs-dnd-overlay'],
+      ['src/components/Hdf5Modal.ts', '../styles/local-survey-control.css', localSurveyControlCss, '.local-survey-menu'],
+      ['src/components/SettingsModal.ts', '../styles/settings-accent-theme.css', settingsAccentThemeCss, '.settings-accent-grid'],
+      ['src/components/LabsHubModal.ts', '../styles/physical-intuition-strip.css', physicalIntuitionStripCss, '.physical-intuition-strip'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace('../styles/', '');
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-105D lazy component & SpectraPane sub-tool stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/spectra/sightlineFinderTools.ts', '../../styles/sightline-finder-popover.css', sightlineFinderPopoverCss, '.sf-header'],
+      ['src/components/spectra/detectabilityRenderer.ts', '../../styles/detectability-strip.css', detectabilityStripCss, '.studio-shell .spectra-root [data-emission-sb-strip]'],
+      ['src/components/spectra/velocityStackRenderer.ts', '../../styles/velocity-stack-xcorr.css', velocityStackXcorrCss, '.spectra-xcorr-strip'],
+      ['src/components/spectra/caliperExportTools.ts', '../../styles/spectra-caliper-overlay.css', spectraCaliperOverlayCss, '.spectra-caliper-badge'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Closed sightline-finder popover guard must remain in studio.css so initial render has zero flash
+    assert.ok(
+      studioCss.includes('.sightline-finder-popover:not(.open)'),
+      'Expected .sightline-finder-popover:not(.open) closed-state guard to remain in studio.css',
+    );
+  });
+
+  it('keeps Wave-107G lazy-overlay & control stylesheets modular, dynamically imported by their modules, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const pairs: Array<[string, string, string, string]> = [
+      ['src/components/SpectraPane.ts', '../styles/obs-detectability-controls.css', obsDetectabilityControlsCss, '.spectra-root .obs-controls-strip'],
+      ['src/lib/unifiedTooltip.ts', '../styles/unified-tooltip.css', unifiedTooltipCss, '.cgs-tooltip-card'],
+      ['src/components/ScaleRail.ts', '../styles/rail-shortcuts-customizer.css', railShortcutsCustomizerCss, '.rail-shortcuts-customizer'],
+      ['src/components/SpectraPane.ts', '../styles/spectra-controls-popover.css', spectraControlsPopoverCss, '.spectra-controls-popover'],
+      ['src/main.ts', './styles/cgs-toast.css', cgsToastCss, '.cgs-toast'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of pairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to dynamically import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.replace(/^\.\.?\/styles\//, '');
+      assert.ok(
+        !mainSrc.includes(`import './styles/${stylesheetName}'`),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+  });
+
+  it('keeps Wave-108F lazy overlay, modal-shell, and inspector stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const staticPairs: Array<[string, string, string, string]> = [
+      ['src/components/CommandPalette.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/Hdf5Modal.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/HelpModal.ts', '../styles/palette-card-shell.css', paletteCardShellCss, '.palette-card'],
+      ['src/components/ExplorerHud.ts', '../styles/explorer-mode-shell.css', explorerModeShellCss, "[data-ui-mode='explorer'] .top-header"],
+      ['src/components/AnalysisView.ts', '../styles/lab-modal-scrollability.css', labModalScrollabilityCss, '.modal-backdrop > .sim-modal-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of staticPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    const dynamicPairs: Array<[string, string, string, string]> = [
+      ['src/components/TopHeader.ts', '../styles/top-header-menu-dropdown.css', topHeaderMenuDropdownCss, '.menu-dropdown'],
+      ['src/components/SpectraPane.ts', '../styles/spectra-inspector-bar.css', spectraInspectorBarCss, '.spectra-inspector-bar'],
+      ['src/state/modalManager.ts', '../styles/lab-modal-scrollability.css', labModalScrollabilityCss, '.modal-backdrop > .sim-modal-card'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of dynamicPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to dynamically import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Minimal closed/hidden FOUC guards must remain in studio.css so initial render has zero flash
+    assert.ok(
+      studioCss.includes('.menu-dropdown:not(.open)'),
+      'Expected .menu-dropdown:not(.open) closed-state guard to remain in studio.css',
+    );
+    assert.ok(
+      studioCss.includes('.spectra-inspector-bar[hidden]'),
+      'Expected .spectra-inspector-bar[hidden] hidden-state guard to remain in studio.css',
+    );
+  });
+
+  it('keeps Wave-109F lazy modal-shell, accent-theme, table-scroll, dock-popover, and glass stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
+    const staticPairs: Array<[string, string, string, string]> = [
+      ['src/components/SettingsModal.ts', '../styles/accent-themes-optional.css', accentThemesOptionalCss, "[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true'])"],
+      ['src/components/AnalysisView.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/components/AskChatDrawer.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/components/IonZoomModal.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+      ['src/components/ExportModal.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+      ['src/components/PerfHud.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of staticPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import '${cssImport}';`),
+        `Expected ${componentRel} to import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    const dynamicPairs: Array<[string, string, string, string]> = [
+      ['src/state/modalManager.ts', '../styles/modal-backdrop-shell.css', modalBackdropShellCss, '.modal-backdrop'],
+      ['src/state/modalManager.ts', '../styles/modal-table-scroll-margins.css', modalTableScrollMarginsCss, '.tng-table-wrap'],
+      ['src/state/settingsStore.ts', '../styles/accent-themes-optional.css', accentThemesOptionalCss, "[data-theme='dark'][data-accent-theme='solar']:not([data-cvd='true'])"],
+      ['src/components/SpectraPane.ts', '../styles/spectra-dock-popover-controls.css', spectraDockPopoverControlsCss, '.field-chip'],
+      ['src/components/TopHeader.ts', '../styles/ion-zoom-export-glass.css', ionZoomExportGlassCss, '[data-zoom-copy-latex]'],
+    ];
+
+    for (const [componentRel, cssImport, cssText, sentinelSelector] of dynamicPairs) {
+      const compSrc = readFileSync(resolve(process.cwd(), componentRel), 'utf8');
+      assert.ok(
+        compSrc.includes(`import('${cssImport}')`),
+        `Expected ${componentRel} to dynamically import '${cssImport}'`,
+      );
+      const stylesheetName = cssImport.split('/').pop()!;
+      assert.ok(
+        !mainSrc.includes(stylesheetName),
+        `src/main.ts must not eagerly import lazy stylesheet ${stylesheetName}`,
+      );
+      const opens = (cssText.match(/\{/g) ?? []).length;
+      const closes = (cssText.match(/\}/g) ?? []).length;
+      assert.equal(opens, closes, `Expected balanced braces in ${cssImport}`);
+      assert.ok(
+        cssText.includes(sentinelSelector),
+        `Expected sentinel selector "${sentinelSelector}" in ${cssImport}`,
+      );
+      assert.ok(
+        !studioCss.includes(`${sentinelSelector} {`),
+        `Expected "${sentinelSelector}" to be extracted out of studio.css into ${cssImport}`,
+      );
+    }
+
+    // Eager display:none guard must remain in studio.css so unstyled modal backdrops never flash even if .open is added before modal-backdrop-shell.css finishes loading
+    assert.ok(
+      studioCss.includes('.modal-backdrop,\n.modal-overlay,\n.modal-overlay[hidden] {\n  display: none;\n}'),
+      'Expected eager .modal-backdrop / .modal-overlay display:none guard to remain in studio.css',
+    );
+  });
+});
+
+interface ParsedCssRule {
+  context: string | null;
+  selector: string;
+  props: Map<string, string>;
+}
+
+function parseCssRules(css: string): ParsedCssRule[] {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: ParsedCssRule[] = [];
+  let pos = 0;
+
+  const parseBlock = (endChar: string | null, context: string | null): void => {
+    let buf = '';
+    while (pos < clean.length) {
+      const ch = clean[pos];
+      if (endChar && ch === endChar) {
+        pos += 1;
+        return;
+      }
+      if (ch === '{') {
+        const header = buf.trim();
+        buf = '';
+        pos += 1;
+        if (
+          header.startsWith('@media') ||
+          header.startsWith('@container') ||
+          header.startsWith('@supports')
+        ) {
+          parseBlock('}', header.replace(/\s+/g, ' '));
+        } else if (
+          header.startsWith('@keyframes') ||
+          header.startsWith('@-webkit-keyframes') ||
+          header.startsWith('@font-face')
+        ) {
+          let depth = 1;
+          while (pos < clean.length && depth > 0) {
+            if (clean[pos] === '{') depth += 1;
+            else if (clean[pos] === '}') depth -= 1;
+            pos += 1;
+          }
+        } else {
+          const start = pos;
+          let depth = 1;
+          while (pos < clean.length && depth > 0) {
+            if (clean[pos] === '{') depth += 1;
+            else if (clean[pos] === '}') depth -= 1;
+            pos += 1;
+          }
+          const body = clean.slice(start, pos - 1);
+          const props = new Map<string, string>();
+          for (const decl of body.split(';')) {
+            const colonIdx = decl.indexOf(':');
+            if (colonIdx === -1) continue;
+            const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+            const val = decl.slice(colonIdx + 1).trim();
+            if (prop) props.set(prop, val);
+          }
+          for (const rawSel of header.split(',')) {
+            const selector = rawSel.replace(/\s+/g, ' ').trim();
+            if (selector) {
+              out.push({ context, selector, props });
+            }
+          }
+        }
+      } else if (ch === ';') {
+        buf = '';
+        pos += 1;
+      } else {
+        buf += ch;
+        pos += 1;
+      }
+    }
+  };
+
+  parseBlock(null, null);
+  return out;
+}
+
+function parseMaxConstraint(context: string | null): { kind: string; axis: string; px: number } | null {
+  if (!context) return null;
+  const m = context.match(/^@(media|container)\s*\(\s*max-(width|height)\s*:\s*(\d+)px\s*\)$/);
+  if (!m) return null;
+  return { kind: m[1], axis: m[2], px: Number(m[3]) };
+}
+
+describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, cascade ordering, and auto-discovery', () => {
+  it('auto-discovers every stylesheet in src/styles/*.css including workspace, glass, and font sheets', () => {
+    const required = [
+      'fits-workspace-tactile.css',
+      'floating-windows.css',
+      'fonts.css',
+      'glass-icons.css',
+      'labs-hub-tactile-calm.css',
+      'studio-workspace.css',
+      'tactile-workspaces.css',
+      'workspace-card-pills-stars.css',
+    ];
+    for (const name of required) {
+      assert.ok(allStylesByName.has(name), `Expected auto-discovered stylesheet ${name}`);
+    }
+    assert.ok(allStyleFiles.length >= 105, `Expected >= 105 stylesheets, found ${allStyleFiles.length}`);
+  });
+
+  it('keeps .spectra-caliper-* rules exclusively in spectra-caliper-overlay.css with Wave-86A tokens, 24px targets, and reduced-motion parity', () => {
+    const spectraObsCss = readStyle('spectra-observatory.css');
+    assert.doesNotMatch(
+      spectraObsCss,
+      /\.spectra-caliper-|\.spectra-hover-readout\.caliper-offset/,
+      'spectra-observatory.css must not duplicate .spectra-caliper-* rules',
+    );
+    assert.doesNotMatch(
+      studioCss,
+      /\.spectra-caliper-|\.spectra-hover-readout\.caliper-offset/,
+      'studio.css must not duplicate .spectra-caliper-* rules',
+    );
+    assert.doesNotMatch(
+      spectraCaliperOverlayCss,
+      /rgba\(20,\s*18,\s*13,\s*0\.94\)|rgba\(255,\s*253,\s*247,\s*0\.96\)/,
+      'spectra-caliper-overlay.css must use Wave-86A theme tokens instead of hardcoded caliper backdrops',
+    );
+
+    const badgeBody = extractRuleBody(spectraCaliperOverlayCss, '[data-caliper-readout],\n.spectra-caliper-badge');
+    assert.match(badgeBody, /background:\s*var\(--bg-surface\);/);
+    assert.match(badgeBody, /border:\s*1px solid var\(--border-subtle\);/);
+    assert.match(badgeBody, /color:\s*var\(--accent-text\);/);
+
+    assert.match(
+      spectraCaliperOverlayCss,
+      /\.spectra-caliper-clear,\s*\[data-caliper-latex\],\s*\.spectra-caliper-latex\s*\{[^}]*min-height:\s*24px;[^}]*min-width:\s*24px;/s,
+    );
+    assert.match(
+      spectraCaliperOverlayCss,
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.spectra-caliper-clear,[^}]*\.spectra-caliper-latex/s,
+    );
+  });
+
+  it('preserves CommandPalette z-index and top alignment regardless of stylesheet load order, and keeps modal backdrops visible while modal-backdrop-shell.css is pending (happy-dom)', () => {
+    // 1. Eager fallback when modal-backdrop-shell.css has not resolved or fails
+    {
+      const win = new Window();
+      const styleEl = win.document.createElement('style');
+      styleEl.textContent = studioCss;
+      win.document.head.appendChild(styleEl);
+
+      const closedBackdrop = win.document.createElement('div');
+      closedBackdrop.className = 'modal-backdrop';
+      const openBackdrop = win.document.createElement('div');
+      openBackdrop.className = 'modal-backdrop open';
+      const openOverlay = win.document.createElement('div');
+      openOverlay.className = 'modal-overlay open';
+      const hiddenOverlay = win.document.createElement('div');
+      hiddenOverlay.className = 'modal-overlay open';
+      hiddenOverlay.setAttribute('hidden', '');
+      win.document.body.append(closedBackdrop, openBackdrop, openOverlay, hiddenOverlay);
+
+      assert.equal(win.getComputedStyle(closedBackdrop).display, 'none');
+      assert.equal(win.getComputedStyle(openBackdrop).display, 'flex');
+      assert.equal(win.getComputedStyle(openBackdrop).position, 'fixed');
+      assert.equal(win.getComputedStyle(openOverlay).display, 'flex');
+      assert.equal(win.getComputedStyle(hiddenOverlay).display, 'none');
+      void win.close();
+    }
+
+    // 2. CommandPalette loaded BEFORE modal-backdrop-shell.css and lab-modal-scrollability.css
+    for (const order of [
+      [studioCss, commandPaletteCss, modalBackdropShellCss, labModalScrollabilityCss],
+      [studioCss, modalBackdropShellCss, labModalScrollabilityCss, commandPaletteCss],
+    ]) {
+      const win = new Window();
+      for (const css of order) {
+        const s = win.document.createElement('style');
+        s.textContent = css;
+        win.document.head.appendChild(s);
+      }
+      const paletteEl = win.document.createElement('div');
+      paletteEl.className = 'modal-backdrop palette-backdrop open';
+      win.document.body.appendChild(paletteEl);
+
+      const cs = win.getComputedStyle(paletteEl);
+      assert.equal(cs.display, 'flex');
+      assert.equal(cs.zIndex, '1600', 'CommandPalette must retain --z-palette (1600) in any CSS chunk order');
+      assert.equal(cs.alignItems, 'flex-start', 'CommandPalette must retain align-items: flex-start');
+      assert.ok(parseFloat(cs.paddingTop) > 20, `Expected 9vh padding-top (>20px), got ${cs.paddingTop}`);
+      void win.close();
+    }
+
+    // 3. LabsHub custom scrim is preserved regardless of load order vs modal-backdrop-shell.css
+    for (const order of [
+      [studioCss, labsHubModalCss, modalBackdropShellCss],
+      [studioCss, modalBackdropShellCss, labsHubModalCss],
+    ]) {
+      const win = new Window();
+      for (const css of order) {
+        const s = win.document.createElement('style');
+        s.textContent = css;
+        win.document.head.appendChild(s);
+      }
+      const hubEl = win.document.createElement('div');
+      hubEl.className = 'modal-backdrop labs-hub-backdrop open';
+      win.document.body.appendChild(hubEl);
+      const cs = win.getComputedStyle(hubEl);
+      assert.equal(cs.backdropFilter, 'blur(6px)');
+      void win.close();
+    }
+  });
+
+  it('has zero @media/@container cascade inversions across all 105 stylesheets', () => {
+    const violations: string[] = [];
+
+    for (const [fname, css] of allStylesByName.entries()) {
+      const rules = parseCssRules(css);
+      const seenMax = new Map<string, Array<{ px: number; kind: string; axis: string; ctx: string }>>();
+
+      for (const rule of rules) {
+        const maxInfo = parseMaxConstraint(rule.context);
+        if (rule.context === null) {
+          for (const [prop, val] of rule.props.entries()) {
+            if (val.includes('!important')) continue;
+            const prev = seenMax.get(`${rule.selector}::${prop}`);
+            if (prev && prev.length > 0) {
+              violations.push(
+                `${fname}: ${prev[0].ctx} ${rule.selector} { ${prop} } overridden by later base rule`,
+              );
+            }
+          }
+        } else if (maxInfo) {
+          for (const [prop] of rule.props.entries()) {
+            const key = `${rule.selector}::${prop}`;
+            const list = seenMax.get(key) ?? [];
+            for (const prev of list) {
+              if (prev.kind === maxInfo.kind && prev.axis === maxInfo.axis && prev.px < maxInfo.px) {
+                violations.push(
+                  `${fname}: ${prev.ctx} ${rule.selector} { ${prop} } overridden by larger ${rule.context}`,
+                );
+              }
+            }
+            list.push({ ...maxInfo, ctx: rule.context });
+            seenMax.set(key, list);
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(violations, [], `Cascade inversions detected:\n${violations.join('\n')}`);
+  });
+
+  it('removes orphaned selectors, fixes stale command-palette.css comment, and prevents unintended cross-file rule duplicates', () => {
+    const orphanSelectors = [
+      '.spectra-view-toggle',
+      '.spectra-context-row',
+      '.spectra-context-left .sightline-scrubber',
+      '.rail-shortcut-primary',
+      '.rail-suite-scroll-btn',
+      '.ion-zoom-body',
+    ];
+    for (const [fname, css] of allStylesByName.entries()) {
+      for (const sel of orphanSelectors) {
+        assert.ok(!css.includes(sel), `Expected orphaned selector "${sel}" to be removed from ${fname}`);
+      }
+    }
+
+    assert.ok(
+      commandPaletteCss.includes('palette-card-shell.css'),
+      'command-palette.css header comment must reference palette-card-shell.css',
+    );
+    assert.ok(
+      !commandPaletteCss.includes('.modal-backdrop.open .palette-card remain in studio.css'),
+      'command-palette.css header comment must not claim .palette-card remains in studio.css',
+    );
+
+    // Cross-file identical (context, selector, property) duplicate check
+    const allowedSharedPairs = new Set([
+      'analysis-view.css|modal-table-scroll-margins.css',
+      'archive-collector-modal.css|lab-modal-scrollability.css',
+      'dm-halo-lab-modal.css|modal-table-scroll-margins.css',
+      'floating-windows.css|glass-icons.css',
+      'floating-windows.css|home-calm-graphite.css',
+      'floating-windows.css|studio.css',
+      'floating-windows.css|tactile-workspaces.css',
+      'galactic-dynamics-modal.css|modal-table-scroll-margins.css',
+      'glass-icons.css|home-calm-graphite.css',
+      'glass-icons.css|studio.css',
+      'glass-icons.css|tactile-workspaces.css',
+      'hdf5-modal.css|modal-table-scroll-margins.css',
+      'home-calm-graphite.css|studio.css',
+      'home-calm-graphite.css|tactile-workspaces.css',
+      'ion-zoom-export-glass.css|ion-zoom-modal.css',
+      'ion-zoom-export-glass.css|top-header-menu-dropdown.css',
+      'ion-zoom-modal.css|lab-modal-scrollability.css',
+      'jwst-alma-modal.css|modal-table-scroll-margins.css',
+      'lab-modal-scrollability.css|modal-backdrop-shell.css',
+      'labs-hub-modal.css|labs-hub-tactile-calm.css',
+      'ml-phase-space-modal.css|modal-table-scroll-margins.css',
+      'modal-backdrop-shell.css|studio.css',
+      'modal-table-scroll-margins.css|stellar-wind-modal.css',
+      'modal-table-scroll-margins.css|studio.css',
+      'modal-table-scroll-margins.css|substructure-lab-modal.css',
+      'modal-table-scroll-margins.css|universal-importer-modal.css',
+      'spectra-observatory.css|studio.css',
+      'studio.css|tactile-workspaces.css',
+    ]);
+
+    const propOwners = new Map<string, Set<string>>();
+    for (const [fname, css] of allStylesByName.entries()) {
+      for (const rule of parseCssRules(css)) {
+        for (const prop of rule.props.keys()) {
+          const key = `${rule.context ?? 'BASE'}::${rule.selector}::${prop}`;
+          const files = propOwners.get(key) ?? new Set<string>();
+          files.add(fname);
+          propOwners.set(key, files);
+        }
+      }
+    }
+
+    const dupViolations: string[] = [];
+    for (const [key, files] of propOwners.entries()) {
+      if (files.size <= 1) continue;
+      const sorted = Array.from(files).sort();
+      for (let i = 0; i < sorted.length; i += 1) {
+        for (let j = i + 1; j < sorted.length; j += 1) {
+          const pair = `${sorted[i]}|${sorted[j]}`;
+          if (!allowedSharedPairs.has(pair)) {
+            dupViolations.push(`${key} duplicated across ${sorted[i]} and ${sorted[j]}`);
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(dupViolations, [], `Unintended cross-file CSS duplicates:\n${dupViolations.join('\n')}`);
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) Light Mode contrast on status/error/hover tokens across modal and drawer stylesheets', () => {
+    const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
+    const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
+    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
+    const surface2 = blendRgbaOver([233, 233, 226, 0.94], canvas);
+
+    const checks: Array<{ file: string; selector: string }> = [
+      { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-status-pill.is-err" },
+      { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-del-btn:hover" },
+      { file: 'enzo-grackle-toolkit-modal.css', selector: "[data-theme='light'] .enzo-icon" },
+      { file: 'help-modal.css', selector: "[data-theme='light'] .help-cache-feedback.is-error" },
+      { file: 'notebook-console-drawer.css', selector: "[data-theme='light'] .nb-btn-danger:hover:not(:disabled)" },
+      { file: 'radex-toolkit-modal.css', selector: "[data-theme='light'] .radex-status-line.is-warning" },
+      { file: 'voigt-lab-modal.css', selector: "[data-theme='light'] .vl-del-btn:hover" },
+    ];
+
+    for (const { file, selector } of checks) {
+      const rule = extractRuleBody(readStyle(file), selector);
+      const colorMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
+      assert.ok(colorMatch, `Expected explicit hex color in ${file} for ${selector}`);
+      const fg = parseHexRgb(colorMatch[1]);
+      const ratioSolid = contrastRatio(fg, lightSolid);
+      const ratioSurf2 = contrastRatio(fg, surface2);
+      assert.ok(
+        ratioSolid >= 4.5 && ratioSurf2 >= 4.5,
+        `Expected >= 4.5:1 Light Mode contrast for ${file} ${selector} (${colorMatch[1]}), got solid=${ratioSolid.toFixed(2)}:1, surface2=${ratioSurf2.toFixed(2)}:1`,
+      );
+    }
   });
 });

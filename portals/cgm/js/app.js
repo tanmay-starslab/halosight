@@ -10,7 +10,8 @@ import {createSpectra} from "./spectra.js";
 import {createGallery, kindOf, nShow, sightLabel, sightTip, copyText} from "./gallery.js";
 import {createInstrument} from "./instrument.js";
 import * as FITM from "./fit.js";
-import {initTips, ION_TIPS} from "./tips.js";
+import {installUnifiedTooltip} from "./unifiedTooltip.js";
+import {ION_TIPS} from "./ionTips.js";
 import {initFeatures} from "./features.js";   /* ux4 features: share, keys, random, undo, solo, CSV, loading */
 import {initLiquidTabs, initLiquidSeg, initLiquidButtons} from "./liquidtabs.js";   /* CSS-only liquid drop (tabs, segmented rows) and glossy top-bar buttons */
 import {initLiquidBg} from "./liquidbg.js";   /* liquid metal shader background (3D tab; Spectra only with SPECTRA_BG) */
@@ -540,6 +541,7 @@ const normUrl = s => String(s || "").trim().replace(/\/+$/, "");
 function candidates() { const out = [];
   const q = new URLSearchParams(location.search).get("api"); if (q) out.push(...q.split(","));
   const ls = store.get("tngsight.api"); if (ls) out.push(...ls.split(","));
+  if (/^https?:$/.test(location.protocol) && location.pathname.indexOf("/portals/") === 0) out.push(location.origin);
   const loopPage = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) || location.protocol === "file:";
   out.push(...(CFG.backends || []).filter(u => loopPage || !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(u)));
   return [...new Set(out.map(normUrl).filter(u => /^https?:\/\/[^\s/]+/.test(u)))]; }
@@ -1417,7 +1419,7 @@ $("#prev").addEventListener("click", () => step(-1)); $("#next").addEventListene
    then H I), else the first selected line. The hint row is dismissible (remembered); the first-visit card is a .pop
    opened once, only while no other popover, the drawer or the chat is open, so it never covers another popover. */
 const storyEntry = (() => {
-  const BASE = "learn/how-a-spectrum-is-made/", IONS = ["OVI", "HI"], SEEN = "tngsight.story.seen", HINT = "tngsight.story.hint";
+  const BASE = location.pathname.indexOf("/portals/") === 0 ? "../learn/how-a-spectrum-is-made/" : "learn/how-a-spectrum-is-made/", IONS = ["OVI", "HI"], SEEN = "tngsight.story.seen", HINT = "tngsight.story.hint";
   const fromStory = /(?:^|[#&])from=story(?:&|$)/.test(location.hash);
   const galaxy = () => { const h = new URLSearchParams(location.hash.replace(/^#/, "")), q = new URLSearchParams(location.search);
     const m = String(h.get("g") || q.get("g") || (CFG.galaxy || {}).subhalo_id || "").match(/(\d+)$/); return m ? +m[1] : null; };
@@ -1428,7 +1430,10 @@ const storyEntry = (() => {
     if (Number.isFinite(R)) p.push(`R=${Math.round(R)}`); if (Number.isFinite(sn)) p.push(`sn=${Math.round(sn)}`);
     p.push("from=explorer"); return p.join("&");
   }
-  const href = () => BASE + "#" + hash();
+  const href = () => {
+    const tok = (new URLSearchParams(location.search).get("token") || (typeof window !== "undefined" && window.__CGS_PORTAL_TOKEN__) || "").trim();
+    return BASE + (tok ? `?token=${encodeURIComponent(tok)}` : "") + "#" + hash();
+  };
   const reqBase = ($("#req-link")?.getAttribute("href") || "../").split("#")[0];
   function reqHref() {
     const ion = S.ions[0] || "OVI", band = ion && ION[ion] ? ION[ion].band : "uv";
@@ -1581,7 +1586,7 @@ const FEAT = initFeatures({get S() { return S; }, ION, note, save, writeHash, op
 window.tngApp._debug.features = FEAT;
 
 /* ---------------- start ---------------- */
-initTips();
+installUnifiedTooltip();
 (async function init() {
   if (new URLSearchParams(location.search).has("debug")) document.body.classList.add("debug");   // shows the 3D LOD line (B_fix F8)
   const H = parseHash(location.hash, reg, S); const hashId = H.id; Object.assign(S, H, {id: null, tab: "spectra"});

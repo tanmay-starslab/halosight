@@ -160,12 +160,22 @@ impl PackKey {
                 MAX_KEY_PART_BYTES
             )));
         }
+        if self.object_id.contains('\0') {
+            return Err(PackfileError::InvalidKey(
+                "object_id must not contain NUL bytes".to_string(),
+            ));
+        }
         if self.field.is_empty() || self.field.len() > MAX_KEY_PART_BYTES {
             return Err(PackfileError::InvalidKey(format!(
                 "field length {} out of bounds (1..={})",
                 self.field.len(),
                 MAX_KEY_PART_BYTES
             )));
+        }
+        if self.field.contains('\0') {
+            return Err(PackfileError::InvalidKey(
+                "field must not contain NUL bytes".to_string(),
+            ));
         }
         Ok(())
     }
@@ -298,8 +308,8 @@ pub enum PackfileError {
 
 // ── Pure-Rust IEEE 802.3 CRC32 (const lookup table, zero extra dependencies) ──
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_crc32_slice8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -312,20 +322,44 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static CRC32_TABLE: [u32; 256] = build_crc32_table();
+static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_slice8_tables();
 
-/// Incrementally update an IEEE 802.3 CRC32 checksum (pass `0` as initial `crc`).
+/// Incrementally update an IEEE 802.3 CRC32 checksum (pass `0` as initial `crc`)
+/// using a compile-time Slice-by-8 lookup table.
 pub fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
     let mut state = !crc;
-    for &byte in data {
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ state;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        state = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &byte in remainder {
         let idx = ((state ^ (byte as u32)) & 0xFF) as usize;
-        state = (state >> 8) ^ CRC32_TABLE[idx];
+        state = (state >> 8) ^ CRC32_TABLES[0][idx];
     }
     !state
 }
@@ -345,6 +379,12 @@ fn checked_voxel_count(dims: [u32; 3]) -> Result<u64, PackfileError> {
 }
 
 fn expected_raw_len_for_typed(dtype: PackDtype, dims: [u32; 3]) -> Result<Option<u64>, PackfileError> {
+    if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
+        return Err(PackfileError::DimensionMismatch(format!(
+            "dtype {:?} requires non-zero dims, got {:?}",
+            dtype, dims
+        )));
+    }
     if dtype == PackDtype::Bytes {
         return Ok(None);
     }
@@ -404,7 +444,11 @@ fn decode_header(buf: &[u8; PACKFILE_HEADER_SIZE as usize]) -> Result<PackfileHe
 }
 
 fn serialize_toc(entries: &[PackTocEntry]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(entries.len().saturating_mul(64));
+    let exact_len: usize = entries
+        .iter()
+        .map(|e| 48usize + e.key.object_id.len() + e.key.field.len())
+        .sum();
+    let mut out = Vec::with_capacity(exact_len);
     for entry in entries {
         let obj_bytes = entry.key.object_id.as_bytes();
         let fld_bytes = entry.key.field.as_bytes();
@@ -517,6 +561,7 @@ fn parse_and_validate_toc(
             level,
             field,
         };
+        key.validate()?;
 
         // Enforce strict ascending sort order (guarantees O(log N) binary search and uniqueness).
         if let Some(prev) = entries.last() {
@@ -804,6 +849,52 @@ impl<W: Write + Seek> PackfileWriter<W> {
         )
     }
 
+    /// Write a little-endian `u16` 3D volume with arbitrary `dims`.
+    pub fn write_u16_volume(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        dims: [u32; 3],
+        voxels: &[u16],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        let mut raw = Vec::with_capacity(voxels.len().saturating_mul(2));
+        for &v in voxels {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_typed_entry(
+            PackKey::new(object_id, level, field),
+            PackDtype::U16Le,
+            dims,
+            &raw,
+            codec,
+        )
+    }
+
+    /// Write a little-endian `f64` 3D volume with arbitrary `dims`.
+    pub fn write_f64_volume(
+        &mut self,
+        object_id: impl Into<String>,
+        level: u16,
+        field: impl Into<String>,
+        dims: [u32; 3],
+        voxels: &[f64],
+        codec: CompressionCodec,
+    ) -> Result<PackTocEntry, PackfileError> {
+        let mut raw = Vec::with_capacity(voxels.len().saturating_mul(8));
+        for &v in voxels {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.write_typed_entry(
+            PackKey::new(object_id, level, field),
+            PackDtype::F64Le,
+            dims,
+            &raw,
+            codec,
+        )
+    }
+
     /// Write a little-endian `f32` 3D volume with arbitrary `dims`.
     pub fn write_f32_volume(
         &mut self,
@@ -828,17 +919,41 @@ impl<W: Write + Seek> PackfileWriter<W> {
                 )));
             }
         }
-        let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
-        for &v in voxels {
-            raw.extend_from_slice(&v.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no padding and any initialized slice can be viewed as its raw LE bytes.
+            let raw: &[u8] = if voxels.is_empty() {
+                &[]
+            } else {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        voxels.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(voxels),
+                    )
+                }
+            };
+            self.write_typed_entry(
+                PackKey::new(object_id, level, field),
+                PackDtype::F32Le,
+                dims,
+                raw,
+                codec,
+            )
         }
-        self.write_typed_entry(
-            PackKey::new(object_id, level, field),
-            PackDtype::F32Le,
-            dims,
-            &raw,
-            codec,
-        )
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = Vec::with_capacity(voxels.len().saturating_mul(4));
+            for &v in voxels {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            self.write_typed_entry(
+                PackKey::new(object_id, level, field),
+                PackDtype::F32Le,
+                dims,
+                &raw,
+                codec,
+            )
+        }
     }
 
     /// Write a `64^3` coarse offline preview pack (`u8` quantized voxels).
@@ -1243,6 +1358,16 @@ impl<R: Read + Seek> PackfileReader<R> {
                         actual: decoded.len() as u64,
                     });
                 }
+                let consumed_compressed = bounded.into_inner().total_in();
+                if consumed_compressed != entry.compressed_len {
+                    return Err(PackfileError::CorruptToc(format!(
+                        "zlib payload for ({}, {}, {}) has {} trailing bytes after stream end",
+                        entry.key.object_id,
+                        entry.key.level,
+                        entry.key.field,
+                        entry.compressed_len.saturating_sub(consumed_compressed)
+                    )));
+                }
                 decoded
             }
         };
@@ -1286,6 +1411,76 @@ impl<R: Read + Seek> PackfileReader<R> {
         Ok((entry.dims, raw))
     }
 
+    /// Read and CRC32-verify a little-endian `u16` 3D volume, returning `(dims, voxels)`.
+    pub fn read_u16_volume(
+        &mut self,
+        object_id: &str,
+        level: u16,
+        field: &str,
+    ) -> Result<([u32; 3], Vec<u16>), PackfileError> {
+        let entry = self
+            .lookup(object_id, level, field)
+            .cloned()
+            .ok_or_else(|| PackfileError::NotFound {
+                object_id: object_id.to_owned(),
+                level,
+                field: field.to_owned(),
+            })?;
+        if entry.dtype != PackDtype::U16Le {
+            return Err(PackfileError::DtypeMismatch {
+                expected: PackDtype::U16Le,
+                found: entry.dtype,
+            });
+        }
+        let raw = self.read_entry_bytes(&entry)?;
+        if !raw.len().is_multiple_of(2) {
+            return Err(PackfileError::DimensionMismatch(format!(
+                "u16 payload byte length {} is not divisible by 2",
+                raw.len()
+            )));
+        }
+        let mut voxels = Vec::with_capacity(raw.len() / 2);
+        for chunk in raw.as_chunks::<2>().0 {
+            voxels.push(u16::from_le_bytes(*chunk));
+        }
+        Ok((entry.dims, voxels))
+    }
+
+    /// Read and CRC32-verify a little-endian `f64` 3D volume, returning `(dims, voxels)`.
+    pub fn read_f64_volume(
+        &mut self,
+        object_id: &str,
+        level: u16,
+        field: &str,
+    ) -> Result<([u32; 3], Vec<f64>), PackfileError> {
+        let entry = self
+            .lookup(object_id, level, field)
+            .cloned()
+            .ok_or_else(|| PackfileError::NotFound {
+                object_id: object_id.to_owned(),
+                level,
+                field: field.to_owned(),
+            })?;
+        if entry.dtype != PackDtype::F64Le {
+            return Err(PackfileError::DtypeMismatch {
+                expected: PackDtype::F64Le,
+                found: entry.dtype,
+            });
+        }
+        let raw = self.read_entry_bytes(&entry)?;
+        if !raw.len().is_multiple_of(8) {
+            return Err(PackfileError::DimensionMismatch(format!(
+                "f64 payload byte length {} is not divisible by 8",
+                raw.len()
+            )));
+        }
+        let mut voxels = Vec::with_capacity(raw.len() / 8);
+        for chunk in raw.as_chunks::<8>().0 {
+            voxels.push(f64::from_le_bytes(*chunk));
+        }
+        Ok((entry.dims, voxels))
+    }
+
     /// Read and CRC32-verify a little-endian `f32` 3D volume, returning `(dims, voxels)`.
     pub fn read_f32_volume(
         &mut self,
@@ -1314,10 +1509,32 @@ impl<R: Read + Seek> PackfileReader<R> {
                 raw.len()
             )));
         }
-        let mut voxels = Vec::with_capacity(raw.len() / 4);
-        for chunk in raw.as_chunks::<4>().0 {
-            voxels.push(f32::from_le_bytes(*chunk));
-        }
+        let count = raw.len() / 4;
+        #[cfg(target_endian = "little")]
+        let voxels = {
+            let mut out = Vec::<f32>::with_capacity(count);
+            if count > 0 {
+                // SAFETY: `out` has capacity for `count` `f32` values, `raw.len() == count * 4`,
+                // and any 4-byte pattern is a valid `f32` representation on LE targets.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        raw.as_ptr(),
+                        out.as_mut_ptr().cast::<u8>(),
+                        raw.len(),
+                    );
+                    out.set_len(count);
+                }
+            }
+            out
+        };
+        #[cfg(not(target_endian = "little"))]
+        let voxels = {
+            let mut out = Vec::with_capacity(count);
+            for chunk in raw.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(*chunk));
+            }
+            out
+        };
         Ok((entry.dims, voxels))
     }
 
@@ -1796,5 +2013,399 @@ mod tests {
         let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
         let decoded = reader.read_bytes("halo_stream", 0, "density").unwrap();
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn wave111d_packfile_golden_parity() {
+        // 1. Slice-by-8 CRC32 bit-exact parity against bitwise IEEE 802.3 reference
+        let ref_crc32 = |data: &[u8]| -> u32 {
+            let mut crc = !0u32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            !crc
+        };
+
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+        for len in 0..=64usize {
+            let buf: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+            assert_eq!(crc32_ieee(&buf), ref_crc32(&buf), "CRC32 mismatch at len={len}");
+        }
+        let big: Vec<u8> = (0..4099usize).map(|i| ((i * 131 + 7) & 0xFF) as u8).collect();
+        let expected_big = ref_crc32(&big);
+        assert_eq!(crc32_ieee(&big), expected_big);
+        // Incremental split update parity
+        let split = crc32_ieee_update(crc32_ieee_update(0, &big[..137]), &big[137..]);
+        assert_eq!(split, expected_big);
+
+        // 2. Zero-copy write_f32_volume + bulk read_f32_volume + exact TOC round-trip parity
+        let dims = [8u32, 8, 8];
+        let voxels: Vec<f32> = (0..512)
+            .map(|i| ((i as f32) * 0.125).sin() * 1e3 - 250.0)
+            .collect();
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = PackfileWriter::new(&mut cursor).unwrap();
+        writer
+            .write_f32_volume("mw_halo", 2, "temperature_k", dims, &voxels, CompressionCodec::None)
+            .unwrap();
+        writer
+            .write_f32_volume("mw_halo", 3, "density_nh", dims, &voxels, CompressionCodec::Zlib)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let bytes = cursor.into_inner();
+        let mut reader = PackfileReader::from_reader(Cursor::new(bytes)).unwrap();
+        let report = reader.verify_all().unwrap();
+        assert_eq!(report.entry_count, 2);
+        let (d1, out1) = reader.read_f32_volume("mw_halo", 2, "temperature_k").unwrap();
+        let (d2, out2) = reader.read_f32_volume("mw_halo", 3, "density_nh").unwrap();
+        assert_eq!(d1, dims);
+        assert_eq!(d2, dims);
+        for ((orig, a), b) in voxels.iter().zip(out1.iter()).zip(out2.iter()) {
+            assert_eq!(orig.to_bits(), a.to_bits());
+            assert_eq!(orig.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn r8_packfile_rejects_zero_dims_and_nul_keys() {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = PackfileWriter::new(&mut cursor).unwrap();
+
+        // Zero-dimension typed volumes must be rejected.
+        let err_dims = writer
+            .write_u8_volume("halo-0000", 0, "density", [0, 4, 4], &[], CompressionCodec::None)
+            .unwrap_err();
+        assert!(
+            matches!(err_dims, PackfileError::DimensionMismatch(_)),
+            "expected DimensionMismatch for dims=[0, 4, 4], got {err_dims:?}"
+        );
+
+        // NUL bytes in object_id or field must be rejected.
+        let err_obj = writer
+            .write_u8_volume(
+                "halo\0bad",
+                0,
+                "density",
+                [2, 2, 2],
+                &[1u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_obj, PackfileError::InvalidKey(_)),
+            "expected InvalidKey for NUL in object_id, got {err_obj:?}"
+        );
+
+        let err_field = writer
+            .write_u8_volume(
+                "halo-0000",
+                0,
+                "dens\0ity",
+                [2, 2, 2],
+                &[1u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_field, PackfileError::InvalidKey(_)),
+            "expected InvalidKey for NUL in field, got {err_field:?}"
+        );
+    }
+
+    #[test]
+    fn r14_u16_and_f64_volume_roundtrip_and_trailing_zlib_bytes_rejected() {
+        let dims = [3u32, 2, 4];
+        let u16_voxels: Vec<u16> = (0..24u16).map(|i| i * 1024 + 7).collect();
+        let f64_voxels: Vec<f64> = (0..24).map(|i| (i as f64) * 0.3125 - 4.5).collect();
+
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer
+            .write_u16_volume("TNG50-1/099", 0, "u16_none", dims, &u16_voxels, CompressionCodec::None)
+            .unwrap();
+        writer
+            .write_u16_volume("TNG50-1/099", 1, "u16_zlib", dims, &u16_voxels, CompressionCodec::Zlib)
+            .unwrap();
+        writer
+            .write_f64_volume("TNG50-1/099", 0, "f64_none", dims, &f64_voxels, CompressionCodec::None)
+            .unwrap();
+        writer
+            .write_f64_volume("TNG50-1/099", 1, "f64_zlib", dims, &f64_voxels, CompressionCodec::Zlib)
+            .unwrap();
+        let (cursor, _) = writer.finish().unwrap();
+
+        let mut reader = PackfileReader::from_reader(Cursor::new(cursor.into_inner())).unwrap();
+        assert_eq!(
+            reader.read_u16_volume("TNG50-1/099", 0, "u16_none").unwrap(),
+            (dims, u16_voxels.clone())
+        );
+        assert_eq!(
+            reader.read_u16_volume("TNG50-1/099", 1, "u16_zlib").unwrap(),
+            (dims, u16_voxels)
+        );
+        let (d_f64_none, out_f64_none) = reader
+            .read_f64_volume("TNG50-1/099", 0, "f64_none")
+            .unwrap();
+        let (d_f64_zlib, out_f64_zlib) = reader
+            .read_f64_volume("TNG50-1/099", 1, "f64_zlib")
+            .unwrap();
+        assert_eq!(d_f64_none, dims);
+        assert_eq!(d_f64_zlib, dims);
+        for ((orig, a), b) in f64_voxels
+            .iter()
+            .zip(out_f64_none.iter())
+            .zip(out_f64_zlib.iter())
+        {
+            assert_eq!(orig.to_bits(), a.to_bits());
+            assert_eq!(orig.to_bits(), b.to_bits());
+        }
+
+        // Trailing bytes after a valid zlib stream inside `compressed_len` must be rejected.
+        let raw = vec![42u8; 64];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw).unwrap();
+        let mut comp_with_junk = encoder.finish().unwrap();
+        comp_with_junk.extend_from_slice(b"JUNK");
+
+        let entry = PackTocEntry {
+            key: PackKey::new("trailing-obj", 0, "density"),
+            codec: CompressionCodec::Zlib,
+            dtype: PackDtype::U8,
+            dims: [4, 4, 4],
+            offset: PACKFILE_HEADER_SIZE,
+            compressed_len: comp_with_junk.len() as u64,
+            raw_len: raw.len() as u64,
+            crc32: crc32_ieee(&raw),
+        };
+        let toc = serialize_toc(&[entry]);
+        let toc_offset = PACKFILE_HEADER_SIZE + comp_with_junk.len() as u64;
+        let header = PackfileHeader {
+            version: PACKFILE_VERSION,
+            flags: 0,
+            entry_count: 1,
+            toc_offset,
+            toc_len: toc.len() as u64,
+            toc_crc32: crc32_ieee(&toc),
+        };
+        let mut bad_pack = Vec::new();
+        bad_pack.extend_from_slice(&encode_header(&header));
+        bad_pack.extend_from_slice(&comp_with_junk);
+        bad_pack.extend_from_slice(&toc);
+
+        let mut bad_reader = PackfileReader::from_reader(Cursor::new(bad_pack)).unwrap();
+        let err = bad_reader.read_bytes("trailing-obj", 0, "density").unwrap_err();
+        assert!(
+            matches!(err, PackfileError::CorruptToc(ref msg) if msg.contains("trailing bytes")),
+            "expected trailing bytes error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn r14_python_rust_cgspack1_cross_language_roundtrip() {
+        let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scripts_dir = repo_root.join("scripts");
+
+        // Check python3 + numpy availability (always installed in CI `rust` job).
+        let probe = std::process::Command::new(&python)
+            .args(["-c", "import numpy"])
+            .output();
+        if !matches!(probe, Ok(ref out) if out.status.success()) {
+            eprintln!("skipping Python<->Rust CGSPACK1 parity test (needs {python} with numpy)");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-packfile-py-rust-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let py_pack = dir.join("from_python.cgspack");
+        let rust_pack = dir.join("from_rust.cgspack");
+
+        // 1. Build a CGSPACK1 archive in Python (with sim/snap key, u8 + RGBA bytes), read in Rust.
+        let py_build = r#"
+import sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import build_offline_preview_pack as pack
+
+u8_cube = pack.generate_synthetic_halo_cube(dim=16, channels=1, seed=11)
+rgba_cube = pack.generate_synthetic_halo_cube(dim=16, channels=4, seed=22)
+items = [
+    pack.VolumeItem(object_id="TNG50-1/099", cube=u8_cube, level=0, field="density"),
+    pack.VolumeItem(object_id="FIRE-2/m12f", cube=rgba_cube, level=0, field="rgba"),
+]
+pack.build_pack(items, sys.argv[2], target_dim=16, codec="zlib")
+"#;
+        let out = std::process::Command::new(&python)
+            .args(["-c", py_build])
+            .arg(&scripts_dir)
+            .arg(&py_pack)
+            .output()
+            .expect("run python build_pack");
+        assert!(
+            out.status.success(),
+            "Python build_pack failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let mut reader = PackfileReader::open(&py_pack).expect("Rust PackfileReader must open Python pack");
+        let report = reader.verify_all().expect("Rust verify_all must pass on Python pack");
+        assert_eq!(report.entry_count, 2);
+        let (dims_u8, rust_u8) = reader.read_u8_volume("TNG50-1/099", 0, "density").unwrap();
+        assert_eq!(dims_u8, [16, 16, 16]);
+        assert_eq!(rust_u8.len(), 16 * 16 * 16);
+        let rgba_entry = reader.lookup("FIRE-2/m12f", 0, "rgba").unwrap().clone();
+        assert_eq!(rgba_entry.dtype, PackDtype::Bytes);
+        assert_eq!(rgba_entry.dims, [16, 16, 16]);
+        let rust_rgba = reader.read_entry_bytes(&rgba_entry).unwrap();
+        assert_eq!(rust_rgba.len(), 16 * 16 * 16 * 4);
+
+        // 2. Build a CGSPACK1 archive in Rust (sim/snap keys, u8, bytes, u16, f64), verify in Python.
+        {
+            let mut w = PackfileWriter::create(&rust_pack).unwrap();
+            let u8_voxels: Vec<u8> = (0..27).map(|i| (i * 9) as u8).collect();
+            let u16_voxels: Vec<u16> = (0..12).map(|i| (i * 2048) as u16).collect();
+            let f64_voxels: Vec<f64> = (0..12).map(|i| (i as f64) * 0.25 - 1.5).collect();
+            w.write_u8_volume("TNG50-1/099", 0, "density", [3, 3, 3], &u8_voxels, CompressionCodec::Zlib)
+                .unwrap();
+            w.write_u16_volume("TNG50-1/099", 1, "temp_u16", [3, 2, 2], &u16_voxels, CompressionCodec::Zlib)
+                .unwrap();
+            w.write_f64_volume("TNG50-1/099", 2, "pot_f64", [2, 3, 2], &f64_voxels, CompressionCodec::None)
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        let py_verify = r#"
+import sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import build_offline_preview_pack as pack
+
+rep = pack.verify_pack(sys.argv[2], lookup_iterations=10)
+assert rep.valid is True
+assert rep.entry_count == 3
+with pack.PackReader(sys.argv[2]) as r:
+    cube = r.read_cube("TNG50-1/099/L0/density")
+    assert cube.shape == (3, 3, 3)
+    assert int(cube.reshape(-1)[5]) == 45
+    u16_arr = np.frombuffer(r.read_bytes("TNG50-1/099/L1/temp_u16"), dtype="<u2")
+    assert list(u16_arr[:4]) == [0, 2048, 4096, 6144]
+    f64_arr = np.frombuffer(r.read_bytes("TNG50-1/099/L2/pot_f64"), dtype="<f8")
+    assert np.allclose(f64_arr[:4], [-1.5, -1.25, -1.0, -0.75])
+"#;
+        let out2 = std::process::Command::new(&python)
+            .args(["-c", py_verify])
+            .arg(&scripts_dir)
+            .arg(&rust_pack)
+            .output()
+            .expect("run python verify_pack");
+        assert!(
+            out2.status.success(),
+            "Python verify_pack failed on Rust pack: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r24_parse_toc_rejects_nul_keys_and_bytes_zero_dims_on_read() {
+        fn build_raw_pack(entry: PackTocEntry, payload: &[u8]) -> Vec<u8> {
+            let toc = serialize_toc(&[entry]);
+            let toc_offset = PACKFILE_HEADER_SIZE + payload.len() as u64;
+            let header = PackfileHeader {
+                version: PACKFILE_VERSION,
+                flags: 0,
+                entry_count: 1,
+                toc_offset,
+                toc_len: toc.len() as u64,
+                toc_crc32: crc32_ieee(&toc),
+            };
+            let mut out = Vec::new();
+            out.extend_from_slice(&encode_header(&header));
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&toc);
+            out
+        }
+
+        // 1. NUL byte in object_id rejected on read
+        let nul_obj_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("bad\0obj", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::U8,
+                dims: [1, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 1,
+                raw_len: 1,
+                crc32: crc32_ieee(&[7]),
+            },
+            &[7],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(nul_obj_pack))
+            .err()
+            .expect("expected InvalidKey for NUL object_id on read");
+        assert!(matches!(err, PackfileError::InvalidKey(_)), "got {err:?}");
+
+        // 2. NUL byte in field rejected on read
+        let nul_fld_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("halo-0", 0, "dens\0ity"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::U8,
+                dims: [1, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 1,
+                raw_len: 1,
+                crc32: crc32_ieee(&[7]),
+            },
+            &[7],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(nul_fld_pack))
+            .err()
+            .expect("expected InvalidKey for NUL field on read");
+        assert!(matches!(err, PackfileError::InvalidKey(_)), "got {err:?}");
+
+        // 3. Zero dims on PackDtype::Bytes rejected on read and write
+        let zero_bytes_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("halo-0", 0, "rgba"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [0, 2, 2],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 4,
+                raw_len: 4,
+                crc32: crc32_ieee(&[1, 2, 3, 4]),
+            },
+            &[1, 2, 3, 4],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(zero_bytes_pack))
+            .err()
+            .expect("expected DimensionMismatch for Bytes zero dims on read");
+        assert!(matches!(err, PackfileError::DimensionMismatch(_)), "got {err:?}");
+
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::new())).unwrap();
+        let write_err = writer
+            .write_typed_entry(
+                PackKey::new("halo-0", 0, "rgba"),
+                PackDtype::Bytes,
+                [2, 0, 2],
+                &[1, 2, 3, 4],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(matches!(write_err, PackfileError::DimensionMismatch(_)), "got {write_err:?}");
     }
 }

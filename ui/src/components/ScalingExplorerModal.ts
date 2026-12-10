@@ -42,7 +42,9 @@ import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import { setElementCursor } from '../lib/cursorState';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   ObsOverlayPicker,
   drawObsEnvelopeBand,
@@ -51,7 +53,7 @@ import {
   renderScorecardIntoElement,
 } from './ObsOverlayPicker';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'sz' | 'redshift' | 'rays';
 export type ScalingScaleFilter = 'ALL' | ScaleId;
 export type ScalingExplorerMode = 'atlas' | 'supplementary';
@@ -604,6 +606,7 @@ export class ScalingExplorerModal {
   private suppPresetsEl!: HTMLElement;
   private suppModeCountEl!: HTMLElement;
   private suppEmptyEl!: HTMLElement;
+  private suppLoadingEl!: HTMLElement;
   private dossierDrawerEl!: HTMLElement;
   private dossierHeadTitleEl!: HTMLElement;
   private dossierHeadSubEl!: HTMLElement;
@@ -643,6 +646,7 @@ export class ScalingExplorerModal {
 
   // Supplementary Catalog Explorer state
   private suppOverview: CatalogColumnsOverview | null = getCachedCatalogOverview();
+  private suppOverviewLoading = false;
   private suppQuery: CatalogScatterQueryResponse | null = null;
   private suppPlottedPoints: SuppPlottedPoint[] = [];
   private suppHoveredPoint: SuppPlottedPoint | null = null;
@@ -752,8 +756,9 @@ export class ScalingExplorerModal {
           type="button"
           class="se-pill${p.id === this.presetId ? ' active' : ''}"
           data-se-preset="${p.id}"
+          data-cursor="pointer"
           aria-pressed="${p.id === this.presetId}"
-          title="${escapeHtml(p.title)}"
+          data-tooltip="${escapeHtml(p.title)}"
         >${escapeHtml(p.shortLabel)}</button>
       `,
     ).join('');
@@ -764,6 +769,7 @@ export class ScalingExplorerModal {
           type="button"
           class="se-scale-pill${sc === this.scaleFilter ? ' active' : ''}"
           data-se-scale="${sc}"
+          data-cursor="pointer"
           aria-pressed="${sc === this.scaleFilter}"
         >${sc === 'ALL' ? 'All' : sc}</button>
       `,
@@ -787,10 +793,10 @@ export class ScalingExplorerModal {
           </div>
           <div class="se-header-right">
             <div class="se-mode-switch" role="tablist" aria-label="Catalog data source">
-              <button type="button" class="se-mode-btn active" role="tab" aria-selected="true" data-se-mode="atlas">
+              <button type="button" class="se-mode-btn active" role="tab" tabindex="0" aria-selected="true" data-se-mode="atlas" data-cursor="pointer">
                 <span>901-Object Atlas</span>
               </button>
-              <button type="button" class="se-mode-btn" role="tab" aria-selected="false" data-se-mode="supplementary">
+              <button type="button" class="se-mode-btn" role="tab" tabindex="-1" aria-selected="false" data-se-mode="supplementary" data-cursor="pointer">
                 <span>Supplementary Catalogs</span>
                 <span class="se-mode-count mono" data-slot="se-supp-count" hidden>0</span>
               </button>
@@ -799,14 +805,16 @@ export class ScalingExplorerModal {
               type="button"
               class="se-mini-btn"
               data-se-open-history
-              title="Open Cosmic History &amp; Merger Tree Explorer"
+              data-cursor="pointer"
+              data-tooltip="Open Cosmic History &amp; Merger Tree Explorer"
             >${iconSvg('history-tree', 12)} <span>History</span></button>
             <button
               type="button"
               class="icon-btn"
               data-se-close
+              data-cursor="pointer"
               aria-label="Close Catalog Scaling Explorer"
-              title="Close (Esc)"
+              data-tooltip="Close (Esc)"
             >${iconSvg('close', 14)}</button>
           </div>
         </div>
@@ -827,41 +835,42 @@ export class ScalingExplorerModal {
           <div class="se-supp-axes-row">
             <div class="se-axis-group">
               <span class="se-axis-tag">X</span>
-              <select class="se-axis-select" data-slot="se-supp-x" aria-label="Supplementary catalog X-axis column"></select>
-              <button type="button" class="se-log-pill mono" data-se-log="x" aria-pressed="false" title="Toggle log10 X axis">log</button>
+              <select class="se-axis-select" data-slot="se-supp-x" data-cursor="pointer" aria-label="Supplementary catalog X-axis column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="x" data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle log10 X axis">log</button>
             </div>
             <div class="se-axis-group">
               <span class="se-axis-tag">Y</span>
-              <select class="se-axis-select" data-slot="se-supp-y" aria-label="Supplementary catalog Y-axis column"></select>
-              <button type="button" class="se-log-pill mono" data-se-log="y" aria-pressed="false" title="Toggle log10 Y axis">log</button>
+              <select class="se-axis-select" data-slot="se-supp-y" data-cursor="pointer" aria-label="Supplementary catalog Y-axis column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="y" data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle log10 Y axis">log</button>
             </div>
             <div class="se-axis-group">
               <span class="se-axis-tag">Color</span>
-              <select class="se-axis-select" data-slot="se-supp-color" aria-label="Supplementary catalog color-by column"></select>
-              <button type="button" class="se-log-pill mono" data-se-log="color" aria-pressed="false" title="Toggle log10 Color scale">log</button>
+              <select class="se-axis-select" data-slot="se-supp-color" data-cursor="pointer" aria-label="Supplementary catalog color-by column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="color" data-cursor="pointer" aria-pressed="false" data-tooltip="Toggle log10 Color scale">log</button>
             </div>
           </div>
           <div class="se-supp-subrow">
             <div class="se-supp-presets" data-slot="se-supp-presets" role="group" aria-label="TNG supplementary quick pairs"></div>
             <div class="se-supp-tools">
-              <button type="button" class="se-supp-preset-btn active" data-se-median-toggle aria-pressed="true" title="Toggle binned median and 16th-84th percentile scatter band">Median Curve</button>
-              <button type="button" class="se-supp-preset-btn" data-se-manage-catalogs title="Attach local HDF5/CSV catalogs or load Demo TNG50 bundle">Manage Catalogs</button>
+              <button type="button" class="se-supp-preset-btn active" data-se-median-toggle data-cursor="pointer" aria-pressed="true" data-tooltip="Toggle binned median and 16th-84th percentile scatter band">Median Curve</button>
+              <button type="button" class="se-supp-preset-btn" data-se-manage-catalogs data-cursor="pointer" data-tooltip="Attach local HDF5/CSV catalogs or load Demo TNG50 bundle">Manage Catalogs</button>
             </div>
           </div>
         </div>
 
         <div class="se-workspace-row">
           <div class="se-plot-wrap" data-slot="se-plot-wrap">
-            <canvas class="se-canvas" data-slot="se-canvas"></canvas>
+            <canvas role="img" class="se-canvas" data-slot="se-canvas" data-cursor="crosshair" aria-label="Scaling Explorer se plot"></canvas>
             <div class="se-hover-card" data-slot="se-hover-card" hidden></div>
+            <div class="se-supp-empty" data-slot="se-supp-loading" hidden></div>
             <div class="se-supp-empty" data-slot="se-supp-empty" hidden>
               <div class="se-supp-empty-title">No Supplementary Catalogs Attached Yet</div>
               <div class="se-supp-empty-sub">
                 Attach any IllustrisTNG supplementary HDF5 catalog (stellar_circs, hih2_galaxy, stellar_assembly, sfr_catalog, disperse, fof_subhalo_tab_*), CAESAR/SIMBA, FIRE-2, or EAGLE table, or load the built-in 500-subhalo TNG50-1 Snap 99 bundle in one click.
               </div>
               <div class="se-supp-empty-actions">
-                <button type="button" class="primary-btn" style="height:32px;padding:0 14px;" data-se-supp-load-demo>Load Demo TNG50 Supplementary Bundle</button>
-                <button type="button" class="mini-pill-btn" style="height:32px;padding:0 12px;" data-se-manage-catalogs>Open Catalog Loader</button>
+                <button type="button" class="primary-btn" style="height:32px;padding:0 14px;" data-se-supp-load-demo data-cursor="pointer">Load Demo TNG50 Supplementary Bundle</button>
+                <button type="button" class="mini-pill-btn" style="height:32px;padding:0 12px;" data-se-manage-catalogs data-cursor="pointer">Open Catalog Loader</button>
               </div>
             </div>
           </div>
@@ -872,7 +881,7 @@ export class ScalingExplorerModal {
                 <div class="se-dossier-title mono" data-slot="se-dossier-title">SubfindID</div>
                 <div class="se-dossier-sub" data-slot="se-dossier-sub">Joined Supplementary Dossier</div>
               </div>
-              <button type="button" class="icon-btn" data-se-dossier-close aria-label="Close dossier">${iconSvg('close', 13)}</button>
+              <button type="button" class="icon-btn" data-se-dossier-close data-cursor="pointer" aria-label="Close dossier">${iconSvg('close', 13)}</button>
             </div>
             <div class="se-dossier-body" data-slot="se-dossier-body"></div>
           </aside>
@@ -881,9 +890,9 @@ export class ScalingExplorerModal {
         <div class="se-action-bar">
           <div class="se-action-left">
             <div class="cgs-subset-seg" data-slot="se-brush-tools" role="group" aria-label="Catalog scatter brush tool">
-              <button type="button" class="cgs-subset-seg-btn active" data-se-brush-tool="pointer" aria-pressed="true" title="Pointer click/inspect mode">Pointer</button>
-              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="box" aria-pressed="false" title="Box brush catalog galaxies">Box</button>
-              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="lasso" aria-pressed="false" title="Freehand lasso catalog galaxies">Lasso</button>
+              <button type="button" class="cgs-subset-seg-btn active" data-se-brush-tool="pointer" data-cursor="pointer" aria-pressed="true" data-tooltip="Pointer click/inspect mode">Pointer</button>
+              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="box" data-cursor="pointer" aria-pressed="false" data-tooltip="Box brush catalog galaxies">Box</button>
+              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="lasso" data-cursor="pointer" aria-pressed="false" data-tooltip="Freehand lasso catalog galaxies">Lasso</button>
             </div>
             <span class="cgs-subset-chip mono" data-slot="se-linked-subset" hidden></span>
             <span class="se-active-readout mono" data-slot="se-action-summary"></span>
@@ -891,7 +900,8 @@ export class ScalingExplorerModal {
               type="button"
               class="se-mini-btn"
               data-se-pin-ref
-              title="Pin the active object as Comparison Reference (or Shift+Click any dot)"
+              data-cursor="pointer"
+              data-tooltip="Pin the active object as Comparison Reference (or Shift+Click any dot)"
             >${iconSvg('pin', 12)}<span>Pin as Ref</span></button>
             <span class="se-ref-chip" data-slot="se-ref-chip" hidden></span>
           </div>
@@ -904,13 +914,13 @@ export class ScalingExplorerModal {
         <div class="se-footer">
           <span class="se-footer-hint" data-slot="se-footer-hint">Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref</span>
           <div class="se-footer-exports">
-            <button type="button" class="se-export-btn" data-se-export-csv title="Download filtered sample table as CSV">
+            <button type="button" class="se-export-btn" data-se-export-csv data-cursor="pointer" data-tooltip="Download filtered sample table as CSV">
               ${iconSvg('download', 12)}<span>Export CSV</span>
             </button>
-            <button type="button" class="se-export-btn" data-se-copy-latex title="Copy ApJ deluxetable summary to clipboard">
+            <button type="button" class="se-export-btn" data-se-copy-latex data-cursor="pointer" data-tooltip="Copy ApJ deluxetable summary to clipboard">
               ${iconSvg('file', 12)}<span>Copy ApJ LaTeX</span>
             </button>
-            <button type="button" class="se-export-btn se-export-btn-primary" data-se-export-png title="Download high-DPI scatter plot PNG">
+            <button type="button" class="se-export-btn se-export-btn-primary" data-se-export-png data-cursor="pointer" data-tooltip="Download high-DPI scatter plot PNG">
               ${iconSvg('download', 12)}<span>PNG</span>
             </button>
           </div>
@@ -929,6 +939,7 @@ export class ScalingExplorerModal {
     this.suppPresetsEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-presets"]')!;
     this.suppModeCountEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-count"]')!;
     this.suppEmptyEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-empty"]')!;
+    this.suppLoadingEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-loading"]')!;
     this.dossierDrawerEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-drawer"]')!;
     this.dossierHeadTitleEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-title"]')!;
     this.dossierHeadSubEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-sub"]')!;
@@ -1189,7 +1200,7 @@ export class ScalingExplorerModal {
         if (this.suppHoveredPoint) {
           this.suppHoveredPoint = null;
           this.hideHoverCard();
-          this.canvasEl.style.cursor = 'crosshair';
+          setElementCursor(this.canvasEl, 'crosshair');
           this.drawPlot(true);
         }
         return;
@@ -1197,7 +1208,7 @@ export class ScalingExplorerModal {
       if (this.hoveredPoint) {
         this.hoveredPoint = null;
         this.hideHoverCard();
-        this.canvasEl.style.cursor = 'crosshair';
+        setElementCursor(this.canvasEl, 'crosshair');
         this.drawPlot(true);
       }
     });
@@ -1375,11 +1386,7 @@ export class ScalingExplorerModal {
 
   private syncModeUi(): void {
     const isSupp = this.mode === 'supplementary';
-    this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
-      const active = btn.dataset.seMode === this.mode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]')), (btn) => btn.dataset.seMode === this.mode);
     this.atlasControlsRowEl.hidden = isSupp;
     this.suiteBarEl.hidden = isSupp;
     this.suppControlsEl.hidden = !isSupp;
@@ -1388,7 +1395,20 @@ export class ScalingExplorerModal {
       this.clearRefChipEl.hidden = true;
     }
     const hasCatalogs = (this.suppOverview?.loaded_count ?? 0) > 0;
-    this.suppEmptyEl.hidden = !isSupp || hasCatalogs;
+    const showSuppLoading = isSupp && this.suppOverviewLoading && !hasCatalogs;
+    if (this.suppLoadingEl) {
+      this.suppLoadingEl.hidden = !showSuppLoading;
+      if (showSuppLoading && !this.suppLoadingEl.innerHTML) {
+        this.suppLoadingEl.innerHTML = `<div style="width:100%;max-width:440px;text-align:left;">${renderSkeletonCardStack({
+          label: 'Loading supplementary catalogs',
+          cards: [
+            { titleWidth: 50, lineWidths: [82, 64] },
+            { titleWidth: 42, lineWidths: [74, 56], compact: true },
+          ],
+        })}</div>`;
+      }
+    }
+    this.suppEmptyEl.hidden = !isSupp || hasCatalogs || showSuppLoading;
     this.dossierDrawerEl.hidden = !isSupp || !this.suppDossier;
     this.footerHintEl.textContent = isSupp
       ? 'Click any point to inspect Subhalo Supplementary Dossier | Hover for joined values'
@@ -1397,10 +1417,17 @@ export class ScalingExplorerModal {
   }
 
   private async syncSuppOverviewFromServer(): Promise<void> {
+    const isCold = !this.suppOverview;
+    if (isCold) {
+      this.suppOverviewLoading = true;
+      this.syncModeUi();
+    }
     try {
       const overview = await fetchCatalogColumns();
+      this.suppOverviewLoading = false;
       this.applySuppOverview(overview);
     } catch {
+      this.suppOverviewLoading = false;
       if (this.suppOverview) {
         this.applySuppOverview(this.suppOverview);
       } else {
@@ -1528,7 +1555,7 @@ export class ScalingExplorerModal {
     this.suppPresetsEl.innerHTML = available
       .map((p) => {
         const active = this.suppXCol === p.xCol && this.suppYCol === p.yCol;
-        return `<button type="button" class="se-supp-preset-btn${active ? ' active' : ''}" data-se-supp-preset="${p.id}">${escapeHtml(p.label)}</button>`;
+        return `<button type="button" class="se-supp-preset-btn${active ? ' active' : ''}" data-se-supp-preset="${p.id}" data-cursor="pointer">${escapeHtml(p.label)}</button>`;
       })
       .join('');
   }
@@ -1660,8 +1687,14 @@ export class ScalingExplorerModal {
     this.suppSelectedId = subhaloId;
     this.dossierDrawerEl.hidden = false;
     this.dossierHeadTitleEl.textContent = `SubfindID ${subhaloId}`;
-    this.dossierHeadSubEl.textContent = 'Loading joined supplementary dossier…';
-    this.dossierBodyEl.innerHTML = '';
+    this.dossierHeadSubEl.textContent = 'Joining supplementary tables';
+    this.dossierBodyEl.innerHTML = renderSkeletonCardStack({
+      label: `Loading supplementary dossier for SubfindID ${subhaloId}`,
+      cards: [
+        { titleWidth: 52, lineWidths: [84, 68, 76], compact: true },
+        { titleWidth: 44, lineWidths: [78, 62], compact: true },
+      ],
+    });
     this.syncSuppActionBar();
     this.drawPlot();
 
@@ -1698,7 +1731,8 @@ export class ScalingExplorerModal {
           type="button"
           class="se-dossier-load3d"
           data-se-dossier-load3d="${escapeHtml(atlasMatch.id)}"
-          title="Load ${escapeHtml(atlasMatch.name)} (${escapeHtml(atlasMatch.suite)}) in the 3D Viewport & Spectra Engine"
+          data-cursor="pointer"
+          data-tooltip="Load ${escapeHtml(atlasMatch.name)} (${escapeHtml(atlasMatch.suite)}) in the 3D Viewport & Spectra Engine"
         >
           ${iconSvg('hex', 13)}
           <span>Load Subhalo in 3D (${escapeHtml(atlasMatch.suite)})</span>
@@ -1712,12 +1746,13 @@ export class ScalingExplorerModal {
         const rowsHtml = g.fields
           .map((f) => {
             const valText =
-              f.value !== null && Number.isFinite(f.value)
+              f.str_value ??
+              (f.value !== null && Number.isFinite(f.value)
                 ? formatAxisNumber(f.value)
-                : f.str_value ?? 'N/A';
+                : 'N/A');
             const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
             return `
-              <div class="se-dossier-row" title="${escapeHtml(f.description || f.key)}">
+              <div class="se-dossier-row" data-tooltip="${escapeHtml(f.description || f.key)}">
                 <span class="se-dossier-k">${escapeHtml(f.label)}</span>
                 <span class="se-dossier-v mono">${escapeHtml(valText)}${unitHtml}</span>
               </div>
@@ -1784,7 +1819,7 @@ export class ScalingExplorerModal {
     const parts: string[] = [];
     if (hasFilter) {
       parts.push(
-        `<button type="button" class="se-suite-chip se-suite-reset" data-se-suite-reset title="Show all simulation suites">All Suites</button>`,
+        `<button type="button" class="se-suite-chip se-suite-reset" data-se-suite-reset data-tooltip="Show all simulation suites">All Suites</button>`,
       );
     }
 
@@ -1801,7 +1836,7 @@ export class ScalingExplorerModal {
           class="se-suite-chip${selected ? ' active' : ' dimmed'}${isolated ? ' isolated' : ''}"
           data-se-suite="${escapeHtml(grp)}"
           aria-pressed="${isolated}"
-          title="Click to ${isolated ? 'remove' : hasFilter ? 'toggle' : 'isolate'} ${escapeHtml(grp)} (${n} objects)"
+          data-tooltip="Click to ${isolated ? 'remove' : hasFilter ? 'toggle' : 'isolate'} ${escapeHtml(grp)} (${n} objects)"
         >
           <span class="se-swatch${shapeClass}" style="--swatch-color:${color}" aria-hidden="true"></span>
           <span class="se-suite-name">${escapeHtml(grp)}</span>
@@ -1909,7 +1944,7 @@ export class ScalingExplorerModal {
       this.clearRefChipEl.innerHTML = `
         <span class="se-ref-dot" aria-hidden="true"></span>
         <span class="mono">Ref: ${escapeHtml(shortLbl)}</span>
-        <button type="button" class="se-ref-clear" data-se-clear-ref title="Clear pinned comparison reference" aria-label="Clear pinned reference">${iconSvg('close', 10)}</button>
+        <button type="button" class="se-ref-clear" data-se-clear-ref data-tooltip="Clear pinned comparison reference" aria-label="Clear pinned reference">${iconSvg('close', 10)}</button>
       `;
     } else {
       this.clearRefChipEl.hidden = true;
@@ -2895,7 +2930,7 @@ export class ScalingExplorerModal {
         return;
       }
       this.suppHoveredPoint = hit;
-      this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
+      setElementCursor(this.canvasEl, hit ? 'pointer' : 'crosshair');
       this.syncSuppActionBar();
       this.drawPlot(true);
       if (hit) {
@@ -2912,7 +2947,7 @@ export class ScalingExplorerModal {
     }
 
     this.hoveredPoint = hit;
-    this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
+    setElementCursor(this.canvasEl, hit ? 'pointer' : 'crosshair');
     this.syncQuickActionBar();
     this.drawPlot(true);
 
@@ -3327,7 +3362,7 @@ export class ScalingExplorerModal {
       this.linkedSubsetEl.innerHTML = `
         <span class="cgs-subset-chip-swatch" style="background:${catBrush.color};"></span>
         <span class="cgs-subset-chip-name">${escapeHtml(catBrush.label)}</span>
-        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear catalog brush" title="Clear brush">×</button>
+        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear catalog brush" data-tooltip="Clear brush">×</button>
       `;
       return;
     }
@@ -3343,7 +3378,7 @@ export class ScalingExplorerModal {
         <span class="cgs-subset-chip-swatch" style="background:${sub.color};"></span>
         <span class="cgs-subset-chip-name">Linked: ${escapeHtml(sub.name)}</span>
         ${kpi ? `<span class="cgs-subset-chip-kpi mono">${kpi}</span>` : ''}
-        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear linked phase subset" title="Clear linked phase subset">×</button>
+        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear linked phase subset" data-tooltip="Clear linked phase subset">×</button>
       `;
       return;
     }

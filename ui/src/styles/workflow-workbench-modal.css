@@ -6,9 +6,6 @@
 
 .wf-backdrop {
   z-index: var(--z-modal);
-  padding: 28px 18px;
-  align-items: center;
-  justify-content: center;
 }
 
 .wf-card {
@@ -406,6 +403,14 @@
   border: 1px solid var(--border-hairline);
   overflow-x: auto;
   scrollbar-width: thin;
+}
+
+.wf-flow-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
 }
 
 .wf-step-node {

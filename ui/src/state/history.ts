@@ -30,7 +30,7 @@ function isSameLocation(
 }
 
 /**
- * Bounded browser-style navigation history stack for Cosmic Gas Studio.
+ * Bounded browser-style navigation history stack for HaloSight.
  * Tracks scale, halo/object, and optional sightline index with forward-branch
  * truncation, consecutive deduplication, and re-entrant suppression during
  * back/forward restores.

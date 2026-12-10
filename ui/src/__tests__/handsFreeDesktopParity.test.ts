@@ -225,6 +225,20 @@ describe('Wave 88A Desktop Hands-Free Head & Hand Tracking Parity', () => {
       assert.match(unifiedHtml, /cgs-handsfree-recenter/);
       assert.match(unifiedHtml, /cgs-handsfree-stop/);
       assert.match(unifiedHtml, /cgs:headctl-state/);
+      assert.match(unifiedHtml, /cgs:headctl-action/);
+      assert.match(unifiedHtml, /cgs-step-sightline/);
+      assert.equal(
+        /postMessage\([^;]*,\s*["']\*["']\s*\)/.test(unifiedHtml),
+        false,
+        'unified3d/index.html must not use wildcard "*" postMessage targetOrigin',
+      );
+
+      const localHtml = readRepoFile('portals/local3d/index.html');
+      assert.match(localHtml, /disposeHandsFree/);
+      assert.match(localHtml, /\/vendor\/mediapipe\//);
+
+      const hfCacheJs = readRepoFile('portals/shared/js/cgs-hf-cache.js');
+      assert.match(hfCacheJs, /\/vendor\/mediapipe\//);
     });
   });
 

@@ -3,14 +3,13 @@
    ============================================================================ */
 
 .sps-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .sps-card {
   width: min(1380px, calc(100vw - 24px));
-  height: min(860px, calc(100vh - 24px));
-  max-height: calc(100vh - 24px);
+  height: min(860px, calc(var(--vh, 100vh) - 24px));
+  max-height: calc(var(--vh, 100vh) - 24px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -443,6 +442,13 @@
 
 .sps-table td strong {
   color: var(--text-primary);
+}
+
+/* Posterior row not constrained by the data (shows the prior). */
+.sps-row-prior td,
+.sps-row-prior td strong {
+  color: var(--text-muted);
+  font-style: italic;
 }
 
 .sps-row-highlight td {

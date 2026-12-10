@@ -7,6 +7,7 @@
 use crate::{derived_cache::sha256_hex, ENGINE_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 /// Current `.cgsproj.json` schema version.
 pub const PROJECT_BUNDLE_SCHEMA_VERSION: &str = "1.0";
@@ -61,11 +62,13 @@ pub const VALID_LAYERS: &[&str] = &[
 /// Active dataset specification within a `.cgsproj.json` project bundle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectDatasetSpec {
-    #[serde(default = "default_dataset_id")]
+    // No serde fallbacks here: a missing dataset must reach the validator's error path
+    // instead of silently becoming the TNG50 demo halo.
+    #[serde(default)]
     pub id: String,
-    #[serde(default = "default_sim_code")]
+    #[serde(default)]
     pub simulation_code: String,
-    #[serde(default = "default_halo_id")]
+    #[serde(default)]
     pub halo_id: String,
     #[serde(default)]
     pub redshift: f64,
@@ -202,7 +205,7 @@ pub struct ProjectActiveLabSpec {
 /// Versioned `.cgsproj.json` Studio Project Bundle (Schema v1.0).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CgsProjectBundle {
-    #[serde(default = "default_schema_version")]
+    #[serde(default)]
     pub schema_version: String,
     #[serde(default = "default_app_version")]
     pub app_version: String,
@@ -218,7 +221,7 @@ pub struct CgsProjectBundle {
     pub ui_mode: String,
     #[serde(default = "default_theme")]
     pub theme: String,
-    #[serde(default)]
+    #[serde(default = "empty_dataset_spec")]
     pub dataset: ProjectDatasetSpec,
     #[serde(default)]
     pub viewport: ProjectViewportSpec,
@@ -232,6 +235,15 @@ pub struct CgsProjectBundle {
     pub fingerprint: String,
 }
 
+fn empty_dataset_spec() -> ProjectDatasetSpec {
+    ProjectDatasetSpec {
+        id: String::new(),
+        simulation_code: String::new(),
+        halo_id: String::new(),
+        redshift: 0.0,
+    }
+}
+
 fn default_schema_version() -> String {
     PROJECT_BUNDLE_SCHEMA_VERSION.to_string()
 }
@@ -241,7 +253,7 @@ fn default_app_version() -> String {
 }
 
 fn default_title() -> String {
-    "Untitled Cosmic Gas Studio Project".to_string()
+    "Untitled HaloSight Project".to_string()
 }
 
 fn default_created_utc() -> String {
@@ -331,6 +343,9 @@ pub struct ProjectTemplateEntry {
     pub bundle: CgsProjectBundle,
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// Deterministic 64-bit FNV-1a hex digest (`16` lowercase hex characters).
 pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -340,21 +355,69 @@ pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("{hash:016x}")
+    let mut out = [0u8; 16];
+    for (i, byte) in hash.to_be_bytes().into_iter().enumerate() {
+        out[2 * i] = HEX_LOWER[(byte >> 4) as usize];
+        out[2 * i + 1] = HEX_LOWER[(byte & 0x0F) as usize];
+    }
+    String::from_utf8(out.to_vec()).expect("16 lowercase ASCII hex bytes")
 }
 
+#[inline]
 fn push_len_prefixed(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
-fn canonical_float_str(v: f64) -> String {
+#[inline]
+fn push_len_prefixed_ascii_lower(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    buf.reserve(4 + bytes.len());
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    for &b in bytes {
+        buf.push(b.to_ascii_lowercase());
+    }
+}
+
+struct StackFloatBuf {
+    bytes: [u8; 48],
+    len: usize,
+}
+
+impl std::fmt::Write for StackFloatBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        let end = self.len + b.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(b);
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[inline]
+fn push_canonical_float(buf: &mut Vec<u8>, v: f64) {
     if !v.is_finite() {
-        return "0.000000".to_string();
+        push_len_prefixed(buf, "0.000000");
+        return;
     }
     let clean = if v == 0.0 { 0.0 } else { v };
-    format!("{clean:.6}")
+    let mut sbuf = StackFloatBuf {
+        bytes: [0u8; 48],
+        len: 0,
+    };
+    use std::fmt::Write as _;
+    if write!(&mut sbuf, "{clean:.6}").is_ok() {
+        buf.extend_from_slice(&(sbuf.len as u32).to_le_bytes());
+        buf.extend_from_slice(&sbuf.bytes[..sbuf.len]);
+    } else {
+        let fallback = format!("{clean:.6}");
+        push_len_prefixed(buf, &fallback);
+    }
 }
 
 /// Build the canonical byte representation of a bundle's semantic fields
@@ -368,28 +431,28 @@ fn canonical_semantic_bytes(bundle: &CgsProjectBundle) -> Vec<u8> {
     push_len_prefixed(&mut buf, bundle.author.trim());
     push_len_prefixed(&mut buf, bundle.notes.trim());
     push_len_prefixed(&mut buf, bundle.created_utc.trim());
-    push_len_prefixed(&mut buf, &bundle.ui_mode.trim().to_ascii_lowercase());
-    push_len_prefixed(&mut buf, &bundle.theme.trim().to_ascii_lowercase());
+    push_len_prefixed_ascii_lower(&mut buf, bundle.ui_mode.trim());
+    push_len_prefixed_ascii_lower(&mut buf, bundle.theme.trim());
 
     // Dataset
     push_len_prefixed(&mut buf, bundle.dataset.id.trim());
     push_len_prefixed(&mut buf, bundle.dataset.simulation_code.trim());
     push_len_prefixed(&mut buf, bundle.dataset.halo_id.trim());
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.dataset.redshift));
+    push_canonical_float(&mut buf, bundle.dataset.redshift);
 
     // Viewport
     push_len_prefixed(&mut buf, bundle.viewport.layer.trim());
-    push_len_prefixed(&mut buf, &bundle.viewport.palette.trim().to_ascii_lowercase());
-    push_len_prefixed(&mut buf, &bundle.viewport.stretch.trim().to_ascii_lowercase());
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.viewport.azimuth_deg));
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.viewport.elevation_deg));
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.viewport.zoom_kpc));
+    push_len_prefixed_ascii_lower(&mut buf, bundle.viewport.palette.trim());
+    push_len_prefixed_ascii_lower(&mut buf, bundle.viewport.stretch.trim());
+    push_canonical_float(&mut buf, bundle.viewport.azimuth_deg);
+    push_canonical_float(&mut buf, bundle.viewport.elevation_deg);
+    push_canonical_float(&mut buf, bundle.viewport.zoom_kpc);
     buf.push(u8::from(bundle.viewport.adaptive_svo_enabled));
 
     // Sightline
     buf.push(u8::from(bundle.sightline.enabled));
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.sightline.impact_kpc));
-    push_len_prefixed(&mut buf, &canonical_float_str(bundle.sightline.angle_deg));
+    push_canonical_float(&mut buf, bundle.sightline.impact_kpc);
+    push_canonical_float(&mut buf, bundle.sightline.angle_deg);
     buf.extend_from_slice(&(bundle.sightline.ions.len() as u32).to_le_bytes());
     for ion in &bundle.sightline.ions {
         push_len_prefixed(&mut buf, ion.trim());
@@ -407,19 +470,53 @@ fn canonical_semantic_bytes(bundle: &CgsProjectBundle) -> Vec<u8> {
         }
     }
 
-    // Tags (canonical sorted order)
-    let sorted_tags: BTreeSet<&str> = bundle
-        .tags
-        .iter()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .collect();
-    buf.extend_from_slice(&(sorted_tags.len() as u32).to_le_bytes());
-    for tag in sorted_tags {
-        push_len_prefixed(&mut buf, tag);
+    // Tags (canonical sorted, deduplicated order; stack-buffered for <= 16 tags)
+    if bundle.tags.len() <= 16 {
+        let mut stack_tags = [""; 16];
+        let mut count = 0usize;
+        for t in &bundle.tags {
+            let clean = t.trim();
+            if !clean.is_empty() {
+                stack_tags[count] = clean;
+                count += 1;
+            }
+        }
+        let active = &mut stack_tags[..count];
+        active.sort_unstable();
+        let mut unique_len = 0usize;
+        for i in 0..active.len() {
+            if unique_len == 0 || active[i] != active[unique_len - 1] {
+                active[unique_len] = active[i];
+                unique_len += 1;
+            }
+        }
+        buf.extend_from_slice(&(unique_len as u32).to_le_bytes());
+        for &tag in &active[..unique_len] {
+            push_len_prefixed(&mut buf, tag);
+        }
+    } else {
+        let mut sorted_tags: Vec<&str> = Vec::with_capacity(bundle.tags.len());
+        for t in &bundle.tags {
+            let clean = t.trim();
+            if !clean.is_empty() {
+                sorted_tags.push(clean);
+            }
+        }
+        sorted_tags.sort_unstable();
+        sorted_tags.dedup();
+        buf.extend_from_slice(&(sorted_tags.len() as u32).to_le_bytes());
+        for tag in sorted_tags {
+            push_len_prefixed(&mut buf, tag);
+        }
     }
 
     buf
+}
+
+#[inline]
+fn compute_bundle_digests(bundle: &CgsProjectBundle) -> (String, String) {
+    let payload = canonical_semantic_bytes(bundle);
+    (sha256_hex(&payload), fnv1a_64_hex(&payload))
 }
 
 /// Compute the deterministic canonical SHA-256 hex digest over all semantic fields
@@ -435,31 +532,57 @@ pub fn compute_bundle_fnv1a_hex(bundle: &CgsProjectBundle) -> String {
     fnv1a_64_hex(&payload)
 }
 
-fn percent_encode_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+#[inline]
+fn append_percent_encoded(out: &mut String, raw: &str) {
+    out.reserve(raw.len());
     for b in raw.bytes() {
         let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
         if safe {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let esc = [
+                b'%',
+                HEX_UPPER[(b >> 4) as usize],
+                HEX_UPPER[(b & 0x0F) as usize],
+            ];
+            let s = std::str::from_utf8(&esc).expect("ASCII percent escape");
+            out.push_str(s);
         }
     }
+}
+
+#[cfg(test)]
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    append_percent_encoded(&mut out, raw);
     out
+}
+
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_decode_component(raw: &str) -> String {
     let bytes = raw.as_bytes();
+    if !bytes.iter().any(|&b| b == b'%' || b == b'+') {
+        return raw.to_string();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                    continue;
-                }
+            if let (Some(hi), Some(lo)) =
+                (decode_hex_nibble(bytes[i + 1]), decode_hex_nibble(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
         } else if bytes[i] == b'+' {
             out.push(b' ');
@@ -472,36 +595,41 @@ fn percent_decode_component(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[inline]
+fn append_query_kv(out: &mut String, first: &mut bool, key: &str, val: &str) {
+    out.push(if *first { '?' } else { '&' });
+    *first = false;
+    out.push_str(key);
+    out.push('=');
+    append_percent_encoded(out, val);
+}
+
 /// Build a compact shareable deep-link query string (`?mode=...&theme=...&layer=...&palette=...&dataset=...&lab=...`).
 pub fn build_deeplink_query(bundle: &CgsProjectBundle) -> String {
-    let mut pairs: Vec<(&str, String)> = vec![
-        ("mode", bundle.ui_mode.clone()),
-        ("theme", bundle.theme.clone()),
-        ("layer", bundle.viewport.layer.clone()),
-        ("palette", bundle.viewport.palette.clone()),
-    ];
-    if !bundle.dataset.id.trim().is_empty() {
-        pairs.push(("dataset", bundle.dataset.id.trim().to_string()));
+    let mut out = String::with_capacity(128);
+    let mut first = true;
+    append_query_kv(&mut out, &mut first, "mode", &bundle.ui_mode);
+    append_query_kv(&mut out, &mut first, "theme", &bundle.theme);
+    append_query_kv(&mut out, &mut first, "layer", &bundle.viewport.layer);
+    append_query_kv(&mut out, &mut first, "palette", &bundle.viewport.palette);
+
+    let ds_id = bundle.dataset.id.trim();
+    if !ds_id.is_empty() {
+        append_query_kv(&mut out, &mut first, "dataset", ds_id);
     }
     if let Some(lab) = &bundle.active_lab {
         let lid = lab.lab_id.trim();
         if !lid.is_empty() {
-            pairs.push(("lab", lid.to_string()));
+            append_query_kv(&mut out, &mut first, "lab", lid);
         }
         if let Some(pid) = &lab.preset_id {
             let p = pid.trim();
             if !p.is_empty() {
-                pairs.push(("preset", p.to_string()));
+                append_query_kv(&mut out, &mut first, "preset", p);
             }
         }
     }
-
-    let joined = pairs
-        .into_iter()
-        .map(|(k, v)| format!("{k}={}", percent_encode_component(&v)))
-        .collect::<Vec<_>>()
-        .join("&");
-    format!("?{joined}")
+    out
 }
 
 /// Parse a compact deep-link query string back into [`DeepLinkParams`].
@@ -520,20 +648,52 @@ pub fn parse_deeplink_query(query: &str) -> DeepLinkParams {
             continue;
         }
         let mut iter = part.splitn(2, '=');
-        let key = iter.next().unwrap_or("").trim().to_ascii_lowercase();
-        let val = percent_decode_component(iter.next().unwrap_or("").trim());
-        if val.is_empty() {
+        let key = iter.next().unwrap_or("").trim();
+        if key.is_empty() {
             continue;
         }
-        match key.as_str() {
-            "mode" | "uimode" => out.mode = Some(val),
-            "theme" => out.theme = Some(val),
-            "layer" | "field" => out.layer = Some(val),
-            "palette" | "colormap" => out.palette = Some(val),
-            "dataset" | "obj" | "object" => out.dataset = Some(val),
-            "lab" | "modal" => out.lab = Some(val),
-            "preset" => out.preset = Some(val),
-            _ => {}
+        let raw_val = iter.next().unwrap_or("").trim();
+        if raw_val.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("mode") || key.eq_ignore_ascii_case("uimode") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.mode = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("theme") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.theme = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("layer") || key.eq_ignore_ascii_case("field") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.layer = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("palette") || key.eq_ignore_ascii_case("colormap") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.palette = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("dataset")
+            || key.eq_ignore_ascii_case("obj")
+            || key.eq_ignore_ascii_case("object")
+        {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.dataset = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("lab") || key.eq_ignore_ascii_case("modal") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.lab = Some(val);
+            }
+        } else if key.eq_ignore_ascii_case("preset") {
+            let val = percent_decode_component(raw_val);
+            if !val.is_empty() {
+                out.preset = Some(val);
+            }
         }
     }
     out
@@ -558,19 +718,31 @@ fn normalize_layer_name(raw: &str) -> Option<&'static str> {
             return Some(valid);
         }
     }
-    // Common friendly aliases
-    match trimmed.to_ascii_lowercase().as_str() {
-        "nh" | "gas_density" | "gas-density" => Some("nH"),
-        "temp" | "t_gas" => Some("T"),
-        "metallicity" | "heavy_elements" => Some("Z"),
-        "pressure" => Some("Pth"),
-        "entropy" => Some("K"),
-        "o_vi" | "o6" => Some("OVI"),
-        "mg_ii" | "mg2" => Some("MgII"),
-        "h_i" | "h1" => Some("HI"),
-        "c_iv" | "c4" => Some("CIV"),
-        _ => None,
+    const ALIASES: &[(&str, &str)] = &[
+        ("nh", "nH"),
+        ("gas_density", "nH"),
+        ("gas-density", "nH"),
+        ("temp", "T"),
+        ("t_gas", "T"),
+        ("metallicity", "Z"),
+        ("heavy_elements", "Z"),
+        ("pressure", "Pth"),
+        ("entropy", "K"),
+        ("o_vi", "OVI"),
+        ("o6", "OVI"),
+        ("mg_ii", "MgII"),
+        ("mg2", "MgII"),
+        ("h_i", "HI"),
+        ("h1", "HI"),
+        ("c_iv", "CIV"),
+        ("c4", "CIV"),
+    ];
+    for &(alias, canonical) in ALIASES {
+        if trimmed.eq_ignore_ascii_case(alias) {
+            return Some(canonical);
+        }
     }
+    None
 }
 
 struct SuiteCitationSpec {
@@ -579,20 +751,45 @@ struct SuiteCitationSpec {
     bibtex: &'static str,
 }
 
-fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSpec>) -> SuiteCitationSpec {
-    let hay = format!(
-        "{} {}",
-        sim_code.to_ascii_lowercase(),
-        active_lab
-            .map(|l| format!(
-                "{} {}",
-                l.lab_id.to_ascii_lowercase(),
-                l.preset_id.as_deref().unwrap_or("").to_ascii_lowercase()
-            ))
-            .unwrap_or_default()
-    );
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 {
+        return true;
+    }
+    if hb.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let end = hb.len() - n;
+    for i in 0..=end {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + n]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&h, &nl)| h.to_ascii_lowercase() == nl)
+        {
+            return true;
+        }
+    }
+    false
+}
 
-    if hay.contains("starforge") || hay.contains("gmc") {
+fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSpec>) -> SuiteCitationSpec {
+    let (lab_id, preset_id) = match active_lab {
+        Some(l) => (l.lab_id.as_str(), l.preset_id.as_deref().unwrap_or("")),
+        None => ("", ""),
+    };
+    let matches_any = |needles: &[&[u8]]| -> bool {
+        needles.iter().any(|&nd| {
+            contains_ascii_ci(sim_code, nd)
+                || (!lab_id.is_empty() && contains_ascii_ci(lab_id, nd))
+                || (!preset_id.is_empty() && contains_ascii_ci(preset_id, nd))
+        })
+    };
+
+    if matches_any(&[b"starforge", b"gmc"]) {
         SuiteCitationSpec {
             key: "Grudic2021_STARFORGE",
             inline_cite: "Grudic et al. (2021, MNRAS, 506, 2199)",
@@ -607,7 +804,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/stab1347}
 }"#,
         }
-    } else if hay.contains("fire") || hay.contains("m12") {
+    } else if matches_any(&[b"fire", b"m12"]) {
         SuiteCitationSpec {
             key: "Hopkins2018_FIRE2",
             inline_cite: "Hopkins et al. (2018, MNRAS, 480, 800)",
@@ -622,7 +819,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/sty1690}
 }"#,
         }
-    } else if hay.contains("exoplanet") || hay.contains("wasp") || hay.contains("k2-18") || hay.contains("trappist") {
+    } else if matches_any(&[b"exoplanet", b"wasp", b"k2-18", b"trappist"]) {
         SuiteCitationSpec {
             key: "Rustamkulov2023_WASP39b",
             inline_cite: "JWST Transiting Exoplanet Community ERS Team / Rustamkulov et al. (2023, Nature, 614, 659)",
@@ -637,7 +834,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1038/s41586-022-05677-y}
 }"#,
         }
-    } else if hay.contains("desi") || hay.contains("lss") || hay.contains("reionization") || hay.contains("thesan") {
+    } else if matches_any(&[b"desi", b"lss", b"reionization", b"thesan"]) {
         SuiteCitationSpec {
             key: "DESI2024_Y1_BAO",
             inline_cite: "DESI Collaboration et al. (2024, arXiv:2404.03002) and Robertson et al. (2015, ApJL, 802, L19)",
@@ -661,7 +858,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1088/2041-8205/802/2/L19}
 }"#,
         }
-    } else if hay.contains("simba") {
+    } else if matches_any(&[b"simba"]) {
         SuiteCitationSpec {
             key: "Dave2019_SIMBA",
             inline_cite: "Dave et al. (2019, MNRAS, 486, 2827)",
@@ -676,7 +873,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/stz937}
 }"#,
         }
-    } else if hay.contains("eagle") {
+    } else if matches_any(&[b"eagle"]) {
         SuiteCitationSpec {
             key: "Schaye2015_EAGLE",
             inline_cite: "Schaye et al. (2015, MNRAS, 446, 521)",
@@ -691,7 +888,7 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/stu2058}
 }"#,
         }
-    } else {
+    } else if matches_any(&[b"tng", b"illustris"]) {
         SuiteCitationSpec {
             key: "Nelson2019_TNG50",
             inline_cite: "Nelson et al. (2019, MNRAS, 490, 3234) and Pillepich et al. (2019, MNRAS, 490, 3196)",
@@ -706,6 +903,13 @@ fn resolve_suite_citation(sim_code: &str, active_lab: Option<&ProjectActiveLabSp
   doi     = {10.1093/mnras/stz2306}
 }"#,
         }
+    } else {
+        // Unknown suite: cite nothing rather than fall back to TNG50.
+        SuiteCitationSpec {
+            key: "",
+            inline_cite: "",
+            bibtex: "",
+        }
     }
 }
 
@@ -715,6 +919,23 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
         Some((byte_idx, _)) => &s[..byte_idx],
         None => s,
     }
+}
+
+/// HaloSight `@software` BibTeX entry; `note` carries the project fingerprint when there is one.
+pub fn halosight_software_bibtex(app_version: &str, note: Option<&str>) -> String {
+    let note_line = note
+        .map(|n| format!(",\n  note    = {{{n}}}"))
+        .unwrap_or_default();
+    format!(
+        r#"@software{{HaloSight_v{ver_key},
+  author  = {{Singh, Tanmay}},
+  title   = "{{HaloSight: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
+  version = {{{app_version}}},
+  year    = 2026,
+  url     = {{https://github.com/tanmay-starslab/halosight}}{note_line}
+}}"#,
+        ver_key = app_version.replace('.', "_"),
+    )
 }
 
 /// Generate a JOSS / ApJ Methods reproducibility card (plain-text Methods paragraph,
@@ -761,8 +982,14 @@ pub fn build_reproducibility_card(
         ""
     };
 
+    let suite_clause = if suite_cit.inline_cite.is_empty() {
+        String::new()
+    } else {
+        format!(" Simulation and benchmark data follow {}.", suite_cit.inline_cite)
+    };
+
     let methods_text = format!(
-        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with Cosmic Gas Studio v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}. Simulation and benchmark data follow {}.{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
+        "Interactive 3D volume inspection and synthetic diagnostics for \"{}\" were performed with HaloSight v{} (Singh et al., JOSS in prep.; project schema v{}, SHA-256 fingerprint {}, FNV-1a {}). The workspace targets dataset {} ({}, halo {}, z = {:.3}) rendered in the {} layer using the {} colormap ({} stretch, azimuth {:.1} deg, elevation {:.1} deg, half-extent {:.1} kpc){}.{}{}{} The exact session configuration is archived as a versioned .cgsproj.json bundle and shareable deep-link query ({}).",
         normalized.title,
         normalized.app_version,
         normalized.schema_version,
@@ -779,24 +1006,18 @@ pub fn build_reproducibility_card(
         normalized.viewport.elevation_deg,
         normalized.viewport.zoom_kpc,
         svo_clause,
-        suite_cit.inline_cite,
+        suite_clause,
         ions_clause,
         lab_clause,
         deep_link_query,
     );
 
-    let cgs_bibtex = format!(
-        r#"@software{{CosmicGasStudio_v{ver_key},
-  author  = {{Singh, Tanmay}},
-  title   = "{{Cosmic Gas Studio: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
-  version = {{{ver}}},
-  year    = 2026,
-  url     = {{https://github.com/tanmay-starslab/cosmic-gas-studio}},
-  note    = {{Reproducible project bundle fingerprint: {fp}}}
-}}"#,
-        ver_key = normalized.app_version.replace('.', "_"),
-        ver = normalized.app_version,
-        fp = truncate_chars(fingerprint, 16),
+    let cgs_bibtex = halosight_software_bibtex(
+        &normalized.app_version,
+        Some(&format!(
+            "Reproducible project bundle fingerprint: {}",
+            truncate_chars(fingerprint, 16)
+        )),
     );
 
     let cloudy_bibtex = if normalized.sightline.enabled {
@@ -814,7 +1035,12 @@ pub fn build_reproducibility_card(
         ""
     };
 
-    let bibtex = format!("{cgs_bibtex}\n\n{}{cloudy_bibtex}", suite_cit.bibtex);
+    let suite_bibtex = if suite_cit.bibtex.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", suite_cit.bibtex)
+    };
+    let bibtex = format!("{cgs_bibtex}{suite_bibtex}{cloudy_bibtex}");
 
     let author_line = if normalized.author.is_empty() {
         "Unspecified".to_string()
@@ -823,11 +1049,11 @@ pub fn build_reproducibility_card(
     };
 
     let markdown = format!(
-        "# Cosmic Gas Studio Reproducibility Card\n\n\
+        "# HaloSight Reproducibility Card\n\n\
          - **Project Title:** {title}\n\
          - **Author:** {author}\n\
          - **Created (UTC):** {created}\n\
-         - **Schema / App Version:** v{schema} / Cosmic Gas Studio v{app}\n\
+         - **Schema / App Version:** v{schema} / HaloSight v{app}\n\
          - **Integrity Fingerprint (SHA-256):** `{fp}`\n\
          - **Short Checksum (FNV-1a 64-bit):** `{fnv}`\n\
          - **Dataset:** `{ds_id}` ({sim}, {halo}, `z = {z:.3}`)\n\
@@ -900,7 +1126,7 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     };
 
     let norm_title = if bundle.title.trim().is_empty() {
-        warnings.push("Empty project title; defaulted to 'Untitled Cosmic Gas Studio Project'.".to_string());
+        warnings.push("Empty project title; defaulted to 'Untitled HaloSight Project'.".to_string());
         default_title()
     } else {
         bundle.title.trim().chars().take(160).collect()
@@ -938,17 +1164,14 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     };
 
     // 3. Dataset validation & clamping
-    let norm_dataset_id = if bundle.dataset.id.trim().is_empty() {
-        warnings.push("Empty dataset.id; defaulted to 'cgm-488530'.".to_string());
-        default_dataset_id()
-    } else {
-        bundle.dataset.id.trim().to_string()
-    };
-    let norm_sim_code = if bundle.dataset.simulation_code.trim().is_empty() {
-        default_sim_code()
-    } else {
-        bundle.dataset.simulation_code.trim().to_string()
-    };
+    let norm_dataset_id = bundle.dataset.id.trim().to_string();
+    if norm_dataset_id.is_empty() {
+        errors.push("Missing dataset.id; a project bundle must name the dataset it was made from.".to_string());
+    }
+    let norm_sim_code = bundle.dataset.simulation_code.trim().to_string();
+    if norm_sim_code.is_empty() {
+        warnings.push("Missing dataset.simulation_code; no simulation suite is cited.".to_string());
+    }
     let norm_halo_id = if bundle.dataset.halo_id.trim().is_empty() {
         norm_dataset_id.clone()
     } else {
@@ -1147,20 +1370,23 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
         fingerprint: String::new(),
     };
 
-    // 7. Deterministic fingerprint verification / tamper detection
-    let computed_fingerprint = compute_bundle_fingerprint(&normalized);
-    let short_fnv1a = compute_bundle_fnv1a_hex(&normalized);
-    let supplied_fp = bundle.fingerprint.trim().to_ascii_lowercase();
+    // 7. Deterministic fingerprint verification / tamper detection (single canonical pass)
+    let (computed_fingerprint, short_fnv1a) = compute_bundle_digests(&normalized);
+    let supplied_fp = bundle.fingerprint.trim();
 
     let (fingerprint_verified, fingerprint_status, tamper_detected) = if supplied_fp.is_empty() {
-        (true, "generated".to_string(), false)
-    } else if supplied_fp == computed_fingerprint {
+        warnings.push(
+            "No fingerprint supplied; contents were not checked against a recorded digest.".to_string(),
+        );
+        (false, "absent".to_string(), false)
+    } else if supplied_fp.eq_ignore_ascii_case(&computed_fingerprint) {
         (true, "verified".to_string(), false)
     } else {
+        let supplied_lower = supplied_fp.to_ascii_lowercase();
         errors.push(format!(
             "Integrity fingerprint mismatch: bundle contents do not match recorded digest (expected {}, got {}).",
             truncate_chars(&computed_fingerprint, 16),
-            truncate_chars(&supplied_fp, 16)
+            truncate_chars(&supplied_lower, 16)
         ));
         (false, "mismatch".to_string(), true)
     };
@@ -1201,9 +1427,16 @@ fn stamp_template_bundle(mut bundle: CgsProjectBundle) -> CgsProjectBundle {
     report.normalized
 }
 
-/// Return the 5 curated reproducible Starter Project Templates spanning Cosmic Gas Studio's
-/// full 16-order-of-magnitude astrophysical scale ladder.
+/// Return the 5 curated reproducible Starter Project Templates spanning HaloSight's
+/// full 18-order-of-magnitude astrophysical scale ladder.
 pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
+    static CACHED_TEMPLATES: OnceLock<Vec<ProjectTemplateEntry>> = OnceLock::new();
+    CACHED_TEMPLATES
+        .get_or_init(build_builtin_project_templates)
+        .clone()
+}
+
+fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
     let specs: Vec<(&str, &str, &str, &str, &str, CgsProjectBundle)> = vec![
         (
             "cgm_tng50_qso",
@@ -1215,7 +1448,7 @@ pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "TNG50-1 Milky Way CGM QSO Sightline".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Fiducial COS-Halos / TNG50-1 comparison sightline at b = 50 kpc tracing multiphase warm-hot O VI and cool Mg II / H I gas.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1256,7 +1489,7 @@ pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "FIRE-2 m12i Multiphase Outflows & Adaptive SVO LOD".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Supernova-driven galactic fountain and hot wind entrainment in FIRE-2 m12i with Adaptive Spatial LOD (SVO) refinement enabled.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1300,7 +1533,7 @@ pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "STARFORGE Sub-pc Protostellar Jets & Dust Polarization".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "M2e4 turbulent giant molecular cloud benchmark comparing Chabrier/Kroupa IMF assembly, column-density N-PDF, and ALMA/Planck magnetic drapery.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1344,7 +1577,7 @@ pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "JWST NIRSpec PRISM WASP-39b CO2 + SO2 Atmospheric Retrieval".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "1D Guillot radiative-convective T(P) profile and molecular transit depth breakdown calibrated to JWST ERS NIRSpec PRISM observations of WASP-39b.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1388,7 +1621,7 @@ pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),
                 title: "DESI Y1 BAO / RSD & JWST Cosmic Dawn Reionization".to_string(),
-                author: "Cosmic Gas Studio Curated Team".to_string(),
+                author: "HaloSight Curated Team".to_string(),
                 notes: "Joint cosmology and reionization workspace linking TNG100 intergalactic cosmic-web filaments with JWST z = 6 to 14 UVLF and DESI Y1 BAO sound-horizon constraints.".to_string(),
                 created_utc: "2026-06-01T00:00:00Z".to_string(),
                 ui_mode: "research".to_string(),
@@ -1599,7 +1832,7 @@ mod tests {
     #[test]
     fn test_reproducibility_citation_and_markdown_generation() {
         let templates = builtin_project_templates();
-        // Verify each suite produces its specific release-paper citation + Cosmic Gas Studio software citation
+        // Verify each suite produces its specific release-paper citation + HaloSight software citation
         let expected_cite_keys = [
             ("cgm_tng50_qso", "Nelson2019_TNG50"),
             ("fire2_outflows_m12i", "Hopkins2018_FIRE2"),
@@ -1615,10 +1848,14 @@ mod tests {
                 .expect("missing starter template");
             let rep = validate_and_normalize_bundle(tpl.bundle.clone());
             assert_eq!(rep.reproducibility.suite_citation_key, exp_key);
-            assert!(rep.reproducibility.bibtex.contains("@software{CosmicGasStudio_v"));
+            assert!(rep.reproducibility.bibtex.contains("@software{HaloSight_v"));
+            assert!(rep
+                .reproducibility
+                .bibtex
+                .contains("https://github.com/tanmay-starslab/halosight"));
             assert!(rep.reproducibility.bibtex.contains(exp_key));
-            assert!(rep.reproducibility.methods_text.contains("Cosmic Gas Studio"));
-            assert!(rep.reproducibility.markdown.contains("# Cosmic Gas Studio Reproducibility Card"));
+            assert!(rep.reproducibility.methods_text.contains("HaloSight"));
+            assert!(rep.reproducibility.markdown.contains("# HaloSight Reproducibility Card"));
             assert!(rep.reproducibility.markdown.contains(&rep.computed_fingerprint));
         }
     }
@@ -1657,5 +1894,155 @@ mod tests {
         let card = build_reproducibility_card(&rep.normalized, &multibyte_fp, "deadbeef", "?q=1");
         assert!(card.methods_text.contains("0123456789abcdeé"));
         assert!(card.bibtex.contains("0123456789abcdeé"));
+    }
+
+    #[test]
+    fn wave112b_project_bundle_golden_parity() {
+        // 1. FNV-1a 64-bit LUT parity against reference implementation
+        let naive_fnv1a = |bytes: &[u8]| -> String {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x00000100000001b3);
+            }
+            format!("{h:016x}")
+        };
+        for sample in [
+            b"".as_slice(),
+            b"cgsproj-canonical-v1",
+            b"TNG50-1 Subhalo 488530 O VI",
+        ] {
+            assert_eq!(fnv1a_64_hex(sample), naive_fnv1a(sample));
+        }
+
+        // 2. Stack-buffered canonical semantic bytes parity (including -0.0, mixed case, >16 tags, NaN)
+        let naive_canonical = |bundle: &CgsProjectBundle| -> Vec<u8> {
+            let push_lp = |buf: &mut Vec<u8>, s: &str| {
+                let b = s.as_bytes();
+                buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                buf.extend_from_slice(b);
+            };
+            let fstr = |v: f64| -> String {
+                if !v.is_finite() {
+                    "0.000000".to_string()
+                } else {
+                    let clean = if v == 0.0 { 0.0 } else { v };
+                    format!("{clean:.6}")
+                }
+            };
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"cgsproj-canonical-v1\0");
+            push_lp(&mut buf, bundle.schema_version.trim());
+            push_lp(&mut buf, bundle.app_version.trim());
+            push_lp(&mut buf, bundle.title.trim());
+            push_lp(&mut buf, bundle.author.trim());
+            push_lp(&mut buf, bundle.notes.trim());
+            push_lp(&mut buf, bundle.created_utc.trim());
+            push_lp(&mut buf, &bundle.ui_mode.trim().to_ascii_lowercase());
+            push_lp(&mut buf, &bundle.theme.trim().to_ascii_lowercase());
+            push_lp(&mut buf, bundle.dataset.id.trim());
+            push_lp(&mut buf, bundle.dataset.simulation_code.trim());
+            push_lp(&mut buf, bundle.dataset.halo_id.trim());
+            push_lp(&mut buf, &fstr(bundle.dataset.redshift));
+            push_lp(&mut buf, bundle.viewport.layer.trim());
+            push_lp(&mut buf, &bundle.viewport.palette.trim().to_ascii_lowercase());
+            push_lp(&mut buf, &bundle.viewport.stretch.trim().to_ascii_lowercase());
+            push_lp(&mut buf, &fstr(bundle.viewport.azimuth_deg));
+            push_lp(&mut buf, &fstr(bundle.viewport.elevation_deg));
+            push_lp(&mut buf, &fstr(bundle.viewport.zoom_kpc));
+            buf.push(u8::from(bundle.viewport.adaptive_svo_enabled));
+            buf.push(u8::from(bundle.sightline.enabled));
+            push_lp(&mut buf, &fstr(bundle.sightline.impact_kpc));
+            push_lp(&mut buf, &fstr(bundle.sightline.angle_deg));
+            buf.extend_from_slice(&(bundle.sightline.ions.len() as u32).to_le_bytes());
+            for ion in &bundle.sightline.ions {
+                push_lp(&mut buf, ion.trim());
+            }
+            match &bundle.active_lab {
+                Some(lab) => {
+                    buf.push(1);
+                    push_lp(&mut buf, lab.lab_id.trim());
+                    push_lp(&mut buf, lab.preset_id.as_deref().unwrap_or("").trim());
+                }
+                None => buf.push(0),
+            }
+            let sorted_tags: BTreeSet<&str> = bundle
+                .tags
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty())
+                .collect();
+            buf.extend_from_slice(&(sorted_tags.len() as u32).to_le_bytes());
+            for tag in sorted_tags {
+                push_lp(&mut buf, tag);
+            }
+            buf
+        };
+
+        let mut bundle_small = CgsProjectBundle {
+            ui_mode: "ReSeArCh".to_string(),
+            theme: "DaRk".to_string(),
+            tags: vec![
+                " ovi ".into(),
+                "cgm".into(),
+                "ovi".into(),
+                "".into(),
+                "alpha".into(),
+            ],
+            ..Default::default()
+        };
+        bundle_small.viewport.palette = "ViRiDiS".to_string();
+        bundle_small.viewport.stretch = "AsInH".to_string();
+        bundle_small.dataset.redshift = -0.0;
+        bundle_small.viewport.azimuth_deg = f64::NAN;
+        assert_eq!(
+            canonical_semantic_bytes(&bundle_small),
+            naive_canonical(&bundle_small)
+        );
+
+        let mut bundle_many_tags = bundle_small.clone();
+        bundle_many_tags.tags = (0..22)
+            .map(|i| format!("tag_{:02}", 21 - (i % 19)))
+            .collect();
+        assert_eq!(
+            canonical_semantic_bytes(&bundle_many_tags),
+            naive_canonical(&bundle_many_tags)
+        );
+        let (fp, fnv) = compute_bundle_digests(&bundle_many_tags);
+        assert_eq!(fp, compute_bundle_fingerprint(&bundle_many_tags));
+        assert_eq!(fnv, compute_bundle_fnv1a_hex(&bundle_many_tags));
+
+        // 3. Percent-encoding/decoding, deeplink query builder, layer aliases & zero-alloc citations
+        let tricky = "TNG50 / Halo #488530 (z=0.20) + Hα";
+        let enc = percent_encode_component(tricky);
+        assert_eq!(percent_decode_component(&enc), tricky);
+        assert_eq!(percent_decode_component("cgm+halo%2F01%GG"), "cgm halo/01%GG");
+
+        let mut dl_bundle = CgsProjectBundle {
+            active_lab: Some(ProjectActiveLabSpec {
+                lab_id: "jwst nebular".to_string(),
+                preset_id: Some("jades+z7".to_string()),
+            }),
+            ..Default::default()
+        };
+        dl_bundle.dataset.id = "cgm 488530/a".to_string();
+        let dl_q = build_deeplink_query(&dl_bundle);
+        let parsed = parse_deeplink_query(&format!("https://halosight.org/{dl_q}#sec"));
+        assert_eq!(parsed.dataset.as_deref(), Some("cgm 488530/a"));
+        assert_eq!(parsed.lab.as_deref(), Some("jwst nebular"));
+        assert_eq!(parsed.preset.as_deref(), Some("jades+z7"));
+
+        assert_eq!(normalize_layer_name("  GAS_DENSITY "), Some("nH"));
+        assert_eq!(normalize_layer_name("Heavy_Elements"), Some("Z"));
+        assert_eq!(normalize_layer_name("O_VI"), Some("OVI"));
+        assert_eq!(
+            resolve_suite_citation("SIMBA-100", None).key,
+            "Dave2019_SIMBA"
+        );
+        assert_eq!(
+            resolve_suite_citation("EAGLE-RefL0100N1504", None).key,
+            "Schaye2015_EAGLE"
+        );
+        assert_eq!(builtin_project_templates(), build_builtin_project_templates());
     }
 }

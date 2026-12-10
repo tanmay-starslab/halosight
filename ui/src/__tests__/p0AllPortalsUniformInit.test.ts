@@ -53,15 +53,13 @@ function isExplicitlyGuardedOnLine(line: string, uniformName: string): boolean {
 }
 
 describe('P0 (Wave 99B) — All Portals 3D Uniform Initialization Guard', () => {
-  it('initializes uBoxHalf in makeMaterial() across all 4 portals (cgm, icm, igm, ism)', () => {
-    for (const portal of PORTALS) {
-      const raymarchSrc = readRepoFile(`portals/${portal}/js/raymarch.js`);
-      const uniforms = extractMakeMaterialUniforms(raymarchSrc, portal);
-      assert.ok(
-        uniforms.has('uBoxHalf'),
-        `${portal}/js/raymarch.js makeMaterial() must initialize uBoxHalf`,
-      );
-    }
+  it('initializes uBoxHalf in makeMaterial() in canonical shared/js/raymarch.js', () => {
+    const raymarchSrc = readRepoFile('portals/shared/js/raymarch.js');
+    const uniforms = extractMakeMaterialUniforms(raymarchSrc, 'shared');
+    assert.ok(
+      uniforms.has('uBoxHalf'),
+      'shared/js/raymarch.js makeMaterial() must initialize uBoxHalf',
+    );
   });
 
   it('guards U.uBoxHalf assignments in ICM, IGM, and ISM viewer3d.js', () => {
@@ -85,9 +83,9 @@ describe('P0 (Wave 99B) — All Portals 3D Uniform Initialization Guard', () => 
     }
   });
 
-  it('ensures every U.<name>.value reference in cgm/icm/igm/ism viewer3d.js is initialized in raymarch.js, initialized earlier, or explicitly guarded', () => {
+  it('ensures every U.<name>.value reference in cgm/icm/igm/ism viewer3d.js is initialized in shared raymarch.js, initialized earlier, or explicitly guarded', () => {
+    const raymarchSrc = readRepoFile('portals/shared/js/raymarch.js');
     for (const portal of PORTALS) {
-      const raymarchSrc = readRepoFile(`portals/${portal}/js/raymarch.js`);
       const viewerSrc = readRepoFile(`portals/${portal}/js/viewer3d.js`);
       const baseUniforms = extractMakeMaterialUniforms(raymarchSrc, portal);
       const earlyInitLine = extractViewerEarlyInitLines(viewerSrc);
@@ -122,8 +120,8 @@ describe('P0 (Wave 99B) — All Portals 3D Uniform Initialization Guard', () => 
   });
 
   it('ensures zero uninitialized uniforms are accessed before attachRenderStudioParity() in non-CGM portals', () => {
+    const raymarchSrc = readRepoFile('portals/shared/js/raymarch.js');
     for (const portal of NON_CGM_PORTALS) {
-      const raymarchSrc = readRepoFile(`portals/${portal}/js/raymarch.js`);
       const viewerSrc = readRepoFile(`portals/${portal}/js/viewer3d.js`);
       const baseUniforms = extractMakeMaterialUniforms(raymarchSrc, portal);
       const earlyInitLine = extractViewerEarlyInitLines(viewerSrc);

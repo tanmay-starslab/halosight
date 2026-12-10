@@ -1,3 +1,4 @@
+import '../styles/tng-salsa-banner.css';
 import {
   API_BASE,
   cleanTngApiKey,
@@ -441,11 +442,11 @@ export const FALLBACK_SALSA_SIMULATIONS: SalsaSimulationSpec[] = [
     active: true,
     box_size_ckpc_h: 35000,
     little_h: 0.6774,
-    spectra_file_count: 282,
+    spectra_file_count: 283,
     integral_file_count: 26,
     sightline_configs: ['n1000d2-fullbox', 'n2000d2-rndfullbox'],
     integral_fields: ['dm', 'frm'],
-    max_redshift: 6.0,
+    max_redshift: 7.0,
   },
   {
     name: 'Eagle100-1',
@@ -497,6 +498,7 @@ export const FALLBACK_SALSA_REDSHIFTS: SalsaEpochSpec[] = [
   { redshift: 4.0, z_tag: '4.0', tng_snapshot: 21 },
   { redshift: 5.0, z_tag: '5.0', tng_snapshot: 17 },
   { redshift: 6.0, z_tag: '6.0', tng_snapshot: 13 },
+  { redshift: 7.0, z_tag: '7.0', tng_snapshot: 11 },
 ];
 
 export const FALLBACK_SALSA_INSTRUMENTS: SalsaInstrumentSpec[] = [
@@ -644,7 +646,11 @@ export function classifyTngHttpError(
       status,
       category: 'auth_unauthorized',
       retryable: false,
-      message: detail || `IllustrisTNG authentication failed (HTTP 401). ${hint}`,
+      message: detail
+        ? detail.includes(hint)
+          ? detail
+          : `${detail} ${hint}`
+        : `IllustrisTNG authentication failed (HTTP 401). ${hint}`,
       hint,
     };
   }
@@ -718,6 +724,20 @@ export function classifyTngHttpError(
       hint,
     };
   }
+  if (status === 500) {
+    const hint = customHint || 'Transient upstream server error; retry shortly.';
+    return {
+      status,
+      category: 'internal_server_error',
+      retryable: true,
+      message: detail
+        ? detail.includes(hint)
+          ? detail
+          : `${detail} ${hint}`
+        : `IllustrisTNG upstream internal server error (HTTP 500). ${hint}`,
+      hint,
+    };
+  }
   if (status === 502) {
     const hint = customHint || 'Transient upstream gateway error; retry shortly.';
     return {
@@ -738,8 +758,16 @@ export function classifyTngHttpError(
   };
 }
 
+function parseRetryAfterMs(headers: Headers): number {
+  const raw = headers.get('Retry-After')?.trim();
+  if (!raw) return 0;
+  const secs = Number(raw);
+  if (!Number.isFinite(secs) || secs < 0) return 0;
+  return Math.min(10_000, Math.round(secs * 1000));
+}
+
 /**
- * Execute a fetch with bounded exponential backoff on transient HTTP 429/502/503/504 responses.
+ * Execute a fetch with bounded exponential backoff on transient HTTP 429/500/502/503/504 responses.
  */
 export async function fetchWithRetryBackoff(
   url: string,
@@ -754,11 +782,18 @@ export async function fetchWithRetryBackoff(
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const res = await doFetch(url, init);
     lastRes = res;
-    const isTransient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+    const isTransient =
+      res.status === 429 ||
+      res.status === 500 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504;
     if (!isTransient || attempt === maxRetries) {
       return res;
     }
-    const delayMs = baseDelayMs * Math.pow(2, attempt);
+    const retryAfterMs =
+      res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
+    const delayMs = Math.max(baseDelayMs * Math.pow(2, attempt), retryAfterMs);
     if (delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
@@ -804,7 +839,16 @@ async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promi
         availableFiles,
       );
     }
-    if (res.status === 403 || res.status === 404 || res.status === 503 || res.status === 504) {
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      res.status === 404 ||
+      res.status === 429 ||
+      res.status === 500 ||
+      res.status === 502 ||
+      res.status === 503 ||
+      res.status === 504
+    ) {
       const classified = classifyTngHttpError(res.status, detail || undefined, diagnosticHint || undefined);
       throw new Error(classified.message);
     }
@@ -821,11 +865,14 @@ export async function fetchTngSpectraCatalog(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCatalog> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/catalog`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithRetryBackoff(
+    `${base}/api/tng/spectra/catalog`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    opts,
+  );
   return parseJsonOrThrow<TngSpectraCatalog>(res, 'Failed to fetch TNG SALSA catalog');
 }
 
@@ -835,7 +882,6 @@ export async function fetchTngSpectraFiles(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraFilesResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
   const params = new URLSearchParams();
   params.set('sim', query.sim);
   if (query.snap !== undefined) params.set('snap', String(query.snap));
@@ -847,10 +893,14 @@ export async function fetchTngSpectraFiles(
   if (query.include_integrals) params.set('include_integrals', 'true');
   if (query.source) params.set('source', query.source);
 
-  const res = await doFetch(`${base}/api/tng/spectra/files?${params.toString()}`, {
-    method: 'GET',
-    headers: resolveHeaders(apiKey, false),
-  });
+  const res = await fetchWithRetryBackoff(
+    `${base}/api/tng/spectra/files?${params.toString()}`,
+    {
+      method: 'GET',
+      headers: resolveHeaders(apiKey, false),
+    },
+    opts,
+  );
   return parseJsonOrThrow<TngSpectraFilesResponse>(res, 'Failed to list TNG SALSA files');
 }
 
@@ -878,12 +928,15 @@ export async function fetchTngSightlines(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraSightlinesResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/sightlines`, {
-    method: 'POST',
-    headers: resolveHeaders(apiKey, true),
-    body: JSON.stringify(req),
-  });
+  const res = await fetchWithRetryBackoff(
+    `${base}/api/tng/spectra/sightlines`,
+    {
+      method: 'POST',
+      headers: resolveHeaders(apiKey, true),
+      body: JSON.stringify(req),
+    },
+    opts,
+  );
   return parseJsonOrThrow<TngSpectraSightlinesResponse>(res, 'Failed to match TNG SALSA sightlines');
 }
 
@@ -907,11 +960,14 @@ export async function fetchTngSpectraCache(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCacheResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/cache`, {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
+  const res = await fetchWithRetryBackoff(
+    `${base}/api/tng/spectra/cache`,
+    {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    },
+    opts,
+  );
   return parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache');
 }
 

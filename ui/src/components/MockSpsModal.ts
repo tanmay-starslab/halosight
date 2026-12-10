@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type MockSpsTabId = 'imaging' | 'spectrum' | 'kauffmann' | 'gradients';
 export type SpsPresetId =
   | 'fire2_spiral'
@@ -385,11 +385,11 @@ export class MockSpsModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Spatially Resolved SPS, Lick Indices and Mock JWST HST Rubin Roman Imaging Studio" tabindex="-1">
+      <div class="sps-card" role="dialog" aria-modal="true" aria-label="Spatially Resolved SPS, Lick Indices and Mock JWST HST Rubin Roman Imaging" tabindex="-1">
         <header class="sps-header">
           <div class="sps-header-left">
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
-            <h2 class="sps-title">${formatMathHtml('SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio')}</h2>
+            <h2 class="sps-title">${formatMathHtml('SPS, Lick Indices & Mock JWST / HST / Rubin / Roman')}</h2>
             <span class="sps-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="sps-header-controls">
@@ -415,23 +415,23 @@ export class MockSpsModal {
             <button type="button" class="sps-btn" data-action="export-csv" data-tip-title="Export Radial SPS CSV" data-tip="Download RFC-4180 CSV table of radial age, [Fe/H], Dn(4000), H-delta_A, Mg b, and [MgFe]'.">CSV</button>
             <button type="button" class="sps-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of Lick indices and mock AB photometry.">ApJ TeX</button>
             <button type="button" class="sps-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX references (Charlot & Fall 2000, BC03, Balogh+99, Worthey+97, Kauffmann+03, Lupton+04).">BibTeX</button>
-            <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Mock SPS Studio">
+            <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Mock SPS">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="sps-tabs" role="tablist" aria-label="SPS and Mock Imaging Views">
-          <button type="button" class="sps-tab-btn active" role="tab" aria-selected="true" data-tab="imaging">
+          <button type="button" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="imaging">
             ${formatMathHtml('1. Mock RGB Image (JWST / HST / Rubin / Roman)')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="spectrum">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="spectrum">
             ${formatMathHtml('2. Optical SSP Spectrum & Lick Bandpasses')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="kauffmann">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kauffmann">
             ${formatMathHtml('3. $D_n(4000)$–$\\mathrm{H}\\delta_A$ Plane (MaNGA / CALIFA)')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="gradients">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="gradients">
             ${formatMathHtml('4. Radial Age, $[\\mathrm{Fe}/\\mathrm{H}]$ & SFH Reconstruction')}
           </button>
         </nav>
@@ -540,7 +540,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono" data-slot="intr-badge">Lupton+04 Asinh</span>
                   </div>
                   <div class="sps-canvas-wrap sps-canvas-square">
-                    <canvas data-canvas="intrinsic"></canvas>
+                    <canvas role="img" data-canvas="intrinsic" aria-label="Mock Sps intrinsic plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card">
@@ -549,7 +549,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono" data-slot="obs-badge">PSF + Noise</span>
                   </div>
                   <div class="sps-canvas-wrap sps-canvas-square">
-                    <canvas data-canvas="observed"></canvas>
+                    <canvas role="img" data-canvas="observed" aria-label="Mock Sps observed plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -585,7 +585,7 @@ export class MockSpsModal {
                   <span class="sps-card-meta mono" data-slot="spec-badge">Balogh+99 | Worthey+97</span>
                 </div>
                 <div class="sps-canvas-wrap">
-                  <canvas data-canvas="spectrum"></canvas>
+                  <canvas role="img" data-canvas="spectrum" aria-label="Mock Sps spectrum plot"></canvas>
                 </div>
               </div>
 
@@ -621,7 +621,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono">SDSS / MaNGA / CALIFA</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="kauffmann"></canvas>
+                    <canvas role="img" data-canvas="kauffmann" aria-label="Mock Sps kauffmann plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card sps-canvas-tall">
@@ -630,7 +630,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono">Spaxels by R/Re</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="mgfe"></canvas>
+                    <canvas role="img" data-canvas="mgfe" aria-label="Mock Sps mgfe plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -645,7 +645,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono" data-slot="grad-badge">MaNGA / CALIFA</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="radial"></canvas>
+                    <canvas role="img" data-canvas="radial" aria-label="Mock Sps radial profile plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card sps-canvas-tall">
@@ -654,7 +654,7 @@ export class MockSpsModal {
                     <span class="sps-card-meta mono" data-slot="sfh-badge">t50 / t90</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="sfh"></canvas>
+                    <canvas role="img" data-canvas="sfh" aria-label="Mock Sps star formation history plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -843,11 +843,7 @@ export class MockSpsModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

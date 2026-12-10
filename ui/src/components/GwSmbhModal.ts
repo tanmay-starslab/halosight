@@ -11,7 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type GwSmbhTabId = 'strain' | 'hardening' | 'sgwb' | 'recoil';
 export type GwPresetId = 'lisa_golden' | 'nanograv_pta' | 'jwst_seed' | 'tng50_merger' | 'gw150914';
 
@@ -430,11 +430,11 @@ export class GwSmbhModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="gw-card" role="dialog" aria-modal="true" aria-label="Gravitational-Wave SMBH Binary Merger and Multi-Messenger Host-Galaxy Studio" tabindex="-1">
+      <div class="gw-card" role="dialog" aria-modal="true" aria-label="Gravitational-Wave SMBH Binary Merger and Multi-Messenger Host-Galaxy" tabindex="-1">
         <header class="gw-header">
           <div class="gw-header-left">
             <span class="gw-header-icon" aria-hidden="true">${iconSvg('shockwave', 14)}</span>
-            <h2 class="gw-title">${formatMathHtml('GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio')}</h2>
+            <h2 class="gw-title">${formatMathHtml('GW SMBH Binary Merger & Multi-Messenger Host-Galaxy')}</h2>
             <span class="gw-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="gw-header-controls">
@@ -451,29 +451,29 @@ export class GwSmbhModal {
             <button type="button" class="gw-btn" data-action="export-csv" data-tip-title="Export Strain CSV" data-tip="Download multi-decade h_c(f), LISA, PTA, LVK, and SGWB strain table as CSV.">CSV</button>
             <button type="button" class="gw-btn" data-action="export-latex" data-tip-title="Export ApJ LaTeX Table" data-tip="Download AASTeX deluxetable* summary of binary parameters, SNR, hardening, and recoil.">ApJ TeX</button>
             <button type="button" class="gw-btn" data-action="export-bibtex" data-tip-title="Export ADS BibTeX" data-tip="Download ADS BibTeX citations (Peters 1964, Robson+19, Agazie+23, Campanelli+07, Lousto+12).">BibTeX</button>
-            <button type="button" class="gw-close-btn" data-action="close" aria-label="Close GW SMBH Studio">
+            <button type="button" class="gw-close-btn" data-action="close" aria-label="Close GW SMBH">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </header>
 
         <nav class="gw-tabs" role="tablist" aria-label="Gravitational-Wave Analysis Views">
-          <button type="button" class="gw-tab-btn active" role="tab" aria-selected="true" data-tab="strain"
+          <button type="button" class="gw-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="strain"
             data-tip-title="Characteristic Strain Spectrum"
             data-tip="Multi-decade log-log hc(f) from 10⁻⁹ to 10³ Hz across NANOGrav PTA, LISA Robson+19, and LVK O4.">
             ${formatMathHtml('1. Strain $h_c(f)$ vs LISA / PTA / LVK')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="hardening"
+          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hardening"
             data-tip-title="Final-Parsec Hardening Pipeline"
             data-tip="Track binary separation a(t) from Dynamical Friction through Stellar Loss-Cone, Gas Disk migration, and Peters (1964) GW Inspiral.">
             ${formatMathHtml('2. Inspiral & Final-Parsec Hardening')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="sgwb"
+          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sgwb"
             data-tip-title="PTA Stochastic Background & LISA Horizon"
             data-tip="Compare SGWB hc(f) = Ayr (f / yr⁻¹)⁻²/³ against NANOGrav 15-yr, EPTA, PPTA, and inspect the LISA mass-redshift SNR horizon.">
             ${formatMathHtml('3. NANOGrav 15-yr SGWB & Merger Population')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" aria-selected="false" data-tab="recoil"
+          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="recoil"
             data-tip-title="GW Recoil Kick & EM/CGM Counterpart"
             data-tip="Compare Campanelli+07 / Lousto+12 numerical-relativity recoil velocity against host v(esc) and predict X-ray/UV/Radio flare cadence.">
             ${formatMathHtml('4. GW Recoil Kick & EM/CGM Counterpart')}
@@ -577,7 +577,7 @@ export class GwSmbhModal {
                   <span class="gw-badge mono" data-slot="snr-badge">SNR --</span>
                 </div>
                 <div class="gw-canvas-wrap gw-strain-wrap">
-                  <canvas class="gw-canvas" data-canvas="strain"></canvas>
+                  <canvas role="img" class="gw-canvas" data-canvas="strain" aria-label="Gw Smbh strain plot"></canvas>
                 </div>
               </div>
               <div class="gw-table-wrap">
@@ -604,7 +604,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono" data-slot="fps-badge">Checking</span>
                   </div>
                   <div class="gw-canvas-wrap gw-tall-wrap">
-                    <canvas class="gw-canvas" data-canvas="hardening-sep"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="hardening-sep" aria-label="Gw Smbh hardening sep plot"></canvas>
                   </div>
                 </div>
                 <div class="gw-canvas-card">
@@ -613,7 +613,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono" data-slot="ecc-badge">e = 0.05</span>
                   </div>
                   <div class="gw-canvas-wrap gw-tall-wrap">
-                    <canvas class="gw-canvas" data-canvas="hardening-time"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="hardening-time" aria-label="Gw Smbh hardening time plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -628,7 +628,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono" data-slot="sgwb-badge">A_yr = 2.4e-15</span>
                   </div>
                   <div class="gw-canvas-wrap gw-mid-wrap">
-                    <canvas class="gw-canvas" data-canvas="sgwb"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="sgwb" aria-label="Gw Smbh sgwb plot"></canvas>
                   </div>
                 </div>
                 <div class="gw-canvas-card">
@@ -637,7 +637,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono">SNR 10 | 100 | 1000</span>
                   </div>
                   <div class="gw-canvas-wrap gw-mid-wrap">
-                    <canvas class="gw-canvas" data-canvas="horizon"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="horizon" aria-label="Gw Smbh horizon plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -666,7 +666,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono" data-slot="recoil-badge">--</span>
                   </div>
                   <div class="gw-canvas-wrap gw-mid-wrap">
-                    <canvas class="gw-canvas" data-canvas="recoil-gauge"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="recoil-gauge" aria-label="Gw Smbh recoil gauge plot"></canvas>
                   </div>
                 </div>
                 <div class="gw-canvas-card">
@@ -675,7 +675,7 @@ export class GwSmbhModal {
                     <span class="gw-badge mono" data-slot="flare-badge">--</span>
                   </div>
                   <div class="gw-canvas-wrap gw-mid-wrap">
-                    <canvas class="gw-canvas" data-canvas="em-lightcurve"></canvas>
+                    <canvas role="img" class="gw-canvas" data-canvas="em-lightcurve" aria-label="Gw Smbh em lightcurve plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -800,11 +800,7 @@ export class GwSmbhModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isActive = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

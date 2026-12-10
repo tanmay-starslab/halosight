@@ -1,13 +1,25 @@
 """Zero-dependency Python SDK for HaloSight (`cgs-server`)."""
 
+from . import diagnostics
 from .client import (
     CANONICAL_TOOLKIT_SLUGS,
+    REAL_UPSTREAM_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
+    VALID_ENGINE_MODES,
+    VALID_HI_MODELS,
     CgsClient,
     CgsError,
+    HostedRayCastUnavailableError,
     LiveRpcError,
     validate_base_url,
     validate_toolkit_id,
+)
+from .diagnostics import (
+    covering_fraction,
+    format_radial_profile_latex,
+    radial_profile_summary,
+    velocity_width_v90,
+    wilson_interval,
 )
 from .jupyter import (
     CgsResponse,
@@ -38,8 +50,12 @@ __all__ = [
     "CgsResponse",
     "DEFAULT_REGISTRY",
     "HaloSightWidget",
+    "HostedRayCastUnavailableError",
     "LiveRpcError",
+    "REAL_UPSTREAM_TOOLKIT_SLUGS",
     "TOOLKIT_STATUS_SUBPATH",
+    "VALID_ENGINE_MODES",
+    "VALID_HI_MODELS",
     "ToolError",
     "ToolRegistrationError",
     "ToolRegistry",
@@ -48,13 +64,19 @@ __all__ = [
     "ToolValidationError",
     "UserToolSpec",
     "compute_rest_wavelength",
+    "covering_fraction",
+    "diagnostics",
     "embed_workbench",
     "equiv_width_to_linear_log_n",
+    "format_radial_profile_latex",
     "halosight_tool",
     "load_user_tools_module",
+    "radial_profile_summary",
     "render_response_html",
     "validate_base_url",
     "validate_toolkit_id",
+    "velocity_width_v90",
     "virial_radius_kpc",
+    "wilson_interval",
 ]
-__version__ = "0.8.0"
+__version__ = "0.9.0"

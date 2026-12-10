@@ -199,20 +199,29 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = resolve_confined_hf_url(state, &proxy_path)?;
     let cache_path = state.cache.safe_path(entry.scale, &rel)?;
-    let (file, _hdr) =
-        fetch_and_cache_to_disk(state, &upstream_url, &cache_path, Some(Duration::from_secs(4)))
-            .await
-            .ok()?;
+    let (file, _hdr) = fetch_and_cache_to_disk_with_opts(
+        state,
+        &upstream_url,
+        &cache_path,
+        Some(Duration::from_secs(4)),
+        false,
+        expects_non_html_fallback_asset(&rel),
+    )
+    .await
+    .ok()?;
     read_file_bounded(file, max_bytes).await.ok()
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
-/// when the upstream URL stays inside that atlas's dataset after URL normalisation.
+/// when the upstream URL stays inside that atlas's dataset after URL normalisation and names a file.
 fn resolve_confined_hf_url<'a>(
     state: &'a AppState,
     proxy_path: &str,
 ) -> Option<(&'a cgs_core::atlas::AtlasEntry, String, String)> {
     let (entry, rel, url) = state.registry.resolve_hf_url(proxy_path)?;
+    if rel.ends_with('/') {
+        return None;
+    }
     let url = confined_upstream_url(&url, &entry.hf_base_url)?;
     Some((entry, rel, url))
 }
@@ -253,10 +262,10 @@ pub(crate) fn is_allowed_hosted_redirect(previous: &reqwest::Url, next: &reqwest
     is_hf_hosted_domain(&prev_host) && is_hf_hosted_domain(&next_host)
 }
 
-/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches.
-/// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
-pub(crate) fn build_hosted_http_client() -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+/// Redirect policy for hosted asset & Hugging Face fetches (`huggingface.co`,
+/// `cdn-lfs*.huggingface.co`, `*.xethub.hf.co`, `*.hf.co`).
+pub(crate) fn build_hosted_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_HOSTED_REDIRECTS {
             return attempt.error("hosted upstream redirect limit exceeded");
         }
@@ -268,31 +277,62 @@ pub(crate) fn build_hosted_http_client() -> reqwest::Client {
         } else {
             attempt.error("hosted upstream cross-host redirect blocked")
         }
-    });
+    })
+}
+
+/// Idle stream chunk read timeout for hosted HF/CDN downloads (30s).
+/// Allows large valid multi-hundred-MB transfers over slow links while still bounding stalled sockets.
+pub(crate) const HOSTED_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Return `true` only for HTTPS requests targeting the Hugging Face Hub origin (`huggingface.co`),
+/// ensuring `HF_TOKEN` is never sent to third-party hosts, plain HTTP, or CDN domains directly.
+pub(crate) fn is_hf_hub_origin(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str()
+                .is_some_and(|h| h.eq_ignore_ascii_case("huggingface.co"))
+    })
+}
+
+fn apply_hf_token_if_hub(
+    req: reqwest::RequestBuilder,
+    upstream_url: &str,
+    hf_token: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match hf_token {
+        Some(tok) if !tok.is_empty() && is_hf_hub_origin(upstream_url) => req.bearer_auth(tok),
+        _ => req,
+    }
+}
+
+/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches with an idle
+/// chunk `read_timeout` (no fixed total-transfer cap on large streams).
+pub(crate) fn build_hosted_http_client_with_read_timeout(read_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
-        .redirect(policy)
+        .user_agent(format!("halosight/{}", cgs_core::ENGINE_VERSION))
+        .redirect(build_hosted_redirect_policy())
         .dns_resolver(crate::security::global_ip_dns_resolver())
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(read_timeout)
         .build()
         .expect("failed to build SSRF-safe hosted reqwest client")
 }
 
+/// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches.
+/// Blocks arbitrary cross-host redirects while preserving HTTPS same-host and HF CDN redirects.
+pub(crate) fn build_hosted_http_client() -> reqwest::Client {
+    build_hosted_http_client_with_read_timeout(HOSTED_HTTP_READ_TIMEOUT)
+}
+
 /// Return `url` only if it lies under `base/` and is already in the URL parser's canonical form,
 /// so no dot segment (`..`, `%2e%2e`, `\\`, inner `a/../b`) survives and the disk-cache key
-/// derived from the raw path always names the fetched object. Any `%` in the path is refused so
-/// double-encoded segments cannot be decoded into traversal further upstream.
-/// shortcut: percent-encoded or parser-re-encoded file names (e.g. spaces, `%20`) are refused;
-/// allow decoded-then-canonicalised names here if an atlas ever ships such a file.
+/// derived from the raw path always names the fetched object. Any `?`, `#`, `%`, or control
+/// character in the suffix is refused so query/fragment injection, double-encoded traversal,
+/// and query-variant cache poisoning cannot reach upstream or pollute cache keys.
 pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
     let base = base.trim_end_matches('/');
     let suffix = url.strip_prefix(base)?.strip_prefix('/')?;
-    if suffix
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .contains('%')
-    {
+    if suffix.is_empty() || suffix.contains(['?', '#', '%', '\0', '\r', '\n']) {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;
@@ -330,12 +370,38 @@ fn harden_proxy_response(mut resp: Response) -> Response {
 /// `GET /api/hf/{scale}/{rel_path}` (e.g. `/api/hf/cgm/catalog.json`).
 pub(crate) async fn hf_proxy_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
+    Query(q): Query<HfProxyQuery>,
     AxumPath(path): AxumPath<String>,
 ) -> Response {
-    harden_proxy_response(hf_proxy(state, path).await)
+    harden_proxy_response(hf_proxy(state, req_headers, q, path).await)
 }
 
-async fn hf_proxy(state: AppState, path: String) -> Response {
+fn is_hosted_volume_cube_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.starts_with("volumes/")
+        || low.contains("/volumes/")
+        || low.starts_with("gas/")
+        || low.contains("/gas/")
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct HfProxyQuery {
+    #[serde(default)]
+    prefer_local: Option<String>,
+}
+
+fn is_truthy_param(val: Option<&str>) -> bool {
+    val.map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+async fn hf_proxy(
+    state: AppState,
+    req_headers: HeaderMap,
+    q: HfProxyQuery,
+    path: String,
+) -> Response {
     let Some((entry, rel, upstream_url)) = resolve_confined_hf_url(&state, &path) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -356,37 +422,96 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
 
     let content_type = proxy_content_type(&rel);
     let precompressed = is_precompressed_path(&rel);
-    match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
+    let prefer_local = is_truthy_param(q.prefer_local.as_deref());
+    let reject_html = expects_non_html_fallback_asset(&rel);
+    match fetch_and_cache_to_disk_with_opts(
+        &state,
+        &upstream_url,
+        &cache_path,
+        None,
+        prefer_local,
+        reject_html,
+    )
+    .await
+    {
         Ok((file, cache_header)) => {
-            let cache_control = if cache_header == "STALE" {
-                Some("public, max-age=300")
-            } else {
-                Some("public, max-age=86400")
-            };
-            match stream_opened_file_response(
+            let extra_header = is_hosted_volume_cube_path(&rel).then_some((
+                "x-cgs-ionization-model",
+                cgs_core::ionization::IonizationModel::Cloudy17Fg11.id(),
+            ));
+            serve_cached_hf_response(
+                &req_headers,
+                &state.cache,
+                &cache_path,
                 file,
                 content_type,
                 cache_header,
-                cache_control,
                 precompressed,
+                extra_header,
             )
             .await
-            {
-                Ok(resp) => resp,
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("Failed streaming cached HF asset: {e}") })),
-                )
-                    .into_response(),
-            }
         }
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => build_hf_error_response(status, msg, &upstream_url),
     }
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HfCacheQuery {
     url: String,
+    #[serde(default)]
+    prefer_local: Option<String>,
+}
+
+impl HfCacheQuery {
+    fn prefer_local_enabled(&self) -> bool {
+        is_truthy_param(self.prefer_local.as_deref())
+    }
+}
+
+fn build_hf_error_response(status: StatusCode, msg: String, upstream_url: &str) -> Response {
+    let lower = msg.to_ascii_lowercase();
+    let (code, offline) = if lower.contains("circuit breaker open") {
+        ("hf_circuit_open", true)
+    } else if lower.contains("authentication required") {
+        ("hf_upstream_auth_required", false)
+    } else if lower.contains("redirect") {
+        ("hf_redirect_blocked", false)
+    } else if lower.contains("returned http") {
+        ("hf_upstream_http_error", false)
+    } else if lower.contains("exceeds") {
+        ("hf_body_too_large", false)
+    } else if lower.contains("offline")
+        || lower.contains("unreachable")
+        || lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("connect")
+    {
+        ("hf_offline_cache_miss", true)
+    } else {
+        ("hf_upstream_error", false)
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+    let hint = if offline {
+        Some("Asset is not yet present in the local SSD cache (<cache_dir>/hf/). Connect to the internet once so HaloSight can download and cache it atomically on disk, or switch to a bundled local dataset.")
+    } else {
+        None
+    };
+    (
+        status,
+        headers,
+        Json(serde_json::json!({
+            "error": msg,
+            "code": code,
+            "offline": offline,
+            "cached": false,
+            "url": upstream_url,
+            "hint": hint,
+        })),
+    )
+        .into_response()
 }
 
 /// Largest upstream HF body the proxy will buffer (the biggest published cube is well under this).
@@ -397,6 +522,8 @@ pub(crate) const MAX_HF_BODY_BYTES: usize = 512 * 1024 * 1024;
 enum BodyError {
     /// The body is over `MAX_HF_BODY_BYTES`; the host itself is healthy.
     TooLarge,
+    /// The upstream response had a 0-byte body (e.g., 204 or empty 200); do not poison cache.
+    Empty,
     /// The transfer failed; counts against the host's circuit breaker.
     Read(String),
 }
@@ -404,7 +531,8 @@ enum BodyError {
 impl std::fmt::Display for BodyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::TooLarge => write!(f, "upstream body exceeds {MAX_HF_BODY_BYTES} bytes"),
+            Self::TooLarge => f.write_str("upstream body exceeds the size cap"),
+            Self::Empty => write!(f, "upstream returned empty 0-byte response"),
             Self::Read(e) => f.write_str(e),
         }
     }
@@ -412,11 +540,11 @@ impl std::fmt::Display for BodyError {
 
 impl BodyError {
     /// Record the outcome on the circuit permit: a transport read failure counts against
-    /// the host, whereas `TooLarge` proves the upstream host is reachable and healthy.
+    /// the host, whereas `TooLarge` / `Empty` prove the upstream host is reachable.
     fn record(&self, permit: cache::CircuitPermit) {
         match self {
             Self::Read(_) => permit.record_failure(),
-            Self::TooLarge => permit.record_success(),
+            Self::TooLarge | Self::Empty => permit.record_success(),
         }
     }
 }
@@ -429,6 +557,11 @@ async fn read_body_capped(resp: reqwest::Response) -> Result<Bytes, BodyError> {
 
 #[cfg(test)]
 async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<Bytes, BodyError> {
+    if resp.status() == reqwest::StatusCode::NO_CONTENT
+        || resp.content_length().is_some_and(|n| n == 0)
+    {
+        return Err(BodyError::Empty);
+    }
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(BodyError::TooLarge);
     }
@@ -442,23 +575,168 @@ async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<By
     Ok(Bytes::from(buf))
 }
 
-/// Check local disk cache freshness asynchronously without reading file bytes into RAM.
-async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskCacheEntryStatus> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
+/// Validate that `path` lies strictly beneath `cache_root` with zero symlink components in
+/// `cache_root`, any parent directory, or `path` itself.
+///
+/// When `create_parents` is `true`, missing directories (including `cache_root`) are created
+/// one component at a time and re-verified against symlinks. When `create_parents` is `false`,
+/// missing directories return `ErrorKind::NotFound` while symlink/escape attempts return
+/// `ErrorKind::PermissionDenied`.
+fn validate_cache_path_no_symlink(
+    cache_root: &Path,
+    path: &Path,
+    create_parents: bool,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    if create_parents && !cache_root.exists() {
+        std::fs::create_dir_all(cache_root)?;
+    }
+    let root_meta = std::fs::symlink_metadata(cache_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache root is a symlink or not a directory",
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(cache_root)?;
+
+    let rel = path
+        .strip_prefix(cache_root)
+        .or_else(|_| path.strip_prefix(&canonical_root))
+        .map_err(|_| {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "HF cache path escapes cache root",
+            )
+        })?;
+    let file_name = rel.file_name().ok_or_else(|| {
+        Error::new(ErrorKind::InvalidInput, "HF cache path has no file name")
+    })?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+
+    let mut cur = canonical_root.clone();
+    for comp in rel_parent.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "Refusing symlink or non-directory in HF cache path",
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound && create_parents => {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                            Err(ce) => return Err(ce),
+                        }
+                        let meta = std::fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "Refusing symlink or non-directory in HF cache path",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Unsafe path component in HF cache path",
+                ));
+            }
+        }
+    }
+
+    let canonical_parent = std::fs::canonicalize(&cur)?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache parent escapes canonical cache root",
+        ));
+    }
+
+    let target = canonical_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "Refusing symlink in HF cache path",
+            ));
+        }
+        if meta.is_dir() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Refusing directory target in HF cache path",
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// Open an existing cached file strictly confined inside `cache_root` without following
+/// symlinks (`O_NOFOLLOW` on Unix) and verifying via the opened descriptor that it is a
+/// regular file.
+fn open_confined_cache_file_nofollow(
+    cache_root: &Path,
+    path: &Path,
+) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+
+    let confined = validate_cache_path_no_symlink(cache_root, path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&confined)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
-        return None;
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache target is not a regular file",
+        ));
     }
+    Ok(file)
+}
+
+/// Check local disk cache freshness asynchronously without reading file bytes into RAM,
+/// rejecting symlinks and paths escaping `cache.root()`.
+async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskCacheEntryStatus> {
+    let root = cache.root().to_path_buf();
+    let target = path.to_path_buf();
     let ttl = cache.ttl_for_path(path);
-    let age = meta
-        .modified()
-        .ok()
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .unwrap_or(Duration::ZERO);
-    if age <= ttl {
-        Some(DiskCacheEntryStatus::Fresh)
-    } else {
-        Some(DiskCacheEntryStatus::Stale)
-    }
+    tokio::task::spawn_blocking(move || {
+        let confined = validate_cache_path_no_symlink(&root, &target, false).ok()?;
+        let meta = std::fs::symlink_metadata(&confined).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .unwrap_or(Duration::ZERO);
+        if age <= ttl {
+            Some(DiskCacheEntryStatus::Fresh)
+        } else {
+            Some(DiskCacheEntryStatus::Stale)
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Stream an already-opened cached file directly from disk with bounded chunk memory
@@ -503,65 +781,475 @@ async fn stream_cached_file_response(
         .await
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct HfCacheMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_modified: Option<String>,
+}
+
+impl HfCacheMeta {
+    fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+
+    fn if_range_value(&self) -> Option<&str> {
+        self.etag.as_deref().or(self.last_modified.as_deref())
+    }
+}
+
+fn extract_hf_cache_meta(headers: &reqwest::header::HeaderMap) -> HfCacheMeta {
+    let clean = |name: reqwest::header::HeaderName| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.contains(['\r', '\n', '\0']))
+            .map(ToString::to_string)
+    };
+    HfCacheMeta {
+        etag: clean(reqwest::header::ETAG),
+        last_modified: clean(reqwest::header::LAST_MODIFIED),
+    }
+}
+
+fn part_paths_for_dest(confined_dest: &Path) -> (PathBuf, PathBuf) {
+    let file_name = confined_dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    (
+        confined_dest.with_file_name(format!(".{file_name}.part")),
+        confined_dest.with_file_name(format!(".{file_name}.part.meta")),
+    )
+}
+
+fn read_hf_meta_confined(cache_root: &Path, meta_path: &Path) -> Option<HfCacheMeta> {
+    let file = open_confined_cache_file_nofollow(cache_root, meta_path).ok()?;
+    serde_json::from_reader(file).ok()
+}
+
+fn write_hf_meta_confined(
+    cache_root: &Path,
+    meta_path: &Path,
+    meta: &HfCacheMeta,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
+    let confined_meta = validate_cache_path_no_symlink(cache_root, meta_path, true)?;
+    let bytes = serde_json::to_vec(meta)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e.to_string()))?;
+    let seq = STREAM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = confined_meta
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("meta");
+    let tmp_path = confined_meta.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    drop(file);
+    std::fs::rename(&tmp_path, &confined_meta)?;
+    guard.disarm();
+    Ok(())
+}
+
+fn remove_confined_if_exists(cache_root: &Path, path: &Path) {
+    if let Ok(confined) = validate_cache_path_no_symlink(cache_root, path, false) {
+        if let Ok(meta) = std::fs::symlink_metadata(&confined) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                let _ = std::fs::remove_file(&confined);
+            }
+        }
+    }
+}
+
+fn touch_cache_file_mtime_confined(cache_root: &Path, path: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let confined = validate_cache_path_no_symlink(cache_root, path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&confined)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache target is not a regular file",
+        ));
+    }
+    file.set_modified(SystemTime::now())
+}
+
+fn parse_content_range_start_and_total(raw: &str) -> Option<(u64, Option<u64>)> {
+    let rest = raw.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, _end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
+async fn compute_cached_hf_etag(
+    cache: &DiskCache,
+    cache_path: &Path,
+    file: &tokio::fs::File,
+) -> Option<String> {
+    if let Some(sidecar_path) = cgs_core::atlas::cache_meta_sidecar_path(cache_path) {
+        let root = cache.root().to_path_buf();
+        if let Ok(Some(meta)) =
+            tokio::task::spawn_blocking(move || read_hf_meta_confined(&root, &sidecar_path)).await
+        {
+            if let Some(etag) = meta.etag {
+                return Some(etag);
+            }
+        }
+    }
+    let meta = file.metadata().await.ok()?;
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!("\"{len:x}-{mtime_ns:x}\""))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_cached_hf_response(
+    req_headers: &HeaderMap,
+    cache: &DiskCache,
+    cache_path: &Path,
+    file: tokio::fs::File,
+    content_type: &'static str,
+    cache_header: &'static str,
+    precompressed: bool,
+    extra_header: Option<(&'static str, &'static str)>,
+) -> Response {
+    let cache_control: &'static str = if DiskCache::is_mutable_json_path(cache_path) {
+        "no-cache"
+    } else if cache_header == "STALE" {
+        "public, max-age=300"
+    } else {
+        "public, max-age=86400"
+    };
+    let etag = compute_cached_hf_etag(cache, cache_path, &file).await;
+
+    if let Some(ref etag_str) = etag {
+        if crate::if_none_match_matches(req_headers, etag_str) {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-cgs-cache", HeaderValue::from_static(cache_header));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            if let Ok(val) = HeaderValue::from_str(etag_str) {
+                headers.insert(header::ETAG, val);
+            }
+            if let Some((name, val)) = extra_header {
+                if let Ok(hn) = header::HeaderName::from_bytes(name.as_bytes()) {
+                    headers.insert(hn, HeaderValue::from_static(val));
+                }
+            }
+            return (StatusCode::NOT_MODIFIED, headers).into_response();
+        }
+    }
+
+    match stream_opened_file_response(
+        file,
+        content_type,
+        cache_header,
+        Some(cache_control),
+        precompressed,
+    )
+    .await
+    {
+        Ok(mut resp) => {
+            if let Some(ref etag_str) = etag {
+                if let Ok(val) = HeaderValue::from_str(etag_str) {
+                    resp.headers_mut().insert(header::ETAG, val);
+                }
+            }
+            if let Some((name, val)) = extra_header {
+                if let Ok(hn) = header::HeaderName::from_bytes(name.as_bytes()) {
+                    resp.headers_mut().insert(hn, HeaderValue::from_static(val));
+                }
+            }
+            resp
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Failed streaming cached HF asset: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Stream an upstream HTTP response body directly to a sibling temp file, enforce `cap` bytes,
 /// atomically rename into `dest`, and trigger a throttled LRU quota prune sweep.
+#[cfg(test)]
 async fn stream_response_to_disk_cache(
+    cache: &Arc<DiskCache>,
+    dest: &Path,
+    resp: reqwest::Response,
+    cap: usize,
+) -> Result<u64, BodyError> {
+    stream_response_to_disk_cache_with_resume(cache, dest, resp, cap, false, 0).await
+}
+
+fn open_confined_stream_target(
+    cache_root: &Path,
+    dest: &Path,
+    resumable: bool,
+    append_offset: u64,
+) -> std::io::Result<(PathBuf, PathBuf, Option<PathBuf>, std::fs::File)> {
+    use std::io::{Error, ErrorKind};
+
+    for attempt in 0..2 {
+        let confined_dest = validate_cache_path_no_symlink(cache_root, dest, true)?;
+        let (target_path, part_meta_path) = if resumable {
+            let (part_path, meta_path) = part_paths_for_dest(&confined_dest);
+            (part_path, Some(meta_path))
+        } else {
+            let seq = STREAM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let file_name = confined_dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cache");
+            let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+            (confined_dest.with_file_name(tmp_name), None)
+        };
+
+        let mut opts = std::fs::OpenOptions::new();
+        if resumable && append_offset > 0 {
+            let meta = std::fs::symlink_metadata(&target_path)?;
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != append_offset {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "Existing partial HF download changed before resume",
+                ));
+            }
+            opts.write(true).append(true);
+        } else if resumable {
+            if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+                if meta.file_type().is_symlink() || meta.is_dir() {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        "Refusing symlink or directory at HF partial path",
+                    ));
+                }
+            }
+            opts.write(true).create(true).truncate(true);
+        } else {
+            opts.write(true).create_new(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+
+        match opts.open(&target_path) {
+            Ok(file) => return Ok((confined_dest, target_path, part_meta_path, file)),
+            Err(e) if e.kind() == ErrorKind::NotFound && attempt == 0 => {
+                // Concurrent DiskCache::prune_at_excluding may have removed empty parent dirs
+                // right before open; recreate parent dirs and retry once in the same blocking turn.
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(Error::new(
+        ErrorKind::NotFound,
+        "Failed creating HF cache temp file after parent recreation",
+    ))
+}
+
+async fn stream_response_to_disk_cache_with_resume(
     cache: &Arc<DiskCache>,
     dest: &Path,
     mut resp: reqwest::Response,
     cap: usize,
+    resumable: bool,
+    requested_offset: u64,
 ) -> Result<u64, BodyError> {
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(BodyError::TooLarge);
+    let status = resp.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Err(BodyError::Empty);
     }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| BodyError::Read(e.to_string()))?;
-    }
-    let seq = STREAM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cache");
-    let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
-    let tmp_path = dest.with_file_name(tmp_name);
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let mut file = tokio::fs::File::create(&tmp_path)
-        .await
-        .map_err(|e| BodyError::Read(e.to_string()))?;
-    let mut written: usize = 0;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| BodyError::Read(e.to_string()))?
-    {
-        if written.saturating_add(chunk.len()) > cap {
+    let is_partial = resumable
+        && requested_offset > 0
+        && status == reqwest::StatusCode::PARTIAL_CONTENT;
+    let resume_offset: u64 = if is_partial {
+        let content_range = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_start_and_total);
+        match content_range {
+            Some((start, total)) if start == requested_offset => {
+                if total.is_some_and(|t| t > cap as u64) {
+                    let root_cleanup = cache.root().to_path_buf();
+                    let dest_cleanup = dest.to_path_buf();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let (p, pm) = part_paths_for_dest(&dest_cleanup);
+                        remove_confined_if_exists(&root_cleanup, &p);
+                        remove_confined_if_exists(&root_cleanup, &pm);
+                    })
+                    .await;
+                    return Err(BodyError::TooLarge);
+                }
+                requested_offset
+            }
+            _ => {
+                let root_cleanup = cache.root().to_path_buf();
+                let dest_cleanup = dest.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (p, pm) = part_paths_for_dest(&dest_cleanup);
+                    remove_confined_if_exists(&root_cleanup, &p);
+                    remove_confined_if_exists(&root_cleanup, &pm);
+                })
+                .await;
+                return Err(BodyError::Read(
+                    "Upstream 206 Partial Content returned unexpected Content-Range".into(),
+                ));
+            }
+        }
+    } else {
+        if resp.content_length().is_some_and(|n| n == 0) {
+            return Err(BodyError::Empty);
+        }
+        if resp.content_length().is_some_and(|n| n > cap as u64) {
+            if resumable {
+                let root_cleanup = cache.root().to_path_buf();
+                let dest_cleanup = dest.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (p, pm) = part_paths_for_dest(&dest_cleanup);
+                    remove_confined_if_exists(&root_cleanup, &p);
+                    remove_confined_if_exists(&root_cleanup, &pm);
+                })
+                .await;
+            }
             return Err(BodyError::TooLarge);
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| BodyError::Read(e.to_string()))?;
-        written += chunk.len();
+        0
+    };
+
+    let resp_meta = extract_hf_cache_meta(resp.headers());
+    let root_for_write = cache.root().to_path_buf();
+    let dest_for_write = dest.to_path_buf();
+    let resp_meta_for_part = resp_meta.clone();
+    let (confined_dest, tmp_path, part_meta_path, std_file) = tokio::task::spawn_blocking(move || {
+        let opened = open_confined_stream_target(&root_for_write, &dest_for_write, resumable, resume_offset)?;
+        if resumable && !resp_meta_for_part.is_empty() {
+            if let Some(ref pm_path) = opened.2 {
+                let _ = write_hf_meta_confined(&root_for_write, pm_path, &resp_meta_for_part);
+            }
+        }
+        Ok::<_, std::io::Error>(opened)
+    })
+    .await
+    .map_err(|e| BodyError::Read(e.to_string()))?
+    .map_err(|e| BodyError::Read(e.to_string()))?;
+
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut part_meta_guard = part_meta_path.clone().map(TempFileGuard::new);
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut total_written: usize = resume_offset.min(cap as u64) as usize;
+
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if total_written.saturating_add(chunk.len()) > cap {
+                    return Err(BodyError::TooLarge);
+                }
+                if let Err(e) = file.write_all(&chunk).await {
+                    return Err(BodyError::Read(e.to_string()));
+                }
+                total_written += chunk.len();
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if resumable && total_written > 0 {
+                    let _ = file.flush().await;
+                    tmp_guard.disarm();
+                    if let Some(ref mut g) = part_meta_guard {
+                        g.disarm();
+                    }
+                }
+                return Err(BodyError::Read(e.to_string()));
+            }
+        }
     }
     file.flush()
         .await
         .map_err(|e| BodyError::Read(e.to_string()))?;
     drop(file);
 
-    tokio::fs::rename(&tmp_path, dest)
+    if total_written == 0 {
+        return Err(BodyError::Empty);
+    }
+
+    if let Ok(meta) = tokio::fs::symlink_metadata(&confined_dest).await {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(BodyError::Read(
+                "Refusing symlink or directory at HF cache destination".into(),
+            ));
+        }
+    }
+
+    tokio::fs::rename(&tmp_path, &confined_dest)
         .await
         .map_err(|e| BodyError::Read(e.to_string()))?;
     tmp_guard.disarm();
 
     let cache_clone = Arc::clone(cache);
-    let dest_owned = dest.to_path_buf();
+    let dest_owned = confined_dest;
+    let written_u64 = total_written as u64;
+    let part_meta_cleanup = part_meta_path;
+    let mut part_meta_guard_disarm = part_meta_guard;
+    if let Some(ref mut g) = part_meta_guard_disarm {
+        g.disarm();
+    }
     tokio::task::spawn_blocking(move || {
+        let root = cache_clone.root();
+        if let Some(pm_path) = part_meta_cleanup {
+            remove_confined_if_exists(root, &pm_path);
+        }
+        if let Some(sidecar_path) = cgs_core::atlas::cache_meta_sidecar_path(&dest_owned) {
+            if resp_meta.is_empty() {
+                remove_confined_if_exists(root, &sidecar_path);
+            } else {
+                let _ = write_hf_meta_confined(root, &sidecar_path, &resp_meta);
+            }
+        }
+        cache_clone.record_bytes_written(written_u64);
         let _ = cache_clone.prune_if_due_excluding(Some(&dest_owned));
-    });
+    })
+    .await
+    .ok();
 
-    Ok(written as u64)
+    Ok(written_u64)
 }
 
 /// Ensure `cache_path` is populated from local disk cache or upstream HF/hosted URL,
@@ -571,22 +1259,112 @@ async fn stream_response_to_disk_cache(
 /// Pins `cache_path` against concurrent TTL/LRU pruning until the file descriptor is
 /// opened, returning the open file handle alongside the cache header status
 /// (`"HIT"`, `"MISS"`, or `"STALE"`).
+/// True when a fallback asset path expects binary/JSON/data bytes rather than an HTML page,
+/// so an upstream `text/html` soft-404 response must be rejected rather than cached.
+fn expects_non_html_fallback_asset(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    !lower.ends_with(".html") && !lower.ends_with(".htm")
+}
+
+#[cfg(test)]
 async fn fetch_and_cache_to_disk(
     state: &AppState,
     upstream_url: &str,
     cache_path: &Path,
     req_timeout: Option<Duration>,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    fetch_and_cache_to_disk_with_opts(state, upstream_url, cache_path, req_timeout, false, false)
+        .await
+}
+
+pub(crate) async fn fetch_and_cache_to_disk_with_opts(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    fetch_and_cache_to_disk_capped(
+        state,
+        upstream_url,
+        cache_path,
+        req_timeout,
+        prefer_local,
+        reject_html_upstream,
+        MAX_HF_BODY_BYTES,
+    )
+    .await
+}
+
+/// [`fetch_and_cache_to_disk_with_opts`] with a caller-chosen body cap (the hosted raycast path
+/// streams multi-GB bundles to disk, never into RAM). A body over `body_cap` is `413`.
+pub(crate) async fn fetch_and_cache_to_disk_capped(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+    body_cap: usize,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    // Reject symlinks or escapes in cache_path or any existing parent directory up front.
+    let root_check = state.cache.root().to_path_buf();
+    let path_check = cache_path.to_path_buf();
+    let precheck = tokio::task::spawn_blocking(move || {
+        validate_cache_path_no_symlink(&root_check, &path_check, false)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("HF cache path check failed: {e}"),
+        )
+    })?;
+    if let Err(err) = precheck {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            let status = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return Err((status, format!("Unsafe HF cache path: {err}")));
+        }
+    }
+
     let _pin = state.cache.pin_path(cache_path);
-    let cache_header =
-        fetch_and_cache_to_disk_inner(state, upstream_url, cache_path, req_timeout).await?;
-    let file = tokio::fs::File::open(cache_path).await.map_err(|e| {
+    let cache_header = fetch_and_cache_to_disk_inner(
+        state,
+        upstream_url,
+        cache_path,
+        req_timeout,
+        prefer_local,
+        reject_html_upstream,
+        body_cap,
+    )
+    .await?;
+
+    let root_open = state.cache.root().to_path_buf();
+    let path_open = cache_path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || {
+        open_confined_cache_file_nofollow(&root_open, &path_open)
+    })
+    .await
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed opening cached HF asset: {e}"),
         )
+    })?
+    .map_err(|e| {
+        let status = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (status, format!("Failed opening cached HF asset: {e}"))
     })?;
-    Ok((file, cache_header))
+    Ok((tokio::fs::File::from_std(std_file), cache_header))
 }
 
 async fn fetch_and_cache_to_disk_inner(
@@ -594,6 +1372,9 @@ async fn fetch_and_cache_to_disk_inner(
     upstream_url: &str,
     cache_path: &Path,
     req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+    body_cap: usize,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut has_stale = false;
     if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
@@ -603,6 +1384,10 @@ async fn fetch_and_cache_to_disk_inner(
                 return Ok("HIT");
             }
             DiskCacheEntryStatus::Stale => {
+                if prefer_local {
+                    state.inc_stale_serve();
+                    return Ok("STALE");
+                }
                 has_stale = true;
             }
         }
@@ -688,37 +1473,163 @@ async fn fetch_and_cache_to_disk_inner(
                     ));
                 };
 
-                let mut req = state.hosted_http_client.get(upstream_url);
-                if let Some(t) = req_timeout {
-                    req = req.timeout(t);
-                }
-
-                let resp = match req.send().await {
-                    Ok(r) => r,
-                    Err(e) => {
-                        permit.record_failure();
-                        let msg = format!("Upstream HF fetch failed for {upstream_url}: {e}");
-                        leader_guard.finish(SingleflightResult::Failed {
-                            status: StatusCode::BAD_GATEWAY,
-                            message: msg.clone(),
-                        });
-                        if has_stale {
-                            state.inc_stale_serve();
-                            return Ok("STALE");
-                        }
-                        return Err((StatusCode::BAD_GATEWAY, msg));
+                let stale_meta = if has_stale {
+                    if let Some(sidecar_path) = cgs_core::atlas::cache_meta_sidecar_path(cache_path) {
+                        let root = state.cache.root().to_path_buf();
+                        tokio::task::spawn_blocking(move || read_hf_meta_confined(&root, &sidecar_path))
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
                     }
+                } else {
+                    None
                 };
 
-                if !resp.status().is_success() {
+                let resumable_part = req_timeout.is_none();
+                let mut resume_state: Option<(u64, Option<HfCacheMeta>)> = if !has_stale && resumable_part {
+                    let root = state.cache.root().to_path_buf();
+                    let dest_for_part = cache_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || {
+                        let (part_path, part_meta_path) = part_paths_for_dest(&dest_for_part);
+                        let file = open_confined_cache_file_nofollow(&root, &part_path).ok()?;
+                        let len = file.metadata().ok()?.len();
+                        if len == 0 || len >= body_cap as u64 {
+                            return None;
+                        }
+                        let part_meta = read_hf_meta_confined(&root, &part_meta_path);
+                        Some((len, part_meta))
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                };
+
+                let mut resp_opt: Option<reqwest::Response> = None;
+                for range_attempt in 0..2 {
+                    let mut req = state.hosted_http_client.get(upstream_url);
+                    req = apply_hf_token_if_hub(req, upstream_url, state.hf_token.as_deref());
+                    if let Some(t) = req_timeout {
+                        req = req.timeout(t);
+                    }
+                    if let Some(ref meta) = stale_meta {
+                        if let Some(ref etag) = meta.etag {
+                            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                        }
+                        if let Some(ref lm) = meta.last_modified {
+                            req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+                        }
+                    } else if let Some((offset, ref pmeta)) = resume_state {
+                        req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+                        if let Some(if_range) = pmeta.as_ref().and_then(|m| m.if_range_value()) {
+                            req = req.header(reqwest::header::IF_RANGE, if_range);
+                        }
+                    }
+
+                    let resp = match req.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            permit.record_failure();
+                            let msg = if e.is_redirect() {
+                                format!(
+                                    "Upstream Hugging Face redirect blocked or exceeded limit for {upstream_url}: {e}"
+                                )
+                            } else if e.is_connect() || e.is_timeout() {
+                                format!(
+                                    "Hugging Face asset is not in local SSD cache and upstream is unreachable (offline or connection/DNS timeout) for {upstream_url}: {e}"
+                                )
+                            } else {
+                                format!(
+                                    "Hugging Face asset is not in local SSD cache and upstream fetch failed (offline or network error) for {upstream_url}: {e}"
+                                )
+                            };
+                            leader_guard.finish(SingleflightResult::Failed {
+                                status: StatusCode::BAD_GATEWAY,
+                                message: msg.clone(),
+                            });
+                            if has_stale {
+                                state.inc_stale_serve();
+                                return Ok("STALE");
+                            }
+                            return Err((StatusCode::BAD_GATEWAY, msg));
+                        }
+                    };
+
+                    if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                        && resume_state.is_some()
+                        && range_attempt == 0
+                    {
+                        let root = state.cache.root().to_path_buf();
+                        let dest_for_part = cache_path.to_path_buf();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let (p, pm) = part_paths_for_dest(&dest_for_part);
+                            remove_confined_if_exists(&root, &p);
+                            remove_confined_if_exists(&root, &pm);
+                        })
+                        .await;
+                        resume_state = None;
+                        continue;
+                    }
+
+                    resp_opt = Some(resp);
+                    break;
+                }
+
+                let resp = resp_opt.expect("request loop always returns or breaks with response");
+
+                if has_stale && resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                    let resp_meta = extract_hf_cache_meta(resp.headers());
+                    let root = state.cache.root().to_path_buf();
+                    let dest_touch = cache_path.to_path_buf();
+                    let touched = tokio::task::spawn_blocking(move || {
+                        touch_cache_file_mtime_confined(&root, &dest_touch)?;
+                        if !resp_meta.is_empty() {
+                            if let Some(sidecar_path) =
+                                cgs_core::atlas::cache_meta_sidecar_path(&dest_touch)
+                            {
+                                let _ = write_hf_meta_confined(&root, &sidecar_path, &resp_meta);
+                            }
+                        }
+                        Ok::<_, std::io::Error>(())
+                    })
+                    .await;
+                    if matches!(touched, Ok(Ok(()))) {
+                        permit.record_success();
+                        state.inc_disk_cache_hit();
+                        leader_guard.finish(SingleflightResult::Cached);
+                        return Ok("HIT");
+                    }
+                }
+
+                if !resp.status().is_success() || resp.status() == reqwest::StatusCode::NO_CONTENT {
                     if is_upstream_circuit_failure(resp.status()) {
                         permit.record_failure();
                     } else {
                         permit.record_success();
                     }
-                    let st = StatusCode::from_u16(resp.status().as_u16())
-                        .unwrap_or(StatusCode::BAD_GATEWAY);
-                    let msg = format!("Upstream HF returned HTTP {}", resp.status());
+                    let (st, msg) = if matches!(
+                        resp.status(),
+                        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                    ) {
+                        (
+                            StatusCode::BAD_GATEWAY,
+                            format!(
+                                "Upstream HF authentication required (HTTP {}): configure HF_TOKEN for gated datasets",
+                                resp.status().as_u16()
+                            ),
+                        )
+                    } else {
+                        let st = if resp.status() == reqwest::StatusCode::NO_CONTENT {
+                            StatusCode::BAD_GATEWAY
+                        } else {
+                            StatusCode::from_u16(resp.status().as_u16())
+                                .unwrap_or(StatusCode::BAD_GATEWAY)
+                        };
+                        (st, format!("Upstream HF returned HTTP {}", resp.status()))
+                    };
                     leader_guard.finish(SingleflightResult::Failed {
                         status: st,
                         message: msg.clone(),
@@ -730,12 +1641,15 @@ async fn fetch_and_cache_to_disk_inner(
                     return Err((st, msg));
                 }
 
-                if let Err(e) =
-                    stream_response_to_disk_cache(&state.cache, cache_path, resp, MAX_HF_BODY_BYTES)
-                        .await
+                if reject_html_upstream
+                    && resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"))
                 {
-                    e.record(permit);
-                    let msg = format!("Failed reading HF body: {e}");
+                    permit.record_success();
+                    let msg = "Upstream returned text/html for non-HTML asset".to_string();
                     leader_guard.finish(SingleflightResult::Failed {
                         status: StatusCode::BAD_GATEWAY,
                         message: msg.clone(),
@@ -745,6 +1659,37 @@ async fn fetch_and_cache_to_disk_inner(
                         return Ok("STALE");
                     }
                     return Err((StatusCode::BAD_GATEWAY, msg));
+                }
+
+                let requested_offset = resume_state.map(|(off, _)| off).unwrap_or(0);
+                if let Err(e) = stream_response_to_disk_cache_with_resume(
+                    &state.cache,
+                    cache_path,
+                    resp,
+                    body_cap,
+                    resumable_part,
+                    requested_offset,
+                )
+                .await
+                {
+                    e.record(permit);
+                    let (status, msg) = if matches!(e, BodyError::TooLarge) {
+                        (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            format!("upstream body exceeds the {body_cap}-byte cap"),
+                        )
+                    } else {
+                        (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}"))
+                    };
+                    leader_guard.finish(SingleflightResult::Failed {
+                        status,
+                        message: msg.clone(),
+                    });
+                    if has_stale {
+                        state.inc_stale_serve();
+                        return Ok("STALE");
+                    }
+                    return Err((status, msg));
                 }
 
                 permit.record_success();
@@ -777,7 +1722,7 @@ pub(crate) async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::
 }
 
 /// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
-fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
     let trimmed = rel.trim_start_matches('/');
     if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
         return None;
@@ -905,27 +1850,28 @@ async fn read_confined_portal_file(
 /// requests directly from local SSD in `< 2 ms`.
 pub(crate) async fn hf_cache_query_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<HfCacheQuery>,
 ) -> Response {
-    harden_proxy_response(hf_cache_query(state, q).await)
+    harden_proxy_response(hf_cache_query(state, req_headers, q).await)
 }
 
-async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
+async fn hf_cache_query(state: AppState, req_headers: HeaderMap, q: HfCacheQuery) -> Response {
     let raw_url = q.url.trim();
     let Some(upstream_url) = confined_upstream_url(raw_url, HF_ALLOWED_PREFIX)
-        .filter(|_| !raw_url.contains(['\r', '\n', '\0']))
+        .filter(|_| !raw_url.contains(['\r', '\n', '\0']) && !raw_url.ends_with('/'))
     else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "Invalid url: must start with https://huggingface.co/datasets/tanmay-starslab/"
+                "error": "Invalid url: must be a file URL under https://huggingface.co/datasets/tanmay-starslab/"
             })),
         )
             .into_response();
     };
 
     let suffix = &raw_url[HF_ALLOWED_PREFIX.len()..];
-    let path_part = suffix.split(['?', '#']).next().unwrap_or("");
+    let path_part = suffix;
     let hf_cache_root = state.cache.root().join("hf");
     let Some(cache_path) = safe_join_relative(&hf_cache_root, path_part) else {
         return (
@@ -937,39 +1883,41 @@ async fn hf_cache_query(state: AppState, q: HfCacheQuery) -> Response {
 
     let content_type = proxy_content_type(path_part);
     let precompressed = is_precompressed_path(path_part);
-    match fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await {
+    let prefer_local = q.prefer_local_enabled();
+    let reject_html = expects_non_html_fallback_asset(path_part);
+    match fetch_and_cache_to_disk_with_opts(
+        &state,
+        &upstream_url,
+        &cache_path,
+        None,
+        prefer_local,
+        reject_html,
+    )
+    .await
+    {
         Ok((file, cache_header)) => {
-            let cache_control = if cache_header == "STALE" {
-                Some("public, max-age=300")
-            } else {
-                Some("public, max-age=86400")
-            };
-            match stream_opened_file_response(
+            serve_cached_hf_response(
+                &req_headers,
+                &state.cache,
+                &cache_path,
                 file,
                 content_type,
                 cache_header,
-                cache_control,
                 precompressed,
+                None,
             )
             .await
-            {
-                Ok(resp) => resp,
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": format!("Failed streaming cached HF asset: {e}")
-                    })),
-                )
-                    .into_response(),
-            }
         }
-        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((status, msg)) => build_hf_error_response(status, msg, &upstream_url),
     }
 }
 
 /// Resolve an upstream fallback URL for large optional portal assets not bundled inside
 /// `portals/` (e.g. `vendor/mediapipe/*` weights or static `data/s/*.bin` sightline files).
 pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<String> {
+    if rel_inside_portal.ends_with('/') {
+        return None;
+    }
     if let Some(mp) = rel_inside_portal.strip_prefix("vendor/mediapipe/") {
         let base = "https://galaxies.tanmaysingh.uk/vendor/mediapipe";
         return confined_upstream_url(&format!("{base}/{mp}"), base);
@@ -981,16 +1929,20 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
         || rel_inside_portal == "data/catalog.json"
     {
         if portal == "ism" {
-            if let Some(after_data) = rel_inside_portal.strip_prefix("data/") {
-                let base =
-                    "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc";
-                return confined_upstream_url(&format!("{base}/{after_data}"), base);
-            }
+            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+            // `data/gal/<regime>/...` lives at `<regime>/...`; bare `data/...` is the RTML_50pc default.
+            let rel = match rel_inside_portal.strip_prefix("data/gal/") {
+                Some(r) => r.to_string(),
+                None => format!("RTML_50pc/{}", &rel_inside_portal["data/".len()..]),
+            };
+            return confined_upstream_url(&format!("{base}/{rel}"), base);
         }
+        // The github.io project pages now 301 to `http://<scale>.tanmaysingh.uk`, which the hosted
+        // redirect policy rejects (cross-host + HTTP downgrade), so point at the HTTPS hosts directly.
         let base = match portal {
             "cgm" => "https://galaxies.tanmaysingh.uk",
-            "icm" => "https://tanmay-starslab.github.io/icm-atlas/tng50",
-            "igm" => "https://tanmay-starslab.github.io/igm-atlas/igm",
+            "icm" => "https://icm.tanmaysingh.uk/tng50",
+            "igm" => "https://igm.tanmaysingh.uk/igm",
             _ => return None,
         };
         return confined_upstream_url(&format!("{base}/{rel_inside_portal}"), base);
@@ -1010,6 +1962,9 @@ pub(crate) async fn portals_asset_handler(
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.contains(['?', '#', '%', '\0', '\r', '\n']) {
+        return (StatusCode::BAD_REQUEST, "Invalid portal asset path").into_response();
+    }
     let query_suffix = uri
         .query()
         .map(|q| format!("?{q}"))
@@ -1021,6 +1976,13 @@ pub(crate) async fn portals_asset_handler(
         if let Ok(loc) =
             HeaderValue::from_str(&format!("/portals/{trimmed}/index.html{query_suffix}"))
         {
+            headers.insert(header::LOCATION, loc);
+        }
+        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+    }
+    if trimmed == "index.html" || trimmed.is_empty() {
+        let mut headers = HeaderMap::new();
+        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/cgm/index.html{query_suffix}")) {
             headers.insert(header::LOCATION, loc);
         }
         return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
@@ -1206,8 +2168,16 @@ pub(crate) async fn portals_asset_handler(
 
     let make_portal_resp =
         |extra_name: &'static str, extra_val: &'static str, cache_control: &'static str, bytes: Vec<u8>| {
-            let extra: &[(&str, &str)] = if precompressed {
+            let extra: &[(&str, &str)] = if precompressed && is_html {
+                &[
+                    (extra_name, extra_val),
+                    ("x-cgs-precompressed", "1"),
+                    ("referrer-policy", "same-origin"),
+                ]
+            } else if precompressed {
                 &[(extra_name, extra_val), ("x-cgs-precompressed", "1")]
+            } else if is_html {
+                &[(extra_name, extra_val), ("referrer-policy", "same-origin")]
             } else {
                 &[(extra_name, extra_val)]
             };
@@ -1263,17 +2233,88 @@ pub(crate) async fn portals_asset_handler(
         }
     }
 
-    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream with single-flight coalescing
+    // 1d. Transparent fallback & redirect for relative `learn/...` references inside scale portals
+    //     (e.g. `tier_worker.js` importing `../learn/how-a-spectrum-is-made/js/stage/glcheck.js`,
+    //     or relative `learn/how-a-spectrum-is-made/` story handoff links).
+    if portal != "learn" && (inside == "learn" || inside.starts_with("learn/")) {
+        let raw_inside = trimmed
+            .split_once('/')
+            .map(|(_, rest)| rest)
+            .unwrap_or("learn/index.html");
+        let learn_candidate = safe_join_relative(&state.portals_dir, inside);
+        let is_learn_dir = if let Some(ref lp) = learn_candidate {
+            if let Some(resolved_lp) = resolve_confined_path(&state.portals_dir, lp).await {
+                tokio::fs::metadata(&resolved_lp)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_html || is_learn_dir {
+            let target_rel = if raw_inside.ends_with('/') || raw_inside.to_ascii_lowercase().ends_with(".html") {
+                raw_inside.to_string()
+            } else {
+                format!("{raw_inside}/")
+            };
+            let mut headers = HeaderMap::new();
+            if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{target_rel}{query_suffix}")) {
+                headers.insert(header::LOCATION, loc);
+            }
+            return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+        }
+        if let Some(learn_path) = learn_candidate {
+            if let Some(bytes) = read_confined_portal_file(&state.portals_dir, &learn_path).await {
+                return make_portal_resp(
+                    "x-cgs-portal-source",
+                    "bundled-learn",
+                    portal_fresh_cc,
+                    bytes,
+                );
+            }
+        }
+    }
+
+    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream with single-flight coalescing.
+    //    When `CGS_AUTH_TOKEN` is configured, never perform outbound HTTPS fetches or write into
+    //    `<cache_dir>/portals-fallback` on behalf of unauthenticated requests.
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
+        if state.is_auth_enabled() && !state.is_request_authenticated(&req_headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: remote portal fallback fetch requires authentication when CGS_AUTH_TOKEN is set"
+                })),
+            )
+                .into_response();
+        }
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
-            if let Ok((file, cache_header)) =
-                fetch_and_cache_to_disk(&state, &upstream_url, &cache_path, None).await
+            let reject_html = expects_non_html_fallback_asset(inside);
+            if let Ok((file, cache_header)) = fetch_and_cache_to_disk_with_opts(
+                &state,
+                &upstream_url,
+                &cache_path,
+                None,
+                false,
+                reject_html,
+            )
+            .await
             {
                 let cc = if cache_header == "STALE" {
                     Some("public, max-age=300")
                 } else {
                     Some(portal_fresh_cc)
+                };
+                let content_type = if inside.starts_with("vendor/mediapipe/")
+                    && (inside.ends_with(".js") || inside.ends_with(".mjs"))
+                {
+                    "application/javascript; charset=utf-8"
+                } else {
+                    proxy_content_type(inside)
                 };
                 if let Ok(resp) = stream_opened_file_response(
                     file,
@@ -1284,7 +2325,7 @@ pub(crate) async fn portals_asset_handler(
                 )
                 .await
                 {
-                    return resp;
+                    return harden_proxy_response(resp);
                 }
             }
         }
@@ -1371,8 +2412,8 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     }
 
     let reg: HashSet<&str> = match registry_keys {
-        Some(keys) => keys.iter().copied().collect(),
-        None => TNGS_REGISTRY_KEYS.iter().copied().collect(),
+        Some(keys) if !keys.is_empty() => keys.iter().copied().collect(),
+        _ => TNGS_REGISTRY_KEYS.iter().copied().collect(),
     };
     let ver = raw[4];
     let nl = raw[5] as usize;
@@ -1432,9 +2473,26 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
                     "TNGS v1: line {k:?} has n {n} outside 1..{TNGS_MAX_WEB_N}"
                 ));
             }
+            if !(lam0.is_finite() && dlg.is_finite() && rest.is_finite()) {
+                return Err(format!(
+                    "TNGS v1: line {k:?} has non-finite lam0, dlg or rest"
+                ));
+            }
+            if !(rest > 0.0 && dlg > 0.0) {
+                return Err(format!(
+                    "TNGS v1: line {k:?} has non-positive rest ({rest}) or dlg ({dlg})"
+                ));
+            }
             let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v1 size overflow".to_string())?;
             if o.checked_add(payload_bytes).is_none_or(|end| end > len) {
                 return Err("truncated TNGS binary".to_string());
+            }
+            let u0 = C_KMS * (lam0 / rest - 1.0);
+            let du = C_KMS * dlg / rest;
+            if !u0.is_finite() || !du.is_finite() || du <= 0.0 {
+                return Err(format!(
+                    "TNGS v1: line {k:?} produced invalid grid (u0={u0}, du={du})"
+                ));
             }
             if k == "HILyb" || !reg.contains(k) {
                 skipped.push(k.to_string());
@@ -1444,8 +2502,6 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
                     let q = read_u16_le(raw, o + 2 * i)?;
                     flux.push(f64::from(q) / 65535.0);
                 }
-                let u0 = C_KMS * (lam0 / rest - 1.0);
-                let du = C_KMS * dlg / rest;
                 lines.insert(k.to_string(), TngsLine { n, u0, du, rest, flux });
             }
             o += payload_bytes;
@@ -1467,8 +2523,8 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
     if len < 16 {
         return Err("truncated TNGS binary".to_string());
     }
-    if nl < 1 || nl > reg.len() {
-        return Err(format!("TNGS v2: nlines {nl} outside 1..{}", reg.len()));
+    if !(1..=255).contains(&nl) {
+        return Err(format!("TNGS v2: nlines {nl} outside 1..255"));
     }
     let v_sys = read_f64_le(raw, 8)?;
     if !v_sys.is_finite() {
@@ -1516,6 +2572,9 @@ pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result
         }
         if du <= 0.0 {
             return Err(format!("TNGS v2: line {key:?} has du {du} <= 0"));
+        }
+        if rest <= 0.0 {
+            return Err(format!("TNGS v2: line {key:?} has non-positive rest {rest}"));
         }
 
         let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v2 size overflow".to_string())?;
@@ -1844,10 +2903,15 @@ pub fn parse_components_for_sightline(
         ions.insert(k.clone(), parsed);
     }
 
+    let is_single_sightline_slice = root.get("components").is_some();
     let aod_for_sid = root
         .get("aod")
         .and_then(|a| a.as_object())
-        .and_then(|m| m.get(sid).and_then(|v| v.as_object()).or(Some(m)))
+        .and_then(|m| {
+            m.get(sid)
+                .and_then(|v| v.as_object())
+                .or_else(|| is_single_sightline_slice.then_some(m))
+        })
         .or_else(|| entry_obj.get("aod").and_then(|v| v.as_object()));
     annotate_component_limits(&mut ions, aod_for_sid);
 
@@ -1905,10 +2969,14 @@ pub(crate) async fn fetch_hosted_asset_bytes(
     max_bytes: usize,
 ) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
     let rel_clean = rel_path.trim_start_matches('/');
+    if rel_clean.is_empty() || rel_clean.ends_with('/') {
+        return Err((StatusCode::BAD_REQUEST, "Invalid hosted asset path".to_string()));
+    }
+    let reject_html = expects_non_html_fallback_asset(rel_clean);
     if base_url.starts_with(HF_ALLOWED_PREFIX) {
         let raw_full_url = format!("{base_url}{rel_clean}");
         let full_url = confined_upstream_url(&raw_full_url, HF_ALLOWED_PREFIX)
-            .filter(|u| !u.contains(['\r', '\n', '\0']))
+            .filter(|u| !u.contains(['\r', '\n', '\0']) && !u.ends_with('/'))
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid hosted upstream URL".to_string()))?;
         let suffix = &full_url[HF_ALLOWED_PREFIX.len()..];
         let path_part = suffix.split(['?', '#']).next().unwrap_or("");
@@ -1917,7 +2985,8 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
         let (file, cache_header) =
-            fetch_and_cache_to_disk(state, &full_url, &cache_path, None).await?;
+            fetch_and_cache_to_disk_with_opts(state, &full_url, &cache_path, None, false, reject_html)
+                .await?;
         let bytes = read_file_bounded(file, max_bytes).await?;
         return Ok((bytes, cache_header));
     }
@@ -1943,8 +3012,15 @@ pub(crate) async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            if let Ok((file, cache_header)) =
-                fetch_and_cache_to_disk(state, &upstream_url, &cache_path, None).await
+            if let Ok((file, cache_header)) = fetch_and_cache_to_disk_with_opts(
+                state,
+                &upstream_url,
+                &cache_path,
+                None,
+                false,
+                reject_html,
+            )
+            .await
             {
                 let bytes = read_file_bounded(file, max_bytes).await?;
                 return Ok((bytes, cache_header));
@@ -1961,8 +3037,28 @@ pub(crate) struct HostedCatalogQuery {
     base_url: String,
 }
 
+fn compute_hosted_spectrum_etag(
+    base_url: &str,
+    sid: &str,
+    cat_bytes: &[u8],
+    bin_bytes: &[u8],
+    comp_source: Option<(&str, &[u8])>,
+) -> String {
+    let cat_hash = cgs_core::derived_cache::sha256_hex(cat_bytes);
+    let bin_hash = cgs_core::derived_cache::sha256_hex(bin_bytes);
+    let (comp_tag, comp_hash) = match comp_source {
+        Some((tag, bytes)) => (tag, cgs_core::derived_cache::sha256_hex(bytes)),
+        None => ("none", String::new()),
+    };
+    let composite = format!(
+        "v1:{base_url}:{sid}:{cat_hash}:{bin_hash}:{comp_tag}:{comp_hash}"
+    );
+    crate::compute_sha256_etag(composite.as_bytes())
+}
+
 pub(crate) async fn hosted_catalog_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<HostedCatalogQuery>,
 ) -> Response {
     let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
@@ -1977,8 +3073,21 @@ pub(crate) async fn hosted_catalog_handler(
     {
         Ok((bytes, cache_status)) => match serde_json::from_slice::<HostedCatalog>(&bytes) {
             Ok(catalog) => {
+                let etag = crate::compute_sha256_etag(&bytes);
+                let cache_control = match cache_status {
+                    "STALE" => "public, max-age=300",
+                    "BUNDLED" => "public, max-age=3600",
+                    _ => "no-cache",
+                };
+                if crate::if_none_match_matches(&req_headers, &etag) {
+                    return crate::not_modified_response(&etag, cache_control);
+                }
                 let mut headers = HeaderMap::new();
                 headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+                headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+                if let Ok(val) = HeaderValue::from_str(&etag) {
+                    headers.insert(header::ETAG, val);
+                }
                 (StatusCode::OK, headers, Json(catalog)).into_response()
             }
             Err(e) => (
@@ -2002,11 +3111,13 @@ pub(crate) struct HostedSpectrumQuery {
     azimuth_deg: Option<f64>,
     #[serde(default)]
     inclination_deg: Option<f64>,
+    #[serde(default)]
+    half_box_kpc: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 struct HostedSpectrumResponse {
-    provenance: &'static str,
+    provenance: String,
     cache_status: &'static str,
     sid: String,
     entry: HostedSightlineEntry,
@@ -2017,28 +3128,114 @@ struct HostedSpectrumResponse {
     components: Option<HostedComponentsParsed>,
 }
 
+fn derive_hosted_provenance(catalog: &HostedCatalog, base_url: &str) -> String {
+    let source_kind = if base_url.starts_with("/portals/") {
+        "Bundled Portal"
+    } else {
+        "HF SSD"
+    };
+    let pick_str = |val: Option<&serde_json::Value>, keys: &[&str]| -> Option<String> {
+        let v = val?;
+        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_string());
+        }
+        let obj = v.as_object()?;
+        for k in keys {
+            if let Some(s) = obj
+                .get(*k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_string());
+            }
+        }
+        None
+    };
+
+    if let Some(explicit) = pick_str(
+        catalog.spectra_source.as_ref(),
+        &["provenance", "label", "description"],
+    )
+    .or_else(|| pick_str(catalog.generation.as_ref(), &["provenance", "label"]))
+    {
+        return format!("{explicit} ({source_kind})");
+    }
+
+    let sim = pick_str(catalog.galaxy.as_ref(), &["simulation", "suite", "name"])
+        .or_else(|| pick_str(catalog.generation.as_ref(), &["simulation", "code"]))
+        .or_else(|| pick_str(catalog.spectra_source.as_ref(), &["simulation", "source", "code"]));
+    let cloudy = pick_str(
+        catalog.generation.as_ref(),
+        &["cloudy_version", "ionization_model", "cloudy"],
+    )
+    .or_else(|| {
+        pick_str(
+            catalog.spectra_source.as_ref(),
+            &["cloudy_version", "ionization_model"],
+        )
+    });
+
+    match (sim, cloudy) {
+        (Some(s), Some(c)) => format!("{s} · {c} ({source_kind})"),
+        (Some(s), None) => format!("{s} ({source_kind})"),
+        (None, Some(c)) => format!("Hosted Atlas · {c} ({source_kind})"),
+        (None, None) => format!("Hosted Atlas ({source_kind})"),
+    }
+}
+
 fn select_hosted_entry<'a>(
     catalog: &'a HostedCatalog,
     requested_sid: Option<&str>,
     impact_b: Option<f64>,
     azimuth_deg: Option<f64>,
     inclination_deg: Option<f64>,
+    requested_half_box_kpc: Option<f64>,
 ) -> Option<&'a HostedSightlineEntry> {
     if catalog.entries.is_empty() {
         return None;
     }
     if let Some(sid) = requested_sid.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(hit) = catalog.entries.iter().find(|e| e.id == sid) {
-            return Some(hit);
-        }
+        return catalog.entries.iter().find(|e| e.id == sid);
     }
 
-    let r200_kpc = catalog
-        .galaxy
-        .as_ref()
-        .and_then(|g| g.get("R200c_kpc"))
-        .and_then(|v| v.as_f64())
+    let half_box_kpc = requested_half_box_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            catalog.galaxy.as_ref().and_then(|g| {
+                g.get("half_box_kpc")
+                    .and_then(|v| v.as_f64())
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or_else(|| {
+                        g.get("box_size_kpc")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|b| b * 0.5)
+                    })
+                    .or_else(|| {
+                        g.get("box_kpc")
+                            .and_then(|v| v.as_f64())
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .map(|b| b * 0.5)
+                    })
+                    .or_else(|| {
+                        let is_icm_cluster = g
+                            .get("subhalo_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| s.starts_with("tngc_") || s.starts_with("simba100_c"))
+                            || g.get("sim")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case("TNG-Cluster"));
+                        if is_icm_cluster {
+                            Some(4000.0)
+                        } else {
+                            g.get("R200c_kpc")
+                                .and_then(|v| v.as_f64())
+                                .filter(|v| v.is_finite() && *v > 0.0)
+                        }
+                    })
+            })
+        })
         .unwrap_or(246.4);
 
     if let Some(target_b) = impact_b.filter(|x| x.is_finite()) {
@@ -2046,11 +3243,11 @@ fn select_hosted_entry<'a>(
         let target_inc = inclination_deg.filter(|x| x.is_finite());
         return catalog.entries.iter().min_by(|a, b| {
             let score_of = |e: &HostedSightlineEntry| -> f64 {
-                let rho = e.b_kpc / r200_kpc;
+                let rho = e.b_kpc / half_box_kpc.max(1e-6);
                 let db = (rho - target_b).abs() / 0.05;
                 let daz = (((e.azimuth_deg - target_az + 540.0).rem_euclid(360.0)) - 180.0).abs() / 30.0;
                 let dinc = match (target_inc, e.inclination_deg) {
-                    (Some(ti), Some(ei)) => (ti - ei).abs() / 25.0,
+                    (Some(ti), Some(ei)) => (ti - ei).abs() / 30.0 * 0.6,
                     _ => 0.0,
                 };
                 db + daz + dinc
@@ -2078,6 +3275,7 @@ fn select_hosted_entry<'a>(
 
 pub(crate) async fn hosted_spectrum_handler(
     State(state): State<AppState>,
+    req_headers: HeaderMap,
     Query(q): Query<HostedSpectrumQuery>,
 ) -> Response {
     let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
@@ -2087,6 +3285,16 @@ pub(crate) async fn hosted_spectrum_handler(
         )
             .into_response();
     };
+
+    if let Some(hb) = q.half_box_kpc {
+        if !hb.is_finite() || hb <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("half_box_kpc must be a finite positive number, got {hb}") })),
+            )
+                .into_response();
+        }
+    }
 
     let (cat_bytes, cat_cache) = match fetch_hosted_asset_bytes(
         &state,
@@ -2110,18 +3318,37 @@ pub(crate) async fn hosted_spectrum_handler(
         }
     };
 
+    let resolved_half_box_kpc = q.half_box_kpc.or_else(|| {
+        let lower_base = base_url.to_ascii_lowercase();
+        let has_explicit_box = catalog.galaxy.as_ref().is_some_and(|g| {
+            g.get("half_box_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+                || g.get("box_size_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+                || g.get("box_kpc").and_then(|v| v.as_f64()).is_some_and(|v| v.is_finite() && v > 0.0)
+        });
+        if !has_explicit_box && (lower_base.contains("/icm/") || lower_base.contains("icm-atlas")) {
+            Some(4000.0)
+        } else {
+            None
+        }
+    });
+
     let Some(entry) = select_hosted_entry(
         &catalog,
         q.sid.as_deref(),
         q.impact_b,
         q.azimuth_deg,
         q.inclination_deg,
+        resolved_half_box_kpc,
     )
     .cloned()
     else {
+        let msg = match q.sid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sid) => format!("Sightline '{sid}' not found in catalog"),
+            None => "Catalog has no sightline entries".to_string(),
+        };
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Catalog has no sightline entries" })),
+            Json(serde_json::json!({ "error": msg })),
         )
             .into_response();
     };
@@ -2146,6 +3373,62 @@ pub(crate) async fn hosted_spectrum_handler(
         Ok(v) => v,
         Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
     };
+
+    // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
+    let slice_rel = format!("c/{}.json", entry.id);
+    let (comp_raw, comp_cache, comp_degraded) = match fetch_hosted_asset_bytes(
+        &state,
+        &base_url,
+        &slice_rel,
+        MAX_HOSTED_JSON_ASSET_BYTES,
+    )
+    .await
+    {
+        Ok((bytes, c)) => (Some(("slice", bytes)), Some(c), false),
+        Err((st1, _)) => match fetch_hosted_asset_bytes(
+            &state,
+            &base_url,
+            "components.json",
+            MAX_HOSTED_JSON_ASSET_BYTES,
+        )
+        .await
+        {
+            Ok((bytes, c)) => (Some(("full", bytes)), Some(c), false),
+            Err((st2, _)) => (
+                None,
+                None,
+                entry.has_components
+                    || st1 != StatusCode::NOT_FOUND
+                    || st2 != StatusCode::NOT_FOUND,
+            ),
+        },
+    };
+
+    let cache_status =
+        if bin_cache == "STALE" || cat_cache == "STALE" || comp_cache == Some("STALE") {
+            "STALE"
+        } else if bin_cache == "HIT" || cat_cache == "HIT" {
+            "HIT"
+        } else {
+            bin_cache
+        };
+    let cache_control = if comp_degraded {
+        "no-cache"
+    } else if cache_status == "STALE" {
+        "public, max-age=300"
+    } else {
+        "public, max-age=86400"
+    };
+    let etag = compute_hosted_spectrum_etag(
+        &base_url,
+        &entry.id,
+        &cat_bytes,
+        &bin_bytes,
+        comp_raw.as_ref().map(|(tag, bytes)| (*tag, bytes.as_slice())),
+    );
+    if crate::if_none_match_matches(&req_headers, &etag) {
+        return crate::not_modified_response(&etag, cache_control);
+    }
 
     let keys_owned: Vec<String> = if catalog.ions.is_empty() {
         TNGS_REGISTRY_KEYS.iter().map(|s| (*s).to_string()).collect()
@@ -2175,47 +3458,22 @@ pub(crate) async fn hosted_spectrum_handler(
         }
     };
 
-    // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
-    let slice_rel = format!("c/{}.json", entry.id);
-    let components = match fetch_hosted_asset_bytes(
-        &state,
-        &base_url,
-        &slice_rel,
-        MAX_HOSTED_JSON_ASSET_BYTES,
-    )
-    .await
-    {
-        Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+    let components = comp_raw.and_then(|(_, bytes)| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
-            .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
-        Err(_) => match fetch_hosted_asset_bytes(
-            &state,
-            &base_url,
-            "components.json",
-            MAX_HOSTED_JSON_ASSET_BYTES,
-        )
-        .await
-        {
-            Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
-            Err(_) => None,
-        },
-    };
+            .and_then(|v| parse_components_for_sightline(&v, &entry.id))
+    });
 
     let v_sys = decoded.v_sys.unwrap_or(entry.v_sys);
-    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
-        "STALE"
-    } else if bin_cache == "HIT" || cat_cache == "HIT" {
-        "HIT"
-    } else {
-        bin_cache
-    };
 
     let mut headers = HeaderMap::new();
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if let Ok(val) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, val);
+    }
     let payload = HostedSpectrumResponse {
-        provenance: "THOR · CLOUDY c17.03 (HF SSD)",
+        provenance: derive_hosted_provenance(&catalog, &base_url),
         cache_status,
         sid: entry.id.clone(),
         entry,
@@ -2962,5 +4220,2156 @@ mod tests {
         // Truncated v1 and v2 buffers must return Err without panicking.
         assert!(decode_tngs_bytes(b"TNGS\x01\x03\x00\x00\x01\x00", None).is_err());
         assert!(decode_tngs_bytes(b"TNGS\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", None).is_err());
+    }
+
+    #[test]
+    fn hf_redirect_policy_allows_all_hf_lfs_and_xethub_cdn_hops() {
+        let origin = reqwest::Url::parse(
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/gas/L0/nH.webp",
+        )
+        .unwrap();
+        let hops = [
+            "https://huggingface.co/api/resolve-cache/datasets/tanmay-starslab/tng50-sub488530-viz/rev/gas/L0/nH.webp",
+            "https://cdn-lfs.huggingface.co/repos/ab/cd/blob123",
+            "https://cdn-lfs-us-1.huggingface.co/repos/ab/cd/blob123",
+            "https://cdn-lfs-eu-1.hf.co/repos/ab/cd/blob123",
+            "https://cas-bridge.xethub.hf.co/xet-bridge-us/blob123",
+            "https://us.aws.cdn.hf.co/xet-bridge-us/blob123",
+        ];
+        let mut prev = origin.clone();
+        for raw_next in hops {
+            let next = reqwest::Url::parse(raw_next).unwrap();
+            assert!(
+                is_allowed_hosted_redirect(&origin, &next),
+                "origin -> {raw_next} must be allowed"
+            );
+            assert!(
+                is_allowed_hosted_redirect(&prev, &next),
+                "chained HF CDN hop {} -> {raw_next} must be allowed",
+                prev
+            );
+            prev = next;
+        }
+    }
+
+    #[tokio::test]
+    async fn hf_cache_follows_302_redirects_caches_atomically_and_reports_clear_offline_diagnostics() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let cdn_payload = b"HF_XETHUB_LFS_CUBE_PAYLOAD_W112C".to_vec();
+        let cdn_payload_route = cdn_payload.clone();
+        let cdn_app = Router::new().route(
+            "/xet-bridge/cube.bin",
+            get(move || {
+                let body = cdn_payload_route.clone();
+                async move { body }
+            }),
+        );
+        let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_listener.local_addr().unwrap();
+        let cdn_server = tokio::spawn(async move {
+            let _ = axum::serve(cdn_listener, cdn_app).await;
+        });
+
+        let redirect_loc = format!("http://{cdn_addr}/xet-bridge/cube.bin");
+        let hub_app = Router::new().route(
+            "/datasets/tanmay-starslab/test-viz/resolve/main/cube.bin",
+            get(move || {
+                let loc = redirect_loc.clone();
+                async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::LOCATION, HeaderValue::from_str(&loc).unwrap());
+                    (StatusCode::FOUND, headers, Body::empty())
+                }
+            }),
+        );
+        let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_addr = hub_listener.local_addr().unwrap();
+        let hub_server = tokio::spawn(async move {
+            let _ = axum::serve(hub_listener, hub_app).await;
+        });
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-w112c-hf-302-offline-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"))
+            .with_auth_token("w112c-desktop-tok");
+        state.hosted_http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::limited(MAX_HOSTED_REDIRECTS))
+            .connect_timeout(Duration::from_millis(400))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+
+        // 1. Exercise 302 redirect hop -> atomic disk cache write -> HIT -> offline STALE
+        let cache_file = root
+            .join("cache")
+            .join("hf")
+            .join("test-viz/resolve/main/cube.json");
+        let upstream_redirect_url =
+            format!("http://{hub_addr}/datasets/tanmay-starslab/test-viz/resolve/main/cube.bin");
+        let (mut f_miss, hdr_miss) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &upstream_redirect_url,
+            &cache_file,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("302 redirect hop must stream and cache atomically");
+        assert_eq!(hdr_miss, "MISS");
+        let mut got = Vec::new();
+        f_miss.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, cdn_payload);
+        assert_eq!(std::fs::read(&cache_file).unwrap(), cdn_payload);
+
+        // Verify zero leftover .tmp files in parent directory
+        let leftovers: Vec<_> = std::fs::read_dir(cache_file.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic rename must leave zero .tmp files");
+
+        // Shut down both mock servers to simulate offline desktop mode
+        hub_server.abort();
+        cdn_server.abort();
+
+        // Backdate cached JSON mtime so it is Stale, and verify prefer_local=1 serves STALE
+        // immediately via cookie-free Bearer auth on /api/hf-cache without touching network.
+        let stale_mtime = SystemTime::now() - Duration::from_secs(86_400 * 30);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(stale_mtime)
+            .unwrap();
+
+        let app = crate::build_router(state);
+        let prefer_local_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https%3A%2F%2Fhuggingface.co%2Fdatasets%2Ftanmay-starslab%2Ftest-viz%2Fresolve%2Fmain%2Fcube.json&prefer_local=1")
+                    .header(header::AUTHORIZATION, "Bearer w112c-desktop-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefer_local_resp.status(), StatusCode::OK);
+        assert_eq!(
+            prefer_local_resp
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+        let body_bytes = prefer_local_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body_bytes[..], &cdn_payload[..]);
+
+        // 2. Verify uncached /api/hf-cache request when upstream is unreachable/offline returns
+        //    structured JSON error diagnostics (code, offline, cached=false, hint, x-cgs-cache=MISS).
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let offline_state = {
+            let mut s = AppState::new(root.join("ui"), root.join("cache2"));
+            s.hosted_http_client = reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(300))
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap();
+            s
+        };
+        let uncached_path = root.join("cache2/hf/uncached.bin");
+        let err = fetch_and_cache_to_disk_with_opts(
+            &offline_state,
+            &format!("http://{closed_addr}/datasets/tanmay-starslab/missing.bin"),
+            &uncached_path,
+            Some(Duration::from_millis(300)),
+            true,
+            false,
+        )
+        .await
+        .expect_err("offline uncached HF fetch must fail cleanly");
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        let diag_resp = build_hf_error_response(
+            err.0,
+            err.1,
+            "https://huggingface.co/datasets/tanmay-starslab/missing/resolve/main/cube.bin",
+        );
+        assert_eq!(diag_resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            diag_resp
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let diag_json: serde_json::Value = serde_json::from_slice(
+            &diag_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(diag_json["code"], "hf_offline_cache_miss");
+        assert_eq!(diag_json["offline"], true);
+        assert_eq!(diag_json["cached"], false);
+        assert!(
+            diag_json["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("local SSD cache")),
+            "offline error must include actionable SSD cache hint: {diag_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn all_portals_serve_cookie_free_with_same_origin_referrer_policy_and_learn_fallbacks() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let portals_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        if !portals_root.join("cgm/index.html").exists() {
+            return;
+        }
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("cgs-w112c-all-portals-{uniq}"));
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_portals_dir(&portals_root)
+            .with_auth_token("w112c-secret-tok");
+        let app = crate::build_router(state);
+
+        // 1. Every embedded portal HTML loads HTTP 200 without cookies and sets Referrer-Policy: same-origin
+        for uri in [
+            "/portals/cgm/index.html?token=w112c-secret-tok",
+            "/portals/icm/index.html?token=w112c-secret-tok",
+            "/portals/igm/index.html?token=w112c-secret-tok",
+            "/portals/ism/index.html?token=w112c-secret-tok",
+            "/portals/local3d/index.html?token=w112c-secret-tok",
+            "/portals/unified3d/index.html?token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/clean/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/damped/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/empty/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/hot/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/multiphase/index.html?embed=1&token=w112c-secret-tok",
+            "/portals/learn/how-a-spectrum-is-made/render.html?token=w112c-secret-tok",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} must load cookie-free");
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("same-origin"),
+                "{uri} must carry Referrer-Policy: same-origin"
+            );
+        }
+
+        // 2. Relative `../learn/...` JS module imports inside scale workers (`tier_worker.js`) resolve cleanly
+        for worker_dep in [
+            "/portals/cgm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/icm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/igm/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+            "/portals/ism/learn/how-a-spectrum-is-made/js/stage/glcheck.js",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(worker_dep).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{worker_dep} must resolve to bundled learn module");
+        }
+
+        // 3. Relative `/portals/{scale}/learn/how-a-spectrum-is-made` redirects to `/portals/learn/...` preserving `?token=`
+        let redir = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/learn/how-a-spectrum-is-made?token=w112c-secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redir.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            redir
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/portals/learn/how-a-spectrum-is-made/?token=w112c-secret-tok")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r8_rejects_query_fragment_injection_and_cache_poisoning() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!("cgs-r8-inj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = crate::build_router(state);
+
+        for uri in [
+            "/api/hf/cgm/catalog.json%3ffoo=1",
+            "/api/hf/cgm/catalog.json%23frag",
+            "/portals/cgm/data/s/a.bin%3fx=1",
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json%3fx=1",
+            "/api/hf-cache?url=https%3A%2F%2Fhuggingface.co%2Fdatasets%2Ftanmay-starslab%2Fcgm-atlas%2Fresolve%2Fmain%2Fcatalog.json%3Frev%3Dother",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "URI {uri} must be rejected with 400 Bad Request"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r8_portal_fallback_hardens_html_and_rejects_empty_and_html_soft404() {
+        use axum::http::Request;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        let upstream = axum::Router::new()
+            .route(
+                "/ok.html",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><script>alert(1)</script></html>",
+                    )
+                }),
+            )
+            .route("/empty200", get(|| async { (StatusCode::OK, "") }))
+            .route("/empty204", get(|| async { StatusCode::NO_CONTENT }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp = std::env::temp_dir().join(format!("cgs-r8-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        state.hosted_http_client = reqwest::Client::new();
+
+        // 1. stream_response_to_disk_cache / fetch_and_cache_to_disk rejects 0-byte 200 and 204
+        let empty200_path = tmp.join("cache/hf/empty200.bin");
+        let err200 = fetch_and_cache_to_disk(
+            &state,
+            &format!("http://{addr}/empty200"),
+            &empty200_path,
+            None,
+        )
+        .await
+        .expect_err("0-byte 200 response must not be cached");
+        assert_eq!(err200.0, StatusCode::BAD_GATEWAY);
+        assert!(!empty200_path.exists());
+
+        let empty204_path = tmp.join("cache/hf/empty204.bin");
+        let err204 = fetch_and_cache_to_disk(
+            &state,
+            &format!("http://{addr}/empty204"),
+            &empty204_path,
+            None,
+        )
+        .await
+        .expect_err("204 No Content response must not be cached");
+        assert_eq!(err204.0, StatusCode::BAD_GATEWAY);
+        assert!(!empty204_path.exists());
+
+        // 2. Non-HTML fallback fetch rejects upstream text/html soft-404
+        let soft404_path = tmp.join("cache/portals-fallback/cgm/data/s/soft404.bin");
+        let err_html = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/ok.html"),
+            &soft404_path,
+            None,
+            false,
+            expects_non_html_fallback_asset("data/s/soft404.bin"),
+        )
+        .await
+        .expect_err("text/html soft-404 for .bin fallback must be rejected");
+        assert_eq!(err_html.0, StatusCode::BAD_GATEWAY);
+        assert!(!soft404_path.exists());
+
+        // 3. Cached HTML fallback served via portals_asset_handler is sandboxed + nosniff + octet-stream
+        let fallback_html = state
+            .cache
+            .root()
+            .join("portals-fallback/cgm/data/s/test.html");
+        std::fs::create_dir_all(fallback_html.parent().unwrap()).unwrap();
+        std::fs::write(&fallback_html, b"<html><script>alert(1)</script></html>").unwrap();
+
+        let app = crate::build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/data/s/test.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn r8_tngs_v1_and_v2_validation_and_hosted_sightline_selection() {
+        // 1. TNGS v2 with 12 lines decoded using a 2-ion subset -> 2 decoded + 10 skipped
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(b"TNGS");
+        v2.push(2); // ver
+        v2.push(12); // nl
+        v2.extend_from_slice(&[0u8; 2]);
+        v2.extend_from_slice(&10.0f64.to_le_bytes()); // v_sys
+        for &ion in &TNGS_REGISTRY_KEYS {
+            let mut key_buf = [0u8; 8];
+            let bytes = ion.as_bytes();
+            key_buf[..bytes.len()].copy_from_slice(bytes);
+            v2.extend_from_slice(&key_buf);
+            v2.extend_from_slice(&4u32.to_le_bytes()); // n
+            v2.extend_from_slice(&[0u8; 4]); // pad
+            v2.extend_from_slice(&(-50.0f64).to_le_bytes()); // u0
+            v2.extend_from_slice(&1.0f64.to_le_bytes()); // du
+            v2.extend_from_slice(&1215.67f64.to_le_bytes()); // rest
+            for _ in 0..4 {
+                v2.extend_from_slice(&65535u16.to_le_bytes());
+            }
+        }
+        let decoded = decode_tngs_bytes(&v2, Some(&["HI", "OVI"]))
+            .expect("12-line TNGS v2 binary must decode cleanly with 2-ion subset");
+        assert_eq!(decoded.lines.len(), 2);
+        assert_eq!(decoded.skipped.len(), 10);
+
+        // 2. TNGS v1 with rest = 0 must be rejected
+        let build_v1 = |n: u32, rest: f64| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"TNGS");
+            buf.push(1);
+            buf.push(3);
+            buf.extend_from_slice(&[0u8; 2]);
+            for _ in 0..3 {
+                buf.extend_from_slice(&n.to_le_bytes());
+                buf.extend_from_slice(&1031.9f64.to_le_bytes()); // lam0
+                buf.extend_from_slice(&0.01f64.to_le_bytes()); // dlg
+                buf.extend_from_slice(&rest.to_le_bytes()); // rest
+                buf.extend_from_slice(&0.0f64.to_le_bytes()); // pad
+                for _ in 0..n {
+                    buf.extend_from_slice(&65535u16.to_le_bytes());
+                }
+            }
+            buf
+        };
+        assert!(decode_tngs_bytes(&build_v1(4, 0.0), None).is_err());
+        assert!(decode_tngs_bytes(&build_v1(0, 1031.9), None).is_err());
+
+        // 3. select_hosted_entry: missing explicit sid returns None; half_box_kpc != R200c_kpc matches TS
+        let catalog = HostedCatalog {
+            galaxy: Some(serde_json::json!({
+                "simulation": "TNG50-1",
+                "R200c_kpc": 200.0,
+                "half_box_kpc": 500.0,
+            })),
+            entries: vec![
+                HostedSightlineEntry {
+                    id: "sl_inner".to_string(),
+                    b_kpc: 50.0, // rho = 50/500 = 0.10 (vs 50/200 = 0.25)
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+                HostedSightlineEntry {
+                    id: "sl_mid".to_string(),
+                    b_kpc: 125.0, // rho = 125/500 = 0.25 (vs 125/200 = 0.625)
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(select_hosted_entry(&catalog, Some("does_not_exist"), None, None, None, None).is_none());
+        let picked = select_hosted_entry(&catalog, None, Some(0.25), Some(0.0), Some(45.0), None)
+            .expect("must pick closest entry by half_box_kpc");
+        assert_eq!(picked.id, "sl_mid");
+
+        let prov = derive_hosted_provenance(&catalog, "https://huggingface.co/datasets/tanmay-starslab/cgm/");
+        assert!(prov.contains("TNG50-1"), "provenance must reflect catalog metadata, got {prov}");
+    }
+
+    #[test]
+    fn r13_tngs_v1_v2_rest_du_u0_empty_keys_and_icm_half_box_matching() {
+        // 1. TNGS v2 rejects rest <= 0
+        let build_v2 = |rest: f64| {
+            let mut v2 = Vec::new();
+            v2.extend_from_slice(b"TNGS");
+            v2.push(2);
+            v2.push(1);
+            v2.extend_from_slice(&[0u8; 2]);
+            v2.extend_from_slice(&0.0f64.to_le_bytes());
+            let mut key_buf = [0u8; 8];
+            key_buf[..2].copy_from_slice(b"HI");
+            v2.extend_from_slice(&key_buf);
+            v2.extend_from_slice(&4u32.to_le_bytes());
+            v2.extend_from_slice(&[0u8; 4]);
+            v2.extend_from_slice(&(-50.0f64).to_le_bytes());
+            v2.extend_from_slice(&1.0f64.to_le_bytes());
+            v2.extend_from_slice(&rest.to_le_bytes());
+            for _ in 0..4 {
+                v2.extend_from_slice(&65535u16.to_le_bytes());
+            }
+            v2
+        };
+        assert!(decode_tngs_bytes(&build_v2(0.0), None).is_err());
+        assert!(decode_tngs_bytes(&build_v2(-1215.67), None).is_err());
+
+        // 2. Some(&[]) aligns with TS keys=[] -> uses TNGS_REGISTRY_KEYS
+        let dec_empty_keys = decode_tngs_bytes(&build_v2(1215.67), Some(&[]))
+            .expect("empty registry_keys slice should default to TNGS_REGISTRY_KEYS");
+        assert_eq!(dec_empty_keys.lines.len(), 1);
+
+        // 3. TNGS v1 rejects du underflow (du == 0) and u0 overflow (u0 == Infinity)
+        let build_v1_grid = |lam0: f64, dlg: f64, rest: f64| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"TNGS");
+            buf.push(1);
+            buf.push(3);
+            buf.extend_from_slice(&[0u8; 2]);
+            for _ in 0..3 {
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&lam0.to_le_bytes());
+                buf.extend_from_slice(&dlg.to_le_bytes());
+                buf.extend_from_slice(&rest.to_le_bytes());
+                buf.extend_from_slice(&0.0f64.to_le_bytes());
+                for _ in 0..4 {
+                    buf.extend_from_slice(&65535u16.to_le_bytes());
+                }
+            }
+            buf
+        };
+        assert!(decode_tngs_bytes(&build_v1_grid(1031.9, 1e-320, 1e10), None).is_err());
+        assert!(decode_tngs_bytes(&build_v1_grid(1e308, 0.01, 1e-10), None).is_err());
+
+        // 4. ICM catalog without half_box_kpc/box_size_kpc resolves 4000 kpc instead of R200c_kpc (1877.06)
+        let icm_catalog = HostedCatalog {
+            galaxy: Some(serde_json::json!({
+                "sim": "TNG-Cluster",
+                "subhalo_id": "tngc_h14258311",
+                "R200c_kpc": 1877.0611754271847,
+            })),
+            entries: vec![
+                HostedSightlineEntry {
+                    id: "sl_r200".to_string(),
+                    b_kpc: 469.265, // 0.25 * 1877.06
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+                HostedSightlineEntry {
+                    id: "sl_halfbox".to_string(),
+                    b_kpc: 1000.0, // 0.25 * 4000.0
+                    azimuth_deg: 0.0,
+                    inclination_deg: Some(45.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let picked_icm = select_hosted_entry(&icm_catalog, None, Some(0.25), Some(0.0), Some(45.0), None)
+            .expect("must pick ICM entry using 4000 kpc half-box, not R200c_kpc");
+        assert_eq!(picked_icm.id, "sl_halfbox");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hf_cache_blocks_symlink_file_and_parent_dir_traversal() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hf-symlink-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let cache_dir = root.join("cache");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(cache_dir.join("hf/test-repo/resolve/main")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let secret_payload = b"TOP-SECRET-OUTSIDE-BYTES";
+        let outside_file = outside_dir.join("secret.bin");
+        std::fs::write(&outside_file, secret_payload).unwrap();
+
+        // 1. Direct file symlink inside <cache_dir>/hf/...
+        let file_link = cache_dir.join("hf/test-repo/resolve/main/secret.bin");
+        std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
+
+        // 2. Parent directory symlink inside <cache_dir>/hf/...
+        let dir_link = cache_dir.join("hf/evil-repo");
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+
+        let state = AppState::new(root.join("ui"), &cache_dir);
+        let app = crate::build_router(state);
+
+        let url1 = "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test-repo/resolve/main/secret.bin";
+        let resp1 = app
+            .clone()
+            .oneshot(Request::builder().uri(url1).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp1.status(),
+            StatusCode::FORBIDDEN,
+            "direct file symlink in HF cache must be rejected with 403"
+        );
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !body1.windows(secret_payload.len()).any(|w| w == secret_payload),
+            "outside secret bytes must never be leaked"
+        );
+
+        let url2 = "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/evil-repo/secret.bin";
+        let resp2 = app
+            .oneshot(Request::builder().uri(url2).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp2.status(),
+            StatusCode::FORBIDDEN,
+            "parent directory symlink in HF cache must be rejected with 403"
+        );
+        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !body2.windows(secret_payload.len()).any(|w| w == secret_payload),
+            "outside secret bytes must never be leaked via parent symlink"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn desktop_embedded_portals_handler_serves_authenticated_mediapipe_assets() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cgs-mediapipe-auth-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let empty_portals = root.join("empty-portals");
+        let cache_dir = root.join("cache");
+        let mp_cache = cache_dir.join("portals-fallback/cgm/vendor/mediapipe");
+        std::fs::create_dir_all(&empty_portals).unwrap();
+        std::fs::create_dir_all(mp_cache.join("wasm")).unwrap();
+        std::fs::write(mp_cache.join("vision_bundle.js"), b"window.Vision = {};").unwrap();
+        std::fs::write(mp_cache.join("wasm/vision_wasm_internal.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+        std::fs::write(mp_cache.join("face_landmarker.task"), b"TFL3").unwrap();
+
+        let token = "desktop-launch-secret";
+        let mut state = AppState::without_ui_dir(&cache_dir).with_desktop_launch_token(token);
+        state.portals_dir = empty_portals;
+        let app = crate::build_router(state);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/vision_bundle.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/vision_bundle.js")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_js.status(), StatusCode::OK);
+        assert_eq!(
+            auth_js
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        let js_bytes = auth_js.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(js_bytes.as_ref(), b"window.Vision = {};");
+
+        let auth_wasm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/wasm/vision_wasm_internal.wasm")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_wasm.status(), StatusCode::OK);
+        assert_eq!(
+            auth_wasm
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+
+        let auth_task = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/face_landmarker.task")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_task.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r16_hosted_http_client_read_timeout_allows_slow_trickle_and_supports_part_range_resume() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::stream;
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+
+        let trickle_app = Router::new().route(
+            "/trickle.bin",
+            get(|| async {
+                let s = stream::unfold(0u8, |idx| async move {
+                    if idx >= 6 {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(55)).await;
+                    Some((Ok::<Bytes, Infallible>(Bytes::from(vec![b'A' + idx; 16])), idx + 1))
+                });
+                (StatusCode::OK, Body::from_stream(s))
+            }),
+        );
+        let trickle_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trickle_addr = trickle_listener.local_addr().unwrap();
+        let trickle_srv = tokio::spawn(async move {
+            let _ = axum::serve(trickle_listener, trickle_app).await;
+        });
+
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r16-read-timeout-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        // Total trickle takes ~330ms (> 180ms read_timeout), while each chunk gap (~55ms) < 180ms.
+        state.hosted_http_client =
+            build_hosted_http_client_with_read_timeout(Duration::from_millis(180));
+
+        let trickle_cache = root.join("cache/hf/trickle.bin");
+        let (mut f, hdr) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{trickle_addr}/trickle.bin"),
+            &trickle_cache,
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("trickle stream exceeding read_timeout total duration must succeed");
+        assert_eq!(hdr, "MISS");
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got.len(), 6 * 16);
+        assert_eq!(
+            state.circuit_breaker.state(&trickle_addr.ip().to_string()),
+            cache::CircuitState::Closed
+        );
+        trickle_srv.abort();
+
+        // Resumable .part Range/206 test: first response sends 10 bytes + ETag then stalls (> read_timeout);
+        // second request sends Range: bytes=10- + If-Range and receives 206 Partial Content with remaining 12 bytes.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen_range = Arc::new(Mutex::new(None::<String>));
+        let seen_if_range = Arc::new(Mutex::new(None::<String>));
+        let attempts_route = Arc::clone(&attempts);
+        let seen_range_route = Arc::clone(&seen_range);
+        let seen_if_range_route = Arc::clone(&seen_if_range);
+        let full_payload = b"0123456789abcdefghijkl".to_vec();
+        let full_payload_route = full_payload.clone();
+
+        let range_app = Router::new().route(
+            "/resume.bin",
+            get(move |req_headers: HeaderMap| {
+                let n = attempts_route.fetch_add(1, Ordering::SeqCst);
+                let sr = Arc::clone(&seen_range_route);
+                let sir = Arc::clone(&seen_if_range_route);
+                let payload = full_payload_route.clone();
+                async move {
+                    if let Some(r) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                        *sr.lock().unwrap() = Some(r.to_string());
+                    }
+                    if let Some(ir) = req_headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
+                        *sir.lock().unwrap() = Some(ir.to_string());
+                    }
+                    if n == 0 {
+                        let s = stream::unfold(0u8, move |step| {
+                            let first_chunk = payload[..10].to_vec();
+                            async move {
+                                match step {
+                                    0 => Some((Ok::<Bytes, Infallible>(Bytes::from(first_chunk)), 1)),
+                                    1 => {
+                                        tokio::time::sleep(Duration::from_millis(350)).await;
+                                        None
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::ETAG, HeaderValue::from_static("\"resume-v1\""));
+                        (StatusCode::OK, headers, Body::from_stream(s)).into_response()
+                    } else {
+                        let range_hdr = req_headers
+                            .get(header::RANGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert_eq!(range_hdr, "bytes=10-");
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::ETAG, HeaderValue::from_static("\"resume-v1\""));
+                        headers.insert(
+                            header::CONTENT_RANGE,
+                            HeaderValue::from_static("bytes 10-21/22"),
+                        );
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            headers,
+                            Bytes::from(payload[10..].to_vec()),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let range_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let range_addr = range_listener.local_addr().unwrap();
+        let range_srv = tokio::spawn(async move {
+            let _ = axum::serve(range_listener, range_app).await;
+        });
+
+        let resume_cache = root.join("cache/hf/resume.bin");
+        let resume_url = format!("http://{range_addr}/resume.bin");
+        let err1 = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &resume_url,
+            &resume_cache,
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect_err("first stalled transfer should time out after partial write");
+        assert_eq!(err1.0, StatusCode::BAD_GATEWAY);
+        let (part_path, part_meta_path) = part_paths_for_dest(&resume_cache);
+        assert_eq!(std::fs::read(&part_path).unwrap(), &full_payload[..10]);
+        assert!(part_meta_path.exists());
+
+        let (mut f2, hdr2) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &resume_url,
+            &resume_cache,
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect("second attempt must resume via Range/206");
+        assert_eq!(hdr2, "MISS");
+        let mut assembled = Vec::new();
+        f2.read_to_end(&mut assembled).await.unwrap();
+        assert_eq!(assembled, full_payload);
+        assert_eq!(seen_range.lock().unwrap().as_deref(), Some("bytes=10-"));
+        assert_eq!(seen_if_range.lock().unwrap().as_deref(), Some("\"resume-v1\""));
+        assert!(!part_path.exists(), ".part file must be renamed on completion");
+        assert!(!part_meta_path.exists(), ".part.meta must be cleaned up on completion");
+
+        range_srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r16_hf_proxy_rejects_html_soft404_and_trailing_slash_prefix_poisoning() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let upstream = Router::new()
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body>Hugging Face Dataset Repo Page</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        r#"{"objects":[]}"#,
+                    )
+                }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/soft404.json",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        "<html><body>Not Found Soft 404</body></html>",
+                    )
+                }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/volumes/cube.bin",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/octet-stream"),
+                            (header::ETAG, "\"cube-etag-1\""),
+                        ],
+                        "VOLUME_CUBE_BYTES",
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r16-html-prefix-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        state.hosted_http_client = reqwest::Client::new();
+
+        // Point CGM AtlasRegistry entry at our mock upstream for /api/hf/* and try_fetch_remote_hf_bytes tests.
+        let mut reg = cgs_core::atlas::AtlasRegistry::new();
+        for entry in &mut reg.atlases {
+            if entry.scale == cgs_core::atlas::AtlasScale::Cgm {
+                entry.hf_base_url = format!(
+                    "http://{addr}/datasets/tanmay-starslab/cgm-atlas/resolve/main"
+                );
+            }
+        }
+        state.registry = Arc::new(reg);
+
+        // 1. Direct fetch of repo prefix returning 200 text/html must be rejected and NOT poison child paths.
+        let prefix_cache = root.join("cache/hf/cgm-atlas");
+        let prefix_err = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/datasets/tanmay-starslab/cgm-atlas"),
+            &prefix_cache,
+            None,
+            false,
+            expects_non_html_fallback_asset("cgm-atlas"),
+        )
+        .await
+        .expect_err("HTML dataset page must not be cached at repo prefix");
+        assert_eq!(prefix_err.0, StatusCode::BAD_GATEWAY);
+        assert!(!prefix_cache.exists());
+
+        // Child path beneath that prefix still caches cleanly!
+        let child_cache = root.join("cache/hf/cgm-atlas/resolve/main/catalog.json");
+        let (_f, hdr) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json"),
+            &child_cache,
+            None,
+            false,
+            expects_non_html_fallback_asset("cgm-atlas/resolve/main/catalog.json"),
+        )
+        .await
+        .expect("child path beneath unpoisoned prefix must succeed");
+        assert_eq!(hdr, "MISS");
+
+        // Now that `hf/cgm-atlas` is a directory, validate_cache_path_no_symlink must reject it with InvalidInput (400).
+        let dir_target_err = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/datasets/tanmay-starslab/cgm-atlas"),
+            &prefix_cache,
+            None,
+            false,
+            true,
+        )
+        .await
+        .expect_err("directory target must be refused before upstream fetch");
+        assert_eq!(dir_target_err.0, StatusCode::BAD_REQUEST);
+
+        let app = crate::build_router(state.clone());
+
+        // 2. Trailing-slash directory URLs rejected with 400 on both /api/hf-cache and /api/hf/*
+        for bad_uri in [
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/",
+            "/api/hf/cgm/volumes/",
+        ] {
+            let r = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad_uri} must return 400");
+        }
+
+        // 3. /api/hf/* soft-404 text/html is rejected with 502 and never cached
+        let html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/soft404.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::BAD_GATEWAY);
+        assert!(!root.join("cache/cgm/soft404.json").exists());
+
+        // 4. Live /api/hf/* miss -> disk -> hit + x-cgs-ionization-model header + try_fetch_remote_hf_bytes
+        let miss_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/volumes/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss_resp.status(), StatusCode::OK);
+        assert_eq!(miss_resp.headers().get("x-cgs-cache").unwrap(), "MISS");
+        assert_eq!(
+            miss_resp.headers().get("x-cgs-ionization-model").unwrap(),
+            cgs_core::ionization::IonizationModel::Cloudy17Fg11.id()
+        );
+        let etag = miss_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(etag, "\"cube-etag-1\"");
+        let body = miss_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"VOLUME_CUBE_BYTES");
+
+        let hit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/volumes/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit_resp.status(), StatusCode::OK);
+        assert_eq!(hit_resp.headers().get("x-cgs-cache").unwrap(), "HIT");
+
+        let fetched_bytes =
+            try_fetch_remote_hf_bytes(&state, Some("cgm"), "catalog.json", 1024)
+                .await
+                .expect("try_fetch_remote_hf_bytes must succeed against mock upstream");
+        assert_eq!(fetched_bytes, br#"{"objects":[]}"#);
+        assert!(
+            try_fetch_remote_hf_bytes(&state, Some("cgm"), "soft404.json", 1024)
+                .await
+                .is_none(),
+            "try_fetch_remote_hf_bytes must reject text/html soft-404"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r16_hf_etag_304_revalidation_hf_token_scoping_and_upstream_auth_502() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicUsize;
+        use tower::ServiceExt;
+
+        let reval_hits = Arc::new(AtomicUsize::new(0));
+        let reval_hits_route = Arc::clone(&reval_hits);
+        let seen_inm = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_inm_route = Arc::clone(&seen_inm);
+
+        let hub_app = Router::new()
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json",
+                get(move |req_headers: HeaderMap| {
+                    let count = reval_hits_route.fetch_add(1, Ordering::SeqCst);
+                    let inm_log = Arc::clone(&seen_inm_route);
+                    async move {
+                        if let Some(v) = req_headers.get(header::IF_NONE_MATCH).and_then(|h| h.to_str().ok()) {
+                            inm_log.lock().unwrap().push(v.to_string());
+                        }
+                        if count == 0 {
+                            let mut headers = HeaderMap::new();
+                            headers.insert(header::ETAG, HeaderValue::from_static("\"cat-v1\""));
+                            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            (StatusCode::OK, headers, r#"{"v":1}"#).into_response()
+                        } else if count == 1 {
+                            let mut headers = HeaderMap::new();
+                            headers.insert(header::ETAG, HeaderValue::from_static("\"cat-v1\""));
+                            (StatusCode::NOT_MODIFIED, headers, Body::empty()).into_response()
+                        } else {
+                            let mut headers = HeaderMap::new();
+                            headers.insert(header::ETAG, HeaderValue::from_static("\"cat-v2\""));
+                            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                            (StatusCode::OK, headers, r#"{"v":2}"#).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/gated.bin",
+                get(|| async { (StatusCode::UNAUTHORIZED, "HF gating error") }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/cgm-atlas/resolve/main/forbidden.bin",
+                get(|| async { (StatusCode::FORBIDDEN, "HF forbidden") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, hub_app).await;
+        });
+
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r16-etag-auth-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache")).with_hf_token("hf_secret_test");
+        state.hosted_http_client = reqwest::Client::new();
+        let mut reg = cgs_core::atlas::AtlasRegistry::new();
+        for entry in &mut reg.atlases {
+            if entry.scale == cgs_core::atlas::AtlasScale::Cgm {
+                entry.hf_base_url = format!(
+                    "http://{addr}/datasets/tanmay-starslab/cgm-atlas/resolve/main"
+                );
+            }
+        }
+        state.registry = Arc::new(reg);
+
+        // 1. Verify HF_TOKEN scoping helper strictly limits bearer auth to https://huggingface.co/...
+        assert!(is_hf_hub_origin("https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json"));
+        assert!(!is_hf_hub_origin("https://cdn-lfs.huggingface.co/blob"));
+        assert!(!is_hf_hub_origin("https://cas-bridge.xethub.hf.co/blob"));
+        assert!(!is_hf_hub_origin("http://huggingface.co/datasets/tanmay-starslab/cgm-atlas"));
+        assert!(!is_hf_hub_origin("https://evil.example/datasets/tanmay-starslab/x"));
+
+        // Verify reqwest strips Authorization on cross-host/port redirect (hub port A -> cdn port B)
+        let cdn_auth_seen = Arc::new(Mutex::new(None::<String>));
+        let cdn_auth_route = Arc::clone(&cdn_auth_seen);
+        let cdn_app = Router::new().route(
+            "/cdn/blob",
+            get(move |h: HeaderMap| {
+                *cdn_auth_route.lock().unwrap() = h
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                async { "CDN_OK" }
+            }),
+        );
+        let cdn_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn_l.local_addr().unwrap();
+        let cdn_srv = tokio::spawn(async move {
+            let _ = axum::serve(cdn_l, cdn_app).await;
+        });
+        let redir_app = Router::new().route(
+            "/hub",
+            get(move || async move {
+                let mut h = HeaderMap::new();
+                h.insert(
+                    header::LOCATION,
+                    HeaderValue::from_str(&format!("http://{cdn_addr}/cdn/blob")).unwrap(),
+                );
+                (StatusCode::FOUND, h, Body::empty())
+            }),
+        );
+        let redir_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_l.local_addr().unwrap();
+        let redir_srv = tokio::spawn(async move {
+            let _ = axum::serve(redir_l, redir_app).await;
+        });
+        let redir_resp = state
+            .hosted_http_client
+            .get(format!("http://{redir_addr}/hub"))
+            .bearer_auth("hf_secret_test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), StatusCode::OK);
+        assert_eq!(
+            *cdn_auth_seen.lock().unwrap(),
+            None,
+            "Authorization header must never leak across CDN redirects"
+        );
+        cdn_srv.abort();
+        redir_srv.abort();
+
+        let app = crate::build_router(state.clone());
+
+        // 2. ETag sidecar + stale If-None-Match 304 revalidation + re-upload replacement
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(r1.headers().get("x-cgs-cache").unwrap(), "MISS");
+        assert_eq!(r1.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert_eq!(r1.headers().get(header::ETAG).unwrap(), "\"cat-v1\"");
+        assert_eq!(&r1.into_body().collect().await.unwrap().to_bytes()[..], br#"{"v":1}"#);
+
+        // Age cached file past JSON TTL so next request revalidates with If-None-Match
+        let cache_file = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
+            .unwrap();
+        let stale_time = SystemTime::now() - Duration::from_secs(48 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(r2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert_eq!(&r2.into_body().collect().await.unwrap().to_bytes()[..], br#"{"v":1}"#);
+
+        // Age again -> upstream returns 200 with new ETag "cat-v2" -> cache updates
+        std::fs::File::options()
+            .write(true)
+            .open(&cache_file)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(r3.headers().get("x-cgs-cache").unwrap(), "MISS");
+        assert_eq!(r3.headers().get(header::ETAG).unwrap(), "\"cat-v2\"");
+        assert_eq!(&r3.into_body().collect().await.unwrap().to_bytes()[..], br#"{"v":2}"#);
+        assert_eq!(
+            seen_inm.lock().unwrap().as_slice(),
+            &["\"cat-v1\"".to_string(), "\"cat-v1\"".to_string()]
+        );
+
+        // 3. Upstream 401 and 403 map to 502 Bad Gateway with code: "hf_upstream_auth_required"
+        for uri in ["/api/hf/cgm/gated.bin", "/api/hf/cgm/forbidden.bin"] {
+            let auth_err = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(auth_err.status(), StatusCode::BAD_GATEWAY);
+            let json: serde_json::Value =
+                serde_json::from_slice(&auth_err.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(json["code"], "hf_upstream_auth_required");
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r16_singleflight_multi_waiter_leader_cancel_and_concurrent_prune_clear_safety() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::stream;
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Singleflight leader cancellation with 4 concurrent waiters (>=3)
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_route = Arc::clone(&hits);
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let leader_started_route = Arc::clone(&leader_started);
+        let app = Router::new().route(
+            "/cancel.bin",
+            get(move || {
+                let n = hits_route.fetch_add(1, Ordering::SeqCst);
+                let notify = Arc::clone(&leader_started_route);
+                async move {
+                    if n == 0 {
+                        notify.notify_waiters();
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    "RECOVERED_AFTER_LEADER_CANCEL"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r16-cancel-prune-{uniq}"));
+        let mut state = AppState::new(root.join("ui"), root.join("cache"));
+        state.hosted_http_client = reqwest::Client::new();
+
+        let url = format!("http://{addr}/cancel.bin");
+        let dest = root.join("cache/hf/cancel.bin");
+        let st_leader = state.clone();
+        let u_leader = url.clone();
+        let d_leader = dest.clone();
+        let leader_handle = tokio::spawn(async move {
+            fetch_and_cache_to_disk(&st_leader, &u_leader, &d_leader, None).await
+        });
+
+        leader_started.notified().await;
+        // Spawn 4 followers while leader is mid-flight, then abort leader!
+        let mut followers = Vec::new();
+        for _ in 0..4 {
+            let st_f = state.clone();
+            let u_f = url.clone();
+            let d_f = dest.clone();
+            followers.push(tokio::spawn(async move {
+                fetch_and_cache_to_disk(&st_f, &u_f, &d_f, None).await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader_handle.abort();
+        let _ = leader_handle.await;
+
+        for fh in followers {
+            let (mut file, _hdr) = fh
+                .await
+                .unwrap()
+                .expect("followers must recover when leader task is cancelled");
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf).await.unwrap();
+            assert_eq!(buf, b"RECOVERED_AFTER_LEADER_CANCEL");
+        }
+        assert!(hits.load(Ordering::SeqCst) >= 2);
+        srv.abort();
+
+        // 2. Concurrent stream_response_to_disk_cache + prune_now + clear_unpinned + enforce_quota
+        let stream_started = Arc::new(tokio::sync::Notify::new());
+        let stream_release = Arc::new(tokio::sync::Notify::new());
+        let started_r = Arc::clone(&stream_started);
+        let release_r = Arc::clone(&stream_release);
+        let slow_app = Router::new().route(
+            "/inflight.bin",
+            get(move || {
+                let st_n = Arc::clone(&started_r);
+                let rel_n = Arc::clone(&release_r);
+                async move {
+                    let s = stream::unfold(0u8, move |step| {
+                        let st_i = Arc::clone(&st_n);
+                        let rel_i = Arc::clone(&rel_n);
+                        async move {
+                            match step {
+                                0 => Some((Ok::<Bytes, Infallible>(Bytes::from_static(b"HEAD_")), 1)),
+                                1 => {
+                                    st_i.notify_waiters();
+                                    rel_i.notified().await;
+                                    Some((Ok::<Bytes, Infallible>(Bytes::from_static(b"TAIL")), 2))
+                                }
+                                _ => None,
+                            }
+                        }
+                    });
+                    (StatusCode::OK, Body::from_stream(s))
+                }
+            }),
+        );
+        let slow_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_l.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            let _ = axum::serve(slow_l, slow_app).await;
+        });
+
+        let inflight_dest = root.join("cache/hf/deep/nested/inflight.bin");
+        let pinned_existing = root.join("cache/hf/pinned_existing.bin");
+        state
+            .cache
+            .write_path_atomic(&pinned_existing, b"KEEP_PINNED_BYTES")
+            .unwrap();
+        let _pin_existing = state.cache.pin_path(&pinned_existing);
+
+        let st_dl = state.clone();
+        let dl_dest = inflight_dest.clone();
+        let dl_handle = tokio::spawn(async move {
+            fetch_and_cache_to_disk_with_opts(
+                &st_dl,
+                &format!("http://{slow_addr}/inflight.bin"),
+                &dl_dest,
+                None,
+                false,
+                true,
+            )
+            .await
+        });
+
+        stream_started.notified().await;
+        // Run prune_now(), clear_unpinned(), and enforce_quota(1) while download is mid-stream!
+        let _ = state.cache.prune_now();
+        let _ = state.cache.clear_unpinned();
+        let _ = state.cache.enforce_quota(1);
+        assert_eq!(state.cache.max_bytes(), 1);
+        assert!(
+            pinned_existing.exists(),
+            "pinned cache entry must survive clear_unpinned and enforce_quota"
+        );
+
+        stream_release.notify_waiters();
+        let (mut fin_file, fin_hdr) = dl_handle
+            .await
+            .unwrap()
+            .expect("in-flight download must survive concurrent prune/clear/quota sweeps");
+        assert_eq!(fin_hdr, "MISS");
+        let mut fin_bytes = Vec::new();
+        fin_file.read_to_end(&mut fin_bytes).await.unwrap();
+        assert_eq!(fin_bytes, b"HEAD_TAIL");
+
+        slow_srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_cache_path_accepts_canonical_root_prefix_and_rejects_outside() {
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-r25-canon-root-{uniq}"));
+        let cache_root = root.join("cache");
+        std::fs::create_dir_all(&cache_root).unwrap();
+        let canonical_root = std::fs::canonicalize(&cache_root).unwrap();
+        let meta_via_canon = canonical_root.join("cgm/.catalog.json.cgs-meta.json");
+
+        let confined = validate_cache_path_no_symlink(&cache_root, &meta_via_canon, true)
+            .expect("canonical-root-prefixed sidecar must stay confined");
+        assert!(confined.starts_with(&canonical_root));
+        write_hf_meta_confined(
+            &cache_root,
+            &confined,
+            &HfCacheMeta {
+                etag: Some("\"canon-v1\"".to_string()),
+                last_modified: None,
+            },
+        )
+        .expect("write_hf_meta_confined must accept canonicalized path");
+        let loaded = read_hf_meta_confined(&cache_root, &cache_root.join("cgm/.catalog.json.cgs-meta.json"))
+            .expect("sidecar written via canonical prefix must be readable via cache_root");
+        assert_eq!(loaded.etag.as_deref(), Some("\"canon-v1\""));
+
+        let outside = canonical_root.parent().unwrap().join("escape.json");
+        assert!(validate_cache_path_no_symlink(&cache_root, &outside, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_206_content_range_cleans_stale_part_and_recovers() {
+        use axum::{routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-invalid-206-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let state = AppState::new("ui/dist", &cache_dir);
+
+        // Seed a stale `.part` file so the first request sends `Range: bytes=4-`
+        let dest = cache_dir.join("hf/repo/resolve/main/cube.bin");
+        let (part_path, part_meta_path) = part_paths_for_dest(&dest);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&part_path, b"PART").unwrap();
+        std::fs::write(&part_meta_path, b"{}").unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let saw_range_on_second = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let saw_range_c = Arc::clone(&saw_range_on_second);
+        let mock = Router::new().route(
+            "/cube.bin",
+            get(move |headers: axum::http::HeaderMap| {
+                let att = Arc::clone(&attempts_c);
+                let saw = Arc::clone(&saw_range_c);
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Upstream returns 206 with mismatched Content-Range start (bytes 0-3/10 instead of 4-...)
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(axum::http::header::CONTENT_RANGE, "bytes 0-3/10")],
+                            "PART",
+                        )
+                            .into_response()
+                    } else {
+                        if headers.contains_key(axum::http::header::RANGE) {
+                            saw.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (StatusCode::OK, "CLEAN_FULL_PAYLOAD").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let url = format!("http://{addr}/cube.bin");
+        let first = fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, true).await;
+        assert!(
+            first.is_err(),
+            "first request with mismatched 206 Content-Range must fail"
+        );
+        assert!(
+            !part_path.exists(),
+            "stale .part file must be removed on invalid 206 Content-Range"
+        );
+        assert!(
+            !part_meta_path.exists(),
+            "stale .part.meta file must be removed on invalid 206 Content-Range"
+        );
+
+        let (mut file, hdr) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, true)
+                .await
+                .expect("retry after invalid 206 must recover cleanly from byte 0");
+        assert_eq!(hdr, "MISS");
+        assert_eq!(
+            saw_range_on_second.load(Ordering::SeqCst),
+            0,
+            "retry must not send stale Range header"
+        );
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"CLEAN_FULL_PAYLOAD");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_hf_cache_upstream_miss_hit_prefer_local_and_etag_revalidation() {
+        use axum::{routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hf-cache-flow-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let state = AppState::new("ui/dist", &cache_dir)
+            .with_disk_cache(
+                cgs_core::atlas::DiskCache::new(&cache_dir)
+                    .with_ttls(Duration::from_secs(60), Duration::from_secs(60)),
+            )
+            .with_hf_token("hf_secret_test_token");
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let reval_304_hits = Arc::new(AtomicUsize::new(0));
+        let auth_leaked = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&upstream_hits);
+        let r304_c = Arc::clone(&reval_304_hits);
+        let leak_c = Arc::clone(&auth_leaked);
+
+        let mock = Router::new().route(
+            "/catalog.json",
+            get(move |headers: axum::http::HeaderMap| {
+                let h = Arc::clone(&hits_c);
+                let r = Arc::clone(&r304_c);
+                let l = Arc::clone(&leak_c);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        // Localhost mock is not huggingface.co, so hf_token must NOT be forwarded!
+                        l.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if headers
+                        .get(axum::http::header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"etag-v1\"")
+                    {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::NOT_MODIFIED,
+                            [(axum::http::header::ETAG, "\"etag-v1\"")],
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::ETAG, "\"etag-v1\"")],
+                        r#"{"items":[1,2,3]}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let url = format!("http://{addr}/catalog.json");
+        let dest = cache_dir.join("hf/test/catalog.json");
+
+        // 1. Cold fetch -> MISS
+        let (mut f1, hdr1) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr1, "MISS");
+        let mut b1 = Vec::new();
+        f1.read_to_end(&mut b1).await.unwrap();
+        assert_eq!(b1, br#"{"items":[1,2,3]}"#);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            auth_leaked.load(Ordering::SeqCst),
+            0,
+            "hf_token must never be forwarded to non-huggingface.co hosts"
+        );
+
+        // 2. Warm fetch -> HIT without contacting upstream
+        let (_, hdr2) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr2, "HIT");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Age the cached file past TTL -> with prefer_local=true, serves STALE offline without upstream
+        let stale_time = std::time::SystemTime::now() - Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        let (_, hdr3) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, true, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr3, "STALE");
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "prefer_local must serve stale cached file without hitting upstream"
+        );
+
+        // 4. With prefer_local=false, revalidates via If-None-Match -> 304 -> HIT (refreshed)
+        let (_, hdr4) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr4, "HIT");
+        assert_eq!(reval_304_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_if_none_match_rfc9110_unit() {
+        let make_headers = |vals: &[&str]| -> HeaderMap {
+            let mut h = HeaderMap::new();
+            for v in vals {
+                h.append(header::IF_NONE_MATCH, HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+
+        // Exact strong quoted match
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Mismatched tag
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["\"other\""]),
+            "\"abc123\""
+        ));
+        // Weak comparison: W/"..." matches strong "..." and vice versa (RFC 9110 §8.8.3.2)
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["W/\"abc123\""]),
+            "\"abc123\""
+        ));
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"abc123\""]),
+            "W/\"abc123\""
+        ));
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["W/\"abc123\""]),
+            "W/\"abc123\""
+        ));
+        // Case-sensitive weak prefix: lowercase w/ does not match strong tag per RFC 9110 §8.8.3
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["w/\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Comma-separated list with weak tag
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"first\", W/\"abc123\", \"last\""]),
+            "\"abc123\""
+        ));
+        // Embedded comma inside double-quoted entity-tag
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"x,y\", \"a,b\""]),
+            "\"a,b\""
+        ));
+        assert!(!crate::if_none_match_matches(
+            &make_headers(&["\"a,b\""]),
+            "\"a\""
+        ));
+        // Wildcard *
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["*"]),
+            "\"anything\""
+        ));
+        // Multiple If-None-Match header lines
+        assert!(crate::if_none_match_matches(
+            &make_headers(&["\"first\"", "W/\"abc123\""]),
+            "\"abc123\""
+        ));
+        // Empty header / empty target never match
+        assert!(!crate::if_none_match_matches(&HeaderMap::new(), "\"abc123\""));
+        assert!(!crate::if_none_match_matches(&make_headers(&["\"\""]), ""));
+    }
+
+    #[tokio::test]
+    async fn test_hosted_catalog_and_spectrum_etag_304_conditional_caching() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use flate2::{write::GzEncoder, Compression};
+        use http_body_util::BodyExt;
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        let tmp_cache_guard =
+            crate::test_temp::TestTempDir::new("cgs-server-test-hosted-etag-304");
+        let tmp_cache = tmp_cache_guard.path().to_path_buf();
+        let hf_obj_dir = tmp_cache.join("hf/tng50-mwm31-web-3/resolve/main/900001");
+        std::fs::create_dir_all(hf_obj_dir.join("s")).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "version": 2,
+            "ions": ["HI", "OVI"],
+            "galaxy": { "sim": "TNG50-1", "subhalo_id": 900001, "R200c_kpc": 350.0 },
+            "entries": [{
+                "id": "rand_b045_a120_s99",
+                "orientation": "random",
+                "b_kpc": 45.2,
+                "azimuth_deg": 120.0,
+                "v_sys": 12.5,
+                "source": "library",
+                "lines": ["HI", "OVI"],
+                "logN": { "HI": 17.4, "OVI": 14.55 },
+                "has_components": true,
+                "rank": 1,
+                "n_showcase_ions": 2,
+                "star": true
+            }]
+        });
+        std::fs::write(
+            hf_obj_dir.join("catalog.json"),
+            serde_json::to_vec(&catalog_json).unwrap(),
+        )
+        .unwrap();
+
+        // Minimal valid TNGS v2 binary payload (2 lines: HI, OVI)
+        let mut raw_bin = Vec::new();
+        raw_bin.extend_from_slice(b"TNGS");
+        raw_bin.push(2u8); // version
+        raw_bin.push(2u8); // n_lines
+        raw_bin.extend_from_slice(&[0u8, 0u8]);
+        raw_bin.extend_from_slice(&12.5f64.to_le_bytes()); // v_sys
+        for (key, lam, flux) in [
+            (b"HI\0\0\0\0\0\0", 1215.67f64, [65535u16, 16384, 65535]),
+            (b"OVI\0\0\0\0\0", 1031.926f64, [65535u16, 32768, 65535]),
+        ] {
+            raw_bin.extend_from_slice(key);
+            raw_bin.extend_from_slice(&(flux.len() as u32).to_le_bytes());
+            raw_bin.extend_from_slice(&[0u8; 4]);
+            raw_bin.extend_from_slice(&(-500.0f64).to_le_bytes()); // u0
+            raw_bin.extend_from_slice(&1.0f64.to_le_bytes()); // du
+            raw_bin.extend_from_slice(&lam.to_le_bytes()); // rest
+            for sample in flux {
+                raw_bin.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_bin).unwrap();
+        std::fs::write(
+            hf_obj_dir.join("s/rand_b045_a120_s99.bin"),
+            gz.finish().unwrap(),
+        )
+        .unwrap();
+
+        let comps_json = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "entries": {
+                "rand_b045_a120_s99": {
+                    "OVI": [[10.0, 0.8, 14.55, 0.04, 24.0, 1.2, 0, 0, 195.0]]
+                }
+            }
+        });
+        std::fs::write(
+            hf_obj_dir.join("components.json"),
+            serde_json::to_vec(&comps_json).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = crate::build_router(state.clone());
+        let base_url =
+            "https://huggingface.co/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/900001/";
+
+        // --- 1. GET /api/hosted/catalog ---
+        let cat_uri = format!("/api/hosted/catalog?base_url={base_url}");
+        let r1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&cat_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let cat_etag = r1
+            .headers()
+            .get(header::ETAG)
+            .expect("catalog response must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cat_etag.starts_with('"') && cat_etag.ends_with('"'));
+        assert!(r1.headers().get(header::CACHE_CONTROL).is_some());
+        let r1_body = r1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!r1_body.is_empty());
+
+        // Exact If-None-Match -> 304 Not Modified with empty body + matching ETag + x-cgs-cache: HIT
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, &cat_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(r2.headers().get(header::ETAG).unwrap(), cat_etag.as_str());
+        assert!(r2.headers().get(header::CACHE_CONTROL).is_some());
+        assert_eq!(r2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        let r2_body = r2.into_body().collect().await.unwrap().to_bytes();
+        assert!(r2_body.is_empty(), "304 body must be empty");
+
+        // Weak W/"<etag>" and comma-separated If-None-Match list -> 304 Not Modified
+        let weak_list = format!("\"other\", W/{cat_etag}, \"another\"");
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, &weak_list)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::NOT_MODIFIED);
+        assert!(r3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Wildcard If-None-Match: * -> 304 Not Modified
+        let r_star = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, "*")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_star.status(), StatusCode::NOT_MODIFIED);
+
+        // Mismatched If-None-Match -> 200 OK with full body
+        let r4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&cat_uri)
+                    .header(header::IF_NONE_MATCH, "\"stale-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(r4.headers().get(header::ETAG).unwrap(), cat_etag.as_str());
+        let r4_body = r4.into_body().collect().await.unwrap().to_bytes();
+        assert!(!r4_body.is_empty());
+
+        // --- 2. GET /api/hosted/spectrum ---
+        let spec_uri = format!(
+            "/api/hosted/spectrum?base_url={base_url}&sid=rand_b045_a120_s99"
+        );
+        let s1 = app
+            .clone()
+            .oneshot(Request::builder().uri(&spec_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(s1.status(), StatusCode::OK);
+        let spec_etag = s1
+            .headers()
+            .get(header::ETAG)
+            .expect("spectrum response must include ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(spec_etag.starts_with('"') && spec_etag.ends_with('"'));
+        assert_eq!(
+            s1.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        let s1_body = s1.into_body().collect().await.unwrap().to_bytes();
+        assert!(!s1_body.is_empty());
+
+        // Exact If-None-Match -> 304 Not Modified with empty body + matching ETag + x-cgs-cache: HIT
+        let s2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, &spec_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(s2.headers().get(header::ETAG).unwrap(), spec_etag.as_str());
+        assert_eq!(
+            s2.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=86400"
+        );
+        assert_eq!(s2.headers().get("x-cgs-cache").unwrap(), "HIT");
+        assert!(s2.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Weak + comma-separated list on spectrum -> 304 Not Modified
+        let s3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(
+                        header::IF_NONE_MATCH,
+                        format!("\"nope\", W/{spec_etag}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s3.status(), StatusCode::NOT_MODIFIED);
+        assert!(s3.into_body().collect().await.unwrap().to_bytes().is_empty());
+
+        // Mismatched If-None-Match -> 200 OK with full body and deterministic identical ETag
+        let s4 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, "\"wrong-etag\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s4.status(), StatusCode::OK);
+        assert_eq!(s4.headers().get(header::ETAG).unwrap(), spec_etag.as_str());
+        let s4_body = s4.into_body().collect().await.unwrap().to_bytes();
+        assert!(!s4_body.is_empty());
+
+        // Degraded component retrieval (entry.has_components == true, components.json missing,
+        // and upstream circuit open): requires revalidation (`no-cache`) instead of 24h max-age,
+        // emits a new ETag, and still honors If-None-Match -> 304 Not Modified without network I/O.
+        std::fs::remove_file(hf_obj_dir.join("components.json")).unwrap();
+        for _ in 0..5 {
+            state.circuit_breaker.record_failure("huggingface.co");
+        }
+        let s5 = app
+            .clone()
+            .oneshot(Request::builder().uri(&spec_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(s5.status(), StatusCode::OK);
+        assert_eq!(
+            s5.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache",
+            "degraded spectrum with missing components must require revalidation"
+        );
+        let degraded_etag = s5
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(degraded_etag, spec_etag);
+        let s6 = app
+            .oneshot(
+                Request::builder()
+                    .uri(&spec_uri)
+                    .header(header::IF_NONE_MATCH, &degraded_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(s6.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(s6.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+        assert!(s6.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
 }

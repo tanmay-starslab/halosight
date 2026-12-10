@@ -1,7 +1,8 @@
-//! Dual-Engine DSPS / Diffstar — Differentiable Stellar Population Synthesis & Star Formation Histories
+//! DSPS / Diffstar — Analytical Preview Differentiable SPS & Star Formation Histories
 //! (ArgonneCPAC/dsps, Hearin et al. 2023 MNRAS 521, 1741; Alarcon et al. 2023 MNRAS 518, 562).
 //!
-//! Provides a self-contained, physically authentic native Rust differentiable SPS forward model
+//! Provides a self-contained native Rust analytical preview SPS forward model (Diffstar SFH +
+//! two-blackbody analytical preview SSP + dust + Madau 1995 IGM + analytic gradients)
 //! paired with canonical `run_dsps.py` (JAX + `dsps` + `diffstar`) script export, BibTeX citations,
 //! and a safe, cached, bounded-timeout local Python/JAX `dsps` bridge probe via `subprocess_probe`:
 //!
@@ -9,9 +10,10 @@
 //!   Rolling power-law halo mass assembly history $M_{\rm halo}(t)$ combined with a double power-law
 //!   main-sequence efficiency $\epsilon_{\rm ms}(M_{\rm halo}; \lg M_{\rm crit})$ and smooth logistic
 //!   quenching function $F_q(t; t_{\rm quench}, \Delta t_q, q_{\rm drop})$.
-//! - **SSP Spectral Library Convolution & Chemical Enrichment $Z(t)$**:
-//!   Age- and metallicity-dependent SSP spectral synthesis across rest-frame 912 A to 50,000 A
-//!   convolved over the full star formation history with Chabrier mass recycling.
+//! - **Analytical Preview SSP Convolution & Chemical Enrichment $Z(t)$**:
+//!   Age- and metallicity-dependent two-blackbody analytical preview SSP synthesis across rest-frame
+//!   912 A to 50,000 A convolved over the full star formation history with Chabrier mass recycling
+//!   (for full FSPS/DSPS SSP template tables, run the exported `run_dsps.py` script in Python/JAX).
 //! - **Calzetti (2000) & Charlot-Fall (2000) Dust Attenuation**:
 //!   Uniform screen (Calzetti $R_V = 4.05$) or two-component birth-cloud + diffuse ISM
 //!   (Charlot-Fall $\tau_V \propto \lambda^{-0.7}$, $\mu_{\rm cf} = 0.3$ for $\tau > 10$ Myr).
@@ -50,7 +52,8 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, DspsBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheEntry = (Instant, Option<String>, Option<String>, DspsBridgeStatus);
+static BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 /// Supported dust attenuation models.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +262,7 @@ pub struct DspsBridgeStatus {
 /// Complete response payload for `POST /api/toolkits/dsps/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DspsToolkitResult {
+    pub engine_mode: String,
     pub preset_id: String,
     pub redshift: f64,
     pub lgm_halo: f64,
@@ -395,6 +399,37 @@ pub fn curated_dsps_presets() -> Vec<DspsPreset> {
     ]
 }
 
+/// Resolve a JSON request payload by seeding defaults from `curated_dsps_presets()`
+/// whenever `preset_id` matches a curated preset, then overlaying any explicitly
+/// supplied fields from `raw`.
+pub fn resolve_dsps_request_from_json(
+    raw: serde_json::Value,
+) -> Result<DspsToolkitRequest, String> {
+    let incoming = raw
+        .as_object()
+        .ok_or_else(|| "DSPS request body must be a JSON object".to_string())?;
+    let base = incoming
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .and_then(|id| {
+            curated_dsps_presets()
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(|p| p.request)
+        })
+        .unwrap_or_default();
+    let mut merged = serde_json::to_value(&base)
+        .map_err(|e| format!("failed to serialize base DSPS preset: {e}"))?;
+    let merged_obj = merged
+        .as_object_mut()
+        .ok_or_else(|| "internal error: base DSPS preset is not a JSON object".to_string())?;
+    for (k, v) in incoming {
+        merged_obj.insert(k.clone(), v.clone());
+    }
+    serde_json::from_value::<DspsToolkitRequest>(merged)
+        .map_err(|e| format!("invalid DSPS request: {e}"))
+}
+
 fn validate_preset_id(id: &str) -> Result<(), String> {
     if id.is_empty() || id.len() > MAX_PRESET_ID_LEN {
         return Err(format!(
@@ -469,57 +504,95 @@ pub fn luminosity_distance_mpc(z: f64) -> f64 {
     }
     let n = 128usize;
     let dz = z / (n as f64);
-    let mut sum = 0.0;
-    for i in 0..=n {
-        let zi = (i as f64) * dz;
-        let ez = (OMEGA_M * (1.0 + zi).powi(3) + OMEGA_L).sqrt();
-        let w = if i == 0 || i == n {
-            1.0
-        } else if i % 2 == 1 {
-            4.0
+    let mut odd_sum = 0.0;
+    let mut even_sum = 0.0;
+    for i in 1..n {
+        let zp1 = 1.0 + (i as f64) * dz;
+        let inv_ez = 1.0 / (OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L).sqrt();
+        if i & 1 == 1 {
+            odd_sum += inv_ez;
         } else {
-            2.0
-        };
-        sum += w / ez;
+            even_sum += inv_ez;
+        }
     }
+    let zp1_end = 1.0 + z;
+    let sum = 1.0 / (OMEGA_M + OMEGA_L).sqrt()
+        + 1.0 / (OMEGA_M * zp1_end * zp1_end * zp1_end + OMEGA_L).sqrt()
+        + 4.0 * odd_sum
+        + 2.0 * even_sum;
     let d_h = 299_792.458 / H0_KMS_MPC; // c / H0 in Mpc
     let d_c = d_h * (dz / 3.0) * sum;
     (1.0 + z) * d_c
 }
 
+/// Precomputed per-run Diffmah/Diffstar SFH invariants hoisted out of the time-grid loop.
+struct DiffstarTimeInvariants {
+    inv_t_obs: f64,
+    tau_c: f64,
+    k_roll: f64,
+    min_dlnm_dt: f64,
+    eps_0: f64,
+    q_drop: f64,
+    one_minus_q_drop: f64,
+    inv_dt_quench: f64,
+}
+
+impl DiffstarTimeInvariants {
+    #[inline]
+    fn new(t_obs_gyr: f64, lg_eps_ms: f64, dt_quench_gyr: f64, lg_q_drop: f64) -> Self {
+        let t_obs = t_obs_gyr.max(0.15);
+        let tau_c = (0.28 * t_obs).clamp(0.4, 3.2);
+        let k_roll = 1.6 / tau_c.max(0.25);
+        let q_drop = 10.0_f64.powf(lg_q_drop).clamp(1e-4, 1.0);
+        Self {
+            inv_t_obs: 1.0 / t_obs,
+            tau_c,
+            k_roll,
+            min_dlnm_dt: 0.02 / t_obs,
+            eps_0: 10.0_f64.powf(lg_eps_ms),
+            q_drop,
+            one_minus_q_drop: 1.0 - q_drop,
+            inv_dt_quench: 1.0 / dt_quench_gyr,
+        }
+    }
+}
+
 /// Diffmah-style smooth halo mass history `log10(M_halo(t) / M_sun)` and `dM_halo/dt` in `M_sun / yr`.
-fn halo_mass_and_accretion(t_gyr: f64, t_obs_gyr: f64, lgm_halo_obs: f64) -> (f64, f64) {
+#[inline]
+fn halo_mass_and_accretion(
+    t_gyr: f64,
+    inv: &DiffstarTimeInvariants,
+    lgm_halo_obs: f64,
+) -> (f64, f64) {
+    const INV_LN10: f64 = 1.0 / LN10;
     let t_safe = t_gyr.max(0.02);
-    let t_obs = t_obs_gyr.max(0.15);
-    let tau_c = (0.28 * t_obs).clamp(0.4, 3.2);
     let alpha_early = 2.6;
     let alpha_late = 0.75;
-    let k_roll = 1.6 / tau_c.max(0.25);
 
-    let u = (k_roll * (t_safe - tau_c)).clamp(-40.0, 40.0);
+    let u = (inv.k_roll * (t_safe - inv.tau_c)).clamp(-40.0, 40.0);
     let sig = 1.0 / (1.0 + (-u).exp());
     let alpha = alpha_early + (alpha_late - alpha_early) * sig;
-    let dalpha_dt = (alpha_late - alpha_early) * k_roll * sig * (1.0 - sig);
+    let dalpha_dt = (alpha_late - alpha_early) * inv.k_roll * sig * (1.0 - sig);
 
-    let x = (t_safe / t_obs).clamp(1e-4, 1.0);
+    let x = (t_safe * inv.inv_t_obs).clamp(1e-4, 1.0);
     let lnx = x.ln();
-    let lg_x = x.log10();
+    let lg_x = lnx * INV_LN10;
 
     let lg_m = (lgm_halo_obs + alpha * lg_x).clamp(6.0, 15.5);
     let m_h = 10.0_f64.powf(lg_m);
 
     // d(ln M)/dt = dalpha/dt * ln(t/t_obs) + alpha / t
-    let dlnm_dt_gyr = (dalpha_dt * lnx + alpha / t_safe).max(0.02 / t_obs);
+    let dlnm_dt_gyr = (dalpha_dt * lnx + alpha / t_safe).max(inv.min_dlnm_dt);
     let dm_dt_msun_yr = m_h * dlnm_dt_gyr * 1e-9;
     (lg_m, dm_dt_msun_yr)
 }
 
 /// Diffstar main-sequence star formation efficiency `eps_ms(M_h; lgm_crit)` and its exact
 /// derivative `d(ln eps_ms) / d(lgm_crit)`.
-fn diffstar_sfe_and_dln_dlgm_crit(lgm_halo: f64, lgm_crit: f64, lg_eps_ms: f64) -> (f64, f64) {
+#[inline]
+fn diffstar_sfe_and_dln_dlgm_crit(lgm_halo: f64, lgm_crit: f64, eps_0: f64) -> (f64, f64) {
     let beta_low = 1.40;
     let beta_high = 0.72;
-    let eps_0 = 10.0_f64.powf(lg_eps_ms);
     let d_lgm = lgm_halo - lgm_crit;
 
     let a = 10.0_f64.powf((-beta_low * d_lgm).clamp(-30.0, 30.0));
@@ -541,18 +614,17 @@ fn diffstar_sfe_and_dln_dlgm_crit(lgm_halo: f64, lgm_crit: f64, lg_eps_ms: f64) 
 }
 
 /// Diffstar smooth quenching factor `F_q(t)` and its exact derivative `dF_q / d(t_quench)`.
+#[inline]
 fn diffstar_quench_and_dtq(
     t_gyr: f64,
     t_quench_gyr: f64,
-    dt_quench_gyr: f64,
-    lg_q_drop: f64,
+    inv: &DiffstarTimeInvariants,
 ) -> (f64, f64) {
-    let q_drop = 10.0_f64.powf(lg_q_drop).clamp(1e-4, 1.0);
-    let arg = ((t_gyr - t_quench_gyr) / dt_quench_gyr).clamp(-40.0, 40.0);
+    let arg = ((t_gyr - t_quench_gyr) * inv.inv_dt_quench).clamp(-40.0, 40.0);
     let sig = 1.0 / (1.0 + arg.exp()); // 1 before t_quench, 0 after t_quench
-    let f_q = q_drop + (1.0 - q_drop) * sig;
+    let f_q = inv.q_drop + inv.one_minus_q_drop * sig;
     // d(sig)/d(t_quench) = +sig * (1 - sig) / dt_quench
-    let dfq_dtq = (1.0 - q_drop) * sig * (1.0 - sig) / dt_quench_gyr;
+    let dfq_dtq = inv.one_minus_q_drop * sig * (1.0 - sig) * inv.inv_dt_quench;
     (f_q, dfq_dtq)
 }
 
@@ -676,8 +748,8 @@ impl PreparedTimeBin {
         Self {
             inv_t_hot_hc: 1.438_776_877e8 / t_hot.max(1500.0),
             inv_t_cool_hc: 1.438_776_877e8 / t_cool.max(1500.0),
-            w_hot: f_hot / (PLANCK_INT_OVER_PEAK * lam_peak_hot),
-            w_cool: f_cool / (PLANCK_INT_OVER_PEAK * lam_peak_cool),
+            w_hot: (f_hot / (PLANCK_INT_OVER_PEAK * lam_peak_hot)) * INV_PLANCK_PEAK,
+            w_cool: (f_cool / (PLANCK_INT_OVER_PEAK * lam_peak_cool)) * INV_PLANCK_PEAK,
             break_strength,
             is_young,
             young_em_scale,
@@ -696,33 +768,49 @@ impl PreparedTimeBin {
 /// where `x_peak = 4.965114231744276`.
 const PLANCK_INT_OVER_PEAK: f64 = 1.520_800_363_655_617_6;
 
-/// Madau (1995) IGM transmission at rest-frame wavelength `wave_rest_a` (in Angstroms)
-/// for a source at redshift `z`, evaluating Ly-alpha / Ly-beta optical depth at absorber redshift `z_abs`.
+/// Madau (1995, ApJ 441, 18) IGM transmission at rest-frame wavelength `wave_rest_a` (in Angstroms)
+/// for a source at redshift `z`, including Lyman-series line blanketing (Ly-alpha through Ly-delta,
+/// eq. 15) and Lyman-continuum photoelectric opacity below 911.75 A (eq. 16).
 #[inline]
 fn igm_transmission_rest_a(wave_rest_a: f64, z: f64) -> f64 {
     if !z.is_finite() || !wave_rest_a.is_finite() || z <= 0.05 || wave_rest_a >= 1215.67 {
         return 1.0;
     }
-    if wave_rest_a <= 911.75 {
-        return (-12.0 * (1.0 + z).powf(1.5)).exp().max(1.0e-6);
-    }
-    let z_abs_lya = (wave_rest_a / 1215.67) * (1.0 + z) - 1.0;
-    let tau_lya = if z_abs_lya > 0.0 {
-        0.0036 * (1.0 + z_abs_lya).powf(3.46)
-    } else {
-        0.0
-    };
-    let tau_lyb = if wave_rest_a < 1025.72 {
-        let z_abs_lyb = (wave_rest_a / 1025.72) * (1.0 + z) - 1.0;
-        if z_abs_lyb > 0.0 {
-            0.0017 * (1.0 + z_abs_lyb).powf(3.46)
-        } else {
-            0.0
+    let x_em = 1.0 + z;
+    let wave_obs_a = wave_rest_a * x_em;
+
+    // Madau (1995) eq. 15: Ly-alpha (n=2) through Ly-delta (n=5) line blanketing
+    const LYMAN_LINES: [(f64, f64); 4] = [
+        (1215.67, 0.0036),  // Ly-alpha
+        (1025.72, 0.0017),  // Ly-beta
+        (972.54, 0.0012),   // Ly-gamma
+        (949.74, 0.00093),  // Ly-delta
+    ];
+    let mut tau = 0.0;
+    for &(lam_j, coeff_j) in &LYMAN_LINES {
+        if wave_rest_a < lam_j {
+            let one_plus_z_abs = wave_obs_a / lam_j;
+            if one_plus_z_abs > 1.0 {
+                tau += coeff_j * one_plus_z_abs.powf(3.46);
+            }
         }
-    } else {
-        0.0
-    };
-    (-(tau_lya + tau_lyb)).exp().clamp(1.0e-5, 1.0)
+    }
+
+    // Madau (1995) eq. 16: Lyman-continuum photoelectric absorption below 911.75 A
+    const LYMAN_LIMIT_A: f64 = 911.75;
+    if wave_rest_a < LYMAN_LIMIT_A {
+        let x_c = wave_obs_a / LYMAN_LIMIT_A;
+        let x_lo = x_c.max(1.0);
+        if x_em > x_lo {
+            let tau_cont = 0.25 * x_c.powi(3) * (x_em.powf(0.46) - x_lo.powf(0.46))
+                + 9.4 * x_c.powf(1.5) * (x_em.powf(0.18) - x_lo.powf(0.18))
+                - 0.7 * x_c.powi(3) * (x_lo.powf(-1.32) - x_em.powf(-1.32))
+                - 0.023 * (x_em.powf(1.68) - x_lo.powf(1.68));
+            tau += tau_cont.max(0.0);
+        }
+    }
+
+    (-tau).exp().clamp(1.0e-6, 1.0)
 }
 
 /// Precomputed wavelength-only SSP spectral features invariant across time bins.
@@ -784,11 +872,11 @@ impl PreparedWaveFeatures {
     fn eval_ssp(&self, bin: &PreparedTimeBin) -> f64 {
         let x_hot = (bin.inv_t_hot_hc * self.inv_w_clamped).clamp(1e-4, 80.0);
         let xh2 = x_hot * x_hot;
-        let p_hot = ((xh2 * xh2 * x_hot) / x_hot.exp_m1() * INV_PLANCK_PEAK).max(0.0);
+        let p_hot = ((xh2 * xh2 * x_hot) / x_hot.exp_m1()).max(0.0);
 
         let x_cool = (bin.inv_t_cool_hc * self.inv_w_clamped).clamp(1e-4, 80.0);
         let xc2 = x_cool * x_cool;
-        let p_cool = ((xc2 * xc2 * x_cool) / x_cool.exp_m1() * INV_PLANCK_PEAK).max(0.0);
+        let p_cool = ((xc2 * xc2 * x_cool) / x_cool.exp_m1()).max(0.0);
 
         let mut sed = (bin.w_hot * p_hot + bin.w_cool * p_cool).max(1e-30);
         sed *= self.lyman_factor;
@@ -883,14 +971,15 @@ fn ssp_luminosity_lambda(wave_a: f64, age_gyr: f64, lg_z_solar: f64) -> f64 {
     (sed * l_bol_lsun * L_SUN_ERG_S).max(1e-30)
 }
 
-/// Smooth super-Gaussian filter transmission `T(lambda) in [0, 1]`.
-fn filter_transmission(wave_a: f64, wave_eff_a: f64, fwhm_a: f64) -> f64 {
-    let half = 0.5 * fwhm_a.max(10.0);
-    let u = ((wave_a - wave_eff_a) / half).abs();
+/// Smooth super-Gaussian filter transmission `T(lambda) in [0, 1]` using precomputed `inv_half = 1 / (0.5 * fwhm)`.
+#[inline]
+fn filter_transmission_fast(wave_a: f64, wave_eff_a: f64, inv_half: f64) -> f64 {
+    let u = ((wave_a - wave_eff_a) * inv_half).abs();
     if u > 2.6 {
         return 0.0;
     }
-    (-std::f64::consts::LN_2 * u.powi(4)).exp()
+    let u2 = u * u;
+    (-std::f64::consts::LN_2 * (u2 * u2)).exp()
 }
 
 /// Integrate band-averaged `L_nu` (rest-frame) or `f_nu` (observed-frame) and its gradients
@@ -909,7 +998,9 @@ fn integrate_band_fnu_and_grads(
     if n < 2 {
         return None;
     }
-    let support = 2.6 * 0.5 * fwhm_a.max(10.0);
+    let half = 0.5 * fwhm_a.max(10.0);
+    let inv_half = 1.0 / half;
+    let support = 2.6 * half;
     let lam_lo = wave_eff_a - support;
     let lam_hi = wave_eff_a + support;
     let start = wave_grid_a.partition_point(|&w| w < lam_lo).saturating_sub(1);
@@ -919,6 +1010,7 @@ fn integrate_band_fnu_and_grads(
     let mut num_t = 0.0;
     let mut num_a = 0.0;
     let mut den = 0.0;
+    let mut t0 = filter_transmission_fast(wave_grid_a[start], wave_eff_a, inv_half);
 
     for i in start..(n - 1) {
         let w0 = wave_grid_a[i];
@@ -926,19 +1018,20 @@ fn integrate_band_fnu_and_grads(
             break;
         }
         let w1 = wave_grid_a[i + 1];
-        let dw = w1 - w0;
-        let wm = 0.5 * (w0 + w1);
-        let t0 = filter_transmission(w0, wave_eff_a, fwhm_a);
-        let t1 = filter_transmission(w1, wave_eff_a, fwhm_a);
+        let t1 = filter_transmission_fast(w1, wave_eff_a, inv_half);
         let tm = 0.5 * (t0 + t1);
+        t0 = t1;
         if tm <= 1e-10 {
             continue;
         }
+        let dw = w1 - w0;
+        let wm = 0.5 * (w0 + w1);
         let weight = tm * dw / wm.max(1.0);
-        num += weight * 0.5 * (fnu[i] + fnu[i + 1]);
-        num_m += weight * 0.5 * (dfnu_dlgm[i] + dfnu_dlgm[i + 1]);
-        num_t += weight * 0.5 * (dfnu_dtq[i] + dfnu_dtq[i + 1]);
-        num_a += weight * 0.5 * (dfnu_dav[i] + dfnu_dav[i + 1]);
+        let half_w = 0.5 * weight;
+        num += half_w * (fnu[i] + fnu[i + 1]);
+        num_m += half_w * (dfnu_dlgm[i] + dfnu_dlgm[i + 1]);
+        num_t += half_w * (dfnu_dtq[i] + dfnu_dtq[i + 1]);
+        num_a += half_w * (dfnu_dav[i] + dfnu_dav[i + 1]);
         den += weight;
     }
 
@@ -946,11 +1039,12 @@ fn integrate_band_fnu_and_grads(
         return None;
     }
 
+    let inv_den = 1.0 / den;
     Some((
-        (num / den).max(1e-40),
-        num_m / den,
-        num_t / den,
-        num_a / den,
+        (num * inv_den).max(1e-40),
+        num_m * inv_den,
+        num_t * inv_den,
+        num_a * inv_den,
     ))
 }
 
@@ -965,27 +1059,30 @@ fn integrate_band_fnu_only(
     if n < 2 {
         return None;
     }
-    let support = 2.6 * 0.5 * fwhm_a.max(10.0);
+    let half = 0.5 * fwhm_a.max(10.0);
+    let inv_half = 1.0 / half;
+    let support = 2.6 * half;
     let lam_lo = wave_eff_a - support;
     let lam_hi = wave_eff_a + support;
     let start = wave_grid_a.partition_point(|&w| w < lam_lo).saturating_sub(1);
 
     let mut num = 0.0;
     let mut den = 0.0;
+    let mut t0 = filter_transmission_fast(wave_grid_a[start], wave_eff_a, inv_half);
     for i in start..(n - 1) {
         let w0 = wave_grid_a[i];
         if w0 > lam_hi {
             break;
         }
         let w1 = wave_grid_a[i + 1];
-        let dw = w1 - w0;
-        let wm = 0.5 * (w0 + w1);
-        let t0 = filter_transmission(w0, wave_eff_a, fwhm_a);
-        let t1 = filter_transmission(w1, wave_eff_a, fwhm_a);
+        let t1 = filter_transmission_fast(w1, wave_eff_a, inv_half);
         let tm = 0.5 * (t0 + t1);
+        t0 = t1;
         if tm <= 1e-10 {
             continue;
         }
+        let dw = w1 - w0;
+        let wm = 0.5 * (w0 + w1);
         let weight = tm * dw / wm.max(1.0);
         num += weight * 0.5 * (fnu[i] + fnu[i + 1]);
         den += weight;
@@ -1052,6 +1149,13 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let mut z_weighted_sum = 0.0;
     let mut sfr_now = 1e-8_f64;
 
+    let time_inv = DiffstarTimeInvariants::new(
+        t_obs,
+        req.lg_eps_ms,
+        req.dt_quench_gyr,
+        req.lg_q_drop,
+    );
+
     for i in 0..n_time {
         let t_gyr = t_min + (i as f64) * dt_grid;
         let dt_gyr = if i == 0 || i == n_time - 1 {
@@ -1060,9 +1164,9 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             dt_grid
         };
         let dt_yr = dt_gyr * 1e9;
-        let (lgm_h, dm_dt_yr) = halo_mass_and_accretion(t_gyr, t_obs, req.lgm_halo);
+        let (lgm_h, dm_dt_yr) = halo_mass_and_accretion(t_gyr, &time_inv, req.lgm_halo);
         let (eps_ms, dln_eps_dlgm) =
-            diffstar_sfe_and_dln_dlgm_crit(lgm_h, req.lgm_crit, req.lg_eps_ms);
+            diffstar_sfe_and_dln_dlgm_crit(lgm_h, req.lgm_crit, time_inv.eps_0);
         let sfr_ms_raw = F_BARYON * eps_ms * dm_dt_yr;
         let sfr_ms = sfr_ms_raw.max(1e-8);
         let dsfr_ms_dlgm = if sfr_ms_raw <= 1e-8 {
@@ -1070,8 +1174,7 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         } else {
             sfr_ms * dln_eps_dlgm
         };
-        let (f_q, dfq_dtq) =
-            diffstar_quench_and_dtq(t_gyr, req.t_quench_gyr, req.dt_quench_gyr, req.lg_q_drop);
+        let (f_q, dfq_dtq) = diffstar_quench_and_dtq(t_gyr, req.t_quench_gyr, &time_inv);
 
         let sfr_raw = sfr_ms * f_q;
         let sfr = sfr_raw.max(1e-10);
@@ -1126,17 +1229,27 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let zp1 = 1.0 + req.redshift;
     let wave_obs_a: Vec<f64> = wave_rest_a.iter().map(|&w| w * zp1).collect();
 
-    // 3. SSP convolution with dust attenuation & exact analytic forward-mode gradients
-    let mut lnu_int = vec![0.0_f64; n_wave];
-    let mut lnu_att = vec![0.0_f64; n_wave];
-    let mut dlnu_dlgm = vec![0.0_f64; n_wave];
-    let mut dlnu_dtq = vec![0.0_f64; n_wave];
-    let mut dlnu_dav = vec![0.0_f64; n_wave];
+    // 3. Fused SSP convolution, dust attenuation, IGM scaling, and SED profile construction
+    //    (eliminates 5 intermediate Vec<f64> buffers and fuses 7 wavelength passes into 1)
+    let obs_scale = zp1 / (4.0 * PI * d_l_cm * d_l_cm);
+    let rest_10pc_scale = 1.0 / (4.0 * PI * PC10_CM * PC10_CM);
+    let inv_c_angstrom = 1.0 / C_ANGSTROM_PER_S;
+
+    let mut lnu_att = Vec::with_capacity(n_wave);
+    let mut fnu_obs = Vec::with_capacity(n_wave);
+    let mut dfnu_obs_dlgm = Vec::with_capacity(n_wave);
+    let mut dfnu_obs_dtq = Vec::with_capacity(n_wave);
+    let mut dfnu_obs_dav = Vec::with_capacity(n_wave);
+    let mut fnu_rest = Vec::with_capacity(n_wave);
+    let mut sed_profile = Vec::with_capacity(n_wave);
 
     let mut lbol_int_erg_s = 0.0;
     let mut lbol_att_erg_s = 0.0;
     let mut l_int_prev_val = 0.0;
     let mut l_att_prev_val = 0.0;
+    let mut peak_grad_lgm_crit = 0.0_f64;
+    let mut peak_grad_t_quench = 0.0_f64;
+    let mut peak_grad_a_v = 0.0_f64;
 
     for (j, &w_a) in wave_rest_a.iter().enumerate() {
         let wf = PreparedWaveFeatures::new(w_a);
@@ -1191,15 +1304,15 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         }
 
         // Convert L_lambda [erg s^-1 A^-1] -> L_nu [erg s^-1 Hz^-1] = L_lambda * lambda^2 / c
-        let lam2_over_c = (w_a * w_a) / C_ANGSTROM_PER_S;
-        lnu_int[j] = (l_lam_int * lam2_over_c).max(1e-30);
-        lnu_att[j] = (l_lam_att * lam2_over_c).max(1e-30);
-        dlnu_dlgm[j] = dl_dlgm * lam2_over_c;
-        dlnu_dtq[j] = dl_dtq * lam2_over_c;
-        dlnu_dav[j] = dl_dav * lam2_over_c;
+        let lam2_over_c = (w_a * w_a) * inv_c_angstrom;
+        let lnu_int_j = (l_lam_int * lam2_over_c).max(1e-30);
+        let lnu_att_j = (l_lam_att * lam2_over_c).max(1e-30);
+        let dlnu_dlgm_j = dl_dlgm * lam2_over_c;
+        let dlnu_dtq_j = dl_dtq * lam2_over_c;
+        let dlnu_dav_j = dl_dav * lam2_over_c;
 
-        let l_int_cur = lnu_int[j] / lam2_over_c;
-        let l_att_cur = lnu_att[j] / lam2_over_c;
+        let l_int_cur = lnu_int_j / lam2_over_c;
+        let l_att_cur = lnu_att_j / lam2_over_c;
         if j > 0 {
             let dw = w_a - wave_rest_a[j - 1];
             lbol_int_erg_s += 0.5 * (l_int_prev_val + l_lam_int) * dw;
@@ -1207,67 +1320,40 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
         }
         l_int_prev_val = l_int_cur;
         l_att_prev_val = l_att_cur;
-    }
 
-    // Observed-frame flux density f_nu [erg s^-1 cm^-2 Hz^-1] = (1+z) L_nu T_IGM(lambda_rest, z) / (4 pi d_L^2)
-    // Rest-frame lnu_att and fnu_rest remain IGM-free.
-    let obs_scale = zp1 / (4.0 * PI * d_l_cm * d_l_cm);
-    let rest_10pc_scale = 1.0 / (4.0 * PI * PC10_CM * PC10_CM);
+        // Observed-frame flux density f_nu [erg s^-1 cm^-2 Hz^-1] = (1+z) L_nu T_IGM(lambda_rest, z) / (4 pi d_L^2)
+        // Rest-frame lnu_att and fnu_rest remain IGM-free.
+        let obs_igm_scale = obs_scale * igm_transmission_rest_a(w_a, req.redshift);
+        let fnu_obs_j = lnu_att_j * obs_igm_scale;
+        lnu_att.push(lnu_att_j);
+        fnu_obs.push(fnu_obs_j);
+        dfnu_obs_dlgm.push(dlnu_dlgm_j * obs_igm_scale);
+        dfnu_obs_dtq.push(dlnu_dtq_j * obs_igm_scale);
+        dfnu_obs_dav.push(dlnu_dav_j * obs_igm_scale);
+        fnu_rest.push(lnu_att_j * rest_10pc_scale);
 
-    let igm_trans: Vec<f64> = wave_rest_a
-        .iter()
-        .map(|&w| igm_transmission_rest_a(w, req.redshift))
-        .collect();
-    let fnu_obs: Vec<f64> = lnu_att
-        .iter()
-        .zip(&igm_trans)
-        .map(|(&v, &t)| v * obs_scale * t)
-        .collect();
-    let dfnu_obs_dlgm: Vec<f64> = dlnu_dlgm
-        .iter()
-        .zip(&igm_trans)
-        .map(|(&v, &t)| v * obs_scale * t)
-        .collect();
-    let dfnu_obs_dtq: Vec<f64> = dlnu_dtq
-        .iter()
-        .zip(&igm_trans)
-        .map(|(&v, &t)| v * obs_scale * t)
-        .collect();
-    let dfnu_obs_dav: Vec<f64> = dlnu_dav
-        .iter()
-        .zip(&igm_trans)
-        .map(|(&v, &t)| v * obs_scale * t)
-        .collect();
+        let inv_lnu_ln10 = 1.0 / (lnu_att_j * LN10);
+        let g_lgm = dlnu_dlgm_j * inv_lnu_ln10;
+        let g_tq = dlnu_dtq_j * inv_lnu_ln10;
+        let g_av = dlnu_dav_j * inv_lnu_ln10;
 
-    let fnu_rest: Vec<f64> = lnu_att.iter().map(|&v| v * rest_10pc_scale).collect();
-
-    // Build SED output vector and track peak gradient magnitudes
-    let mut sed_profile = Vec::with_capacity(n_wave);
-    let mut peak_grad_lgm_crit = 0.0_f64;
-    let mut peak_grad_t_quench = 0.0_f64;
-    let mut peak_grad_a_v = 0.0_f64;
-
-    for j in 0..n_wave {
-        let inv_lnu_ln10 = 1.0 / (lnu_att[j] * LN10);
-        let g_lgm = dlnu_dlgm[j] * inv_lnu_ln10;
-        let g_tq = dlnu_dtq[j] * inv_lnu_ln10;
-        let g_av = dlnu_dav[j] * inv_lnu_ln10;
-
-        if wave_rest_a[j] >= 1200.0 && wave_rest_a[j] <= 25_000.0 {
+        if (1200.0..=25_000.0).contains(&w_a) {
             peak_grad_lgm_crit = peak_grad_lgm_crit.max(g_lgm.abs());
             peak_grad_t_quench = peak_grad_t_quench.max(g_tq.abs());
             peak_grad_a_v = peak_grad_a_v.max(g_av.abs());
         }
 
-        let dust_mag = (-2.5 * (lnu_att[j] / lnu_int[j]).log10()).max(0.0);
+        let log10_lnu_int = lnu_int_j.log10();
+        let log10_lnu_att = lnu_att_j.log10();
+        let dust_mag = (-2.5 * (log10_lnu_att - log10_lnu_int)).max(0.0);
         // 1 uJy = 1e-29 erg s^-1 cm^-2 Hz^-1
-        let fnu_ujy = (fnu_obs[j] * 1e29).clamp(0.0, 1e18);
+        let fnu_ujy = (fnu_obs_j * 1e29).clamp(0.0, 1e18);
 
         sed_profile.push(DspsSedPoint {
-            wave_rest_a: wave_rest_a[j],
+            wave_rest_a: w_a,
             wave_obs_a: wave_obs_a[j],
-            log10_lnu_intrinsic: lnu_int[j].log10(),
-            log10_lnu_attenuated: lnu_att[j].log10(),
+            log10_lnu_intrinsic: log10_lnu_int,
+            log10_lnu_attenuated: log10_lnu_att,
             fnu_obs_ujy: fnu_ujy,
             dust_atten_mag: dust_mag,
             dlog10_lnu_dlgm_crit: g_lgm,
@@ -1296,16 +1382,24 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
             fdef.fwhm_a,
         ) {
             Some((obs_f, dobs_m, dobs_t, dobs_a)) => {
-                // d(m_AB)/dp = -(2.5 / ln(10)) * (1 / f_nu) * df_nu/dp
-                let m_factor = -2.5 / (LN10 * obs_f.max(1e-40));
-                (
-                    true,
-                    (-2.5 * (obs_f / AB_ZERO_FNU).log10()).clamp(-35.0, 45.0),
-                    (obs_f * 1e29).clamp(0.0, 1e18),
-                    (m_factor * dobs_m).clamp(-50.0, 50.0),
-                    (m_factor * dobs_t).clamp(-50.0, 50.0),
-                    (m_factor * dobs_a).clamp(-50.0, 50.0),
-                )
+                let raw_obs_ab = -2.5 * (obs_f / AB_ZERO_FNU).log10();
+                let obs_ab = raw_obs_ab.clamp(-35.0, 45.0);
+                let obs_ujy = (obs_f * 1e29).clamp(0.0, 1e18);
+                if !raw_obs_ab.is_finite() || raw_obs_ab <= -35.0 || raw_obs_ab >= 45.0 {
+                    // Clamped magnitude is locally flat: analytic derivatives are zero.
+                    (true, obs_ab, obs_ujy, 0.0, 0.0, 0.0)
+                } else {
+                    // d(m_AB)/dp = -(2.5 / ln(10)) * (1 / f_nu) * df_nu/dp
+                    let m_factor = -2.5 / (LN10 * obs_f.max(1e-40));
+                    (
+                        true,
+                        obs_ab,
+                        obs_ujy,
+                        (m_factor * dobs_m).clamp(-50.0, 50.0),
+                        (m_factor * dobs_t).clamp(-50.0, 50.0),
+                        (m_factor * dobs_a).clamp(-50.0, 50.0),
+                    )
+                }
             }
             None => (false, 45.0, 0.0, 0.0, 0.0, 0.0),
         };
@@ -1372,6 +1466,7 @@ pub fn run_dsps_toolkit(req: &DspsToolkitRequest) -> Result<DspsToolkitResult, S
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     Ok(DspsToolkitResult {
+        engine_mode: "native_analytical_preview".to_string(),
         preset_id: req.preset_id.clone(),
         redshift: req.redshift,
         lgm_halo: req.lgm_halo,
@@ -1401,20 +1496,30 @@ pub fn generate_run_dsps_py(req: &DspsToolkitRequest) -> String {
         DustLawKind::Calzetti => "Calzetti (2000) uniform screen (R_V = 4.05)",
         DustLawKind::CharlotFall => "Charlot & Fall (2000) two-component birth-cloud + diffuse ISM",
     };
+    let t_obs_gyr = cosmic_age_gyr(req.redshift);
     format!(
         r#"#!/usr/bin/env python3
 """Canonical DSPS / Diffstar Differentiable SPS Script
-Generated by HaloSight Dual-Engine DSPS/Diffstar Toolkit (ArgonneCPAC/dsps).
+Generated by HaloSight DSPS/Diffstar Toolkit (ArgonneCPAC/dsps).
 Preset: {preset} | Dust: {dust_comment}
 """
+import os
+from typing import NamedTuple
+
 import jax
 import jax.numpy as jnp
-from dsps import calc_rest_sed_sfh_table_lognormal_mdf, calc_obs_mag
+from dsps import calc_rest_sed_sfh_table_lognormal_mdf
 from dsps.dust.att_curves import sbl18_k_lambda
 from diffstar import sfh_singlegal, DEFAULT_DIFFSTAR_PARAMS
 
+try:
+    from diffmah.defaults import DEFAULT_MAH_PARAMS
+except Exception:
+    DEFAULT_MAH_PARAMS = None
+
 # HaloSight configuration
 REDSHIFT = {z:.4}
+T_OBS_GYR = {t_obs:.4}
 LGM_HALO = {lgm_halo:.3}
 LGM_CRIT = {lgm_crit:.3}
 LG_EPS_MS = {lg_eps_ms:.3}
@@ -1424,23 +1529,68 @@ LG_Q_DROP = {lg_q_drop:.3}
 LG_Z_SOLAR = {lg_z:.3}
 A_V = {a_v:.3}
 DUST_LAW = "{dust_law}"
+N_TIME = {n_time}
+N_WAVE = {n_wave}
 
 
-def build_diffstar_sfh(t_table_gyr, lgm_crit=LGM_CRIT, t_quench=T_QUENCH_GYR):
+def _replace_if_present(nt, **kwargs):
+    fields = getattr(nt, "_fields", ())
+    valid = {{k: v for k, v in kwargs.items() if k in fields}}
+    return nt._replace(**valid) if valid else nt
+
+
+def build_diffstar_sfh(
+    t_table_gyr,
+    lgm_halo=LGM_HALO,
+    lgm_crit=LGM_CRIT,
+    lg_eps_ms=LG_EPS_MS,
+    t_quench=T_QUENCH_GYR,
+    dt_quench=DT_QUENCH_GYR,
+    lg_q_drop=LG_Q_DROP,
+):
     """Evaluate differentiable Diffstar main-sequence + quenching SFH(t)."""
-    ms_params = DEFAULT_DIFFSTAR_PARAMS.ms_params._replace(lgmcrit=lgm_crit)
-    q_params = DEFAULT_DIFFSTAR_PARAMS.q_params._replace(
-        lg_qt=jnp.log10(jnp.maximum(t_quench, 0.2)),
-        lg_drop=LG_Q_DROP,
+    ms_params = _replace_if_present(
+        DEFAULT_DIFFSTAR_PARAMS.ms_params,
+        lgmcrit=lgm_crit,
+        lgy_at_mcrit=lg_eps_ms,
     )
-    return sfh_singlegal(t_table_gyr, ms_params=ms_params, q_params=q_params)
+    q_params = _replace_if_present(
+        DEFAULT_DIFFSTAR_PARAMS.q_params,
+        lg_qt=jnp.log10(jnp.maximum(t_quench, 0.2)),
+        qlglgdt=jnp.log10(jnp.maximum(dt_quench, 0.05)),
+        lg_drop=lg_q_drop,
+    )
+    kwargs = {{"ms_params": ms_params, "q_params": q_params}}
+    if DEFAULT_MAH_PARAMS is not None:
+        kwargs["mah_params"] = _replace_if_present(DEFAULT_MAH_PARAMS, logm0=lgm_halo)
+    return sfh_singlegal(t_table_gyr, **kwargs)
 
 
-def forward_sed_and_gradients(ssp_data, t_table_gyr, t_obs_gyr):
+def _dust_transmission(ssp_wave_a, a_v, dust_law=DUST_LAW):
+    """Evaluate Calzetti (2000) or Charlot & Fall (2000) dust transmission curve."""
+    if dust_law == "charlot_fall":
+        # Charlot & Fall (2000) power-law optical depth tau(lambda) ~ (lambda / 5500 A)^(-0.7)
+        # with diffuse ISM fraction mu_cf = 0.30 (birth-cloud + diffuse effective attenuation)
+        tau_v = a_v / 1.0857362047581294
+        tau_lam = tau_v * jnp.power(jnp.maximum(ssp_wave_a / 5500.0, 0.01), -0.7)
+        return jnp.exp(-tau_lam)
+    k_lam = sbl18_k_lambda(ssp_wave_a / 1e4, 0.0, 0.0)
+    return jnp.power(10.0, -0.4 * a_v * k_lam / 4.05)
+
+
+def forward_sed_and_gradients(ssp_data, t_table_gyr, t_obs_gyr=T_OBS_GYR, dust_law=DUST_LAW):
     """Compute dust-attenuated SED and exact JAX forward-mode gradients."""
     def sed_log10_lnu(params):
         lgm_crit, t_quench, a_v = params
-        sfh = build_diffstar_sfh(t_table_gyr, lgm_crit=lgm_crit, t_quench=t_quench)
+        sfh = build_diffstar_sfh(
+            t_table_gyr,
+            lgm_halo=LGM_HALO,
+            lgm_crit=lgm_crit,
+            lg_eps_ms=LG_EPS_MS,
+            t_quench=t_quench,
+            dt_quench=DT_QUENCH_GYR,
+            lg_q_drop=LG_Q_DROP,
+        )
         sed_info = calc_rest_sed_sfh_table_lognormal_mdf(
             t_table_gyr,
             sfh,
@@ -1451,8 +1601,16 @@ def forward_sed_and_gradients(ssp_data, t_table_gyr, t_obs_gyr):
             ssp_data.ssp_flux,
             t_obs_gyr,
         )
-        k_lam = sbl18_k_lambda(ssp_data.ssp_wave / 1e4, -0.0, 0.0)
-        trans = 10.0 ** (-0.4 * a_v * k_lam / 4.05)
+        if dust_law == "charlot_fall":
+            # Two-component Charlot & Fall (2000): young stars (age <= 10 Myr) see full tau_V,
+            # older stars see diffuse ISM fraction mu_cf = 0.30.
+            age_gyr = jnp.maximum(t_obs_gyr - t_table_gyr, 1e-3)
+            w_young = 1.0 / (1.0 + jnp.exp(jnp.clip((age_gyr - 0.010) / 0.002, -30.0, 30.0)))
+            f_young = jnp.sum(sfh * w_young) / jnp.maximum(jnp.sum(sfh), 1e-30)
+            a_v_eff = a_v * (0.30 + 0.70 * f_young)
+            trans = _dust_transmission(ssp_data.ssp_wave, a_v_eff, dust_law="charlot_fall")
+        else:
+            trans = _dust_transmission(ssp_data.ssp_wave, a_v, dust_law="calzetti")
         return jnp.log10(jnp.maximum(sed_info.rest_sed * trans, 1e-30))
 
     theta = jnp.array([LGM_CRIT, T_QUENCH_GYR, A_V])
@@ -1461,13 +1619,47 @@ def forward_sed_and_gradients(ssp_data, t_table_gyr, t_obs_gyr):
     return sed, jac
 
 
+class _SyntheticSSPData(NamedTuple):
+    ssp_lgmet: jnp.ndarray
+    ssp_lg_age_gyr: jnp.ndarray
+    ssp_wave: jnp.ndarray
+    ssp_flux: jnp.ndarray
+
+
+def _load_or_build_ssp_data():
+    """Load DSPS SSP HDF5 table from DSPS_SSP_H5 env var, or build a minimal synthetic table."""
+    ssp_h5 = os.environ.get("DSPS_SSP_H5")
+    if ssp_h5:
+        from dsps import load_ssp_templates
+        return load_ssp_templates(fn=ssp_h5)
+    lgmet = jnp.linspace(-2.0, 0.3, 6)
+    lg_age = jnp.linspace(-3.0, 1.1, 16)
+    wave = jnp.geomspace(912.0, 50000.0, N_WAVE)
+    # Minimal smooth blackbody-like placeholder SSP grid when DSPS_SSP_H5 is not provided
+    t_eff = 10.0 ** (4.4 - 0.25 * (lg_age + 3.0))[:, None]
+    x = jnp.clip(1.438776877e8 / (wave[None, :] * t_eff), 1e-3, 60.0)
+    base = (x ** 5) / jnp.expm1(x)
+    flux = jnp.broadcast_to(base[None, :, :], (lgmet.size, lg_age.size, wave.size))
+    return _SyntheticSSPData(lgmet, lg_age, wave, flux)
+
+
 if __name__ == "__main__":
-    print(f"DSPS/Diffstar config: z={{REDSHIFT}}, lgM_crit={{LGM_CRIT}}, t_q={{T_QUENCH_GYR}} Gyr, A_V={{A_V}}")
-    print("Install: pip install dsps diffstar jax jaxlib")
+    t_table_gyr = jnp.linspace(0.05, T_OBS_GYR, N_TIME)
+    sfh = build_diffstar_sfh(t_table_gyr)
+    ssp_data = _load_or_build_ssp_data()
+    sed, jac = forward_sed_and_gradients(ssp_data, t_table_gyr, T_OBS_GYR, dust_law=DUST_LAW)
+    print(
+        f"DSPS/Diffstar ({{DUST_LAW}}): z={{REDSHIFT}}, lgM_halo={{LGM_HALO}}, "
+        f"lgM_crit={{LGM_CRIT}}, lg_eps_ms={{LG_EPS_MS}}, t_q={{T_QUENCH_GYR}} Gyr, "
+        f"dt_q={{DT_QUENCH_GYR}} Gyr, A_V={{A_V}}"
+    )
+    print(f"SFH shape={{sfh.shape}}, final SFR={{float(sfh[-1]):.4g}} Msun/yr")
+    print(f"SED shape={{sed.shape}}, Jacobian shape={{jac.shape}}")
 "#,
         preset = req.preset_id,
         dust_comment = dust_comment,
         z = req.redshift,
+        t_obs = t_obs_gyr,
         lgm_halo = req.lgm_halo,
         lgm_crit = req.lgm_crit,
         lg_eps_ms = req.lg_eps_ms,
@@ -1477,6 +1669,8 @@ if __name__ == "__main__":
         lg_z = req.lg_z_solar,
         a_v = req.a_v,
         dust_law = req.dust_law.as_str(),
+        n_time = req.n_time,
+        n_wave = req.n_wave,
     )
 }
 
@@ -1509,10 +1703,14 @@ pub fn dsps_bibtex() -> &'static str {
 // Bounded Local Python/JAX `dsps` Bridge Probe (via `subprocess_probe`)
 // ============================================================================
 
-fn probe_local_dsps_bridge_uncached() -> DspsBridgeStatus {
+fn probe_local_dsps_bridge_uncached(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+) -> DspsBridgeStatus {
     let mut status = DspsBridgeStatus {
-        native_engine: "cgs-core::dsps_toolkit (Rust Differentiable Diffstar + SSP + Dust)"
-            .to_string(),
+        native_engine:
+            "cgs-core::dsps_toolkit (Native Rust Analytical Diffstar SFH + Preview SSP + Dust)"
+                .to_string(),
         native_available: true,
         python_version: None,
         dsps_available: false,
@@ -1537,8 +1735,39 @@ for pkg in ("dsps", "diffstar", "jax"):
 print(json.dumps(out))
 "#;
 
+    // Candidate order: explicit CGS_PYTHON override -> managed `jax` env Python -> PATH fallbacks.
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    if let Ok(cgs_py) = std::env::var("CGS_PYTHON") {
+        let trimmed = cgs_py.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_string(), false));
+        }
+    }
+    if let Some(pref) = preferred_python {
+        let trimmed = pref.trim();
+        if !trimmed.is_empty() && !candidates.iter().any(|(c, _)| c == trimmed) {
+            candidates.push((trimmed.to_string(), isolate_managed));
+        }
+    }
     for exe in ["python3", "python"] {
-        let mut cmd = Command::new(exe);
+        if !candidates.iter().any(|(c, _)| c == exe) {
+            candidates.push((exe.to_string(), false));
+        }
+    }
+
+    for (exe, isolate) in candidates {
+        let mut cmd = Command::new(&exe);
+        if isolate {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         cmd.arg("-c").arg(probe_py);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
             &mut cmd,
@@ -1575,20 +1804,41 @@ print(json.dumps(out))
 }
 
 /// Detect local Python/JAX `dsps` availability using a 60-second cached bounded subprocess probe.
-pub fn detect_local_dsps_bridge() -> DspsBridgeStatus {
+/// Prefers `CGS_PYTHON`, then an optional `preferred_python` (e.g. HaloSight's managed `jax` env),
+/// before falling back to `python3` / `python` on `PATH`.
+pub fn detect_local_dsps_bridge_with_python(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+) -> DspsBridgeStatus {
+    let cgs_py = std::env::var("CGS_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pref_owned = preferred_python
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let lock = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((ts, ref cached_cgs, ref cached_pref, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL
+                && *cached_cgs == cgs_py
+                && *cached_pref == pref_owned
+            {
                 return cached.clone();
             }
         }
     }
-    let fresh = probe_local_dsps_bridge_uncached();
+    let fresh = probe_local_dsps_bridge_uncached(pref_owned.as_deref(), isolate_managed);
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), cgs_py, pref_owned, fresh.clone()));
     }
     fresh
+}
+
+/// Detect local Python/JAX `dsps` availability using a 60-second cached bounded subprocess probe.
+pub fn detect_local_dsps_bridge() -> DspsBridgeStatus {
+    detect_local_dsps_bridge_with_python(None, false)
 }
 
 #[cfg(test)]
@@ -1913,5 +2163,219 @@ mod tests {
         assert_eq!(luminosity_distance_mpc(f64::NAN), 1e-5);
         assert_eq!(luminosity_distance_mpc(f64::INFINITY), 1e-5);
         assert_eq!(luminosity_distance_mpc(f64::NEG_INFINITY), 1e-5);
+    }
+
+    #[test]
+    fn wave105e_batch54_dsps_hoisted_sfh_bandpass_and_ssp_golden_parity() {
+        // 1. Verify folded INV_PLANCK_PEAK in PreparedTimeBin matches ssp_luminosity_lambda <= 1e-12
+        for &age in &[0.002, 0.025, 0.4, 4.5, 11.0] {
+            let bin = PreparedTimeBin::new(age, -0.3, 1.0, 0.0, 0.0);
+            for &wave in &[950.0, 1500.0, 3950.0, 5007.0, 6563.0, 16_000.0] {
+                let wf = PreparedWaveFeatures::new(wave);
+                let fast = wf.eval_ssp(&bin);
+                let ref_v = ssp_luminosity_lambda(wave, age, -0.3);
+                let rel = (fast - ref_v).abs() / ref_v.abs().max(1e-30);
+                assert!(rel <= 1e-12, "SSP mismatch age={age} wave={wave}: rel={rel:.3e}");
+            }
+        }
+
+        // 2. Verify hoisted DiffstarTimeInvariants matches unhoisted equations <= 1e-12
+        let t_obs = 8.5;
+        let inv = DiffstarTimeInvariants::new(t_obs, -0.7, 1.2, -1.8);
+        for &t in &[0.1, 1.5, 4.2, 8.0] {
+            let (lgm, dmdt) = halo_mass_and_accretion(t, &inv, 12.2);
+            let x = (t.max(0.02) / t_obs).clamp(1e-4, 1.0);
+            let tau_c = (0.28 * t_obs).clamp(0.4, 3.2);
+            let k_roll = 1.6 / tau_c.max(0.25);
+            let sig = 1.0 / (1.0 + (-(k_roll * (t.max(0.02) - tau_c)).clamp(-40.0, 40.0)).exp());
+            let alpha = 2.6 + (0.75 - 2.6) * sig;
+            let lgm_ref = (12.2 + alpha * x.log10()).clamp(6.0, 15.5);
+            assert!((lgm - lgm_ref).abs() <= 1e-12 * lgm_ref.abs());
+            assert!(dmdt.is_finite() && dmdt > 0.0);
+        }
+
+        // 3. Verify cached-endpoint filter integration matches naive two-eval trapezoid <= 1e-12
+        let wave: Vec<f64> = (0..180).map(|i| 1000.0 + (i as f64) * 150.0).collect();
+        let fnu: Vec<f64> = wave.iter().map(|&w| 1e-28 * (w / 5000.0).powf(-1.2)).collect();
+        let dm: Vec<f64> = fnu.iter().map(|&v| 0.3 * v).collect();
+        let dt: Vec<f64> = fnu.iter().map(|&v| -0.15 * v).collect();
+        let da: Vec<f64> = fnu.iter().map(|&v| -0.8 * v).collect();
+
+        let (fast_f, fast_m, fast_t, fast_a) =
+            integrate_band_fnu_and_grads(&wave, &fnu, &dm, &dt, &da, 6230.0, 1380.0).unwrap();
+        let mut ref_num = 0.0;
+        let mut ref_den = 0.0;
+        let half = 0.5 * 1380.0;
+        for i in 0..(wave.len() - 1) {
+            let t0 = {
+                let u = ((wave[i] - 6230.0) / half).abs();
+                if u > 2.6 { 0.0 } else { (-std::f64::consts::LN_2 * u.powi(4)).exp() }
+            };
+            let t1 = {
+                let u = ((wave[i + 1] - 6230.0) / half).abs();
+                if u > 2.6 { 0.0 } else { (-std::f64::consts::LN_2 * u.powi(4)).exp() }
+            };
+            let tm = 0.5 * (t0 + t1);
+            if tm <= 1e-10 {
+                continue;
+            }
+            let w = tm * (wave[i + 1] - wave[i]) / (0.5 * (wave[i] + wave[i + 1])).max(1.0);
+            ref_num += w * 0.5 * (fnu[i] + fnu[i + 1]);
+            ref_den += w;
+        }
+        let ref_f = (ref_num / ref_den).max(1e-40);
+        assert!((fast_f - ref_f).abs() <= 1e-12 * ref_f);
+        assert!((fast_m - 0.3 * ref_f).abs() <= 1e-12 * ref_f);
+        assert!((fast_t + 0.15 * ref_f).abs() <= 1e-12 * ref_f);
+        assert!((fast_a + 0.8 * ref_f).abs() <= 1e-12 * ref_f);
+
+        // 4. Verify luminosity_distance_mpc Simpson parity
+        let dl_fast = luminosity_distance_mpc(2.35);
+        let dz = 2.35 / 128.0;
+        let mut s = 0.0;
+        for i in 0..=128 {
+            let zi = (i as f64) * dz;
+            let ez = (OMEGA_M * (1.0 + zi).powi(3) + OMEGA_L).sqrt();
+            let w = if i == 0 || i == 128 { 1.0 } else if i % 2 == 1 { 4.0 } else { 2.0 };
+            s += w / ez;
+        }
+        let dl_ref = (1.0 + 2.35) * (299_792.458 / H0_KMS_MPC) * (dz / 3.0) * s;
+        assert!((dl_fast - dl_ref).abs() <= 1e-12 * dl_ref);
+    }
+
+    #[test]
+    fn r4_resolve_dsps_request_seeds_from_preset_id_and_allows_overrides() {
+        let req = resolve_dsps_request_from_json(serde_json::json!({
+            "preset_id": "highz_jwst_z6"
+        }))
+        .expect("preset resolution");
+        assert_eq!(req.preset_id, "highz_jwst_z6");
+        assert_eq!(req.redshift, 6.0);
+        assert_eq!(req.lgm_halo, 11.2);
+        assert_eq!(req.lg_z_solar, -1.1);
+
+        let overridden = resolve_dsps_request_from_json(serde_json::json!({
+            "preset_id": "dusty_starburst_z2",
+            "a_v": 2.25
+        }))
+        .expect("preset override");
+        assert_eq!(overridden.redshift, 2.0);
+        assert_eq!(overridden.dust_law, DustLawKind::CharlotFall);
+        assert_eq!(overridden.a_v, 2.25);
+    }
+
+    #[test]
+    fn r4_generated_run_dsps_py_wires_all_config_constants_and_invokes_model() {
+        for dust_law in [DustLawKind::Calzetti, DustLawKind::CharlotFall] {
+            let req = DspsToolkitRequest {
+                dust_law,
+                ..Default::default()
+            };
+            let script = generate_run_dsps_py(&req);
+            assert!(!script.contains("calc_obs_mag"), "unused calc_obs_mag import must be removed");
+            for sym in ["LGM_HALO", "LG_EPS_MS", "DT_QUENCH_GYR", "DUST_LAW"] {
+                let count = script.matches(sym).count();
+                assert!(
+                    count >= 3,
+                    "constant {sym} should be defined and used in build_diffstar_sfh / forward_sed_and_gradients / __main__ (found {count})"
+                );
+            }
+            let main_idx = script.find("if __name__ == \"__main__\":").expect("__main__ block");
+            let main_block = &script[main_idx..];
+            assert!(main_block.contains("build_diffstar_sfh("));
+            assert!(main_block.contains("forward_sed_and_gradients("));
+        }
+    }
+
+    #[test]
+    fn r4_clamped_faint_ab_magnitude_zeros_analytic_gradients() {
+        let highz = curated_dsps_presets()
+            .into_iter()
+            .find(|p| p.id == "highz_jwst_z6")
+            .expect("highz_jwst_z6");
+        let req = DspsToolkitRequest {
+            redshift: 10.0,
+            a_v: 4.0,
+            ..highz.request
+        };
+        let res = run_dsps_toolkit(&req).expect("highz clamped run");
+        assert_eq!(res.engine_mode, "native_analytical_preview");
+        let clamped_bands: Vec<_> = res
+            .photometry
+            .iter()
+            .filter(|b| b.obs_covered && b.obs_ab_mag >= 45.0)
+            .collect();
+        assert!(
+            !clamped_bands.is_empty(),
+            "expected at least one covered faint band to clamp at obs_ab_mag == 45.0"
+        );
+        for band in clamped_bands {
+            assert_eq!(band.dm_obs_dlgm_crit, 0.0, "{} clamped dm_obs_dlgm_crit", band.filter_id);
+            assert_eq!(band.dm_obs_dt_quench, 0.0, "{} clamped dm_obs_dt_quench", band.filter_id);
+            assert_eq!(band.dm_obs_da_v, 0.0, "{} clamped dm_obs_da_v", band.filter_id);
+        }
+    }
+
+    #[test]
+    fn r4_madau95_igm_includes_higher_lyman_lines_and_continuum_slope() {
+        let z = 3.0;
+        let t_between_lyb_lyg = igm_transmission_rest_a(980.0, z);
+        let t_below_lyg = igm_transmission_rest_a(960.0, z);
+        let t_below_lyd = igm_transmission_rest_a(935.0, z);
+        assert!(
+            t_below_lyg < t_between_lyb_lyg,
+            "Ly-gamma blanketing should reduce transmission below 972.54 A ({t_below_lyg} vs {t_between_lyb_lyg})"
+        );
+        assert!(
+            t_below_lyd < t_below_lyg,
+            "Ly-delta blanketing should reduce transmission below 949.74 A ({t_below_lyd} vs {t_below_lyg})"
+        );
+
+        // Below Lyman limit 911.75 A, Madau (1995) eq. 16 varies smoothly with wavelength
+        let t_900 = igm_transmission_rest_a(900.0, z);
+        let t_750 = igm_transmission_rest_a(750.0, z);
+        assert!(t_900 < t_below_lyd && t_900 > 1e-6);
+        assert!(
+            (t_900 - t_750).abs() > 1e-4,
+            "Madau (1995) continuum opacity below 911.75 A must vary with wavelength, not be a flat step ({t_900} vs {t_750})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_bridge_probe_respects_preferred_python_env() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-dsps-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_jax_python.sh");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python\":\"3.12.9-managed\",\"dsps\":\"0.4.8\",\"diffstar\":\"1.0.3\",\"jax\":\"0.5.0\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let status = detect_local_dsps_bridge_with_python(Some(fake_py.to_str().unwrap()), true);
+        assert!(status.native_available);
+        assert!(status.native_engine.contains("Analytical"));
+        assert_eq!(status.python_version.as_deref(), Some("3.12.9-managed"));
+        assert!(status.dsps_available);
+        assert_eq!(status.dsps_version.as_deref(), Some("0.4.8"));
+        assert!(status.diffstar_available);
+        assert!(status.jax_available);
+        assert!(status.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -235,7 +235,7 @@ describe('objectFilter parameter-based catalog selection', () => {
 
     for (const scale of ['ISM', 'CGM', 'ICM', 'IGM'] as const) {
       const opts = getMassBandOptions(scale);
-      assert.equal(opts.length, 4);
+      assert.equal(opts.length, scale === 'CGM' || scale === 'ICM' ? 4 : 1);
       for (const opt of opts) {
         assert.ok(!/[\u00b7\u2022]/.test(opt.label), `mass option ${opt.label} must not use dot separators`);
       }

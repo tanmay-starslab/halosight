@@ -3,9 +3,95 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
 <title>Local HDF5 3D Renderer — HaloSight</title>
+<script>
+/* HaloSight: Cookie-free Bearer token forwarding for same-origin /api/* requests inside cross-site desktop WebView iframes */
+(function () {
+  if (typeof window === "undefined" || window.__CGS_API_AUTH_HOOKED__) return;
+  var token = "";
+  try {
+    token = (new URLSearchParams(window.location.search).get("token") || "").trim();
+  } catch (_e) {
+    token = "";
+  }
+  if (!token) return;
+  window.__CGS_PORTAL_TOKEN__ = token;
+  window.__CGS_API_AUTH_HOOKED__ = true;
+
+  function isSameOriginApiUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+      var resolved = new URL(rawUrl, window.location.href);
+      return (
+        (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+        resolved.origin === window.location.origin &&
+        (resolved.pathname === "/api" ||
+          resolved.pathname.indexOf("/api/") === 0 ||
+          (resolved.pathname.indexOf("/portals/") === 0 &&
+            resolved.pathname.indexOf("/vendor/mediapipe/") !== -1))
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  if (typeof window.fetch === "function") {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : (input && input.url) || "";
+        if (isSameOriginApiUrl(url)) {
+          var headers = new Headers(
+            (init && init.headers) ||
+              (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined)
+          );
+          if (!headers.has("Authorization")) {
+            headers.set("Authorization", "Bearer " + token);
+          }
+          var nextInit = init ? Object.assign({}, init, { headers: headers }) : { headers: headers };
+          return origFetch(input, nextInit);
+        }
+      } catch (_e) {}
+      return origFetch(input, init);
+    };
+  }
+
+  if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+    var origOpen = XMLHttpRequest.prototype.open;
+    var origSend = XMLHttpRequest.prototype.send;
+    var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this.__cgsAuthApiUrl = isSameOriginApiUrl(typeof url === "string" ? url : String(url || ""));
+      this.__cgsHasAuthHeader = false;
+      return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      if (typeof name === "string" && name.toLowerCase() === "authorization") {
+        this.__cgsHasAuthHeader = true;
+      }
+      return origSetHeader.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function () {
+      if (this.__cgsAuthApiUrl && !this.__cgsHasAuthHeader) {
+        try {
+          origSetHeader.call(this, "Authorization", "Bearer " + token);
+          this.__cgsHasAuthHeader = true;
+        } catch (_e) {}
+      }
+      return origSend.apply(this, arguments);
+    };
+  }
+})();
+</script>
 <link rel="stylesheet" href="/portals/cgm/css/tokens.css">
 <link rel="stylesheet" href="/portals/cgm/css/page.css">
+<script src="/portals/cgm/js/cgs-hf-cache.js"></script>
 <style>
   html, body {
     margin: 0;
@@ -110,10 +196,23 @@
 </div>
 
 <script type="module">
-import { mount } from "/portals/cgm/js/viewer3d.js";
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+import { createStudioHostBridge } from "/portals/shared/js/studioHostBridge.js";
 
 const qs = new URLSearchParams(location.search);
+const ALLOWED_SCALES = new Set(["ISM", "CGM", "ICM", "IGM"]);
+const rawScale = (qs.get("scale") || "CGM").toUpperCase();
+const scale = ALLOWED_SCALES.has(rawScale) ? rawScale : "CGM";
+const vizBaseParam = qs.get("viz_base") || "";
+const manifestUrlParam = qs.get("manifest_url") || "";
+const isLocalViz = !(vizBaseParam || manifestUrlParam);
+const viewerModulePath = isLocalViz
+  ? "/portals/cgm/js/viewer3d.js"
+  : scale === "ICM" ? "/portals/icm/js/viewer3d.js"
+  : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
+  : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
+  : "/portals/cgm/js/viewer3d.js";
+const { mount } = await import(viewerModulePath);
 const themeParam = qs.get("theme");
 if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
@@ -181,11 +280,15 @@ function resolveParentTargetOrigin() {
   return null;
 }
 
-function postToParent(payload) {
+function postToParent(payload, transfer) {
   if (!window.parent || window.parent === window) return;
   const targetOrigin = resolveParentTargetOrigin();
   if (!targetOrigin) return;
-  window.parent.postMessage(payload, targetOrigin);
+  if (Array.isArray(transfer) && transfer.length > 0) {
+    window.parent.postMessage(payload, targetOrigin, transfer);
+  } else {
+    window.parent.postMessage(payload, targetOrigin);
+  }
 }
 
 const manifestParams = new URLSearchParams();
@@ -193,7 +296,11 @@ for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
   const v = qs.get(k);
   if (v) manifestParams.set(k, v);
 }
-const manifestUrl = "/api/local-viz/manifest_v2.json" + (manifestParams.toString() ? `?${manifestParams.toString()}` : "");
+const manifestUrl = manifestUrlParam || ("/api/local-viz/manifest_v2.json" + (manifestParams.toString() ? `?${manifestParams.toString()}` : ""));
+const scaleDefaultHalfKpc = scale === "ICM" ? 4000 : scale === "IGM" ? 25000 : scale === "ISM" ? 0.05 : 200;
+const boxSizeParam = finiteParam("box_size", 0);
+const initialHalfKpc = boxSizeParam > 0 ? boxSizeParam * 0.5 : scaleDefaultHalfKpc;
+const initialR200c = finiteParam("r200c", initialHalfKpc);
 
 // Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
 function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
@@ -224,7 +331,7 @@ function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
 class LocalStudioApp extends EventTarget {
   constructor() {
     super();
-    this.halfKpc = 200;
+    this.halfKpc = initialHalfKpc;
     this.selectedId = "custom-ray";
     this.customRay = {
       impactB: finiteParam("impactB", 0.28),
@@ -233,7 +340,7 @@ class LocalStudioApp extends EventTarget {
     };
     this.config = {
       viz: {
-        base: "/api/local-viz/",
+        base: vizBaseParam || "/api/local-viz/",
         manifest_url: manifestUrl,
         cache: false,
       },
@@ -241,7 +348,7 @@ class LocalStudioApp extends EventTarget {
         sim: "Local HDF5 (Rust)",
         redshift: 0.0,
         subhalo_id: "local-hdf5",
-        R200c_kpc: 200,
+        R200c_kpc: initialR200c,
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
@@ -250,7 +357,7 @@ class LocalStudioApp extends EventTarget {
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
         yhat: [0, 1, 0],
-        R200c_kpc: 200,
+        R200c_kpc: initialR200c,
       },
       ions: ION_FALLBACK.map((x, idx) => ({ ...x, order: idx })),
     };
@@ -317,6 +424,15 @@ class LocalStudioApp extends EventTarget {
 
 const app = new LocalStudioApp();
 let viewer = null;
+let localDisposed = false;
+const studioBridge = createStudioHostBridge({
+  getViewer: () => viewer,
+  getStageEl: () => document.getElementById("v3d-stage"),
+  postToParent,
+  isCancelled: () => localDisposed,
+  exportPrefix: "halosight-local3d",
+});
+document.addEventListener("visibilitychange", studioBridge.onVisibilityChange);
 
 function syncPickerInputs(r) {
   const bEl = document.getElementById("lp-b");
@@ -380,6 +496,7 @@ mount(root, app, {
   species: qs.get("species") || "nH",
 }).then((v) => {
   viewer = v;
+  v.hooks.onDraw = (renderMs) => studioBridge.recordTelemetryFrame(renderMs);
   const h0 = v.manifest?.levels?.L0?.half_kpc;
   if (h0) {
     app.setHalfKpc(h0);
@@ -406,25 +523,18 @@ window.addEventListener("message", (ev) => {
   }
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
-  if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+  if (msg.type === "cgs-cancel-load") {
+    studioBridge.disposeHandsFree?.();
+    localDisposed = true;
+    document.removeEventListener("visibilitychange", studioBridge.onVisibilityChange);
+    viewer?.dispose?.();
+    viewer = null;
+  } else if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
     document.documentElement.dataset.theme = msg.theme;
   } else if (msg.type === "cgs-recenter") {
     viewer?.setPreset?.("reset");
-  } else if (msg.type === "cgs-toggle-handsfree") {
-    document.getElementById("v3-head")?.click();
-  } else if (msg.type === "cgs-export-png") {
-    const canvas = viewer?.canvas;
-    if (canvas) {
-      try {
-        viewer.drawNow?.();
-        const a = document.createElement("a");
-        a.href = canvas.toDataURL("image/png");
-        a.download = `halosight-local3d-${Date.now()}.png`;
-        a.click();
-      } catch (e) {
-        console.warn("PNG export failed:", e);
-      }
-    }
+  } else if (studioBridge.handleStudioMessage(msg)) {
+    return;
   } else if (msg.type === "cgs-sync-ray") {
     if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
       app.customRay = {

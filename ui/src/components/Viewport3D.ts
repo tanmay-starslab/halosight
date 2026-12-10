@@ -1,4 +1,31 @@
-import { toServerAssetUrl, type HostedSightlineEntry } from '../api/coreClient';
+import {
+  API_BASE,
+  fetchHostedCatalog,
+  isPreferLocalOfflinePacksEnabled,
+  selectHostedSightlineEntry,
+  toServerAssetUrl,
+  type HostedSightlineEntry,
+} from '../api/coreClient';
+import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
+import { setInlineParts } from '../lib/inlineParts';
+import { lockGlobalCursor, resolve3DCursor, setElementCursor } from '../lib/cursorState';
+import {
+  CAMERA_FLY_TO_DURATION_MS,
+  CameraHistory,
+  DEFAULT_CAMERA_HISTORY_LIMIT,
+  DEFAULT_INTERACTIVE_DPR_CAP,
+  DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
+  InteractiveDprController,
+  cameraSnapshotEquals,
+  computeInteractiveDprDirective,
+  interpolateCameraSnapshot,
+  resolveCameraHistoryShortcut,
+  type CameraSnapshot,
+} from '../lib/cameraHistory';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { isIon2DField } from '../lib/fitsWorkspaceSync';
+import { customRaySupport, validateCustomRay, type CustomRayCells, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
   HandsFreeConfig,
@@ -6,8 +33,17 @@ import type {
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { CosmicObject, StudioState } from '../types';
+import type { CosmicObject, LayerState, StudioState } from '../types';
+import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import {
+  gateControl,
+  publishView3dRules,
+  starLayerBackSync,
+  type View3dRules,
+  type View3dRulesMessage,
+  type View3dView,
+} from '../lib/controlGate';
 import {
   AdaptiveFpsGovernor,
   probeBrowserDeviceCapabilities,
@@ -112,7 +148,7 @@ function ensureLodHudStyles(): void {
 .cgs-lod-hud[data-stage="full_256"] .cgs-lod-hud-dot {
   background: #4ade80;
 }
-.cgs-lod-hud[data-stage="offline_fallback"] .cgs-lod-hud-dot {
+.cgs-lod-hud[data-stage="partial"] .cgs-lod-hud-dot {
   background: #94a3b8;
 }
 .cgs-lod-hud-bar {
@@ -197,6 +233,15 @@ function ensureRenderStudioToggleStyles(): void {
 }
 `;
   document.head.appendChild(style);
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
 }
 
 export type CameraPreset =
@@ -288,6 +333,61 @@ export type ExplorerLayerId =
 export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
 export type PartTypeLayer = 'dm' | 'smbh';
+
+export interface ViewportCameraState {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+}
+
+export interface ViewportCameraPoseInput {
+  position?: [number, number, number];
+  target?: [number, number, number];
+  up?: [number, number, number];
+  fov?: number;
+  projection?: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+  azimuthDeg?: number;
+  elevationDeg?: number;
+  zoomKpc?: number;
+  distance?: number;
+  autoOrbit?: boolean;
+}
+
+export function sanitizeViewportCameraState(raw: unknown): ViewportCameraState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const isVec3 = (v: unknown): v is [number, number, number] =>
+    Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+  if (!isVec3(r.position) || !isVec3(r.target) || !isVec3(r.up)) return null;
+  const dx = r.position[0] - r.target[0];
+  const dy = r.position[1] - r.target[1];
+  const dz = r.position[2] - r.target[2];
+  if (Math.hypot(dx, dy, dz) <= 1e-9) return null;
+  if (Math.hypot(r.up[0], r.up[1], r.up[2]) <= 1e-9) return null;
+  const rawFov = Number(r.fov);
+  const fov = Number.isFinite(rawFov) ? Math.max(15, Math.min(90, rawFov)) : 22;
+  const projection: ProjectionMode = r.projection === 'ortho' ? 'ortho' : 'persp';
+  const out: ViewportCameraState = {
+    position: [r.position[0], r.position[1], r.position[2]],
+    target: [r.target[0], r.target[1], r.target[2]],
+    up: [r.up[0], r.up[1], r.up[2]],
+    fov,
+    projection,
+  };
+  if (typeof r.orthoZoom === 'number' && Number.isFinite(r.orthoZoom) && r.orthoZoom > 0) {
+    out.orthoZoom = Math.max(0.05, Math.min(200, r.orthoZoom));
+  }
+  if (typeof r.orthoTop === 'number' && Number.isFinite(r.orthoTop) && r.orthoTop > 0) {
+    out.orthoTop = r.orthoTop;
+  }
+  return out;
+}
 
 export interface DepthBounds {
   startFrac: number;
@@ -405,8 +505,12 @@ export interface AdaptiveLodViewportState {
   wireframeEnabled: boolean;
   progressiveStreaming: boolean;
   refinementMode: 'simulation_driven' | 'origin_pinned';
+  field?: string;
+  maxDepth?: number;
+  brickSize?: number;
   vramBudgetMb: number;
   beerLambertStepRefKpc: number;
+  domainCenterKpc?: [number, number, number];
   domainHalfSizeKpc: number;
   bricks: AdaptiveLodBrick3D[];
   focusHotspot?: {
@@ -455,7 +559,7 @@ function ensureCameraPresetStyles(): void {
 }
 .cgs-cam-preset-btn {
   appearance: none;
-  height: 28px;
+  height: 24px;
   width: 100%;
   padding: 0;
   box-sizing: border-box;
@@ -490,6 +594,11 @@ function ensureCameraPresetStyles(): void {
   background: rgba(24, 24, 27, 0.06);
   color: #18181b;
 }
+.cgs-cam-preset-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  background: transparent;
+}
 .cgs-cam-preset-btn:active {
   transform: scale(0.96);
 }
@@ -521,6 +630,102 @@ function ensureCameraPresetStyles(): void {
 [data-theme="light"] .cgs-cam-preset-sep {
   background: rgba(24, 24, 27, 0.12);
 }
+.cgs-cam-history-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+}
+.cgs-cam-history-btn {
+  width: 100%;
+  min-width: 24px;
+  height: 24px;
+  font-size: 12px;
+  line-height: 1;
+}
+.cgs-brightness-popover {
+  position: absolute;
+  left: calc(100% + 8px);
+  bottom: 0;
+  width: 224px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(18, 19, 23, 0.94);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 28px rgba(0, 0, 0, 0.52);
+  color: #f4f4f5;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cgs-brightness-popover[hidden] {
+  display: none !important;
+}
+[data-theme="light"] .cgs-brightness-popover {
+  background: rgba(252, 252, 250, 0.96);
+  border-color: rgba(24, 24, 27, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 12px 26px rgba(24, 24, 27, 0.16);
+  color: #18181b;
+}
+.cgs-brightness-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+}
+.cgs-brightness-reset-btn {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  border-radius: 6px;
+  padding: 2px 7px;
+  min-height: 24px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+[data-theme="light"] .cgs-brightness-reset-btn {
+  border-color: rgba(24, 24, 27, 0.18);
+  background: rgba(24, 24, 27, 0.05);
+}
+.cgs-brightness-reset-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+[data-theme="light"] .cgs-brightness-reset-btn:hover {
+  background: rgba(24, 24, 27, 0.10);
+}
+.cgs-brightness-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.cgs-brightness-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+}
+.cgs-brightness-val {
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+  opacity: 0.88;
+}
+.cgs-brightness-range {
+  width: 100%;
+  accent-color: var(--accent, #60a5fa);
+  cursor: pointer;
+  margin: 0;
+}
 .v3d-stale-frame {
   position: absolute;
   inset: 0;
@@ -540,6 +745,7 @@ function ensureCameraPresetStyles(): void {
   height: 26px;
   padding: 0 10px;
   border-radius: 8px;
+  overflow: hidden;
   background: var(--bg-glass-strong, rgba(14, 14, 17, 0.86));
   backdrop-filter: blur(16px) saturate(150%);
   -webkit-backdrop-filter: blur(16px) saturate(150%);
@@ -551,6 +757,20 @@ function ensureCameraPresetStyles(): void {
   pointer-events: none;
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
 }
+.v3d-loading-chip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.11) 48%,
+    transparent 76%
+  );
+  transform: translateX(-120%);
+  animation: v3dChipShimmer 1.7s ease-in-out infinite;
+  pointer-events: none;
+}
 .v3d-loading-chip[hidden] {
   display: none !important;
 }
@@ -560,6 +780,14 @@ function ensureCameraPresetStyles(): void {
   color: #27272a;
   box-shadow: 0 6px 18px rgba(24, 24, 27, 0.12);
 }
+[data-theme="light"] .v3d-loading-chip::before {
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(180, 83, 9, 0.11) 48%,
+    transparent 76%
+  );
+}
 .v3d-loading-dot {
   width: 6px;
   height: 6px;
@@ -568,7 +796,12 @@ function ensureCameraPresetStyles(): void {
   animation: v3dPulseDot 1.1s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .v3d-loading-dot { animation: none; }
+  .v3d-loading-dot,
+  .v3d-loading-chip::before { animation: none; }
+}
+@keyframes v3dChipShimmer {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(140%); }
 }
 @keyframes v3dPulseDot {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
@@ -608,6 +841,8 @@ export class Viewport3D {
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
   private pendingFov: number | null = null;
+  private lastKnownCameraPose: ViewportCameraState | null = null;
+  private pendingCameraPose: ViewportCameraPoseInput | null = null;
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
@@ -618,8 +853,16 @@ export class Viewport3D {
   private pendingSubsetMask: Record<string, unknown> | null = null;
   private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
   private pendingRenderStudio: RenderStudioState | null = null;
+  /** Last `cgs:view3d-rules` from the iframe (portals/shared/js/view3d_rules.js), replayed to a lazily built Studio. */
+  private view3dRules: View3dRulesMessage | null = null;
+  /** What the iframe already shows of the Studio state (last sent, or mirrored from the drawer); emits diff against it. */
+  private studioBaseline: RenderStudioState | null = null;
+  /** Studio sections the user has changed since mount (replayed to a reloaded iframe). */
+  private studioTouched = new Set<keyof RenderStudioState>();
   private pendingStudioCamera: (RenderStudioCameraState & { reset?: boolean; explicitOrbit?: boolean }) | null = null;
   private ignoreNextLayerSync = false;
+  /** store.layers as last sent to the iframe; the layers branch posts only what differs from it. */
+  private lastSentLayers: LayerState | null = null;
   private pendingStudioPostFx: RenderStudioPostFxState | null = null;
   private pendingStudioClip: RenderStudioClipState | null = null;
   private pendingTransferFunction2D: RenderStudioTransferFunction2DPayload | null = null;
@@ -641,23 +884,45 @@ export class Viewport3D {
   private localVizN: 128 | 256 | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
+  private brightnessBtnEl: HTMLButtonElement | null = null;
+  private brightnessPopoverEl: HTMLElement | null = null;
+  private brightnessPopoverOpen = false;
+  private onBrightnessDocPointerDown: ((ev: PointerEvent) => void) | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
   private hudStatusLaneEl: HTMLElement | null = null;
   private loadingChipEl: HTMLElement | null = null;
+  private loadingHairlineEl: HTMLElement | null = null;
   private lodHudEl: HTMLElement | null = null;
   private lodHudLabelEl: HTMLElement | null = null;
   private lodHudBarFillEl: HTMLElement | null = null;
   private lodHudSettleTimer: number | null = null;
+  private cloudyGridBadgeEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
+  private undoBtnEl: HTMLButtonElement | null = null;
+  private redoBtnEl: HTMLButtonElement | null = null;
+  private cameraHistory = new CameraHistory(DEFAULT_CAMERA_HISTORY_LIMIT);
+  private historySuppressUntilMs = 0;
+  private historySuppressedTargetPose: CameraSnapshot | null = null;
+  private cameraFlyToRaf: number | null = null;
+  private cameraFlyToToken = 0;
+  private interactiveDprCap = DEFAULT_INTERACTIVE_DPR_CAP;
+  private interactiveDpr: InteractiveDprController;
+  private pointerDragActive = false;
+  private detachIframeInteractionListeners: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private customRayListeners = new Set<(ray: CustomRayRequest) => void>();
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
+  private paneVisible = true;
+  private pendingDeferredReload = false;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
   private fpsGovernor: AdaptiveFpsGovernor;
+  private webGpuProbeSeq = 0;
   private lastTelemetryRenderer = '';
   private disposed = false;
   private captureSeq = 0;
@@ -666,6 +931,7 @@ export class Viewport3D {
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
   >();
+  private pendingRequests = new Set<() => void>();
   private onMessageBound: (ev: MessageEvent) => void;
   private onHighlightVelocityBound: (ev: Event) => void;
   private onDepthBoundsEventBound: (ev: Event) => void;
@@ -683,10 +949,15 @@ export class Viewport3D {
   private onLocalResEventBound: (ev: Event) => void;
   private onSplatRenderModeEventBound: (ev: Event) => void;
   private onViewportKeyDownBound: (ev: KeyboardEvent) => void;
+  private onViewportPointerDownBound: (ev: PointerEvent) => void;
+  private onViewportPointerUpBound: () => void;
+  private onViewportWheelBound: () => void;
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
-  constructor() {
+  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void; deferInitialMount?: boolean }) {
+    this.onNotify = opts?.onNotify;
+    this.paneVisible = !opts?.deferInitialMount;
     const initialSettings = settingsStore.get();
     this.fpsGovernor = new AdaptiveFpsGovernor(
       probeBrowserDeviceCapabilities({
@@ -694,46 +965,83 @@ export class Viewport3D {
         fpsCap: initialSettings.fpsCap,
         powerSaveMode: initialSettings.powerSaveMode,
       }),
+      {
+        emaAlpha: 0.3,
+        downgradeConsecutiveSamples: 4,
+        upgradeConsecutiveSamples: 10,
+        cooldownSamples: 4,
+      },
     );
-    void probeWebGpuAdapter({
-      powerSaveMode: initialSettings.powerSaveMode,
-    }).then((probed) => {
-      if (this.disposed) return;
-      const patch: {
-        hasWebGpu: boolean;
-        webGpuAdapterAvailable: boolean;
-        rendererString?: string;
-      } = {
-        hasWebGpu: probed.hasWebGpu,
-        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
-      };
-      if (probed.rendererString && !this.lastTelemetryRenderer) {
-        patch.rendererString = probed.rendererString;
-      }
-      const res = this.fpsGovernor.updateProbe(patch);
-      if (res.changed && this.iframeReady) {
-        this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
-      }
+    this.interactiveDpr = new InteractiveDprController({
+      settleMs: DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
+      onActiveChange: (active) => this.handleInteractiveDprChange(active),
     });
+    this.reprobeWebGpuAdapter();
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
+    setElementCursor(this.el, resolve3DCursor({}));
     this.el.tabIndex = 0;
     this.el.setAttribute('role', 'region');
     this.el.setAttribute(
       'aria-label',
-      '3D galaxy viewport (Arrow keys orbit, Shift+Arrow pan, + or - zoom)',
+      '3D galaxy viewport (Arrow keys orbit, Shift+Arrow pan, + or - zoom, Ctrl+Z undo camera)',
     );
 
     this.onViewportKeyDownBound = (ev: KeyboardEvent) => {
       if (ev.isComposing || isEditableKeyboardTarget(ev.target)) return;
+      const historyAction = resolveCameraHistoryShortcut(ev);
+      if (historyAction) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (historyAction === 'undo') {
+          this.undoCamera();
+        } else {
+          this.redoCamera();
+        }
+        return;
+      }
       const step = resolveViewportCameraKeyStep(ev);
       if (!step) return;
       ev.preventDefault();
       ev.stopPropagation();
+      this.cancelCameraFlyTo();
       this.stepCamera(step);
     };
     this.el.addEventListener('keydown', this.onViewportKeyDownBound);
+
+    this.onViewportPointerDownBound = (ev: PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('.cgs-cam-preset-pill, .cgs-rs-root, button, input, select, textarea, a')
+      ) {
+        return;
+      }
+      this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
+      this.pointerDragActive = true;
+      setElementCursor(this.el, resolve3DCursor({ dragging: true }));
+      lockGlobalCursor('grabbing');
+      this.interactiveDpr.beginDrag();
+    };
+    this.onViewportPointerUpBound = () => {
+      if (!this.pointerDragActive) return;
+      this.pointerDragActive = false;
+      setElementCursor(this.el, resolve3DCursor({}));
+      lockGlobalCursor(null);
+      this.interactiveDpr.endDrag();
+    };
+    this.onViewportWheelBound = () => {
+      this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
+      this.interactiveDpr.pulseWheel();
+    };
+    this.el.addEventListener('pointerdown', this.onViewportPointerDownBound);
+    this.el.addEventListener('wheel', this.onViewportWheelBound, { passive: true });
+    window.addEventListener('pointerup', this.onViewportPointerUpBound);
+    window.addEventListener('pointercancel', this.onViewportPointerUpBound);
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
@@ -838,8 +1146,10 @@ export class Viewport3D {
     };
     window.addEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
 
-    this.ensureMounted(store.get());
     this.mountCameraPresetPill();
+    if (!opts?.deferInitialMount) {
+      this.ensureMounted(store.get());
+    }
     this.mountRenderStudioTogglePlaceholder();
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
@@ -847,7 +1157,12 @@ export class Viewport3D {
     }
 
     this.unsubscribe = store.subscribe((state, changed) => {
-      if (!this.iframe) return;
+      if (!this.iframe) {
+        if (changed.has('activeField') && state.uiMode !== 'explorer') {
+          this.pendingSpecies = state.activeField;
+        }
+        return;
+      }
 
       if (changed.has('theme')) {
         this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
@@ -859,9 +1174,20 @@ export class Viewport3D {
       }
 
       if (changed.has('uiMode')) {
-        this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        // Sent before ready too: it only flips the iframe's data-ui-mode, which hides the 3D rail under the Explorer picker.
+        this.postRaw({ type: 'cgs-set-ui-mode', mode: state.uiMode });
         this.setRenderStudioHidden(state.uiMode === 'explorer');
         this.updatePresetPillVisibility();
+        if (state.uiMode !== 'explorer') {
+          // Leaving explorer: the iframe shows the last explorer layer's quantity (vmag, Bmag, ...); show research's.
+          this.pendingExplorerLayer = null;
+          this.setSpecies(state.activeField);
+          // Explorer layers also force stars and dust on (STAR_MIX in unified3d); put research's choices back.
+          for (const k of ['stars', 'dust'] as const) {
+            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
+          }
+          this.setStarRender({ mix: state.layers.starMix, mu0: state.layers.starMu0, dustStrength: state.layers.dustOpacity });
+        }
       }
 
       if (
@@ -879,19 +1205,15 @@ export class Viewport3D {
       }
 
       if (changed.has('layers')) {
+        const prevLayers = takeLayerResync() ? null : this.lastSentLayers;
+        this.lastSentLayers = state.layers;
         if (this.ignoreNextLayerSync) {
           this.ignoreNextLayerSync = false;
         } else {
-          for (const k of ['gas', 'stars', 'dust', 'dustLaw'] as const) {
-            this.post({ type: 'cgs-toggle-layer', layer: k, value: state.layers[k] });
-          }
-          this.setStarRender({
-            mix: state.layers.starMix,
-            mu0: state.layers.starMu0,
-            dustStrength: state.layers.dustOpacity,
-          });
-          this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
-          this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+          // Only the keys that changed: re-posting the rest would undo Explorer, drawer and Render Studio choices.
+          const plan = layerSyncPlan(prevLayers, state.layers);
+          for (const msg of plan.toggles) this.post(msg);
+          if (plan.starRender) this.setStarRender(plan.starRender);
         }
         this.renderStudioPanel?.syncExternalState({
           showVirialSphere: state.layers.virialShell,
@@ -927,13 +1249,27 @@ export class Viewport3D {
         }
       }
 
-      if (changed.has('activeObject') || changed.has('nativeSnapshots')) {
-        const nextKey = this.objectReloadKey(state.activeObject);
+      if (changed.has('activeObject') || changed.has('nativeSnapshots') || changed.has('cloudyModel')) {
+        const nextKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
         if (nextKey !== this.mountedKey) {
           this.pendingLocalSurvey = null;
-          this.mountedKey = nextKey;
-          this.scheduleReload();
+          if (!this.paneVisible) {
+            this.pendingDeferredReload = true;
+          } else {
+            this.mountedKey = nextKey;
+            this.scheduleReload();
+          }
         }
+      }
+
+      if (
+        changed.has('activeObject') ||
+        changed.has('nativeSnapshots') ||
+        changed.has('activeField') ||
+        changed.has('cloudyModel') ||
+        changed.has('renderMode')
+      ) {
+        this.syncCloudyGridBadge(state);
       }
 
       if (changed.has('ray')) {
@@ -951,14 +1287,30 @@ export class Viewport3D {
         changed.has('fpsCap') ||
         changed.has('powerSaveMode')
       ) {
+        const wantsWebGpuReprobe =
+          changed.has('rendererPreference') &&
+          (_settings.rendererPreference === 'webgpu' || _settings.rendererPreference === 'auto');
         const res = this.fpsGovernor.updatePreferences({
           rendererPreference: _settings.rendererPreference,
           fpsCap: _settings.fpsCap,
           powerSaveMode: _settings.powerSaveMode,
         });
         if (res.changed) {
-          this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+          this.postAdaptiveQuality(res.directive);
         }
+        if (wantsWebGpuReprobe) {
+          this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
+        }
+      }
+      if (changed.has('viewportExposure')) {
+        this.post({
+          type: 'cgs:postfx',
+          ...(this.pendingStudioPostFx ?? {}),
+          exposure: _settings.viewportExposure,
+        });
+      }
+      if (changed.has('viewportExposure') || changed.has('uiBrightness')) {
+        this.syncBrightnessPopoverUI();
       }
       if (
         changed.has('tooltipsEnabled') ||
@@ -976,10 +1328,20 @@ export class Viewport3D {
       ) {
         this.post(settingsStore.getIframeSyncPayload());
       }
+      if (changed.has('defaultCameraProjection')) {
+        const mode: ProjectionMode =
+          _settings.defaultCameraProjection === 'orthographic' ? 'ortho' : 'persp';
+        this.pendingProjection = this.iframeReady ? null : { mode };
+        if (this.pendingStudioCamera) {
+          this.pendingStudioCamera = { ...this.pendingStudioCamera, projection: mode };
+        }
+        this.post({ type: 'cgs:set-projection', mode });
+      }
     });
   }
 
-  private objectReloadKey(obj: CosmicObject): string {
+  private objectReloadKey(obj: CosmicObject, cloudyModel: StudioState['cloudyModel'] = store.get().cloudyModel): string {
+    const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
     return [
       obj.id,
       obj.hdf5Path ?? '',
@@ -989,6 +1351,7 @@ export class Viewport3D {
       obj.suite,
       obj.boxSize,
       obj.cells,
+      isLocal ? cloudyModel : '',
     ].join('|');
   }
 
@@ -999,6 +1362,7 @@ export class Viewport3D {
       return {
         mode: 'local',
         n: this.localVizN,
+        model: state.cloudyModel,
         viz_base: null,
         manifest_url: null,
         catalog_url: null,
@@ -1020,6 +1384,8 @@ export class Viewport3D {
       catalog_url: obj.baseUrl ? `${obj.baseUrl}catalog.json` : null,
       galaxy_name: obj.name,
       object_id: obj.id,
+      raw_id: obj.rawId ?? null,
+      prefer_local: isPreferLocalOfflinePacksEnabled() ? '1' : '0',
       scale: obj.scale,
       suite: obj.suite,
       box_size: obj.boxSize,
@@ -1041,6 +1407,10 @@ export class Viewport3D {
     if (!settingsStore.get().tooltipsEnabled) {
       params.set('tooltips', '0');
     }
+    const curExposure = settingsStore.get().viewportExposure;
+    if (Math.abs(curExposure - 1) > 0.005) {
+      params.set('exposure', String(curExposure));
+    }
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
     params.set('inclinationDeg', String(state.ray.inclinationDeg));
@@ -1057,21 +1427,37 @@ export class Viewport3D {
 
   private ensureMounted(state: StudioState): void {
     if (this.iframe) return;
-    this.mountedKey = this.objectReloadKey(state.activeObject);
+    this.pendingDeferredReload = false;
+    this.mountedKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
+    if (state.uiMode !== 'explorer' && !this.pendingSpecies && state.activeField !== 'nH') {
+      this.pendingSpecies = state.activeField;
+    }
+    this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
     const iframe = document.createElement('iframe');
     iframe.className = 'local3d-iframe';
+    setElementCursor(iframe, resolve3DCursor({}));
     iframe.style.width = '100%';
     iframe.style.height = '100%';
     iframe.style.border = '0';
     iframe.style.display = 'block';
     iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
     iframe.title = 'HaloSight Unified 3D Renderer';
-    iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
+    iframe.referrerPolicy = 'same-origin';
+    iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
-    this.el.appendChild(iframe);
+    const renderStudioEl = this.renderStudioPanel?.el ?? this.renderStudioPlaceholderEl;
+    if (
+      renderStudioEl &&
+      renderStudioEl.parentElement === this.el &&
+      typeof this.el.insertBefore === 'function'
+    ) {
+      this.el.insertBefore(iframe, renderStudioEl);
+    } else {
+      this.el.appendChild(iframe);
+    }
   }
 
   private mountCameraPresetPill(): void {
@@ -1150,9 +1536,231 @@ export class Viewport3D {
       pill.appendChild(btn);
     }
 
+    const histSep = document.createElement('span');
+    histSep.className = 'cgs-cam-preset-sep';
+    histSep.setAttribute('aria-hidden', 'true');
+    pill.appendChild(histSep);
+
+    const histRow = document.createElement('div');
+    histRow.className = 'cgs-cam-history-row';
+    histRow.setAttribute('data-camera-history-controls', '');
+
+    const undoBtn = document.createElement('button');
+    undoBtn.type = 'button';
+    undoBtn.className = 'cgs-cam-preset-btn cgs-cam-history-btn';
+    undoBtn.dataset.cameraHistory = 'undo';
+    undoBtn.setAttribute('aria-label', 'Undo camera move');
+    undoBtn.dataset.tipTitle = 'Undo Camera';
+    undoBtn.dataset.tip = 'Step back to the previous 3D camera viewpoint.';
+    undoBtn.dataset.tipShortcut = 'Ctrl+Z';
+    undoBtn.dataset.tipPlacement = 'right';
+    undoBtn.textContent = '↩';
+    undoBtn.disabled = true;
+    undoBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.undoCamera();
+    });
+
+    const redoBtn = document.createElement('button');
+    redoBtn.type = 'button';
+    redoBtn.className = 'cgs-cam-preset-btn cgs-cam-history-btn';
+    redoBtn.dataset.cameraHistory = 'redo';
+    redoBtn.setAttribute('aria-label', 'Redo camera move');
+    redoBtn.dataset.tipTitle = 'Redo Camera';
+    redoBtn.dataset.tip = 'Step forward to the next 3D camera viewpoint.';
+    redoBtn.dataset.tipShortcut = 'Ctrl+Shift+Z';
+    redoBtn.dataset.tipPlacement = 'right';
+    redoBtn.textContent = '↪';
+    redoBtn.disabled = true;
+    redoBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.redoCamera();
+    });
+
+    histRow.append(undoBtn, redoBtn);
+    pill.appendChild(histRow);
+    this.undoBtnEl = undoBtn;
+    this.redoBtnEl = redoBtn;
+
+    const brightSep = document.createElement('span');
+    brightSep.className = 'cgs-cam-preset-sep';
+    brightSep.setAttribute('aria-hidden', 'true');
+    pill.appendChild(brightSep);
+
+    const brightBtn = document.createElement('button');
+    brightBtn.type = 'button';
+    brightBtn.className = 'cgs-cam-preset-btn';
+    brightBtn.setAttribute('data-brightness-toggle', '');
+    brightBtn.setAttribute('aria-label', 'Brightness and 3D exposure controls');
+    brightBtn.setAttribute('aria-expanded', 'false');
+    brightBtn.dataset.tipTitle = 'Brightness & 3D Exposure';
+    brightBtn.dataset.tip = 'Adjust live 3D GPU exposure and overall UI brightness.';
+    brightBtn.dataset.tipPlacement = 'right';
+    brightBtn.innerHTML =
+      '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.2" x2="12" y2="4.6"/><line x1="12" y1="19.4" x2="12" y2="21.8"/><line x1="4.9" y1="4.9" x2="6.6" y2="6.6"/><line x1="17.4" y1="17.4" x2="19.1" y2="19.1"/><line x1="2.2" y1="12" x2="4.6" y2="12"/><line x1="19.4" y1="12" x2="21.8" y2="12"/><line x1="4.9" y1="19.1" x2="6.6" y2="17.4"/><line x1="17.4" y1="6.6" x2="19.1" y2="4.9"/></svg>';
+
+    const popId = 'cgs-brightness-popover';
+    brightBtn.setAttribute('aria-haspopup', 'dialog');
+    brightBtn.setAttribute('aria-controls', popId);
+
+    const pop = document.createElement('div');
+    pop.id = popId;
+    pop.className = 'cgs-brightness-popover';
+    pop.setAttribute('data-brightness-popover', '');
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Brightness and 3D exposure');
+    pop.hidden = true;
+    pop.innerHTML = `
+      <div class="cgs-brightness-pop-head">
+        <span>Brightness &amp; Exposure</span>
+        <button type="button" class="cgs-brightness-reset-btn" data-brightness-reset>Reset</button>
+      </div>
+      <label class="cgs-brightness-row">
+        <span class="cgs-brightness-row-top">
+          <span>3D Exposure</span>
+          <span class="cgs-brightness-val" data-slot="v3d-exposure-val">1.00x</span>
+        </span>
+        <input
+          type="range"
+          min="0.5"
+          max="3.5"
+          step="0.05"
+          value="1"
+          class="cgs-brightness-range"
+          data-brightness-range="viewportExposure"
+          aria-label="3D Exposure multiplier"
+        />
+      </label>
+      <label class="cgs-brightness-row">
+        <span class="cgs-brightness-row-top">
+          <span>UI Brightness</span>
+          <span class="cgs-brightness-val" data-slot="v3d-ui-brightness-val">100%</span>
+        </span>
+        <input
+          type="range"
+          min="80"
+          max="135"
+          step="5"
+          value="100"
+          class="cgs-brightness-range"
+          data-brightness-range="uiBrightness"
+          aria-label="UI Brightness percentage"
+        />
+      </label>
+    `;
+
+    pop.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+    pop.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        consumeEscapeEvent(ev);
+        ev.stopPropagation();
+        this.setBrightnessPopoverOpen(false);
+        brightBtn.focus({ preventScroll: true });
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const focusables = Array.from(
+          pop.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!pop.contains(active)) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus({ preventScroll: true });
+        } else if (ev.shiftKey && active === first) {
+          ev.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!ev.shiftKey && active === last) {
+          ev.preventDefault();
+          first.focus({ preventScroll: true });
+        }
+      }
+    });
+
+    const expInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="viewportExposure"]');
+    expInput?.addEventListener('input', () => {
+      settingsStore.update({ viewportExposure: Number(expInput.value) });
+    });
+
+    const uiInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="uiBrightness"]');
+    uiInput?.addEventListener('input', () => {
+      settingsStore.update({ uiBrightness: Number(uiInput.value) / 100 });
+    });
+
+    pop.querySelector<HTMLButtonElement>('[data-brightness-reset]')?.addEventListener('click', () => {
+      settingsStore.update({ viewportExposure: 1, uiBrightness: 1 });
+    });
+
+    brightBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      this.setBrightnessPopoverOpen(!this.brightnessPopoverOpen);
+    });
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this.onBrightnessDocPointerDown = (ev: PointerEvent) => {
+        if (!this.brightnessPopoverOpen || !this.presetPillEl) return;
+        const target = ev.target as Node | null;
+        if (target && this.presetPillEl.contains(target)) return;
+        this.setBrightnessPopoverOpen(false);
+      };
+      document.addEventListener('pointerdown', this.onBrightnessDocPointerDown);
+    }
+
+    this.brightnessBtnEl = brightBtn;
+    this.brightnessPopoverEl = pop;
+    pill.appendChild(brightBtn);
+    pill.appendChild(pop);
+
     this.presetPillEl = pill;
     this.el.appendChild(pill);
+    this.syncCameraHistoryButtonsUI();
+    this.syncBrightnessPopoverUI();
     this.updatePresetPillVisibility();
+  }
+
+  private setBrightnessPopoverOpen(open: boolean): void {
+    this.brightnessPopoverOpen = open;
+    if (this.brightnessPopoverEl) {
+      this.brightnessPopoverEl.hidden = !open;
+    }
+    if (this.brightnessBtnEl) {
+      this.brightnessBtnEl.setAttribute('aria-expanded', String(open));
+    }
+    this.syncBrightnessPopoverUI();
+    if (open && this.brightnessPopoverEl) {
+      const firstControl = this.brightnessPopoverEl.querySelector<HTMLElement>(
+        'button:not([disabled]), input:not([disabled])',
+      );
+      firstControl?.focus({ preventScroll: true });
+    }
+  }
+
+  private syncBrightnessPopoverUI(): void {
+    const s = settingsStore.get();
+    const expInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
+      '[data-brightness-range="viewportExposure"]',
+    );
+    if (expInput) expInput.value = String(s.viewportExposure);
+    const expVal = this.brightnessPopoverEl?.querySelector<HTMLElement>(
+      '[data-slot="v3d-exposure-val"]',
+    );
+    if (expVal) expVal.textContent = `${s.viewportExposure.toFixed(2)}x`;
+
+    const pct = Math.round(s.uiBrightness * 100);
+    const uiInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
+      '[data-brightness-range="uiBrightness"]',
+    );
+    if (uiInput) uiInput.value = String(pct);
+    const uiVal = this.brightnessPopoverEl?.querySelector<HTMLElement>(
+      '[data-slot="v3d-ui-brightness-val"]',
+    );
+    if (uiVal) uiVal.textContent = `${pct}%`;
+
+    const isCustom = Math.abs(s.viewportExposure - 1) > 0.01 || Math.abs(s.uiBrightness - 1) > 0.01;
+    this.brightnessBtnEl?.classList.toggle('active', this.brightnessPopoverOpen || isCustom);
   }
 
   private syncActivePresetUI(preset: CameraPreset | null): void {
@@ -1161,6 +1769,112 @@ export class Viewport3D {
       const isActive = key === preset && preset !== 'reset';
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
+    }
+  }
+
+  private syncCameraHistoryButtonsUI(): void {
+    const canUndo = this.cameraHistory.canUndo();
+    const canRedo = this.cameraHistory.canRedo();
+    if (this.undoBtnEl) {
+      this.undoBtnEl.disabled = !canUndo;
+      this.undoBtnEl.setAttribute('aria-disabled', String(!canUndo));
+    }
+    if (this.redoBtnEl) {
+      this.redoBtnEl.disabled = !canRedo;
+      this.redoBtnEl.setAttribute('aria-disabled', String(!canRedo));
+    }
+  }
+
+  private postAdaptiveQuality(baseDirective: AdaptiveQualityDirective = this.fpsGovernor.getDirective()): void {
+    const effective = this.interactiveDpr.isActive()
+      ? computeInteractiveDprDirective(baseDirective, this.interactiveDprCap)
+      : baseDirective;
+    this.post({ type: 'cgs:set-adaptive-quality', ...effective });
+  }
+
+  private clearHistoryEchoSuppression(): void {
+    this.historySuppressUntilMs = 0;
+    this.historySuppressedTargetPose = null;
+  }
+
+  private detachIframeInteractionBridge(): void {
+    if (this.detachIframeInteractionListeners) {
+      try {
+        this.detachIframeInteractionListeners();
+      } catch {
+        // ignore detached iframe document errors
+      }
+      this.detachIframeInteractionListeners = null;
+    }
+  }
+
+  /**
+   * Bridge pointer drag & wheel zoom bursts directly from the same-origin 3D
+   * iframe canvas so real canvas interactions immediately cancel host-side
+   * fly-to animations and engage interactive DPR scaling.
+   */
+  private attachIframeInteractionBridge(): void {
+    this.detachIframeInteractionBridge();
+    if (!this.iframe) return;
+    try {
+      const doc = this.iframe.contentDocument;
+      const win = this.iframe.contentWindow;
+      if (!doc || typeof doc.addEventListener !== 'function') return;
+
+      const onCanvasPointerDown = (ev: Event) => {
+        const target = ev.target as HTMLElement | null;
+        if (
+          target &&
+          typeof target.closest === 'function' &&
+          target.closest('button, input, select, textarea, a, [role="dialog"], [role="toolbar"]')
+        ) {
+          return;
+        }
+        this.cancelCameraFlyTo();
+        this.clearHistoryEchoSuppression();
+        this.interactiveDpr.beginDrag();
+      };
+      const onCanvasPointerEnd = () => {
+        this.interactiveDpr.endDrag();
+      };
+      const onCanvasWheel = () => {
+        this.cancelCameraFlyTo();
+        this.clearHistoryEchoSuppression();
+        this.interactiveDpr.pulseWheel();
+      };
+
+      doc.addEventListener('pointerdown', onCanvasPointerDown, true);
+      doc.addEventListener('wheel', onCanvasWheel, { passive: true, capture: true });
+      win?.addEventListener?.('pointerup', onCanvasPointerEnd, true);
+      win?.addEventListener?.('pointercancel', onCanvasPointerEnd, true);
+
+      this.detachIframeInteractionListeners = () => {
+        doc.removeEventListener('pointerdown', onCanvasPointerDown, true);
+        doc.removeEventListener('wheel', onCanvasWheel, true);
+        win?.removeEventListener?.('pointerup', onCanvasPointerEnd, true);
+        win?.removeEventListener?.('pointercancel', onCanvasPointerEnd, true);
+      };
+    } catch {
+      // Cross-origin iframe fallback: postMessage bridge remains active
+    }
+  }
+
+  private handleInteractiveDprChange(active: boolean): void {
+    if (this.disposed || this.destroyed) return;
+    if (active) {
+      this.el.dataset.interactiveDpr = 'scaled';
+    } else if (this.el.dataset.interactiveDpr !== undefined) {
+      delete this.el.dataset.interactiveDpr;
+    }
+    if (this.iframeReady) {
+      if (this.interactiveDpr.isActive()) {
+      this.postAdaptiveQuality();
+    } else {
+      this.post({
+        type: 'cgs:set-adaptive-quality',
+        ...this.fpsGovernor.getDirective(),
+      });
+    }
     }
   }
 
@@ -1190,6 +1904,51 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
+  /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes when c23.01 FG20 is active. */
+  private syncCloudyGridBadge(state: StudioState): void {
+    if (this.destroyed) return;
+    const obj = state.activeObject;
+    const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
+    const isIon = state.renderMode !== 'emission' && isIon2DField(state.activeField);
+    if (!isIon) {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
+
+    let label: string[] = [];
+    let tooltip = '';
+    let gridId = 'c17-fg11';
+    let sourceTag: 'hosted' | 'local' = isLocal ? 'local' : 'hosted';
+    if (!isLocal) {
+      label = ['Hosted cube', 'c17.03 FG11'];
+      tooltip =
+        state.cloudyModel === 'c23-fg20'
+          ? 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11 (sightlines use c23.01 / FG20).'
+          : 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11.';
+    } else if (state.cloudyModel === 'c23-fg20') {
+      gridId = 'c23-fg20';
+      label = ['CLOUDY c23.01 FG20'];
+      tooltip = 'Local 3D ion volume voxelized with CLOUDY c23.01 / FG20.';
+    } else {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
+
+    if (!this.cloudyGridBadgeEl) {
+      const badge = document.createElement('div');
+      badge.className = 'cgs-lod-hud';
+      badge.setAttribute('data-slot', 'cloudy-grid-badge');
+      badge.setAttribute('data-settled', 'true');
+      this.ensureHudStatusLane().appendChild(badge);
+      this.cloudyGridBadgeEl = badge;
+    }
+    this.cloudyGridBadgeEl.hidden = false;
+    setInlineParts(this.cloudyGridBadgeEl, label);
+    this.cloudyGridBadgeEl.setAttribute('data-cloudy-grid', gridId);
+    this.cloudyGridBadgeEl.setAttribute('data-cube-source', sourceTag);
+    this.cloudyGridBadgeEl.setAttribute('data-tooltip', tooltip);
+  }
+
   private showStaleLoadingState(label: string, frameDataUrl: string | null): void {
     if (frameDataUrl) {
       if (!this.staleFrameEl) {
@@ -1203,8 +1962,17 @@ export class Viewport3D {
       this.staleFrameEl.src = frameDataUrl;
       this.staleFrameEl.hidden = false;
     } else if (this.iframe) {
-      this.iframe.style.opacity = '0.45';
+      this.iframe.style.opacity = '0.84';
     }
+    if (!this.loadingHairlineEl) {
+      const hairline = document.createElement('div');
+      hairline.className = 'cgs-loading-hairline';
+      hairline.setAttribute('data-slot', 'v3d-loading-hairline');
+      hairline.setAttribute('aria-hidden', 'true');
+      this.loadingHairlineEl = hairline;
+      this.el.appendChild(hairline);
+    }
+    this.loadingHairlineEl.hidden = false;
     if (!this.loadingChipEl) {
       const chip = document.createElement('div');
       chip.className = 'v3d-loading-chip';
@@ -1229,17 +1997,54 @@ export class Viewport3D {
       this.staleFrameEl.hidden = true;
       this.staleFrameEl.removeAttribute('src');
     }
+    if (this.loadingHairlineEl) {
+      this.loadingHairlineEl.hidden = true;
+    }
     if (this.loadingChipEl) {
       this.loadingChipEl.hidden = true;
     }
     this.el.removeAttribute('aria-busy');
   }
 
+  private reprobeWebGpuAdapter(opts?: { resetDeviceLoss?: boolean }): void {
+    const seq = ++this.webGpuProbeSeq;
+    if (opts?.resetDeviceLoss) {
+      const cleared = this.fpsGovernor.resetWebGpuDeviceLoss();
+      if (cleared.changed && this.iframeReady) {
+        this.postAdaptiveQuality(cleared.directive);
+      }
+    }
+    const currentSettings = settingsStore.get();
+    void probeWebGpuAdapter({
+      powerSaveMode: currentSettings.powerSaveMode,
+    }).then((probed) => {
+      if (this.disposed || seq !== this.webGpuProbeSeq) return;
+      const patch: {
+        hasWebGpu: boolean;
+        webGpuAdapterAvailable: boolean;
+        webGpuDeviceLost?: boolean;
+        rendererString?: string;
+      } = {
+        hasWebGpu: probed.hasWebGpu,
+        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
+      };
+      if (opts?.resetDeviceLoss) {
+        patch.webGpuDeviceLost = false;
+      }
+      if (probed.rendererString && !this.lastTelemetryRenderer) {
+        patch.rendererString = probed.rendererString;
+      }
+      const res = this.fpsGovernor.updateProbe(patch);
+      if (res.changed && this.iframeReady) {
+        this.postAdaptiveQuality(res.directive);
+      }
+    });
+  }
+
   private scheduleReload(): void {
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
     const wasReady = this.iframeReady;
-    this.iframeReady = false;
     const targetLoadId = this.activeLoadId;
 
     if (this.reloadTimer !== null) {
@@ -1259,6 +2064,15 @@ export class Viewport3D {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    this.detachIframeInteractionBridge();
+    this.cancelCameraFlyTo();
+    this.cameraHistory.clear();
+    this.clearHistoryEchoSuppression();
+    this.syncCameraHistoryButtonsUI();
+    this.lastKnownCameraPose = null;
+    this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
+    this.stopHandsFree();
+    this.iframeReady = false;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -1286,16 +2100,28 @@ export class Viewport3D {
       this.reloadTimer = null;
       if (targetLoadId !== this.activeLoadId || !this.iframe) return;
       const latest = store.get();
-      this.mountedKey = this.objectReloadKey(latest.activeObject);
-      const url = new URL(this.buildIframeUrl(latest, targetLoadId), window.location.origin);
+      this.mountedKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
+      const url = new URL(
+        this.buildIframeUrl(latest, targetLoadId),
+        window.location.href || 'http://localhost/',
+      );
       url.searchParams.set('_v', String(Date.now()));
       this.iframe.src = url.toString();
     }, RAPID_SWITCH_DEBOUNCE_MS);
   }
 
+  private resolveIframeTargetOrigin(): string {
+    const hostOrigin =
+      typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    const iframeSrc = this.iframe?.getAttribute?.('src') ?? this.iframe?.src;
+    return resolveViewportExpectedOrigin(hostOrigin, iframeSrc, API_BASE);
+  }
+
   private postRaw(payload: Record<string, unknown>): void {
     try {
-      this.iframe?.contentWindow?.postMessage(payload, '*');
+      const targetOrigin = this.resolveIframeTargetOrigin();
+      const safeOrigin = targetOrigin && targetOrigin !== 'null' ? targetOrigin : '/';
+      this.iframe?.contentWindow?.postMessage(payload, safeOrigin);
     } catch {
       // ignore cross-frame race during reload
     }
@@ -1308,6 +2134,7 @@ export class Viewport3D {
 
   private syncLiveStateAfterReady(): void {
     const state = store.get();
+    this.lastSentLayers = state.layers;
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
@@ -1324,6 +2151,7 @@ export class Viewport3D {
     });
     this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
     this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+    takeLayerResync(); // every layer key was just sent: a resync requested while unmounted must not fire on a later toggle
     if (this.pendingExplorerLayer) {
       const layer = this.pendingExplorerLayer;
       this.pendingExplorerLayer = null;
@@ -1389,11 +2217,21 @@ export class Viewport3D {
       const proj = this.pendingProjection;
       this.pendingProjection = null;
       this.post({ type: 'cgs:set-projection', mode: proj.mode, fov: proj.fov });
+    } else if (
+      !this.pendingStudioCamera?.projection &&
+      settingsStore.get().defaultCameraProjection === 'orthographic'
+    ) {
+      this.post({ type: 'cgs:set-projection', mode: 'ortho' });
     }
     if (this.pendingFov !== null) {
       const fov = this.pendingFov;
       this.pendingFov = null;
       this.post({ type: 'cgs:set-fov', fov });
+    }
+    if (this.pendingCameraPose) {
+      const camPose = this.pendingCameraPose;
+      this.pendingCameraPose = null;
+      this.post({ type: 'cgs:camera', ...camPose });
     }
     if (this.pendingColorbarAutoRange) {
       const cb = this.pendingColorbarAutoRange;
@@ -1435,10 +2273,15 @@ export class Viewport3D {
         ...this.pendingAdaptiveLod,
       });
     }
-    this.post({
-      type: 'cgs:set-adaptive-quality',
-      ...this.fpsGovernor.getDirective(),
-    });
+    if (this.interactiveDpr.isActive()) {
+      this.postAdaptiveQuality();
+    } else {
+      this.post({
+        type: 'cgs:set-adaptive-quality',
+        ...this.fpsGovernor.getDirective(),
+      });
+    }
+    this.attachIframeInteractionBridge();
     if (this.pendingRenderStudio) {
       const syncedStudio: RenderStudioState = {
         ...this.pendingRenderStudio,
@@ -1453,10 +2296,19 @@ export class Viewport3D {
         },
       };
       this.pendingRenderStudio = syncedStudio;
-      this.post({ type: 'cgs:renderStudio', state: syncedStudio });
+      // A new iframe starts from its own drawer defaults: replay only the Studio sections the user changed.
+      const touched = Object.fromEntries([...this.studioTouched].map((k) => [k, syncedStudio[k]]));
+      if (Object.keys(touched).length > 0) this.post({ type: 'cgs:renderStudio', state: touched });
     }
+    const userExposure = settingsStore.get().viewportExposure;
     if (this.pendingStudioPostFx) {
-      this.post({ type: 'cgs:postfx', ...this.pendingStudioPostFx });
+      this.post({
+        type: 'cgs:postfx',
+        ...this.pendingStudioPostFx,
+        exposure: this.pendingStudioPostFx.exposure ?? userExposure,
+      });
+    } else if (Math.abs(userExposure - 1) > 0.005) {
+      this.post({ type: 'cgs:postfx', exposure: userExposure });
     }
     if (this.pendingStudioClip) {
       this.post({ type: 'cgs:clip', ...this.pendingStudioClip });
@@ -1467,6 +2319,9 @@ export class Viewport3D {
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
+    if (!this.paneVisible) {
+      this.post({ type: 'cgs:set-render-paused', paused: true });
+    }
     if (this.pendingCaptures.size > 0) {
       for (const reqId of this.pendingCaptures.keys()) {
         this.postRaw({ type: 'cgs:capture-frame', requestId: reqId });
@@ -1474,9 +2329,28 @@ export class Viewport3D {
     }
   }
 
+  private syncRaySeq = 0;
+
   /** Send the selected sightline (sid, and survey endpoints when known) so the 3D ray matches the spectra. */
   private postSyncRay(state: StudioState): void {
-    const activeSid = store.getSelectedSightlineId();
+    const seq = ++this.syncRaySeq;
+    const obj = state.activeObject;
+    if (!store.getSelectedSightlineId() && store.shouldMatchNearestSightline() && hasHostedVizPack(obj)) {
+      // Nearest-match mode: draw the hosted ray Spectra casts for this geometry (same pick), without pinning its sid.
+      const ray = { ...state.ray };
+      void fetchHostedCatalog(obj)
+        .then((cat) => (cat ? selectHostedSightlineEntry(cat, obj, ray, null, true)?.entry.id ?? null : null))
+        .catch(() => null)
+        .then((nearestSid) => {
+          if (seq !== this.syncRaySeq || store.get().activeObject.id !== obj.id) return;
+          this.postSyncRayPayload(state, nearestSid);
+        });
+      return;
+    }
+    this.postSyncRayPayload(state, store.getSelectedSightlineId());
+  }
+
+  private postSyncRayPayload(state: StudioState, activeSid: string | null): void {
     const surveyMatch =
       activeSid && this.pendingLocalSurvey
         ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
@@ -1535,6 +2409,11 @@ export class Viewport3D {
       type: 'cgs:set-adaptive-lod',
       ...state,
     });
+  }
+
+  /** Wave 88C: walk the server's IGM-to-galaxy zoom ladder toward a loaded-frame target [kpc]. */
+  zoomToSvoTarget(targetKpc?: [number, number, number]): void {
+    this.post({ type: 'cgs:svo-zoom', targetKpc: targetKpc ?? null });
   }
 
   getAdaptiveLodState(): AdaptiveLodViewportState | null {
@@ -1602,6 +2481,9 @@ export class Viewport3D {
           radiativeTransfer: this.activeSplatRenderMode.radiativeTransfer,
         });
         panel.setHidden(st.uiMode === 'explorer');
+        if (this.view3dRules) panel.applyView3dRules(this.view3dRules);
+        // The iframe has not seen any Studio state yet: the first emit sends only what the user changes.
+        this.studioBaseline = panel.getState();
         this.renderStudioPanel = panel;
         if (this.renderStudioPlaceholderEl) {
           this.renderStudioPlaceholderEl.replaceWith(panel.el);
@@ -1611,7 +2493,13 @@ export class Viewport3D {
         }
         return panel;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load RenderStudioPanel:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load 3D Render Studio', msg);
+        return null;
+      })
       .finally(() => {
         this.renderStudioLoading = null;
       });
@@ -1623,6 +2511,7 @@ export class Viewport3D {
   }
 
   applyRenderStudio(state: RenderStudioState): void {
+    const prevStudio = this.studioBaseline;
     const st = store.get();
     const nextState: RenderStudioState = {
       ...state,
@@ -1671,7 +2560,34 @@ export class Viewport3D {
         sightline: nextState.overlays.showSightlines,
       });
     }
-    this.post({ type: 'cgs:renderStudio', state: nextState });
+    // Send only the sections that changed: an opacity move must not re-apply stars, guides or post-FX in the viewer.
+    const changed = prevStudio
+      ? Object.fromEntries(
+          (Object.keys(nextState) as Array<keyof RenderStudioState>)
+            .filter((k) => JSON.stringify(nextState[k]) !== JSON.stringify(prevStudio[k]))
+            .map((k) => [k, nextState[k]]),
+        )
+      : nextState;
+    this.studioBaseline = nextState;
+    for (const k of Object.keys(changed)) this.studioTouched.add(k as keyof RenderStudioState);
+    if (Object.keys(changed).length > 0) this.post({ type: 'cgs:renderStudio', state: changed });
+  }
+
+  /** Apply the shared 3D control rules to the camera rail and the Studio, and re-broadcast them to other surfaces. */
+  private applyView3dRules(msg: View3dRulesMessage): void {
+    this.view3dRules = msg;
+    gateControl(this.presetButtons.get('face-on') ?? null, msg.rules.halo);
+    gateControl(this.presetButtons.get('edge-on') ?? null, msg.rules.halo);
+    if (this.renderStudioPanel) {
+      this.renderStudioPanel.applyView3dRules(msg);
+      this.studioBaseline = this.renderStudioPanel.getState();
+    }
+    publishView3dRules(msg);
+  }
+
+  /** Latest shared 3D control rules (null until the iframe has evaluated them). */
+  getView3dRules(): View3dRulesMessage | null {
+    return this.view3dRules;
   }
 
   onRenderStudioOpenChange(open: boolean): void {
@@ -1879,23 +2795,63 @@ export class Viewport3D {
     this.post(payload);
   }
 
+  public isTrustedIframeMessage(
+    ev: MessageEvent,
+    expectedWin: Window | null | undefined = this.iframe?.contentWindow,
+  ): boolean {
+    if (!expectedWin || ev.source !== expectedWin) return false;
+    const expectedOrigin = this.resolveIframeTargetOrigin();
+    if (typeof ev.origin === 'string' && ev.origin.length > 0) {
+      if (expectedOrigin && expectedOrigin !== 'null') {
+        if (ev.origin !== expectedOrigin) return false;
+      } else if (ev.origin !== 'null') {
+        return false;
+      }
+    } else if (
+      typeof window !== 'undefined' &&
+      typeof window.MessageEvent === 'function' &&
+      ev instanceof window.MessageEvent &&
+      expectedOrigin &&
+      expectedOrigin !== 'null'
+    ) {
+      return false;
+    }
+    const msg = ev.data;
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      typeof (msg as Record<string, unknown>).loadId === 'number' &&
+      (msg as Record<string, unknown>).loadId !== 0 &&
+      (msg as Record<string, unknown>).loadId !== this.activeLoadId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   private handleMessage(ev: MessageEvent): void {
-    if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
+    if (!this.isTrustedIframeMessage(ev)) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
-
-    // Drop any late message belonging to a superseded load generation
-    if (typeof msg.loadId === 'number' && msg.loadId !== 0 && msg.loadId !== this.activeLoadId) {
-      return;
-    }
 
     if (msg.type === 'cgs-ray-selected') {
       const impactB = Number(msg.impactB);
       const azimuthDeg = Number(msg.azimuthDeg);
       const inclinationDeg = Number(msg.inclinationDeg);
       if (Number.isFinite(impactB) && Number.isFinite(azimuthDeg) && Number.isFinite(inclinationDeg)) {
+        const rawSid =
+          typeof msg.sid === 'string' && msg.sid.trim().length > 0
+            ? msg.sid.trim()
+            : typeof msg.rayId === 'string' && msg.rayId.trim().length > 0
+              ? msg.rayId.trim()
+              : undefined;
         this.ignoreNextRaySync = true;
-        store.updateRay({ impactB, azimuthDeg, inclinationDeg });
+        store.updateRay({
+          impactB,
+          azimuthDeg,
+          inclinationDeg,
+          ...(rawSid ? { rayId: rawSid } : {}),
+        });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
@@ -1947,6 +2903,14 @@ export class Viewport3D {
         }
       }
       store.patch({ handsFree: Boolean(msg.active) });
+    } else if (msg.type === 'cgs-step-sightline') {
+      const rawDelta = Number((msg as { delta?: unknown }).delta);
+      const delta: -1 | 1 | null = rawDelta === 1 ? 1 : rawDelta === -1 ? -1 : null;
+      if (delta !== null) {
+        window.dispatchEvent(
+          new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+        );
+      }
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
       this.renderStudioPanel?.syncExternalState({ autoOrbit: active });
@@ -2025,6 +2989,7 @@ export class Viewport3D {
     } else if (msg.type === 'cgs:telemetry') {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);
+      const frameIntervalMs = Number(msg.frameIntervalMs);
       const renderer = typeof msg.renderer === 'string' ? msg.renderer : 'WebGL2';
       let qualityChanged = false;
       const trimmedRenderer = renderer.trim();
@@ -2038,16 +3003,27 @@ export class Viewport3D {
         const probeStep = this.fpsGovernor.updateProbe({ rendererString: trimmedRenderer });
         if (probeStep.changed) qualityChanged = true;
       }
-      if (Number.isFinite(frameMs) && frameMs > 0) {
-        const step = this.fpsGovernor.recordFrame(frameMs);
+      const sampleMs =
+        Number.isFinite(frameIntervalMs) && frameIntervalMs > 0
+          ? frameIntervalMs
+          : frameMs;
+      if (msg.continuous !== false && Number.isFinite(sampleMs) && sampleMs > 0) {
+        const step = this.fpsGovernor.recordFrame(sampleMs);
         if (step.changed) qualityChanged = true;
       }
       if (qualityChanged) {
-        this.post({ type: 'cgs:set-adaptive-quality', ...this.fpsGovernor.getDirective() });
+        if (this.interactiveDpr.isActive()) {
+      this.postAdaptiveQuality();
+    } else {
+      this.post({
+        type: 'cgs:set-adaptive-quality',
+        ...this.fpsGovernor.getDirective(),
+      });
+    }
       }
       for (const cb of this.telemetryListeners) {
         try {
-          cb({ fps, frameMs, renderer });
+          cb({ fps, frameMs: Number.isFinite(frameMs) && frameMs > 0 ? frameMs : sampleMs, renderer });
         } catch {
           // isolate telemetry listeners
         }
@@ -2056,7 +3032,26 @@ export class Viewport3D {
       const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
       const lost = this.fpsGovernor.notifyWebGpuDeviceLost(reason);
       if (lost.changed) {
-        this.post({ type: 'cgs:set-adaptive-quality', ...lost.directive });
+        this.postAdaptiveQuality(lost.directive);
+      }
+    } else if (msg.type === 'cgs:custom-ray-hello') {
+      this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject) });
+    } else if (msg.type === 'cgs:custom-ray') {
+      const v = validateCustomRay(msg);
+      if (!v.ok) {
+        this.postCustomRayResult(typeof msg.id === 'string' ? msg.id : '', false, v.error);
+      } else if (this.customRayListeners.size === 0) {
+        this.postCustomRayResult(v.ray.id, false, 'custom rays are not available in this view');
+      } else {
+        for (const cb of this.customRayListeners) {
+          try {
+            cb(v.ray);
+          } catch (err) {
+            // never leave the picker waiting on a listener that threw
+            console.error('custom ray failed', err);
+            this.postCustomRayResult(v.ray.id, false, err instanceof Error ? err.message : String(err));
+          }
+        }
       }
     } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
       const nx = Number(msg.nx);
@@ -2108,6 +3103,20 @@ export class Viewport3D {
       const rm = msg.mode;
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
+      }
+    } else if (msg.type === 'cgs:view3d-rules') {
+      if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
+        const view = msg.view as View3dView;
+        // The viewer is the truth for the star layer (drawer, Render Studio): mirror it so the menu and saved
+        // sessions match, without echoing it back to the iframe. Not before the ready sync: until then the viewer
+        // holds its defaults, and copying them would make the ready sync post them over the user's layers.
+        const st = store.get();
+        const starPatch = this.iframeReady ? starLayerBackSync(view, st.layers, st.uiMode) : null;
+        if (starPatch) {
+          this.ignoreNextLayerSync = true;
+          store.updateLayers(starPatch);
+        }
+        this.applyView3dRules({ rules: msg.rules as View3dRules, view });
       }
     } else if (msg.type === 'cgs:splat-render-mode-state') {
       const nextEngine =
@@ -2165,6 +3174,64 @@ export class Viewport3D {
         this.dopplerRayEnabled = msg.enabled;
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:keydown') {
+      const historyAction = resolveCameraHistoryShortcut({
+        key: typeof msg.key === 'string' ? msg.key : '',
+        code: typeof msg.code === 'string' ? msg.code : undefined,
+        ctrlKey: Boolean(msg.ctrlKey),
+        metaKey: Boolean(msg.metaKey),
+        shiftKey: Boolean(msg.shiftKey),
+        altKey: Boolean(msg.altKey),
+      });
+      if (historyAction === 'undo' && this.canUndoCamera()) {
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        this.undoCamera();
+      } else if (historyAction === 'redo' && this.canRedoCamera()) {
+        if (typeof ev.stopImmediatePropagation === 'function') {
+          ev.stopImmediatePropagation();
+        }
+        this.redoCamera();
+      }
+    } else if (msg.type === 'cgs:camera-pose-changed' || msg.type === 'cgs:camera-pose-result') {
+      const parsed = sanitizeViewportCameraState(msg.pose);
+      if (parsed) {
+        this.lastKnownCameraPose = parsed;
+        if (msg.type === 'cgs:camera-pose-changed') {
+          const now = Date.now();
+          if (this.cameraFlyToRaf !== null) {
+            // Ignore intermediate echoes while host-side fly-to is running
+          } else if (now < this.historySuppressUntilMs) {
+            // Suppress all synchronous/queued echoes from programmatic undo/redo cgs:camera updates
+            if (
+              this.historySuppressedTargetPose &&
+              cameraSnapshotEquals(parsed, this.historySuppressedTargetPose)
+            ) {
+              this.historySuppressedTargetPose = null;
+            }
+          } else if (
+            this.historySuppressedTargetPose &&
+            cameraSnapshotEquals(parsed, this.historySuppressedTargetPose)
+          ) {
+            // Suppress a single late final echo matching the suppressed target pose
+            this.historySuppressedTargetPose = null;
+          } else {
+            this.historySuppressedTargetPose = null;
+            this.cameraHistory.record({
+              ...parsed,
+              preset: this.activeCameraPreset,
+            });
+            this.syncCameraHistoryButtonsUI();
+          }
+        }
+      }
+    } else if (msg.type === 'cgs:camera-interact-start') {
+      this.cancelCameraFlyTo();
+      this.clearHistoryEchoSuppression();
+      this.interactiveDpr.beginDrag();
+    } else if (msg.type === 'cgs:camera-interact-end') {
+      this.interactiveDpr.endDrag();
     } else if (msg.type === 'cgs:colorbar-autorange-changed') {
       const lo = Number(msg.lo);
       const hi = Number(msg.hi);
@@ -2201,12 +3268,16 @@ export class Viewport3D {
     settled: boolean;
   }): void {
     if (this.destroyed) return;
+    if (info.stage === 'idle') {
+      // the viewer has no level to report (a failed first load): no HUD
+      if (this.lodHudEl) this.lodHudEl.hidden = true;
+      return;
+    }
     ensureLodHudStyles();
     if (!this.lodHudEl) {
       const hud = document.createElement('div');
       hud.className = 'cgs-lod-hud';
-      hud.setAttribute('role', 'status');
-      hud.setAttribute('aria-live', 'polite');
+      // not a live region: it is rewritten several times a second; the iframe announces stage changes once
       hud.setAttribute('data-tooltip', info.tooltip);
 
       const dot = document.createElement('span');
@@ -2283,13 +3354,177 @@ export class Viewport3D {
   }
 
   setCameraPreset(preset: CameraPreset): void {
+    this.cancelCameraFlyTo();
+    this.clearHistoryEchoSuppression();
     this.syncActivePresetUI(preset);
     if (!this.iframeReady) {
       this.pendingCameraPreset = preset;
       return;
     }
     this.pendingCameraPreset = null;
-    this.post({ type: 'cgs:camera-preset', preset });
+    this.post({
+      type: 'cgs:camera-preset',
+      preset,
+      durationMs: prefersReducedMotion() ? 0 : CAMERA_FLY_TO_DURATION_MS,
+    });
+  }
+
+  /** Cancel any in-flight host-side smooth camera fly-to animation immediately. */
+  cancelCameraFlyTo(): void {
+    this.cameraFlyToToken += 1;
+    if (this.cameraFlyToRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.cameraFlyToRaf);
+    }
+    this.cameraFlyToRaf = null;
+  }
+
+  /**
+   * Smoothly animate the 3D camera from its last known pose to `targetPose`
+   * using cubic ease-out (~280ms via `requestAnimationFrame`), or jump
+   * instantaneously when `prefers-reduced-motion: reduce` is active.
+   */
+  flyToCameraPose(
+    targetPose: ViewportCameraState,
+    opts?: { durationMs?: number; recordHistory?: boolean },
+  ): void {
+    const cleanTarget = sanitizeViewportCameraState(targetPose);
+    if (!cleanTarget) return;
+    this.cancelCameraFlyTo();
+
+    const recordHistory = opts?.recordHistory ?? true;
+    const requestedMs = opts?.durationMs ?? CAMERA_FLY_TO_DURATION_MS;
+    const durationMs = prefersReducedMotion() ? 0 : Math.max(0, requestedMs);
+    const startPose = this.lastKnownCameraPose;
+
+    const applyFrame = (frame: ViewportCameraState, isFinal: boolean): void => {
+      if (!recordHistory || !isFinal) {
+        this.historySuppressUntilMs = Date.now() + 250;
+        this.historySuppressedTargetPose = { ...cleanTarget };
+      } else {
+        this.clearHistoryEchoSuppression();
+      }
+      this.applyCameraPose(frame);
+      if (isFinal && recordHistory) {
+        this.cameraHistory.record({ ...frame, preset: this.activeCameraPreset });
+        this.syncCameraHistoryButtonsUI();
+      }
+    };
+
+    if (
+      durationMs <= 0 ||
+      !startPose ||
+      typeof requestAnimationFrame !== 'function' ||
+      !this.iframeReady
+    ) {
+      applyFrame(cleanTarget, true);
+      return;
+    }
+
+    const token = ++this.cameraFlyToToken;
+    const fromSnap: CameraSnapshot = { ...startPose };
+    const toSnap: CameraSnapshot = { ...cleanTarget };
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+
+    const tick = (now: number): void => {
+      if (this.disposed || this.destroyed || token !== this.cameraFlyToToken) {
+        this.cameraFlyToRaf = null;
+        return;
+      }
+      const elapsed = Math.max(0, now - t0);
+      const rawT = Math.min(1, elapsed / durationMs);
+      const interp = interpolateCameraSnapshot(fromSnap, toSnap, rawT);
+      const isFinal = rawT >= 1;
+      if (isFinal) {
+        this.cameraFlyToRaf = null;
+      }
+      applyFrame(interp, isFinal);
+      if (!isFinal) {
+        this.cameraFlyToRaf = requestAnimationFrame(tick);
+      }
+    };
+
+    this.cameraFlyToRaf = requestAnimationFrame(tick);
+  }
+
+  /** Step backward in bounded 3D camera history (smooth fly-to, or instant with reduced motion). */
+  undoCamera(): boolean {
+    const prev = this.cameraHistory.undo();
+    this.syncCameraHistoryButtonsUI();
+    if (!prev) return false;
+    this.syncActivePresetUI(
+      prev.preset === 'face-on' ||
+        prev.preset === 'edge-on' ||
+        prev.preset === 'iso' ||
+        prev.preset === 'reset' ||
+        prev.preset === 'zoom-core' ||
+        prev.preset === 'virial-r200c' ||
+        prev.preset === 'wide-halo'
+        ? prev.preset
+        : null,
+    );
+    this.flyToCameraPose(prev, { recordHistory: false });
+    return true;
+  }
+
+  /** Step forward in bounded 3D camera history (smooth fly-to, or instant with reduced motion). */
+  redoCamera(): boolean {
+    const next = this.cameraHistory.redo();
+    this.syncCameraHistoryButtonsUI();
+    if (!next) return false;
+    this.syncActivePresetUI(
+      next.preset === 'face-on' ||
+        next.preset === 'edge-on' ||
+        next.preset === 'iso' ||
+        next.preset === 'reset' ||
+        next.preset === 'zoom-core' ||
+        next.preset === 'virial-r200c' ||
+        next.preset === 'wide-halo'
+        ? next.preset
+        : null,
+    );
+    this.flyToCameraPose(next, { recordHistory: false });
+    return true;
+  }
+
+  canUndoCamera(): boolean {
+    return this.cameraHistory.canUndo();
+  }
+
+  canRedoCamera(): boolean {
+    return this.cameraHistory.canRedo();
+  }
+
+  getCameraHistoryLength(): number {
+    return this.cameraHistory.size();
+  }
+
+  /** Programmatically enter interactive low-DPR drag mode (restores crisply after settle). */
+  beginInteractiveDprBoost(): void {
+    this.interactiveDpr.beginDrag();
+  }
+
+  /** Programmatically leave interactive low-DPR drag mode (restores after ~120ms settle). */
+  endInteractiveDprBoost(): void {
+    this.interactiveDpr.endDrag();
+  }
+
+  isInteractiveDprActive(): boolean {
+    return this.interactiveDpr.isActive();
+  }
+
+  setInteractiveDprCap(cap: number): void {
+    if (!Number.isFinite(cap)) return;
+    this.interactiveDprCap = Math.max(0.5, Math.min(2.0, cap));
+    if (this.interactiveDpr.isActive() && this.iframeReady) {
+      if (this.interactiveDpr.isActive()) {
+      this.postAdaptiveQuality();
+    } else {
+      this.post({
+        type: 'cgs:set-adaptive-quality',
+        ...this.fpsGovernor.getDirective(),
+      });
+    }
+    }
   }
 
   stepCamera(step: CameraStepCommand): void {
@@ -2371,6 +3606,23 @@ export class Viewport3D {
     };
   }
 
+  /** Two-point rays submitted from the 3D picker card (already validated). */
+  onCustomRay(cb: (ray: CustomRayRequest) => void): () => void {
+    this.customRayListeners.add(cb);
+    return () => {
+      this.customRayListeners.delete(cb);
+    };
+  }
+
+  /**
+   * Tell the 3D picker card how its ray went (it shows the message and stops waiting). With `cells` (what the
+   * cast was actually on, from the response) the card's status line is re-worded to match.
+   */
+  postCustomRayResult(id: string, ok: boolean, message: string, cells?: CustomRayCells, retry?: boolean): void {
+    this.postRaw({ type: 'cgs:custom-ray-result', id, ok, message, ...(cells ? { cells } : {}), ...(retry ? { retry } : {}) });
+    if (cells) this.postRaw({ type: 'cgs:custom-ray-source', ...customRaySupport(store.get().activeObject, cells) });
+  }
+
   onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {
     this.roiListeners.add(cb);
     return () => {
@@ -2392,6 +3644,13 @@ export class Viewport3D {
   setProjection(mode: ProjectionMode, fov?: number): void {
     const next: ProjectionMode = mode === 'ortho' ? 'ortho' : 'persp';
     const nextFov = fov !== undefined && Number.isFinite(fov) ? Math.max(15, Math.min(90, fov)) : undefined;
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        projection: next,
+        ...(nextFov !== undefined ? { fov: nextFov } : {}),
+      };
+    }
     if (!this.iframeReady) {
       this.pendingProjection = { mode: next, fov: nextFov };
       return;
@@ -2402,12 +3661,94 @@ export class Viewport3D {
 
   setFov(fov: number): void {
     const v = Math.max(15, Math.min(90, Number.isFinite(fov) ? fov : 22));
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = { ...this.pendingStudioCamera, fov: v };
+    }
     if (!this.iframeReady) {
       this.pendingFov = v;
       return;
     }
     this.pendingFov = null;
     this.post({ type: 'cgs:set-fov', fov: v });
+  }
+
+  getCameraPose(): ViewportCameraState | null {
+    return this.lastKnownCameraPose
+      ? {
+          ...this.lastKnownCameraPose,
+          position: [...this.lastKnownCameraPose.position],
+          target: [...this.lastKnownCameraPose.target],
+          up: [...this.lastKnownCameraPose.up],
+        }
+      : null;
+  }
+
+  async requestCameraPose(timeoutMs = 2000): Promise<ViewportCameraState | null> {
+    const res = await this.requestViewer('cgs:camera-pose', {}, timeoutMs);
+    const parsed = sanitizeViewportCameraState(res?.pose);
+    if (parsed) this.lastKnownCameraPose = parsed;
+    return parsed ?? this.getCameraPose();
+  }
+
+  applyCameraPose(pose: ViewportCameraPoseInput): void {
+    if (!pose || typeof pose !== 'object') return;
+    const next: ViewportCameraPoseInput = {};
+    const isVec3 = (v: unknown): v is [number, number, number] =>
+      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+    if (isVec3(pose.position)) next.position = [...pose.position];
+    if (isVec3(pose.target)) next.target = [...pose.target];
+    if (isVec3(pose.up)) next.up = [...pose.up];
+    if (typeof pose.fov === 'number' && Number.isFinite(pose.fov)) {
+      next.fov = Math.max(15, Math.min(90, pose.fov));
+    }
+    if (pose.projection === 'persp' || pose.projection === 'ortho') {
+      next.projection = pose.projection;
+    }
+    if (typeof pose.orthoZoom === 'number' && Number.isFinite(pose.orthoZoom) && pose.orthoZoom > 0) {
+      next.orthoZoom = Math.max(0.05, Math.min(200, pose.orthoZoom));
+    }
+    if (typeof pose.orthoTop === 'number' && Number.isFinite(pose.orthoTop) && pose.orthoTop > 0) {
+      next.orthoTop = pose.orthoTop;
+    }
+    if (typeof pose.azimuthDeg === 'number' && Number.isFinite(pose.azimuthDeg)) {
+      next.azimuthDeg = pose.azimuthDeg;
+    }
+    if (typeof pose.elevationDeg === 'number' && Number.isFinite(pose.elevationDeg)) {
+      next.elevationDeg = pose.elevationDeg;
+    }
+    if (typeof pose.zoomKpc === 'number' && Number.isFinite(pose.zoomKpc) && pose.zoomKpc > 0) {
+      next.zoomKpc = pose.zoomKpc;
+    }
+    if (typeof pose.distance === 'number' && Number.isFinite(pose.distance) && pose.distance > 0) {
+      next.distance = pose.distance;
+    }
+    if (typeof pose.autoOrbit === 'boolean') {
+      next.autoOrbit = pose.autoOrbit;
+    }
+    if (Object.keys(next).length === 0) return;
+
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        ...(next.projection ? { projection: next.projection } : {}),
+        ...(next.fov !== undefined ? { fov: next.fov } : {}),
+      };
+    }
+    const fullPose = sanitizeViewportCameraState({
+      ...(this.lastKnownCameraPose ?? {}),
+      ...next,
+      fov: next.fov ?? this.lastKnownCameraPose?.fov ?? 22,
+      projection: next.projection ?? this.lastKnownCameraPose?.projection ?? 'persp',
+    });
+    if (fullPose) {
+      this.lastKnownCameraPose = fullPose;
+    }
+    if (!this.iframeReady) {
+      this.pendingCameraPose = { ...(this.pendingCameraPose ?? {}), ...next };
+      return;
+    }
+    this.pendingCameraPose = null;
+    this.post({ type: 'cgs:camera', ...next });
   }
 
   setColorbarAutoRange(opts: ColorbarAutoRangeOptions): void {
@@ -2503,7 +3844,7 @@ export class Viewport3D {
   }
 
   captureFrameDataUrl(timeoutMs = 5000): Promise<string | null> {
-    if (!this.iframe || !this.iframe.contentWindow) {
+    if (this.disposed || this.destroyed || !this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
     }
     const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
@@ -2521,6 +3862,100 @@ export class Viewport3D {
       // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
       this.postRaw({ type: 'cgs:capture-frame', requestId });
     });
+  }
+
+  private requestIframeResponse(
+    type: string,
+    resultType: string,
+    prefix: string,
+    payload: Record<string, unknown>,
+    extract: (d: Record<string, unknown>) => Record<string, unknown> | null,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown> | null> {
+    const win = this.iframe?.contentWindow;
+    if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
+    const requestId = `${prefix}-${++this.captureSeq}-${Date.now()}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (result: Record<string, unknown> | null) => {
+        if (settled) return;
+        settled = true;
+        this.pendingRequests.delete(abort);
+        window.clearTimeout(timer);
+        window.removeEventListener('message', onMsg);
+        resolve(result);
+      };
+      const abort = () => done(null);
+      const onMsg = (ev: MessageEvent) => {
+        const d = ev.data as Record<string, unknown> | null;
+        if (
+          ev.source !== win ||
+          d?.type !== resultType ||
+          d.requestId !== requestId ||
+          !this.isTrustedIframeMessage(ev, win)
+        ) {
+          return;
+        }
+        done(extract(d));
+      };
+      const timer = window.setTimeout(abort, timeoutMs);
+      this.pendingRequests.add(abort);
+      window.addEventListener('message', onMsg);
+      this.postRaw({ ...payload, type, requestId });
+    });
+  }
+
+  /** 88B: the shown gas cube for the offline HTML export (getExportCube in portals/cgm/js/viewer3d.js). */
+  requestExportCube(timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    return this.requestIframeResponse(
+      'cgs:export-cube',
+      'cgs:export-cube-result',
+      'cgs-cube',
+      {},
+      (d) => (d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null),
+      timeoutMs,
+    );
+  }
+
+  /** c5 movie: request/response with the 3D iframe; resolves the `<type>-result` message, or null on timeout. */
+  requestViewer(type: string, payload: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    return this.requestIframeResponse(type, `${type}-result`, 'cgs-req', payload, (d) => d, timeoutMs);
+  }
+
+  setPaneVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.paneVisible === next) return;
+    this.paneVisible = next;
+    if (!next) {
+      this.stopHandsFree();
+      if (this.reloadTimer !== null) {
+        window.clearTimeout(this.reloadTimer);
+        this.reloadTimer = null;
+        this.pendingDeferredReload = true;
+      }
+      this.postRaw({ type: 'cgs:set-render-paused', paused: true });
+      return;
+    }
+    if (!this.iframe) {
+      if (!this.disposed && !this.destroyed) {
+        this.ensureMounted(store.get());
+      }
+      return;
+    }
+    if (this.pendingDeferredReload) {
+      this.pendingDeferredReload = false;
+      const latest = store.get();
+      const nextKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
+      if (nextKey !== this.mountedKey || !this.iframeReady) {
+        this.mountedKey = nextKey;
+        this.scheduleReload();
+      }
+    }
+    this.postRaw({ type: 'cgs:set-render-paused', paused: false });
+  }
+
+  isPaneVisible(): boolean {
+    return this.paneVisible;
   }
 
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
@@ -2566,7 +4001,13 @@ export class Viewport3D {
         this.handsFreeBridge = bridge;
         return bridge;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load HandsFreeBridge:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load hands-free camera controls', msg);
+        return null;
+      })
       .finally(() => {
         this.handsFreeBridgeLoading = null;
       });
@@ -2583,6 +4024,12 @@ export class Viewport3D {
     });
   }
 
+  isHandsFreeActiveOrOpen(): boolean {
+    if (store.get().handsFree) return true;
+    const st = this.handsFreeBridge?.getState();
+    return Boolean(st && (st.active || st.starting || st.error));
+  }
+
   stopHandsFree(): void {
     if (this.handsFreeBridge) {
       this.handsFreeBridge.stop();
@@ -2590,6 +4037,13 @@ export class Viewport3D {
       void this.handsFreeBridgeLoading.then((bridge) => {
         bridge?.stop();
       });
+    } else {
+      if (this.iframeReady) {
+        this.postRaw({ type: 'cgs-handsfree-stop' });
+      }
+      if (store.get().handsFree) {
+        store.patch({ handsFree: false });
+      }
     }
   }
 
@@ -2642,6 +4096,25 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
     window.removeEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
     this.el.removeEventListener('keydown', this.onViewportKeyDownBound);
+    this.el.removeEventListener('pointerdown', this.onViewportPointerDownBound);
+    this.el.removeEventListener('wheel', this.onViewportWheelBound);
+    window.removeEventListener('pointerup', this.onViewportPointerUpBound);
+    window.removeEventListener('pointercancel', this.onViewportPointerUpBound);
+    if (this.pointerDragActive) {
+      this.pointerDragActive = false;
+      setElementCursor(this.el, resolve3DCursor({}));
+      lockGlobalCursor(null);
+    }
+    this.detachIframeInteractionBridge();
+    this.cancelCameraFlyTo();
+    this.interactiveDpr.dispose();
+    if (this.el.dataset.interactiveDpr !== undefined) {
+      delete this.el.dataset.interactiveDpr;
+    }
+    this.cameraHistory.clear();
+    this.clearHistoryEchoSuppression();
+    this.undoBtnEl = null;
+    this.redoBtnEl = null;
     this.pendingSubsetMask = null;
     this.pendingAdaptiveLod = null;
     this.pendingVelocityHighlight = null;
@@ -2671,6 +4144,10 @@ export class Viewport3D {
       entry.resolve(null);
     }
     this.pendingCaptures.clear();
+    for (const abort of [...this.pendingRequests]) {
+      abort();
+    }
+    this.pendingRequests.clear();
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
     this.roiListeners.clear();
@@ -2679,6 +4156,17 @@ export class Viewport3D {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.presetButtons.clear();
+    if (
+      this.onBrightnessDocPointerDown &&
+      typeof document !== 'undefined' &&
+      typeof document.removeEventListener === 'function'
+    ) {
+      document.removeEventListener('pointerdown', this.onBrightnessDocPointerDown);
+    }
+    this.onBrightnessDocPointerDown = null;
+    this.brightnessPopoverOpen = false;
+    this.brightnessBtnEl = null;
+    this.brightnessPopoverEl = null;
     this.presetPillEl?.remove();
     this.presetPillEl = null;
     this.destroyed = true;
@@ -2697,10 +4185,14 @@ export class Viewport3D {
     this.staleFrameEl = null;
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
+    this.loadingHairlineEl?.remove();
+    this.loadingHairlineEl = null;
     if (this.lodHudSettleTimer !== null) {
       window.clearTimeout(this.lodHudSettleTimer);
       this.lodHudSettleTimer = null;
     }
+    this.cloudyGridBadgeEl?.remove();
+    this.cloudyGridBadgeEl = null;
     this.lodHudEl?.remove();
     this.lodHudEl = null;
     this.lodHudLabelEl = null;
@@ -2718,7 +4210,7 @@ export class Viewport3D {
   }
 
   waitForReady(timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
-    if (signal?.aborted) return Promise.resolve(false);
+    if (this.disposed || this.destroyed || signal?.aborted) return Promise.resolve(false);
     if (this.iframeReady && this.reloadTimer === null) return Promise.resolve(true);
     return new Promise((resolve) => {
       let settled = false;

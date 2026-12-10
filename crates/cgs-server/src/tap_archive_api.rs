@@ -43,7 +43,7 @@ static TAP_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// so allowlisted TAP endpoints cannot redirect requests to arbitrary or internal hosts.
 pub(crate) fn build_tap_http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(format!("cosmic-gas-studio/{}", cgs_core::ENGINE_VERSION))
+        .user_agent(format!("halosight/{}", cgs_core::ENGINE_VERSION))
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(crate::security::global_ip_dns_resolver())
         .timeout(LIVE_TAP_TIMEOUT)
@@ -905,7 +905,7 @@ pub async fn archive_ingest_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "Provide either `pairs` or `table` to ingest into Cosmic Gas Studio"
+                "error": "Provide either `pairs` or `table` to ingest into HaloSight"
             })),
         )
             .into_response();

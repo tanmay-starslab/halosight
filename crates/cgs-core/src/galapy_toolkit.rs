@@ -1,11 +1,13 @@
-//! Dual-Engine GalaPy Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
-//! (Ronconi et al. 2024, A&A, 688, A118; Pantoni et al. 2019, ApJ, 880, 129;
+//! GalaPy-Inspired Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
+//! (Ronconi et al. 2024, A&A, 685, A161; Pantoni et al. 2019, ApJ, 880, 129;
 //!  Charlot & Fall 2000, ApJ, 539, 718).
 //!
-//! Provides a self-contained, physically authentic native Rust panchromatic SED
+//! Provides a self-contained native Rust analytical panchromatic SED preview
 //! engine paired with canonical `run_galapy.py` script export, BibTeX citations,
-//! and a safe, cached, bounded-timeout local Python (`galapy`) bridge probe via
-//! `crate::subprocess_probe`:
+//! and a safe, cached, bounded-timeout local Python (`galapy`) detection probe
+//! via `crate::subprocess_probe` (honoring `CGS_PYTHON` before `PATH`).
+//! Interactive runs execute the built-in Rust analytical preview; the local
+//! Python `galapy` package is probed for exported `run_galapy.py` readiness.
 //!
 //! - **Parametric Star Formation Histories (SFH)**:
 //!   In-situ (Lapi et al. 2017 / Pantoni et al. 2019), Delayed-Exponential, and
@@ -46,11 +48,11 @@ const MJY_CGS: f64 = 1.0e-26;
 /// AB magnitude zero-point in mJy (`3631 Jy = 3.631e6 mJy`).
 const AB_ZP_MJY: f64 = 3.631e6;
 /// Flat LCDM Hubble constant (Planck 2018, km/s/Mpc).
-const H0_KMS_MPC: f64 = 67.4;
+const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Flat LCDM matter density parameter.
-const OMEGA_M: f64 = 0.315;
+const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Flat LCDM dark energy density parameter.
-const OMEGA_L: f64 = 0.685;
+const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// CMB temperature at z = 0 in K.
 const T_CMB_0_K: f64 = 2.7255;
 
@@ -174,7 +176,7 @@ impl Default for GalapyToolkitRequest {
     }
 }
 
-/// Dual-Engine local Python bridge probe result (`GET /api/toolkits/galapy/status`).
+/// Local Python `galapy` detection probe result (`GET /api/toolkits/galapy/status`).
 /// Deliberately omits raw host filesystem paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GalapyBridgeStatus {
@@ -601,10 +603,18 @@ pub fn luminosity_distance_mpc(z: f64) -> f64 {
     ((1.0 + z_pos) * dc_mpc).max(10.0)
 }
 
-/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
-fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
-    let t = temp_k.max(2.7255);
-    let x = H_CGS * nu_hz / (K_B_CGS * t);
+/// Speed of light in cm/s.
+const C_CGS: f64 = 2.997_924_58e10;
+/// `2 * h / c^2` in CGS for Planck function prefactor.
+const PLANCK_2H_OVER_C2: f64 = 2.0 * H_CGS / (C_CGS * C_CGS);
+/// `h / k_B` in K * s.
+const H_OVER_KB: f64 = H_CGS / K_B_CGS;
+
+/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr` using precomputed
+/// `pre = (2 h / c^2) * nu^3` and `inv_kt = h / (k_B * max(T, 2.7255))`.
+#[inline]
+fn planck_b_nu_fast(nu_hz: f64, pre: f64, inv_kt: f64) -> f64 {
+    let x = nu_hz * inv_kt;
     if x > 700.0 || x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
@@ -612,8 +622,6 @@ fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     if denom <= 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    let c_cgs = 2.997_924_58e10;
-    let pre = 2.0 * H_CGS * nu_hz.powi(3) / (c_cgs * c_cgs);
     let val = pre / denom;
     if val.is_finite() {
         val
@@ -622,14 +630,21 @@ fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
     }
 }
 
+/// Normalized Planck function `B_nu(T)` in `erg / s / cm^2 / Hz / sr`.
+fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
+    let t = temp_k.max(2.7255);
+    let pre = PLANCK_2H_OVER_C2 * nu_hz * nu_hz * nu_hz;
+    planck_b_nu_fast(nu_hz, pre, H_OVER_KB / t)
+}
+
 /// Precomputed age- and metallicity-dependent SSP blackbody mixture parameters for one SFH bin.
 struct SspAgeCache {
     w_hot: f64,
-    t_hot: f64,
+    h_over_kt_hot: f64,
     w_mid: f64,
-    t_mid: f64,
+    h_over_kt_mid: f64,
     w_cool: f64,
-    t_cool: f64,
+    h_over_kt_cool: f64,
     break_drop: f64,
     is_young: bool,
 }
@@ -637,6 +652,7 @@ struct SspAgeCache {
 impl SspAgeCache {
     fn new(ssp_age_gyr: f64, dm: f64, z_met: f64, is_young: bool) -> Self {
         const SIGMA_SB: f64 = 5.670_374_419e-5; // erg s^-1 cm^-2 K^-4
+        const H_OVER_KB: f64 = H_CGS / K_B_CGS;
         let age = ssp_age_gyr.clamp(0.001, 13.8);
         let z_rel = (z_met / 0.02).clamp(0.005, 2.5);
         let z_shift = 1.0 + 0.08 * z_rel.ln();
@@ -654,37 +670,67 @@ impl SspAgeCache {
         let t_mid = (9_200.0 * (age / 0.05).powf(-0.14) / z_shift).clamp(4_600.0, 12_000.0);
 
         let f_cool = (1.0 - f_hot - f_mid).max(0.05);
-        let t_cool = (3_900.0 / z_shift.powf(0.5)).clamp(2_900.0, 4_500.0);
+        let t_cool = (3_900.0 / z_shift.sqrt()).clamp(2_900.0, 4_500.0);
 
         let scale = dm * l_bol_per_msun * PI / SIGMA_SB;
-        let w_hot = scale * f_hot / t_hot.powi(4);
-        let w_mid = scale * f_mid / t_mid.powi(4);
-        let w_cool = scale * f_cool / t_cool.powi(4);
+        let th2 = t_hot * t_hot;
+        let tm2 = t_mid * t_mid;
+        let tc2 = t_cool * t_cool;
+        let w_hot = scale * f_hot / (th2 * th2);
+        let w_mid = scale * f_mid / (tm2 * tm2);
+        let w_cool = scale * f_cool / (tc2 * tc2);
 
         let break_strength = (1.0 - 0.62 * (age / (age + 0.35)) * z_shift.clamp(0.7, 1.3))
             .clamp(0.22, 1.0);
 
         Self {
             w_hot,
-            t_hot,
+            h_over_kt_hot: H_OVER_KB / t_hot.max(2.7255),
             w_mid,
-            t_mid,
+            h_over_kt_mid: H_OVER_KB / t_mid.max(2.7255),
             w_cool,
-            t_cool,
+            h_over_kt_cool: H_OVER_KB / t_cool.max(2.7255),
             break_drop: 1.0 - break_strength,
             is_young,
         }
     }
 
+    /// Evaluate unscaled `sum_c w_c / (exp(h*nu / (k_B*T_c)) - 1)` (missing the wavelength-only
+    /// Planck prefactor `2 h nu^3 / c^2`, which is hoisted outside the SFH bin loop).
     #[inline]
-    fn eval_lnu(&self, nu_hz: f64, has_break: bool, break_smooth: f64, lyman_edge: f64) -> f64 {
-        let mut val = self.w_hot * planck_b_nu(nu_hz, self.t_hot)
-            + self.w_mid * planck_b_nu(nu_hz, self.t_mid)
-            + self.w_cool * planck_b_nu(nu_hz, self.t_cool);
+    fn eval_lnu_unscaled(
+        &self,
+        nu_hz: f64,
+        has_break: bool,
+        break_smooth: f64,
+        lyman_edge: f64,
+    ) -> f64 {
+        #[inline]
+        fn inv_expm1(x: f64) -> f64 {
+            if x > 700.0 || x <= 0.0 || !x.is_finite() {
+                return 0.0;
+            }
+            let d = x.exp_m1();
+            if d > 0.0 && d.is_finite() {
+                1.0 / d
+            } else {
+                0.0
+            }
+        }
+        let mut val = self.w_hot * inv_expm1(nu_hz * self.h_over_kt_hot)
+            + self.w_mid * inv_expm1(nu_hz * self.h_over_kt_mid)
+            + self.w_cool * inv_expm1(nu_hz * self.h_over_kt_cool);
         if has_break {
             val *= 1.0 - self.break_drop * break_smooth;
         }
         (val * lyman_edge).max(0.0)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn eval_lnu(&self, nu_hz: f64, has_break: bool, break_smooth: f64, lyman_edge: f64) -> f64 {
+        let pre = PLANCK_2H_OVER_C2 * nu_hz * nu_hz * nu_hz;
+        pre * self.eval_lnu_unscaled(nu_hz, has_break, break_smooth, lyman_edge)
     }
 }
 
@@ -716,37 +762,51 @@ fn charlot_fall_optical_depths(lambda_um: f64, req: &GalapyToolkitRequest) -> (f
     if lambda_um <= 0.0 || lambda_um > 100.0 {
         return (0.0, 0.0);
     }
-    let x = lambda_um / 0.55;
-    let tau_bc = req.tau_v_bc * x.powf(-req.slope_bc);
-    let mut tau_ism = req.tau_v_ism * x.powf(-req.slope_ism);
+    let ln_x = (lambda_um * (1.0 / 0.55)).ln();
+    let tau_bc = req.tau_v_bc * (-req.slope_bc * ln_x).exp();
+    let mut tau_ism = req.tau_v_ism * (-req.slope_ism * ln_x).exp();
 
     // Optional 2175 A Drude UV bump in diffuse ISM
     if req.uv_bump_amp > 0.0 && lambda_um > 0.12 && lambda_um < 0.45 {
-        let lam0 = 0.2175;
-        let gamma = 0.035;
+        const LAM0_SQ: f64 = 0.2175 * 0.2175;
+        const GAMMA_SQ: f64 = 0.035 * 0.035;
         let l2 = lambda_um * lambda_um;
-        let drude = (l2 * gamma * gamma) / ((l2 - lam0 * lam0).powi(2) + l2 * gamma * gamma);
+        let d = l2 - LAM0_SQ;
+        let l2g2 = l2 * GAMMA_SQ;
+        let drude = l2g2 / (d * d + l2g2);
         tau_ism += req.uv_bump_amp * req.tau_v_ism * 0.45 * drude;
     }
 
     (tau_bc.clamp(0.0, 200.0), tau_ism.clamp(0.0, 200.0))
 }
 
-/// Madau (1995) approximate IGM transmission shortward of rest-frame Ly-alpha (0.1216 um).
+/// Madau (1995, ApJ, 441, 18) IGM Lyman-series line blanketing and Lyman-continuum
+/// transmission shortward of rest-frame Ly-alpha (0.121567 um).
 fn igm_transmission(lambda_rest_um: f64, z: f64) -> f64 {
-    if z <= 0.05 || lambda_rest_um >= 0.1216 {
+    const LYMAN_SERIES: [(f64, f64); 4] = [
+        (0.121567, 0.0036),  // Ly-alpha (n=2 -> 1)
+        (0.102572, 0.0017),  // Ly-beta  (n=3 -> 1)
+        (0.097254, 0.0012),  // Ly-gamma (n=4 -> 1)
+        (0.094974, 0.00093), // Ly-delta (n=5 -> 1)
+    ];
+
+    if z <= 0.0 || !z.is_finite() || lambda_rest_um >= 0.121567 {
         return 1.0;
     }
     if lambda_rest_um < 0.0912 {
-        return (-2.0 * (1.0 + z).powf(2.0)).exp().clamp(0.0, 1.0);
+        let zp1 = 1.0 + z;
+        return (-2.0 * zp1 * zp1).exp().clamp(0.0, 1.0);
     }
-    // Ly-alpha forest mean optical depth tau_eff ~ 0.0036 * (1 + z_abs)^3.46
-    let z_abs = (lambda_rest_um / 0.1216) * (1.0 + z) - 1.0;
-    if z_abs <= 0.0 {
-        return 1.0;
+
+    let lambda_obs_um = lambda_rest_um * (1.0 + z);
+    let mut tau_eff = 0.0;
+    for (lam_line_um, coeff) in LYMAN_SERIES {
+        if lambda_rest_um < lam_line_um && lambda_obs_um > lam_line_um {
+            let zp1_abs = lambda_obs_um / lam_line_um;
+            tau_eff += coeff * zp1_abs.powf(3.46);
+        }
     }
-    let tau_lya = 0.0036 * (1.0 + z_abs).powf(3.46);
-    (-tau_lya).exp().clamp(0.0, 1.0)
+    (-tau_eff).exp().clamp(0.0, 1.0)
 }
 
 /// Unnormalized MIR PAH emission template as a sum of Drude profiles (Draine & Li 2007).
@@ -754,26 +814,51 @@ fn pah_drude_template(lambda_um: f64) -> f64 {
     if !(2.0..=35.0).contains(&lambda_um) {
         return 0.0;
     }
-    // (central wavelength um, fractional width gamma, relative weight)
+    // Precomputed (lam0^2, (frac_w * lam0)^2, weight)
     const BANDS: [(f64, f64, f64); 8] = [
-        (3.30, 0.030, 0.22),
-        (6.22, 0.032, 0.85),
-        (7.70, 0.065, 1.85),
-        (8.61, 0.040, 0.72),
-        (11.27, 0.034, 1.15),
-        (12.69, 0.042, 0.68),
-        (16.45, 0.030, 0.25),
-        (17.04, 0.055, 0.45),
+        (3.30 * 3.30, (0.030 * 3.30) * (0.030 * 3.30), 0.22),
+        (6.22 * 6.22, (0.032 * 6.22) * (0.032 * 6.22), 0.85),
+        (7.70 * 7.70, (0.065 * 7.70) * (0.065 * 7.70), 1.85),
+        (8.61 * 8.61, (0.040 * 8.61) * (0.040 * 8.61), 0.72),
+        (11.27 * 11.27, (0.034 * 11.27) * (0.034 * 11.27), 1.15),
+        (12.69 * 12.69, (0.042 * 12.69) * (0.042 * 12.69), 0.68),
+        (16.45 * 16.45, (0.030 * 16.45) * (0.030 * 16.45), 0.25),
+        (17.04 * 17.04, (0.055 * 17.04) * (0.055 * 17.04), 0.45),
     ];
+    let l2 = lambda_um * lambda_um;
     let mut sum = 0.0;
-    for (lam0, frac_w, weight) in BANDS {
-        let g = frac_w * lam0;
-        let l2 = lambda_um * lambda_um;
-        let l02 = lam0 * lam0;
-        let drude = (l2 * g * g) / ((l2 - l02).powi(2) + l2 * g * g);
-        sum += weight * drude;
+    for (l02, g2, weight) in BANDS {
+        let dl = l2 - l02;
+        let l2_g2 = l2 * g2;
+        sum += weight * (l2_g2 / (dl * dl + l2_g2));
     }
     sum
+}
+
+/// Cached immutable rest-frame panchromatic wavelength grid, frequencies, and Planck prefactors.
+struct CachedWaveGrid {
+    lam_rest: Vec<f64>,
+    nu_rest: Vec<f64>,
+    planck_pre: Vec<f64>,
+}
+
+fn cached_wavelength_grid() -> &'static CachedWaveGrid {
+    static WAVE_GRID: OnceLock<CachedWaveGrid> = OnceLock::new();
+    WAVE_GRID.get_or_init(|| {
+        let lam_rest = build_wavelength_grid();
+        let mut nu_rest = Vec::with_capacity(lam_rest.len());
+        let mut planck_pre = Vec::with_capacity(lam_rest.len());
+        for &l in &lam_rest {
+            let nu = C_UM_S / l;
+            nu_rest.push(nu);
+            planck_pre.push(PLANCK_2H_OVER_C2 * nu * nu * nu);
+        }
+        CachedWaveGrid {
+            lam_rest,
+            nu_rest,
+            planck_pre,
+        }
+    })
 }
 
 /// Build the panchromatic rest-frame wavelength grid (240 points from 0.0912 um to 1e6 um / 300 MHz).
@@ -884,6 +969,7 @@ const PHOTOMETRY_FILTERS: &[FilterDef] = &[
 
 /// Smooth flat-topped super-Gaussian filter transmission curve `T(lambda)` over
 /// `[f.lambda_min_um, f.lambda_max_um]`, vanishing outside the passband.
+#[cfg(test)]
 fn filter_transmission(lam: f64, f: &FilterDef) -> f64 {
     if lam <= f.lambda_min_um || lam >= f.lambda_max_um {
         return 0.0;
@@ -919,13 +1005,26 @@ fn eval_interp_at(ys: &[f64], idx: usize, t: f64, clamped_lo: bool, clamped_hi: 
 }
 
 /// Photon-counting response-weighted broadband flux density fused across 5 SED components:
-/// computes quadrature wavelengths, filter transmission, and `lam_obs` interpolation brackets once per filter.
+/// uses a monotonic upward cursor on `lam_obs`, precomputed `ln_lam_obs`, and hoisted filter geometry.
 fn integrate_bandpass_5(
     lam_obs: &[f64],
+    ln_lam_obs: &[f64],
     seds: [&[f64]; 5],
     f: &FilterDef,
 ) -> [f64; 5] {
     const N_QUAD: usize = 64;
+    let half_w = 0.5 * (f.lambda_max_um - f.lambda_min_um);
+    if half_w <= 0.0 {
+        return [
+            interp_grid(lam_obs, seds[0], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[1], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[2], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[3], f.lambda_eff_um).max(0.0),
+            interp_grid(lam_obs, seds[4], f.lambda_eff_um).max(0.0),
+        ];
+    }
+    let mid = 0.5 * (f.lambda_min_um + f.lambda_max_um);
+    let inv_scale = 1.0 / (0.78 * half_w);
     let ln_min = f.lambda_min_um.ln();
     let ln_max = f.lambda_max_um.ln();
     let d_ln = (ln_max - ln_min) / (N_QUAD as f64);
@@ -933,25 +1032,45 @@ fn integrate_bandpass_5(
 
     let mut nums = [0.0_f64; 5];
     let mut den = 0.0_f64;
+    let mut cursor = lam_obs
+        .partition_point(|&x| x < f.lambda_min_um)
+        .clamp(1, last.max(1));
+    let mut cached_idx = 0usize;
+    let mut cached_ln_x0 = 0.0_f64;
+    let mut cached_inv_dln_x = 0.0_f64;
+
     for i in 0..=N_QUAD {
         let w_trap = if i == 0 || i == N_QUAD { 0.5 } else { 1.0 };
-        let lam = (ln_min + (i as f64) * d_ln).exp();
-        let t_val = filter_transmission(lam, f);
+        let ln_lam = ln_min + (i as f64) * d_ln;
+        let lam = ln_lam.exp();
+        if lam <= f.lambda_min_um || lam >= f.lambda_max_um {
+            continue;
+        }
+        let u = (lam - mid) * inv_scale;
+        let u2 = u * u;
+        let t_val = (-0.5 * (u2 * u2)).exp();
         if t_val > 0.0 {
             let clamped_lo = lam <= lam_obs[0];
             let clamped_hi = lam >= lam_obs[last];
             let (idx, t) = if clamped_lo || clamped_hi {
                 (1, 0.0)
             } else {
-                let idx = lam_obs.partition_point(|&x| x < lam).clamp(1, last);
-                let x0 = lam_obs[idx - 1];
-                let x1 = lam_obs[idx];
-                let t = if (x1 - x0).abs() > 0.0 {
-                    ((lam.ln() - x0.ln()) / (x1.ln() - x0.ln())).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                (idx, t)
+                while cursor < last && lam_obs[cursor] < lam {
+                    cursor += 1;
+                }
+                if cursor != cached_idx {
+                    let x0 = lam_obs[cursor - 1];
+                    let x1 = lam_obs[cursor];
+                    cached_idx = cursor;
+                    cached_ln_x0 = ln_lam_obs[cursor - 1];
+                    cached_inv_dln_x = if (x1 - x0).abs() > 0.0 {
+                        1.0 / (ln_lam_obs[cursor] - cached_ln_x0)
+                    } else {
+                        0.0
+                    };
+                }
+                let t = ((ln_lam - cached_ln_x0) * cached_inv_dln_x).clamp(0.0, 1.0);
+                (cursor, t)
             };
             let weight = w_trap * t_val * d_ln;
             for k in 0..5 {
@@ -1050,7 +1169,7 @@ fn build_sfh_time_edges(age_gyr: f64, t_esc_gyr: f64) -> Vec<f64> {
     edges
 }
 
-/// Run the native Rust Dual-Engine GalaPy panchromatic SED model.
+/// Run the native Rust analytical GalaPy-inspired panchromatic SED preview model.
 pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitResult, String> {
     validate_galapy_request(req)?;
 
@@ -1147,13 +1266,13 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         0.0
     };
 
-    // 2. Build panchromatic rest-frame wavelength grid and synthesize unattenuated & attenuated stellar SED
-    let lam_rest = build_wavelength_grid();
+    // 2. Reuse cached rest-frame wavelength grid and synthesize unattenuated & attenuated stellar SED
+    let wave_grid = cached_wavelength_grid();
+    let lam_rest = &wave_grid.lam_rest;
+    let nu_rest = &wave_grid.nu_rest;
+    let planck_pre = &wave_grid.planck_pre;
     let n_lam = lam_rest.len();
-    let nu_rest: Vec<f64> = lam_rest.iter().map(|&l| C_UM_S / l).collect();
 
-    let mut lnu_young = vec![0.0; n_lam];
-    let mut lnu_old = vec![0.0; n_lam];
     let mut lnu_stellar_unatt = vec![0.0; n_lam];
     let mut lnu_stellar_att = vec![0.0; n_lam];
     let mut lnu_abs_bc_vec = vec![0.0; n_lam];
@@ -1171,25 +1290,28 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
             let mut lo = 0.0;
             if lam >= 0.0912 {
                 let nu_hz = nu_rest[k];
+                let pre = planck_pre[k];
                 let has_break = lam < 0.40;
                 let break_smooth = if has_break {
-                    1.0 / (1.0 + ((lam - 0.385) / 0.015).exp())
+                    1.0 / (1.0 + ((lam - 0.385) * (1.0 / 0.015)).exp())
                 } else {
                     0.0
                 };
                 let lyman_edge = if lam < 0.10 {
-                    ((lam - 0.0912) / 0.0088).clamp(0.0, 1.0)
+                    ((lam - 0.0912) * (1.0 / 0.0088)).clamp(0.0, 1.0)
                 } else {
                     1.0
                 };
                 for bin in &ssp_cache {
-                    let contrib = bin.eval_lnu(nu_hz, has_break, break_smooth, lyman_edge);
+                    let contrib = bin.eval_lnu_unscaled(nu_hz, has_break, break_smooth, lyman_edge);
                     if bin.is_young {
                         ly += contrib;
                     } else {
                         lo += contrib;
                     }
                 }
+                ly *= pre;
+                lo *= pre;
             }
             let (tau_bc, tau_ism) = charlot_fall_optical_depths(lam, req);
             let trans_bc = (-tau_bc).exp();
@@ -1205,8 +1327,6 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
                 1.0
             };
 
-            lnu_young[k] = ly;
-            lnu_old[k] = lo;
             lnu_stellar_unatt[k] = ly + lo;
             lnu_stellar_att[k] = (ly_att + lo_att) * igm;
             // Energy absorbed by dust (independent of foreground IGM absorption)
@@ -1215,16 +1335,16 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         }
     }
 
-    let l_bol_unatt_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_unatt);
-    let l_bol_att_lsun = integrate_over_nu(&nu_rest, &lnu_stellar_att);
-    let l_abs_bc_lsun = integrate_over_nu(&nu_rest, &lnu_abs_bc_vec);
-    let l_abs_ism_lsun = integrate_over_nu(&nu_rest, &lnu_abs_ism_vec);
+    let l_bol_unatt_lsun = integrate_over_nu(nu_rest, &lnu_stellar_unatt);
+    let l_bol_att_lsun = integrate_over_nu(nu_rest, &lnu_stellar_att);
+    let l_abs_bc_lsun = integrate_over_nu(nu_rest, &lnu_abs_bc_vec);
+    let l_abs_ism_lsun = integrate_over_nu(nu_rest, &lnu_abs_ism_vec);
     let l_abs_total_lsun = l_abs_bc_lsun + l_abs_ism_lsun;
 
     // Effective V-band (0.55 um) and FUV (0.153 um) dust attenuation in magnitudes
     let calc_a_mag = |lam_target: f64| -> f64 {
-        let u = interp_grid(&lam_rest, &lnu_stellar_unatt, lam_target);
-        let a = interp_grid(&lam_rest, &lnu_stellar_att, lam_target);
+        let u = interp_grid(lam_rest, &lnu_stellar_unatt, lam_target);
+        let a = interp_grid(lam_rest, &lnu_stellar_att, lam_target);
         if u > 0.0 && a > 0.0 {
             (2.5 * (u / a).log10()).max(0.0)
         } else {
@@ -1244,48 +1364,58 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         + t_cmb_z.powf(4.0 + req.beta_ism))
     .powf(1.0 / (4.0 + req.beta_ism));
 
-    let nu_ref = C_UM_S / 100.0; // 100 um reference frequency
-    let mut raw_mbb_bc = vec![0.0; n_lam];
-    let mut raw_mbb_ism = vec![0.0; n_lam];
-    let mut raw_pah = vec![0.0; n_lam];
+    let inv_nu_ref = 100.0 / C_UM_S; // 1 / (100 um reference frequency)
+    let inv_kt_bc = H_OVER_KB / t_bc_eff.max(2.7255);
+    let inv_kt_ism = H_OVER_KB / t_ism_eff.max(2.7255);
+    let mut lnu_dust_bc = vec![0.0; n_lam];
+    let mut lnu_dust_ism = vec![0.0; n_lam];
+    let mut lnu_pah = vec![0.0; n_lam];
 
     for (k, &lam) in lam_rest.iter().enumerate() {
-        let nu = nu_rest[k];
         if lam >= 1.5 {
-            let ratio = nu / nu_ref;
-            raw_mbb_bc[k] = ratio.powf(req.beta_bc) * planck_b_nu(nu, t_bc_eff);
-            raw_mbb_ism[k] = ratio.powf(req.beta_ism) * planck_b_nu(nu, t_ism_eff);
+            let nu = nu_rest[k];
+            let pre = planck_pre[k];
+            let ln_ratio = (nu * inv_nu_ref).ln();
+            lnu_dust_bc[k] = (req.beta_bc * ln_ratio).exp() * planck_b_nu_fast(nu, pre, inv_kt_bc);
+            lnu_dust_ism[k] =
+                (req.beta_ism * ln_ratio).exp() * planck_b_nu_fast(nu, pre, inv_kt_ism);
         }
-        raw_pah[k] = pah_drude_template(lam);
+        lnu_pah[k] = pah_drude_template(lam);
     }
 
-    let int_mbb_bc = integrate_over_nu(&nu_rest, &raw_mbb_bc);
-    let int_mbb_ism = integrate_over_nu(&nu_rest, &raw_mbb_ism);
-    let int_pah = integrate_over_nu(&nu_rest, &raw_pah);
+    let int_mbb_bc = integrate_over_nu(nu_rest, &lnu_dust_bc);
+    let int_mbb_ism = integrate_over_nu(nu_rest, &lnu_dust_ism);
+    let int_pah = integrate_over_nu(nu_rest, &lnu_pah);
 
     let l_dust_bc_target = l_abs_bc_lsun;
     let l_pah_target = l_abs_ism_lsun * req.f_pah;
     let l_dust_ism_target = l_abs_ism_lsun * (1.0 - req.f_pah);
 
-    let mut lnu_dust_bc = vec![0.0; n_lam];
-    let mut lnu_dust_ism = vec![0.0; n_lam];
-    let mut lnu_pah = vec![0.0; n_lam];
+    let scale_bc = if int_mbb_bc > 0.0 {
+        l_dust_bc_target / int_mbb_bc
+    } else {
+        0.0
+    };
+    let scale_ism = if int_mbb_ism > 0.0 {
+        l_dust_ism_target / int_mbb_ism
+    } else {
+        0.0
+    };
+    let scale_pah = if int_pah > 0.0 {
+        l_pah_target / int_pah
+    } else {
+        0.0
+    };
 
     for k in 0..n_lam {
-        if int_mbb_bc > 0.0 {
-            lnu_dust_bc[k] = raw_mbb_bc[k] * (l_dust_bc_target / int_mbb_bc);
-        }
-        if int_mbb_ism > 0.0 {
-            lnu_dust_ism[k] = raw_mbb_ism[k] * (l_dust_ism_target / int_mbb_ism);
-        }
-        if int_pah > 0.0 {
-            lnu_pah[k] = raw_pah[k] * (l_pah_target / int_pah);
-        }
+        lnu_dust_bc[k] *= scale_bc;
+        lnu_dust_ism[k] *= scale_ism;
+        lnu_pah[k] *= scale_pah;
     }
 
-    let l_dust_bc_lsun = integrate_over_nu(&nu_rest, &lnu_dust_bc);
-    let l_dust_ism_lsun = integrate_over_nu(&nu_rest, &lnu_dust_ism);
-    let l_pah_lsun = integrate_over_nu(&nu_rest, &lnu_pah);
+    let l_dust_bc_lsun = integrate_over_nu(nu_rest, &lnu_dust_bc);
+    let l_dust_ism_lsun = integrate_over_nu(nu_rest, &lnu_dust_ism);
+    let l_pah_lsun = integrate_over_nu(nu_rest, &lnu_pah);
     let l_ir_total_lsun = l_dust_bc_lsun + l_dust_ism_lsun + l_pah_lsun;
 
     let energy_balance_ratio = if l_abs_total_lsun > 0.0 {
@@ -1298,12 +1428,12 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     // Dust mass estimate from optically-thin 850 um luminosity:
     // M_dust = L_nu(850 um) / (4 * pi * kappa_850 * B_nu(850 um, T_ISM))
     let nu_850 = C_UM_S / 850.0;
-    let lnu_850_lsun_hz = interp_grid(&lam_rest, &lnu_dust_ism, 850.0)
-        + interp_grid(&lam_rest, &lnu_dust_bc, 850.0);
+    let lnu_850_lsun_hz = interp_grid(lam_rest, &lnu_dust_ism, 850.0)
+        + interp_grid(lam_rest, &lnu_dust_bc, 850.0);
     let lnu_850_cgs = lnu_850_lsun_hz * L_SUN_ERG_S;
     let b_850 = planck_b_nu(nu_850, t_ism_eff);
     let kappa_850_cgs = 0.77; // cm^2 / g (0.077 m^2 / kg)
-    let m_sun_g = 1.988_47e33;
+    let m_sun_g = crate::cosmology::MSUN_G;
     let dust_mass_msun = if b_850 > 0.0 {
         (lnu_850_cgs / (4.0 * PI * kappa_850_cgs * b_850) / m_sun_g).max(0.0)
     } else {
@@ -1321,18 +1451,23 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
 
     if req.include_radio && sfr_radio > 0.0 {
         let te_k = 1.0e4;
+        let inv_nu_1p4 = 1.0 / nu_1p4;
+        let inv_l_sun = 1.0 / L_SUN_ERG_S;
+        let l_ff_1p4_lsun = l_ff_1p4_cgs * inv_l_sun;
+        let l_sync_1p4_lsun = l_sync_1p4_cgs * inv_l_sun;
+        let neg_h_over_kte = -H_CGS / (K_B_CGS * te_k);
+        let inv_8e10 = 1.0 / 8.0e10;
         for (k, &nu) in nu_rest.iter().enumerate() {
             if nu < 5.0e12 {
-                let nu_ratio = nu / nu_1p4;
+                let nu_ratio = nu * inv_nu_1p4;
                 // Thermal free-free: nu^-0.1 * exp(-h nu / k_B T_e)
-                let cutoff_ff = (-H_CGS * nu / (K_B_CGS * te_k)).exp();
-                let l_ff_cgs = l_ff_1p4_cgs * nu_ratio.powf(-0.1) * cutoff_ff;
-                lnu_radio_ff[k] = (l_ff_cgs / L_SUN_ERG_S).max(0.0);
+                let cutoff_ff = (neg_h_over_kte * nu).exp();
+                lnu_radio_ff[k] = (l_ff_1p4_lsun * nu_ratio.powf(-0.1) * cutoff_ff).max(0.0);
 
                 // Non-thermal synchrotron: nu^(-alpha_sync) with high-frequency aging above 50 GHz
-                let aging = (-(nu / 8.0e10).powf(0.7)).exp();
-                let l_sync_cgs = l_sync_1p4_cgs * nu_ratio.powf(-req.alpha_sync) * aging;
-                lnu_radio_sync[k] = (l_sync_cgs / L_SUN_ERG_S).max(0.0);
+                let aging = (-(nu * inv_8e10).powf(0.7)).exp();
+                lnu_radio_sync[k] =
+                    (l_sync_1p4_lsun * nu_ratio.powf(-req.alpha_sync) * aging).max(0.0);
             }
         }
     }
@@ -1422,6 +1557,7 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
 
     // 6. Compute 25-band UV-to-radio broadband photometry in observed frame
     //    via fused photon-counting filter response integration over each passband.
+    let ln_lam_obs_vec: Vec<f64> = lam_obs_vec.iter().map(|&l| l.ln()).collect();
     let mut photometry = Vec::with_capacity(PHOTOMETRY_FILTERS.len());
     let sed_slices: [&[f64]; 5] = [
         &fnu_total_vec,
@@ -1431,7 +1567,8 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
         &fnu_radio_vec,
     ];
     for f in PHOTOMETRY_FILTERS {
-        let [f_tot, f_st, f_du, f_pa, f_ra] = integrate_bandpass_5(&lam_obs_vec, sed_slices, f);
+        let [f_tot, f_st, f_du, f_pa, f_ra] =
+            integrate_bandpass_5(&lam_obs_vec, &ln_lam_obs_vec, sed_slices, f);
 
         let dominant = if f_ra >= f_du && f_ra >= f_st && f_ra >= f_pa && f_ra > 0.0 {
             "Radio"
@@ -1510,7 +1647,7 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
 
     Ok(GalapyToolkitResult {
         preset_id: req.preset_id.clone(),
-        engine_used: "cgs-core native Rust GalaPy panchromatic SED engine".to_string(),
+        engine_used: "cgs-core native Rust analytical panchromatic SED preview".to_string(),
         request: req.clone(),
         summary,
         sfh_curve,
@@ -1574,7 +1711,7 @@ HALOSIGHT_PARAMS = {{
     "include_igm": {include_igm_py},
 }}
 
-# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 688, A118)
+# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 685, A161)
 gxy = GXY(
     age={age_yr:.4e},           # Galaxy age [yr]
     redshift={redshift:.4},
@@ -1647,13 +1784,13 @@ print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux =
 /// Canonical BibTeX entries for GalaPy & Charlot-Fall dust attenuation.
 pub fn galapy_bibtex() -> &'static str {
     r#"@article{Ronconi2024galapy,
-  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  author  = {{Ronconi}, T. and {Lapi}, A. and {Torsello}, M. and {Bressan}, A. and {Donevski}, D. and {Pantoni}, L. and {Behiri}, M. and {Boco}, L. and {Cimatti}, A. and {D'Amato}, Q. and {Danese}, L. and {Giulietti}, M. and {Perrotta}, F. and {Silva}, L. and {Talia}, M. and {Massardi}, M.},
   title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
   journal = {Astronomy \& Astrophysics},
   year    = {2024},
-  volume  = {688},
-  pages   = {A118},
-  doi     = {10.1051/0004-6361/202348241}
+  volume  = {685},
+  pages   = {A161},
+  doi     = {10.1051/0004-6361/202346978}
 }
 
 @article{Charlot2000dust,
@@ -1668,18 +1805,38 @@ pub fn galapy_bibtex() -> &'static str {
 }"#
 }
 
-/// Safely probe optional local Python `galapy` and `astropy` packages via `subprocess_probe`.
-/// Cached for 60 seconds and never leaks host filesystem paths.
-pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
-            }
+/// Interpreters the status probe tries, in order: `CGS_PYTHON` (when set and non-empty),
+/// then `python3` and `python` on `PATH` (deduplicated).
+fn galapy_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
+    let mut list = Vec::with_capacity(3);
+    if let Some(py) = cgs_python
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        list.push(py);
+    }
+    for fallback in ["python3", "python"] {
+        if !list.iter().any(|existing| existing == fallback) {
+            list.push(fallback.to_string());
         }
     }
+    list
+}
 
+fn sanitize_probe_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 48
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+    {
+        trimmed.to_string()
+    } else {
+        "installed".to_string()
+    }
+}
+
+fn probe_galapy_interpreters(interpreters: &[String]) -> GalapyBridgeStatus {
     let probe_script = concat!(
         "import json\n",
         "res = {'galapy': None, 'astropy': False}\n",
@@ -1699,7 +1856,7 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
     let mut galapy_ver: Option<String> = None;
     let mut astropy_ok = false;
 
-    for bin in ["python3", "python"] {
+    for bin in interpreters {
         let mut cmd = Command::new(bin);
         cmd.arg("-c").arg(probe_script);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
@@ -1714,7 +1871,7 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
                         galapy_ver = val
                             .get("galapy")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
+                            .map(sanitize_probe_version);
                         astropy_ok = val
                             .get("astropy")
                             .and_then(|v| v.as_bool())
@@ -1728,17 +1885,21 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
 
     let python_galapy_available = galapy_ver.is_some();
     let active_engine = if python_galapy_available {
-        "Dual-Engine (Native Rust + Local Python galapy)".to_string()
+        "Native Rust Analytical Preview (local Python galapy detected for exported scripts)"
+            .to_string()
     } else {
-        "Native Rust Built-in Engine (GalaPy physics)".to_string()
+        "Native Rust Analytical Preview (built-in GalaPy-inspired SED model)".to_string()
     };
     let probe_notes = if let Some(ref v) = galapy_ver {
-        format!("Local Python galapy ({v}) detected; native Rust engine ready for sub-ms interactive SED modeling.")
+        format!(
+            "Local Python galapy ({v}) detected for exported run_galapy.py scripts; interactive Run executes the built-in analytical Rust SED preview."
+        )
     } else {
-        "Native Rust GalaPy engine active; optional local Python galapy package not detected (install with pip install galapy-fit).".to_string()
+        "Interactive Run executes the built-in analytical Rust SED preview; optional local Python galapy not detected (install with pip install galapy-fit to run exported run_galapy.py)."
+            .to_string()
     };
 
-    let status = GalapyBridgeStatus {
+    GalapyBridgeStatus {
         toolkit: "galapy".to_string(),
         native_available: true,
         native_engine: "cgs-core::galapy_toolkit".to_string(),
@@ -1748,7 +1909,23 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
         active_engine,
         install_command: "pip install galapy-fit astropy".to_string(),
         probe_notes,
-    };
+    }
+}
+
+/// Safely probe optional local Python `galapy` and `astropy` packages via `subprocess_probe`.
+/// Honors `CGS_PYTHON` before `PATH`, caches for 60 seconds, and never leaks host filesystem paths.
+pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let interpreters = galapy_probe_interpreters(std::env::var("CGS_PYTHON").ok());
+    let status = probe_galapy_interpreters(&interpreters);
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), status.clone()));
@@ -1855,9 +2032,102 @@ mod tests {
         assert!(status.native_available);
         assert_eq!(status.toolkit, "galapy");
         let serialized = serde_json::to_string(&status).unwrap();
-        assert!(!serialized.contains("/home/"));
-        assert!(!serialized.contains("/Users/"));
-        assert!(!serialized.contains("/usr/bin/"));
+        assert!(
+            !serialized.contains("/home/")
+                && !serialized.contains("/Users/")
+                && !serialized.contains("/usr/bin/")
+        );
+        assert!(
+            !status.active_engine.to_ascii_lowercase().contains("dual-engine"),
+            "active_engine must not claim Dual-Engine: {}",
+            status.active_engine
+        );
+    }
+
+    #[test]
+    fn galapy_probe_interpreters_honors_cgs_python_first_and_deduplicates() {
+        let with_custom = galapy_probe_interpreters(Some("  /opt/custom/bin/python3  ".to_string()));
+        assert_eq!(
+            with_custom,
+            vec!["/opt/custom/bin/python3", "python3", "python"]
+        );
+
+        let with_py3 = galapy_probe_interpreters(Some("python3".to_string()));
+        assert_eq!(with_py3, vec!["python3", "python"]);
+
+        let with_blank = galapy_probe_interpreters(Some("   ".to_string()));
+        assert_eq!(with_blank, vec!["python3", "python"]);
+
+        let with_none = galapy_probe_interpreters(None);
+        assert_eq!(with_none, vec!["python3", "python"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_galapy_interpreters_executes_cgs_python_shim_and_stays_honest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galapy-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shim = tmp.join("fake_cgs_python.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho '{\"galapy\": \"1.2.3\", \"astropy\": true}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+
+        let interpreters = galapy_probe_interpreters(Some(shim.to_string_lossy().into_owned()));
+        let status = probe_galapy_interpreters(&interpreters);
+
+        assert!(status.native_available);
+        assert!(status.python_galapy_available);
+        assert_eq!(status.python_galapy_version.as_deref(), Some("1.2.3"));
+        assert!(status.python_astropy_available);
+        assert!(
+            !status.active_engine.to_ascii_lowercase().contains("dual-engine"),
+            "must not claim Dual-Engine when Run is native Rust preview: {}",
+            status.active_engine
+        );
+        assert!(
+            status.probe_notes.contains("run_galapy.py"),
+            "probe_notes should explain exported script vs interactive preview: {}",
+            status.probe_notes
+        );
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn igm_transmission_shows_madau1995_lyman_series_steps_at_z3() {
+        let z = 3.0;
+        let t_above_lya = igm_transmission(0.130, z);
+        let t_lya_only = igm_transmission(0.110, z); // between Ly-beta (0.1026) and Ly-alpha (0.1216)
+        let t_lya_lyb = igm_transmission(0.100, z); // between Ly-gamma (0.0973) and Ly-beta (0.1026)
+        let t_lya_lyb_lyg = igm_transmission(0.096, z); // between Ly-delta (0.0950) and Ly-gamma (0.0973)
+        let t_all_four = igm_transmission(0.093, z); // between Lyman limit (0.0912) and Ly-delta (0.0950)
+        let t_lyc = igm_transmission(0.085, z); // below Lyman limit (0.0912)
+
+        assert_eq!(t_above_lya, 1.0);
+        assert!(
+            t_above_lya > t_lya_only
+                && t_lya_only > t_lya_lyb
+                && t_lya_lyb > t_lya_lyb_lyg
+                && t_lya_lyb_lyg > t_all_four
+                && t_all_four > t_lyc,
+            "Expected strictly decreasing Madau (1995) transmission steps across Lyman series at z=3: above_lya={t_above_lya}, lya={t_lya_only}, lyb={t_lya_lyb}, lyg={t_lya_lyb_lyg}, lyd={t_all_four}, lyc={t_lyc}"
+        );
+        assert_eq!(igm_transmission(0.100, 0.0), 1.0);
     }
 
     #[test]
@@ -1945,8 +2215,10 @@ mod tests {
             .map(|p| p.fnu_radio_ff_mjy + p.fnu_radio_sync_mjy)
             .collect();
 
+        let ln_lam_obs: Vec<f64> = lam_obs.iter().map(|&l| l.ln()).collect();
         for f in PHOTOMETRY_FILTERS {
-            let fused = integrate_bandpass_5(&lam_obs, [&f_tot, &f_st, &f_du, &f_pa, &f_ra], f);
+            let fused =
+                integrate_bandpass_5(&lam_obs, &ln_lam_obs, [&f_tot, &f_st, &f_du, &f_pa, &f_ra], f);
             let ref_vals = [
                 integrate_bandpass_fnu(&lam_obs, &f_tot, f),
                 integrate_bandpass_fnu(&lam_obs, &f_st, f),
@@ -1994,6 +2266,115 @@ mod tests {
         for &z in &[f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -1.0, 0.0] {
             let dl = luminosity_distance_mpc(z);
             assert!(dl.is_finite() && (dl - 10.0).abs() < 1e-12, "z={z} -> dl={dl}");
+        }
+    }
+
+    #[test]
+    fn wave105e_batch54_galapy_hoisted_planck_pah_and_bandpass_golden_parity() {
+        // 1. Verify hoisted-prefactor SspAgeCache::eval_lnu_unscaled matches planck_b_nu <= 1e-12
+        const C_CGS: f64 = 2.997_924_58e10;
+        for &age in &[0.002, 0.04, 1.2, 7.5] {
+            let cache = SspAgeCache::new(age, 1.0e8, 0.014, age < 0.01);
+            for &lam in &[0.095, 0.22, 0.39, 0.55, 2.2, 12.0] {
+                let nu = C_UM_S / lam;
+                let has_break = lam < 0.40;
+                let smooth = if has_break {
+                    1.0 / (1.0 + ((lam - 0.385) / 0.015).exp())
+                } else {
+                    0.0
+                };
+                let edge = if lam < 0.10 {
+                    ((lam - 0.0912) / 0.0088).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let pre = 2.0 * H_CGS * nu.powi(3) / (C_CGS * C_CGS);
+                let fast = pre * cache.eval_lnu_unscaled(nu, has_break, smooth, edge);
+                let ref_v = 1.0e8 * ssp_lnu_per_msun(lam, age, 0.014);
+                let rel = (fast - ref_v).abs() / ref_v.abs().max(1e-30);
+                assert!(rel <= 1e-12, "SSP mismatch age={age} lam={lam}: rel={rel:.3e}");
+            }
+        }
+
+        // 2. Verify precomputed-constant pah_drude_template matches direct Drude formula <= 1e-12
+        const REF_BANDS: [(f64, f64, f64); 8] = [
+            (3.30, 0.030, 0.22),
+            (6.22, 0.032, 0.85),
+            (7.70, 0.065, 1.85),
+            (8.61, 0.040, 0.72),
+            (11.27, 0.034, 1.15),
+            (12.69, 0.042, 0.68),
+            (16.45, 0.030, 0.25),
+            (17.04, 0.055, 0.45),
+        ];
+        for &lam in &[3.3, 6.22, 7.7, 9.8, 11.27, 17.0, 28.0] {
+            let fast = pah_drude_template(lam);
+            let mut ref_sum = 0.0;
+            for (lam0, fw, w) in REF_BANDS {
+                let g = fw * lam0;
+                let l2 = lam * lam;
+                let l02 = lam0 * lam0;
+                ref_sum += w * (l2 * g * g) / ((l2 - l02).powi(2) + l2 * g * g);
+            }
+            let rel = (fast - ref_sum).abs() / ref_sum.abs().max(1e-30);
+            assert!(rel <= 1e-12, "PAH Drude mismatch lam={lam}: rel={rel:.3e}");
+        }
+
+        // 3. Verify in-place scaled dust + radio + precomputed ln_lam_obs preserves exact energy balance
+        let res = run_galapy_toolkit(&GalapyToolkitRequest::default()).expect("default galapy run");
+        assert!(
+            res.summary.energy_balance_rel_err <= 1e-12,
+            "energy balance rel err too large: {}",
+            res.summary.energy_balance_rel_err
+        );
+    }
+
+    #[test]
+    fn wave106a_galapy_toolkit_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        // 1. Cached wavelength grid & Planck prefactor parity
+        let grid = cached_wavelength_grid();
+        let fresh = build_wavelength_grid();
+        assert_eq!(grid.lam_rest.len(), fresh.len());
+        for (i, (&l_c, &l_f)) in grid.lam_rest.iter().zip(fresh.iter()).enumerate() {
+            assert!(rel(l_c, l_f) <= 1.0e-15);
+            let nu = C_UM_S / l_f;
+            assert!(rel(grid.nu_rest[i], nu) <= 1.0e-15);
+            let b_fast = planck_b_nu_fast(nu, grid.planck_pre[i], H_OVER_KB / 45.0);
+            let b_ref = planck_b_nu(nu, 45.0);
+            assert!(rel(b_fast, b_ref) <= 1.0e-12, "Planck mismatch at i={i}");
+        }
+        // 2. Charlot & Fall shared-ln optical depths & Drude PAH parity
+        let req = GalapyToolkitRequest::default();
+        for &lam in &[0.15, 0.2175, 0.35, 0.55, 2.2, 7.7, 11.27, 25.0] {
+            let (t_bc, t_ism) = charlot_fall_optical_depths(lam, &req);
+            let x = lam / 0.55;
+            let t_bc_ref = (req.tau_v_bc * x.powf(-req.slope_bc)).clamp(0.0, 200.0);
+            assert!(rel(t_bc, t_bc_ref) <= 1.0e-12, "tau_bc mismatch at lam={lam}");
+            assert!(t_ism.is_finite() && t_ism >= 0.0);
+        }
+        // 3. Full preset runs preserve energy balance & monotonic-cursor bandpass photometry
+        for preset in galapy_presets() {
+            let res = run_galapy_toolkit(&preset.request).expect("preset must succeed");
+            assert!(
+                res.summary.energy_balance_rel_err < 1.0e-12,
+                "energy balance violated in {}: {}",
+                preset.id,
+                res.summary.energy_balance_rel_err
+            );
+            let lam_obs: Vec<f64> = res.sed.iter().map(|p| p.lambda_obs_um).collect();
+            let f_tot: Vec<f64> = res.sed.iter().map(|p| p.fnu_total_mjy).collect();
+            for (band, f) in res.photometry.iter().zip(PHOTOMETRY_FILTERS.iter()) {
+                let ref_fnu = integrate_bandpass_fnu(&lam_obs, &f_tot, f);
+                assert!(
+                    rel(band.fnu_mjy, ref_fnu) <= 1.0e-12,
+                    "band {} mismatch in {}: {} vs {}",
+                    f.band,
+                    preset.id,
+                    band.fnu_mjy,
+                    ref_fnu
+                );
+            }
         }
     }
 }

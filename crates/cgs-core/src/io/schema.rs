@@ -9,6 +9,26 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Gas fields written only by SIMBA/MUFASA-style GIZMO runs (Grackle, dust, decoupled winds,
+/// H2-based star formation). Two or more of them identify SIMBA.
+const SIMBA_GAS_FIELDS: [&str; 5] = [
+    "GrackleHI",
+    "Dust_Masses",
+    "NWindLaunches",
+    "FractionH2",
+    "DelayTime",
+];
+
+/// Root attributes written by Athena++ HDF5 outputs (`src/outputs/athena_hdf5.cpp`),
+/// matching `ATHENA_ROOT_ATTRS` in `scripts/hdf5_mmap_bridge.py`. All five must be present.
+const ATHENA_ROOT_ATTRS: [&str; 5] = [
+    "RootGridX1",
+    "RootGridSize",
+    "MeshBlockSize",
+    "DatasetNames",
+    "VariableNames",
+];
+
 /// Canonical simulation family or dataset container kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SimCodeKind {
@@ -24,7 +44,10 @@ pub enum SimCodeKind {
     RamsesAmr,
     FitsCube,
     NumpyNpz,
+    CgsBinary,
     GenericHdf5,
+    /// Opened by `yt.load` in the bridge; the code is only known once yt reads it.
+    YtGeneric,
 }
 
 impl SimCodeKind {
@@ -43,7 +66,9 @@ impl SimCodeKind {
             Self::RamsesAmr => "RAMSES AMR",
             Self::FitsCube => "FITS Data Cube",
             Self::NumpyNpz => "NumPy Archive (NPZ/NPY)",
+            Self::CgsBinary => "CGS1 Binary",
             Self::GenericHdf5 => "Generic HDF5",
+            Self::YtGeneric => "Read via yt",
         }
     }
 
@@ -54,6 +79,20 @@ impl SimCodeKind {
         top_groups: &[&str],
         header_attrs: &[&str],
     ) -> Self {
+        Self::detect_from_hdf5_schema_with_provenance(gas_fields, top_groups, header_attrs, &[])
+    }
+
+    /// Infer simulation code from HDF5 schema plus optional provenance strings such as
+    /// `CutoutInfo.Selection["source"]` and `Header["SimulationName"]`.
+    ///
+    /// Slimmed FIRE-2 and SIMBA cutouts rename gas fields to the TNG `GFM_*` schema, so their
+    /// provenance is the only record of the originating code.
+    pub fn detect_from_hdf5_schema_with_provenance(
+        gas_fields: &[&str],
+        top_groups: &[&str],
+        header_attrs: &[&str],
+        provenance: &[&str],
+    ) -> Self {
         let has_field = |needle: &str| {
             gas_fields.iter().any(|f| {
                 let leaf = f.rsplit('/').next().unwrap_or(f);
@@ -62,33 +101,65 @@ impl SimCodeKind {
         };
         let has_group = |needle: &str| top_groups.iter().any(|g| g.eq_ignore_ascii_case(needle));
         let has_attr = |needle: &str| header_attrs.iter().any(|a| a.eq_ignore_ascii_case(needle));
+        let has_prov_token = |needle: &str| {
+            provenance
+                .iter()
+                .any(|p| p.to_ascii_lowercase().contains(needle))
+        };
+        let has_prov_word = |word: &str| {
+            provenance.iter().any(|p| {
+                p.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok.eq_ignore_ascii_case(word))
+            })
+        };
 
-        // SWIFT: explicit Units + Cosmology groups or pluralized field names
-        if (has_group("Units") && has_group("Cosmology"))
+        // SWIFT: explicit SWIFT provenance, pluralized SWIFT field names, or Units + Cosmology
+        // paired with SWIFT `SmoothingLengths` (classic EAGLE also has Units + Cosmology, so those
+        // two groups alone must not match SWIFT).
+        if has_prov_word("swift")
+            || (has_group("Units") && has_group("Cosmology") && has_field("SmoothingLengths"))
+            || (has_field("Densities") && has_field("SmoothingLengths"))
             || has_field("InternalEnergies")
             || has_field("MetalMassFractions")
             || has_field("SmoothedMetalMassFractions")
+            || has_field("ElementMassFractions")
+            || has_field("SmoothedElementMassFractions")
         {
             return Self::Swift;
         }
 
-        // SIMBA: Grackle ion fractions, dust masses, or AGS-Softening
-        if has_field("GrackleHI") || has_field("Dust_Masses") || has_field("AGS-Softening") {
+        // SIMBA / MUFASA: two or more SIMBA-specific gas fields, the same rule as the Python
+        // bridge (`SIMBA_GAS_FIELDS`), or run provenance (slimmed SIMBA cutouts use GFM_* names).
+        // AGS-Softening alone is generic GIZMO adaptive softening, not SIMBA.
+        if SIMBA_GAS_FIELDS.iter().filter(|f| has_field(f)).count() >= 2
+            || has_prov_token("simba")
+            || has_prov_token("mufasa")
+        {
             return Self::Simba;
         }
 
-        // EAGLE: SmoothedMetallicity or ElementAbundance subgroup
+        // EAGLE: SmoothedMetallicity or ElementAbundance subgroup (or provenance)
         if has_field("SmoothedMetallicity")
             || has_field("ElementAbundance")
+            || has_field("SmoothedElementAbundance")
             || gas_fields
                 .iter()
                 .any(|f| f.contains("ElementAbundance/"))
+            || has_prov_token("eagle")
         {
             return Self::Eagle;
         }
 
-        // AREPO / IllustrisTNG: GFM_* fields or SubfindHsml without SPH SmoothingLength
-        if has_field("GFM_Metallicity")
+        // FIRE-2 provenance (CutoutInfo.Selection["source"] / Header SimulationName / ReadMe),
+        // checked before GFM_* because slimmed FIRE-2 cutouts carry TNG field names.
+        if has_prov_word("fire") || has_attr("Compactify_Version") {
+            return Self::GizmoFire;
+        }
+
+        // AREPO / IllustrisTNG: GFM_* fields or TNG/Illustris provenance
+        if has_prov_token("tng")
+            || has_prov_token("illustris")
+            || has_field("GFM_Metallicity")
             || has_field("GFM_Metals")
             || has_field("GFM_CoolingRate")
             || has_field("GFM_AGNRadiation")
@@ -109,6 +180,16 @@ impl SimCodeKind {
             return Self::GizmoStarforge;
         }
 
+        // Explicit Gadget-4 layout: Parameters or Config top-level groups (after FIRE provenance /
+        // Compactify_Version, AREPO/TNG GFM_*, and STARFORGE, and before generic SmoothingLength
+        // + Metallicity / Git_commit heuristics).
+        if has_group("PartType0")
+            && (has_group("Parameters") || has_group("Config"))
+            && !has_group("hydro")
+        {
+            return Self::Gadget4;
+        }
+
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
         // Checked before generic `Git_commit` fallback since modern GIZMO/Gadget-4 also write Git_commit.
         if has_field("SmoothingLength")
@@ -120,17 +201,24 @@ impl SimCodeKind {
             return Self::GizmoFire;
         }
 
-        // AREPO fallback when Git_commit is present without SPH SmoothingLength
-        if has_attr("Git_commit") && !has_field("SmoothingLength") {
+        // AREPO / IllustrisTNG moving-mesh fallback: ElectronAbundance without SPH SmoothingLength,
+        // matching `scripts/hdf5_mmap_bridge.py`.
+        if has_group("PartType0")
+            && has_field("ElectronAbundance")
+            && !has_field("SmoothingLength")
+        {
             return Self::ArepoTng;
         }
 
-        // Athena++ uniform / MeshBlock grid HDF5
-        if has_group("MeshBlock")
-            || has_group("prim")
-            || (!has_group("PartType0") && (has_field("rho") || has_attr("MeshBlockSize")))
-        {
+        // Athena++ uniform / MeshBlock grid HDF5: require all five root attributes,
+        // matching `ATHENA_ROOT_ATTRS` in `scripts/hdf5_mmap_bridge.py`.
+        if ATHENA_ROOT_ATTRS.iter().all(|a| has_attr(a)) {
             return Self::AthenaGrid;
+        }
+
+        // RAMSES converted HDF5 dump (`hydro` group), matching `scripts/hdf5_mmap_bridge.py`.
+        if has_group("hydro") {
+            return Self::RamsesAmr;
         }
 
         // Enzo AMR grid hierarchy (Grid00000001, Grid00010000, ...)
@@ -138,10 +226,14 @@ impl SimCodeKind {
             return Self::EnzoGrid;
         }
 
-        // Gadget-4 / generic Gadget particle layout
+        // Gadget-4 / generic Gadget particle layout (including Parameters/Config/Git_commit/HubbleParam)
         if has_group("PartType0")
-            && has_field("Coordinates")
-            && (has_field("Density") || has_field("InternalEnergy"))
+            && (has_group("Parameters")
+                || has_group("Config")
+                || has_attr("Git_commit")
+                || has_attr("HubbleParam")
+                || (has_field("Coordinates")
+                    && (has_field("Density") || has_field("InternalEnergy"))))
         {
             return Self::Gadget4;
         }
@@ -386,8 +478,6 @@ impl FieldAliasTable {
             vec![
                 "PartType0/ElectronAbundance",
                 "ElectronAbundance",
-                "PartType0/ElectronNumberDensities",
-                "ElectronNumberDensities",
                 "ElectronFraction",
                 "ne",
                 "xe",
@@ -821,6 +911,168 @@ mod tests {
             SimCodeKind::detect_from_hdf5_schema(&[], &["Grid", "GridData", "Grid0001_meta"], &[]),
             SimCodeKind::GenericHdf5
         );
+
+        // Converted RAMSES HDF5 (`hydro` group)
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Density", "InternalEnergy", "Masses", "Metallicity"],
+                &["Header", "PartType0", "hydro"],
+                &["BoxSize", "Redshift"],
+            ),
+            SimCodeKind::RamsesAmr
+        );
+
+        // Explicit Gadget-4 with Parameters + Config + SmoothingLength + Metallicity + Git_commit + Flag_Sfr
+        // must classify as Gadget4 (NOT GizmoFire or ArepoTng).
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "Masses",
+                    "SmoothingLength",
+                    "Metallicity",
+                    "MagneticField",
+                    "Potential",
+                ],
+                &["Config", "Header", "Parameters", "PartType0", "PartType1"],
+                &["BoxSize", "Flag_Sfr", "Flag_Metals", "Git_commit", "HubbleParam"],
+            ),
+            SimCodeKind::Gadget4
+        );
+    }
+
+    #[test]
+    fn test_slim_cutout_provenance_detection() {
+        let slim_tng_fields = [
+            "Coordinates",
+            "Density",
+            "ElectronAbundance",
+            "GFM_Metallicity",
+            "GFM_Metals",
+            "InternalEnergy",
+            "Masses",
+            "NeutralHydrogenAbundance",
+            "Velocities",
+        ];
+        let groups = ["CutoutInfo", "Header", "PartType0"];
+        let attrs = ["BoxSize", "Git_commit", "HubbleParam", "Redshift"];
+
+        // Without provenance, TNG field names fall through to ArepoTng.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&slim_tng_fields, &groups, &attrs),
+            SimCodeKind::ArepoTng
+        );
+
+        // Slimmed FIRE-2 cutout carrying CutoutInfo.Selection["source"] or Header SimulationName.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["FIRE-2 m12i_res7100 snapshot 600"],
+            ),
+            SimCodeKind::GizmoFire
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["FIRE-2"],
+            ),
+            SimCodeKind::GizmoFire
+        );
+
+        // Slimmed SIMBA cutout carrying CutoutInfo.Selection["source"].
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["SIMBA m100n1024 snapshot 151 (z=0)"],
+            ),
+            SimCodeKind::Simba
+        );
+
+        // Whole-word FIRE match must not false-positive on "campfire".
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &slim_tng_fields,
+                &groups,
+                &attrs,
+                &["campfire test run"],
+            ),
+            SimCodeKind::ArepoTng
+        );
+    }
+
+    #[test]
+    fn test_athena_pp_detection_requires_all_root_attrs() {
+        let full_attrs = [
+            "RootGridX1",
+            "RootGridSize",
+            "MeshBlockSize",
+            "DatasetNames",
+            "VariableNames",
+        ];
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho", "press"], &[], &full_attrs),
+            SimCodeKind::AthenaGrid
+        );
+
+        // Missing any one required root attribute must not classify as Athena++.
+        for drop_idx in 0..full_attrs.len() {
+            let partial: Vec<&str> = full_attrs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| (i != drop_idx).then_some(a))
+                .collect();
+            assert_eq!(
+                SimCodeKind::detect_from_hdf5_schema(&["rho", "press"], &[], &partial),
+                SimCodeKind::GenericHdf5,
+                "dropping {} must not classify as Athena++",
+                full_attrs[drop_idx]
+            );
+        }
+
+        // Legacy broad heuristics (MeshBlock/prim groups, bare rho field, bare MeshBlockSize attr)
+        // must not false-positive as Athena++.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho"], &["MeshBlock", "prim"], &[]),
+            SimCodeKind::GenericHdf5
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho"], &[], &["MeshBlockSize"]),
+            SimCodeKind::GenericHdf5
+        );
+    }
+
+    /// Same cases as the Python bridge test (scripts/tests/test_hdf5_bridge_simba.py).
+    #[test]
+    fn test_simba_detection_matches_shared_table() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../scripts/tests/simba_detection_cases.json"
+        ))
+        .expect("valid shared SIMBA detection table");
+        let cases = table["cases"].as_array().expect("cases array");
+        assert!(cases.len() >= 6);
+        for case in cases {
+            let fields: Vec<&str> = case["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let got = SimCodeKind::detect_from_hdf5_schema(&fields, &["Header", "PartType0"], &[]);
+            assert_eq!(
+                got == SimCodeKind::Simba,
+                case["simba"].as_bool().unwrap(),
+                "{}: got {got:?}",
+                case["name"]
+            );
+        }
     }
 
     #[test]
@@ -896,5 +1148,43 @@ mod tests {
             assert!(!aliases.contains(&"PartType0/ElementAbundance/Hydrogen"));
             assert!(!aliases.contains(&"ElementAbundance/Hydrogen"));
         }
+    }
+
+    #[test]
+    fn test_swift_excludes_dimensional_electron_number_densities_from_abundance() {
+        let swift_fields = [
+            "PartType0/Coordinates",
+            "PartType0/Densities",
+            "PartType0/Temperatures",
+            "PartType0/SmoothingLengths",
+            "PartType0/ElectronNumberDensities",
+            "ElectronNumberDensities",
+        ];
+        for table in [FieldAliasTable::new(), FieldAliasTable::for_code(SimCodeKind::Swift)] {
+            let resolved = table.resolve_all(&swift_fields);
+            assert_eq!(resolved.electron_abundance, None);
+            let aliases = table.aliases_for(CanonicalField::ElectronAbundance);
+            assert!(!aliases.contains(&"PartType0/ElectronNumberDensities"));
+            assert!(!aliases.contains(&"ElectronNumberDensities"));
+        }
+
+        // SWIFT detection without Cosmology group using Densities + SmoothingLengths or Code provenance
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Densities", "Temperatures", "SmoothingLengths"],
+                &["Header", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Swift
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &["Coordinates", "Densities", "Temperatures"],
+                &["Header", "Code", "PartType0"],
+                &[],
+                &["SWIFT"],
+            ),
+            SimCodeKind::Swift
+        );
     }
 }

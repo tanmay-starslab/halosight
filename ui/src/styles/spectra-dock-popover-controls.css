@@ -1,0 +1,62 @@
+/* Spectra & Dock Popover Controls (extracted from studio.css in Wave 109F, lazy-loaded by SpectraPane.ts) */
+
+@keyframes dock-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.popover-sub {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field-group-label {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-secondary);
+}
+
+.field-chip {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition:
+    background-color 160ms var(--ease-flow),
+    border-color 160ms var(--ease-flow),
+    color 150ms ease,
+    box-shadow 180ms var(--ease-flow),
+    opacity 150ms ease;
+}
+
+.field-chip:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.field-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}

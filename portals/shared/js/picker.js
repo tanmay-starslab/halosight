@@ -41,23 +41,32 @@ async function sha1hex(s) {
 export const idString = (p0, p1) => `${tenths(p0).join(",")};${tenths(p1).join(",")}`;
 export async function customId(p0, p1) { return "cust_" + (await sha1hex(idString(p0, p1))).slice(0, 10); }
 /* same checks and messages as tngsight.geometry.canonicalize_endpoints, on the quantised values */
-export function validate(p0, p1, Lhat = [0, 0, 1]) {
+export function validate(p0, p1, Lhat = [0, 0, 1], opts = R_MAX, lmax = L_MAX) {
+  let rMax = R_MAX, lMin = L_MIN, lMax = L_MAX;
+  if (opts && typeof opts === "object") {
+    rMax = opts.rMax ?? R_MAX;
+    lMin = opts.lMin ?? L_MIN;
+    lMax = opts.lMax ?? L_MAX;
+  } else {
+    if (Number.isFinite(opts)) rMax = opts;
+    if (Number.isFinite(lmax)) lMax = lmax;
+  }
   const errors = [];
   for (const [name, p] of [["p0_kpc", p0], ["p1_kpc", p1]])
     if (!Array.isArray(p) || p.length !== 3 || !p.every(x => typeof x === "number" && Number.isFinite(x))) errors.push(`${name} must be 3 finite numbers`);
   if (errors.length) return {ok: false, errors, metrics: null};
   const q0 = canonical(p0), q1 = canonical(p1);
   for (const [name, q] of [["p0_kpc", q0], ["p1_kpc", q1]]) { const r = Math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
-    if (r > R_MAX) errors.push(`${name}: |p| = ${r.toFixed(1)} kpc exceeds ${R_MAX} kpc`); }
+    if (r > rMax) errors.push(`${name}: |p| = ${r.toFixed(1)} kpc exceeds ${rMax} kpc`); }
   const L = Math.sqrt((q1[0] - q0[0]) ** 2 + (q1[1] - q0[1]) ** 2 + (q1[2] - q0[2]) ** 2);
-  if (!(L >= L_MIN && L <= L_MAX)) errors.push(`length ${L.toFixed(1)} kpc outside [${L_MIN}, ${L_MAX}] kpc`);
+  if (!(L >= lMin && L <= lMax)) errors.push(`length ${L.toFixed(1)} kpc outside [${lMin}, ${lMax}] kpc`);
   return {ok: !errors.length, errors, metrics: L > 0 ? lineMetrics(q0, q1, Lhat) : null, p0: q0, p1: q1};
 }
 
 /* ---------------- UI ---------------- */
 export function attachPicker(viewer, root, app) {
   const doc = root.ownerDocument || document, cfg = app.config || {}, frame = (viewer && viewer.frame) || cfg.frame || {};
-  const Lhat = frame.Lhat || [0, 0, 1], RM = cfg.custom?.r_max_kpc ?? R_MAX;
+  const Lhat = frame.Lhat || [0, 0, 1], RM = cfg.custom?.r_max_kpc ?? R_MAX, LMIN = cfg.custom?.l_min_kpc ?? L_MIN, LMAX = cfg.custom?.l_max_kpc ?? L_MAX;
   const h = (tag, attrs = {}, ...kids) => { const el = doc.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) if (k === "text") el.textContent = v; else el.setAttribute(k, v);
     for (const c of kids) el.appendChild(typeof c === "string" ? doc.createTextNode(c) : c); return el; };
@@ -68,7 +77,8 @@ export function attachPicker(viewer, root, app) {
   const bUse = h("button", {type: "button", class: "btn", id: "pk-use", text: "Use selected sightline", "data-tip": "Copy the current sightline's endpoints into the form"});
   const bClear = h("button", {type: "button", class: "btn", id: "pk-clear", text: "Clear", "data-tip": "Clear both endpoints"});
   const SUB_TIP = "Cast this ray on the sightline server and compute its spectra";
-  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: "Generate this ray", "data-tip": SUB_TIP});
+  const SUB_LABEL = "Generate this ray";
+  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: SUB_LABEL, "data-tip": SUB_TIP});
   const read = h("div", {class: "readouts pk-read", id: "pk-read"});
   const live = h("p", {class: "msg", id: "pk-live", "aria-live": "polite"});
   const msg = h("p", {class: "msg", id: "pk-msg", "aria-live": "polite"});
@@ -93,7 +103,7 @@ export function attachPicker(viewer, root, app) {
   let refreshSeq = 0;
   async function refresh(announce) {
     const seq = ++refreshSeq;
-    const v = P.p0 && P.p1 ? validate(P.p0, P.p1, Lhat) : null, m = v && v.metrics, rows = [];
+    const v = P.p0 && P.p1 ? validate(P.p0, P.p1, Lhat, {rMax: RM, lMin: LMIN, lMax: LMAX}) : null, m = v && v.metrics, rows = [];
     if (m) { rows.push(["L", `${m.length.toFixed(1)} kpc`], ["b", `${m.b.toFixed(1)} kpc`]);
       if (Math.abs(m.b_segment - m.b) > 0.05) rows.push(["b (segment)", `${m.b_segment.toFixed(1)} kpc`]);
       rows.push(["θ to disk normal", `${m.angle_deg.toFixed(1)}°`]); }
@@ -160,13 +170,24 @@ export function attachPicker(viewer, root, app) {
   function hitHandle(ev) { const p = px(ev), rad = ev.pointerType === "touch" ? 24 : 12; let best = null, bd = rad;
     for (const w of ["p0", "p1"]) { if (!P[w]) continue; const s = screenOf(P[w]); if (!s) continue; const d = Math.hypot(s.x - p.x, s.y - p.y); if (d <= bd) { bd = d; best = w; } }
     return best; }
+  function ensurePickerCursorStyle() {
+    if (typeof document === "undefined" || !document.head || document.getElementById("cgs-picker-cursor-styles")) return;
+    const st = document.createElement("style");
+    st.id = "cgs-picker-cursor-styles";
+    st.textContent = '[data-cursor="crosshair"]{cursor:crosshair}';
+    document.head.appendChild(st);
+  }
   function enter() { if (!T || mode) return; mode = true; viewer.picking = true;
+    ensurePickerCursorStyle();
     const n = new T.Vector3(); viewer.camera.getWorldDirection(n); plane = n.toArray();
     G.disc.quaternion.setFromUnitVectors(new T.Vector3(0, 0, 1), n); G.disc.visible = true;
-    bMode.setAttribute("aria-pressed", "true"); bMode.textContent = "Picking… (Esc to stop)"; viewer.canvas.style.cursor = "crosshair";
+    bMode.setAttribute("aria-pressed", "true"); bMode.textContent = "Picking… (Esc to stop)";
+    viewer.canvas.style.cursor = ""; viewer.canvas.dataset.cursor = "crosshair"; viewer.hooks.onCursorChange?.("crosshair");
     live.textContent = P.p0 && P.p1 ? "Pick mode: drag a handle to move an endpoint." : "Pick mode: click the start point."; draw(); }
   function exit() { if (!mode) return; mode = false; viewer.picking = false; drag = null; if (G.disc) G.disc.visible = false; viewer.controls.enabled = true;
-    bMode.setAttribute("aria-pressed", "false"); bMode.textContent = "Pick ray"; viewer.canvas.style.cursor = ""; live.textContent = "Pick mode off."; draw(); }
+    bMode.setAttribute("aria-pressed", "false"); bMode.textContent = "Pick ray";
+    viewer.canvas.style.cursor = ""; delete viewer.canvas.dataset.cursor; viewer.hooks.onCursorChange?.(null);
+    live.textContent = "Pick mode off."; draw(); }
   let down = null;
   const onDown = ev => { if (!mode || ev.button > 0) return; const w = hitHandle(ev);
     if (w && P.p0 && P.p1) { drag = {w, id: ev.pointerId}; viewer.controls.enabled = false; ev.stopPropagation(); ev.preventDefault();
@@ -197,20 +218,28 @@ export function attachPicker(viewer, root, app) {
     el.addEventListener("input", () => { if (msg.dataset.kind === "use") setMsg("", ""); readInputs(); refresh(false); }); el.addEventListener("change", () => refresh(true)); }
   form.addEventListener("submit", async ev => { ev.preventDefault(); readInputs(); const v = await refresh(false);
     if (!v || !v.ok || bSub.disabled) return;
-    bSub.disabled = true; setMsg("Submitting…", "", "job");
+    bSub.disabled = true; bSub.textContent = SUB_LABEL; setMsg("Submitting…", "", "job");
     const r = await app.submitCustom({p0_kpc: v.p0, p1_kpc: v.p1});
     if (r.status === "ready") setMsg(`Loaded ${r.id} (already computed); its spectra are in the Spectra tab.`, "good", "job");
+    else if (r.status === "queued" && r.casting) { myJob = r.id; startCasting(r.id, r.hosted); }
     else if (r.status === "queued") { myJob = r.id; setMsg(`Queued ${r.id}${r.position ? " at position " + r.position : ""}; progress is shown under New sightline and the spectra open when ready.`, "", "job"); }
     else setMsg(r.message || "submission failed", "bad", "job");
     refresh(false); });
-  const onDone = ev => { const d = ev.detail || {}; if (!myJob || d.id !== myJob) { refresh(false); return; } myJob = null;
-    setMsg(`Generated ${d.id}.`, "good", "job"); app.select(d.id, {source: "job"}); app.showTab("spectra"); refresh(false); };
-  const onErr = ev => { const d = ev.detail || {}; if (myJob && d.id === myJob) { myJob = null; setMsg("Generation failed: " + (d.message || "unknown error"), "bad", "job"); } refresh(false); };
+  /* In-app cast: no job server, so show elapsed seconds (a cold hosted cast fetches the gas cells first) instead of a made-up percentage. */
+  let tick = null;
+  const stopCasting = () => { clearInterval(tick); tick = null; };
+  function startCasting(id, hosted) { stopCasting(); const t0 = Date.now(), pre = hosted ? "Fetching gas cells and casting" : "Casting";
+    const say = () => setMsg(`${pre} ${id}, ${Math.floor((Date.now() - t0) / 1000)} s`, "", "job"); say(); tick = setInterval(say, 1000); }
+  const onDone = ev => { const d = ev.detail || {}; if (!myJob || d.id !== myJob) { refresh(false); return; } myJob = null; stopCasting();
+    setMsg(`Generated ${d.id}${d.message ? ", " + d.message : ""}.`, "good", "job"); app.select(d.id, {source: "job"}); app.showTab("spectra"); refresh(false); };
+  const onErr = ev => { const d = ev.detail || {}; if (myJob && d.id === myJob) { myJob = null; stopCasting();
+    if (d.cells === "procedural") { setMsg(`${d.id}: ${d.message}`, "", "job"); if (d.retry) bSub.textContent = "Retry this ray"; } /* shown, but not simulation data: not a failure */
+    else { setMsg("Generation failed: " + (d.message || "unknown error"), "bad", "job"); bSub.textContent = "Retry this ray"; } } refresh(false); };
   const onAny = () => refresh(false);
   addEventListener("tng:done", onDone); addEventListener("tng:error", onErr); addEventListener("tng:catalog", onAny); addEventListener("tng:backend", onAny);
   refresh(false);
   return {enter, exit, setEndpoints: (a, b) => setEndpoints(a, b), getEndpoints: () => ({p0: P.p0 && [...P.p0], p1: P.p1 && [...P.p1], id: lastId}),
-    destroy() { exit(); removeEventListener("keydown", onKey); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
+    destroy() { exit(); stopCasting(); removeEventListener("keydown", onKey); removeEventListener("tng:done", onDone); removeEventListener("tng:error", onErr); removeEventListener("tng:catalog", onAny);
       removeEventListener("tng:backend", onAny); if (T) { viewer.el.removeEventListener("pointerdown", onDown, true); removeEventListener("pointermove", onMove);
         removeEventListener("pointerup", onUp, true);
         for (const o of [G.disc, G.ring, G.h0, G.h1, G.line, G.cone]) {

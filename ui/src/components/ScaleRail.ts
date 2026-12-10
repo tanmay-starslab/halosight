@@ -1,20 +1,27 @@
 import '../styles/home-calm-graphite.css';
+import { isTauriRuntime, toServerAssetUrl } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   SCALE_ORDER,
   SCALES,
   ensureFullCatalogLoaded,
+  isFullCatalogLoaded,
+  scaleObjectLabel,
   subscribeCatalogLoaded,
 } from '../data/catalog';
 import {
   FAVORITES_DATA_SUITE,
   SAVED_SUITE_FILTER,
   collectSuiteKeys,
-  filterCatalogObjects,
   formatObjectOptionLabel,
   getMassBandOptions,
   isFavoritesFilter,
+  objectLogMass,
+  pickerControlRules,
+  resolvePickerView,
+  scaleHasMass,
   shortSuiteLabel,
+  type ControlRule,
   type MassBandId,
 } from '../lib/objectFilter';
 import {
@@ -31,6 +38,7 @@ import {
   hasUnresolvedShortcutIds,
   shortcutsStore,
 } from '../state/shortcutsStore';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
@@ -38,13 +46,13 @@ import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { tactileSound } from '../utils/tactileSound';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
+import { replaceChildrenKeepingFocus } from '../lib/replaceChildrenKeepingFocus';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 
 const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 16);
 const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 16);
 const renderRailFavoritesSvg = () => renderShellGlassIcon('rail-favorites', 16);
-const RAIL_LABS_SVG = renderShellGlassIcon('rail-labs', 16, 'rail-shortcut-icon');
 const CHECK_MARK_SVG =
   '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 6.2 5 8.7 9.5 3.5"/></svg>';
 const renderHexLocalSvg = () => renderShellGlassIcon('object-local-hdf5', 16, 'obj-local-icon');
@@ -76,7 +84,6 @@ function mapLabShortcutGlassIcon(icon: string): ShellGlassIconName {
 const ACTIVITY_EXPLORE_SVG = renderShellGlassIcon('rail-explore', 24);
 const ACTIVITY_RENDER3D_SVG = renderShellGlassIcon('rail-render3d', 24);
 const ACTIVITY_LAYERS_SVG = renderShellGlassIcon('rail-layers', 24);
-const ACTIVITY_LABS_SVG = renderShellGlassIcon('rail-labs', 24);
 const ACTIVITY_FAVORITES_SVG = renderShellGlassIcon('rail-favorites', 24);
 const ACTIVITY_SHORTCUTS_SVG = renderShellGlassIcon('rail-shortcuts', 24);
 const ACTIVITY_SEARCH_SVG = renderShellGlassIcon('search-palette', 22);
@@ -90,7 +97,6 @@ export type ActivityRailSection =
   | 'explore'
   | 'render3d'
   | 'layers'
-  | 'labs'
   | 'favorites'
   | 'shortcuts';
 
@@ -164,6 +170,18 @@ function writeSavedFavorites(favs: Set<string>): void {
   }
 }
 
+/**
+ * Reflect a picker rule on a control: grey it out with the reason as the tooltip title
+ * (the body is hidden unless tooltip details are on), or restore its normal title and tip.
+ */
+function applyControlRule(el: HTMLElement, rule: ControlRule, title: string, tip: string): void {
+  el.classList.toggle('is-disabled', !rule.enabled);
+  if (rule.enabled) el.removeAttribute('aria-disabled');
+  else el.setAttribute('aria-disabled', 'true');
+  el.dataset.tipTitle = rule.enabled ? title : rule.reason;
+  el.dataset.tip = rule.enabled ? tip : '';
+}
+
 export class ScaleRail {
   readonly el: HTMLElement;
   private readonly opts: ScaleRailOptions;
@@ -191,12 +209,13 @@ export class ScaleRail {
   private themeToggleBtn!: HTMLButtonElement;
   private soundToggleBtn!: HTMLButtonElement;
 
-  private activeActivity: ActivityRailSection = 'explore';
+  private activeActivity: ActivityRailSection | null = 'explore';
   private favorites: Set<string>;
   private favoritesVersion = 0;
   private massBand: MassBandId = 'ALL';
   private browseExpanded = false;
   private customizeOpen = false;
+  private customizerCssLoaded = false;
   private shortcutFilterQuery = '';
   private filteredObjects: CosmicObject[] = [];
   private lastListKey = '';
@@ -205,7 +224,13 @@ export class ScaleRail {
   private lastSuitesKey = '';
   private lastMassScale: ScaleId | null = null;
   private lastScale: ScaleId | null = null;
+  private lastSavedMode: boolean | null = null;
+  private lastSavedCount: number | null = null;
+  private lastActiveCardKey = '';
+  private lastObjectSelectKey = '';
+  private lastBrowseListKey = '';
   private pendingFocusObjectId: string | null = null;
+  private searchDebounceTimer: number | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubShortcuts: (() => void) | null = null;
   private unsubSound: (() => void) | null = null;
@@ -256,6 +281,10 @@ export class ScaleRail {
     this.unsubWorkspace = workspaceRouter.subscribe((ws) =>
       this.syncActivityHighlight(ws, store.get()),
     );
+    const idle = window.requestIdleCallback ?? ((fn: () => void) => window.setTimeout(fn, 300));
+    idle(() => {
+      if (!this.destroyed) void ensureFullCatalogLoaded().catch(() => undefined);
+    });
     this.unsubCatalog = subscribeCatalogLoaded(() => {
       this.lastListKey = '';
       this.lastSuitesKey = '';
@@ -321,25 +350,11 @@ export class ScaleRail {
           <button
             type="button"
             class="rail-activity-btn"
-            data-activity="labs"
-            aria-label="Labs and 30 Toolkits"
-            aria-pressed="false"
-            data-tip-title="Labs and 30 Toolkits"
-            data-tip="Open the Labs Hub and 30 astrophysics analysis toolkits."
-            data-tip-shortcut="⌘⇧L"
-            data-tip-placement="right"
-          >
-            ${ACTIVITY_LABS_SVG}
-          </button>
-          <button
-            type="button"
-            class="rail-activity-btn"
             data-activity="favorites"
             aria-label="Starred Favorites"
             aria-pressed="false"
             data-tip-title="Starred Favorites"
             data-tip="Filter the catalog to your bookmarked objects."
-            data-tip-shortcut="F"
             data-tip-placement="right"
           >
             ${ACTIVITY_FAVORITES_SVG}
@@ -412,6 +427,7 @@ export class ScaleRail {
             data-rail-util="open-docs"
             aria-label="Documentation Portal"
             data-tooltip="Open Searchable Documentation (/docs)"
+            data-tip-placement="right"
           >
             ${ACTIVITY_DOCS_SVG}
           </button>
@@ -480,7 +496,6 @@ export class ScaleRail {
                 aria-pressed="false"
                 data-tip-title="Bookmarked Saved Objects"
                 data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
-                data-tip-shortcut="F"
                 data-tip-placement="right"
               >${renderRailFavoritesSvg()}<span>Saved (0)</span></button>
             </div>
@@ -520,7 +535,7 @@ export class ScaleRail {
             </div>
 
             <div class="rail-objects-header">
-              <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
+              <span class="rail-object-count" data-slot="object-count"></span>
               <div class="rail-header-actions">
                 <button
                   type="button"
@@ -664,7 +679,11 @@ export class ScaleRail {
       if (this.opts.onOpenDocs) {
         this.opts.onOpenDocs();
       } else {
-        window.open('/docs', '_blank', 'noopener,noreferrer');
+        window.open(
+          toServerAssetUrl(isTauriRuntime() ? '/docs/?desktop=1' : '/docs/'),
+          '_blank',
+          'noopener,noreferrer',
+        );
       }
     });
 
@@ -693,7 +712,12 @@ export class ScaleRail {
 
     this.searchInput.addEventListener('input', () => {
       hydrateCatalog();
-      store.patch({ searchQuery: this.searchInput.value });
+      this.clearSearchDebounce();
+      const nextQuery = this.searchInput.value;
+      this.searchDebounceTimer = window.setTimeout(() => {
+        this.searchDebounceTimer = null;
+        store.patch({ searchQuery: nextQuery });
+      }, 80);
     });
 
     // Two-stage Esc: 1st Esc clears active search text (keeping focus); 2nd Esc blurs input
@@ -702,6 +726,7 @@ export class ScaleRail {
         e.preventDefault();
         e.stopPropagation();
         if (this.searchInput.value.length > 0) {
+          this.clearSearchDebounce();
           this.searchInput.value = '';
           store.patch({ searchQuery: '' });
           uisfx.play('click');
@@ -717,19 +742,29 @@ export class ScaleRail {
     });
 
     this.suiteSelect.addEventListener('change', () => {
+      if (this.suiteSelect.getAttribute('aria-disabled') === 'true') {
+        this.suiteSelect.value = 'ALL';
+        return;
+      }
       uisfx.play('select');
       store.patch({ suiteFilter: this.suiteSelect.value });
     });
 
     this.massSelect.addEventListener('change', () => {
+      if (this.massSelect.getAttribute('aria-disabled') === 'true') {
+        this.massSelect.value = 'ALL';
+        return;
+      }
       uisfx.play('select');
       this.massBand = this.massSelect.value as MassBandId;
       this.sync(store.get());
     });
 
     this.savedToggleBtn.addEventListener('click', () => {
+      if (this.savedToggleBtn.getAttribute('aria-disabled') === 'true') return;
       const current = store.get();
       const nextFilter = isFavoritesFilter(current.suiteFilter) ? 'ALL' : SAVED_SUITE_FILTER;
+      this.massBand = 'ALL';
       uisfx.play('select');
       store.patch({ suiteFilter: nextFilter });
     });
@@ -744,8 +779,11 @@ export class ScaleRail {
 
     this.resetFiltersBtn.addEventListener('click', () => {
       uisfx.play('click');
+      this.clearSearchDebounce();
       this.massBand = 'ALL';
-      store.patch({ searchQuery: '', suiteFilter: 'ALL', sortBy: 'default' });
+      // Reset clears filters inside the current view; Saved stays on.
+      const keepSaved = isFavoritesFilter(store.get().suiteFilter);
+      store.patch({ searchQuery: '', suiteFilter: keepSaved ? store.get().suiteFilter : 'ALL', sortBy: 'default' });
       this.sync(store.get());
     });
 
@@ -794,14 +832,27 @@ export class ScaleRail {
     });
   }
 
+  private clearSearchDebounce(): void {
+    if (this.searchDebounceTimer !== null) {
+      window.clearTimeout(this.searchDebounceTimer);
+      this.searchDebounceTimer = null;
+    }
+  }
+
   private handleActivityClick(section: ActivityRailSection): void {
     const st = store.get();
+    if (section === 'favorites' && !this.savedToggleRule(st).enabled) {
+      return;
+    }
     tactileSound.playTab();
     this.activeActivity = section;
     this.updateActivityButtons();
 
     switch (section) {
       case 'explore':
+        if (workspaceRouter.getActive() !== 'cgm') {
+          this.opts.onSelectWorkspace?.('cgm');
+        }
         if (st.railCollapsed) {
           store.patch({ railCollapsed: false });
         }
@@ -811,24 +862,25 @@ export class ScaleRail {
         this.searchInput.focus();
         break;
       case 'render3d':
-        this.opts.onSelectWorkspace?.('cgm');
+        if (workspaceRouter.getActive() !== 'cgm') {
+          this.opts.onSelectWorkspace?.('cgm');
+        }
+        if (!st.railCollapsed) {
+          store.patch({ railCollapsed: true });
+        }
         break;
       case 'layers':
-        this.opts.onSelectWorkspace?.('cgm');
+        if (workspaceRouter.getActive() !== 'cgm') {
+          this.opts.onSelectWorkspace?.('cgm');
+        }
         if (this.opts.onFocusLayers) {
           this.opts.onFocusLayers();
         } else {
           store.updateLayers({ sightline: !st.layers.sightline });
         }
         break;
-      case 'labs':
-        if (this.opts.onSelectWorkspace) {
-          this.opts.onSelectWorkspace('studio');
-        } else {
-          this.opts.onOpenLabsHub?.();
-        }
-        break;
       case 'favorites': {
+        if (!this.savedToggleRule(st).enabled) break;
         if (st.railCollapsed) {
           store.patch({ railCollapsed: false });
         }
@@ -837,11 +889,22 @@ export class ScaleRail {
         break;
       }
       case 'shortcuts':
+        if (workspaceRouter.getActive() !== 'cgm') {
+          this.opts.onSelectWorkspace?.('cgm');
+        }
         if (st.railCollapsed) {
           store.patch({ railCollapsed: false });
         }
         if (typeof this.shortcutsSectionEl?.scrollIntoView === 'function') {
-          this.shortcutsSectionEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          const reduceMotion =
+            (typeof window !== 'undefined' &&
+              typeof window.matchMedia === 'function' &&
+              window.matchMedia('(prefers-reduced-motion: reduce)').matches) ||
+            Boolean(settingsStore.get().reducedMotion);
+          this.shortcutsSectionEl.scrollIntoView({
+            behavior: reduceMotion ? 'auto' : 'smooth',
+            block: 'nearest',
+          });
         }
         break;
     }
@@ -858,11 +921,15 @@ export class ScaleRail {
   private syncActivityHighlight(ws: WorkspaceId, state: StudioState): void {
     if (isFavoritesFilter(state.suiteFilter)) {
       this.activeActivity = 'favorites';
-    } else if (ws === 'studio') {
-      this.activeActivity = 'labs';
     } else if (ws === 'cgm' && state.railCollapsed) {
       this.activeActivity = 'render3d';
-    } else if (this.activeActivity === 'labs' || this.activeActivity === 'favorites') {
+    } else if (ws !== 'cgm') {
+      this.activeActivity = state.railCollapsed ? null : 'explore';
+    } else if (
+      this.activeActivity === null ||
+      this.activeActivity === 'favorites' ||
+      this.activeActivity === 'render3d'
+    ) {
       this.activeActivity = 'explore';
     }
     this.updateActivityButtons();
@@ -888,13 +955,22 @@ export class ScaleRail {
   }
 
   private setCustomizeOpen(open: boolean): void {
+    const focusInside = !open && this.customizerEl.contains(document.activeElement);
     this.customizeOpen = open;
+    if (open && !this.customizerCssLoaded) {
+      this.customizerCssLoaded = true;
+      void import('../styles/rail-shortcuts-customizer.css').catch(() => {
+        this.customizerCssLoaded = false;
+      });
+    }
     this.customizerEl.hidden = !open;
     this.customizeBtn.setAttribute('aria-expanded', String(open));
     this.customizeBtn.textContent = open ? 'Close' : 'Customize';
     if (open) {
       this.renderShortcutPicker();
       this.shortcutsSearchInput.focus();
+    } else if (focusInside) {
+      this.customizeBtn.focus();
     }
   }
 
@@ -933,21 +1009,6 @@ export class ScaleRail {
     const pinnedEntries = shortcutsStore.getEntries();
     const frag = document.createDocumentFragment();
 
-    const allLabsBtn = document.createElement('button');
-    allLabsBtn.type = 'button';
-    allLabsBtn.className = 'rail-shortcut-btn rail-shortcut-primary';
-    allLabsBtn.dataset.shortcut = 'labs-hub';
-    allLabsBtn.dataset.tipTitle = 'All Labs';
-    allLabsBtn.dataset.tip = `Open the full Labs Hub window (${LABS_HUB_COUNT} tools).`;
-    allLabsBtn.dataset.tipShortcut = '⌘⇧L';
-    allLabsBtn.dataset.tipPlacement = 'right';
-    allLabsBtn.innerHTML = `${RAIL_LABS_SVG}<span>All Labs</span>`;
-    allLabsBtn.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      this.opts.onOpenLabsHub?.();
-    });
-    frag.appendChild(allLabsBtn);
-
     const getToolkitGlassIcon = this.lazyToolkitIconsMod?.getToolkitGlassIcon;
     const hasToolkitGlassIcon = this.lazyToolkitIconsMod?.hasToolkitGlassIcon;
     const getLabGlassIcon = this.lazyLabIconsMod?.getLabGlassIcon;
@@ -970,8 +1031,7 @@ export class ScaleRail {
       frag.appendChild(btn);
     }
 
-    this.shortcutsGridEl.innerHTML = '';
-    this.shortcutsGridEl.appendChild(frag);
+    replaceChildrenKeepingFocus(this.shortcutsGridEl, frag, 'data-shortcut');
   }
 
   private ensureLabsCatalogLoaded(): void {
@@ -1063,20 +1123,28 @@ export class ScaleRail {
       }
     }
 
-    this.shortcutsPickerListEl.innerHTML = '';
-    this.shortcutsPickerListEl.appendChild(frag);
+    replaceChildrenKeepingFocus(this.shortcutsPickerListEl, frag, 'data-pin-lab');
   }
 
   private renderActiveObjectCard(obj: CosmicObject): void {
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const isFav = this.favorites.has(obj.id);
+    const cardKey = `${obj.id}|${isFav}|${isLocal}|${obj.name}|${obj.suite}|${obj.reader ?? ''}|${obj.redshift}|${obj.massLabel}`;
+    if (cardKey === this.lastActiveCardKey) return;
+    this.lastActiveCardKey = cardKey;
+
     const safeName = escapeHtml(obj.name);
-    const safeSuite = escapeHtml(shortSuiteLabel(obj.suite));
-    const fullSuite = escapeHtml(obj.suite);
+    const safeSuite = escapeHtml(shortSuiteLabel(obj.reader ?? obj.suite));
+    const fullSuite = escapeHtml(
+      obj.reader && obj.reader !== obj.suite ? `${obj.suite} (${obj.reader})` : (obj.reader ?? obj.suite),
+    );
+    const suiteMetricLabel = obj.reader ? 'Reader' : 'Suite';
     const formattedMass = formatCatalogMassHtml(obj.massLabel);
 
-    this.activeCardEl.innerHTML = `
-      <div class="rail-active-head">
+    const frag = document.createDocumentFragment();
+    const head = document.createElement('div');
+    head.className = 'rail-active-head';
+    head.innerHTML = `
         <span class="rail-active-name" data-tooltip="${safeName}">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
         <button
           type="button"
@@ -1085,11 +1153,15 @@ export class ScaleRail {
           aria-pressed="${isFav}"
           aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
           data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+          data-tip-shortcut="F"
         >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
-      </div>
-      <div class="rail-active-metrics">
+    `;
+
+    const metrics = document.createElement('div');
+    metrics.className = 'rail-active-metrics';
+    metrics.innerHTML = `
         <div class="rail-metric">
-          <span class="rail-metric-label">Suite</span>
+          <span class="rail-metric-label">${suiteMetricLabel}</span>
           <span class="rail-metric-val" data-tooltip="${fullSuite}">${safeSuite}</span>
         </div>
         <div class="rail-metric">
@@ -1097,44 +1169,59 @@ export class ScaleRail {
           <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
         </div>
         <div class="rail-metric">
-          <span class="rail-metric-label">Mass</span>
+          <span class="rail-metric-label">${obj.massLabel.startsWith('L =') ? 'Box' : Number.isFinite(objectLogMass(obj)) ? 'Mass' : 'Type'}</span>
           <span class="rail-metric-val">${formattedMass}</span>
         </div>
-      </div>
     `;
 
-    this.activeCardEl
+    head
       .querySelector<HTMLButtonElement>('[data-action="toggle-active-fav"]')
       ?.addEventListener('click', () => {
         this.toggleFavorite(obj.id);
       });
+
+    frag.appendChild(head);
+    frag.appendChild(metrics);
+    replaceChildrenKeepingFocus(this.activeCardEl, frag, 'data-action');
+  }
+
+  /** Saved-toggle rule for controls synced outside the list view (the activity rail shows when collapsed). */
+  private savedToggleRule(state: StudioState): ControlRule {
+    const savedCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => this.favorites.has(o.id)).length;
+    return pickerControlRules({
+      scale: state.activeScale,
+      isSavedMode: isFavoritesFilter(state.suiteFilter),
+      savedCount,
+      distinctRedshifts: 0,
+    }).savedToggle;
   }
 
   private sync(state: StudioState): void {
     this.el.classList.toggle('collapsed', state.railCollapsed);
     this.syncThemeButton(state.theme);
     this.syncActivityHighlight(workspaceRouter.getActive(), state);
-    if (this.searchInput.value !== state.searchQuery) {
+    if (this.searchDebounceTimer === null && this.searchInput.value !== state.searchQuery) {
       this.searchInput.value = state.searchQuery;
     }
-    if (this.sortSelect.value !== state.sortBy) {
-      this.sortSelect.value = state.sortBy;
-    }
 
-    // Reset mass band when switching scale
-    if (this.lastScale !== null && this.lastScale !== state.activeScale) {
+    const isSavedMode = isFavoritesFilter(state.suiteFilter);
+    // Reset mass band when switching scale or toggling Saved mode
+    if (
+      (this.lastScale !== null && this.lastScale !== state.activeScale) ||
+      (this.lastSavedMode !== null && this.lastSavedMode !== isSavedMode)
+    ) {
       this.massBand = 'ALL';
     }
+    this.lastSavedMode = isSavedMode;
 
-    // 4-column scale switcher: dynamic count includes loaded Local HDF5 snapshots
-    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
+    // 4-column scale switcher: counts come from the loaded catalog plus Local HDF5 snapshots
+    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${isFullCatalogLoaded()}|${CATALOG_OBJECTS.length}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
     if (scalesKey !== this.lastScalesKey) {
       this.lastScalesKey = scalesKey;
-      this.scalesWrap.innerHTML = '';
+      const scalesFrag = document.createDocumentFragment();
       for (const scaleId of SCALE_ORDER) {
         const meta = SCALES[scaleId];
-        const nativeCount = state.nativeSnapshots.filter((o) => o.scale === scaleId).length;
-        const scaleCount = meta.objectCount + nativeCount;
+        const scaleCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => o.scale === scaleId).length;
         const isActive = state.activeScale === scaleId;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1143,32 +1230,35 @@ export class ScaleRail {
         btn.setAttribute('aria-pressed', String(isActive));
         const tipInfo = SCALE_TOOLTIPS[scaleId];
         btn.dataset.tipTitle = tipInfo.title;
-        btn.dataset.tip = `${tipInfo.body} (${scaleCount} objects)`;
+        btn.dataset.tip = isFullCatalogLoaded()
+          ? `${tipInfo.body} (${scaleObjectLabel(scaleId, scaleCount)})`
+          : tipInfo.body;
         btn.dataset.tipPhysics = tipInfo.physics;
         btn.dataset.tipShortcut = tipInfo.shortcut;
         btn.dataset.tipPlacement = 'right';
 
-        if (state.railCollapsed) {
-          btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
-        } else {
-          btn.innerHTML = `
-            <span class="scale-badge">${meta.id}</span>
-            <span class="rail-scale-count">${scaleCount}</span>
-          `;
-        }
+        btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
 
         btn.addEventListener('click', () => this.selectScale(scaleId));
-        this.scalesWrap.appendChild(btn);
+        scalesFrag.appendChild(btn);
       }
+      replaceChildrenKeepingFocus(this.scalesWrap, scalesFrag, 'data-scale');
+    }
+
+    const favActivityBtn = this.activityBtns.get('favorites');
+    if (favActivityBtn) {
+      applyControlRule(
+        favActivityBtn,
+        this.savedToggleRule(state),
+        'Starred Favorites',
+        'Filter the catalog to your bookmarked objects.',
+      );
     }
 
     if (state.railCollapsed) return;
 
     const allObjects = [...state.nativeSnapshots, ...CATALOG_OBJECTS];
     const allForScale = allObjects.filter((obj) => obj.scale === state.activeScale);
-    const savedAll = allObjects.filter((obj) => this.favorites.has(obj.id));
-    const savedCount = savedAll.length;
-    const isSavedMode = isFavoritesFilter(state.suiteFilter);
 
     const suiteKeys = collectSuiteKeys(allForScale);
 
@@ -1179,6 +1269,25 @@ export class ScaleRail {
     const prevScrollTop = preserveScroll ? this.objectListEl.scrollTop : 0;
     this.lastListKey = listKey;
     this.lastViewKey = viewKey;
+
+    const view = resolvePickerView(allObjects, {
+      scale: state.activeScale,
+      suiteFilter: state.suiteFilter,
+      searchQuery: state.searchQuery,
+      massBand: this.massBand,
+      sortBy: state.sortBy,
+      favoritesOnly: isSavedMode,
+      favorites: this.favorites,
+    });
+    const { rules, savedCount } = view;
+    const filtered = view.objects;
+    this.filteredObjects = filtered;
+
+    const hasMass = scaleHasMass(state.activeScale);
+    this.searchInput.placeholder = hasMass ? 'Search halo, suite, cluster…' : 'Search box, suite…';
+    this.searchInput.dataset.tip = hasMass
+      ? 'Filter objects by subhalo ID, simulation suite, name, or mass. Press Esc to clear.'
+      : 'Filter simulation boxes by name, suite, or ID. Press Esc to clear.';
 
     // Sync scale-aware Mass <select> options
     if (this.lastMassScale !== state.activeScale) {
@@ -1193,9 +1302,39 @@ export class ScaleRail {
       this.massSelect.innerHTML = '';
       this.massSelect.appendChild(massFrag);
     }
-    if (this.massSelect.value !== this.massBand) {
-      this.massSelect.value = this.massBand;
+    if (this.massSelect.value !== view.massBand) {
+      this.massSelect.value = view.massBand;
     }
+    applyControlRule(
+      this.massSelect,
+      rules.massFilter,
+      state.activeScale === 'ICM' ? 'Filter by Halo Mass $M_{200c}$' : 'Filter by Stellar Mass $M_\\star$',
+      state.activeScale === 'ICM'
+        ? 'Bands in $\\log M_{200c}/M_\\odot$.'
+        : 'Bands in $\\log M_\\star/M_\\odot$.',
+    );
+    for (const opt of Array.from(this.massSelect.options)) {
+      opt.disabled = !rules.massFilter.enabled && opt.value !== 'ALL';
+    }
+
+    const sortDisabled: string[] = [];
+    for (const opt of Array.from(this.sortSelect.options)) {
+      const rule: ControlRule | null =
+        opt.value === 'mass-desc' || opt.value === 'mass-asc'
+          ? rules.massSort
+          : opt.value === 'redshift-desc'
+            ? rules.redshiftSort
+            : null;
+      opt.disabled = rule ? !rule.enabled : false;
+      if (rule && !rule.enabled && !sortDisabled.includes(rule.reason)) sortDisabled.push(rule.reason);
+    }
+    if (this.sortSelect.value !== view.sortBy) {
+      this.sortSelect.value = view.sortBy;
+    }
+    // A native <option> cannot carry a tooltip, so the select explains disabled sorts.
+    this.sortSelect.dataset.tip = sortDisabled.length
+      ? `Order catalog objects. ${sortDisabled.join('. ')}.`
+      : 'Order catalog objects by default curated sequence, mass, redshift, or name.';
 
     // Sync native Suite <select> without clobbering options unnecessarily
     const suitesKey = `${state.activeScale}|${suiteKeys.join(',')}`;
@@ -1224,76 +1363,95 @@ export class ScaleRail {
       this.suiteSelect.value = selectTargetValue;
     }
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
+    applyControlRule(
+      this.suiteSelect,
+      rules.suiteFilter,
+      'Filter by Simulation Suite',
+      'Restrict objects to a specific hydrodynamic suite.',
+    );
+    for (const opt of Array.from(this.suiteSelect.options)) {
+      opt.disabled = !rules.suiteFilter.enabled && opt.value !== 'ALL';
+    }
 
     // Sync Saved toggle button
-    this.savedToggleBtn.innerHTML = `${renderRailFavoritesSvg()}<span>Saved (${savedCount})</span>`;
+    if (this.lastSavedCount !== savedCount) {
+      this.lastSavedCount = savedCount;
+      this.savedToggleBtn.innerHTML = `${renderRailFavoritesSvg()}<span>Saved (${savedCount})</span>`;
+    }
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
-    this.savedToggleBtn.dataset.tipTitle = isSavedMode
-      ? 'Viewing Saved Bookmarks'
-      : `Bookmarked Saved Objects (${savedCount})`;
-    this.savedToggleBtn.dataset.tip = isSavedMode
-      ? 'Click to return to all objects in the active cosmic scale.'
-      : `Show ${savedCount} bookmarked objects across all scales.`;
-
-    const filtered = filterCatalogObjects(allObjects, {
-      scale: state.activeScale,
-      suiteFilter: state.suiteFilter,
-      searchQuery: state.searchQuery,
-      massBand: this.massBand,
-      sortBy: state.sortBy,
-      favoritesOnly: isSavedMode,
-      favorites: this.favorites,
-    });
-    this.filteredObjects = filtered;
+    applyControlRule(
+      this.savedToggleBtn,
+      rules.savedToggle,
+      isSavedMode ? 'Viewing Saved Bookmarks' : `Bookmarked Saved Objects (${savedCount})`,
+      isSavedMode
+        ? 'Click to return to all objects in the active cosmic scale.'
+        : `Show ${savedCount} bookmarked ${savedCount === 1 ? 'object' : 'objects'} across all scales.`,
+    );
 
     const q = state.searchQuery.trim();
+    // Saved is a view, not a filter: Reset clears filters inside it and keeps Saved on.
     const hasActiveFilter =
-      q.length > 0 || state.suiteFilter !== 'ALL' || this.massBand !== 'ALL' || state.sortBy !== 'default';
+      q.length > 0 ||
+      (!isSavedMode && state.suiteFilter !== 'ALL') ||
+      view.massBand !== 'ALL' ||
+      view.sortBy !== 'default';
+    const resetWasFocused =
+      !hasActiveFilter && typeof document !== 'undefined' && document.activeElement === this.resetFiltersBtn;
     this.resetFiltersBtn.hidden = !hasActiveFilter;
+    if (resetWasFocused) {
+      this.searchInput.focus({ preventScroll: true });
+    }
 
-    const scaleMeta = SCALES[state.activeScale];
     if (isSavedMode) {
-      this.objectCountEl.textContent =
-        q || this.massBand !== 'ALL'
-          ? `${filtered.length} of ${savedCount} saved`
-          : `${savedCount} saved`;
+      this.objectCountEl.textContent = q ? `${filtered.length} of ${savedCount} saved` : `${savedCount} saved`;
+    } else if (!isFullCatalogLoaded()) {
+      this.objectCountEl.textContent = 'Loading catalog';
     } else if (filtered.length === allForScale.length) {
-      this.objectCountEl.textContent = `${allForScale.length} ${scaleMeta.pluralNoun}`;
+      this.objectCountEl.textContent = scaleObjectLabel(state.activeScale, allForScale.length);
     } else {
       this.objectCountEl.textContent = `${filtered.length} / ${allForScale.length}`;
     }
 
     // Populate compact <select> object picker with ALL matching objects
-    const pickerFrag = document.createDocumentFragment();
     const activeInFiltered = filtered.some((o) => o.id === state.activeObject.id);
-    if (filtered.length === 0) {
-      const emptyOpt = document.createElement('option');
-      emptyOpt.value = '';
-      emptyOpt.textContent = 'No matching objects';
-      emptyOpt.disabled = true;
-      emptyOpt.selected = true;
-      pickerFrag.appendChild(emptyOpt);
-    } else {
-      if (!activeInFiltered) {
-        const placeholder = document.createElement('option');
-        placeholder.value = '';
-        placeholder.textContent = `Choose from ${filtered.length} matches…`;
-        placeholder.disabled = true;
-        placeholder.selected = true;
-        pickerFrag.appendChild(placeholder);
+    const objectSelectKey = `${isSavedMode}|${activeInFiltered}|${filtered.length === 0 ? savedCount : filtered.map((o) => o.id).join(',')}`;
+    if (objectSelectKey !== this.lastObjectSelectKey) {
+      this.lastObjectSelectKey = objectSelectKey;
+      const pickerFrag = document.createDocumentFragment();
+      if (filtered.length === 0) {
+        const emptyOpt = document.createElement('option');
+        emptyOpt.value = '';
+        emptyOpt.textContent = isSavedMode && savedCount === 0 ? 'No saved objects' : 'No matching objects';
+        emptyOpt.disabled = true;
+        emptyOpt.selected = true;
+        pickerFrag.appendChild(emptyOpt);
+      } else {
+        if (!activeInFiltered) {
+          const placeholder = document.createElement('option');
+          placeholder.value = '';
+          placeholder.textContent = `Choose from ${filtered.length} ${filtered.length === 1 ? 'match' : 'matches'}…`;
+          placeholder.disabled = true;
+          placeholder.selected = true;
+          pickerFrag.appendChild(placeholder);
+        }
+        for (const obj of filtered) {
+          const opt = document.createElement('option');
+          opt.value = obj.id;
+          opt.textContent = formatObjectOptionLabel(obj, isSavedMode);
+          if (obj.id === state.activeObject.id) opt.selected = true;
+          pickerFrag.appendChild(opt);
+        }
       }
-      for (const obj of filtered) {
-        const opt = document.createElement('option');
-        opt.value = obj.id;
-        opt.textContent = formatObjectOptionLabel(obj, isSavedMode);
-        if (obj.id === state.activeObject.id) opt.selected = true;
-        pickerFrag.appendChild(opt);
+      this.objectSelect.innerHTML = '';
+      this.objectSelect.appendChild(pickerFrag);
+    } else if (filtered.length > 0) {
+      const targetVal = activeInFiltered ? state.activeObject.id : '';
+      if (this.objectSelect.value !== targetVal) {
+        this.objectSelect.value = targetVal;
       }
     }
-    this.objectSelect.innerHTML = '';
-    this.objectSelect.appendChild(pickerFrag);
     this.objectSelect.disabled = filtered.length === 0;
 
     // Render crisp Active Object summary card
@@ -1308,106 +1466,134 @@ export class ScaleRail {
       const hadFocusInList = this.objectListEl.contains(document.activeElement);
       const activeFilteredIdx = filtered.findIndex((o) => o.id === state.activeObject.id);
       const rovingIdx = activeFilteredIdx >= 0 ? activeFilteredIdx : 0;
+      const browseListKey = `${isSavedMode}|fav:${this.favoritesVersion}|empty:${filtered.length === 0 ? `${q.length > 0}` : filtered.map((o) => o.id).join(',')}`;
 
-      const frag = document.createDocumentFragment();
-      if (filtered.length === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'rail-empty-state';
-        empty.textContent = isSavedMode
-          ? q
-            ? 'No saved objects match this search.'
-            : 'No saved objects yet. Click the star icon to pin favorite halos, clusters, or volumes.'
-          : 'No matching objects.';
-        frag.appendChild(empty);
+      if (browseListKey === this.lastBrowseListKey && filtered.length > 0) {
+        const options = Array.from(this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]'));
+        options.forEach((opt, i) => {
+          const isActive = opt.dataset.objectId === state.activeObject.id;
+          opt.classList.toggle('active', isActive);
+          opt.setAttribute('aria-selected', String(isActive));
+          opt.tabIndex = i === rovingIdx ? 0 : -1;
+        });
       } else {
-        for (let idx = 0; idx < filtered.length; idx++) {
-          const obj = filtered[idx];
-          const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-          const isFav = this.favorites.has(obj.id);
-          const isActive = state.activeObject.id === obj.id;
-          const isRovingTarget = idx === rovingIdx;
-          const item = document.createElement('div');
-          item.className = `object-item${isActive ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
-          item.setAttribute('role', 'option');
-          item.setAttribute('aria-selected', String(isActive));
-          item.tabIndex = isRovingTarget ? 0 : -1;
-          item.dataset.objectId = obj.id;
+        this.lastBrowseListKey = browseListKey;
+        const frag = document.createDocumentFragment();
+        if (filtered.length === 0) {
+          const empty = document.createElement('div');
+          empty.className = 'rail-empty-state';
+          empty.textContent = isSavedMode
+            ? q
+              ? 'No saved objects match this search.'
+              : 'No saved objects yet. Click the star icon to pin favorite halos, clusters, or volumes.'
+            : 'No matching objects.';
+          frag.appendChild(empty);
+        } else {
+          for (let idx = 0; idx < filtered.length; idx++) {
+            const obj = filtered[idx];
+            const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+            const isFav = this.favorites.has(obj.id);
+            const isActive = state.activeObject.id === obj.id;
+            const isRovingTarget = idx === rovingIdx;
+            const item = document.createElement('div');
+            item.className = `object-item${isActive ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
+            item.setAttribute('role', 'option');
+            item.setAttribute('aria-selected', String(isActive));
+            item.tabIndex = isRovingTarget ? 0 : -1;
+            item.dataset.objectId = obj.id;
+            const optionLabelParts = [
+              isSavedMode ? obj.scale : '',
+              obj.name,
+              shortSuiteLabel(obj.suite),
+              `z=${obj.redshift.toFixed(1)}`,
+              obj.massLabel,
+              isFav ? 'bookmarked' : '',
+            ].filter(Boolean);
+            item.setAttribute('aria-label', optionLabelParts.join(', '));
+            item.setAttribute('aria-keyshortcuts', 'f');
 
-          const safeName = escapeHtml(obj.name);
-          const safeSuite = escapeHtml(obj.suite);
-          const formattedMass = formatCatalogMassHtml(obj.massLabel);
-          const scaleTag = isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
+            const safeName = escapeHtml(obj.name);
+            const safeSuite = escapeHtml(obj.suite);
+            const formattedMass = formatCatalogMassHtml(obj.massLabel);
+            const scaleTag = isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
 
-          item.innerHTML = `
-            <div class="object-item-head">
-              <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
-              <button
-                type="button"
-                class="rail-fav-btn${isFav ? ' is-fav' : ''}"
-                data-action="toggle-fav"
-                tabindex="-1"
-                aria-pressed="${isFav}"
-                aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
-                data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-              >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
-            </div>
-            <div class="object-meta obj-meta">
-              ${scaleTag}
-              <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
-              <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
-              <span class="obj-mass">${formattedMass}</span>
-            </div>
-          `;
+            item.innerHTML = `
+              <div class="object-item-head">
+                <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
+                <button
+                  type="button"
+                  class="rail-fav-btn${isFav ? ' is-fav' : ''}"
+                  data-action="toggle-fav"
+                  tabindex="-1"
+                  aria-hidden="true"
+                  data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+                >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
+              </div>
+              <div class="object-meta obj-meta">
+                ${scaleTag}
+                <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
+                <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
+                <span class="obj-mass">${formattedMass}</span>
+              </div>
+            `;
 
-          const favBtn = item.querySelector<HTMLButtonElement>('[data-action="toggle-fav"]');
-          favBtn?.addEventListener('click', (e) => {
-            e.stopPropagation();
-            this.toggleFavorite(obj.id);
-          });
+            const favBtn = item.querySelector<HTMLButtonElement>('[data-action="toggle-fav"]');
+            favBtn?.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.toggleFavorite(obj.id);
+            });
 
-          item.addEventListener('click', () => {
-            uisfx.play('select');
-            store.selectObject(obj);
-          });
-          item.addEventListener('keydown', (e) => {
-            if (e.target !== item) return;
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
-              e.preventDefault();
-              let nextIdx = idx;
-              if (e.key === 'ArrowDown') nextIdx = Math.min(filtered.length - 1, idx + 1);
-              else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
-              else if (e.key === 'Home') nextIdx = 0;
-              else if (e.key === 'End') nextIdx = filtered.length - 1;
-              const nextObj = filtered[nextIdx];
-              if (!nextObj) return;
-              if (nextObj.id === store.get().activeObject.id) {
-                const options = this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]');
-                options.forEach((opt, i) => {
-                  opt.tabIndex = i === nextIdx ? 0 : -1;
-                });
-                const nextEl = options[nextIdx];
-                nextEl?.focus();
-                nextEl?.scrollIntoView({ block: 'nearest' });
-                return;
-              }
-              this.pendingFocusObjectId = nextObj.id;
-              uisfx.play('select');
-              store.selectObject(nextObj);
-              return;
-            }
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              this.pendingFocusObjectId = obj.id;
+            item.addEventListener('click', () => {
               uisfx.play('select');
               store.selectObject(obj);
-            }
-          });
-          frag.appendChild(item);
+            });
+            item.addEventListener('keydown', (e) => {
+              if (e.target !== item) return;
+              if (e.key === 'f' || e.key === 'F') {
+                e.preventDefault();
+                e.stopPropagation();
+                this.pendingFocusObjectId = obj.id;
+                this.toggleFavorite(obj.id);
+                return;
+              }
+              if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+                e.preventDefault();
+                let nextIdx = idx;
+                if (e.key === 'ArrowDown') nextIdx = Math.min(filtered.length - 1, idx + 1);
+                else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+                else if (e.key === 'Home') nextIdx = 0;
+                else if (e.key === 'End') nextIdx = filtered.length - 1;
+                const nextObj = filtered[nextIdx];
+                if (!nextObj) return;
+                if (nextObj.id === store.get().activeObject.id) {
+                  const options = this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]');
+                  options.forEach((opt, i) => {
+                    opt.tabIndex = i === nextIdx ? 0 : -1;
+                  });
+                  const nextEl = options[nextIdx];
+                  nextEl?.focus();
+                  nextEl?.scrollIntoView({ block: 'nearest' });
+                  return;
+                }
+                this.pendingFocusObjectId = nextObj.id;
+                uisfx.play('select');
+                store.selectObject(nextObj);
+                return;
+              }
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                this.pendingFocusObjectId = obj.id;
+                uisfx.play('select');
+                store.selectObject(obj);
+              }
+            });
+            frag.appendChild(item);
+          }
         }
+        this.objectListEl.innerHTML = '';
+        this.objectListEl.appendChild(frag);
+        this.objectListEl.scrollTop = prevScrollTop;
       }
-      this.objectListEl.innerHTML = '';
-      this.objectListEl.appendChild(frag);
-      this.objectListEl.scrollTop = prevScrollTop;
 
       const focusTargetId = this.pendingFocusObjectId ?? (hadFocusInList ? state.activeObject.id : null);
       this.pendingFocusObjectId = null;
@@ -1420,6 +1606,8 @@ export class ScaleRail {
         if (targetEl) {
           targetEl.focus({ preventScroll: true });
           targetEl.scrollIntoView({ block: 'nearest' });
+        } else if (hadFocusInList) {
+          this.browseToggleBtn.focus({ preventScroll: true });
         }
       }
       if (this.lastScale !== null && this.lastScale !== state.activeScale) {
@@ -1432,20 +1620,31 @@ export class ScaleRail {
   }
 
   private selectScale(scaleId: ScaleId): void {
+    this.clearSearchDebounce();
     const current = store.get();
-    if (current.activeScale === scaleId) return;
+    if (current.activeScale === scaleId) {
+      if (isFavoritesFilter(current.suiteFilter)) {
+        this.massBand = 'ALL';
+        store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
+      }
+      return;
+    }
     uisfx.play('scale');
+    void ensureFullCatalogLoaded();
     this.massBand = 'ALL';
     const first = [...current.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scaleId);
+    // An explicit scale switch leaves Saved and clears the search/sort (selectObject keeps Saved otherwise).
+    store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
     if (first) {
       store.selectObject(first);
     } else {
-      store.patch({ activeScale: scaleId, suiteFilter: 'ALL' });
+      store.patch({ activeScale: scaleId });
     }
   }
 
   destroy(): void {
     this.destroyed = true;
+    this.clearSearchDebounce();
     if (this.iconHydrateTimer !== null) {
       window.clearTimeout(this.iconHydrateTimer);
       this.iconHydrateTimer = null;

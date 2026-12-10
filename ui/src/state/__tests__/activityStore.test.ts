@@ -423,4 +423,107 @@ describe('activityStore lifecycle and polling', () => {
 
     store.dispose();
   });
+
+  it('prioritizes active jobs and tasks ahead of terminal items and clears stale active counts when offline or endpoint fails', async () => {
+    let mode: 'online-mixed' | 'arch-fail' | 'offline' = 'online-mixed';
+
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (mode === 'offline') {
+          throw new Error('connection refused');
+        }
+        if (url.endsWith('/api/telemetry')) {
+          return mockJsonResponse({ engine_mode: 'native-kdtree-rayon', cpu_cores: 8 });
+        }
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          if (mode === 'arch-fail') {
+            return mockJsonResponse({ error: 'unavailable' }, 503);
+          }
+          const jobs = [
+            ...Array.from({ length: 6 }, (_, i) => ({
+              job_id: `done-${i}`,
+              filename: `done_${i}.hdf5`,
+              sim: 'TNG50-1',
+              snapshot: 99 - i,
+              status: i % 2 === 0 ? 'completed' : 'failed',
+              bytes_downloaded: 1024,
+              total_bytes: 2048,
+              cache_hit: false,
+              error: i % 2 === 1 ? 'checksum mismatch' : null,
+              updated_unix_s: 1_700_000_500 - i,
+            })),
+            {
+              job_id: 'active-late',
+              filename: 'active_late.hdf5',
+              sim: 'TNG50-1',
+              snapshot: 50,
+              status: 'downloading',
+              bytes_downloaded: 500,
+              total_bytes: 1000,
+              cache_hit: false,
+              error: null,
+              updated_unix_s: 1_700_000_001,
+            },
+          ];
+          return mockJsonResponse({ jobs });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              {
+                id: 't-done',
+                title: 'Completed sweep',
+                status: 'completed',
+                progress: 100,
+                summary: 'Finished',
+                updated_at_ms: 1_700_000_900_000,
+              },
+              {
+                id: 't-run',
+                title: 'Active fit',
+                status: 'running',
+                progress: 40,
+                summary: 'Running step 2',
+                updated_at_ms: 1_700_000_100_000,
+              },
+            ],
+          });
+        }
+        return mockJsonResponse({}, 404);
+      },
+    });
+
+    await store.pollNow();
+    let snap = store.get();
+    assert.equal(snap.online, true);
+    assert.equal(snap.activeArchiveCount, 1);
+    assert.equal(snap.activeTaskCount, 1);
+    assert.equal(snap.totalActiveCount, 2);
+    assert.equal(snap.archiveDownloads[0].jobId, 'active-late');
+    assert.equal(snap.archiveDownloads[1].jobId, 'done-0');
+    assert.equal(snap.agentTasks[0].id, 't-run');
+    assert.equal(snap.agentTasks[1].id, 't-done');
+
+    // Archive endpoint failure clears stale activeArchiveCount even when telemetry succeeds
+    mode = 'arch-fail';
+    await store.pollNow();
+    snap = store.get();
+    assert.equal(snap.online, true);
+    assert.equal(snap.activeArchiveCount, 0);
+    assert.equal(snap.activeTaskCount, 1);
+    assert.equal(snap.totalActiveCount, 1);
+
+    // Full server offline clears all active counts
+    mode = 'offline';
+    await store.pollNow();
+    snap = store.get();
+    assert.equal(snap.online, false);
+    assert.equal(snap.activeArchiveCount, 0);
+    assert.equal(snap.activeTaskCount, 0);
+    assert.equal(snap.totalActiveCount, 0);
+
+    store.dispose();
+  });
 });

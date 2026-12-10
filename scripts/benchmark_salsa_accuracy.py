@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Numerical Accuracy & Correctness Benchmark for Cosmic Gas Studio:
+Numerical Accuracy & Correctness Benchmark for HaloSight:
   1. Exact SALSA Voronoi bisector ray-tracing vs. fixed-step (512 & 8192 steps)
      on real TNG50-1 subhalo 488530 (2,026,865 Voronoi gas cells).
   2. Embedded `cloudy_ions_16.bin` (4D quadrilinear uint8 LUT) vs. full-resolution

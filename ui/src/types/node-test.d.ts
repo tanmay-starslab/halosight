@@ -22,6 +22,7 @@ declare module 'node:test' {
   export function describe(name: string, fn: () => void | Promise<void>): void;
   export function it(name: string, fn: TestFn): void;
   export function test(name: string, fn: TestFn): void;
+  export function before(fn: () => void | Promise<void>): void;
   export function beforeEach(fn: () => void | Promise<void>): void;
   export function afterEach(fn: () => void | Promise<void>): void;
 }
@@ -62,11 +63,15 @@ declare module 'node:assert/strict' {
 declare module 'node:fs' {
   export function existsSync(path: string): boolean;
   export function readFileSync(path: string, encoding: 'utf-8' | 'utf8'): string;
+  export function readFileSync(path: string): Uint8Array;
   export function readdirSync(path: string): string[];
+  export function statSync(path: string): { isDirectory(): boolean };
 }
 
 declare module 'node:path' {
   export function resolve(...paths: string[]): string;
+  export function join(...paths: string[]): string;
+  export function relative(from: string, to: string): string;
 }
 
 declare const process: {

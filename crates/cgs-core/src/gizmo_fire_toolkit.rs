@@ -36,13 +36,13 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 /// Gravitational constant in kpc (km/s)^2 / M_sun.
-pub const G_KPC_KMS2_MSUN: f64 = 4.3009172706e-6;
+pub const G_KPC_KMS2_MSUN: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 /// Planck18 Hubble constant H0 in km/s/Mpc.
-pub const PLANCK18_H0: f64 = 67.4;
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Planck18 matter density parameter Omega_m0.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Planck18 dark energy density parameter Omega_L0.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Seconds per year.
 const SEC_PER_YR: f64 = 3.15576e7;
 /// Core-collapse supernova energy in erg.
@@ -59,8 +59,17 @@ pub const FIDUCIAL_PSTAR_OVER_MSTAR_KMS: f64 = 3000.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, GizmoFireBridgeStatus)>>> =
-    OnceLock::new();
+#[derive(Debug, Clone)]
+struct CachedBridgeEntry {
+    cached_at: Instant,
+    python_exe: String,
+    isolate_managed: bool,
+    gizmo_exe: Option<String>,
+    path_env: Option<String>,
+    status: GizmoFireBridgeStatus,
+}
+
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<CachedBridgeEntry>>> = OnceLock::new();
 
 // ============================================================================
 // Presets & Request / Response Types
@@ -99,6 +108,17 @@ impl GizmoFirePreset {
             }
             _ => None,
         }
+    }
+
+    /// Return all 5 calibrated FIRE-2 preset specifications.
+    pub fn all() -> [Self; 5] {
+        [
+            Self::M12iLatteMw,
+            Self::M12fBurstyZ2,
+            Self::M11qDwarfStarburst,
+            Self::M10qIsolatedDwarf,
+            Self::M13a1MassiveGroup,
+        ]
     }
 
     pub fn spec(self) -> GizmoFirePresetSpec {
@@ -309,6 +329,11 @@ pub struct GizmoFireSummary {
 pub struct GizmoFireResult {
     pub toolkit_id: String,
     pub engine_mode: String,
+    pub engine_used: String,
+    pub upstream_executed: bool,
+    pub upstream_version: Option<String>,
+    pub env_group: Option<String>,
+    pub warnings: Vec<String>,
     pub config: GizmoFireResolvedConfig,
     pub summary: GizmoFireSummary,
     pub sfh_timeline: Vec<GizmoSfhPoint>,
@@ -329,10 +354,17 @@ pub struct GizmoFireBridgeStatus {
     pub python_version: Option<String>,
     pub gizmo_analysis_available: bool,
     pub gizmo_analysis_version: Option<String>,
+    pub halo_analysis_available: bool,
+    pub halo_analysis_version: Option<String>,
     pub fire_studio_available: bool,
     pub fire_studio_version: Option<String>,
     pub h5py_available: bool,
+    #[serde(default)]
+    pub gizmo_binary_available: bool,
+    #[serde(default)]
+    pub gizmo_binary_name: Option<String>,
     pub external_bridge_ready: bool,
+    pub env_group: Option<String>,
     pub install_command: String,
 }
 
@@ -537,7 +569,11 @@ impl KsTrackParams {
     #[inline]
     fn eval(&self, sigma_gas_msun_pc2: f64) -> GizmoKsPoint {
         let sg = sigma_gas_msun_pc2.clamp(0.5, 5000.0);
-        let ln_sg = sg.ln();
+        self.eval_clamped_with_ln(sg, sg.ln())
+    }
+
+    #[inline]
+    fn eval_clamped_with_ln(&self, sg: f64, ln_sg: f64) -> GizmoKsPoint {
         // Classic Kennicutt (1998) reference relation: Sigma_SFR = 2.5e-4 * Sigma_gas^1.4 [M_sun/yr/kpc^2]
         let sigma_sfr_ks98 = 2.5e-4 * (1.4 * ln_sg).exp();
 
@@ -592,6 +628,7 @@ pub fn evaluate_ks_point(
 /// On coarse grids where `dt_gyr >= 0.10 Gyr`, the 100 Myr window falls wholly
 /// within bin `bin_idx`, returning `raw_sfr[bin_idx]` without smearing across
 /// neighboring multi-hundred-Myr bins.
+#[cfg(test)]
 fn compute_sfr_100myr_overlap(
     raw_sfr: &[f64],
     bin_idx: usize,
@@ -620,6 +657,55 @@ fn compute_sfr_100myr_overlap(
             weight_total += overlap;
         }
     }
+
+    if weight_total > 0.0 {
+        weighted_sum / weight_total
+    } else {
+        raw_sfr[bin_idx]
+    }
+}
+
+/// O(1) prefix-sum accelerated exact 100 Myr (`0.10 Gyr`) centered time-weighted overlap average.
+#[inline]
+fn compute_sfr_100myr_overlap_prefix(
+    raw_sfr: &[f64],
+    prefix_sfr: &[f64],
+    bin_idx: usize,
+    dt_gyr: f64,
+    inv_dt_gyr: f64,
+    sfh_window_gyr: f64,
+) -> f64 {
+    const HALF_WINDOW_GYR: f64 = 0.05; // 100 Myr full window
+    let n = raw_sfr.len();
+    if n == 0 || bin_idx >= n || !dt_gyr.is_finite() || dt_gyr <= 0.0 {
+        return 0.0;
+    }
+    let center_gyr = (bin_idx as f64 + 0.5) * dt_gyr;
+    let w_lo = (center_gyr - HALF_WINDOW_GYR).max(0.0);
+    let w_hi = (center_gyr + HALF_WINDOW_GYR).min(sfh_window_gyr);
+    let j_lo = ((w_lo * inv_dt_gyr).floor().max(0.0) as usize).min(n - 1);
+    let j_hi = ((w_hi * inv_dt_gyr).ceil().max(0.0) as usize).min(n);
+
+    if j_lo >= j_hi {
+        return raw_sfr[bin_idx];
+    }
+    if j_lo + 1 == j_hi {
+        return raw_sfr[j_lo];
+    }
+
+    let first_overlap = (((j_lo + 1) as f64) * dt_gyr - w_lo).max(0.0);
+    let last_idx = j_hi - 1;
+    let last_overlap = (w_hi - (last_idx as f64) * dt_gyr).max(0.0);
+    let interior_count = last_idx.saturating_sub(j_lo + 1);
+    let interior_sum = if interior_count > 0 {
+        prefix_sfr[last_idx] - prefix_sfr[j_lo + 1]
+    } else {
+        0.0
+    };
+
+    let weighted_sum =
+        raw_sfr[j_lo] * first_overlap + interior_sum * dt_gyr + raw_sfr[last_idx] * last_overlap;
+    let weight_total = first_overlap + (interior_count as f64) * dt_gyr + last_overlap;
 
     if weight_total > 0.0 {
         weighted_sum / weight_total
@@ -707,9 +793,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let n_ks_pts = 32usize;
     let mut ks_track = Vec::with_capacity(n_ks_pts);
     let ks_d_ln = (3.30103 * LN_10) / ((n_ks_pts - 1) as f64);
+    let ks_step = ks_d_ln.exp();
+    let mut sg = 1.0_f64;
     for i in 0..n_ks_pts {
-        let sg = ((i as f64) * ks_d_ln).exp(); // 1 to ~2000 M_sun/pc^2
-        ks_track.push(ks_params.eval(sg));
+        let ln_sg = (i as f64) * ks_d_ln;
+        ks_track.push(ks_params.eval_clamped_with_ln(sg, ln_sg));
+        sg *= ks_step;
     }
 
     // 3. Bursty SFH & instantaneous feedback loading timeline
@@ -734,6 +823,9 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let cycle_omega = 2.0 * PI / (1.8 * tau_burst_gyr);
 
     let mut raw_sfr10 = Vec::with_capacity(n_sfh_bins);
+    let mut prefix_sfr = Vec::with_capacity(n_sfh_bins + 1);
+    prefix_sfr.push(0.0_f64);
+    let mut running_sfr = 0.0_f64;
     for i in 0..n_sfh_bins {
         let lookback = (i as f64 + 0.5) * dt_gyr;
         // Mild secular rise toward higher lookback time
@@ -744,9 +836,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         let log_offset = (ou_state + cycle).clamp(-2.0, 2.0);
         let sfr_val = (sfr_baseline * secular * (log_offset * LN_10).exp()).clamp(1.0e-5, 2000.0);
         raw_sfr10.push(sfr_val);
+        running_sfr += sfr_val;
+        prefix_sfr.push(running_sfr);
     }
 
-    // Exact time-weighted 100 Myr overlap average for SFR_100
+    // Exact O(1) prefix-sum time-weighted 100 Myr overlap average for SFR_100
+    let inv_dt_gyr = 1.0 / dt_gyr;
     let mut sfh_timeline = Vec::with_capacity(n_sfh_bins);
     let mut total_mass_formed = 0.0_f64;
     let mut sum_sfr = 0.0_f64;
@@ -759,7 +854,14 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
 
     for i in 0..n_sfh_bins {
         let lookback_gyr = (i as f64 + 0.5) * dt_gyr;
-        let sfr_100 = compute_sfr_100myr_overlap(&raw_sfr10, i, dt_gyr, sfh_window_gyr);
+        let sfr_100 = compute_sfr_100myr_overlap_prefix(
+            &raw_sfr10,
+            &prefix_sfr,
+            i,
+            dt_gyr,
+            inv_dt_gyr,
+            sfh_window_gyr,
+        );
         let sfr_10 = raw_sfr10[i];
         let burst_ratio = (sfr_10 / sfr_100.max(1.0e-6)).clamp(0.05, 30.0);
 
@@ -830,6 +932,19 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
     let v_cool_pref = 0.38 * v_95_anchor * virial_shock_suppression;
     let mdot_pref = eta_m_025 * mean_sfr;
     let dr_step = 1.15 / ((n_radial_bins - 1) as f64);
+    // Geometric progression recurrences for exponential covering-fraction profiles
+    let mut exp_hi = (-0.05 * inv_hi_scale).exp();
+    let step_hi = (-dr_step * inv_hi_scale).exp();
+    let mut exp_mgii = (-0.05 * inv_mgii_scale).exp();
+    let step_mgii = (-dr_step * inv_mgii_scale).exp();
+    let mut exp_civ = (-0.05 * inv_civ_scale).exp();
+    let step_civ = (-dr_step * inv_civ_scale).exp();
+    let mut exp_ovi = (-0.75 * 0.05_f64).exp();
+    let step_ovi = (-0.75 * dr_step).exp();
+    let mut idx_025 = 0usize;
+    let mut best_d025 = f64::INFINITY;
+    let mut idx_050 = 0usize;
+    let mut best_d050 = f64::INFINITY;
 
     for i in 0..n_radial_bins {
         let r_over_rvir = 0.05 + (i as f64) * dr_step;
@@ -848,10 +963,14 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         let v_out_95 = v_out_hot.max(v_95_anchor * decel_hot);
 
         // Monotonically declining covering fractions with r/R_vir (bounded strictly in [0, 1])
-        let f_cov_hi = (0.96 * (-r_over_rvir * inv_hi_scale).exp()).clamp(0.01, 0.99);
-        let f_cov_mgii = (0.88 * (-r_over_rvir * inv_mgii_scale).exp()).clamp(0.005, f_cov_hi);
-        let f_cov_civ = (0.86 * (-r_over_rvir * inv_civ_scale).exp()).clamp(0.01, 0.98);
-        let f_cov_ovi = (ovi_amp * (-0.75 * r_over_rvir).exp()).clamp(0.01, 0.98);
+        let f_cov_hi = (0.96 * exp_hi).clamp(0.01, 0.99);
+        let f_cov_mgii = (0.88 * exp_mgii).clamp(0.005, f_cov_hi);
+        let f_cov_civ = (0.86 * exp_civ).clamp(0.01, 0.98);
+        let f_cov_ovi = (ovi_amp * exp_ovi).clamp(0.01, 0.98);
+        exp_hi *= step_hi;
+        exp_mgii *= step_mgii;
+        exp_civ *= step_civ;
+        exp_ovi *= step_ovi;
 
         // Radial mass outflow rate declines outside 0.25 R_vir due to recycling / halo fallback
         let radial_fallback = if r_over_rvir <= 0.25 {
@@ -860,6 +979,17 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
             (0.65 * ln_decel_base).exp()
         };
         let mdot_shell = (mdot_pref * radial_fallback).max(0.0);
+
+        let d025 = (r_over_rvir - 0.25).abs();
+        if d025 < best_d025 {
+            best_d025 = d025;
+            idx_025 = i;
+        }
+        let d050 = (r_over_rvir - 0.50).abs();
+        if d050 < best_d050 {
+            best_d050 = d050;
+            idx_050 = i;
+        }
 
         radial_profile.push(GizmoRadialProfilePoint {
             r_over_rvir,
@@ -877,24 +1007,10 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         });
     }
 
-    // Interpolate / sample anchor values at 0.25 R_vir and 0.50 R_vir
+    // Anchor values at 0.25 R_vir and 0.50 R_vir (tracked in single pass above)
     let v_esc_025 = nfw_escape.eval(0.25);
-    let p_025 = radial_profile
-        .iter()
-        .min_by(|a, b| {
-            (a.r_over_rvir - 0.25)
-                .abs()
-                .total_cmp(&(b.r_over_rvir - 0.25).abs())
-        })
-        .unwrap();
-    let p_050 = radial_profile
-        .iter()
-        .min_by(|a, b| {
-            (a.r_over_rvir - 0.50)
-                .abs()
-                .total_cmp(&(b.r_over_rvir - 0.50).abs())
-        })
-        .unwrap();
+    let p_025 = &radial_profile[idx_025];
+    let p_050 = &radial_profile[idx_050];
 
     let feedback_regime = if eta_m_025 >= 10.0 && burstiness_dex >= 0.45 {
         "Bursty Ejective Superwind".to_string()
@@ -937,7 +1053,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
 
     Ok(GizmoFireResult {
         toolkit_id: "gizmo-fire".to_string(),
-        engine_mode: "native_rust".to_string(),
+        engine_mode: "analytical_preview".to_string(),
+        engine_used: "builtin_rust".to_string(),
+        upstream_executed: false,
+        upstream_version: None,
+        env_group: None,
+        warnings: Vec::new(),
         config,
         summary,
         sfh_timeline,
@@ -947,6 +1068,11 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         run_fire_studio_py,
         bibtex,
     })
+}
+
+/// Return specifications for all 5 calibrated FIRE-2 / GIZMO halo presets.
+pub fn gizmo_fire_presets() -> Vec<GizmoFirePresetSpec> {
+    GizmoFirePreset::all().into_iter().map(GizmoFirePreset::spec).collect()
 }
 
 // ============================================================================
@@ -1040,12 +1166,16 @@ pub fn generate_fire_studio_script(
 """
 HaloSight Dual-Engine Export: FIRE_studio Multiphase Gas & Star Rendering
 Halo: {halo} | z = {z:.3} | R_vir = {rvir:.1} kpc | CR Feedback: {cr}
-Requires: pip install fire_studio
+Requires: pip install gizmo-analysis halo-analysis firestudio h5py
 """
 
 import os
-from fire_studio.studios.gas_studio import GasStudio
-from fire_studio.studios.star_studio import StarStudio
+try:
+    from firestudio.studios.gas_studio import GasStudio
+    from firestudio.studios.star_studio import StarStudio
+except ImportError:
+    from fire_studio.studios.gas_studio import GasStudio
+    from fire_studio.studios.star_studio import StarStudio
 
 SIMULATION_DIR = "./{halo}"
 OUTPUT_DIR = "./fire_studio_outputs_{halo}"
@@ -1147,11 +1277,64 @@ pub fn gizmo_fire_bibtex() -> String {
 struct PyBridgeProbeJson {
     python_version: Option<String>,
     gizmo_analysis: Option<String>,
+    halo_analysis: Option<String>,
     fire_studio: Option<String>,
     h5py: Option<String>,
 }
 
-fn native_only_bridge_status() -> GizmoFireBridgeStatus {
+const GIZMO_INSTALL_CMD: &str = "pip install gizmo-analysis halo-analysis firestudio h5py";
+
+/// Resolve Python executable from environment variables using HaloSight precedence:
+/// `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_executable_from_env_vars(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = env_root.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = std::path::Path::new(trimmed);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
+        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+fn resolve_python_from_process_env() -> String {
+    let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    resolve_python_executable_from_env_vars(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
+fn native_only_bridge_status(
+    env_group: Option<&str>,
+    gizmo_binary_available: bool,
+    gizmo_binary_name: Option<String>,
+) -> GizmoFireBridgeStatus {
     GizmoFireBridgeStatus {
         toolkit_id: "gizmo-fire".to_string(),
         native_engine: "cgs-core::gizmo_fire_toolkit (Rust)".to_string(),
@@ -1160,32 +1343,63 @@ fn native_only_bridge_status() -> GizmoFireBridgeStatus {
         python_version: None,
         gizmo_analysis_available: false,
         gizmo_analysis_version: None,
+        halo_analysis_available: false,
+        halo_analysis_version: None,
         fire_studio_available: false,
         fire_studio_version: None,
         h5py_available: false,
+        gizmo_binary_available,
+        gizmo_binary_name,
         external_bridge_ready: false,
-        install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+        env_group: env_group.map(str::to_string),
+        install_command: GIZMO_INSTALL_CMD.to_string(),
     }
 }
 
-fn run_bounded_python_probe(timeout: Duration) -> Option<PyBridgeProbeJson> {
+fn run_bounded_python_probe_with_exe(
+    python_exe: &str,
+    isolate_managed: bool,
+    timeout: Duration,
+) -> Option<PyBridgeProbeJson> {
     const PROBE_SCRIPT: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
-def pkg_ver(name):
-    if iu.find_spec(name) is None:
+def pkg_ver(import_names, dist_names):
+    found = False
+    for name in import_names:
+        try:
+            if iu.find_spec(name) is not None:
+                found = True
+                break
+        except Exception:
+            continue
+    if not found:
         return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
+    for dist in dist_names:
+        try:
+            return md.version(dist)
+        except Exception:
+            continue
+    return "installed"
 print(json.dumps({
     "python_version": platform.python_version(),
-    "gizmo_analysis": pkg_ver("gizmo_analysis"),
-    "fire_studio": pkg_ver("fire_studio"),
-    "h5py": pkg_ver("h5py"),
+    "gizmo_analysis": pkg_ver(("gizmo_analysis",), ("gizmo-analysis", "gizmo_analysis")),
+    "halo_analysis": pkg_ver(("halo_analysis",), ("halo-analysis", "halo_analysis")),
+    "fire_studio": pkg_ver(("firestudio", "fire_studio"), ("firestudio", "fire-studio", "fire_studio")),
+    "h5py": pkg_ver(("h5py",), ("h5py",)),
 }))"#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-I", "-c", PROBE_SCRIPT]);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
         timeout,
@@ -1199,25 +1413,64 @@ print(json.dumps({
     serde_json::from_slice::<PyBridgeProbeJson>(&output.stdout).ok()
 }
 
-/// Detect local `gizmo_analysis` / `fire_studio` Python availability with a 60 s TTL cache
-/// and strict <= 3 s bounded subprocess timeout. Never exposes `sys.executable` or host paths.
-pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
+/// Detect local `gizmo_analysis` / `halo_analysis` / `firestudio` (`fire_studio`) Python
+/// availability using an explicit Python executable (or `CGS_PYTHON` / `CGS_PYTHON_ENV` /
+/// `VIRTUAL_ENV` / `CONDA_PREFIX` / `python3`), with optional isolation, 60 s TTL cache keyed by
+/// `(python_exe, isolate_managed)`, and `?refresh=1` cache bypass. Never exposes `sys.executable`
+/// or host paths.
+pub fn detect_gizmo_fire_bridge_with_python(
+    python_exe: Option<&str>,
+    isolate_managed: bool,
+    env_group: Option<&str>,
+    refresh: bool,
+) -> GizmoFireBridgeStatus {
+    let resolved_py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(resolve_python_from_process_env);
+    let gizmo_exe_env = std::env::var("GIZMO_EXE").ok();
+    let path_env = std::env::var("PATH").ok();
+
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_at, ref status)) = *guard {
-            if cached_at.elapsed() < STATUS_CACHE_TTL {
-                return status.clone();
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref entry) = *guard {
+                if entry.cached_at.elapsed() < STATUS_CACHE_TTL
+                    && entry.python_exe == resolved_py
+                    && entry.isolate_managed == isolate_managed
+                    && entry.gizmo_exe == gizmo_exe_env
+                    && entry.path_env == path_env
+                {
+                    let mut out = entry.status.clone();
+                    if env_group.is_some() {
+                        out.env_group = env_group.map(str::to_string);
+                    }
+                    return out;
+                }
             }
         }
     }
 
-    let status = match run_bounded_python_probe(PROBE_TIMEOUT) {
+    let resolved_gizmo = crate::subprocess_probe::probe_external_binary(
+        Some("GIZMO_EXE"),
+        &["GIZMO", "gizmo"],
+    );
+    let gizmo_binary_available = resolved_gizmo.is_some();
+    let gizmo_binary_name = resolved_gizmo
+        .as_deref()
+        .map(|p| crate::subprocess_probe::path_free_binary_label(p, "GIZMO"));
+
+    let status = match run_bounded_python_probe_with_exe(&resolved_py, isolate_managed, PROBE_TIMEOUT)
+    {
         Some(p) => {
             let py_ver = sanitize_version_string(p.python_version);
             let gizmo_ver = sanitize_version_string(p.gizmo_analysis);
+            let halo_ver = sanitize_version_string(p.halo_analysis);
             let studio_ver = sanitize_version_string(p.fire_studio);
             let h5py_avail = p.h5py.is_some();
             let gizmo_avail = gizmo_ver.is_some();
+            let halo_avail = halo_ver.is_some();
             let studio_avail = studio_ver.is_some();
             GizmoFireBridgeStatus {
                 toolkit_id: "gizmo-fire".to_string(),
@@ -1227,20 +1480,39 @@ pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
                 python_version: py_ver,
                 gizmo_analysis_available: gizmo_avail,
                 gizmo_analysis_version: gizmo_ver,
+                halo_analysis_available: halo_avail,
+                halo_analysis_version: halo_ver,
                 fire_studio_available: studio_avail,
                 fire_studio_version: studio_ver,
                 h5py_available: h5py_avail,
+                gizmo_binary_available,
+                gizmo_binary_name,
                 external_bridge_ready: gizmo_avail && studio_avail,
-                install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+                env_group: env_group.map(str::to_string),
+                install_command: GIZMO_INSTALL_CMD.to_string(),
             }
         }
-        None => native_only_bridge_status(),
+        None => native_only_bridge_status(env_group, gizmo_binary_available, gizmo_binary_name),
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some(CachedBridgeEntry {
+            cached_at: Instant::now(),
+            python_exe: resolved_py,
+            isolate_managed,
+            gizmo_exe: gizmo_exe_env,
+            path_env,
+            status: status.clone(),
+        });
     }
     status
+}
+
+/// Detect local `gizmo_analysis` / `firestudio` Python availability with a 60 s TTL cache
+/// and strict <= 3 s bounded subprocess timeout. Respects `CGS_PYTHON`, `CGS_PYTHON_ENV`,
+/// `VIRTUAL_ENV`, and `CONDA_PREFIX`, and never exposes `sys.executable` or host paths.
+pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
+    detect_gizmo_fire_bridge_with_python(None, false, None, false)
 }
 
 // ============================================================================
@@ -1511,5 +1783,305 @@ mod tests {
         let mean = logs.iter().sum::<f64>() / logs.len() as f64;
         let std_ref = (logs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / logs.len() as f64).sqrt();
         assert!(rel(res.summary.measured_sigma_sfr_dex, std_ref) <= 1.0e-12);
+    }
+
+    #[test]
+    fn wave110b_gizmo_fire_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+
+        // 1. O(1) prefix-sum 100 Myr overlap parity vs direct O(W) overlap across fine & coarse grids
+        for &(n_bins, window) in &[(24usize, 4.0_f64), (96, 2.0), (200, 1.5)] {
+            let dt = window / (n_bins as f64);
+            let inv_dt = 1.0 / dt;
+            let raw: Vec<f64> = (0..n_bins)
+                .map(|i| 0.5 + 3.0 * ((i as f64) * 0.37).sin().abs())
+                .collect();
+            let mut prefix = Vec::with_capacity(n_bins + 1);
+            prefix.push(0.0);
+            let mut acc = 0.0;
+            for &v in &raw {
+                acc += v;
+                prefix.push(acc);
+            }
+            for i in 0..n_bins {
+                let fast = compute_sfr_100myr_overlap_prefix(&raw, &prefix, i, dt, inv_dt, window);
+                let direct = compute_sfr_100myr_overlap(&raw, i, dt, window);
+                assert!(
+                    rel(fast, direct) <= 1.0e-12,
+                    "100Myr prefix parity mismatch at n={n_bins}, i={i}: {fast} vs {direct}"
+                );
+            }
+        }
+
+        // 2. Geometric-progression KS track & covering-fraction parity vs direct evaluation
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some("m13a1_massive_group".to_string()),
+            n_radial_bins: Some(40),
+            seed: Some(17),
+            ..Default::default()
+        })
+        .unwrap();
+        let ks_ref = KsTrackParams::new(
+            res.config.gas_fraction,
+            res.config.metallicity_zsun,
+            res.config.feedback_boost,
+        );
+        for pt in &res.ks_track {
+            let ref_pt = ks_ref.eval(pt.sigma_gas_msun_pc2);
+            assert!(rel(pt.sigma_sfr_fire_msun_yr_kpc2, ref_pt.sigma_sfr_fire_msun_yr_kpc2) <= 1.0e-12);
+            assert!(rel(pt.f_h2, ref_pt.f_h2) <= 1.0e-12);
+            assert!(rel(pt.t_ff_myr, ref_pt.t_ff_myr) <= 1.0e-12);
+        }
+        // Verify O VI exponential recurrence against direct (-0.75 * r).exp()
+        let lstar_arg = res.config.log_mvir_msun - 11.9;
+        let ovi_amp = (0.35 + 0.58 * (-(lstar_arg * lstar_arg) / 1.4).exp()) * 1.15;
+        for pt in &res.radial_profile {
+            let ref_ovi = (ovi_amp * (-0.75 * pt.r_over_rvir).exp()).clamp(0.01, 0.98);
+            assert!(rel(pt.f_cov_ovi, ref_ovi) <= 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn all_five_presets_including_m10q_isolated_dwarf_succeed_and_scale_physically() {
+        let presets = gizmo_fire_presets();
+        assert_eq!(presets.len(), 5);
+        let mut by_id = std::collections::BTreeMap::new();
+        for p in &presets {
+            let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+                preset: Some(p.id.to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("preset '{}' failed: {e}", p.id));
+            assert_eq!(res.engine_mode, "analytical_preview");
+            assert_eq!(res.engine_used, "builtin_rust");
+            assert!(!res.upstream_executed);
+            assert!(res.summary.r_vir_kpc.is_finite() && res.summary.r_vir_kpc > 0.0);
+            assert!(res.summary.v_vir_kms.is_finite() && res.summary.v_vir_kms > 0.0);
+            assert!(res.summary.eta_m_025rvir.is_finite() && res.summary.eta_m_025rvir > 0.0);
+            assert!(res.summary.eta_e_025rvir > 0.0 && res.summary.eta_e_025rvir <= 1.0);
+            assert!(res.summary.eta_z_025rvir > 0.0 && res.summary.eta_z_025rvir <= 1.0);
+            assert!(res.summary.t_dep_gyr.is_finite() && res.summary.t_dep_gyr > 0.0);
+            by_id.insert(p.id, res);
+        }
+
+        // Specific m10q_isolated_dwarf checks: ultra-faint/low-mass dwarf has high burstiness & eta_M
+        let m10q = &by_id["m10q_isolated_dwarf"];
+        let m12i = &by_id["m12i_latte_mw"];
+        assert!(
+            m10q.summary.eta_m_025rvir > 10.0 * m12i.summary.eta_m_025rvir,
+            "m10q eta_M ({}) should vastly exceed m12i eta_M ({})",
+            m10q.summary.eta_m_025rvir,
+            m12i.summary.eta_m_025rvir
+        );
+        assert!(
+            m10q.summary.measured_sigma_sfr_dex > m12i.summary.measured_sigma_sfr_dex,
+            "m10q SFH burstiness ({}) should exceed m12i ({})",
+            m10q.summary.measured_sigma_sfr_dex,
+            m12i.summary.measured_sigma_sfr_dex
+        );
+    }
+
+    #[test]
+    fn exported_python_scripts_pass_python_ast_parse() {
+        use std::io::Write;
+        let py = resolve_python_from_process_env();
+        let probe_ok = Command::new(&py)
+            .args(["-I", "-c", "import ast"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !probe_ok {
+            return;
+        }
+
+        for preset in gizmo_fire_presets() {
+            let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+                preset: Some(preset.id.to_string()),
+                halo_id: Some(format!("{}\"; os.system('evil') #", preset.halo_id)),
+                ..Default::default()
+            })
+            .unwrap();
+
+            for (kind, script) in [
+                ("run_gizmo_analysis_py", &res.run_gizmo_analysis_py),
+                ("run_fire_studio_py", &res.run_fire_studio_py),
+            ] {
+                let mut child = Command::new(&py)
+                    .args(["-I", "-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn python ast.parse");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{kind} for preset {} failed ast.parse: {}",
+                    preset.id,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_python_executable_respects_env_precedence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gf-py-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let venv_dir = tmp.join("venv");
+        let conda_dir = tmp.join("conda");
+        let cgs_env_dir = tmp.join("cgs_env");
+        std::fs::create_dir_all(venv_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(conda_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(cgs_env_dir.join("bin")).unwrap();
+        std::fs::write(venv_dir.join("bin/python3"), "").unwrap();
+        std::fs::write(conda_dir.join("bin/python3"), "").unwrap();
+        std::fs::write(cgs_env_dir.join("bin/python3"), "").unwrap();
+
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                Some("/custom/cgs_py"),
+                Some(cgs_env_dir.to_str().unwrap()),
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            "/custom/cgs_py"
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                Some(cgs_env_dir.to_str().unwrap()),
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            cgs_env_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                None,
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            venv_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                None,
+                None,
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            conda_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(None, None, None, None),
+            "python3"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_probe_respects_python_override_and_refresh_bypass() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gf-bridge-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_python.sh");
+        let counter_file = tmp.join("calls.txt");
+
+        let script = format!(
+            "#!/usr/bin/env sh\necho 1 >> \"{}\"\ncount=$(wc -l < \"{}\")\necho '{{\"python_version\":\"3.12.9\",\"gizmo_analysis\":\"1.1\",\"halo_analysis\":\"1.1\",\"fire_studio\":\"2.1.'$count'\",\"h5py\":\"3.16.0\"}}'\n",
+            counter_file.display(),
+            counter_file.display(),
+        );
+        std::fs::write(&fake_py, script).unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = fake_py.to_str().unwrap();
+        let s1 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), true);
+        assert!(s1.external_bridge_ready);
+        assert_eq!(s1.gizmo_analysis_version.as_deref(), Some("1.1"));
+        assert_eq!(s1.halo_analysis_version.as_deref(), Some("1.1"));
+        assert_eq!(s1.fire_studio_version.as_deref(), Some("2.1.1"));
+        assert_eq!(s1.env_group.as_deref(), Some("cgm"));
+
+        // Cached within 60s TTL for the same (python, isolate_managed)
+        let s2 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), false);
+        assert_eq!(s2.fire_studio_version.as_deref(), Some("2.1.1"));
+
+        // refresh=true bypasses cache and re-runs the probe
+        let s3 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), true);
+        assert_eq!(s3.fire_studio_version.as_deref(), Some("2.1.2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gizmo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("GIZMO_EXE", v),
+                    None => std::env::remove_var("GIZMO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("GIZMO_EXE"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gizmo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_gizmo = tmp.join("GIZMO");
+        std::fs::write(&fake_gizmo, "#!/bin/sh\necho 'GIZMO 2024'\n").unwrap();
+        std::fs::set_permissions(&fake_gizmo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("GIZMO_EXE", &fake_gizmo);
+        let st_ok =
+            detect_gizmo_fire_bridge_with_python(Some("/nonexistent/python"), true, None, true);
+        assert!(st_ok.gizmo_binary_available);
+        assert_eq!(st_ok.gizmo_binary_name.as_deref(), Some("GIZMO"));
+        assert!(!st_ok.external_bridge_ready);
+
+        let missing = tmp.join("missing_gizmo");
+        std::env::set_var("GIZMO_EXE", &missing);
+        let st_missing =
+            detect_gizmo_fire_bridge_with_python(Some("/nonexistent/python"), true, None, false);
+        if crate::subprocess_probe::probe_external_binary(None, &["GIZMO", "gizmo"]).is_none() {
+            assert!(!st_missing.gizmo_binary_available);
+            assert!(st_missing.gizmo_binary_name.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

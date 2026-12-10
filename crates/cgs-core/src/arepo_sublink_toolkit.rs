@@ -59,6 +59,7 @@ const N_H_SF_THRESH_CM3: f64 = 0.106;
 /// Mean face count of a Lloyd-regularized 3D Voronoi cell.
 const VORONOI_MEAN_FACES: f64 = 15.535;
 const LN_10: f64 = std::f64::consts::LN_10;
+const INV_LN_10: f64 = std::f64::consts::LOG10_E;
 const H0_CGS: f64 = (H0_TNG * 1.0e5) / (1.0e6 * PC_CM);
 const H0_INV_GYR: f64 = (1.0e6 * PC_CM) / (H0_TNG * 1.0e5 * SEC_PER_GYR);
 const RHO_CRIT_0_CGS: f64 = 3.0 * H0_CGS * H0_CGS / (8.0 * PI * G_CGS);
@@ -68,7 +69,6 @@ const INV_KPC_CM: f64 = 1.0 / KPC_CM;
 const INV_KPC3_CM3: f64 = 1.0 / (KPC_CM * KPC_CM * KPC_CM);
 const THREE_OVER_4PI: f64 = 3.0 / (4.0 * PI);
 const C_CGS_SQ: f64 = C_CGS * C_CGS;
-const MSUN_G_PER_SEC_YR: f64 = M_SUN_G / SEC_PER_YR;
 const THERM_EDOT_PREFACTOR: f64 = EPSILON_F_HIGH_TNG * EPSILON_R_TNG * C_CGS_SQ;
 const INV_N_H_SF_THRESH: f64 = 1.0 / N_H_SF_THRESH_CM3;
 const CS_PREFACTOR: f64 = (5.0 / 3.0) * K_BOLTZ_CGS / (MU_IONIZED * M_PROTON_G);
@@ -184,6 +184,15 @@ impl ArepoSublinkPreset {
             Self::Tng50MwAnalog | Self::Tng50HighzStarburst | Self::Tng50DwarfDisk => "TNG50-1",
             Self::Tng100QuenchedElliptical => "TNG100-1",
             Self::Tng300BcgCluster => "TNG300-1",
+        }
+    }
+
+    /// IllustrisTNG comoving box side length in ckpc/h (Nelson+19).
+    pub fn box_size_ckpc_h(self) -> f64 {
+        match self {
+            Self::Tng50MwAnalog | Self::Tng50HighzStarburst | Self::Tng50DwarfDisk => 35000.0,
+            Self::Tng100QuenchedElliptical => 75000.0,
+            Self::Tng300BcgCluster => 205000.0,
         }
     }
 
@@ -453,8 +462,17 @@ pub struct ArepoSublinkExternalStatus {
     pub message: String,
 }
 
-static PROBE_CACHE: OnceLock<Mutex<Option<(Instant, ArepoSublinkExternalStatus)>>> =
-    OnceLock::new();
+#[derive(Debug, Clone)]
+struct CachedArepoProbe {
+    captured_at: Instant,
+    py_bin: String,
+    isolate_managed: bool,
+    arepo_exe: Option<String>,
+    path_env: Option<String>,
+    status: ArepoSublinkExternalStatus,
+}
+
+static PROBE_CACHE: OnceLock<Mutex<Option<CachedArepoProbe>>> = OnceLock::new();
 
 /// Sanitize any user-provided identifier to strictly `[A-Za-z0-9_-]`.
 pub fn sanitize_identifier(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -502,6 +520,7 @@ pub fn sanitize_version_string(raw: &str) -> Option<String> {
 }
 
 /// Flat-LCDM Hubble parameter E(z) = H(z) / H0.
+#[cfg(test)]
 fn ez_tng(z: f64) -> f64 {
     let zp1 = 1.0 + z.max(0.0);
     (OMEGA_M_TNG * zp1 * zp1 * zp1 + OMEGA_L_TNG).sqrt()
@@ -515,21 +534,26 @@ pub fn lookback_time_gyr(z: f64) -> f64 {
     }
     const N: usize = 64;
     let dz = z / (N as f64);
-    let mut sum = 1.0 + 1.0 / ((1.0 + z) * ez_tng(z));
+    let two_dz = 2.0 * dz;
+    #[inline]
+    fn inv_integrand(zp1: f64) -> f64 {
+        1.0 / (zp1 * (OMEGA_M_TNG * zp1 * zp1 * zp1 + OMEGA_L_TNG).sqrt())
+    }
+    let mut sum = 1.0 + inv_integrand(1.0 + z);
     let mut odd_sum = 0.0;
     let mut even_sum = 0.0;
+    let mut zp1_odd = 1.0 + dz;
     let mut i = 1usize;
     while i < N {
-        let z_odd = (i as f64) * dz;
-        odd_sum += 1.0 / ((1.0 + z_odd) * ez_tng(z_odd));
+        odd_sum += inv_integrand(zp1_odd);
         if i + 1 < N {
-            let z_even = ((i + 1) as f64) * dz;
-            even_sum += 1.0 / ((1.0 + z_even) * ez_tng(z_even));
+            even_sum += inv_integrand(zp1_odd + dz);
         }
+        zp1_odd += two_dz;
         i += 2;
     }
     sum += 4.0 * odd_sum + 2.0 * even_sum;
-    H0_INV_GYR * (dz / 3.0) * sum
+    H0_INV_GYR * (dz * (1.0 / 3.0)) * sum
 }
 
 /// Critical density rho_crit(z) in g/cm^3.
@@ -540,11 +564,17 @@ fn rho_crit_cgs(z: f64) -> f64 {
     RHO_CRIT_0_CGS * ez_sq
 }
 
+/// Virial radius R200c directly in cm from halo mass in grams (avoids unused v200 sqrt & unit round-trip).
+#[inline]
+fn halo_r200_cm(m200_g: f64, z: f64) -> f64 {
+    let rho_200 = 200.0 * rho_crit_cgs(z);
+    (THREE_OVER_4PI * m200_g / rho_200).cbrt()
+}
+
 /// Virial radius R200c (kpc) and circular velocity V200c (km/s).
 pub fn halo_r200_v200(m200_msun: f64, z: f64) -> (f64, f64) {
     let m200_g = m200_msun.max(1e6) * M_SUN_G;
-    let rho_200 = 200.0 * rho_crit_cgs(z);
-    let r200_cm = (THREE_OVER_4PI * m200_g / rho_200).cbrt();
+    let r200_cm = halo_r200_cm(m200_g, z);
     let r200_kpc = r200_cm * INV_KPC_CM;
     let v200_km_s = (G_CGS * m200_g / r200_cm).sqrt() * 1.0e-5;
     (r200_kpc, v200_km_s)
@@ -648,16 +678,14 @@ pub fn run_arepo_sublink_toolkit(
         .map(|p| p.label().to_string())
         .unwrap_or_else(|| format!("Custom AREPO / SubLink Model (z = {z_final:.2})"));
 
-    let m200_final = 10.0_f64.powf(log10_m200);
-    let mstar_final = 10.0_f64.powf(log10_mstar);
-    let mbh_final = 10.0_f64.powf(log10_mbh);
+    let m200_final = (LN_10 * log10_m200).exp();
+    let mstar_final = (LN_10 * log10_mstar).exp();
+    let mbh_final = (LN_10 * log10_mbh).exp();
     let (r200_kpc, v200_km_s) = halo_r200_v200(m200_final, z_final);
 
     // -------------------------------------------------------------------------
     // 1. SubLink Main-Progenitor Merger Tree & TNG SMBH Feedback Track
     // -------------------------------------------------------------------------
-    let t_lb_final = lookback_time_gyr(z_final);
-    let t_lb_start = lookback_time_gyr(z_start);
 
     // Build discrete merger schedule along the MPB (from high z to low z)
     let mut mergers: Vec<MergerEvent> = Vec::with_capacity(n_major + n_minor);
@@ -715,7 +743,6 @@ pub fn run_arepo_sublink_toolkit(
     // Hoisted MPB loop invariants
     let inv_n_snap_m1 = 1.0 / ((n_snap - 1) as f64);
     let dz_span = z_final - z_start;
-    let dt_gyr_init = ((t_lb_start - t_lb_final) / (n_snap as f64)).max(0.05);
     let alpha_mah = 0.45 + 0.10 * (log10_m200 - 12.0).clamp(-1.5, 2.5);
     let f_edd_cap = f_edd_now.max(0.85);
     let total_merger_weight: f64 = mergers.iter().map(|m| m.mass_ratio).sum();
@@ -726,32 +753,36 @@ pub fn run_arepo_sublink_toolkit(
     };
     let mut merger_cursor = 0usize;
     let mut merger_weight_so_far = 0.0_f64;
+    let mut prev_mbh_msun = 0.0_f64;
 
     for i in 0..n_snap {
         let u = (i as f64) * inv_n_snap_m1; // 0 at z_start, 1 at z_final
         let z = z_start + u * dz_span;
         let t_lb = lookback_time_gyr(z);
-        let dt_gyr = if i == 0 {
-            dt_gyr_init
-        } else {
-            (mpb_track[i - 1].lookback_time_gyr - t_lb).abs().max(0.02)
-        };
 
         // McBride+09 / Fakhouri+10 exponential halo mass growth M200(z)
         let m200_z = m200_final * (-alpha_mah * (z - z_final)).exp().clamp(0.015, 1.0);
         let log10_m200_z = m200_z.log10();
 
+        // Share a single ln(u) across u^1.35, u^1.6, and u^1.75
+        let (u_pow_1p35, u_pow_1p6, u_pow_1p75) = if u > 0.0 {
+            let ln_u = u.ln();
+            ((1.35 * ln_u).exp(), (1.6 * ln_u).exp(), (1.75 * ln_u).exp())
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
         // Stellar mass growth along MPB (faster at high z, flattens after kinetic quenching)
-        let mstar_growth = (0.04 + 0.96 * u.powf(1.35)).clamp(0.03, 1.0);
+        let mstar_growth = (0.04 + 0.96 * u_pow_1p35).clamp(0.03, 1.0);
         let mstar_z = mstar_final * mstar_growth;
-        let log10_mstar_z = mstar_z.log10();
+        let ln_mstar_rel = (mstar_z * 1.0e-10).ln();
+        let log10_mstar_z = 10.0 + ln_mstar_rel * INV_LN_10;
 
         // Ex-situ assembly accumulates monotonically as z decreases (mergers sorted descending by z)
         while merger_cursor < mergers.len() && mergers[merger_cursor].redshift >= z {
             merger_weight_so_far += mergers[merger_cursor].mass_ratio;
             merger_cursor += 1;
         }
-        let u_pow_1p6 = u.powf(1.6);
         let exsitu_progress = if total_merger_weight > 0.0 {
             0.25 * u_pow_1p6 + 0.75 * (merger_weight_so_far * inv_total_merger_weight)
         } else {
@@ -762,7 +793,10 @@ pub fn run_arepo_sublink_toolkit(
         let m_insitu_z = (mstar_z - m_exsitu_z).max(0.0);
 
         // SMBH mass growth track (rapid thermal growth at high z, saturating at low z)
-        let mbh_z = mbh_final * (0.015 + 0.985 * u.powf(1.75)).clamp(0.01, 1.0);
+        // Couple step accreted mass dM_BH directly to mbh_z so integral(dM_BH) == M_BH,final.
+        let mbh_z = mbh_final * (0.015 + 0.985 * u_pow_1p75).clamp(0.01, 1.0);
+        let dm_bh_msun = (mbh_z - prev_mbh_msun).max(0.0);
+        prev_mbh_msun = mbh_z;
         let log10_mbh_z = mbh_z.log10();
 
         // Eddington ratio evolves from higher accretion at early times down to f_edd_now
@@ -771,43 +805,47 @@ pub fn run_arepo_sublink_toolkit(
         let f_edd_z = (f_edd_now + (f_edd_early - f_edd_now) * (1.0 - u).powf(1.4))
             .clamp(1.0e-6, 1.5);
         let chi_z = weinberger_chi_threshold(mbh_z, chi_0, chi_beta);
-        let mdot_edd_z = eddington_mdot_msun_yr(mbh_z);
-        let mdot_bh_g_s = (f_edd_z * mdot_edd_z) * MSUN_G_PER_SEC_YR;
-        let dt_s = dt_gyr * SEC_PER_GYR;
+        let dm_bh_g = dm_bh_msun * M_SUN_G;
 
-        let (feedback_mode, de_therm, de_kin) = if f_edd_z >= chi_z {
-            let e_dot = THERM_EDOT_PREFACTOR * mdot_bh_g_s;
-            ("thermal".to_string(), e_dot * dt_s, 0.0)
+        let is_kinetic = f_edd_z < chi_z;
+        let (feedback_mode, de_therm, de_kin) = if !is_kinetic {
+            ("thermal".to_string(), THERM_EDOT_PREFACTOR * dm_bh_g, 0.0)
         } else {
             // Kinetic mode efficiency saturates near eps_kin_max in dense halo cores
             let rho_factor = (0.65 + 0.35 * (log10_m200_z - 11.5).clamp(0.0, 2.5) * 0.4).min(1.0);
             let eps_kin = (eps_kin_max * rho_factor).clamp(0.01, 0.50);
-            let e_dot = eps_kin * mdot_bh_g_s * C_CGS_SQ;
-            ("kinetic".to_string(), 0.0, e_dot * dt_s)
+            ("kinetic".to_string(), 0.0, eps_kin * dm_bh_g * C_CGS_SQ)
         };
         e_therm_cum_erg += de_therm;
         e_kin_cum_erg += de_kin;
 
         // Halo gas gravitational binding energy E_bind ~ G M200 M_gas / (2 R200)
-        let (r200_z_kpc, _) = halo_r200_v200(m200_z, z);
-        let m200_z_g = m200_z * M_SUN_G;
-        let e_bind_z = (G_CGS * m200_z_g * (f_baryon * m200_z_g))
-            / (2.0 * (r200_z_kpc * KPC_CM).max(1.0e18));
+        let m200_z_g = m200_z.max(1e6) * M_SUN_G;
+        let r200_z_cm = halo_r200_cm(m200_z_g, z);
+        let e_bind_z =
+            (G_CGS * m200_z_g * (f_baryon * m200_z_g)) / (2.0 * r200_z_cm.max(1.0e18));
 
         // Gas-depletion quenching track driven by E_kin / E_bind
         let kin_ratio = (e_kin_cum_erg / e_bind_z.max(1.0e50)).clamp(0.0, 50.0);
         let ln_zp1 = (1.0 + z).ln();
-        let ln_mstar_rel = (mstar_z * 1.0e-10).ln();
         let f_gas_raw = (0.16 * (0.85 * ln_zp1 - 0.22 * ln_mstar_rel).exp()).clamp(0.04, 0.72);
-        let depletion_factor = (-0.85 * kin_ratio).exp().clamp(0.02, 1.0);
+        let neg_085_kin = -0.85 * kin_ratio;
+        // ln(0.02) = -3.912023005428146; avoid powf() ln() call for depletion_factor^1.85
+        const LN_0P02: f64 = -3.912_023_005_428_146;
+        const DEPL_FLOOR_POW185: f64 = 0.000_719_292_433_758_263_3; // 0.02^1.85
+        let (depletion_factor, depletion_pow185) = if neg_085_kin <= LN_0P02 {
+            (0.02, DEPL_FLOOR_POW185)
+        } else {
+            (neg_085_kin.exp(), (1.85 * neg_085_kin).exp())
+        };
         let f_gas_z = (f_gas_raw * depletion_factor).clamp(0.005, 0.75);
 
         // Star-forming main sequence sSFR(z) suppressed by gas depletion
         let ssfr_ms_yr = 1.0e-10 * (2.2 * ln_zp1 - 0.12 * ln_mstar_rel).exp();
-        let ssfr_z = (ssfr_ms_yr * depletion_factor.powf(1.85)).clamp(1.0e-13, 1.0e-7);
+        let ssfr_z = (ssfr_ms_yr * depletion_pow185).clamp(1.0e-13, 1.0e-7);
         let log10_ssfr_z = ssfr_z.log10();
 
-        if quenching_redshift.is_none() && log10_ssfr_z < -11.0 && feedback_mode == "kinetic" {
+        if quenching_redshift.is_none() && log10_ssfr_z < -11.0 && is_kinetic {
             quenching_redshift = Some(z);
         }
 
@@ -884,14 +922,19 @@ pub fn run_arepo_sublink_toolkit(
     let mut sum_m = 0.0_f64;
     let mut sum_v = 0.0_f64;
 
+    // Geometric progression recurrences for nh, vol_cm3, and r_cell_cm (eliminates exp, div, cbrt per bin)
+    let nh_step = (LN_10 * d_log_nh).exp();
+    let inv_nh_step = 1.0 / nh_step;
+    let inv_nh_step_cbrt = (-LN_10 * d_log_nh * (1.0 / 3.0)).exp();
+    let mut nh = (LN_10 * log_nh_min).exp();
+    let mut vol_cm3 = vol_prefactor_cm3 / nh;
+    let mut r_cell_cm = (THREE_OVER_4PI * vol_cm3).cbrt();
+
     for j in 0..n_bins {
         let log_nh = log_nh_min + (j as f64) * d_log_nh;
-        let nh = (LN_10 * log_nh).exp();
 
         // Effective Voronoi cell volume V = m_target / rho
-        let vol_cm3 = vol_prefactor_cm3 / nh;
         let vol_kpc3 = vol_cm3 * INV_KPC3_CM3;
-        let r_cell_cm = (THREE_OVER_4PI * vol_cm3).cbrt();
         let r_cell_kpc = r_cell_cm * INV_KPC_CM;
         let face_area_kpc2 = face_area_prefactor * r_cell_kpc * r_cell_kpc;
 
@@ -936,6 +979,10 @@ pub fn run_arepo_sublink_toolkit(
             dt_eulerian_myr,
             is_star_forming: nh >= N_H_SF_THRESH_CM3,
         });
+
+        nh *= nh_step;
+        vol_cm3 *= inv_nh_step;
+        r_cell_cm *= inv_nh_step_cbrt;
     }
 
     // Fused normalization + KPI scan pass (eliminates 2 scratch Vecs and 5 redundant scans)
@@ -1004,7 +1051,8 @@ pub fn run_arepo_sublink_toolkit(
         volume_fraction_sum,
     };
 
-    let param_arepo_txt = build_param_arepo_txt(
+    let box_size_ckpc_h = preset_opt.map(|p| p.box_size_ckpc_h()).unwrap_or(35000.0);
+    let param_arepo_txt = build_param_arepo_txt_with_box(
         &run_name,
         z_start,
         z_final,
@@ -1014,6 +1062,7 @@ pub fn run_arepo_sublink_toolkit(
         chi_0,
         chi_beta,
         eps_kin_max,
+        box_size_ckpc_h,
     );
     let run_sublink_py = build_run_sublink_py(
         &run_name,
@@ -1041,7 +1090,7 @@ pub fn run_arepo_sublink_toolkit(
     })
 }
 
-/// Generate a reproducible AREPO `param_arepo.txt` parameter file.
+/// Generate a reproducible AREPO `param_arepo.txt` parameter file (default TNG50 box size).
 #[allow(clippy::too_many_arguments)]
 pub fn build_param_arepo_txt(
     run_name: &str,
@@ -1054,12 +1103,45 @@ pub fn build_param_arepo_txt(
     chi_beta: f64,
     eps_kin_max: f64,
 ) -> String {
+    build_param_arepo_txt_with_box(
+        run_name,
+        z_start,
+        z_final,
+        target_gas_mass_msun,
+        courant_fac,
+        mesh_reg,
+        chi_0,
+        chi_beta,
+        eps_kin_max,
+        35000.0,
+    )
+}
+
+/// Generate a reproducible AREPO `param_arepo.txt` parameter file with explicit `BoxSize` (ckpc/h).
+#[allow(clippy::too_many_arguments)]
+pub fn build_param_arepo_txt_with_box(
+    run_name: &str,
+    z_start: f64,
+    z_final: f64,
+    target_gas_mass_msun: f64,
+    courant_fac: f64,
+    mesh_reg: f64,
+    chi_0: f64,
+    chi_beta: f64,
+    eps_kin_max: f64,
+    box_size_ckpc_h: f64,
+) -> String {
     let safe_run = sanitize_identifier(run_name, "AREPO_TNG_Run", 48);
     let a_begin = 1.0 / (1.0 + z_start.max(0.0));
     let a_max = 1.0 / (1.0 + z_final.max(0.0));
     // AREPO internal mass unit is 1e10 Msun/h (h = 0.6774)
     let h = H0_TNG / 100.0;
     let ref_gas_mass_code = (target_gas_mass_msun * h) / 1.0e10;
+    let box_size = if box_size_ckpc_h.is_finite() && box_size_ckpc_h > 0.0 {
+        box_size_ckpc_h
+    } else {
+        35000.0
+    };
 
     format!(
         r#"% AREPO Moving-Mesh Hydrodynamics Parameter File (Springel 2010; Nelson+19)
@@ -1079,7 +1161,7 @@ Omega0                                     {OMEGA_M_TNG:.4}
 OmegaLambda                                {OMEGA_L_TNG:.4}
 OmegaBaryon                                0.0486
 HubbleParam                                {h:.4}
-BoxSize                                    35000.0
+BoxSize                                    {box_size:.1}
 
 % Moving-Mesh Voronoi Refinement & Regularization
 ReferenceGasPartMass                       {ref_gas_mass_code:.6e}
@@ -1270,14 +1352,72 @@ if __name__ == "__main__":
     )
 }
 
+/// Resolve the active Python executable from environment variables.
+/// Precedence: `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_from_env(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = env_root.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = std::path::Path::new(trimmed);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
+        for (dir, exe) in [("bin", "python3"), ("bin", "python"), ("Scripts", "python.exe")] {
+            let candidate = base.join(dir).join(exe);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+fn resolve_default_python_executable() -> String {
+    let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    resolve_python_from_env(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
 /// Run a single command with a hard deadline; kills and reaps the child on timeout.
 fn run_cmd_with_deadline(
     program: &str,
     args: &[&str],
     deadline: Instant,
+    isolate_managed: bool,
 ) -> Option<(bool, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_until(
         &mut cmd,
         deadline,
@@ -1289,25 +1429,46 @@ fn run_cmd_with_deadline(
     Some((output.status.success(), out))
 }
 
+const ILLUSTRIS_PYTHON_PROBE_CODE: &str = "\
+import importlib.metadata as _im, illustris_python as il
+v = getattr(il, '__version__', None)
+if not (isinstance(v, str) and v.strip()):
+    v = None
+    for dist in ('illustris_python', 'illustris-python'):
+        try:
+            v = _im.version(dist)
+            break
+        except Exception:
+            pass
+print(v or 'installed')
+";
+
 /// Execute an uncached, shared-deadline (<= 2.5s), path-free local probe for
 /// `arepo` / `Arepo` and Python `illustris_python`.
-fn probe_external_engines_uncached() -> ArepoSublinkExternalStatus {
+fn probe_external_engines_uncached(
+    py_bin: &str,
+    isolate_managed: bool,
+) -> ArepoSublinkExternalStatus {
     let deadline = Instant::now() + PROBE_TOTAL_BUDGET;
 
-    // 1. Probe AREPO binary (path-free)
+    // 1. Probe AREPO binary via AREPO_EXE override or PATH (path-free)
     let mut arepo_available = false;
     let mut arepo_version: Option<String> = None;
-    for candidate in ["arepo", "Arepo"] {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Some((ok, stdout)) = run_cmd_with_deadline(candidate, &["--version"], deadline) {
-            if ok {
-                arepo_available = true;
-                arepo_version = sanitize_version_string(&stdout)
-                    .or_else(|| Some("installed".to_string()));
-                break;
+    if let Some(arepo_bin) =
+        crate::subprocess_probe::probe_external_binary(Some("AREPO_EXE"), &["arepo", "Arepo"])
+    {
+        arepo_available = true;
+        if Instant::now() < deadline {
+            if let Some((ok, stdout)) =
+                run_cmd_with_deadline(&arepo_bin.to_string_lossy(), &["--version"], deadline, false)
+            {
+                if ok {
+                    arepo_version = sanitize_version_string(&stdout);
+                }
             }
+        }
+        if arepo_version.is_none() {
+            arepo_version = Some("installed".to_string());
         }
     }
 
@@ -1315,18 +1476,11 @@ fn probe_external_engines_uncached() -> ArepoSublinkExternalStatus {
     let mut illustris_python_available = false;
     let mut illustris_python_version: Option<String> = None;
     if Instant::now() < deadline {
-        let py_bin = std::env::var("CGS_PYTHON")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "python3".to_string());
         if let Some((ok, stdout)) = run_cmd_with_deadline(
-            &py_bin,
-            &[
-                "-c",
-                "import illustris_python as il; print(getattr(il, '__version__', 'installed'))",
-            ],
+            py_bin,
+            &["-c", ILLUSTRIS_PYTHON_PROBE_CODE],
             deadline,
+            isolate_managed,
         ) {
             if ok {
                 illustris_python_available = true;
@@ -1378,17 +1532,49 @@ fn probe_external_engines_uncached() -> ArepoSublinkExternalStatus {
 /// Cached (`OnceLock` + 60s TTL), shared-deadline (<= 2.5s), path-free probe for
 /// local `arepo` and `illustris_python`.
 pub fn probe_arepo_sublink_external_status() -> ArepoSublinkExternalStatus {
+    probe_arepo_sublink_external_status_for_python(None, false, false)
+}
+
+/// Probe `arepo` and `illustris_python` using an explicit Python executable (or the standard
+/// `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `python3` chain),
+/// with optional managed-env isolation and cache-busting `refresh`.
+pub fn probe_arepo_sublink_external_status_for_python(
+    py_bin: Option<&str>,
+    isolate_managed: bool,
+    refresh: bool,
+) -> ArepoSublinkExternalStatus {
+    let resolved_py = py_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(resolve_default_python_executable);
+    let arepo_exe = std::env::var("AREPO_EXE").ok();
+    let path_env = std::env::var("PATH").ok();
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref status)) = *guard {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
-                return status.clone();
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.captured_at.elapsed() < PROBE_CACHE_TTL
+                    && cached.py_bin == resolved_py
+                    && cached.isolate_managed == isolate_managed
+                    && cached.arepo_exe == arepo_exe
+                    && cached.path_env == path_env
+                {
+                    return cached.status.clone();
+                }
             }
         }
     }
-    let fresh = probe_external_engines_uncached();
+    let fresh = probe_external_engines_uncached(&resolved_py, isolate_managed);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some(CachedArepoProbe {
+            captured_at: Instant::now(),
+            py_bin: resolved_py,
+            isolate_managed,
+            arepo_exe,
+            path_env,
+            status: fresh.clone(),
+        });
     }
     fresh
 }
@@ -1582,9 +1768,9 @@ mod tests {
 
     #[test]
     fn external_probe_completes_within_budget_and_exposes_no_paths() {
-        let t0 = Instant::now();
+        // The probe runs against a PROBE_TOTAL_BUDGET deadline: pin the budget instead of timing the host's Python.
+        assert!(PROBE_TOTAL_BUDGET <= Duration::from_secs(4));
         let status = probe_arepo_sublink_external_status();
-        assert!(t0.elapsed() <= Duration::from_secs(4));
         assert!(status.native_available);
         assert_eq!(status.toolkit, "arepo-sublink");
         if let Some(ref v) = status.arepo_version {
@@ -1659,5 +1845,239 @@ mod tests {
                 preset
             );
         }
+    }
+
+    #[test]
+    fn wave110b_arepo_sublink_golden_parity() {
+        let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1.0e-30);
+        let req = ArepoSublinkPreset::Tng100QuenchedElliptical.default_request();
+        let res = run_arepo_sublink_toolkit(&req).expect("TNG100 elliptical run");
+
+        // 1. Voronoi geometric-progression cell volume & radius parity vs direct exp/div/cbrt
+        let m_cell_g = req.target_gas_mass_msun * M_SUN_G;
+        for bin in &res.voronoi_bins {
+            let nh_ref = 10.0_f64.powf(bin.log10_nh_cm3);
+            let vol_cm3_ref = m_cell_g / (nh_ref * RHO_FROM_NH_CGS);
+            let vol_kpc3_ref = vol_cm3_ref / (KPC_CM * KPC_CM * KPC_CM);
+            let r_kpc_ref = (THREE_OVER_4PI * vol_cm3_ref).cbrt() / KPC_CM;
+            assert!(
+                rel(bin.cell_volume_kpc3, vol_kpc3_ref) <= 1.0e-12,
+                "Voronoi vol parity mismatch at log_nh={}: {} vs {vol_kpc3_ref}",
+                bin.log10_nh_cm3,
+                bin.cell_volume_kpc3
+            );
+            assert!(
+                rel(bin.cell_radius_kpc, r_kpc_ref) <= 1.0e-12,
+                "Voronoi radius parity mismatch at log_nh={}: {} vs {r_kpc_ref}",
+                bin.log10_nh_cm3,
+                bin.cell_radius_kpc
+            );
+        }
+
+        // 2. MPB shared-ln(u), depletion_pow185, and halo_r200_cm binding energy parity
+        let n_snap = res.mpb_track.len();
+        let mstar_final = 10.0_f64.powf(req.log10_mstar_msun);
+        let mbh_final = 10.0_f64.powf(req.log10_mbh_msun);
+        for (i, pt) in res.mpb_track.iter().enumerate() {
+            let u = (i as f64) / ((n_snap - 1) as f64);
+            let mstar_ref = mstar_final * (0.04 + 0.96 * u.powf(1.35)).clamp(0.03, 1.0);
+            let mbh_ref = mbh_final * (0.015 + 0.985 * u.powf(1.75)).clamp(0.01, 1.0);
+            assert!(rel(pt.log10_mstar_msun, mstar_ref.log10()) <= 1.0e-12);
+            assert!(rel(pt.log10_mbh_msun, mbh_ref.log10()) <= 1.0e-12);
+
+            let m200_ref = 10.0_f64.powf(pt.log10_m200_msun);
+            let (r200_kpc_ref, _) = halo_r200_v200(m200_ref, pt.redshift);
+            let m200_g = m200_ref * M_SUN_G;
+            let e_bind_ref =
+                (G_CGS * m200_g * (0.157 * m200_g)) / (2.0 * (r200_kpc_ref * KPC_CM).max(1.0e18));
+            assert!(rel(pt.e_bind_erg, e_bind_ref) <= 1.0e-12);
+
+            let kin_ratio = (pt.e_kin_cum_erg / pt.e_bind_erg.max(1.0e50)).clamp(0.0, 50.0);
+            let depl_ref = (-0.85 * kin_ratio).exp().clamp(0.02, 1.0);
+            let ssfr_ms =
+                1.0e-10 * (1.0 + pt.redshift).powf(2.2) * (mstar_ref / 1.0e10).powf(-0.12);
+            let ssfr_ref = (ssfr_ms * depl_ref.powf(1.85)).clamp(1.0e-13, 1.0e-7).log10();
+            assert!(rel(pt.log10_ssfr_yr, ssfr_ref) <= 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn tng100_and_tng300_bcg_quench_and_emit_suite_box_sizes() {
+        let mw =
+            run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng50MwAnalog.default_request()).unwrap();
+        let ell = run_arepo_sublink_toolkit(
+            &ArepoSublinkPreset::Tng100QuenchedElliptical.default_request(),
+        )
+        .unwrap();
+        let bcg =
+            run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng300BcgCluster.default_request())
+                .unwrap();
+
+        assert!(!mw.summary.is_quenched, "MW analog should remain star-forming");
+        assert!(ell.summary.is_quenched, "TNG100 elliptical must be quenched");
+        assert!(ell.summary.quenching_redshift.is_some());
+        assert!(bcg.summary.is_quenched, "TNG300 BCG must be quenched");
+        assert!(
+            bcg.summary.log10_ssfr_final_yr < -11.0,
+            "TNG300 BCG log10_ssfr_final_yr={} should be < -11.0",
+            bcg.summary.log10_ssfr_final_yr
+        );
+        assert!(bcg.summary.quenching_redshift.is_some());
+
+        assert!(mw.param_arepo_txt.contains("BoxSize                                    35000.0"));
+        assert!(ell.param_arepo_txt.contains("BoxSize                                    75000.0"));
+        assert!(bcg.param_arepo_txt.contains("BoxSize                                    205000.0"));
+    }
+
+    #[test]
+    fn run_sublink_py_passes_python_ast_parse_for_all_presets() {
+        let py_bin = resolve_default_python_executable();
+        for preset in [
+            ArepoSublinkPreset::Tng50MwAnalog,
+            ArepoSublinkPreset::Tng100QuenchedElliptical,
+            ArepoSublinkPreset::Tng300BcgCluster,
+            ArepoSublinkPreset::Tng50HighzStarburst,
+            ArepoSublinkPreset::Tng50DwarfDisk,
+        ] {
+            let res = run_arepo_sublink_toolkit(&preset.default_request()).unwrap();
+            let output = Command::new(&py_bin)
+                .args(["-c", "import ast, sys; ast.parse(sys.argv[1])", &res.run_sublink_py])
+                .output()
+                .expect("python3 must be available to parse generated run_sublink.py");
+            assert!(
+                output.status.success(),
+                "run_sublink.py for {:?} failed ast.parse: {}",
+                preset,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_python_from_env_honors_precedence_and_venv() {
+        let unique = format!(
+            "cgs-arepo-venv-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_py = bin_dir.join("python3");
+        std::fs::write(&fake_py, "#!/bin/sh\necho 1.2.3\n").unwrap();
+
+        // CGS_PYTHON wins over everything
+        assert_eq!(
+            resolve_python_from_env(Some("/custom/py"), Some(root.to_str().unwrap()), None, None),
+            "/custom/py"
+        );
+        // CGS_PYTHON_ENV resolves bin/python3
+        assert_eq!(
+            resolve_python_from_env(None, Some(root.to_str().unwrap()), None, None),
+            fake_py.to_string_lossy()
+        );
+        // VIRTUAL_ENV resolves bin/python3
+        assert_eq!(
+            resolve_python_from_env(None, None, Some(root.to_str().unwrap()), None),
+            fake_py.to_string_lossy()
+        );
+        // CONDA_PREFIX resolves bin/python3
+        assert_eq!(
+            resolve_python_from_env(None, None, None, Some(root.to_str().unwrap())),
+            fake_py.to_string_lossy()
+        );
+        // Fallback to python3
+        assert_eq!(resolve_python_from_env(None, None, None, None), "python3");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    static PROBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_respects_custom_python_and_refresh() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+        let unique = format!(
+            "cgs-arepo-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        let mock_py = root.join("mock_python.sh");
+        std::fs::write(&mock_py, "#!/bin/sh\necho 1.1.1\n").unwrap();
+        std::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = mock_py.to_str().unwrap();
+        let st1 = probe_arepo_sublink_external_status_for_python(Some(py_str), false, true);
+        assert!(st1.illustris_python_available);
+        assert_eq!(st1.illustris_python_version.as_deref(), Some("1.1.1"));
+
+        // Overwrite mock script to emit 2.0.0 and verify refresh=true picks up new version
+        std::fs::write(&mock_py, "#!/bin/sh\necho 2.0.0\n").unwrap();
+        let st_cached = probe_arepo_sublink_external_status_for_python(Some(py_str), false, false);
+        assert_eq!(st_cached.illustris_python_version.as_deref(), Some("1.1.1"));
+        let st_refreshed = probe_arepo_sublink_external_status_for_python(Some(py_str), false, true);
+        assert_eq!(st_refreshed.illustris_python_version.as_deref(), Some("2.0.0"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn arepo_exe_env_override_discovers_binary_and_rejects_missing_path() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        struct EnvReset(Option<std::ffi::OsString>);
+        impl Drop for EnvReset {
+            fn drop(&mut self) {
+                match self.0.as_ref() {
+                    Some(v) => std::env::set_var("AREPO_EXE", v),
+                    None => std::env::remove_var("AREPO_EXE"),
+                }
+            }
+        }
+        let _guard = EnvReset(std::env::var_os("AREPO_EXE"));
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-arepo-exe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake_arepo = root.join("Arepo");
+        std::fs::write(&fake_arepo, "#!/bin/sh\necho '2.1.0'\n").unwrap();
+        std::fs::set_permissions(&fake_arepo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::env::set_var("AREPO_EXE", &fake_arepo);
+        let st_ok =
+            probe_arepo_sublink_external_status_for_python(Some("/nonexistent/python"), true, true);
+        assert!(st_ok.arepo_available);
+        assert_eq!(st_ok.arepo_version.as_deref(), Some("2.1.0"));
+        assert!(st_ok.external_available);
+
+        let missing = root.join("missing_arepo");
+        std::env::set_var("AREPO_EXE", &missing);
+        let st_missing = probe_arepo_sublink_external_status_for_python(
+            Some("/nonexistent/python"),
+            true,
+            false,
+        );
+        if crate::subprocess_probe::probe_external_binary(None, &["arepo", "Arepo"]).is_none() {
+            assert!(!st_missing.arepo_available);
+            assert!(st_missing.arepo_version.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

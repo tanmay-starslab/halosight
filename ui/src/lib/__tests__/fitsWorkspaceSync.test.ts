@@ -24,6 +24,7 @@ test('Live2DSyncController starts synced to 3D with XY projection and tracks sto
     field: 'OVI',
     loadedFitsPath: null,
     dataSource: 'procedural-fallback',
+    unsyncedStoreField: null,
   });
 
   // Changing 3D field while synced updates 2D field and triggers fetch
@@ -107,8 +108,9 @@ test('buildLive2DMapRequest & mapStoreFieldTo2DField map 3D fields to backend /a
   assert.equal(mapStoreFieldTo2DField('T'), 'T');
   assert.equal(mapStoreFieldTo2DField('Z'), 'Z');
   assert.equal(mapStoreFieldTo2DField('Pth'), 'Pth');
-  assert.equal(mapStoreFieldTo2DField('EM'), 'OVII');
-  assert.equal(mapStoreFieldTo2DField('Mach'), 'velsigma_los');
+  // No proxy quantities (audit c4 edge-2d-spectra finding 6).
+  assert.equal(mapStoreFieldTo2DField('EM'), null);
+  assert.equal(mapStoreFieldTo2DField('Mach'), null);
 
   const colReq = buildLive2DMapRequest('HI', 'xy', 'CGM');
   assert.equal(colReq.field, 'HI');

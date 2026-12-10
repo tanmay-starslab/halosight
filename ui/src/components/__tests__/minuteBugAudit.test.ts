@@ -27,9 +27,12 @@ describe('UI minute-bug audit regressions', () => {
       const added = (src.match(/window\.addEventListener\(/g) ?? []).length;
       const removed = (src.match(/window\.removeEventListener\(/g) ?? []).length;
       assert.ok(
-        added > 0 && removed >= added,
+        removed >= added,
         `${file}: expected removeEventListener (${removed}) >= addEventListener (${added})`,
       );
+      if (added === 0) {
+        assert.match(src, /focusTrap\??\.destroy\(\)/, `${file}: must clean up focusTrap in destroy()`);
+      }
       assert.match(src, /\bdestroy\s*\(\s*\)\s*:\s*void/, `${file}: missing destroy(): void`);
       if (src.includes('new ResizeObserver(')) {
         assert.match(src, /\.disconnect\(\)/, `${file}: ResizeObserver must call disconnect()`);
@@ -70,6 +73,8 @@ describe('UI minute-bug audit regressions', () => {
       readUi('styles/settings-modal.css'),
       readUi('styles/remote-compute-modal.css'),
       readUi('styles/scaling-explorer-modal.css'),
+      readUi('styles/spectra-caliper-overlay.css'),
+      readUi('styles/velocity-stack-xcorr.css'),
     ].join('\n');
 
     assert.match(
@@ -84,7 +89,7 @@ describe('UI minute-bug audit regressions', () => {
     );
 
     const square24 = [
-      '.rail-suite-scroll-btn',
+      '.rail-fav-btn',
       '.tng-filter-chip-rm',
       '.se-ref-clear',
       '.settings-search-clear',

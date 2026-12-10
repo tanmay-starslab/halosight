@@ -449,3 +449,63 @@ def test_widget_rejects_invalid_auth_redeem_path():
         embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="//evil.org/auth")
     with pytest.raises(ValueError):
         embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="https://evil.org")
+    with pytest.raises(ValueError):
+        embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="/auth/embed?foo=1")
+    with pytest.raises(ValueError):
+        embed_workbench("http://127.0.0.1:8790", auth_ticket="abc", auth_redeem_path="/auth/embed#frag")
+
+
+def test_widget_single_use_ticket_not_reused_across_repeated_renders():
+    w = embed_workbench("http://127.0.0.1:8790", workspace="spectra", auth_ticket="one-time-tok")
+    first = w._repr_html_()
+    assert "ticket=one-time-tok" in first
+
+    with pytest.warns(RuntimeWarning, match="already rendered"):
+        second = w._repr_html_()
+    assert "one-time-tok" not in second
+    assert 'src="http://127.0.0.1:8790/?workspace=spectra"' in second
+
+
+def test_cgs_client_embed_refreshes_ticket_on_repeated_repr_html():
+    tickets = ["ticket-first", "ticket-second"]
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float | None = None) -> _FakeResp:
+            tok = tickets.pop(0)
+            body = json.dumps({"ticket": tok, "redeem_path": "/auth/embed"}).encode("utf-8")
+            return _FakeResp(body)
+
+    client = CgsClient("http://127.0.0.1:8790", token="bearer-secret")
+    client._opener = _FakeOpener()  # type: ignore[assignment]
+    w = client.embed(workspace="3d")
+
+    first = w._repr_html_()
+    second = w._repr_html_()
+    assert "ticket-first" in first
+    assert "ticket-second" in second
+    assert "ticket-first" not in second
+
+
+def test_extract_spectra_table_computes_tau_max_from_ion_spectrum_tau_vec():
+    html_out = render_response_html(
+        {
+            "spectra": [
+                {
+                    "name": "OVI_1032",
+                    "log10_n_cm2": 14.3,
+                    "ew_angstrom": 0.18,
+                    "tau": [0.2, 1.4, 0.5],
+                }
+            ]
+        },
+        endpoint="/api/ray/cast",
+    )
+    assert "OVI_1032" in html_out
+    assert "1.4" in html_out

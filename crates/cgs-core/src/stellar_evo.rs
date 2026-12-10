@@ -2279,7 +2279,7 @@ pub fn format_stellar_evo_apj_latex(res: &StellarEvoResult) -> String {
         res.asteroseismology.seismic_mass_msun,
     ));
     out.push_str("\\enddata\n");
-    out.push_str("\\tablecomments{Computed with Cosmic Gas Studio MIST/Hurley+00 calibrated stellar tracks, Gaia DR3 extinction law $A_G = 2.74\\,E(B-V)$ and $E(G_{\\rm BP}-G_{\\rm RP}) = 1.34\\,E(B-V)$, Kjeldsen \\& Bedding (1995) scaling relations ($\\Delta\\nu_\\odot = 135.1\\,\\mu\\mathrm{Hz}$, $\\nu_{\\max,\\odot} = 3090\\,\\mu\\mathrm{Hz}$), and Bedding+11 / Mosser+14 mixed-mode period spacings.}\n");
+    out.push_str("\\tablecomments{Computed with HaloSight MIST/Hurley+00 calibrated stellar tracks, Gaia DR3 extinction law $A_G = 2.74\\,E(B-V)$ and $E(G_{\\rm BP}-G_{\\rm RP}) = 1.34\\,E(B-V)$, Kjeldsen \\& Bedding (1995) scaling relations ($\\Delta\\nu_\\odot = 135.1\\,\\mu\\mathrm{Hz}$, $\\nu_{\\max,\\odot} = 3090\\,\\mu\\mathrm{Hz}$), and Bedding+11 / Mosser+14 mixed-mode period spacings.}\n");
     out.push_str("\\end{deluxetable*}\n");
     out
 }

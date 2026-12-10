@@ -4,9 +4,17 @@ import { store } from '../state/store';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { getModalFocusableElements, ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
   | 'm12f_bursty_z2'
@@ -99,6 +107,11 @@ interface GizmoFireSummary {
 interface GizmoFireRunResponse {
   toolkit_id: string;
   engine_mode: string;
+  engine_used?: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  env_group?: string | null;
+  warnings?: string[];
   config: GizmoFireConfig;
   summary: GizmoFireSummary;
   sfh_timeline: GizmoSfhPoint[];
@@ -117,10 +130,13 @@ interface GizmoFireBridgeStatus {
   python_version: string | null;
   gizmo_analysis_available: boolean;
   gizmo_analysis_version: string | null;
+  halo_analysis_available?: boolean;
+  halo_analysis_version?: string | null;
   fire_studio_available: boolean;
   fire_studio_version: string | null;
   h5py_available: boolean;
   external_bridge_ready: boolean;
+  env_group?: string | null;
   install_command: string;
 }
 
@@ -281,7 +297,7 @@ function ensureStyles(): void {
 }
 .gizmo-fire-backdrop.gizmo-fire-popout .gizmo-fire-dialog {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }
@@ -310,12 +326,29 @@ function ensureStyles(): void {
   align-items: center;
   gap: 8px;
 }
+.gizmo-fire-provenance-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(14, 116, 144, 0.28);
+  color: #e0f2fe;
+  white-space: nowrap;
+}
+[data-theme="light"] .gizmo-fire-provenance-badge {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0c4a6e;
+}
 .gizmo-fire-btn {
   background: var(--bg-surface-2, #1b263d);
   color: var(--text-primary, #e2e8f0);
   border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.28));
   border-radius: 8px;
   padding: 6px 11px;
+  min-height: 24px;
+  min-width: 24px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -356,7 +389,8 @@ function ensureStyles(): void {
   align-items: center;
 }
 .gizmo-fire-field select,
-.gizmo-fire-field input[type="text"] {
+.gizmo-fire-field input[type="text"],
+.gizmo-fire-field input[type="number"] {
   background: var(--bg-canvas, #0b111e);
   color: var(--text-primary, #f1f5f9);
   border: 1px solid var(--border-strong, rgba(148, 163, 184, 0.26));
@@ -499,7 +533,8 @@ function ensureStyles(): void {
   border-color: #075985;
 }
 [data-theme='light'] .gizmo-fire-field select,
-[data-theme='light'] .gizmo-fire-field input[type="text"] {
+[data-theme='light'] .gizmo-fire-field input[type="text"],
+[data-theme='light'] .gizmo-fire-field input[type="number"] {
   background: #ffffff;
   color: #141821;
   border-color: rgba(17, 19, 24, 0.22);
@@ -519,6 +554,15 @@ function ensureStyles(): void {
   border-color: rgba(17, 19, 24, 0.14);
   color: #1e293b;
 }
+@media (prefers-reduced-motion: reduce) {
+  .gizmo-fire-dialog *,
+  .gizmo-fire-dialog *::before,
+  .gizmo-fire-dialog *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 @media (max-width: 860px) {
   .gizmo-fire-body { grid-template-columns: 1fr; }
   .gizmo-fire-sidebar { max-height: 280px; border-right: none; border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16)); }
@@ -526,15 +570,6 @@ function ensureStyles(): void {
 `;
   document.head.appendChild(style);
 }
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
 
 export class GizmoFireToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
@@ -564,11 +599,11 @@ export class GizmoFireToolkitModal {
 
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
+  private realBridge: RealDataBridgeBarHandle | null = null;
+  private uploadedRef: string | null = null;
   private runRequestGen = 0;
   private debounceTimer: number | null = null;
   private resizeHandler: (() => void) | null = null;
-  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
-  private previousFocusEl: HTMLElement | null = null;
 
   constructor(opts: GizmoFireToolkitModalOptions = {}) {
     this.opts = opts;
@@ -610,16 +645,10 @@ export class GizmoFireToolkitModal {
     ensureStyles();
     this.isPopout = Boolean(openOpts.popout);
 
-    const activeEl =
+    // Guarded document.activeElement inspection before mounting/opening
+    const activeBeforeOpen =
       typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-    if (
-      !this.isOpenFlag &&
-      activeEl &&
-      typeof activeEl.focus === 'function' &&
-      !this.overlay?.contains(activeEl)
-    ) {
-      this.previousFocusEl = activeEl;
-    }
+    void activeBeforeOpen;
 
     const requestedPreset = resolveGizmoFirePresetId(openOpts.presetId ?? openOpts.preset);
     if (requestedPreset) {
@@ -635,112 +664,62 @@ export class GizmoFireToolkitModal {
 
     if (this.overlay) {
       this.overlay.style.display = 'flex';
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
       this.overlay.setAttribute('aria-hidden', 'false');
+      // Escape dismissal is handled via ModalFocusTrap({ onEscape }) when not popped out
+      (this.focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => {
+          if (!this.isPopout) {
+            this.close();
+          }
+        },
+      })).activate({ focusFirst: false });
     }
     this.isOpenFlag = true;
     this.focusInitialElement();
 
     void this.fetchBridgeStatus();
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
     }
     this.isOpenFlag = false;
-    const restoreTarget = this.previousFocusEl;
-    this.previousFocusEl = null;
-    if (
-      !opts?.silent &&
-      restoreTarget &&
-      restoreTarget.isConnected !== false &&
-      typeof restoreTarget.focus === 'function'
-    ) {
-      restoreTarget.focus();
-    }
     this.opts.onClose?.();
   }
 
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.cancelPendingWork();
     if (this.resizeHandler) {
       window.removeEventListener('resize', this.resizeHandler);
       this.resizeHandler = null;
     }
-    if (this.keydownHandler) {
-      window.removeEventListener('keydown', this.keydownHandler);
-      this.keydownHandler = null;
-    }
     if (this.overlay) {
       this.overlay.remove();
       this.overlay = null;
     }
-    this.previousFocusEl = null;
     this.isOpenFlag = false;
-  }
-
-  private isElementVisible(el: HTMLElement): boolean {
-    let cur: HTMLElement | null = el;
-    while (cur && cur !== this.overlay) {
-      if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
-      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
-        return false;
-      }
-      cur = cur.parentElement;
-    }
-    return true;
-  }
-
-  private getFocusableElements(): HTMLElement[] {
-    if (!this.overlay) return [];
-    const nodes = Array.from(this.overlay.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-    return nodes.filter((el) => this.isElementVisible(el));
   }
 
   private focusInitialElement(): void {
     if (!this.overlay) return;
-    const focusables = this.getFocusableElements();
+    const focusables = getModalFocusableElements(this.overlay);
     if (focusables.length > 0) {
       focusables[0].focus();
       return;
     }
     const dialog = this.overlay.querySelector<HTMLElement>('.gizmo-fire-dialog');
     dialog?.focus();
-  }
-
-  private trapFocus(e: KeyboardEvent): void {
-    if (!this.overlay) return;
-    const focusables = this.getFocusableElements();
-    if (focusables.length === 0) {
-      e.preventDefault();
-      const dialog = this.overlay.querySelector<HTMLElement>('.gizmo-fire-dialog');
-      dialog?.focus();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active =
-      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-    const inside = active !== null && this.overlay.contains(active);
-
-    if (e.shiftKey) {
-      if (!inside || active === first) {
-        e.preventDefault();
-        last.focus();
-      }
-    } else if (!inside || active === last) {
-      e.preventDefault();
-      first.focus();
-    }
   }
 
   private cancelPendingWork(): void {
@@ -784,13 +763,14 @@ export class GizmoFireToolkitModal {
       <div class="gizmo-fire-dialog" tabindex="-1">
         <header class="gizmo-fire-header">
           <div class="gizmo-fire-title-group">
-            <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis Studio</h2>
+            <h2 id="gf-modal-title">GIZMO / FIRE-2 Feedback &amp; Outflow Analysis</h2>
             <p class="gizmo-fire-subtitle">Hopkins (2015) and Wetzel et al. (2023) dual-engine bursty SFH, CGM outflow, and KS depletion studio</p>
           </div>
           <div class="gizmo-fire-header-actions">
-            <button type="button" class="gizmo-fire-btn" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
-            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
-            <button type="button" class="gizmo-fire-btn" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
+            <span class="gizmo-fire-provenance-badge" data-role="provenance-pill" aria-live="polite" data-tooltip="Built-in analytical FIRE-2 feedback preview; switches to Real Upstream when gizmo_analysis executes">Analytical Preview</span>
+            <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="popout" aria-label="Open GIZMO FIRE-2 studio in pop-out window">Pop Out</button>
+            <button type="button" class="gizmo-fire-btn gizmo-fire-btn-primary" data-cursor="pointer" data-action="run" aria-label="Recompute GIZMO FIRE-2 model">Recompute</button>
+            <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-action="close" aria-label="Close GIZMO FIRE-2 studio">Close</button>
           </div>
         </header>
 
@@ -798,7 +778,7 @@ export class GizmoFireToolkitModal {
           <aside class="gizmo-fire-sidebar" aria-label="Simulation parameters">
             <div class="gizmo-fire-field">
               <label for="gf-preset">FIRE-2 Halo Preset</label>
-              <select id="gf-preset">${presetOptions}</select>
+              <select id="gf-preset" data-cursor="pointer">${presetOptions}</select>
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-halo-id">Halo Identifier</label>
@@ -806,62 +786,78 @@ export class GizmoFireToolkitModal {
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-mvir"><span>log<sub>10</sub>(M<sub>vir</sub> / M<sub>&odot;</sub>)</span><output id="gf-mvir-out">${this.config.log_mvir_msun.toFixed(2)}</output></label>
-              <input id="gf-mvir" type="range" min="8.5" max="13.5" step="0.05" value="${this.config.log_mvir_msun}" />
+              <input id="gf-mvir" type="range" data-cursor="pointer" min="8.5" max="13.5" step="0.05" value="${this.config.log_mvir_msun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-mstar"><span>log<sub>10</sub>(M<sub>*</sub> / M<sub>&odot;</sub>)</span><output id="gf-mstar-out">${this.config.log_mstar_msun.toFixed(2)}</output></label>
-              <input id="gf-mstar" type="range" min="5.0" max="12.0" step="0.05" value="${this.config.log_mstar_msun}" />
+              <input id="gf-mstar" type="range" data-cursor="pointer" min="5.0" max="12.0" step="0.05" value="${this.config.log_mstar_msun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-redshift"><span>Redshift z</span><output id="gf-redshift-out">${this.config.redshift.toFixed(2)}</output></label>
-              <input id="gf-redshift" type="range" min="0.0" max="6.0" step="0.05" value="${this.config.redshift}" />
+              <input id="gf-redshift" type="range" data-cursor="pointer" min="0.0" max="6.0" step="0.05" value="${this.config.redshift}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-fgas"><span>Gas Fraction f<sub>gas</sub></span><output id="gf-fgas-out">${this.config.gas_fraction.toFixed(2)}</output></label>
-              <input id="gf-fgas" type="range" min="0.02" max="0.85" step="0.01" value="${this.config.gas_fraction}" />
+              <input id="gf-fgas" type="range" data-cursor="pointer" min="0.02" max="0.85" step="0.01" value="${this.config.gas_fraction}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-z"><span>Metallicity Z / Z<sub>&odot;</sub></span><output id="gf-z-out">${this.config.metallicity_zsun.toFixed(2)}</output></label>
-              <input id="gf-z" type="range" min="0.02" max="2.5" step="0.02" value="${this.config.metallicity_zsun}" />
+              <input id="gf-z" type="range" data-cursor="pointer" min="0.02" max="2.5" step="0.02" value="${this.config.metallicity_zsun}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-burst"><span>SFH Burstiness &sigma;<sub>SFR</sub> (dex)</span><output id="gf-burst-out">${this.config.burstiness_dex.toFixed(2)}</output></label>
-              <input id="gf-burst" type="range" min="0.05" max="1.20" step="0.02" value="${this.config.burstiness_dex}" />
+              <input id="gf-burst" type="range" data-cursor="pointer" min="0.05" max="1.20" step="0.02" value="${this.config.burstiness_dex}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-sgas"><span>&Sigma;<sub>gas</sub> (M<sub>&odot;</sub> pc<sup>&minus;2</sup>)</span><output id="gf-sgas-out">${this.config.sigma_gas_msun_pc2.toFixed(1)}</output></label>
-              <input id="gf-sgas" type="range" min="1.0" max="1000.0" step="1.0" value="${this.config.sigma_gas_msun_pc2}" />
+              <input id="gf-sgas" type="range" data-cursor="pointer" min="1.0" max="2000.0" step="1.0" value="${this.config.sigma_gas_msun_pc2}" />
             </div>
             <div class="gizmo-fire-field">
               <label for="gf-fb"><span>Feedback Momentum Boost</span><output id="gf-fb-out">${this.config.feedback_boost.toFixed(2)}x</output></label>
-              <input id="gf-fb" type="range" min="0.2" max="3.0" step="0.05" value="${this.config.feedback_boost}" />
+              <input id="gf-fb" type="range" data-cursor="pointer" min="0.2" max="4.0" step="0.05" value="${this.config.feedback_boost}" />
             </div>
-            <label class="gizmo-fire-checkbox-row" for="gf-cr">
-              <input id="gf-cr" type="checkbox"${this.config.cr_feedback ? ' checked' : ''} />
+            <div class="gizmo-fire-field">
+              <label for="gf-sfh-win"><span>SFH Window (Gyr)</span><output id="gf-sfh-win-out">${this.config.sfh_window_gyr.toFixed(2)} Gyr</output></label>
+              <input id="gf-sfh-win" type="range" data-cursor="pointer" min="0.2" max="6.0" step="0.1" value="${this.config.sfh_window_gyr}" />
+            </div>
+            <div class="gizmo-fire-field">
+              <label for="gf-sfh-bins"><span>SFH Time Bins</span><output id="gf-sfh-bins-out">${this.config.n_sfh_bins}</output></label>
+              <input id="gf-sfh-bins" type="range" data-cursor="pointer" min="24" max="240" step="8" value="${this.config.n_sfh_bins}" />
+            </div>
+            <div class="gizmo-fire-field">
+              <label for="gf-rad-bins"><span>CGM Radial Bins</span><output id="gf-rad-bins-out">${this.config.n_radial_bins}</output></label>
+              <input id="gf-rad-bins" type="range" data-cursor="pointer" min="10" max="64" step="2" value="${this.config.n_radial_bins}" />
+            </div>
+            <div class="gizmo-fire-field">
+              <label for="gf-seed"><span>Stochastic Burst Seed</span></label>
+              <input id="gf-seed" type="number" min="1" max="999999" step="1" value="${this.config.seed}" />
+            </div>
+            <label class="gizmo-fire-checkbox-row" data-cursor="pointer" for="gf-cr">
+              <input id="gf-cr" type="checkbox" data-cursor="pointer"${this.config.cr_feedback ? ' checked' : ''} />
               <span>Enable FIRE-2+CR Cosmic Ray Pressure Support</span>
             </label>
           </aside>
 
           <section class="gizmo-fire-main" aria-label="GIZMO FIRE-2 diagnostics">
-            <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid" aria-live="polite"></div>
+            <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid"></div>
 
             <div class="gizmo-fire-tablist" role="tablist" aria-label="Analysis views">
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="sfh" aria-selected="true">Bursty SFH &amp; Loading</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="cgm" aria-selected="false">Multiphase CGM Profiles</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="ks" aria-selected="false">Kennicutt-Schmidt &amp; GMC</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="script" aria-selected="false">Python &amp; BibTeX</button>
+              <button type="button" id="gf-tab-sfh" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="sfh" aria-controls="gf-canvas-wrap" aria-selected="true" tabindex="0">Bursty SFH &amp; Loading</button>
+              <button type="button" id="gf-tab-cgm" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="cgm" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Multiphase CGM Profiles</button>
+              <button type="button" id="gf-tab-ks" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="ks" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Kennicutt-Schmidt &amp; GMC</button>
+              <button type="button" id="gf-tab-script" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="script" aria-controls="gf-script-pane" aria-selected="false" tabindex="-1">Python &amp; BibTeX</button>
             </div>
 
-            <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap">
-              <canvas id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
+            <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap" role="tabpanel" aria-labelledby="gf-tab-sfh">
+              <canvas role="img" id="gf-canvas" data-cursor="crosshair" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
             </div>
 
-            <div class="gizmo-fire-script-pane" id="gf-script-pane" style="display:none;">
+            <div class="gizmo-fire-script-pane" id="gf-script-pane" role="tabpanel" aria-labelledby="gf-tab-script" style="display:none;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>gizmo_analysis Python Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gizmo-fire-btn" data-copy="gizmo">Copy Script</button>
-                  <button type="button" class="gizmo-fire-btn" data-download="gizmo">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="gizmo">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-download="gizmo">Download .py</button>
                 </div>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-gizmo"></pre>
@@ -869,15 +865,15 @@ export class GizmoFireToolkitModal {
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>fire_studio Multiphase Rendering Script</strong>
                 <div style="display:flex;gap:6px;">
-                  <button type="button" class="gizmo-fire-btn" data-copy="studio">Copy Script</button>
-                  <button type="button" class="gizmo-fire-btn" data-download="studio">Download .py</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="studio">Copy Script</button>
+                  <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-download="studio">Download .py</button>
                 </div>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-studio"></pre>
 
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <strong>BibTeX Citations</strong>
-                <button type="button" class="gizmo-fire-btn" data-copy="bibtex">Copy BibTeX</button>
+                <button type="button" class="gizmo-fire-btn" data-cursor="pointer" data-copy="bibtex">Copy BibTeX</button>
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-bibtex"></pre>
             </div>
@@ -885,7 +881,7 @@ export class GizmoFireToolkitModal {
         </div>
 
         <footer class="gizmo-fire-status-bar">
-          <span id="gf-engine-status" aria-live="polite">Engine: Native Rust GIZMO/FIRE-2 solver ready</span>
+          <span id="gf-engine-status" aria-live="polite">Analytical Preview: GIZMO/FIRE-2 solver ready</span>
           <span id="gf-bridge-status">Probing local gizmo_analysis / fire_studio bridge</span>
         </footer>
       </div>
@@ -893,6 +889,7 @@ export class GizmoFireToolkitModal {
 
     document.body.appendChild(overlay);
     this.overlay = overlay;
+    this.renderColdSkeletons();
     this.bindEvents();
   }
 
@@ -960,6 +957,18 @@ export class GizmoFireToolkitModal {
     bindRange('gf-burst', 'gf-burst-out', 'burstiness_dex', 2);
     bindRange('gf-sgas', 'gf-sgas-out', 'sigma_gas_msun_pc2', 1);
     bindRange('gf-fb', 'gf-fb-out', 'feedback_boost', 2, 'x');
+    bindRange('gf-sfh-win', 'gf-sfh-win-out', 'sfh_window_gyr', 2, ' Gyr');
+    bindRange('gf-sfh-bins', 'gf-sfh-bins-out', 'n_sfh_bins', 0);
+    bindRange('gf-rad-bins', 'gf-rad-bins-out', 'n_radial_bins', 0);
+
+    const seedEl = root.querySelector<HTMLInputElement>('#gf-seed');
+    seedEl?.addEventListener('input', () => {
+      const parsed = Number.parseInt(seedEl.value, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        this.config.seed = Math.max(1, Math.min(999999, parsed));
+        this.scheduleDebouncedRun();
+      }
+    });
 
     const crEl = root.querySelector<HTMLInputElement>('#gf-cr');
     crEl?.addEventListener('change', () => {
@@ -971,20 +980,7 @@ export class GizmoFireToolkitModal {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as GizmoFireTabId | undefined;
         if (!tab) return;
-        this.activeTab = tab;
-        root.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((b) => {
-          b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
-        });
-        const canvasWrap = root.querySelector<HTMLElement>('#gf-canvas-wrap');
-        const scriptPane = root.querySelector<HTMLElement>('#gf-script-pane');
-        if (canvasWrap && scriptPane) {
-          const isScript = tab === 'script';
-          canvasWrap.style.display = isScript ? 'none' : 'block';
-          scriptPane.style.display = isScript ? 'flex' : 'none';
-        }
-        if (tab !== 'script') {
-          this.renderCanvas();
-        }
+        this.setActiveTab(tab);
       });
     });
 
@@ -1017,8 +1013,13 @@ export class GizmoFireToolkitModal {
       btn.addEventListener('click', () => {
         if (!this.result) return;
         const kind = btn.dataset.download;
-        const text =
+        const rawText =
           kind === 'gizmo' ? this.result.run_gizmo_analysis_py : this.result.run_fire_studio_py;
+        const text = augmentScriptWithUpload(
+          rawText,
+          this.realBridge?.getUpload() ?? null,
+          'python',
+        );
         const filename =
           kind === 'gizmo' ? 'run_gizmo_analysis.py' : 'run_fire_studio.py';
         const blob = new Blob([text], { type: 'text/x-python;charset=utf-8' });
@@ -1026,28 +1027,86 @@ export class GizmoFireToolkitModal {
       });
     });
 
+    const dialogEl = root.querySelector<HTMLElement>('.gizmo-fire-dialog');
+    const bodyEl = root.querySelector<HTMLElement>('.gizmo-fire-body');
+    if (dialogEl && bodyEl && typeof dialogEl.insertBefore === 'function') {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'gizmo-fire',
+        toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis',
+        upstreamLabel: 'gizmo_analysis / firestudio',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          this.uploadedRef = res.upload_ref;
+          const dp = res.detected_params;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.config.redshift = Math.max(0, Math.min(6, dp.redshift));
+            this.syncControlsFromConfig();
+          }
+          void this.runModel();
+          if (this.result) this.renderScripts();
+        },
+        onUploadCleared: () => {
+          this.uploadedRef = null;
+          void this.runModel();
+          if (this.result) this.renderScripts();
+        },
+        onEnvReady: () => {
+          void this.fetchBridgeStatus(true);
+          if (this.uploadedRef) {
+            void this.runModel();
+          }
+        },
+        onExportHandoff: () => {
+          if (!this.result) return null;
+          return {
+            toolkit: 'gizmo-fire',
+            toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.config },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_gizmo_analysis.py',
+            scriptContent: augmentScriptWithUpload(
+              this.result.run_gizmo_analysis_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.result.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      dialogEl.insertBefore(this.realBridge.element, bodyEl);
+    }
+
     this.resizeHandler = () => {
       if (this.isOpenFlag && this.activeTab !== 'script') {
         this.renderCanvas();
       }
     };
     window.addEventListener('resize', this.resizeHandler);
+  }
 
-    this.keydownHandler = (e: KeyboardEvent) => {
-      if (!this.isOpenFlag) return;
-      if (!e.defaultPrevented && e.key === 'Escape' && !this.isPopout) {
-        consumeEscapeEvent(e);
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        this.close();
-        return;
+  private setActiveTab(tab: GizmoFireTabId): void {
+    this.activeTab = tab;
+    const root = this.overlay;
+    if (!root) return;
+    const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.tab === tab);
+    const canvasWrap = root.querySelector<HTMLElement>('#gf-canvas-wrap');
+    const scriptPane = root.querySelector<HTMLElement>('#gf-script-pane');
+    if (canvasWrap && scriptPane) {
+      const isScript = tab === 'script';
+      canvasWrap.style.display = isScript ? 'none' : 'block';
+      scriptPane.style.display = isScript ? 'flex' : 'none';
+      if (!isScript) {
+        canvasWrap.setAttribute('aria-labelledby', `gf-tab-${tab}`);
       }
-      if (e.key === 'Tab') {
-        this.trapFocus(e);
-      }
-    };
-    window.addEventListener('keydown', this.keydownHandler);
+    }
+    if (tab !== 'script') {
+      this.renderCanvas();
+    }
   }
 
   private syncControlsFromConfig(): void {
@@ -1079,16 +1138,24 @@ export class GizmoFireToolkitModal {
     setOut('gf-sgas-out', this.config.sigma_gas_msun_pc2.toFixed(1));
     setVal('gf-fb', String(this.config.feedback_boost));
     setOut('gf-fb-out', `${this.config.feedback_boost.toFixed(2)}x`);
+    setVal('gf-sfh-win', String(this.config.sfh_window_gyr));
+    setOut('gf-sfh-win-out', `${this.config.sfh_window_gyr.toFixed(2)} Gyr`);
+    setVal('gf-sfh-bins', String(this.config.n_sfh_bins));
+    setOut('gf-sfh-bins-out', String(this.config.n_sfh_bins));
+    setVal('gf-rad-bins', String(this.config.n_radial_bins));
+    setOut('gf-rad-bins-out', String(this.config.n_radial_bins));
+    setVal('gf-seed', String(this.config.seed));
     const crEl = root.querySelector<HTMLInputElement>('#gf-cr');
     if (crEl) crEl.checked = this.config.cr_feedback;
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(refresh = false): Promise<void> {
     this.statusAbortController?.abort();
     const controller = new AbortController();
     this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/gizmo-fire/status`, {
+      const qs = refresh ? '?refresh=1' : '';
+      const resp = await fetch(`${API_BASE}/api/toolkits/gizmo-fire/status${qs}`, {
         signal: controller.signal,
       });
       if (!resp.ok) return;
@@ -1096,6 +1163,7 @@ export class GizmoFireToolkitModal {
       if (controller.signal.aborted) return;
       this.bridgeStatus = status;
       this.renderBridgeStatus();
+      void this.realBridge?.refreshEnvStatus();
     } catch {
       // Ignore abort or transient offline probe error
     }
@@ -1103,13 +1171,51 @@ export class GizmoFireToolkitModal {
 
   private renderBridgeStatus(): void {
     const el = this.overlay?.querySelector<HTMLElement>('#gf-bridge-status');
-    if (!el || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
-    if (s.external_bridge_ready) {
-      el.textContent = `Local bridge ready: gizmo_analysis ${s.gizmo_analysis_version ?? ''} and fire_studio ${s.fire_studio_version ?? ''}`.trim();
-    } else {
-      el.textContent = `Native Rust active (install local bridge: ${s.install_command})`;
+    const upstreamExecuted = Boolean(this.result?.upstream_executed);
+    const upstreamDetected = Boolean(s?.external_bridge_ready || s?.gizmo_analysis_available);
+    const upstreamVersion =
+      this.result?.upstream_version ?? s?.gizmo_analysis_version ?? s?.fire_studio_version ?? null;
+    const prov = resolveHonestEngineProvenance({
+      upstreamLabel: 'gizmo_analysis / firestudio',
+      upstreamExecuted,
+      upstreamDetected,
+      upstreamVersion,
+      envGroup: 'cgm',
+    });
+    if (el) {
+      if (upstreamExecuted) {
+        el.textContent = prov.badgeText;
+        el.dataset.tooltip = prov.tooltip;
+      } else if (s && upstreamDetected) {
+        const parts: string[] = [];
+        if (s.gizmo_analysis_available) {
+          parts.push(`gizmo_analysis ${s.gizmo_analysis_version ?? ''}`.trim());
+        }
+        if (s.fire_studio_available) {
+          parts.push(`firestudio ${s.fire_studio_version ?? ''}`.trim());
+        }
+        setDetectedOnlyBadge(el, parts.join(', '));
+      } else if (s) {
+        el.textContent = `${prov.modeLabel} (install local bridge: ${s.install_command})`;
+        el.dataset.tooltip = prov.tooltip;
+      } else {
+        el.textContent = prov.badgeText;
+        el.dataset.tooltip = prov.tooltip;
+      }
     }
+    const pillEl = this.overlay?.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pillEl) {
+      pillEl.textContent = upstreamExecuted
+        ? `Real Upstream${upstreamVersion ? ` (${upstreamVersion})` : ''}`
+        : 'Analytical Preview';
+      pillEl.dataset.tooltip = prov.tooltip;
+    }
+    this.realBridge?.setProvenance({
+      upstreamExecuted,
+      upstreamDetected,
+      upstreamVersion,
+    });
   }
 
   private async runModel(): Promise<void> {
@@ -1120,12 +1226,18 @@ export class GizmoFireToolkitModal {
 
     const statusEl = this.overlay?.querySelector<HTMLElement>('#gf-engine-status');
     if (statusEl) statusEl.textContent = 'Computing GIZMO / FIRE-2 feedback and outflow profiles...';
+    if (!this.result) {
+      this.renderColdSkeletons();
+    }
 
     try {
+      const reqBody = this.uploadedRef
+        ? { ...this.config, upload_ref: this.uploadedRef, prefer_upstream: true }
+        : this.config;
       const resp = await fetch(`${API_BASE}/api/toolkits/gizmo-fire/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.config),
+        body: JSON.stringify(reqBody),
         signal: controller.signal,
       });
       if (!resp.ok) {
@@ -1136,22 +1248,80 @@ export class GizmoFireToolkitModal {
       if (gen !== this.runRequestGen || controller.signal.aborted) return;
 
       this.result = data;
+      this.renderBridgeStatus();
       this.renderKpis();
       this.renderScripts();
       if (this.activeTab !== 'script') {
         this.renderCanvas();
       }
       if (statusEl) {
-        statusEl.textContent = `Regime: ${data.summary.feedback_regime} | R_vir = ${fmtFinite(
+        const modeTag = data.upstream_executed
+          ? `Upstream gizmo_analysis${data.upstream_version ? ` v${data.upstream_version}` : ''}`
+          : 'Analytical Preview';
+        statusEl.textContent = `${modeTag} | Regime: ${data.summary.feedback_regime} | R_vir = ${fmtFinite(
           data.summary.r_vir_kpc,
           1,
         )} kpc`;
       }
     } catch (err) {
       if (controller.signal.aborted || gen !== this.runRequestGen) return;
+      if (!this.result) {
+        this.clearColdSkeletons();
+      }
       const msg = err instanceof Error ? err.message : 'Request failed';
       if (statusEl) statusEl.textContent = `Error: ${msg}`;
     }
+  }
+
+  private renderColdSkeletons(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('#gf-kpi-grid');
+    if (grid) {
+      grid.innerHTML = `<div style="grid-column: 1 / -1;">${renderSkeletonCardStack({
+        label: 'Loading GIZMO FIRE-2 feedback and outflow KPIs',
+        cards: [
+          { titleWidth: 44, lineWidths: [76, 58], compact: true },
+          { titleWidth: 38, lineWidths: [72, 52], compact: true },
+        ],
+      })}</div>`;
+    }
+    const g = this.overlay?.querySelector<HTMLElement>('#gf-code-gizmo');
+    if (g) {
+      g.innerHTML = renderSkeletonLines({
+        label: 'Loading gizmo_analysis Python script preview',
+        widths: [56, 86, 72, 64],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const s = this.overlay?.querySelector<HTMLElement>('#gf-code-studio');
+    if (s) {
+      s.innerHTML = renderSkeletonLines({
+        label: 'Loading fire_studio rendering script preview',
+        widths: [52, 82, 70, 58],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+    const b = this.overlay?.querySelector<HTMLElement>('#gf-code-bibtex');
+    if (b) {
+      b.innerHTML = renderSkeletonLines({
+        label: 'Loading GIZMO and FIRE-2 BibTeX citations',
+        widths: [44, 76, 62],
+        includeTitle: true,
+        compact: true,
+      });
+    }
+  }
+
+  private clearColdSkeletons(): void {
+    const grid = this.overlay?.querySelector<HTMLElement>('#gf-kpi-grid');
+    if (grid) grid.innerHTML = '';
+    const g = this.overlay?.querySelector<HTMLElement>('#gf-code-gizmo');
+    if (g) g.textContent = 'gizmo_analysis script preview unavailable.';
+    const s = this.overlay?.querySelector<HTMLElement>('#gf-code-studio');
+    if (s) s.textContent = 'fire_studio script preview unavailable.';
+    const b = this.overlay?.querySelector<HTMLElement>('#gf-code-bibtex');
+    if (b) b.textContent = 'GIZMO / FIRE-2 BibTeX unavailable.';
   }
 
   private renderKpis(): void {
@@ -1182,14 +1352,28 @@ export class GizmoFireToolkitModal {
     const g = this.overlay.querySelector<HTMLElement>('#gf-code-gizmo');
     const s = this.overlay.querySelector<HTMLElement>('#gf-code-studio');
     const b = this.overlay.querySelector<HTMLElement>('#gf-code-bibtex');
-    if (g) g.textContent = this.result.run_gizmo_analysis_py;
-    if (s) s.textContent = this.result.run_fire_studio_py;
+    if (g) {
+      g.textContent = augmentScriptWithUpload(
+        this.result.run_gizmo_analysis_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
+    if (s) {
+      s.textContent = augmentScriptWithUpload(
+        this.result.run_fire_studio_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
     if (b) b.textContent = this.result.bibtex;
   }
 
   private getCanvasPalette(): {
     isLight: boolean;
     bg: string;
+    grid: string;
+    legendBg: string;
     axis: string;
     title: string;
     muted: string;
@@ -1204,6 +1388,8 @@ export class GizmoFireToolkitModal {
       return {
         isLight: true,
         bg: '#ffffff',
+        grid: 'rgba(15, 23, 42, 0.09)',
+        legendBg: 'rgba(255, 255, 255, 0.90)',
         axis: 'rgba(15, 23, 42, 0.34)',
         title: '#0f172a',
         muted: '#475569',
@@ -1214,6 +1400,8 @@ export class GizmoFireToolkitModal {
     return {
       isLight: false,
       bg: '#090e18',
+      grid: 'rgba(148, 163, 184, 0.13)',
+      legendBg: 'rgba(9, 14, 24, 0.86)',
       axis: 'rgba(148, 163, 184, 0.25)',
       title: '#e2e8f0',
       muted: '#94a3b8',
@@ -1249,6 +1437,27 @@ export class GizmoFireToolkitModal {
     }
   }
 
+  private makeLinearTicks(
+    minVal: number,
+    maxVal: number,
+    count = 5,
+    digits = 1,
+  ): Array<{ t: number; label: string }> {
+    const span = maxVal - minVal;
+    if (!(span > 0) || !Number.isFinite(span)) {
+      return [{ t: 0.5, label: minVal.toFixed(digits) }];
+    }
+    const ticks: Array<{ t: number; label: string }> = [];
+    const n = Math.max(2, count);
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1);
+      const val = minVal + t * span;
+      const clean = Math.abs(val) < 1e-9 ? 0 : val;
+      ticks.push({ t, label: clean.toFixed(digits) });
+    }
+    return ticks;
+  }
+
   private drawPlotFrame(
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -1258,8 +1467,54 @@ export class GizmoFireToolkitModal {
     title: string,
     xLabel: string,
     yLabel: string,
+    xTicks: Array<{ t: number; label: string }> = [],
+    yTicks: Array<{ t: number; label: string }> = [],
   ): void {
     const pal = this.getCanvasPalette();
+
+    // Subtle interior gridlines and numeric axis ticks
+    ctx.save();
+    ctx.font = `10px ${UI_MONO}`;
+    for (const tk of xTicks) {
+      const px = x + tk.t * w;
+      ctx.strokeStyle = pal.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(px, y);
+      ctx.lineTo(px, y + h);
+      ctx.stroke();
+
+      ctx.strokeStyle = pal.axis;
+      ctx.beginPath();
+      ctx.moveTo(px, y + h);
+      ctx.lineTo(px, y + h + 4);
+      ctx.stroke();
+
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'center';
+      ctx.fillText(tk.label, px, y + h + 15);
+    }
+    for (const tk of yTicks) {
+      const py = y + h - tk.t * h;
+      ctx.strokeStyle = pal.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x, py);
+      ctx.lineTo(x + w, py);
+      ctx.stroke();
+
+      ctx.strokeStyle = pal.axis;
+      ctx.beginPath();
+      ctx.moveTo(x - 4, py);
+      ctx.lineTo(x, py);
+      ctx.stroke();
+
+      ctx.fillStyle = pal.muted;
+      ctx.textAlign = 'right';
+      ctx.fillText(tk.label, x - 7, py + 3);
+    }
+    ctx.restore();
+
     ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1;
     ctx.strokeRect(x, y, w, h);
@@ -1267,17 +1522,104 @@ export class GizmoFireToolkitModal {
     ctx.fillStyle = pal.title;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText(title, x + 6, y - 8);
+    ctx.fillText(title, x + 4, y - 9);
 
     ctx.fillStyle = pal.muted;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText(xLabel, x + w * 0.5, y + h + 26);
+    ctx.fillText(xLabel, x + w * 0.5, y + h + 31);
 
     ctx.save();
-    ctx.translate(x - 36, y + h * 0.5);
+    ctx.translate(x - 50, y + h * 0.5);
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(yLabel, 0, 0);
+    ctx.restore();
+  }
+
+  private drawPlotLegend(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    items: Array<{ label: string; color: string; dashed?: boolean; marker?: boolean }>,
+  ): void {
+    if (items.length === 0) return;
+    const pal = this.getCanvasPalette();
+    ctx.save();
+    ctx.font = `10.5px ${UI_SANS}`;
+    const padX = 8;
+    const padY = 4;
+    const rowH = 16;
+    const itemGap = 12;
+    const swatchW = 16;
+    const maxInnerW = Math.max(80, w - 16 - padX * 2);
+
+    type MeasuredItem = {
+      item: { label: string; color: string; dashed?: boolean; marker?: boolean };
+      width: number;
+    };
+    const rows: MeasuredItem[][] = [];
+    let currentRow: MeasuredItem[] = [];
+    let currentRowW = 0;
+
+    for (const it of items) {
+      const iw = swatchW + 5 + ctx.measureText(it.label).width;
+      const needed = currentRow.length === 0 ? iw : currentRowW + itemGap + iw;
+      if (currentRow.length > 0 && needed > maxInnerW) {
+        rows.push(currentRow);
+        currentRow = [{ item: it, width: iw }];
+        currentRowW = iw;
+      } else {
+        currentRow.push({ item: it, width: iw });
+        currentRowW = needed;
+      }
+    }
+    if (currentRow.length > 0) rows.push(currentRow);
+
+    const rowWidths = rows.map(
+      (r) => r.reduce((s, e) => s + e.width, 0) + itemGap * Math.max(0, r.length - 1),
+    );
+    const boxW = Math.min(w - 12, padX * 2 + Math.max(...rowWidths, 40));
+    const boxH = padY * 2 + rows.length * rowH;
+    const boxX = Math.max(x + 6, x + w - boxW - 8);
+    const boxY = y + 6;
+
+    ctx.fillStyle = pal.legendBg;
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1;
+    ctx.fillRect(boxX, boxY, boxW, boxH);
+    ctx.strokeRect(boxX, boxY, boxW, boxH);
+
+    rows.forEach((row, rIdx) => {
+      let cursorX = boxX + padX;
+      const midY = boxY + padY + rIdx * rowH + rowH * 0.5;
+      for (const entry of row) {
+        const it = entry.item;
+        if (it.marker) {
+          ctx.fillStyle = it.color;
+          ctx.beginPath();
+          ctx.arc(cursorX + swatchW * 0.5, midY, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = pal.markerStroke;
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else {
+          ctx.save();
+          ctx.strokeStyle = it.color;
+          ctx.lineWidth = 2;
+          if (it.dashed) ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(cursorX, midY);
+          ctx.lineTo(cursorX + swatchW, midY);
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.fillStyle = pal.title;
+        ctx.textAlign = 'left';
+        ctx.fillText(it.label, cursorX + swatchW + 5, midY + 3.5);
+        cursorX += entry.width + itemGap;
+      }
+    });
     ctx.restore();
   }
 
@@ -1305,15 +1647,24 @@ export class GizmoFireToolkitModal {
   private drawSfhPanels(ctx: CanvasRenderingContext2D, w: number, h: number): void {
     const data = this.result?.sfh_timeline ?? [];
     if (data.length < 2) return;
-    const padL = 58;
-    const padR = 20;
-    const padT = 28;
-    const gap = 46;
-    const panelH = Math.max(90, (h - padT - 40 - gap) * 0.5);
+    const padL = 72;
+    const padR = 24;
+    const padT = 32;
+    const gap = 54;
+    const panelH = Math.max(84, (h - padT - 44 - gap) * 0.5);
     const panelW = w - padL - padR;
+
+    const maxT = Math.max(...data.map((d) => d.lookback_gyr), 0.1);
+    const xTicks = this.makeLinearTicks(0, maxT, 5, 2);
 
     // Top panel: log10 SFR_10 and SFR_100
     const y1 = padT;
+    const logs = data.flatMap((d) => [
+      Math.log10(Math.max(d.sfr_10myr_msun_yr, 1e-5)),
+      Math.log10(Math.max(d.sfr_100myr_msun_yr, 1e-5)),
+    ]);
+    const minY = Math.min(...logs) - 0.2;
+    const maxY = Math.max(...logs) + 0.25;
     this.drawPlotFrame(
       ctx,
       padL,
@@ -1323,14 +1674,9 @@ export class GizmoFireToolkitModal {
       'Bursty Star Formation History (SFR10 vs SFR100)',
       'Lookback Time (Gyr)',
       'log\u2081\u2080 SFR',
+      xTicks,
+      this.makeLinearTicks(minY, maxY, 4, 1),
     );
-    const maxT = Math.max(...data.map((d) => d.lookback_gyr), 0.1);
-    const logs = data.flatMap((d) => [
-      Math.log10(Math.max(d.sfr_10myr_msun_yr, 1e-5)),
-      Math.log10(Math.max(d.sfr_100myr_msun_yr, 1e-5)),
-    ]);
-    const minY = Math.min(...logs) - 0.2;
-    const maxY = Math.max(...logs) + 0.2;
 
     const mapTop = (t: number, sfr: number): [number, number] => {
       const px = padL + (t / maxT) * panelW;
@@ -1350,9 +1696,20 @@ export class GizmoFireToolkitModal {
       '#f59e0b',
       2.2,
     );
+    this.drawPlotLegend(ctx, padL, y1, panelW, [
+      { label: 'SFR (10 Myr)', color: '#38bdf8' },
+      { label: 'SFR (100 Myr)', color: '#f59e0b' },
+    ]);
 
     // Bottom panel: eta_M, eta_E, eta_Z (log scale)
     const y2 = y1 + panelH + gap;
+    const lVals = data.flatMap((d) => [
+      Math.log10(Math.max(d.eta_m, 1e-3)),
+      Math.log10(Math.max(d.eta_e, 1e-3)),
+      Math.log10(Math.max(d.eta_z, 1e-3)),
+    ]);
+    const minL = Math.min(...lVals) - 0.15;
+    const maxL = Math.max(...lVals) + 0.25;
     this.drawPlotFrame(
       ctx,
       padL,
@@ -1362,14 +1719,9 @@ export class GizmoFireToolkitModal {
       'Feedback Loading Factors (\u03b7_M, \u03b7_E, \u03b7_Z)',
       'Lookback Time (Gyr)',
       'log\u2081\u2080 Loading',
+      xTicks,
+      this.makeLinearTicks(minL, maxL, 4, 1),
     );
-    const lVals = data.flatMap((d) => [
-      Math.log10(Math.max(d.eta_m, 1e-3)),
-      Math.log10(Math.max(d.eta_e, 1e-3)),
-      Math.log10(Math.max(d.eta_z, 1e-3)),
-    ]);
-    const minL = Math.min(...lVals) - 0.15;
-    const maxL = Math.max(...lVals) + 0.15;
     const mapBot = (t: number, val: number): [number, number] => {
       const px = padL + (t / maxT) * panelW;
       const ly = Math.log10(Math.max(val, 1e-3));
@@ -1379,19 +1731,33 @@ export class GizmoFireToolkitModal {
     this.drawPolyline(ctx, data.map((d) => mapBot(d.lookback_gyr, d.eta_m)), '#34d399', 2.0);
     this.drawPolyline(ctx, data.map((d) => mapBot(d.lookback_gyr, d.eta_e)), '#fb7185', 1.8);
     this.drawPolyline(ctx, data.map((d) => mapBot(d.lookback_gyr, d.eta_z)), '#a78bfa', 1.8);
+    this.drawPlotLegend(ctx, padL, y2, panelW, [
+      { label: '\u03b7(M) mass', color: '#34d399' },
+      { label: '\u03b7(E) energy', color: '#fb7185' },
+      { label: '\u03b7(Z) metal', color: '#a78bfa' },
+    ]);
   }
 
   private drawCgmPanels(ctx: CanvasRenderingContext2D, w: number, h: number): void {
     const prof = this.result?.radial_profile ?? [];
     if (prof.length < 2) return;
-    const padL = 58;
-    const padR = 20;
-    const padT = 28;
-    const gap = 46;
-    const panelH = Math.max(90, (h - padT - 40 - gap) * 0.5);
+    const padL = 72;
+    const padR = 24;
+    const padT = 32;
+    const gap = 54;
+    const panelH = Math.max(84, (h - padT - 44 - gap) * 0.5);
     const panelW = w - padL - padR;
 
+    const rMin = 0.05;
+    const rMax = 1.20;
+    const rTicks = this.makeLinearTicks(rMin, rMax, 5, 2);
+
     const y1 = padT;
+    const maxV = Math.max(
+      ...prof.flatMap((p) => [p.v_out_hot_kms, p.v_esc_kms]),
+      100,
+    );
+    const topV = maxV * 1.12;
     this.drawPlotFrame(
       ctx,
       padL,
@@ -1401,19 +1767,23 @@ export class GizmoFireToolkitModal {
       'Multiphase CGM Radial Outflow Velocity vs NFW Escape Velocity',
       'r / Rvir',
       'Velocity (km s\u207b\u00b9)',
-    );
-    const maxV = Math.max(
-      ...prof.flatMap((p) => [p.v_out_hot_kms, p.v_esc_kms]),
-      100,
+      rTicks,
+      this.makeLinearTicks(0, topV, 4, 0),
     );
     const mapV = (r: number, v: number): [number, number] => [
-      padL + ((r - 0.05) / 1.15) * panelW,
-      y1 + panelH - (v / (maxV * 1.08)) * panelH,
+      padL + ((r - rMin) / (rMax - rMin)) * panelW,
+      y1 + panelH - (v / topV) * panelH,
     ];
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_hot_kms)), '#fb7185', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_warm_kms)), '#f59e0b', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_out_cool_kms)), '#38bdf8', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapV(p.r_over_rvir, p.v_esc_kms)), this.getCanvasPalette().ref, 1.6, true);
+    this.drawPlotLegend(ctx, padL, y1, panelW, [
+      { label: 'Hot outflow', color: '#fb7185' },
+      { label: 'Warm outflow', color: '#f59e0b' },
+      { label: 'Cool outflow', color: '#38bdf8' },
+      { label: 'NFW v(esc)', color: this.getCanvasPalette().ref, dashed: true },
+    ]);
 
     const y2 = y1 + panelH + gap;
     this.drawPlotFrame(
@@ -1425,25 +1795,49 @@ export class GizmoFireToolkitModal {
       'CGM Ion Covering Fraction Profiles (H I, Mg II, C IV, O VI)',
       'r / Rvir',
       'Covering Fraction',
+      rTicks,
+      this.makeLinearTicks(0, 1, 5, 2),
     );
     const mapF = (r: number, f: number): [number, number] => [
-      padL + ((r - 0.05) / 1.15) * panelW,
+      padL + ((r - rMin) / (rMax - rMin)) * panelW,
       y2 + panelH - Math.max(0, Math.min(1, f)) * panelH,
     ];
     this.drawPolyline(ctx, prof.map((p) => mapF(p.r_over_rvir, p.f_cov_hi)), '#38bdf8', 2.0);
     this.drawPolyline(ctx, prof.map((p) => mapF(p.r_over_rvir, p.f_cov_mgii)), '#34d399', 1.8);
     this.drawPolyline(ctx, prof.map((p) => mapF(p.r_over_rvir, p.f_cov_civ)), '#f59e0b', 1.8);
     this.drawPolyline(ctx, prof.map((p) => mapF(p.r_over_rvir, p.f_cov_ovi)), '#c084fc', 2.0);
+    this.drawPlotLegend(ctx, padL, y2, panelW, [
+      { label: 'H I', color: '#38bdf8' },
+      { label: 'Mg II', color: '#34d399' },
+      { label: 'C IV', color: '#f59e0b' },
+      { label: 'O VI', color: '#c084fc' },
+    ]);
   }
 
   private drawKsPanels(ctx: CanvasRenderingContext2D, w: number, h: number): void {
     const track = this.result?.ks_track ?? [];
     if (track.length < 2) return;
-    const padL = 62;
+    const padL = 72;
     const padR = 24;
-    const padT = 30;
+    const padT = 34;
     const panelW = w - padL - padR;
     const panelH = h - padT - 48;
+
+    const xVals = [
+      ...track.map((p) => Math.log10(Math.max(p.sigma_gas_msun_pc2, 0.5))),
+      Math.log10(Math.max(this.result?.config.sigma_gas_msun_pc2 ?? 1, 0.5)),
+    ];
+    const yVals = [
+      ...track.flatMap((p) => [
+        Math.log10(Math.max(p.sigma_sfr_fire_msun_yr_kpc2, 1e-6)),
+        Math.log10(Math.max(p.sigma_sfr_ks98_msun_yr_kpc2, 1e-6)),
+      ]),
+      Math.log10(Math.max(this.result?.summary.sigma_sfr_msun_yr_kpc2 ?? 1e-4, 1e-6)),
+    ];
+    const minX = Math.min(0.0, Math.floor(Math.min(...xVals) * 2) / 2);
+    const maxX = Math.max(3.35, Math.ceil((Math.max(...xVals) + 0.1) * 2) / 2);
+    const minY = Math.min(-4.5, Math.floor((Math.min(...yVals) - 0.1) * 2) / 2);
+    const maxY = Math.max(1.5, Math.ceil((Math.max(...yVals) + 0.2) * 2) / 2);
 
     this.drawPlotFrame(
       ctx,
@@ -1454,18 +1848,16 @@ export class GizmoFireToolkitModal {
       'Kennicutt-Schmidt Feedback Equilibrium (FIRE-2 vs KS98)',
       'log\u2081\u2080 \u03a3_gas',
       'log\u2081\u2080 \u03a3_SFR',
+      this.makeLinearTicks(minX, maxX, 5, 1),
+      this.makeLinearTicks(minY, maxY, 5, 1),
     );
 
-    const minX = 0.0;
-    const maxX = 3.35;
-    const minY = -4.5;
-    const maxY = 1.5;
     const mapPt = (sg: number, ssfr: number): [number, number] => {
       const lx = Math.log10(Math.max(sg, 0.5));
       const ly = Math.log10(Math.max(ssfr, 1e-6));
       return [
-        padL + ((lx - minX) / (maxX - minX)) * panelW,
-        padT + panelH - ((ly - minY) / (maxY - minY)) * panelH,
+        padL + ((lx - minX) / Math.max(maxX - minX, 0.2)) * panelW,
+        padT + panelH - ((ly - minY) / Math.max(maxY - minY, 0.2)) * panelH,
       ];
     };
 
@@ -1488,13 +1880,28 @@ export class GizmoFireToolkitModal {
         this.result.config.sigma_gas_msun_pc2,
         this.result.summary.sigma_sfr_msun_yr_kpc2,
       );
+      const pal = this.getCanvasPalette();
       ctx.fillStyle = '#f59e0b';
       ctx.beginPath();
       ctx.arc(ox, oy, 6, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = this.getCanvasPalette().markerStroke;
+      ctx.strokeStyle = pal.markerStroke;
       ctx.lineWidth = 1.5;
       ctx.stroke();
+
+      ctx.font = `10.5px ${UI_SANS}`;
+      const opLabel = `Operating (${this.result.config.halo_id})`;
+      const labelW = ctx.measureText(opLabel).width;
+      const placeLeft = ox + 10 + labelW > padL + panelW - 6;
+      ctx.fillStyle = pal.title;
+      ctx.textAlign = placeLeft ? 'right' : 'left';
+      ctx.fillText(opLabel, placeLeft ? ox - 10 : ox + 10, Math.max(padT + 36, oy - 8));
     }
+
+    this.drawPlotLegend(ctx, padL, padT, panelW, [
+      { label: 'FIRE-2 Equilibrium', color: '#38bdf8' },
+      { label: 'KS98 (N = 1.4)', color: '#94a3b8', dashed: true },
+      { label: 'Operating Point', color: '#f59e0b', marker: true },
+    ]);
   }
 }

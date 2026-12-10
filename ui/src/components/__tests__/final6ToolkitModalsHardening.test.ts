@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { RamsesToolkitModal } from '../RamsesToolkitModal';
+import { mounted, waitFor, type ModalLike } from '../../test/toolkitModalProUx';
+import { withDom } from '../../test/domHarness';
 
 const componentsDir = resolve(process.cwd(), 'src', 'components');
 const readComponent = (name: string): string => readFileSync(resolve(componentsDir, name), 'utf8');
@@ -65,14 +68,12 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
   it('Finding #4: Global keydown/resize listeners attach in open() and detach in close(), and Tab focus traps wrap when focus is outside dialog', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
     assert.match(camb, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(camb, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
-    assert.match(camb, /const inside = active !== null && this\.root\.contains\(active\);/);
-    assert.match(camb, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
-    assert.match(camb, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
+    assert.match(camb, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(camb, /new ModalFocusTrap\(this\.el,\s*\{[\s\S]*?onEscape:/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(emcee, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(emcee, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
     assert.match(emcee, /const inside = active !== null && this\.dialog\.contains\(active\);/);
     assert.match(emcee, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
     assert.match(emcee, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
@@ -110,34 +111,69 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
     );
   });
 
-  it('Finding #7: RamsesToolkitModal reports HTTP 4xx/5xx and network failures via inline alert banner and onNotify', () => {
-    const src = readComponent('RamsesToolkitModal.ts');
-    const runSimStart = src.indexOf('private async runSimulation()');
-    const runSimEnd = src.indexOf('private setRunError(');
-    assert.ok(runSimStart > 0 && runSimEnd > runSimStart, 'Expected runSimulation() method');
-    const runSimSrc = src.slice(runSimStart, runSimEnd);
+  for (const mode of ['error500', 'reject'] as const) {
+    it(`Finding #7: RamsesToolkitModal reports ${mode === 'error500' ? 'an HTTP 500' : 'a network failure'} via the inline role="alert" banner and onNotify (mounted)`, async () => {
+      const notes: Array<[string, string | undefined]> = [];
+      await mounted(
+        {
+          name: 'RamsesToolkitModal',
+          create: () => new RamsesToolkitModal({ onNotify: (m, sub) => notes.push([m, sub]) }) as unknown as ModalLike,
+          runPath: '/api/toolkits/ramses/run',
+          skeletonLabels: [],
+          canvases: 0,
+          tabs: 0,
+          pointerSelectors: [],
+        },
+        mode,
+        async (body) => {
+          const banner = (): HTMLElement | null => body.querySelector<HTMLElement>('[data-role="run-error"]');
+          assert.equal(banner()?.getAttribute('role'), 'alert');
+          await waitFor(() => banner()?.hidden === false, 'run error banner');
+          const expected = mode === 'error500' ? 'solver exploded' : 'network down';
+          assert.equal(banner()?.textContent, expected);
+          assert.deepEqual(notes.at(-1), ['RAMSES simulation error', expected]);
+        },
+      );
+    });
+  }
 
-    assert.match(src, /data-role="run-error" role="alert"/);
-    assert.ok(!runSimSrc.includes('if (!res.ok) return;'), 'RamsesToolkitModal.runSimulation() must not silently discard !res.ok');
-    assert.match(runSimSrc, /if \(!res\.ok\) \{[\s\S]*?this\.setRunError\(detail\);[\s\S]*?this\.opts\.onNotify\?\.\('RAMSES simulation error', detail\);/);
-    assert.match(runSimSrc, /catch \(err\) \{[\s\S]*?if \(!this\.isOpenFlag \|\| ctrl\.signal\.aborted \|\| gen !== this\.runGen\) return;[\s\S]*?this\.setRunError\(detail\);[\s\S]*?this\.opts\.onNotify\?\.\('RAMSES simulation error', detail\);/);
+  it('Finding #8 (mounted): RamsesToolkitModal restores focus to the opener on close, even after a re-entrant open()', async () => {
+    await withDom(async ({ document }) => {
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (() => new Promise<Response>(() => {})) as typeof fetch;
+      const opener = document.createElement('button');
+      document.body.appendChild(opener);
+      opener.focus();
+      const modal = new RamsesToolkitModal();
+      try {
+        modal.open();
+        assert.notEqual(document.activeElement, opener, 'focus moves into the dialog');
+        modal.open();
+        modal.close();
+        assert.equal(document.activeElement, opener, 'focus returns to the opener, not to the dialog');
+      } finally {
+        modal.close({ silent: true });
+        globalThis.fetch = realFetch;
+      }
+    });
   });
 
   it('Finding #8: Re-entrant open() preserves previousFocus across all 5 toolkit modals and CambClassToolkitModal checks document.contains on close', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
-    assert.match(camb, /if \(!this\.isOpenState\) \{\s*this\.previouslyFocused =/);
-    assert.match(camb, /if \(this\.previouslyFocused && document\.contains\(this\.previouslyFocused\)\)/);
+    assert.match(camb, /this\.focusTrap\?\.deactivate\(\s*(?:\{\s*restoreFocus:\s*!opts\?\.silent\s*\})?\s*\);/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /if \(!this\.isOpen\) \{\s*this\.previouslyFocused =/);
-
-    const ramses = readComponent('RamsesToolkitModal.ts');
-    assert.match(ramses, /if \(!this\.isOpenFlag\) \{\s*this\.previousFocus =/);
 
     const lens = readComponent('LenstronomyToolkitModal.ts');
     assert.match(lens, /if \(!this\.openFlag\) \{\s*this\.previousFocus =/);
 
     const arepo = readComponent('ArepoSublinkToolkitModal.ts');
-    assert.match(arepo, /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/);
+    assert.ok(
+      /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/.test(arepo) ||
+        (/new ModalFocusTrap\(this\.el\)/.test(arepo) &&
+          /this\.focusTrap\?\.deactivate\(\s*(?:\{\s*restoreFocus:\s*!opts\?\.silent\s*\})?\s*\)/.test(arepo)),
+      'ArepoSublinkToolkitModal must preserve and restore focus cleanly via ModalFocusTrap or previouslyFocused',
+    );
   });
 });

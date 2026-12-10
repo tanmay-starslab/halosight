@@ -10,10 +10,11 @@
  * - Live 64-bin transfer-function histogram compute pass (`@compute @workgroup_size(64)`)
  *   using workgroup-shared `var<workgroup> localHist: array<atomic<u32>, 64>` two-stage
  *   reduction with reusable GPU staging buffers (zero per-upload buffer allocation).
- * - Zero console errors and transparent WebGL2 fallback when `navigator.gpu` is unavailable.
+ * - Transparent WebGL2 fallback when `navigator.gpu` is unavailable, when shader or pipeline creation
+ *   fails validation (error scope in `create()`), and after any uncaptured GPU error.
  */
 
-import { macroMax } from "./raymarch.js";
+import { macroMax } from "../../shared/js/raymarch.js";
 
 export const WEBGPU_HISTOGRAM_BINS = 64;
 export const SVO_EMPTY_SLOT = 0xffffffff;
@@ -145,10 +146,11 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
           s = max(s, u32(max(floor((tExit - hit.x) / dt - 0.5), 0.0)));
           continue;
         }
-        let meta = svoBrickMeta[slot];
-        let localUvw = clamp((uvw - meta.domainMinExtent.xyz) / max(meta.domainMinExtent.w, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
+        // named brick, not meta: meta is a WGSL reserved word (WGSL section 16.2) and fails shader creation
+        let brick = svoBrickMeta[slot];
+        let localUvw = clamp((uvw - brick.domainMinExtent.xyz) / max(brick.domainMinExtent.w, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0));
         // Ghost-apron offset: texel 0 and B+1 are 1-voxel aprons, so logical [0, 1] maps to [1.0, 1.0 + B]
-        let atlasTexel = meta.atlasOriginScale.xyz + vec3<f32>(1.0) + localUvw * logicalBrickF;
+        let atlasTexel = brick.atlasOriginScale.xyz + vec3<f32>(1.0) + localUvw * logicalBrickF;
         let atlasUvw = atlasTexel / atlasDims;
         raw = textureSampleLevel(svoAtlasTex, volSampler, atlasUvw, 0.0).r;
       } else {
@@ -286,6 +288,12 @@ export function computeHistogramCpu(u8Data) {
   return bins;
 }
 
+function finiteOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 /**
  * Pack frustum-culled SVO `(B+2)^3` ghost-apron bricks into a 2-level GPU brick-map atlas:
  * - `pageTable`: `Uint32Array(pageTableDim^3)` mapping coarse domain cells to atlas brick index
@@ -294,8 +302,10 @@ export function computeHistogramCpu(u8Data) {
  * - `brickMetaF32`: `Float32Array(brickCount * 8)` storing `SvoBrickMeta` (`domainMinExtent`,
  *   `atlasOriginScale`) for each brick.
  * - `atlasData`: `Uint8Array(atlasW * atlasH * atlasD)` packed 3D brick atlas (x-fastest).
- * - `interiorVoxels`: `Uint8Array(brickCount * B^3)` of logical interior voxels (excluding 1-voxel
- *   ghost aprons) for unbiased histogram calculation.
+ * - `valueRange`: `[lo, hi]` shared by every packed code when all bricks carry `min_val`/`max_val`
+ *   (codes re-encoded from each brick's own range), else `null` (codes packed as received).
+ * - `histogram`: `Float64Array(64)` of non-empty code bins, counting each page-table cell only from the
+ *   brick the raymarcher samples there (finest wins) and weighting voxels by volume in finest-voxel units.
  *
  * Returns `null` when no valid brick payloads with `quantized_u8` are provided.
  */
@@ -303,6 +313,13 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
   if (!Array.isArray(bricks) || bricks.length === 0) return null;
 
   const maxTexDim3d = Math.max(32, Math.floor(opts.maxTexDim3d || 256));
+  const rawCenter =
+    Array.isArray(opts.domainCenterKpc) && opts.domainCenterKpc.length === 3
+      ? opts.domainCenterKpc
+      : [0, 0, 0];
+  const dcx = Number.isFinite(Number(rawCenter[0])) ? Number(rawCenter[0]) : 0;
+  const dcy = Number.isFinite(Number(rawCenter[1])) ? Number(rawCenter[1]) : 0;
+  const dcz = Number.isFinite(Number(rawCenter[2])) ? Number(rawCenter[2]) : 0;
   const valid = [];
   let inferredDomainHalf = 0;
   let maxDepth = 0;
@@ -330,9 +347,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const cz = Number(b.center_kpc[2]) || 0;
     inferredDomainHalf = Math.max(
       inferredDomainHalf,
-      Math.abs(cx) + halfSize,
-      Math.abs(cy) + halfSize,
-      Math.abs(cz) + halfSize,
+      Math.abs(cx - dcx) + halfSize,
+      Math.abs(cy - dcy) + halfSize,
+      Math.abs(cz - dcz) + halfSize,
     );
     const depth = Math.max(0, Math.min(5, Math.floor(Number(b.depth) || 0)));
     if (depth > maxDepth) maxDepth = depth;
@@ -342,6 +359,8 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
       cy,
       cz,
       halfSize,
+      minVal: finiteOrNull(b.min_val),
+      maxVal: finiteOrNull(b.max_val),
       stepScale: Number.isFinite(Number(b.beer_lambert_step_scale))
         ? Math.max(0.25, Math.min(4.0, Number(b.beer_lambert_step_scale)))
         : 1.0,
@@ -351,12 +370,23 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
 
   if (valid.length === 0) return null;
 
+  // Optionally exclude the global depth-0 root brick whenever finer bricks are present so it does not
+  // stamp 100% of pageTable (defeating empty-space skipping in WGSL and stretching valueRange).
+  const hasFinerBricks = valid.some((b) => b.depth > 0);
+  const activeBricks =
+    opts.excludeRootFallback && hasFinerBricks
+      ? valid.filter((b) => b.depth > 0)
+      : valid;
+
   // Sort coarse-to-fine so fine leaf bricks override coarse ancestor fallback bricks in the page table
-  valid.sort((a, b) => a.depth - b.depth);
+  activeBricks.sort((a, b) => a.depth - b.depth);
 
   const maxSlotsPerAxis = Math.max(1, Math.floor(maxTexDim3d / paddedDim));
   const maxAtlasBricks = maxSlotsPerAxis * maxSlotsPerAxis * maxSlotsPerAxis;
-  const selected = valid.length > maxAtlasBricks ? valid.slice(valid.length - maxAtlasBricks) : valid;
+  const selected =
+    activeBricks.length > maxAtlasBricks
+      ? activeBricks.slice(activeBricks.length - maxAtlasBricks)
+      : activeBricks;
   const brickCount = selected.length;
 
   const domainHalfSizeKpc =
@@ -382,8 +412,21 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
   const pageTable = new Uint32Array(pageTableDim * pageTableDim * pageTableDim);
   pageTable.fill(SVO_EMPTY_SLOT);
 
-  const interiorVoxels = new Uint8Array(brickCount * logicalDim * logicalDim * logicalDim);
-  let interiorCursor = 0;
+  // Server bricks are quantized each to its own [min_val, max_val] (volume.rs quantize_log10_raymarch):
+  // 0 = empty, q in 1..255 decodes to lo + (q - 1) (hi - lo) / 254. Re-encode every brick on the union
+  // range so one code is one value across the atlas. Velocity views use a symmetric cap instead; WebGPU
+  // is gated off for them (view3d_rules.js), so only the log10 scalar decode is needed here.
+  let valueRange = null;
+  if (selected.every((b) => b.minVal !== null && b.maxVal !== null)) {
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const b of selected) {
+      lo = Math.min(lo, b.minVal);
+      hi = Math.max(hi, b.maxVal);
+    }
+    valueRange = [lo, hi];
+  }
+  const recode = new Uint8Array(256);
 
   const invDomainSpan = 1.0 / (2.0 * domainHalfSizeKpc);
 
@@ -396,9 +439,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const oy = sy * paddedDim;
     const oz = sz * paddedDim;
 
-    const minU = (b.cx - b.halfSize) * invDomainSpan + 0.5;
-    const minV = (b.cy - b.halfSize) * invDomainSpan + 0.5;
-    const minW = (b.cz - b.halfSize) * invDomainSpan + 0.5;
+    const minU = (b.cx - dcx - b.halfSize) * invDomainSpan + 0.5;
+    const minV = (b.cy - dcy - b.halfSize) * invDomainSpan + 0.5;
+    const minW = (b.cz - dcz - b.halfSize) * invDomainSpan + 0.5;
     const extent = b.halfSize / domainHalfSizeKpc;
 
     const mOff = i * 8;
@@ -411,7 +454,17 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     brickMetaF32[mOff + 6] = oz;
     brickMetaF32[mOff + 7] = b.stepScale;
 
-    // Copy (B+2)^3 ghost-apron brick into 3D atlas slot (x-fastest)
+    for (let q = 0; q < 256; q++) recode[q] = q;
+    if (valueRange) {
+      const span = Math.max(b.maxVal - b.minVal, 1e-6);
+      const inv = 1 / Math.max(valueRange[1] - valueRange[0], 1e-6);
+      for (let q = 1; q < 256; q++) {
+        const v = b.minVal + ((q - 1) * span) / 254;
+        recode[q] = 1 + Math.round(Math.min(1, Math.max(0, (v - valueRange[0]) * inv)) * 254);
+      }
+    }
+
+    // Copy (B+2)^3 ghost-apron brick into 3D atlas slot (x-fastest), aprons re-encoded too
     const src = b.voxels;
     for (let z = 0; z < paddedDim; z++) {
       const dstZ = (oz + z) * atlasH;
@@ -420,15 +473,7 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
         const dstRow = (dstZ + oy + y) * atlasW + ox;
         const srcRow = (srcZ + y) * paddedDim;
         for (let x = 0; x < paddedDim; x++) {
-          const val = src[srcRow + x] & 0xff;
-          atlasData[dstRow + x] = val;
-          if (
-            x >= 1 && x <= logicalDim &&
-            y >= 1 && y <= logicalDim &&
-            z >= 1 && z <= logicalDim
-          ) {
-            interiorVoxels[interiorCursor++] = val;
-          }
+          atlasData[dstRow + x] = recode[src[srcRow + x] & 0xff];
         }
       }
     }
@@ -457,6 +502,36 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     if (pageTable[i] !== SVO_EMPTY_SLOT) occupiedCells++;
   }
 
+  // Histogram of what the raymarcher sees: a voxel counts only where its brick owns the page-table cell,
+  // weighted by its volume relative to the finest selected voxel (overlapping ancestors are not summed).
+  const histogram = new Float64Array(WEBGPU_HISTOGRAM_BINS);
+  let minExtent = Infinity;
+  for (let i = 0; i < brickCount; i++) minExtent = Math.min(minExtent, brickMetaF32[i * 8 + 3]);
+  for (let i = 0; i < brickCount; i++) {
+    const m = i * 8;
+    const extent = brickMetaF32[m + 3];
+    const weight = (extent / minExtent) ** 3;
+    const cellIndex = (u) => {
+      const c = Math.floor(u * pageTableDim);
+      return c >= 0 && c < pageTableDim ? c : -1;
+    };
+    for (let z = 1; z <= logicalDim; z++) {
+      const cz = cellIndex(brickMetaF32[m + 2] + ((z - 0.5) / logicalDim) * extent);
+      if (cz < 0) continue;
+      for (let y = 1; y <= logicalDim; y++) {
+        const cy = cellIndex(brickMetaF32[m + 1] + ((y - 0.5) / logicalDim) * extent);
+        if (cy < 0) continue;
+        const rowOff = ((brickMetaF32[m + 6] + z) * atlasH + brickMetaF32[m + 5] + y) * atlasW + brickMetaF32[m + 4];
+        for (let x = 1; x <= logicalDim; x++) {
+          const cx = cellIndex(brickMetaF32[m] + ((x - 0.5) / logicalDim) * extent);
+          if (cx < 0 || pageTable[(cz * pageTableDim + cy) * pageTableDim + cx] !== i) continue;
+          const code = atlasData[rowOff + x];
+          if (code > 0) histogram[code >> 2] += weight;
+        }
+      }
+    }
+  }
+
   return {
     pageTable,
     pageTableDim,
@@ -467,11 +542,13 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     logicalDim,
     paddedDim,
     brickCount,
+    domainCenterKpc: [dcx, dcy, dcz],
     domainHalfSizeKpc,
     occupiedCellCount: occupiedCells,
     emptyCellCount: pageTable.length - occupiedCells,
     occupancyFraction: pageTable.length > 0 ? occupiedCells / pageTable.length : 0,
-    interiorVoxels,
+    valueRange,
+    histogram,
   };
 }
 
@@ -710,7 +787,22 @@ export class WebGpuRaymarchEngine {
       const adapterName =
         (adapterInfo && (adapterInfo.description || adapterInfo.device || adapterInfo.vendor)) ||
         "WebGPU Compute Device";
-      return new WebGpuRaymarchEngine(canvas, device, context, format, adapterName, opts);
+      // Shader and pipeline validation errors arrive asynchronously; catch them here, not as a blank overlay.
+      const hasScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+      if (hasScope) device.pushErrorScope("validation");
+      let engine = null;
+      let scopeError = null;
+      try {
+        engine = new WebGpuRaymarchEngine(canvas, device, context, format, adapterName, opts);
+      } finally {
+        if (hasScope) scopeError = await device.popErrorScope().catch(() => null);
+      }
+      if (scopeError) {
+        console.warn(`WebGPU disabled, using WebGL2: ${scopeError.message || scopeError}`);
+        engine.destroy();
+        return null;
+      }
+      return engine;
     } catch {
       try { device?.destroy?.(); } catch {}
       return null;
@@ -742,6 +834,19 @@ export class WebGpuRaymarchEngine {
         .catch(() => {});
     }
 
+    // Any later uncaptured GPU error leaves the overlay undefined: stop and hand back to WebGL2.
+    if (device && typeof device.addEventListener === "function") {
+      device.addEventListener("uncapturederror", (ev) => {
+        if (this.destroyed) return;
+        this.destroy();
+        try {
+          this.onDeviceLost?.({ reason: "error", message: ev?.error?.message || "WebGPU error" });
+        } catch {
+          // ignore callback errors during error fallback
+        }
+      });
+    }
+
     this.width = Math.max(1, canvas.width || 640);
     this.height = Math.max(1, canvas.height || 480);
     this.volDim = [4, 4, 4];
@@ -760,7 +865,8 @@ export class WebGpuRaymarchEngine {
       gamma: 1.0,
       steps: 112,
       exposure: 1.15,
-      bgLuma: 0.02,
+      // 0, not 0.02: the overlay is screen-blended, so any background lifts the whole WebGL image (0.02 -> 0.126 after ACES and gamma)
+      bgLuma: 0,
     };
 
     // 7 x vec4 (112 bytes) matching RayUniforms in RAYMARCH_COMPUTE_WGSL
@@ -842,6 +948,7 @@ export class WebGpuRaymarchEngine {
 
     // 2-level SVO brick-map GPU resources (seeded with minimal dummy bindings for dense fallback)
     this.svoActive = false;
+    this.svoValueRange = null;
     this.svoParams = {
       pageTableDim: 1,
       logicalDim: 16,
@@ -1047,9 +1154,10 @@ export class WebGpuRaymarchEngine {
       this._rebuildRayBindGroup();
     }
 
-    const histogram = await this.computeHistogram(atlas.interiorVoxels);
+    this.svoValueRange = atlas.valueRange;
     return {
-      histogram,
+      histogram: atlas.histogram,
+      valueRange: atlas.valueRange,
       brickCount: atlas.brickCount,
       pageTableDim: atlas.pageTableDim,
       atlasDim: atlas.atlasDim,
@@ -1266,6 +1374,7 @@ export class WebGpuRaymarchEngine {
       svoBrickCount: this.svoActive ? this.svoParams.brickCount : 0,
       svoPageTableDim: this.svoActive ? this.svoParams.pageTableDim : 0,
       svoOccupancy: this.svoActive ? this.svoParams.occupancyFraction : 0,
+      svoValueRange: this.svoActive ? this.svoValueRange : null,
     };
   }
 
@@ -1323,33 +1432,110 @@ function finiteNumberOr(value, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function normalizeFrameAxis(a) {
+  if (!Array.isArray(a) || a.length !== 3) return null;
+  const x = Number(a[0]), y = Number(a[1]), z = Number(a[2]);
+  const len = Math.hypot(x, y, z);
+  if (!Number.isFinite(len) || len <= 1e-12) return null;
+  return [x / len, y / len, z / len];
+}
+
+/**
+ * Transform a 3-vector from scene space into the loaded-snapshot (disk) frame
+ * (`xhat, yhat, Lhat` orthonormal basis; inverse of Three.js `makeBasis(xhat, yhat, Lhat)`).
+ * Returns the input unchanged when `frame` is absent or incomplete.
+ */
+export function sceneToLoaded(vec, frame) {
+  const vx = finiteNumberOr(vec?.[0], 0);
+  const vy = finiteNumberOr(vec?.[1], 0);
+  const vz = finiteNumberOr(vec?.[2], 0);
+  const x = normalizeFrameAxis(frame?.xhat);
+  const y = normalizeFrameAxis(frame?.yhat);
+  const l = normalizeFrameAxis(frame?.Lhat);
+  if (!x || !y || !l) return [vx, vy, vz];
+  return [
+    vx * x[0] + vy * x[1] + vz * x[2],
+    vx * y[0] + vy * y[1] + vz * y[2],
+    vx * l[0] + vy * l[1] + vz * l[2],
+  ];
+}
+
 /**
  * Extract normalized WebGPU camera state from a Three.js viewer without falsy-zero coercion.
  * Preserves valid 0 components such as face-on `camera.up.y === 0` or side-on `camera.position.z === 0`.
+ *
+ * When `opts.frame` (`{ xhat, yhat, Lhat }`) is provided, transforms position, target, and up
+ * from scene space into the loaded (disk) frame so SVO brick selection (`POST /api/volume/svo-bricks`)
+ * and WGSL brick-atlas raymarching match the WebGL2 volume mesh on tilted snapshots.
+ * When `opts.domainCenterKpc` is provided, shifts position and target relative to the SVO domain center
+ * before normalizing by `domainHalfSizeKpc`.
  */
-export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200, out = null) {
+export function extractWebGpuCameraState(viewer, domainHalfSizeKpc = 200, out = null, opts = null) {
   const rawDomHalf = finiteNumberOr(domainHalfSizeKpc, 200);
   const domHalf = Math.max(1e-3, rawDomHalf > 0 ? rawDomHalf : 200);
+  const frame = opts && opts.frame ? opts.frame : null;
+  const fx = normalizeFrameAxis(frame?.xhat);
+  const fy = normalizeFrameAxis(frame?.yhat);
+  const fl = normalizeFrameAxis(frame?.Lhat);
+  const hasFrame = Boolean(fx && fy && fl);
+  const rawCenter = opts && Array.isArray(opts.domainCenterKpc) && opts.domainCenterKpc.length === 3
+    ? opts.domainCenterKpc
+    : null;
+  const dcx = rawCenter ? finiteNumberOr(rawCenter[0], 0) : 0;
+  const dcy = rawCenter ? finiteNumberOr(rawCenter[1], 0) : 0;
+  const dcz = rawCenter ? finiteNumberOr(rawCenter[2], 0) : 0;
+
   const cam = viewer?.camera;
   let cx = 0, cy = 0.6, cz = 2.7;
   let tx = 0, ty = 0, tz = 0;
   let ux = 0, uy = 1, uz = 0;
   let fovDeg = 38;
   if (cam && cam.position) {
-    cx = finiteNumberOr(cam.position.x, 0) / domHalf;
-    cy = finiteNumberOr(cam.position.y, 0) / domHalf;
-    cz = finiteNumberOr(cam.position.z, domHalf * 2.7) / domHalf;
+    const px = finiteNumberOr(cam.position.x, 0);
+    const py = finiteNumberOr(cam.position.y, 0);
+    const pz = finiteNumberOr(cam.position.z, domHalf * 2.7);
+    if (hasFrame) {
+      cx = (px * fx[0] + py * fx[1] + pz * fx[2] - dcx) / domHalf;
+      cy = (px * fy[0] + py * fy[1] + pz * fy[2] - dcy) / domHalf;
+      cz = (px * fl[0] + py * fl[1] + pz * fl[2] - dcz) / domHalf;
+    } else {
+      cx = (px - dcx) / domHalf;
+      cy = (py - dcy) / domHalf;
+      cz = (pz - dcz) / domHalf;
+    }
     const tgt = viewer?.controls?.target;
     if (tgt) {
-      tx = finiteNumberOr(tgt.x, 0) / domHalf;
-      ty = finiteNumberOr(tgt.y, 0) / domHalf;
-      tz = finiteNumberOr(tgt.z, 0) / domHalf;
+      const tpx = finiteNumberOr(tgt.x, 0);
+      const tpy = finiteNumberOr(tgt.y, 0);
+      const tpz = finiteNumberOr(tgt.z, 0);
+      if (hasFrame) {
+        tx = (tpx * fx[0] + tpy * fx[1] + tpz * fx[2] - dcx) / domHalf;
+        ty = (tpx * fy[0] + tpy * fy[1] + tpz * fy[2] - dcy) / domHalf;
+        tz = (tpx * fl[0] + tpy * fl[1] + tpz * fl[2] - dcz) / domHalf;
+      } else {
+        tx = (tpx - dcx) / domHalf;
+        ty = (tpy - dcy) / domHalf;
+        tz = (tpz - dcz) / domHalf;
+      }
+    } else if (dcx !== 0 || dcy !== 0 || dcz !== 0) {
+      tx = -dcx / domHalf;
+      ty = -dcy / domHalf;
+      tz = -dcz / domHalf;
     }
     const up = cam.up;
     if (up) {
-      ux = finiteNumberOr(up.x, 0);
-      uy = finiteNumberOr(up.y, 1);
-      uz = finiteNumberOr(up.z, 0);
+      const upx = finiteNumberOr(up.x, 0);
+      const upy = finiteNumberOr(up.y, 1);
+      const upz = finiteNumberOr(up.z, 0);
+      if (hasFrame) {
+        ux = upx * fx[0] + upy * fx[1] + upz * fx[2];
+        uy = upx * fy[0] + upy * fy[1] + upz * fy[2];
+        uz = upx * fl[0] + upy * fl[1] + upz * fl[2];
+      } else {
+        ux = upx;
+        uy = upy;
+        uz = upz;
+      }
     }
     const rawFov = finiteNumberOr(cam.fov, 38);
     fovDeg = rawFov > 0 ? rawFov : 38;
@@ -1421,15 +1607,48 @@ export function createWebGpuOverlayController(deps = {}) {
   let cachedFullHeight = 0;
   let boundControls = null;
   let resizeObserver = null;
+  let adaptiveQuality = null;
+  let lastRenderTs = 0;
   const clampedDragScale = Math.max(0.25, Math.min(1, Number(dragScale) || 0.6));
   const clampedStepRatio = Math.max(0.25, Math.min(1, Number(dragStepRatio) || 0.55));
   const clampedSettleMs = Math.max(16, Number(settleDelayMs) || 150);
   const renderOptsScratch = { steps: 112 };
 
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
+
+  const resolveEffectiveDpr = () => {
+    const rawDpr = Number(getDevicePixelRatio()) || 1;
+    if (adaptiveQuality && Number.isFinite(adaptiveQuality.dprScale) && adaptiveQuality.dprScale > 0) {
+      return Math.max(0.5, Math.min(rawDpr, adaptiveQuality.dprScale));
+    }
+    return rawDpr;
+  };
+
+  const resolveInteractiveScale = () => {
+    if (
+      adaptiveQuality &&
+      Number.isFinite(adaptiveQuality.interactiveDprScale) &&
+      Number.isFinite(adaptiveQuality.dprScale) &&
+      adaptiveQuality.dprScale > 0
+    ) {
+      return Math.max(0.25, Math.min(clampedDragScale, adaptiveQuality.interactiveDprScale / adaptiveQuality.dprScale));
+    }
+    return clampedDragScale;
+  };
+
+  let paceTimer = 0;
+
   const cancelPendingRender = () => {
     if (renderRaf) {
       cancelFrame(renderRaf);
       renderRaf = 0;
+    }
+    if (paceTimer) {
+      clearTimer(paceTimer);
+      paceTimer = 0;
     }
     if (settleTimer) {
       clearTimer(settleTimer);
@@ -1472,44 +1691,95 @@ export function createWebGpuOverlayController(deps = {}) {
     const host = getStageHost?.();
     if (!host || !targetCanvas) return false;
     const maxDim = Number(targetEngine?.device?.limits?.maxTextureDimension2D) || 8192;
-    const { width, height } = computeWebGpuCanvasDimensions(host, getDevicePixelRatio(), maxDim);
+    const { width, height } = computeWebGpuCanvasDimensions(host, resolveEffectiveDpr(), maxDim);
     cachedFullWidth = width;
     cachedFullHeight = height;
-    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? clampedDragScale : 1);
+    const scale = scaleOverride !== undefined ? scaleOverride : (interactiveDrag ? resolveInteractiveScale() : 1);
     return applyRenderDimensions(targetCanvas, targetEngine, scale);
   };
 
   const renderNow = (opts = null) => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return false;
     const isInteractive = opts && opts.interactive !== undefined ? Boolean(opts.interactive) : interactiveDrag;
-    const targetScale = isInteractive ? clampedDragScale : 1;
+    const targetScale = isInteractive ? resolveInteractiveScale() : 1;
     if (cachedFullWidth <= 0 || cachedFullHeight <= 0) {
       syncCanvasSize(canvas, engine, targetScale);
     } else {
       applyRenderDimensions(canvas, engine, targetScale);
     }
     let renderOpts = null;
-    if (isInteractive) {
+    if (adaptiveQuality) {
+      const targetSteps = isInteractive
+        ? adaptiveQuality.interactiveRaymarchSteps
+        : adaptiveQuality.raymarchSteps;
+      if (Number.isFinite(targetSteps) && targetSteps > 0) {
+        renderOptsScratch.steps = Math.max(24, Math.min(160, Math.round(targetSteps)));
+        renderOpts = renderOptsScratch;
+      }
+    } else if (isInteractive) {
       const baseSteps = Number(engine.tfParams?.steps) || 112;
       renderOptsScratch.steps = Math.max(32, Math.round(baseSteps * clampedStepRatio));
       renderOpts = renderOptsScratch;
     }
     const t0 = onRender && typeof performance !== "undefined" ? performance.now() : 0;
     const ok = Boolean(engine.render(getCameraState(), renderOpts));
-    if (ok && onRender) {
-      const elapsed = typeof performance !== "undefined" ? Math.max(0, performance.now() - t0) : 0;
-      onRender(elapsed, { interactive: isInteractive });
+    if (ok) {
+      lastRenderTs = nowMs();
+      if (onRender) {
+        const elapsed = typeof performance !== "undefined" ? Math.max(0, performance.now() - t0) : 0;
+        onRender(elapsed, { interactive: isInteractive });
+      }
     }
     return ok;
   };
 
   const scheduleRender = () => {
     if (disposed || mode !== "webgpu" || !engine || engine.destroyed) return;
-    if (renderRaf) return;
+    if (renderRaf || paceTimer) return;
+    const targetFps = adaptiveQuality?.targetFps;
+    if (targetFps && targetFps < 60 && lastRenderTs > 0) {
+      const minDt = 1000 / targetFps - 2;
+      const elapsed = nowMs() - lastRenderTs;
+      if (elapsed >= 0 && elapsed < minDt) {
+        paceTimer = setTimer(() => {
+          paceTimer = 0;
+          if (!disposed && mode === "webgpu" && engine && !engine.destroyed) {
+            scheduleRender();
+          }
+        }, Math.ceil(minDt - elapsed));
+        return;
+      }
+    }
     renderRaf = requestFrame(() => {
       renderRaf = 0;
       renderNow();
     });
+  };
+
+  const setAdaptiveQuality = (directive) => {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const next = {
+      dprScale: Number.isFinite(Number(directive.dprScale)) && Number(directive.dprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.dprScale)))
+        : (adaptiveQuality?.dprScale ?? null),
+      interactiveDprScale: Number.isFinite(Number(directive.interactiveDprScale)) && Number(directive.interactiveDprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.interactiveDprScale)))
+        : (adaptiveQuality?.interactiveDprScale ?? null),
+      raymarchSteps: Number.isFinite(Number(directive.raymarchSteps)) && Number(directive.raymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.raymarchSteps))))
+        : (adaptiveQuality?.raymarchSteps ?? null),
+      interactiveRaymarchSteps: Number.isFinite(Number(directive.interactiveRaymarchSteps)) && Number(directive.interactiveRaymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.interactiveRaymarchSteps))))
+        : (adaptiveQuality?.interactiveRaymarchSteps ?? null),
+      targetFps: (Number(directive.targetFps) === 24 || Number(directive.targetFps) === 30 || Number(directive.targetFps) === 60)
+        ? Number(directive.targetFps)
+        : (adaptiveQuality?.targetFps ?? 60),
+    };
+    adaptiveQuality = next;
+    if (mode === "webgpu" && engine && !engine.destroyed) {
+      syncCanvasSize();
+      scheduleRender();
+    }
   };
 
   const scheduleSettle = () => {
@@ -1703,6 +1973,8 @@ export function createWebGpuOverlayController(deps = {}) {
     scheduleRender,
     renderNow,
     syncCanvasSize,
+    setAdaptiveQuality,
+    getAdaptiveQuality: () => (adaptiveQuality ? { ...adaptiveQuality } : null),
     getMode: () => mode,
     getEngine: () => engine,
     getCanvas: () => canvas,

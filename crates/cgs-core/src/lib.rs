@@ -1,4 +1,4 @@
-//! Cosmic Gas Studio — Pure-Rust Astrophysical Core Engine (`cgs-core`).
+//! HaloSight — Pure-Rust Astrophysical Core Engine (`cgs-core`).
 //!
 //! Modules:
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
@@ -90,6 +90,9 @@ pub mod lss_bao;
 pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod maps;
+pub mod bricked;
+pub mod native_pack;
+pub mod ppv;
 pub(crate) mod math_util;
 pub mod merger_tree;
 pub mod mesa_toolkit;
@@ -97,6 +100,7 @@ pub mod mhd_topology;
 pub mod ml_phase_space;
 pub mod mock_sps;
 pub mod morphology;
+mod msaexp_disp_data;
 pub mod msaexp_toolkit;
 pub mod multisim_compare;
 pub mod nebular_sed;
@@ -137,10 +141,15 @@ pub mod skirt_toolkit;
 pub mod smart_toolkit;
 pub(crate) mod subprocess_probe;
 pub use subprocess_probe::{
-    run_bounded_command_timeout, run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,
+    path_free_binary_label, probe_external_binary, run_bounded_command_timeout,
+    run_bounded_command_until, BoundedProbeError, BoundedProbeOutput,
     DEFAULT_PROBE_MAX_STDERR_BYTES, DEFAULT_PROBE_MAX_STDOUT_BYTES,
 };
 pub mod snapshot;
+#[cfg(test)]
+#[path = "../tests/common/sol.rs"]
+pub(crate) mod sol_test;
+pub mod sph_deposit;
 pub mod starforge_gmc;
 pub mod stellar_evo;
 pub mod stellar_wind;
@@ -169,7 +178,11 @@ pub mod xray_binary;
 pub mod xrism_sz;
 pub mod xspec_toolkit;
 
-pub use absorbers::{default_log_n_min, spice_extract, spice_extract_ions, Absorber, SpiceConfig};
+pub use absorbers::{
+    default_log_n_min, spice_extract, spice_extract_ions, spice_extract_ions_with_report,
+    spice_extract_with_report, Absorber, LogNMin, NonFiniteCellPolicy, SpiceConfig,
+    SpiceExtractReport,
+};
 pub use adaptive_svo::{
     build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
     GhostApronBrick, IgmZoomLodPlan, IgmZoomRequest, RefinementHotspot, RefinementMode,
@@ -195,8 +208,8 @@ pub use atlas::{
 };
 pub use bagpipes_toolkit::{
     bagpipes_bibtex, calzetti_k_lambda, cosmic_age_gyr as bagpipes_cosmic_age_gyr,
-    detect_local_bagpipes_engine, dust_attenuation_ratio as bagpipes_dust_attenuation_ratio,
-    generate_bagpipes_python_script,
+    detect_local_bagpipes_engine, detect_local_bagpipes_engine_with_python,
+    dust_attenuation_ratio as bagpipes_dust_attenuation_ratio, generate_bagpipes_python_script,
     luminosity_distance_mpc as bagpipes_luminosity_distance_mpc,
     redshift_from_cosmic_age as bagpipes_redshift_from_cosmic_age, run_bagpipes_studio,
     BagpipesDustLaw, BagpipesEngineStatus, BagpipesPhotometryPoint, BagpipesPosteriorParam,
@@ -313,7 +326,10 @@ pub use derived_cache::{
     sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
-    flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
+    compute_ray_lut_out_of_range, flag_compound_ray_anomalies,
+    flag_compound_ray_anomalies_with_model, flag_sightline_anomalies,
+    flag_sightline_anomalies_with_model, lut_boundary_anomaly, spice_non_finite_anomaly,
+    AnomalyFlag, AnomalyKind, AnomalySeverity, LutOutOfRange, LutOutOfRangeAcc, ProvenanceCapsule,
     SightlineDiagnostics,
 };
 pub use dm_halos::{
@@ -347,10 +363,11 @@ pub use dust_pol::{
     HRO_TRANSITION_LOG10_NH,
 };
 pub use emissivity::{
-    emissivity_cgs, evaluate_all_emissivities, evaluate_all_emissivities_at_z, line_index_by_id,
-    log10_emissivity, log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
-    EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
-    LOG10_4PI_ARCSEC2_PER_SR,
+    emissivity_cgs, evaluate_all_emissivities, evaluate_all_emissivities_at_z,
+    evaluate_all_emissivities_at_z_with_model, line_index_by_id, log10_emissivity,
+    log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
+    EmissionLinePrediction, EmissionLineSpec, CLOUDY_C23_EMISSIVITY_PROVENANCE, CLOUDY_PROVENANCE,
+    CM_PER_KPC, EMISSION_LINES, LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use enzo_grackle_toolkit::{
     detect_local_enzo_grackle_status, evaluate_grackle_rates, free_fall_time_myr,
@@ -405,7 +422,8 @@ pub use galaxy_props::{
 };
 pub use galfit_toolkit::{
     add_exp_disk_component, add_sersic_component, build_gaussian_psf_1d, compute_radial_profile,
-    compute_statmorph_diagnostics, convolve_gaussian_psf, detect_external_galfit_bridge,
+    classify_lotz08_morphology, compute_statmorph_diagnostics, convolve_gaussian_psf,
+    detect_external_galfit_bridge, detect_external_galfit_bridge_with_python,
     estimate_border_sky, estimate_initial_sersic, fit_galfit_2d_lm, flux_to_mag,
     galfit_statmorph_bibtex, generate_galfit_feedme, generate_run_statmorph_py,
     ln_gamma as galfit_ln_gamma, mag_to_flux, render_galfit_model, run_galfit_toolkit,
@@ -528,19 +546,21 @@ pub use nebular_sed::{
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
     compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions,
-    evaluate_all_lines_surface_brightness, evaluate_line_emissivity,
+    evaluate_all_ion_fractions_with_model, evaluate_all_lines_surface_brightness,
+    evaluate_line_emissivity,
     evaluate_line_emissivity_with_table, halpha_case_b_eff_alpha_cgs, hydrogen_case_b_alpha_cgs,
     ion_fraction, ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
     ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
     ion_number_density_with_model, ionization_model_catalog, load_cloudy_grid_table_or_fallback,
     load_external_cloudy_grid_table, log10_ion_fraction, log10_ion_fraction_with_model,
-    surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
+    hii_fraction_c23, oii_oiii_nii_fractions_c23, surface_brightness_from_emissivity, tolman_sb_dimming_factor, AtomicEmissionLine,
     AtomicEmissionLineSpec, CloudyGridProvenance, CloudyIonFractionsResponse, CloudyIonRatio,
     CloudyIonSlice, ExternalCloudyGridTable, IonFractionPoint, IonId, IonSpec, IonizationModel,
     IonizationModelInfo, LineEmissivityEvaluation, ALL_ATOMIC_EMISSION_LINES,
     ALL_IONIZATION_MODELS, ALL_IONS, ATOMIC_ARCSEC2_PER_SR, ATOMIC_CM_PER_KPC,
     CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE, EXTERNAL_CLOUDY_BIN_MAGIC,
-    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C17_FG11_WITH_FG20_SHIFT,
+    ION_FRACTION_SOURCE_CLOUDY, ION_FRACTION_SOURCE_OII_OIII_APPROX,
+    TABLE_SOURCE_EMBEDDED_C17_FG11, TABLE_SOURCE_EMBEDDED_C23_FG20,
     TABLE_SOURCE_EXTERNAL_C17_FG11, TABLE_SOURCE_EXTERNAL_C23_FG20, TABLE_SOURCE_EXTERNAL_RAW_U8,
 };
 pub use kinematics::{
@@ -684,7 +704,8 @@ pub use profiles::{
 };
 pub use project_bundle::{
     build_deeplink_query, build_reproducibility_card, builtin_project_templates,
-    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, parse_deeplink_query,
+    compute_bundle_fingerprint, compute_bundle_fnv1a_hex, fnv1a_64_hex, halosight_software_bibtex,
+    parse_deeplink_query,
     validate_and_normalize_bundle, CgsProjectBundle, DeepLinkParams, ProjectActiveLabSpec,
     ProjectDatasetSpec, ProjectReproducibilityCard, ProjectSightlineSpec, ProjectTemplateEntry,
     ProjectValidationReport, ProjectViewportSpec, PROJECT_BUNDLE_SCHEMA_VERSION,
@@ -696,11 +717,12 @@ pub use raycast::{
 };
 pub use regions::{
     compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,
-    decimate_minmax_envelope, extract_iso_contours, extract_pv_slice, format_ds9_regions,
-    parse_ds9_regions, planck18_angular_diameter_distance_mpc, smooth_grid_gaussian,
-    wcs_kpc_per_arcsec, wcs_kpc_per_arcsec_or_distance, wcs_scale_info, DecimatedProfile,
-    Ds9RegionFile, IsoContourLevel, PvSliceResult, PvSlit, RadialProfilePoint, Region2D,
-    RegionStats, WcsScaleInfo,
+    decimate_minmax_envelope, extract_iso_contours, extract_pv_slice,
+    extract_pv_slice_with_distance, format_ds9_regions, format_ds9_regions_with_meta,
+    parse_ds9_regions, planck18_angular_diameter_distance_mpc, slit_position_angle_deg,
+    smooth_grid_gaussian, wcs_kpc_per_arcsec, wcs_kpc_per_arcsec_or_distance, wcs_scale_info,
+    DecimatedProfile, Ds9RegionFile, Ds9RegionMeta, IsoContourLevel, PvSliceResult, PvSlit,
+    RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
 };
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
@@ -820,15 +842,20 @@ pub use athena_toolkit::{
     ATHENA_PLUTO_BIBTEX,
 };
 pub use phoebe_toolkit::{
-    detect_phoebe_bridge, eggleton_roche_radius, generate_run_phoebe_py,
-    limb_darkened_obscured_fraction, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
+    compute_observed_comparison, detect_phoebe_bridge, detect_phoebe_bridge_with_python,
+    detect_phoebe_bridge_with_python_refresh, eggleton_roche_radius, generate_run_phoebe_py,
+    limb_darkened_obscured_fraction,
+    parse_observed_phoebe_table, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
     sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
-    solve_x_l2, BinaryMorphology, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
-    PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest, PhoebeRunResponse, PhoebeRvPoint,
-    RocheContourPoint,
+    solve_x_l2, solve_x_l3, validate_and_clamp_request as validate_phoebe_request,
+    BinaryMorphology, ObservedLcPoint, ObservedLcResidual, ObservedRvPoint, ObservedRvResidual,
+    ParsedObservedPhoebeData, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
+    PhoebeObservedComparison, PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest,
+    PhoebeRunResponse, PhoebeRvPoint, RocheContourPoint,
 };
 pub use prospector_toolkit::{
-    compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
+    compute_sfh_bins, detect_prospector_bridge, detect_prospector_bridge_with_python,
+    generate_run_prospector_py, kriek_conroy_tau,
     prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
     ObservedPhotometryPoint, ProspectorBridgeStatus, ProspectorDerivedProperties,
     ProspectorPhotometryBand, ProspectorPosteriorParam, ProspectorRunRequest,
@@ -848,10 +875,12 @@ pub use proto_disk::{
     SnowlineInfo, VelocityKinkProfilePoint, T_SNOW_CO2_K, T_SNOW_CO_K, T_SNOW_H2O_K, T_SNOW_N2_K,
 };
 pub use radex_toolkit::{
-    detect_radex_bridge, einstein_a_linear_rotor, escape_probability, generate_radex_inp,
-    generate_run_despotic_py, rotational_energy_k, run_radex_studio, transition_freq_ghz,
-    RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest, RadexRunResponse,
-    RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
+    compute_observed_sled_comparison, compute_radiation_temperature_k, detect_radex_bridge,
+    detect_radex_bridge_with_python, einstein_a_linear_rotor, escape_probability,
+    generate_radex_inp, generate_run_despotic_py, probe_radex_binary, rotational_energy_k,
+    run_radex_studio, transition_freq_ghz, ObservedSledComparison, ObservedSledPoint,
+    ObservedSledResidual, RadexBridgeStatus, RadexGeometry, RadexMolecule, RadexRunRequest,
+    RadexRunResponse, RadexSummaryMetrics, RadexTransitionResult, RADEX_DESPOTIC_BIBTEX,
 };
 pub use radio::{
     compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
@@ -870,9 +899,9 @@ pub use sed_fitter::{
     SedPriorBounds,
 };
 pub use xray::{
-    extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
-    XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
-    XraySynthesisConfig,
+    extract_beam_cells, extract_beam_cells_with_options, synthesize_xray_microcalorimeter,
+    XrayBeamCell, XrayBeamExtraction, XrayInstrument, XrayLineComplex, XrayLineComponent,
+    XrayLineMarker, XrayMicrocalorimeterSpectrum, XraySynthesisConfig,
 };
 pub use xray_binary::{
     analyze_xray_binary, bhxrb_eddington_lum_erg_s, bhxrb_kerr_efficiency, bhxrb_kerr_horizon_rg,
@@ -915,8 +944,9 @@ pub use xrism_sz::{
     XRISM_RESOLVE_FWHM_EV, XRISM_T_CMB_K,
 };
 pub use snapshot::{
-    BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
-    CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
+    BlackHoleParticles, GasSnapshot, HiModel, SfGasModel, SimFormat, SnapshotError, SnapshotMeta,
+    StarParticles, SIMBA_ISM_NH_THRESHOLD_CM3, SIMBA_ISM_TCOLD_K, CGS1_FLAG_BFIELD,
+    CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
     CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
 };
 pub use stretch::{
@@ -1016,12 +1046,13 @@ pub use mesa_toolkit::{
 };
 pub use gizmo_fire_toolkit::{
     compute_fire2_loading_factors, compute_virial_properties, detect_gizmo_fire_bridge,
-    evaluate_ks_point, generate_fire_studio_script, generate_gizmo_analysis_script,
-    gizmo_fire_bibtex, nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
-    run_gizmo_fire_toolkit, sanitize_identifier as gizmo_sanitize_identifier,
-    GizmoFireBridgeStatus, GizmoFirePreset, GizmoFirePresetSpec, GizmoFireRequest,
-    GizmoFireResolvedConfig, GizmoFireResult, GizmoFireSummary, GizmoKsPoint,
-    GizmoRadialProfilePoint, GizmoSfhPoint,
+    detect_gizmo_fire_bridge_with_python, evaluate_ks_point, generate_fire_studio_script,
+    generate_gizmo_analysis_script, gizmo_fire_bibtex, gizmo_fire_presets,
+    nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
+    resolve_python_executable_from_env_vars, run_gizmo_fire_toolkit,
+    sanitize_identifier as gizmo_sanitize_identifier, GizmoFireBridgeStatus, GizmoFirePreset,
+    GizmoFirePresetSpec, GizmoFireRequest, GizmoFireResolvedConfig, GizmoFireResult,
+    GizmoFireSummary, GizmoKsPoint, GizmoRadialProfilePoint, GizmoSfhPoint,
 };
 pub use trident_yt_toolkit::{
     canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,
@@ -1031,10 +1062,10 @@ pub use trident_yt_toolkit::{
     TridentYtRequest, TridentYtResult, YtPlotConfig, YtPlotType,
 };
 pub use halotools_toolkit::{
-    canonical_bibtex as halotools_bibtex, generate_halotools_script, run_halotools_toolkit,
-    validate_request as validate_halotools_request, HaloModelFamily, HalotoolsRequest,
-    HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta, HodSurveyPreset,
-    PowerSpectrumPoint, ProjectedCorrPoint,
+    canonical_bibtex as halotools_bibtex, generate_halotools_script, halotools_preset_request,
+    run_halotools_toolkit, validate_request as validate_halotools_request, HaloModelFamily,
+    HalotoolsRequest, HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta,
+    HodSurveyPreset, PowerSpectrumPoint, ProjectedCorrPoint,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,
@@ -1051,13 +1082,15 @@ pub use vo_interop::{
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, fit_voigt_components_with_lsf,
+    fit_voigt_components_with_lsf_at_z,
     snr_per_pixel, synthesize_all_16_ions, synthesize_all_16_ions_scalar, synthesize_ion_spectrum,
     synthesize_ion_spectrum_scalar, voigt_profile_batch4, voigt_profile_scalar,
     voigt_profile_slice, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use voigt_fit::{
     build_demo_spectrum, compute_aod_profile, decode_base64, evaluate_voigt_transition_flux,
-    evaluate_voigt_transition_flux_with_lsf, fit_voigt_lm, format_voigt_apj_latex,
+    evaluate_voigt_transition_flux_with_lsf, evaluate_voigt_transition_flux_with_lsf_at_z,
+    fit_voigt_lm, format_voigt_apj_latex,
     format_voigt_csv, identify_lines_at_wavelength,
     lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
     parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,
@@ -1068,8 +1101,9 @@ pub use voigt_fit::{
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
     voxelize_multilevel_with_stretch, voxelize_single_level_with_bounds,
-    voxelize_single_level_with_stretch, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_single_level_with_stretch, voxelize_single_level_with_stretch_and_bounds,
+    MultilevelLevel, MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField,
+    VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
@@ -1079,6 +1113,7 @@ pub use skirt_toolkit::{
     SkirtInclinationPoint, SkirtPresetSpec, SkirtSedPoint, SkirtToolkitRequest,
     SkirtToolkitResponse, SKIRT_RADMC3D_BIBTEX,
 };
+pub use subprocess_probe::python_env_cache_key;
 pub use vpfit_toolkit::{
     builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
     lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,

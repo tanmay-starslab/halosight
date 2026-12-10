@@ -14,10 +14,10 @@ use cgs_core::perf_accel::{
     brute_force_column_projection, brute_force_ray_query, inspect_hdf5_streaming_plan,
     MortonBvhIndex, StreamingPlanRequest,
 };
-use cgs_core::snapshot::GasSnapshot;
+use cgs_core::snapshot::{GasSnapshot, SimFormat};
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Wall-clock bounds measure node load, not correctness: warn by default, fail only with CGS_PERF_ASSERT=1.
@@ -284,16 +284,30 @@ fn synthetic_schema_alias_detection_all_major_codes() {
         ),
         (
             &[
-                "PartType0/Coordinates",
-                "PartType0/Masses",
-                "PartType0/Density",
-                "PartType0/InternalEnergy",
-                "PartType0/GrackleHI",
-                "PartType0/Dust_Masses",
-                "PartType0/Metallicity",
                 "PartType0/AGS-Softening",
+                "PartType0/Coordinates",
+                "PartType0/DelayTime",
+                "PartType0/Density",
+                "PartType0/Dust_Masses",
+                "PartType0/Dust_Metallicity",
+                "PartType0/ElectronAbundance",
+                "PartType0/FractionH2",
+                "PartType0/GrackleHI",
+                "PartType0/GrackleHII",
+                "PartType0/GrackleHM",
+                "PartType0/GrackleHeI",
+                "PartType0/GrackleHeII",
+                "PartType0/GrackleHeIII",
+                "PartType0/InternalEnergy",
+                "PartType0/Masses",
+                "PartType0/Metallicity",
+                "PartType0/NWindLaunches",
+                "PartType0/NeutralHydrogenAbundance",
+                "PartType0/SmoothingLength",
+                "PartType0/StarFormationRate",
+                "PartType0/Velocities",
             ],
-            &["Header", "PartType0"],
+            &["Header", "PartType0", "PartType1", "PartType4", "PartType5"],
             SimCodeKind::Simba,
             "PartType0/Metallicity",
         ),
@@ -349,19 +363,44 @@ fn synthetic_schema_alias_detection_all_major_codes() {
 // Guarded real ASU Sol dataset integration tests
 // ============================================================================
 
+#[path = "common/sol.rs"]
+mod sol;
+use sol::{resolve_sol_path, sol_data_path};
+
 #[test]
-#[ignore = "needs Sol /scratch data"]
-fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
-    let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
-    let chunk0 = snapdir.join("snapshot_600.0.hdf5");
-    assert!(
-        snapdir.exists() && chunk0.exists(),
-        "needs Sol /scratch data: {}",
-        chunk0.display()
+fn sol_path_rule_skips_when_unset_and_resolves_existing_files() {
+    assert_eq!(resolve_sol_path(None, None, "FIRE/snapdir_600"), None);
+    assert_eq!(resolve_sol_path(Some("  "), Some(""), "FIRE/snapdir_600"), None);
+    let dir = unique_temp_dir("sol_rule_ok");
+    fs::write(dir.join("a.hdf5"), b"x").unwrap();
+    let root = dir.to_str().unwrap();
+    assert_eq!(resolve_sol_path(Some(root), None, "a.hdf5"), Some(dir.join("a.hdf5")));
+    let explicit = dir.join("a.hdf5");
+    assert_eq!(
+        resolve_sol_path(None, explicit.to_str(), "ignored/rel.hdf5"),
+        Some(explicit.clone())
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[should_panic(expected = "real-data dataset missing")]
+fn sol_path_rule_fails_on_missing_file_when_root_is_set() {
+    let dir = unique_temp_dir("sol_rule_missing");
+    let _ = resolve_sol_path(dir.to_str(), None, "FIRE/snapdir_600");
+}
+
+#[test]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
+fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
+    let Some(snapdir) = sol_data_path("HALOSIGHT_TEST_FIRE2_DIR", "FIRE/snapdir_600") else {
+        return;
+    };
+    let chunk0 = snapdir.join("snapshot_600.0.hdf5");
+    assert!(chunk0.exists(), "FIRE-2 shard 0 missing: {}", chunk0.display());
 
     let t0 = Instant::now();
-    let from_dir = resolve_snapshot_shards(snapdir).expect("resolve FIRE-2 snapdir_600");
+    let from_dir = resolve_snapshot_shards(&snapdir).expect("resolve FIRE-2 snapdir_600");
     let from_chunk0 = resolve_snapshot_shards(&chunk0).expect("resolve FIRE-2 snapshot_600.0.hdf5");
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -379,7 +418,7 @@ fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
         from_dir.total_bytes
     );
 
-    let manifest = inspect_path_fast(snapdir).expect("inspect FIRE-2 snapdir_600");
+    let manifest = inspect_path_fast(&snapdir).expect("inspect FIRE-2 snapdir_600");
     assert_eq!(manifest.shard_count, 8);
     assert!(manifest.is_multifile);
     assert_eq!(manifest.recommended_mode, RecommendedLoadMode::StreamingSubbox);
@@ -390,12 +429,15 @@ fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_tng50_cutout_590218_fast_inspect() {
-    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let Some(path) =
+        sol_data_path("HALOSIGHT_TEST_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5")
+    else {
+        return;
+    };
 
-    let manifest = inspect_path_fast(path).expect("inspect TNG50-1 cutout_590218.hdf5");
+    let manifest = inspect_path_fast(&path).expect("inspect TNG50-1 cutout_590218.hdf5");
     assert_eq!(manifest.format, FileFormat::Hdf5);
     assert_eq!(manifest.shard_count, 1);
     assert!(!manifest.is_multifile);
@@ -412,12 +454,16 @@ fn sol_tng50_cutout_590218_fast_inspect() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_simba_31gb_fullbox_fast_inspect() {
-    let path = Path::new("/scratch/tsingh65/SIMBA_143_normal/snap_m50n512_143.hdf5");
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let Some(path) = sol_data_path(
+        "HALOSIGHT_TEST_SIMBA_SNAP",
+        "SIMBA_143_normal/snap_m50n512_143.hdf5",
+    ) else {
+        return;
+    };
 
-    let manifest = inspect_path_fast(path).expect("inspect SIMBA 31 GB full box");
+    let manifest = inspect_path_fast(&path).expect("inspect SIMBA 31 GB full box");
     assert_eq!(manifest.format, FileFormat::Hdf5);
     assert_eq!(manifest.shard_count, 1);
     assert!(!manifest.is_multifile);
@@ -438,16 +484,18 @@ fn sol_simba_31gb_fullbox_fast_inspect() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
-    let path = Path::new(
-        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
-    );
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let Some(path) = sol_data_path(
+        "HALOSIGHT_TEST_M61_FITS",
+        "FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
+    ) else {
+        return;
+    };
 
     // 1) Header-only fast inspection
     let t0 = Instant::now();
-    let hdr = inspect_fits_header(path).expect("inspect M61 FITS header");
+    let hdr = inspect_fits_header(&path).expect("inspect M61 FITS header");
     let hdr_ms = t0.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(hdr.naxis, 4);
     assert_eq!(hdr.axes, vec![71, 71, 26, 1]);
@@ -464,7 +512,7 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
     );
 
     // 2) Unified manifest fast inspection
-    let manifest = inspect_path_fast(path).expect("inspect M61 FITS manifest");
+    let manifest = inspect_path_fast(&path).expect("inspect M61 FITS manifest");
     assert_eq!(manifest.format, FileFormat::Fits);
     assert_eq!(manifest.sim_code, SimCodeKind::FitsCube);
     assert_eq!(manifest.grid_dims, Some([71, 71, 26]));
@@ -472,7 +520,7 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
     assert!(!manifest.fields.is_empty());
 
     // 3) Full 3D cube load (degenerate NAXIS4=1 squeezed cleanly)
-    let cube = load_fits_cube(path).expect("load M61 FITS cube");
+    let cube = load_fits_cube(&path).expect("load M61 FITS cube");
     assert_eq!((cube.nx, cube.ny, cube.nz), (71, 71, 26));
     assert_eq!(cube.data.len(), 71 * 71 * 26);
     assert_eq!(cube.finite_count, 71 * 71 * 26);
@@ -483,10 +531,13 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
-    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let Some(path) =
+        sol_data_path("HALOSIGHT_TEST_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5")
+    else {
+        return;
+    };
 
     let filter = SubvolumeFilter {
         center_kpc: None,
@@ -494,7 +545,7 @@ fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
         max_cells: None,
     };
     let (snap, stats) =
-        load_hdf5_subvolume(path, &filter).expect("stream 150 kpc subvolume from TNG50 cutout");
+        load_hdf5_subvolume(&path, &filter).expect("stream 150 kpc subvolume from TNG50 cutout");
 
     assert_eq!(stats.shards_total, 1);
     assert_eq!(stats.shards_read, 1);
@@ -523,10 +574,11 @@ fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
 }
 
 #[test]
-#[ignore = "Heavy 8.4 GB 8-shard FIRE-2 streaming benchmark; run explicitly on Sol with --ignored"]
+#[ignore = "Heavy 8.4 GB 8-shard FIRE-2 streaming benchmark; run explicitly with CGS_SOL_DATA_DIR and --ignored"]
 fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
-    let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
-    assert!(snapdir.exists(), "needs Sol /scratch data: {}", snapdir.display());
+    let Some(snapdir) = sol_data_path("HALOSIGHT_TEST_FIRE2_DIR", "FIRE/snapdir_600") else {
+        return;
+    };
 
     // 1) Fast bounded-RAM budget load across all 8 shards (58.6M gas cells -> 200k cells)
     let budget_filter = SubvolumeFilter {
@@ -535,7 +587,7 @@ fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
         max_cells: Some(200_000),
     };
     let (budget_snap, budget_stats) =
-        load_hdf5_subvolume(snapdir, &budget_filter).expect("bounded budget stream FIRE-2 8-shard");
+        load_hdf5_subvolume(&snapdir, &budget_filter).expect("bounded budget stream FIRE-2 8-shard");
     assert_eq!(budget_stats.shards_total, 8);
     assert_eq!(budget_stats.shards_read, 8);
     assert!(budget_stats.strided_by_budget);
@@ -560,7 +612,7 @@ fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
         max_cells: Some(250_000),
     };
     let (halo_snap, halo_stats) =
-        load_hdf5_subvolume(snapdir, &halo_filter).expect("250 kpc halo crop FIRE-2 8-shard");
+        load_hdf5_subvolume(&snapdir, &halo_filter).expect("250 kpc halo crop FIRE-2 8-shard");
     assert_eq!(halo_stats.shards_total, 8);
     assert!(halo_stats.cropped_by_radius);
     assert!(!halo_snap.is_empty() && halo_snap.len() <= 250_000);
@@ -571,6 +623,32 @@ fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
         .sqrt();
         assert!(r <= 250.5, "FIRE-2 cropped cell {i} at r={r:.2} kpc > 250 kpc");
     }
+    // Native GIZMO schema: detected as FIRE-2, and no SH03 eEOS clamp (FIRE-2 has none,
+    // Hopkins et al. 2018, MNRAS 480, 800).
+    assert_eq!(halo_snap.meta.format, SimFormat::GizmoFire);
+    assert_eq!(halo_snap.meta.eeos_reconstructed_cells, 0);
+    // The auto centre must be the host: the most massive uncontaminated halo (index 15286,
+    // M = 1.18e12 Msun, mass.lowres = 0) of the Rockstar catalogue FIRE/halo_600.hdf5 that sits
+    // next to this snapdir, at (39256.797, 41610.027, 39190.300) physical kpc. This run is not the
+    // m12i of the slim cutout: no gas lies within 30 kpc of that m12i host.
+    let host_kpc = [39_256.797, 41_610.027, 39_190.300];
+    let c = halo_snap.meta.center_kpc;
+    let off = (0..3).map(|k| (c[k] - host_kpc[k]).powi(2)).sum::<f64>().sqrt();
+    assert!(off < 5.0, "FIRE-2 auto centre {c:?} is {off:.2} kpc from the host {host_kpc:?}");
+    let mut nh_inner: Vec<f32> = (0..halo_snap.len())
+        .filter(|&i| {
+            let (x, y, z) = (halo_snap.x_kpc[i], halo_snap.y_kpc[i], halo_snap.z_kpc[i]);
+            x * x + y * y + z * z < 100.0
+        })
+        .map(|i| halo_snap.nh_cm3[i])
+        .collect();
+    assert!(!nh_inner.is_empty(), "no FIRE-2 cells within 10 kpc of the auto centre");
+    nh_inner.sort_by(f32::total_cmp);
+    let nh_med = nh_inner[nh_inner.len() / 2];
+    assert!(nh_med > 1e-2, "median n_H within 10 kpc is {nh_med:.3e} cm^-3, not a galaxy centre");
+    eprintln!(
+        "[sol_fire2_250kpc] centre {c:?}, {off:.2} kpc from host, median n_H(<10 kpc) {nh_med:.3e}"
+    );
     eprintln!(
         "[sol_fire2_250kpc] loaded {} cells (scanned {}) across {}/{} shards in {:.1} ms",
         halo_stats.cells_loaded,
@@ -682,10 +760,13 @@ fn synthetic_morton_bvh_ray_parity_and_adaptive_svo() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
-    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    assert!(path.exists(), "needs Sol /scratch data: {}", path.display());
+    let Some(path) =
+        sol_data_path("HALOSIGHT_TEST_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5")
+    else {
+        return;
+    };
 
     // Load a bounded 120 kpc / 25,000-cell real TNG50-1 subvolume so parity runs quickly in debug builds
     let filter = SubvolumeFilter {
@@ -694,7 +775,7 @@ fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
         max_cells: Some(25_000),
     };
     let (snap, stats) =
-        load_hdf5_subvolume(path, &filter).expect("load real TNG50-1 cutout_590218 subvolume");
+        load_hdf5_subvolume(&path, &filter).expect("load real TNG50-1 cutout_590218 subvolume");
     assert_eq!(stats.shards_read, 1);
     assert!(snap.len() >= 1_000 && snap.len() <= 25_000);
 
@@ -710,23 +791,26 @@ fn sol_tng50_cutout_590218_morton_bvh_ray_parity_and_adaptive_svo() {
 }
 
 #[test]
-#[ignore = "needs Sol /scratch data"]
+#[ignore = "needs local HPC simulation data (set CGS_SOL_DATA_DIR)"]
 fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
-    let tng_path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
-    let fire2_path = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
-    let simba_path = Path::new("/scratch/tsingh65/SIMBA_143_normal/snap_m50n512_143.hdf5");
-    let m61_fits_path = Path::new(
-        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
+    let tng_path = sol_data_path("HALOSIGHT_TEST_TNG50_CUTOUT", "FIRE_FINESST/cutout_590218.hdf5");
+    let fire2_path = sol_data_path("HALOSIGHT_TEST_FIRE2_DIR", "FIRE/snapdir_600");
+    let simba_path = sol_data_path(
+        "HALOSIGHT_TEST_SIMBA_SNAP",
+        "SIMBA_143_normal/snap_m50n512_143.hdf5",
+    );
+    let m61_fits_path = sol_data_path(
+        "HALOSIGHT_TEST_M61_FITS",
+        "FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
     );
 
-    let present_count = [tng_path, fire2_path, simba_path, m61_fits_path]
-        .iter()
-        .filter(|p| p.exists())
-        .count();
-    assert!(present_count > 0, "needs Sol /scratch data");
+    // With CGS_SOL_DATA_DIR set all four are required (sol_data_path panics on a missing one).
+    if [&tng_path, &fire2_path, &simba_path, &m61_fits_path].iter().all(|p| p.is_none()) {
+        return;
+    }
 
     // 1. TNG50-1 cutout inspect + streaming plan
-    if tng_path.exists() {
+    if let Some(tng_path) = &tng_path {
         let m = inspect_path_fast(tng_path).expect("inspect TNG50-1 cutout");
         assert_eq!(m.format, FileFormat::Hdf5);
         assert_eq!(m.shard_count, 1);
@@ -744,7 +828,7 @@ fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
     }
 
     // 2. FIRE-2 8-shard snapdir_600 inspect + streaming plan
-    if fire2_path.exists() {
+    if let Some(fire2_path) = &fire2_path {
         let m = inspect_path_fast(fire2_path).expect("inspect FIRE-2 snapdir_600");
         assert_eq!(m.format, FileFormat::Hdf5);
         assert_eq!(m.shard_count, 8);
@@ -763,7 +847,7 @@ fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
     }
 
     // 3. SIMBA 31 GB full box inspect + streaming plan
-    if simba_path.exists() {
+    if let Some(simba_path) = &simba_path {
         let m = inspect_path_fast(simba_path).expect("inspect SIMBA snap_m50n512_143.hdf5");
         assert_eq!(m.format, FileFormat::Hdf5);
         assert!(m.total_bytes > 30_000_000_000);
@@ -781,7 +865,7 @@ fn sol_multi_simulation_manifest_and_streaming_plan_audit() {
     }
 
     // 4. M61 3D/4D FITS cube inspect + pure-Rust load check
-    if m61_fits_path.exists() {
+    if let Some(m61_fits_path) = &m61_fits_path {
         let m = inspect_path_fast(m61_fits_path).expect("inspect M61 FITS cube");
         assert_eq!(m.format, FileFormat::Fits);
         assert_eq!(m.sim_code, SimCodeKind::FitsCube);

@@ -1,6 +1,6 @@
 import '../styles/project-bundle-modal.css';
 import { API_BASE } from '../api/client';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { APP_VERSION, CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   buildLocalFallbackQuery,
@@ -10,6 +10,7 @@ import {
   isValidFieldId,
   isValidThemeMode,
   isValidUiMode,
+  MAX_PROJECT_BUNDLE_BYTES,
   type ProjectActiveLabSpec,
   type ProjectDatasetSpec,
   type ProjectReproducibilityCard,
@@ -62,7 +63,7 @@ export type ProjectBundleTabId = 'save-restore' | 'templates' | 'reproducibility
 
 export interface ProjectBundleModalOptions {
   captureCurrentBundle: () => CgsProjectBundle;
-  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void | Promise<void>;
   captureWorkspaceSession?: () => WorkspaceSessionBundleV1;
   applyWorkspaceSession?: (
     session: WorkspaceSessionBundleV1,
@@ -122,9 +123,9 @@ const LAB_LABELS: Record<string, string> = {
   'bayesian-lab': 'Bayesian Photoionization MCMC',
   'voigt-lab': 'Voigt & AOD Fitting Lab',
   'agn-smbh': 'AGN & SMBH Reverberation Lab',
-  'gw-smbh': 'GW SMBH Binary Merger Studio',
+  'gw-smbh': 'GW SMBH Binary Merger',
   'proto-disk': 'Protoplanetary Disks & ALMA Lab',
-  transients: 'Transients & Kilonovae Studio',
+  transients: 'Transients & Kilonovae',
   'xrism-sz': 'XRISM Fe-K & SZ Lab',
   'dust-polarization': 'Dust Polarization & Zeeman Lab',
   'mhd-topology': '3D MHD Topology & RM Lab',
@@ -313,6 +314,52 @@ export class ProjectBundleModal {
     }
   }
 
+  /** Apply recorded macro BibTeX/reproducibility parameters and re-validate with server. */
+  applyMacroParams(params: {
+    suite?: string;
+    scale?: string;
+    cloudyModel?: string;
+    activeOverlays?: string[];
+  }): void {
+    const nextDataset = { ...this.draftBundle.dataset };
+    if (typeof params.suite === 'string' && params.suite.trim()) {
+      nextDataset.simulation_code = params.suite.trim();
+    }
+    const sc =
+      typeof params.scale === 'string' && params.scale.trim()
+        ? params.scale.trim().toUpperCase()
+        : '';
+    const nextViewport = { ...this.draftBundle.viewport };
+    const nextNotes = [
+      this.draftBundle.notes?.trim() || '',
+      sc ? `Scale=${sc}` : '',
+      params.cloudyModel ? `CLOUDY=${params.cloudyModel}` : '',
+      params.activeOverlays && params.activeOverlays.length > 0
+        ? `Overlays=${params.activeOverlays.join(',')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const nextTags = [...this.draftBundle.tags];
+    if (sc && !nextTags.includes(sc)) {
+      nextTags.push(sc);
+    }
+    this.draftBundle = sanitizeProjectBundle({
+      ...this.draftBundle,
+      dataset: nextDataset,
+      viewport: nextViewport,
+      notes: nextNotes,
+      tags: nextTags,
+      fingerprint: '',
+    }).bundle;
+    this.latestReport = null;
+    this.syncDraftInputs();
+    this.renderLiveSummary();
+    if (this.openFlag) {
+      void this.validateDraftWithServer();
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -340,12 +387,12 @@ export class ProjectBundleModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility Studio" tabindex="-1">
+      <div class="pb-card" role="dialog" aria-modal="true" aria-label="Project Bundler and Reproducibility" tabindex="-1">
         <header class="pb-header">
           <div class="pb-header-left">
             <span class="pb-header-icon" aria-hidden="true">${renderShellGlassIcon('rail-layers', 24)}</span>
             <div class="pb-title-wrap">
-              <h2 class="pb-title">Project Bundler &amp; Reproducibility Studio</h2>
+              <h2 class="pb-title">Project Bundler &amp; Reproducibility</h2>
               <span class="pb-subtitle">Versioned .cgsproj.json snapshots, shareable deep-link URLs, starter projects &amp; JOSS / ApJ citations</span>
             </div>
           </div>
@@ -358,13 +405,13 @@ export class ProjectBundleModal {
         </header>
 
         <nav class="pb-tabs" role="tablist" aria-label="Project Bundler sections">
-          <button type="button" class="pb-tab-btn active" role="tab" data-pb-tab="save-restore" aria-selected="true">
+          <button type="button" class="pb-tab-btn active" role="tab" tabindex="0" data-pb-tab="save-restore" aria-selected="true">
             1. Save, Restore &amp; Deep Link
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="templates" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="templates" aria-selected="false">
             2. Starter Templates &amp; Recent Projects
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="reproducibility" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="reproducibility" aria-selected="false">
             3. JOSS / ApJ Reproducibility Card
           </button>
         </nav>
@@ -716,11 +763,7 @@ export class ProjectBundleModal {
   }
 
   private syncTabUi(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
-      const active = btn.dataset.pbTab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]')), (btn) => btn.dataset.pbTab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pb-pane]').forEach((pane) => {
       pane.hidden = pane.dataset.pbPane !== this.activeTab;
     });
@@ -764,7 +807,7 @@ export class ProjectBundleModal {
         (it) => `
           <div class="pb-metric-card">
             <span class="pb-metric-label">${escapeHtml(it.label)}</span>
-            <span class="pb-metric-val" title="${escapeHtml(it.val)}">${escapeHtml(it.val)}</span>
+            <span class="pb-metric-val" data-tooltip="${escapeHtml(it.val)}">${escapeHtml(it.val)}</span>
           </div>
         `,
       )
@@ -1002,12 +1045,27 @@ export class ProjectBundleModal {
       await this.handleImportWorkspaceSessionFile(file);
       return;
     }
+    if (file.size > MAX_PROJECT_BUNDLE_BYTES) {
+      const msg = `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+      this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+      uisfx.play('click');
+      this.opts.onNotify?.('Project bundle rejected', msg);
+      return;
+    }
     const gen = this.invalidateDraftRequests();
     const ctrl = new AbortController();
     this.draftAbortCtrl = ctrl;
     try {
       const text = await file.text();
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_PROJECT_BUNDLE_BYTES) {
+        const msg = `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+        this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+        uisfx.play('click');
+        this.opts.onNotify?.('Project bundle rejected', msg);
+        return;
+      }
       if (isWorkspaceSessionCandidate(file.name, text)) {
         await this.importWorkspaceSessionText(file.name, text, gen);
         return;
@@ -1035,8 +1093,8 @@ export class ProjectBundleModal {
         this.opts.onNotify?.('Project bundle validation failed', errDetail);
         return;
       }
-      const normalizedBundle = sanitizeProjectBundle(report.normalized).bundle;
-      this.latestReport = { ...report, normalized: normalizedBundle };
+      const normalizedBundle = report.normalized;
+      this.latestReport = report;
       this.draftBundle = normalizedBundle;
       this.syncDraftInputs();
       this.renderLiveSummary();
@@ -1059,7 +1117,7 @@ export class ProjectBundleModal {
         );
       }
 
-      this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
+      await this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
       uisfx.play('select');
       this.opts.onNotify?.('Restored project bundle', normalizedBundle.title);
     } catch (err) {

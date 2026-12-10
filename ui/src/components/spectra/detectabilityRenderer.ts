@@ -1,3 +1,4 @@
+import '../../styles/detectability-strip.css';
 import { formatPhysicalLength, getPhysicalRayBounds } from '../../api/coreClient';
 import {
   formatObservedWavelengthA,
@@ -7,7 +8,7 @@ import {
 } from '../../lib/observatories';
 import { store } from '../../state/store';
 import type { IonSpectrum, SpectralBand, StudioState } from '../../types';
-import { drawMathText, escapeHtml } from '../../utils/mathFormat';
+import { drawMathText, escapeHtml, spaceIonLabel } from '../../utils/mathFormat';
 import { uisfx } from '../../utils/uisfx';
 import { UI_SANS } from '../../utils/typography';
 import type {
@@ -284,7 +285,7 @@ export function drawDetectabilityCanvas(
     ctx.globalAlpha = 1;
 
     curveLabels.push({
-      text: spec.label.split(' ')[0],
+      text: spaceIonLabel(spec.label).replace(/\s+\d+(?:\.\d+)?$/, ''),
       color,
       y: Math.max(plotY + 12, Math.min(plotY + plotH - 22, labelY)),
       bold: isFocused || inBand,
@@ -618,13 +619,13 @@ export function syncDetectabilityIonRailDom(host: DetectabilityRailHost): void {
           role="button"
           tabindex="0"
           aria-pressed="${isSel ? 'true' : 'false'}"
-          data-tip-title="${spec.label}"
+          data-tip-title="${escapeHtml(spaceIonLabel(spec.label))}"
           data-tip="λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
         >
           <div class="obs-ion-row-top">
             <span class="obs-ion-name-wrap">
               <span class="obs-ion-dot" style="background:${dotCol};"></span>
-              <span class="obs-ion-name">${spec.label}</span>
+              <span class="obs-ion-name">${escapeHtml(spaceIonLabel(spec.label))}</span>
             </span>
             <span class="mono obs-ion-sig" style="color:${sigCol};">${sigStr}</span>
           </div>
@@ -681,7 +682,7 @@ export function syncDetectabilityIonRailDom(host: DetectabilityRailHost): void {
       const obs = getObservatoryState();
       const lamObs = observedWavelengthA(spec.wavelengthA, obs.zObs);
       const inB = isInObservatoryBand(lamObs, obs.preset);
-      host.hoverReadout.textContent = `${spec.label}  λ_obs=${formatObservedWavelengthA(lamObs)} Å  [${inB ? 'IN BAND' : 'OUT OF BAND'}]  ${m.nSigma.toFixed(1)}σ  EW=${spec.ewMilliA.toFixed(1)} mÅ`;
+      host.hoverReadout.textContent = `${spaceIonLabel(spec.label)}  λ_obs=${formatObservedWavelengthA(lamObs)} Å  [${inB ? 'IN BAND' : 'OUT OF BAND'}]  ${m.nSigma.toFixed(1)}σ  EW=${spec.ewMilliA.toFixed(1)} mÅ`;
       host.hoverReadout.classList.add('visible');
     });
     row.addEventListener('pointerleave', () => {
@@ -722,6 +723,10 @@ export interface EmissionSbConditionsInput {
 
 export interface EmissionSbResultInput {
   redshift?: number;
+  model?: string;
+  modelLabel?: string;
+  uvbRedshiftClampedToZ0?: boolean;
+  uvbWarning?: string;
   linesById: Map<string, EmissionSbLineEntry>;
   linesByShort: Map<string, EmissionSbLineEntry>;
 }
@@ -734,9 +739,21 @@ export function renderEmissionSbStripDom(
   normalizeRedshift: (z?: number) => number,
 ): void {
   const z = normalizeRedshift(data?.redshift ?? cond.redshift);
+  const modelLabel = data?.modelLabel || (data?.model === 'c23-fg20' ? 'CLOUDY c23.01 / FG20' : 'CLOUDY c17.03');
+  const uvbWarning =
+    data?.uvbWarning ||
+    (data?.uvbRedshiftClampedToZ0 && z > 0
+      ? `Embedded CLOUDY c17.03 table uses the z = 0 FG11 UVB; at z = ${z.toFixed(2)}, only (1+z)⁻⁴ Tolman dimming is applied.`
+      : undefined);
+
   el.dataset.emissionScale = cond.scale;
   el.dataset.emissionRedshift = String(z);
   el.dataset.emissionLoaded = data ? 'true' : 'false';
+  if (data?.model) {
+    el.dataset.emissionModel = data.model;
+  } else {
+    delete el.dataset.emissionModel;
+  }
 
   const chipsHtml = linesSpec
     .map((spec) => {
@@ -763,12 +780,13 @@ export function renderEmissionSbStripDom(
         ? `above ${facility} limit (${limitLogSb.toFixed(1)})`
         : `${facility} limit ${limitLogSb.toFixed(1)}`;
       const lineLabel = entry?.label || spec.short;
-      const tooltip = `${lineLabel} (CLOUDY c17.03, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)}) | log₁₀ SB = ${titleVal} | ${statusText}`;
+      const tooltip = `${lineLabel} (${modelLabel}, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)}) | log₁₀ SB = ${titleVal} | ${statusText}`;
 
       return `
         <span
           class="emission-sb-chip${isDetectable ? ' is-detectable' : ''}"
           role="listitem"
+          tabindex="0"
           data-emission-chip="${spec.id}"
           data-emission-facility="${facility.replace(/"/g, '&quot;')}"
           data-detectable="${isDetectable ? 'true' : 'false'}"
@@ -783,13 +801,17 @@ export function renderEmissionSbStripDom(
     })
     .join('');
 
-  const metaTitle = `CLOUDY c17.03 uniform slab surface brightness with (1+z)⁻⁴ Tolman dimming (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)})`;
+  const metaTitle = `${modelLabel} uniform slab surface brightness with (1+z)⁻⁴ Tolman dimming (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)})`;
+  const warningHtml = uvbWarning
+    ? `<span class="emission-sb-warning" role="note" tabindex="0" data-uvb-warning="true" data-tip-title="UVB Redshift Note" data-tip="${escapeHtml(uvbWarning)}">z=0 UVB</span>`
+    : '';
   el.innerHTML = `
     <div class="emission-sb-meta">
-      <span class="emission-sb-title" data-tip-title="CLOUDY Surface Brightness" data-tip="${metaTitle}">CLOUDY SB</span>
+      <span class="emission-sb-title" data-tip-title="CLOUDY Surface Brightness" data-tip="${escapeHtml(metaTitle)}">CLOUDY SB</span>
       <span class="v-sep" aria-hidden="true"></span>
-      <span class="emission-sb-unit mono" data-tip-title="CLOUDY Surface Brightness" data-tip="${metaTitle}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
+      <span class="emission-sb-unit mono" data-tip-title="CLOUDY Surface Brightness" data-tip="${escapeHtml(metaTitle)}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
+      ${warningHtml}
     </div>
-    <div class="emission-sb-chips" role="list" aria-label="CLOUDY c17.03 emission line surface brightness">${chipsHtml}</div>
+    <div class="emission-sb-chips" role="list" aria-label="${escapeHtml(modelLabel)} emission line surface brightness">${chipsHtml}</div>
   `;
 }

@@ -1,10 +1,49 @@
 import { hashSeed } from '../utils/sharedHelpers';
+import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
-import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
+import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
-import { snrPerPixel } from '../lib/kinematics';
+import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
+import {
+  DEFAULT_COALESCER_TTL_MS,
+  RequestCoalescer,
+  appendRefreshQueryParam,
+  type CoalesceOptions,
+  type InvalidationListener,
+} from '../lib/requestCoalescer';
+import {
+  coreAbortRegistry,
+  createLinkedAbort,
+  inFlightTracker,
+} from './requestScheduler';
+export {
+  DEFAULT_COALESCER_TTL_MS,
+  RequestCoalescer,
+  appendRefreshQueryParam,
+  type CoalesceOptions,
+  type InvalidationListener,
+  type RequestCoalescerOptions,
+} from '../lib/requestCoalescer';
+export {
+  KeyedAbortController,
+  coreAbortRegistry,
+  createDebouncedAbortableTask,
+  createInFlightTracker,
+  createLinkedAbort,
+  inFlightTracker,
+  isAbortError,
+  type DebouncedAbortOptions,
+  type DebouncedAbortableTask,
+  type InFlightJob,
+  type InFlightListener,
+  type InFlightSnapshot,
+  type InFlightTracker,
+  type InFlightWorkspace,
+} from './requestScheduler';
 
 import type {
+  CloudyModelId,
   CosmicObject,
   EmissionLineId,
   EngineMode,
@@ -18,6 +57,7 @@ import type {
   SightlineAnomalyFlag,
   SightlineProvenanceCapsule,
   SpectraControls,
+  UpdateAsset,
   UpdateCheckResult,
   VoigtComponent,
   VolumeCube,
@@ -114,6 +154,29 @@ export function getPhysicalRayBounds(
   };
 }
 
+/**
+ * Default sightline length [kpc] per scale, mirroring `ScaleLinePreset::sightline_length_kpc`
+ * in `cgs-core/src/voigt_fit.rs`: CGM and ICM traverse the halo from -R to +R (catalog
+ * `r200c`, in kpc), ISM and IGM cross the box once (SALSA, Nelson et al. 2025,
+ * arXiv:2510.19904); always clamped to the box. Returns 0 when no finite positive length exists.
+ */
+export function sightlineLengthKpc(scale: string, rHaloKpc: number, boxKpc: number): number {
+  const ok = (x: number) => Number.isFinite(x) && x > 0;
+  let len = Infinity;
+  if ((scale === 'CGM' || scale === 'ICM') && ok(rHaloKpc)) len = 2 * rHaloKpc;
+  if (ok(boxKpc)) len = Math.min(len, boxKpc);
+  return Number.isFinite(len) ? len : 0;
+}
+
+/** Default ray length [kpc] for an object; falls back to the historical 1.1 x box. */
+export function defaultRayLengthKpc(
+  object: Pick<CosmicObject, 'scale' | 'boxSize' | 'unit' | 'r200c'>,
+): number {
+  const bounds = getPhysicalRayBounds(object);
+  const boxKpc = 2 * bounds.halfBox * bounds.toKpc;
+  return sightlineLengthKpc(object.scale, object.r200c ?? NaN, boxKpc) || boxKpc * 1.1;
+}
+
 export function formatPhysicalLength(
   val: number,
   unit: CosmicObject['unit'],
@@ -143,7 +206,10 @@ export function isTauriRuntime(): boolean {
 
 let configuredApiBase: string | null = null;
 let desktopAuthToken = '';
+let desktopBackendError: string | null = null;
+let desktopBackendFailed = false;
 const wrappedFetchWindows = new WeakSet<object>();
+const linkRoutingWindows = new WeakSet<object>();
 
 /**
  * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
@@ -151,6 +217,7 @@ const wrappedFetchWindows = new WeakSet<object>();
  */
 export function getApiBase(): string {
   if (configuredApiBase !== null) return configuredApiBase;
+  if (desktopBackendFailed) return '';
   if (typeof window === 'undefined') return '';
   return isTauriRuntime() ? 'http://127.0.0.1:8790' : '';
 }
@@ -159,6 +226,10 @@ export let API_BASE = getApiBase();
 
 export function getDesktopAuthToken(): string {
   return desktopAuthToken;
+}
+
+export function getDesktopBackendError(): string | null {
+  return desktopBackendError;
 }
 
 function installDesktopFetchAuth(): void {
@@ -179,7 +250,41 @@ function installDesktopFetchAuth(): void {
           : input instanceof URL
             ? input.toString()
             : input.url;
-      if (urlStr === base || urlStr.startsWith(`${base}/`) || urlStr.startsWith(`${base}?`)) {
+      const isRootRelativeApi =
+        urlStr === '/api' ||
+        urlStr.startsWith('/api/') ||
+        urlStr.startsWith('/api?') ||
+        urlStr === '/live' ||
+        urlStr.startsWith('/live/') ||
+        urlStr.startsWith('/live?');
+      if (isRootRelativeApi) {
+        const target = `${base}${urlStr}`;
+        const headers = new Headers(
+          init?.headers ?? (input instanceof Request ? input.headers : undefined),
+        );
+        if (!headers.has('Authorization')) {
+          headers.set('Authorization', `Bearer ${token}`);
+        }
+        if (typeof input === 'string' || input instanceof URL) {
+          return nativeFetch(target, { ...init, headers });
+        }
+        return nativeFetch(new Request(target, input), { ...init, headers });
+      }
+      let matchesEmbeddedApi = false;
+      try {
+        const expected = new URL(base);
+        const resolved = new URL(urlStr, window.location?.href || 'http://localhost/');
+        matchesEmbeddedApi =
+          (resolved.protocol === 'http:' || resolved.protocol === 'https:') &&
+          resolved.origin === expected.origin &&
+          (resolved.pathname === '/api' ||
+            resolved.pathname.startsWith('/api/') ||
+            resolved.pathname === '/live' ||
+            resolved.pathname.startsWith('/live/'));
+      } catch {
+        matchesEmbeddedApi = false;
+      }
+      if (matchesEmbeddedApi) {
         const headers = new Headers(
           init?.headers ?? (input instanceof Request ? input.headers : undefined),
         );
@@ -199,9 +304,11 @@ function installDesktopFetchAuth(): void {
  */
 export function configureEmbeddedServer(baseUrl: string, token = ''): void {
   const cleanBase = baseUrl.trim().replace(/\/+$/, '');
-  configuredApiBase = cleanBase ? cleanBase : null;
+  configuredApiBase = cleanBase;
   API_BASE = cleanBase;
   desktopAuthToken = token.trim();
+  desktopBackendError = null;
+  desktopBackendFailed = false;
   if (desktopAuthToken) {
     installDesktopFetchAuth();
   }
@@ -211,30 +318,79 @@ export interface EmbeddedServerConfig {
   port: number;
   base_url: string;
   token: string;
+  portals_ready?: boolean;
+  docs_ready?: boolean;
+  toolkits_ready?: boolean;
+  scripts_ready?: boolean;
 }
 
 /**
  * Discover the dynamic loopback port and per-launch auth token from the Tauri host
  * via `get_embedded_server_config`. No-op in browser mode.
  */
-export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+function tauriInvoke(): TauriInvoke | null {
   if (!isTauriRuntime() || typeof window === 'undefined') return null;
   const win = window as unknown as {
-    __TAURI__?: { core?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
-    __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
+    __TAURI__?: { core?: { invoke?: TauriInvoke } };
+    __TAURI_INTERNALS__?: { invoke?: TauriInvoke };
   };
   const invoke = win.__TAURI__?.core?.invoke ?? win.__TAURI_INTERNALS__?.invoke;
-  if (typeof invoke !== 'function') return null;
-  try {
-    const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
-    if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
-      configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
-      return cfg;
+  return typeof invoke === 'function' ? invoke : null;
+}
+
+export interface InitDesktopBackendOptions {
+  maxWaitMs?: number;
+  initialDelayMs?: number;
+}
+
+export async function initDesktopBackend(
+  options: InitDesktopBackendOptions = {},
+): Promise<EmbeddedServerConfig | null> {
+  desktopBackendError = null;
+  desktopBackendFailed = false;
+  const invoke = tauriInvoke();
+  if (!invoke) return null;
+
+  const maxWaitMs = Math.max(0, options.maxWaitMs ?? 30_000);
+  let delayMs = Math.max(1, options.initialDelayMs ?? 50);
+  const startedAt = Date.now();
+
+  while (true) {
+    try {
+      const cfg = await invoke<EmbeddedServerConfig>('get_embedded_server_config');
+      if (cfg && typeof cfg.base_url === 'string' && cfg.base_url.trim()) {
+        configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
+        return cfg;
+      }
+      desktopBackendFailed = true;
+      desktopBackendError = 'Embedded server returned an empty configuration.';
+      configuredApiBase = '';
+      API_BASE = '';
+      desktopAuthToken = '';
+      return null;
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : String(err || 'Embedded server failed to start.');
+      const elapsed = Date.now() - startedAt;
+      const retryable = /\bnot ready\b/i.test(msg);
+      if (retryable && elapsed < maxWaitMs) {
+        const waitMs = Math.min(delayMs, Math.max(1, maxWaitMs - elapsed));
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        delayMs = Math.min(500, Math.round(delayMs * 1.5));
+        continue;
+      }
+      desktopBackendFailed = true;
+      desktopBackendError = msg;
+      // Never fall back to an unauthenticated hardcoded :8790 port inside Tauri,
+      // which could route desktop requests to an unrelated local process.
+      configuredApiBase = '';
+      API_BASE = '';
+      desktopAuthToken = '';
+      return null;
     }
-  } catch {
-    // Keep default fallback if Tauri host command is unavailable in tests or older shells.
   }
-  return null;
 }
 
 export interface HealthResponse {
@@ -259,6 +415,10 @@ export interface StreamingLoadStats {
   cropped_by_radius: boolean;
   strided_by_budget: boolean;
   elapsed_ms: number;
+  /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
+  unit_warnings?: string[];
+  /** Reader string emitted by the bridge (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
+  reader?: string;
 }
 
 export interface SnapshotOpenResponse {
@@ -323,6 +483,229 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
   };
 }
 
+export interface DesktopUpdateStatus {
+  enabled: boolean;
+  available: boolean;
+  version: string | null;
+  notes: string | null;
+}
+
+export interface DesktopUpdateCheckOutcome {
+  status: DesktopUpdateStatus | null;
+  error: string | null;
+}
+
+/**
+ * Ask the desktop shell's signed updater (`desktop_update_check`), preserving any
+ * invocation/manifest error so UI callers can distinguish failed checks from unsigned builds.
+ */
+export async function desktopUpdateCheckDetailed(): Promise<DesktopUpdateCheckOutcome> {
+  const invoke = tauriInvoke();
+  if (!invoke) return { status: null, error: null };
+  try {
+    const status = await invoke<DesktopUpdateStatus>('desktop_update_check');
+    return { status, error: null };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err || 'Desktop updater check failed');
+    return { status: null, error };
+  }
+}
+
+/**
+ * Ask the desktop shell's signed updater (`desktop_update_check`). Returns null in the browser,
+ * in older shells, or when the check fails, so callers fall back to download links.
+ */
+export async function desktopUpdateCheck(): Promise<DesktopUpdateStatus | null> {
+  const { status } = await desktopUpdateCheckDetailed();
+  return status;
+}
+
+export interface DesktopUpdateProgress {
+  stage: 'downloading' | 'installing' | 'restarting';
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
+type TauriEventListen = <T>(
+  event: string,
+  handler: (ev: { payload?: T }) => void,
+) => Promise<() => void>;
+
+/** Download, verify, install and restart. Rejects with the host's error message on failure. */
+export async function desktopUpdateInstall(
+  expectedVersion?: string,
+  onProgress?: (progress: DesktopUpdateProgress) => void,
+): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) throw new Error('In-app updates need the desktop app');
+  let unlisten: (() => void) | null = null;
+  let cleanedUp = false;
+  if (onProgress && typeof window !== 'undefined') {
+    const listen = (window as unknown as { __TAURI__?: { event?: { listen?: TauriEventListen } } })
+      .__TAURI__?.event?.listen;
+    if (typeof listen === 'function') {
+      try {
+        const stop = await listen<DesktopUpdateProgress>('cgs-update-progress', (ev) => {
+          if (!cleanedUp && ev?.payload) {
+            onProgress(ev.payload);
+          }
+        });
+        if (cleanedUp) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      } catch {
+        // Ignore progress listener setup failures so the install itself can proceed
+      }
+    }
+  }
+  try {
+    await invoke<void>(
+      'desktop_update_install',
+      expectedVersion ? { expectedVersion } : undefined,
+    );
+  } finally {
+    cleanedUp = true;
+    if (unlisten) {
+      try {
+        unlisten();
+      } catch {
+        // ignore unlisten failures
+      }
+    }
+  }
+}
+
+export function hasTauriBridge(): boolean {
+  return tauriInvoke() !== null;
+}
+
+export interface DesktopOpenRouterListenerStart {
+  listener_id: string;
+  callback_url: string;
+}
+
+export interface DesktopOpenRouterCallbackResult {
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+  error_description?: string | null;
+}
+
+/** Open an `https://` URL in the OS system browser via Tauri's opener plugin. */
+export async function openExternalHttpsUrl(rawUrl: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop external browser bridge is unavailable');
+  }
+  const base = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://openrouter.ai/';
+  const safeHref = externalHttpsUrl(rawUrl, base);
+  if (!safeHref) {
+    throw new Error('External browser URL must use https without embedded credentials');
+  }
+  await invoke<void>('plugin:opener|open_url', { url: safeHref });
+}
+
+export async function startDesktopOpenRouterOAuthListener(): Promise<DesktopOpenRouterListenerStart> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterListenerStart>('start_openrouter_oauth_listener');
+}
+
+export async function awaitDesktopOpenRouterOAuthCallback(
+  listenerId: string,
+): Promise<DesktopOpenRouterCallbackResult> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterCallbackResult>('await_openrouter_oauth_callback', { listenerId });
+}
+
+export async function cancelDesktopOpenRouterOAuthListener(listenerId?: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('cancel_openrouter_oauth_listener', {
+    listenerId: listenerId ?? null,
+  }).catch(() => undefined);
+}
+
+/** The absolute URL when `raw` leaves the app over https; null for app, loopback, relative, other schemes and userinfo. */
+export function externalHttpsUrl(raw: string, base: string): string | null {
+  try {
+    const url = new URL(raw, base);
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Desktop only. Tauri opens window.open and target=_blank to the app or the embedded server as pop-out
+ * windows (onNewWindow in tauri.conf.json) and drops everything else, so https links go to the system
+ * browser through the opener plugin instead.
+ */
+export function installDesktopLinkRouting(win: Window = window): boolean {
+  const invoke = tauriInvoke();
+  if (!invoke) return false;
+  if (linkRoutingWindows.has(win)) return true;
+  const openExternal = (url: string) => {
+    invoke<void>('plugin:opener|open_url', { url }).catch((err) => console.warn('Could not open link', err));
+  };
+  const nativeOpen = win.open.bind(win);
+  win.open = (url?: string | URL, target?: string, features?: string) => {
+    const href = url === undefined ? null : externalHttpsUrl(String(url), win.location.href);
+    if (!href) return nativeOpen(url, target, features);
+    openExternal(href);
+    return null;
+  };
+  win.document?.addEventListener('click', (ev) => {
+    if (ev.defaultPrevented || ev.button !== 0) return;
+    const link = (ev.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+    if (!link || link.target.toLowerCase() !== '_blank' || link.hasAttribute('download')) return;
+    const href = externalHttpsUrl(link.href, win.location.href);
+    if (!href) return;
+    ev.preventDefault();
+    openExternal(href);
+  });
+  linkRoutingWindows.add(win);
+  return true;
+}
+
+/** The release installer matching this desktop's OS and CPU (server reports Rust OS/ARCH names). */
+export function pickInstallerAsset(
+  assets: UpdateAsset[],
+  platform: string,
+  arch: string,
+): UpdateAsset | undefined {
+  const isArm64 = arch === 'aarch64' || arch === 'arm64';
+  const archTags = isArm64
+    ? platform === 'linux'
+      ? ['aarch64', 'arm64']
+      : ['aarch64']
+    : platform === 'linux'
+      ? ['amd64', 'x86_64', 'x64']
+      : ['x64'];
+  const exts =
+    platform === 'macos'
+      ? ['.dmg']
+      : platform === 'windows'
+        ? ['-setup.exe', '.msi']
+        : platform === 'linux'
+          ? ['.AppImage', '.deb', '.rpm']
+          : [];
+  for (const ext of exts) {
+    for (const tag of archTags) {
+      const hit = assets.find((a) => a.name.endsWith(ext) && a.name.includes(tag));
+      if (hit) return hit;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Check if the local Rust cgs-server is alive.
  */
@@ -368,6 +751,26 @@ export interface SimulationInspectResult {
   recommended_mode?: string;
   inspect_ms?: number;
   [key: string]: unknown;
+}
+
+export interface LocalTextFileReadResponse {
+  path: string;
+  filename: string;
+  size_bytes: number;
+  content: string;
+}
+
+/**
+ * Read a confined local astronomy text file (.csv, .tsv, .dat, .ecsv, .reg)
+ * via `GET /api/fs/read` (used by desktop/Tauri native drag-and-drop).
+ */
+export async function readLocalTextFile(filePath: string): Promise<LocalTextFileReadResponse> {
+  const res = await fetch(`${API_BASE}/api/fs/read?path=${encodeURIComponent(filePath)}`);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  return (await res.json()) as LocalTextFileReadResponse;
 }
 
 /**
@@ -430,11 +833,56 @@ export async function openNativeSnapshot(
   const meta = data.meta ?? {};
   const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
   const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
+  const streamingStats: StreamingLoadStats | undefined =
+    data.streaming_stats && typeof data.streaming_stats === 'object'
+      ? (data.streaming_stats as StreamingLoadStats)
+      : undefined;
+  const reader = typeof streamingStats?.reader === 'string' && streamingStats.reader.trim()
+    ? streamingStats.reader.trim()
+    : undefined;
+  const scale = (data.scale ?? defaultScale) as CosmicObject['scale'];
+  const unitRaw = String(data.unit ?? meta.unit ?? '');
+  const hasExplicitUnit =
+    unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc';
+  const unit: CosmicObject['unit'] = hasExplicitUnit
+    ? (unitRaw as CosmicObject['unit'])
+    : scale === 'ICM' || scale === 'IGM'
+      ? 'Mpc'
+      : scale === 'ISM'
+        ? 'pc'
+        : 'kpc';
+  const rawRvirKpc = Number(meta.rvir_kpc);
+  const rawBoxKpc = Number(meta.box_size_kpc ?? data.box_size_kpc);
+  const rawBox = Number(data.box_size ?? meta.box_size);
+  const kpcBox =
+    Number.isFinite(rawRvirKpc) && rawRvirKpc > 0
+      ? rawRvirKpc * 2
+      : Number.isFinite(rawBoxKpc) && rawBoxKpc > 0
+        ? rawBoxKpc
+        : !hasExplicitUnit && Number.isFinite(rawBox) && rawBox > 0
+          ? rawBox
+          : null;
+  const boxSize =
+    kpcBox !== null
+      ? kpcBox / unitToKpcFactor(unit)
+      : hasExplicitUnit && Number.isFinite(rawBox) && rawBox > 0
+        ? rawBox
+        : scale === 'ICM'
+          ? 8
+          : scale === 'IGM'
+            ? 20
+            : scale === 'ISM'
+              ? 50
+              : 320;
   const base = presetObject ?? {
     id: `native-${hashSeed(pathOrPreset).toString(16)}`,
     name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
-    scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
-    suite: String(meta.format ?? data.format ?? defaultFormatLabel),
+    scale,
+    suite: resolveSnapshotSuiteLabel(
+      String(meta.format ?? data.format ?? ''),
+      reader,
+      defaultFormatLabel,
+    ),
     redshift: Number(meta.redshift ?? data.redshift ?? 0.0),
     massLabel:
       data.mass_label ??
@@ -443,27 +891,641 @@ export async function openNativeSnapshot(
         : isFits
           ? 'FITS 3D Cube'
           : 'Local Simulation'),
-    boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (meta.box_size_kpc ?? data.box_size ?? 320)),
-    unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
+    boxSize,
+    unit,
     cells: Number(meta.num_cells ?? data.cells ?? 100_000),
     hdf5Path: pathOrPreset,
+    ...(reader ? { reader } : {}),
   };
-  const streamingStats: StreamingLoadStats | undefined =
-    data.streaming_stats && typeof data.streaming_stats === 'object'
-      ? (data.streaming_stats as StreamingLoadStats)
-      : undefined;
   return {
     ok: true,
-    object: { ...base, cells: Number(meta.num_cells ?? data.cells ?? base.cells), hdf5Path: pathOrPreset },
+    object: {
+      ...base,
+      cells: Number(meta.num_cells ?? data.cells ?? base.cells),
+      hdf5Path: pathOrPreset,
+      ...(reader ? { reader } : {}),
+    },
     latencyMs,
     source: 'rust-local',
     streamingStats,
   };
 }
 
+interface PackfileStatusEntrySummary {
+  object_id: string;
+  level: number;
+  field: string;
+  dims?: [number, number, number];
+  dtype?: string;
+}
+
+interface PackfileStatusFilePayload {
+  filename: string;
+  valid?: boolean;
+  entry_count?: number;
+  entries_truncated?: boolean;
+  entries?: PackfileStatusEntrySummary[];
+}
+
 /**
- * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (/api/volume/voxelize)
- * or Hugging Face (/api/hf/volume).
+ * Shared in-flight coalescer & short-TTL (15s) cache for read-only status and
+ * environment probe endpoints (`/api/backends/status`, `/api/envs`,
+ * `/api/toolkits/<id>/status`).
+ */
+export const statusRequestCoalescer = new RequestCoalescer({
+  defaultTtlMs: DEFAULT_COALESCER_TTL_MS,
+});
+
+export interface StatusFetchOptions extends CoalesceOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+}
+
+async function readStatusErrorMessage(resp: Response): Promise<string> {
+  try {
+    const body = (await resp.json()) as { error?: unknown };
+    if (typeof body?.error === 'string' && body.error.trim().length > 0) {
+      return body.error;
+    }
+  } catch {
+    // Response body was not JSON
+  }
+  return `HTTP ${resp.status}`;
+}
+
+/**
+ * Coalesced JSON `GET` helper for read-only status/environment endpoints.
+ *
+ * - Concurrent callers share a single in-flight HTTP request.
+ * - Successful responses are cached for `ttlMs` (default 15s).
+ * - Errors/non-2xx responses are never cached.
+ * - `refresh: true` bypasses the client cache and appends `?refresh=true`
+ *   (or `&refresh=true`) to also bypass server-side status probe caches.
+ */
+export function fetchCoalescedStatusJson<T>(
+  path: string,
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  const base = opts.apiBase ?? API_BASE;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${base}${normalizedPath}`;
+  const fetcher: typeof fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+
+  return statusRequestCoalescer.get<T>(
+    url,
+    async (requestUrl, signal) => {
+      const resp = await fetcher(requestUrl, { signal });
+      if (!resp.ok) {
+        throw new Error(await readStatusErrorMessage(resp));
+      }
+      return (await resp.json()) as T;
+    },
+    {
+      refresh: opts.refresh,
+      ttlMs: opts.ttlMs,
+      signal: opts.signal,
+    },
+  );
+}
+
+/** Coalesced fetch for `GET /api/backends/status[?refresh=true]`. */
+export function fetchBackendsStatusJson<T = unknown>(
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  return fetchCoalescedStatusJson<T>('/api/backends/status', opts);
+}
+
+/** Coalesced fetch for `GET /api/envs[?sizes=1][&refresh=true]`. */
+export function fetchEnvsStatusJson<T = unknown>(
+  opts: StatusFetchOptions & { sizes?: boolean } = {},
+): Promise<T> {
+  const path = opts.sizes ? '/api/envs?sizes=1' : '/api/envs';
+  return fetchCoalescedStatusJson<T>(path, opts);
+}
+
+/** Coalesced fetch for `GET /api/toolkits/<id>/status[?refresh=true]`. */
+export function fetchToolkitStatusJson<T = unknown>(
+  toolkitId: string,
+  opts: StatusFetchOptions = {},
+): Promise<T> {
+  return fetchCoalescedStatusJson<T>(
+    `/api/toolkits/${encodeURIComponent(toolkitId)}/status`,
+    opts,
+  );
+}
+
+/** Invalidate cached status/env entries (all entries or matching key/path prefix). */
+export function invalidateStatusCaches(keyOrPrefix?: string): void {
+  statusRequestCoalescer.invalidate(keyOrPrefix);
+}
+
+/** Subscribe to status cache invalidations (used to keep secondary caches in sync). */
+export function onStatusCacheInvalidated(listener: InvalidationListener): () => void {
+  return statusRequestCoalescer.onInvalidate(listener);
+}
+
+/**
+ * Invalidate all client-side environment, backend, and toolkit status caches
+ * after any `/api/envs/*` mutation (install, update, repair, remove, cancel,
+ * cache clear) completes.
+ */
+export function notifyEnvMutationCompleted(): void {
+  statusRequestCoalescer.invalidate('/api/envs');
+  statusRequestCoalescer.invalidate('/api/backends/status');
+  statusRequestCoalescer.invalidate('/api/toolkits/');
+}
+
+interface PackfileStatusPayload {
+  pack_dir_configured?: boolean;
+  offline_ready?: boolean;
+  files?: PackfileStatusFilePayload[];
+}
+
+let packfileStatusCache: { fetchedAt: number; payload: PackfileStatusPayload | null } | null = null;
+const PACKFILE_STATUS_CACHE_TTL_MS = 10_000;
+
+export async function fetchPackfileStatusCached(
+  signal?: AbortSignal,
+  opts: { refresh?: boolean } = {},
+): Promise<PackfileStatusPayload | null> {
+  const forceRefresh = opts.refresh === true;
+  if (!forceRefresh && packfileStatusCache && Date.now() - packfileStatusCache.fetchedAt < PACKFILE_STATUS_CACHE_TTL_MS) {
+    return packfileStatusCache.payload;
+  }
+  const cacheGen = clientDatasetCacheGeneration;
+  try {
+    const url = forceRefresh
+      ? appendRefreshQueryParam(`${API_BASE}/api/packfile/status`)
+      : `${API_BASE}/api/packfile/status`;
+    const res = await fetch(url, { signal });
+    if (!res.ok) {
+      if (cacheGen === clientDatasetCacheGeneration) {
+        packfileStatusCache = { fetchedAt: Date.now(), payload: null };
+      }
+      return null;
+    }
+    const payload = (await res.json()) as PackfileStatusPayload;
+    if (cacheGen === clientDatasetCacheGeneration) {
+      packfileStatusCache = { fetchedAt: Date.now(), payload };
+    }
+    return payload;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
+export function buildCandidatePackfileObjectIds(object: CosmicObject): string[] {
+  const out: string[] = [];
+  const push = (id: string | undefined | null) => {
+    const trimmed = id?.trim();
+    if (trimmed && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+  };
+
+  push(object.id);
+  push(object.rawId);
+
+  const suite = object.suite?.trim();
+  const strippedId = object.id.replace(/^(ism|cgm|icm|igm)-/i, '');
+  const snaps: string[] = [];
+  for (const cand of [object.rawId, strippedId, object.id]) {
+    const t = cand?.trim();
+    if (t && !snaps.includes(t)) snaps.push(t);
+  }
+  if (suite) {
+    for (const snap of snaps) {
+      push(`${suite}/${snap}`);
+      push(`${suite}:${snap}`);
+      push(`${suite}_${snap}`);
+    }
+  }
+  if (object.id.includes('/')) {
+    const idx = object.id.indexOf('/');
+    const sim = object.id.slice(0, idx);
+    const snap = object.id.slice(idx + 1);
+    push(`${sim}:${snap}`);
+    push(`${sim}_${snap}`);
+  } else if (object.id.includes(':')) {
+    const idx = object.id.indexOf(':');
+    const sim = object.id.slice(0, idx);
+    const snap = object.id.slice(idx + 1);
+    push(`${sim}/${snap}`);
+    push(`${sim}_${snap}`);
+  }
+  return out;
+}
+
+function findPackfileMatch(
+  status: PackfileStatusPayload | null,
+  candidateObjectIds: readonly string[],
+  candidateFields: readonly string[],
+  lodLevel: number,
+): { pack: string; objectId: string; field: string; lod: number } | null {
+  if (!status?.offline_ready || !Array.isArray(status.files)) return null;
+  const objPriority = new Map<string, number>();
+  candidateObjectIds.forEach((id, idx) => objPriority.set(id, idx));
+  const fieldPriority = new Map<string, number>();
+  candidateFields.forEach((fld, idx) => fieldPriority.set(fld, idx));
+
+  let best: {
+    pack: string;
+    objectId: string;
+    field: string;
+    lod: number;
+    lodDist: number;
+    voxels: number;
+    fieldIdx: number;
+    objIdx: number;
+  } | null = null;
+
+  for (const file of status.files) {
+    if (!file || file.valid === false || !Array.isArray(file.entries)) continue;
+    for (const entry of file.entries) {
+      const objIdx = objPriority.get(entry.object_id);
+      if (objIdx === undefined) continue;
+      const fieldIdx = fieldPriority.get(entry.field);
+      if (fieldIdx === undefined) continue;
+      const lodDist = Math.abs(entry.level - lodLevel);
+      const voxels =
+        Array.isArray(entry.dims) && entry.dims.length === 3
+          ? entry.dims[0] * entry.dims[1] * entry.dims[2]
+          : 0;
+      const better =
+        !best ||
+        lodDist < best.lodDist ||
+        (lodDist === best.lodDist &&
+          (voxels > best.voxels ||
+            (voxels === best.voxels &&
+              (fieldIdx < best.fieldIdx ||
+                (fieldIdx === best.fieldIdx && objIdx < best.objIdx)))));
+      if (better) {
+        best = {
+          pack: file.filename,
+          objectId: entry.object_id,
+          field: entry.field,
+          lod: entry.level,
+          lodDist,
+          voxels,
+          fieldIdx,
+          objIdx,
+        };
+      }
+    }
+  }
+  return best
+    ? { pack: best.pack, objectId: best.objectId, field: best.field, lod: best.lod }
+    : null;
+}
+
+function normalizeFloatPayloadToUnit(
+  count: number,
+  readAt: (index: number) => number,
+): { data: Float32Array<ArrayBuffer>; minVal?: number; maxVal?: number } {
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let finiteCount = 0;
+  for (let i = 0; i < count; i++) {
+    const v = readAt(i);
+    if (Number.isFinite(v)) {
+      finiteCount++;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  const out = new Float32Array(new ArrayBuffer(count * 4));
+  if (finiteCount === 0) {
+    out.fill(Number.NaN);
+    return { data: out, minVal: undefined, maxVal: undefined };
+  }
+  const span = maxVal - minVal || 1;
+  const invSpan = 1 / span;
+  for (let i = 0; i < count; i++) {
+    const v = readAt(i);
+    out[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : Number.NaN;
+  }
+  return { data: out, minVal, maxVal };
+}
+
+export function decodePackfileVolumeBytes(
+  buf: ArrayBuffer,
+  dimsHeader: string | null,
+  dtypeHeader: string | null,
+): {
+  dim: number;
+  dims: [number, number, number];
+  data: Float32Array<ArrayBuffer>;
+  minVal?: number;
+  maxVal?: number;
+} | null {
+  const trimmedDims = (dimsHeader ?? '').trim();
+  if (!/^\d+x\d+x\d+$/.test(trimmedDims)) return null;
+  const parts = trimmedDims.split('x').map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 3 || parts.some((d) => !Number.isInteger(d) || d <= 0)) return null;
+  const [nx, ny, nz] = parts;
+  const dims: [number, number, number] = [nx, ny, nz];
+  const count = nx * ny * nz;
+  if (!Number.isSafeInteger(count) || count <= 0 || count > 512 * 512 * 512) return null;
+  const dim = Math.max(nx, ny, nz);
+  const dtype = (dtypeHeader ?? 'f32').trim().toLowerCase();
+
+  if (dtype === 'f32') {
+    if (buf.byteLength < count * 4) return null;
+    const dv = new DataView(buf);
+    const norm = normalizeFloatPayloadToUnit(count, (i) => dv.getFloat32(i * 4, true));
+    return { dim, dims, data: norm.data, minVal: norm.minVal, maxVal: norm.maxVal };
+  }
+  if (dtype === 'u8') {
+    if (buf.byteLength < count) return null;
+    const src = new Uint8Array(buf, 0, count);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
+    for (let i = 0; i < count; i++) out[i] = src[i] / 255;
+    return { dim, dims, data: out };
+  }
+  if (dtype === 'u16') {
+    if (buf.byteLength < count * 2) return null;
+    const dv = new DataView(buf);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
+    for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true) / 65535;
+    return { dim, dims, data: out };
+  }
+  if (dtype === 'f64') {
+    if (buf.byteLength < count * 8) return null;
+    const dv = new DataView(buf);
+    const norm = normalizeFloatPayloadToUnit(count, (i) => dv.getFloat64(i * 8, true));
+    return { dim, dims, data: norm.data, minVal: norm.minVal, maxVal: norm.maxVal };
+  }
+  if (dtype === 'bytes') {
+    let channels = 0;
+    if (buf.byteLength === count * 4) channels = 4;
+    else if (buf.byteLength === count * 3) channels = 3;
+    else if (buf.byteLength === count * 2) channels = 2;
+    else if (buf.byteLength === count) channels = 1;
+    else return null;
+
+    const src = new Uint8Array(buf);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
+    if (channels === 1) {
+      for (let i = 0; i < count; i++) out[i] = src[i] / 255;
+    } else if (channels === 2) {
+      for (let i = 0; i < count; i++) {
+        out[i] = (src[i * 2] + src[i * 2 + 1]) / (2 * 255);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const base = i * channels;
+        out[i] = (0.2126 * src[base] + 0.7152 * src[base + 1] + 0.0722 * src[base + 2]) / 255;
+      }
+    }
+    return { dim, dims, data: out };
+  }
+  return null;
+}
+
+const PACKFILE_ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
+
+function isPackfileFileTruncated(f: PackfileStatusFilePayload | null | undefined): boolean {
+  if (!f || f.valid === false) return false;
+  return (
+    f.entries_truncated === true ||
+    (typeof f.entry_count === 'number' &&
+      f.entry_count > (Array.isArray(f.entries) ? f.entries.length : 0))
+  );
+}
+
+function resolvePackfileEmissionSpec(
+  matchedField: string,
+  fallbackSpec: (typeof EMISSION_LINES_12)[number],
+): (typeof EMISSION_LINES_12)[number] {
+  const raw = matchedField.startsWith('SB_') ? matchedField.slice(3) : matchedField;
+  const direct = EMISSION_LINE_MAP[raw as EmissionLineId];
+  if (direct) return direct;
+  const byPrefix = EMISSION_LINES_12.find(
+    (spec) => spec.id === raw || spec.id.startsWith(`${raw}_`),
+  );
+  return byPrefix ?? fallbackSpec;
+}
+
+function parseFiniteHeaderNumber(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Attempt to resolve and decode a local `CGSPACK1` volume entry via `/api/packfile/status`
+ * and `/api/packfile/entry`. Returns `null` when local packs are disabled, unconfigured, or
+ * contain no matching entry so callers can fall back to hosted packs or synthesis cleanly.
+ */
+export async function fetchLocalPackfileVolumeCube(params: {
+  engineMode?: EngineMode;
+  object: CosmicObject;
+  field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
+  center: [number, number, number];
+  halfExtent: number;
+  lodLevel: number;
+  signal?: AbortSignal;
+}): Promise<VolumeCube | null> {
+  if (!isPreferLocalOfflinePacksEnabled()) return null;
+  const {
+    engineMode = 'hf-cloud',
+    object,
+    field,
+    renderMode,
+    emissionLine,
+    center,
+    halfExtent,
+    lodLevel,
+    signal,
+  } = params;
+  const t0 = performance.now();
+  const isEmission = renderMode === 'emission';
+  const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
+  const lineSpec = EMISSION_LINE_MAP[lineId];
+  const candidateFields = isEmission
+    ? [`SB_${lineId}`]
+    : field === 'nH'
+      ? ['nH', 'density']
+      : PACKFILE_ION_FIELDS.has(field)
+        ? [field, `SB_${field}`]
+        : [field];
+
+  try {
+    const packStatus = await fetchPackfileStatusCached(signal);
+    if (!packStatus?.offline_ready || !Array.isArray(packStatus.files)) return null;
+
+    const candidateObjectIds = buildCandidatePackfileObjectIds(object);
+    let match = findPackfileMatch(packStatus, candidateObjectIds, candidateFields, lodLevel);
+    let entryResponse: { res: Response; lod: number; field: string } | null = null;
+
+    if (!match) {
+      const truncatedFiles = packStatus.files.filter(isPackfileFileTruncated);
+      if (truncatedFiles.length > 0 && candidateObjectIds.length > 0) {
+        // Query server-side ?object_id= status filter in parallel so intermediate LODs (1..3)
+        // past the 128-entry default manifest cap are discovered in O(1) RTT without blind 404s.
+        const filteredResponses = await Promise.all(
+          candidateObjectIds.map(async (candObjId) => {
+            try {
+              const statusUrl = `${API_BASE}/api/packfile/status?object_id=${encodeURIComponent(candObjId)}`;
+              const res = await fetch(statusUrl, { signal });
+              if (!res.ok) return null;
+              return (await res.json()) as PackfileStatusPayload;
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              return null;
+            }
+          }),
+        );
+        const mergedFiles: PackfileStatusFilePayload[] = [];
+        const stillTruncatedMap = new Map<string, PackfileStatusFilePayload>();
+        for (const payload of filteredResponses) {
+          if (!payload?.offline_ready || !Array.isArray(payload.files)) continue;
+          for (const f of payload.files) {
+            if (!f || f.valid === false) continue;
+            mergedFiles.push(f);
+            if (isPackfileFileTruncated(f) && !stillTruncatedMap.has(f.filename)) {
+              stillTruncatedMap.set(f.filename, f);
+            }
+          }
+        }
+        if (mergedFiles.length > 0) {
+          match = findPackfileMatch(
+            { offline_ready: true, files: mergedFiles },
+            candidateObjectIds,
+            candidateFields,
+            lodLevel,
+          );
+        }
+        if (!match && stillTruncatedMap.size > 0) {
+          // Bounded fallback only when a file remains truncated even after ?object_id= filtering
+          // (e.g., >128 entries for one object_id or legacy mocks ignoring ?object_id=).
+          const probeLods = lodLevel === 0 ? [0] : [lodLevel, 0];
+          probeLoop: for (const file of stillTruncatedMap.values()) {
+            for (const probeLod of probeLods) {
+              for (const candField of candidateFields) {
+                for (const candObjId of candidateObjectIds) {
+                  const entryParams = new URLSearchParams({
+                    pack: file.filename,
+                    object_id: candObjId,
+                    field: candField,
+                    lod: String(probeLod),
+                  });
+                  const res = await fetch(
+                    `${API_BASE}/api/packfile/entry?${entryParams.toString()}`,
+                    { method: 'GET', signal },
+                  );
+                  if (res.ok) {
+                    entryResponse = { res, lod: probeLod, field: candField };
+                    break probeLoop;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (match && !entryResponse) {
+      const entryParams = new URLSearchParams({
+        pack: match.pack,
+        object_id: match.objectId,
+        field: match.field,
+        lod: String(match.lod),
+      });
+      const res = await fetch(`${API_BASE}/api/packfile/entry?${entryParams.toString()}`, {
+        method: 'GET',
+        signal,
+      });
+      if (res.ok) {
+        entryResponse = { res, lod: match.lod, field: match.field };
+      }
+    }
+
+    if (!entryResponse) return null;
+
+    const { res, lod: matchedLod, field: matchedField } = entryResponse;
+    const buf = await res.arrayBuffer();
+    const decoded = decodePackfileVolumeBytes(
+      buf,
+      res.headers.get('x-cgs-pack-dims'),
+      res.headers.get('x-cgs-pack-dtype'),
+    );
+    if (!decoded || decoded.dims[0] < 1 || decoded.dims[1] < 1 || decoded.dims[2] < 1) {
+      return null;
+    }
+
+    const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
+    const latencyMs =
+      Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
+    const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+    const ionizationModel = headerModel ?? 'c17-fg11';
+    const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+    const treatAsEmission = isEmission || matchedField.startsWith('SB_');
+
+    if (treatAsEmission) {
+      const resolvedSpec = resolvePackfileEmissionSpec(matchedField, lineSpec);
+      const sbMin =
+        decoded.minVal !== undefined
+          ? decoded.minVal
+          : (parseFiniteHeaderNumber(res.headers.get('x-cgs-sb-min')) ?? resolvedSpec.sb_min);
+      const sbMax =
+        decoded.maxVal !== undefined
+          ? decoded.maxVal
+          : (parseFiniteHeaderNumber(res.headers.get('x-cgs-sb-max')) ?? resolvedSpec.sb_max);
+      return {
+        dim: decoded.dim,
+        dims: decoded.dims,
+        data: decoded.data,
+        field: matchedField,
+        center,
+        halfExtent,
+        unit: object.unit,
+        lodLevel: matchedLod,
+        minVal: sbMin,
+        maxVal: sbMax,
+        latencyMs,
+        source: engineMode,
+        isPhysicalEmission: true,
+        sbMin,
+        sbMax,
+        ionizationModel,
+        hiSource,
+      };
+    }
+
+    const meta = FIELD_MAP[field];
+    return {
+      dim: decoded.dim,
+      dims: decoded.dims,
+      data: decoded.data,
+      field,
+      center,
+      halfExtent,
+      unit: object.unit,
+      lodLevel: matchedLod,
+      minVal: decoded.minVal ?? meta?.logMin ?? -6,
+      maxVal: decoded.maxVal ?? meta?.logMax ?? 0,
+      latencyMs,
+      source: engineMode,
+      isPhysicalEmission: false,
+      ionizationModel,
+      hiSource,
+    };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
+/**
+ * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (`/api/volume/voxelize`),
+ * local `.cgs-pack` archives (`/api/packfile/entry`), or analytical preview fallback.
  */
 export async function fetchVolumeCube(params: {
   engineMode: EngineMode;
@@ -474,26 +1536,52 @@ export async function fetchVolumeCube(params: {
   center: [number, number, number];
   halfExtent: number;
   lodLevel: number;
+  /** Selected CLOUDY ionization grid (`c17-fg11` default or `c23-fg20`) for ion fields. */
+  model?: CloudyModelId;
+  signal?: AbortSignal;
+  /** Optional keyed abort slot so newer requests for the same key abort superseded ones. */
+  cancelKey?: string;
+}): Promise<VolumeCube> {
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'volume-cube',
+    label: 'Updating 3D volume…',
+    workspace: 'cgm',
+  });
+  try {
+    return await fetchVolumeCubeInternal({ ...params, signal: linkedSignal });
+  } finally {
+    cleanup();
+    doneTracking();
+  }
+}
+
+async function fetchVolumeCubeInternal(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
+  center: [number, number, number];
+  halfExtent: number;
+  lodLevel: number;
+  model?: CloudyModelId;
   signal?: AbortSignal;
 }): Promise<VolumeCube> {
-  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, signal } = params;
+  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, model, signal } = params;
   const dim = lodLevel >= 4 ? 72 : 64;
   const t0 = performance.now();
   const isEmission = renderMode === 'emission';
   const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
   const lineSpec = EMISSION_LINE_MAP[lineId];
 
-  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
-  const rustField = isEmission
-    ? `SB_${lineId}`
-    : ION_FIELDS.has(field)
-      ? `SB_${field}`
-      : field;
-
-  const endpoint =
-    engineMode === 'rust-local'
-      ? `${API_BASE}/api/volume/voxelize`
-      : `${API_BASE}/api/hf/volume/${encodeURIComponent(object.id)}/${encodeURIComponent(rustField)}`;
+  // Send ion density fields (`HI`..`OVIII`, including `NeVIII`) directly to `/api/volume/voxelize`
+  // when not in emission mode; keep `SB_${field}` only as a secondary legacy packfile alias.
+  const rustField = isEmission ? `SB_${lineId}` : field;
 
   const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
   const centerKpc: [number, number, number] = [
@@ -503,88 +1591,95 @@ export async function fetchVolumeCube(params: {
   ];
   const halfExtentKpc = halfExtent * kpcScale;
 
-  const preferLocalHeader: Record<string, string> = {
-    'X-CGS-Prefer-Local': isPreferLocalOfflinePacksEnabled() ? '1' : '0',
-  };
-
-  try {
-    const res = await fetch(endpoint, {
-      method: engineMode === 'rust-local' ? 'POST' : 'GET',
-      headers:
-        engineMode === 'rust-local'
-          ? { 'Content-Type': 'application/json' }
-          : preferLocalHeader,
-      body:
-        engineMode === 'rust-local'
-          ? JSON.stringify({
-              center_kpc: centerKpc,
-              half_width_kpc: halfExtentKpc,
-              resolution: dim,
-              field: rustField,
-              redshift: object.redshift,
-              encoding: 'f32',
-            })
-          : undefined,
-      signal,
-    });
-
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/octet-stream')) {
-        const buf = await res.arrayBuffer();
-        const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
-          levelCount: 1,
-          isEmission,
+  if (engineMode !== 'rust-local' && isPreferLocalOfflinePacksEnabled()) {
+    const packCube = await fetchLocalPackfileVolumeCube(params);
+    if (packCube) {
+      return packCube;
+    }
+  } else if (engineMode === 'rust-local') {
+    try {
+      const res = await fetch(`${API_BASE}/api/volume/voxelize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          center_kpc: centerKpc,
+          half_width_kpc: halfExtentKpc,
+          resolution: dim,
+          field: rustField,
+          redshift: object.redshift,
           encoding: 'f32',
-        });
-        const level0 = decoded.levels[0];
-        const cubeDim = decoded.dim;
-        if (level0 && cubeDim >= 16) {
-          const latencyMs = Number(
-            res.headers.get('x-cgs-elapsed-ms') ??
-              res.headers.get('x-cgs-latency-ms') ??
-              (performance.now() - t0),
-          );
-          if (isEmission) {
-            const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-            const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+          ...(model ? { model } : {}),
+        }),
+        signal,
+      });
+
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/octet-stream')) {
+          const buf = await res.arrayBuffer();
+          const alreadyScaled = isEmission && res.headers.get('x-cgs-eps-ref') !== null;
+          const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
+            levelCount: 1,
+            isEmission,
+            alreadyScaled,
+            encoding: 'f32',
+          });
+          const level0 = decoded.levels[0];
+          const cubeDim = decoded.dim;
+          if (level0 && cubeDim >= 16) {
+            const latencyMs = Number(
+              res.headers.get('x-cgs-elapsed-ms') ??
+                res.headers.get('x-cgs-latency-ms') ??
+                (performance.now() - t0),
+            );
+            const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+            const ionizationModel = headerModel ?? model;
+            const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+            if (isEmission) {
+              const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+              const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+              return {
+                dim: cubeDim,
+                data: level0.data,
+                field: rustField,
+                center,
+                halfExtent,
+                unit: object.unit,
+                lodLevel,
+                minVal: sbMin,
+                maxVal: sbMax,
+                latencyMs,
+                source: engineMode,
+                isPhysicalEmission: true,
+                sbMin,
+                sbMax,
+                ionizationModel,
+                hiSource,
+              };
+            }
+            const meta = FIELD_MAP[field];
             return {
               dim: cubeDim,
               data: level0.data,
-              field: rustField,
+              field,
               center,
               halfExtent,
               unit: object.unit,
               lodLevel,
-              minVal: sbMin,
-              maxVal: sbMax,
+              minVal: meta?.logMin ?? -6,
+              maxVal: meta?.logMax ?? 0,
               latencyMs,
               source: engineMode,
-              isPhysicalEmission: true,
-              sbMin,
-              sbMax,
+              isPhysicalEmission: false,
+              ionizationModel,
+              hiSource,
             };
           }
-          const meta = FIELD_MAP[field];
-          return {
-            dim: cubeDim,
-            data: level0.data,
-            field,
-            center,
-            halfExtent,
-            unit: object.unit,
-            lodLevel,
-            minVal: meta?.logMin ?? -6,
-            maxVal: meta?.logMax ?? 0,
-            latencyMs,
-            source: engineMode,
-            isPhysicalEmission: false,
-          };
         }
       }
+    } catch (err) {
+      if (signal?.aborted) throw err;
     }
-  } catch (err) {
-    if (signal?.aborted) throw err;
   }
 
   // Physics-inspired procedural multi-scale 3D gas volume fallback (runs in ~8-14ms)
@@ -636,14 +1731,15 @@ function synthesizePhysicalVolume(
   const isFilamentary = object.scale === 'IGM' || object.scale === 'ISM' || field === 'Mach';
 
   let idx = 0;
+  const denom = Math.max(1, dim - 1);
   for (let z = 0; z < dim; z++) {
-    const fz = (z / (dim - 1)) * 2 - 1;
+    const fz = dim === 1 ? 0 : (z / denom) * 2 - 1;
     const wz = (center[2] + fz * halfExtent) / scaleNorm;
     for (let y = 0; y < dim; y++) {
-      const fy = (y / (dim - 1)) * 2 - 1;
+      const fy = dim === 1 ? 0 : (y / denom) * 2 - 1;
       const wy = (center[1] + fy * halfExtent) / scaleNorm;
       for (let x = 0; x < dim; x++) {
-        const fx = (x / (dim - 1)) * 2 - 1;
+        const fx = dim === 1 ? 0 : (x / denom) * 2 - 1;
         const wx = (center[0] + fx * halfExtent) / scaleNorm;
 
         const r2 = wx * wx + wy * wy + wz * wz;
@@ -852,6 +1948,16 @@ export interface CastSightlineResult {
   /** Server base noise seed (decimal u64), for client-side re-convolution. */
   noiseSeed?: string;
   absorbers?: SpiceAbsorber[];
+  /** Server-reported snapshot source ('rust-object-local', 'rust-loaded', 'hosted_option_b', etc.). */
+  serverSource?: string;
+  /** True when the server synthesized spectra from a procedural/demo snapshot instead of real simulation cells. */
+  serverSynthetic?: boolean;
+  /** Server `data_provenance`: `simulation_cells` or `procedural_stand_in` (what the spectra were cast on). */
+  dataProvenance?: string;
+  /** Resolved Hugging Face Option B CGS1 gas bundle URL when `serverSource === 'hosted_option_b'`. */
+  bundleUrl?: string;
+  /** Structured explanation when `/api/hosted/raycast` had no Option B bundle yet and fell back to procedural preview. */
+  fallbackReason?: string;
   /** Why the server was not used, when `source` is 'synthetic'. */
   error?: string;
 }
@@ -1006,13 +2112,27 @@ export function isPreferLocalOfflinePacksEnabled(): boolean {
  */
 export function toServerAssetUrl(url: string): string {
   let resolved = url;
+  const isPublicDocsRoute =
+    url === '/docs' ||
+    url.startsWith('/docs/') ||
+    url.startsWith('/docs?') ||
+    url.startsWith('/docs#');
   if (url.startsWith(HF_ALLOWED_PREFIX)) {
     const preferLocal = isPreferLocalOfflinePacksEnabled() ? '1' : '0';
     resolved = `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}&prefer_local=${preferLocal}`;
   } else if (url.startsWith('/')) {
     resolved = `${API_BASE}${url}`;
   }
-  if (desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
+  if (!isPublicDocsRoute && desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
+    const relPath = resolved.slice(API_BASE.length);
+    const isApiRoute =
+      relPath === '/api' ||
+      relPath.startsWith('/api/') ||
+      relPath.startsWith('/api?') ||
+      relPath.startsWith('/api#');
+    if (isApiRoute) {
+      return resolved;
+    }
     const hashIdx = resolved.indexOf('#');
     const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
     const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : '';
@@ -1026,15 +2146,45 @@ export function toServerAssetUrl(url: string): string {
   return resolved;
 }
 
-async function maybeGunzipArrayBuffer(buf: ArrayBuffer): Promise<ArrayBuffer> {
+export const MAX_CLIENT_GUNZIP_BYTES = 64 * 1024 * 1024;
+
+export async function maybeGunzipArrayBuffer(
+  buf: ArrayBuffer,
+  maxBytes: number = MAX_CLIENT_GUNZIP_BYTES,
+): Promise<ArrayBuffer> {
   if (buf.byteLength >= 2) {
     const head = new Uint8Array(buf, 0, 2);
     if (head[0] === 0x1f && head[1] === 0x8b) {
       if (typeof DecompressionStream === 'undefined') {
         throw new Error('Gzip decompression is unavailable in this browser runtime');
       }
+      const cap = Math.max(1, Math.floor(maxBytes));
       const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-      return await new Response(stream).arrayBuffer();
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > cap) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Decompressed gzip payload exceeds limit (${cap} bytes)`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const out = new Uint8Array(new ArrayBuffer(total));
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out.buffer;
     }
   }
   return buf;
@@ -1075,8 +2225,22 @@ export async function decodeTngsBinary(
       const dlg = dv.getFloat64(o + 12, true);
       const rest = dv.getFloat64(o + 20, true);
       o += 36;
-      if (o + 2 * n > len) throw new Error('truncated TNGS binary');
       const k = V1[l];
+      if (!(n >= 1 && n <= TNGS_MAX_WEB_N)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has n ${n} outside 1..${TNGS_MAX_WEB_N}`);
+      }
+      if (!(Number.isFinite(lam0) && Number.isFinite(dlg) && Number.isFinite(rest))) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-finite lam0, dlg or rest`);
+      }
+      if (!(rest > 0 && dlg > 0)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
+      }
+      if (o + 2 * n > len) throw new Error('truncated TNGS binary');
+      const u0 = C_KMS * (lam0 / rest - 1);
+      const du = (C_KMS * dlg) / rest;
+      if (!(Number.isFinite(u0) && Number.isFinite(du) && du > 0)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} produced invalid grid (u0=${u0}, du=${du})`);
+      }
       if (k === 'HILyb' || !reg.has(k)) {
         skipped.push(k);
       } else {
@@ -1084,8 +2248,8 @@ export async function decodeTngsBinary(
         for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
         lines[k] = {
           n,
-          u0: C_KMS * (lam0 / rest - 1),
-          du: (C_KMS * dlg) / rest,
+          u0,
+          du,
           rest,
           flux,
         };
@@ -1098,8 +2262,8 @@ export async function decodeTngsBinary(
 
   if (ver !== 2) throw new Error(`unsupported TNGS version ${ver}`);
   if (len < 16) throw new Error('truncated TNGS binary');
-  if (!(nl >= 1 && nl <= reg.size)) {
-    throw new Error(`TNGS v2: nlines ${nl} outside 1..${reg.size}`);
+  if (!(nl >= 1 && nl <= 255)) {
+    throw new Error(`TNGS v2: nlines ${nl} outside 1..255`);
   }
   const vSys = dv.getFloat64(8, true);
   if (!Number.isFinite(vSys)) throw new Error('TNGS v2: v_sys not finite');
@@ -1130,6 +2294,9 @@ export async function decodeTngsBinary(
     }
     if (!(du > 0)) {
       throw new Error(`TNGS v2: line ${JSON.stringify(k)} has du ${du} <= 0`);
+    }
+    if (!(rest > 0)) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has non-positive rest ${rest}`);
     }
     if (o + 2 * n > len) throw new Error('truncated TNGS binary');
     if (!reg.has(k)) {
@@ -1457,6 +2624,8 @@ export function clearClientDatasetCache(): { clearedEntries: number; freedBytes:
   hostedCatalogInFlight.clear();
   hostedBinInFlight.clear();
   hostedCompsBundleInFlight.clear();
+  packfileStatusCache = null;
+  statusRequestCoalescer.invalidate();
   return { clearedEntries, freedBytes };
 }
 
@@ -1763,7 +2932,31 @@ function orientationToIncDeg(orientation: string | undefined): number {
   return 58;
 }
 
-function selectHostedSightlineEntry(
+/** Inclination the client assigns a hosted catalog entry (catalog value, else from its orientation). */
+export function hostedEntryInclinationDeg(entry: HostedSightlineEntry): number {
+  return typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+    ? entry.inclination_deg
+    : orientationToIncDeg(entry.orientation);
+}
+
+/** Store ray for a selected hosted sightline (impactB = b / halfBox, clamped as the store does). */
+export function hostedSelectionRay(
+  object: CosmicObject,
+  bKpc: number,
+  azimuthDeg: number,
+  inclinationDeg: number,
+): RayGeometry {
+  const bounds = getPhysicalRayBounds(object);
+  const bPhys = bKpc / Math.max(1e-9, bounds.toKpc);
+  return {
+    impactB: Math.max(0, Math.min(0.95, bPhys / Math.max(1e-6, bounds.halfBox))),
+    azimuthDeg,
+    inclinationDeg,
+  };
+}
+
+/** The hosted ray a cast opens with when no sid is selected (shared by Spectra and 2D Maps). */
+export function selectHostedSightlineEntry(
   catalog: HostedCatalog,
   object: CosmicObject,
   ray: RayGeometry,
@@ -1785,11 +2978,13 @@ function selectHostedSightlineEntry(
     bounds.halfBox * bounds.toKpc;
 
   if (matchRayGeometry) {
+    // ray.impactB is a fraction of the object half-box everywhere in the store (slider, hostedSelectionRay).
+    const halfBoxKpc = bounds.halfBox * bounds.toKpc;
     let bestIdx = 0;
     let bestDist = Infinity;
     for (let i = 0; i < entries.length; i++) {
       const e = entries[i];
-      const rho = Number.isFinite(e.b_kpc) ? e.b_kpc / Math.max(1e-6, r200Kpc) : 0.25;
+      const rho = Number.isFinite(e.b_kpc) ? e.b_kpc / Math.max(1e-6, halfBoxKpc) : 0.25;
       const db = Math.abs(rho - ray.impactB) / 0.05;
       const az = Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0;
       const daz = Math.abs((((az - ray.azimuthDeg + 540) % 360) + 360) % 360 - 180) / 30;
@@ -1986,9 +3181,12 @@ export function buildHostedIonSpectra(
   for (const ionKey of orderedKeys) {
     const line = decoded.lines[ionKey];
     if (!line) continue;
-    const meta = ION_META_BY_KEY.get(ionKey);
+    const speciesMeta = ION_META_BY_KEY.get(ionKey);
+    // Use the catalog row only when it is the same transition: hosted Si IV is the 1403 line, the row is 1394.
+    const meta =
+      speciesMeta && !(line.rest > 0 && Math.abs(speciesMeta.wavelengthA - line.rest) > 0.5) ? speciesMeta : undefined;
     const ionId = meta?.id ?? `${ionKey}_${Math.round(line.rest)}`;
-    const band = meta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
+    const band = speciesMeta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
     const wavelengthA = Number.isFinite(line.rest) && line.rest > 0 ? line.rest : (meta?.wavelengthA ?? 1215.67);
     const label = meta?.label ?? `${ionKey} ${wavelengthA >= 100 ? Math.round(wavelengthA) : wavelengthA.toFixed(1)}`;
     const R = bypassLsf
@@ -2010,10 +3208,11 @@ export function buildHostedIonSpectra(
 
     let voigtFit: Float32Array<ArrayBuffer> = lsfFlux;
     if (detailComps.length > 0) {
+      const ref = getIonAtomicLine(ionId, wavelengthA);
       const atom: AtomicLineData = compsData.atomic[ionKey] ?? {
         lam0_A: wavelengthA,
-        f: meta?.fOsc ?? 0.2,
-        gamma_s: meta?.gamma ?? 1e8,
+        f: ref.fOsc,
+        gamma_s: ref.gammaS,
       };
       const padV = R > 0 ? Math.max(80, (C_KMS / Math.max(300, R)) * 3) : 80;
       const fineDu = Math.max(0.5, Math.min(2.0, (2 * (vWin + padV)) / 2400));
@@ -2065,10 +3264,51 @@ export function buildHostedIonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      ...(compsData.atomic[ionKey] ? { atom: compsData.atomic[ionKey] } : {}),
     });
   }
 
   return { spectra, componentsByIonId, totalComponents };
+}
+
+export function deriveHostedProvenance(catalog: HostedCatalog, baseUrl: string): string {
+  const sourceKind = baseUrl.startsWith('/portals/') ? 'Bundled Portal' : 'HF SSD';
+  const pickStr = (val: unknown, keys: readonly string[]): string | null => {
+    if (typeof val === 'string') {
+      const s = val.trim();
+      return s.length > 0 ? s : null;
+    }
+    if (!val || typeof val !== 'object') return null;
+    const obj = val as Record<string, unknown>;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim().length > 0) {
+        return v.trim();
+      }
+    }
+    return null;
+  };
+
+  const explicit =
+    pickStr(catalog.spectra_source, ['provenance', 'label', 'description']) ??
+    pickStr(catalog.generation, ['provenance', 'label']);
+  if (explicit) {
+    return `${explicit} (${sourceKind})`;
+  }
+
+  const sim =
+    pickStr(catalog.galaxy, ['simulation', 'suite', 'sim', 'name']) ??
+    pickStr(catalog.generation, ['simulation', 'code']) ??
+    pickStr(catalog.spectra_source, ['simulation', 'source', 'code']);
+  const cloudy =
+    pickStr(catalog.generation, ['cloudy_version', 'ionization_model', 'cloudy', 'ion_table']) ??
+    pickStr(catalog.spectra_source, ['cloudy_version', 'ionization_model']);
+
+  if (sim && cloudy) return `${sim} / ${cloudy} (${sourceKind})`;
+  if (sim) return `${sim} (${sourceKind})`;
+  if (cloudy) return `Hosted Atlas / ${cloudy} (${sourceKind})`;
+  return `Hosted Atlas (${sourceKind})`;
 }
 
 async function fetchRealHostedSightlineSpectrum(params: {
@@ -2118,11 +3358,8 @@ async function fetchRealHostedSightlineSpectrum(params: {
     binRes.decoded.vSys !== null && Number.isFinite(binRes.decoded.vSys)
       ? binRes.decoded.vSys
       : (Number(entry.v_sys) || 0);
-  const incDeg =
-    typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
-      ? entry.inclination_deg
-      : orientationToIncDeg(entry.orientation);
-  const provenance = 'THOR / CLOUDY c17.03 (HF SSD)';
+  const incDeg = hostedEntryInclinationDeg(entry);
+  const provenance = deriveHostedProvenance(catRes.catalog, baseUrl);
 
   return {
     spectra: built.spectra,
@@ -2156,7 +3393,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       | { model_flux?: number[]; components?: Array<Record<string, number>> }
       | null
       | undefined;
-    const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
+    const fluxLsf = (s.flux_lsf as ArrayLike<number>) ?? (s.voigt_fit as ArrayLike<number>) ?? [];
     return {
       ionId: String(meta?.id ?? s.name ?? s.ion_id ?? s.ionId ?? `ion-${idx}`),
       label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
@@ -2164,9 +3401,10 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       wavelengthA: Number(
         s.lambda_a ?? s.wavelength_a ?? s.wavelengthA ?? meta?.wavelengthA ?? 1215.67,
       ),
-      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
-      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
-      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
+      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as ArrayLike<number>) ?? []),
+      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as ArrayLike<number>) ?? []),
+      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as ArrayLike<number>) ?? []),
+      ...(isNumericArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err) } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(
@@ -2213,23 +3451,32 @@ export async function castLocalSimulationSurvey(
   params: CastLocalSurveyParams = {},
 ): Promise<CastLocalSurveyResponse> {
   const { signal, ...bodyFields } = params;
-  const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(bodyFields),
-    signal,
-  });
-  if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) detail = errJson.error;
-    } catch {
-      // ignore parse failure
-    }
-    throw new Error(detail);
-  }
-  return (await res.json()) as CastLocalSurveyResponse;
+  return inFlightTracker.track(
+    {
+      key: 'local-survey',
+      label: 'Running sightline survey…',
+      workspace: 'spectra',
+    },
+    async () => {
+      const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyFields),
+        signal,
+      });
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) detail = errJson.error;
+        } catch {
+          // ignore parse failure
+        }
+        throw new Error(detail);
+      }
+      return (await res.json()) as CastLocalSurveyResponse;
+    },
+  );
 }
 
 /**
@@ -2249,6 +3496,41 @@ export async function castSightlineRay(params: {
   rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
   model?: 'c17-fg11' | 'c23-fg20';
   bypassLsf?: boolean;
+  zObs?: number;
+  signal?: AbortSignal;
+  /** Optional keyed abort slot so rapid scrubs immediately cancel superseded casts. */
+  cancelKey?: string;
+}): Promise<CastSightlineResult> {
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'sightline-ray',
+    label: 'Updating spectrum…',
+    workspace: 'spectra',
+  });
+  try {
+    return await castSightlineRayInternal({ ...params, signal: linkedSignal });
+  } finally {
+    cleanup();
+    doneTracking();
+  }
+}
+
+async function castSightlineRayInternal(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  ray: RayGeometry;
+  controls: SpectraControls;
+  sightlineId?: string | null;
+  customRay?: boolean;
+  matchRayGeometry?: boolean;
+  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
+  model?: 'c17-fg11' | 'c23-fg20';
+  bypassLsf?: boolean;
+  zObs?: number;
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
   const {
@@ -2262,6 +3544,7 @@ export async function castSightlineRay(params: {
     rayEndpoints,
     model,
     bypassLsf = false,
+    zObs,
     signal,
   } = params;
   const t0 = performance.now();
@@ -2270,7 +3553,7 @@ export async function castSightlineRay(params: {
   let lastError: string | undefined;
 
   // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
-  if (!isLocalSnapshot && !customRay) {
+  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
     try {
       const hostedRes = await fetchRealHostedSightlineSpectrum({
         object,
@@ -2290,7 +3573,10 @@ export async function castSightlineRay(params: {
     }
   }
 
-  // 2. Live Rust SALSA + CLOUDY raycast (Local HDF5 via /api/ray/cast, or custom ray / fallback via /api/spectrum)
+  // 2. Live Rust SALSA + CLOUDY raycast:
+  //    - Local HDF5 via POST /api/ray/cast
+  //    - Hosted catalog custom ray: POST /api/hosted/raycast first (HF Option B CGS1 gas cells, if a bundle is
+  //      published); otherwise POST /api/spectrum on the procedural object model. Callers read `dataProvenance`.
   const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
@@ -2313,7 +3599,7 @@ export async function castSightlineRay(params: {
   const bounds = getPhysicalRayBounds(object);
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
-  const halfLenKpc = halfBoxKpc * 1.1;
+  const halfLenKpc = 0.5 * defaultRayLengthKpc(object);
   let originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,
@@ -2338,33 +3624,90 @@ export async function castSightlineRay(params: {
       rayLengthKpc = vlen;
     }
   }
+  const rayPayload = {
+    origin_kpc: originKpc,
+    direction: rayDir,
+    length_kpc: rayLengthKpc,
+    num_samples: 256,
+  };
+  const synthesisPayload = {
+    v_min_kms: -controls.velWindow,
+    v_max_kms: controls.velWindow,
+    num_pixels: 241,
+    b_turb_kms: 5.0,
+    resolving_power: bypassLsf ? 0 : controls.rUV,
+    resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
+    resolving_power_xray: bypassLsf ? 0 : controls.rXray,
+    ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
+      ? { lsf: controls.uvLsf }
+      : {}),
+    redshift:
+      typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
+        ? zObs
+        : Number.isFinite(object.redshift) && object.redshift > 0
+          ? object.redshift
+          : 0,
+    snr: controls.snr,
+    noise_seed: 42,
+    run_voigt_fit: false,
+  };
+
+  let hostedFallbackReason: string | undefined;
+  if (!isLocalSnapshot) {
+    try {
+      const hostedRaycastRes = await fetch(`${API_BASE}/api/hosted/raycast`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+        body: JSON.stringify({
+          object_id: object.id,
+          ...(object.baseUrl ? { base_url: object.baseUrl } : {}),
+          ...(rayEndpoints ? { p0: rayEndpoints.p0, p1: rayEndpoints.p1 } : {}),
+          ray: rayPayload,
+          ...(model ? { model } : {}),
+          synthesis: synthesisPayload,
+          include_samples: false,
+          include_absorbers: true,
+          scale: object.scale,
+          suite: object.suite,
+          box_size: halfBoxKpc * 2,
+        }),
+        signal,
+      });
+      if (hostedRaycastRes.ok) {
+        const json = await readPayload<any>(hostedRaycastRes);
+        if (
+          Array.isArray(json.spectra) &&
+          json.spectra.length > 0 &&
+          json.synthetic !== true &&
+          json.source === 'hosted_option_b' &&
+          (json.data_provenance ?? 'simulation_cells') === 'simulation_cells'
+        ) {
+          return parseRustRayCastResponse(json, t0, undefined);
+        }
+      } else {
+        const body = (await hostedRaycastRes.json().catch(() => ({}))) as {
+          fallback_reason?: string;
+          error?: string;
+        };
+        const reason = body.fallback_reason || body.error;
+        if (typeof reason === 'string' && reason.trim()) {
+          hostedFallbackReason = reason.trim();
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      // Network or endpoint error: fall through cleanly to /api/spectrum procedural preview
+    }
+  }
+
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
       body: JSON.stringify({
-        ray: {
-          origin_kpc: originKpc,
-          direction: rayDir,
-          length_kpc: rayLengthKpc,
-          num_samples: 256,
-        },
+        ray: rayPayload,
         ...(model ? { model } : {}),
-        synthesis: {
-          v_min_kms: -controls.velWindow,
-          v_max_kms: controls.velWindow,
-          num_pixels: 241,
-          b_turb_kms: 5.0,
-          resolving_power: bypassLsf ? 0 : controls.rUV,
-          resolving_power_euv: bypassLsf ? 0 : controls.rEUV,
-          resolving_power_xray: bypassLsf ? 0 : controls.rXray,
-          ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
-            ? { lsf: controls.uvLsf }
-            : {}),
-          snr: controls.snr,
-          noise_seed: 42,
-          run_voigt_fit: false,
-        },
+        synthesis: synthesisPayload,
         include_samples: false,
         include_absorbers: true,
         ...(!isLocalSnapshot
@@ -2380,83 +3723,9 @@ export async function castSightlineRay(params: {
     });
 
     if (res.ok) {
-      const json = await res.json();
+      const json = await readPayload<any>(res);
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
-        const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
-        const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
-        const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
-        const parsedLos: LosProfileSample[] = [];
-        if (rawLos) {
-          for (const item of rawLos) {
-            if (!item || typeof item !== 'object') continue;
-            const s_kpc = Number(item.s_kpc);
-            const log_nh = Number(item.log_nh);
-            const log_t = Number(item.log_t);
-            const log_z = Number(item.log_z);
-            const v_los_kms = Number(item.v_los_kms);
-            if (
-              Number.isFinite(s_kpc) &&
-              Number.isFinite(log_nh) &&
-              Number.isFinite(log_t) &&
-              Number.isFinite(log_z) &&
-              Number.isFinite(v_los_kms)
-            ) {
-              const dm_cum = Number(item.dm_cum);
-              const rm_cum = Number(item.rm_cum);
-              const y_cum = Number(item.y_cum);
-              parsedLos.push({
-                s_kpc,
-                log_nh,
-                log_t,
-                log_z,
-                v_los_kms,
-                ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
-                ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
-                ...(Number.isFinite(y_cum) ? { y_cum } : {}),
-              });
-            }
-          }
-        }
-        const parsedCapsule =
-          json.provenance && typeof json.provenance === 'object'
-            ? (json.provenance as SightlineProvenanceCapsule)
-            : null;
-        const parsedAnomalies = Array.isArray(json.anomalies)
-          ? (json.anomalies as SightlineAnomalyFlag[])
-          : [];
-        const rawMm =
-          json.multi_messenger && typeof json.multi_messenger === 'object'
-            ? (json.multi_messenger as Record<string, unknown>)
-            : null;
-        const parsedMultiMessenger: MultiMessengerIntegrals | null =
-          rawMm &&
-          Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
-          Number.isFinite(Number(rawMm.compton_y)) &&
-          Number.isFinite(Number(rawMm.ksz_dt_uk))
-            ? {
-                dm_pc_cm3: Number(rawMm.dm_pc_cm3),
-                rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
-                compton_y: Number(rawMm.compton_y),
-                ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
-                ksz_dt_uk: Number(rawMm.ksz_dt_uk),
-                has_bfield: Boolean(rawMm.has_bfield),
-                path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
-                  ? Number(rawMm.path_length_kpc)
-                  : 0,
-              }
-            : null;
-        return {
-          spectra,
-          latencyMs,
-          source: 'rust-local',
-          provenance: 'Live Rust SALSA + CLOUDY',
-          losProfile: parsedLos.length > 0 ? parsedLos : null,
-          provenanceCapsule: parsedCapsule,
-          anomalies: parsedAnomalies,
-          multiMessenger: parsedMultiMessenger,
-          ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
-          absorbers: parseSpiceAbsorbers(json.absorbers),
-        };
+        return parseRustRayCastResponse(json, t0, hostedFallbackReason);
       }
       lastError = 'Server returned no spectra';
     } else {
@@ -2474,12 +3743,140 @@ export async function castSightlineRay(params: {
     latencyMs: performance.now() - t0,
     source: 'synthetic',
     provenance: OFFLINE_PREVIEW_PROVENANCE,
+    ...(hostedFallbackReason ? { fallbackReason: hostedFallbackReason } : {}),
     error: lastError,
   };
 }
 
+function parseRustRayCastResponse(
+  json: any,
+  t0: number,
+  fallbackReason?: string,
+): CastSightlineResult {
+  const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
+  const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
+  const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
+  const parsedLos: LosProfileSample[] = [];
+  if (rawLos) {
+    for (const item of rawLos) {
+      if (!item || typeof item !== 'object') continue;
+      const s_kpc = Number(item.s_kpc);
+      const log_nh = Number(item.log_nh);
+      const log_t = Number(item.log_t);
+      const log_z = Number(item.log_z);
+      const v_los_kms = Number(item.v_los_kms);
+      if (
+        Number.isFinite(s_kpc) &&
+        Number.isFinite(log_nh) &&
+        Number.isFinite(log_t) &&
+        Number.isFinite(log_z) &&
+        Number.isFinite(v_los_kms)
+      ) {
+        const dm_cum = Number(item.dm_cum);
+        const rm_cum = Number(item.rm_cum);
+        const y_cum = Number(item.y_cum);
+        parsedLos.push({
+          s_kpc,
+          log_nh,
+          log_t,
+          log_z,
+          v_los_kms,
+          ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
+          ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
+          ...(Number.isFinite(y_cum) ? { y_cum } : {}),
+        });
+      }
+    }
+  }
+  const parsedCapsule =
+    json.provenance && typeof json.provenance === 'object'
+      ? (json.provenance as SightlineProvenanceCapsule)
+      : null;
+  const parsedAnomalies = Array.isArray(json.anomalies)
+    ? (json.anomalies as SightlineAnomalyFlag[])
+    : [];
+  const rawMm =
+    json.multi_messenger && typeof json.multi_messenger === 'object'
+      ? (json.multi_messenger as Record<string, unknown>)
+      : null;
+  const parsedMultiMessenger: MultiMessengerIntegrals | null =
+    rawMm &&
+    Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
+    Number.isFinite(Number(rawMm.compton_y)) &&
+    Number.isFinite(Number(rawMm.ksz_dt_uk))
+      ? {
+          dm_pc_cm3: Number(rawMm.dm_pc_cm3),
+          rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
+          compton_y: Number(rawMm.compton_y),
+          ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
+          ksz_dt_uk: Number(rawMm.ksz_dt_uk),
+          has_bfield: Boolean(rawMm.has_bfield),
+          path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
+            ? Number(rawMm.path_length_kpc)
+            : 0,
+        }
+      : null;
+  const serverSource = typeof json.source === 'string' ? json.source : undefined;
+  const dataProvenance = typeof json.data_provenance === 'string' ? json.data_provenance : undefined;
+  // The explicit field wins: any value other than `simulation_cells` is not a cast on real cells.
+  // shortcut: `hosted_precomputed_spectra` (remote_hf, never sent by this UI) also lands on the procedural badge; give it its own badge if the UI starts requesting it.
+  const serverSynthetic =
+    (dataProvenance !== undefined && dataProvenance !== 'simulation_cells') ||
+    (typeof json.synthetic === 'boolean'
+      ? json.synthetic
+      : isProceduralServerSnapshot({
+          serverSource,
+          provenanceCapsule: parsedCapsule,
+        }));
+  const isHostedOptionB = !serverSynthetic && serverSource === 'hosted_option_b';
+  const bundleUrl = typeof json.bundle_url === 'string' ? json.bundle_url : undefined;
+  return {
+    spectra,
+    latencyMs,
+    source: 'rust-local',
+    provenance: serverSynthetic
+      ? PROCEDURAL_OBJECT_PROVENANCE
+      : isHostedOptionB
+        ? HOSTED_OPTION_B_PROVENANCE
+        : LIVE_RUST_PROVENANCE,
+    losProfile: parsedLos.length > 0 ? parsedLos : null,
+    provenanceCapsule: parsedCapsule,
+    anomalies: parsedAnomalies,
+    multiMessenger: parsedMultiMessenger,
+    ...(typeof json.noise_seed === 'string' ? { noiseSeed: json.noise_seed } : {}),
+    absorbers: parseSpiceAbsorbers(json.absorbers),
+    ...(serverSource ? { serverSource } : {}),
+    serverSynthetic,
+    ...(dataProvenance ? { dataProvenance } : {}),
+    ...(bundleUrl ? { bundleUrl } : {}),
+    ...(fallbackReason ? { fallbackReason } : {}),
+  };
+}
+
+export const LIVE_RUST_PROVENANCE = 'Live Rust SALSA + CLOUDY';
+/** Label for real Hugging Face Option B CGS1 gas-cell raycasts cast via `POST /api/hosted/raycast`. */
+export const HOSTED_OPTION_B_PROVENANCE = 'Hosted Option B (HF)';
+/** Label for server-side procedural/demo snapshots: Rust synthesized spectra from synthetic cells, not real simulation data. */
+export const PROCEDURAL_OBJECT_PROVENANCE = 'Procedural object model (not simulation data)';
 /** Label for client-side procedural spectra: no backend was reached, so this is not simulation data. */
 export const OFFLINE_PREVIEW_PROVENANCE = 'Offline procedural preview (not simulation data)';
+
+/**
+ * True when a Rust server spectrum or raycast payload came from a procedural/demo snapshot
+ * (`snapshot_format === "Synthetic"`, `source === "rust-object-local"`, or `synthetic === true`)
+ * rather than loaded simulation particle or grid data.
+ */
+export function isProceduralServerSnapshot(info: {
+  source?: string | null;
+  serverSource?: string | null;
+  synthetic?: boolean | null;
+  provenanceCapsule?: Pick<SightlineProvenanceCapsule, 'snapshot_format'> | null;
+}): boolean {
+  if (info.synthetic === true) return true;
+  if (info.serverSource === 'rust-object-local' || info.source === 'rust-object-local') return true;
+  const fmt = info.provenanceCapsule?.snapshot_format ?? '';
+  return /^synthetic$/i.test(fmt.trim());
+}
 
 /**
  * Offline procedural preview used only when no backend answers: toy cloud columns, exact Voigt
@@ -2612,6 +4009,8 @@ export function synthesize16IonSpectra(
       logNTotal,
       ewMilliA,
       components,
+      fluxErr: new Float32Array(nPix).fill(sigmaNoise),
+      atom: { lam0_A: ion.wavelengthA, f: ion.fOsc, gamma_s: ion.gamma },
     };
   });
 }
@@ -2625,6 +4024,24 @@ export interface VelocityXcorrResult {
   aligned: boolean;
 }
 
+function interpSortedLocal(xs: number[], ys: number[], x: number): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+  const span = xs[hi] - xs[lo];
+  if (span <= 0) return ys[lo];
+  const t = (x - xs[lo]) / span;
+  return ys[lo] + t * (ys[hi] - ys[lo]);
+}
+
 /**
  * Pure TypeScript fallback mirror of `cgs_core::kinematics::compute_velocity_xcorr`
  * used only when `POST /api/kinematics/xcorr` is unavailable (static/offline mode).
@@ -2635,30 +4052,78 @@ export function computeVelocityXcorrLocal(
   fluxB: ArrayLike<number>,
   maxLagKms = 250,
 ): VelocityXcorrResult {
-  const n = Math.min(velKms.length, fluxA.length, fluxB.length);
+  const nRaw = Math.min(velKms.length, fluxA.length, fluxB.length);
+  if (nRaw < 3) {
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
+  }
+
+  // Collect finite velocity samples and absorption decrements d(v) = max(0, 1 - F(v))
+  const samples: Array<[number, number, number]> = [];
+  for (let i = 0; i < nRaw; i++) {
+    const v = Number(velKms[i]);
+    if (!Number.isFinite(v)) continue;
+    const fa = Number.isFinite(fluxA[i]) ? Number(fluxA[i]) : 1;
+    const fb = Number.isFinite(fluxB[i]) ? Number(fluxB[i]) : 1;
+    samples.push([v, Math.max(0, 1 - fa), Math.max(0, 1 - fb)]);
+  }
+  const n = samples.length;
   if (n < 3) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
-  const v0 = Number(velKms[0]);
-  const v1 = Number(velKms[n - 1]);
-  const ascending = v1 >= v0;
-  const span = Math.abs(v1 - v0);
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < n; i++) {
+    if (samples[i][0] < samples[i - 1][0]) ascending = false;
+    if (samples[i][0] > samples[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      samples.reverse();
+    } else {
+      samples.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  const vStart = samples[0][0];
+  const vEnd = samples[n - 1][0];
+  const span = vEnd - vStart;
   if (!Number.isFinite(span) || span <= 1e-9) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
   const dv = span / (n - 1);
+
+  let uniform = true;
+  for (let i = 1; i < n; i++) {
+    const step = samples[i][0] - samples[i - 1][0];
+    if (step <= 0 || Math.abs(step - dv) > 0.01 * dv) {
+      uniform = false;
+      break;
+    }
+  }
+
   const da = new Float64Array(n);
   const db = new Float64Array(n);
   let meanAAll = 0;
   let meanBAll = 0;
-  for (let i = 0; i < n; i++) {
-    const idx = ascending ? i : n - 1 - i;
-    const fa = Number.isFinite(fluxA[idx]) ? Number(fluxA[idx]) : 1;
-    const fb = Number.isFinite(fluxB[idx]) ? Number(fluxB[idx]) : 1;
-    da[i] = Math.max(0, 1 - fa);
-    db[i] = Math.max(0, 1 - fb);
-    meanAAll += da[i];
-    meanBAll += db[i];
+  if (uniform) {
+    for (let i = 0; i < n; i++) {
+      da[i] = samples[i][1];
+      db[i] = samples[i][2];
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
+  } else {
+    const xs = samples.map((s) => s[0]);
+    const ya = samples.map((s) => s[1]);
+    const yb = samples.map((s) => s[2]);
+    for (let i = 0; i < n; i++) {
+      const v = vStart + i * dv;
+      da[i] = interpSortedLocal(xs, ya, v);
+      db[i] = interpSortedLocal(xs, yb, v);
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
   }
   meanAAll /= n;
   meanBAll /= n;
@@ -2739,26 +4204,38 @@ export function computeVelocityXcorrLocal(
   if (rMax > 1e-9 && xi.length >= 3) {
     const half = 0.5 * rMax;
     let vLeft = lags[0];
+    let leftCrossed = false;
     for (let i = bestIdx; i > 0; i--) {
       if (xi[i - 1] <= half) {
         const yHi = xi[i];
         const yLo = xi[i - 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vLeft = lags[i] - frac * (lags[i] - lags[i - 1]);
+        leftCrossed = true;
         break;
       }
     }
     let vRight = lags[xi.length - 1];
+    let rightCrossed = false;
     for (let j = bestIdx; j + 1 < xi.length; j++) {
       if (xi[j + 1] <= half) {
         const yHi = xi[j];
         const yLo = xi[j + 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vRight = lags[j] + frac * (lags[j + 1] - lags[j]);
+        rightCrossed = true;
         break;
       }
     }
-    fwhm = Math.max(0, vRight - vLeft);
+    if (leftCrossed && rightCrossed) {
+      fwhm = Math.max(0, vRight - vLeft);
+    } else if (leftCrossed) {
+      fwhm = Math.max(0, 2 * (dvPeak - vLeft));
+    } else if (rightCrossed) {
+      fwhm = Math.max(0, 2 * (vRight - dvPeak));
+    } else {
+      fwhm = 0;
+    }
   }
 
   return {
@@ -2781,8 +4258,19 @@ export async function computeVelocityXcorr(params: {
   flux_b: ArrayLike<number>;
   max_lag_kms?: number;
   signal?: AbortSignal;
+  cancelKey?: string;
 }): Promise<VelocityXcorrResult> {
   const maxLag = params.max_lag_kms ?? 220;
+  const { signal: linkedSignal, cleanup } = createLinkedAbort(
+    coreAbortRegistry,
+    params.cancelKey,
+    params.signal,
+  );
+  const doneTracking = inFlightTracker.begin({
+    key: params.cancelKey ?? 'velocity-xcorr',
+    label: 'Computing cross-correlation…',
+    workspace: 'spectra',
+  });
   try {
     const res = await fetch(`${API_BASE}/api/kinematics/xcorr`, {
       method: 'POST',
@@ -2793,7 +4281,7 @@ export async function computeVelocityXcorr(params: {
         flux_b: Array.from(params.flux_b),
         max_lag_kms: maxLag,
       }),
-      signal: params.signal,
+      signal: linkedSignal,
     });
     if (res.ok) {
       const json = (await res.json()) as VelocityXcorrResult;
@@ -2807,11 +4295,108 @@ export async function computeVelocityXcorr(params: {
       }
     }
   } catch (err) {
-    if (params.signal?.aborted) throw err;
+    if (linkedSignal?.aborted) throw err;
+  } finally {
+    cleanup();
+    doneTracking();
   }
   return computeVelocityXcorrLocal(params.vel_kms, params.flux_a, params.flux_b, maxLag);
 }
 
+
+/**
+ * Cosmological flat-LCDM parameters returned by `/api/raycast/compound`.
+ */
+export interface CompoundRayCosmology {
+  h0_kms_mpc: number;
+  omega_m: number;
+  omega_l: number;
+}
+
+/**
+ * Typed response summary from `POST /api/raycast/compound`, preserving `provenanceCapsule`,
+ * `anomalies`, and `cosmology` so the Spectra pane can surface compound-ray LUT clamping notices.
+ */
+export interface CompoundRayApiResponse {
+  z_start: number;
+  z_end: number;
+  total_length_kpc: number;
+  delta_x: number;
+  num_segments: number;
+  provenanceCapsule: SightlineProvenanceCapsule | null;
+  anomalies: SightlineAnomalyFlag[];
+  cosmology: CompoundRayCosmology | null;
+  raw: Record<string, unknown>;
+}
+
+export async function castCompoundRay(params: {
+  z_start: number;
+  z_end?: number;
+  n_segments?: number;
+  seed?: number;
+  model?: string;
+  signal?: AbortSignal;
+}): Promise<CompoundRayApiResponse> {
+  return inFlightTracker.track(
+    {
+      key: 'compound-ray',
+      label: 'Computing compound ray…',
+      workspace: 'spectra',
+    },
+    async () => {
+      const qs = params.model ? `?model=${encodeURIComponent(params.model)}` : '';
+      const res = await fetch(`${API_BASE}/api/raycast/compound${qs}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          z_start: params.z_start,
+          ...(params.z_end !== undefined ? { z_end: params.z_end } : {}),
+          ...(params.n_segments !== undefined ? { n_segments: params.n_segments } : {}),
+          ...(params.seed !== undefined ? { seed: params.seed } : {}),
+        }),
+        signal: params.signal,
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(body.error || `Compound raycast failed (${res.status})`);
+      }
+      const json = (await res.json()) as Record<string, unknown>;
+      const provenanceCapsule =
+        json.provenance && typeof json.provenance === 'object'
+          ? (json.provenance as SightlineProvenanceCapsule)
+          : null;
+      const anomalies = Array.isArray(json.anomalies)
+        ? (json.anomalies as SightlineAnomalyFlag[])
+        : [];
+      const rawCosmo =
+        json.cosmology && typeof json.cosmology === 'object'
+          ? (json.cosmology as Record<string, unknown>)
+          : null;
+      const cosmology: CompoundRayCosmology | null =
+        rawCosmo &&
+        Number.isFinite(Number(rawCosmo.h0_kms_mpc)) &&
+        Number.isFinite(Number(rawCosmo.omega_m)) &&
+        Number.isFinite(Number(rawCosmo.omega_l))
+          ? {
+              h0_kms_mpc: Number(rawCosmo.h0_kms_mpc),
+              omega_m: Number(rawCosmo.omega_m),
+              omega_l: Number(rawCosmo.omega_l),
+            }
+          : null;
+      return {
+        z_start: Number(json.z_start ?? params.z_start),
+        z_end: Number(json.z_end ?? params.z_end ?? 0),
+        total_length_kpc: Number(json.total_length_kpc ?? 0),
+        delta_x: Number(json.delta_x ?? 0),
+        num_segments: Number(json.num_segments ?? 0),
+        provenanceCapsule,
+        anomalies,
+        cosmology,
+        raw: json,
+      };
+    },
+  );
+}
 
 /**
  * Fold any sky-plane azimuthal angle (deg) into [0, 90] where

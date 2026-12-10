@@ -38,6 +38,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import platform
+import statistics
 import sys
 import time
 from dataclasses import dataclass
@@ -62,9 +65,11 @@ DEFAULT_RATIOS = (1, 4, 16, 64)
 DEFAULT_GRID_SIZE = 128
 DEFAULT_FOV_KPC = 70.0
 DEFAULT_SEED = 42
+DEFAULT_WARMUP = 1
+DEFAULT_REPEATS = 3
 DEFAULT_OCTREE_MAX_DEPTH = 10
-MIN_VARIANCE_KPC2 = 1.0e-12
-MIN_SIGMA_KPC = 1.0e-6
+MIN_SIGMA_KPC = 1.0e-12
+MIN_VARIANCE_KPC2 = MIN_SIGMA_KPC * MIN_SIGMA_KPC
 CGSSPLT1_F32_MOMENT_TOL = 1.0e-5
 
 # Physical & default Gadget/GIZMO/Arepo code-unit constants
@@ -988,6 +993,11 @@ def project_gaussians_2d(
     where sigma_pix = 0.5 * dx is the standard EWA pixel reconstruction filter
     that prevents sub-pixel aliasing while strictly conserving total integrated mass.
     """
+    if int(grid_size) < 1:
+        raise ValueError(f"grid_size must be >= 1, got {grid_size}")
+    if not math.isfinite(fov_kpc) or fov_kpc <= 0.0:
+        raise ValueError(f"fov_kpc must be finite and > 0, got {fov_kpc}")
+
     half_fov = 0.5 * fov_kpc
     dx = fov_kpc / float(grid_size)
     pix_var = (0.5 * dx) ** 2
@@ -1110,14 +1120,66 @@ def compute_memory_metrics(n_particles: int, n_splats: int) -> dict[str, float |
     }
 
 
+def _read_cpu_model() -> str | None:
+    """Best-effort CPU model lookup from /proc/cpuinfo (Linux) or platform.processor()."""
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        try:
+            for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.lower().startswith("model name") and ":" in line:
+                    val = line.split(":", 1)[1].strip()
+                    if val:
+                        return val
+        except OSError:
+            pass
+    proc = platform.processor().strip()
+    return proc or None
+
+
+def collect_environment_metadata() -> dict[str, Any]:
+    """Collect hardware and software runtime provenance for reproducible benchmarks."""
+    cpu_model = _read_cpu_model()
+    return {
+        "platform": platform.platform(),
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "processor": platform.processor() or platform.machine() or "unknown",
+        "cpu_model": cpu_model or platform.processor() or platform.machine() or "unknown",
+        "cpu_count": os.cpu_count(),
+        "python_version": platform.python_version(),
+        "numpy_version": str(np.__version__),
+        "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        "openblas_num_threads": os.environ.get("OPENBLAS_NUM_THREADS"),
+        "mkl_num_threads": os.environ.get("MKL_NUM_THREADS"),
+    }
+
+
+def _format_ratio_value(val: float) -> str:
+    """Format a compression ratio without rounding non-integral values to integers."""
+    if abs(val - round(val)) < 1.0e-6:
+        return str(int(round(val)))
+    return f"{val:.3f}".rstrip("0").rstrip(".")
+
+
 def _benchmark_ensemble(
     ensemble: ParticleEnsemble,
     ratios: Sequence[float],
     rotation: np.ndarray,
     grid_size: int,
     fov_kpc: float,
+    warmup: int = DEFAULT_WARMUP,
+    repeats: int = DEFAULT_REPEATS,
 ) -> list[dict[str, Any]]:
     """Run the moment-conserving LOD sweep for a single ParticleEnsemble."""
+    if int(grid_size) < 1:
+        raise ValueError(f"grid_size must be >= 1, got {grid_size}")
+    if not math.isfinite(fov_kpc) or fov_kpc <= 0.0:
+        raise ValueError(f"fov_kpc must be finite and > 0, got {fov_kpc}")
+    if int(warmup) < 0:
+        raise ValueError(f"warmup must be >= 0, got {warmup}")
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats}")
+
     orig_moments = compute_global_moments(
         ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
     )
@@ -1132,7 +1194,17 @@ def _benchmark_ensemble(
 
     rows: list[dict[str, Any]] = []
     for ratio in ratios:
-        lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
+        for _ in range(int(warmup)):
+            merge_octree_lod(ensemble, target_ratio=float(ratio))
+
+        timings_ms: list[float] = []
+        lod: SplatHierarchyLevel | None = None
+        for _ in range(int(repeats)):
+            lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
+            timings_ms.append(float(lod.build_time_ms))
+        assert lod is not None
+        median_build_ms = float(statistics.median(timings_ms))
+
         merged_moments = compute_global_moments(
             lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
         )
@@ -1159,7 +1231,7 @@ def _benchmark_ensemble(
         image_metrics = compute_image_metrics(ref_image, lod_image)
         memory_metrics = compute_memory_metrics(ensemble.count, lod.count)
         throughput_k_per_s = (
-            (ensemble.count / 1000.0) / max(lod.build_time_ms / 1000.0, 1.0e-9)
+            (ensemble.count / 1000.0) / max(median_build_ms / 1000.0, 1.0e-9)
         )
 
         rows.append(
@@ -1169,7 +1241,7 @@ def _benchmark_ensemble(
                 "achieved_ratio": lod.achieved_ratio,
                 "n_splats": lod.count,
                 "octree_base_depth": lod.octree_base_depth,
-                "build_time_ms": lod.build_time_ms,
+                "build_time_ms": median_build_ms,
                 "build_throughput_kparticles_per_s": throughput_k_per_s,
                 "moments": moment_metrics,
                 "cgssplt1_moments": cgssplt1_moment_metrics,
@@ -1208,8 +1280,19 @@ def run_benchmark(
     seed: int = DEFAULT_SEED,
     inclination_deg: float = 35.0,
     azimuth_deg: float = 25.0,
+    warmup: int = DEFAULT_WARMUP,
+    repeats: int = DEFAULT_REPEATS,
 ) -> dict[str, Any]:
     """Run the full reproducible Astro-3DGS moment-conserving LOD benchmark suite."""
+    if int(grid_size) < 1:
+        raise ValueError(f"grid_size must be >= 1, got {grid_size}")
+    if not math.isfinite(fov_kpc) or fov_kpc <= 0.0:
+        raise ValueError(f"fov_kpc must be finite and > 0, got {fov_kpc}")
+    if int(warmup) < 0:
+        raise ValueError(f"warmup must be >= 0, got {warmup}")
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats}")
+
     rotation = make_camera_rotation(inclination_deg=inclination_deg, azimuth_deg=azimuth_deg)
     results: list[dict[str, Any]] = []
 
@@ -1222,6 +1305,8 @@ def run_benchmark(
                 rotation=rotation,
                 grid_size=grid_size,
                 fov_kpc=fov_kpc,
+                warmup=warmup,
+                repeats=repeats,
             )
         )
 
@@ -1231,6 +1316,7 @@ def run_benchmark(
             "Training-free Astro-3DGS strictly for 3D & 2D rendering; "
             "1D synthetic absorption spectroscopy remains 100% on native particles/Voronoi cells."
         ),
+        "environment": collect_environment_metadata(),
         "config": {
             "mode": "synthetic",
             "counts": [int(c) for c in counts],
@@ -1240,6 +1326,8 @@ def run_benchmark(
             "seed": int(seed),
             "inclination_deg": float(inclination_deg),
             "azimuth_deg": float(azimuth_deg),
+            "warmup": int(warmup),
+            "repeats": int(repeats),
             "splat_header_bytes": SPLAT_PACK_HEADER_BYTES,
             "splat_record_bytes": SPLAT_RECORD_BYTES,
             "grid_256_f32_mb": GRID_256_F32_BYTES / float(BYTES_PER_MB),
@@ -1260,14 +1348,26 @@ def run_hdf5_benchmark(
     azimuth_deg: float = 25.0,
     max_particles: int | None = None,
     hsml_to_sigma: float = DEFAULT_HSML_TO_SIGMA,
+    center: bool = True,
+    warmup: int = DEFAULT_WARMUP,
+    repeats: int = DEFAULT_REPEATS,
 ) -> dict[str, Any]:
     """Run the Astro-3DGS LOD benchmark on real PartType0 gas particles from an HDF5 snapshot."""
+    if int(grid_size) < 1:
+        raise ValueError(f"grid_size must be >= 1, got {grid_size}")
+    if fov_kpc is not None and (not math.isfinite(fov_kpc) or fov_kpc <= 0.0):
+        raise ValueError(f"fov_kpc must be finite and > 0, got {fov_kpc}")
+    if int(warmup) < 0:
+        raise ValueError(f"warmup must be >= 0, got {warmup}")
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be >= 1, got {repeats}")
+
     ensemble, metadata = load_hdf5_gas_particles(
         hdf5_path,
         max_particles=max_particles,
         seed=seed,
         hsml_to_sigma=hsml_to_sigma,
-        center=True,
+        center=center,
     )
     orig_moments = compute_global_moments(
         ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
@@ -1284,6 +1384,8 @@ def run_hdf5_benchmark(
         rotation=rotation,
         grid_size=grid_size,
         fov_kpc=effective_fov_kpc,
+        warmup=warmup,
+        repeats=repeats,
     )
 
     return {
@@ -1292,6 +1394,7 @@ def run_hdf5_benchmark(
             "Training-free Astro-3DGS strictly for 3D & 2D rendering; "
             "1D synthetic absorption spectroscopy remains 100% on native particles/Voronoi cells."
         ),
+        "environment": collect_environment_metadata(),
         "snapshot": metadata.to_dict(),
         "config": {
             "mode": "hdf5",
@@ -1304,6 +1407,9 @@ def run_hdf5_benchmark(
             "azimuth_deg": float(azimuth_deg),
             "max_particles": int(max_particles) if max_particles is not None else None,
             "hsml_to_sigma": float(hsml_to_sigma),
+            "center": bool(center),
+            "warmup": int(warmup),
+            "repeats": int(repeats),
             "splat_header_bytes": SPLAT_PACK_HEADER_BYTES,
             "splat_record_bytes": SPLAT_RECORD_BYTES,
             "grid_256_f32_mb": GRID_256_F32_BYTES / float(BYTES_PER_MB),
@@ -1324,6 +1430,19 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"> **Scientific Boundary:** {report['scientific_boundary']}",
         "",
     ]
+    env = report.get("environment")
+    if isinstance(env, dict):
+        proc = env.get("cpu_model") or env.get("processor") or env.get("machine") or "unknown"
+        cores = env.get("cpu_count")
+        cores_str = f"{cores} cores" if cores is not None else "n/a cores"
+        lines.append(
+            f"- **Environment:** `{env.get('system', 'unknown')} {env.get('machine', 'unknown')}` "
+            f"(`{proc}`, `{cores_str}`) | "
+            f"**Python:** `{env.get('python_version', 'n/a')}` | "
+            f"**NumPy:** `{env.get('numpy_version', 'n/a')}` | "
+            f"**Threads:** `OMP={env.get('omp_num_threads') or 'unset'}`, "
+            f"`OPENBLAS={env.get('openblas_num_threads') or 'unset'}`"
+        )
     if "snapshot" in report:
         snap = report["snapshot"]
         box_str = f"{snap['box_size_kpc']:.1f} kpc" if snap.get("box_size_kpc") is not None else "n/a"
@@ -1338,7 +1457,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         [
             (
                 f"- **Seed:** `{cfg['seed']}` | **2D Projection Grid:** `{cfg['grid_size']}x{cfg['grid_size']}` "
-                f"(`{cfg['fov_kpc']:.1f} kpc` FOV, inclination `{cfg['inclination_deg']:.1f} deg`)"
+                f"(`{cfg['fov_kpc']:.1f} kpc` FOV, inclination `{cfg['inclination_deg']:.1f} deg`) | "
+                f"**Timing:** `warmup={cfg.get('warmup', 0)}`, `repeats={cfg.get('repeats', 1)}`"
             ),
             (
                 f"- **Format:** `CGSSPLT1` (`{cfg['splat_header_bytes']} B` header + `{cfg['splat_record_bytes']} B/splat`) "
@@ -1381,7 +1501,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         psnr_str = "inf" if proj["psnr_db"] is None else f"{proj['psnr_db']:.2f}"
         lines.append(
             f"| {row['n_particles']:,} "
-            f"| {row['target_ratio']:.0f}x "
+            f"| {_format_ratio_value(float(row['target_ratio']))}x "
             f"| {row['n_splats']:,} "
             f"| {row['achieved_ratio']:.2f}x "
             f"| {mom['mass_rel_err']:.2e} "
@@ -1454,6 +1574,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_SEED,
         help="Deterministic RNG seed (default: 42)",
     )
+    center_group = parser.add_mutually_exclusive_group()
+    center_group.add_argument(
+        "--center",
+        dest="center",
+        action="store_true",
+        default=True,
+        help="Center HDF5 gas coordinates on center of mass (default: enabled)",
+    )
+    center_group.add_argument(
+        "--no-center",
+        dest="center",
+        action="store_false",
+        help="Preserve raw HDF5 gas coordinates without center-of-mass subtraction",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=DEFAULT_WARMUP,
+        help=f"Number of un-timed warmup octree builds per LOD case (default: {DEFAULT_WARMUP})",
+    )
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=DEFAULT_REPEATS,
+        help=f"Number of timed octree builds per LOD case; reports median latency (default: {DEFAULT_REPEATS})",
+    )
     parser.add_argument(
         "--json-out",
         type=Path,
@@ -1471,7 +1617,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Suppress printing Markdown table to stdout",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.grid_size < 1:
+        parser.error(f"--grid-size must be >= 1, got {args.grid_size}")
+    if args.fov_kpc is not None and (not math.isfinite(args.fov_kpc) or args.fov_kpc <= 0.0):
+        parser.error(f"--fov-kpc must be finite and > 0, got {args.fov_kpc}")
+    if args.warmup < 0:
+        parser.error(f"--warmup must be >= 0, got {args.warmup}")
+    if args.repeats < 1:
+        parser.error(f"--repeats must be >= 1, got {args.repeats}")
+    if not math.isfinite(args.hsml_to_sigma) or args.hsml_to_sigma <= 0.0:
+        parser.error(f"--hsml-to-sigma must be finite and > 0, got {args.hsml_to_sigma}")
+    if args.max_particles is not None and args.max_particles < 1:
+        parser.error(f"--max-particles must be >= 1, got {args.max_particles}")
+    if any(c < 1 for c in args.counts):
+        parser.error("--counts values must all be >= 1")
+    if any((not math.isfinite(r) or r < 1.0) for r in args.ratios):
+        parser.error("--ratios values must all be finite and >= 1.0")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1486,6 +1649,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seed=args.seed,
                 max_particles=args.max_particles,
                 hsml_to_sigma=args.hsml_to_sigma,
+                center=args.center,
+                warmup=args.warmup,
+                repeats=args.repeats,
             )
         except H5pyUnavailableError as exc:
             print(f"Error: {exc}", file=sys.stderr)
@@ -1497,6 +1663,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             grid_size=args.grid_size,
             fov_kpc=DEFAULT_FOV_KPC if args.fov_kpc is None else args.fov_kpc,
             seed=args.seed,
+            warmup=args.warmup,
+            repeats=args.repeats,
         )
     md = render_markdown_report(report)
 

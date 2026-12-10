@@ -403,6 +403,7 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
 
 const _f32Scratch = new Float32Array(1);
 const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
+const _radixCountsScratch = new Uint32Array(65536);
 
 /**
  * Convert an IEEE-754 float32 into an order-preserving unsigned 32-bit integer key.
@@ -430,6 +431,7 @@ function floatToSortableUint32(val) {
  * @param {'optically-thin'|'beer-lambert'} [options.mode='beer-lambert']
  * @param {'back-to-front'|'front-to-back'} [options.order='back-to-front']
  * @param {number} [options.count] optional splat count override
+ * @param {object} [options.scratch] optional reusable typed-array scratch pool
  * @returns {{
  *   indices: Uint32Array,
  *   depths: Float32Array|null,
@@ -452,8 +454,32 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
     return { indices, depths: null, bypassed: true, order: "none", count };
   }
 
-  const indices = new Uint32Array(count);
-  const depths = new Float32Array(count);
+  const scratch = options.scratch || null;
+  let indices;
+  let depths;
+  let keys;
+  let tmpIndices;
+  let tmpKeys;
+  if (scratch) {
+    if (!scratch.indices || scratch.indices.length < count) {
+      scratch.indices = new Uint32Array(count);
+      scratch.depths = new Float32Array(count);
+      scratch.keys = new Uint32Array(count);
+      scratch.tmpIndices = new Uint32Array(count);
+      scratch.tmpKeys = new Uint32Array(count);
+    }
+    indices = scratch.indices.length === count ? scratch.indices : scratch.indices.subarray(0, count);
+    depths = scratch.depths.length === count ? scratch.depths : scratch.depths.subarray(0, count);
+    keys = scratch.keys;
+    tmpIndices = scratch.tmpIndices;
+    tmpKeys = scratch.tmpKeys;
+  } else {
+    indices = new Uint32Array(count);
+    depths = new Float32Array(count);
+    keys = count > 0 ? new Uint32Array(count) : null;
+    tmpIndices = count > 1 ? new Uint32Array(count) : null;
+    tmpKeys = count > 1 ? new Uint32Array(count) : null;
+  }
   if (count === 0) {
     return { indices, depths, bypassed: false, order, count: 0 };
   }
@@ -464,7 +490,6 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
   const m14 = viewMatrix ? viewMatrix[14] : 0;
 
   const frontToBack = order === "front-to-back";
-  const keys = new Uint32Array(count);
 
   for (let i = 0; i < count; i++) {
     const off = i * 3;
@@ -482,9 +507,10 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
 
   // 2-pass 16-bit LSD radix sort (O(N), zero heap object churn)
   const RADIX = 65536;
-  const counts = new Uint32Array(RADIX);
-  const tmpIndices = new Uint32Array(count);
-  const tmpKeys = new Uint32Array(count);
+  const counts = scratch?.counts instanceof Uint32Array && scratch.counts.length === RADIX
+    ? scratch.counts
+    : _radixCountsScratch;
+  counts.fill(0);
 
   // Pass 0: lower 16 bits
   for (let i = 0; i < count; i++) {
@@ -1003,6 +1029,7 @@ layout(location = 3) in vec4 aSplatQuat;
 layout(location = 4) in vec4 aSplatColor;
 layout(location = 5) in float aSplatWeight;
 layout(location = 6) in float aSplatOpacity;
+layout(location = 7) in float aSplatPhase;
 
 uniform mat4 uViewMatrix;
 uniform mat4 uProjMatrix;
@@ -1017,6 +1044,7 @@ out float vNorm;
 out vec4 vColor;
 out float vWeight;
 out float vOpacity;
+out float vPhase;
 
 const float TWO_PI = 6.283185307179586;
 
@@ -1050,10 +1078,12 @@ void main() {
     any(isnan(aSplatScale)) || any(isinf(aSplatScale)) ||
     any(isnan(aSplatQuat)) || any(isinf(aSplatQuat)) ||
     isnan(aSplatWeight) || isinf(aSplatWeight) ||
-    isnan(aSplatOpacity) || isinf(aSplatOpacity);
+    isnan(aSplatOpacity) || isinf(aSplatOpacity) ||
+    isnan(aSplatPhase) || isinf(aSplatPhase);
 
+  bool isOrtho = abs(uProjMatrix[2][3]) < 1e-6 && uProjMatrix[3][3] > 0.5;
   vec4 camPos = uViewMatrix * vec4(aSplatPos, 1.0);
-  if (nonFiniteInput || !(camPos.z < -1e-4) || any(isnan(camPos)) || any(isinf(camPos))) {
+  if (nonFiniteInput || (!isOrtho && !(camPos.z < -1e-4)) || any(isnan(camPos)) || any(isinf(camPos))) {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
     vDeltaPx = vec2(0.0);
     vConic = vec3(1.0, 0.0, 1.0);
@@ -1061,6 +1091,7 @@ void main() {
     vColor = vec4(0.0);
     vWeight = 0.0;
     vOpacity = 0.0;
+    vPhase = 0.0;
     return;
   }
 
@@ -1073,6 +1104,7 @@ void main() {
     vColor = vec4(0.0);
     vWeight = 0.0;
     vOpacity = 0.0;
+    vPhase = 0.0;
     return;
   }
   vec3 ndcCenter = clipCenter.xyz / clipCenter.w;
@@ -1085,13 +1117,25 @@ void main() {
   mat3 W = mat3(uViewMatrix);
   mat3 covCam = W * cov3d * transpose(W);
 
-  float z = max(1e-4, -camPos.z);
-  float invZ = 1.0 / z;
-  float invZ2 = invZ * invZ;
-  float j00 = uFocal.x * invZ;
-  float j02 = uFocal.x * camPos.x * invZ2;
-  float j11 = uFocal.y * invZ;
-  float j12 = uFocal.y * camPos.y * invZ2;
+  float j00;
+  float j02;
+  float j11;
+  float j12;
+  if (isOrtho) {
+    // Exact orthographic line-of-sight marginalization Jacobian (no 1/z scaling or shear)
+    j00 = uFocal.x;
+    j02 = 0.0;
+    j11 = uFocal.y;
+    j12 = 0.0;
+  } else {
+    float z = max(1e-4, -camPos.z);
+    float invZ = 1.0 / z;
+    float invZ2 = invZ * invZ;
+    j00 = uFocal.x * invZ;
+    j02 = uFocal.x * camPos.x * invZ2;
+    j11 = uFocal.y * invZ;
+    j12 = uFocal.y * camPos.y * invZ2;
+  }
 
   float c00 = covCam[0][0];
   float c01 = covCam[1][0];
@@ -1143,6 +1187,7 @@ void main() {
   vColor = aSplatColor;
   vWeight = aSplatWeight;
   vOpacity = aSplatOpacity;
+  vPhase = aSplatPhase;
 }
 `;
 
@@ -1155,6 +1200,7 @@ in float vNorm;
 in vec4 vColor;
 in float vWeight;
 in float vOpacity;
+in float vPhase;
 
 uniform int uMode;
 uniform float uSigmaRadius;
@@ -1186,13 +1232,38 @@ void main() {
     }
     fragColor = vec4(vColor.rgb * intensity, intensity);
   } else {
-    // Beer-Lambert dust/star radiative transfer: tau = kappa * w * G, alpha = 1 - exp(-tau)
+    // Beer-Lambert radiative transfer matching Rust reference model:
+    // Dust (phase == 2) acts as absorber; Gas/Star/Filament (phase != 2) emit
+    // (additive when opacity_kappa == 0, self-absorbing when opacity_kappa > 0)
+    // composited back-to-front with premultiplied ONE, ONE_MINUS_SRC_ALPHA.
+    float sigma = max(0.0, vWeight) * truncNorm * g;
     float tau = max(0.0, vWeight) * max(0.0, vOpacity) * truncNorm * g;
-    float alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(vColor.a, 0.0, 1.0);
-    if (isnan(alpha) || isinf(alpha) || !(alpha > 1e-5)) {
-      discard;
+    bool isDust = abs(vPhase - 2.0) < 0.5;
+    if (isDust) {
+      float alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(vColor.a, 0.0, 1.0);
+      if (isnan(alpha) || isinf(alpha) || !(alpha > 1e-5)) {
+        discard;
+      }
+      fragColor = vec4(vColor.rgb * alpha * uDimmingFactor, alpha);
+    } else if (!(tau > 1e-7)) {
+      // Zero-kappa emitter (Gas, Star, Filament): attenuated by foreground dust,
+      // contributes additive emission with alpha = 0 so background is preserved.
+      float intensity = sigma * uDimmingFactor;
+      if (isnan(intensity) || isinf(intensity) || !(intensity > 0.0)) {
+        discard;
+      }
+      fragColor = vec4(vColor.rgb * intensity, 0.0);
+    } else {
+      // Self-absorbing emitter (phase != 2 with kappa > 0)
+      float oneMinusExp = 1.0 - exp(-tau);
+      float alpha = clamp(oneMinusExp, 0.0, 0.9999) * clamp(vColor.a, 0.0, 1.0);
+      float selfAbs = (tau < 1e-4) ? (1.0 - 0.5 * tau) : (oneMinusExp / tau);
+      float emission = sigma * selfAbs * uDimmingFactor;
+      if (isnan(alpha) || isinf(alpha) || isnan(emission) || isinf(emission)) {
+        discard;
+      }
+      fragColor = vec4(vColor.rgb * emission, alpha);
     }
-    fragColor = vec4(vColor.rgb * alpha * uDimmingFactor, alpha);
   }
 }
 `;
@@ -1284,8 +1355,9 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   const colorVbo = gl.createBuffer();
   const weightVbo = gl.createBuffer();
   const opacityVbo = gl.createBuffer();
+  const phaseVbo = gl.createBuffer();
 
-  const allVbos = [quadVbo, posVbo, scaleVbo, quatVbo, colorVbo, weightVbo, opacityVbo];
+  const allVbos = [quadVbo, posVbo, scaleVbo, quatVbo, colorVbo, weightVbo, opacityVbo, phaseVbo];
 
   gl.bindVertexArray(vao);
 
@@ -1310,14 +1382,19 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   bindInstancedAttrib(colorVbo, 4, 4);
   bindInstancedAttrib(weightVbo, 5, 1);
   bindInstancedAttrib(opacityVbo, 6, 1);
+  bindInstancedAttrib(phaseVbo, 7, 1);
 
   gl.bindVertexArray(null);
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 
-  // Host-side mirrors for Beer-Lambert depth re-ordering
+  // Host-side mirrors and reusable scratch pools for Beer-Lambert depth re-ordering
   let splatCount = 0;
+  let splatVersion = 0;
+  let gpuAllocatedCount = 0;
   let hostData = null;
   let sortedScratch = null;
+  let sortScratch = null;
+  let lastSortState = null;
 
   function ensureNotDisposed() {
     if (disposed) {
@@ -1325,20 +1402,36 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     }
   }
 
-  function uploadBuffersToGpu(positions, scales, quaternions, colors, weights, opacityKappas) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, posVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, scaleVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, scales, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, quatVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, quaternions, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, colorVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, colors, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, weightVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, weights, gl.DYNAMIC_DRAW);
-    gl.bindBuffer(gl.ARRAY_BUFFER, opacityVbo);
-    gl.bufferData(gl.ARRAY_BUFFER, opacityKappas, gl.DYNAMIC_DRAW);
+  function uploadBuffersToGpu(
+    positions,
+    scales,
+    quaternions,
+    colors,
+    weights,
+    opacityKappas,
+    phases,
+    count,
+  ) {
+    const useSubData = count === gpuAllocatedCount && typeof gl.bufferSubData === "function";
+    const uploadOne = (vbo, data) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      if (useSubData) {
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+      } else {
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+      }
+    };
+    uploadOne(posVbo, positions);
+    uploadOne(scaleVbo, scales);
+    uploadOne(quatVbo, quaternions);
+    uploadOne(colorVbo, colors);
+    uploadOne(weightVbo, weights);
+    uploadOne(opacityVbo, opacityKappas);
+    uploadOne(phaseVbo, phases);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    if (!useSubData) {
+      gpuAllocatedCount = count;
+    }
   }
 
   /**
@@ -1348,8 +1441,11 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     ensureNotDisposed();
     const count = splatData?.count ?? Math.floor((splatData?.positions?.length || 0) / 3);
     splatCount = Math.max(0, count);
+    splatVersion += 1;
+    lastSortState = null;
     if (splatCount === 0) {
       hostData = null;
+      gpuAllocatedCount = 0;
       return { count: 0, preserveViewState: true };
     }
     const positions = splatData.positions instanceof Float32Array
@@ -1375,10 +1471,18 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     } else {
       opacityKappas = new Float32Array(splatCount).fill(1.0);
     }
+    let phases;
+    if (splatData.phases instanceof Float32Array) {
+      phases = splatData.phases;
+    } else if (splatData.phases) {
+      phases = new Float32Array(splatData.phases);
+    } else {
+      phases = new Float32Array(splatCount);
+    }
 
-    hostData = { positions, scales, quaternions, colors, weights, opacityKappas };
+    hostData = { positions, scales, quaternions, colors, weights, opacityKappas, phases };
     sortedScratch = null;
-    uploadBuffersToGpu(positions, scales, quaternions, colors, weights, opacityKappas);
+    uploadBuffersToGpu(positions, scales, quaternions, colors, weights, opacityKappas, phases, splatCount);
     return { count: splatCount, preserveViewState: true };
   }
 
@@ -1394,11 +1498,29 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   }
 
   function reorderForBeerLambert(viewMatrix) {
-    if (!hostData || splatCount <= 1) return false;
+    if (!hostData || splatCount <= 1) return { sorted: false, sortCached: false };
+    const m2 = viewMatrix ? Number(viewMatrix[2]) || 0 : 0;
+    const m6 = viewMatrix ? Number(viewMatrix[6]) || 0 : 0;
+    const m10 = viewMatrix ? Number(viewMatrix[10]) || 0 : 1;
+    const m14 = viewMatrix ? Number(viewMatrix[14]) || 0 : 0;
+    if (
+      lastSortState &&
+      lastSortState.version === splatVersion &&
+      Math.abs(lastSortState.m2 - m2) <= 1e-7 &&
+      Math.abs(lastSortState.m6 - m6) <= 1e-7 &&
+      Math.abs(lastSortState.m10 - m10) <= 1e-7 &&
+      Math.abs(lastSortState.m14 - m14) <= 1e-7
+    ) {
+      return { sorted: false, sortCached: true };
+    }
+    if (!sortScratch) {
+      sortScratch = { counts: new Uint32Array(65536) };
+    }
     const { indices } = sortSplatsByDepth(hostData.positions, viewMatrix, {
       mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
       order: "back-to-front",
       count: splatCount,
+      scratch: sortScratch,
     });
     if (!sortedScratch || sortedScratch.count !== splatCount) {
       sortedScratch = {
@@ -1409,6 +1531,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
         colors: new Float32Array(splatCount * 4),
         weights: new Float32Array(splatCount),
         opacityKappas: new Float32Array(splatCount),
+        phases: new Float32Array(splatCount),
       };
     }
     const dst = sortedScratch;
@@ -1437,6 +1560,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
 
       dst.weights[i] = src.weights[s];
       dst.opacityKappas[i] = src.opacityKappas[s];
+      dst.phases[i] = src.phases[s];
     }
     uploadBuffersToGpu(
       dst.positions,
@@ -1445,8 +1569,11 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
       dst.colors,
       dst.weights,
       dst.opacityKappas,
+      dst.phases,
+      splatCount,
     );
-    return true;
+    lastSortState = { version: splatVersion, m2, m6, m10, m14 };
+    return { sorted: true, sortCached: false };
   }
 
   /**
@@ -1489,8 +1616,11 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     }
 
     let sorted = false;
+    let sortCached = false;
     if (isBeerLambert) {
-      sorted = reorderForBeerLambert(frame.viewMatrix);
+      const sortRes = reorderForBeerLambert(frame.viewMatrix);
+      sorted = sortRes.sorted;
+      sortCached = sortRes.sortCached;
     }
 
     gl.useProgram(program);
@@ -1532,7 +1662,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
 
     gl.bindVertexArray(null);
     gl.depthMask(true);
-    return { mode: activeMode, splatCount, sorted };
+    return { mode: activeMode, splatCount, sorted, sortCached };
   }
 
   function setMode(nextMode) {
@@ -1563,6 +1693,9 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     if (program) gl.deleteProgram(program);
     hostData = null;
     sortedScratch = null;
+    sortScratch = null;
+    lastSortState = null;
+    gpuAllocatedCount = 0;
     splatCount = 0;
   }
 

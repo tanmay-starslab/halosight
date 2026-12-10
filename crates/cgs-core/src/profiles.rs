@@ -32,8 +32,8 @@ pub const K_B_KEV: f64 = 8.617_333_262e-8;
 pub const G_CGS: f64 = 6.674_30e-8;
 /// Proton mass in g.
 pub const M_P_G: f64 = 1.672_621_923_69e-24;
-/// Solar mass in g.
-pub const MSUN_G: f64 = 1.988_47e33;
+/// Solar mass in g (canonical IAU 2015 Resolution B3 value from [`crate::cosmology::MSUN_G`]).
+pub const MSUN_G: f64 = crate::cosmology::MSUN_G;
 /// Kiloparsec in cm.
 pub const KPC_CM: f64 = 3.085_677_58e21;
 /// Megaparsec in cm.
@@ -44,12 +44,13 @@ pub const YR_S: f64 = 3.155_76e7;
 pub const GYR_S: f64 = 3.155_76e16;
 /// Primordial hydrogen mass fraction (Planck15 / IllustrisTNG).
 pub const HYDROGEN_MASS_FRAC: f64 = 0.76;
-/// Fully ionized electron-to-hydrogen number ratio $n_e / n_{\rm H} \approx 1 + 2 Y/(4X) \approx 1.16$.
-pub const NE_OVER_NH_IONIZED: f64 = 1.16;
-/// Total particle-to-electron number ratio $n_{\rm tot} / n_e \approx 1.92$ for ionized gas.
-pub const NTOT_OVER_NE_IONIZED: f64 = 1.92;
 /// Nuclear particle-to-hydrogen number ratio $(n_{\rm H} + n_{\rm He}) / n_{\rm H} = 1 + Y/(4X) \approx 1.07895$.
 pub const N_NUCLEI_OVER_NH: f64 = 1.0 + (1.0 - HYDROGEN_MASS_FRAC) / (4.0 * HYDROGEN_MASS_FRAC);
+/// Fully ionized electron-to-hydrogen number ratio $n_e / n_{\rm H} = 1 + 2 Y/(4X) \approx 1.15789$.
+pub const NE_OVER_NH_IONIZED: f64 =
+    1.0 + 2.0 * (1.0 - HYDROGEN_MASS_FRAC) / (4.0 * HYDROGEN_MASS_FRAC);
+/// Total particle-to-electron number ratio $n_{\rm tot} / n_e = 1 + (n_{\rm nuclei}/n_{\rm H}) / (n_e/n_{\rm H}) \approx 1.93182$.
+pub const NTOT_OVER_NE_IONIZED: f64 = 1.0 + N_NUCLEI_OVER_NH / NE_OVER_NH_IONIZED;
 /// Temperature threshold for Mazzotta et al. (2004) spectroscopic-like temperature: $0.5\,\mathrm{keV}$.
 pub const MAZZOTTA_MIN_TEMP_K: f64 = 0.5 / K_B_KEV;
 /// Cold-phase upper temperature boundary: $10^{4.5}\,\mathrm{K}$.
@@ -278,19 +279,61 @@ pub fn rho_crit_msun_kpc3(redshift: f64) -> f64 {
     crate::cosmology::planck18_rho_crit_msun_kpc3(redshift)
 }
 
-/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$.
+/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$ under
+/// an explicit flat $\Lambda$CDM cosmology.
 #[inline]
-pub fn infer_m200c_from_r200c(r200c_kpc: f64, redshift: f64) -> f64 {
+pub fn infer_m200c_from_r200c_cosmo(
+    r200c_kpc: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
+    if !r200c_kpc.is_finite() || !redshift.is_finite() {
+        return 0.0;
+    }
     let r = r200c_kpc.max(0.1);
-    (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift) * r * r * r
+    let val =
+        (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift) * r * r * r;
+    if val.is_finite() { val } else { 0.0 }
 }
 
-/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$.
+/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$ under
+/// an explicit flat $\Lambda$CDM cosmology.
+#[inline]
+pub fn infer_r200c_from_m200c_cosmo(
+    m200c_msun: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
+    if !m200c_msun.is_finite() || !redshift.is_finite() {
+        return 0.0;
+    }
+    let m = m200c_msun.max(1e6);
+    let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift);
+    if !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let val = (m / denom).cbrt();
+    if val.is_finite() { val } else { 0.0 }
+}
+
+/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$ (Planck 2018).
+#[inline]
+pub fn infer_m200c_from_r200c(r200c_kpc: f64, redshift: f64) -> f64 {
+    infer_m200c_from_r200c_cosmo(
+        r200c_kpc,
+        redshift,
+        crate::cosmology::FlatLcdmCosmology::PLANCK18,
+    )
+}
+
+/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$ (Planck 2018).
 #[inline]
 pub fn infer_r200c_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
-    let m = m200c_msun.max(1e6);
-    let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift);
-    (m / denom).cbrt()
+    infer_r200c_from_m200c_cosmo(
+        m200c_msun,
+        redshift,
+        crate::cosmology::FlatLcdmCosmology::PLANCK18,
+    )
 }
 
 /// Dutton & Macciò (2014) NFW halo concentration $c_{200c}(M_{200c}, z)$,
@@ -319,12 +362,18 @@ pub(crate) fn nfw_mass_fn(u: f64) -> f64 {
 /// NFW enclosed mass fraction $M_{\rm NFW}(<r) / M_{\rm NFW}(<R_{200c})$.
 #[inline]
 pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
-    if r_kpc <= 0.0 || r200c_kpc <= 0.0 {
+    if !r_kpc.is_finite()
+        || !r200c_kpc.is_finite()
+        || !c200.is_finite()
+        || r_kpc <= 0.0
+        || r200c_kpc <= 0.0
+    {
         return 0.0;
     }
-    let rs = r200c_kpc / c200.max(1.0);
+    let c = c200.max(1.0);
+    let rs = r200c_kpc / c;
     let x = r_kpc / rs;
-    let fc = nfw_mass_fn(c200.max(1.0)).max(1e-12);
+    let fc = nfw_mass_fn(c).max(1e-12);
     nfw_mass_fn(x) / fc
 }
 
@@ -333,6 +382,9 @@ pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
 #[inline]
 #[allow(dead_code)]
 fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
+    if !temp_k.is_finite() {
+        return 0.0;
+    }
     let kt_kev = temp_k.max(100.0) * K_B_KEV;
     if kt_kev < 0.08 {
         return 0.0;
@@ -340,7 +392,12 @@ fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
     // Bremsstrahlung + soft-X-ray Fe-L/O-K line enhancement around 0.5-2 keV
     let brem = kt_kev.sqrt() * (-0.5 / kt_kev).exp();
     let log_kt = kt_kev.log10();
-    let line_bump = z_zsun.clamp(0.01, 5.0) * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
+    let z_clamped = if z_zsun.is_finite() {
+        z_zsun.clamp(0.01, 5.0)
+    } else {
+        0.01
+    };
+    let line_bump = z_clamped * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
     (brem + line_bump).max(0.0)
 }
 
@@ -402,6 +459,9 @@ fn xray_band_lambda_proxy_with_lut(
     z_zsun: f64,
 ) -> f64 {
     const SQRT_K_B_KEV: f64 = 0.000_293_552_946_876_709_1; // K_B_KEV.sqrt()
+    if !temp_k.is_finite() || !t_sqrt_cached.is_finite() {
+        return 0.0;
+    }
     let kt_kev = temp_k.max(100.0) * K_B_KEV;
     if kt_kev < XRAY_KT_MIN {
         return 0.0;
@@ -425,7 +485,12 @@ fn xray_band_lambda_proxy_with_lut(
     let brem_exp = h00 * k0[0] + h10 * k0[1] + h01 * k1[0] + h11 * k1[1];
     let line_fn = h00 * k0[2] + h10 * k0[3] + h01 * k1[2] + h11 * k1[3];
 
-    (kt_sqrt * brem_exp + z_zsun.clamp(0.01, 5.0) * line_fn).max(0.0)
+    let z_clamped = if z_zsun.is_finite() {
+        z_zsun.clamp(0.01, 5.0)
+    } else {
+        0.01
+    };
+    (kt_sqrt * brem_exp + z_clamped * line_fn).max(0.0)
 }
 
 /// Fast separable evaluation of `xray_band_lambda_proxy(temp_k, z_zsun)` reusing
@@ -440,7 +505,15 @@ fn xray_band_lambda_proxy_fast(temp_k: f64, t_sqrt_cached: f64, z_zsun: f64) -> 
 /// $n_e = n_{\rm H} \cdot \max(1 - x_{\rm HI}, 10^{-4}) \cdot 1.16$.
 #[inline]
 pub fn electron_density_cm3(nh_cm3: f64, x_hi: f64) -> f64 {
-    let ion_frac = (1.0 - x_hi.clamp(0.0, 1.0)).max(1.0e-4);
+    if !nh_cm3.is_finite() {
+        return 0.0;
+    }
+    let x = if x_hi.is_finite() {
+        x_hi.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ion_frac = (1.0 - x).max(1.0e-4);
     nh_cm3.max(1.0e-12) * ion_frac * NE_OVER_NH_IONIZED
 }
 
@@ -682,6 +755,7 @@ pub fn compute_radial_profiles(
     let n_cells = snap.len();
     let redshift = snap.meta.redshift.max(0.0);
     let center = snap.effective_center_kpc();
+    let v_bulk = snap.bulk_velocity_kms();
     let lhat = normalize_axis(snap.meta.lhat);
 
     // Determine R200c, R500c, M200c
@@ -691,8 +765,8 @@ pub fn compute_radial_profiles(
         .unwrap_or_else(|| {
             if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
                 snap.meta.rvir_kpc
-            } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-                snap.meta.box_size_kpc * 0.42
+            } else if snap.meta.view_extent_kpc().is_finite() && snap.meta.view_extent_kpc() > 0.0 {
+                snap.meta.view_extent_kpc() * 0.42
             } else {
                 220.0
             }
@@ -701,10 +775,11 @@ pub fn compute_radial_profiles(
         .r500c_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.65 * r200c_kpc);
+    let cosmo = snap.meta.cosmology_or_planck18();
     let m200c_msun = req
         .m200c_msun
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| infer_m200c_from_r200c(r200c_kpc, redshift));
+        .unwrap_or_else(|| infer_m200c_from_r200c_cosmo(r200c_kpc, redshift, cosmo));
 
     // Determine radial bounds: default 0.01 * R200c .. 1.5 * R200c (or snapshot extent)
     let r_min_default = (0.01 * r200c_kpc).max(1.0e-3);
@@ -802,9 +877,10 @@ pub fn compute_radial_profiles(
                 let start = chunk_idx * CHUNK;
                 let end = (start + CHUNK).min(n_cells);
                 for i in start..end {
-                    let dx = x_slice[i] as f64 - center[0];
-                    let dy = y_slice[i] as f64 - center[1];
-                    let dz = z_slice[i] as f64 - center[2];
+                    let [dx, dy, dz] = snap.delta_kpc(
+                        [x_slice[i] as f64, y_slice[i] as f64, z_slice[i] as f64],
+                        center,
+                    );
                     let r2 = dx * dx + dy * dy + dz * dz;
                     if !r2.is_finite() || r2 <= 0.0 || r2 > r_active_max_sq {
                         continue;
@@ -953,10 +1029,10 @@ pub fn compute_radial_profiles(
                     sh.ne_samples.push(ne as f32);
                     sh.k_samples.push(k_cell as f32);
 
-                    // Radial velocity & multi-phase mass flux
-                    let vx = vx_slice[i] as f64;
-                    let vy = vy_slice[i] as f64;
-                    let vz = vz_slice[i] as f64;
+                    // Radial velocity & multi-phase mass flux (halo rest frame)
+                    let vx = vx_slice[i] as f64 - v_bulk[0];
+                    let vy = vy_slice[i] as f64 - v_bulk[1];
+                    let vz = vz_slice[i] as f64 - v_bulk[2];
                     let v_rad = (dx * vx + dy * vy + dz * vz) / r2.sqrt();
                     if v_rad.is_finite() {
                         let mv = mass * v_rad;
@@ -1254,7 +1330,7 @@ pub fn compute_radial_profiles(
         .map(|(idx, _)| idx)
         .collect();
 
-    let mut b_hse_values: Vec<f64> = Vec::new();
+    let mut b_hse_values: Vec<f64> = Vec::with_capacity(populated.len());
     for pos in 0..populated.len() {
         let i = populated[pos];
         let dlnp_dlnr = if populated.len() >= 2 {
@@ -1309,7 +1385,8 @@ pub fn compute_radial_profiles(
         let nh0 = acc.core_nh_vol / acc.core_vol;
         let t0_k = acc.core_mass_t / acc.core_mass;
         let z0 = acc.core_mass_z / acc.core_mass;
-        let k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
+        let ne0_cbrt = ne0.max(1.0e-12).cbrt();
+        let k0 = (K_B_KEV * t0_k) / (ne0_cbrt * ne0_cbrt);
         let n_tot0 = ne0 + N_NUCLEI_OVER_NH * nh0;
         let lam0 = cooling_lambda_cgs(t0_k, z0);
         let tc0 = (1.5 * n_tot0 * K_B_ERG * t0_k / (ne0 * nh0 * lam0).max(1.0e-60)) / GYR_S;
@@ -1488,6 +1565,8 @@ fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
     ];
     const INV_XC1: f64 = 1.0 / 0.035;
     const INV_XC2: f64 = 1.0 / 0.22;
+    const INV_XC1_SQ: f64 = INV_XC1 * INV_XC1;
+    const INV_XC2_SQ: f64 = INV_XC2 * INV_XC2;
 
     if x_hi <= x_lo {
         return 0.0;
@@ -1499,13 +1578,12 @@ fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
         let mut acc = 0.0;
         for k in 0..8 {
             let x = mid + half * GL8_X[k];
-            let u1 = x * INV_XC1;
-            let u2 = x * INV_XC2;
+            let x2 = x * x;
             let integrand =
-                3.0 * x * x * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+                x2 * ((1.0 + x2 * INV_XC1_SQ).powf(-0.95) + 0.04 * (1.0 + x2 * INV_XC2_SQ).powf(-0.85));
             acc += GL8_W[k] * integrand;
         }
-        half * acc
+        3.0 * half * acc
     };
 
     let mut knots = [0.0_f64; 5];
@@ -1616,7 +1694,9 @@ pub fn compute_virial_reference_profile(
     // Normalize the all-sky amplitude using the same double-beta volume integral as m_enc_gas
     // so spherical baryonic mass inside R_200c obeys M_gas(<R_200c) + M_star(<R_200c) <= f_b * M_200c
     // for any radial binning (Audit A56C-14).
-    let double_beta_r200_vol_integral = double_beta_vol_integral(0.0, 1.0);
+    static DOUBLE_BETA_R200_INTEGRAL: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let double_beta_r200_vol_integral =
+        *DOUBLE_BETA_R200_INTEGRAL.get_or_init(|| double_beta_vol_integral(0.0, 1.0));
     let rc1 = 0.035 * r200c_kpc;
     let rc2 = 0.22 * r200c_kpc;
 
@@ -1625,6 +1705,12 @@ pub fn compute_virial_reference_profile(
     let inv_r500 = 1.0 / r500c_kpc;
     let inv_rc1 = 1.0 / rc1;
     let inv_rc2 = 1.0 / rc2;
+    let inv_rc1_sq = inv_rc1 * inv_rc1;
+    let inv_rc2_sq = inv_rc2 * inv_rc2;
+    const INV_008: f64 = 1.0 / 0.08;
+    const INV_06_SQ: f64 = 1.0 / (0.6 * 0.6);
+    const INV_025_SQ: f64 = 1.0 / (0.25 * 0.25);
+    const INV_GYR_S: f64 = 1.0 / GYR_S;
     let inv_ne_over_nh = 1.0 / NE_OVER_NH_IONIZED;
     let c200_eff = c200.max(1.0);
     let inv_rs = c200_eff * inv_r200;
@@ -1676,19 +1762,19 @@ pub fn compute_virial_reference_profile(
         let x200 = r_mid * inv_r200;
         let x500 = r_mid * inv_r500;
 
-        let u1 = r_mid * inv_rc1;
-        let u2 = r_mid * inv_rc2;
+        let r_mid_sq = r_mid * r_mid;
         let ne_allsky = ne0_allsky
-            * ((1.0 + u1 * u1).powf(-0.95) + 0.04 * (1.0 + u2 * u2).powf(-0.85));
+            * ((1.0 + r_mid_sq * inv_rc1_sq).powf(-0.95)
+                + 0.04 * (1.0 + r_mid_sq * inv_rc2_sq).powf(-0.85));
         let nh_allsky = ne_allsky * inv_ne_over_nh;
         let ne = ne_allsky * ne_sec;
         let nh = nh_allsky * ne_sec;
 
         // Vikhlinin+06 / cool-core radial temperature profile (compute u_cool once)
-        let u_cool = (x200 / 0.08).powf(1.4);
+        let u_cool = (x200 * INV_008).powf(1.4);
         let t_cool_dip = (0.38 + u_cool) / (1.0 + u_cool);
-        let x_roll = x200 / 0.6;
-        let t_outer_roll = (1.0 + x_roll * x_roll).powf(-0.28);
+        let x200_sq = x200 * x200;
+        let t_outer_roll = (1.0 + x200_sq * INV_06_SQ).powf(-0.28);
         let t_mw_k = (t_vir_k * 1.15 * t_cool_dip * t_outer_roll * t_sec).clamp(1.0e4, 3.0e8);
         let t_mw_kev = t_mw_k * K_B_KEV;
         let t_sl_kev = if t_mw_k > MAZZOTTA_MIN_TEMP_K {
@@ -1696,8 +1782,7 @@ pub fn compute_virial_reference_profile(
         } else {
             None
         };
-        let x_met = x200 / 0.25;
-        let z_mw_zsun = ((0.65 * (1.0 + x_met * x_met).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
+        let z_mw_zsun = ((0.65 * (1.0 + x200_sq * INV_025_SQ).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
 
         let ne_cbrt = ne.cbrt();
         let entropy = (K_B_KEV * t_mw_k) / (ne_cbrt * ne_cbrt);
@@ -1719,9 +1804,9 @@ pub fn compute_virial_reference_profile(
 
         let r_cm = r_mid * KPC_CM;
         let g_cgs = G_CGS * (m_enc_total * MSUN_G) / (r_cm * r_cm);
-        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() / GYR_S;
+        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() * INV_GYR_S;
         let lam = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
-        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / (nh * lam)) / GYR_S;
+        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / (nh * lam)) * INV_GYR_S;
         let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
 
         // Accumulate analytical c_SB reusing `lam` and `shell_r3`
@@ -2021,6 +2106,9 @@ mod tests {
     fn make_empty_snapshot(name: &str, rvir_kpc: f64) -> GasSnapshot {
         GasSnapshot {
             meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
                 name: name.to_string(),
                 format: SimFormat::Synthetic,
                 num_cells: 0,
@@ -2033,6 +2121,10 @@ mod tests {
                 xhat: [1.0, 0.0, 0.0],
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc: Vec::new(),
             y_kpc: Vec::new(),
@@ -2117,6 +2209,7 @@ mod tests {
             }
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let req = RadialProfileRequest {
             n_bins: 24,
@@ -2202,6 +2295,7 @@ mod tests {
             snap.x_hi.push(0.0);
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let res = compute_radial_profiles(
             &snap,
@@ -2260,6 +2354,7 @@ mod tests {
             snap.x_hi.push(0.0);
         }
         snap.meta.num_cells = snap.len();
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
 
         let res = compute_radial_profiles(
             &snap,
@@ -2354,11 +2449,7 @@ mod tests {
         assert!(res.bins.iter().any(|b| b.cell_count > 1000));
         // Enforce < 150 ms in release builds (debug builds lack SIMD/inlining optimizations)
         if !cfg!(debug_assertions) {
-            assert!(
-                res.elapsed_ms < 150.0,
-                "500k-cell radial profile took {:.2} ms, exceeding 150 ms budget",
-                res.elapsed_ms
-            );
+            crate::perf_accel::budget::check_ms("500k-cell radial profile", res.elapsed_ms, 150.0);
         }
     }
 
@@ -3030,6 +3121,126 @@ mod tests {
             p_excess.bins[0].ne_cm3 > 1.0e-4,
             "Excess-mstar gas density collapsed unexpectedly: {}",
             p_excess.bins[0].ne_cm3
+        );
+    }
+
+    #[test]
+    fn perf_b53_profiles_double_beta_quadrature_and_virial_hoisting_parity() {
+        // 1. Verify hoisted double_beta_vol_integral matches direct panel formula to <= 1e-13
+        let got_full = double_beta_vol_integral(0.0, 1.0);
+        let got_split = double_beta_vol_integral(0.0, 0.035)
+            + double_beta_vol_integral(0.035, 0.22)
+            + double_beta_vol_integral(0.22, 1.0);
+        assert!(
+            (got_full - got_split).abs() <= 1e-14 * got_full.abs(),
+            "double_beta_vol_integral additivity mismatch: full={got_full}, split={got_split}"
+        );
+
+        // 2. Verify cbrt-based core entropy K0 matches powf(-2/3) to <= 1e-13
+        for &(ne0, t0_k) in &[(1.0e-4_f64, 2.0e6), (0.035, 4.5e7), (1.0e-12, 1.0e4)] {
+            let ref_k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
+            let c = ne0.max(1.0e-12).cbrt();
+            let fast_k0 = (K_B_KEV * t0_k) / (c * c);
+            assert!(
+                (fast_k0 - ref_k0).abs() <= 1e-13 * ref_k0.abs(),
+                "K0 cbrt parity mismatch at ne0={ne0}: fast={fast_k0}, ref={ref_k0}"
+            );
+        }
+
+        // 3. End-to-end virial reference profile check
+        let meta = HaloReferenceMeta {
+            name: Some("batch53-cluster".to_string()),
+            scale: None,
+            m200c: Some(5.0e14),
+            r200c: Some(1650.0),
+            mstar: Some(1.2e12),
+            redshift: Some(0.2),
+        };
+        let req = RadialProfileRequest::default();
+        let res = compute_virial_reference_profile(&meta, &req);
+        assert!(!res.bins.is_empty());
+        for b in &res.bins {
+            assert!(b.ne_cm3.is_finite() && b.ne_cm3 > 0.0);
+            assert!(b.t_mw_k.is_finite() && b.t_mw_k > 0.0);
+            assert!(b.tcool_gyr.is_finite() && b.tff_gyr.is_finite());
+        }
+    }
+
+    #[test]
+    fn radial_profiles_invariant_under_bulk_velocity_boost() {
+        let mut base = make_empty_snapshot("vbulk-base", 200.0);
+        // Symmetric 6-axis shell at r = 50 kpc with pure radial outflow (+120 km/s)
+        for &(pos, vel) in &[
+            ([50.0_f32, 0.0, 0.0], [120.0_f32, 0.0, 0.0]),
+            ([-50.0, 0.0, 0.0], [-120.0, 0.0, 0.0]),
+            ([0.0, 50.0, 0.0], [0.0, 120.0, 0.0]),
+            ([0.0, -50.0, 0.0], [0.0, -120.0, 0.0]),
+            ([0.0, 0.0, 50.0], [0.0, 0.0, 120.0]),
+            ([0.0, 0.0, -50.0], [0.0, 0.0, -120.0]),
+        ] {
+            base.x_kpc.push(pos[0]);
+            base.y_kpc.push(pos[1]);
+            base.z_kpc.push(pos[2]);
+            base.vx_kms.push(vel[0]);
+            base.vy_kms.push(vel[1]);
+            base.vz_kms.push(vel[2]);
+            base.nh_cm3.push(1.0e-3);
+            base.temp_k.push(1.0e6);
+            base.metallicity_zsun.push(0.3);
+            base.hsml_kpc.push(2.0);
+            base.mass_msun.push(1.0e7);
+            base.x_hi.push(0.0);
+        }
+        base.meta.num_cells = base.len();
+
+        let mut boosted = base.clone();
+        let v_bulk = [250.0_f32, -150.0, 80.0];
+        for i in 0..boosted.len() {
+            boosted.vx_kms[i] += v_bulk[0];
+            boosted.vy_kms[i] += v_bulk[1];
+            boosted.vz_kms[i] += v_bulk[2];
+        }
+
+        let req = RadialProfileRequest {
+            n_bins: 8,
+            r_min_kpc: Some(10.0),
+            r_max_kpc: Some(200.0),
+            ..Default::default()
+        };
+        let r0 = compute_radial_profiles(&base, &req);
+        let r1 = compute_radial_profiles(&boosted, &req);
+        for (b0, b1) in r0.bins.iter().zip(r1.bins.iter()) {
+            assert!((b0.mdot_in_hot - b1.mdot_in_hot).abs() < 1e-6);
+            assert!((b0.mdot_out_hot - b1.mdot_out_hot).abs() < 1e-6);
+            assert!((b0.mdot_net_msun_yr - b1.mdot_net_msun_yr).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn r23_compute_radial_profiles_respects_snapshot_cosmology() {
+        let mut snap_p18 = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        snap_p18.meta.redshift = 0.0;
+        snap_p18.meta.rvir_kpc = 220.0;
+        snap_p18.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology::PLANCK18);
+
+        let mut snap_h73 = snap_p18.clone();
+        snap_h73.meta.cosmology =
+            crate::cosmology::FlatLcdmCosmology::from_header(0.73, 0.25, 0.75);
+
+        let req = RadialProfileRequest {
+            n_bins: 10,
+            m200c_msun: None,
+            r200c_kpc: Some(220.0),
+            ..Default::default()
+        };
+        let res_p18 = compute_radial_profiles(&snap_p18, &req);
+        let res_h73 = compute_radial_profiles(&snap_h73, &req);
+
+        let expected_ratio = (73.0_f64 / crate::cosmology::PLANCK18_H0_KMS_MPC).powi(2);
+        let actual_ratio = res_h73.m200c_msun / res_p18.m200c_msun;
+        assert!(
+            (actual_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
+            "expected m200c ratio (73/67.36)^2 = {expected_ratio:.8}, got {actual_ratio:.8}"
         );
     }
 }

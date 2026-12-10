@@ -3,6 +3,7 @@
 export type MapMethodUi = 'proj' | 'slice' | 'maxip' | 'minip';
 export type MapWeightUi = 'mass' | 'volume' | 'none';
 export type MapViewUi = 'face' | 'edge' | 'xy' | 'xz' | 'yz';
+export type MapDepositionUi = 'fast' | 'exact_cubic' | 'exact_wendland';
 
 export interface MapFieldOption {
   value: string;
@@ -18,6 +19,7 @@ export interface MapUiState {
   method: MapMethodUi;
   weight: MapWeightUi;
   view: MapViewUi;
+  deposition: MapDepositionUi;
   widthRvir: number;
   nPix: number;
 }
@@ -29,16 +31,29 @@ export interface MapRenderBody {
   view: MapViewUi;
   width_rvir: number;
   n_pix: number;
+  /** Kernel deposition (`fast` default, `exact_cubic`, or `exact_wendland`). */
+  deposition?: MapDepositionUi;
   /** Selected object's scale; the server picks the matching demo when no snapshot is loaded. */
   scale?: string;
   /** Forces a built-in demo snapshot (`cgm` or `icm`) even if a local HDF5 snapshot is loaded. */
   demo_scale?: string;
+  /** CLOUDY grid for ion fields (`c17-fg11` default or `c23-fg20`). */
+  model?: string;
 }
 
 /** Server-side map cap, as for projections. */
 export const MAX_MAP_PIX = 512;
 
-const ionLabel = (ion: string): string => ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
+const ION_RE = /^([A-Z][a-z]?)([IVX]+)$/;
+const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
+
+/** Ionization source of an ion map: the snapshot's x(H I) for H I when present, else the CLOUDY grid. */
+export function ionSourceTag(map: { field: string; model?: string; hi_source?: string }): string {
+  if (!ION_RE.test(map.field)) return '';
+  if (map.field === 'HI' && map.hi_source === 'snapshot_x_HI') return 'snapshot x(H I)';
+  if (map.model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
+  return map.model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';
+}
 
 export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
   const unique = Array.from(new Set(ions));
@@ -60,6 +75,7 @@ export const DEFAULT_MAP_STATE: MapUiState = {
   method: 'proj',
   weight: 'mass',
   view: 'face',
+  deposition: 'fast',
   widthRvir: 2,
   nPix: 256,
 };
@@ -83,8 +99,14 @@ export function buildMapRequest(
     view: s.view,
     width_rvir: Math.min(20, Math.max(0.05, s.widthRvir)),
     n_pix: Math.min(MAX_MAP_PIX, Math.max(16, Math.round(s.nPix))),
+    ...(s.deposition && s.deposition !== 'fast' ? { deposition: s.deposition } : {}),
     ...(scale ? { scale } : {}),
   };
+}
+
+/** Kernel deposition applies to column, weighted and slice maps (not maxip/minip). */
+export function depositionApplies(body: MapRenderBody): boolean {
+  return body.method !== 'maxip' && body.method !== 'minip';
 }
 
 /** Network failures and non-JSON replies (static hosting) mean there is no map server. */

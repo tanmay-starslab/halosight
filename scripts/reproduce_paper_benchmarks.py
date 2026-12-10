@@ -63,10 +63,11 @@ def find_cargo() -> str:
     found = shutil.which("cargo")
     if found:
         return found
-    candidates = [
-        Path("/scratch/tsingh65/.cargo/bin/cargo"),
-        Path.home() / ".cargo" / "bin" / "cargo",
-    ]
+    candidates: list[Path] = []
+    cargo_home = os.environ.get("CARGO_HOME", "").strip()
+    if cargo_home:
+        candidates.append(Path(cargo_home) / "bin" / "cargo")
+    candidates.append(Path.home() / ".cargo" / "bin" / "cargo")
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -94,6 +95,10 @@ def validate_yaml_lines(text: str, label: str) -> dict[str, Any]:
     return top_keys
 
 
+def _display_path(path: Path) -> str:
+    return str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
+
+
 def validate_citation_cff(path: Path) -> dict[str, Any]:
     """Validate CITATION.cff against CFF 1.2.0 schema essentials."""
     if not path.is_file():
@@ -102,7 +107,7 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
     if "\u00b7" in text or "\u2022" in text:
         raise ValueError(f"{path}: Contains prohibited middle-dot/bullet characters.")
 
-    top_keys = validate_yaml_lines(text, str(path.relative_to(REPO_ROOT)))
+    top_keys = validate_yaml_lines(text, _display_path(path))
     missing = REQUIRED_CFF_KEYS - set(top_keys.keys())
     if missing:
         raise ValueError(f"{path}: Missing required CFF 1.2.0 keys: {sorted(missing)}")
@@ -122,7 +127,7 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
         )
 
     return {
-        "path": str(path.relative_to(REPO_ROOT)),
+        "path": _display_path(path),
         "cff_version": top_keys["cff-version"],
         "version": top_keys["version"],
         "license": top_keys["license"],
@@ -179,7 +184,7 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     if not fm_match:
         raise ValueError(f"{md_path}: Missing valid JOSS YAML frontmatter delimited by `---`.")
     fm_text, body = fm_match.group(1), fm_match.group(2)
-    fm_keys = validate_yaml_lines(fm_text, f"{md_path.relative_to(REPO_ROOT)}[frontmatter]")
+    fm_keys = validate_yaml_lines(fm_text, f"{_display_path(md_path)}[frontmatter]")
 
     missing_fm = REQUIRED_JOSS_FRONTMATTER_KEYS - set(fm_keys.keys())
     if missing_fm:
@@ -210,8 +215,8 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     word_count = len(re.findall(r"\b\w+\b", clean_body))
 
     return {
-        "paper_path": str(md_path.relative_to(REPO_ROOT)),
-        "bib_path": str(bib_path.relative_to(REPO_ROOT)),
+        "paper_path": _display_path(md_path),
+        "bib_path": _display_path(bib_path),
         "cited_count": len(cited_keys),
         "bib_entries_count": len(bib_entries),
         "unresolved_citations": unresolved,
@@ -250,6 +255,34 @@ def run_rust_benchmarks() -> list[dict[str, Any]]:
     return results
 
 
+RECORD_KEYS = {"id", "name", "module", "measured_value", "tolerance", "status", "metric_label", "details"}
+SUMMARY_KEYS = {
+    "schema", "generated_utc", "software_version", "git_sha", "command", "all_passed",
+    "passed_count", "benchmark_count", "citation_cff", "paper_validation", "benchmarks",
+}
+
+
+def validate_summary_schema(summary: dict[str, Any]) -> None:
+    """Check the recorded summary has every key the paper and tests read, with a stamped SHA."""
+    missing = SUMMARY_KEYS - set(summary)
+    if missing:
+        raise ValueError(f"benchmark summary missing keys: {sorted(missing)}")
+    if not re.fullmatch(r"[0-9a-f]{40}", str(summary["git_sha"])):
+        raise ValueError(f"benchmark summary git_sha is not a 40-char SHA: {summary['git_sha']!r}")
+    if len(summary["benchmarks"]) != summary["benchmark_count"]:
+        raise ValueError("benchmark_count does not match the number of records")
+    for rec in summary["benchmarks"]:
+        gap = RECORD_KEYS - set(rec)
+        if gap:
+            raise ValueError(f"benchmark record {rec.get('id')!r} missing keys: {sorted(gap)}")
+
+
+def git_sha() -> str:
+    """HEAD SHA of the checkout the benchmarks ran on."""
+    out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
 def write_summary_reports(
     benchmarks: list[dict[str, Any]],
     cff_info: dict[str, Any],
@@ -267,6 +300,7 @@ def write_summary_reports(
         "schema": "cgs-paper-benchmark-summary-v1",
         "generated_utc": generated_utc,
         "software_version": cff_info["version"],
+        "git_sha": git_sha(),
         "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
         "all_passed": total_count > 0 and passed_count == total_count,
         "passed_count": passed_count,
@@ -281,6 +315,7 @@ def write_summary_reports(
         "# HaloSight Reproducible Verification Benchmark Summary",
         "",
         f"- **Software Version:** `{cff_info['version']}` (MIT License)",
+        f"- **Git SHA:** `{git_sha()}`",
         f"- **Generated (UTC):** `{generated_utc}`",
         "- **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`",
         f"- **Benchmarks Passed:** `{passed_count} / {total_count}` ({pass_pct:.0f}%)",
@@ -321,6 +356,7 @@ def main() -> int:
     if args.verify_only:
         if SUMMARY_JSON_PATH.is_file():
             existing = json.loads(SUMMARY_JSON_PATH.read_text(encoding="utf-8"))
+            validate_summary_schema(existing)
             if not existing.get("all_passed") or existing.get("benchmark_count", 0) < 10:
                 raise ValueError(f"{SUMMARY_JSON_PATH}: Existing benchmark summary is incomplete or failing.")
             print(

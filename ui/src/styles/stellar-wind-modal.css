@@ -4,8 +4,8 @@
 
 .swind-card {
   width: min(1390px, calc(100vw - 24px));
-  height: min(868px, calc(100vh - 24px));
-  max-height: calc(100vh - 24px);
+  height: min(868px, calc(var(--vh, 100vh) - 24px));
+  max-height: calc(var(--vh, 100vh) - 24px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
@@ -237,7 +237,7 @@
 
 .swind-slider-row input[type='range'] {
   width: 100%;
-  height: 14px;
+  height: 24px;
   accent-color: var(--gold);
   cursor: pointer;
 }

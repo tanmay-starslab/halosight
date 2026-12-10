@@ -1,0 +1,18 @@
+/* Shared floating modal card shell — lazy-loaded by CommandPalette, Hdf5Modal, and HelpModal (Wave-108F) */
+
+.modal-backdrop.open .palette-card {
+  animation: modal-glass-in 150ms var(--ease-crisp) both;
+}
+
+.palette-card {
+  width: min(600px, calc(100vw - 32px));
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}

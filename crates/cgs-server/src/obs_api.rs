@@ -9,7 +9,7 @@
 use crate::AppState;
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -71,8 +71,13 @@ pub struct ObsCrossmatchRequest {
     pub sim_y: Vec<f64>,
 }
 
+const OBS_SURVEYS_CACHE_CONTROL: &str = "private, no-cache";
+
 /// `GET /api/obs/surveys` — list all 6 built-in literature surveys plus any session custom surveys.
-pub async fn obs_surveys_handler(State(state): State<AppState>) -> Json<ObsSurveysResponse> {
+pub async fn obs_surveys_handler(
+    State(state): State<AppState>,
+    req_headers: HeaderMap,
+) -> Response {
     let mut surveys = builtin_obs_surveys();
     let builtin_count = surveys.len();
     let custom = state
@@ -82,11 +87,12 @@ pub async fn obs_surveys_handler(State(state): State<AppState>) -> Json<ObsSurve
         .unwrap_or_default();
     let custom_count = custom.len();
     surveys.extend(custom);
-    Json(ObsSurveysResponse {
+    let payload = ObsSurveysResponse {
         surveys,
         builtin_count,
         custom_count,
-    })
+    };
+    crate::json_sha256_etag_response(&req_headers, &payload, OBS_SURVEYS_CACHE_CONTROL)
 }
 
 fn upsert_custom_survey(guard: &mut Vec<ObsSurvey>, mut survey: ObsSurvey) -> ObsSurvey {
@@ -447,5 +453,152 @@ mod tests {
             serde_json::from_slice(&resp_list.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(list_json["custom_count"].as_u64().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn obs_surveys_handler_supports_rfc9110_etag_304_and_invalidation() {
+        use axum::http::header;
+
+        let tmp = crate::test_temp::unique_test_dir("obs-surveys-etag");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = build_router(state);
+
+        // 1. Initial GET -> 200 OK with deterministic strong ETag and non-empty JSON body
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs/surveys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-cache")
+        );
+        assert_eq!(
+            r1.headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /api/obs/surveys must emit ETag")
+            .to_string();
+        assert!(etag1.starts_with('"') && etag1.ends_with('"') && etag1.len() == 34);
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(v1["custom_count"].as_u64(), Some(0));
+
+        // 2. Conditional GET with matching If-None-Match (exact, weak list, *) -> 304 Not Modified
+        for inm in [etag1.clone(), format!("\"other\", W/{etag1}"), "*".to_string()] {
+            let r_304 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/obs/surveys")
+                        .header(header::IF_NONE_MATCH, inm)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                r_304.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some(etag1.as_str())
+            );
+            assert_eq!(
+                r_304
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-cache")
+            );
+            assert_eq!(
+                r_304
+                    .headers()
+                    .get("x-cgs-cache")
+                    .and_then(|v| v.to_str().ok()),
+                Some("HIT")
+            );
+            assert!(r_304
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+
+        // 3. Conditional GET with non-matching If-None-Match -> 200 OK with full JSON body
+        let r_miss = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs/surveys")
+                    .header(header::IF_NONE_MATCH, "\"stale\"")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_miss.status(), StatusCode::OK);
+        assert_eq!(
+            r_miss.into_body().collect().await.unwrap().to_bytes(),
+            b1
+        );
+
+        // 4. Upload a custom survey -> ETag must change so old ETag receives 200 OK
+        let upload_payload = serde_json::json!({
+            "name": "ETag Test Survey",
+            "ion": "OVI",
+            "csv_text": "x,y,y_err,limit\n0.2,14.5,0.1,det\n0.5,14.1,0.1,det\n"
+        });
+        let r_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/obs/upload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(upload_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_up.status(), StatusCode::OK);
+
+        let r_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs/surveys")
+                    .header(header::IF_NONE_MATCH, &etag1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_after.status(), StatusCode::OK);
+        let etag2 = r_after
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("updated GET /api/obs/surveys must emit new ETag")
+            .to_string();
+        assert_ne!(etag1, etag2, "ETag must change after custom survey upload");
+        let b_after = r_after.into_body().collect().await.unwrap().to_bytes();
+        let v_after: serde_json::Value = serde_json::from_slice(&b_after).unwrap();
+        assert_eq!(v_after["custom_count"].as_u64(), Some(1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

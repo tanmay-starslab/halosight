@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal module without type declarations
-import { FRAG, FRAG_STORY, makeMaterial } from '../../../../portals/cgm/js/raymarch.js';
+import { FRAG, FRAG_STORY, makeMaterial } from '../../../../portals/shared/js/raymarch.js';
 // @ts-expect-error -- plain JS portal module without type declarations
 import { histogram, histogram2D } from '../../../../portals/shared/js/tf.js';
 
@@ -329,7 +329,7 @@ test('unified3d/index.html hardens Doppler ribbon clipping, ortho/HiDPI overlays
   // DPR watcher, auto-orbit WebGPU render hook, SVO AbortController
   assert.match(src, /function watchUnifiedDpr\(\)/);
   assert.match(src, /unifiedDprMq\?\.removeEventListener\("change", handleUnifiedDprChange\)/);
-  assert.match(src, /v\.hooks\.onDraw = \(renderMs\) => \{\s*recordTelemetryFrame\(renderMs\);\s*scheduleWebGpuRenderHook\?\.\(\);\s*\};/);
+  assert.match(src, /v\.hooks\.onDraw = \(renderMs\) => \{\s*recordTelemetryFrame\(renderMs\);\s*scheduleWebGpuRenderHook\?\.\(\);\s*scheduleView3dRules\(\);\s*\};/);
   assert.match(src, /svoBricksAbort\?\.abort\(\);/);
   assert.match(src, /signal: abortCtrl\.signal,/);
 });

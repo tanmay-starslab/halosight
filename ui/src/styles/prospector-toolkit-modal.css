@@ -10,8 +10,8 @@
 .prospector-modal-overlay.toolkit-popout-overlay .prospector-modal-card {
   width: 100vw;
   max-width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
+  height: var(--vh, 100vh);
+  max-height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }

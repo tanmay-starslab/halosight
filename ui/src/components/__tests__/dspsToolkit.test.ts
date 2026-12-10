@@ -13,6 +13,8 @@ import { getToolkitGlassIcon, TOOLKIT_GLASS_ICONS } from '../../icons/toolkitGla
 import { normalizeToolkitId } from '../../lib/toolkitIds';
 import { getToolkitById } from '../../lib/toolkitRegistry';
 import { parseDeepLinkParams } from '../../lib/deepLinks';
+import { assertModalShell } from '../../test/modalShell';
+import { DspsToolkitModal } from '../DspsToolkitModal';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -50,14 +52,30 @@ describe('Dual-Engine DSPS / Diffstar Toolkit (UI, Icon, Registry, DeepLinks, CS
     assert.ok(sized.includes('width="32" height="32"'));
   });
 
-  it('enforces UI invariants in DspsToolkitModal.ts (zero dots, zero native title, reduced-motion, WCAG light/dark)', () => {
+  it('renders hints as data-tooltip, with no dot separators, native title attributes, and with light and reduced-motion rules', async () => {
+    await assertModalShell({ name: 'DspsToolkitModal', create: () => new DspsToolkitModal(), tabs: 3, panels: 1, liveRegion: true, tooltips: true, themeRules: true });
+  });
+
+  it('uses copyTextToClipboard with failure reporting, toggles aria-selected on tabs, and exposes lg_eps_ms/n_time/n_wave', () => {
     const src = readSrc('components/DspsToolkitModal.ts');
-    assert.equal(src.includes('\u00b7'), false, 'Middle dot forbidden');
-    assert.equal(src.includes('\u2022'), false, 'Bullet forbidden');
-    assert.equal(/\btitle="/.test(src), false, 'Use data-tooltip instead of native title attribute');
-    assert.ok(src.includes('data-tooltip='), 'Expected data-tooltip attributes');
-    assert.ok(src.includes('prefers-reduced-motion'), 'Expected prefers-reduced-motion media query');
-    assert.ok(src.includes('[data-theme="light"]'), 'Expected Light theme WCAG AA rules');
+    assert.ok(src.includes('copyTextToClipboard'), 'Expected copyTextToClipboard helper');
+    assert.equal(
+      src.includes('navigator.clipboard?.writeText'),
+      false,
+      'Must not call navigator.clipboard?.writeText directly',
+    );
+    assert.ok(
+      src.includes('Clipboard unavailable: unable to copy DSPS/Diffstar BibTeX.'),
+      'Expected explicit error status on clipboard failure',
+    );
+    assert.ok(
+      src.includes("syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]'))"),
+      'Expected syncRovingTablistState update on tab click',
+    );
+    assert.ok(src.includes('data-param="lg_eps_ms"'), 'Expected lg_eps_ms control');
+    assert.ok(src.includes('data-param="n_time"'), 'Expected n_time control');
+    assert.ok(src.includes('data-param="n_wave"'), 'Expected n_wave control');
+    assert.ok(src.includes('Analytical Preview'), 'Expected honest Analytical Preview badge label');
   });
 
   it('exports valid CSV rows with SED fluxes and analytic parameter gradients', () => {

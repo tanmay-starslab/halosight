@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -58,57 +59,33 @@ MAX_HEALTH_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
 
 try:
-    from _cgs_http_common import validate_base_url
+    from _cgs_http_common import (
+        _origin_tuple as _origin_tuple,
+        attach_origin_scoped_auth,
+        is_same_origin as is_same_origin,
+        validate_auth_token,
+        validate_base_url,
+    )
 except ImportError:
     try:
-        from scripts._cgs_http_common import validate_base_url
+        from scripts._cgs_http_common import (
+            _origin_tuple as _origin_tuple,
+            attach_origin_scoped_auth,
+            is_same_origin as is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
     except ImportError:
         _script_dir = str(Path(__file__).resolve().parent)
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
-        from _cgs_http_common import validate_base_url
-
-
-def _origin_tuple(url: str) -> Optional[Tuple[str, str, int]]:
-    """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    except ValueError:
-        return None
-    return (scheme, parsed.hostname.lower(), port)
-
-
-def is_same_origin(request_url: str, base_url: str) -> bool:
-    """Return True iff request_url shares scheme, hostname, and effective port with base_url."""
-    req_origin = _origin_tuple(request_url)
-    base_origin = _origin_tuple(base_url)
-    return req_origin is not None and req_origin == base_origin
-
-
-def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> None:
-    """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
-    if "\r" in auth_token or "\n" in auth_token:
-        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
-    target_origin = _origin_tuple(validate_base_url(base_url))
-    if target_origin is None:
-        raise ValueError(f"Invalid server URL {base_url!r}")
-
-    def _route_handler(route: object) -> None:
-        req = getattr(route, "request")
-        req_url = str(getattr(req, "url", ""))
-        if _origin_tuple(req_url) == target_origin:
-            headers = dict(getattr(req, "headers", {}) or {})
-            if not any(k.lower() == "authorization" for k in headers):
-                headers["Authorization"] = f"Bearer {auth_token}"
-            getattr(route, "continue_")(headers=headers)
-        else:
-            getattr(route, "continue_")()
-
-    getattr(context, "route")("**/*", _route_handler)
+        from _cgs_http_common import (
+            _origin_tuple as _origin_tuple,
+            attach_origin_scoped_auth,
+            is_same_origin as is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
 
 
 @dataclass
@@ -123,9 +100,10 @@ class CheckResult:
 class RuntimeErrorTracker:
     """Tracks console errors, uncaught page errors, and failed local API calls."""
 
-    def __init__(self, base_url: str) -> None:
+    def __init__(self, base_url: str, *, offline: bool = False) -> None:
         parsed = urllib.parse.urlparse(base_url)
         self.origin = f"{parsed.scheme}://{parsed.netloc}"
+        self.offline = offline
         self.console_errors: List[str] = []
         self.page_errors: List[str] = []
         self.failed_local_api: List[str] = []
@@ -145,7 +123,13 @@ class RuntimeErrorTracker:
             msg_type = getattr(msg, "type", "")
             text = getattr(msg, "text", "")
             if msg_type == "error":
-                self.console_errors.append(str(text))
+                text_str = str(text)
+                if self.offline and "net::ERR_FAILED" in text_str:
+                    loc = getattr(msg, "location", None)
+                    loc_url = str(loc.get("url", "")) if isinstance(loc, dict) else ""
+                    if not loc_url.startswith(self.origin):
+                        return
+                self.console_errors.append(text_str)
 
         def on_page_error(exc: object) -> None:
             self.page_errors.append(str(exc))
@@ -153,7 +137,7 @@ class RuntimeErrorTracker:
         def on_request_failed(req: object) -> None:
             url = str(getattr(req, "url", ""))
             failure = getattr(req, "failure", None)
-            if self.is_local_api(url):
+            if url.startswith(self.origin):
                 self.failed_local_api.append(f"REQUEST_FAILED {url} ({failure})")
 
         def on_response(resp: Response) -> None:
@@ -255,6 +239,17 @@ def open_header_menu_item(page: Page, menu_name: str, cmd: str, timeout_ms: int)
     item.click()
 
 
+def open_labs_hub_card(page: Page, lab_id: str, timeout_ms: int) -> None:
+    trigger = page.locator('header.top-header button.menu-trigger[data-cmd="open-labs-hub"]')
+    trigger.wait_for(state="visible", timeout=timeout_ms)
+    trigger.click()
+    hub = page.locator('[data-labs-hub-modal="true"].open')
+    hub.wait_for(state="visible", timeout=timeout_ms)
+    card = hub.locator(f'button.labs-hub-card[data-lab-id="{lab_id}"]')
+    card.wait_for(state="visible", timeout=timeout_ms)
+    card.click()
+
+
 def check_1_boot_health(
     page: Page, tracker: RuntimeErrorTracker, base_url: str, timeout_ms: int
 ) -> str:
@@ -264,6 +259,7 @@ def check_1_boot_health(
     # Wait for initial client boot and API bootstrap to settle.
     page.wait_for_function(
         "() => typeof window.__cgsVolumeDecodeTelemetry === 'function'",
+        polling=100,
         timeout=timeout_ms,
     )
     wait_for_idle_settle(page, 600)
@@ -320,6 +316,7 @@ def check_3_webworker_volume_decoder(
             const t = fn();
             return Boolean(t && t.workerEnabled === true);
         }""",
+        polling=100,
         timeout=timeout_ms,
     )
     telemetry = page.evaluate(
@@ -341,27 +338,27 @@ def check_4_theme_toggle(
     page: Page, tracker: RuntimeErrorTracker, timeout_ms: int
 ) -> str:
     before = tracker.snapshot()
-    toggle_btn = page.locator('header.top-header button[data-action="toggle-theme"]')
-    toggle_btn.wait_for(state="visible", timeout=timeout_ms)
 
     initial_theme = page.evaluate(
         "() => document.documentElement.getAttribute('data-theme') || 'dark'"
     )
 
-    toggle_btn.click()
+    open_header_menu_item(page, "view", "toggle-theme", timeout_ms)
     page.wait_for_function(
         "(prev) => (document.documentElement.getAttribute('data-theme') || 'dark') !== prev",
         arg=initial_theme,
+        polling=100,
         timeout=timeout_ms,
     )
     toggled_theme = page.evaluate(
         "() => document.documentElement.getAttribute('data-theme') || 'dark'"
     )
 
-    toggle_btn.click()
+    open_header_menu_item(page, "view", "toggle-theme", timeout_ms)
     page.wait_for_function(
         "(orig) => (document.documentElement.getAttribute('data-theme') || 'dark') === orig",
         arg=initial_theme,
+        polling=100,
         timeout=timeout_ms,
     )
     restored_theme = page.evaluate(
@@ -420,6 +417,7 @@ def check_5_explorer_research_toggle(
             const style = window.getComputedStyle(hudEl);
             return style.display === 'none' || style.visibility === 'hidden' || hudEl.offsetParent === null;
         }""",
+        polling=100,
         timeout=timeout_ms,
     )
 
@@ -436,7 +434,7 @@ def check_6_scale_ladder_and_exoplanet_launch(
     before = tracker.snapshot()
     chunks_before = len(tracker.loaded_js_chunks)
 
-    open_header_menu_item(page, "window", "open-scale-ladder", timeout_ms)
+    open_labs_hub_card(page, "scale-ladder", timeout_ms)
     ladder = page.locator(".sl-backdrop.open")
     ladder.wait_for(state="visible", timeout=timeout_ms)
 
@@ -471,8 +469,16 @@ def check_6_scale_ladder_and_exoplanet_launch(
     exo_modal = page.locator(".exospec-backdrop.open")
     exo_modal.wait_for(state="visible", timeout=timeout_ms)
     exo_title = (exo_modal.locator(".exospec-title").inner_text() or "").strip()
+    page.wait_for_function(
+        """() => {
+            const st = document.querySelector('.exospec-backdrop.open [data-slot="status"]');
+            return Boolean(st && st.textContent && st.textContent.includes('|'));
+        }""",
+        polling=100,
+        timeout=timeout_ms,
+    )
 
-    # Close ExoplanetSpecModal cleanly.
+    # Close ExoplanetSpecModal cleanly after initial RT fetch finishes.
     page.keyboard.press("Escape")
     exo_modal.wait_for(state="hidden", timeout=timeout_ms)
 
@@ -493,7 +499,7 @@ def check_7_guided_science_workflows(
     before = tracker.snapshot()
     chunks_before = len(tracker.loaded_js_chunks)
 
-    open_header_menu_item(page, "window", "open-workflow-workbench", timeout_ms)
+    open_labs_hub_card(page, "workflow-workbench", timeout_ms)
     modal = page.locator("[data-workflow-workbench].open")
     modal.wait_for(state="visible", timeout=timeout_ms)
 
@@ -624,6 +630,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Run Chromium with a visible browser window for local debugging",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Abort off-host https requests (prevents heavy external WebGL assets from starving software rAF)",
+    )
     return parser.parse_args(argv)
 
 
@@ -631,14 +642,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     base_url = validate_base_url(args.url)
     timeout_ms = max(3000, int(args.timeout_ms))
-    auth_token = os.environ.get("CGS_AUTH_TOKEN") or None
-    if auth_token and ("\r" in auth_token or "\n" in auth_token):
-        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+    auth_token = validate_auth_token(os.environ.get("CGS_AUTH_TOKEN"))
 
     print(f"=== HaloSight Headless Playwright E2E Smoke QA ({base_url}) ===")
 
     results: List[CheckResult] = []
-    tracker = RuntimeErrorTracker(base_url)
+    tracker = RuntimeErrorTracker(base_url, offline=args.offline)
 
     launch_args = build_chromium_launch_args(full_gpu=args.full_gpu)
 
@@ -662,6 +671,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if auth_token:
             attach_origin_scoped_auth(context, base_url, auth_token)
+        if args.offline:
+            context.route(
+                re.compile(r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"),
+                lambda r: r.abort(),
+            )
         if not args.full_gpu:
             context.add_init_script(
                 """(() => {

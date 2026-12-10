@@ -9,15 +9,18 @@ use axum::{
     Json,
 };
 use cgs_core::{
-    absorbers::{spice_extract_ions, Absorber, SpiceConfig},
-    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
-    emissivity::{evaluate_all_emissivities_at_z, CloudyEmissivitiesResponse},
+    absorbers::{spice_extract_ions_with_report, Absorber, SpiceConfig},
+    diagnostics::{
+        flag_compound_ray_anomalies_with_model, flag_sightline_anomalies_with_model,
+        spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
+    },
+    emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
         all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
-        evaluate_all_ion_fractions, ion_fraction_slice_with_model, ionization_model_catalog,
-        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, IonizationModel,
-        IonizationModelInfo, ALL_IONS,
+        evaluate_all_ion_fractions_with_model, ion_fraction_slice_with_model,
+        ionization_model_catalog, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
+        IonId, IonizationModel, IonizationModelInfo, ALL_IONS,
     },
     kinematics::{
         compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
@@ -37,7 +40,7 @@ use cgs_core::{
         RoiBox, RoiHistogramResult,
     },
     snapshot::GasSnapshot,
-    voigt::{snr_per_pixel, synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
+    voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,12 +112,35 @@ pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationMo
     }
 }
 
+/// Parse an optional `hi_model` string (`"snapshot"` default, or `"cloudy"`).
+/// An unknown value is rejected with HTTP 400 rather than silently falling back.
+pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, Box<Response>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(cgs_core::HiModel::Snapshot),
+        Some(s) => cgs_core::HiModel::from_name(s).ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy"
+                        ),
+                    })),
+                )
+                    .into_response(),
+            )
+        }),
+    }
+}
+
 /// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
 /// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
-fn apply_ionization_model_to_raycast(
+pub(crate) fn apply_ionization_model_to_raycast(
     rc: &mut RayCastResult,
+    snapshot: &GasSnapshot,
     redshift: f64,
     model: IonizationModel,
+    hi_model: cgs_core::HiModel,
 ) {
     if model == IonizationModel::Cloudy17Fg11 {
         return;
@@ -129,6 +155,10 @@ fn apply_ionization_model_to_raycast(
             redshift,
             model,
         );
+        if hi_model == cgs_core::HiModel::Snapshot {
+            snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
+        }
+        snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
             *col += sample.ion_densities[i] * dl_cm;
@@ -227,8 +257,12 @@ pub(crate) struct CloudyIonFractionsQuery {
     log_nh: Option<String>,
     #[serde(default)]
     log_t: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<String>,
+    #[serde(default, alias = "redshift")]
     z: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn parse_finite_query_f64(
@@ -265,11 +299,19 @@ fn parse_finite_query_f64(
 }
 
 pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFractionsQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), None) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
     let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_z = match parse_finite_query_f64("log_z", q.log_z.as_deref(), Some(0.0)) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -287,7 +329,7 @@ pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFracti
             .into_response();
     }
 
-    let res = evaluate_all_ion_fractions(log_nh, log_t, z);
+    let res = evaluate_all_ion_fractions_with_model(log_nh, log_t, log_z, z, model);
     (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
 }
 
@@ -303,9 +345,15 @@ pub(crate) struct CloudyEmissivitiesQuery {
     path_kpc: Option<String>,
     #[serde(default, alias = "redshift")]
     z: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), Some(-2.5)) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -345,7 +393,7 @@ pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissiviti
             .into_response();
     }
 
-    let res = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, path_kpc, z);
+    let res = evaluate_all_emissivities_at_z_with_model(log_nh, log_t, log_z, path_kpc, z, model);
     (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
 }
 
@@ -1297,6 +1345,8 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
 pub(crate) struct RayCastQuery {
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    hi_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1307,6 +1357,12 @@ pub struct RayCastApiRequest {
     /// If true, include per-cell sightline profiles in JSON response (default true).
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    /// If false, omit `flux_true` arrays from each ion spectrum (default true).
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    /// If false, omit `flux_lsf` arrays from each ion spectrum (default true).
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     /// Optional catalog object identifier for deterministic per-object synthesis.
     #[serde(default)]
     pub object_id: Option<String>,
@@ -1319,6 +1375,9 @@ pub struct RayCastApiRequest {
     /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional H I neutral-fraction mode (`snapshot` default, or `cloudy`).
+    #[serde(default)]
+    pub hi_model: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window.
     #[serde(default)]
     pub attribution: Option<AttributionRequest>,
@@ -1331,7 +1390,7 @@ pub struct RayCastApiRequest {
 }
 
 /// Validated SPICE extraction for the `include_absorbers` flag; sending `spice` also opts in.
-fn absorbers_for(
+pub(crate) fn absorbers_for(
     include: bool,
     spice: Option<SpiceConfig>,
 ) -> Result<Option<SpiceConfig>, Box<Response>> {
@@ -1349,6 +1408,26 @@ fn default_true() -> bool {
     true
 }
 
+/// Clear `flux_true` / `flux_lsf` after kinematics and diagnostics have been computed
+/// when the caller opted out of arrays it does not draw.
+pub(crate) fn trim_unrequested_flux_arrays(
+    spectra: &mut [IonSpectrumWithKinematics],
+    include_flux_true: bool,
+    include_flux_lsf: bool,
+) {
+    if include_flux_true && include_flux_lsf {
+        return;
+    }
+    for item in spectra {
+        if !include_flux_true {
+            item.spectrum.flux_true.clear();
+        }
+        if !include_flux_lsf {
+            item.spectrum.flux_lsf.clear();
+        }
+    }
+}
+
 /// Per-ion synthesized spectrum enriched with exact observational kinematics
 /// (`W_r`, `sigma(W_r)`, `dv90`, `v05`, `v95`, `v_centroid`, `log_n_aod`, `saturated`).
 #[derive(Debug, Clone, Serialize)]
@@ -1358,10 +1437,11 @@ pub struct IonSpectrumWithKinematics {
     pub kinematics: SpectrumKinematics,
 }
 
-/// `snr` is S/N per resolution element (FWHM = c / `resolving_power`), as in [`SynthesisConfig`].
+/// Photon-noise errors use the per-pixel S/N the synthesis drew its noise at
+/// ([`SynthesisConfig::snr_pixel_for`]); a noiseless spectrum (`snr` off) reports zero
+/// statistical error rather than an error for an S/N that was never applied.
 pub(crate) fn attach_kinematics(
     spectra: Vec<IonSpectrum>,
-    snr: f64,
     synthesis: &SynthesisConfig,
 ) -> Vec<IonSpectrumWithKinematics> {
     spectra
@@ -1375,7 +1455,7 @@ pub(crate) fn attach_kinematics(
                 &spectrum.flux_lsf,
                 spec.lambda_a,
                 spec.f_osc,
-                snr_per_pixel(snr, dv, synthesis.resel_resolving_power(spec.lambda_a)),
+                synthesis.snr_pixel_for(spec.lambda_a, dv).unwrap_or(0.0),
             );
             IonSpectrumWithKinematics {
                 spectrum,
@@ -1385,10 +1465,33 @@ pub(crate) fn attach_kinematics(
         .collect()
 }
 
+/// `data_provenance` value for spectra cast on real simulation cells (loaded snapshot or Hosted Option B bundle).
+pub(crate) const DATA_PROVENANCE_SIMULATION_CELLS: &str = "simulation_cells";
+/// `data_provenance` value for spectra cast on the procedural object model / demo snapshot (not simulation data).
+pub(crate) const DATA_PROVENANCE_PROCEDURAL: &str = "procedural_stand_in";
+
+/// What the spectra were actually cast on, from the snapshot that was used (not from the request shape).
+pub(crate) fn data_provenance(synthetic: bool) -> &'static str {
+    if synthetic {
+        DATA_PROVENANCE_PROCEDURAL
+    } else {
+        DATA_PROVENANCE_SIMULATION_CELLS
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
+    pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
+    /// `simulation_cells` or `procedural_stand_in`: what the spectra were cast on.
+    pub data_provenance: &'static str,
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -1441,7 +1544,7 @@ pub(crate) async fn resolve_snapshot_for_request(
     }
 }
 
-fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
+pub(crate) fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
     if !ray.origin_kpc.iter().all(|v| v.is_finite()) {
         return Err("ray.origin_kpc must contain finite coordinates".to_string());
     }
@@ -1481,7 +1584,7 @@ fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
+pub(crate) fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
     if synth.num_pixels == 0 {
         return Err("synthesis.num_pixels must be >= 1".to_string());
     }
@@ -1514,10 +1617,16 @@ fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), String> {
             ));
         }
     }
+    if !synth.redshift.is_finite() || synth.redshift < 0.0 {
+        return Err(format!(
+            "synthesis.redshift must be a finite non-negative number, got {}",
+            synth.redshift
+        ));
+    }
     Ok(())
 }
 
-fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String> {
+pub(crate) fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String> {
     if !attr.v_lo_kms.is_finite() || !attr.v_hi_kms.is_finite() {
         return Err("attribution.v_lo_kms and attribution.v_hi_kms must be finite".to_string());
     }
@@ -1533,6 +1642,7 @@ fn validate_attribution_request(attr: &AttributionRequest) -> Result<(), String>
 pub(crate) async fn ray_cast_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<RayCastApiRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -1549,6 +1659,11 @@ pub(crate) async fn ray_cast_handler(
     if let Err(msg) = validate_synthesis_config(&req.synthesis) {
         return bad(msg);
     }
+    if let Some(ref attr) = req.attribution {
+        if let Err(msg) = validate_attribution_request(attr) {
+            return bad(msg);
+        }
+    }
 
     // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
@@ -1556,11 +1671,15 @@ pub(crate) async fn ray_cast_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(q.hi_model.as_deref().or(req.hi_model.as_deref())) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice) {
         Ok(s) => s,
         Err(resp) => return *resp,
     };
-    let (loaded, _source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -1591,12 +1710,14 @@ pub(crate) async fn ray_cast_handler(
             return None;
         }
         let t_total = std::time::Instant::now();
-        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let mut rc: RayCastResult = loaded
+            .index
+            .cast_ray_with_hi_model(&loaded.snapshot, &req.ray, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
         #[cfg(test)]
         if let Some(ref gate) = test_gate {
             gate.entered_before_synthesis.notify_one();
@@ -1614,18 +1735,22 @@ pub(crate) async fn ray_cast_handler(
             gate.synthesis_reached.store(true, Ordering::Release);
         }
         let t_voigt = std::time::Instant::now();
-        let snr = req.synthesis.sanitized().snr.unwrap_or(30.0);
-        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, snr, &req.synthesis);
+        let mut synthesis = req.synthesis.clone();
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
+        }
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             req.ray.redshift,
+            model,
         );
         let attribution = req.attribution.as_ref().map(|a| {
             cgs_core::tau_attribution::attribute_tau(
@@ -1643,10 +1768,29 @@ pub(crate) async fn ray_cast_handler(
         counters.set_last_voigt_ms(voigt_ms);
         counters.add_raycasts(1);
 
-        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let mut spectra = spectra;
+        trim_unrequested_flux_arrays(&mut spectra, req.include_flux_true, req.include_flux_lsf);
+        let mut anomalies = diag.anomalies;
+        let absorbers = spice.map(|cfg| {
+            let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
+            if let Some(flag) =
+                spice_non_finite_anomaly(report.non_finite_cells_skipped, cfg.non_finite_cells)
+            {
+                anomalies.push(flag);
+            }
+            report.absorbers
+        });
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(RayCastApiResponse {
+            source,
+            snapshot_source,
+            synthetic,
+            data_provenance: data_provenance(synthetic),
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
+            abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -1662,7 +1806,7 @@ pub(crate) async fn ray_cast_handler(
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
-            anomalies: diag.anomalies,
+            anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
             noise_seed: req.synthesis.noise_seed.to_string(),
@@ -1671,7 +1815,7 @@ pub(crate) async fn ray_cast_handler(
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -1696,10 +1840,16 @@ pub struct CompoundRayCastApiRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub include_spectra: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub synthesis: SynthesisConfig,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
     #[serde(default)]
     pub object_id: Option<String>,
     #[serde(default)]
@@ -1713,8 +1863,15 @@ pub struct CompoundRayCastApiRequest {
 /// JSON response payload for `POST /api/raycast/compound`.
 #[derive(Debug, Serialize)]
 pub struct CompoundRayCastApiResponse {
+    pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub z_start: f64,
     pub z_end: f64,
     pub delta_z: f64,
@@ -1723,8 +1880,15 @@ pub struct CompoundRayCastApiResponse {
     pub covered_length_kpc: f64,
     pub box_size_kpc: f64,
     pub box_origin_kpc: [f64; 3],
+    /// False for crops, cutouts and object halos: the ray is one chord through the data, never tiled.
+    pub periodic: bool,
     pub n_wraps: usize,
     pub hubble_flow: bool,
+    /// True when the ray stopped short of the request (lookback horizon or segment cap).
+    pub truncated: bool,
+    /// Notes on truncation, a refused periodic flag, or `z_start` differing from the snapshot redshift.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub segments: Vec<cgs_core::CompoundRaySegment>,
     pub num_cells_intersected: usize,
     pub total_nh_cm2: f64,
@@ -1737,11 +1901,18 @@ pub struct CompoundRayCastApiResponse {
     pub sample_redshifts: Vec<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spectra: Option<Vec<IonSpectrumWithKinematics>>,
+    /// Same capsule as `/api/ray/cast`, with CLOUDY LUT clamping judged at each sample's `z(s)`.
+    pub provenance: ProvenanceCapsule,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
+    /// Cosmology used for `z(s)`, `delta_x` and the Hubble flow.
+    pub cosmology: cgs_core::cosmology::FlatLcdmCosmology,
     pub elapsed_ms: f64,
 }
 
 pub(crate) async fn compound_ray_cast_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<RayCastQuery>,
     Json(mut req): Json<CompoundRayCastApiRequest>,
 ) -> Response {
@@ -1786,8 +1957,12 @@ pub(crate) async fn compound_ray_cast_handler(
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(q.hi_model.as_deref().or(req.hi_model.as_deref())) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
 
-    let (loaded, _source) = match resolve_snapshot_for_request(
+    let (loaded, source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
         req.scale,
@@ -1806,14 +1981,33 @@ pub(crate) async fn compound_ray_cast_handler(
         return bad("Snapshot has invalid periodic box_size_kpc".to_string());
     }
     let z0 = req.z_start.unwrap_or(loaded.snapshot.meta.redshift).max(0.0);
-    let effective_length_kpc =
-        cgs_core::raycast::effective_compound_ray_length_kpc(z0, req.total_length_kpc);
+    let cosmo = loaded.snapshot.meta.cosmology_or_planck18();
+    let z_snap = loaded.snapshot.meta.redshift;
+    let effective_length_kpc = cgs_core::raycast::effective_compound_ray_length_kpc(
+        cosmo,
+        z0,
+        z_snap,
+        req.total_length_kpc,
+    );
     let effective_wraps = effective_length_kpc / periodic_box_kpc;
-    if effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
+    let periodic =
+        cgs_core::raycast::verified_periodic_box(&loaded.snapshot, &loaded.index).is_some();
+    if periodic && effective_wraps > cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS as f64 {
         return bad(format!(
             "effective_length_kpc / box_size_kpc ({effective_wraps:.1}) exceeds maximum allowed {} wraps",
             cgs_core::raycast::MAX_COMPOUND_RAY_BOX_WRAPS
         ));
+    }
+    // Keep z(s) inside the same [0, 20] range the request accepts for z_start; beyond it the ray
+    // runs toward the horizon (z ~ 10^3), far outside every ionization table.
+    if periodic {
+        let z_end =
+            cgs_core::raycast::compound_ray_z_end(cosmo, z0, z_snap, effective_length_kpc);
+        if z_end.is_nan() || z_end > 20.0 {
+            return bad(format!(
+                "the ray would reach z = {z_end:.2}, past z = 20; shorten total_length_kpc or lower z_start"
+            ));
+        }
     }
 
     let counters = state.counters.clone();
@@ -1837,7 +2031,7 @@ pub(crate) async fn compound_ray_cast_handler(
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if model != IonizationModel::Cloudy17Fg11 {
+        if model != IonizationModel::Cloudy17Fg11 || hi_model == cgs_core::HiModel::Cloudy {
             // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
             let mut cols = [0.0_f64; 16];
             for (sample, &z_cell) in compound
@@ -1849,13 +2043,17 @@ pub(crate) async fn compound_ray_cast_handler(
                 if cancelled.load(Ordering::Acquire) {
                     return None;
                 }
-                let dens = cgs_core::all_16_ion_densities_with_model(
+                let mut dens = cgs_core::all_16_ion_densities_with_model(
                     sample.nh_cm3,
                     sample.temp_k,
                     sample.z_zsun,
                     z_cell,
                     model,
                 );
+                if hi_model == cgs_core::HiModel::Snapshot {
+                    loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
+                }
+                loaded.snapshot.apply_tracked_abundances(sample.cell_index, &mut dens);
                 sample.ion_densities = dens;
                 let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
                 for i in 0..16 {
@@ -1869,12 +2067,25 @@ pub(crate) async fn compound_ray_cast_handler(
         }
 
         let spectra = if req.include_spectra {
-            let sanitized = req.synthesis.sanitized();
-            let snr = sanitized.snr.unwrap_or(30.0);
             let raw = synthesize_all_16_ions(&compound.ray.samples, &req.synthesis);
-            Some(attach_kinematics(raw, snr, &sanitized))
+            Some(attach_kinematics(raw, &req.synthesis))
         } else {
             None
+        };
+        let diag = {
+            let spec_refs: Vec<&IonSpectrum> =
+                spectra.iter().flatten().map(|s| &s.spectrum).collect();
+            let kin_refs: Vec<&SpectrumKinematics> =
+                spectra.iter().flatten().map(|s| &s.kinematics).collect();
+            flag_compound_ray_anomalies_with_model(
+                &loaded.snapshot,
+                &compound.ray.samples,
+                &compound.sample_redshifts,
+                &spec_refs,
+                Some(&kin_refs),
+                compound.z_start,
+                model,
+            )
         };
 
         let elapsed_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1892,9 +2103,20 @@ pub(crate) async fn compound_ray_cast_handler(
             sample_redshifts.truncate(MAX_COMPOUND_SERIALIZED_SAMPLES);
         }
 
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
+        let mut spectra = spectra;
+        if let Some(ref mut list) = spectra {
+            trim_unrequested_flux_arrays(list, req.include_flux_true, req.include_flux_lsf);
+        }
         Some(CompoundRayCastApiResponse {
+            source,
+            snapshot_source,
+            synthetic,
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
+            abundance_source: loaded.snapshot.abundance_source(),
             z_start: compound.z_start,
             z_end: compound.z_end,
             delta_z: compound.delta_z,
@@ -1903,8 +2125,11 @@ pub(crate) async fn compound_ray_cast_handler(
             covered_length_kpc: compound.covered_length_kpc,
             box_size_kpc: compound.box_size_kpc,
             box_origin_kpc: compound.box_origin_kpc,
+            periodic: compound.periodic,
             n_wraps: compound.n_wraps,
             hubble_flow: compound.hubble_flow,
+            truncated: compound.truncated,
+            warnings: compound.warnings,
             segments: compound.segments,
             num_cells_intersected,
             total_nh_cm2: compound.ray.total_nh_cm2,
@@ -1914,13 +2139,16 @@ pub(crate) async fn compound_ray_cast_handler(
             samples,
             sample_redshifts,
             spectra,
+            provenance: diag.provenance,
+            anomalies: diag.anomalies,
+            cosmology: compound.cosmology,
             elapsed_ms,
         })
     })
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         Ok(None) => StatusCode::REQUEST_TIMEOUT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2009,6 +2237,27 @@ pub(crate) async fn resolve_snapshot_or_default(
     .await
 }
 
+/// ROI payload plus where its cells came from. `resolve_snapshot_or_default` never fails (it
+/// synthesizes a snapshot for catalog ids and empty servers), so clients gate on `synthetic`.
+#[derive(Debug, Serialize)]
+pub(crate) struct WithSnapshotProvenance<T: Serialize> {
+    #[serde(flatten)]
+    pub inner: T,
+    pub snapshot_source: String,
+    pub synthetic: bool,
+}
+
+pub(crate) fn with_snapshot_provenance<T: Serialize>(
+    inner: T,
+    loaded: &LoadedSnapshot,
+) -> WithSnapshotProvenance<T> {
+    WithSnapshotProvenance {
+        inner,
+        snapshot_source: loaded.source.clone(),
+        synthetic: loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic,
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RoiHistogramApiRequest {
     #[serde(default)]
@@ -2042,8 +2291,21 @@ pub(crate) async fn roi_histogram_handler(
         Err(resp) => return *resp,
     };
 
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let n_bins = req.n_bins.clamp(4, 128);
-    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let center = loaded.snapshot.effective_center_kpc();
+    let half_default = (loaded.snapshot.effective_half_span_kpc(center) * 0.5).max(1.0);
     let roi = req
         .roi
         .unwrap_or(RoiBox {
@@ -2056,8 +2318,10 @@ pub(crate) async fn roi_histogram_handler(
         })
         .normalized();
 
-    let res = tokio::task::spawn_blocking(move || -> RoiHistogramResult {
-        extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins)
+    let res = tokio::task::spawn_blocking(move || {
+        let hist: RoiHistogramResult =
+            extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins);
+        with_snapshot_provenance(hist, &loaded)
     })
     .await;
 
@@ -2095,6 +2359,7 @@ pub struct RayBundleApiRequest {
 
 pub(crate) async fn ray_bundle_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RayBundleApiRequest>,
 ) -> Response {
     let Some(ion_id) = parse_ion_id(&req.ion) else {
@@ -2120,13 +2385,26 @@ pub(crate) async fn ray_bundle_handler(
         Err(resp) => return *resp,
     };
 
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let grid_n = req.grid_n.clamp(1, 12);
     let log_n_thresh = if req.log_n_thresh.is_finite() {
         req.log_n_thresh
     } else {
         default_bundle_log_n_thresh()
     };
-    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let center = loaded.snapshot.effective_center_kpc();
+    let half_default = (loaded.snapshot.effective_half_span_kpc(center) * 0.5).max(1.0);
     let roi = req
         .roi
         .unwrap_or(RoiBox {
@@ -2142,8 +2420,8 @@ pub(crate) async fn ray_bundle_handler(
     cfg.num_pixels = cfg.num_pixels.min(MAX_NUM_PIXELS);
     let counters = state.counters.clone();
 
-    let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
-        let bundle = cast_ion_bundle_from_snapshot(
+    let res = tokio::task::spawn_blocking(move || {
+        let bundle: RayBundleResult = cast_ion_bundle_from_snapshot(
             &loaded.snapshot,
             &loaded.index,
             &roi,
@@ -2153,12 +2431,12 @@ pub(crate) async fn ray_bundle_handler(
             &cfg,
         );
         counters.add_raycasts((grid_n * grid_n) as u64);
-        bundle
+        with_snapshot_provenance(bundle, &loaded)
     })
     .await;
 
     match res {
-        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(payload) => crate::binary_payload::respond(&headers, payload),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
@@ -2197,16 +2475,24 @@ pub struct SpectrumQueryRequest {
     pub resolving_power: Option<f64>,
     #[serde(default)]
     pub lsf: Option<cgs_core::cos_lsf::CosLsf>,
+    #[serde(default, alias = "redshift")]
+    pub z_obs: Option<f64>,
     #[serde(default)]
     pub snr: Option<f64>,
     #[serde(default)]
     pub run_voigt_fit: Option<bool>,
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2233,10 +2519,16 @@ pub struct SpectrumPostRequest {
     pub synthesis: Option<SynthesisConfig>,
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub hi_model: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window. Forces local
     /// synthesis: `remote_hf` is ignored when this is set.
     #[serde(default)]
@@ -2251,7 +2543,7 @@ pub struct SpectrumPostRequest {
 pub(crate) const MAX_NUM_PIXELS: usize = 4096;
 
 /// Which ion and velocity window to trace back to ray cells.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AttributionRequest {
     pub ion: cgs_core::IonId,
     pub v_lo_kms: f64,
@@ -2265,8 +2557,18 @@ pub struct SpectrumApiResponse {
     pub suite: String,
     pub box_size_kpc: f64,
     pub source: String,
+    pub snapshot_source: String,
+    pub synthetic: bool,
+    /// `simulation_cells` or `procedural_stand_in`: what the spectra were cast on.
+    pub data_provenance: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_hf_fallback: Option<bool>,
     pub model: &'static str,
     pub model_label: &'static str,
+    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    pub hi_source: &'static str,
+    /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
+    pub abundance_source: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2306,8 +2608,19 @@ fn default_ray_samples() -> usize {
     256
 }
 
-fn build_ray_from_angles(
+/// Default sightline length [kpc]: the per-scale preset (`2 R_vir` for CGM/ICM, one box crossing
+/// for ISM/IGM, clamped to the box) when the scale is known and gives a positive length, otherwise
+/// the historical `1.1 x box`.
+pub(crate) fn default_ray_length_kpc(scale: &str, rvir_kpc: f64, box_size_kpc: f64) -> f64 {
+    cgs_core::ScaleLinePreset::from_name(scale)
+        .map(|p| p.sightline_length_kpc(rvir_kpc, box_size_kpc))
+        .filter(|l| *l > 0.0)
+        .unwrap_or_else(|| box_size_kpc.max(2e-3) * 1.1)
+}
+
+pub(crate) fn build_ray_from_angles(
     box_size_kpc: f64,
+    length_kpc: f64,
     impact_b_frac: f64,
     azimuth_deg: f64,
     inclination_deg: f64,
@@ -2334,7 +2647,7 @@ fn build_ray_from_angles(
 
     let half_box = (box_size_kpc * 0.5).max(1e-3);
     let b_kpc = impact_b_frac.clamp(0.0, 1.5) * half_box * 0.85;
-    let half_len = half_box * 1.1;
+    let half_len = 0.5 * length_kpc;
 
     RaySpec {
         origin_kpc: [
@@ -2351,7 +2664,11 @@ fn build_ray_from_angles(
     }
 }
 
-async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+async fn execute_spectrum_request(
+    state: AppState,
+    headers: HeaderMap,
+    req: SpectrumPostRequest,
+) -> Response {
     let bad = |msg: String| {
         (
             StatusCode::BAD_REQUEST,
@@ -2402,6 +2719,10 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         Ok(m) => m,
         Err(resp) => return *resp,
     };
+    let hi_model = match resolve_hi_model(req.hi_model.as_deref()) {
+        Ok(h) => h,
+        Err(resp) => return *resp,
+    };
     let spice = match absorbers_for(req.include_absorbers, req.spice) {
         Ok(s) => s,
         Err(resp) => return *resp,
@@ -2424,6 +2745,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
 
     // Optional remote HF spectrum fetch if explicitly requested. The precomputed JSON has no
     // attribution, so an attribution request always synthesizes locally.
+    let mut remote_hf_fallback = false;
     if req.remote_hf.unwrap_or(false) && req.attribution.is_none() {
         let rel = format!("spectra/{oid}.json");
         if let Some(bytes) = try_fetch_remote_hf_bytes(
@@ -2434,10 +2756,18 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         )
         .await
         {
-            if let Ok(json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                return (StatusCode::OK, Json(json_val)).into_response();
+            if let Ok(mut json_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                // Precomputed hosted spectra file: no cells were cast here, so say so explicitly.
+                if let Some(obj) = json_val.as_object_mut() {
+                    obj.insert(
+                        "data_provenance".to_string(),
+                        serde_json::Value::String("hosted_precomputed_spectra".to_string()),
+                    );
+                }
+                return crate::binary_payload::respond(&headers, json_val);
             }
         }
+        remote_hf_fallback = true;
     }
 
     let (loaded, source) = match resolve_snapshot_for_request(
@@ -2457,6 +2787,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let ray = req.ray.unwrap_or_else(|| {
         build_ray_from_angles(
             box_size_kpc,
+            default_ray_length_kpc(&scale_label, loaded.snapshot.meta.rvir_kpc, box_size_kpc),
             req.impact_b,
             req.azimuth_deg,
             req.inclination_deg,
@@ -2469,6 +2800,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     synthesis.noise_seed = GasSnapshot::hash_object_seed(&oid, &scale_label, &suite_label);
 
     let include_samples = req.include_samples;
+    let include_flux_true = req.include_flux_true;
+    let include_flux_lsf = req.include_flux_lsf;
     let attribution_req = req.attribution.clone();
     let counters = state.counters.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2478,32 +2811,33 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             return None;
         }
         let t_total = std::time::Instant::now();
-        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let mut rc: RayCastResult = loaded
+            .index
+            .cast_ray_with_hi_model(&loaded.snapshot, &ray, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
-        apply_ionization_model_to_raycast(&mut rc, z_red, model);
+        apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let t_voigt = std::time::Instant::now();
-        let sanitized = synthesis.sanitized();
-        let snr = sanitized.snr.unwrap_or(30.0);
-        let spectra = attach_kinematics(
-            synthesize_all_16_ions(&rc.samples, &synthesis),
-            snr,
-            &sanitized,
-        );
+        let mut synthesis = synthesis;
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
+        }
+        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             ray.redshift,
+            model,
         );
         let attribution = attribution_req.map(|a| {
             cgs_core::tau_attribution::attribute_tau(
@@ -2521,7 +2855,20 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         counters.set_last_voigt_ms(voigt_ms);
         counters.add_raycasts(1);
 
-        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let mut spectra = spectra;
+        trim_unrequested_flux_arrays(&mut spectra, include_flux_true, include_flux_lsf);
+        let mut anomalies = diag.anomalies;
+        let absorbers = spice.map(|cfg| {
+            let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
+            if let Some(flag) =
+                spice_non_finite_anomaly(report.non_finite_cells_skipped, cfg.non_finite_cells)
+            {
+                anomalies.push(flag);
+            }
+            report.absorbers
+        });
+        let snapshot_source = loaded.source.clone();
+        let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(SpectrumApiResponse {
             absorbers,
             object_id: oid,
@@ -2529,8 +2876,14 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             suite: suite_label,
             box_size_kpc,
             source,
+            snapshot_source,
+            synthetic,
+            data_provenance: data_provenance(synthetic),
+            remote_hf_fallback: remote_hf_fallback.then_some(true),
             model: model.id(),
             model_label: model.label(),
+            hi_source: loaded.snapshot.hi_source_for(hi_model),
+            abundance_source: loaded.snapshot.abundance_source(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2545,7 +2898,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
-            anomalies: diag.anomalies,
+            anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
             noise_seed: synthesis.noise_seed.to_string(),
@@ -2554,7 +2907,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         // Only reachable after the client went away; nobody reads this response.
         Ok(None) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -2567,6 +2920,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
 
 pub(crate) async fn spectrum_get_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<SpectrumQueryRequest>,
 ) -> Response {
     let bad = |msg: String| {
@@ -2619,6 +2973,9 @@ pub(crate) async fn spectrum_get_handler(
         synth.resolving_power = Some(r);
     }
     synth.lsf = q.lsf;
+    if let Some(z) = q.z_obs {
+        synth.redshift = z;
+    }
     if let Some(snr) = q.snr {
         synth.snr = Some(snr);
     }
@@ -2641,24 +2998,31 @@ pub(crate) async fn spectrum_get_handler(
         num_samples: q.num_samples,
         synthesis: Some(synth),
         include_samples: q.include_samples,
+        include_flux_true: q.include_flux_true,
+        include_flux_lsf: q.include_flux_lsf,
         remote_hf: q.remote_hf,
         model: q.model,
+        hi_model: q.hi_model,
         attribution: None,
         include_absorbers: false,
         spice: None,
     };
-    execute_spectrum_request(state, req).await
+    execute_spectrum_request(state, headers, req).await
 }
 
 pub(crate) async fn spectrum_post_handler(
     State(state): State<AppState>,
     Query(q): Query<RayCastQuery>,
+    headers: HeaderMap,
     Json(mut req): Json<SpectrumPostRequest>,
 ) -> Response {
     if q.model.is_some() {
         req.model = q.model;
     }
-    execute_spectrum_request(state, req).await
+    if q.hi_model.is_some() {
+        req.hi_model = q.hi_model;
+    }
+    execute_spectrum_request(state, headers, req).await
 }
 
 #[cfg(test)]
@@ -2736,6 +3100,184 @@ mod wave72e_contract_tests {
                 StatusCode::BAD_REQUEST,
                 "expected 400 BAD_REQUEST for POST /api/spectrum body={body}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod default_ray_length_tests {
+    use super::{build_ray_from_angles, default_ray_length_kpc};
+
+    #[test]
+    fn default_ray_length_follows_scale_preset() {
+        // CGM / ICM: 2 R_vir, clamped to the box.
+        assert_eq!(default_ray_length_kpc("CGM", 250.0, 1000.0), 500.0);
+        assert_eq!(default_ray_length_kpc("ICM", 1877.1, 8000.0), 3754.2);
+        assert_eq!(default_ray_length_kpc("cgm", 800.0, 1000.0), 1000.0);
+        // ISM / IGM: one box crossing.
+        assert_eq!(default_ray_length_kpc("IGM", 250.0, 35000.0), 35000.0);
+        assert_eq!(default_ray_length_kpc("ISM", 0.025, 0.05), 0.05);
+        // CGM without a halo radius falls back to one box crossing.
+        assert_eq!(default_ray_length_kpc("CGM", 0.0, 1000.0), 1000.0);
+        // Unknown scale keeps the historical 1.1 x box.
+        assert!((default_ray_length_kpc("Atlas", 250.0, 1000.0) - 1100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn angle_ray_is_centred_on_closest_approach_with_requested_length() {
+        let ray = build_ray_from_angles(1000.0, 500.0, 0.0, 25.0, 60.0, 256);
+        assert_eq!(ray.length_kpc, 500.0);
+        let mid: Vec<f64> = (0..3)
+            .map(|i| ray.origin_kpc[i] + 0.5 * ray.length_kpc * ray.direction[i])
+            .collect();
+        assert!(mid.iter().all(|m| m.abs() < 1e-9), "{mid:?}");
+    }
+}
+
+#[cfg(test)]
+mod ionization_model_tests {
+    use super::*;
+    use cgs_core::raycast::SpatialIndex;
+
+    /// Re-evaluating a ray under c23.01/FG20 keeps H I from the snapshot's own x_HI (the same
+    /// rule as maps and volumes) and still changes the metal ions.
+    #[test]
+    fn model_reevaluation_keeps_snapshot_hi() {
+        let mut snap = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
+        snap.meta.format = cgs_core::SimFormat::NumpyNpz;
+        snap.x_hi = vec![0.25; snap.len()];
+        snap.sfr_msun_yr = vec![0.0; snap.len()]; // no star-forming (cold-phase table) cells
+        let index = SpatialIndex::build(&snap);
+        let c = snap.effective_center_kpc();
+        let spec = RaySpec {
+            origin_kpc: [c[0] + 20.0, c[1], c[2] - 200.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 400.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let c17 = index.cast_ray(&snap, &spec);
+        let mut c23 = c17.clone();
+        apply_ionization_model_to_raycast(
+            &mut c23,
+            &snap,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
+        let (hi, ovi) = (IonId::HI.index(), IonId::OVI.index());
+        let (n23, n17) = (c23.column_densities_cm2[hi], c17.column_densities_cm2[hi]);
+        assert!(n17 > 0.0 && ((n23 - n17) / n17).abs() < 1e-12, "{n23} vs {n17}");
+        assert_ne!(c23.column_densities_cm2[ovi], c17.column_densities_cm2[ovi]);
+        for (a, b) in c17.samples.iter().zip(&c23.samples) {
+            assert_eq!(a.ion_densities[hi], b.ion_densities[hi]);
+        }
+    }
+
+    /// Re-evaluating a ray under c23.01/FG20 keeps the snapshot's tracked element fractions
+    /// (#1448): carbon at twice the solar-scaled abundance doubles C IV under either model.
+    #[test]
+    fn model_reevaluation_keeps_tracked_abundances() {
+        let mut base = GasSnapshot::load_preset("cgm", Some(20_000)).unwrap();
+        base.meta.format = cgs_core::SimFormat::NumpyNpz;
+        base.sfr_msun_yr = vec![0.0; base.len()];
+        let mut tracked = base.clone();
+        let frac = |ion: IonId, k: f64| -> Vec<f32> {
+            let s = ion.spec();
+            base.metallicity_zsun
+                .iter()
+                .map(|&z| (k * s.solar_abundance * z as f64 * (s.mass_amu / 1.00794) * 0.76) as f32)
+                .collect()
+        };
+        tracked.element_abundances = Some(cgs_core::snapshot::ElementAbundances {
+            c_frac: frac(IonId::CIV, 2.0),
+            n_frac: frac(IonId::NV, 1.0),
+            o_frac: frac(IonId::OVI, 1.0),
+            ne_frac: frac(IonId::NeVIII, 1.0),
+            mg_frac: frac(IonId::MgII, 1.0),
+            si_frac: frac(IonId::SiIV, 1.0),
+            fe_frac: frac(IonId::FeII, 1.0),
+            h_frac: Vec::new(),
+        });
+        let index = SpatialIndex::build(&base);
+        let c = base.effective_center_kpc();
+        let spec = RaySpec {
+            origin_kpc: [c[0] + 20.0, c[1], c[2] - 200.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 400.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let civ = IonId::CIV.index();
+        let mut n0 = index.cast_ray(&base, &spec);
+        let mut n1 = index.cast_ray(&tracked, &spec);
+        apply_ionization_model_to_raycast(
+            &mut n0,
+            &base,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
+        apply_ionization_model_to_raycast(
+            &mut n1,
+            &tracked,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            cgs_core::HiModel::Snapshot,
+        );
+        let (a, b) = (n0.column_densities_cm2[civ], n1.column_densities_cm2[civ]);
+        assert!(a > 0.0 && ((b - 2.0 * a) / b).abs() < 1e-5, "{b} vs 2 x {a}");
+        assert_eq!(tracked.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+    }
+
+    #[test]
+    fn resolve_hi_model_parses_known_values_and_rejects_unknown() {
+        assert_eq!(resolve_hi_model(None).unwrap(), cgs_core::HiModel::Snapshot);
+        assert_eq!(resolve_hi_model(Some("snapshot")).unwrap(), cgs_core::HiModel::Snapshot);
+        assert_eq!(resolve_hi_model(Some("cloudy")).unwrap(), cgs_core::HiModel::Cloudy);
+        assert!(resolve_hi_model(Some("bogus")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod kinematics_noise_tests {
+    use super::*;
+
+    /// Reported photon-noise errors use the S/N the noise was drawn at, even for unsanitized
+    /// R (100 -> 300) and S/N (0.5 -> 1), and a noiseless spectrum reports no statistical error.
+    #[test]
+    fn kinematics_errors_use_the_drawn_noise() {
+        for r in [100.0, 20_000.0] {
+            for snr in [0.5, 30.0] {
+                let cfg = SynthesisConfig {
+                    resolving_power: Some(r),
+                    snr: Some(snr),
+                    ..SynthesisConfig::default()
+                };
+                for s in attach_kinematics(synthesize_all_16_ions(&[], &cfg), &cfg) {
+                    let sp = &s.spectrum;
+                    let spec = sp.ion.spec();
+                    let want = compute_kinematics(
+                        &sp.velocity_kms,
+                        &sp.flux_lsf,
+                        spec.lambda_a,
+                        spec.f_osc,
+                        1.0 / sp.flux_err[0],
+                    );
+                    let (got, want) = (s.kinematics.ew_err_stat_ma, want.ew_err_stat_ma);
+                    assert!(want > 0.0);
+                    assert!((got / want - 1.0).abs() < 1e-9, "R={r} snr={snr}: {got} vs {want}");
+                }
+            }
+        }
+        let cfg = SynthesisConfig { snr: None, ..SynthesisConfig::default() };
+        for s in attach_kinematics(synthesize_all_16_ions(&[], &cfg), &cfg) {
+            assert_eq!(s.kinematics.ew_err_stat_ma, 0.0);
+            assert_eq!(s.kinematics.log_n_aod_err_stat, 0.0);
         }
     }
 }

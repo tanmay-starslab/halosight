@@ -8,7 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type ObsCensorFlag = 'detection' | 'upper_limit' | 'lower_limit';
 export type AbsorberModelKind = 'single_phase_pie' | 'two_phase_pie_cie' | 'pure_cie';
 export type BayesianTabId = 'corner' | 'predictive' | 'evidence' | 'chains';
@@ -482,6 +483,71 @@ export class BayesianAbsorberModal {
       this._bindRovingTablists();
   }
 
+  /** Apply recorded macro parameters (ion, priors, walkers, steps, CLOUDY model) and run inference. */
+  applyMacroParams(params: {
+    ion: string;
+    logNPrior: [number, number];
+    logTPrior: [number, number];
+    nWalkers: number;
+    nSteps: number;
+    cloudyModel?: string | null;
+  }): void {
+    if (Number.isFinite(params.nWalkers)) {
+      this.nWalkers = Math.max(16, Math.min(128, Math.round(params.nWalkers / 2) * 2));
+    }
+    if (Number.isFinite(params.nSteps)) {
+      this.nSteps = Math.max(80, Math.min(2000, Math.round(params.nSteps)));
+    }
+    if (
+      Array.isArray(params.logNPrior) &&
+      params.logNPrior.length === 2 &&
+      Number.isFinite(params.logNPrior[0]) &&
+      Number.isFinite(params.logNPrior[1])
+    ) {
+      this.priorNhi = [
+        Math.min(params.logNPrior[0], params.logNPrior[1]),
+        Math.max(params.logNPrior[0], params.logNPrior[1]),
+      ];
+    }
+    if (
+      Array.isArray(params.logTPrior) &&
+      params.logTPrior.length === 2 &&
+      Number.isFinite(params.logTPrior[0]) &&
+      Number.isFinite(params.logTPrior[1])
+    ) {
+      this.priorT = [
+        Math.min(params.logTPrior[0], params.logTPrior[1]),
+        Math.max(params.logTPrior[0], params.logTPrior[1]),
+      ];
+    }
+    if (params.cloudyModel && params.cloudyModel.trim()) {
+      const candidate = params.cloudyModel.trim();
+      if (
+        !this.cloudySelect ||
+        Array.from(this.cloudySelect.options).some((o) => o.value === candidate)
+      ) {
+        this.cloudyModel = candidate;
+      }
+    }
+    const cleanIon = params.ion.trim();
+    if (
+      cleanIon &&
+      ALL_16_IONS.includes(cleanIon as (typeof ALL_16_IONS)[number]) &&
+      !this.observations.some((row) => row.ion === cleanIon)
+    ) {
+      const midN = Number(((this.priorNhi[0] + this.priorNhi[1]) * 0.5).toFixed(2));
+      this.observations = [
+        { ion: cleanIon, log_n: Math.max(11, Math.min(22, midN)), sigma: 0.12, flag: 'detection' },
+        ...this.observations.slice(0, 7),
+      ];
+    }
+    this.renderObsRows();
+    this.syncControls();
+    if (this.openState) {
+      void this.runInference();
+    }
+  }
+
   private abortPendingRequests(): void {
     this.presetsSeq += 1;
     this.inferSeq += 1;
@@ -517,14 +583,14 @@ export class BayesianAbsorberModal {
             <div class="ba-title-group">
               <span class="ba-icon">${iconSvg('scatter', 14)}</span>
               <h2 class="ba-title">Bayesian Photoionization &amp; MCMC Absorber Lab</h2>
-              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (FG20 approx.)</span>
+              <span class="ba-status-pill" role="status" aria-live="polite" data-slot="status-pill">Ready (c23.01 / FG20)</span>
             </div>
             <div class="ba-header-actions">
-              <button type="button" class="ba-btn" data-action="export-latex" title="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
-              <button type="button" class="ba-btn" data-action="export-csv" title="Download MCMC posterior CSV">CSV</button>
-              <button type="button" class="ba-btn" data-action="export-png" title="Save active publication canvas PNG">PNG</button>
-              <button type="button" class="ba-btn ba-btn-primary" data-action="run-mcmc">Run MCMC Inference</button>
-              <button type="button" class="ba-close-btn" data-action="close" aria-label="Close Bayesian Lab">&times;</button>
+              <button type="button" class="ba-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Copy ApJ LaTeX deluxetable">ApJ LaTeX</button>
+              <button type="button" class="ba-btn" data-action="export-csv" data-cursor="pointer" data-tooltip="Download MCMC posterior CSV">CSV</button>
+              <button type="button" class="ba-btn" data-action="export-png" data-cursor="pointer" data-tooltip="Save active publication canvas PNG">PNG</button>
+              <button type="button" class="ba-btn ba-btn-primary" data-action="run-mcmc" data-cursor="pointer">Run MCMC Inference</button>
+              <button type="button" class="ba-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Bayesian Lab">&times;</button>
             </div>
           </div>
           <div class="ba-header-sub">
@@ -538,8 +604,8 @@ export class BayesianAbsorberModal {
               <div class="ba-section-head">
                 <span class="ba-section-title">Multi-Ion Constraints (Censored)</span>
                 <div style="display:flex;gap:5px;">
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="import-sightline">Active Sightline</button>
-                  <button type="button" class="ba-btn" style="height:22px;padding:0 7px;font-size:10.5px;" data-action="add-ion">+ Ion</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="import-sightline" data-cursor="pointer">Active Sightline</button>
+                  <button type="button" class="ba-btn" style="height:24px;padding:0 7px;font-size:10.5px;" data-action="add-ion" data-cursor="pointer">+ Ion</button>
                 </div>
               </div>
               <table class="ba-obs-table">
@@ -548,8 +614,8 @@ export class BayesianAbsorberModal {
                     <th style="width:22%;">Ion</th>
                     <th style="width:22%;">${formatMathHtml('log N')}</th>
                     <th style="width:20%;">${formatMathHtml('σ')}</th>
-                    <th style="width:29%;">Flag</th>
-                    <th style="width:7%;"></th>
+                    <th style="width:27%;">Flag</th>
+                    <th style="width:28px;"><span class="sr-only">Remove</span></th>
                   </tr>
                 </thead>
                 <tbody data-slot="obs-tbody"></tbody>
@@ -564,7 +630,7 @@ export class BayesianAbsorberModal {
                 <div class="ba-field">
                   <label for="ba-cloudy-model">CLOUDY UVB Grid</label>
                   <select id="ba-cloudy-model" class="ba-select" data-input="cloudy-model">
-                    <option value="c23-fg20">FG20 approx. (c17.03 + offsets)</option>
+                    <option value="c23-fg20">c23.01 / FG20</option>
                     <option value="c17-fg11">c17.03 / FG11</option>
                   </select>
                 </div>
@@ -642,7 +708,7 @@ export class BayesianAbsorberModal {
                 <span class="ba-bf-badge" data-slot="bf-badge">${formatMathHtml('Δln Z = --')}</span>
               </div>
               <div class="ba-bf-verdict" data-slot="bf-verdict">Run inference to compute Skilling (2004) nested-sampling evidence.</div>
-              <button type="button" class="ba-btn" style="width:100%;justify-content:center;" data-action="compare-models">
+              <button type="button" class="ba-btn" style="width:100%;justify-content:center;" data-action="compare-models" data-cursor="pointer">
                 Compare All 4 Models (Skilling Nested Sampling)
               </button>
             </section>
@@ -653,10 +719,10 @@ export class BayesianAbsorberModal {
 
             <div class="ba-tabs">
               <div class="ba-tab-group" role="tablist">
-                <button type="button" class="ba-tab-btn active" role="tab" data-tab="corner">Corner Plot</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="predictive">Posterior Predictive</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="evidence">Model Evidence (${formatMathHtml('ln Z')})</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="chains">Chains &amp; Diagnostics</button>
+                <button type="button" class="ba-tab-btn active" role="tab" tabindex="0" data-tab="corner" data-cursor="pointer">Corner Plot</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="predictive" data-cursor="pointer">Posterior Predictive</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="evidence" data-cursor="pointer">Model Evidence (${formatMathHtml('ln Z')})</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="chains" data-cursor="pointer">Chains &amp; Diagnostics</button>
               </div>
               <div class="ba-hover-readout" data-slot="hover-readout">Hover corner plot to inspect joint posterior density</div>
             </div>
@@ -664,13 +730,13 @@ export class BayesianAbsorberModal {
             <div class="ba-stage">
               <div class="ba-tab-pane active" data-pane="corner">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="corner"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="corner" data-cursor="crosshair" aria-label="Bayesian Absorber corner posterior plot"></canvas>
                 </div>
               </div>
 
               <div class="ba-tab-pane" data-pane="predictive">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="predictive"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="predictive" data-cursor="crosshair" aria-label="Bayesian Absorber posterior predictive plot"></canvas>
                 </div>
                 <div class="ba-subtable-wrap">
                   <table class="ba-data-table">
@@ -691,7 +757,7 @@ export class BayesianAbsorberModal {
 
               <div class="ba-tab-pane" data-pane="evidence">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="evidence"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="evidence" data-cursor="crosshair" aria-label="Bayesian Absorber model evidence plot"></canvas>
                 </div>
                 <div class="ba-subtable-wrap">
                   <table class="ba-data-table">
@@ -712,12 +778,12 @@ export class BayesianAbsorberModal {
 
               <div class="ba-tab-pane" data-pane="chains">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="chains"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="chains" data-cursor="crosshair" aria-label="Bayesian Absorber MCMC trace chains plot"></canvas>
                 </div>
                 <div class="ba-latex-box">
                   <div class="ba-section-head">
                     <span class="ba-section-title">ApJ LaTeX Posterior Table</span>
-                    <button type="button" class="ba-btn" style="height:22px;padding:0 8px;font-size:10.5px;" data-action="copy-latex">Copy LaTeX</button>
+                    <button type="button" class="ba-btn" style="height:24px;padding:0 8px;font-size:10.5px;" data-action="copy-latex" data-cursor="pointer">Copy LaTeX</button>
                   </div>
                   <pre class="ba-latex-pre" data-slot="latex-pre">% Run MCMC inference to populate ApJ deluxetable*</pre>
                 </div>
@@ -869,9 +935,10 @@ export class BayesianAbsorberModal {
     if (this.activeTab === tab) return;
     uisfx.play('select');
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
-    });
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (b) => b.dataset.tab === tab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((p) => {
       p.classList.toggle('active', p.dataset.pane === tab);
     });
@@ -912,13 +979,13 @@ export class BayesianAbsorberModal {
     const chips = this.presets
       .map(
         (p) =>
-          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${escapeHtml(p.id)}" title="${escapeHtml(p.description)}">${escapeHtml(p.short_label)}</button>`,
+          `<button type="button" class="ba-chip ${p.id === this.activePresetId ? 'active' : ''}" data-preset="${escapeHtml(p.id)}" data-cursor="pointer" data-tooltip="${escapeHtml(p.description)}">${escapeHtml(p.short_label)}</button>`,
       )
       .join('');
     this.presetBarEl.innerHTML = `
       <span class="ba-preset-label">Presets</span>
       ${chips}
-      <button type="button" class="ba-chip ${this.activePresetId === 'active_sightline' ? 'active' : ''}" data-preset="active_sightline" title="Import multi-ion column densities directly from the active 3D sightline">Active Sightline</button>
+      <button type="button" class="ba-chip ${this.activePresetId === 'active_sightline' ? 'active' : ''}" data-preset="active_sightline" data-cursor="pointer" data-tooltip="Import multi-ion column densities directly from the active 3D sightline">Active Sightline</button>
     `;
     this.presetBarEl.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1033,10 +1100,10 @@ export class BayesianAbsorberModal {
               <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${row.ion} row ${idx + 1}" value="${row.sigma.toFixed(2)}" />
             </td>
             <td>
-              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" title="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
+              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" data-cursor="pointer" data-tooltip="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
             </td>
             <td>
-              <button type="button" class="ba-del-btn" data-col="del" aria-label="Remove ion constraint" title="Remove ion constraint">&times;</button>
+              <button type="button" class="ba-del-btn" data-col="del" data-cursor="pointer" aria-label="Remove ion constraint" data-tooltip="Remove ion constraint">&times;</button>
             </td>
           </tr>
         `;
@@ -1104,6 +1171,10 @@ export class BayesianAbsorberModal {
     this.running = true;
     this.runBtn.disabled = true;
     this.setStatus('Sampling CLOUDY posterior (Goodman-Weare MCMC)...', 'busy');
+    if (!this.result) {
+      this.renderMetricsStrip();
+      this.renderPredictiveTable();
+    }
 
     this.inferAbortController?.abort();
     const controller = new AbortController();
@@ -1164,6 +1235,10 @@ export class BayesianAbsorberModal {
       this.running = false;
       if (!this.destroyed) {
         this.runBtn.disabled = false;
+        if (!this.result) {
+          this.renderMetricsStrip();
+          this.renderPredictiveTable();
+        }
       }
     }
   }
@@ -1176,6 +1251,9 @@ export class BayesianAbsorberModal {
       this.switchTab('evidence');
     }
     this.setStatus('Running 4-model Skilling Nested Sampling (ln Z)...', 'busy');
+    if (!this.comparison && !this.result?.evidence_summary) {
+      this.renderEvidenceTable();
+    }
     this.compareAbortController?.abort();
     const controller = new AbortController();
     this.compareAbortController = controller;
@@ -1220,6 +1298,9 @@ export class BayesianAbsorberModal {
       this.comparing = false;
       if (!this.destroyed) {
         this.compareBtn.disabled = false;
+        if (!this.comparison && !this.result?.evidence_summary) {
+          this.renderEvidenceTable();
+        }
       }
     }
   }
@@ -1239,8 +1320,19 @@ export class BayesianAbsorberModal {
   }
 
   private renderMetricsStrip(): void {
+    if (!this.metricsStripEl) return;
     const r = this.result;
     if (!r) {
+      if (this.running) {
+        this.metricsStripEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
+          label: 'Sampling CLOUDY MCMC posterior metrics',
+          cards: [
+            { titleWidth: 50, lineWidths: [78], compact: true },
+            { titleWidth: 44, lineWidths: [72], compact: true },
+          ],
+        })}</div>`;
+        return;
+      }
       this.metricsStripEl.innerHTML = `
         <div class="ba-metric-card"><div class="ba-metric-k">${formatMathHtml('log n_H')}</div><div class="ba-metric-v">--</div><div class="ba-metric-sub">Hydrogen density</div></div>
         <div class="ba-metric-card"><div class="ba-metric-k">${formatMathHtml('[Z/H]')}</div><div class="ba-metric-v">--</div><div class="ba-metric-sub">Gas metallicity</div></div>
@@ -1332,9 +1424,16 @@ export class BayesianAbsorberModal {
   }
 
   private renderPredictiveTable(): void {
+    if (!this.predTableBodyEl) return;
     const r = this.result;
     if (!r) {
-      this.predTableBodyEl.innerHTML = '';
+      this.predTableBodyEl.innerHTML = this.running
+        ? `<tr><td colspan="6">${renderSkeletonLines({
+            label: 'Computing posterior predictive ion column densities',
+            widths: [60, 84, 52],
+            includeTitle: true,
+          })}</td></tr>`
+        : '';
       return;
     }
     this.predTableBodyEl.innerHTML = r.predictive_checks
@@ -1367,9 +1466,16 @@ export class BayesianAbsorberModal {
   }
 
   private renderEvidenceTable(): void {
+    if (!this.evTableBodyEl) return;
     const ev = this.comparison ?? this.result?.evidence_summary;
     if (!ev) {
-      this.evTableBodyEl.innerHTML = '';
+      this.evTableBodyEl.innerHTML = this.comparing
+        ? `<tr><td colspan="6">${renderSkeletonLines({
+            label: 'Running Skilling nested sampling model evidence',
+            widths: [62, 86, 50],
+            includeTitle: true,
+          })}</td></tr>`
+        : '';
       return;
     }
     this.evTableBodyEl.innerHTML = ev.models

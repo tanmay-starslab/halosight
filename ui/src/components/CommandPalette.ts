@@ -1,4 +1,6 @@
+import '../styles/palette-card-shell.css';
 import '../styles/command-palette.css';
+import { isTauriRuntime, toServerAssetUrl } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   EMISSION_LINES_12,
@@ -12,6 +14,7 @@ import {
 } from '../data/catalog';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { cameraPresetsApply } from '../lib/controlRules';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { SCIENCE_WORKFLOWS } from '../state/workflowEngine';
@@ -22,9 +25,11 @@ import {
   workspaceRouter,
   type WorkspaceId,
 } from '../state/workspaceRouter';
+import type { CosmicObject } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 interface PaletteItem {
   group: string;
@@ -35,35 +40,128 @@ interface PaletteItem {
   haystack: string;
   priority: number;
   run: () => void;
+  /** Runs in Explorer without switching to Research first. */
+  explorerSafe: boolean;
+  /** Hidden from results while this returns false. */
+  visible?: () => boolean;
+}
+
+const cameraVisible = (): boolean =>
+  cameraPresetsApply(
+    workspaceRouter.getActive(),
+    resolveEffectiveSplitLayout(workspaceRouter.getActive(), store.get().layoutMode),
+  );
+
+/**
+ * Context rules for Actions items, keyed by title (one table instead of per-call flags).
+ * Objects and Cosmic Scales are Explorer-safe by group; everything else switches to Research first.
+ */
+export const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
+  'Switch to Guided Mode': {
+    explorerSafe: true,
+    visible: () => store.get().experienceMode !== 'guided',
+  },
+  'Switch to Advanced Mode': {
+    explorerSafe: true,
+    visible: () => store.get().experienceMode !== 'advanced',
+  },
+  'Switch to Explorer Mode (3D Discovery)': {
+    explorerSafe: true,
+    visible: () => store.get().uiMode !== 'explorer',
+  },
+  'Switch to Research Mode (Full Observatory)': {
+    explorerSafe: true,
+    visible: () => store.get().uiMode === 'explorer',
+  },
+  'Studio Settings & Preferences…': { explorerSafe: true },
+  'Keyboard Shortcuts (?)': { explorerSafe: true },
+  'Toggle dark/light theme': { explorerSafe: true },
+  'Cast Sightline Ray (16-Ion Voigt Spectra)': { explorerSafe: true },
+  'Camera: Face-on': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Edge-on': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Isometric': { explorerSafe: true, visible: cameraVisible },
+  'Camera: Reset': { explorerSafe: true, visible: cameraVisible },
+};
+
+const isWordChar = (c: string | undefined): boolean => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+
+/**
+ * How a match must end: anywhere, at a word end, or after more roman-numeral letters
+ * (so a half-typed "o v" or "ne vi" still reaches "o vi" / "ne viii").
+ */
+type WordEnd = 'any' | 'word' | 'numeral';
+const NUMERAL_TAIL = /^[ivx]+(?![\p{L}\p{N}])/u;
+
+/** First index where `token` starts a word and ends as `end` requires, else -1. */
+function wordIndex(text: string, token: string, end: WordEnd): number {
+  for (let i = text.indexOf(token); i >= 0; i = text.indexOf(token, i + 1)) {
+    if (isWordChar(text[i - 1])) continue;
+    const j = i + token.length;
+    if (end === 'any' || (end === 'word' ? !isWordChar(text[j]) : NUMERAL_TAIL.test(text.slice(j, j + 6)))) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Lower-cases and folds Greek letters so ASCII queries reach them ("lya" finds "Lyα"). */
+const foldForSearch = (s: string): string => s.toLowerCase().replace(/α/g, 'a').replace(/β/g, 'b');
+
+const ROMAN_NUMERAL = /^x{0,3}(ix|iv|v?i{0,3})$/;
+
+/** One search term: any of `alts` may match; `whole` terms must match whole words only. */
+export interface PaletteQueryTerm {
+  alts: string[];
+  whole: boolean;
 }
 
 /**
- * Fast fuzzy scorer supporting exact, prefix, word-boundary, substring, and
- * ordered subsequence matching across all 901 objects + scales + fields + lines.
- * Returns -1 when a token does not match.
+ * Splits a query into terms. Element plus roman numeral ("o vi", "Mg II") becomes one
+ * whole-word term matching either the spaced or the compact ion name ("o vi" or "ovi").
+ */
+export function paletteQueryTerms(query: string): PaletteQueryTerm[] {
+  const toks = foldForSearch(query).split(/\s+/).filter(Boolean);
+  const terms: PaletteQueryTerm[] = [];
+  for (let i = 0; i < toks.length; i++) {
+    const a = toks[i];
+    const b = toks[i + 1];
+    if (b && /^[a-z]{1,2}$/.test(a) && ROMAN_NUMERAL.test(b)) {
+      terms.push({ alts: [`${a} ${b}`, a + b], whole: true });
+      i += 1;
+    } else {
+      terms.push({ alts: [a], whole: false });
+    }
+  }
+  return terms;
+}
+
+/**
+ * Scores one token: title prefix (102-126) > title word (88-106) > title substring (80) >
+ * subtitle prefix (70) > other word match (64) > substring (50) > ordered subsequence (<= 48).
+ * Title tiers sit more than the largest priority bonus (34 x 0.25) above subtitle tiers.
+ * Returns -1 for no match.
  */
 function fuzzyTokenScore(
   token: string,
   titleLower: string,
   subtitleLower: string,
   haystack: string,
+  end: WordEnd,
 ): number {
-  const titleIdx = titleLower.indexOf(token);
-  const subIdx = subtitleLower.indexOf(token);
-  if (titleIdx === 0) return 118 - Math.min(18, titleLower.length - token.length);
-  if (subIdx === 0) return 116;
-  if (titleIdx > 0) {
-    const prev = titleLower.charCodeAt(titleIdx - 1);
-    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 35;
-    return wordBoundary ? 96 : 82;
-  }
-
-  const hayIdx = haystack.indexOf(token);
-  if (hayIdx >= 0) {
-    const prev = hayIdx > 0 ? haystack.charCodeAt(hayIdx - 1) : 32;
-    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 46;
-    return wordBoundary ? 72 : 54;
-  }
+  const titleWord = wordIndex(titleLower, token, end);
+  const subLead = wordIndex(subtitleLower, token, end) === 0;
+  // A title match whose subtitle also leads with the term is about that term ("Neutral Hydrogen (HI)", "HI ...").
+  const lead = subLead ? 6 : 0;
+  if (titleWord === 0) return 120 - Math.min(18, titleLower.length - token.length) + lead;
+  // Within a title tier, a match covering more of a shorter title ranks higher.
+  if (titleWord > 0) return 100 - Math.min(12, (titleLower.length - token.length) * 0.25) + lead;
+  // One letter, or a whole-word term, never matches inside a word: "o" would hit nearly every item.
+  const partial = end === 'any' && token.length > 1;
+  if (partial && titleLower.includes(token)) return 80;
+  if (subLead) return 70;
+  if (wordIndex(haystack, token, end) >= 0) return 64;
+  if (!partial) return -1;
+  if (haystack.includes(token)) return 50;
 
   // Ordered fuzzy subsequence match on title first, then full haystack
   const subseq = (target: string, bonus: number): number => {
@@ -91,14 +189,25 @@ function fuzzyTokenScore(
   };
 
   const titleSub = subseq(titleLower, 40);
-  if (titleSub >= 0) return titleSub;
-  return subseq(haystack, 22);
+  if (titleSub >= 0) return Math.min(titleSub, 48);
+  return Math.min(subseq(haystack, 22), 40);
+}
+
+/** Benchmark label built from the object that loads, so the ID shown is the ID selected. */
+export function benchmarkSubtitle(obj: CosmicObject): string {
+  const name = obj.name.startsWith(obj.suite) ? obj.name : `${obj.suite} ${obj.name}`;
+  return `${name}, ${obj.scale}, z=${obj.redshift.toFixed(1)}`;
+}
+
+function termScore(term: PaletteQueryTerm, it: PaletteItem, end: WordEnd): number {
+  return Math.max(...term.alts.map((alt) => fuzzyTokenScore(alt, it.titleLower, it.subtitleLower, it.haystack, end)));
 }
 
 export interface CommandPaletteActions {
   onPinCompare?: () => void;
   onClearCompare?: () => void;
   onOpenExport?: () => void;
+  onSaveSnapshot?: () => void;
   onTogglePerfHud?: () => void;
   onResetSplitRatio?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
@@ -195,7 +304,6 @@ export interface CommandPaletteActions {
   onRecenterGalaxy?: () => void;
   onOpenSettings?: () => void;
   onSetUiMode?: (mode: 'explorer' | 'research') => void;
-  onSetExperienceMode?: (mode: 'guided' | 'advanced') => void;
   onSelectWorkspace?: (workspace: WorkspaceId) => void;
   onPopOutWorkspace?: (workspace?: WorkspaceId) => void;
   onOpenSedFitter?: () => void;
@@ -284,12 +392,12 @@ export class CommandPalette {
         this.filterAndRender('');
         requestAnimationFrame(() => this.input.focus());
         if (!isFullCatalogLoaded()) {
-          void ensureFullCatalogLoaded().then(() => {
-            this.rebuildCatalogItems();
-            if (store.get().paletteOpen) {
-              this.filterAndRender(this.input.value);
-            }
-          });
+          ensureFullCatalogLoaded()
+            .then(() => this.rebuildCatalogItems())
+            .catch((err: unknown) => {
+              // The seed catalog stays listed; catalog.ts clears the failed promise so the next open retries.
+              console.warn('[palette] full catalog failed to load', err);
+            });
         }
       } else {
         this.focusTrap?.deactivate();
@@ -313,6 +421,7 @@ export class CommandPalette {
   }
 
   dispose(): void {
+    this.clearPendingWorkspaceAction();
     this.focusTrap?.destroy();
     this.unsubStore?.();
     this.unsubStore = null;
@@ -332,7 +441,7 @@ export class CommandPalette {
             aria-autocomplete="list"
             aria-expanded="false"
             aria-controls="cgs-palette-results"
-            placeholder="Fuzzy search objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
+            placeholder="Search commands, objects, fields and lines"
             autocomplete="off"
             spellcheck="false"
           />
@@ -347,7 +456,7 @@ export class CommandPalette {
             <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>Esc Close</span>
           </span>
-          <span class="mono palette-footer-meta" data-slot="meta"></span>
+          <span class="mono palette-footer-meta" data-slot="meta" role="status" aria-live="polite" aria-atomic="true"></span>
         </div>
       </div>
     `;
@@ -358,6 +467,11 @@ export class CommandPalette {
 
     const card = this.el.querySelector<HTMLElement>('.palette-card');
     card?.addEventListener('keydown', (e) => {
+      // Escape cancels IME composition; keep it from closing the palette here or in the global handler.
+      if (e.isComposing || e.keyCode === 229) {
+        e.stopPropagation();
+        return;
+      }
       if (e.key === 'Escape') {
         if (!store.get().paletteOpen) return;
         consumeEscapeEvent(e);
@@ -365,6 +479,22 @@ export class CommandPalette {
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
         return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        if (document.activeElement !== this.input && this.filtered.length > 0) {
+          e.preventDefault();
+          const rows = Array.from(this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row'));
+          const focusedIdx =
+            document.activeElement instanceof HTMLButtonElement
+              ? rows.indexOf(document.activeElement)
+              : -1;
+          const baseIdx = focusedIdx >= 0 ? focusedIdx : this.selectedIndex;
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          this.selectedIndex = (baseIdx + delta + this.filtered.length) % this.filtered.length;
+          this.syncSelectedRow();
+          rows[this.selectedIndex]?.focus({ preventScroll: true });
+          return;
+        }
       }
       if (e.key !== 'Tab') return;
       const focusables = Array.from(
@@ -402,6 +532,7 @@ export class CommandPalette {
     });
 
     this.input.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         if (this.filtered.length === 0) return;
@@ -418,7 +549,7 @@ export class CommandPalette {
         if (item) {
           uisfx.play('select');
           store.patch({ paletteOpen: false });
-          item.run();
+          this.runItem(item);
         }
       }
     });
@@ -433,10 +564,144 @@ export class CommandPalette {
     priority: number,
     run: () => void,
   ): void {
-    const titleLower = title.toLowerCase();
-    const subtitleLower = subtitle.toLowerCase();
-    const haystack = `${title} ${subtitle} ${keywords}`.toLowerCase();
-    items.push({ group, title, subtitle, titleLower, subtitleLower, haystack, priority, run });
+    const titleLower = foldForSearch(title);
+    const subtitleLower = foldForSearch(subtitle);
+    const haystack = foldForSearch(`${title} ${subtitle} ${keywords}`);
+    const ctx = PALETTE_ITEM_CONTEXT[title];
+    const explorerSafe =
+      ctx?.explorerSafe ?? (group.startsWith('Objects') || group === 'Cosmic Scales');
+    items.push({
+      group,
+      title,
+      subtitle,
+      titleLower,
+      subtitleLower,
+      haystack,
+      priority,
+      run,
+      explorerSafe,
+      visible: ctx?.visible,
+    });
+  }
+
+  /** Research items started from Explorer switch to Research first (as launchWorkflowStep does). */
+  private runItem(item: PaletteItem): void {
+    if (!item.explorerSafe && store.get().uiMode === 'explorer') {
+      if (this.extraActions.onSetUiMode) this.extraActions.onSetUiMode('research');
+      else store.setUiMode('research');
+    }
+    item.run();
+  }
+
+  private pendingWorkspaceActionTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private clearPendingWorkspaceAction(): void {
+    if (this.pendingWorkspaceActionTimer !== null) {
+      clearTimeout(this.pendingWorkspaceActionTimer);
+      this.pendingWorkspaceActionTimer = null;
+    }
+  }
+
+  private ensureWorkspaceActive(
+    workspace: WorkspaceId,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): boolean {
+    const activeWs = workspaceRouter.getActive();
+    const effectiveLayout = resolveEffectiveSplitLayout(activeWs, store.get().layoutMode);
+    let needsWorkspaceSwitch = false;
+    if (workspace === 'fits') {
+      needsWorkspaceSwitch = activeWs !== 'fits';
+    } else if (workspace === 'cgm') {
+      needsWorkspaceSwitch = activeWs !== 'cgm';
+      if (!needsWorkspaceSwitch && effectiveLayout === 'spectra') {
+        store.patch({ layoutMode: 'split' });
+        needsWorkspaceSwitch = true;
+      }
+    } else {
+      // 'spectra' / Analysis requires the Spectra pane to be visible (not hidden by full-width 3D).
+      const spectraVisible =
+        activeWs === 'spectra' || (activeWs === 'cgm' && effectiveLayout !== '3d');
+      needsWorkspaceSwitch = !spectraVisible;
+    }
+    if (needsWorkspaceSwitch) {
+      if (this.extraActions.onSelectWorkspace) {
+        this.extraActions.onSelectWorkspace(workspace);
+      } else {
+        workspaceRouter.setActive(workspace);
+      }
+    }
+    let switchedTab = false;
+    if (opts.paneView && typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+      const tabBtn = document.querySelector<HTMLButtonElement>(
+        `.pane-tab[data-view="${opts.paneView}"]`,
+      );
+      if (tabBtn && tabBtn.getAttribute('aria-selected') !== 'true') {
+        tabBtn.click();
+        switchedTab = true;
+      }
+    }
+    return needsWorkspaceSwitch || switchedTab;
+  }
+
+  private waitForElementAndRun<T extends Element>(
+    selector: string,
+    switched: boolean,
+    onFound: (el: T) => void,
+    maxAttempts = 40,
+    intervalMs = 50,
+  ): void {
+    this.clearPendingWorkspaceAction();
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+
+    const tryRun = (remaining: number) => {
+      const el = document.querySelector<T>(selector);
+      if (el) {
+        this.pendingWorkspaceActionTimer = null;
+        onFound(el);
+        return;
+      }
+      if (remaining <= 0) {
+        this.pendingWorkspaceActionTimer = null;
+        return;
+      }
+      const timer = setTimeout(() => tryRun(remaining - 1), intervalMs);
+      if (typeof timer === 'object' && timer !== null && 'unref' in timer && typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      this.pendingWorkspaceActionTimer = timer;
+    };
+
+    if (!switched) {
+      tryRun(0);
+    } else if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => tryRun(maxAttempts));
+    } else {
+      tryRun(maxAttempts);
+    }
+  }
+
+  private runWorkspaceButtonAction(
+    workspace: WorkspaceId,
+    selector: string,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): void {
+    const switched = this.ensureWorkspaceActive(workspace, opts);
+    this.waitForElementAndRun<HTMLButtonElement>(selector, switched, (btn) => {
+      if (!btn.disabled) {
+        btn.click();
+      }
+    });
+  }
+
+  private focusWorkspacePane(
+    workspace: WorkspaceId,
+    selector: string,
+    opts: { paneView?: 'spectra' | 'analysis' } = {},
+  ): void {
+    const switched = this.ensureWorkspaceActive(workspace, opts);
+    this.waitForElementAndRun<HTMLElement>(selector, switched, (el) => {
+      el.focus?.({ preventScroll: true });
+    });
   }
 
   private rebuildCatalogItems(): void {
@@ -445,41 +710,33 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch to Guided / Beginner Mode',
-      'Show plain-language scientific intuition hints across the workbench (all tools remain available)',
-      'experience mode guided beginner hints explanations callouts learning onboarding toggle',
+      'Switch to Guided Mode',
+      'Physical Intuition cards on by default in Spectra and the Labs Hub',
+      'experience mode guided beginner hints explanations intuition learning onboarding toggle',
       34,
       () => {
         uisfx.play('toggle-on');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('guided');
-        } else {
-          settingsStore.update({ experienceMode: 'guided' });
-        }
+        settingsStore.update({ experienceMode: 'guided' });
       },
     );
     this.pushItem(
       items,
       'Actions',
-      'Switch to Advanced Research Mode',
-      'Quiet scientific workbench with beginner hints hidden and full researcher controls',
-      'experience mode advanced expert research clean workbench hide hints toggle',
+      'Switch to Advanced Mode',
+      'Physical Intuition cards off by default in Spectra and the Labs Hub',
+      'experience mode advanced expert clean hide hints explanations intuition toggle',
       34,
       () => {
         uisfx.play('toggle-off');
-        if (this.extraActions.onSetExperienceMode) {
-          this.extraActions.onSetExperienceMode('advanced');
-        } else {
-          settingsStore.update({ experienceMode: 'advanced' });
-        }
+        settingsStore.update({ experienceMode: 'advanced' });
       },
     );
     this.pushItem(
       items,
       'Actions',
-      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Switch to Explorer Mode (3D Discovery)',
       'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
-      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      'explorer mode outreach 3d tour discovery simple clean toggle shift+e',
       33,
       () => {
         if (this.extraActions.onSetUiMode) {
@@ -508,7 +765,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Studio Settings & Preferences…',
-      '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
+      `${formatShortcutLabel('Mod+,')} — Tooltips on/off, hover delay, typography, accessibility, audio & API status`,
       'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
       30,
       () => this.extraActions.onOpenSettings?.(),
@@ -516,7 +773,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Toggle Tooltips Across Studio (On / Off)',
+      'Toggle Tooltips (On / Off)',
       'Master switch for floating scientific tooltips & 3D stage tooltips',
       'tooltips toggle on off disable enable hover guidance help',
       28,
@@ -584,7 +841,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Multi-Messenger Maps & X-Ray Microcalorimeter',
-      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM Studio',
+      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM',
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
@@ -601,7 +858,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Spatially Resolved SPS, Lick Indices & Mock JWST / HST / Rubin / Roman Studio',
+      'Spatially Resolved SPS, Lick Indices & Mock JWST / HST / Rubin / Roman',
       'Charlot-Fall dust screen, Dn(4000)-Hdelta_A Kauffmann+03 plane, MaNGA/CALIFA gradients & PSF-convolved Lupton RGB',
       'sps stellar population synthesis lick indices dn4000 hdelta mgb mgfe mock image jwst nircam hst wfc3 rubin lsst roman wfi psf lupton asinh charlot fall manga califa sami sfh radial age metallicity',
       31,
@@ -610,7 +867,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio',
+      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy',
       'PhenomA h_c(f) vs LISA / NANOGrav 15-yr PTA / LVK O4, Peters (1964) inspiral, Final-Parsec hardening & NR recoil kick',
       'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
       31,
@@ -619,7 +876,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio',
+      'Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain',
       'Arnett/Popov ugrizy light curves vs Rubin LSST 5-sigma, AT2017gfo r-process kilonova, Hills mass TDE & SNR momentum',
       'supernova sn ia iip ibc arnett popov kilonova gw170817 at2017gfo metzger r-process lanthanide tde tidal disruption hills mass sedov taylor snowplow snr momentum feedback kim ostriker rubin lsst ztf ugrizy transient time domain multi messenger',
       31,
@@ -637,7 +894,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Multi-Epoch Time-Series & Movie Studio',
+      'Multi-Epoch Time-Series & Movie',
       'IllustrisTNG subbox evolution, locked-colorbar scrubbing, sparklines & WebM / GIF / PNG movie export',
       'time series timeseries multi epoch subbox movie studio animation gif webm png evolution outflow agn bubble merger scrubber playback lookback redshift',
       30,
@@ -655,7 +912,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      '3D MHD Topology, LIC & Faraday RM Synthesis Studio',
+      '3D MHD Topology, LIC & Faraday RM Synthesis',
       'Cabral & Leedom LIC magnetic drapery, 3D RK4 streamlines, E_K(k)/E_B(k) Helmholtz turbulence & RM-CLEAN',
       'mhd magnetic field topology lic line integral convolution drapery rk4 streamlines helicity turbulence power spectrum kolmogorov burgers helmholtz solenoidal compressive faraday rm synthesis rm-clean rmtf rmsf brentjens de bruyn burn slab vla meerkat lofar ska plasma beta alfven mach',
       31,
@@ -664,7 +921,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Dust Polarization, Zeeman B_LOS & ALMA / Planck / SOFIA Studio',
+      'Dust Polarization, Zeeman B_LOS & ALMA / Planck / SOFIA',
       'Thermal dust Stokes I/Q/U drapery, HRO ξ(Nₕ), RAT depolarization, DCF vs ST21 & Crutcher (2012) Zeeman plane',
       'dust polarization polarimetry stokes i q u alma band 6 band 7 planck 353 ghz sofia hawc jcmt pol2 pol-2 bistro zeeman b_los crutcher 2012 hro histogram relative orientations soler rat radiative torque depolarization dcf davis chandrasekhar fermi skalidis tassis st21 magnetic field orion starforge fire2',
       31,
@@ -673,7 +930,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Multi-Sim Comparison Studio (Side-by-Side & Residual Δ)',
+      'Multi-Sim Comparison (Side-by-Side & Residual Δ)',
       'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
       'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
       31,
@@ -692,7 +949,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Bayesian Photoionization & MCMC Absorber Inference Lab',
-      'CLOUDY c17.03 (+ FG20 approx.) affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
+      'CLOUDY c17.03 / c23.01 affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
       'bayesian mcmc cloudy photoionization absorber inference corner triangle plot nested sampling skilling emcee anesthetic fumagalli prochaska cos-halos ccc upper lower limit bayes factor evidence',
       32,
       () => this.extraActions.onOpenBayesianLab?.(),
@@ -871,7 +1128,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'ML Phase-Space Clustering & Bayesian Anomaly Studio',
+      'ML Phase-Space Clustering & Bayesian Anomaly',
       'Pure-Rust k-Means++, GMM (BIC), DBSCAN, Jacobi PCA biplot, Diffusion Manifold & Hogg+10 Bayesian outlier detector',
       'ml machine learning phase space clustering kmeans k-means gmm gaussian mixture bic aic dbscan pca biplot manifold spectral diffusion anomaly outlier bayesian isolation forest hogg bovy lang 3d highlight',
       32,
@@ -880,7 +1137,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'AGN Accretion Disk, Reverberation & SMBH Scaling Studio',
+      'AGN Accretion Disk, Reverberation & SMBH Scaling',
       'Shakura-Sunyaev + clumpy torus SED, DRW/ICCF BLR reverberation mapping, M(BH)–σ★/M★ (JWST LRDs) & Bondi jet quenching',
       'agn smbh black hole accretion disk shakura sunyaev kerr spin isco radiative efficiency torus miri nircam alpha ox reverberation mapping blr drw iccf lag bentz virial m-sigma kormendy ho reines volonteri jwst little red dots lrd eht m87 sgr a gravity 3c 273 ngc 5548 bondi jet weinberger quenching',
       32,
@@ -898,7 +1155,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS Studio',
+      'Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS',
       '0.1-300 AU flared disk, H2O/CO2/CO/N2 snowlines, Oberg+11 C/O, Kanagawa+15 planet gaps & Pinte+18 CO velocity kink',
       'protoplanetary disk proto disk alma dsharp maps hl tau as 209 hd 163296 tw hya elias 24 snowline h2o co2 co n2 oberg c/o ratio toomre q kanagawa gap depth stokes pebble trap radial drift pinte velocity kink channel map band 6 band 7',
       32,
@@ -943,7 +1200,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Cosmic Ray Transport & Non-Thermal Feedback Studio',
+      'Cosmic Ray Transport & Non-Thermal Feedback',
       'Radial P(CR)/P(th) support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t(cool)/t(ff) & O VI / Mg II boost',
       'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
       32,
@@ -979,7 +1236,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Adaptive Spatial LOD Studio (SVO & Brick Atlas)',
+      'Adaptive Spatial LOD (SVO & Brick Atlas)',
       'Simulation-driven Sparse Voxel Octree, 18^3 ghost-apron bricks, empty-space skipping & 3D brick wireframe',
       'adaptive spatial lod svo sparse voxel octree brick atlas ghost apron frustum streaming empty space skipping beer lambert vram hotspots wireframe',
       32,
@@ -998,7 +1255,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Live Python & Jupyter Console Drawer',
-      '⇧⌘J / Ctrl+Shift+J — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      `${formatShortcutLabel('Mod+Shift+J')} — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets`,
       'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
       31,
       () => this.extraActions.onToggleNotebookConsole?.(),
@@ -1006,7 +1263,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
+      'Lyα Resonant-Line MCRT & Extended CGM Halo',
       'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
       'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
       31,
@@ -1015,7 +1272,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Performance & Memory Profiler Studio',
+      'Performance & Memory Profiler',
       'Live RSS & Rayon telemetry, p50/p95 latency waterfall, Morton BVH benchmarks & streaming HDF5 planner',
       'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
       31,
@@ -1042,7 +1299,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Cosmic Scale Ladder (16 Orders of Magnitude)',
+      'Cosmic Scale Ladder (18 Orders of Magnitude)',
       'Interactive logarithmic ruler from 10⁴ km exoplanets to 1 Gpc cosmic web with 1-click Science Lab launchers',
       'scale ladder cosmic ruler orders of magnitude powers of ten exoplanet protodisk gmc ism smbh cgm icm cosmic web navigator',
       34,
@@ -1052,17 +1309,17 @@ export class CommandPalette {
       items,
       'Actions',
       'Labs & Tools Hub',
-      'Browse all science, spectroscopy, astrophysics, data, and compute labs (⌘⇧L)',
+      `Browse all science, spectroscopy, astrophysics, data, and compute labs (${formatShortcutLabel('Mod+Shift+L')})`,
       'labs hub all labs tools window browser launcher catalog',
       38,
       () => this.extraActions.onOpenLabsHub?.(),
     );
 
-    // SED Fitter, CAMELS Suite & all 30 Dual-Engine Toolkits
+    // SED Fitter, CAMELS Suite & all Dual-Engine Toolkits
     this.pushItem(
       items,
       'Actions',
-      'Panchromatic SED Fitter Studio',
+      'Panchromatic SED Fitter',
       'Multi-band UV-to-FIR SED synthesis, dust attenuation, SFH templates & chi-squared diagnostics',
       'sed fitter panchromatic photometry uv ir fir dust sfh stellar mass sfr',
       31,
@@ -1197,7 +1454,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'GalaPy Panchromatic UV-to-Radio SED Studio',
+      'GalaPy Panchromatic UV-to-Radio SED',
       'Dual-Engine Toolkit — In-situ/delayed/log-normal SFH, Charlot & Fall dust attenuation, energy-balanced MBB + PAH & radio continuum',
       'galapy panchromatic sed uv radio charlot fall dust mbb pah synchrotron free-free dsfg photometry',
       31,
@@ -1251,7 +1508,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'linetools CGM Absorption Line Studio',
+      'linetools CGM Absorption Line',
       'Dual-Engine Toolkit — Morton 2003 / Cashman+17 catalog, velocity stacks, AODM N_a(v), W_r & multi-ion AbsSystem',
       'linetools pypeit morton cashman aodm equivalent width velocity stack abssystem cgm igm dla doublet absorption',
       31,
@@ -1278,7 +1535,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'THOR Voronoi MCRT Studio',
+      'THOR Voronoi MCRT',
       'Dual-Engine Toolkit — Byrohl & Nelson Voronoi resonant-line MCRT (Ly-α, Mg II, C IV), core-skipping, f_esc & SB(r)',
       'thor byrohl nelson voronoi mcrt lya lyman mgii civ resonant radiative transfer f_esc surface brightness halo',
       31,
@@ -1440,9 +1697,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'RAMSES AMR + RASCAS Radiative Transfer Toolkit',
-      'Dual-Engine Toolkit — Octree AMR refinement, MHD/RT namelists & Lyman-alpha RASCAS diagnostics',
-      'ramses rascas toolkit dual engine amr octree radiative transfer namelist lya',
+      'RAMSES / Pymses AMR Octree Hydrodynamics Toolkit',
+      'Dual-Engine Toolkit — Octree AMR refinement, Truelove Jeans floor, RT/MHD star formation & ramses.nml export',
+      'ramses pymses osyris yt toolkit dual engine amr octree truelove jeans mhd rt namelist',
       31,
       () => this.extraActions.onOpenRamsesToolkit?.(),
     );
@@ -1513,8 +1770,8 @@ export class CommandPalette {
       items,
       'Actions',
       'VPFIT Multi-Component Voigt Profile Toolkit',
-      'Dual-Engine Toolkit — High-precision Voigt line fitting (log N, b, z), AOD & vpfit_fort.26 export',
-      'vpfit toolkit dual engine voigt profile absorption aod column density doppler quasar',
+      'Dual-Engine Toolkit — Multi-component tied Voigt forward evaluation (log N, b, z), vpfit.f26 & run_voigtfit.py export',
+      'vpfit voigtfit toolkit dual engine voigt profile absorption column density doppler quasar',
       32,
       () => this.extraActions.onOpenVpfitToolkit?.(),
     );
@@ -1540,7 +1797,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Guided Science Workflows & Linked Research Workbench',
-      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 16 orders of magnitude with floating stepper, ?workflow= links & Python export`,
+      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 21 orders of magnitude (10 km to 303+ Mpc) with floating stepper, ?workflow= links & Python export`,
       'guided science workflows linked research workbench pipeline multi-lab stepper deep link python cgs_client',
       33,
       () => this.extraActions.onOpenWorkflowWorkbench?.(),
@@ -1560,7 +1817,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'Python Macro Recorder & Jupyter (.ipynb)',
       'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
       'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
       32,
@@ -1652,9 +1909,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Load Native Benchmark Galaxy (TNG50-1 #472)',
-      'CGM — 4.8M cells, < 30 ms L3/L4',
-      'benchmark galaxy tng50 native rust',
+      'Load Native Benchmark Galaxy',
+      benchmarkSubtitle(NATIVE_BENCHMARK_GALAXY),
+      `benchmark galaxy native rust ${NATIVE_BENCHMARK_GALAXY.suite} ${NATIVE_BENCHMARK_GALAXY.rawId ?? ''}`,
       28,
       () => {
         store.patch({ engineMode: 'rust-local' });
@@ -1664,9 +1921,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Load Native Benchmark Cluster (TNG-Cluster #001)',
-      'ICM — 14.2M cells, Cool-Core',
-      'benchmark cluster icm tng-cluster native rust',
+      'Load Native Benchmark Cluster',
+      benchmarkSubtitle(NATIVE_BENCHMARK_CLUSTER),
+      `benchmark cluster native rust ${NATIVE_BENCHMARK_CLUSTER.suite} ${NATIVE_BENCHMARK_CLUSTER.rawId ?? ''}`,
       28,
       () => {
         store.patch({ engineMode: 'rust-local' });
@@ -1677,7 +1934,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Open Smart Sightline Finder',
-      '⌘J / Ctrl+J — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk',
+      `${formatShortcutLabel('Mod+J')} — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk`,
       'smart sightline finder filter query dla lls strong ovi multiphase outflow disk azimuth impact ray step cmd+j ctrl+j',
       29,
       () => this.extraActions.onToggleSightlineFinder?.(),
@@ -1708,7 +1965,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Face-on',
       '1 — Align 3D stage to disk normal (0° inclination)',
-      'camera preset face-on face view disk normal 3d stage 1',
+      'camera preset canonical view face-on face view disk normal 3d viewport stage 1',
       26,
       () => this.extraActions.onCameraPreset?.('face-on'),
     );
@@ -1717,7 +1974,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Edge-on',
       '2 — Align 3D stage edge-on (90° inclination)',
-      'camera preset edge-on edge view inclination 3d stage 2',
+      'camera preset canonical view edge-on edge view inclination 3d viewport stage 2',
       26,
       () => this.extraActions.onCameraPreset?.('edge-on'),
     );
@@ -1726,7 +1983,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Isometric',
       '3 — 35°/45° isometric 3D projection',
-      'camera preset isometric iso 3d projection 3',
+      'camera preset canonical view isometric iso 3d viewport projection 3',
       26,
       () => this.extraActions.onCameraPreset?.('iso'),
     );
@@ -1735,7 +1992,7 @@ export class CommandPalette {
       'Actions',
       'Camera: Reset',
       '0 / R — Restore scale-appropriate default home view',
-      'camera preset reset home recenter 3d stage 0 r',
+      'camera preset canonical view reset home recenter 3d viewport stage 0 r',
       26,
       () => this.extraActions.onCameraPreset?.('reset'),
     );
@@ -1787,9 +2044,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Switch Ionization Grid: FG20 approx. (c17.03 + offsets)',
-      'Select FG20 approx. (c17.03 table + hand-set offsets) in Analysis & Spectra',
-      'cloudy c23 c23.01 fg20 approx ionization grid switch model phase ratio uvb',
+      'Switch Ionization Grid: CLOUDY c23.01 / FG20',
+      'Select CLOUDY c23.01 / FG20 in Analysis & Spectra',
+      'cloudy c23 c23.01 fg20 ionization grid switch model phase ratio uvb',
       27,
       () => this.extraActions.onSwitchCloudyModel?.('c23-fg20'),
     );
@@ -1905,7 +2162,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Undo Navigation / View',
-      '⌘Z / Ctrl+Z — Step back across object, sightline, scale, and tab changes',
+      `${formatShortcutLabel('Mod+Z')} — Step back across object, sightline, scale, and tab changes`,
       'undo history back cmd+z ctrl+z revert previous view',
       27,
       () => this.extraActions.onUndo?.(),
@@ -1914,7 +2171,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Redo Navigation / View',
-      '⇧⌘Z / Ctrl+Y — Re-apply undone object, sightline, scale, or tab change',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Re-apply undone object, sightline, scale, or tab change`,
       'redo history forward shift+cmd+z ctrl+y',
       26,
       () => this.extraActions.onRedo?.(),
@@ -1972,7 +2229,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Export Publication Figure / Session',
-      '⌘⇧E / ⌘S — 2×/3× PNG Composite & .cgs-session.json',
+      `${formatShortcutLabel('Mod+Shift+E')} / ${formatShortcutLabel('Mod+S')} — 2×/3× PNG Composite & .cgs-session.json`,
       'export publication figure png journal paper save load session json',
       27,
       () => this.extraActions.onOpenExport?.(),
@@ -1981,8 +2238,8 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Native Voronoi Super-Res',
-      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
-      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      'Switch 3D stage between Native Voronoi raytracer and Nested LOD volume',
+      'voronoi superres super resolution raytrace clipmap nested lod slice salsa rust 3d render mode',
       27,
       () => this.extraActions.onToggleVoronoiSuperres?.(),
     );
@@ -2026,6 +2283,27 @@ export class CommandPalette {
       22,
       () => uisfx.toggle(),
     );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Auto-Orbit',
+      'O',
+      'orbit auto rotate spin turn camera 3d',
+      22,
+      () => store.patch({ autoOrbit: !store.get().autoOrbit }),
+    );
+    if (this.extraActions.onSaveSnapshot) {
+      const save = this.extraActions.onSaveSnapshot;
+      this.pushItem(
+        items,
+        'Actions',
+        'Save 3D Snapshot (PNG)',
+        'Current 3D view as a PNG',
+        'snapshot screenshot png save export image 3d capture',
+        21,
+        () => save(),
+      );
+    }
     this.pushItem(
       items,
       'Actions',
@@ -2082,7 +2360,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Atlas Sidebar',
-      '⌘B / \\ — Show or collapse the object sidebar',
+      `${formatShortcutLabel('Mod+B')} / \\ — Show or collapse the object sidebar`,
       'toggle atlas sidebar rail collapse hide show panel',
       22,
       () => {
@@ -2131,14 +2409,18 @@ export class CommandPalette {
       items,
       'Actions',
       'Open Documentation Portal (/docs)',
-      'Full searchable docs — Install, 3D Studio, 46 Toolkits, SDK, CLI, MCP & API',
+      'Full searchable docs — Install, 3D Studio, Toolkits, SDK, CLI, MCP & API',
       'docs documentation portal guide api reference cli sdk mcp benchmarks search /docs',
       21,
       () => {
         if (this.extraActions.onOpenDocs) {
           this.extraActions.onOpenDocs();
         } else {
-          window.open('/docs', '_blank', 'noopener,noreferrer');
+          window.open(
+            toServerAssetUrl(isTauriRuntime() ? '/docs/?desktop=1' : '/docs/'),
+            '_blank',
+            'noopener,noreferrer',
+          );
         }
       },
     );
@@ -2159,6 +2441,194 @@ export class CommandPalette {
       'update version release upgrade check',
       18,
       () => store.openUpdateModal(),
+    );
+
+    // Pro-Studio Workspace Shortcuts & Quick Actions (2D Maps, 3D Viewport, Spectra Pane, Analysis)
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Aperture Undo',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last 2D aperture or region edit`,
+      '2d maps fits observatory aperture region undo history ctrl+z cmd+z',
+      23,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-undo]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Aperture Redo',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone 2D aperture edit`,
+      '2d maps fits observatory aperture region redo history ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-redo]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Clear / Delete Aperture',
+      'Delete / Backspace — Delete active 2D aperture or clear drawn regions',
+      '2d maps fits observatory aperture region delete backspace clear remove',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-clear]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Toggle Colormap Invert (_r)',
+      'Toolbar — Invert the active 2D map colormap LUT (_r)',
+      '2d maps fits colormap invert reverse _r lut colorbar',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-action="cmap-invert"]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Auto-Scale vmin / vmax',
+      'Toolbar — Auto-scale 2D map vmin/vmax to 1st–99th percentiles',
+      '2d maps fits auto scale vmin vmax percentile colorbar limits stretch',
+      22,
+      () => this.runWorkspaceButtonAction('fits', '[data-action="scale-auto-p1-99"]'),
+    );
+    this.pushItem(
+      items,
+      '2D Maps',
+      '2D Maps: Toggle Right Rail Collapse',
+      'Toolbar — Collapse or expand the 2D Maps cursor profiler right rail',
+      '2d maps fits right rail collapse expand drawer profiler sidebar toggle',
+      21,
+      () => this.runWorkspaceButtonAction('fits', '[data-obs2d-toggle-drawer]'),
+    );
+
+    this.pushItem(
+      items,
+      '3D Viewport',
+      '3D Viewport: Camera Undo',
+      `${formatShortcutLabel('Mod+Z')} — Step back to the previous 3D camera viewpoint`,
+      '3d viewport camera undo history viewpoint fly-to ctrl+z cmd+z',
+      23,
+      () => this.runWorkspaceButtonAction('cgm', '[data-camera-history="undo"]'),
+    );
+    this.pushItem(
+      items,
+      '3D Viewport',
+      '3D Viewport: Camera Redo',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Re-apply the undone 3D camera viewpoint`,
+      '3d viewport camera redo history viewpoint fly-to ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () => this.runWorkspaceButtonAction('cgm', '[data-camera-history="redo"]'),
+    );
+
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Undo Zoom / Pan',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last spectrum velocity zoom or pan step`,
+      'spectra pane spectrum zoom pan undo history velocity ctrl+z cmd+z',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-history-undo"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Redo Zoom / Pan',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone spectrum zoom or pan step`,
+      'spectra pane spectrum zoom pan redo history velocity ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-history-redo"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Reset Zoom',
+      `${formatShortcutLabel('Mod+0')} — Restore full velocity range in the Spectra pane`,
+      'spectra pane spectrum reset zoom full velocity window ctrl+0 cmd+0',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-action="spectra-reset-zoom"]', {
+          paneView: 'spectra',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Wheel Zoom-to-Cursor',
+      'Scroll — Zoom spectrum velocity window anchored at the pointer cursor',
+      'spectra pane spectrum wheel scroll zoom cursor velocity pointer',
+      20,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Drag-to-Pan',
+      'Drag — Pan zoomed spectrum velocity window horizontally',
+      'spectra pane spectrum drag pan velocity window scroll',
+      20,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+    this.pushItem(
+      items,
+      'Spectra Pane',
+      'Spectra: Velocity Brush (Shift+Drag)',
+      'Shift+Drag — Brush a velocity range across spectra and 3D sightline',
+      'spectra pane spectrum shift drag velocity brush caliper ew selection',
+      21,
+      () => this.focusWorkspacePane('spectra', '.spectra-canvas, #spectra-pane', { paneView: 'spectra' }),
+    );
+
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Undo View / Filter',
+      `${formatShortcutLabel('Mod+Z')} — Undo the last Analysis workspace view or filter change`,
+      'analysis workspace view filter undo history phase diagram ctrl+z cmd+z',
+      23,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-analysis-undo]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Redo View / Filter',
+      `${formatShortcutLabel('Mod+Shift+Z')} / ${formatShortcutLabel('Mod+Y')} — Redo the last undone Analysis view or filter change`,
+      'analysis workspace view filter redo history phase diagram ctrl+shift+z cmd+shift+z ctrl+y',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-analysis-redo]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Phase-Diagram Colormap Invert (_r)',
+      'Toolbar — Invert phase-diagram publication colormap LUT (_r)',
+      'analysis workspace phase diagram colormap invert reverse _r lut colorbar',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-phase-cmap-invert]', {
+          paneView: 'analysis',
+        }),
+    );
+    this.pushItem(
+      items,
+      'Analysis Workspace',
+      'Analysis: Phase-Diagram Auto vmin / vmax',
+      'Toolbar — Auto-range phase-diagram colorbar vmin/vmax to active sightline data',
+      'analysis workspace phase diagram auto scale range vmin vmax colorbar',
+      22,
+      () =>
+        this.runWorkspaceButtonAction('spectra', '[data-phase-range-auto]', {
+          paneView: 'analysis',
+        }),
     );
 
     for (const scaleId of SCALE_ORDER) {
@@ -2217,6 +2687,8 @@ export class CommandPalette {
     }
 
     this.items = items;
+    // Rows hold closures over the old items; re-run the search so removed entries cannot be selected.
+    if (store.get().paletteOpen) this.filterAndRender(this.input.value);
   }
 
   refreshPresets(): void {
@@ -2227,19 +2699,24 @@ export class CommandPalette {
     const q = query.trim().toLowerCase();
     const totalCatalog = CATALOG_OBJECTS.length + store.get().nativeSnapshots.length;
 
+    const shown = this.items.filter((it) => it.visible?.() !== false);
     if (!q) {
-      this.filtered = this.items.slice(0, 20);
-      this.totalMatches = this.items.length;
+      this.filtered = shown.slice(0, 20);
+      this.totalMatches = shown.length;
       this.metaEl.textContent = `${totalCatalog} objects, ${FIELDS.length} fields, ${EMISSION_LINES_12.length} lines`;
     } else {
-      const tokens = q.split(/\s+/).filter(Boolean);
+      const terms = paletteQueryTerms(q).map((t) => ({
+        ...t,
+        // A complete ion that exists lists only that ion; a half-typed one ("o v", "ne vi") lists the ions it starts.
+        end: (!t.whole ? 'any' : shown.some((it) => termScore(t, it, 'word') >= 0) ? 'word' : 'numeral') as WordEnd,
+      }));
       const scored: Array<{ item: PaletteItem; score: number }> = [];
 
-      for (const it of this.items) {
+      for (const it of shown) {
         let totalScore = it.priority * 0.25;
         let matchedAll = true;
-        for (const tok of tokens) {
-          const s = fuzzyTokenScore(tok, it.titleLower, it.subtitleLower, it.haystack);
+        for (const term of terms) {
+          const s = termScore(term, it, term.end);
           if (s < 0) {
             matchedAll = false;
             break;
@@ -2253,12 +2730,14 @@ export class CommandPalette {
 
       scored.sort((a, b) => b.score - a.score);
       this.totalMatches = scored.length;
-      this.filtered = scored.slice(0, 32).map((s) => s.item);
-      this.metaEl.textContent =
-        this.totalMatches === 0
-          ? `0 of ${totalCatalog} objects`
-          : `${this.totalMatches} match${this.totalMatches === 1 ? '' : 'es'} across ${totalCatalog} objects`;
+      // One header per group: groups ordered by their best hit, so row 0 stays the top match.
+      const top = scored.slice(0, 32).map((s) => s.item);
+      const groupRank = new Map<string, number>();
+      for (const it of top) if (!groupRank.has(it.group)) groupRank.set(it.group, groupRank.size);
+      this.filtered = top.sort((a, b) => groupRank.get(a.group)! - groupRank.get(b.group)!);
+      this.metaEl.textContent = `${this.totalMatches} result${this.totalMatches === 1 ? '' : 's'}`;
     }
+    this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filtered.length - 1));
 
     this.renderRows();
   }
@@ -2286,7 +2765,7 @@ export class CommandPalette {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
       this.input.removeAttribute('aria-activedescendant');
-      this.resultsEl.innerHTML = `<div class="palette-empty">No matching objects, scales, TEMET fields, or emission lines.</div>`;
+      this.resultsEl.innerHTML = `<div role="presentation" class="palette-empty">No results</div>`;
       return;
     }
 
@@ -2297,6 +2776,7 @@ export class CommandPalette {
         lastGroup = item.group;
         const header = document.createElement('div');
         header.className = 'palette-group-title';
+        header.setAttribute('role', 'presentation');
         header.textContent = item.group;
         frag.appendChild(header);
       }
@@ -2311,7 +2791,7 @@ export class CommandPalette {
         <span class="palette-row-title">${escapeHtml(item.title)}</span>
         <span class="palette-row-sub mono">${escapeHtml(item.subtitle)}</span>
       `;
-      row.addEventListener('mouseenter', () => {
+      const syncHighlight = () => {
         this.selectedIndex = idx;
         this.resultsEl.querySelectorAll('.palette-row').forEach((r, i) => {
           const isSelected = i === idx;
@@ -2319,11 +2799,13 @@ export class CommandPalette {
           r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         });
         this.input.setAttribute('aria-activedescendant', row.id);
-      });
+      };
+      row.addEventListener('mouseenter', syncHighlight);
+      row.addEventListener('focus', syncHighlight);
       row.addEventListener('click', () => {
         uisfx.play('select');
         store.patch({ paletteOpen: false });
-        item.run();
+        this.runItem(item);
       });
       frag.appendChild(row);
     });

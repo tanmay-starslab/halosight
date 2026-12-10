@@ -85,7 +85,7 @@ describe('Audit 59A — 3D Viewer & Render Studio GPU Resource Leaks & Async Rac
     assert.match(src, /let\s+explorerLayerSeq\s*=\s*0;/);
     assert.match(
       src,
-      /msg\.type\s*===\s*"cgs:set-explorer-layer"[\s\S]*?const\s+seq\s*=\s*\+\+explorerLayerSeq;[\s\S]*?if\s*\(!viewer\?\.setSpecies\s*\|\|\s*seq\s*!==\s*explorerLayerSeq\s*\|\|\s*cancelled\)\s*return;[\s\S]*?const\s+ok\s*=\s*await\s+viewer\.setSpecies\(cand\);\s*\n\s*if\s*\(seq\s*!==\s*explorerLayerSeq\s*\|\|\s*cancelled\)\s*return;/,
+      /msg\.type\s*===\s*"cgs:set-explorer-layer"[\s\S]*?const\s+seq\s*=\s*\+\+explorerLayerSeq;[\s\S]*?for\s*\(const\s+cand\s+of\s+EXPLORER_LAYERS\[layerId\]\.fields\)\s*\{\s*\n\s*if\s*\(seq\s*!==\s*explorerLayerSeq\s*\|\|\s*cancelled\)\s*return;[\s\S]*?await\s+viewer\.setSpecies\(cand\)/,
     );
   });
 

@@ -68,7 +68,13 @@ pub const SPEC_N_BINS: usize = 200;
 /// Thermal Doppler velocity $v_{\rm th} = \sqrt{2 k_B T / m_p}$ [km/s].
 #[inline]
 pub fn thermal_velocity_kms(temp_k: f64) -> f64 {
-    let t = temp_k.clamp(100.0, 1.0e8);
+    let t = if temp_k.is_finite() {
+        temp_k.clamp(100.0, 1.0e8)
+    } else if temp_k.is_infinite() && temp_k.is_sign_positive() {
+        1.0e8
+    } else {
+        100.0
+    };
     (2.0 * K_B_CGS * t / M_P_CGS).sqrt() * 1.0e-5
 }
 
@@ -1331,6 +1337,8 @@ pub fn run_lya_shell_mcrt(req: &LyaShellRequest) -> Result<LyaMcrtResult, String
         || !req.dust_albedo.is_finite()
         || !req.sigma_i_kms.is_finite()
         || !req.clump_covering_factor.is_finite()
+        || !req.r_halo_kpc.is_finite()
+        || !req.redshift.is_finite()
     {
         return Err("All numeric Ly-alpha MCRT parameters must be finite".into());
     }
@@ -1413,7 +1421,15 @@ pub fn run_lya_snapshot_mcrt(
     };
     let n_photons = req.n_photons.clamp(500, 25_000);
 
-    let r_max = (snapshot.meta.rvir_kpc.max(snapshot.meta.box_size_kpc * 0.45)).clamp(15.0, 120.0);
+    let r_raw = snapshot
+        .meta
+        .rvir_kpc
+        .max(snapshot.meta.view_extent_kpc() * 0.45);
+    let r_max = if r_raw.is_finite() {
+        r_raw.clamp(15.0, 120.0)
+    } else {
+        50.0
+    };
     let r_max_sq = r_max * r_max;
     let dr = r_max / (n_shells as f64);
     let inv_dr = 1.0 / dr;
@@ -1436,7 +1452,7 @@ pub fn run_lya_snapshot_mcrt(
         let dy = f64::from(snapshot.y_kpc[i]) - cy;
         let dz = f64::from(snapshot.z_kpc[i]) - cz;
         let r2 = dx * dx + dy * dy + dz * dz;
-        if r2 >= r_max_sq {
+        if !r2.is_finite() || r2 >= r_max_sq {
             continue;
         }
         let vol_i = cell_volume_kpc3(snapshot, i);
@@ -1445,22 +1461,46 @@ pub fn run_lya_snapshot_mcrt(
         }
         let rad = r2.sqrt();
         let bi = ((rad * inv_dr) as usize).min(n_shells - 1);
-        let nh = f64::from(snapshot.nh_cm3[i]).max(0.0);
-        let xhi = snapshot.neutral_fraction(i).clamp(1.0e-6, 1.0);
+        let nh_raw = f64::from(snapshot.nh_cm3[i]);
+        let nh = if nh_raw.is_finite() {
+            nh_raw.max(0.0)
+        } else {
+            0.0
+        };
+        let xhi_raw = snapshot.neutral_fraction(i);
+        let xhi = if xhi_raw.is_finite() {
+            xhi_raw.clamp(1.0e-6, 1.0)
+        } else {
+            1.0e-6
+        };
         let nhi = nh * xhi;
-        let t = f64::from(snapshot.temp_k[i]).clamp(1.0e3, 1.0e7);
-        let z_sol = f64::from(snapshot.metallicity_zsun[i]).clamp(0.0, 10.0);
-        let vr = if rad > 1.0e-5 {
-            (dx * f64::from(snapshot.vx_kms[i])
-                + dy * f64::from(snapshot.vy_kms[i])
-                + dz * f64::from(snapshot.vz_kms[i]))
-                / rad
+        let t_raw = f64::from(snapshot.temp_k[i]);
+        let t = if t_raw.is_finite() {
+            t_raw.clamp(1.0e3, 1.0e7)
+        } else {
+            1.0e4
+        };
+        let z_raw = f64::from(snapshot.metallicity_zsun[i]);
+        let z_sol = if z_raw.is_finite() {
+            z_raw.clamp(0.0, 10.0)
+        } else {
+            0.0
+        };
+        let vx = f64::from(snapshot.vx_kms[i]);
+        let vy = f64::from(snapshot.vy_kms[i]);
+        let vz = f64::from(snapshot.vz_kms[i]);
+        let vr = if rad > 1.0e-5 && vx.is_finite() && vy.is_finite() && vz.is_finite() {
+            let v_rad = (dx * vx + dy * vy + dz * vz) / rad;
+            if v_rad.is_finite() { v_rad } else { 0.0 }
         } else {
             0.0
         };
         // Volume-weighted radial n_HI and M_HI-weighted (n_HI * V_i) gas properties
         // so Lagrangian moving-mesh/SPH cells (V_i = m_i / rho_i) do not bias toward tiny dense clumps.
         let w = nhi * vol_i;
+        if !w.is_finite() {
+            continue;
+        }
         sum_nhi_vol[bi] += w;
         sum_vol[bi] += vol_i;
         sum_t_w[bi] += t * w;
@@ -1730,7 +1770,7 @@ pub fn format_lya_mcrt_csv(res: &LyaMcrtResult) -> String {
     let mut out = String::with_capacity(256 + res.velocity_kms.len() * 32);
     let _ = writeln!(
         out,
-        "# Cosmic Gas Studio Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}",
+        "# HaloSight Ly-alpha MCRT ({}) | logNHI={:.2} | T={:.0} K | v_exp={:.1} km/s | tau_dust={:.2} | f_esc_Lya={:.4} | dv_peak={:.1} km/s | B/R={:.3} | f_esc_LyC_proxy={:.4}",
         res.source_label,
         res.log_nhi,
         res.temp_k,
@@ -2024,6 +2064,9 @@ mod tests {
 
     fn make_test_snapshot_meta(name: &str, rvir_kpc: f64, num_cells: usize) -> crate::snapshot::SnapshotMeta {
         crate::snapshot::SnapshotMeta {
+            periodic: false,
+            periodic_origin_kpc: None,
+            crop_radius_kpc: None,
             name: name.into(),
             format: crate::snapshot::SimFormat::ArepoTng,
             num_cells,
@@ -2036,6 +2079,10 @@ mod tests {
             xhat: [1.0, 0.0, 0.0],
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
+            cosmology: None,
+            vsys_kms: None,
+            file_to_local_basis: None,
+            sanitized_counts: Default::default(),
         }
     }
 
@@ -2459,7 +2506,7 @@ mod tests {
         let res = run_lya_shell_mcrt(&req).expect("static dusty shell");
         assert!(res.f_esc_lya > 0.0 && res.f_esc_lya < 1.0);
         let csv = format_lya_mcrt_csv(&res);
-        assert!(csv.starts_with("# Cosmic Gas Studio Ly-alpha MCRT ("));
+        assert!(csv.starts_with("# HaloSight Ly-alpha MCRT ("));
         assert_eq!(csv.lines().count(), 2 + res.velocity_kms.len());
 
         // 2. Verify snapshot MCRT with radial r2 pre-culling matches exact 10^17.2..10^21 clamp.

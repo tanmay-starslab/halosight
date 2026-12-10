@@ -1,6 +1,17 @@
 import { settingsStore, type StudioSettings } from '../state/settings';
 import { formatMathHtml } from '../utils/mathFormat';
+import { formatShortcutLabel } from './shortcutKeys';
 
+/**
+ * Single Unified Tooltip Engine & Vocabulary:
+ * - `data-tooltip`: canonical single-string tooltip (supports multiline "Title\nBody",
+ *   and trailing shortcut hints like "(K)").
+ * - `data-tip-title` / `data-tip` / `data-tip-physics` / `data-tip-shortcut` / `data-tip-placement` /
+ *   `data-tip-ignore`: structured rich-tooltip slots used in `ui/src/`, `portals/unified3d`, and
+ *   synced upstream portal `data-tip` control help lines.
+ * - `data-cgs-title`: runtime promotion fallback for dynamic native `title` attributes (disallowed
+ *   in static sources by `scripts/audit_ui_invariants.py`).
+ */
 export const TOOLTIP_ANCHOR_SELECTOR =
   '[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]';
 
@@ -12,8 +23,90 @@ const AUTO_ARIA_LABEL_ATTR = 'data-cgs-auto-aria-label';
 const AUTO_TOOLTIP_ATTR = 'data-cgs-auto-tooltip';
 const CROSS_FRAME_HIDE_MSG_TYPE = 'cgs-hide-tooltip';
 
-// Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document
-const activeControllerByDoc = new WeakMap<object, UnifiedTooltipController>();
+const TAURI_ORIGINS = new Set([
+  'tauri://localhost',
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+]);
+
+function isLoopbackHost(hostname: string): boolean {
+  return (
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
+function isAllowedTooltipOrigin(origin: string): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
+  const expected = window.location.origin;
+  if (expected === 'null') return origin === 'null';
+  if (origin === expected) return true;
+  if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
+    return true;
+  }
+  if (TAURI_ORIGINS.has(expected)) {
+    try {
+      const parsed = new URL(origin);
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        isLoopbackHost(parsed.hostname)
+      );
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function isAllowedTooltipMessageOrigin(origin: string | undefined, ev: Event): boolean {
+  if (typeof window === 'undefined' || !window.location) {
+    if (typeof origin === 'string' && origin.length > 0) return false;
+    return true;
+  }
+  if (typeof origin !== 'string' || origin.length === 0) {
+    // Allow minimal non-browser test shims where origin was omitted, but reject real empty-origin MessageEvents
+    if (typeof window.MessageEvent === 'function' && ev instanceof window.MessageEvent) {
+      return false;
+    }
+    return origin === undefined;
+  }
+  return isAllowedTooltipOrigin(origin);
+}
+
+function resolveSafePostTargetOrigin(targetUrl?: string | null): string {
+  if (typeof window === 'undefined' || !window.location) return '/';
+  if (targetUrl) {
+    try {
+      const base =
+        window.location.href && window.location.href !== 'about:blank'
+          ? window.location.href
+          : undefined;
+      const parsed = base ? new URL(targetUrl, base) : new URL(targetUrl);
+      if (parsed.protocol === 'tauri:' && parsed.host === 'localhost') {
+        return 'tauri://localhost';
+      }
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  if (window.location.origin && window.location.origin !== 'null') {
+    return window.location.origin;
+  }
+  return '/';
+}
+
+// Strict per-document singleton registry so two tooltip controllers can NEVER coexist on document.
+// Kept on globalThis: the standalone bundle loaded under two URLs (unified3d imports
+// /portals/shared/js/unifiedTooltip.js, viewer3d.js imports ./unifiedTooltip.js) is two module instances.
+const REGISTRY_KEY = Symbol.for('cgs.unifiedTooltip.activeControllerByDoc');
+const activeControllerByDoc: WeakMap<object, UnifiedTooltipController> = ((
+  globalThis as Record<symbol, unknown>
+)[REGISTRY_KEY] ??= new WeakMap()) as WeakMap<object, UnifiedTooltipController>;
 
 export interface ParsedTooltipPayload {
   title: string;
@@ -115,14 +208,44 @@ export function promoteNativeTitle(el: Element): string | null {
   return null;
 }
 
+/**
+ * Give a control with a `data-tooltip` and no visible text or author ARIA name the tooltip text
+ * as its `aria-label`, the accessible name a native `title` used to provide (WCAG 4.1.2).
+ */
+export function syncTooltipAriaLabel(el: Element): void {
+  // a promoted native title owns the accessible name (promoteNativeTitle)
+  if (el.hasAttribute('data-cgs-title')) return;
+  const text = (el.getAttribute('data-tooltip') ?? '').trim();
+  const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === '1';
+  if (!isAutoAria && (el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby'))) return;
+  // a form control named by a <label> keeps that name; aria-label would override it
+  const labelled =
+    ((el as HTMLInputElement).labels?.length ?? 0) > 0 ||
+    (typeof el.closest === 'function' && el.closest('label') !== null);
+  if (!text || labelled || (el.textContent ?? '').trim().length > 0) {
+    if (isAutoAria) {
+      el.removeAttribute('aria-label');
+      el.removeAttribute(AUTO_ARIA_LABEL_ATTR);
+    }
+    return;
+  }
+  el.setAttribute('aria-label', text);
+  el.setAttribute(AUTO_ARIA_LABEL_ATTR, '1');
+}
+
 export function promoteSubtreeTitles(root: ParentNode): void {
   if (isElementLike(root)) {
     promoteNativeTitle(root);
+    syncTooltipAriaLabel(root);
   }
   if (typeof root.querySelectorAll !== 'function') return;
   const nodes = root.querySelectorAll('[title]');
   for (let i = 0; i < nodes.length; i++) {
     promoteNativeTitle(nodes[i]);
+  }
+  const tipped = root.querySelectorAll('[data-tooltip]');
+  for (let i = 0; i < tipped.length; i++) {
+    syncTooltipAriaLabel(tipped[i]);
   }
 }
 
@@ -139,27 +262,56 @@ export function promoteAncestorTitles(el: Element | null): void {
   }
 }
 
+const SINGLE_KEY_RE = /^[A-Za-z0-9?\\/\[\],.;'=`~+\-←→↑↓]$/;
+const NAMED_KEY_RE =
+  /^(?:Esc|Escape|Space|Enter|Return|Tab|Backspace|Delete|Del|Insert|Home|End|PageUp|PageDown|Up|Down|Left|Right|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|F(?:[1-9]|1[0-2]))$/i;
+const MODIFIER_PREFIX_RE =
+  /^(?:(?:[⌘⌥⇧⌃]+|(?:Cmd|Ctrl|Control|Alt|Opt|Option|Shift|Meta|Mod|Super)\+)+)(.+)$/i;
+
+function isShortcutToken(token: string): boolean {
+  const t = token.trim();
+  if (!t || t.length > 16) return false;
+  if (SINGLE_KEY_RE.test(t) || NAMED_KEY_RE.test(t)) return true;
+  const modMatch = t.match(MODIFIER_PREFIX_RE);
+  if (!modMatch) return false;
+  const baseKey = modMatch[1].trim();
+  return SINGLE_KEY_RE.test(baseKey) || NAMED_KEY_RE.test(baseKey);
+}
+
 /**
  * Parse a trailing keyboard shortcut like "(⌘K)", "(T)", "(Alt+1)", "(\\ or ⌘B)"
  * from legacy native `title` text when no explicit `data-tip-shortcut` is provided.
+ * Requires leading whitespace before "(" (preserving "P(k)") and validates each token
+ * against real keys/chords so units/formats/paths like "(ms)", "(JSON)", "(/docs)", "(0-99)" stay intact.
  */
 function extractLegacyShortcut(raw: string): { text: string; shortcut: string } {
-  const m = raw.match(
-    /\s*\(([⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+(?:\s*(?:or|\/)\s*[⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+)?)\)\s*$/,
-  );
+  const m = raw.match(/\s+\(([^()]{1,32})\)\s*$/);
   if (!m) return { text: raw, shortcut: '' };
   const candidate = m[1].trim();
   if (candidate.length > 16) return { text: raw, shortcut: '' };
-  // Avoid mistaking physics units or counts like "(901 objects)" or "(kpc)" for shortcuts
-  if (/^(?:kpc|pc|Mpc|AU|dex|km\/s|CSV|PNG|UV|EUV|X-ray|HF|SSD)$/i.test(candidate)) {
-    return { text: raw, shortcut: '' };
-  }
-  if (/\d+\s+[a-z]/i.test(candidate)) {
+  const parts = candidate.split(/\s+(?:or|\/)\s+/i);
+  if (parts.length > 2 || !parts.every(isShortcutToken)) {
     return { text: raw, shortcut: '' };
   }
   const stripped = raw.slice(0, m.index).trim();
   if (!stripped) return { text: raw, shortcut: '' };
   return { text: stripped, shortcut: candidate };
+}
+
+/**
+ * Source strings may list items as `a | b`; render each item on its own line, never a visible
+ * pipe. A pipe inside open brackets (math such as `P(k | z)`) is content and is kept.
+ */
+export function tipLinesHtml(text: string): string {
+  const open = (s: string) => (s.match(/[([{]/g) ?? []).length - (s.match(/[)\]}]/g) ?? []).length;
+  const pieces = text.split(/(\s+\|\s+)/); // [item, sep, item, sep, item, ...]
+  const lines = [pieces[0]];
+  for (let i = 1; i < pieces.length; i += 2) {
+    const last = lines.length - 1;
+    if (open(lines[last]) > 0) lines[last] += pieces[i] + pieces[i + 1];
+    else lines.push(pieces[i + 1]);
+  }
+  return lines.map((line) => formatMathHtml(line)).join('<br>');
 }
 
 function parseSingleLineOrMultiline(
@@ -179,18 +331,6 @@ function parseSingleLineOrMultiline(
     const first = lines[0];
     const parsed = explicitShortcut ? { text: first, shortcut: explicitShortcut } : extractLegacyShortcut(first);
     const shortcut = parsed.shortcut;
-
-    // Split "Title: description" or "Title — description" cleanly
-    const colonMatch = parsed.text.match(/^([^:—]{2,44})(?::|\s+—\s+)\s*(.{4,})$/);
-    if (colonMatch) {
-      return {
-        title: colonMatch[1].trim(),
-        body: colonMatch[2].trim(),
-        physics: explicitPhysics,
-        shortcut,
-        placement,
-      };
-    }
 
     if (parsed.text.length <= 54) {
       return {
@@ -268,14 +408,101 @@ export function parseTooltipPayload(el: Element): ParsedTooltipPayload | null {
   return parseSingleLineOrMultiline(promotedRaw, explicitPhysics, shortcut, placement);
 }
 
+const POPUP_ROLES = new Set(['menu', 'dialog', 'listbox', 'tree', 'grid']);
+
+function hasRenderedOpenMenu(doc: Document | null | undefined): boolean {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+  const openers = doc.querySelectorAll('[aria-haspopup]');
+  for (let i = 0; i < openers.length; i++) {
+    const o = openers[i];
+    // an opener left expanded inside a hidden pane (display:none) must not silence every tooltip
+    if (
+      o.getAttribute('aria-haspopup') === 'menu' &&
+      o.getAttribute('aria-expanded') === 'true' &&
+      (typeof o.getClientRects !== 'function' || o.getClientRects().length > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * True while `anchor`'s own popover/menu/dialog is open (`aria-expanded="true"` pointing to a
+ * visible `.pop` or popup role), so a tooltip never renders on top of the popup it explains.
+ * Disclosures controlling side drawers (`#side-toggle`, `#pill-controls`) are not popups and keep
+ * their tooltips.
+ */
+export function anchorPopupOpen(anchor: Element): boolean {
+  if (anchor.getAttribute('aria-expanded') !== 'true') return false;
+  const ctrlId = anchor.getAttribute('aria-controls');
+  const doc =
+    (anchor as { ownerDocument?: Document | null }).ownerDocument ??
+    (typeof document !== 'undefined' ? document : null);
+  const target =
+    ctrlId && doc && typeof doc.getElementById === 'function' ? doc.getElementById(ctrlId) : null;
+  if (!target) {
+    const hp = anchor.getAttribute('aria-haspopup');
+    return Boolean(hp && hp !== 'false');
+  }
+  if ((target as HTMLElement).hidden) return false;
+  const role = target.getAttribute('role') ?? '';
+  return (
+    (typeof target.classList?.contains === 'function' && target.classList.contains('pop')) ||
+    POPUP_ROLES.has(role)
+  );
+}
+
+/**
+ * True while a menu is open (an `aria-haspopup="menu"` opener with `aria-expanded="true"`) in this
+ * document (and `anchor` is not inside it) or in a same-origin parent host frame. A tooltip never
+ * covers an open menu: hovering another menu trigger switches the menu, and a tooltip on top of
+ * that would be a second popup.
+ */
+export function menuOpenElsewhere(anchor: Element): boolean {
+  if (typeof document !== 'undefined' && hasRenderedOpenMenu(document)) {
+    let inMenu = false;
+    for (let c: Element | null = anchor; c; c = c.parentElement) {
+      if (c.getAttribute('role') === 'menu') {
+        inMenu = true;
+        break;
+      }
+    }
+    if (!inMenu) return true;
+  }
+  if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+    try {
+      if (hasRenderedOpenMenu(window.parent.document)) {
+        return true;
+      }
+    } catch {
+      // Ignore cross-origin parent frame access errors
+    }
+  }
+  return false;
+}
+
 function findTooltipAnchor(target: EventTarget | null): Element | null {
   if (!isElementLike(target)) return null;
   if (typeof target.closest !== 'function') return null;
   const candidate = target.closest(TOOLTIP_ANCHOR_SELECTOR);
-  if (!candidate) return null;
-  if (candidate.hasAttribute('data-tip-ignore')) return null;
-  if (SKIP_TITLE_TAGS.has(candidate.tagName.toUpperCase())) return null;
-  return candidate;
+  if (candidate) {
+    if (candidate.hasAttribute('data-tip-ignore')) return null;
+    if (SKIP_TITLE_TAGS.has(candidate.tagName.toUpperCase())) return null;
+    return candidate;
+  }
+  const label = target.closest('label');
+  const control = label && 'control' in label ? (label as HTMLLabelElement).control : null;
+  if (
+    isElementLike(control) &&
+    typeof control.matches === 'function' &&
+    control.matches(TOOLTIP_ANCHOR_SELECTOR)
+  ) {
+    if (control.hasAttribute('data-tip-ignore')) return null;
+    if (SKIP_TITLE_TAGS.has(control.tagName.toUpperCase())) return null;
+    return control;
+  }
+  return null;
 }
 
 export class UnifiedTooltipController {
@@ -294,6 +521,25 @@ export class UnifiedTooltipController {
   private visible = false;
   private showTimer: ReturnType<typeof setTimeout> | null = null;
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
+  private tooltipCssLoaded = false;
+  private tooltipCssPromise: Promise<void> | null = null;
+
+  private ensureTooltipCss(): void {
+    if (this.tooltipCssLoaded || this.tooltipCssPromise) return;
+    const loadPromise = import('../styles/unified-tooltip.css')
+      .then(() => {
+        this.tooltipCssLoaded = true;
+        this.tooltipCssPromise = null;
+        if (this.visible && this.activeAnchor && this.activeAnchor.isConnected) {
+          this.renderForAnchor(this.activeAnchor);
+        }
+      })
+      .catch(() => {
+        this.tooltipCssLoaded = false;
+        this.tooltipCssPromise = null;
+      });
+    this.tooltipCssPromise = loadPromise;
+  }
   private installed = false;
   private lastPointerDownAt = 0;
   private observer: MutationObserver | null = null;
@@ -312,6 +558,7 @@ export class UnifiedTooltipController {
   private onBlurBound: () => void;
   private onMessageBound: (e: Event) => void;
   private installedDoc: object | null = null;
+  private verifiedParentOrigin: string | null = null;
 
   constructor() {
     this.onPointerEnterBound = (e) => {
@@ -335,21 +582,101 @@ export class UnifiedTooltipController {
     this.onScrollBound = () => this.hide();
     this.onBlurBound = () => this.hide();
     this.onMessageBound = (e) => {
-      const data = (e as MessageEvent)?.data;
-      if (data && typeof data === 'object' && data.type === CROSS_FRAME_HIDE_MSG_TYPE) {
-        this.hide();
+      const msgEv = e as MessageEvent;
+      const data = msgEv?.data;
+      if (!data || typeof data !== 'object') return;
+      const msgType = (data as { type?: unknown }).type;
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE && msgType !== 'cgs-settings-sync') {
+        return;
       }
+      if (typeof window !== 'undefined') {
+        const origin = typeof msgEv.origin === 'string' ? msgEv.origin : undefined;
+        if (!isAllowedTooltipMessageOrigin(origin, e)) {
+          return;
+        }
+        const src = msgEv.source;
+        if (src) {
+          const isParentOrSelf = src === window.parent || src === window;
+          let isChildFrame = false;
+          if (
+            !isParentOrSelf &&
+            msgType === CROSS_FRAME_HIDE_MSG_TYPE &&
+            typeof document !== 'undefined' &&
+            typeof document.querySelectorAll === 'function'
+          ) {
+            const frames = document.querySelectorAll('iframe');
+            for (let i = 0; i < frames.length; i++) {
+              if ((frames[i] as HTMLIFrameElement).contentWindow === src) {
+                isChildFrame = true;
+                break;
+              }
+            }
+          }
+          if (!isParentOrSelf && !isChildFrame) {
+            return;
+          }
+          if (
+            src === window.parent &&
+            window.parent !== window &&
+            typeof origin === 'string' &&
+            origin.length > 0
+          ) {
+            this.verifiedParentOrigin = origin;
+          }
+        }
+      }
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE) return;
+      this.hide();
     };
   }
 
+  private resolveParentPostTargetOrigin(): string {
+    if (typeof window !== 'undefined' && window.location) {
+      try {
+        const loc = window.location as Location & { ancestorOrigins?: ArrayLike<string> };
+        const ancestorOrigin = loc.ancestorOrigins?.[0];
+        if (ancestorOrigin) {
+          const resolved = resolveSafePostTargetOrigin(ancestorOrigin);
+          if (isAllowedTooltipOrigin(resolved)) {
+            return resolved;
+          }
+        }
+      } catch {
+        // Ignore unavailable ancestorOrigins
+      }
+    }
+    const referrer = typeof document !== 'undefined' ? document.referrer : '';
+    if (referrer) {
+      const resolved = resolveSafePostTargetOrigin(referrer);
+      if (isAllowedTooltipOrigin(resolved)) {
+        return resolved;
+      }
+    }
+    if (this.verifiedParentOrigin && isAllowedTooltipOrigin(this.verifiedParentOrigin)) {
+      return this.verifiedParentOrigin;
+    }
+    return resolveSafePostTargetOrigin(null);
+  }
+
   private broadcastHideToChildFrames(): void {
+    if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+      try {
+        const parentOrigin = this.resolveParentPostTargetOrigin();
+        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, parentOrigin);
+      } catch {
+        // Ignore cross-origin parent postMessage errors
+      }
+    }
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
     const frames = document.querySelectorAll('iframe');
     for (let i = 0; i < frames.length; i++) {
       try {
-        (frames[i] as HTMLIFrameElement).contentWindow?.postMessage(
+        const frame = frames[i] as HTMLIFrameElement;
+        const frameSrc = frame.getAttribute?.('src') ?? frame.src;
+        const targetOrigin = resolveSafePostTargetOrigin(frameSrc);
+        frame.contentWindow?.postMessage(
           { type: CROSS_FRAME_HIDE_MSG_TYPE },
-          '*',
+          targetOrigin,
         );
       } catch {
         // Ignore cross-origin or detached iframe postMessage errors
@@ -458,6 +785,106 @@ export class UnifiedTooltipController {
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
             }
+          } else if (
+            rec.type === 'attributes' &&
+            (rec.attributeName === 'disabled' ||
+              rec.attributeName === 'hidden' ||
+              rec.attributeName === 'data-tip-ignore') &&
+            isElementLike(rec.target)
+          ) {
+            const affectsActive =
+              this.activeAnchor !== null &&
+              (this.activeAnchor === rec.target ||
+                (typeof rec.target.contains === 'function' && rec.target.contains(this.activeAnchor)));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target as Element & { disabled?: boolean; hidden?: boolean };
+              const anchor = this.activeAnchor as Element & { disabled?: boolean; hidden?: boolean };
+              if (
+                rec.attributeName === 'data-tip-ignore' &&
+                (target.hasAttribute('data-tip-ignore') || anchor.hasAttribute('data-tip-ignore'))
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'hidden' &&
+                (target.hasAttribute('hidden') ||
+                  target.hidden === true ||
+                  anchor.hasAttribute('hidden') ||
+                  anchor.hidden === true)
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'disabled' &&
+                (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === 'FIELDSET') &&
+                (target.hasAttribute('disabled') ||
+                  target.disabled === true ||
+                  anchor.hasAttribute('disabled') ||
+                  anchor.disabled === true)
+              ) {
+                this.hide();
+              }
+            }
+          } else if (
+            rec.type === 'attributes' &&
+            rec.attributeName === 'aria-expanded' &&
+            isElementLike(rec.target)
+          ) {
+            if (this.visible && this.activeAnchor === rec.target && anchorPopupOpen(this.activeAnchor)) {
+              this.hide();
+            }
+          } else if (
+            rec.type === 'attributes' &&
+            (rec.attributeName === 'disabled' ||
+              rec.attributeName === 'hidden' ||
+              rec.attributeName === 'data-tip-ignore') &&
+            isElementLike(rec.target)
+          ) {
+            const affectsActive =
+              this.activeAnchor !== null &&
+              (this.activeAnchor === rec.target ||
+                (typeof rec.target.contains === 'function' && rec.target.contains(this.activeAnchor)));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target as Element & { disabled?: boolean; hidden?: boolean };
+              const anchor = this.activeAnchor as Element & { disabled?: boolean; hidden?: boolean };
+              if (
+                rec.attributeName === 'data-tip-ignore' &&
+                (target.hasAttribute('data-tip-ignore') || anchor.hasAttribute('data-tip-ignore'))
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'hidden' &&
+                (target.hasAttribute('hidden') ||
+                  target.hidden === true ||
+                  anchor.hasAttribute('hidden') ||
+                  anchor.hidden === true)
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'disabled' &&
+                (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === 'FIELDSET') &&
+                (target.hasAttribute('disabled') ||
+                  target.disabled === true ||
+                  anchor.hasAttribute('disabled') ||
+                  anchor.disabled === true)
+              ) {
+                this.hide();
+              }
+            }
+          } else if (
+            rec.type === 'attributes' &&
+            (rec.attributeName === 'data-tooltip' ||
+              rec.attributeName === 'data-tip' ||
+              rec.attributeName === 'data-tip-title' ||
+              rec.attributeName === 'data-tip-physics' ||
+              rec.attributeName === 'data-tip-shortcut' ||
+              rec.attributeName === 'data-tip-placement') &&
+            isElementLike(rec.target)
+          ) {
+            if (rec.attributeName === 'data-tooltip') {
+              syncTooltipAriaLabel(rec.target);
+            }
+            if (this.visible && this.activeAnchor === rec.target) {
+              this.renderForAnchor(this.activeAnchor);
+            }
           } else if (rec.type === 'childList' && rec.addedNodes.length > 0) {
             for (let j = 0; j < rec.addedNodes.length; j++) {
               const node = rec.addedNodes[j];
@@ -467,12 +894,27 @@ export class UnifiedTooltipController {
             }
           }
         }
+        if (this.activeAnchor && !this.activeAnchor.isConnected) {
+          this.hide();
+        }
       });
       this.observer.observe(observeRoot, {
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['title'],
+        attributeFilter: [
+          'title',
+          'data-tooltip',
+          'data-tip',
+          'data-tip-title',
+          'data-tip-physics',
+          'data-tip-shortcut',
+          'data-tip-placement',
+          'data-tip-ignore',
+          'aria-expanded',
+          'disabled',
+          'hidden',
+        ],
       });
     }
 
@@ -484,6 +926,7 @@ export class UnifiedTooltipController {
     document.addEventListener('focusin', this.onFocusInBound, true);
     document.addEventListener('focusout', this.onFocusOutBound, true);
     document.addEventListener('keydown', this.onKeyDownBound, true);
+    document.addEventListener('fullscreenchange', this.onScrollBound);
     if (document.documentElement && typeof document.documentElement.addEventListener === 'function') {
       document.documentElement.addEventListener('pointerleave', this.onDocPointerLeaveBound);
     }
@@ -603,8 +1046,9 @@ export class UnifiedTooltipController {
     const related = e.relatedTarget;
     if (related) {
       if (
-        typeof this.activeAnchor.contains === 'function' &&
-        this.activeAnchor.contains(related as Node)
+        (typeof this.activeAnchor.contains === 'function' &&
+          this.activeAnchor.contains(related as Node)) ||
+        findTooltipAnchor(related) === this.activeAnchor
       ) {
         this.clearHideTimer();
         return;
@@ -622,7 +1066,8 @@ export class UnifiedTooltipController {
     const fromAnchor =
       !target ||
       (typeof this.activeAnchor.contains === 'function' &&
-        this.activeAnchor.contains(target as Node));
+        this.activeAnchor.contains(target as Node)) ||
+      findTooltipAnchor(target) === this.activeAnchor;
     const fromTooltip =
       Boolean(
         this.el &&
@@ -671,11 +1116,29 @@ export class UnifiedTooltipController {
 
   private handleFocusOut(e: FocusEvent): void {
     if (!this.activeAnchor) return;
+    const target = e.target;
+    const fromAnchor =
+      !target ||
+      target === this.activeAnchor ||
+      (typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(target as Node)) ||
+      findTooltipAnchor(target) === this.activeAnchor;
+    const fromTooltip = Boolean(
+      this.el &&
+        target &&
+        (target === this.el ||
+          (typeof this.el.contains === 'function' && this.el.contains(target as Node))),
+    );
+    if (!fromAnchor && !fromTooltip) return;
     const related = e.relatedTarget;
     if (
       related &&
-      typeof this.activeAnchor.contains === 'function' &&
-      this.activeAnchor.contains(related as Node)
+      ((typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(related as Node)) ||
+        findTooltipAnchor(related) === this.activeAnchor ||
+        (this.el &&
+          typeof this.el.contains === 'function' &&
+          this.el.contains(related as Node)))
     ) {
       return;
     }
@@ -683,6 +1146,7 @@ export class UnifiedTooltipController {
   }
 
   private scheduleShow(anchor: Element, delayMs: number): void {
+    this.ensureTooltipCss();
     this.clearTimer();
     this.unlinkDescribedBy();
     this.activeAnchor = anchor;
@@ -704,6 +1168,7 @@ export class UnifiedTooltipController {
   }
 
   private renderForAnchor(anchor: Element): void {
+    this.ensureTooltipCss();
     if (!this.el || !this.headEl || !this.titleEl || !this.shortcutEl || !this.bodyEl || !this.physicsEl) {
       return;
     }
@@ -714,9 +1179,17 @@ export class UnifiedTooltipController {
     }
 
     const payload = parseTooltipPayload(anchor);
-    if (!payload) {
+    if (!payload || menuOpenElsewhere(anchor) || anchorPopupOpen(anchor)) {
       this.hide();
       return;
+    }
+
+    const fsHost =
+      typeof document !== 'undefined'
+        ? ((document as { fullscreenElement?: Element | null }).fullscreenElement ?? document.body)
+        : null;
+    if (fsHost && this.el.parentElement !== fsHost && typeof fsHost.appendChild === 'function') {
+      fsHost.appendChild(this.el);
     }
 
     const { showShortcut, showPhysics, showTitle, showBody } = tooltipSlots(payload, settings);
@@ -726,30 +1199,48 @@ export class UnifiedTooltipController {
       return;
     }
 
-    this.titleEl.innerHTML = showTitle ? formatMathHtml(payload.title) : '';
+    this.titleEl.innerHTML = showTitle ? tipLinesHtml(payload.title) : '';
     this.titleEl.hidden = !showTitle;
 
-    this.shortcutEl.textContent = payload.shortcut;
+    this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
     this.shortcutEl.hidden = !showShortcut;
 
     this.headEl.hidden = !showTitle && !showShortcut;
 
-    this.bodyEl.innerHTML = showBody ? formatMathHtml(payload.body) : '';
+    this.bodyEl.innerHTML = showBody ? tipLinesHtml(payload.body) : '';
     this.bodyEl.hidden = !showBody;
 
-    this.physicsEl.innerHTML = showPhysics ? formatMathHtml(payload.physics) : '';
+    this.physicsEl.innerHTML = showPhysics ? tipLinesHtml(payload.physics) : '';
     this.physicsEl.hidden = !showPhysics;
+
+    // Account for CSS zoom on <html> (standalone portal pages scale by 1.12 at >= 1400 px)
+    const rawZoom =
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function' &&
+      typeof document !== 'undefined' &&
+      document.documentElement
+        ? parseFloat((window.getComputedStyle(document.documentElement) as { zoom?: string }).zoom || '1')
+        : 1;
+    const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
 
     // Measure off-frame before showing
     this.el.style.left = '-9999px';
     this.el.style.top = '-9999px';
     this.el.classList.add('is-measuring');
 
-    const tipW = this.el.offsetWidth || 220;
-    const tipH = this.el.offsetHeight || 48;
+    const tipW = (this.el.offsetWidth || 220) * zoom;
+    const tipH = (this.el.offsetHeight || 48) * zoom;
     this.el.classList.remove('is-measuring');
 
-    const rect = anchor.getBoundingClientRect();
+    let rect = anchor.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      const fallback =
+        (typeof anchor.closest === 'function' ? anchor.closest('label') : null) ??
+        anchor.parentElement;
+      if (fallback && typeof fallback.getBoundingClientRect === 'function') {
+        rect = fallback.getBoundingClientRect();
+      }
+    }
     if (rect.width === 0 && rect.height === 0) {
       this.hide();
       return;
@@ -813,18 +1304,18 @@ export class UnifiedTooltipController {
       }
     }
 
-    const clampedLeft = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)),
-    );
-    const clampedTop = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vh - tipH - VIEWPORT_MARGIN, Math.round(pos.top)),
-    );
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - tipW - VIEWPORT_MARGIN);
+    const maxTop = Math.max(VIEWPORT_MARGIN, vh - tipH - VIEWPORT_MARGIN);
+    let clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(maxLeft, Math.round(pos.left)));
+    if (chosenSide === 'right') {
+      clampedLeft = Math.max(rect.right + 6, Math.min(maxLeft, Math.round(pos.left)));
+      clampedLeft = Math.min(maxLeft, clampedLeft);
+    }
+    const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(maxTop, Math.round(pos.top)));
 
     this.el.setAttribute('data-placement', chosenSide);
-    this.el.style.left = `${clampedLeft}px`;
-    this.el.style.top = `${clampedTop}px`;
+    this.el.style.left = `${Math.round(clampedLeft / zoom)}px`;
+    this.el.style.top = `${Math.round(clampedTop / zoom)}px`;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('visible');
     this.visible = true;
@@ -859,6 +1350,7 @@ export class UnifiedTooltipController {
       document.removeEventListener('focusin', this.onFocusInBound, true);
       document.removeEventListener('focusout', this.onFocusOutBound, true);
       document.removeEventListener('keydown', this.onKeyDownBound, true);
+      document.removeEventListener('fullscreenchange', this.onScrollBound);
       if (
         document.documentElement &&
         typeof document.documentElement.removeEventListener === 'function'
@@ -885,6 +1377,7 @@ export class UnifiedTooltipController {
       }
     }
     this.installedDoc = null;
+    this.verifiedParentOrigin = null;
     this.installed = false;
   }
 }

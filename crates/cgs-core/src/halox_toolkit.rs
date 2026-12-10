@@ -46,7 +46,15 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, HaloxBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheEntry = (
+    Instant,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    HaloxBridgeStatus,
+);
+static BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Forward-mode Dual numbers (mirroring JAX forward-mode AD / `jax.jvp`)
@@ -845,15 +853,16 @@ impl Eh98Params {
 fn tophat_window_and_deriv_scalar(x: f64) -> (f64, f64) {
     if x.abs() < 1.0e-3 {
         let x2 = x * x;
-        let w = 1.0 - x2 / 10.0 + (x2 * x2) / 280.0;
-        let dw = -x / 5.0 + (x2 * x) / 70.0;
+        let w = 1.0 - x2 * 0.1 + (x2 * x2) * (1.0 / 280.0);
+        let dw = -x * 0.2 + (x2 * x) * (1.0 / 70.0);
         (w, dw)
     } else {
         let (sx, cx) = x.sin_cos();
         let x2 = x * x;
-        let x3 = x2 * x;
-        let w = 3.0 * (sx - x * cx) / x3;
-        let dw = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) / (x2 * x2);
+        let inv_x = 1.0 / x;
+        let inv_x2 = inv_x * inv_x;
+        let w = 3.0 * (sx - x * cx) * (inv_x2 * inv_x);
+        let dw = 3.0 * ((x2 - 3.0) * sx + 3.0 * x * cx) * (inv_x2 * inv_x2);
         (w, dw)
     }
 }
@@ -884,7 +893,7 @@ fn tophat_window_and_deriv(x: Dual) -> (Dual, Dual) {
 /// Precomputed `k`-grid and normalized unscaled `P(k, z=0)` in Dual arithmetic.
 struct DualPowerGrid {
     k_grid: Vec<f64>,
-    dlnk: f64,
+    prefactor: f64,
     pk0_grid: Vec<Dual>,
     /// Precomputed Dual `k^3 * weight * pk0_grid[i]` for fast Dual quadrature.
     k3_w_pk0: Vec<Dual>,
@@ -899,6 +908,7 @@ impl DualPowerGrid {
         let ln_kmin = K_INT_MIN.ln();
         let ln_kmax = K_INT_MAX.ln();
         let dlnk = (ln_kmax - ln_kmin) / ((K_INT_STEPS - 1) as f64);
+        let prefactor = dlnk / (2.0 * PI * PI);
 
         let mut k_grid = Vec::with_capacity(K_INT_STEPS);
         let mut raw_pk = Vec::with_capacity(K_INT_STEPS);
@@ -928,7 +938,7 @@ impl DualPowerGrid {
             sum_s8 = sum_s8 + pk_unnorm * Dual::constant(k * k * k * weight * w * w);
         }
 
-        let sigma8_sq_unnorm = sum_s8 * Dual::constant(dlnk / (2.0 * PI * PI));
+        let sigma8_sq_unnorm = sum_s8 * Dual::constant(prefactor);
         let norm = (c.sigma8 * c.sigma8) / sigma8_sq_unnorm;
 
         let mut pk0_grid = Vec::with_capacity(K_INT_STEPS);
@@ -948,7 +958,7 @@ impl DualPowerGrid {
 
         Self {
             k_grid,
-            dlnk,
+            prefactor,
             pk0_grid,
             k3_w_pk0,
             k3_w_pk_val,
@@ -969,7 +979,7 @@ impl DualPowerGrid {
             // d(W(kR)^2)/dR = 2 k W(kR) W'(kR); factor 2 cancels against 6 in (R / 6*var) -> 3*sum_var
             sum_k_w_dw = sum_k_w_dw + k3_p_w * Dual::constant(k) * dw_dx;
         }
-        let prefactor = Dual::constant(self.dlnk / (2.0 * PI * PI));
+        let prefactor = Dual::constant(self.prefactor);
         let var = sum_var * prefactor;
         let sigma0 = var.sqrt();
         // M propto R^3 => d ln R / d ln M = 1/3 => d ln(sigma^-1) / d ln M = -(R / (3 * sum_var)) * sum_k_w_dw
@@ -984,13 +994,11 @@ impl DualPowerGrid {
         for i in 0..K_INT_STEPS {
             let k = self.k_grid[i];
             let (w, dw_dx) = tophat_window_and_deriv_scalar(k * r_mpc_h);
-            let k3_p = self.k3_w_pk_val[i];
-            let k3_p_w = k3_p * w;
+            let k3_p_w = self.k3_w_pk_val[i] * w;
             sum_var += k3_p_w * w;
             sum_k_w_dw += k3_p_w * k * dw_dx;
         }
-        let prefactor = self.dlnk / (2.0 * PI * PI);
-        let sigma0 = (sum_var * prefactor).sqrt();
+        let sigma0 = (sum_var * self.prefactor).sqrt();
         let dlnsiginv_dlnm = (-(r_mpc_h * sum_k_w_dw) / (3.0 * sum_var)).abs();
         (sigma0, dlnsiginv_dlnm)
     }
@@ -1015,18 +1023,30 @@ fn interp_table_dual(table: &[(f64, f64)], log10_delta: Dual) -> Dual {
     Dual::constant(y0) + t * Dual::constant(y1 - y0)
 }
 
-/// Precomputed redshift- and overdensity-dependent Tinker+08 HMF parameters.
+/// Precomputed `(delta_m, z)`-dependent Tinker (2008, 2010) HMF and bias parameters
+/// hoisted once per `DualEvalPass` instead of repeating 9 table interpolations + `powf` per mass bin.
 #[derive(Debug, Clone, Copy)]
-struct Tinker08Params {
+struct TinkerPreparedParams {
+    // Tinker+08
     ln_a_z: Dual,
     neg_aa_z: Dual,
     b_z: Dual,
     c0: Dual,
+    // Tinker+10 HMF
+    ln_alpha: Dual,
+    beta: Dual,
+    neg_2phi: Dual,
+    two_eta_p1: Dual,
+    half_gamma: Dual,
+    // Tinker+10 Bias
+    bias_big_a: Dual,
+    bias_small_a: Dual,
+    bias_dc_a: Dual,
+    bias_big_c: Dual,
 }
 
-impl Tinker08Params {
+impl TinkerPreparedParams {
     fn new(delta_m: Dual, z: f64) -> Self {
-        // Table 2 of Tinker et al. (2008)
         const A_TAB: [(f64, f64); 9] = [
             (2.30103, 0.186),
             (2.47712, 0.200),
@@ -1072,54 +1092,6 @@ impl Tinker08Params {
             (3.50515, 2.44),
         ];
 
-        let log10_d = delta_m.log10();
-        let a0 = interp_table_dual(&A_TAB, log10_d);
-        let aa0 = interp_table_dual(&AA_TAB, log10_d);
-        let b0 = interp_table_dual(&B_TAB, log10_d);
-        let c0 = interp_table_dual(&C_TAB, log10_d);
-
-        let zp1 = 1.0 + z;
-        let a_z = a0 * Dual::constant(zp1.powf(-0.14));
-        let aa_z = aa0 * Dual::constant(zp1.powf(-0.06));
-        let log_d75 = (delta_m / Dual::constant(75.0)).log10().clamp_val(0.15, 4.0);
-        let log10_alpha = -((Dual::constant(0.75) / log_d75).powf(1.2));
-        let alpha = Dual::constant(10.0).pow_dual(log10_alpha);
-        let b_z = b0 * Dual::constant(zp1).pow_dual(-alpha);
-
-        Self {
-            ln_a_z: a_z.ln(),
-            neg_aa_z: -aa_z,
-            b_z,
-            c0,
-        }
-    }
-
-    #[inline]
-    fn ln_f_sigma(&self, sigma: Dual) -> Dual {
-        let term = (sigma / self.b_z).pow_dual(self.neg_aa_z) + Dual::constant(1.0);
-        self.ln_a_z + term.ln() - self.c0 / (sigma * sigma)
-    }
-
-    #[inline]
-    fn f_sigma_scalar(&self, sigma: f64) -> f64 {
-        let term = (sigma / self.b_z.val).powf(self.neg_aa_z.val) + 1.0;
-        (self.ln_a_z.val + term.ln() - self.c0.val / (sigma * sigma)).exp()
-    }
-}
-
-/// Precomputed redshift- and overdensity-dependent Tinker+10 HMF parameters.
-#[derive(Debug, Clone, Copy)]
-struct Tinker10Params {
-    ln_alpha: Dual,
-    beta: Dual,
-    neg_two_phi: Dual,
-    two_eta_plus_one: Dual,
-    half_gamma: Dual,
-}
-
-impl Tinker10Params {
-    fn new(delta_m: Dual, z: f64) -> Self {
-        // Table 4 of Tinker et al. (2010)
         const ALPHA_TAB: [(f64, f64); 9] = [
             (2.30103, 0.368),
             (2.47712, 0.363),
@@ -1177,99 +1149,128 @@ impl Tinker10Params {
         ];
 
         let log10_d = delta_m.log10();
-        let alpha = interp_table_dual(&ALPHA_TAB, log10_d);
+        let a0 = interp_table_dual(&A_TAB, log10_d);
+        let aa0 = interp_table_dual(&AA_TAB, log10_d);
+        let b0 = interp_table_dual(&B_TAB, log10_d);
+        let c0 = interp_table_dual(&C_TAB, log10_d);
+
+        let zp1 = 1.0 + z;
+        let a_z = a0 * Dual::constant(zp1.powf(-0.14));
+        let aa_z = aa0 * Dual::constant(zp1.powf(-0.06));
+        let log_d75 = (delta_m / Dual::constant(75.0)).log10().clamp_val(0.15, 4.0);
+        let log10_alpha = -((Dual::constant(0.75) / log_d75).powf(1.2));
+        let alpha_08 = Dual::constant(10.0).pow_dual(log10_alpha);
+        let b_z = b0 * Dual::constant(zp1).pow_dual(-alpha_08);
+
+        let alpha10 = interp_table_dual(&ALPHA_TAB, log10_d);
         let beta0 = interp_table_dual(&BETA_TAB, log10_d);
         let gamma0 = interp_table_dual(&GAMMA_TAB, log10_d);
         let phi0 = interp_table_dual(&PHI_TAB, log10_d);
         let eta0 = interp_table_dual(&ETA_TAB, log10_d);
 
-        let zp1 = 1.0 + z.min(3.0);
-        let beta = beta0 * Dual::constant(zp1.powf(0.20));
-        let phi = phi0 * Dual::constant(zp1.powf(-0.08));
-        let eta = eta0 * Dual::constant(zp1.powf(0.27));
-        let gamma = gamma0 * Dual::constant(zp1.powf(-0.01));
+        let zp1_10 = 1.0 + z.min(3.0);
+        let beta = beta0 * Dual::constant(zp1_10.powf(0.20));
+        let phi = phi0 * Dual::constant(zp1_10.powf(-0.08));
+        let eta = eta0 * Dual::constant(zp1_10.powf(0.27));
+        let gamma = gamma0 * Dual::constant(zp1_10.powf(-0.01));
 
-        Self {
-            ln_alpha: alpha.ln(),
-            beta,
-            neg_two_phi: Dual::constant(-2.0) * phi,
-            two_eta_plus_one: Dual::constant(2.0) * eta + Dual::constant(1.0),
-            half_gamma: gamma * Dual::constant(0.5),
-        }
-    }
-
-    #[inline]
-    fn ln_nu_f_nu(&self, nu: Dual) -> Dual {
-        let bracket = Dual::constant(1.0) + (self.beta * nu).pow_dual(self.neg_two_phi);
-        self.ln_alpha
-            + bracket.ln()
-            + self.two_eta_plus_one * nu.ln()
-            - self.half_gamma * nu * nu
-    }
-
-    #[inline]
-    fn nu_f_nu_scalar(&self, nu: f64) -> f64 {
-        let bracket = 1.0 + (self.beta.val * nu).powf(self.neg_two_phi.val);
-        (self.ln_alpha.val
-            + bracket.ln()
-            + self.two_eta_plus_one.val * nu.ln()
-            - self.half_gamma.val * nu * nu)
-            .exp()
-    }
-}
-
-/// Precomputed overdensity-dependent Tinker+10 linear halo bias parameters.
-#[derive(Debug, Clone, Copy)]
-struct Tinker10BiasParams {
-    big_a: Dual,
-    small_a: Dual,
-    dc_a: Dual,
-    big_c: Dual,
-}
-
-impl Tinker10BiasParams {
-    fn new(delta_m: Dual) -> Self {
-        let y = delta_m.log10().clamp_val(2.0, 3.6);
+        let y = log10_d.clamp_val(2.0, 3.6);
         let four_over_y = Dual::constant(4.0) / y;
         let four_over_y2 = four_over_y * four_over_y;
         let exp_term = (-(four_over_y2 * four_over_y2)).exp();
-        let big_a = Dual::constant(1.0) + Dual::constant(0.24) * y * exp_term;
-        let small_a = Dual::constant(0.44) * y - Dual::constant(0.88);
-        let big_c = Dual::constant(0.019) + Dual::constant(0.107) * y + Dual::constant(0.19) * exp_term;
-        let dc_a = Dual::constant(DELTA_C).pow_dual(small_a);
+        let bias_big_a = Dual::constant(1.0) + Dual::constant(0.24) * y * exp_term;
+        let bias_small_a = Dual::constant(0.44) * y - Dual::constant(0.88);
+        let bias_dc_a = Dual::constant(DELTA_C).pow_dual(bias_small_a);
+        let bias_big_c =
+            Dual::constant(0.019) + Dual::constant(0.107) * y + Dual::constant(0.19) * exp_term;
+
         Self {
-            big_a,
-            small_a,
-            dc_a,
-            big_c,
+            ln_a_z: a_z.ln(),
+            neg_aa_z: -aa_z,
+            b_z,
+            c0,
+            ln_alpha: alpha10.ln(),
+            beta,
+            neg_2phi: Dual::constant(-2.0) * phi,
+            two_eta_p1: Dual::constant(2.0) * eta + Dual::constant(1.0),
+            half_gamma: gamma * Dual::constant(0.5),
+            bias_big_a,
+            bias_small_a,
+            bias_dc_a,
+            bias_big_c,
         }
     }
 
     #[inline]
-    fn eval(&self, nu: Dual) -> Dual {
-        let nu_a = nu.pow_dual(self.small_a);
-        Dual::constant(1.0) - self.big_a * (nu_a / (nu_a + self.dc_a))
+    fn strip_derivs(self) -> Self {
+        Self {
+            ln_a_z: Dual::constant(self.ln_a_z.val),
+            neg_aa_z: Dual::constant(self.neg_aa_z.val),
+            b_z: Dual::constant(self.b_z.val),
+            c0: Dual::constant(self.c0.val),
+            ln_alpha: Dual::constant(self.ln_alpha.val),
+            beta: Dual::constant(self.beta.val),
+            neg_2phi: Dual::constant(self.neg_2phi.val),
+            two_eta_p1: Dual::constant(self.two_eta_p1.val),
+            half_gamma: Dual::constant(self.half_gamma.val),
+            bias_big_a: Dual::constant(self.bias_big_a.val),
+            bias_small_a: Dual::constant(self.bias_small_a.val),
+            bias_dc_a: Dual::constant(self.bias_dc_a.val),
+            bias_big_c: Dual::constant(self.bias_big_c.val),
+        }
+    }
+
+    #[inline]
+    fn tinker08_ln_f_sigma(&self, sigma: Dual) -> Dual {
+        let term = (sigma / self.b_z).pow_dual(self.neg_aa_z) + Dual::constant(1.0);
+        self.ln_a_z + term.ln() - self.c0 / (sigma * sigma)
+    }
+
+    #[inline]
+    fn tinker08_f_sigma_scalar(&self, sigma: f64) -> f64 {
+        let term = (sigma / self.b_z.val).powf(self.neg_aa_z.val) + 1.0;
+        (self.ln_a_z.val + term.ln() - self.c0.val / (sigma * sigma)).exp()
+    }
+
+    #[inline]
+    fn tinker10_ln_nu_f_nu(&self, nu: Dual) -> Dual {
+        let bracket = Dual::constant(1.0) + (self.beta * nu).pow_dual(self.neg_2phi);
+        self.ln_alpha + bracket.ln() + self.two_eta_p1 * nu.ln() - self.half_gamma * nu * nu
+    }
+
+    #[inline]
+    fn tinker10_nu_f_nu_scalar(&self, nu: f64) -> f64 {
+        let bracket = 1.0 + (self.beta.val * nu).powf(self.neg_2phi.val);
+        (self.ln_alpha.val + bracket.ln() + self.two_eta_p1.val * nu.ln()
+            - self.half_gamma.val * nu * nu)
+            .exp()
+    }
+
+    #[inline]
+    fn tinker10_bias(&self, nu: Dual) -> Dual {
+        let nu_a = nu.pow_dual(self.bias_small_a);
+        Dual::constant(1.0) - self.bias_big_a * (nu_a / (nu_a + self.bias_dc_a))
             + Dual::constant(0.183) * nu.powf(1.5)
-            + self.big_c * nu.powf(2.4)
+            + self.bias_big_c * nu.powf(2.4)
     }
 }
 
 /// Log-space Tinker et al. (2008, ApJ 688, 709) multiplicity function `ln f(sigma, z)`.
 #[cfg(test)]
 fn tinker08_ln_f_sigma(sigma: Dual, delta_m: Dual, z: f64) -> Dual {
-    Tinker08Params::new(delta_m, z).ln_f_sigma(sigma)
+    TinkerPreparedParams::new(delta_m, z).tinker08_ln_f_sigma(sigma)
 }
 
 /// Log-space Tinker et al. (2010, ApJ 724, 878) multiplicity function `ln(nu * f(nu, z))`.
 #[cfg(test)]
 fn tinker10_ln_nu_f_nu(nu: Dual, delta_m: Dual, z: f64) -> Dual {
-    Tinker10Params::new(delta_m, z).ln_nu_f_nu(nu)
+    TinkerPreparedParams::new(delta_m, z).tinker10_ln_nu_f_nu(nu)
 }
 
 /// Tinker et al. (2010, ApJ 724, 878, Eq. 6 & Table 2) linear halo bias `b(nu, Delta_m)`.
 #[cfg(test)]
 fn tinker10_bias(nu: Dual, delta_m: Dual) -> Dual {
-    Tinker10BiasParams::new(delta_m).eval(nu)
+    TinkerPreparedParams::new(delta_m, 0.0).tinker10_bias(nu)
 }
 
 // ---------------------------------------------------------------------------
@@ -1385,6 +1386,9 @@ fn convert_nfw_c_delta(c_in: f64, delta_c_in: f64, delta_c_out: f64) -> f64 {
     let mut u = (c_safe * (delta_c_in / delta_c_out).powf(1.0 / 2.3))
         .clamp(0.05, 100.0)
         .ln();
+    // Precomputed ln(0.05) and ln(120.0) hoisted out of the Newton iteration loop.
+    const LN_C_MIN: f64 = -2.995_732_273_553_991;
+    const LN_C_MAX: f64 = 4.787_491_742_782_046;
     for _ in 0..24 {
         let c = u.exp();
         let fc = nfw_f(c);
@@ -1392,11 +1396,12 @@ fn convert_nfw_c_delta(c_in: f64, delta_c_in: f64, delta_c_out: f64) -> f64 {
         if err.abs() < 1.0e-11 {
             break;
         }
-        let dln_h_du = (c * c / ((1.0 + c) * (1.0 + c) * fc)) - 3.0;
+        let one_p_c = 1.0 + c;
+        let dln_h_du = (c * c / (one_p_c * one_p_c * fc)) - 3.0;
         if dln_h_du.abs() < 1.0e-12 {
             break;
         }
-        u = (u - err / dln_h_du).clamp(0.05_f64.ln(), 120.0_f64.ln());
+        u = (u - err / dln_h_du).clamp(LN_C_MIN, LN_C_MAX);
     }
     u.exp()
 }
@@ -1423,13 +1428,9 @@ struct DualEvalPass {
     growth_d: Dual,
     delta_m: Dual,
     rho_m0: Dual,
+    tinker_dual: TinkerPreparedParams,
+    tinker_const: TinkerPreparedParams,
     pk_grid: DualPowerGrid,
-    t08_params: Tinker08Params,
-    t10_params: Tinker10Params,
-    bias_params: Tinker10BiasParams,
-    t08_params_const: Tinker08Params,
-    t10_params_const: Tinker10Params,
-    bias_params_const: Tinker10BiasParams,
     sigma_m: Vec<Dual>,
     nu: Vec<Dual>,
     dlnsiginv_dlnm: Vec<Dual>,
@@ -1451,17 +1452,17 @@ impl DualEvalPass {
         let nu_z = Dual::constant(DELTA_C) / sig_z;
 
         let ln_prefac = (self.rho_m0 / mass).ln() + dlnsig.ln();
-        let ln_hmf08 = self.t08_params.ln_f_sigma(sig_z) + ln_prefac;
+        let ln_hmf08 = self.tinker_dual.tinker08_ln_f_sigma(sig_z) + ln_prefac;
         let hmf08 = ln_hmf08.exp();
 
-        let ln_hmf10 = self.t10_params.ln_nu_f_nu(nu_z) + ln_prefac;
+        let ln_hmf10 = self.tinker_dual.tinker10_ln_nu_f_nu(nu_z) + ln_prefac;
         let hmf10 = ln_hmf10.exp();
 
         let (hmf_pri, ln_hmf_pri) = match req.hmf_model {
             HaloxHmfModel::Tinker08 => (hmf08, ln_hmf08),
             HaloxHmfModel::Tinker10 => (hmf10, ln_hmf10),
         };
-        let b10 = self.bias_params.eval(nu_z);
+        let b10 = self.tinker_dual.tinker10_bias(nu_z);
 
         DualMassEval {
             r_lag: r_l,
@@ -1492,10 +1493,10 @@ impl DualEvalPass {
         let (sig0, dlnsig) = self.pk_grid.sigma0_and_dlnsiginv_dlnm_scalar(r_l);
         let sig_z = sig0 * self.growth_d.val;
         let mult = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => self.t08_params_const.f_sigma_scalar(sig_z),
+            HaloxHmfModel::Tinker08 => self.tinker_const.tinker08_f_sigma_scalar(sig_z),
             HaloxHmfModel::Tinker10 => {
                 let nu_z = DELTA_C / sig_z;
-                self.t10_params_const.nu_f_nu_scalar(nu_z)
+                self.tinker_const.tinker10_nu_f_nu_scalar(nu_z)
             }
         };
         mult * (self.rho_m0.val / mass) * dlnsig
@@ -1518,10 +1519,10 @@ impl DualEvalPass {
         let nu_z = Dual::constant(DELTA_C) / sig_z;
         let ln_prefac = Dual::constant(((self.rho_m0.val / mass_val) * dlnsig_val).max(1.0e-300).ln());
         let ln_hmf_pri = match req.hmf_model {
-            HaloxHmfModel::Tinker08 => self.t08_params_const.ln_f_sigma(sig_z),
-            HaloxHmfModel::Tinker10 => self.t10_params_const.ln_nu_f_nu(nu_z),
+            HaloxHmfModel::Tinker08 => self.tinker_const.tinker08_ln_f_sigma(sig_z),
+            HaloxHmfModel::Tinker10 => self.tinker_const.tinker10_ln_nu_f_nu(nu_z),
         } + ln_prefac;
-        let b10 = self.bias_params_const.eval(nu_z);
+        let b10 = self.tinker_const.tinker10_bias(nu_z);
         (ln_hmf_pri, b10)
     }
 
@@ -1620,14 +1621,9 @@ fn evaluate_dual_pass(
     let growth_d = cosmo.growth_factor_d(req.redshift);
     let delta_m = cosmo.delta_m_effective(req.mdef, req.redshift);
     let rho_m0 = cosmo.omega_m * Dual::constant(RHO_CRIT_0);
+    let tinker_dual = TinkerPreparedParams::new(delta_m, req.redshift);
+    let tinker_const = tinker_dual.strip_derivs();
     let pk_grid = DualPowerGrid::build(&cosmo, req.include_bao);
-    let t08_params = Tinker08Params::new(delta_m, req.redshift);
-    let t10_params = Tinker10Params::new(delta_m, req.redshift);
-    let bias_params = Tinker10BiasParams::new(delta_m);
-    let delta_m_c = Dual::constant(delta_m.val);
-    let t08_params_const = Tinker08Params::new(delta_m_c, req.redshift);
-    let t10_params_const = Tinker10Params::new(delta_m_c, req.redshift);
-    let bias_params_const = Tinker10BiasParams::new(delta_m_c);
 
     let n = log10_masses.len();
     let mut pass = DualEvalPass {
@@ -1636,13 +1632,9 @@ fn evaluate_dual_pass(
         growth_d,
         delta_m,
         rho_m0,
+        tinker_dual,
+        tinker_const,
         pk_grid,
-        t08_params,
-        t10_params,
-        bias_params,
-        t08_params_const,
-        t10_params_const,
-        bias_params_const,
         sigma_m: Vec::with_capacity(n),
         nu: Vec::with_capacity(n),
         dlnsiginv_dlnm: Vec::with_capacity(n),
@@ -1807,16 +1799,33 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
         });
     }
 
-    // Characteristic mass M* where nu(M*, z) = 1
-    let mut m_star_log10 = mass_points[0].log10_mass;
-    let mut best_nu_err = f64::INFINITY;
-    for pt in &mass_points {
-        let err = (pt.nu - 1.0).abs();
-        if err < best_nu_err {
-            best_nu_err = err;
-            m_star_log10 = pt.log10_mass;
-        }
+    // Characteristic mass M* where nu(M*, z) = 1, solved independently of the display grid.
+    let mut lo = 4.0_f64;
+    let mut hi = 16.5_f64;
+    while lo > -2.0 && pass_om.nu_and_dlnsig_scalar(lo).0 > 1.0 {
+        lo -= 2.0;
     }
+    while hi < 18.5 && pass_om.nu_and_dlnsig_scalar(hi).0 < 1.0 {
+        hi += 2.0;
+    }
+    let m_star_log10 = if pass_om.nu_and_dlnsig_scalar(lo).0 >= 1.0 {
+        lo
+    } else if pass_om.nu_and_dlnsig_scalar(hi).0 <= 1.0 {
+        hi
+    } else {
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            if pass_om.nu_and_dlnsig_scalar(mid).0 < 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            if (hi - lo) < 1.0e-9 {
+                break;
+            }
+        }
+        0.5 * (lo + hi)
+    };
 
     // Evaluate fixed 10^14 Msun/h diagnostics directly at log10(M) = 14.0,
     // independent of the user's display mass grid [log10_m_min, log10_m_max].
@@ -1876,17 +1885,19 @@ pub fn run_halox_toolkit(req: &HaloxToolkitRequest) -> Result<HaloxToolkitResult
 // ---------------------------------------------------------------------------
 
 pub fn generate_run_halox_py(req: &HaloxToolkitRequest) -> String {
+    let include_bao_py = if req.include_bao { "True" } else { "False" };
     format!(
         r#"#!/usr/bin/env python3
 """Reproducible JAX/halox Differentiable Halo Mass Function & Bias Script.
 Generated by HaloSight Dual-Engine halox Toolkit (fkeruzore/halox).
 """
 
+import math
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-# Install optional native JAX halo model:
+# Install managed `jax` uv environment in HaloSight or locally:
 #   pip install jax jaxlib halox
 
 COSMO = dict(
@@ -1900,35 +1911,81 @@ COSMO = dict(
     mdef="{mdef}",
     hmf_model="{hmf_model}",
     conc_model="{conc_model}",
+    include_bao={include_bao_py},
 )
 
 log10_m = jnp.linspace({m_min:.3}, {m_max:.3}, {n_bins})
-masses = 10.0 ** log10_m
+masses = 10.0 ** log10_m  # [h^-1 Msun]
 
 try:
     import halox  # noqa: F401
+    import jax_cosmo as jc
+    from halox import bias as hx_bias
     from halox import hmf as hx_hmf
+    from halox import lss as hx_lss
 
-    def log_dn_dlnm(sigma8, omega_m):
+    def make_cosmo(sigma8_val, omega_m_val):
+        return jc.Cosmology(
+            Omega_c=omega_m_val - COSMO["omega_b"],
+            Omega_b=COSMO["omega_b"],
+            Omega_k=0.0,
+            h=COSMO["h"],
+            n_s=COSMO["n_s"],
+            sigma8=sigma8_val,
+            w0=-1.0,
+            wa=0.0,
+        )
+
+    def resolve_delta_c(cosmo, z_val, mdef_str):
+        if mdef_str == "200c":
+            return 200.0
+        if mdef_str == "500c":
+            return 500.0
+        if mdef_str == "vir":
+            a = 1.0 / (1.0 + z_val)
+            om_z = float(jc.background.Omega_m_a(cosmo, a))
+            x = om_z - 1.0
+            return 18.0 * math.pi ** 2 + 82.0 * x - 39.0 * x ** 2
+        return float(hx_lss.overdensity_m_to_c(200.0, z_val, cosmo))
+
+    cosmo0 = make_cosmo(COSMO["sigma8"], COSMO["omega_m"])
+    delta_c = resolve_delta_c(cosmo0, COSMO["redshift"], COSMO["mdef"])
+    if COSMO["hmf_model"] != "tinker08":
+        print(
+            f"Note: halox 2.1.1 provides Tinker+08 HMF (tinker08_mass_function) and "
+            f"Tinker+10 bias (tinker10_bias); requested hmf_model={{COSMO['hmf_model']}}."
+        )
+
+    def log_dn_dlnm(sigma8_val, omega_m_val):
+        cosmo_ad = make_cosmo(sigma8_val, omega_m_val)
         return jnp.log(
-            hx_hmf.dn_dlnm(
+            hx_hmf.tinker08_mass_function(
                 masses,
-                z=COSMO["redshift"],
-                omega_m=omega_m,
-                omega_b=COSMO["omega_b"],
-                h=COSMO["h"],
-                sigma8=sigma8,
-                n_s=COSMO["n_s"],
+                COSMO["redshift"],
+                cosmo_ad,
+                delta_c=delta_c,
+                n_k_int=1024,
             )
         )
 
-    jac_s8 = jax.jacfwd(log_dn_dlnm, argnums=0)(COSMO["sigma8"], COSMO["omega_m"])
-    jac_om = jax.jacfwd(log_dn_dlnm, argnums=1)(COSMO["sigma8"], COSMO["omega_m"])
+    dn_dlnm = hx_hmf.tinker08_mass_function(
+        masses, COSMO["redshift"], cosmo0, delta_c=delta_c, n_k_int=1024
+    )
+    sigma_m = hx_lss.sigma_M(masses, COSMO["redshift"], cosmo0, n_k_int=1024)
+    bias_t10 = hx_bias.tinker10_bias(
+        masses, COSMO["redshift"], cosmo0, delta_c=delta_c, n_k_int=1024
+    )
+    jac_s8, jac_om = jax.jacfwd(log_dn_dlnm, argnums=(0, 1))(
+        COSMO["sigma8"], COSMO["omega_m"]
+    )
     print("halox JAX autodiff sensitivities computed for", len(masses), "mass bins")
+    print("dn/dlnM range [h^3 Mpc^-3]:", float(jnp.min(dn_dlnm)), "to", float(jnp.max(dn_dlnm)))
+    print("sigma(M) range:", float(jnp.min(sigma_m)), "to", float(jnp.max(sigma_m)))
+    print("Tinker+10 bias range:", float(jnp.min(bias_t10)), "to", float(jnp.max(bias_t10)))
     print("d(ln dn/dlnM)/d(sigma8) range:", float(jnp.min(jac_s8)), "to", float(jnp.max(jac_s8)))
     print("d(ln dn/dlnM)/d(Omega_m) range:", float(jnp.min(jac_om)), "to", float(jnp.max(jac_om)))
 except ImportError:
-    print("Optional `halox` package not installed; run `pip install jax jaxlib halox`.")
+    print("Optional `halox` package not installed; install HaloSight `jax` env or run `pip install jax jaxlib halox`.")
     print("Mass grid:", np.asarray(log10_m[:5]), "...", np.asarray(log10_m[-3:]))
 "#,
         preset_id = req.preset_id,
@@ -1941,6 +1998,7 @@ except ImportError:
         mdef = req.mdef.as_str(),
         hmf_model = req.hmf_model.as_str(),
         conc_model = req.conc_model.as_str(),
+        include_bao_py = include_bao_py,
         m_min = req.log10_m_min,
         m_max = req.log10_m_max,
         n_bins = req.n_mass_bins,
@@ -2012,21 +2070,79 @@ pub fn halox_bibtex() -> String {
 // Bounded Local Python/JAX `halox` Bridge Probe (via `subprocess_probe`)
 // ---------------------------------------------------------------------------
 
-fn probe_python_halox() -> (bool, Option<String>, bool, Option<String>, bool, Option<String>) {
+fn venv_python_candidates(env_root: &str) -> Vec<String> {
+    let base = std::path::Path::new(env_root.trim());
+    let mut out = Vec::new();
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let p = base.join(rel);
+        if p.is_file() {
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
+    out
+}
+
+fn probe_python_halox(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+) -> (bool, Option<String>, bool, Option<String>, bool, Option<String>) {
     let py_snippet = concat!(
-        "import json, sys\n",
+        "import importlib.metadata, json, sys\n",
         "out = {'py': '.'.join(map(str, sys.version_info[:3])), 'jax': None, 'halox': None}\n",
         "for mod in ('jax', 'halox'):\n",
         "    try:\n",
         "        m = __import__(mod)\n",
-        "        out[mod] = str(getattr(m, '__version__', 'installed'))\n",
+        "        ver = getattr(m, '__version__', None)\n",
+        "        if not ver:\n",
+        "            try:\n",
+        "                ver = importlib.metadata.version(mod)\n",
+        "            except Exception:\n",
+        "                ver = 'installed'\n",
+        "        out[mod] = str(ver)\n",
         "    except Exception:\n",
         "        pass\n",
         "print(json.dumps(out))\n",
     );
 
+    // Candidate order: CGS_PYTHON -> managed `jax` env -> VIRTUAL_ENV -> CONDA_PREFIX -> PATH.
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut push_candidate = |exe: String, isolate: bool| {
+        let trimmed = exe.trim().to_string();
+        if !trimmed.is_empty() && !candidates.iter().any(|(c, _)| c == &trimmed) {
+            candidates.push((trimmed, isolate));
+        }
+    };
+
+    if let Ok(cgs_py) = std::env::var("CGS_PYTHON") {
+        push_candidate(cgs_py, false);
+    }
+    if let Some(pref) = preferred_python {
+        push_candidate(pref.to_string(), isolate_managed);
+    }
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            for p in venv_python_candidates(&root) {
+                push_candidate(p, false);
+            }
+        }
+    }
     for bin in ["python3", "python"] {
-        let mut cmd = Command::new(bin);
+        push_candidate(bin.to_string(), false);
+    }
+
+    for (bin, isolate) in candidates {
+        let mut cmd = Command::new(&bin);
+        if isolate {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         cmd.arg("-c").arg(py_snippet);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
             &mut cmd,
@@ -2061,29 +2177,63 @@ fn probe_python_halox() -> (bool, Option<String>, bool, Option<String>, bool, Op
     (false, None, false, None, false, None)
 }
 
-/// Detect local Python/JAX `halox` availability (cached 60s, timeout 3s).
-/// Never exposes raw host filesystem paths.
-pub fn detect_local_halox_bridge() -> HaloxBridgeStatus {
+/// Detect local Python/JAX `halox` availability (cached 60s, timeout 3s), preferring
+/// `CGS_PYTHON`, `preferred_python` (e.g. HaloSight's managed `jax` uv environment),
+/// `VIRTUAL_ENV`, `CONDA_PREFIX`, and `PATH` interpreters. Never exposes raw host paths.
+pub fn detect_local_halox_bridge_with_options(
+    preferred_python: Option<&str>,
+    isolate_managed: bool,
+    refresh: bool,
+) -> HaloxBridgeStatus {
+    let env_opt = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let cgs_py = env_opt("CGS_PYTHON");
+    let virt_env = env_opt("VIRTUAL_ENV");
+    let conda_env = env_opt("CONDA_PREFIX");
+    let pref_owned = preferred_python
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((
+                ts,
+                ref cached_cgs,
+                ref cached_pref,
+                ref cached_venv,
+                ref cached_conda,
+                ref cached,
+            )) = *guard
+            {
+                if ts.elapsed() < BRIDGE_CACHE_TTL
+                    && *cached_cgs == cgs_py
+                    && *cached_pref == pref_owned
+                    && *cached_venv == virt_env
+                    && *cached_conda == conda_env
+                {
+                    return cached.clone();
+                }
             }
         }
     }
 
-    let (py_ok, py_ver, jax_ok, jax_ver, halox_ok, halox_ver) = probe_python_halox();
+    let (py_ok, py_ver, jax_ok, jax_ver, halox_ok, halox_ver) =
+        probe_python_halox(pref_owned.as_deref(), isolate_managed);
     let recommended_mode = if halox_ok && jax_ok {
         "dual-engine-jax-bridge".to_string()
     } else {
         "native-rust-autodiff".to_string()
     };
     let note = if halox_ok && jax_ok {
-        "Native Rust forward-mode autodiff engine active; local Python JAX + halox bridge also detected."
+        "Native Rust forward-mode autodiff engine active; local Python JAX + halox bridge also detected (managed jax env or active Python)."
             .to_string()
     } else {
-        "Native Rust forward-mode autodiff engine active (instant fallback). Install `jax` + `halox` for optional local JAX execution."
+        "Native Rust forward-mode autodiff engine active (Analytical Preview). Install HaloSight's managed `jax` env or `pip install jax jaxlib halox` for upstream JAX execution."
             .to_string()
     };
 
@@ -2097,14 +2247,28 @@ pub fn detect_local_halox_bridge() -> HaloxBridgeStatus {
         halox_available: halox_ok,
         halox_version: halox_ver,
         recommended_mode,
-        install_command: "pip install jax jaxlib halox".to_string(),
+        install_command: "Install managed `jax` env (uv) or run: pip install jax jaxlib halox"
+            .to_string(),
         note,
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((
+            Instant::now(),
+            cgs_py,
+            pref_owned,
+            virt_env,
+            conda_env,
+            status.clone(),
+        ));
     }
     status
+}
+
+/// Detect local Python/JAX `halox` availability (cached 60s, timeout 3s).
+/// Never exposes raw host filesystem paths.
+pub fn detect_local_halox_bridge() -> HaloxBridgeStatus {
+    detect_local_halox_bridge_with_options(None, false, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -2338,6 +2502,132 @@ mod tests {
             (r1.summary.dln_hmf_domega_m_at_1e14 - r2.summary.dln_hmf_domega_m_at_1e14).abs()
                 < 1.0e-10
         );
+        assert!(
+            (r1.summary.m_star_log10 - r2.summary.m_star_log10).abs() < 1.0e-7,
+            "m_star_log10 must be independent of display grid: {} vs {}",
+            r1.summary.m_star_log10,
+            r2.summary.m_star_log10
+        );
+
+        // Verify M* on cluster_survey_z05 and highz_jwst_z6 satisfies nu(10^m_star_log10, z) = 1
+        let cluster = halox_presets()
+            .into_iter()
+            .find(|p| p.id == "cluster_survey_z05")
+            .unwrap()
+            .params;
+        let rc = run_halox_toolkit(&cluster).unwrap();
+        assert!(
+            rc.summary.m_star_log10 < cluster.log10_m_min,
+            "cluster_survey_z05 M* ({}) should lie below display grid min ({})",
+            rc.summary.m_star_log10,
+            cluster.log10_m_min
+        );
+        for (label, req_ref, m_star) in [
+            ("cluster_survey_z05", &cluster, rc.summary.m_star_log10),
+            ("highz_jwst_z6", &highz, r1.summary.m_star_log10),
+        ] {
+            let pass_check = evaluate_dual_pass(req_ref, &[m_star], false, false);
+            let nu_star = pass_check.nu[0].val;
+            assert!(
+                (nu_star - 1.0).abs() < 1.0e-3,
+                "{label}: expected |nu(10^m_star_log10, z) - 1| < 1e-3, got nu={nu_star} at m_star_log10={m_star}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_run_halox_py_parses_and_uses_real_halox_api() {
+        for preset in halox_presets() {
+            let script = generate_run_halox_py(&preset.params);
+            assert!(script.contains("tinker08_mass_function"));
+            assert!(script.contains("tinker10_bias"));
+            assert!(script.contains("overdensity_m_to_c"));
+            assert!(script.contains("fkeruzore/halox"));
+            assert!(script.contains(&format!("mdef=\"{}\"", preset.params.mdef.as_str())));
+            assert!(script.contains(&format!("hmf_model=\"{}\"", preset.params.hmf_model.as_str())));
+            assert!(script.contains(&format!("conc_model=\"{}\"", preset.params.conc_model.as_str())));
+            assert!(script.contains("include_bao="));
+
+            if let Ok(out) = Command::new("python3")
+                .arg("-c")
+                .arg("import ast, sys; ast.parse(sys.stdin.read())")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    if let Some(mut stdin) = child.stdin.take() {
+                        stdin.write_all(script.as_bytes())?;
+                    }
+                    child.wait_with_output()
+                })
+            {
+                assert!(
+                    out.status.success(),
+                    "ast.parse failed for {}: {}",
+                    preset.id,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_probe_honors_preferred_python_and_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-halox-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mock_py = tmp.join("python");
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"py\":\"3.12.9\",\"jax\":\"0.12.1\",\"halox\":\"2.1.1\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let status = detect_local_halox_bridge_with_options(
+            Some(mock_py.to_str().unwrap()),
+            true,
+            true,
+        );
+        assert!(status.python_available);
+        assert_eq!(status.python_version.as_deref(), Some("3.12.9"));
+        assert!(status.jax_available);
+        assert_eq!(status.jax_version.as_deref(), Some("0.12.1"));
+        assert!(status.halox_available);
+        assert_eq!(status.halox_version.as_deref(), Some("2.1.1"));
+        assert_eq!(status.recommended_mode, "dual-engine-jax-bridge");
+
+        // Update mock script to verify refresh=true bypasses 60s cache while refresh=false hits cache
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"py\":\"3.12.9\",\"jax\":\"0.12.2\",\"halox\":\"2.1.2\"}'\n",
+        )
+        .unwrap();
+        let cached = detect_local_halox_bridge_with_options(
+            Some(mock_py.to_str().unwrap()),
+            true,
+            false,
+        );
+        assert_eq!(cached.halox_version.as_deref(), Some("2.1.1"));
+
+        let refreshed = detect_local_halox_bridge_with_options(
+            Some(mock_py.to_str().unwrap()),
+            true,
+            true,
+        );
+        assert_eq!(refreshed.halox_version.as_deref(), Some("2.1.2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -2467,6 +2757,104 @@ mod tests {
                 "{model:?}: log-space dln_hmf_dsigma8 ({}) must match FD ({fd_s8}), rel={rel_err:.3e}",
                 pt.dln_hmf_dsigma8
             );
+        }
+    }
+
+    #[test]
+    fn wave105e_batch54_halox_hoisted_tinker_sin_cos_and_diemer_lut_golden_parity() {
+        // 1. Verify Dual::sin_cos + reciprocal tophat_window_and_deriv matches unoptimized reference <= 1e-12
+        for &x_val in &[1e-4, 0.25, 1.7, 9.4, 42.0] {
+            let x = Dual::variable(x_val);
+            let (w_d, dw_d) = tophat_window_and_deriv(x);
+            let (w_s, dw_s) = tophat_window_and_deriv_scalar(x_val);
+            assert!((w_d.val - w_s).abs() <= 1e-12 * w_s.abs().max(1e-12));
+            assert!((dw_d.val - dw_s).abs() <= 1e-12 * dw_s.abs().max(1e-12));
+            let (w_ref, dw_ref) = if x.val.abs() < 1.0e-3 {
+                let x2 = x * x;
+                (
+                    Dual::constant(1.0) - x2 / Dual::constant(10.0) + (x2 * x2) / Dual::constant(280.0),
+                    -x / Dual::constant(5.0) + (x2 * x) / Dual::constant(70.0),
+                )
+            } else {
+                let sx = x.sin();
+                let cx = Dual { val: x.val.cos(), d: -x.val.sin() * x.d };
+                let x2 = x * x;
+                let x3 = x2 * x;
+                (
+                    Dual::constant(3.0) * (sx - x * cx) / x3,
+                    Dual::constant(3.0) * ((x2 - Dual::constant(3.0)) * sx + Dual::constant(3.0) * x * cx)
+                        / (x2 * x2),
+                )
+            };
+            assert!((w_d.val - w_ref.val).abs() <= 1e-12 * w_ref.val.abs().max(1e-12));
+            assert!((w_d.d - w_ref.d).abs() <= 1e-12 * w_ref.d.abs().max(1e-12));
+            assert!((dw_d.val - dw_ref.val).abs() <= 1e-12 * dw_ref.val.abs().max(1e-12));
+            assert!((dw_d.d - dw_ref.d).abs() <= 1e-12 * dw_ref.d.abs().max(1e-12));
+        }
+
+        // 2. Verify hoisted TinkerPreparedParams matches standalone tinker08/tinker10/bias <= 1e-12
+        let delta_m = Dual { val: 312.5, d: -42.0 };
+        let z = 0.85;
+        let prep = TinkerPreparedParams::new(delta_m, z);
+        for &sig_val in &[0.35, 0.85, 2.1] {
+            let sig = Dual { val: sig_val, d: 0.12 };
+            let nu = Dual::constant(DELTA_C) / sig;
+
+            let fast08 = prep.tinker08_ln_f_sigma(sig);
+            let ref08 = tinker08_ln_f_sigma(sig, delta_m, z);
+            assert!((fast08.val - ref08.val).abs() <= 1e-12 * ref08.val.abs().max(1e-12));
+            assert!((fast08.d - ref08.d).abs() <= 1e-12 * ref08.d.abs().max(1e-12));
+            let s08 = prep.tinker08_f_sigma_scalar(sig_val);
+            assert!((s08 - ref08.val.exp()).abs() <= 1e-12 * s08.abs().max(1e-30));
+
+            let fast10 = prep.tinker10_ln_nu_f_nu(nu);
+            let ref10 = tinker10_ln_nu_f_nu(nu, delta_m, z);
+            assert!((fast10.val - ref10.val).abs() <= 1e-12 * ref10.val.abs().max(1e-12));
+            assert!((fast10.d - ref10.d).abs() <= 1e-12 * ref10.d.abs().max(1e-12));
+            let s10 = prep.tinker10_nu_f_nu_scalar(DELTA_C / sig_val);
+            assert!((s10 - ref10.val.exp()).abs() <= 1e-12 * s10.abs().max(1e-30));
+
+            let fast_b = prep.tinker10_bias(nu);
+            let ref_b = tinker10_bias(nu, delta_m);
+            assert!((fast_b.val - ref_b.val).abs() <= 1e-12 * ref_b.val.abs().max(1e-12));
+            assert!((fast_b.d - ref_b.d).abs() <= 1e-12 * ref_b.d.abs().max(1e-12));
+        }
+
+        // 3. Verify Diemer19 LUT scan matches direct 96-point powf scan <= 1e-12
+        for &(nu, n_eff, alpha) in &[(0.8, -2.3, 0.9), (1.8, -1.6, 0.7), (3.4, -1.1, 0.5)] {
+            let c_fast = concentration_diemer19(nu, n_eff, alpha);
+            let exp_p = (5.0 + n_eff.clamp(-2.8, -0.5)) / 6.0;
+            let big_g = |x: f64| x / nfw_f(x).max(1e-30).powf(exp_p);
+            let mut x_min = 0.05;
+            let mut g_min = big_g(x_min);
+            for i in 1..=96 {
+                let xc = 10.0_f64.powf(-1.3 + 3.0 * (i as f64) / 96.0);
+                let gc = big_g(xc);
+                if gc < g_min {
+                    g_min = gc;
+                    x_min = xc;
+                }
+            }
+            let a_n = 2.45 * (1.0 + 1.82 * (n_eff + 3.0));
+            let b_n = 3.20 * (1.0 + 2.30 * (n_eff + 3.0));
+            let target_g = (a_n / nu) * (1.0 + (nu * nu) / b_n);
+            let x_sol = if target_g <= g_min {
+                x_min
+            } else {
+                let mut x_lo = x_min;
+                let mut x_hi = (x_min * 2.0).max(30.0);
+                while big_g(x_hi) < target_g && x_hi < 1.0e4 {
+                    x_hi *= 2.0;
+                }
+                for _ in 0..56 {
+                    let mid = 0.5 * (x_lo + x_hi);
+                    if big_g(mid) < target_g { x_lo = mid; } else { x_hi = mid; }
+                    if (x_hi - x_lo) <= 1.0e-10 * mid.max(1.0) { break; }
+                }
+                0.5 * (x_lo + x_hi)
+            };
+            let c_ref = ((1.0 - 0.21 * (1.0 - alpha)) * x_sol).clamp(1.5, 40.0);
+            assert!((c_fast - c_ref).abs() <= 1e-12 * c_ref, "Diemer19 mismatch: {c_fast} vs {c_ref}");
         }
     }
 

@@ -1,3 +1,4 @@
+import '../styles/tng-salsa-banner.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import {
   batchFetchTngCutouts,
@@ -94,7 +95,7 @@ const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
     m_dm_msun: 7.5e6,
     is_dark: false,
     scale: 'CGM',
-    description: 'Flagship 110.7 Mpc galaxy population box',
+    description: '110.7 Mpc galaxy population box',
   },
   {
     name: 'TNG300-1',
@@ -155,16 +156,15 @@ const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
   { key: 'massinhalfrad_stars', category: 'masses', label: 'Stellar Mass within R_1/2,*', short_label: 'log M*(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 9.8, default_max: 11.0, description: 'Stellar mass within R_1/2,*' },
   { key: 'massinhalfrad_gas', category: 'masses', label: 'Gas Mass within R_1/2,*', short_label: 'log M_gas(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 8.5, default_max: 10.5, description: 'Gas mass within R_1/2,*' },
   { key: 'mass_bhs', category: 'bh_agn', label: 'Total BH Mass (log M_BH,tot)', short_label: 'log M_BH', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 8.0, default_max: null, description: 'Total black hole mass' },
-  { key: 'bhmass', category: 'bh_agn', label: 'Central SMBH Mass (log M_BH)', short_label: 'log M_SMBH', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 8.0, default_max: null, description: 'Internal SMBH mass' },
-  { key: 'bhmdot', category: 'bh_agn', label: 'SMBH Accretion Rate (Mdot_BH)', short_label: 'BH Mdot', unit: '10^10 Msun/Gyr', value_kind: 'float', valid_min: 0, valid_max: 1e4, default_min: 0.001, default_max: null, description: 'Instantaneous BH accretion rate' },
+  { key: 'bhmdot', category: 'bh_agn', label: 'SMBH Accretion Rate (Mdot_BH)', short_label: 'BH Mdot', unit: '(10^10 Msun/h) / (0.978 Gyr/h)', value_kind: 'float', valid_min: 0, valid_max: 1e4, default_min: 0.001, default_max: null, description: 'Instantaneous BH accretion rate' },
   { key: 'sfr', category: 'sf_metals', label: 'Star Formation Rate (SFR)', short_label: 'SFR', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.5, default_max: 10.0, description: 'Total star formation rate' },
   { key: 'sfrinrad', category: 'sf_metals', label: 'SFR within 2 R_1/2,*', short_label: 'SFR(<2R_1/2)', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.5, default_max: null, description: 'SFR within 2 R_1/2,*' },
   { key: 'sfrinhalfrad', category: 'sf_metals', label: 'SFR within R_1/2,*', short_label: 'SFR(<R_1/2)', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.2, default_max: null, description: 'SFR within R_1/2,*' },
   { key: 'gasmetallicity', category: 'sf_metals', label: 'Gas Metallicity (Z_gas)', short_label: 'Z_gas', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'Gas metallicity within 2 R_1/2,*' },
-  { key: 'gasmetallicityhalf', category: 'sf_metals', label: 'Gas Metallicity (< R_1/2,*)', short_label: 'Z_gas,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'Gas metallicity within R_1/2,*' },
+  { key: 'gasmetallicityhalfrad', category: 'sf_metals', label: 'Gas Metallicity (< R_1/2,*)', short_label: 'Z_gas,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'Gas metallicity within R_1/2,*' },
   { key: 'gasmetallicitysfr', category: 'sf_metals', label: 'Star-Forming Gas Metallicity', short_label: 'Z_gas,SF', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.05, description: 'Metallicity of SF gas' },
   { key: 'starmetallicity', category: 'sf_metals', label: 'Stellar Metallicity (Z*)', short_label: 'Z*', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'Stellar metallicity within 2 R_1/2,*' },
-  { key: 'starmetallicityhalf', category: 'sf_metals', label: 'Stellar Metallicity (< R_1/2,*)', short_label: 'Z*,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'Stellar metallicity within R_1/2,*' },
+  { key: 'starmetallicityhalfrad', category: 'sf_metals', label: 'Stellar Metallicity (< R_1/2,*)', short_label: 'Z*,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'Stellar metallicity within R_1/2,*' },
   { key: 'windmass', category: 'sf_metals', label: 'Galactic Wind Mass', short_label: 'M_wind', unit: '10^10 Msun/h', value_kind: 'float', valid_min: 0, valid_max: 1e4, default_min: 0.001, default_max: null, description: 'Hydrodynamical wind particle mass' },
   { key: 'halfmassrad', category: 'sizes_kinematics', label: 'Total Half-Mass Radius (R_1/2)', short_label: 'R_1/2', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 10, default_max: 250, description: 'Total half-mass radius' },
   { key: 'halfmassrad_stars', category: 'sizes_kinematics', label: 'Stellar Half-Mass Radius (R_1/2,*)', short_label: 'R_1/2,*', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 1, default_max: 15, description: 'Stellar half-mass radius' },
@@ -194,6 +194,37 @@ const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
   { key: 'len_bhs', category: 'halo_resolution', label: 'BH Particle Count (N_BH)', short_label: 'N_BH', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e6, default_min: 1, default_max: null, description: 'BH particle count' },
   { key: 'parent', category: 'halo_resolution', label: 'Subfind Parent Index', short_label: 'Parent', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e9, default_min: 0, default_max: 0, description: 'Subfind parent index' },
   { key: 'id', category: 'halo_resolution', label: 'Subhalo ID', short_label: 'Subhalo ID', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e8, default_min: 0, default_max: 10000, description: 'Subfind subhalo catalog index' },
+  { key: 'massinrad', category: 'masses', label: 'Total Mass within 2 R_1/2,*', short_label: 'log M(<2R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 10, default_max: 12, description: 'SubhaloMassInRad: all particles/cells within twice the stellar half-mass radius' },
+  { key: 'massinrad_dm', category: 'masses', label: 'DM Mass within 2 R_1/2,*', short_label: 'log M_DM(<2R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 10, default_max: 12, description: 'SubhaloMassInRadType[1]: dark matter within twice the stellar half-mass radius' },
+  { key: 'massinhalfrad', category: 'masses', label: 'Total Mass within R_1/2,*', short_label: 'log M(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 9.5, default_max: 11.5, description: 'SubhaloMassInHalfRad: all particles/cells within the stellar half-mass radius' },
+  { key: 'massinhalfrad_dm', category: 'masses', label: 'DM Mass within R_1/2,*', short_label: 'log M_DM(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 9.5, default_max: 11.5, description: 'SubhaloMassInHalfRadType[1]: dark matter within the stellar half-mass radius' },
+  { key: 'massinmaxrad', category: 'masses', label: 'Total Mass within R_max', short_label: 'log M(<R_max)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 10, default_max: 12, description: 'SubhaloMassInMaxRad: all particles/cells within the radius of V_max' },
+  { key: 'massinmaxrad_stars', category: 'masses', label: 'Stellar Mass within R_max', short_label: 'log M*(<R_max)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 9.5, default_max: 11, description: 'SubhaloMassInMaxRadType[4]: stars within the radius of V_max' },
+  { key: 'massinmaxrad_gas', category: 'masses', label: 'Gas Mass within R_max', short_label: 'log M_gas(<R_max)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 9, default_max: 11, description: 'SubhaloMassInMaxRadType[0]: gas within the radius of V_max' },
+  { key: 'massinmaxrad_dm', category: 'masses', label: 'DM Mass within R_max', short_label: 'log M_DM(<R_max)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 10, default_max: 12, description: 'SubhaloMassInMaxRadType[1]: dark matter within the radius of V_max' },
+  { key: 'stellarphotometricsmassinrad', category: 'masses', label: 'Stellar Mass within R_phot', short_label: 'log M*(<R_phot)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 9.5, default_max: 11, description: 'SubhaloStellarPhotometricsMassInRad: stellar mass within SubhaloStellarPhotometricsRad' },
+  { key: 'massinrad_bhs', category: 'bh_agn', label: 'BH Mass within 2 R_1/2,*', short_label: 'log M_BH(<2R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 7, default_max: null, description: 'SubhaloMassInRadType[5]: black hole particle mass within twice the stellar half-mass radius' },
+  { key: 'massinhalfrad_bhs', category: 'bh_agn', label: 'BH Mass within R_1/2,*', short_label: 'log M_BH(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 7, default_max: null, description: 'SubhaloMassInHalfRadType[5]: black hole particle mass within the stellar half-mass radius' },
+  { key: 'massinmaxrad_bhs', category: 'bh_agn', label: 'BH Mass within R_max', short_label: 'log M_BH(<R_max)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 7, default_max: null, description: 'SubhaloMassInMaxRadType[5]: black hole particle mass within the radius of V_max' },
+  { key: 'halfmassrad_bhs', category: 'bh_agn', label: 'BH Half-Mass Radius', short_label: 'R_1/2,BH', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: null, default_max: null, description: 'SubhaloHalfmassRadType[5]: comoving radius containing half the black hole particle mass' },
+  { key: 'sfrinmaxrad', category: 'sf_metals', label: 'SFR within R_max', short_label: 'SFR(<R_max)', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.5, default_max: null, description: 'SubhaloSFRinMaxRad: star formation rate of gas cells within the radius of V_max' },
+  { key: 'gasmetallicitymaxrad', category: 'sf_metals', label: 'Gas Metallicity (< R_max)', short_label: 'Z_gas,max', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'SubhaloGasMetallicityMaxRad: mass-weighted gas metallicity within the radius of V_max' },
+  { key: 'gasmetallicitysfrweighted', category: 'sf_metals', label: 'SFR-Weighted Gas Metallicity', short_label: 'Z_gas,SFR-w', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.05, description: 'SubhaloGasMetallicitySfrWeighted: star-forming gas metallicity weighted by cell SFR' },
+  { key: 'starmetallicitymaxrad', category: 'sf_metals', label: 'Stellar Metallicity (< R_max)', short_label: 'Z*,max', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'SubhaloStarMetallicityMaxRad: mass-weighted stellar metallicity within the radius of V_max' },
+  { key: 'stellarphotometricsrad', category: 'sizes_kinematics', label: 'Photometric Radius (R_phot, K 20.7)', short_label: 'R_phot', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 5, default_max: 50, description: 'SubhaloStellarPhotometricsRad: radius where the K-band surface brightness drops below 20.7 mag/arcsec^2' },
+  { key: 'vel_x', category: 'sizes_kinematics', label: 'Peculiar Velocity X', short_label: 'v_x', unit: 'km/s', value_kind: 'float', valid_min: -1e5, valid_max: 1e5, default_min: null, default_max: null, description: 'SubhaloVel[0]: mass-weighted peculiar velocity' },
+  { key: 'vel_y', category: 'sizes_kinematics', label: 'Peculiar Velocity Y', short_label: 'v_y', unit: 'km/s', value_kind: 'float', valid_min: -1e5, valid_max: 1e5, default_min: null, default_max: null, description: 'SubhaloVel[1]: mass-weighted peculiar velocity' },
+  { key: 'vel_z', category: 'sizes_kinematics', label: 'Peculiar Velocity Z', short_label: 'v_z', unit: 'km/s', value_kind: 'float', valid_min: -1e5, valid_max: 1e5, default_min: null, default_max: null, description: 'SubhaloVel[2]: mass-weighted peculiar velocity' },
+  { key: 'pos_x', category: 'halo_resolution', label: 'Position X', short_label: 'x', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloPos[0]: comoving position of the most bound particle' },
+  { key: 'pos_y', category: 'halo_resolution', label: 'Position Y', short_label: 'y', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloPos[1]: comoving position of the most bound particle' },
+  { key: 'pos_z', category: 'halo_resolution', label: 'Position Z', short_label: 'z', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloPos[2]: comoving position of the most bound particle' },
+  { key: 'cm_x', category: 'halo_resolution', label: 'Centre of Mass X', short_label: 'cm_x', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloCM[0]: comoving mass-weighted centre of mass' },
+  { key: 'cm_y', category: 'halo_resolution', label: 'Centre of Mass Y', short_label: 'cm_y', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloCM[1]: comoving mass-weighted centre of mass' },
+  { key: 'cm_z', category: 'halo_resolution', label: 'Centre of Mass Z', short_label: 'cm_z', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 7e5, default_min: null, default_max: null, description: 'SubhaloCM[2]: comoving mass-weighted centre of mass' },
+  { key: 'prog_snap', category: 'halo_resolution', label: 'Main Progenitor Snapshot', short_label: 'prog_snap', unit: 'snapshot', value_kind: 'int', valid_min: -1, valid_max: 135, default_min: null, default_max: null, description: 'SubLink main progenitor snapshot (-1 if none)' },
+  { key: 'prog_sfid', category: 'halo_resolution', label: 'Main Progenitor Subhalo ID', short_label: 'prog_sfid', unit: 'index', value_kind: 'int', valid_min: -1, valid_max: 1e9, default_min: null, default_max: null, description: 'SubLink main progenitor Subfind ID (-1 if none)' },
+  { key: 'desc_snap', category: 'halo_resolution', label: 'Descendant Snapshot', short_label: 'desc_snap', unit: 'snapshot', value_kind: 'int', valid_min: -1, valid_max: 135, default_min: null, default_max: null, description: 'SubLink descendant snapshot (-1 if none)' },
+  { key: 'desc_sfid', category: 'halo_resolution', label: 'Descendant Subhalo ID', short_label: 'desc_sfid', unit: 'index', value_kind: 'int', valid_min: -1, valid_max: 1e9, default_min: null, default_max: null, description: 'SubLink descendant Subfind ID (-1 if none)' },
 ];
 
 interface ScienceSearchPreset {
@@ -383,9 +414,9 @@ function formatNumericValue(val: unknown, kind?: string): string {
 
 const CUTOUT_PROFILE_HINTS: Record<TngCutoutProfile, string> = {
   cgm_minimal:
-    '8 core gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR) | ~4x smaller cutouts, avoids EU 504 timeouts.',
+    '10 gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR, NeutralHydrogenAbundance, GFM_Metals) | ~3x smaller than Full; native H I and tracked metals. Mini snapshots lack the last two, so spectra there use solar-scaled metals and CLOUDY H I.',
   mhd_metals:
-    'CGM Minimal + MagneticField + GFM_Metals (10 gas fields) | MHD topology & multi-element abundances without stellar/DM overhead.',
+    'CGM Minimal + MagneticField (11 gas fields) | MHD topology without stellar/DM overhead.',
   standard:
     'Gas + Stars + Black Holes (PartType0/4/5) | Full multi-component rendering & stellar light.',
   gas_only:
@@ -641,8 +672,8 @@ export class TngApiTab {
   private async refreshSalsaMetadata(): Promise<void> {
     try {
       const [catalog, cache] = await Promise.all([
-        fetchTngSpectraCatalog().catch(() => FALLBACK_SALSA_CATALOG),
-        fetchTngSpectraCache().catch(() => null),
+        fetchTngSpectraCatalog({ maxRetries: 2 }).catch(() => FALLBACK_SALSA_CATALOG),
+        fetchTngSpectraCache({ maxRetries: 2 }).catch(() => null),
       ]);
       this.salsaCatalog = catalog;
       if (catalog.has_server_key) {
@@ -762,7 +793,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn is-active"
-          role="tab"
+          role="tab" tabindex="0"
           aria-selected="true"
           data-tng-mode="cutout_only"
           data-mode-alias="cutout-only"
@@ -770,7 +801,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="spectra_only"
           data-mode-alias="spectra-only"
@@ -778,7 +809,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="cutout_and_spectra"
           data-mode-alias="both"
@@ -965,8 +996,8 @@ export class TngApiTab {
           <label class="tng-field tng-preset-field">
             <span class="tng-label">Cutout Field Profile</span>
             <select class="studio-select tng-select" data-slot="tng-fields-preset" aria-label="Cutout field subset profile">
-              <option value="cgm_minimal" selected>CGM Minimal (Fast, ~4x smaller)</option>
-              <option value="mhd_metals">MHD + Metals (B-field + GFM_Metals)</option>
+              <option value="cgm_minimal" selected>CGM Minimal (~3x smaller than Full)</option>
+              <option value="mhd_metals">MHD + Metals (CGM Minimal + B-field)</option>
               <option value="standard">Standard (Gas + Stars + BH)</option>
               <option value="gas_only">Gas Only (All Gas + MHD)</option>
               <option value="full">Full All Fields (Gas + Stars + BH + DM)</option>
@@ -1024,7 +1055,7 @@ export class TngApiTab {
       <div class="tng-section-card" data-slot="tng-search-panel">
         <div class="tng-card-head">
           <span class="tng-card-title">Multi-Category Subhalo Search Builder</span>
-          <span class="tng-card-sub mono" data-slot="tng-search-count">6 categories | 39 TNG Subfind fields</span>
+          <span class="tng-card-sub mono" data-slot="tng-search-count">${this.searchCategories.length} categories | ${this.searchFields.length} TNG Subfind fields</span>
         </div>
 
         <div class="tng-presets-strip" data-slot="tng-presets-strip" aria-label="Science search presets"></div>
@@ -1987,7 +2018,7 @@ export class TngApiTab {
 
   private populatePresetsSelect(): void {
     const currentSnap = Number(this.snapNumInput.value || 99);
-    // Merge all 14 SALSA published epochs with any additional TNG presets
+    // Merge all 15 SALSA published epochs with any additional TNG presets
     const bySnap = new Map<number, TngRedshiftPreset>();
     for (const ep of this.salsaCatalog.redshifts) {
       bySnap.set(ep.tng_snapshot, {
@@ -2288,7 +2319,17 @@ export class TngApiTab {
         () => {
           uisfx.play('select');
           this.subhaloIdInput.value = String(row.id);
-          void this.fetchAndOpenSubhalo(row.sim, row.snap, row.id);
+          // Since #1628 cached Standard and Gas Only cutouts no longer satisfy CGM Minimal; open them
+          // instead of overwriting their stars, BHs or MagneticField with a smaller download
+          const keepCached =
+            (row.cached_preset === 'standard' || row.cached_preset === 'gas_only') &&
+            this.fieldsPresetSelect.value === 'cgm_minimal';
+          void this.fetchAndOpenSubhalo(
+            row.sim,
+            row.snap,
+            row.id,
+            keepCached ? (row.cached_preset as TngCutoutProfile) : undefined,
+          );
         },
       );
 
@@ -2411,6 +2452,10 @@ export class TngApiTab {
         () => {
           if (!item.cutoutPath) return;
           uisfx.play('select');
+          this.setStatus(
+            `Opening ${item.sim} Snap ${item.snap} Subhalo ${item.subhaloId}...`,
+            'loading',
+          );
           void this.onOpenCutout({
             path: item.cutoutPath,
             sim: item.sim,
@@ -2420,6 +2465,8 @@ export class TngApiTab {
             cached: true,
             bytes: item.bytes,
             elapsedMs: 1.0,
+          }).catch((err) => {
+            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
           });
         },
       );
@@ -2539,9 +2586,14 @@ export class TngApiTab {
         this.getSessionApiKey(),
       );
 
+      // cgm_minimal without GFM_Metals only comes from the mini-snapshot retry (#1628)
+      const miniNote =
+        res.fields_preset === 'cgm_minimal' && res.meta?.cutout_query && !res.meta.cutout_query.includes('GFM_Metals')
+          ? ' Mini snapshot: solar-scaled metals, CLOUDY H I.'
+          : '';
       const summary = res.cached
-        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}). Opening in 3D...`
-        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}. Opening in 3D...`;
+        ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}).${miniNote} Opening in 3D...`
+        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}.${miniNote} Opening in 3D...`;
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
@@ -3028,6 +3080,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       const firstLine = payload.lines[0];
       const summaryBit = firstLine
@@ -3098,6 +3151,7 @@ export class TngApiTab {
             local_path: localPath,
           },
           this.getSessionApiKey(),
+          { maxRetries: 2 },
         );
         sightlines = slRes.sightlines;
         if (matchEpoch === this.sightlineMatchEpoch) {
@@ -3132,6 +3186,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.setSalsaStatus(
         `Matched ${sightlines.length} SALSA rays | Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
@@ -3357,6 +3412,7 @@ export class TngApiTab {
       const res = await fetchTngSpectraFiles(
         { sim, include_integrals: true, source: 'auto' },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.renderSalsaHostedFiles(
         res.files,

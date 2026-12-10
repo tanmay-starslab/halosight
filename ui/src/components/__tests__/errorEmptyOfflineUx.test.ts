@@ -226,7 +226,8 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       diagnostics: { num_gas_cells: 1000, elapsed_ms: 5 },
     };
     modal.reportSource = modal.activeSource;
-    modal.currentMapping = {};
+    // Load is only enabled when every required field (x, y, z, density, temperature) is mapped.
+    modal.currentMapping = { x: 'x', y: 'y', z: 'z', density: 'rho', temperature: 'u' };
     modal.currentUnits = { preset: 'swift' };
     modal.busy = false;
     modal.loadingSnapshot = false;
@@ -234,7 +235,7 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
     modal.inspectAbortCtrl = null;
     modal.loadReqSeq = 0;
     modal.loadAbortCtrl = null;
-    modal.loadBtnEl = { disabled: false, textContent: 'Load into 3D Studio' };
+    modal.loadBtnEl = { disabled: false, textContent: 'Load into 3D' };
     modal.setStatus = (msg: string, isError: boolean) => statusLog.push({ msg, isError });
 
     try {
@@ -257,7 +258,7 @@ describe('w61a error, empty-state, offline UX, and async-race hardening', () => 
       await (modal as unknown as { loadIntoStudio: () => Promise<void> }).loadIntoStudio();
       assert.equal(modal.loadingSnapshot, false);
       assert.equal((modal.loadBtnEl as { disabled: boolean }).disabled, false);
-      assert.equal((modal.loadBtnEl as { textContent: string }).textContent, 'Load into 3D Studio');
+      assert.equal((modal.loadBtnEl as { textContent: string }).textContent, 'Load into 3D');
       assert.ok(
         statusLog.some((s) => s.isError && s.msg.includes('Load failed: HTTP 503')),
         'loadIntoStudio must report HTTP 503 cleanly on non-JSON error body',

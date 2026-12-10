@@ -164,15 +164,23 @@ fn hit_rate_pct(hits: u64, misses: u64) -> f64 {
 /// `GET /api/perf/telemetry`
 pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfTelemetryResponse> {
     let derived_cache = std::sync::Arc::clone(&state.derived_cache);
-    let ((process_rss_mb, process_peak_rss_mb, rss_source), derived) =
-        tokio::task::spawn_blocking(move || (sample_process_rss(), derived_cache.stats()))
-            .await
-            .unwrap_or_else(|_| {
-                (
-                    (0.0, None, "unavailable"),
-                    cgs_core::derived_cache::DerivedCacheStats::default(),
-                )
-            });
+    let snap_cache = state.snap_cache.clone();
+    let ((process_rss_mb, process_peak_rss_mb, rss_source), derived, snap_stats) =
+        tokio::task::spawn_blocking(move || {
+            (
+                sample_process_rss(),
+                derived_cache.stats(),
+                snap_cache.as_ref().map(|sc| sc.stats()),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| {
+            (
+                (0.0, None, "unavailable"),
+                cgs_core::derived_cache::DerivedCacheStats::default(),
+                None,
+            )
+        });
     let rayon_threads = rayon_thread_count();
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -289,7 +297,9 @@ pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfT
             name: "Derived Disk LRU".into(),
             entries: derived.entry_count,
             used_mb: round2(derived_mb),
-            max_mb: Some(cgs_core::derived_cache::DEFAULT_DERIVED_CACHE_MAX_MB as f64),
+            max_mb: Some(round2(
+                (state.derived_cache.max_bytes() as f64) / (1024.0 * 1024.0),
+            )),
             hits: derived.hits,
             misses: derived.misses,
             evictions: derived.evictions,
@@ -299,11 +309,29 @@ pub async fn perf_telemetry_handler(State(state): State<AppState>) -> Json<PerfT
             name: "Atlas SSD Proxy Cache".into(),
             entries: atlas_files,
             used_mb: round2(atlas_mb),
-            max_mb: None,
+            max_mb: Some(round2((state.cache.max_bytes() as f64) / (1024.0 * 1024.0))),
             hits: disk_hits,
             misses: disk_misses,
-            evictions: 0,
+            evictions: state.cache.evictions(),
             hit_rate_pct: hit_rate_pct(disk_hits, disk_misses),
+        },
+        {
+            let snap = snap_stats.unwrap_or_default();
+            let snap_used_mb = (snap.total_bytes as f64) / (1024.0 * 1024.0);
+            let snap_max_mb = state
+                .snap_cache
+                .as_ref()
+                .map_or(0.0, |sc| (sc.max_bytes() as f64) / (1024.0 * 1024.0));
+            CacheBucketPerf {
+                name: "HDF5 Bridge Snapshot Cache".into(),
+                entries: snap.entry_count,
+                used_mb: round2(snap_used_mb),
+                max_mb: Some(round2(snap_max_mb)),
+                hits: snap.hits,
+                misses: snap.misses,
+                evictions: snap.evictions,
+                hit_rate_pct: hit_rate_pct(snap.hits, snap.misses),
+            }
         },
     ];
 
@@ -490,7 +518,7 @@ mod tests {
         assert!(json["process_rss_mb"].is_number());
         assert!(json["total_tracked_requests"].as_u64().unwrap() >= 3);
         assert_eq!(json["endpoint_latencies"].as_array().unwrap().len(), 6);
-        assert_eq!(json["caches"].as_array().unwrap().len(), 4);
+        assert_eq!(json["caches"].as_array().unwrap().len(), 5);
         assert!(json["memory_breakdown"]["total_rss_mb"].is_number());
     }
 

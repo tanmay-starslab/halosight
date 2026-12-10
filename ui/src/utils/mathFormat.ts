@@ -544,6 +544,14 @@ function formatAstrophysicsEscaped(escaped: string): string {
   return out;
 }
 
+/**
+ * Spectroscopic ion spelling for display: "HI 1216" -> "H I 1216", "MgII 2796" -> "Mg II 2796".
+ * Idempotent; stored labels keep the compact form because other code parses them.
+ */
+export function spaceIonLabel(label: string): string {
+  return label.replace(/^([A-Z][a-z]?)([IVX]+)(?=[\s_]|$)/, '$1 $2');
+}
+
 function formatIonSpacing(raw: string): string {
   const s = raw.trim();
   const ION_MAP: Record<string, string> = {
@@ -605,9 +613,11 @@ export function formatInlineLatexHtml(text: string): string {
       continue;
     }
 
-    // Handle **bold** while formatting math inside and outside bold
-    const boldRe = /(\*\*[^*]+\*\*)/g;
-    const bParts = seg.split(boldRe);
+    // \( x \) and \[ x \] (common in Claude replies) become $$x$$, which has no currency or spacing rules.
+    const mathSeg = seg.replace(/\\\[\s*([\s\S]+?)\s*\\\]|\\\(\s*([\s\S]+?)\s*\\\)/g, (_m, d?: string, i?: string) => `$$${d ?? i}$$`);
+    // Handle **bold** (a single * inside is allowed, e.g. M*) while formatting math inside and outside bold
+    const boldRe = /(\*\*(?:[^*]|\*(?!\*))+?\*\*)/g;
+    const bParts = mathSeg.split(boldRe);
     for (const bp of bParts) {
       if (!bp) continue;
       if (bp.startsWith('**') && bp.endsWith('**') && bp.length >= 4) {
@@ -660,7 +670,8 @@ type CanvasReplaceRule = [RegExp, string | ((...args: string[]) => string)];
 
 const CANVAS_MATH_PREPROCESS: CanvasReplaceRule[] = [
   [/\b(?:chi\^2_nu|chi2_nu|chi\^2_ν)\b|χ²_ν|χ\^2_ν|χ\^2_nu/g, 'χ^{2}_{ν}'],
-  [/\blog(?:_\{?10\}?|10|₁₀)\b/g, 'log_{10}'],
+  // Brace form first: the old `\}?…\b` pattern dropped `}` and left a literal one in `log_{10}(`.
+  [/\blog(?:_\{10\}|_?10|₁₀)(?!\d)/g, 'log_{10}'],
   [/\b(?:M_sun|Msun)\b|M[⊙☉]/g, `M_{${SUN}}`],
   [/\b(?:Z_sun|Zsun)\b|Z[⊙☉]/g, `Z_{${SUN}}`],
   [/\b(?:L_sun|Lsun)\b|L[⊙☉]/g, `L_{${SUN}}`],
@@ -1183,4 +1194,36 @@ export function drawMathText(
 
   ctx.restore();
   return drawnW;
+}
+
+const PRETTY_SUP: Record<string, string> = {
+  '0': '\u2070',
+  '1': '\u00b9',
+  '2': '\u00b2',
+  '3': '\u00b3',
+  '4': '\u2074',
+  '5': '\u2075',
+  '6': '\u2076',
+  '7': '\u2077',
+  '8': '\u2078',
+  '9': '\u2079',
+  '-': '\u207b',
+};
+
+/** Formats raw manifest unit strings (e.g. `cm^-2`, `uG`, `Zsun`) into Unicode text for plain DOM labels. */
+export function formatPrettyUnits(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/uG\b/g, 'μG')
+    .replace(/Zsun\b/g, `Z${SUN}`)
+    .replace(/Msun\b/g, `M${SUN}`)
+    .replace(/Lsun\b/g, `L${SUN}`)
+    .replace(/K\^1\/2/g, 'K¹ᐟ²')
+    .replace(/\^(-?\d+)/g, (_, exp: string) =>
+      exp
+        .split('')
+        .map((ch) => PRETTY_SUP[ch] ?? ch)
+        .join(''),
+    );
 }
