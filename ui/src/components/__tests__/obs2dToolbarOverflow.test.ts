@@ -88,6 +88,27 @@ describe('2D Maps toolbar: one row plus one overflow menu, drawer hidden until i
     });
   });
 
+  it('gives every obs2d-btn a tooltip, also while gated and after the gate lifts', async () => {
+    await withDom(async ({ document }) => {
+      const inspector = makeInspector();
+      document.body.appendChild(inspector.toolbarEl);
+      const tipOf = (b: Element) =>
+        ['data-tip-title', 'data-tip', 'data-tooltip'].some((a) => (b.getAttribute(a) ?? '').trim() !== '');
+      const untipped = () =>
+        [...inspector.toolbarEl.querySelectorAll('.obs2d-btn')].filter((b) => !tipOf(b)).map((b) => b.outerHTML);
+      try {
+        assert.ok(inspector.toolbarEl.querySelectorAll('.obs2d-btn').length >= 6);
+        assert.deepEqual(untipped(), [], 'obs2d-btn without a tooltip');
+        inspector.applyControlRules({ regionTools: 'No simulation map loaded', pvSlit: 'No simulation map loaded' });
+        assert.deepEqual(untipped(), [], 'obs2d-btn lost its tooltip while gated');
+        inspector.applyControlRules({ regionTools: null, pvSlit: null });
+        assert.deepEqual(untipped(), [], 'obs2d-btn lost its tooltip after the gate lifted');
+      } finally {
+        inspector.destroy();
+      }
+    });
+  });
+
   it('reveals the drawer for a region, hides it after clear, and lets the Profiler toggle win', async () => {
     await withDom(async ({ document }) => {
       const inspector = makeInspector();
