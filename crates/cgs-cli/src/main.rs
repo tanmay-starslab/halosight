@@ -256,8 +256,9 @@ enum Commands {
         #[arg(long, default_value_t = 30.0, allow_negative_numbers = true)]
         snr: f64,
         /// H I neutral-fraction source: 'snapshot' (use snapshot x_HI when present, CLOUDY fallback)
-        /// or 'cloudy' (force CLOUDY ionization table even when snapshot x_HI is present).
-        #[arg(long, default_value = "snapshot", value_parser = ["snapshot", "cloudy"])]
+        /// 'cloudy' (force CLOUDY ionization table even when snapshot x_HI is present), or 'eeos'
+        /// (snapshot x_HI, but atomic H I = SH03 cold fraction x (1 - f_H2 BR06) in eEOS star-forming cells).
+        #[arg(long, default_value = "snapshot", value_parser = ["snapshot", "cloudy", "eeos"])]
         hi_model: String,
         /// Run multi-component Voigt fitting.
         #[arg(long, default_value_t = false)]
@@ -1574,7 +1575,7 @@ struct HostedRaycastArgs {
     #[arg(long)]
     model: Option<String>,
     /// H I neutral-fraction source (`snapshot` or `cloudy`).
-    #[arg(long, value_parser = ["snapshot", "cloudy"])]
+    #[arg(long, value_parser = ["snapshot", "cloudy", "eeos"])]
     hi_model: Option<String>,
     /// Disable SPICE absorption-component extraction (enabled by default).
     #[arg(long, default_value_t = false)]
@@ -2371,9 +2372,7 @@ fn apply_ionization_model_to_raycast(
             redshift,
             model,
         );
-        if hi_model == cgs_core::HiModel::Snapshot {
-            snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
-        }
+        snapshot.apply_hi_model(sample.cell_index, &mut sample.ion_densities, hi_model);
         snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
@@ -4100,7 +4099,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .map_err(CliError::Usage)?;
             let hi_model_enum = cgs_core::HiModel::from_name(&hi_model).ok_or_else(|| {
                 CliError::Usage(format!(
-                    "Invalid --hi-model '{hi_model}': expected 'snapshot' or 'cloudy'"
+                    "Invalid --hi-model '{hi_model}': expected 'snapshot', 'cloudy' or 'eeos'"
                 ))
             })?;
             let ion_model = parse_ionization_model(model.as_deref())?;

@@ -183,6 +183,7 @@ fn build_cartesian_slab_snapshot(
         ne_cm3: Vec::new(),
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
+        eeos_hi: None,
         stars: None,
         black_holes: None,
         element_abundances: None,

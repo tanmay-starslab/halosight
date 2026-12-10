@@ -1078,7 +1078,7 @@ mod tests {
         let mut map = HashMap::with_capacity(archive.len());
         for i in 0..archive.len() {
             let mut file = archive.by_index(i).expect("readable ZIP entry");
-            let name = file.name().to_string();
+            let name = file.name().expect("valid ZIP entry name").to_string();
             let mut buf = Vec::new();
             file.read_to_end(&mut buf).expect("read ZIP entry bytes");
             names.push(name.clone());

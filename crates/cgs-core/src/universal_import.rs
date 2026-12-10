@@ -5743,6 +5743,7 @@ pub fn convert_to_gas_snapshot(
         ne_cm3,
         sfr_msun_yr,
         dust_msun,
+        eeos_hi: None,
         stars,
         black_holes,
         element_abundances,

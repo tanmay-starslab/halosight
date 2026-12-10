@@ -20,7 +20,7 @@ tauri-plugin-updater = "2"
 # External https links (target=_blank, window.open) open in the system browser
 tauri-plugin-opener = "2.7"
 # Launch token from the OS CSPRNG on every platform
-getrandom = "0.3"
+getrandom = "0.4"
 # generate_context! emits serde_json code for the plugins.updater config
 serde_json = "1.0"
 

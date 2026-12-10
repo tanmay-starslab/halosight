@@ -8,10 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Opt-in `hi_model: eeos` (`--hi-model eeos`): atomic H I of eEOS star-forming cells from the SH03 cold fraction times `1 - f_H2` (BR06); default unchanged (#1517)
 - Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
 ### Fixed
 
 - c23-fg20 line emissivities use CLOUDY's own electron density (new packed row), closing the 0.4-0.6 dex dense cool gas [O II] deficit (#2783)
+- [O II] 3727 and [O III] 5007 in c23-fg20 add CLOUDY's 1.7e-4 n(H0) collider term (Drawin 1969), closing the remaining 0.2 dex [O II] deficit at log n_H = 3, log T = 3.8; the other lines in this mode do not carry the term yet (#2783)
 - Synthetic IFU presets now match instrument handbooks: KCWI BM 3500-5500 A, NIRSpec IFU high-res gratings 0.81-5.27 um, XRISM Resolve 1.7-12 keV with the gate valve closed (#1455)
 
 

@@ -368,7 +368,7 @@ export function buildOfflinePacksStatusSummary(opts: {
     previewPackReady,
     cacheDir,
     browserMemoryCacheBytes,
-    summaryLine: parts.join(' | '),
+    summaryLine: parts.join('; '),
   };
 }
 

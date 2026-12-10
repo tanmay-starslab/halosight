@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { BayesianAbsorberModal } from '../BayesianAbsorberModal';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -35,7 +37,26 @@ it('UI keeps the c23-fg20 ID and labels it CLOUDY c23.01 / FG20', () => {
   assert.match(analysis, /badgeShort:\s*'CLOUDY c23\.01'/);
   assert.match(analysis, /v === 'c23-fg20'.*v === 'c23\.01'/);
 
-  const bayesian = uiSrc('components/BayesianAbsorberModal.ts');
-  assert.match(bayesian, /<option value="c23-fg20">c23\.01 \/ FG20<\/option>/);
-  assert.match(bayesian, /data-slot="status-pill">Ready \(c23\.01 \/ FG20\)<\/span>/);
+});
+
+// Mounted: the Bayesian modal renders the c23-fg20 option and a polite status pill.
+it('BayesianAbsorberModal renders the c23-fg20 option and the Ready status pill', async () => {
+  await withDom(async ({ document }) => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (() => new Promise(() => {})) as typeof fetch;
+    try {
+      const modal = new BayesianAbsorberModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      const opt = modal.el.querySelector<HTMLOptionElement>('option[value="c23-fg20"]');
+      assert.ok(opt, 'no c23-fg20 option');
+      assert.equal(opt.textContent, 'c23.01 / FG20');
+      const pill = modal.el.querySelector('[data-slot="status-pill"]');
+      assert.equal(pill?.textContent, 'Ready (c23.01 / FG20)');
+      assert.equal(pill?.getAttribute('aria-live'), 'polite');
+      modal.destroy();
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 });

@@ -584,7 +584,7 @@ fn free_bytes(path: &Path) -> Option<u64> {
         probe = probe.parent()?.to_path_buf();
     }
     let probe = probe.canonicalize().ok()?;
-    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     disks
         .iter()
         .filter(|d| probe.starts_with(d.mount_point()))
@@ -701,7 +701,7 @@ fn archive_member(bytes: &[u8], asset: &str, name: &str) -> Result<Vec<u8>, Stri
             zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
         for i in 0..zip.len() {
             let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
-            if f.is_file() && last(f.name()) == name {
+            if f.is_file() && f.name().is_ok_and(|n| last(&n) == name) {
                 let mut out = Vec::new();
                 f.read_to_end(&mut out).map_err(|e| e.to_string())?;
                 return Ok(out);

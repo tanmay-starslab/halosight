@@ -416,6 +416,7 @@ fn build_conservation_test_snapshot() -> GasSnapshot {
         ne_cm3: Vec::new(),
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
+        eeos_hi: None,
         x_hi: Vec::new(),
         element_abundances: None,
         stars: None,
