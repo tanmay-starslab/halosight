@@ -54,7 +54,7 @@ function instrument(win: Window & typeof globalThis) {
       ms,
       ...rest,
     ) as number;
-    if (typeof ms === 'number' && ms >= 100) timers.add(id);
+    if (typeof ms === 'number' && ms >= 50) timers.add(id);
     return id;
   };
   w.clearTimeout = (id: unknown) => {
