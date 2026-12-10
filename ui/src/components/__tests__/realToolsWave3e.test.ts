@@ -203,6 +203,7 @@ describe('Real-Tools Wave 3E (Bagpipes, Prospector, Dsps, Galapy, Grizli, Pianis
         // Upload parsing, provenance text and the SED/grizli upstream call need an uploaded dataset, so those stay source-level.
         const code = readComponent(spec.file);
         assert.ok(code.includes('parseUploadedToolkitFile'), `${spec.file} must parse uploaded user files`);
+        assert.ok(code.includes('exportToolkitJson'), `${spec.file} must export JSON with provenance`);
         assert.ok(code.includes('formatEngineProvenance'), `${spec.file} must use honest formatEngineProvenance`);
         assert.ok(code.includes(spec.upstream), `${spec.file} must wire real upstream execution (${spec.upstream})`);
       }

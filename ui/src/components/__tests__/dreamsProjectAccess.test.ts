@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import { mountDocsSite } from '../../test/docsSite';
@@ -15,6 +17,8 @@ import {
   requestDreamsGlobusPlan,
   sanitizeLocalDestinationPath,
 } from '../../lib/dreamsProject';
+
+const readRepoFile = (rel: string): string => readFileSync(resolve(process.cwd(), '..', rel), 'utf8');
 
 describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integration', () => {
   it('exposes complete DREAMS DM models, simulation codes, suites, and Mass-Varied Suite (arXiv:2612.02576) metadata', () => {
@@ -90,7 +94,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     const injected = buildOfflineGlobusPlan({ ...base, source_endpoint: 'a; rm -rf /', source_path: '/x', local_endpoint: 'cccccccc-1111' });
     assert.equal(injected.globus_command, '');
     // Nothing in the printed command or the offline plan may be an invented endpoint or path.
-    const shown = JSON.stringify([empty, full, injected]);
+    const shown = JSON.stringify([empty, full, injected]) + readRepoFile('ui/src/lib/dreamsProject.ts');
     for (const bad of ['/DREAMS/', 'DREAMS_GLOBUS_ENDPOINT_ID', 'YOUR_LOCAL_GLOBUS_ENDPOINT_ID']) {
       assert.ok(!shown.includes(bad), `no invented ${bad}`);
     }
@@ -168,6 +172,13 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
         assert.ok(note.includes(s), `importer note mentions ${s}`);
       }
       assert.ok(!/copy-ready/i.test(tab.el.textContent ?? ''), 'no copy-ready claim');
+      // Source-level: strings only shown in states this test does not reach (errors, notices, success toasts).
+      const tabSrc = readRepoFile('ui/src/components/DreamsProjectTab.ts');
+      const libSrc = readRepoFile('ui/src/lib/dreamsProject.ts');
+      assert.ok(!tabSrc.includes('Copied sanitized'), 'no stale copy text');
+      assert.ok(!/copy-ready/i.test(tabSrc + libSrc), 'no copy-ready claim in source');
+      assert.ok(!/\btitle=/.test(tabSrc), 'no raw title= in DreamsProjectTab.ts');
+      for (const s of [tabSrc, libSrc]) assert.ok(!s.includes('\u00b7') && !s.includes('\u2022'), 'no separators in DREAMS source');
       assert.equal(tab.el.querySelectorAll('[title]').length, 0, 'no native title tooltips');
       assert.ok(!/[·•]/.test(tab.el.textContent ?? ''), 'no dot separators');
       for (const b of tab.el.querySelectorAll<HTMLElement>('button')) {
@@ -235,6 +246,12 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(!text.includes('/DREAMS/') && !text.includes('DREAMS_GLOBUS_ENDPOINT_ID'), 'no invented endpoints');
       assert.equal(doc.querySelectorAll('[title]').length, 0, 'no native title tooltips');
       assert.ok(!/[·•]/.test(doc.body.textContent ?? ''), 'no dot separators');
+      // Source-level: attributes, comments, <style> and error/notice strings are not in the mounted text.
+      const html = readRepoFile('docs-site/index.html');
+      assert.ok(!html.includes('\u00b7') && !html.includes('\u2022'), 'no separators anywhere in the page source');
+      for (const cdn of ['cdn.jsdelivr.net', 'unpkg.com', 'cdnjs.cloudflare.com', 'fonts.googleapis.com']) {
+        assert.ok(!html.includes(cdn), `docs-site/index.html must not reference CDN ${cdn}`);
+      }
       const external = Array.from(doc.querySelectorAll('script[src], link[href], img[src]'))
         .map((e) => e.getAttribute('src') ?? e.getAttribute('href') ?? '')
         .filter((u) => /^(https?:)?\/\//.test(u));

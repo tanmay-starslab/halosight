@@ -278,5 +278,10 @@ describe('Wave-75B LocalDataBrowserModal', () => {
     // main.ts wiring and the CommandPalette action key are not observable without booting the app shell.
     assert.ok(src('components/CommandPalette.ts').includes('onOpenLocalDataBrowser'), 'Command Palette action');
     assert.ok(src('main.ts').includes("createLazyModal(\n    'localDataBrowser'"), 'lazy modal registered in main.ts');
+    assert.ok(src('main.ts').includes('openWithPath(path)'), 'main.ts hands the selected path to workbenches');
+    // Source-level: states the mounted test does not reach (errors, empty folder) must also stay clean.
+    const modalSrc = src('components/LocalDataBrowserModal.ts');
+    assert.equal(modalSrc.includes('\u00b7') || modalSrc.includes('\u2022'), false, 'no separators in source');
+    assert.equal(/\stitle=/.test(modalSrc), false, 'no native title in source');
   });
 });

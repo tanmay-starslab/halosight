@@ -28,6 +28,7 @@ async function withFits<T>(fn: (ws: FitsWorkspace, sheet: Rule[]) => T | Promise
     const ws = new FitsWorkspace();
     document.body.appendChild(ws.el);
     const tactile = document.createElement('style');
+    tactile.id = 'fits-tactile-under-test';
     tactile.textContent = readUi('src/styles/fits-workspace-tactile.css');
     document.head.appendChild(tactile);
     let own = document.getElementById('cgs-fits-workspace-styles') as HTMLStyleElement | null;
@@ -77,8 +78,8 @@ describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill'
       assert.equal(getComputedStyle(card).minHeight, '176px', 'docked cards reserve 176px so KPI + histogram never clip');
 
       // The tactile sheet also keeps the workspace uncapped.
-      const tactileRule = Array.from(document.styleSheets).flatMap((sh) => Array.from(sh.cssRules) as Rule[]).find((r) => r.selectorText === '.cgs-fits-workspace' && r.style?.maxWidth === 'none' && r.style?.width === '100%');
-      assert.ok(tactileRule, 'a stylesheet rule keeps .cgs-fits-workspace at width 100% and max-width none');
+      const tactileRule = Array.from((document.getElementById('fits-tactile-under-test') as HTMLStyleElement).sheet!.cssRules as unknown as Rule[]).find((r) => r.selectorText === '.cgs-fits-workspace' && r.style?.maxWidth === 'none' && r.style?.width === '100%');
+      assert.ok(tactileRule, 'the tactile sheet itself keeps .cgs-fits-workspace at width 100% and max-width none');
     });
   });
 
