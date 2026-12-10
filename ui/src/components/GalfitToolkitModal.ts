@@ -1453,7 +1453,7 @@ export class GalfitToolkitModal {
       const ur = this.upstreamStatmorph;
       const numVal = (v: unknown): number => (typeof v === 'number' ? v : Number.NaN);
       if (badge) {
-        badge.textContent = `Upstream statmorph | flag = ${String(ur.flag ?? 0)}`;
+        badge.textContent = `Upstream statmorph\u2003flag = ${String(ur.flag ?? 0)}`;
       }
       if (mClass && typeof ur.morph_class === 'string') {
         mClass.textContent = ur.morph_class;
@@ -1487,8 +1487,8 @@ export class GalfitToolkitModal {
     const fs = r.fit_stats;
 
     if (badge) {
-      const modeTag = this.activeEngineMode === 'upstream' ? ' | Upstream statmorph' : '';
-      badge.innerHTML = `χ²<sub>ν</sub> = ${fmtFinite(fs.reduced_chi2, 2)} | B/T = ${fmtFinite(fs.bulge_to_total, 2)}${modeTag}`;
+      const modeTag = this.activeEngineMode === 'upstream' ? '\u2003Upstream statmorph' : '';
+      badge.innerHTML = `χ²<sub>ν</sub> = ${fmtFinite(fs.reduced_chi2, 2)}\u2003B/T = ${fmtFinite(fs.bulge_to_total, 2)}${modeTag}`;
     }
     if (mClass) {
       mClass.textContent = st.morph_class;
