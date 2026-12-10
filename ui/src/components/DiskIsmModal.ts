@@ -574,7 +574,7 @@ export class DiskIsmModal {
           <section class="diskism-panel" data-panel="circularity">
             <div class="diskism-panel-head">
               <span class="diskism-panel-title">1. Stellar Circularity Distribution p(ε)</span>
-              <span class="diskism-panel-sub" data-slot="circ-sub">Bulge ε &lt; 0 | Cold Disk ε &gt; 0.7</span>
+              <span class="diskism-panel-sub" data-slot="circ-sub">Bulge ε &lt; 0\u2003Cold Disk ε &gt; 0.7</span>
             </div>
             <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="circ" aria-label="Disk Ism circ plot"></canvas></div>
             <div class="diskism-pills" data-slot="circ-pills"></div>
@@ -583,7 +583,7 @@ export class DiskIsmModal {
           <section class="diskism-panel" data-panel="rotation">
             <div class="diskism-panel-head">
               <span class="diskism-panel-title">2. Rotation Curve v(R) &amp; Dispersion σ(R)</span>
-              <span class="diskism-panel-sub" data-slot="rot-sub">${formatMathHtml('v_circ | Stars | Cold Gas')}</span>
+              <span class="diskism-panel-sub" data-slot="rot-sub">${formatMathHtml('v_circ\u2003Stars\u2003Cold Gas')}</span>
             </div>
             <div class="diskism-canvas-wrap"><canvas role="img" data-canvas="rot" aria-label="Disk Ism rot plot"></canvas></div>
             <div class="diskism-pills" data-slot="rot-pills"></div>
@@ -796,8 +796,8 @@ export class DiskIsmModal {
       : `${this.kinematics.num_stars_aperture.toLocaleString()} PartType4 stars`;
     const consErr = this.hih2.mass_conservation_rel_err.toExponential(1);
     this.statusEl.innerHTML = `
-      <span>${escapeHtml(starLabel)} | ${escapeHtml(this.hih2.model_name)} | ${this.hih2.ks_pixels.length} KS pixels (${this.hih2.pixel_kpc.toFixed(2)} kpc) | Neutral-H ΔM/M = ${escapeHtml(consErr)}</span>
-      <span class="mono">Kinematics ${kinMs} ms | HI/H2 ${h2Ms} ms</span>
+      <span>${escapeHtml(starLabel)}\u2003${escapeHtml(this.hih2.model_name)}\u2003${this.hih2.ks_pixels.length} KS pixels (${this.hih2.pixel_kpc.toFixed(2)} kpc)\u2003Neutral-H ΔM/M = ${escapeHtml(consErr)}</span>
+      <span class="mono">Kinematics ${kinMs} ms\u2003HI/H2 ${h2Ms} ms</span>
     `;
   }
 
@@ -824,7 +824,7 @@ export class DiskIsmModal {
     }
     if (catParts.length > 0) {
       this.catalogBadgeEl.hidden = false;
-      this.catalogBadgeEl.innerHTML = formatMathHtml(catParts.join(' | '));
+      this.catalogBadgeEl.innerHTML = formatMathHtml(catParts.join('\u2003'));
     } else {
       this.catalogBadgeEl.hidden = true;
       this.catalogBadgeEl.textContent = '';
@@ -837,7 +837,7 @@ export class DiskIsmModal {
 
     const cKin = kin.catalog_comparison;
     this.circSubEl.innerHTML = formatMathHtml(
-      `R_ap = ${kin.aperture_kpc.toFixed(1)} kpc | R_1/2,* = ${kin.r_half_star_kpc.toFixed(1)} kpc`,
+      `R_ap = ${kin.aperture_kpc.toFixed(1)} kpc\u2003R_1/2,* = ${kin.r_half_star_kpc.toFixed(1)} kpc`,
     );
     this.circPillsEl.innerHTML = [
       pill('f_disk', kin.circ_above_07_frac.toFixed(2), cKin?.circ_above_07_frac != null ? cKin.circ_above_07_frac.toFixed(2) : null),
@@ -859,7 +859,7 @@ export class DiskIsmModal {
     const peakGasVs = validGasVs.length > 0 ? Math.max(...validGasVs) : null;
 
     this.rotSubEl.innerHTML = formatMathHtml(
-      `M* = ${formatMassLog(kin.stellar_mass_msun)} | v_max = ${Math.round(kin.v_max_kms)} km/s`,
+      `M* = ${formatMassLog(kin.stellar_mass_msun)}\u2003v_max = ${Math.round(kin.v_max_kms)} km/s`,
     );
     this.rotPillsEl.innerHTML = [
       pill('v_max', `${kin.v_max_kms.toFixed(0)} km/s`),
@@ -870,7 +870,7 @@ export class DiskIsmModal {
 
     const cH2 = h2.catalog_comparison;
     this.radSubEl.innerHTML = formatMathHtml(
-      `${h2.model_name}${h2.r_mol_transition_kpc != null ? ` | R_mol = ${h2.r_mol_transition_kpc.toFixed(1)} kpc` : ''}`,
+      `${h2.model_name}${h2.r_mol_transition_kpc != null ? `\u2003R_mol = ${h2.r_mol_transition_kpc.toFixed(1)} kpc` : ''}`,
     );
     this.radPillsEl.innerHTML = [
       pill('M_HI', formatMassLog(h2.m_hi_msun), cH2?.m_hi_msun != null ? formatMassLog(cH2.m_hi_msun) : null),
@@ -1529,7 +1529,7 @@ export class DiskIsmModal {
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
     drawMathText(
       ctx,
-      `Model: ${this.hih2.model_name} | f_{disk}=${this.kinematics.circ_above_07_frac.toFixed(2)} | f_{bulge}=${this.kinematics.circ_twice_below_0_frac.toFixed(2)} | κ_{rot}=${this.kinematics.kappa_rot.toFixed(2)} | c/a=${this.kinematics.c_over_a.toFixed(2)} | f_{H2}=${this.hih2.f_h2.toFixed(2)}`,
+      `Model: ${this.hih2.model_name}\u2003f_{disk}=${this.kinematics.circ_above_07_frac.toFixed(2)}\u2003f_{bulge}=${this.kinematics.circ_twice_below_0_frac.toFixed(2)}\u2003κ_{rot}=${this.kinematics.kappa_rot.toFixed(2)}\u2003c/a=${this.kinematics.c_over_a.toFixed(2)}\u2003f_{H2}=${this.hih2.f_h2.toFixed(2)}`,
       gap,
       46,
       { align: 'left', size: 12, color: c.muted, family: 'ui-monospace, SFMono-Regular, Menlo, monospace' },

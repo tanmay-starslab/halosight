@@ -1346,7 +1346,7 @@ export class DspsToolkitModal {
       this.renderPhotometryTable(data);
       this.drawActiveChart();
       this.setStatus(
-        `Completed in ${data.elapsed_ms.toFixed(1)} ms | t_obs = ${data.summary.t_obs_gyr.toFixed(2)} Gyr | d_L = ${data.summary.luminosity_distance_mpc.toFixed(1)} Mpc | ${data.photometry.length} filters`,
+        `Completed in ${data.elapsed_ms.toFixed(1)} ms\u2003t_obs = ${data.summary.t_obs_gyr.toFixed(2)} Gyr\u2003d_L = ${data.summary.luminosity_distance_mpc.toFixed(1)} Mpc\u2003${data.photometry.length} filters`,
       );
     } catch (e) {
       if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;

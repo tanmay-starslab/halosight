@@ -791,7 +791,7 @@ export class CosmicRaysModal {
             <span class="cr-badge">${iconSvg('shockwave', 12)}<span>Wave 49A</span></span>
             <div class="cr-title-wrap">
               <h2 class="cr-title">Cosmic Ray Transport &amp; Non-Thermal Feedback</h2>
-              <div class="cr-subtitle">${formatMathHtml('Spherical Diffusion, Alfvén Streaming, Fermi-LAT $L_\\gamma$ Calorimetry & CR-Supported CGM (Ji+20 | Hopkins+21 | Butsky+23)')}</div>
+              <div class="cr-subtitle">${formatMathHtml('Spherical Diffusion, Alfvén Streaming, Fermi-LAT $L_\\gamma$ Calorimetry & CR-Supported CGM (Ji+20\u2003Hopkins+21\u2003Butsky+23)')}</div>
             </div>
           </div>
           <div class="cr-header-actions">
@@ -1098,7 +1098,7 @@ export class CosmicRaysModal {
       if (ctrl.signal.aborted || seq !== this.fetchSeq) return;
       this.result = data;
       this.latexCache = '';
-      this.statusPillEl.textContent = `${data.summary.dominant_support_regime} | ${data.elapsed_ms.toFixed(1)} ms`;
+      this.statusPillEl.textContent = `${data.summary.dominant_support_regime}\u2003${data.elapsed_ms.toFixed(1)} ms`;
       this.renderSidebar();
       this.redrawCanvas();
     } catch (err) {
@@ -1207,7 +1207,7 @@ export class CosmicRaysModal {
             <span class="cr-verdict-pill">${escapeHtml(r.summary.dominant_support_regime)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
-            Mode: <strong>${escapeHtml(r.transport_label)}</strong> | ${formatMathHtml(`$R_{200c} = ${r.r200c_kpc.toFixed(0)}$ kpc | $B_0 = ${r.b0_ug.toFixed(1)}\\,\\mu\\mathrm{G}$ | $v_{\\rm adv,0} = ${r.v_adv0_kms.toFixed(0)}$ km/s.`)}
+            Mode: <strong>${escapeHtml(r.transport_label)}</strong>\u2003${formatMathHtml(`$R_{200c} = ${r.r200c_kpc.toFixed(0)}$ kpc\u2003$B_0 = ${r.b0_ug.toFixed(1)}\\,\\mu\\mathrm{G}$\u2003$v_{\\rm adv,0} = ${r.v_adv0_kms.toFixed(0)}$ km/s.`)}
           </div>
         </div>
 
@@ -1251,7 +1251,7 @@ export class CosmicRaysModal {
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('Calorimetric $f_{\\rm cal}$')}</div>
             <div class="cr-kpi-value">${(c.f_cal * 100).toFixed(1)}%</div>
-            <div class="cr-kpi-sub">Disk ${(c.f_cal_disk * 100).toFixed(1)}% | Halo ${(c.f_cal_halo * 100).toFixed(1)}%</div>
+            <div class="cr-kpi-sub">Disk ${(c.f_cal_disk * 100).toFixed(1)}%\u2003Halo ${(c.f_cal_halo * 100).toFixed(1)}%</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$L_{\\rm synch}$ (1.4 GHz)')}</div>
@@ -1271,7 +1271,7 @@ export class CosmicRaysModal {
             <span class="cr-verdict-pill">${escapeHtml(c.regime_label)}</span>
           </div>
           <div style="font-size:11px;color:var(--text-secondary);line-height:1.45;">
-            Calorimetric ceiling ${formatMathHtml('$L_{\\gamma,{\\rm cal}}$')} = ${fmtSciHtml(c.l_gamma_cal_erg_s)} erg s<sup>\u22121</sup> | Inverse Compton ${formatMathHtml('$L_{\\rm IC}$')} = ${fmtSciHtml(c.l_ic_erg_s)} erg s<sup>\u22121</sup>.
+            Calorimetric ceiling ${formatMathHtml('$L_{\\gamma,{\\rm cal}}$')} = ${fmtSciHtml(c.l_gamma_cal_erg_s)} erg s<sup>\u22121</sup>\u2003Inverse Compton ${formatMathHtml('$L_{\\rm IC}$')} = ${fmtSciHtml(c.l_ic_erg_s)} erg s<sup>\u22121</sup>.
           </div>
         </div>
 
@@ -1349,7 +1349,7 @@ export class CosmicRaysModal {
       );
       const preview =
         this.latexCache ||
-        `% Click "Download ApJ LaTeX" or "Copy LaTeX" to generate deluxetable*\n% Source: ${r.source_label}\n% f_cal = ${r.summary.f_cal.toFixed(3)} | L_gamma = ${r.summary.l_gamma_erg_s.toExponential(2)} erg/s`;
+        `% Click "Download ApJ LaTeX" or "Copy LaTeX" to generate deluxetable*\n% Source: ${r.source_label}\n% f_cal = ${r.summary.f_cal.toFixed(3)}\u2003L_gamma = ${r.summary.l_gamma_erg_s.toExponential(2)} erg/s`;
 
       this.sidePaneEl.innerHTML = `
         <div class="cr-kpi-grid">
@@ -1456,13 +1456,13 @@ export class CosmicRaysModal {
       this.drawInstabilityTab(ctx, cssW, cssH, r, th);
       this.captionEl.innerHTML = `
         <span>${formatMathHtml('Left: Thermal-only vs CR-supported $t_{\\rm cool}/t_{\\rm ff}(r)$ (Voit+15 precipitation zone shaded). Right: CGM covering fraction boost for Mg II, C IV, and O VI.')}</span>
-        <span>Ji+20 | Butsky+20/23</span>
+        <span>Ji+20, Butsky+20/23</span>
       `;
     } else {
       this.drawSpectrumTimescalesTab(ctx, cssW, cssH, r, th);
       this.captionEl.innerHTML = `
         <span>${formatMathHtml('Left: Steady-state CR proton $E^2 dN/dE$ (0.1 GeV to 100 TeV) vs local ISM reference. Right: Radial $\\tau_{\\rm had}, \\tau_{\\rm Coul}, \\tau_{\\rm diff}, \\tau_{\\rm stream}$ timescales.')}</span>
-        <span>Guo &amp; Oh 2008 | Hopkins+21</span>
+        <span>Guo &amp; Oh 2008, Hopkins+21</span>
       `;
     }
   }
