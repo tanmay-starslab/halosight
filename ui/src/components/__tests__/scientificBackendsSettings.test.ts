@@ -205,4 +205,16 @@ describe('Phase A1: SettingsModal Scientific Backends UI (mounted)', () => {
     // Bulk missing-backend command is built by a pure helper.
     assert.equal(typeof buildBulkMissingBackendsCommand, 'function');
   });
+
+  it('Copy missing backends puts the bulk command for only the missing package on the clipboard', async () => {
+    await withBackends(async (el) => {
+      const copied: string[] = [];
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (t: string) => { copied.push(t); } }, configurable: true });
+      el.querySelector<HTMLElement>('[data-action="copy-missing-backends"]')!.click();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(copied.length, 1, 'one command copied');
+      assert.ok(copied[0].includes('galapy'), 'missing package is in the bulk command');
+      assert.ok(!copied[0].includes('bagpipes'), 'installed package is not');
+    });
+  });
 });
