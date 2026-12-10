@@ -7,6 +7,7 @@ import {
   FEEDBACK_TRUNCATION_NOTE,
   buildIssueUrl,
   diagnosticsText,
+  runFeedbackCommand,
   scrubSensitive,
   type Diagnostics,
 } from '../feedbackReport';
@@ -51,6 +52,15 @@ describe('feedback report', () => {
     assert.ok(!url.includes('/home/'));
     assert.equal(scrubSensitive('C:\\Users\\jdoe\\x.fits and file:///Users/jdoe/a and ~/b'), '<path> and <path> and <path>');
     assert.ok(!diagnosticsText(d).includes('jdoe'));
+  });
+
+  it('scrubs tokens and copies scrubbed diagnostics without opening anything', async () => {
+    assert.equal(scrubSensitive('fail token=abc123 and ghp_abcdefghijklmnopqrstuvwx'), 'fail token=<redacted> and <token>');
+    let copied = '';
+    let notified = '';
+    await runFeedbackCommand('copy-diagnostics', (m) => { notified = m; }, async (t) => { copied = t; return true; });
+    assert.ok(copied.includes('HaloSight version'));
+    assert.equal(notified, 'Copied diagnostics');
   });
 
   it('caps the URL length and says it truncated', () => {

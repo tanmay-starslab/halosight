@@ -38,6 +38,8 @@ export interface Diagnostics {
 /** Remove home-directory paths, file URLs and drive paths so no user name or path leaves the app. */
 export function scrubSensitive(text: string): string {
   return text
+    .replace(/\b(?:ghp|gho|github_pat|sk|hf|xox[bap])[-_][A-Za-z0-9_-]{16,}/g, '<token>')
+    .replace(/\b(token|key|secret|password|auth)=[^\s&"']+/gi, '$1=<redacted>')
     .replace(/file:\/\/\S*/gi, '<path>')
     .replace(/[A-Za-z]:\\[^\s"'<>|]*/g, '<path>')
     .replace(/\\\\[^\s"'<>|]+/g, '<path>')

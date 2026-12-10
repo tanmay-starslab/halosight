@@ -1,7 +1,7 @@
 name: Send feedback
 description: A suggestion, an idea, or what worked and what did not
 title: "[Feedback] "
-labels: ["type: feedback", "status: needs triage"]
+labels: ["type: ux", "status: needs triage"]
 body:
   - type: markdown
     attributes:
