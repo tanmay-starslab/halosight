@@ -1043,7 +1043,7 @@ export class IgmEorModal {
           </div>
 
           <div class="igm-ctrl-group">
-            <span class="igm-ctrl-label mono" data-slot="igm-lya-meta">${formatMathHtml('64 skewers | 512 px | 40 $h^{-1}\\,\\mathrm{Mpc}$')}</span>
+            <span class="igm-ctrl-label mono" data-slot="igm-lya-meta">${formatMathHtml('64 skewers, 512 px, 40 $h^{-1}\\,\\mathrm{Mpc}$')}</span>
           </div>
         </div>
 
@@ -1168,7 +1168,7 @@ export class IgmEorModal {
                     ${formatMathHtml('1D Ly$\\alpha$ Flux Power Spectrum $k_{∥} P_{\\rm 1D}(k_{∥})/\\pi$')}
                   </span>
                   <span class="igm-panel-readout" data-slot="igm-p1d-readout">
-                    DESI EDR (Ravoux+23 / Karaçaylı+24) | eBOSS DR14 (Chabanier+19)
+                    DESI EDR (Ravoux+23 / Karaçaylı+24), eBOSS DR14 (Chabanier+19)
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
@@ -1210,7 +1210,7 @@ export class IgmEorModal {
                   <span class="igm-panel-title">
                     ${formatMathHtml('Effective Optical Depth Evolution $\\tau_{\\rm eff}(z)$')}
                   </span>
-                  <span class="igm-panel-readout">Becker+13 (SDSS) | Bosman+22 (XQR-30)</span>
+                  <span class="igm-panel-readout">Becker+13 (SDSS), Bosman+22 (XQR-30)</span>
                 </div>
                 <div class="igm-canvas-wrap">
                   <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" data-cursor="crosshair" aria-label="Igm Eor igm tau plot"></canvas>
@@ -1272,7 +1272,7 @@ export class IgmEorModal {
                     <span class="igm-panel-title">
                       ${formatMathHtml('Spherical 21 cm Power Spectrum $\\Delta^2_{21}(k)$ [mK$^2$]')}
                     </span>
-                    <span class="igm-panel-readout">HERA | LOFAR | MWA Limits + SKA1-Low</span>
+                    <span class="igm-panel-readout">HERA, LOFAR, MWA Limits + SKA1-Low</span>
                   </div>
                   <div class="igm-canvas-wrap">
                     <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor sph plot"></canvas>
@@ -1895,13 +1895,13 @@ export class IgmEorModal {
     const metaEl = this.el.querySelector('[data-slot="igm-lya-meta"]');
     if (metaEl) {
       metaEl.innerHTML = formatMathHtml(
-        `${d.n_skewers} skewers | ${d.n_pixels} px | ${d.box_length_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$ | ${escapeHtml(d.source)}`,
+        `${d.n_skewers} skewers, ${d.n_pixels} px, ${d.box_length_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$, ${escapeHtml(d.source)}`,
       );
     }
 
     const gapReadout = this.el.querySelector('[data-slot="igm-gap-readout"]');
     if (gapReadout) {
-      gapReadout.textContent = `${d.dark_gaps.total_gaps} gaps | dark ${(d.dark_gaps.dark_pixel_fraction * 100).toFixed(1)}%`;
+      gapReadout.textContent = `${d.dark_gaps.total_gaps} gaps, dark ${(d.dark_gaps.dark_pixel_fraction * 100).toFixed(1)}%`;
     }
 
     const tdReadout = this.el.querySelector('[data-slot="igm-tdelta-readout"]');
@@ -1927,7 +1927,7 @@ export class IgmEorModal {
             <div class="igm-score-row">
               <div class="igm-score-meta">
                 <span class="igm-score-name">${escapeHtml(sc.label)}</span>
-                <span class="igm-score-sub">${formatMathHtml(`$\\chi^2 = ${sc.chi2.toFixed(1)}$ | dof = ${sc.dof} | $\\chi^2_\\nu = ${sc.chi2_reduced.toFixed(2)}$`)}</span>
+                <span class="igm-score-sub">${formatMathHtml(`$\\chi^2 = ${sc.chi2.toFixed(1)}$, dof = ${sc.dof}, $\\chi^2_\\nu = ${sc.chi2_reduced.toFixed(2)}$`)}</span>
               </div>
               <span class="igm-badge ${cls}">${escapeHtml(sc.status)}</span>
             </div>
@@ -1968,20 +1968,20 @@ export class IgmEorModal {
 
     const wedgeEl = this.el.querySelector('[data-slot="igm-wedge-readout"]');
     if (wedgeEl) {
-      wedgeEl.textContent = `Horizon m=${e.cylindrical_power.wedge_slope_horizon.toFixed(2)} | FoV (${e.cylindrical_power.fov_deg.toFixed(0)}°) m=${e.cylindrical_power.wedge_slope_fov.toFixed(2)}`;
+      wedgeEl.textContent = `Horizon m=${e.cylindrical_power.wedge_slope_horizon.toFixed(2)}, FoV (${e.cylindrical_power.fov_deg.toFixed(0)}°) m=${e.cylindrical_power.wedge_slope_fov.toFixed(2)}`;
     }
 
     const sliceEl = this.el.querySelector('[data-slot="igm-slice-readout"]');
     if (sliceEl) {
       sliceEl.innerHTML = formatMathHtml(
-        `Range [${e.tb_min_mk.toFixed(1)}, ${e.tb_max_mk.toFixed(1)}] mK | ${e.box_size_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$`,
+        `Range [${e.tb_min_mk.toFixed(1)}, ${e.tb_max_mk.toFixed(1)}] mK, ${e.box_size_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$`,
       );
     }
 
     const bubEl = this.el.querySelector('[data-slot="igm-bubble-readout"]');
     if (bubEl) {
       bubEl.innerHTML = formatMathHtml(
-        `$R_{\\rm peak} = ${e.bubble_dist.r_peak_hmpc.toFixed(1)}$ | $R_{\\rm mean} = ${e.bubble_dist.r_mean_hmpc.toFixed(1)}\\,h^{-1}\\,\\mathrm{Mpc}$`,
+        `$R_{\\rm peak} = ${e.bubble_dist.r_peak_hmpc.toFixed(1)}$, $R_{\\rm mean} = ${e.bubble_dist.r_mean_hmpc.toFixed(1)}\\,h^{-1}\\,\\mathrm{Mpc}$`,
       );
     }
 
@@ -1993,7 +1993,7 @@ export class IgmEorModal {
           <div class="igm-score-row">
             <div class="igm-score-meta">
               <span class="igm-score-name">${escapeHtml(sc.observatory)} (z=${sc.limit_redshift.toFixed(1)})</span>
-              <span class="igm-score-sub">k=${sc.k_h_mpc.toFixed(2)} h/Mpc | Limit < ${sc.upper_limit_mk2.toFixed(0)} mK² | Model ${sc.model_delta2_mk2.toFixed(1)} mK²</span>
+              <span class="igm-score-sub">k=${sc.k_h_mpc.toFixed(2)} h/Mpc, Limit < ${sc.upper_limit_mk2.toFixed(0)} mK², Model ${sc.model_delta2_mk2.toFixed(1)} mK²</span>
             </div>
             <span class="igm-badge ${cls}">${label}</span>
           </div>

@@ -1337,9 +1337,9 @@ export class PianistpyToolkitModal {
   private updateKpis(data: PianistpyToolkitResponse): void {
     const v = data.virial;
     this.kpiVirialEl.textContent = `${v.virial_ratio_2t_over_w.toFixed(3)} (${v.virial_deviation_pct.toFixed(1)}% dev)`;
-    this.kpiMassEl.textContent = `${formatSciUnicode(v.total_mass_msun)} M☉ | ${v.r_half_kpc.toFixed(2)} kpc`;
+    this.kpiMassEl.textContent = `${formatSciUnicode(v.total_mass_msun)} M☉, ${v.r_half_kpc.toFixed(2)} kpc`;
     this.kpiVmaxEl.textContent = `${v.v_max_kms.toFixed(1)} km s⁻¹ @ ${v.r_vmax_kpc.toFixed(1)} kpc`;
-    this.kpiDfEl.textContent = `${(v.bound_fraction * 100).toFixed(0)}% bound | DF ${(v.df_positive_fraction * 100).toFixed(0)}% >= 0`;
+    this.kpiDfEl.textContent = `${(v.bound_fraction * 100).toFixed(0)}% bound, DF ${(v.df_positive_fraction * 100).toFixed(0)}% >= 0`;
   }
 
   private exportCsv(): void {
@@ -1771,6 +1771,6 @@ export class PianistpyToolkitModal {
 
     ctx.fillStyle = muted;
     ctx.font = `11px ${UI_SANS}`;
-    ctx.fillText('Color: radial velocity vᵣ (sky: infall, amber: outflow) | dashed: r₁/₂, solid: rₜ', 16, h - 12);
+    ctx.fillText('Color: radial velocity vᵣ (sky: infall, amber: outflow), dashed: r₁/₂, solid: rₜ', 16, h - 12);
   }
 }

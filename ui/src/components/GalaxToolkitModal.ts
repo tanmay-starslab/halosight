@@ -1474,7 +1474,7 @@ export class GalaxToolkitModal {
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Symplectic Conservation: log<sub>10</sub>|&Delta;E/E<sub>0</sub>| and log<sub>10</sub>|&Delta;L<sub>z</sub>/L<sub>z,0</sub>|</div>
-                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="drift" data-cursor="crosshair" aria-label="Symplectic Conservation: log 10 |ΔE/E 0 | and log 10 |ΔL z /L z,0 | plot"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="drift" data-cursor="crosshair" aria-label="Symplectic Conservation: log 10 of absolute relative energy drift and log 10 of absolute relative Lz drift plot"></canvas></div>
                 </div>
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Composite Milky Way Rotation Curve v<sub>c</sub>(R)</div>

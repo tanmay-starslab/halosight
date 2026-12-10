@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell } from '../../test/modalShell';
+import { ProspectorToolkitModal } from '../ProspectorToolkitModal';
 import { PROSPECTOR_PRESETS, formatParamLabelHtml } from '../ProspectorToolkitModal';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -44,12 +46,6 @@ describe('ProspectorToolkitModal (Dual-Engine SED Studio)', () => {
 
   it('obeys WCAG 2.2 AA and UI invariant rules (no middle dots, no raw LaTeX in canvas, proper ARIA)', () => {
     const code = readSrc('components/ProspectorToolkitModal.ts');
-    assert.ok(!code.includes('\u00b7'), 'must not contain middle dot U+00B7');
-    assert.ok(!code.includes('\u2022'), 'must not contain bullet U+2022');
-    assert.ok(code.includes("setAttribute('role', 'dialog')"));
-    assert.ok(code.includes("setAttribute('aria-modal', 'true')"));
-    assert.ok(code.includes('role="tablist"'));
-    assert.ok(code.includes('aria-live="polite"'));
     assert.ok(code.includes('/api/toolkits/prospector/run'));
     assert.ok(code.includes('/api/toolkits/prospector/bridge'));
     assert.ok(code.includes("url.searchParams.set('toolkit', 'prospector')"));
@@ -81,5 +77,8 @@ describe('ProspectorToolkitModal (Dual-Engine SED Studio)', () => {
     assert.ok(main.includes('activateToolkitPopout('));
     assert.ok(!main.includes('const dlToolkit ='), 'must not duplicate ?toolkit= handling in main.ts');
     assert.ok(registry.includes("deepLinkLabId: 'prospector'"));
+  });
+  it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
+    await assertModalShell({ name: 'ProspectorToolkitModal', create: () => new ProspectorToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
   });
 });

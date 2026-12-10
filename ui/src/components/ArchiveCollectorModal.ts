@@ -347,7 +347,7 @@ export class ArchiveCollectorModal {
               >${iconSvg('shield-check', 12)} C5 HTTPS Allowlist</span>
             </div>
             <div class="arch-subtitle">
-              SIMBAD | VizieR | MAST (HST/COS &amp; JWST) | Gaia DR3 | NED | Planck18 <span class="cgs-math"><i>&rho;</i> = <i>D</i><sub>A</sub>(<i>z</i>)<i>&theta;</i></span>
+              SIMBAD\u2003VizieR\u2003MAST (HST/COS &amp; JWST)\u2003Gaia DR3\u2003NED\u2003Planck18 <span class="cgs-math"><i>&rho;</i> = <i>D</i><sub>A</sub>(<i>z</i>)<i>&theta;</i></span>
             </div>
           </div>
           <button
@@ -413,7 +413,7 @@ export class ArchiveCollectorModal {
 
         <div class="arch-footer">
           <span data-slot="status">Ready to query curated IVOA TAP archives.</span>
-          <span>Planck18 Flat &Lambda;CDM | Read-Only ADQL | SHA-256 Disk Cache</span>
+          <span>Planck18 Flat &Lambda;CDM, Read-Only ADQL, SHA-256 Disk Cache</span>
         </div>
       </div>
     `;
@@ -971,7 +971,7 @@ export class ArchiveCollectorModal {
           </table>
         </div>
         <div style="font-size:11.5px;color:var(--text-muted);">
-          Citation: ${escapeHtml(table.citation)} | Cache key: <code>${escapeHtml(table.cache_key.slice(0, 12))}</code>
+          Citation: ${escapeHtml(table.citation)}\u2003Cache key: <code>${escapeHtml(table.cache_key.slice(0, 12))}</code>
         </div>
       </div>
     `;
@@ -1152,9 +1152,9 @@ export class ArchiveCollectorModal {
             <div class="arch-canvas-box">
               <div class="arch-canvas-title">
                 <span>ICRS Sky-Cone Galaxy–QSO Pairs</span>
-                <span style="font-size:10.5px;color:var(--text-muted);">Gold: Galaxy | Cyan: QSO</span>
+                <span style="font-size:10.5px;color:var(--text-muted);">Gold: Galaxy\u2003Cyan: QSO</span>
               </div>
-              <canvas role="img" class="arch-canvas" data-canvas="sky-cone" aria-label="ICRS Sky-Cone Galaxy–QSO Pairs Gold: Galaxy | Cyan: QSO plot"></canvas>
+              <canvas role="img" class="arch-canvas" data-canvas="sky-cone" aria-label="ICRS Sky-Cone Galaxy–QSO Pairs Gold: Galaxy\u2003Cyan: QSO plot"></canvas>
             </div>
           </div>
 
@@ -1231,7 +1231,7 @@ export class ArchiveCollectorModal {
               </label>
             </div>
             <div style="font-size:11.5px;color:var(--text-muted);">
-              <span class="cgs-math"><i>&rho;</i> = <i>D</i><sub>A</sub>(<i>z</i><sub>gal</sub>)<i>&theta;</i></span> | <span class="cgs-math">&Delta;<i>v</i> = <i>c</i>(<i>z</i><sub>abs</sub> &minus; <i>z</i><sub>gal</sub>)/(1 + <i>z</i><sub>gal</sub>)</span>
+              <span class="cgs-math"><i>&rho;</i> = <i>D</i><sub>A</sub>(<i>z</i><sub>gal</sub>)<i>&theta;</i></span>\u2003<span class="cgs-math">&Delta;<i>v</i> = <i>c</i>(<i>z</i><sub>abs</sub> &minus; <i>z</i><sub>gal</sub>)/(1 + <i>z</i><sub>gal</sub>)</span>
             </div>
           </div>
         </div>
@@ -1260,7 +1260,7 @@ export class ArchiveCollectorModal {
               <tr>
                 <td>
                   <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(t.name)}</div>
-                  <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.survey)} | ${escapeHtml(t.archive)}</div>
+                  <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.survey)}\u2003${escapeHtml(t.archive)}</div>
                 </td>
                 <td>${t.ra_deg.toFixed(3)}&deg;, ${t.dec_deg >= 0 ? '+' : ''}${t.dec_deg.toFixed(3)}&deg;</td>
                 <td>${t.z_qso.toFixed(3)} / ${t.z_abs.toFixed(4)}</td>
@@ -1312,7 +1312,7 @@ export class ArchiveCollectorModal {
           </div>
           ${fetched.notice ? `<div class="arch-notice">${escapeHtml(fetched.notice)}</div>` : ''}
           <div style="font-size:11.5px;color:var(--text-muted);">
-            ${escapeHtml(fetched.citation)} | ${escapeHtml(fetched.instrument)} (<span class="cgs-math"><i>R</i></span> = ${Math.round(fetched.resolution_r).toLocaleString()})
+            ${escapeHtml(fetched.citation)}\u2003${escapeHtml(fetched.instrument)} (<span class="cgs-math"><i>R</i></span> = ${Math.round(fetched.resolution_r).toLocaleString()})
           </div>
         </div>
       `
@@ -1320,8 +1320,8 @@ export class ArchiveCollectorModal {
 
       const hostList =
         this.obsAllowlistedHosts.length > 0
-          ? this.obsAllowlistedHosts.join(' | ')
-          : 'skyserver.sdss.org | dr17.sdss.org | data.sdss.org | mast.stsci.edu | archive.stsci.edu | archive.eso.org | dataportal.eso.org | koa.ipac.caltech.edu';
+          ? this.obsAllowlistedHosts.join(', ')
+          : 'skyserver.sdss.org, dr17.sdss.org, data.sdss.org, mast.stsci.edu, archive.stsci.edu, archive.eso.org, dataportal.eso.org, koa.ipac.caltech.edu';
 
       this.bodyEl.innerHTML = `
         ${errHtml}

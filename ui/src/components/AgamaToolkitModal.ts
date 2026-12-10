@@ -856,7 +856,7 @@ export class AgamaToolkitModal {
             ${iconSvg}
             <div>
               <h2 class="hs-agama-title">Agama Action-Angle Dynamics</h2>
-              <p class="hs-agama-subtitle">Staeckel-fudge actions (Jᵣ, Jz, Jφ) | DoublePowerLaw &amp; QuasiIsothermal f(J) | Self-consistent bulge + disk + halo</p>
+              <p class="hs-agama-subtitle">Staeckel-fudge actions (Jᵣ, Jz, Jφ)\u2003DoublePowerLaw &amp; QuasiIsothermal f(J)\u2003Self-consistent bulge + disk + halo</p>
             </div>
           </div>
           <div class="hs-agama-header-actions">
@@ -1015,7 +1015,7 @@ export class AgamaToolkitModal {
                   <div class="hs-agama-kpi-val" data-kpi="actions">--</div>
                 </div>
                 <div class="hs-agama-kpi">
-                  <div class="hs-agama-kpi-label">Virial 2T/|W| | Δ(R₀)</div>
+                  <div class="hs-agama-kpi-label">Virial 2T/|W|\u2003Δ(R₀)</div>
                   <div class="hs-agama-kpi-val" data-kpi="virial">--</div>
                 </div>
               </div>
@@ -1024,7 +1024,7 @@ export class AgamaToolkitModal {
               </div>
             </div>
             <footer class="hs-agama-footer">
-              <span data-slot="footer-info">Ready | Vasiliev (2019), MNRAS, 482, 1525</span>
+              <span data-slot="footer-info">Ready\u2003Vasiliev (2019), MNRAS, 482, 1525</span>
               <div class="hs-agama-export-row">
                 <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-stars-csv">Export Stars CSV</button>
                 <button type="button" class="hs-agama-btn" data-cursor="pointer" data-action="export-profile-csv">Export Profile CSV</button>
@@ -1478,7 +1478,7 @@ export class AgamaToolkitModal {
         <div class="hs-agama-kpi-val" data-kpi="actions">&mdash;</div>
       </div>
       <div class="hs-agama-kpi">
-        <div class="hs-agama-kpi-label">Virial 2T/|W| | Δ(R₀)</div>
+        <div class="hs-agama-kpi-label">Virial 2T/|W|\u2003Δ(R₀)</div>
         <div class="hs-agama-kpi-val" data-kpi="virial">&mdash;</div>
       </div>
     `;
@@ -1609,12 +1609,12 @@ export class AgamaToolkitModal {
         const drift = up.summary?.max_energy_drift_rel;
         this.kpiEls.virial.textContent =
           typeof drift === 'number' && Number.isFinite(drift)
-            ? `ΔE/E ${drift.toExponential(1)} | ${acts.length} orb`
-            : `Upstream | ${acts.length} orb`;
+            ? `ΔE/E ${drift.toExponential(1)}\u2003${acts.length} orb`
+            : `Upstream\u2003${acts.length} orb`;
       }
       if (this.footerInfoEl) {
-        const vcTxt = typeof vcSolar === 'number' && Number.isFinite(vcSolar) ? ` | v_c(R₀) = ${vcSolar.toFixed(1)} km/s` : '';
-        this.footerInfoEl.textContent = `${prov.badgeText} | ${acts.length} orbit action tuples${vcTxt}`;
+        const vcTxt = typeof vcSolar === 'number' && Number.isFinite(vcSolar) ? `\u2003v_c(R₀) = ${vcSolar.toFixed(1)} km/s` : '';
+        this.footerInfoEl.textContent = `${prov.badgeText}\u2003${acts.length} orbit action tuples${vcTxt}`;
       }
       return;
     }
@@ -1632,10 +1632,10 @@ export class AgamaToolkitModal {
       this.kpiEls.actions.textContent = `${s.median_j_r_kpc_kms.toFixed(0)} / ${s.median_j_z_kpc_kms.toFixed(0)} kpc km/s`;
     }
     if (this.kpiEls.virial) {
-      this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)} | ${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
+      this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)}\u2003${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
     }
     if (this.footerInfoEl) {
-      this.footerInfoEl.textContent = `${prov.badgeText} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
+      this.footerInfoEl.textContent = `${prov.badgeText}\u2003M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉\u2003N = ${r.n_particles}\u2003${r.elapsed_ms.toFixed(1)} ms`;
     }
   }
 

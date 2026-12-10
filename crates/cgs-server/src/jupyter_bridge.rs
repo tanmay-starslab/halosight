@@ -1275,7 +1275,7 @@ pub async fn notebook_status_handler(
         sdk_path: probe.sdk_path,
         server_url,
         connect_snippet,
-        security_badge: "Loopback Local Python | Env Secrets Redacted".to_string(),
+        security_badge: "Loopback Local Python, Env Secrets Redacted".to_string(),
     })
 }
 

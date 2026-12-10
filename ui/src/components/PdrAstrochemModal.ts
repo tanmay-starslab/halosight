@@ -1076,7 +1076,7 @@ export class PdrAstrochemModal {
       const result = (await resp.json()) as PdrAstrochemResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = result;
-      this.statusEl.textContent = `${result.co_j_peak ? `J=${result.co_j_peak}-${result.co_j_peak - 1}` : 'Ready'} | ${result.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${result.co_j_peak ? `J=${result.co_j_peak}-${result.co_j_peak - 1}` : 'Ready'}, ${result.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarksTab();
@@ -1133,7 +1133,7 @@ export class PdrAstrochemModal {
       <div class="pdr-kpi pdr-kpi-accent">
         <span class="pdr-kpi-label">CO SLED Peak</span>
         <span class="pdr-kpi-val mono">J = ${d.co_j_peak}-${d.co_j_peak - 1}</span>
-        <span class="pdr-kpi-sub mono">T<sub>mol</sub> = ${d.t_mol_lvg_k.toFixed(0)} K | CO(7-6)/1-0 = ${d.co76_over_co10.toFixed(1)}</span>
+        <span class="pdr-kpi-sub mono">T<sub>mol</sub> = ${d.t_mol_lvg_k.toFixed(0)} K, CO(7-6)/1-0 = ${d.co76_over_co10.toFixed(1)}</span>
       </div>
       <div class="pdr-kpi ${alphaClass}">
         <span class="pdr-kpi-label">CO-to-H<sub>2</sub> Factor &#945;<sub>CO</sub></span>
@@ -1181,7 +1181,7 @@ export class PdrAstrochemModal {
         : `PDR: T0 = ${d.t_gas_surface_k.toFixed(0)} K, T10 = ${d.t_gas_av10_k.toFixed(0)} K`,
     );
     setBadge('sled-badge', `Peak CO(${d.co_j_peak}-${d.co_j_peak - 1})`);
-    setBadge('tex-badge', `Tmol = ${d.t_mol_lvg_k.toFixed(0)} K | TCMB = ${d.t_cmb_k.toFixed(2)} K`);
+    setBadge('tex-badge', `Tmol = ${d.t_mol_lvg_k.toFixed(0)} K, TCMB = ${d.t_cmb_k.toFixed(2)} K`);
     setBadge('cii-badge', `log([C II]/FIR) = ${d.log10_cii_over_fir.toFixed(2)}`);
     setBadge('xdr-badge', `HCO+/HCN = ${d.hcop_over_hcn.toFixed(2)}`);
   }
@@ -2305,12 +2305,12 @@ export class PdrAstrochemModal {
           <span class="pdr-diag-v mono">${d.t_mol_lvg_k.toFixed(1)} K / ${d.n_h2_lvg_cm3.toExponential(2)} cm<sup>-3</sup></span>
         </div>
         <div class="pdr-diag-stat">
-          <span class="pdr-diag-k">HCN(1-0) / CO(1-0) | HCO<sup>+</sup> / HCN</span>
-          <span class="pdr-diag-v mono">${d.hcn_over_co.toFixed(3)} | ${d.hcop_over_hcn.toFixed(2)}</span>
+          <span class="pdr-diag-k">HCN(1-0) / CO(1-0), HCO<sup>+</sup> / HCN</span>
+          <span class="pdr-diag-v mono">${d.hcn_over_co.toFixed(3)}, ${d.hcop_over_hcn.toFixed(2)}</span>
         </div>
         <div class="pdr-diag-stat">
-          <span class="pdr-diag-k">[O I] 145 / 63 | [C I] 609 / CO(1-0)</span>
-          <span class="pdr-diag-v mono">${d.oi145_over_oi63.toFixed(3)} | ${d.ci609_over_co10.toFixed(1)}</span>
+          <span class="pdr-diag-k">[O I] 145 / 63, [C I] 609 / CO(1-0)</span>
+          <span class="pdr-diag-v mono">${d.oi145_over_oi63.toFixed(3)}, ${d.ci609_over_co10.toFixed(1)}</span>
         </div>
       </div>
     `;

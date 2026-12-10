@@ -748,8 +748,8 @@ export class MorphEnvModal {
         </div>
 
         <div class="me-footer">
-          <span class="mono">Conselice+03 CAS | Lotz+04/08 G &gt; -0.14 M20 + 0.33 | Williams+09 UVJ | Hahn+07 / Forero-Romero+09 T-Web</span>
-          <span class="mono">Hover scatter clouds for galaxy telemetry | Esc to close</span>
+          <span class="mono">Conselice+03 CAS, Lotz+04/08 G &gt; -0.14 M20 + 0.33, Williams+09 UVJ, Hahn+07 / Forero-Romero+09 T-Web</span>
+          <span class="mono">Hover scatter clouds for galaxy telemetry, Esc to close</span>
         </div>
       </div>
     `;
@@ -857,8 +857,8 @@ export class MorphEnvModal {
       const p = this.morphData.photometry;
       this.uvjReadoutEl.textContent =
         this.photMode === 'uvj'
-          ? `U-V=${p.u_minus_v.toFixed(2)} | V-J=${p.v_minus_j.toFixed(2)} | A_V=${p.av_dust_mag.toFixed(2)}`
-          : `M_r=${p.m_r_abs.toFixed(2)} | g-r=${p.g_minus_r.toFixed(2)} | A_V=${p.av_dust_mag.toFixed(2)}`;
+          ? `U-V=${p.u_minus_v.toFixed(2)}, V-J=${p.v_minus_j.toFixed(2)}, A_V=${p.av_dust_mag.toFixed(2)}`
+          : `M_r=${p.m_r_abs.toFixed(2)}, g-r=${p.g_minus_r.toFixed(2)}, A_V=${p.av_dust_mag.toFixed(2)}`;
     }
   }
 
@@ -953,7 +953,7 @@ export class MorphEnvModal {
     const e = this.envData;
 
     if (m) {
-      this.subtitleEl.textContent = `${m.source_label} | ${m.population_source}`;
+      this.subtitleEl.textContent = `${m.source_label}, ${m.population_source}`;
       this.morphSourceEl.textContent = `${m.image_source} (${m.fov_kpc.toFixed(0)} kpc)`;
 
       const mt = m.metrics;
@@ -1044,10 +1044,10 @@ export class MorphEnvModal {
   private syncGiniReadout(): void {
     if (this.hoveredGiniPt) {
       const p = this.hoveredGiniPt;
-      this.giniReadoutEl.innerHTML = formatMathHtml(`ID ${p.id} | G=${p.gini.toFixed(3)} | M20=${p.m20.toFixed(2)} | n=${p.sersic_n.toFixed(1)}`);
+      this.giniReadoutEl.innerHTML = formatMathHtml(`ID ${p.id}, G=${p.gini.toFixed(3)}, M20=${p.m20.toFixed(2)}, n=${p.sersic_n.toFixed(1)}`);
     } else if (this.morphData) {
       const mt = this.morphData.metrics;
-      this.giniReadoutEl.innerHTML = formatMathHtml(`Active: G=${mt.gini.toFixed(3)} | M20=${mt.m20.toFixed(2)} | S=${mt.s_g_m20 >= 0 ? '+' : ''}${mt.s_g_m20.toFixed(3)}`);
+      this.giniReadoutEl.innerHTML = formatMathHtml(`Active: G=${mt.gini.toFixed(3)}, M20=${mt.m20.toFixed(2)}, S=${mt.s_g_m20 >= 0 ? '+' : ''}${mt.s_g_m20.toFixed(3)}`);
     }
   }
 
@@ -1056,15 +1056,15 @@ export class MorphEnvModal {
       const p = this.hoveredUvjPt;
       this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
-          ? `ID ${p.id} | U-V=${p.u_minus_v.toFixed(2)} | V-J=${p.v_minus_j.toFixed(2)}`
-          : `ID ${p.id} | M_r=${p.m_r_abs.toFixed(2)} | g-r=${p.g_minus_r.toFixed(2)}`,
+          ? `ID ${p.id}, U-V=${p.u_minus_v.toFixed(2)}, V-J=${p.v_minus_j.toFixed(2)}`
+          : `ID ${p.id}, M_r=${p.m_r_abs.toFixed(2)}, g-r=${p.g_minus_r.toFixed(2)}`,
       );
     } else if (this.morphData) {
       const ph = this.morphData.photometry;
       this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
-          ? `U-V=${ph.u_minus_v.toFixed(2)} | V-J=${ph.v_minus_j.toFixed(2)} | A_V=${ph.av_dust_mag.toFixed(2)}`
-          : `M_r=${ph.m_r_abs.toFixed(2)} | g-r=${ph.g_minus_r.toFixed(2)} | A_V=${ph.av_dust_mag.toFixed(2)}`,
+          ? `U-V=${ph.u_minus_v.toFixed(2)}, V-J=${ph.v_minus_j.toFixed(2)}, A_V=${ph.av_dust_mag.toFixed(2)}`
+          : `M_r=${ph.m_r_abs.toFixed(2)}, g-r=${ph.g_minus_r.toFixed(2)}, A_V=${ph.av_dust_mag.toFixed(2)}`,
       );
     }
   }
@@ -1835,7 +1835,7 @@ export class MorphEnvModal {
     ctx.fillRect(ox + 6, oy + 6, 128, 17);
     ctx.fillStyle = '#f8fafc';
     ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(`T-Web z=0 | ${e.box_size_mpc.toFixed(1)} Mpc`, ox + 11, oy + 18);
+    ctx.fillText(`T-Web z=0, ${e.box_size_mpc.toFixed(1)} Mpc`, ox + 11, oy + 18);
   }
 
   private handleGiniHover(ev: MouseEvent): void {

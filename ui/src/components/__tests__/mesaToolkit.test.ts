@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell } from '../../test/modalShell';
+import { MesaToolkitModal } from '../MesaToolkitModal';
 import {
   MESA_PRESETS,
   MESA_TRACK_CSV_COLUMNS,
@@ -67,12 +69,6 @@ describe('MesaToolkitModal (MESA 1D Stellar Evolution & Kippenhahn Studio)', () 
 
   it('obeys WCAG 2.2 AA, AbortController lifecycle, and UI invariant rules', () => {
     const code = readSrc('components/MesaToolkitModal.ts');
-    assert.ok(!code.includes('\u00b7'), 'must not contain middle dot U+00B7');
-    assert.ok(!code.includes('\u2022'), 'must not contain bullet U+2022');
-    assert.ok(code.includes("setAttribute('role', 'dialog')"));
-    assert.ok(code.includes("setAttribute('aria-modal', 'true')"));
-    assert.ok(code.includes('role="tablist"'));
-    assert.ok(code.includes('aria-live="polite"'));
     assert.ok(code.includes('<label for="mesa-mass-input"'));
     assert.ok(code.includes('/api/toolkits/mesa/run'));
     assert.ok(code.includes('/api/toolkits/mesa/status'));
@@ -272,5 +268,8 @@ describe('MesaToolkitModal (MESA 1D Stellar Evolution & Kippenhahn Studio)', () 
     assert.ok(code.includes('if (track.length === 0)'), 'must guard against empty track in canvas renderers');
     assert.ok(code.includes('mesa-install-env-btn'), 'must expose 1-click py_mesa_reader install button');
     assert.ok(code.includes('triggerToolkitEnvInstall'), 'must wire 1-click managed dyn env install');
+  });
+  it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
+    await assertModalShell({ name: 'MesaToolkitModal', create: () => new MesaToolkitModal(), tabs: 4, liveRegion: true, tooltips: false });
   });
 });

@@ -1200,13 +1200,13 @@ export class PerfProfilerModal {
     set(
       'kpi-cells-sub',
       t.active_snapshot.loaded
-        ? `${t.active_snapshot.name} | ${t.active_snapshot.estimated_ram_mb.toFixed(1)} MB`
+        ? `${t.active_snapshot.name}, ${t.active_snapshot.estimated_ram_mb.toFixed(1)} MB`
         : 'Hosted SSD Proxy (256^3 LOD)',
     );
     set('kpi-reqs', t.total_tracked_requests.toLocaleString());
     set(
       'kpi-uptime',
-      `Uptime: ${formatUptime(t.uptime_sec)} | v${t.engine_version}`,
+      `Uptime: ${formatUptime(t.uptime_sec)}, v${t.engine_version}`,
     );
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="latency-tbody"]');
@@ -1247,7 +1247,7 @@ export class PerfProfilerModal {
               <div class="pp-progress-fill" style="width:${hitBar}%;"></div>
             </div>
             <div class="mono" style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-secondary);">
-              <span>${c.entries.toLocaleString()} entries | ${c.used_mb.toFixed(2)} MB ${capStr}</span>
+              <span>${c.entries.toLocaleString()} entries, ${c.used_mb.toFixed(2)} MB ${capStr}</span>
               <span>${c.hits} hits / ${c.misses} miss / ${c.evictions} evict</span>
             </div>
           </div>`;
@@ -1327,11 +1327,11 @@ export class PerfProfilerModal {
     set('bench-total-ms', `${b.total_elapsed_ms.toFixed(1)} ms`);
     set('bench-ncells', `${b.n_cells.toLocaleString()} synthetic CGM cells`);
     set('bench-bvh', `${b.bvh_nodes.toLocaleString()} nodes`);
-    set('bench-bvh-sub', `Depth ${b.bvh_depth} | ${b.bvh_memory_kb.toFixed(1)} KB flat array`);
+    set('bench-bvh-sub', `Depth ${b.bvh_depth}, ${b.bvh_memory_kb.toFixed(1)} KB flat array`);
     set('bench-verify', b.verification_passed ? 'PASS (< 1e-5)' : 'CHECK');
     set(
       'bench-verify-sub',
-      `Max proj diff: ${b.max_projection_rel_diff.toExponential(2)} | Missed: ${b.missed_ray_cells}`,
+      `Max proj diff: ${b.max_projection_rel_diff.toExponential(2)}, Missed: ${b.missed_ray_cells}`,
     );
     set(
       'bench-status-note',
@@ -1404,7 +1404,7 @@ export class PerfProfilerModal {
       uisfx.play('select');
       this.options.onNotify?.(
         'SVO Benchmark Complete',
-        `${this.svoBenchmark.memory_compression_ratio.toFixed(1)}x compression | ${this.svoBenchmark.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
+        `${this.svoBenchmark.memory_compression_ratio.toFixed(1)}x compression, ${this.svoBenchmark.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1446,7 +1446,7 @@ export class PerfProfilerModal {
     set('svo-octree-ms', `${s.octree_build_ms.toFixed(2)} ms`);
     set(
       'svo-octree-sub',
-      `${s.active_leaf_bricks.toLocaleString()} active leaves | ${s.total_nodes.toLocaleString()} nodes`,
+      `${s.active_leaf_bricks.toLocaleString()} active leaves, ${s.total_nodes.toLocaleString()} nodes`,
     );
     set('svo-brick-mcells', `${s.brick_mcells_per_sec.toFixed(2)} Mcells/s`);
     set(
@@ -1474,7 +1474,7 @@ export class PerfProfilerModal {
         {
           label: 'Octree Construction',
           val: `${s.octree_build_ms.toFixed(2)} ms`,
-          detail: `Depth ${s.max_depth} (${s.effective_uniform_dim}^3 equivalent grid) | ${s.total_nodes.toLocaleString()} nodes, ${s.active_leaf_bricks.toLocaleString()} active leaves`,
+          detail: `Depth ${s.max_depth} (${s.effective_uniform_dim}^3 equivalent grid), ${s.total_nodes.toLocaleString()} nodes, ${s.active_leaf_bricks.toLocaleString()} active leaves`,
         },
         {
           label: 'Rayon Parallel Brick Voxelization',
@@ -1494,7 +1494,7 @@ export class PerfProfilerModal {
         {
           label: `${s.ray_count}-Ray Sightline Traversal`,
           val: fmtRayTime(s.sightline_traversal_us),
-          detail: `SVO ${s.svo_voxel_samples.toLocaleString()} samples (${s.ray_nodes_skipped.toLocaleString()} empty nodes skipped) vs. dense ${fmtRayTime(s.dense_traversal_us)} | mean column diff ${(s.column_density_rel_diff * 100).toFixed(2)}%`,
+          detail: `SVO ${s.svo_voxel_samples.toLocaleString()} samples (${s.ray_nodes_skipped.toLocaleString()} empty nodes skipped) vs. dense ${fmtRayTime(s.dense_traversal_us)}, mean column diff ${(s.column_density_rel_diff * 100).toFixed(2)}%`,
         },
       ];
 
@@ -1625,7 +1625,7 @@ export class PerfProfilerModal {
     set('plan-full-ram', fmtRam(p.full_load_ram_mb));
     set(
       'plan-disk',
-      `${p.total_disk_gb.toFixed(2)} GB on disk | ${p.shard_count} shard${p.shard_count === 1 ? '' : 's'}`,
+      `${p.total_disk_gb.toFixed(2)} GB on disk, ${p.shard_count} shard${p.shard_count === 1 ? '' : 's'}`,
     );
     set('plan-stream-ram', fmtRam(p.streaming_peak_ram_mb));
     set(
@@ -1635,13 +1635,13 @@ export class PerfProfilerModal {
     set('plan-chunk', `${(p.optimal_chunk_cells / 1024).toFixed(0)}k / chunk`);
     set(
       'plan-stride',
-      `${p.stride_step}x stride | ${p.estimated_chunks.toLocaleString()} chunks total`,
+      `${p.stride_step}x stride, ${p.estimated_chunks.toLocaleString()} chunks total`,
     );
     set('plan-speedup', `${p.first_frame_speedup_x.toFixed(1)}x faster`);
     set('plan-mode', `${p.recommended_mode} (${p.inspect_ms.toFixed(2)} ms inspect)`);
     set(
       'plan-dataset-title',
-      `${p.dataset_name} | ${p.sim_code} | ${p.estimated_total_cells.toLocaleString()} total cells`,
+      `${p.dataset_name}, ${p.sim_code}, ${p.estimated_total_cells.toLocaleString()} total cells`,
     );
 
     const notesEl = this.el.querySelector<HTMLElement>('[data-slot="plan-notes"]');
