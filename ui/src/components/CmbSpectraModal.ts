@@ -560,9 +560,9 @@ export class CmbSpectraModal {
             <div class="cmb-physics-box">
               <div class="cmb-physics-title">Acoustic &amp; Polarization Scalings</div>
               <div class="cmb-physics-line"><i>D</i><sub>ℓ</sub> = ℓ(ℓ + 1)<i>C</i><sub>ℓ</sub> / (2π) [μK<sup>2</sup>]</div>
-              <div class="cmb-physics-line">100<i>θ</i><sub>*</sub> = 100 <i>r</i><sub>s</sub>(<i>z</i><sub>*</sub>) / <i>D</i><sub>M</sub>(<i>z</i><sub>*</sub>) | ℓ<sub>A</sub> = π / <i>θ</i><sub>*</sub></div>
+              <div class="cmb-physics-line">100<i>θ</i><sub>*</sub> = 100 <i>r</i><sub>s</sub>(<i>z</i><sub>*</sub>) / <i>D</i><sub>M</sub>(<i>z</i><sub>*</sub>)\u2003ℓ<sub>A</sub> = π / <i>θ</i><sub>*</sub></div>
               <div class="cmb-physics-line">Odd/Even Peaks: <i>R</i><sub>*</sub> = 3<i>ρ</i><sub>b</sub> / (4<i>ρ</i><sub>γ</sub>)</div>
-              <div class="cmb-physics-line">Reionization <i>EE</i> ∝ <i>τ</i><sub>e</sub><sup>2</sup> | Primordial <i>BB</i> ∝ <i>r</i><sub>0.05</sub></div>
+              <div class="cmb-physics-line">Reionization <i>EE</i> ∝ <i>τ</i><sub>e</sub><sup>2</sup>\u2003Primordial <i>BB</i> ∝ <i>r</i><sub>0.05</sub></div>
             </div>
           </aside>
 
@@ -575,7 +575,7 @@ export class CmbSpectraModal {
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
                     <span class="cmb-card-title">CMB Temperature <i>D</i><sub>ℓ</sub><sup>TT</sup> (ℓ = 2 to 3500)</span>
-                    <span class="cmb-badge mono" data-slot="badge-tt">Planck18 | ACT DR6 | SPT-3G</span>
+                    <span class="cmb-badge mono" data-slot="badge-tt">Planck18\u2003ACT DR6\u2003SPT-3G</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
                     <canvas role="img" class="cmb-canvas" data-canvas="tt" data-cursor="crosshair" aria-label="Cmb Spectra tt plot"></canvas>
@@ -625,7 +625,7 @@ export class CmbSpectraModal {
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
                     <span class="cmb-card-title">B-Mode Polarization <i>D</i><sub>ℓ</sub><sup>BB</sup> (Primordial + Lensing)</span>
-                    <span class="cmb-badge mono" data-slot="badge-bb">BK18 | LiteBIRD | CMB-S4</span>
+                    <span class="cmb-badge mono" data-slot="badge-bb">BK18\u2003LiteBIRD\u2003CMB-S4</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
                     <canvas role="img" class="cmb-canvas" data-canvas="bb" data-cursor="crosshair" aria-label="Cmb Spectra bb plot"></canvas>
@@ -635,7 +635,7 @@ export class CmbSpectraModal {
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
                     <span class="cmb-card-title">CMB Lensing Potential <i>L</i><sup>2</sup>(<i>L</i> + 1)<sup>2</sup><i>C</i><sub>L</sub><sup>φφ</sup> / (2π)</span>
-                    <span class="cmb-badge mono" data-slot="badge-lens">Planck18 | ACT DR6 | Σ<i>m</i><sub>ν</sub></span>
+                    <span class="cmb-badge mono" data-slot="badge-lens">Planck18\u2003ACT DR6\u2003Σ<i>m</i><sub>ν</sub></span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
                     <canvas role="img" class="cmb-canvas" data-canvas="lens" data-cursor="crosshair" aria-label="Cmb Spectra lens plot"></canvas>
@@ -986,7 +986,7 @@ export class CmbSpectraModal {
       }
       this.data = analysis;
       this.lastError = null;
-      this.statusEl.textContent = `${analysis.elapsed_ms.toFixed(1)} ms | ℓ ≤ 4000`;
+      this.statusEl.textContent = `${analysis.elapsed_ms.toFixed(1)} ms\u2003ℓ ≤ 4000`;
       this.renderKpiStrip();
       this.renderScorecardTab();
       this.updateDynamicBadges();
@@ -1040,24 +1040,24 @@ export class CmbSpectraModal {
     };
     setBadge(
       'badge-tt',
-      `ℓ₁ = ${this.data.ell_1.toFixed(0)} | D₁ = ${this.data.dl_tt_peak1_uk2.toFixed(0)} μK²`,
+      `ℓ₁ = ${this.data.ell_1.toFixed(0)}\u2003D₁ = ${this.data.dl_tt_peak1_uk2.toFixed(0)} μK²`,
     );
     setBadge(
       'badge-resid',
-      `χ²/ν = ${this.data.chi2_red.toFixed(2)} | ℓD = ${this.data.geometry.ell_d_silk.toFixed(0)}`,
+      `χ²/ν = ${this.data.chi2_red.toFixed(2)}\u2003ℓD = ${this.data.geometry.ell_d_silk.toFixed(0)}`,
     );
-    setBadge('badge-te', `R* = ${this.data.geometry.r_baryon_star.toFixed(3)} | Planck18 TE`);
+    setBadge('badge-te', `R* = ${this.data.geometry.r_baryon_star.toFixed(3)}\u2003Planck18 TE`);
     setBadge(
       'badge-ee',
-      `τ = ${this.data.params.tau_reio.toFixed(4)} | Bump ${this.data.ee_reio_bump_uk2.toFixed(3)} μK²`,
+      `τ = ${this.data.params.tau_reio.toFixed(4)}\u2003Bump ${this.data.ee_reio_bump_uk2.toFixed(3)} μK²`,
     );
     setBadge(
       'badge-bb',
-      `r = ${this.data.params.r_tensor.toFixed(3)} | BK18 < 0.036`,
+      `r = ${this.data.params.r_tensor.toFixed(3)}\u2003BK18 < 0.036`,
     );
     setBadge(
       'badge-lens',
-      `Σmν = ${this.data.params.sum_mnu_ev.toFixed(2)} eV | σ₈ = ${this.data.geometry.sigma8.toFixed(3)}`,
+      `Σmν = ${this.data.params.sum_mnu_ev.toFixed(2)} eV\u2003σ₈ = ${this.data.geometry.sigma8.toFixed(3)}`,
     );
   }
 
@@ -1072,22 +1072,22 @@ export class CmbSpectraModal {
       <div class="cmb-kpi cmb-kpi-accent">
         <div class="cmb-kpi-label">Acoustic Angle 100<i>θ</i><sub>*</sub></div>
         <div class="cmb-kpi-val mono">${g.hundred_theta_star.toFixed(4)}</div>
-        <div class="cmb-kpi-sub">ℓ<sub>A</sub> = ${g.ell_a.toFixed(1)} | <i>r</i><sub>s</sub> = ${g.r_s_star_mpc.toFixed(1)} Mpc</div>
+        <div class="cmb-kpi-sub">ℓ<sub>A</sub> = ${g.ell_a.toFixed(1)}\u2003<i>r</i><sub>s</sub> = ${g.r_s_star_mpc.toFixed(1)} Mpc</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">1st Doppler Peak ℓ<sub>1</sub></div>
-        <div class="cmb-kpi-val mono">${d.ell_1.toFixed(0)} | ${d.dl_tt_peak1_uk2.toFixed(0)} μK<sup>2</sup></div>
-        <div class="cmb-kpi-sub"><i>D</i><sub>1</sub>/<i>D</i><sub>2</sub> = ${d.peak1_to_peak2_ratio.toFixed(2)} | <i>R</i><sub>*</sub> = ${g.r_baryon_star.toFixed(3)}</div>
+        <div class="cmb-kpi-val mono">${d.ell_1.toFixed(0)}\u2003${d.dl_tt_peak1_uk2.toFixed(0)} μK<sup>2</sup></div>
+        <div class="cmb-kpi-sub"><i>D</i><sub>1</sub>/<i>D</i><sub>2</sub> = ${d.peak1_to_peak2_ratio.toFixed(2)}\u2003<i>R</i><sub>*</sub> = ${g.r_baryon_star.toFixed(3)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Silk Damping ℓ<sub>D</sub></div>
         <div class="cmb-kpi-val mono">${g.ell_d_silk.toFixed(0)}</div>
-        <div class="cmb-kpi-sub"><i>z</i><sub>*</sub> = ${g.z_star.toFixed(1)} | <i>N</i><sub>eff</sub> = ${d.params.n_eff.toFixed(2)}</div>
+        <div class="cmb-kpi-sub"><i>z</i><sub>*</sub> = ${g.z_star.toFixed(1)}\u2003<i>N</i><sub>eff</sub> = ${d.params.n_eff.toFixed(2)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Reionization <i>EE</i> Bump</div>
         <div class="cmb-kpi-val mono">${d.ee_reio_bump_uk2.toFixed(4)} μK<sup>2</sup></div>
-        <div class="cmb-kpi-sub"><i>τ</i><sub>e</sub> = ${d.params.tau_reio.toFixed(4)} | <i>z</i><sub>re</sub> = ${g.z_reio.toFixed(1)}</div>
+        <div class="cmb-kpi-sub"><i>τ</i><sub>e</sub> = ${d.params.tau_reio.toFixed(4)}\u2003<i>z</i><sub>re</sub> = ${g.z_reio.toFixed(1)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Tensor <i>BB</i> (ℓ = 80)</div>
@@ -1097,7 +1097,7 @@ export class CmbSpectraModal {
       <div class="cmb-kpi ${chiClass}">
         <div class="cmb-kpi-label">Planck18 Fit &amp; Lensing</div>
         <div class="cmb-kpi-val mono">χ<sup>2</sup><sub>red</sub> = ${d.chi2_red.toFixed(2)}</div>
-        <div class="cmb-kpi-sub"><i>σ</i><sub>8</sub> = ${g.sigma8.toFixed(3)} | <i>S</i><sub>8</sub> = ${g.s8_param.toFixed(3)}</div>
+        <div class="cmb-kpi-sub"><i>σ</i><sub>8</sub> = ${g.sigma8.toFixed(3)}\u2003<i>S</i><sub>8</sub> = ${g.s8_param.toFixed(3)}</div>
       </div>
     `;
   }

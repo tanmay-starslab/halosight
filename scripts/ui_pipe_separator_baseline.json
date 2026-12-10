@@ -1,14 +1,4 @@
 {
-  "ui/src/components/ChemEvoModal.ts": 18,
-  "ui/src/components/CmbSpectraModal.ts": 21,
-  "ui/src/components/CosmicRaysModal.ts": 11,
-  "ui/src/components/CosmoEvolutionModal.ts": 18,
-  "ui/src/components/DiskIsmModal.ts": 16,
-  "ui/src/components/DmHaloLabModal.ts": 10,
-  "ui/src/components/DspsToolkitModal.ts": 3,
-  "ui/src/components/DustPolarizationModal.ts": 12,
-  "ui/src/components/EazySextractorToolkitModal.ts": 4,
-  "ui/src/components/EmceeDynestyToolkitModal.ts": 2,
   "ui/src/components/TerminalWorkbenchPanel.ts": 1,
   "ui/src/state/workflowEngine.ts": 1
 }

@@ -755,7 +755,7 @@ export class EazySextractorToolkitModal {
       <div class="ezs-header">
         <div class="ezs-title-wrap">
           <h2 class="ezs-title">EAZY Photo-z &amp; SExtractor / SEP</h2>
-          <p class="ezs-subtitle">Brammer+08 NNLS p(z) posterior | Bertin &amp; Arnouts 1996 + Barbary 2016 2D extraction</p>
+          <p class="ezs-subtitle">Brammer+08 NNLS p(z) posterior\u2003Bertin &amp; Arnouts 1996 + Barbary 2016 2D extraction</p>
         </div>
         <div class="ezs-header-right">
           <span class="ezs-engine-badge" data-ezs-engine-badge aria-live="polite">Engine: Pending</span>
@@ -1479,7 +1479,7 @@ export class EazySextractorToolkitModal {
         const pt = this.data.eazy.pz_curve[idx];
         const hoverEl = this.bodyEl.querySelector('#ezs-pz-hover');
         if (hoverEl && pt) {
-          hoverEl.textContent = `z = ${pt.z.toFixed(2)} | p(z) = ${pt.p_z.toFixed(3)} | CDF = ${pt.cdf.toFixed(2)}`;
+          hoverEl.textContent = `z = ${pt.z.toFixed(2)}\u2003p(z) = ${pt.p_z.toFixed(3)}\u2003CDF = ${pt.cdf.toFixed(2)}`;
         }
         this.drawPzCanvas();
       });
@@ -1599,7 +1599,7 @@ export class EazySextractorToolkitModal {
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>2D Field + Kron Aperture Overlay</span>
-            <span class="ezs-status">Cyan: isolated | Amber: deblended</span>
+            <span class="ezs-status">Cyan: isolated\u2003Amber: deblended</span>
           </div>
           ${fieldBodyHtml}
         </div>

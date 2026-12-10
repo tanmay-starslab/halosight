@@ -1039,7 +1039,7 @@ export class DustPolarizationModal {
       this.hroDcfData = hroDcf;
 
       const totalMs = synth.elapsed_ms + hroDcf.elapsed_ms;
-      this.statusEl.textContent = `${synth.band_label.split('(')[0].trim()} | ${synth.map_size}x${synth.map_size} | ${totalMs.toFixed(0)} ms`;
+      this.statusEl.textContent = `${synth.band_label.split('(')[0].trim()}\u2003${synth.map_size}x${synth.map_size}\u2003${totalMs.toFixed(0)} ms`;
 
       const noteEl = this.el.querySelector('[data-slot="source-note"]');
       if (noteEl) {
@@ -1111,13 +1111,13 @@ export class DustPolarizationModal {
       {
         label: formatMathHtml('Median Pol. $p$'),
         value: `${s.pol_frac_median_pct.toFixed(2)}%`,
-        sub: formatMathHtml(`Max ${s.pol_frac_max_pct.toFixed(1)}% | $\\alpha_{\\rm fit} = ${h.fitted_alpha_rat.toFixed(2)}$`),
+        sub: formatMathHtml(`Max ${s.pol_frac_max_pct.toFixed(1)}%\u2003$\\alpha_{\\rm fit} = ${h.fitted_alpha_rat.toFixed(2)}$`),
         tone: 'gold',
       },
       {
         label: formatMathHtml('HRO $\\xi$ Transition'),
         value: formatMathHtml(`$10^{${h.transition_log10_nh.toFixed(2)}}$ cm$^{-2}$`),
-        sub: formatMathHtml(`Low $N_H$: ${h.xi_low_nh >= 0 ? '+' : ''}${h.xi_low_nh.toFixed(2)} | High $N_H$: ${h.xi_high_nh >= 0 ? '+' : ''}${h.xi_high_nh.toFixed(2)}`),
+        sub: formatMathHtml(`Low $N_H$: ${h.xi_low_nh >= 0 ? '+' : ''}${h.xi_low_nh.toFixed(2)}\u2003High $N_H$: ${h.xi_high_nh >= 0 ? '+' : ''}${h.xi_high_nh.toFixed(2)}`),
         tone: h.xi_low_nh > h.xi_high_nh ? 'emerald' : 'cyan',
       },
       {
@@ -1129,13 +1129,13 @@ export class DustPolarizationModal {
       {
         label: formatMathHtml('$B_{\\rm ST21}$ (Skalidis+21)'),
         value: `${fmtCompact(h.global_b_st21_ug, 1)} \u03bcG`,
-        sub: formatMathHtml(`$B_{\\rm ST21}/B_{\\rm true} = ${h.global_st21_ratio.toFixed(2)}$ | True ${fmtCompact(h.global_b_true_3d_ug, 1)} $\\mu$G`),
+        sub: formatMathHtml(`$B_{\\rm ST21}/B_{\\rm true} = ${h.global_st21_ratio.toFixed(2)}$\u2003True ${fmtCompact(h.global_b_true_3d_ug, 1)} $\\mu$G`),
         tone: 'emerald',
       },
       {
         label: formatMathHtml('Zeeman $|B_{\\rm LOS}|_{\\max}$'),
         value: `${fmtCompact(s.b_los_abs_max_ug, 1)} \u03bcG`,
-        sub: formatMathHtml(`$M_A = ${h.global_alfven_mach.toFixed(2)}$ | $\\mu_\\Phi/\\mu_{\\rm crit} = ${h.global_mass_to_flux_crit.toFixed(2)}$`),
+        sub: formatMathHtml(`$M_A = ${h.global_alfven_mach.toFixed(2)}$\u2003$\\mu_\\Phi/\\mu_{\\rm crit} = ${h.global_mass_to_flux_crit.toFixed(2)}$`),
         tone: 'violet',
       },
     ];
@@ -1206,7 +1206,7 @@ export class DustPolarizationModal {
     if (!s) return;
     if (!this.hoverPixel) {
       this.hoverReadoutEl.innerHTML = formatMathHtml(
-        `${s.band_label} | Box ${s.box_size_pc.toFixed(2)} pc | Hover map to inspect pixel`,
+        `${s.band_label}\u2003Box ${s.box_size_pc.toFixed(2)} pc\u2003Hover map to inspect pixel`,
       );
       return;
     }
@@ -1218,7 +1218,7 @@ export class DustPolarizationModal {
     const lnh = s.log10_nh_cm2[idx];
     const blos = s.b_los_ug[idx];
     this.hoverReadoutEl.innerHTML = formatMathHtml(
-      `$I=${fmtCompact(iVal, 1)}$ | $p=${pPct.toFixed(1)}\\%$ | $\\theta_B=${tb.toFixed(0)}^\\circ$ | $\\log N_H=${lnh.toFixed(2)}$ | $B_{\\rm LOS}=${blos >= 0 ? '+' : ''}${fmtCompact(blos, 1)}\\,\\mu$G`,
+      `$I=${fmtCompact(iVal, 1)}$\u2003$p=${pPct.toFixed(1)}\\%$\u2003$\\theta_B=${tb.toFixed(0)}^\\circ$\u2003$\\log N_H=${lnh.toFixed(2)}$\u2003$B_{\\rm LOS}=${blos >= 0 ? '+' : ''}${fmtCompact(blos, 1)}\\,\\mu$G`,
     );
   }
 

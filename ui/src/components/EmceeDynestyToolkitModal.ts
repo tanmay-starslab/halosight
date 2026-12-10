@@ -1304,7 +1304,7 @@ export class EmceeDynestyToolkitModal {
     if (banner) {
       const srcLabel = typeof r.data_source === 'string' ? r.data_source : 'upstream';
       const modelLabel = typeof r.model === 'string' ? r.model : this.params.model;
-      banner.textContent = `Upstream emcee + dynesty (${modelLabel}) on ${srcLabel} | n_points=${String(r.n_points ?? '--')}`;
+      banner.textContent = `Upstream emcee + dynesty (${modelLabel}) on ${srcLabel}\u2003n_points=${String(r.n_points ?? '--')}`;
     }
 
     const scriptPreview = this.dialog.querySelector<HTMLElement>('[data-role="script-preview"]');
@@ -1803,7 +1803,7 @@ export class EmceeDynestyToolkitModal {
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(
-      `emcee Walker Traces (${resp.parameters[0]?.symbol ?? 'param 0'})  |  Red line: burn-in`,
+      `emcee Walker Traces (${resp.parameters[0]?.symbol ?? 'param 0'}) \u2003 Red line: burn-in`,
       padL + 8,
       36,
     );

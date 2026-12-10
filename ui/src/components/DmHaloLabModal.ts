@@ -821,7 +821,7 @@ export class DmHaloLabModal {
       const json = (await resp.json()) as DmHaloApiResponse;
       if (seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `${json.decomposed.length} pts | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${json.decomposed.length} pts\u2003${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderScorecard();
       this.renderRotLegend();
@@ -1224,11 +1224,11 @@ export class DmHaloLabModal {
       const p = d.decomposed[this.hoverRotIdx];
       const vMod = sel.v_tot_at_data_kms[this.hoverRotIdx] ?? 0;
       this.rotReadoutEl.innerHTML = formatMathHtml(
-        `$R=${p.r_kpc.toFixed(2)}$ kpc | $V_{\\mathrm{obs}}=${p.v_obs_kms.toFixed(1)}$ | Fit ${vMod.toFixed(1)} | $f_{\\mathrm{DM}}=${(p.f_dm * 100).toFixed(0)}\\%$`,
+        `$R=${p.r_kpc.toFixed(2)}$ kpc\u2003$V_{\\mathrm{obs}}=${p.v_obs_kms.toFixed(1)}$\u2003Fit ${vMod.toFixed(1)}\u2003$f_{\\mathrm{DM}}=${(p.f_dm * 100).toFixed(0)}\\%$`,
       );
     } else {
       this.rotReadoutEl.innerHTML = formatMathHtml(
-        `${sel.short_label} | $\\chi^2_\\nu=${sel.chi2_red.toFixed(2)}$ | $V_{\\max}=${sel.v_max_kms.toFixed(0)}$ km/s`,
+        `${sel.short_label}\u2003$\\chi^2_\\nu=${sel.chi2_red.toFixed(2)}$\u2003$V_{\\max}=${sel.v_max_kms.toFixed(0)}$ km/s`,
       );
     }
   }
@@ -1411,7 +1411,7 @@ export class DmHaloLabModal {
     ctx.restore();
 
     this.rhoReadoutEl.innerHTML = formatMathHtml(
-      `$R_{200c}=${best.r200c_kpc.toFixed(0)}$ kpc | $r_s=${best.rs_kpc.toFixed(1)}$ kpc`,
+      `$R_{200c}=${best.r200c_kpc.toFixed(0)}$ kpc\u2003$r_s=${best.rs_kpc.toFixed(1)}$ kpc`,
     );
   }
 
@@ -1844,9 +1844,9 @@ export class DmHaloLabModal {
 
     if (this.hoverRarIdx !== null && rar.points[this.hoverRarIdx]) {
       const p = rar.points[this.hoverRarIdx];
-      this.rarReadoutEl.textContent = `R=${p.r_kpc.toFixed(2)} kpc | log g_bar=${p.log10_g_bar.toFixed(2)} | Δ=${p.residual_dex >= 0 ? '+' : ''}${p.residual_dex.toFixed(3)} dex`;
+      this.rarReadoutEl.textContent = `R=${p.r_kpc.toFixed(2)} kpc\u2003log g_bar=${p.log10_g_bar.toFixed(2)}\u2003Δ=${p.residual_dex >= 0 ? '+' : ''}${p.residual_dex.toFixed(3)} dex`;
     } else {
-      this.rarReadoutEl.textContent = `RMS=${rar.rms_residual_dex.toFixed(3)} dex | Mean=${rar.mean_residual_dex >= 0 ? '+' : ''}${rar.mean_residual_dex.toFixed(3)} dex`;
+      this.rarReadoutEl.textContent = `RMS=${rar.rms_residual_dex.toFixed(3)} dex\u2003Mean=${rar.mean_residual_dex >= 0 ? '+' : ''}${rar.mean_residual_dex.toFixed(3)} dex`;
     }
   }
 
