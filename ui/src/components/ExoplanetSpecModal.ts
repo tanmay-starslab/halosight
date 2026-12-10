@@ -730,7 +730,7 @@ export class ExoplanetSpecModal {
                 <div class="exospec-canvas-card exospec-canvas-xl">
                   <div class="exospec-card-head">
                     <span class="exospec-card-title">${formatMathHtml('Detection Significance $N_\\sigma$ vs. Stacked Transits $N_{\\rm tr}$')}</span>
-                    <span class="exospec-card-meta mono" data-slot="sn-badge">3σ | 5σ Thresholds</span>
+                    <span class="exospec-card-meta mono" data-slot="sn-badge">3σ\u20035σ Thresholds</span>
                   </div>
                   <div class="exospec-canvas-wrap">
                     <canvas role="img" data-cursor="crosshair" data-canvas="transit-sn" aria-label="Exoplanet Spec transit sn plot"></canvas>
@@ -739,7 +739,7 @@ export class ExoplanetSpecModal {
                 <div class="exospec-table-card exospec-bench-card">
                   <div class="exospec-card-head">
                     <span class="exospec-card-title">Curated JWST Exoplanet Benchmarks (Click Row to Load)</span>
-                    <span class="exospec-card-meta mono">ERS | ERO | GO</span>
+                    <span class="exospec-card-meta mono">ERS\u2003ERO\u2003GO</span>
                   </div>
                   <div class="exospec-table-scroll">
                     <table class="exospec-table">
@@ -1042,7 +1042,7 @@ export class ExoplanetSpecModal {
       if (analyzeRes.status === 'fulfilled' && analyzeRes.value) {
         this.data = analyzeRes.value;
         const shortName = this.data.preset_name.split('(')[0].trim();
-        this.statusEl.textContent = `${shortName} | ${this.data.elapsed_ms.toFixed(1)} ms`;
+        this.statusEl.textContent = `${shortName}\u2003${this.data.elapsed_ms.toFixed(1)} ms`;
         this.renderKpis(this.data);
         this.renderSpeciesTable(this.data);
         this.renderSpeciesChipBar(this.data);
@@ -1099,27 +1099,27 @@ export class ExoplanetSpecModal {
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Scale Height $H$ & $\\mu$')}</span>
         <span class="exospec-kpi-val mono">${safeFixed(d.scale_height_km, 1)} km</span>
-        <span class="exospec-kpi-sub">μ = ${safeFixed(d.mean_mol_weight_amu, 2)} amu | g = ${safeFixed(d.surface_gravity_ms2, 1)} m/s<sup>2</sup></span>
+        <span class="exospec-kpi-sub">μ = ${safeFixed(d.mean_mol_weight_amu, 2)} amu\u2003g = ${safeFixed(d.surface_gravity_ms2, 1)} m/s<sup>2</sup></span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Baseline $(R_p/R_\\star)^2$')}</span>
         <span class="exospec-kpi-val mono">${Number.isFinite(d.baseline_transit_ppm) ? Math.round(d.baseline_transit_ppm).toLocaleString() : '—'} ppm</span>
-        <span class="exospec-kpi-sub">${radiusStr} | 1<i>H</i> = ${safeFixed(d.scale_height_signal_ppm, 1)} ppm</span>
+        <span class="exospec-kpi-sub">${radiusStr}\u20031<i>H</i> = ${safeFixed(d.scale_height_signal_ppm, 1)} ppm</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">Bandpass Amplitude</span>
         <span class="exospec-kpi-val mono">${safeFixed(d.transit_amplitude_ppm, 0)} ppm</span>
-        <span class="exospec-kpi-sub"><i>P</i><sub>cloud</sub> = ${pCloudStr} | Haze ${safeFixed(d.haze_factor, 1)}×</span>
+        <span class="exospec-kpi-sub"><i>P</i><sub>cloud</sub> = ${pCloudStr}\u2003Haze ${safeFixed(d.haze_factor, 1)}×</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">Strongest Detection</span>
         <span class="exospec-kpi-val mono">${topDet ? `${speciesHtml(topDet.species_id)} ${safeFixed(topDet.detection_sigma, 1)}σ` : '—'}</span>
-        <span class="exospec-kpi-sub">${d.n_transits} transit${d.n_transits === 1 ? '' : 's'} | χ<sup>2</sup><sub>ν</sub> = ${safeFixed(d.chi2_reduced, 2)}</span>
+        <span class="exospec-kpi-sub">${d.n_transits} transit${d.n_transits === 1 ? '' : 's'}\u2003χ<sup>2</sup><sub>ν</sub> = ${safeFixed(d.chi2_reduced, 2)}</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Secondary Eclipse $F_p/F_\\star$')}</span>
         <span class="exospec-kpi-val mono">${safeFixed(d.peak_eclipse_ppm, 0)} ppm</span>
-        <span class="exospec-kpi-sub">Peak | Mean ${safeFixed(d.mean_eclipse_ppm, 0)} ppm</span>
+        <span class="exospec-kpi-sub">Peak\u2003Mean ${safeFixed(d.mean_eclipse_ppm, 0)} ppm</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Brightness Temp $T_B$')}</span>
@@ -1204,7 +1204,7 @@ export class ExoplanetSpecModal {
             <td class="mono">${formatRadiusLabelHtml(b.r_p_label)}</td>
             <td class="mono">${Math.round(b.t_eq_k)} K</td>
             <td class="mono">${b.scale_height_km.toFixed(1)}</td>
-            <td>${escapeHtml(b.instrument)} | ${formatDetectionsHtml(b.key_detections)}</td>
+            <td>${escapeHtml(b.instrument)}\u2003${formatDetectionsHtml(b.key_detections)}</td>
             <td>${escapeHtml(b.citation)}</td>
           </tr>
         `;
@@ -1238,11 +1238,11 @@ export class ExoplanetSpecModal {
           : this.instrument === 'miri_lrs'
             ? 'MIRI LRS'
             : 'NIRSpec PRISM';
-      transBadge.textContent = `${shortInst} | ${this.data.n_transits} tr`;
+      transBadge.textContent = `${shortInst}\u2003${this.data.n_transits} tr`;
     }
     const residBadge = this.el.querySelector('[data-slot="resid-badge"]');
     if (residBadge) {
-      residBadge.textContent = `χ²/ν = ${this.data.chi2_reduced.toFixed(2)} | Δχ² LOO`;
+      residBadge.textContent = `χ²/ν = ${this.data.chi2_reduced.toFixed(2)}\u2003Δχ² LOO`;
     }
     const tpBadge = this.el.querySelector('[data-slot="tp-badge"]');
     if (tpBadge) {
@@ -1252,7 +1252,7 @@ export class ExoplanetSpecModal {
     }
     const eclBadge = this.el.querySelector('[data-slot="eclipse-badge"]');
     if (eclBadge) {
-      eclBadge.textContent = `Peak ${this.data.peak_eclipse_ppm.toFixed(0)} ppm | Mean ${Math.round(this.data.mean_brightness_temp_k)} K`;
+      eclBadge.textContent = `Peak ${this.data.peak_eclipse_ppm.toFixed(0)} ppm\u2003Mean ${Math.round(this.data.mean_brightness_temp_k)} K`;
     }
 
     if (this.activeTab === 'transmission') {

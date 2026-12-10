@@ -1108,6 +1108,8 @@ def _js_string_parts(text: str):
 PIPE_SEPARATOR = " | "
 # The tooltip card (ui/src/lib/unifiedTooltip.ts tipLinesHtml) renders `a | b` as two lines.
 TOOLTIP_ATTR_RE = re.compile(r"""data-(?:tip|tooltip)[\w-]*\s*=\s*(?:"[^"]*"|'[^']*')""")
+# A shell pipeline inside a copyable command (`curl ... | python3 -m json.tool`) is code, not a separator.
+SHELL_PIPE_RE = re.compile(r"\| (?:python3?|jq|head|grep|tee)\b")
 PIPE_BASELINE_FILE = Path(__file__).resolve().parent / "ui_pipe_separator_baseline.json"
 
 
@@ -1123,6 +1125,8 @@ def count_pipe_separators(text: str) -> List[Tuple[int, str]]:
             continue
         part = TOOLTIP_ATTR_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), part)
         for m in re.finditer(re.escape(PIPE_SEPARATOR), part):
+            if SHELL_PIPE_RE.match(part, m.start() + 1):
+                continue
             hits.append((line + part.count("\n", 0, m.start()), " ".join(part[max(0, m.start() - 40) : m.end() + 40].split())))
     return hits
 

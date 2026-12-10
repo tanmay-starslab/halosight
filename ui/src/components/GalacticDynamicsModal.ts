@@ -964,30 +964,30 @@ export class GalacticDynamicsModal {
       if (el) el.innerHTML = html;
     };
     const sense = diag.is_retrograde ? 'Retrograde' : 'Prograde';
-    setBadge('badge-xy', `${sense} | ${d.stream_particles.length} stream stars`);
+    setBadge('badge-xy', `${sense}\u2003${d.stream_particles.length} stream stars`);
     setBadge(
       'badge-rz',
-      `<i>q</i><sub>z</sub> = ${d.potential.q_z_halo.toFixed(2)} | <i>Z</i><sub>max</sub> = ${diag.z_max_kpc.toFixed(1)} kpc`,
+      `<i>q</i><sub>z</sub> = ${d.potential.q_z_halo.toFixed(2)}\u2003<i>Z</i><sub>max</sub> = ${diag.z_max_kpc.toFixed(1)} kpc`,
     );
     setBadge(
       'badge-lindblad',
-      `<i>E</i> = ${(diag.energy_kms2 * 1e-5).toFixed(2)} × 10<sup>5</sup> | <i>L</i><sub>z</sub> = ${diag.lz_kpc_kms.toFixed(0)}`,
+      `<i>E</i> = ${(diag.energy_kms2 * 1e-5).toFixed(2)} × 10<sup>5</sup>\u2003<i>L</i><sub>z</sub> = ${diag.lz_kpc_kms.toFixed(0)}`,
     );
     setBadge(
       'badge-toomre',
-      `<i>V</i> = ${diag.v_phi0_kms.toFixed(0)} | <i>v</i><sub>&#8869;</sub> = ${diag.v_perp0_kms.toFixed(0)} km/s`,
+      `<i>V</i> = ${diag.v_phi0_kms.toFixed(0)}\u2003<i>v</i><sub>&#8869;</sub> = ${diag.v_perp0_kms.toFixed(0)} km/s`,
     );
     setBadge(
       'badge-rot',
-      `<i>v</i><sub>c</sub>(8.2) = ${diag.vc_solar_kms.toFixed(1)} km/s | <i>v</i><sub>esc</sub> = ${diag.v_esc_solar_kms.toFixed(0)}`,
+      `<i>v</i><sub>c</sub>(8.2) = ${diag.vc_solar_kms.toFixed(1)} km/s\u2003<i>v</i><sub>esc</sub> = ${diag.v_esc_solar_kms.toFixed(0)}`,
     );
     setBadge(
       'badge-actions',
-      `<i>J</i><sub>R</sub> = ${diag.j_r_kpc_kms.toFixed(0)} | <i>J</i><sub>z</sub> = ${diag.j_z_kpc_kms.toFixed(0)} kpc km/s`,
+      `<i>J</i><sub>R</sub> = ${diag.j_r_kpc_kms.toFixed(0)}\u2003<i>J</i><sub>z</sub> = ${diag.j_z_kpc_kms.toFixed(0)} kpc km/s`,
     );
     setBadge(
       'badge-energy',
-      `max |&#916;<i>E</i>/<i>E</i>| = ${diag.max_rel_energy_err.toExponential(1)} | |&#916;<i>L</i><sub>z</sub>| = ${diag.max_abs_lz_err.toExponential(1)}`,
+      `max |&#916;<i>E</i>/<i>E</i>| = ${diag.max_rel_energy_err.toExponential(1)}\u2003|&#916;<i>L</i><sub>z</sub>| = ${diag.max_abs_lz_err.toExponential(1)}`,
     );
   }
 
@@ -1013,17 +1013,17 @@ export class GalacticDynamicsModal {
       <div class="gal-dyn-kpi">
         <span class="gal-dyn-kpi-label">Total Energy <i>E</i></span>
         <span class="gal-dyn-kpi-val mono">${(diag.energy_kms2 * 1e-5).toFixed(3)} × 10<sup>5</sup></span>
-        <span class="gal-dyn-kpi-sub mono">km<sup>2</sup>/s<sup>2</sup> | ${diag.is_bound ? 'Bound' : 'Unbound'}</span>
+        <span class="gal-dyn-kpi-sub mono">km<sup>2</sup>/s<sup>2</sup>\u2003${diag.is_bound ? 'Bound' : 'Unbound'}</span>
       </div>
       <div class="gal-dyn-kpi ${senseClass}">
         <span class="gal-dyn-kpi-label">Angular Momentum <i>L</i><sub>z</sub></span>
         <span class="gal-dyn-kpi-val mono">${formatSigned(diag.lz_kpc_kms, 0)}</span>
-        <span class="gal-dyn-kpi-sub mono">kpc km/s | ${senseLabel}</span>
+        <span class="gal-dyn-kpi-sub mono">kpc km/s\u2003${senseLabel}</span>
       </div>
       <div class="gal-dyn-kpi">
         <span class="gal-dyn-kpi-label">Actions (<i>J</i><sub>R</sub>, <i>J</i><sub>z</sub>)</span>
         <span class="gal-dyn-kpi-val mono">${diag.j_r_kpc_kms.toFixed(0)} / ${diag.j_z_kpc_kms.toFixed(0)}</span>
-        <span class="gal-dyn-kpi-sub mono"><i>T</i><sub>R</sub> ${diag.t_radial_gyr.toFixed(2)} | <i>T</i><sub>&#966;</sub> ${diag.t_azimuthal_gyr.toFixed(2)} Gyr</span>
+        <span class="gal-dyn-kpi-sub mono"><i>T</i><sub>R</sub> ${diag.t_radial_gyr.toFixed(2)}\u2003<i>T</i><sub>&#966;</sub> ${diag.t_azimuthal_gyr.toFixed(2)} Gyr</span>
       </div>
       <div class="gal-dyn-kpi gal-dyn-kpi-good">
         <span class="gal-dyn-kpi-label">Symplectic |&#916;<i>E</i> / <i>E</i>|</span>
@@ -2054,7 +2054,7 @@ export class GalacticDynamicsModal {
 
     drawMathText(
       ctx,
-      `T_R = ${d.diagnostics.t_radial_gyr.toFixed(2)} Gyr  |  J_R = ${d.diagnostics.j_r_kpc_kms.toFixed(0)} kpc km s^{-1}`,
+      `T_R = ${d.diagnostics.t_radial_gyr.toFixed(2)} Gyr\u2003J_R = ${d.diagnostics.j_r_kpc_kms.toFixed(0)} kpc km s^{-1}`,
       padL + pw - 6,
       padT + 6,
       { color: t.textSec, align: 'right', baseline: 'top', size: 10 },
@@ -2119,7 +2119,7 @@ export class GalacticDynamicsModal {
 
     drawMathText(
       ctx,
-      `T_\u03c6 = ${d.diagnostics.t_azimuthal_gyr.toFixed(2)} Gyr  |  J_z = ${d.diagnostics.j_z_kpc_kms.toFixed(0)} kpc km s^{-1}`,
+      `T_\u03c6 = ${d.diagnostics.t_azimuthal_gyr.toFixed(2)} Gyr\u2003J_z = ${d.diagnostics.j_z_kpc_kms.toFixed(0)} kpc km s^{-1}`,
       padL + pw - 6,
       top2 + 6,
       { color: t.textSec, align: 'right', baseline: 'top', size: 10 },
