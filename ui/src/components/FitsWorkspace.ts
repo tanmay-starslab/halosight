@@ -1329,7 +1329,7 @@ function buildHaloProjectionMap(
     values,
     yUp: true,
     unit: meta.unit,
-    label: `${obj.name} | ${meta.label} (${axis.toUpperCase()})`,
+    label: `${obj.name}\u2003${meta.label} (${axis.toUpperCase()})`,
     halfExtentKpc,
     redshift: obj.redshift,
     raDeg: 185.0 + (seed % 40) * 0.15,
@@ -3441,7 +3441,7 @@ export class FitsWorkspace {
       values: res.values,
       yUp: true,
       unit: unitLabel,
-      label: `${obj.name} | ${meta.label} (${axis.toUpperCase()} ${modeTag})`,
+      label: `${obj.name}\u2003${meta.label} (${axis.toUpperCase()} ${modeTag})`,
       halfExtentKpc,
       redshift: obj.redshift,
       diverging: meta.signed,
@@ -3602,7 +3602,7 @@ export class FitsWorkspace {
         values: resp.values,
         yUp: true,
         unit: unitLabel,
-        label: `${identity.displayObjectName} | ${meta.label} (${axis.toUpperCase()} ${backendModeTag})`,
+        label: `${identity.displayObjectName}\u2003${meta.label} (${axis.toUpperCase()} ${backendModeTag})`,
         halfExtentKpc: halfExtent,
         redshift: obj.redshift,
         diverging: meta.signed,
@@ -3836,7 +3836,7 @@ export class FitsWorkspace {
     const desc = this.getDisplayMap();
     if (!desc) return;
     // label keeps 'object | field' for FITS OBJECT and filenames; the header shows them as two items.
-    setInlineParts(this.titleEl, desc.label.split(' | '));
+    setInlineParts(this.titleEl, desc.label.split('\u2003'));
     // Provenance is drawn once, as the canvas badge; the header keeps size and unit.
     const metaParts = [`${desc.width} × ${desc.height}`, desc.unit];
     if (desc.raDeg !== undefined && desc.decDeg !== undefined) {

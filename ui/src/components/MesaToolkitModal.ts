@@ -562,13 +562,14 @@ export class MesaToolkitModal {
     if (configChanged) {
       this.syncInputsFromConfig();
     }
-    this.setActiveTab(this.activeTab);
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.el.hidden = false;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('toolkit-popout-overlay', this.popoutMode);
+    // After the overlay is visible: hidden tabs are skipped, which left no tab selected.
+    this.setActiveTab(this.activeTab);
     this.openState = true;
     document.addEventListener('keydown', this.handleKeyDown);
     const dialog = this.el.querySelector<HTMLElement>('.mesa-modal-card, .modal-card') ?? this.el;
@@ -795,7 +796,7 @@ export class MesaToolkitModal {
           ? `Upstream py_mesa_reader (${data.track.length} models)`
           : `Analytical Preview (${data.track.length} steps)`;
       this.updateStatusLine(
-        `${modeTag} | ${data.summary.remnant_type} | ZAMS ${data.summary.spectral_type_zams}-type`,
+        `${modeTag}, ${data.summary.remnant_type}, ZAMS ${data.summary.spectral_type_zams}-type`,
       );
       this.updateBridgeBadge();
       this.renderOutputs();
@@ -986,7 +987,7 @@ export class MesaToolkitModal {
     }
     if (this.uploadSummaryEl) {
       this.uploadSummaryEl.textContent =
-        parts.length > 0 ? parts.join(' | ') : 'No uploaded history.data or HRD CSV';
+        parts.length > 0 ? parts.join(', ') : 'No uploaded history.data or HRD CSV';
     }
     if (this.uploadClearBtn) {
       this.uploadClearBtn.hidden = parts.length === 0;

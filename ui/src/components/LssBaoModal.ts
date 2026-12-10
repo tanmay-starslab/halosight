@@ -646,7 +646,7 @@ export class LssBaoModal {
               <div class="lss-physics-title">Cosmology &amp; RSD Equations</div>
               <div class="lss-physics-line"><i>r</i><sub>d</sub> = ∫ <i>c</i><sub>s</sub>(<i>z</i>) / <i>H</i>(<i>z</i>) d<i>z</i> (drag epoch)</div>
               <div class="lss-physics-line"><i>P</i><sub>s</sub>(<i>k</i>, <i>μ</i>) = (<i>b</i><sub>1</sub> + <i>fμ</i><sup>2</sup>)<sup>2</sup> (1 + <i>k</i><sup>2</sup><i>μ</i><sup>2</sup><i>σ</i><sub>p</sub><sup>2</sup>/2)<sup>−1</sup> <i>P</i>(<i>k</i>)</div>
-              <div class="lss-physics-line"><i>α</i><sub>⊥</sub> = (<i>D</i><sub>M</sub>/<i>r</i><sub>d</sub>) / (<i>D</i><sub>M</sub>/<i>r</i><sub>d</sub>)<sub>fid</sub> | <i>α</i><sub>∥</sub> = (<i>D</i><sub>H</sub>/<i>r</i><sub>d</sub>) / (<i>D</i><sub>H</sub>/<i>r</i><sub>d</sub>)<sub>fid</sub></div>
+              <div class="lss-physics-line"><i>α</i><sub>⊥</sub> = (<i>D</i><sub>M</sub>/<i>r</i><sub>d</sub>) / (<i>D</i><sub>M</sub>/<i>r</i><sub>d</sub>)<sub>fid</sub>, <i>α</i><sub>∥</sub> = (<i>D</i><sub>H</sub>/<i>r</i><sub>d</sub>) / (<i>D</i><sub>H</sub>/<i>r</i><sub>d</sub>)<sub>fid</sub></div>
             </div>
           </aside>
 
@@ -668,7 +668,7 @@ export class LssBaoModal {
                 <div class="lss-canvas-card lss-canvas-tall">
                   <div class="lss-card-head">
                     <span class="lss-card-title">Baryonic Suppression <i>S</i><sub>bary</sub>(<i>k</i>) = <i>P</i><sub>hydro</sub>/<i>P</i><sub>DMO</sub></span>
-                    <span class="lss-card-meta mono" data-slot="sbary-badge">TNG300 | SIMBA | FLAMINGO</span>
+                    <span class="lss-card-meta mono" data-slot="sbary-badge">TNG300, SIMBA, FLAMINGO</span>
                   </div>
                   <div class="lss-canvas-wrap">
                     <canvas role="img" data-canvas="sbary" data-cursor="crosshair" aria-label="Lss Bao sbary plot"></canvas>
@@ -679,7 +679,7 @@ export class LssBaoModal {
               <div class="lss-table-card">
                 <div class="lss-card-head">
                   <span class="lss-card-title">Hydrodynamical Simulation Baryonic Feedback Comparison (Click Row to Activate)</span>
-                  <span class="lss-card-meta mono">van Daalen+20 | TNG300 | SIMBA | FLAMINGO</span>
+                  <span class="lss-card-meta mono">van Daalen+20, TNG300, SIMBA, FLAMINGO</span>
                 </div>
                 <div class="lss-table-scroll">
                   <table class="lss-table">
@@ -1102,7 +1102,7 @@ export class LssBaoModal {
       const json = (await resp.json()) as LssBaoResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `z = ${json.z.toFixed(2)} | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `z = ${json.z.toFixed(2)}, ${json.elapsed_ms.toFixed(1)} ms`;
       this.updateKpis();
       this.updateBadges();
       this.updateTables();
@@ -1156,14 +1156,14 @@ export class LssBaoModal {
       const el = this.el.querySelector(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('pk-badge', `<i>z</i> = ${d.z.toFixed(2)} | <i>k</i><sub>eq</sub> = ${d.k_eq_hmpc.toFixed(4)} <i>h</i> Mpc<sup>−1</sup>`);
-    setBadge('sbary-badge', `${escapeHtml(d.baryon_model_label)} | <i>S</i>(1) = ${d.s_bary_k1.toFixed(3)}`);
-    setBadge('rsd2d-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)} | <i>σ</i><sub>v</sub> = ${Math.round(d.sigma_v_kms)} km/s`);
-    setBadge('rsdmult-badge', `<i>f</i>(<i>z</i>) = ${d.growth_f_z.toFixed(3)} | <i>σ</i><sub>p</sub> = ${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc`);
+    setBadge('pk-badge', `<i>z</i> = ${d.z.toFixed(2)}, <i>k</i><sub>eq</sub> = ${d.k_eq_hmpc.toFixed(4)} <i>h</i> Mpc<sup>−1</sup>`);
+    setBadge('sbary-badge', `${escapeHtml(d.baryon_model_label)}, <i>S</i>(1) = ${d.s_bary_k1.toFixed(3)}`);
+    setBadge('rsd2d-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)}, <i>σ</i><sub>v</sub> = ${Math.round(d.sigma_v_kms)} km/s`);
+    setBadge('rsdmult-badge', `<i>f</i>(<i>z</i>) = ${d.growth_f_z.toFixed(3)}, <i>σ</i><sub>p</sub> = ${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc`);
     setBadge('xi-badge', `<i>r</i><sub>BAO</sub> = ${d.r_bao_peak_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc`);
-    setBadge('fs8-badge', `<i>fσ</i><sub>8</sub>(<i>z</i>) = ${d.fsigma8_z.toFixed(3)} | χ<sup>2</sup> = ${d.chi2_fsigma8.toFixed(1)}/${d.ndof_fsigma8}`);
+    setBadge('fs8-badge', `<i>fσ</i><sub>8</sub>(<i>z</i>) = ${d.fsigma8_z.toFixed(3)}, χ<sup>2</sup> = ${d.chi2_fsigma8.toFixed(1)}/${d.ndof_fsigma8}`);
     setBadge('hmf-badge', `<i>z</i> = ${d.z.toFixed(2)} vs. <i>z</i> = 0`);
-    setBadge('bias-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)} | <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`);
+    setBadge('bias-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)}, <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`);
   }
 
   private updateKpis(): void {
@@ -1174,22 +1174,22 @@ export class LssBaoModal {
       {
         label: 'Sound Horizon <i>r</i><sub>d</sub>',
         val: `${d.r_d_mpc.toFixed(2)} Mpc`,
-        sub: `${d.r_d_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc | <i>z</i><sub>d</sub> = ${Math.round(d.z_drag)}`,
+        sub: `${d.r_d_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc, <i>z</i><sub>d</sub> = ${Math.round(d.z_drag)}`,
       },
       {
         label: 'Growth Rate <i>fσ</i><sub>8</sub>(<i>z</i>)',
         val: `${d.fsigma8_z.toFixed(4)}`,
-        sub: `<i>f</i> = ${d.growth_f_z.toFixed(3)} | <i>D</i> = ${d.growth_d_z.toFixed(3)}`,
+        sub: `<i>f</i> = ${d.growth_f_z.toFixed(3)}, <i>D</i> = ${d.growth_d_z.toFixed(3)}`,
       },
       {
         label: 'BAO Peak <i>r</i><sub>BAO</sub>',
         val: `${d.r_bao_peak_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc`,
-        sub: `<i>D</i><sub>V</sub>/<i>r</i><sub>d</sub> = ${d.dv_over_rd.toFixed(2)} | <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ${d.dm_over_rd.toFixed(2)}`,
+        sub: `<i>D</i><sub>V</sub>/<i>r</i><sub>d</sub> = ${d.dv_over_rd.toFixed(2)}, <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ${d.dm_over_rd.toFixed(2)}`,
       },
       {
         label: 'AP Dilations <i>α</i><sub>⊥</sub> / <i>α</i><sub>∥</sub>',
         val: `${d.alpha_perp.toFixed(3)} / ${d.alpha_parallel.toFixed(3)}`,
-        sub: `<i>α</i><sub>iso</sub> = ${d.alpha_iso.toFixed(3)} | <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`,
+        sub: `<i>α</i><sub>iso</sub> = ${d.alpha_iso.toFixed(3)}, <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`,
       },
       {
         label: 'Baryon Suppression <i>S</i><sub>bary</sub>(1)',
@@ -1255,38 +1255,38 @@ export class LssBaoModal {
     const rsdRows: Array<[string, string, string, string]> = [
       [
         'Hubble Expansion Rate',
-        '<i>H</i>(<i>z</i>) | <i>D</i><sub>H</sub>(<i>z</i>)',
-        `${d.h_z_kms_mpc.toFixed(2)} km s<sup>−1</sup> Mpc<sup>−1</sup> | ${d.d_h_mpc.toFixed(1)} Mpc`,
+        '<i>H</i>(<i>z</i>), <i>D</i><sub>H</sub>(<i>z</i>)',
+        `${d.h_z_kms_mpc.toFixed(2)} km s<sup>−1</sup> Mpc<sup>−1</sup>, ${d.d_h_mpc.toFixed(1)} Mpc`,
         'Radial BAO ruler scale <i>D</i><sub>H</sub>/<i>r</i><sub>d</sub> = ' + d.dh_over_rd.toFixed(2),
       ],
       [
         'Comoving & Angular Distances',
-        '<i>D</i><sub>M</sub>(<i>z</i>) | <i>D</i><sub>A</sub>(<i>z</i>)',
-        `${d.d_m_mpc.toFixed(1)} Mpc | ${d.d_a_mpc.toFixed(1)} Mpc`,
+        '<i>D</i><sub>M</sub>(<i>z</i>), <i>D</i><sub>A</sub>(<i>z</i>)',
+        `${d.d_m_mpc.toFixed(1)} Mpc, ${d.d_a_mpc.toFixed(1)} Mpc`,
         'Transverse BAO ruler scale <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ' + d.dm_over_rd.toFixed(2),
       ],
       [
         'Alcock–Paczynski Factors',
-        '<i>α</i><sub>⊥</sub> | <i>α</i><sub>∥</sub> | <i>F</i><sub>AP</sub>',
-        `${d.alpha_perp.toFixed(4)} | ${d.alpha_parallel.toFixed(4)} | ${d.f_ap.toFixed(3)}`,
+        '<i>α</i><sub>⊥</sub>, <i>α</i><sub>∥</sub>, <i>F</i><sub>AP</sub>',
+        `${d.alpha_perp.toFixed(4)}, ${d.alpha_parallel.toFixed(4)}, ${d.f_ap.toFixed(3)}`,
         'Geometric distortion relative to fiducial Planck18 ΛCDM',
       ],
       [
         'Kaiser Linear Parameter',
-        '<i>β</i> = <i>f</i> / <i>b</i><sub>1</sub> | <i>γ</i><sub>eff</sub>',
-        `${(d.growth_f_z / Math.max(0.1, d.bias_b1)).toFixed(4)} | ${d.growth_gamma_eff.toFixed(3)}`,
+        '<i>β</i> = <i>f</i> / <i>b</i><sub>1</sub>, <i>γ</i><sub>eff</sub>',
+        `${(d.growth_f_z / Math.max(0.1, d.bias_b1)).toFixed(4)}, ${d.growth_gamma_eff.toFixed(3)}`,
         'Linear quadrupole-to-monopole anisotropy amplitude (GR ΛCDM ≈ 0.545)',
       ],
       [
         'Finger-of-God Scale',
-        '<i>σ</i><sub>p</sub> | <i>k</i><sub>FoG</sub>',
-        `${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc | ${(Math.SQRT2 / Math.max(0.05, d.sigma_p_hmpc)).toFixed(2)} <i>h</i> Mpc<sup>−1</sup>`,
+        '<i>σ</i><sub>p</sub>, <i>k</i><sub>FoG</sub>',
+        `${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc, ${(Math.SQRT2 / Math.max(0.05, d.sigma_p_hmpc)).toFixed(2)} <i>h</i> Mpc<sup>−1</sup>`,
         'Small-scale virial elongation scale where quadrupole <i>P</i><sub>2</sub>(<i>k</i>) flips negative',
       ],
       [
         'Nonlinear & Equality Scales',
-        '<i>k</i><sub>eq</sub> | <i>k</i><sub>NL</sub> | <i>σ</i><sub>8</sub> check',
-        `${d.k_eq_hmpc.toFixed(4)} | ${d.k_nl_hmpc.toFixed(3)} <i>h</i> Mpc<sup>−1</sup> | ${d.sigma8_check.toFixed(4)}`,
+        '<i>k</i><sub>eq</sub>, <i>k</i><sub>NL</sub>, <i>σ</i><sub>8</sub> check',
+        `${d.k_eq_hmpc.toFixed(4)}, ${d.k_nl_hmpc.toFixed(3)} <i>h</i> Mpc<sup>−1</sup>, ${d.sigma8_check.toFixed(4)}`,
         'Matter-radiation equality turnover, Halofit <i>k</i><sub>σ</sub>, and exact <i>σ</i><sub>8</sub> normalization check',
       ],
     ];

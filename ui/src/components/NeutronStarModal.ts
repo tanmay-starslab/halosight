@@ -981,7 +981,7 @@ export class NeutronStarModal {
       const parsed = (await res.json()) as NeutronStarResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = parsed;
-      this.statusEl.textContent = `${parsed.eos_preset_name} | ${parsed.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${parsed.eos_preset_name}, ${parsed.elapsed_ms.toFixed(1)} ms`;
       this.updateAllReadouts();
       requestAnimationFrame(() => this.renderActiveTabVisuals());
     } catch (err) {
@@ -1041,7 +1041,7 @@ export class NeutronStarModal {
       <div class="ns-kpi ${pass2m ? 'ns-kpi-good' : 'ns-kpi-warn'}">
         <div class="ns-kpi-label">Max TOV Mass M<sub>TOV</sub></div>
         <div class="ns-kpi-val mono">${d.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub></div>
-        <div class="ns-kpi-sub">R = ${d.r_at_m_tov_km.toFixed(2)} km | ${pass2m ? 'Passes 2.01 M<sub>&#9737;</sub>' : 'Below 2.01 M<sub>&#9737;</sub>'}</div>
+        <div class="ns-kpi-sub">R = ${d.r_at_m_tov_km.toFixed(2)} km, ${pass2m ? 'Passes 2.01 M<sub>&#9737;</sub>' : 'Below 2.01 M<sub>&#9737;</sub>'}</div>
       </div>
       <div class="ns-kpi ns-kpi-accent">
         <div class="ns-kpi-label">Canonical Radius R<sub>1.4</sub></div>
@@ -1051,22 +1051,22 @@ export class NeutronStarModal {
       <div class="ns-kpi ${passGw ? 'ns-kpi-good' : 'ns-kpi-warn'}">
         <div class="ns-kpi-label">Tidal Deformability &#923;<sub>1.4</sub></div>
         <div class="ns-kpi-val mono">${d.lambda_14.toFixed(0)}</div>
-        <div class="ns-kpi-sub">k<sub>2</sub> = ${d.k2_14.toFixed(3)} | GW170817 &#923;&#771; = ${d.lambda_tilde_gw170817.toFixed(0)}</div>
+        <div class="ns-kpi-sub">k<sub>2</sub> = ${d.k2_14.toFixed(3)}, GW170817 &#923;&#771; = ${d.lambda_tilde_gw170817.toFixed(0)}</div>
       </div>
       <div class="ns-kpi">
         <div class="ns-kpi-label">Target Star (${d.target_star.mass_msun.toFixed(2)} M<sub>&#9737;</sub>)</div>
         <div class="ns-kpi-val mono">R = ${d.target_star.radius_km.toFixed(2)} km</div>
-        <div class="ns-kpi-sub">C = ${d.target_star.compactness.toFixed(3)} | z<sub>surf</sub> = ${d.target_star.surface_redshift_z.toFixed(3)}</div>
+        <div class="ns-kpi-sub">C = ${d.target_star.compactness.toFixed(3)}, z<sub>surf</sub> = ${d.target_star.surface_redshift_z.toFixed(3)}</div>
       </div>
       <div class="ns-kpi">
         <div class="ns-kpi-label">${escapeHtml(d.selected_pulsar.common_name)}</div>
         <div class="ns-kpi-val mono">B<sub>s</sub> = ${fmtSci(d.selected_pulsar.b_surface_g, 2)} G</div>
-        <div class="ns-kpi-sub">&#964;<sub>c</sub> = ${fmtAgeYr(d.selected_pulsar.tau_c_yr)} | ${bRatio >= 1 ? `${bRatio.toFixed(1)} B<sub>QED</sub>` : `${(bRatio * 100).toFixed(1)}% B<sub>QED</sub>`}</div>
+        <div class="ns-kpi-sub">&#964;<sub>c</sub> = ${fmtAgeYr(d.selected_pulsar.tau_c_yr)}, ${bRatio >= 1 ? `${bRatio.toFixed(1)} B<sub>QED</sub>` : `${(bRatio * 100).toFixed(1)}% B<sub>QED</sub>`}</div>
       </div>
       <div class="ns-kpi">
         <div class="ns-kpi-label">400-1400 MHz Sweep</div>
         <div class="ns-kpi-val mono">${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}</div>
-        <div class="ns-kpi-sub">DM ${d.dm_pc_cm3.toFixed(1)} | &#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}</div>
+        <div class="ns-kpi-sub">DM ${d.dm_pc_cm3.toFixed(1)}, &#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}</div>
       </div>
     `;
 
@@ -1074,12 +1074,12 @@ export class NeutronStarModal {
       const el = this.el.querySelector(`[data-badge="${key}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('mr-badge', `${escapeHtml(d.eos_preset_name)} | M<sub>TOV</sub> ${d.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub>`);
+    setBadge('mr-badge', `${escapeHtml(d.eos_preset_name)}, M<sub>TOV</sub> ${d.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub>`);
     setBadge('lambda-badge', `&#923;<sub>1.4</sub> = ${d.lambda_14.toFixed(0)} (GW170817 &le; 580)`);
-    setBadge('interior-badge', `M = ${d.target_star.mass_msun.toFixed(2)} M<sub>&#9737;</sub> | R = ${d.target_star.radius_km.toFixed(2)} km`);
+    setBadge('interior-badge', `M = ${d.target_star.mass_msun.toFixed(2)} M<sub>&#9737;</sub>, R = ${d.target_star.radius_km.toFixed(2)} km`);
     setBadge('eos-badge', `max c<sub>s</sub><sup>2</sup>/c<sup>2</sup> = ${d.max_cs2_at_tov.toFixed(2)}`);
-    setBadge('sweep-badge', `DM ${d.dm_pc_cm3.toFixed(1)} | &#916;t = ${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}`);
-    setBadge('scatter-badge', `&#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)} | &#964;<sub>1400</sub> = ${fmtDurationMs(d.waterfall.tau_1400mhz_ms)}`);
+    setBadge('sweep-badge', `DM ${d.dm_pc_cm3.toFixed(1)}, &#916;t = ${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}`);
+    setBadge('scatter-badge', `&#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}, &#964;<sub>1400</sub> = ${fmtDurationMs(d.waterfall.tau_1400mhz_ms)}`);
 
     this.renderPulsarDiagnosticsCard();
     this.renderPulsarCatalogTable();
@@ -1125,7 +1125,7 @@ export class NeutronStarModal {
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">DM / Distance / Mass</span>
-          <span class="ns-diag-v mono">${p.dm_pc_cm3.toFixed(1)} pc cm<sup>-3</sup> | ${p.distance_kpc.toFixed(2)} kpc | ${massNote}</span>
+          <span class="ns-diag-v mono">${p.dm_pc_cm3.toFixed(1)} pc cm<sup>-3</sup>, ${p.distance_kpc.toFixed(2)} kpc, ${massNote}</span>
         </div>
       </div>
     `;

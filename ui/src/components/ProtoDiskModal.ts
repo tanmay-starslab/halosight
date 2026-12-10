@@ -461,8 +461,8 @@ export class ProtoDiskModal {
             <label class="pdisk-select-wrap" data-tip-title="ALMA Observing Band" data-tip="Synthesize Band 6 (1.3 mm / 12CO 2-1) or Band 7 (870 um / 12CO 3-2) continuum and line kinematics.">
               <span class="pdisk-ctrl-label">ALMA</span>
               <select class="pdisk-select" data-slot="band-select" data-cursor="pointer" aria-label="ALMA Band">
-                <option value="band6">Band 6 (1.3 mm | 230 GHz)</option>
-                <option value="band7">Band 7 (870 µm | 346 GHz)</option>
+                <option value="band6">Band 6 (1.3 mm, 230 GHz)</option>
+                <option value="band7">Band 7 (870 µm, 346 GHz)</option>
               </select>
             </label>
             <button type="button" class="pdisk-btn" data-action="export-csv" data-cursor="pointer" data-tip-title="Export Radial Disk CSV" data-tip="Download RFC-4180 CSV table of 0.1-300 AU disk structure, snowline C/O, Stokes numbers, drift, and ALMA intensity.">CSV</button>
@@ -685,7 +685,7 @@ export class ProtoDiskModal {
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
                     <span class="pdisk-card-title">${formatMathHtml('Chiang & Goldreich $T_{\\rm mid}(r)$ & Öberg+11 Gas vs Ice C/O Ratio')}</span>
-                    <span class="pdisk-card-meta mono">H<sub>2</sub>O | CO<sub>2</sub> | CO | N<sub>2</sub></span>
+                    <span class="pdisk-card-meta mono">H<sub>2</sub>O, CO<sub>2</sub>, CO, N<sub>2</sub></span>
                   </div>
                   <div class="pdisk-canvas-wrap">
                     <canvas role="img" data-canvas="snowlines" data-cursor="crosshair" aria-label="Proto Disk snowlines plot"></canvas>
@@ -705,7 +705,7 @@ export class ProtoDiskModal {
               <div class="pdisk-table-card">
                 <div class="pdisk-card-head">
                   <span class="pdisk-card-title">${formatMathHtml('Exact Chemical Snowlines & Öberg+11 Volatile Inventory')}</span>
-                  <span class="pdisk-card-meta mono">150 K | 70 K | 20 K | 14 K</span>
+                  <span class="pdisk-card-meta mono">150 K, 70 K, 20 K, 14 K</span>
                 </div>
                 <div class="pdisk-table-scroll">
                   <table class="pdisk-table">
@@ -731,7 +731,7 @@ export class ProtoDiskModal {
               <div class="pdisk-dual-grid">
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
-                    <span class="pdisk-card-title">${formatMathHtml('Multi-Grain Epstein Stokes Number $\\mathrm{St}(a, r)$ (0.1 mm | 1 mm | 1 cm)')}</span>
+                    <span class="pdisk-card-title">${formatMathHtml('Multi-Grain Epstein Stokes Number $\\mathrm{St}(a, r)$ (0.1 mm, 1 mm, 1 cm)')}</span>
                     <span class="pdisk-card-meta mono">St = 1 Drift Barrier</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
@@ -752,7 +752,7 @@ export class ProtoDiskModal {
               <div class="pdisk-table-card">
                 <div class="pdisk-card-head">
                   <span class="pdisk-card-title">Digitized ALMA DSHARP &amp; MAPS Observational Disk Benchmarks (Click Row to Load)</span>
-                  <span class="pdisk-card-meta mono">Andrews+18 | Oberg+21</span>
+                  <span class="pdisk-card-meta mono">Andrews+18, Oberg+21</span>
                 </div>
                 <div class="pdisk-table-scroll">
                   <table class="pdisk-table">
@@ -1042,7 +1042,7 @@ export class ProtoDiskModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (this.data) {
-        this.statusEl.textContent = `${this.data.preset_name.split('(')[0].trim()} | ${this.data.elapsed_ms.toFixed(1)} ms`;
+        this.statusEl.textContent = `${this.data.preset_name.split('(')[0].trim()}, ${this.data.elapsed_ms.toFixed(1)} ms`;
         this.renderKpis(this.data);
         this.renderGapTable(this.data);
         this.renderSnowlineTable(this.data);
@@ -1101,7 +1101,7 @@ export class ProtoDiskModal {
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Kanagawa+15 $\\Sigma_{\\rm gap}/\\Sigma_0$')}</span>
         <span class="pdisk-kpi-val mono">${g0 ? safeFixed(g0.gap_depth_ratio, 3) : '—'}</span>
-        <span class="pdisk-kpi-sub">${g0 ? formatMathHtml(`$K$ = ${safeFixed(g0.kanagawa_k, 0)} | $r_p$ = ${safeFixed(g0.radius_au, 0)} AU`) : '—'}</span>
+        <span class="pdisk-kpi-sub">${g0 ? formatMathHtml(`$K$ = ${safeFixed(g0.kanagawa_k, 0)}, $r_p$ = ${safeFixed(g0.radius_au, 0)} AU`) : '—'}</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Pinte+18 CO Kink $\\delta v_{\\rm kink}$')}</span>
@@ -1116,7 +1116,7 @@ export class ProtoDiskModal {
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('ALMA Continuum Flux $F_\\nu$')}</span>
         <span class="pdisk-kpi-val mono">${safeFixed(d.total_flux_mjy, 0)} mJy</span>
-        <span class="pdisk-kpi-sub">Peak ${safeFixed(d.peak_intensity_mjy_beam, 1)} mJy/bm | ${safeFixed(d.peak_tb_k, 0)} K</span>
+        <span class="pdisk-kpi-sub">Peak ${safeFixed(d.peak_intensity_mjy_beam, 1)} mJy/bm, ${safeFixed(d.peak_tb_k, 0)} K</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Ring Trap $\\mathrm{St}(1\\,\\mathrm{mm})$')}</span>
@@ -1127,11 +1127,11 @@ export class ProtoDiskModal {
 
     const contBadge = this.el.querySelector('[data-slot="cont-badge"]');
     if (contBadge) {
-      contBadge.textContent = `${safeFixed(d.wavelength_mm, 2)} mm | FWHM ${safeFixed(d.beam_fwhm_arcsec, 3)}" (${safeFixed(d.beam_fwhm_au, 1)} AU)`;
+      contBadge.textContent = `${safeFixed(d.wavelength_mm, 2)} mm, FWHM ${safeFixed(d.beam_fwhm_arcsec, 3)}" (${safeFixed(d.beam_fwhm_au, 1)} AU)`;
     }
     const mom1Badge = this.el.querySelector('[data-slot="mom1-badge"]');
     if (mom1Badge) {
-      mom1Badge.innerHTML = `${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')} | ±${d.v_los_max_kms.toFixed(1)} km/s`;
+      mom1Badge.innerHTML = `${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')}, ±${d.v_los_max_kms.toFixed(1)} km/s`;
     }
     const toomreBadge = this.el.querySelector('[data-slot="toomre-badge"]');
     if (toomreBadge) {
@@ -1139,7 +1139,7 @@ export class ProtoDiskModal {
     }
     const kinkCutBadge = this.el.querySelector('[data-slot="kink-cut-badge"]');
     if (kinkCutBadge && g0) {
-      kinkCutBadge.innerHTML = `<i>r</i><sub>p</sub> = ${g0.radius_au.toFixed(0)} AU | δ<i>v</i> = ${g0.pinte_kink_dv_kms.toFixed(3)} km/s`;
+      kinkCutBadge.innerHTML = `<i>r</i><sub>p</sub> = ${g0.radius_au.toFixed(0)} AU, δ<i>v</i> = ${g0.pinte_kink_dv_kms.toFixed(3)} km/s`;
     }
   }
 

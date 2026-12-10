@@ -1122,7 +1122,7 @@ export class AgnSmbhModal {
       this.reverbData = rev;
 
       const totalMs = (sed.elapsed_ms + rev.elapsed_ms + scaling.elapsed_ms).toFixed(1);
-      this.statusEl.textContent = `Rust OK | ${totalMs} ms`;
+      this.statusEl.textContent = `Rust OK\u2003${totalMs} ms`;
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
@@ -1152,7 +1152,7 @@ export class AgnSmbhModal {
       const rev = (await resp.json()) as ReverberationResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.reverbData = rev;
-      this.statusEl.textContent = `ICCF OK | ${rev.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `ICCF OK\u2003${rev.elapsed_ms.toFixed(1)} ms`;
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
@@ -1206,18 +1206,18 @@ export class AgnSmbhModal {
     this.kpiStripEl.innerHTML = `
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Eddington $L_{\\rm Edd}$ / $L_{\\rm bol}$')}</span>
-        <span class="agn-kpi-value mono">${fmtSci(s.l_edd_erg_s, 2)} | ${fmtSci(s.l_bol_erg_s, 2)}</span>
-        <span class="agn-kpi-sub">${formatMathHtml(`erg s$^{-1}$ | $\\lambda_{\\rm Edd} = ${s.eddington_ratio >= 0.01 ? s.eddington_ratio.toFixed(2) : fmtSci(s.eddington_ratio, 1)}$`)}</span>
+        <span class="agn-kpi-value mono">${fmtSci(s.l_edd_erg_s, 2)}\u2003${fmtSci(s.l_bol_erg_s, 2)}</span>
+        <span class="agn-kpi-sub">${formatMathHtml(`erg s$^{-1}$\u2003$\\lambda_{\\rm Edd} = ${s.eddington_ratio >= 0.01 ? s.eddington_ratio.toFixed(2) : fmtSci(s.eddington_ratio, 1)}$`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Kerr $\\eta(a_*)$ & $r_{\\rm ISCO}$')}</span>
-        <span class="agn-kpi-value mono">${s.eta_radiative.toFixed(4)} | ${s.r_isco_rg.toFixed(2)} r<sub>g</sub></span>
-        <span class="agn-kpi-sub">${formatMathHtml(`$a_* = ${s.spin_a.toFixed(3)}$ | $T_{\\max} = ${fmtSci(s.t_disk_max_k, 1)}$ K`)}</span>
+        <span class="agn-kpi-value mono">${s.eta_radiative.toFixed(4)}\u2003${s.r_isco_rg.toFixed(2)} r<sub>g</sub></span>
+        <span class="agn-kpi-sub">${formatMathHtml(`$a_* = ${s.spin_a.toFixed(3)}$\u2003$T_{\\max} = ${fmtSci(s.t_disk_max_k, 1)}$ K`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Corona $\\alpha_{\\rm OX}$ & Torus')}</span>
-        <span class="agn-kpi-value mono">${s.alpha_ox.toFixed(2)} | ${escapeHtml(typeShort)}</span>
-        <span class="agn-kpi-sub">${formatMathHtml(`$A_V = ${s.a_v_mag.toFixed(1)}$ mag | $\\log L_X = ${fmtLog10(s.l_2_10_kev_int_erg_s)}$`)}</span>
+        <span class="agn-kpi-value mono">${s.alpha_ox.toFixed(2)}\u2003${escapeHtml(typeShort)}</span>
+        <span class="agn-kpi-sub">${formatMathHtml(`$A_V = ${s.a_v_mag.toFixed(1)}$ mag\u2003$\\log L_X = ${fmtLog10(s.l_2_10_kev_int_erg_s)}$`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('ICCF $\\tau_{\\rm cent}$ & Virial $M_{\\rm BH}$')}</span>
@@ -1226,7 +1226,7 @@ export class AgnSmbhModal {
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('$P_{\\rm jet}/L_{\\rm cool}$ & $E_{\\rm AGN}/E_{\\rm bind}$')}</span>
-        <span class="agn-kpi-value mono">${sc.p_jet_over_l_cool.toFixed(2)} | ${sc.e_agn_over_e_bind.toFixed(2)}</span>
+        <span class="agn-kpi-value mono">${sc.p_jet_over_l_cool.toFixed(2)}\u2003${sc.e_agn_over_e_bind.toFixed(2)}</span>
         <span class="agn-kpi-sub">${escapeHtml(sc.feedback_mode_label)}</span>
       </div>
     `;
@@ -1432,12 +1432,12 @@ export class AgnSmbhModal {
             ? `${lam.toFixed(2)} um`
             : `${(eEv / 1000).toFixed(2)} keV`;
       this.sedReadoutEl.innerHTML = formatMathHtml(
-        `$\\lambda$=${lamLbl} | $\\log(\\nu L_\\nu)$=${fmtLog10(s.nu_lnu_total_obs[bestI])} | Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])} | Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`,
+        `$\\lambda$=${lamLbl}\u2003$\\log(\\nu L_\\nu)$=${fmtLog10(s.nu_lnu_total_obs[bestI])}\u2003Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])}\u2003Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`,
       );
       void targetLam;
     } else {
       this.sedReadoutEl.innerHTML = formatMathHtml(
-        `${s.agn_type} | $A_V$=${s.a_v_mag.toFixed(1)} mag | $\\alpha_{\\rm OX}$=${s.alpha_ox.toFixed(2)}`,
+        `${s.agn_type}\u2003$A_V$=${s.a_v_mag.toFixed(1)} mag\u2003$\\alpha_{\\rm OX}$=${s.alpha_ox.toFixed(2)}`,
       );
     }
 
@@ -1855,7 +1855,7 @@ export class AgnSmbhModal {
     });
 
     this.reverbReadoutEl.innerHTML = formatMathHtml(
-      `$\\tau_{\\rm true}$=${r.tau_true_days.toFixed(1)} d | $\\tau_{\\rm cent}$=${r.tau_cent_days.toFixed(1)} $\\pm$ ${r.tau_cent_err_days.toFixed(1)} d | $r_{\\max}$=${r.r_max_iccf.toFixed(3)}`,
+      `$\\tau_{\\rm true}$=${r.tau_true_days.toFixed(1)} d\u2003$\\tau_{\\rm cent}$=${r.tau_cent_days.toFixed(1)} $\\pm$ ${r.tau_cent_err_days.toFixed(1)} d\u2003$r_{\\max}$=${r.r_max_iccf.toFixed(3)}`,
     );
   }
 
@@ -1993,7 +1993,7 @@ export class AgnSmbhModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     // Legend top-right
-    drawMathText(ctx, `ICCF(τ) | r_{max} = ${r.r_max_iccf.toFixed(2)}`, padL + pw - 8, padT + 14, {
+    drawMathText(ctx, `ICCF(τ)\u2003r_{max} = ${r.r_max_iccf.toFixed(2)}`, padL + pw - 8, padT + 14, {
       align: 'right',
       size: 9.5,
       weight: 600,
@@ -2162,7 +2162,7 @@ export class AgnSmbhModal {
     ctx.fillStyle = th.muted;
     ctx.font = `10px ${UI_MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`FWHM = ${Math.round(r.fwhm_kms)} km s⁻¹ | f = ${r.virial_factor_f.toFixed(2)}`, cx0 + 8, cy0 + 46);
+    ctx.fillText(`FWHM = ${Math.round(r.fwhm_kms)} km s⁻¹\u2003f = ${r.virial_factor_f.toFixed(2)}`, cx0 + 8, cy0 + 46);
 
     drawMathText(ctx, 'log_10(L_{5100} [erg s^-1])', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2325,7 +2325,7 @@ export class AgnSmbhModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    this.scalingReadoutEl.textContent = `dM_sigma=${fmtSigned(sc.delta_m_sigma_dex)} dex | dM_M*=${fmtSigned(sc.delta_m_mstar_reines_dex)} dex`;
+    this.scalingReadoutEl.textContent = `dM_sigma=${fmtSigned(sc.delta_m_sigma_dex)} dex\u2003dM_M*=${fmtSigned(sc.delta_m_mstar_reines_dex)} dex`;
 
     drawMathText(ctx, 'Host Velocity Dispersion σ_* [km s^-1]', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2690,7 +2690,7 @@ export class AgnSmbhModal {
       ctx.fillText(txt, lx + 24, ly + 15 + idx * 15);
     });
 
-    this.feedbackReadoutEl.textContent = `Mdot_Bondi=${fmtSci(sc.mdot_bondi_msun_yr, 2)} Msun/yr | R_Bondi=${sc.r_bondi_pc.toFixed(1)} pc | ${sc.cooling_balance_status}`;
+    this.feedbackReadoutEl.textContent = `Mdot_Bondi=${fmtSci(sc.mdot_bondi_msun_yr, 2)} Msun/yr\u2003R_Bondi=${sc.r_bondi_pc.toFixed(1)} pc\u2003${sc.cooling_balance_status}`;
 
     drawMathText(ctx, 'log_10(M_{BH} / M_⊙)', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2837,21 +2837,21 @@ export class AgnSmbhModal {
     ctx.fillText(sc.quenching_status, cx0 + 8, cy0 + 15);
     drawMathText(
       ctx,
-      `E_{AGN}/E_{bind}=${sc.e_agn_over_e_bind.toFixed(2)} | t_{cool}=${sc.t_cool_gyr.toFixed(2)} Gyr`,
+      `E_{AGN}/E_{bind}=${sc.e_agn_over_e_bind.toFixed(2)}\u2003t_{cool}=${sc.t_cool_gyr.toFixed(2)} Gyr`,
       cx0 + 8,
       cy0 + 32,
       { align: 'left', size: 10, color: th.text, family: UI_MONO },
     );
     drawMathText(
       ctx,
-      `c_{s}=${Math.round(sc.sound_speed_kms)} km s^{-1} | χ_{kin}=${fmtSci(sc.chi_kin_threshold, 1)}`,
+      `c_{s}=${Math.round(sc.sound_speed_kms)} km s^{-1}\u2003χ_{kin}=${fmtSci(sc.chi_kin_threshold, 1)}`,
       cx0 + 8,
       cy0 + 47,
       { align: 'left', size: 10, color: th.muted, family: UI_MONO },
     );
     drawMathText(
       ctx,
-      `η_{BZ}=${sc.eta_kinetic_bz.toFixed(3)} | λ_{B}=${fmtSci(sc.lambda_bondi, 1)}`,
+      `η_{BZ}=${sc.eta_kinetic_bz.toFixed(3)}\u2003λ_{B}=${fmtSci(sc.lambda_bondi, 1)}`,
       cx0 + 8,
       cy0 + 61,
       { align: 'left', size: 10, color: th.muted, family: UI_MONO },

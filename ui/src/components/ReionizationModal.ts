@@ -1000,7 +1000,7 @@ export class ReionizationModal {
       <div class="reion-kpi reion-kpi-accent">
         <span class="reion-kpi-label">Midpoint <i>z</i><sub>50</sub></span>
         <span class="reion-kpi-val mono">${safeFixed(d.z_50, 2)}</span>
-        <span class="reion-kpi-sub">Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)} | <i>z</i><sub>end</sub> = ${safeFixed(d.z_end_99, 2)}</span>
+        <span class="reion-kpi-sub">Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)}, <i>z</i><sub>end</sub> = ${safeFixed(d.z_end_99, 2)}</span>
       </div>
       <div class="reion-kpi ${planckTone}">
         <span class="reion-kpi-label">CMB <i>τ</i><sub>e</sub> (Planck18)</span>
@@ -1010,12 +1010,12 @@ export class ReionizationModal {
       <div class="reion-kpi">
         <span class="reion-kpi-label">Neutral <i>x</i><sub>HI</sub>(<i>z</i> = 6)</span>
         <span class="reion-kpi-val mono">${safeFixed(d.x_hi_at_z6, 3)}</span>
-        <span class="reion-kpi-sub"><i>z</i>=8: ${safeFixed(d.x_hi_at_z8, 2)} | <i>z</i>=10: ${safeFixed(d.x_hi_at_z10, 2)}</span>
+        <span class="reion-kpi-sub"><i>z</i>=8: ${safeFixed(d.x_hi_at_z8, 2)}, <i>z</i>=10: ${safeFixed(d.x_hi_at_z10, 2)}</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">UV Density (<i>z</i> = 12)</span>
         <span class="reion-kpi-val mono">${safeFixed(d.log10_rho_uv_z12, 2)}</span>
-        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub> | +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex bursty</span>
+        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub>, +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex bursty</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">21 cm Trough <i>δT</i><sub>b,min</sub></span>
@@ -1025,16 +1025,16 @@ export class ReionizationModal {
       <div class="reion-kpi">
         <span class="reion-kpi-label">Obs. Scorecard <i>χ</i><sup>2</sup></span>
         <span class="reion-kpi-val mono">${safeFixed(d.chi2_total, 1)}</span>
-        <span class="reion-kpi-sub"><i>x</i><sub>HI</sub> ${safeFixed(d.chi2_xhi, 1)} | UVLF ${safeFixed(d.chi2_uvlf_z12, 1)}</span>
+        <span class="reion-kpi-sub"><i>x</i><sub>HI</sub> ${safeFixed(d.chi2_xhi, 1)}, UVLF ${safeFixed(d.chi2_uvlf_z12, 1)}</span>
       </div>
     `;
 
     const badgeXhi = this.el.querySelector('[data-slot="badge-xhi"]');
-    if (badgeXhi) badgeXhi.innerHTML = `<i>z</i><sub>50</sub> = ${safeFixed(d.z_50, 2)} | Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)}`;
+    if (badgeXhi) badgeXhi.innerHTML = `<i>z</i><sub>50</sub> = ${safeFixed(d.z_50, 2)}, Δ<i>z</i> = ${safeFixed(d.delta_z_25_75, 2)}`;
     const badgeTau = this.el.querySelector('[data-slot="badge-tau"]');
     if (badgeTau) badgeTau.innerHTML = `<i>τ</i><sub>e</sub> = ${safeFixed(d.tau_e, 4)} (${safeSignedFixed(d.tau_e_planck_sigma, 2)}σ)`;
     const badgeUvlf = this.el.querySelector('[data-slot="badge-uvlf"]');
-    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${safeFixed(d.sigma_uv, 2)} mag | +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex`;
+    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${safeFixed(d.sigma_uv, 2)} mag, +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex`;
     const badge21 = this.el.querySelector('[data-slot="badge-21cm"]');
     if (badge21) badge21.innerHTML = `${safeSignedFixed(d.t21_min_mk, 1)} mK @ ${safeFixed(d.nu_min_mhz, 0)} MHz`;
   }

@@ -575,7 +575,7 @@ export class EnzoGrackleToolkitModal {
             <span class="enzo-icon">${iconSvg('morph-web')}</span>
             <div>
               <h2>Enzo / Grackle AMR &amp; Primordial Cooling</h2>
-              <span class="enzo-subtitle">Bryan et al. (2014), Smith et al. (2017) | 9-Species Chemistry, Pop III Collapse, Block-AMR</span>
+              <span class="enzo-subtitle">Bryan et al. (2014), Smith et al. (2017)\u20039-Species Chemistry, Pop III Collapse, Block-AMR</span>
             </div>
           </div>
           <div class="enzo-header-actions">
@@ -917,11 +917,11 @@ export class EnzoGrackleToolkitModal {
             if (eng === 'pygrackle') {
               const medMu = Number(res.result.median_mu);
               const minTc = Number(res.result.min_cooling_time_myr);
-              this.statusEl.textContent = `Upstream pygrackle | median mu = ${fmtFinite(medMu, 3)} | min |t_cool| = ${fmtFinite(minTc, 3, 'Myr')}`;
+              this.statusEl.textContent = `Upstream pygrackle\u2003median mu = ${fmtFinite(medMu, 3)}\u2003min |t_cool| = ${fmtFinite(minTc, 3, 'Myr')}`;
             } else if (eng === 'yt') {
               const z = Number(res.result.current_redshift);
               const fields = Number(res.result.field_count);
-              this.statusEl.textContent = `Upstream yt (${uploadNameOrFallback(this.lastUpload)}) | z = ${fmtFinite(z, 3)} | ${Number.isFinite(fields) ? fields : 0} fields`;
+              this.statusEl.textContent = `Upstream yt (${uploadNameOrFallback(this.lastUpload)})\u2003z = ${fmtFinite(z, 3)}\u2003${Number.isFinite(fields) ? fields : 0} fields`;
             } else {
               this.statusEl.textContent = `Upstream ${eng} completed`;
             }
@@ -1426,7 +1426,7 @@ export class EnzoGrackleToolkitModal {
       this.realToolsBar?.setAnalyticalPreviewMode();
       this.data = result;
       this.renderData();
-      this.statusEl.textContent = `${result.preset_label} | Regime: ${result.summary.collapse_regime}`;
+      this.statusEl.textContent = `${result.preset_label}\u2003Regime: ${result.summary.collapse_regime}`;
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || seq !== this.reqSeq) return;
       if (!this.data) {
@@ -1504,7 +1504,7 @@ export class EnzoGrackleToolkitModal {
 
     const collapseNote = this.el.querySelector('[data-role="collapse-note"]');
     if (collapseNote) {
-      collapseNote.innerHTML = `Regime: <strong>${escapeHtml(summary.collapse_regime)}</strong> | CMB Floor <em>T</em><sub>CMB</sub> = ${fmtFinite(summary.t_cmb_k, 1, 'K')} | Loitering density <em>n</em><sub>H</sub> = ${fmtSciHtml(summary.collapse_loiter_nh_cm3, 1)} cm<sup>-3</sup>`;
+      collapseNote.innerHTML = `Regime: <strong>${escapeHtml(summary.collapse_regime)}</strong>\u2003CMB Floor <em>T</em><sub>CMB</sub> = ${fmtFinite(summary.t_cmb_k, 1, 'K')}\u2003Loitering density <em>n</em><sub>H</sub> = ${fmtSciHtml(summary.collapse_loiter_nh_cm3, 1)} cm<sup>-3</sup>`;
     }
 
     this.amrBodyEl.innerHTML = amr_levels

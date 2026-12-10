@@ -1671,7 +1671,7 @@ export class GalapyToolkitModal {
       this.renderKpis();
       this.renderActivePanel();
       if (statusEl) {
-        statusEl.textContent = `Energy balance L_IR / L_abs = ${fmtGalapyFinite(payload.summary.energy_balance_ratio, 6)} | ${payload.sed.length} SED bins | ${payload.photometry.length} bands`;
+        statusEl.textContent = `Energy balance L_IR / L_abs = ${fmtGalapyFinite(payload.summary.energy_balance_ratio, 6)}\u2003${payload.sed.length} SED bins\u2003${payload.photometry.length} bands`;
       }
     } catch (err) {
       if (controller.signal.aborted || gen !== this.runRequestGen) return;
@@ -1736,17 +1736,17 @@ export class GalapyToolkitModal {
           <div class="gp-tk-eb-card">
             <span class="gp-tk-kpi-label">Absorbed Stellar Energy</span>
             <span class="gp-tk-kpi-value">${escapeHtml(fmtGalapySci(s.l_abs_total_lsun, 3))} L\u2609</span>
-            <span class="gp-tk-subtitle">BC: ${escapeHtml(fmtGalapySci(s.l_abs_bc_lsun, 2))} | ISM: ${escapeHtml(fmtGalapySci(s.l_abs_ism_lsun, 2))} (${escapeHtml(fmtGalapyFinite(s.absorbed_fraction * 100, 1))}% abs)</span>
+            <span class="gp-tk-subtitle">BC: ${escapeHtml(fmtGalapySci(s.l_abs_bc_lsun, 2))}\u2003ISM: ${escapeHtml(fmtGalapySci(s.l_abs_ism_lsun, 2))} (${escapeHtml(fmtGalapyFinite(s.absorbed_fraction * 100, 1))}% abs)</span>
           </div>
           <div class="gp-tk-eb-card">
             <span class="gp-tk-kpi-label">Re-Emitted Dust + PAH Energy</span>
             <span class="gp-tk-kpi-value">${escapeHtml(fmtGalapySci(s.l_ir_total_lsun, 3))} L\u2609</span>
-            <span class="gp-tk-subtitle">Warm MBB: ${escapeHtml(fmtGalapySci(s.l_dust_bc_lsun, 2))} | Cold MBB: ${escapeHtml(fmtGalapySci(s.l_dust_ism_lsun, 2))} | PAH: ${escapeHtml(fmtGalapySci(s.l_pah_lsun, 2))}</span>
+            <span class="gp-tk-subtitle">Warm MBB: ${escapeHtml(fmtGalapySci(s.l_dust_bc_lsun, 2))}\u2003Cold MBB: ${escapeHtml(fmtGalapySci(s.l_dust_ism_lsun, 2))}\u2003PAH: ${escapeHtml(fmtGalapySci(s.l_pah_lsun, 2))}</span>
           </div>
           <div class="gp-tk-eb-card">
             <span class="gp-tk-kpi-label">Energy Balance Conservation</span>
             <span class="gp-tk-kpi-value">L_IR / L_abs = ${escapeHtml(fmtGalapyFinite(s.energy_balance_ratio, 6))}</span>
-            <span class="gp-tk-subtitle">T_BC,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_bc_eff_k, 1))} K | T_ISM,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_ism_eff_k, 1))} K | MW Age = ${escapeHtml(fmtGalapyFinite(s.mass_weighted_age_gyr, 2))} Gyr</span>
+            <span class="gp-tk-subtitle">T_BC,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_bc_eff_k, 1))} K\u2003T_ISM,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_ism_eff_k, 1))} K\u2003MW Age = ${escapeHtml(fmtGalapyFinite(s.mass_weighted_age_gyr, 2))} Gyr</span>
           </div>
         </div>
         <div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sfh" data-cursor="crosshair" aria-label="Galapy star formation history plot"></canvas></div>

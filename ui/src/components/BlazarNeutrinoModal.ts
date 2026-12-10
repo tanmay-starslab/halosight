@@ -1031,7 +1031,7 @@ export class BlazarNeutrinoModal {
       const json = (await res.json()) as BlazarNeutrinoResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `Ready | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `Ready\u2003${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderCatalogTab();
       this.renderActiveTabVisuals();
@@ -1081,28 +1081,28 @@ export class BlazarNeutrinoModal {
     if (badgeSed) {
       badgeSed.textContent = d.is_gamma_opaque_corona
         ? 'Gamma-Opaque Corona'
-        : `${d.blazar_sequence_class} | CD = ${d.compton_dominance.toFixed(2)}`;
+        : `${d.blazar_sequence_class}\u2003CD = ${d.compton_dominance.toFixed(2)}`;
     }
     const badgeDop = this.el.querySelector('[data-badge="doppler-badge"]');
     if (badgeDop) {
-      badgeDop.textContent = `\u03b4D = ${d.doppler_delta_d.toFixed(2)} | \u0393 = ${d.gamma_bulk.toFixed(1)}`;
+      badgeDop.textContent = `\u03b4D = ${d.doppler_delta_d.toFixed(2)}\u2003\u0393 = ${d.gamma_bulk.toFixed(1)}`;
     }
     const badgeNu = this.el.querySelector('[data-badge="nu-badge"]');
     if (badgeNu) {
-      badgeNu.textContent = `Epk = ${fmtEnergyTev(d.e_nu_peak_tev)} | \u03bep = ${fmtSci(d.baryonic_loading_xi_p, 1)}`;
+      badgeNu.textContent = `Epk = ${fmtEnergyTev(d.e_nu_peak_tev)}\u2003\u03bep = ${fmtSci(d.baryonic_loading_xi_p, 1)}`;
     }
     const badgeAeff = this.el.querySelector('[data-badge="aeff-badge"]');
     if (badgeAeff) {
       const decClean = Math.abs(d.declination_deg) < 0.05 ? 0.0 : d.declination_deg;
-      badgeAeff.textContent = `${d.expected_numu_events_per_yr.toFixed(2)} ev/yr | \u03b4 = ${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`;
+      badgeAeff.textContent = `${d.expected_numu_events_per_yr.toFixed(2)} ev/yr\u2003\u03b4 = ${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`;
     }
     const badgeSeq = this.el.querySelector('[data-badge="seq-badge"]');
     if (badgeSeq) {
-      badgeSeq.textContent = `${d.blazar_sequence_class} | log \u03bdsync = ${d.log10_nu_sync_pk_hz.toFixed(2)}`;
+      badgeSeq.textContent = `${d.blazar_sequence_class}\u2003log \u03bdsync = ${d.log10_nu_sync_pk_hz.toFixed(2)}`;
     }
     const badgeEbl = this.el.querySelector('[data-badge="ebl-badge"]');
     if (badgeEbl) {
-      badgeEbl.textContent = `\u03c4EBL(1 TeV) = ${d.tau_ebl_1tev.toFixed(2)} | z = ${d.redshift < 0.05 ? d.redshift.toFixed(4) : d.redshift.toFixed(3)}`;
+      badgeEbl.textContent = `\u03c4EBL(1 TeV) = ${d.tau_ebl_1tev.toFixed(2)}\u2003z = ${d.redshift < 0.05 ? d.redshift.toFixed(4) : d.redshift.toFixed(3)}`;
     }
 
     const rateClass =
@@ -1113,12 +1113,12 @@ export class BlazarNeutrinoModal {
       <div class="blz-kpi blz-kpi-accent">
         <div class="blz-kpi-label">Doppler Factor &#948;<sub>D</sub></div>
         <div class="blz-kpi-val mono">${d.doppler_delta_d.toFixed(2)}</div>
-        <div class="blz-kpi-sub">&#915; = ${d.gamma_bulk.toFixed(1)} | &#952;<sub>v</sub> = ${d.theta_v_deg.toFixed(1)}&#176;</div>
+        <div class="blz-kpi-sub">&#915; = ${d.gamma_bulk.toFixed(1)}\u2003&#952;<sub>v</sub> = ${d.theta_v_deg.toFixed(1)}&#176;</div>
       </div>
       <div class="blz-kpi ${rateClass}">
         <div class="blz-kpi-label">IceCube Rate N<sub>&#957;&#956;</sub> / yr</div>
         <div class="blz-kpi-val mono">${d.expected_numu_events_per_yr < 10 ? d.expected_numu_events_per_yr.toFixed(3) : d.expected_numu_events_per_yr.toFixed(1)} yr<sup>-1</sup></div>
-        <div class="blz-kpi-sub">10 yr: ${d.expected_numu_events_10yr.toFixed(1)} | Peak ${fmtEnergyTev(d.e_nu_peak_tev)}</div>
+        <div class="blz-kpi-sub">10 yr: ${d.expected_numu_events_10yr.toFixed(1)}\u2003Peak ${fmtEnergyTev(d.e_nu_peak_tev)}</div>
       </div>
       <div class="blz-kpi">
         <div class="blz-kpi-label">Synchrotron Peak &#957;<sub>sync</sub></div>
@@ -1542,7 +1542,7 @@ export class BlazarNeutrinoModal {
     ctx.fillStyle = th.text;
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('Viewing Angle \u03b8v (deg)  [Cyan: \u03b4D | Gold dashed: \u03b2app]', padL + pw / 2, splitY - 6);
+    ctx.fillText('Viewing Angle \u03b8v (deg)  [Cyan: \u03b4D, Gold dashed: \u03b2app]', padL + pw / 2, splitY - 6);
 
     // --- BOTTOM SUBPLOT: Jet Power Budget vs Eddington Luminosity ---
     const bTop = splitY + 18;

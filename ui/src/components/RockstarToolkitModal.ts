@@ -1873,16 +1873,16 @@ export class RockstarToolkitModal {
     setKpi('r200_500', `${escapeHtml(formatFinite(h.r_200c_kpc, 1))} / ${escapeHtml(formatFinite(h.r_500c_kpc, 1))} kpc`);
     setKpi(
       'm200_500',
-      `log₁₀ M<sub>200c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_200c_msun, 1)), 2))} | M<sub>500c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_500c_msun, 1)), 2))}`,
+      `log₁₀ M<sub>200c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_200c_msun, 1)), 2))}, M<sub>500c</sub> ${escapeHtml(formatFinite(Math.log10(Math.max(h.m_500c_msun, 1)), 2))}`,
     );
-    setKpi('vmax_spin', `${escapeHtml(formatFinite(h.v_max_kms, 1))} km s⁻¹ | ${escapeHtml(formatFinite(h.spin_bullock, 3))}`);
-    setKpi('cvir_peebles', `c<sub>vir</sub> ${escapeHtml(formatFinite(h.c_vir, 1))} | λ<sub>P</sub> ${escapeHtml(formatFinite(h.spin_peebles, 3))}`);
+    setKpi('vmax_spin', `${escapeHtml(formatFinite(h.v_max_kms, 1))} km s⁻¹, ${escapeHtml(formatFinite(h.spin_bullock, 3))}`);
+    setKpi('cvir_peebles', `c<sub>vir</sub> ${escapeHtml(formatFinite(h.c_vir, 1))}, λ<sub>P</sub> ${escapeHtml(formatFinite(h.spin_peebles, 3))}`);
     setKpi('halos_vs_3d', `${r.total_halos_found} vs ${r.fof_3d_group_count}`);
     setKpi('fsub', `${r.subhalo_count} subhalos (f<sub>sub</sub> ${escapeHtml(formatFinite(r.subhalo_mass_fraction * 100, 1))}%)`);
     setKpi('z50', `z = ${escapeHtml(formatFinite(r.trees_summary.z_half_mass, 2))}`);
     setKpi(
       'mergers',
-      `${r.trees_summary.major_merger_count} major | ${r.trees_summary.phantom_steps_repaired} repaired`,
+      `${r.trees_summary.major_merger_count} major, ${r.trees_summary.phantom_steps_repaired} repaired`,
     );
 
     // Populate halo catalog table (including uploaded catalog rows when present)

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell } from '../../test/modalShell';
+import { RadexToolkitModal } from '../RadexToolkitModal';
 import {
   RADEX_PRESETS,
   buildRadexPopoutUrl,
@@ -58,12 +60,6 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
 
   it('obeys WCAG 2.2 AA, AbortController, and UI invariant rules', () => {
     const code = readSrc('components/RadexToolkitModal.ts');
-    assert.ok(!code.includes('\u00b7'), 'must not contain middle dot U+00B7');
-    assert.ok(!code.includes('\u2022'), 'must not contain bullet U+2022');
-    assert.ok(code.includes("setAttribute('role', 'dialog')"));
-    assert.ok(code.includes("setAttribute('aria-modal', 'true')"));
-    assert.ok(code.includes('role="tablist"'));
-    assert.ok(code.includes('aria-live="polite"'));
     assert.ok(code.includes('/api/toolkits/radex/run'));
     assert.ok(code.includes('/api/toolkits/radex/status'));
     assert.ok(code.includes('new AbortController()'));
@@ -195,5 +191,8 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
     assert.ok(modalSrc.includes('max="2000"'), 'T_kin slider must match backend max 2000 K');
     assert.ok(cssSrc.includes('@media (max-width: 1024px)'), 'responsive breakpoint must live in stylesheet');
     assert.ok(!cssSrc.includes('!important'), 'stylesheet must not use !important overrides');
+  });
+  it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
+    await assertModalShell({ name: 'RadexToolkitModal', create: () => new RadexToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
   });
 });

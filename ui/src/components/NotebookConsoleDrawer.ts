@@ -343,7 +343,7 @@ export class NotebookConsoleDrawer {
         <div class="nb-meta-row">
           <span class="nb-security-badge mono" data-slot="security-badge">
             ${iconSvg('shield-check', 12)}
-            <span>Loopback Local Python | Env Secrets Redacted</span>
+            <span>Loopback Local Python, Env Secrets Redacted</span>
           </span>
           <div class="nb-env-pills mono" data-slot="env-pills">
             <span class="nb-env-pill">Probing Python...</span>
@@ -413,7 +413,7 @@ export class NotebookConsoleDrawer {
       <div class="nb-output-section">
         <div class="nb-output-head">
           <span class="nb-section-label">Execution Output</span>
-          <span class="nb-output-status mono" data-slot="output-status" role="status" aria-live="polite">Ready | Shift+Enter to run | 15s cap | 256 KB max</span>
+          <span class="nb-output-status mono" data-slot="output-status" role="status" aria-live="polite">Ready, Shift+Enter to run, 15s cap, 256 KB max</span>
         </div>
         <div class="nb-output-body" data-slot="output-body">
           <div class="nb-empty-state">
@@ -476,7 +476,7 @@ export class NotebookConsoleDrawer {
     this.el.querySelector('[data-action="clear-output"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.activeResult = null;
-      this.outputStatusEl.textContent = 'Cleared | Shift+Enter to run | 15s cap | 256 KB max';
+      this.outputStatusEl.textContent = 'Cleared, Shift+Enter to run, 15s cap, 256 KB max';
       this.outputStatusEl.className = 'nb-output-status mono';
       this.outputBodyEl.innerHTML = `
         <div class="nb-empty-state">
@@ -513,7 +513,7 @@ export class NotebookConsoleDrawer {
         `suite = ${JSON.stringify(ctx.suite)}`,
         `b_kpc = ${Number.isFinite(ctx.b_kpc) ? ctx.b_kpc.toFixed(2) : '50.00'}`,
         `z_target = ${Number.isFinite(ctx.redshift) ? ctx.redshift.toFixed(4) : '0.0000'}`,
-        `print(f"Active Target: {object_id} ({scale} | {suite}) at b = {b_kpc} kpc, z = {z_target}")`,
+        `print(f"Active Target: {object_id} ({scale}, {suite}) at b = {b_kpc} kpc, z = {z_target}")`,
         '',
       ].join('\n');
       const existing = this.editorEl.value;
@@ -544,7 +544,7 @@ export class NotebookConsoleDrawer {
   private syncContextBadge(): void {
     const ctx = this.options.getContext();
     const bLabel = Number.isFinite(ctx.b_kpc) ? `${ctx.b_kpc.toFixed(1)} kpc` : '0 kpc';
-    this.ctxBadgeEl.textContent = `${ctx.scale} | ${ctx.object_name} | b = ${bLabel}`;
+    this.ctxBadgeEl.textContent = `${ctx.scale}, ${ctx.object_name}, b = ${bLabel}`;
   }
 
   private async refreshStatusAndSnippets(preferredSnippetId?: string): Promise<void> {
@@ -617,7 +617,7 @@ export class NotebookConsoleDrawer {
       this.sdkPillEl.textContent = `cgs_client v${st.sdk_version.trim()}`;
     }
 
-    const badgeText = st.security_badge || 'Loopback Local Python | Env Secrets Redacted';
+    const badgeText = st.security_badge || 'Loopback Local Python, Env Secrets Redacted';
     this.securityBadgeEl.innerHTML = `${iconSvg('shield-check', 12)} <span>${escapeHtml(badgeText)}</span>`;
     this.securityBadgeEl.classList.toggle('is-blocked', !st.execution_enabled);
 
@@ -691,7 +691,7 @@ export class NotebookConsoleDrawer {
     this.execAbortController = null;
     this.running = false;
     this.syncExecutionButtons(false);
-    this.outputStatusEl.textContent = 'Cancelled | Shift+Enter to run | 15s cap | 256 KB max';
+    this.outputStatusEl.textContent = 'Cancelled, Shift+Enter to run, 15s cap, 256 KB max';
     this.outputStatusEl.className = 'nb-output-status mono';
     uisfx.play('click');
   }
@@ -708,7 +708,7 @@ export class NotebookConsoleDrawer {
     const runIdx = this.cellCounter;
     this.promptLabelEl.textContent = `In [${runIdx}]:`;
     this.syncExecutionButtons(true);
-    this.outputStatusEl.textContent = `Running In [${runIdx}] | Loopback Local Python...`;
+    this.outputStatusEl.textContent = `Running In [${runIdx}], Loopback Local Python...`;
     this.outputStatusEl.className = 'nb-output-status mono is-running';
     this.syncContextBadge();
     uisfx.play('click');
@@ -869,9 +869,9 @@ export class NotebookConsoleDrawer {
       : res.exit_code !== null
         ? `Exit ${res.exit_code}`
         : 'Error';
-    const imgStr = res.images.length > 0 ? ` | ${res.images.length} PNG` : '';
-    const truncStr = res.truncated ? ' | Truncated 256 KB' : '';
-    this.outputStatusEl.textContent = `Out [${index}] | ${exitStr} | ${msStr}${imgStr}${truncStr}`;
+    const imgStr = res.images.length > 0 ? `, ${res.images.length} PNG` : '';
+    const truncStr = res.truncated ? ', Truncated 256 KB' : '';
+    this.outputStatusEl.textContent = `Out [${index}], ${exitStr}, ${msStr}${imgStr}${truncStr}`;
     this.outputStatusEl.className = `nb-output-status mono ${res.ok ? 'is-ok' : 'is-err'}`;
 
     const parts: string[] = [];
@@ -900,7 +900,7 @@ export class NotebookConsoleDrawer {
           (img, idx) => `
           <figure class="nb-plot-card">
             <div class="nb-plot-bar">
-              <span class="mono">Figure ${idx + 1} | ${escapeHtml(img.filename)} (${(img.bytes / 1024).toFixed(1)} KB)</span>
+              <span class="mono">Figure ${idx + 1}, ${escapeHtml(img.filename)} (${(img.bytes / 1024).toFixed(1)} KB)</span>
               <a
                 class="nb-btn nb-btn-subtle"
                 href="data:${escapeHtml(img.mime)};base64,${img.data_base64}"

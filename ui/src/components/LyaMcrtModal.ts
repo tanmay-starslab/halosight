@@ -678,7 +678,7 @@ export class LyaMcrtModal {
               <span class="lya-badge">RASCAS / COLT / TLAC</span>
               <span class="lya-badge" data-slot="runtime-badge">Ready</span>
             </div>
-            <div class="lya-subtitle">${formatMathHtml('Exact Voigt H(a, x) + Core-Skipping | Verhamme+15 & Izotov+18 LyC | VLT/MUSE & Keck/KCWI Halos')}</div>
+            <div class="lya-subtitle">${formatMathHtml('Exact Voigt H(a, x) + Core-Skipping, Verhamme+15 & Izotov+18 LyC, VLT/MUSE & Keck/KCWI Halos')}</div>
           </div>
           <div class="lya-header-right">
             <div class="lya-tabs" role="tablist" aria-label="Ly-alpha MCRT views">
@@ -719,7 +719,7 @@ export class LyaMcrtModal {
                 <span class="lya-slider-val" data-val="v_exp_kms">+150</span>
               </div>
               <input id="lya-v-exp" type="range" class="lya-range" data-param="v_exp_kms" min="-300" max="400" step="10" value="150" aria-label="Bulk shell velocity v_exp in km/s" />
-              <span class="lya-slider-hint">&minus;300 Inflow | 0 Static | +400 Outflow</span>
+              <span class="lya-slider-hint">&minus;300 Inflow, 0 Static, +400 Outflow</span>
             </div>
 
             <div class="lya-slider-group" data-tip-title="Gas Kinetic Temperature" data-tip="Sets thermal Doppler speed v_th and Voigt damping wing parameter a_V.">
@@ -968,8 +968,8 @@ export class LyaMcrtModal {
       const data = (await resp.json()) as LyaMcrtResult;
       if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
       this.result = data;
-      this.runtimeBadgeEl.textContent = `${data.n_photons.toLocaleString()} ph | ${data.elapsed_ms.toFixed(1)} ms`;
-      this.statusEl.textContent = `${data.source_label} | tau_0 = ${data.tau0_line_center.toExponential(2)} | x_crit = ${data.x_crit.toFixed(2)}`;
+      this.runtimeBadgeEl.textContent = `${data.n_photons.toLocaleString()} ph, ${data.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${data.source_label}, tau_0 = ${data.tau0_line_center.toExponential(2)}, x_crit = ${data.x_crit.toFixed(2)}`;
       this.renderKpis();
       this.renderActiveTab();
     } catch (err) {
@@ -1027,7 +1027,7 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('Emergent Double-Peaked Lyα Line Profile F(v)')}</span>
-            <span class="lya-canvas-meta">v_blue = ${r.v_blue_kms.toFixed(0)} km/s | v_red = ${r.v_red_kms >= 0 ? '+' : ''}${r.v_red_kms.toFixed(0)} km/s | FWHM = ${r.fwhm_kms.toFixed(0)} km/s</span>
+            <span class="lya-canvas-meta">v_blue = ${r.v_blue_kms.toFixed(0)} km/s, v_red = ${r.v_red_kms >= 0 ? '+' : ''}${r.v_red_kms.toFixed(0)} km/s, FWHM = ${r.fwhm_kms.toFixed(0)} km/s</span>
           </div>
           <canvas role="img" class="lya-canvas" data-canvas="profile" aria-label="Lya Mcrt profile plot"></canvas>
         </div>
@@ -1057,7 +1057,7 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('Extended Fluorescent Lyα Surface Brightness Halo SB_Lyα(r) vs. VLT/MUSE & Keck/KCWI')}</span>
-            <span class="lya-canvas-meta">Fitted r_h = ${r.halo_scale_length_kpc.toFixed(2)} kpc | MUSE Leclercq+17 median = 5.4 kpc | KCWI = 11.2 kpc</span>
+            <span class="lya-canvas-meta">Fitted r_h = ${r.halo_scale_length_kpc.toFixed(2)} kpc, MUSE Leclercq+17 median = 5.4 kpc, KCWI = 11.2 kpc</span>
           </div>
           <canvas role="img" class="lya-canvas" data-canvas="halo" aria-label="Lya Mcrt halo plot"></canvas>
         </div>
@@ -1074,7 +1074,7 @@ export class LyaMcrtModal {
       <div class="lya-canvas-card" style="min-height:auto;flex:0 0 auto;">
         <div class="lya-canvas-head">
           <span>Dust Destruction &amp; Photon Survival Budget</span>
-          <span class="lya-canvas-meta">Escaped: ${escPct.toFixed(1)}% (${r.n_escaped.toLocaleString()}) | Dust-Absorbed: ${dustPct.toFixed(1)}% (${r.n_absorbed_dust.toLocaleString()}) | Albedo A = ${r.dust_albedo.toFixed(2)}</span>
+          <span class="lya-canvas-meta">Escaped: ${escPct.toFixed(1)}% (${r.n_escaped.toLocaleString()}), Dust-Absorbed: ${dustPct.toFixed(1)}% (${r.n_absorbed_dust.toLocaleString()}), Albedo A = ${r.dust_albedo.toFixed(2)}</span>
         </div>
         <div class="lya-budget-bar" role="img" aria-label="Photon escape vs dust absorption budget">
           <div class="lya-budget-esc" style="width:${escPct.toFixed(2)}%"></div>
@@ -1092,7 +1092,7 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card" style="min-height:290px;">
           <div class="lya-canvas-head">
             <span>Frequency-Redistribution Photon Random Walks</span>
-            <span class="lya-canvas-meta">x_crit = ${r.x_crit.toFixed(2)} | a_V = ${r.voigt_a.toExponential(2)}</span>
+            <span class="lya-canvas-meta">x_crit = ${r.x_crit.toFixed(2)}, a_V = ${r.voigt_a.toExponential(2)}</span>
           </div>
           <canvas role="img" class="lya-diag-canvas" data-canvas="traj" aria-label="Lya Mcrt traj plot"></canvas>
         </div>

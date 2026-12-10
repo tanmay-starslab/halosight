@@ -343,7 +343,7 @@ export function buildPaperPackageSummarySvg(
   const muted = isLight ? '#475569' : '#94a3b8';
   const title = escapeSvgText(ctx.galaxyLabel);
   const sub = escapeSvgText(
-    `${ctx.suite} | ${ctx.scale} | z = ${formatRedshift(ctx.redshift)} | b = ${formatKpc(ctx.bKpc)} kpc | R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
+    `${ctx.suite}\u2003${ctx.scale}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc\u2003R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
   );
   const view = escapeSvgText(formatActiveTabTitle(ctx.activeTab));
   return [
@@ -1365,7 +1365,7 @@ export class ExportModal {
             </div>
 
             <div class="export-meta-line mono" data-slot="figure-meta">
-              2800 × 1640 px  |  300 DPI  |  Dark Observatory
+              2800 × 1640 px, 300 DPI, Dark Observatory
             </div>
           </section>
 
@@ -2274,7 +2274,7 @@ export class ExportModal {
 
   private updateHeaderSubtitle(ctx: ExportContext): void {
     const bStr = formatKpc(ctx.bKpc);
-    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}  |  b = ${bStr} kpc`;
+    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}\u2003b = ${bStr} kpc`;
   }
 
   private updateFigureMetaLine(): void {
@@ -2282,7 +2282,7 @@ export class ExportModal {
     const outH = FIGURE_BASE_H * this.resolution;
     const dpi = this.resolution === 3 ? 450 : 300;
     const themeLabel = this.figureTheme === 'light' ? 'Light Journal Paper' : 'Dark Observatory';
-    this.figureMetaEl.textContent = `${outW} × ${outH} px  |  ${dpi} DPI  |  ${themeLabel}`;
+    this.figureMetaEl.textContent = `${outW} × ${outH} px\u2003${dpi} DPI\u2003${themeLabel}`;
   }
 
   private setFigureStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
@@ -2557,7 +2557,7 @@ export class ExportModal {
 
     const filterTag =
       this.ensembleMaxBKpc !== null ? `b <= ${formatKpc(this.ensembleMaxBKpc)} kpc` : 'All impact radii';
-    this.ensembleBadgeEl.textContent = `${data.filteredRows.length} / ${data.totalRows} sightlines  |  ${filterTag}`;
+    this.ensembleBadgeEl.textContent = `${data.filteredRows.length} / ${data.totalRows} sightlines\u2003${filterTag}`;
 
     const fmtBinEdge = (v: number) => (Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1));
     const fmtFcCell = (fc: number, lo: number, hi: number) => {
@@ -2996,12 +2996,12 @@ export class ExportModal {
     g.font = `600 18px ${SANS_FONT}`;
     g.textBaseline = 'alphabetic';
     g.textAlign = 'left';
-    const headline = `HaloSight  |  ${ctx.scale}  |  ${ctx.galaxyLabel}`;
+    const headline = `HaloSight\u2003${ctx.scale}\u2003${ctx.galaxyLabel}`;
     g.fillText(headline, padX, 29);
 
     g.fillStyle = pal.inkMuted;
     g.font = `500 11.5px ${MONO_FONT}`;
-    const subline = `${ctx.suite}   |   z = ${zStr}   |   b = ${bStr} kpc (${bFrac} R200c)   |   R200c = ${rVirStr} kpc`;
+    const subline = `${ctx.suite}\u2003z = ${zStr}\u2003b = ${bStr} kpc (${bFrac} R200c)\u2003R200c = ${rVirStr} kpc`;
     g.fillText(subline, padX, 50);
 
     // Header right publication tag
@@ -3148,7 +3148,7 @@ export class ExportModal {
     g.lineTo(W - padX, footerTop);
     g.stroke();
 
-    const bannerText = `HaloSight  |  ${ctx.scale}  |  ${ctx.galaxyLabel}  |  b = ${bStr} kpc  |  CLOUDY c17.03`;
+    const bannerText = `HaloSight\u2003${ctx.scale}\u2003${ctx.galaxyLabel}\u2003b = ${bStr} kpc\u2003CLOUDY c17.03`;
     g.fillStyle = pal.ink;
     g.font = `500 11.5px ${MONO_FONT}`;
     g.textAlign = 'left';
@@ -3158,7 +3158,7 @@ export class ExportModal {
     const outW = FIGURE_BASE_W * this.resolution;
     const outH = FIGURE_BASE_H * this.resolution;
     const today = new Date().toISOString().slice(0, 10);
-    const metaRight = `${this.resolution}× (${outW}×${outH})  |  ${isLight ? 'Journal Light' : 'Observatory Dark'}  |  ${today}`;
+    const metaRight = `${this.resolution}× (${outW}×${outH})\u2003${isLight ? 'Journal Light' : 'Observatory Dark'}\u2003${today}`;
     g.fillStyle = pal.inkMuted;
     g.font = `500 10.5px ${MONO_FONT}`;
     g.textAlign = 'right';

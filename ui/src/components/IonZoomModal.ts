@@ -4807,7 +4807,7 @@ export class IonZoomModal {
     const aodVal = kin.logNAod > 0 ? kin.logNAod.toFixed(2) : '—';
     const dv90Fmt = kin.dv90Kms > 0 ? kin.dv90Kms.toFixed(1) : '0.0';
 
-    const row = `${spec.label} | Window [${v1Str}, ${v2Str}] km/s | W_r = ${ewFmt} mÅ | log N_AOD ${aodOp} ${aodVal} | Δv₉₀ = ${dv90Fmt} km/s`;
+    const row = `${spec.label}, Window [${v1Str}, ${v2Str}] km/s, W_r = ${ewFmt} mÅ, log N_AOD ${aodOp} ${aodVal}, Δv₉₀ = ${dv90Fmt} km/s`;
     uisfx.play('click');
     await copyTextToClipboard(row);
 
@@ -5112,7 +5112,7 @@ export class IonZoomModal {
           : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`
       : '';
     const provTag = cap
-      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)} | CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)}, CLOUDY table: ${escapeHtml(cap.cloudy_table)}, Stars: ${escapeHtml(cap.stars_source)}, eEOS: ${cap.eeos_applied ? 'on' : 'off'}, LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0

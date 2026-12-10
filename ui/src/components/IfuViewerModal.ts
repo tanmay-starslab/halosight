@@ -1430,11 +1430,11 @@ export class IfuViewerModal {
       this.chMaxSlider.value = String(this.chMax);
       this.chCurSlider.value = String(this.channel);
 
-      this.subtitleEl.textContent = `${this.meta.name} | ${this.meta.telescope} | ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec} | Δv = ${fmtNum(this.meta.spectral_axis.dv_kms, 1)} km/s`;
+      this.subtitleEl.textContent = `${this.meta.name}, ${this.meta.telescope}, ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec}, Δv = ${fmtNum(this.meta.spectral_axis.dv_kms, 1)} km/s`;
       this.m0UnitEl.textContent = `${this.meta.flux_unit} km/s`;
       this.syncSliderReadouts();
       this.setStatus(
-        `Loaded ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec} cube | ${this.moments.valid_spaxels} valid spaxels | ${this.moments.elapsed_ms.toFixed(1)} ms`,
+        `Loaded ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec} cube, ${this.moments.valid_spaxels} valid spaxels, ${this.moments.elapsed_ms.toFixed(1)} ms`,
       );
       this.redrawAll();
       this.inspector.onMapDataUpdated();
@@ -1475,7 +1475,7 @@ export class IfuViewerModal {
       if (seq !== this.momentsSeq || controller.signal.aborted) return;
       this.moments = moments;
       this.setStatus(
-        `Slab [${this.moments.ch_min}..${this.moments.ch_max}] | ch ${this.moments.channel} (${fmtNum(this.moments.channel_v_kms, 1)} km/s) | ${this.moments.valid_spaxels} valid spaxels | ${this.moments.elapsed_ms.toFixed(1)} ms`,
+        `Slab [${this.moments.ch_min}..${this.moments.ch_max}], ch ${this.moments.channel} (${fmtNum(this.moments.channel_v_kms, 1)} km/s), ${this.moments.valid_spaxels} valid spaxels, ${this.moments.elapsed_ms.toFixed(1)} ms`,
       );
       this.redrawMaps();
       this.updateHoverReadout();
@@ -1568,7 +1568,7 @@ export class IfuViewerModal {
     const ap = 2 * this.boxRadius + 1;
     const prefix = this.hoverXY ? 'Hover' : 'Locked';
     this.sliceMetaEl.innerHTML = [
-      `<div><strong>${prefix} (${target.x}, ${target.y})</strong> | ${ap}×${ap} box</div>`,
+      `<div><strong>${prefix} (${target.x}, ${target.y})</strong>, ${ap}×${ap} box</div>`,
       `<div>M0: ${m0 !== null && Number.isFinite(m0) ? fmtNum(m0, 2) : 'masked'}</div>`,
       `<div>M1: ${m1 !== null && Number.isFinite(m1) ? `${fmtNum(m1, 1)} km/s` : 'masked'}</div>`,
       `<div>M2: ${m2 !== null && Number.isFinite(m2) ? `${fmtNum(m2, 1)} km/s` : 'masked'}</div>`,
@@ -2096,7 +2096,7 @@ export class IfuViewerModal {
 
     ctx.fillStyle = isLight ? '#111318' : '#f1f5f9';
     ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillText(`HaloSight | 3D FITS IFU: ${this.meta.name}`, 20, 28);
+    ctx.fillText(`HaloSight, 3D FITS IFU: ${this.meta.name}`, 20, 28);
 
     const drawContain = (src: HTMLCanvasElement, x: number, y: number, tw: number, th: number) => {
       if (src.width <= 0 || src.height <= 0) return;
