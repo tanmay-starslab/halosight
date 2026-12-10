@@ -771,17 +771,7 @@ pub fn evaluate_all_emissivities_at_z_with_model(
             let temp_k = 10.0_f64.powf(log_t_eff);
             let z_sun = 10.0_f64.powf(log_z_eff);
 
-            let f_hi = ion_fraction_cloudy_with_model(
-                IonId::HI,
-                n_h,
-                temp_k,
-                z_sun,
-                redshift_eff,
-                IonizationModel::Cloudy23Fg20,
-            )
-            .clamp(0.0, 1.0);
-            let f_hii = crate::ionization::hii_fraction_c23(n_h, temp_k, z_sun, redshift_eff);
-            let n_e = n_h * (1.16 * f_hii + 1.0e-4 * f_hi);
+            let n_e = n_h * crate::ionization::ne_over_nh_c23(n_h, temp_k, z_sun, redshift_eff);
             let coord_cie = EmissivityGridCoord::new(log_nh_eff, log_z_eff, log_t_eff);
 
             // Helper: map positive finite emissivity to log10 clamped at EPS_NEGLIGIBLE.
@@ -2010,13 +2000,30 @@ mod oii_emissivity_golden {
         }
     }
 
-    /// Dense, cool gas keeps a known residual: CLOUDY n_e includes electrons from C, Mg, Si, S, Fe
-    /// (n_e/n_H = 2.6e-4 at log n_H = 3, log T = 3.8) while the code uses an n_H-scaled floor
-    /// (1e-4). CLOUDY -27.03, five-level with the full CLOUDY n_e -27.26, code about -27.6 (#2783).
+    /// Dense, cool gas (n_H >= 100, T ~ 6300 K): CLOUDY's n_e includes the electrons from He, C, Mg,
+    /// Si, S, Fe (n_e/n_H = 2.6e-4 at log n_H = 3, log T = 3.8), which the old
+    /// `1.16 f(H II) + 1e-4 f(H I)` closure undershot by 0.4-0.5 dex; the code now uses the
+    /// packed CLOUDY n_e (extra LUT row 4). CLOUDY -27.93, -27.03 at log n_H = 2, 3 (log T = 3.8),
+    /// -25.76, -24.14 at log T = 4.0. The five-level atom with the CLOUDY n_e gives -27.26 at
+    /// log n_H = 3, 0.23 dex below CLOUDY, so a residual of up to 0.3 dex is the atomic model,
+    /// not n_e (see the #2783 comment).
     #[test]
-    fn oii_3727_dense_cool_gas_residual_is_bounded() {
-        let r = evaluate_all_emissivities_at_z_with_model(3.0, 3.8, 0.2, 1.0, 0.0, crate::ionization::IonizationModel::Cloudy23Fg20);
-        let got = r.lines.iter().find(|l| l.id == "OII_3727").unwrap().log_emissivity;
-        assert!((got - (-27.03)).abs() < 0.7, "dense cool [O II] {got:.2}");
+    fn oii_3727_dense_cool_gas_matches_cloudy_n_e() {
+        for (lnh, lt, cloudy) in [(2.0, 3.8, -27.93), (3.0, 3.8, -27.03), (2.0, 4.0, -25.76), (3.0, 4.0, -24.14)] {
+            let r = evaluate_all_emissivities_at_z_with_model(lnh, lt, 0.2, 1.0, 0.0, crate::ionization::IonizationModel::Cloudy23Fg20);
+            let got = r.lines.iter().find(|l| l.id == "OII_3727").unwrap().log_emissivity;
+            assert!((got - cloudy).abs() < 0.3, "dense [O II] at {:?}: {got:.2} vs CLOUDY {cloudy:.2}", (lnh, lt));
+        }
+    }
+
+    /// Packed n_e vs CLOUDY's electron sum from the saved ion fractions (GASS10 abundances),
+    /// [Z] = 0.2, z = 0, T = 10^3.8: n_e/n_H = 2.62e-2, 3.64e-3, 5.60e-4, 2.64e-4 at log n_H =
+    /// -1, 0, 2, 3 (u8 step 0.047 dex).
+    #[test]
+    fn packed_n_e_matches_cloudy_electron_sum() {
+        for (lnh, want) in [(-1.0, 2.619e-2), (0.0, 3.638e-3), (2.0, 5.604e-4), (3.0, 2.643e-4)] {
+            let got = crate::ionization::ne_over_nh_c23(10f64.powf(lnh), 10f64.powf(3.8), 10f64.powf(0.2), 0.0);
+            assert!((got / want).log10().abs() < 0.05, "n_e/n_H at log n_H {lnh}: {got:.3e} vs {want:.3e}");
+        }
     }
 }

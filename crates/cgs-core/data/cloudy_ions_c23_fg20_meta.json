@@ -49,7 +49,7 @@
   "extra": {
     "file": "cloudy_ions_extra_c23_fg20.bin",
     "shape": [
-      4,
+      5,
       5,
       56,
       6,
@@ -59,9 +59,12 @@
       "OII",
       "OIII",
       "NII",
-      "HII"
+      "HII",
+      "NE"
     ],
-    "raw_sha256": "1befb6aad04e9af25e3172c04472b33cd38b6a01a1efa6443add322195289e03"
+    "ne_norm": 1.5,
+    "ne_abundances": "GASS10 (Grevesse et al. 2010, Ap&SS 328, 179), metals scaled by 10^[Z]",
+    "raw_sha256": "fa715cad164952edcef8e7f82699ed6552cf9417ca83c146fb5ed1bc1eb2f045"
   },
   "provenance": {
     "cloudy_version": "c23.01",
