@@ -108,6 +108,8 @@ cgs raycast \
   --json
 ```
 
+`--hi-model eeos` is an opt-in for TNG-like snapshots with per-cell `n_e`: in eEOS star-forming cells, atomic H I is the Springel & Hernquist (2003) cold fraction times `1 - f_H2` (Blitz & Rosolowsky 2006), computed at load time (`hi_source` is `eeos_sh03_br06`). Other cells follow `snapshot`; the default is unchanged. Constants and what is unverified are listed in the `sh03` module of `crates/cgs-core/src/snapshot.rs` (#1517).
+
 ### SPICE Absorber Extraction & Literal SALSA Compatibility (`--salsa-compat`)
 Extract absorption components along the sightline; `--salsa-compat` enables literal SALSA-compatible SPICE interval extraction (and automatically enables absorber extraction):
 

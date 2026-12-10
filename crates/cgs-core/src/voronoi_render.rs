@@ -629,7 +629,7 @@ impl LocalVoronoiIndex {
             if is_cancelled(cancel_token, seq) {
                 return None;
             }
-            let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
+            let tree = Some(ImmutableKdTree::new_from_slice(&local_positions).expect("kd-tree build"));
             if is_cancelled(cancel_token, seq) {
                 return None;
             }
@@ -896,7 +896,7 @@ impl LocalVoronoiIndex {
         if is_cancelled(cancel_token, seq) {
             return None;
         }
-        let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
+        let tree = Some(ImmutableKdTree::new_from_slice(&local_positions).expect("kd-tree build"));
         if is_cancelled(cancel_token, seq) {
             return None;
         }
@@ -1165,7 +1165,7 @@ impl LocalVoronoiIndex {
                 cell_ids.push(best_i as u32);
             }
 
-            let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
+            let tree = Some(ImmutableKdTree::new_from_slice(&local_positions).expect("kd-tree build"));
             let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let num_cells = local_positions.len();
             return Self {
@@ -1312,7 +1312,7 @@ impl LocalVoronoiIndex {
         let aabb_min_local = [data_min[0] - pad, data_min[1] - pad, data_min[2] - pad];
         let aabb_max_local = [data_max[0] + pad, data_max[1] + pad, data_max[2] + pad];
 
-        let tree = Some(ImmutableKdTree::new_from_slice(&local_positions));
+        let tree = Some(ImmutableKdTree::new_from_slice(&local_positions).expect("kd-tree build"));
         let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let num_cells = local_positions.len();
         Self {
@@ -1384,7 +1384,7 @@ impl LocalVoronoiIndex {
     #[inline]
     fn nearest_local(&self, p_local: [f32; 3]) -> usize {
         let tree = self.tree.as_ref().expect("LocalVoronoiIndex is non-empty");
-        tree.nearest_one::<SquaredEuclidean>(&p_local).item as usize
+        tree.query(&p_local).nearest_one::<SquaredEuclidean<f32>>().execute().item as usize
     }
 
     /// Query the nearest original snapshot cell index and distance [kpc] for a world `f64` point.
@@ -1396,7 +1396,7 @@ impl LocalVoronoiIndex {
             (point_world_kpc[1] - self.origin_kpc[1]) as f32,
             (point_world_kpc[2] - self.origin_kpc[2]) as f32,
         ];
-        let nn = tree.nearest_one::<SquaredEuclidean>(&p_local);
+        let nn = tree.query(&p_local).nearest_one::<SquaredEuclidean<f32>>().execute();
         let local_idx = nn.item as usize;
         Some((self.cell_id(local_idx), nn.distance.sqrt()))
     }

@@ -1372,7 +1372,7 @@ export class ClusterWorkbenchPanel {
       ? `<div class="cluster-wb-handoff-banner" role="status" data-cluster-handoff-banner="${escapeHtml(focused.dagId)}:${escapeHtml(focused.nodeId)}">
           <div>
             <strong>Focused DAG Node: ${escapeHtml(focused.nodeLabel)}</strong>
-            <span class="cluster-wb-muted"> (${escapeHtml(focused.dagName)}${focused.slurmJobId ? ` | Job ${escapeHtml(focused.slurmJobId)}` : ''})</span>
+            <span class="cluster-wb-muted"> (${escapeHtml(focused.dagName)}${focused.slurmJobId ? `, Job ${escapeHtml(focused.slurmJobId)}` : ''})</span>
           </div>
           <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-handoff-dismiss data-cursor="pointer" data-tooltip="Dismiss focused DAG node highlight">Dismiss</button>
         </div>`

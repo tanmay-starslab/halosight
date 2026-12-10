@@ -256,7 +256,7 @@ REAL_UPSTREAM_TOOLKIT_SLUGS: tuple[str, ...] = (
     "voigtfit",
 )
 
-VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy")
+VALID_HI_MODELS: tuple[str, ...] = ("snapshot", "cloudy", "eeos")
 VALID_ENGINE_MODES: tuple[str, ...] = ("auto", "preview", "upstream")
 
 

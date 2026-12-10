@@ -2207,14 +2207,16 @@ pub async fn cluster_status_handler(State(state): State<AppState>) -> Response {
     let backend_for_probe = state.slurm_cluster.backend.clone();
     let probe_res = tokio::task::spawn_blocking(move || {
         let binaries = backend_for_probe.probe_binaries();
-        let mut sys = System::new();
-        sys.refresh_memory();
+        let mut sys = System::new().ok();
+        if let Some(s) = sys.as_mut() {
+            s.refresh_memory();
+        }
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let ram_total_mb = sys.total_memory() / (1024 * 1024);
-        let ram_available_mb = sys.available_memory() / (1024 * 1024);
-        let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
+        let ram_total_mb = sys.as_ref().map_or(0, |s| s.total_memory()) / (1024 * 1024);
+        let ram_available_mb = sys.as_ref().map_or(0, |s| s.available_memory()) / (1024 * 1024);
+        let hostname = System::host_name().unwrap_or_else(|_| "localhost".to_string());
         (binaries, cpu_cores, ram_total_mb, ram_available_mb, hostname)
     })
     .await;

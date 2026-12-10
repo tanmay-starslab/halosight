@@ -1109,13 +1109,15 @@ fn detect_local_gpus_once() -> Vec<GpuInfo> {
 }
 
 pub fn collect_local_hardware() -> LocalHardwareSummary {
-    let mut sys = System::new();
-    sys.refresh_memory();
+    let mut sys = System::new().ok();
+    if let Some(s) = sys.as_mut() {
+        s.refresh_memory();
+    }
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    let ram_gb = (sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
-    let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
+    let ram_gb = (sys.as_ref().map_or(0, |s| s.total_memory()) as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+    let hostname = System::host_name().unwrap_or_else(|_| "localhost".to_string());
     let os = format!(
         "{} {}",
         std::env::consts::OS,

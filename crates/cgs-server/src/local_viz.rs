@@ -57,9 +57,10 @@ pub fn default_local_viz_n() -> usize {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let mut sys = System::new();
-        sys.refresh_memory();
-        let total_ram_bytes = sys.total_memory();
+        let total_ram_bytes = System::new().map_or(0, |mut sys| {
+            sys.refresh_memory();
+            sys.total_memory()
+        });
         if cores >= 8 && total_ram_bytes >= 16 * 1024 * 1024 * 1024 {
             HIGH_RES_LOCAL_VIZ_N
         } else {

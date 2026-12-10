@@ -1013,12 +1013,12 @@ fn rockstar_6d_subgroups(
         .collect();
 
     // Build 6D KD-tree and query nearest distinct 6D neighbor in O(M log M) (Rayon parallel)
-    let tree: ImmutableKdTree<f64, 6> = ImmutableKdTree::new_from_slice(&pts6d);
+    let tree: ImmutableKdTree<f64, 6> = ImmutableKdTree::new_from_slice(&pts6d).expect("kd-tree build");
     let nz2 = NonZero::new(2).unwrap();
     let mut nn_d2: Vec<f64> = (0..m)
         .into_par_iter()
         .map(|a| {
-            let nbrs = tree.nearest_n::<SquaredEuclidean>(&pts6d[a], nz2);
+            let nbrs = tree.query(&pts6d[a]).nearest_n::<SquaredEuclidean<f64>>(nz2).execute();
             nbrs.iter()
                 .find(|n| n.item as usize != a)
                 .map(|n| n.distance)

@@ -561,6 +561,8 @@ impl BlackHoleParticles {
 pub const HI_SOURCE_SNAPSHOT: &str = "snapshot_x_HI";
 /// `hi_source` value: H I from the selected CLOUDY ionization table.
 pub const HI_SOURCE_CLOUDY: &str = "cloudy_table";
+/// `hi_source` value: atomic H I of eEOS cells from the SH03 cold fraction times `1 - f_H2` (BR06).
+pub const HI_SOURCE_EEOS_SH03: &str = "eeos_sh03_br06";
 /// `abundance_source` value: metals from the snapshot's per-cell element mass fractions.
 pub const ABUNDANCE_SOURCE_TRACKED: &str = "tracked_element_fractions";
 /// `abundance_source` value: metals from solar ratios scaled by the cell's `Z / Z_sun`.
@@ -576,6 +578,10 @@ pub enum HiModel {
     Snapshot,
     /// Force the selected CLOUDY ionization table for H I even when the snapshot carries `x_HI`.
     Cloudy,
+    /// Opt-in (#1517): as [`HiModel::Snapshot`], but eEOS star-forming cells take atomic
+    /// `x_HI = f_cold (1 - f_H2)` (Springel & Hernquist 2003 cold fraction, Blitz & Rosolowsky 2006
+    /// H2 split) computed at load time. Cells without that data keep the [`HiModel::Snapshot`] rule.
+    Eeos,
 }
 
 impl HiModel {
@@ -584,15 +590,17 @@ impl HiModel {
         match raw.trim().to_ascii_lowercase().as_str() {
             "snapshot" | "snapshot_x_hi" | "native" => Some(Self::Snapshot),
             "cloudy" | "cloudy_table" | "table" => Some(Self::Cloudy),
+            "eeos" | "eeos_sh03" | "sh03" => Some(Self::Eeos),
             _ => None,
         }
     }
 
-    /// Canonical CLI/API identifier (`"snapshot"` or `"cloudy"`).
+    /// Canonical CLI/API identifier (`"snapshot"`, `"cloudy"` or `"eeos"`).
     pub const fn canonical_name(self) -> &'static str {
         match self {
             Self::Snapshot => "snapshot",
             Self::Cloudy => "cloudy",
+            Self::Eeos => "eeos",
         }
     }
 }
@@ -711,6 +719,52 @@ impl ElementAbundances {
     }
 }
 
+/// Springel & Hernquist (2003, MNRAS 339, 289) two-phase eEOS constants as used for TNG.
+/// Verified in the papers: `A0 = 1000` and `T_SN = 10^8 K` (`T_SN / A0 = 10^5 K`), `T_c = 1000 K`
+/// (SH03 Sec. 2); `u_h = u_SN / (A + 1) + u_c` (SH03 Eq. 11); `u_eff = (1 - x) u_h + x u_c`
+/// (Eq. 19); `A = A0 (rho / rho_th)^(-4/5)` (Eq. 20); `q_EOS = 0.3` interpolation to a `10^4 K`
+/// isothermal EOS and `rho_sfr = 0.13 cm^-3` (Vogelsberger et al. 2013, MNRAS 436, 3031, Sec. 2.2);
+/// TNG leaves the ISM model unchanged (Pillepich et al. 2018, MNRAS 473, 4077).
+/// Not verified: the exact TNG `TempSupernova` (TNG uses a Chabrier IMF, so its value may differ
+/// from the SH03 fiducial) and the exact form of the `q_EOS` interpolation (taken as linear in `u`).
+pub mod sh03 {
+    pub const A0: f64 = 1000.0;
+    pub const T_SN_K: f64 = 1.0e8;
+    pub const T_COLD_K: f64 = 1.0e3;
+    pub const T_ISO_K: f64 = 1.0e4;
+    pub const Q_EOS: f64 = 0.3;
+    pub const NH_TH_CM3: f64 = 0.13;
+    /// Mean molecular weights for `u -> T` bookkeeping: neutral (`x_e = 0`) and fully ionised
+    /// gas at `X_H = 0.76`. `T_c` and `T_4` are read as neutral-gas, `T_SN` as ionised-gas values.
+    pub const MU_NEUTRAL: f64 = 4.0 / (1.0 + 3.0 * crate::ionization::X_H_DEFAULT);
+    pub const MU_IONISED: f64 = 4.0 / (3.0 + 5.0 * crate::ionization::X_H_DEFAULT);
+
+    /// Cold-cloud mass fraction `x` of a cell with density `nh_cm3` and effective energy
+    /// `t_eff_k / mu` (the cell's own snapshot temperature and mean molecular weight):
+    /// `x = (u_h - u_SH) / (u_h - u_c)`, `u_SH = (u_eff - (1 - q) u_4) / q`, clamped to `[0, 1]`.
+    /// All energies are in `K / mu`-units (`u = 3 k T / (2 mu m_p)` up to a common constant).
+    pub fn cold_fraction(nh_cm3: f64, t_eff_k: f64, mu: f64) -> f64 {
+        if !(nh_cm3 > 0.0 && t_eff_k.is_finite() && t_eff_k > 0.0 && mu > 0.0) {
+            return f64::NAN;
+        }
+        let a = A0 * (nh_cm3 / NH_TH_CM3).powf(-0.8);
+        let u_c = T_COLD_K / MU_NEUTRAL;
+        let u_4 = T_ISO_K / MU_NEUTRAL;
+        let u_h = T_SN_K / MU_IONISED / (a + 1.0) + u_c;
+        let u_sh = (t_eff_k / mu - (1.0 - Q_EOS) * u_4) / Q_EOS;
+        ((u_h - u_sh) / (u_h - u_c)).clamp(0.0, 1.0)
+    }
+}
+
+/// Per-cell eEOS H I data computed once at load time (#1517). `NaN` marks cells outside the eEOS
+/// (or without the inputs): `f_cold` is the cold-phase mass fraction (total neutral H, `H I + 2 H2`
+/// in mass terms), `f_h2` the molecular share of it (BR06 at the cell's effective pressure).
+#[derive(Debug, Clone, Default)]
+pub struct EeosHi {
+    pub f_cold: Vec<f32>,
+    pub f_h2: Vec<f32>,
+}
+
 /// Structure-of-Arrays (SoA) gas cell container optimized for cache locality and rayon parallelism.
 #[derive(Debug, Clone)]
 pub struct GasSnapshot {
@@ -743,6 +797,9 @@ pub struct GasSnapshot {
     pub black_holes: Option<BlackHoleParticles>,
     /// Optional CGS1 v4 per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]`.
     pub element_abundances: Option<ElementAbundances>,
+    /// Opt-in eEOS H I data (SH03 cold fraction, BR06 H2 split), `None` unless the load-time cold
+    /// phase pass had a per-cell `n_e` and applied the SH03 model. Used only by [`HiModel::Eeos`].
+    pub eeos_hi: Option<std::sync::Arc<EeosHi>>,
 }
 
 impl GasSnapshot {
@@ -1085,6 +1142,34 @@ impl GasSnapshot {
         }
     }
 
+    /// Cold-phase mass fraction (total neutral H, `H I + 2 H2`) of eEOS cell `i`, if computed.
+    #[inline]
+    pub fn eeos_total_neutral_fraction(&self, i: usize) -> Option<f64> {
+        let f = *self.eeos_hi.as_ref()?.f_cold.get(i)? as f64;
+        f.is_finite().then_some(f)
+    }
+
+    /// Atomic H I fraction `f_cold (1 - f_H2)` of eEOS cell `i`, if computed (#1517).
+    #[inline]
+    pub fn eeos_atomic_hi_fraction(&self, i: usize) -> Option<f64> {
+        let f_cold = self.eeos_total_neutral_fraction(i)?;
+        let f_h2 = *self.eeos_hi.as_ref()?.f_h2.get(i)? as f64;
+        f_h2.is_finite().then_some(f_cold * (1.0 - f_h2))
+    }
+
+    /// Apply the H I rule of `hi_model` to the CLOUDY densities of cell `i`.
+    #[inline]
+    pub fn apply_hi_model(&self, i: usize, dens: &mut [f64; crate::ionization::NUM_IONS], hi_model: HiModel) {
+        match hi_model {
+            HiModel::Cloudy => {}
+            HiModel::Snapshot => self.apply_snapshot_hi(i, dens),
+            HiModel::Eeos => match self.eeos_atomic_hi_fraction(i) {
+                Some(x) => dens[crate::ionization::IonId::HI.index()] = (self.nh_cm3[i] as f64).max(1e-12) * x,
+                None => self.apply_snapshot_hi(i, dens),
+            },
+        }
+    }
+
     /// Per-cell `X_H` from the element block, NaN when not stored.
     #[inline]
     fn h_mass_fraction(&self, i: usize) -> f64 {
@@ -1154,9 +1239,7 @@ impl GasSnapshot {
             Some(lut) => lut.all_16_ion_densities(nh, temp, z_met),
             None => crate::ionization::all_16_ion_densities(nh, temp, z_met, redshift),
         };
-        if hi_model == HiModel::Snapshot {
-            self.apply_snapshot_hi(i, &mut dens);
-        }
+        self.apply_hi_model(i, &mut dens, hi_model);
         self.apply_tracked_abundances(i, &mut dens);
         dens
     }
@@ -1200,6 +1283,10 @@ impl GasSnapshot {
         match hi_model {
             HiModel::Cloudy => HI_SOURCE_CLOUDY,
             HiModel::Snapshot => self.hi_source(),
+            HiModel::Eeos if self.eeos_hi.as_ref().is_some_and(|e| e.f_cold.iter().any(|f| f.is_finite())) => {
+                HI_SOURCE_EEOS_SH03
+            }
+            HiModel::Eeos => self.hi_source(),
         }
     }
 
@@ -1309,14 +1396,37 @@ impl GasSnapshot {
             return 0;
         };
         let mut count = 0usize;
+        // SH03 cold fraction and BR06 H2 split need the pre-reconstruction (eEOS) temperature, and
+        // a per-cell n_e for the mean molecular weight; other eEOS models are not implemented.
+        let want_hi = model == SfGasModel::SpringelHernquist03
+            && self.meta.format != SimFormat::Synthetic
+            && self.ne_cm3.len() == self.len();
+        // A repeat call sees the already-clamped `T_cold`, so it keeps what the first call stored.
+        let mut hi = want_hi.then(|| match self.eeos_hi.as_deref() {
+            Some(prev) if prev.f_cold.len() == self.len() => prev.clone(),
+            _ => EeosHi { f_cold: vec![f32::NAN; self.len()], f_h2: vec![f32::NAN; self.len()] },
+        });
         for i in 0..self.len() {
             if self.is_eeos_star_forming_with_model(i, model) {
+                if let Some(hi) = hi.as_mut().filter(|_| self.temp_k[i] > t_cold) {
+                    let (nh, t_eff) = (self.nh_cm3[i] as f64, self.temp_k[i] as f64);
+                    let x_h = self.cell_x_h(i);
+                    let x_e = self.ne_cm3[i] as f64 / nh;
+                    let mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * x_e);
+                    let f_cold = sh03::cold_fraction(nh, t_eff, mu);
+                    if f_cold.is_finite() && x_e.is_finite() {
+                        let p = crate::hih2::cell_midplane_pressure_k_cm3(nh, t_eff, 0.0);
+                        hi.f_cold[i] = f_cold as f32;
+                        hi.f_h2[i] = crate::hih2::f_h2_br06(p) as f32;
+                    }
+                }
                 if self.temp_k[i] > t_cold {
                     self.temp_k[i] = t_cold;
                 }
                 count += 1;
             }
         }
+        self.eeos_hi = hi.map(std::sync::Arc::new);
         self.meta.eeos_reconstructed_cells = count;
         self.meta.eeos_cold_fraction = if self.is_empty() {
             0.0
@@ -2145,6 +2255,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun,
+            eeos_hi: None,
             stars,
             black_holes,
             element_abundances,
@@ -2650,6 +2761,7 @@ impl GasSnapshot {
             ne_cm3: Vec::new(),
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes: None,
             element_abundances: None,
@@ -2963,6 +3075,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun,
+            eeos_hi: None,
             stars,
             black_holes,
             element_abundances: None,
@@ -3099,6 +3212,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes,
             element_abundances: None,
@@ -3223,6 +3337,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun,
+            eeos_hi: None,
             stars,
             black_holes: None,
             element_abundances: None,
@@ -3348,6 +3463,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes,
             element_abundances: None,
