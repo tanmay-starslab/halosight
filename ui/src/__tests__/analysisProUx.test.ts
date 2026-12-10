@@ -10,6 +10,8 @@ import {
   resolveAnalysisHistoryShortcut,
   type AnalysisHistorySnapshot,
 } from '../lib/analysisHistory';
+import { AnalysisView } from '../components/AnalysisView';
+import { withDom } from '../test/domHarness';
 
 const UI_ROOT = path.resolve(process.cwd(), 'src');
 
@@ -221,52 +223,105 @@ describe('Wave 166A Analysis Workspace Pro-Studio UX', () => {
     });
   });
 
-  describe('AnalysisView Pro-Studio UX wiring', () => {
-    it('wires publication phase-diagram colormaps, vmin/vmax, undo/redo, contextual cursors, and non-blocking loading', () => {
-      const src = readUiFile('components/AnalysisView.ts');
+  describe('AnalysisView Pro-Studio UX (mounted)', () => {
+    it('renders colormap, range and history controls with cursors, tooltips and a11y names, and undo/redo drive the selected colormap', async () => {
+      await withDom(async ({ document }) => {
+        const av = new AnalysisView({ onSelectSightline: () => {} });
+        document.body.appendChild(av.el);
+        try {
+          const q = <T extends Element>(sel: string) => av.el.querySelector<T>(sel);
 
-      // 1. Client-side phase-diagram colormap + vmin/vmax controls
-      assert.match(src, /from '\.\.\/lib\/colormaps2d'/);
-      assert.match(src, /data-slot="phase-cmap-select"/);
-      assert.match(src, /data-slot="phase-cmap-swatch"/);
-      assert.match(src, /data-phase-cmap-invert/);
-      assert.match(src, /data-slot="phase-vmin"/);
-      assert.match(src, /data-slot="phase-vmax"/);
-      assert.match(src, /data-phase-range-auto/);
-      assert.match(src, /getColormap2DLut\(this\.phaseColormap,\s*this\.phaseColormapInverted,\s*256\)/);
+          const cmap = q<HTMLSelectElement>('[data-slot="phase-cmap-select"]');
+          assert.ok(cmap);
+          assert.ok(q('[data-slot="phase-cmap-swatch"]'));
+          assert.ok(q('[data-phase-cmap-invert]'));
+          assert.ok(q('[data-slot="phase-vmin"]'));
+          assert.ok(q('[data-slot="phase-vmax"]'));
+          assert.ok(q('[data-phase-range-auto]'));
+          assert.ok(cmap.options.length > 1);
 
-      // 2. Bounded Undo/Redo controls & scoped keyboard shortcuts + destroy cleanup
-      assert.match(src, /from '\.\.\/lib\/analysisHistory'/);
-      assert.match(src, /data-analysis-undo/);
-      assert.match(src, /data-analysis-redo/);
-      assert.match(src, /window\.addEventListener\('keydown',\s*this\.onHistoryKeyDownBound\)/);
-      assert.match(src, /window\.removeEventListener\('keydown',\s*this\.onHistoryKeyDownBound\)/);
-      assert.match(src, /this\.phaseStyleScheduler\?\.cancel\(\)/);
+          // Contextual cursors, one tooltip system (data-tip, no native title)
+          assert.equal(cmap.getAttribute('data-cursor'), 'pointer');
+          assert.ok(cmap.getAttribute('data-tip'));
+          assert.equal(cmap.hasAttribute('title'), false);
+          const undo = q<HTMLButtonElement>('[data-analysis-undo]')!;
+          const redo = q<HTMLButtonElement>('[data-analysis-redo]')!;
+          for (const b of [undo, redo]) {
+            assert.ok(b.getAttribute('aria-label'));
+            assert.ok(b.getAttribute('data-tip'));
+            assert.equal(b.hasAttribute('title'), false);
+          }
+          assert.ok(av.el.querySelector('[data-cursor="crosshair"]'));
+          assert.ok(av.el.querySelector('[data-cursor="pointer"]'));
 
-      // 3. Contextual cursors & non-blocking stale-while-revalidate loading UX
-      assert.match(src, /data-cursor="crosshair"/);
-      assert.match(src, /data-cursor="pointer"/);
-      assert.match(src, /data-slot="analysis-loading-hairline"/);
-      assert.match(src, /data-slot="analysis-computing-pill"/);
-      assert.match(src, /cgs-stale-surface/);
-      assert.match(src, /inFlightTracker\.begin/);
-      assert.match(src, /this\.clearAllLoadingJobs\(\)/);
-      assert.doesNotMatch(
-        src,
-        /this\.gridEl\.style\.opacity\s*=\s*'0\.55'/,
-        'AnalysisView must use non-blocking hairline/shimmer loading instead of dimming the grid to 0.55',
-      );
+          // Non-blocking loading affordances exist and start hidden; grid is never dimmed to 0.55
+          assert.equal(q<HTMLElement>('[data-slot="analysis-loading-hairline"]')!.hidden, true);
+          assert.equal(q<HTMLElement>('[data-slot="analysis-computing-pill"]')!.hidden, true);
+          assert.notEqual(q<HTMLElement>('.analysis-grid')?.style.opacity, '0.55');
 
-      // 4. Codex review invariants: model propagation on undo/redo, external setter sync, and small-range precision
-      assert.match(src, /if \(modelChanged\)\s*\{\s*this\.syncMapPanel\(\);\s*this\.callbacks\.onCloudyModelChange\?\.\(this\.selectedCloudyModel\);\s*\}/);
-      assert.match(src, /private syncHistoryAfterExternalChange\(\): void/);
-      assert.match(src, /const decimals = Math\.max\(2,\s*Math\.min\(6,\s*Math\.ceil\(-Math\.log10\(span\)\) \+ 1\)\)/);
+          // Bounded undo/redo through the real controls
+          assert.equal(undo.disabled, true);
+          assert.equal(redo.disabled, true);
+          const initial = cmap.value;
+          const next = Array.from(cmap.options).find((o) => o.value !== initial)!.value;
+          cmap.value = next;
+          cmap.dispatchEvent(new Event('change', { bubbles: true }));
+          assert.equal(undo.disabled, false);
+          undo.click();
+          assert.equal(cmap.value, initial);
+          assert.equal(undo.disabled, true);
+          assert.equal(redo.disabled, false);
+          redo.click();
+          assert.equal(cmap.value, next);
+        } finally {
+          av.destroy();
+        }
+      });
+    });
 
-      // 5. CSS keeps stale loading canvas interactive and respects reduced-motion
+    it('registers one window keydown listener for history shortcuts and removes it on destroy', async () => {
+      await withDom(async ({ window }) => {
+        const added: unknown[] = [];
+        const removed: unknown[] = [];
+        const w = window as unknown as {
+          addEventListener: (t: string, l: unknown, o?: unknown) => void;
+          removeEventListener: (t: string, l: unknown, o?: unknown) => void;
+        };
+        const add = w.addEventListener.bind(window);
+        const rem = w.removeEventListener.bind(window);
+        w.addEventListener = (t, l, o) => {
+          if (t === 'keydown') added.push(l);
+          add(t, l, o);
+        };
+        w.removeEventListener = (t, l, o) => {
+          if (t === 'keydown') removed.push(l);
+          rem(t, l, o);
+        };
+        const av = new AnalysisView({ onSelectSightline: () => {} });
+        assert.ok(added.length >= 1);
+        av.destroy();
+        for (const l of added) assert.ok(removed.includes(l), 'every keydown listener added must be removed on destroy');
+      });
+    });
+
+    it('keeps the stale loading canvas interactive and styles the toolbar groups (stylesheet)', () => {
+      // happy-dom does not apply CSS files, so these remain stylesheet assertions.
       const css = readUiFile('styles/analysis-view.css');
       assert.match(css, /\.analysis-panel\.is-stale-loading\s*>\s*\.analysis-canvas\s*\{[\s\S]*?pointer-events:\s*auto;/);
       assert.match(css, /\.analysis-phase-style-group\s*\{/);
       assert.match(css, /\.analysis-history-group\s*\{/);
+    });
+
+    it('residual source checks for internals with no DOM surface', () => {
+      const src = readUiFile('components/AnalysisView.ts');
+      assert.match(src, /getColormap2DLut\(this\.phaseColormap,\s*this\.phaseColormapInverted,\s*256\)/);
+      assert.match(src, /this\.phaseStyleScheduler\?\.cancel\(\)/);
+      assert.match(src, /cgs-stale-surface/);
+      assert.match(src, /inFlightTracker\.begin/);
+      assert.match(src, /this\.clearAllLoadingJobs\(\)/);
+      assert.match(src, /if \(modelChanged\)\s*\{\s*this\.syncMapPanel\(\);\s*this\.callbacks\.onCloudyModelChange\?\.\(this\.selectedCloudyModel\);\s*\}/);
+      assert.match(src, /private syncHistoryAfterExternalChange\(\): void/);
+      assert.match(src, /const decimals = Math\.max\(2,\s*Math\.min\(6,\s*Math\.ceil\(-Math\.log10\(span\)\) \+ 1\)\)/);
     });
   });
 });
