@@ -284,6 +284,17 @@ def _display_path(path: Path) -> str:
     return str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
 
 
+MAX_UNREACHABLE_FRACTION = 0.25
+_TRANSIENT_HTTP = (429, 500, 502, 503, 504)
+
+
+def _is_unreachable(exc: Exception) -> bool:
+    """Network/TLS/timeout failure (not a registry answer): HTTP 404 etc. stay real failures."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in _TRANSIENT_HTTP
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--write-manifest", action="store_true", help=f"write {_display_path(MANIFEST_PATH)}")
@@ -291,14 +302,21 @@ def main() -> int:
 
     manifest: dict[str, dict] = {}
     failures = 0
+    unreachable_total = 0
     for path in BIB_PATHS:
         bad = 0
-        for entry in parse_bib(path.read_text(encoding="utf-8")):
+        unreachable = 0
+        entries = parse_bib(path.read_text(encoding="utf-8"))
+        for entry in entries:
             doi = entry["doi"]
             if not doi:
                 try:
                     problems = verify_non_doi_entry(entry)
-                except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                    if _is_unreachable(exc):
+                        print(f"[WARN] {path.name}:{entry['key']} unreachable: {exc}")
+                        unreachable += 1
+                        continue
                     print(f"[FAIL] {path.name}:{entry['key']} verification failed: {exc}")
                     bad += 1
                     continue
@@ -309,7 +327,11 @@ def main() -> int:
             if doi not in manifest:
                 try:
                     manifest[doi] = fetch_record(doi)
-                except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                    if _is_unreachable(exc):
+                        print(f"[WARN] {path.name}:{entry['key']} doi {doi} unreachable: {exc}")
+                        unreachable += 1
+                        continue
                     print(f"[FAIL] {path.name}:{entry['key']} doi {doi} does not resolve: {exc}")
                     bad += 1
                     continue
@@ -317,9 +339,16 @@ def main() -> int:
             if problems:
                 bad += 1
                 print(f"[FAIL] {path.name}:{entry['key']} doi {doi}: " + "; ".join(problems))
-        print(f"{_display_path(path)}: {bad} mismatch(es)")
+        print(f"{_display_path(path)}: {bad} mismatch(es), {unreachable} unreachable of {len(entries)}")
         failures += bad
+        unreachable_total += unreachable
+        if entries and unreachable / len(entries) > MAX_UNREACHABLE_FRACTION:
+            print(f"[FAIL] {path.name}: more than {MAX_UNREACHABLE_FRACTION:.0%} of entries unreachable (outage?)")
+            failures += 1
 
+    if args.write_manifest and unreachable_total:
+        print("[FAIL] not writing manifest: some DOIs were unreachable")
+        return 1
     if args.write_manifest:
         MANIFEST_PATH.write_text(
             json.dumps(dict(sorted(manifest.items())), indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
