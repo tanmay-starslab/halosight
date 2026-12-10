@@ -51,6 +51,7 @@ const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
 export function ionSourceTag(map: { field: string; model?: string; hi_source?: string }): string {
   if (!ION_RE.test(map.field)) return '';
   if (map.field === 'HI' && map.hi_source === 'snapshot_x_HI') return 'snapshot x(H I)';
+  if (map.field === 'HI' && map.hi_source === 'eeos_sh03_br06') return 'SH03 eEOS x(H I)';
   if (map.model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
   return map.model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';
 }

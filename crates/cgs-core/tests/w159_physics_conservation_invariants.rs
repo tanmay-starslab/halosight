@@ -1031,6 +1031,7 @@ fn build_eeos_probe_snapshot(format: SimFormat, with_sfr: bool) -> GasSnapshot {
             Vec::new()
         },
         dust_msun: Vec::new(),
+        eeos_hi: None,
         x_hi: Vec::new(),
         element_abundances: None,
         stars: None,

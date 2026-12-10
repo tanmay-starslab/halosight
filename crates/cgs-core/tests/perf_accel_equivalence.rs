@@ -155,6 +155,7 @@ fn make_synthetic_halo(n: usize, with_stars: bool) -> GasSnapshot {
         ne_cm3: Vec::new(),
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
+        eeos_hi: None,
         stars,
         black_holes: None,
         element_abundances: None,

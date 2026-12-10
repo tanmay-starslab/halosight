@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         "--hi-model",
         default="cloudy",
         choices=list(VALID_HI_MODELS),
-        help="H I neutral-fraction model ('snapshot' or 'cloudy')",
+        help="H I neutral-fraction model ('snapshot', 'cloudy' or 'eeos')",
     )
     parser.add_argument("--instrument", default="COS-G130M", help="Spectrograph LSF preset")
     parser.add_argument("--snr", type=float, default=30.0, help="Target signal-to-noise ratio")
