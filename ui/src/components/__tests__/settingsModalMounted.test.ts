@@ -123,4 +123,24 @@ describe('SettingsModal mounted', () => {
       }
     });
   });
+
+  it('switching AI provider aborts an in-flight connection probe and ignores its late response', async () => {
+    await withModal(async (el) => {
+      const signals: AbortSignal[] = [];
+      let release!: (r: Response) => void;
+      globalThis.fetch = ((_u: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.signal) signals.push(init.signal);
+        return new Promise<Response>((res) => (release = res));
+      }) as typeof fetch;
+      el.querySelector<HTMLElement>('[data-action="test-ai-connection"]')!.click();
+      await new Promise((r) => setTimeout(r, 5));
+      assert.equal(signals.length, 1, 'probe must send an abortable request');
+      assert.equal(signals[0].aborted, false);
+      el.querySelector<HTMLElement>('[data-ai-provider-card="openai"]')!.click();
+      assert.equal(signals[0].aborted, true, 'provider switch must abort the in-flight probe');
+      release(new Response(JSON.stringify({ ok: true, message: 'Connected' }), { status: 200 }));
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(el.querySelector('[data-slot="ai-test-result"]')?.textContent ?? '', '', 'late response must not repaint the result');
+    });
+  });
 });
