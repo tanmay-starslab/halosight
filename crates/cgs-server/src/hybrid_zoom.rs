@@ -368,7 +368,9 @@ pub async fn brick_handler(Path(dataset): Path<String>, Json(body): Json<BrickBo
         let fetch_ms = tf.elapsed().as_secs_f64() * 1e3;
         let cancel = Arc::new(AtomicBool::new(false));
         let _guard = CancelOnDrop(cancel.clone());
-        let deadline = Some(t0 + budget);
+        // the budget bounds the build only: a cold HF range read (seconds) must not 504 the build,
+        // whose records are by then cached
+        let deadline = Some(Instant::now() + budget);
         let p2 = pack.clone();
         let req2 = req.clone();
         let job = tokio::task::spawn_blocking(move || {
