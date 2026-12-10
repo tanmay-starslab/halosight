@@ -194,14 +194,15 @@ impl SyntheticIfuInstrument {
             }
             Self::XrismResolve => {
                 // 1.7 - 12.0 keV (gate valve closed; HEASARC XRISM POG, Resolve) => 1.0332 - 7.2932 A;
-            // POG: 3.05' array, 30" pixels, mirror HPD 1.3' (= the 78" below, an HPD not a FWHM),
-            // 4.5-4.8 eV expected, "better than 5 eV" over 1.7-12 keV, so 5 eV is conservative; 5 eV FWHM at Fe XXV 6.7004 keV => R = 1340
+                // POG: 3.05' array, 30" pixels, mirror HPD 1.3' (= the 78" below, an HPD not a FWHM),
+                // 4.5-4.8 eV expected, "better than 5 eV" over 1.7-12 keV, so 5 eV is conservative;
+                // 5 eV FWHM at Fe XXV 6.7004 keV => R = 1340
                 let r = 1340.0;
                 InstrumentMetadata {
                     id: self.as_str().to_string(),
                     display_name: "XRISM/Resolve Microcalorimeter".to_string(),
                     observatory: "XRISM (JAXA/NASA/ESA)".to_string(),
-                    band: "X-ray (0.3-12.0 keV)".to_string(),
+                    band: "X-ray (1.7-12.0 keV)".to_string(),
                     wavelength_min_a: 1.033,
                     wavelength_max_a: 7.2932,
                     resolving_power: r,
