@@ -316,6 +316,7 @@ describe('Wave 166A Analysis Workspace Pro-Studio UX', () => {
       const src = readUiFile('components/AnalysisView.ts');
       assert.match(src, /getColormap2DLut\(this\.phaseColormap,\s*this\.phaseColormapInverted,\s*256\)/);
       assert.match(src, /this\.phaseStyleScheduler\?\.cancel\(\)/);
+      assert.match(src, /cgs-stale-surface/);
       assert.match(src, /inFlightTracker\.begin/);
       assert.match(src, /this\.clearAllLoadingJobs\(\)/);
       assert.match(src, /if \(modelChanged\)\s*\{\s*this\.syncMapPanel\(\);\s*this\.callbacks\.onCloudyModelChange\?\.\(this\.selectedCloudyModel\);\s*\}/);
