@@ -524,7 +524,7 @@ export class MockSpsModal {
               <div class="sps-physics-title">Forward-Modeling Physics</div>
               <div class="sps-physics-line">${formatMathHtml('CF00 Dust: $\\tau(\\lambda) = (\\tau_V^{\\rm ISM} + \\tau_V^{\\rm BC})(\\lambda/5500\\,\\text{Å})^{-0.7}$')}</div>
               <div class="sps-physics-line">${formatMathHtml('Balogh+99: $D_n(4000) = \\bar{F}_\\nu(4000\\text{–}4100)/\\bar{F}_\\nu(3850\\text{–}3950)$')}</div>
-              <div class="sps-physics-line">Lupton+04 Asinh RGB | Flux-Conserving PSF</div>
+              <div class="sps-physics-line">Lupton+04 Asinh RGB, Flux-Conserving PSF</div>
             </div>
           </aside>
 
@@ -582,7 +582,7 @@ export class MockSpsModal {
               <div class="sps-canvas-card sps-canvas-tall">
                 <div class="sps-card-head">
                   <span class="sps-card-title">${formatMathHtml('Rest-Frame Optical/NIR Spectrum ($3200\\text{–}9600\\,\\text{Å}$) & Lick Bandpasses')}</span>
-                  <span class="sps-card-meta mono" data-slot="spec-badge">Balogh+99 | Worthey+97</span>
+                  <span class="sps-card-meta mono" data-slot="spec-badge">Balogh+99, Worthey+97</span>
                 </div>
                 <div class="sps-canvas-wrap">
                   <canvas role="img" data-canvas="spectrum" aria-label="Mock Sps spectrum plot"></canvas>
@@ -921,7 +921,7 @@ export class MockSpsModal {
       const result = (await resp.json()) as MockSpsResult;
       if (seq !== this.reqSeq) return;
       this.data = result;
-      this.statusEl.textContent = `${result.telescope.name} | ${result.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${result.telescope.name}, ${result.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderPhotometryTable();
       this.renderLickTable();
@@ -1027,7 +1027,7 @@ export class MockSpsModal {
     const cards = [
       {
         label: formatMathHtml('$D_n(4000)$ / $\\mathrm{H}\\delta_A$'),
-        value: `${safeFixed(d.indices_attenuated?.dn4000, 2)} | ${safeFixed(d.indices_attenuated?.hdelta_a, 1)} Å`,
+        value: `${safeFixed(d.indices_attenuated?.dn4000, 2)}, ${safeFixed(d.indices_attenuated?.hdelta_a, 1)} Å`,
         sub: escapeHtml(d.indices_attenuated?.spectral_class ?? '\u2014'),
       },
       {
@@ -1047,7 +1047,7 @@ export class MockSpsModal {
       },
       {
         label: formatMathHtml('$[\\mathrm{MgFe}]\'$ / $\\mathrm{Mg}\\,b$'),
-        value: `${safeFixed(d.indices_attenuated?.mg_fe_prime, 2)} | ${safeFixed(d.indices_attenuated?.mg_b, 2)} Å`,
+        value: `${safeFixed(d.indices_attenuated?.mg_fe_prime, 2)}, ${safeFixed(d.indices_attenuated?.mg_b, 2)} Å`,
         sub: formatMathHtml(`$\\mathrm{H}\\beta = ${safeFixed(d.indices_attenuated?.hbeta, 2)}$ Å`),
       },
       {
@@ -1075,13 +1075,13 @@ export class MockSpsModal {
     const sfhBadge = this.el.querySelector('[data-slot="sfh-badge"]');
 
     if (intrBadge) {
-      intrBadge.textContent = `${bandNames.join(' / ')} | ${safeFixed(d.photometry?.fov_kpc, 1)} kpc`;
+      intrBadge.textContent = `${bandNames.join(' / ')}, ${safeFixed(d.photometry?.fov_kpc, 1)} kpc`;
     }
     if (obsBadge) {
-      obsBadge.textContent = `PSF ${d.apply_psf ? `${safeFixed(d.photometry?.psf_fwhm_arcsec, 3)}"` : 'Off'} | z = ${safeFixed(d.redshift, 2)}`;
+      obsBadge.textContent = `PSF ${d.apply_psf ? `${safeFixed(d.photometry?.psf_fwhm_arcsec, 3)}"` : 'Off'}, z = ${safeFixed(d.redshift, 2)}`;
     }
     if (photMeta) {
-      photMeta.textContent = `D_L = ${safeFixed(d.luminosity_distance_mpc, 1)} Mpc | ${safeFixed(d.kpc_per_arcsec, 2)} kpc/"`;
+      photMeta.textContent = `D_L = ${safeFixed(d.luminosity_distance_mpc, 1)} Mpc, ${safeFixed(d.kpc_per_arcsec, 2)} kpc/"`;
     }
     if (lickClass) {
       lickClass.textContent = d.indices_attenuated?.spectral_class ?? '\u2014';
@@ -1090,7 +1090,7 @@ export class MockSpsModal {
       gradBadge.textContent = `d[Fe/H]/d(R/Re) = ${fmtSigned(d.grad_feh_per_re, 2)} dex`;
     }
     if (sfhBadge) {
-      sfhBadge.textContent = `t50 = ${safeFixed(d.t50_gyr, 1)} Gyr | t90 = ${safeFixed(d.t90_gyr, 1)} Gyr`;
+      sfhBadge.textContent = `t50 = ${safeFixed(d.t50_gyr, 1)} Gyr, t90 = ${safeFixed(d.t90_gyr, 1)} Gyr`;
     }
   }
 

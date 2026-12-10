@@ -1599,11 +1599,11 @@ export class RbcodesToolkitModal {
     };
 
     setText('#rbc-kpi-ew', `${fmtFinite(m.ew_rest_ma, 1)} \u00b1 ${fmtFinite(m.ew_rest_err_ma, 1)} m\u00c5`);
-    setText('#rbc-kpi-ew-sub', `S/N = ${fmtFinite(m.ew_snr, 1)} | 3\u03c3 = ${fmtFinite(m.ew_rest_3sigma_ma, 1)} m\u00c5`);
+    setText('#rbc-kpi-ew-sub', `S/N = ${fmtFinite(m.ew_snr, 1)}, 3\u03c3 = ${fmtFinite(m.ew_rest_3sigma_ma, 1)} m\u00c5`);
 
     const satPrefix = m.is_saturated ? '>' : '';
     setText('#rbc-kpi-logn', `${satPrefix}${fmtFinite(m.log_n_aodm, 2)} \u00b1 ${fmtFinite(m.log_n_aodm_err, 2)}`);
-    setText('#rbc-kpi-logn-sub', `Peak \u03c4_a = ${fmtFinite(m.max_tau_a, 2)} | 3\u03c3 = ${fmtFinite(m.log_n_3sigma, 2)}`);
+    setText('#rbc-kpi-logn-sub', `Peak \u03c4_a = ${fmtFinite(m.max_tau_a, 2)}, 3\u03c3 = ${fmtFinite(m.log_n_3sigma, 2)}`);
 
     setText('#rbc-kpi-vcent', `${fmtSigned(m.v_centroid_kms, 1)} \u00b1 ${fmtFinite(m.v_centroid_err_kms, 1)}`);
     setText('#rbc-kpi-vcent-sub', `Median v50 = ${fmtSigned(m.v_50_kms, 1)} km s\u207b\u00b9`);
@@ -1612,7 +1612,7 @@ export class RbcodesToolkitModal {
     setText('#rbc-kpi-v90-sub', `[${fmtSigned(m.v_05_kms, 0)}, ${fmtSigned(m.v_95_kms, 0)}] km s\u207b\u00b9`);
 
     setText('#rbc-kpi-cont', `${fmtFinite(c.continuum_rms * 100, 2)}%`);
-    setText('#rbc-kpi-cont-sub', `Reduced \u03c7\u00b2 = ${fmtFinite(c.continuum_chi2_red, 2)} | Clipped: ${c.n_clipped_pixels} px`);
+    setText('#rbc-kpi-cont-sub', `Reduced \u03c7\u00b2 = ${fmtFinite(c.continuum_chi2_red, 2)}, Clipped: ${c.n_clipped_pixels} px`);
 
     const tbody = this.q<HTMLElement>('#rbc-kin-tbody');
     if (tbody) {

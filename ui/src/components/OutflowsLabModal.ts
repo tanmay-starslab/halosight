@@ -1379,7 +1379,7 @@ export class OutflowsLabModal {
               ? '$\\eta_Z$'
               : '$\\eta_p$';
       this.loadingReadoutEl.innerHTML = formatMathHtml(
-        `$r$=${b.r_mid_kpc.toFixed(1)} kpc | ${sym}=${vt.toFixed(2)} (C:${vc.toFixed(2)} W:${vw.toFixed(2)} H:${vh.toFixed(2)})`,
+        `$r$=${b.r_mid_kpc.toFixed(1)} kpc, ${sym}=${vt.toFixed(2)} (C:${vc.toFixed(2)} W:${vw.toFixed(2)} H:${vh.toFixed(2)})`,
       );
     } else {
       const sym =
@@ -1391,7 +1391,7 @@ export class OutflowsLabModal {
               ? `Peak $\\eta_Z$=${loading.peak_eta_z.toFixed(2)}`
               : `Peak $\\eta_p$=${loading.peak_eta_p.toFixed(2)}`;
       this.loadingReadoutEl.innerHTML = formatMathHtml(
-        `${sym} | $\\theta$=${loading.cone_half_angle_deg.toFixed(0)}°`,
+        `${sym}, $\\theta$=${loading.cone_half_angle_deg.toFixed(0)}°`,
       );
     }
 
@@ -1754,7 +1754,7 @@ export class OutflowsLabModal {
     ctx.fillText(cbBot, cbX + cbW + 4, oy + boxH - 5);
 
     this.mapReadoutEl.innerHTML = formatMathHtml(
-      `$f_{\\rm esc}$=${(bernoulli.global_f_escape_mass * 100).toFixed(0)}% | $v_B$=${bernoulli.median_v_bernoulli_out_kms.toFixed(0)} vs $v_{\\rm esc}$=${bernoulli.median_v_esc_kms.toFixed(0)} km/s`,
+      `$f_{\\rm esc}$=${(bernoulli.global_f_escape_mass * 100).toFixed(0)}%, $v_B$=${bernoulli.median_v_bernoulli_out_kms.toFixed(0)} vs $v_{\\rm esc}$=${bernoulli.median_v_esc_kms.toFixed(0)} km/s`,
     );
   }
 
@@ -1985,11 +1985,11 @@ export class OutflowsLabModal {
       ctx.lineTo(px, botY + botH);
       ctx.stroke();
       this.dtbReadoutEl.innerHTML = formatMathHtml(
-        `$v$=${fmtSigned(dtb.velocity_kms[ci])} km/s | $F$=${dtb.flux_total[ci].toFixed(2)} | $C_f$=${(dtb.covering_fraction_doublet[ci] * 100).toFixed(0)}%`,
+        `$v$=${fmtSigned(dtb.velocity_kms[ci])} km/s, $F$=${dtb.flux_total[ci].toFixed(2)}, $C_f$=${(dtb.covering_fraction_doublet[ci] * 100).toFixed(0)}%`,
       );
     } else {
       this.dtbReadoutEl.innerHTML = formatMathHtml(
-        `${dtb.transition_label} | $v_{\\rm cen}$=${fmtSigned(dtb.v_cen_kms)} | $v_{90}$=${fmtSigned(dtb.v_90_kms)} | $v_{\\rm max}$=${fmtSigned(dtb.v_max_kms)} km/s`,
+        `${dtb.transition_label}, $v_{\\rm cen}$=${fmtSigned(dtb.v_cen_kms)}, $v_{90}$=${fmtSigned(dtb.v_90_kms)}, $v_{\\rm max}$=${fmtSigned(dtb.v_max_kms)} km/s`,
       );
     }
 
@@ -2208,7 +2208,7 @@ export class OutflowsLabModal {
       ctx.stroke();
       ctx.setLineDash([]);
       this.budgetReadoutEl.innerHTML = formatMathHtml(
-        `$r$=${b.r_mid_kpc.toFixed(1)} kpc | Out ${b.mdot_out_total.toFixed(1)} / In ${b.mdot_in_total.toFixed(1)} | $f_{\\rm esc}$=${(b.f_escape_mass * 100).toFixed(0)}%`,
+        `$r$=${b.r_mid_kpc.toFixed(1)} kpc, Out ${b.mdot_out_total.toFixed(1)} / In ${b.mdot_in_total.toFixed(1)}, $f_{\\rm esc}$=${(b.f_escape_mass * 100).toFixed(0)}%`,
       );
     } else {
       this.budgetReadoutEl.innerHTML = formatMathHtml(
@@ -2354,7 +2354,7 @@ export class OutflowsLabModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     this.budgetReadoutEl.innerHTML = formatMathHtml(
-      `$\\log M_\\star$=${safeLog10Fixed(loading.m_star_msun, 2)} | $\\eta_M$(10 kpc)=${safeFixed(loading.ref_eta_m, 2)}`,
+      `$\\log M_\\star$=${safeLog10Fixed(loading.m_star_msun, 2)}, $\\eta_M$(10 kpc)=${safeFixed(loading.ref_eta_m, 2)}`,
     );
 
     drawMathText(ctx, 'log_10(M_{★} / M_{⊙})', padL + pw / 2, h - 6, {
@@ -2463,7 +2463,7 @@ export class OutflowsLabModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     this.budgetReadoutEl.innerHTML = formatMathHtml(
-      `$v_{\\rm circ}$=${loading.v_circ_kms.toFixed(0)} km/s | $|v_{90}|$=${activeVout.toFixed(0)} km/s`,
+      `$v_{\\rm circ}$=${loading.v_circ_kms.toFixed(0)} km/s, $|v_{90}|$=${activeVout.toFixed(0)} km/s`,
     );
 
     drawMathText(ctx, 'v_circ [km s^{-1}]', padL + pw / 2, h - 6, {

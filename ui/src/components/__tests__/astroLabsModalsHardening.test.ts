@@ -158,14 +158,14 @@ describe('Astrophysics labs UI modals hardening (XSS, AbortController, races, le
 
       req2.resolve(makeJsonResponse({ preset_name: 'HD 163296 (DSHARP)', elapsed_ms: 4.2 }));
       await p2;
-      assert.equal((modal.statusEl as { textContent: string }).textContent, 'HD 163296 | 4.2 ms');
+      assert.equal((modal.statusEl as { textContent: string }).textContent, 'HD 163296, 4.2 ms');
 
       // Stale call #1 rejects with a generic error after call #2 succeeded
       req1.reject(new Error('stale timeout'));
       await p1;
       assert.equal(
         (modal.statusEl as { textContent: string }).textContent,
-        'HD 163296 | 4.2 ms',
+        'HD 163296, 4.2 ms',
         'Stale rejection must not clobber newer status text',
       );
     } finally {

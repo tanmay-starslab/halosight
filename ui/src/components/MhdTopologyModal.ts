@@ -417,7 +417,7 @@ export class MhdTopologyModal {
               <div class="mhd-panel-title-row">
                 <span class="mhd-panel-title">${formatMathHtml('MHD Turbulence Power Spectra $E_K(k)$ vs. $E_B(k)$')}</span>
               </div>
-              <span class="mhd-panel-readout" data-mhd-turb-meta>${formatMathHtml('Kolmogorov $k^{-5/3}$ | Burgers $k^{-2}$')}</span>
+              <span class="mhd-panel-readout" data-mhd-turb-meta>${formatMathHtml('Kolmogorov $k^{-5/3}$, Burgers $k^{-2}$')}</span>
             </div>
             <div class="mhd-canvas-wrap">
               <canvas role="img" class="mhd-canvas" data-mhd-turb-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
@@ -750,7 +750,7 @@ export class MhdTopologyModal {
       this.rmData = json.rm_synthesis;
       this.licCacheKey = '';
       this.setCanvasSkeletonsVisible(false);
-      this.statusEl.textContent = `${json.snapshot_name} | ${json.turbulence.grid_n}³ MHD grid | ${json.elapsed_ms.toFixed(0)} ms`;
+      this.statusEl.textContent = `${json.snapshot_name}, ${json.turbulence.grid_n}³ MHD grid, ${json.elapsed_ms.toFixed(0)} ms`;
       this.renderKpis();
       this.updateLicReadout();
       requestAnimationFrame(() => this.redrawAll());
@@ -832,12 +832,12 @@ export class MhdTopologyModal {
       {
         label: '$\\phi_{\\rm peak}$',
         value: `${phiSign}${rm.phi_peak_rad_m2.toFixed(1)} rad m^-2`,
-        sub: `$\\chi_0 = ${chiSign}${rm.chi0_deg.toFixed(1)}°$ | $\\delta\\phi = ${rm.rmsf_fwhm_rad_m2.toFixed(1)}$`,
+        sub: `$\\chi_0 = ${chiSign}${rm.chi0_deg.toFixed(1)}°$, $\\delta\\phi = ${rm.rmsf_fwhm_rad_m2.toFixed(1)}$`,
       },
       {
         label: '$E_B / E_K$',
         value: t.eb_ek_ratio.toFixed(3),
-        sub: `$\\alpha_B = ${t.slope_eb.toFixed(2)}$ | $\\alpha_K = ${t.slope_ek.toFixed(2)}$`,
+        sub: `$\\alpha_B = ${t.slope_eb.toFixed(2)}$, $\\alpha_K = ${t.slope_ek.toFixed(2)}$`,
       },
       {
         label: 'Helmholtz $f_{\\rm sol}$',
@@ -861,7 +861,7 @@ export class MhdTopologyModal {
     this.rmBadgeEl.textContent = rm.complexity_label;
     this.rmBadgeEl.dataset.complexity = rm.complexity;
     this.turbMetaEl.innerHTML = formatMathHtml(
-      `$\\alpha_K = ${t.slope_ek.toFixed(2)}$ | $\\alpha_B = ${t.slope_eb.toFixed(2)}$ | $k^{-5/3}$ & $k^{-2}$`,
+      `$\\alpha_K = ${t.slope_ek.toFixed(2)}$, $\\alpha_B = ${t.slope_eb.toFixed(2)}$, $k^{-5/3}$ & $k^{-2}$`,
     );
   }
 
@@ -881,7 +881,7 @@ export class MhdTopologyModal {
     const rm = lic.rm_map_rad_m2[idx] ?? 0;
     const prefix = this.hoverNorm ? 'Cursor' : 'Sightline';
     this.licReadoutEl.innerHTML = formatMathHtml(
-      `${prefix} (${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc | $|B|=${b.toFixed(1)}$ µG | $\\beta=${beta >= 100 ? beta.toFixed(0) : beta.toFixed(1)}$ | $M_A=${ma.toFixed(2)}$ | RM ${rm >= 0 ? '+' : ''}${rm.toFixed(0)} rad m^-2`,
+      `${prefix} (${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc, $|B|=${b.toFixed(1)}$ µG, $\\beta=${beta >= 100 ? beta.toFixed(0) : beta.toFixed(1)}$, $M_A=${ma.toFixed(2)}$, RM ${rm >= 0 ? '+' : ''}${rm.toFixed(0)} rad m^-2`,
     );
   }
 
@@ -1363,7 +1363,7 @@ export class MhdTopologyModal {
     }
 
     // Compact summary callout in top-right corner of plot.
-    const infoText = `φ_{peak}=${rm.phi_peak_rad_m2 >= 0 ? '+' : ''}${rm.phi_peak_rad_m2.toFixed(1)} | δφ=${rm.rmsf_fwhm_rad_m2.toFixed(1)} rad m^{-2}`;
+    const infoText = `φ_{peak}=${rm.phi_peak_rad_m2 >= 0 ? '+' : ''}${rm.phi_peak_rad_m2.toFixed(1)}, δφ=${rm.rmsf_fwhm_rad_m2.toFixed(1)} rad m^{-2}`;
     drawMathText(ctx, infoText, padL + pw - 6, padT + 12, {
       align: 'right',
       baseline: 'middle',
@@ -1859,7 +1859,7 @@ export class MhdTopologyModal {
 
     drawMathText(
       ctx,
-      `Drag to orbit | ${st.streamlines.length} RK4 field lines | ⟨κ_{B}⟩=${st.mean_curvature_kpc_inv.toFixed(2)} kpc^{-1} | ⟨h_{c}⟩=${formatSci(st.mean_helicity)}`,
+      `Drag to orbit, ${st.streamlines.length} RK4 field lines, ⟨κ_{B}⟩=${st.mean_curvature_kpc_inv.toFixed(2)} kpc^{-1}, ⟨h_{c}⟩=${formatSci(st.mean_helicity)}`,
       w / 2,
       14,
       { align: 'center', baseline: 'middle', color: th.textMuted, size: 10 },

@@ -1192,7 +1192,7 @@ export class RemoteComputeModal {
                       data-part-cpus="${part.cpus}"
                       data-part-mem-gb="${memGb}"
                       data-part-gres="${escHtml(part.gres)}"
-                      data-tooltip="Max time: ${escHtml(part.max_time)} | GRES: ${escHtml(part.gres)}"
+                      data-tooltip="Max time: ${escHtml(part.max_time)}, GRES: ${escHtml(part.gres)}"
                     >
                       <span class="rcm-part-name">${escHtml(part.name)}${part.is_default ? ' (default)' : ''}</span>
                       <span class="rcm-part-meta">${part.cpus}c / ${memGb} GB${hasGpu ? ` / ${escHtml(part.gres)}` : ''}</span>
@@ -1385,7 +1385,7 @@ export class RemoteComputeModal {
       this.scriptCodeEl.textContent = preview.script;
       this.tunnelCodeEl.textContent = preview.tunnel_command;
       this.submitCodeEl.textContent = preview.submit_command;
-      this.previewMetaEl.textContent = `${SCHEDULER_LABELS[preview.resolved_scheduler]} | RAYON_NUM_THREADS=${preview.rayon_num_threads} | Cache ${preview.cache_max_mb} MB`;
+      this.previewMetaEl.textContent = `${SCHEDULER_LABELS[preview.resolved_scheduler]}, RAYON_NUM_THREADS=${preview.rayon_num_threads}, Cache ${preview.cache_max_mb} MB`;
     } catch {
       this.previewMetaEl.textContent = 'Preview offline';
     }
