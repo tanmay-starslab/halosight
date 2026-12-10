@@ -147,7 +147,7 @@ export function formatUploadSummary(info: UploadedDatasetInspection): string {
   if (info.hdf5_groups && info.hdf5_groups.length > 0) {
     parts.push(`HDF5 groups: ${info.hdf5_groups.slice(0, 4).join(', ')}`);
   }
-  return parts.join(' | ');
+  return parts.join(', ');
 }
 
 function escapeCsvCell(val: string | number | boolean | null | undefined): string {
@@ -721,7 +721,7 @@ export class McmcSimRealToolsBar {
     const outcome = await followEnvOp(started.opId, (p) => {
       const stepInfo = p.of > 0 ? ` (${p.step}/${p.of})` : '';
       const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
-      this.showSummary(`Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? ` | ${p.line}` : ''}`);
+      this.showSummary(`Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? `, ${p.line}` : ''}`);
     });
     this.activeOpId = null;
     this.cancelBtn.hidden = true;
@@ -761,7 +761,7 @@ export class McmcSimRealToolsBar {
       if (res.engine_mode === 'upstream' && res.result) {
         this.showSummary(`Upstream ${this.cfg.upstreamLabel} completed: ${JSON.stringify(res.result).slice(0, 260)}`);
       } else if (res.warnings.length > 0) {
-        this.showSummary(`Analytical Preview active: ${res.warnings.join(' | ')}`);
+        this.showSummary(`Analytical Preview active: ${res.warnings.join(', ')}`);
       }
     } catch (err) {
       if (this.disposed || gen !== this.upstreamGeneration || (err as { name?: string } | null)?.name === 'AbortError') {
@@ -818,7 +818,7 @@ export class McmcSimRealToolsBar {
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
-      const warn = this.upload.warnings.length > 0 ? ` | Note: ${this.upload.warnings[0]}` : '';
+      const warn = this.upload.warnings.length > 0 ? `, Note: ${this.upload.warnings[0]}` : '';
       this.showSummary(`${formatUploadSummary(this.upload)}${warn}`);
     } else if (!this.upload && !this.lastUpstream && !this.activeOpId) {
       this.showSummary('');

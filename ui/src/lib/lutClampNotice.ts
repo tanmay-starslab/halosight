@@ -105,7 +105,7 @@ export function buildLutClampNotice(
     tooltipLines.push(`Clamped cells: ${(cellFrac * 100).toFixed(1)}%`);
   }
   if (axesSummary.length > 0) {
-    tooltipLines.push(`Axes: ${axesSummary.join(' | ')}`);
+    tooltipLines.push(`Axes: ${axesSummary.join(', ')}`);
   }
   if (lutFlag?.summary) {
     tooltipLines.push(lutFlag.summary);

@@ -539,10 +539,10 @@ export class StellarEvoModal {
 
             <div class="stevo-physics-box">
               <div class="stevo-physics-title">Calibrated Scaling Laws</div>
-              <div class="stevo-physics-line"><i>A</i><sub>G</sub> = 2.74 <i>E</i>(<i>B</i>−<i>V</i>) | <i>E</i>(BP−RP) = 1.34 <i>E</i>(<i>B</i>−<i>V</i>)</div>
+              <div class="stevo-physics-line"><i>A</i><sub>G</sub> = 2.74 <i>E</i>(<i>B</i>−<i>V</i>), <i>E</i>(BP−RP) = 1.34 <i>E</i>(<i>B</i>−<i>V</i>)</div>
               <div class="stevo-physics-line">Δ<i>ν</i> = 135.1 (<i>M</i>/<i>M</i><sub>⊙</sub>)<sup>1/2</sup>(<i>R</i>/<i>R</i><sub>⊙</sub>)<sup>−3/2</sup> μHz</div>
               <div class="stevo-physics-line"><i>ν</i><sub>max</sub> = 3090 (<i>M</i>/<i>M</i><sub>⊙</sub>)(<i>R</i>/<i>R</i><sub>⊙</sub>)<sup>−2</sup>(<i>T</i><sub>eff</sub>/<i>T</i><sub>⊙</sub>)<sup>−1/2</sup> μHz</div>
-              <div class="stevo-physics-line">RGB Δ<i>Π</i><sub>1</sub> ≈ 50–95 s | RC Δ<i>Π</i><sub>1</sub> ≈ 240–340 s</div>
+              <div class="stevo-physics-line">RGB Δ<i>Π</i><sub>1</sub> ≈ 50–95 s, RC Δ<i>Π</i><sub>1</sub> ≈ 240–340 s</div>
             </div>
           </aside>
 
@@ -555,7 +555,7 @@ export class StellarEvoModal {
                 <div class="stevo-canvas-card">
                   <div class="stevo-card-head">
                     <span class="stevo-card-title">Gaia DR3 CMD: <i>M</i><sub>G</sub> vs. (<i>G</i><sub>BP</sub> − <i>G</i><sub>RP</sub>)</span>
-                    <span class="stevo-badge mono" data-slot="badge-cmd">M67 | 4.00 Gyr</span>
+                    <span class="stevo-badge mono" data-slot="badge-cmd">M67, 4.00 Gyr</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
                     <canvas role="img" class="stevo-canvas" data-canvas="cmd" data-cursor="crosshair" aria-label="Stellar Evo color-magnitude diagram plot"></canvas>
@@ -954,7 +954,7 @@ export class StellarEvoModal {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = data;
       if (benchmarks) this.benchmarks = benchmarks;
-      this.statusEl.textContent = `${this.data.isochrone.length} pts | ${this.data.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${this.data.isochrone.length} pts, ${this.data.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarkTables();
@@ -1002,21 +1002,21 @@ export class StellarEvoModal {
       const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('badge-cmd', `${escapeHtml(d.preset_name)} | ${formatAgeLabel(d.age_gyr)}`);
-    setBadge('badge-hrd', `[Fe/H] = ${formatSigned(d.feh, 2)} | Z = ${d.z_metal.toFixed(4)}`);
-    setBadge('badge-tracks', `[Fe/H] = ${formatSigned(d.feh, 2)} | 0.5–15 M<sub>⊙</sub>`);
-    setBadge('badge-evo', `${d.target_mass_msun.toFixed(2)} M<sub>⊙</sub> | <i>τ</i><sub>MS</sub> = ${formatAgeLabel(d.target_track.tau_ms_gyr)}`);
-    setBadge('badge-life', `1 M<sub>⊙</sub>: 10.0 Gyr | 8 M<sub>⊙</sub>: 32 Myr`);
+    setBadge('badge-cmd', `${escapeHtml(d.preset_name)}, ${formatAgeLabel(d.age_gyr)}`);
+    setBadge('badge-hrd', `[Fe/H] = ${formatSigned(d.feh, 2)}, Z = ${d.z_metal.toFixed(4)}`);
+    setBadge('badge-tracks', `[Fe/H] = ${formatSigned(d.feh, 2)}, 0.5–15 M<sub>⊙</sub>`);
+    setBadge('badge-evo', `${d.target_mass_msun.toFixed(2)} M<sub>⊙</sub>, <i>τ</i><sub>MS</sub> = ${formatAgeLabel(d.target_track.tau_ms_gyr)}`);
+    setBadge('badge-life', `1 M<sub>⊙</sub>: 10.0 Gyr, 8 M<sub>⊙</sub>: 32 Myr`);
     const st = d.asteroseismology.star;
     setBadge(
       'badge-dpi',
       st.has_mixed_modes
-        ? `Δ<i>Π</i><sub>1</sub> = ${st.delta_pi1_s.toFixed(0)} s | Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`
+        ? `Δ<i>Π</i><sub>1</sub> = ${st.delta_pi1_s.toFixed(0)} s, Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`
         : `Solar / MS Pure p-Mode`,
     );
     setBadge(
       'badge-psd',
-      `<i>ν</i><sub>max</sub> = ${st.nu_max_uhz.toFixed(1)} μHz | Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`,
+      `<i>ν</i><sub>max</sub> = ${st.nu_max_uhz.toFixed(1)} μHz, Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`,
     );
   }
 
@@ -1036,17 +1036,17 @@ export class StellarEvoModal {
       <div class="stevo-kpi stevo-kpi-accent">
         <span class="stevo-kpi-label">Turnoff Mass <i>M</i><sub>TO</sub></span>
         <span class="stevo-kpi-val mono">${safeFixed(d.turnoff_mass_msun, 2)} M<sub>⊙</sub></span>
-        <span class="stevo-kpi-sub mono">${Number.isFinite(d.turnoff_teff_k) ? Math.round(d.turnoff_teff_k) : '—'} K | <i>M</i><sub>G</sub> ${safeFixed(d.turnoff_m_g_obs, 2)}</span>
+        <span class="stevo-kpi-sub mono">${Number.isFinite(d.turnoff_teff_k) ? Math.round(d.turnoff_teff_k) : '—'} K, <i>M</i><sub>G</sub> ${safeFixed(d.turnoff_m_g_obs, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Isochrone Age &amp; [Fe/H]</span>
         <span class="stevo-kpi-val mono">${formatAgeLabel(d.age_gyr)}</span>
-        <span class="stevo-kpi-sub mono">[Fe/H] ${formatSigned(d.feh, 2)} | <i>A</i><sub>G</sub> ${safeFixed(d.a_g_mag, 2)}</span>
+        <span class="stevo-kpi-sub mono">[Fe/H] ${formatSigned(d.feh, 2)}, <i>A</i><sub>G</sub> ${safeFixed(d.a_g_mag, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">RGB Tip &amp; Red Clump</span>
         <span class="stevo-kpi-val mono">log <i>L</i> ${safeFixed(d.rgb_tip_log_lum, 2)}</span>
-        <span class="stevo-kpi-sub mono">RC <i>M</i><sub>G</sub> ${safeFixed(d.red_clump_m_g_obs, 2)} | RMS ${safeFixed(d.cmd_rms_mag, 2)}</span>
+        <span class="stevo-kpi-sub mono">RC <i>M</i><sub>G</sub> ${safeFixed(d.red_clump_m_g_obs, 2)}, RMS ${safeFixed(d.cmd_rms_mag, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Seismic Large Sep. Δ<i>ν</i></span>
@@ -1056,7 +1056,7 @@ export class StellarEvoModal {
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Peak Power Freq. <i>ν</i><sub>max</sub></span>
         <span class="stevo-kpi-val mono">${safeFixed(st.nu_max_uhz, 1)} μHz</span>
-        <span class="stevo-kpi-sub mono"><i>R</i> = ${safeFixed(st.radius_rsun, 2)} R<sub>⊙</sub> | log <i>g</i> ${safeFixed(st.log_g, 2)}</span>
+        <span class="stevo-kpi-sub mono"><i>R</i> = ${safeFixed(st.radius_rsun, 2)} R<sub>⊙</sub>, log <i>g</i> ${safeFixed(st.log_g, 2)}</span>
       </div>
       <div class="stevo-kpi ${dpiClass}">
         <span class="stevo-kpi-label">Period Spacing Δ<i>Π</i><sub>1</sub></span>
@@ -1925,7 +1925,7 @@ export class StellarEvoModal {
       ctx.fillText(lt.toFixed(1), pad.l + pw + 6, toYT(lt));
     }
 
-    drawMathText(ctx, 'R / R_{⊙} (cyan)   |   log10 T_{eff} (orange)   vs. Evolutionary Phase', pad.l + pw * 0.5, h - 8, {
+    drawMathText(ctx, 'R / R_{⊙} (cyan)   log10 T_{eff} (orange)   vs. Evolutionary Phase', pad.l + pw * 0.5, h - 8, {
       align: 'center',
       baseline: 'bottom',
       size: 10.5,

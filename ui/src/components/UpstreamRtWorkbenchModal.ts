@@ -933,7 +933,7 @@ export class UpstreamRtWorkbenchModal {
         <div class="urt-header-left">
           <div>
             <h2 id="urt-modal-title" class="urt-title">Upstream Photoionization &amp; RT Workbench</h2>
-            <div class="urt-subtitle">CLOUDY | PyNeb | RADMC-3D | RASCAS | Powderday | THOR | SMART</div>
+            <div class="urt-subtitle">CLOUDY, PyNeb, RADMC-3D, RASCAS, Powderday, THOR, SMART</div>
           </div>
           <span class="${badgeClass}" data-tooltip="${escapeHtml(this.lastRun?.provenance_note ?? 'Execution provenance badge')}">${badgeLabel}</span>
         </div>
@@ -1287,7 +1287,7 @@ export class UpstreamRtWorkbenchModal {
       ctx.fillStyle = '#cbd5e1';
       ctx.font = `11px ${UI_SANS}`;
       ctx.fillText('log₁₀ T (K)', padL + plotW / 2 - 28, cssH - 10);
-      ctx.fillText('Total Cooling (cyan) | Metals (pink) | Photo-Heating (amber)', padL + 8, padT - 7);
+      ctx.fillText('Total Cooling (cyan)   Metals (pink)   Photo-Heating (amber)', padL + 8, padT - 7);
     } else if (this.activeTab === 'lines') {
       const ions = this.lastRun.ionization_fractions;
       if (ions.length === 0) return;
@@ -1339,7 +1339,7 @@ export class UpstreamRtWorkbenchModal {
       ctx.font = `11px ${UI_SANS}`;
       const xLabel = isLogX ? 'log₁₀ Wavelength (μm)' : 'Velocity Offset (km s⁻¹)';
       ctx.fillText(xLabel, padL + plotW / 2 - 55, cssH - 10);
-      ctx.fillText('Intrinsic (dashed) | Emergent (emerald)', padL + 8, padT - 7);
+      ctx.fillText('Intrinsic (dashed)   Emergent (emerald)', padL + 8, padT - 7);
     }
   }
 }

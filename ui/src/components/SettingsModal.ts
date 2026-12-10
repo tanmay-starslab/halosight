@@ -2897,10 +2897,10 @@ export class SettingsModal {
 
       const lat = typeof data.latency_ms === 'number' ? `${data.latency_ms} ms` : '';
       if (data.ok) {
-        this.setAiTestFeedback(lat ? `${data.message || 'Connected'} | ${lat}` : (data.message || 'Connected'), 'ok');
+        this.setAiTestFeedback(lat ? `${data.message || 'Connected'}, ${lat}` : (data.message || 'Connected'), 'ok');
       } else {
         const msg = data.message || data.status || 'Connection failed';
-        this.setAiTestFeedback(lat && data.status !== 'missing_key' ? `${msg} | ${lat}` : msg, 'err');
+        this.setAiTestFeedback(lat && data.status !== 'missing_key' ? `${msg}, ${lat}` : msg, 'err');
       }
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -3956,7 +3956,7 @@ export class SettingsModal {
       setPill('chat-mode', modeLabel, chat.enabled ? 'on' : 'warn');
       setText(
         'chat-model',
-        `Model: ${chat.model || 'local-physics'}  |  Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`,
+        `Model: ${chat.model || 'local-physics'}, Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`,
       );
       const used = Number(chat.client_daily_used ?? 0);
       const limit = Math.max(1, Number(chat.client_daily_limit ?? 50));
@@ -3968,7 +3968,7 @@ export class SettingsModal {
       if (barWrap) barWrap.setAttribute('aria-valuenow', String(pct));
       setText(
         'chat-global-text',
-        `Global today: ${chat.global_daily_used ?? 0} / ${chat.global_daily_limit ?? 500}  |  Rate limit: ${chat.per_hour_limit ?? 60}/hr`,
+        `Global today: ${chat.global_daily_used ?? 0} / ${chat.global_daily_limit ?? 500}, Rate limit: ${chat.per_hour_limit ?? 60}/hr`,
       );
     } else {
       setPill('chat-mode', 'Local Physics', 'warn');
@@ -3994,7 +3994,7 @@ export class SettingsModal {
       setPill('tng-key-badge', keyLabel, hasKey || hasSessionKey ? 'on' : 'warn');
       setText(
         'tng-meta',
-        `${simCount} TNG simulations  |  ${cutoutCount} cached cutout${cutoutCount === 1 ? '' : 's'}`,
+        `${simCount} TNG simulations, ${cutoutCount} cached cutout${cutoutCount === 1 ? '' : 's'}`,
       );
     } else {
       const rememberLocally = isTngRememberSessionEnabled();
@@ -4033,7 +4033,7 @@ export class SettingsModal {
       setText('cache-hit-rate', hitRate);
       setText('cache-disk', `${diskMb} MB / ${settingsStore.get().cacheQuotaMb} MB (${files} files)`);
       setText('cache-rss', rss);
-      setText('cache-uptime', `${cores} cores  |  ${uptime}`);
+      setText('cache-uptime', `${cores} cores, ${uptime}`);
     } else {
       setPill('engine-mode-badge', 'Offline', 'off');
       setText('cache-hit-rate', '—');
@@ -4206,7 +4206,7 @@ export class SettingsModal {
       if (cliReady.length > 0) summaryParts.push(`CLIs: ${cliReady.join(', ')}`);
       statusEl.textContent =
         summaryParts.length > 0
-          ? summaryParts.join(' | ')
+          ? summaryParts.join(', ')
           : 'No local env keys, Ollama server, or CLI agents detected.';
     }
 

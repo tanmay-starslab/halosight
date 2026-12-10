@@ -1103,8 +1103,8 @@ export class UniversalImporterModal {
     const d = rep.diagnostics;
     const dmStarNote =
       d.num_dm_particles > 0 || d.num_star_particles > 0
-        ? `DM ${d.num_dm_particles.toLocaleString()} | Stars ${d.num_star_particles.toLocaleString()}`
-        : `${d.has_bfield ? 'MHD B-field' : 'Hydro'} | ${d.has_velocities ? '3D Vel' : 'Static'}`;
+        ? `DM ${d.num_dm_particles.toLocaleString()}, Stars ${d.num_star_particles.toLocaleString()}`
+        : `${d.has_bfield ? 'MHD B-field' : 'Hydro'}, ${d.has_velocities ? '3D Vel' : 'Static'}`;
 
     this.kpiStripEl.innerHTML = `
       <div class="uimp-kpi">
@@ -1115,7 +1115,7 @@ export class UniversalImporterModal {
       <div class="uimp-kpi">
         <span class="uimp-kpi-label">Box / <i>R</i><sub>vir</sub></span>
         <strong class="uimp-kpi-val mono">${d.box_size_kpc.toFixed(1)} kpc</strong>
-        <span class="uimp-kpi-sub"><i>R</i><sub>vir</sub> ${d.rvir_kpc.toFixed(1)} kpc | ${escapeHtml(d.inferred_scale)}</span>
+        <span class="uimp-kpi-sub"><i>R</i><sub>vir</sub> ${d.rvir_kpc.toFixed(1)} kpc, ${escapeHtml(d.inferred_scale)}</span>
       </div>
       <div class="uimp-kpi">
         <span class="uimp-kpi-label">Total Gas Mass</span>
@@ -1400,7 +1400,7 @@ export class UniversalImporterModal {
       uisfx.play('select');
       this.callbacks.onNotify?.(
         `Loaded ${obj.name} into 3D`,
-        `${obj.cells.toLocaleString()} cells | ${loaded.diagnostics.format_label} | KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
+        `${obj.cells.toLocaleString()} cells, ${loaded.diagnostics.format_label}, KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
       );
       this.close({ silent: true });
     } catch (err) {

@@ -988,7 +988,7 @@ export class XrismSzModal {
         this.syncSliderReadouts();
       }
       this.loading = false;
-      this.statusEl.textContent = `Resolve 5 eV | ${(spec.elapsed_ms + sz.elapsed_ms).toFixed(1)} ms`;
+      this.statusEl.textContent = `Resolve 5 eV, ${(spec.elapsed_ms + sz.elapsed_ms).toFixed(1)} ms`;
 
       this.renderKpis();
       this.renderLineTable();
@@ -1057,22 +1057,22 @@ export class XrismSzModal {
         {
           label: formatMathHtml('$P_{\\rm NT}/P_{\\rm tot}$'),
           value: `${(s.p_nt_over_p_tot * 100).toFixed(1)}%`,
-          sub: formatMathHtml(`$M_{\\rm 1D} = ${s.mach_1d.toFixed(2)}$ | $c_s = ${Math.round(s.sound_speed_kms)}$ km/s`),
+          sub: formatMathHtml(`$M_{\\rm 1D} = ${s.mach_1d.toFixed(2)}$, $c_s = ${Math.round(s.sound_speed_kms)}$ km/s`),
         },
         {
           label: formatMathHtml('Resonance $w/z$ Ratio'),
           value: s.w_to_z_ratio.toFixed(2),
-          sub: formatMathHtml(`Thin ${s.w_to_z_optically_thin.toFixed(2)} | −${(s.resonance_suppression_frac * 100).toFixed(0)}% at $\\tau_w=${s.tau_w.toFixed(1)}$`),
+          sub: formatMathHtml(`Thin ${s.w_to_z_optically_thin.toFixed(2)}, −${(s.resonance_suppression_frac * 100).toFixed(0)}% at $\\tau_w=${s.tau_w.toFixed(1)}$`),
         },
         {
           label: formatMathHtml('Fe XXVI / Fe XXV'),
           value: s.fe26_to_fe25_ratio.toFixed(3),
-          sub: formatMathHtml(`$k_B T = ${s.kt_kev.toFixed(2)}$ keV | $Z_{\\rm Fe} = ${s.z_fe_solar.toFixed(2)}\\,Z_\\odot$`),
+          sub: formatMathHtml(`$k_B T = ${s.kt_kev.toFixed(2)}$ keV, $Z_{\\rm Fe} = ${s.z_fe_solar.toFixed(2)}\\,Z_\\odot$`),
         },
         {
           label: 'Fe-K Photon Budget',
           value: `${Math.round(s.fe_k_line_counts).toLocaleString()} cts`,
-          sub: `${Math.round(s.exposure_ks)} ks | z = ${s.redshift.toFixed(4)}`,
+          sub: `${Math.round(s.exposure_ks)} ks, z = ${s.redshift.toFixed(4)}`,
         },
       ];
     } else if (this.activeTab === 'sz_maps') {
@@ -1095,7 +1095,7 @@ export class XrismSzModal {
         {
           label: formatMathHtml('X-Ray Luminosity $L_X$'),
           value: `${(h.lx_erg_s / 1e44).toFixed(2)} &times; 10<sup>44</sup> erg s<sup>&minus;1</sup>`,
-          sub: formatMathHtml(`$\\beta = ${h.beta.toFixed(2)}$ | $r_c = ${Math.round(h.rc_kpc)}$ kpc`),
+          sub: formatMathHtml(`$\\beta = ${h.beta.toFixed(2)}$, $r_c = ${Math.round(h.rc_kpc)}$ kpc`),
         },
       ];
     } else if (this.activeTab === 'hydrostatic') {
@@ -1564,7 +1564,7 @@ export class XrismSzModal {
 
     drawMathText(
       ctx,
-      `${s.preset_label}  |  XRISM Resolve 5 eV FWHM  |  k_B T = ${s.kt_kev.toFixed(2)} keV  |  sigma_turb = ${Math.round(s.sigma_turb_kms)} km/s`,
+      `${s.preset_label}   XRISM Resolve 5 eV FWHM   k_B T = ${s.kt_kev.toFixed(2)} keV   sigma_turb = ${Math.round(s.sigma_turb_kms)} km/s`,
       padL + 2,
       18,
       { size: 11.5, weight: 600, color: th.text, align: 'left' },
@@ -2321,7 +2321,7 @@ export class XrismSzModal {
     });
     ctx.restore();
 
-    drawMathText(ctx, 'Planck 2015 | ACT-DR5 | SPT-SZ | eROSITA | XRISM', padL + 8, padT + 14, {
+    drawMathText(ctx, 'Planck 2015   ACT-DR5   SPT-SZ   eROSITA   XRISM', padL + 8, padT + 14, {
       size: 9.8,
       color: th.textSec,
       align: 'left',
@@ -2482,7 +2482,7 @@ export class XrismSzModal {
     });
     ctx.restore();
 
-    drawMathText(ctx, 'REXCESS (Pratt+09) | eROSITA eRASS1 | XRISM', padL + 8, padT + 14, {
+    drawMathText(ctx, 'REXCESS (Pratt+09)   eROSITA eRASS1   XRISM', padL + 8, padT + 14, {
       size: 9.8,
       color: th.textSec,
       align: 'left',

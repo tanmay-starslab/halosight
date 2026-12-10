@@ -110,7 +110,7 @@ export function buildLayerLegendReadout(
     lowLabel,
     highLabel,
     unitLabel,
-    tooltip: `${legend.species}: ${lowLabel} to ${highLabel}${unitPart}${words} | ${legend.cmap}`,
+    tooltip: `${legend.species}: ${lowLabel} to ${highLabel}${unitPart}${words}; ${legend.cmap}`,
   };
 }
 
