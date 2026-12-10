@@ -562,7 +562,7 @@ export class GwSmbhModal {
               <div class="gw-physics-title">Cosmology &amp; Waveforms</div>
               <div class="gw-physics-line">${formatMathHtml('Planck18: $H_0 = 67.4$, $\\Omega_m = 0.315$')}</div>
               <div class="gw-physics-line">${formatMathHtml('PhenomA IMR + Peters (1964) $t_{\\rm GW}(a_0,e_0)$')}</div>
-              <div class="gw-physics-line">${formatMathHtml('LISA Robson+19 | NANOGrav 15-yr | LVK O4')}</div>
+              <div class="gw-physics-line">${formatMathHtml('LISA Robson+19\u2003NANOGrav 15-yr\u2003LVK O4')}</div>
             </div>
           </aside>
 
@@ -634,7 +634,7 @@ export class GwSmbhModal {
                 <div class="gw-canvas-card">
                   <div class="gw-card-head">
                     <span class="gw-card-title">${formatMathHtml('LISA 4-yr Mass–Redshift SNR Horizon ($q = 1$)')}</span>
-                    <span class="gw-badge mono">SNR 10 | 100 | 1000</span>
+                    <span class="gw-badge mono">SNR 10\u2003100\u20031000</span>
                   </div>
                   <div class="gw-canvas-wrap gw-mid-wrap">
                     <canvas role="img" class="gw-canvas" data-canvas="horizon" aria-label="Gw Smbh horizon plot"></canvas>
@@ -932,7 +932,7 @@ export class GwSmbhModal {
     if (!d) return;
     const snrBadge = this.el.querySelector('[data-slot="snr-badge"]');
     if (snrBadge) {
-      snrBadge.textContent = `LISA SNR ${fmtSnr(d.snr_lisa)} | LVK SNR ${fmtSnr(d.snr_lvk)} | PTA CW ${d.pta_cw_strain_ratio.toFixed(2)}x`;
+      snrBadge.textContent = `LISA SNR ${fmtSnr(d.snr_lisa)}\u2003LVK SNR ${fmtSnr(d.snr_lvk)}\u2003PTA CW ${d.pta_cw_strain_ratio.toFixed(2)}x`;
     }
     const fpsBadge = this.el.querySelector('[data-slot="fps-badge"]');
     if (fpsBadge) {
@@ -942,7 +942,7 @@ export class GwSmbhModal {
     }
     const eccBadge = this.el.querySelector('[data-slot="ecc-badge"]');
     if (eccBadge) {
-      eccBadge.innerHTML = formatMathHtml(`$e_0 = ${d.eccentricity.toFixed(2)}$ | ${d.hardening.eccentric_speedup_factor.toFixed(1)}× Peters speedup`);
+      eccBadge.innerHTML = formatMathHtml(`$e_0 = ${d.eccentricity.toFixed(2)}$\u2003${d.hardening.eccentric_speedup_factor.toFixed(1)}× Peters speedup`);
     }
     const recoilBadge = this.el.querySelector('[data-slot="recoil-badge"]');
     if (recoilBadge) {
@@ -952,7 +952,7 @@ export class GwSmbhModal {
     }
     const flareBadge = this.el.querySelector('[data-slot="flare-badge"]');
     if (flareBadge) {
-      flareBadge.innerHTML = formatMathHtml(`Peak Delay ${d.recoil.flare_delay_days.toFixed(1)} d | $M_{\\rm shock} = ${d.recoil.cgm_shock_mach.toFixed(1)}$`);
+      flareBadge.innerHTML = formatMathHtml(`Peak Delay ${d.recoil.flare_delay_days.toFixed(1)} d\u2003$M_{\\rm shock} = ${d.recoil.cgm_shock_mach.toFixed(1)}$`);
     }
   }
 
@@ -1005,13 +1005,13 @@ export class GwSmbhModal {
       <tr>
         <td><strong>${formatMathHtml('Component Masses $M_1, M_2$')}</strong></td>
         <td class="mono">${escapeHtml(fmtSci(d.m1_msun, 2))} + ${escapeHtml(fmtSci(d.m2_msun, 2))} M<sub>&#9737;</sub></td>
-        <td class="mono">${formatMathHtml('$q$')} = ${d.mass_ratio_q.toFixed(3)} | ${formatMathHtml('$\\eta$')} = ${d.eta.toFixed(4)}</td>
+        <td class="mono">${formatMathHtml('$q$')} = ${d.mass_ratio_q.toFixed(3)}\u2003${formatMathHtml('$\\eta$')} = ${d.eta.toFixed(4)}</td>
         <td>${formatMathHtml('$E_{\\rm rad}/M c^2$')} = ${(d.recoil.radiated_energy_frac * 100).toFixed(2)}%</td>
       </tr>
       <tr>
         <td><strong>${formatMathHtml('Transition Frequencies')}</strong></td>
         <td class="mono">${formatMathHtml('$f_{\\rm ISCO,src}$')} = ${escapeHtml(fmtFreq(d.f_isco_hz * (1 + d.redshift)))}</td>
-        <td class="mono">${formatMathHtml('$f_{\\rm merg}$')} = ${escapeHtml(fmtFreq(d.f_merg_hz))} | ${formatMathHtml('$f_{\\rm ring}$')} = ${escapeHtml(fmtFreq(d.f_ring_hz))}</td>
+        <td class="mono">${formatMathHtml('$f_{\\rm merg}$')} = ${escapeHtml(fmtFreq(d.f_merg_hz))}\u2003${formatMathHtml('$f_{\\rm ring}$')} = ${escapeHtml(fmtFreq(d.f_ring_hz))}</td>
         <td>${formatMathHtml('$f_{\\rm cut}$')} = ${escapeHtml(fmtFreq(d.f_cut_hz))} (final spin ${d.recoil.final_spin_af.toFixed(3)})</td>
       </tr>
       <tr>
@@ -1056,7 +1056,7 @@ export class GwSmbhModal {
         <div class="gw-recoil-card-title">Dynamical Outcome &amp; CGM Shock</div>
         <div class="gw-recoil-card-val">${escapeHtml(r.recoil_outcome)}</div>
         <div class="gw-recoil-card-meta mono">
-          Max Offset: ${escapeHtml(r.max_offset_kpc.toFixed(2))} kpc | CGM Bow-Shock Mach: ${escapeHtml(r.cgm_shock_mach.toFixed(2))} | Remnant Spin a_f: ${escapeHtml(r.final_spin_af.toFixed(3))}
+          Max Offset: ${escapeHtml(r.max_offset_kpc.toFixed(2))} kpc\u2003CGM Bow-Shock Mach: ${escapeHtml(r.cgm_shock_mach.toFixed(2))}\u2003Remnant Spin a_f: ${escapeHtml(r.final_spin_af.toFixed(3))}
         </div>
       </div>
       <div class="gw-recoil-card">
@@ -1065,7 +1065,7 @@ export class GwSmbhModal {
           ${formatMathHtml('$L_{\\rm X,peak}$')} = ${escapeHtml(fmtSci(r.flare_peak_xray_erg_s, 2))} erg/s (Delay ${escapeHtml(r.flare_delay_days.toFixed(1))} days)
         </div>
         <div class="gw-recoil-card-meta mono">
-          ${formatMathHtml('$L_{\\rm Edd}$')} = ${escapeHtml(fmtSci(r.eddington_lum_erg_s, 2))} erg/s | Radio Afterglow: ${escapeHtml(fmtSci(r.radio_afterglow_erg_s, 2))} erg/s
+          ${formatMathHtml('$L_{\\rm Edd}$')} = ${escapeHtml(fmtSci(r.eddington_lum_erg_s, 2))} erg/s\u2003Radio Afterglow: ${escapeHtml(fmtSci(r.radio_afterglow_erg_s, 2))} erg/s
         </div>
       </div>
       <div class="gw-recoil-actions">
@@ -1781,7 +1781,7 @@ export class GwSmbhModal {
     });
     ctx.restore();
 
-    drawMathText(ctx, 'NANOGrav 15-yr (A_yr = 2.4e-15) | PPTA | Active Binary', padL + 8, padT + 14, {
+    drawMathText(ctx, 'NANOGrav 15-yr (A_yr = 2.4e-15)\u2003PPTA\u2003Active Binary', padL + 8, padT + 14, {
       size: 9.6,
       color: th.textSec,
       align: 'left',

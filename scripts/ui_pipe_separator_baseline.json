@@ -1,10 +1,4 @@
 {
-  "ui/src/components/GizmoFireToolkitModal.ts": 2,
-  "ui/src/components/GrbAfterglowModal.ts": 5,
-  "ui/src/components/GrizliToolkitModal.ts": 3,
-  "ui/src/components/GwSmbhModal.ts": 15,
-  "ui/src/components/HabitabilityEbmModal.ts": 7,
-  "ui/src/components/HaloxToolkitModal.ts": 2,
   "ui/src/components/TerminalWorkbenchPanel.ts": 1,
   "ui/src/state/workflowEngine.ts": 1
 }
