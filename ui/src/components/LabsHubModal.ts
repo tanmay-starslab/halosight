@@ -79,7 +79,7 @@ import {
 
 export interface FocusRestoreCandidate {
   isConnected: boolean;
-  hidden?: boolean;
+  hidden?: boolean | 'until-found';
   tagName?: string;
   closest?: (selector: string) => unknown;
   focus: () => void;
