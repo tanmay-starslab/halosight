@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- c23-fg20 line emissivities use CLOUDY's own electron density (new packed row), closing the 0.4-0.6 dex dense cool gas [O II] deficit (#2783)
+
 ## [0.9.0] - 2026-12-09
 
 One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
