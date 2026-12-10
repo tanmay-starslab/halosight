@@ -1008,7 +1008,7 @@ export class ShocksCavitiesModal {
     } else {
       const bf = this.cavitiesData?.beta_fit;
       const betaSummary = bf
-        ? `r_c = ${bf.rc_kpc.toFixed(1)} kpc | beta = ${bf.beta.toFixed(2)} | R^2 = ${bf.r2_log.toFixed(3)}`
+        ? `r_c = ${bf.rc_kpc.toFixed(1)} kpc, beta = ${bf.beta.toFixed(2)}, R^2 = ${bf.r2_log.toFixed(3)}`
         : 'Isothermal beta-model fit';
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
@@ -1206,7 +1206,7 @@ export class ShocksCavitiesModal {
       this.sourcePillEl.textContent = data.source_label;
       const metaEl = this.subbarEl.querySelector('[data-slot="beta-fit-meta"]');
       if (metaEl) {
-        metaEl.textContent = `r_c = ${data.beta_fit.rc_kpc.toFixed(1)} kpc | beta = ${data.beta_fit.beta.toFixed(2)} | R^2 = ${data.beta_fit.r2_log.toFixed(3)}`;
+        metaEl.textContent = `r_c = ${data.beta_fit.rc_kpc.toFixed(1)} kpc, beta = ${data.beta_fit.beta.toFixed(2)}, R^2 = ${data.beta_fit.r2_log.toFixed(3)}`;
       }
       this.renderBody();
     } catch (err) {
@@ -1260,7 +1260,7 @@ export class ShocksCavitiesModal {
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Peak Mach / Mean v_s')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`M = ${d.mach_peak.toFixed(2)}`)}</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`Mean v_s ${Math.round(d.v_shock_mean_kms)} km/s`)} | CR eff ${(d.mean_cr_efficiency * 100).toFixed(1)}%</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`Mean v_s ${Math.round(d.v_shock_mean_kms)} km/s`)}, CR eff ${(d.mean_cr_efficiency * 100).toFixed(1)}%</span>
           </div>
         </div>
         <div class="sc-split-main">
@@ -1433,7 +1433,7 @@ export class ShocksCavitiesModal {
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Azimuthal Beta-Model Fit</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`r_c=${d.beta_fit.rc_kpc.toFixed(1)} kpc`)}</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`beta = ${d.beta_fit.beta.toFixed(2)} | R^2 = ${d.beta_fit.r2_log.toFixed(3)}`)}</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`beta = ${d.beta_fit.beta.toFixed(2)}, R^2 = ${d.beta_fit.r2_log.toFixed(3)}`)}</span>
           </div>
         </div>
         <div class="sc-cav-layout">

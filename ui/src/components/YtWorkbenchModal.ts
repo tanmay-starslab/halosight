@@ -1436,7 +1436,7 @@ export class YtWorkbenchModal {
         return;
       }
       const valStr = sample.value !== null ? sample.value.toExponential(3) : 'NaN';
-      hud.textContent = `${sample.xLabel}=${safeFixed(sample.x, 3)} ${sample.xUnits} | ${sample.yLabel}=${safeFixed(sample.y, 3)} ${sample.yUnits} | value=${valStr} ${sample.zUnits}`;
+      hud.textContent = `${sample.xLabel}=${safeFixed(sample.x, 3)} ${sample.xUnits}, ${sample.yLabel}=${safeFixed(sample.y, 3)} ${sample.yUnits}, value=${valStr} ${sample.zUnits}`;
     });
 
     // Export actions
@@ -1858,7 +1858,7 @@ export class YtWorkbenchModal {
 
     if (pill) {
       if (this.status.yt_available && this.status.unyt_available) {
-        pill.textContent = `yt ${this.status.yt_version ?? 'installed'} | unyt ${this.status.unyt_version ?? 'installed'}`;
+        pill.textContent = `yt ${this.status.yt_version ?? 'installed'}, unyt ${this.status.unyt_version ?? 'installed'}`;
         pill.className = 'ytwb-pill ok';
       } else {
         pill.textContent = 'yt not installed';

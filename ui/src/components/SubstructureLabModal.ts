@@ -869,7 +869,7 @@ export class SubstructureLabModal {
       const payload = (await resp.json()) as SubstructureAnalyzeResponse;
       if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = payload;
-      this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms | N=${payload.shmf.n_total_subhalos}`;
+      this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms, N=${payload.shmf.n_total_subhalos}`;
       this.renderKpis();
       this.renderSatelliteTable();
       this.syncRadialOrTable();
@@ -906,7 +906,7 @@ export class SubstructureLabModal {
     this.kpiStripEl.innerHTML = `
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('Host Halo ($M_{200c}$ / $R_{200c}$)')}</span>
-        <span class="sub-kpi-val">${formatMathHtml(`${mHost12}×10^{12} M_sun | ${d.host_r200_kpc.toFixed(0)} kpc`)}</span>
+        <span class="sub-kpi-val">${formatMathHtml(`${mHost12}×10^{12} M_sun, ${d.host_r200_kpc.toFixed(0)} kpc`)}</span>
       </div>
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('SHMF MLE Slope $\\alpha$ (Aq: 1.90)')}</span>
@@ -918,15 +918,15 @@ export class SubstructureLabModal {
       </div>
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('Satellites ($N_{\\rm lum}$ / $f_{\\rm dark}$)')}</span>
-        <span class="sub-kpi-val">${d.shmf.n_luminous} lum | ${(d.shmf.f_dark_overall * 100).toFixed(0)}% dark</span>
+        <span class="sub-kpi-val">${d.shmf.n_luminous} lum, ${(d.shmf.f_dark_overall * 100).toFixed(0)}% dark</span>
       </div>
       <div class="sub-kpi-card">
-        <span class="sub-kpi-label">${formatMathHtml('3D Plane ($c/a$ | $\\Delta_{\\rm rms}$)')}</span>
-        <span class="sub-kpi-val">${d.planes.c_over_a.toFixed(3)} | ${d.planes.delta_rms_kpc.toFixed(1)} kpc</span>
+        <span class="sub-kpi-label">${formatMathHtml('3D Plane ($c/a$, $\\Delta_{\\rm rms}$)')}</span>
+        <span class="sub-kpi-val">${d.planes.c_over_a.toFixed(3)}, ${d.planes.delta_rms_kpc.toFixed(1)} kpc</span>
       </div>
       <div class="sub-kpi-card ${pCls}">
         <span class="sub-kpi-label">${formatMathHtml('Isotropic Null $p_{\\rm iso}$ (1000 MC)')}</span>
-        <span class="sub-kpi-val">${formatPValue(d.planes.p_value_ca)} | ${(d.planes.f_corotating * 100).toFixed(0)}% corot</span>
+        <span class="sub-kpi-val">${formatPValue(d.planes.p_value_ca)}, ${(d.planes.f_corotating * 100).toFixed(0)}% corot</span>
       </div>
     `;
 
@@ -943,10 +943,10 @@ export class SubstructureLabModal {
     );
 
     this.planeReadoutEl.innerHTML = formatMathHtml(
-      `$c/a = ${d.planes.c_over_a.toFixed(2)}$ | $\\Delta_{\\rm rms} = ${d.planes.delta_rms_kpc.toFixed(1)}$ kpc | $${formatPExpr('p', d.planes.p_value_ca)}$`,
+      `$c/a = ${d.planes.c_over_a.toFixed(2)}$   $\\Delta_{\\rm rms} = ${d.planes.delta_rms_kpc.toFixed(1)}$ kpc   $${formatPExpr('p', d.planes.p_value_ca)}$`,
     );
     this.radialReadoutEl.innerHTML = formatMathHtml(
-      `Inner survival: ${(d.inner_depletion_ratio * 100).toFixed(0)}% | $f_q = ${(d.f_quenched_overall * 100).toFixed(0)}\\%$`,
+      `Inner survival: ${(d.inner_depletion_ratio * 100).toFixed(0)}%   $f_q = ${(d.f_quenched_overall * 100).toFixed(0)}\\%$`,
     );
   }
 
@@ -1184,7 +1184,7 @@ export class SubstructureLabModal {
         { label: 'TNG50 Hydro (21)', color: pal.secondary, dash: [6, 2] },
       ]);
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `$\\alpha = ${d.shmf.alpha_mle.toFixed(2)} \\pm ${d.shmf.alpha_err.toFixed(2)}$ | $N(>10^{-3}) = ${d.shmf.norm_cum_at_1e3.toFixed(0)}$`,
+        `$\\alpha = ${d.shmf.alpha_mle.toFixed(2)} \\pm ${d.shmf.alpha_err.toFixed(2)}$   $N(>10^{-3}) = ${d.shmf.norm_cum_at_1e3.toFixed(0)}$`,
       );
     } else if (this.shmfMode === 'mstar') {
       const xMin = 4.7;
@@ -1285,7 +1285,7 @@ export class SubstructureLabModal {
         { label: 'M31 PAndAS (Mc12)', color: pal.violet, dash: [3, 3] },
       ]);
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `SAGA-bright: ${d.satellite_lf.n_bright_saga} | Classical: ${d.satellite_lf.n_classical_mw_like}`,
+        `SAGA-bright: ${d.satellite_lf.n_bright_saga}, Classical: ${d.satellite_lf.n_classical_mw_like}`,
       );
     } else {
       // Cumulative N(<M_V) — brighter left (-19), fainter right (-5)
@@ -1400,7 +1400,7 @@ export class SubstructureLabModal {
     }
     if (nearest) {
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `$\\log\\mu = ${nearest.log10_mu_min.toFixed(2)}$ | $N = ${nearest.count_cum}$ | $f_{\\rm dark} = ${(nearest.f_dark * 100).toFixed(0)}\\%$`,
+        `$\\log\\mu = ${nearest.log10_mu_min.toFixed(2)}$   $N = ${nearest.count_cum}$   $f_{\\rm dark} = ${(nearest.f_dark * 100).toFixed(0)}\\%$`,
       );
     }
   }
@@ -1633,7 +1633,7 @@ export class SubstructureLabModal {
       const dy = my - toY(dsph.v_half_kms);
       if (dx * dx + dy * dy < 144) {
         this.tbtfBadgeEl.innerHTML = formatMathHtml(
-          `${dsph.name}: $r_{1/2}=${dsph.r_half_kpc.toFixed(2)}$ kpc | $V_{1/2}=${dsph.v_half_kms.toFixed(1)} \\pm ${dsph.v_half_err_kms.toFixed(1)}$ km/s`,
+          `${dsph.name}: $r_{1/2}=${dsph.r_half_kpc.toFixed(2)}$ kpc   $V_{1/2}=${dsph.v_half_kms.toFixed(1)} \\pm ${dsph.v_half_err_kms.toFixed(1)}$ km/s`,
         );
         return;
       }
@@ -1875,7 +1875,7 @@ export class SubstructureLabModal {
     // Subtle interaction hint bottom-left
     ctx.font = `500 9px ${UI_SANS}`;
     ctx.fillStyle = pal.muted;
-    ctx.fillText('Drag to orbit | Double-click reset', 10, h - 8);
+    ctx.fillText('Drag to orbit   Double-click reset', 10, h - 8);
   }
 
   private drawPlaneMcHistogram(
@@ -2054,7 +2054,7 @@ export class SubstructureLabModal {
 
     drawMathText(
       ctx,
-      `Aitoff Orbital Poles | Δ_{std} = ${d.planes.pole_dispersion_deg.toFixed(1)}° | ${formatPExpr('p_{pole}', d.planes.p_value_poles)}`,
+      `Aitoff Orbital Poles, Δ_{std} = ${d.planes.pole_dispersion_deg.toFixed(1)}°, ${formatPExpr('p_{pole}', d.planes.p_value_poles)}`,
       cx,
       14,
       { align: 'center', color: pal.text, size: 10.5, weight: 600 },

@@ -1232,7 +1232,7 @@ export function buildSalsaProvenanceLabel(payload: TngSpectrumPayload): string {
       ? `Ray #${payload.ray_index}`
       : 'SALSA Ray';
   const cachePart = payload.cache_hit ? 'Cached' : payload.source === 'local_hdf5' ? 'Local HDF5' : 'TNG API';
-  return `IllustrisTNG SALSA | ${payload.sim} z=${payload.z_tag} | ${payload.instrument} | ${rayPart} (${cachePart})`;
+  return `IllustrisTNG SALSA, ${payload.sim} z=${payload.z_tag}, ${payload.instrument}, ${rayPart} (${cachePart})`;
 }
 
 /**
@@ -1620,7 +1620,7 @@ export function formatArchiveProgress(job: TngArchiveDownloadJob): ArchiveProgre
   const summaryText =
     job.status === 'failed'
       ? `${statusLabel}: ${job.error?.trim() || 'Archive download failed'}`
-      : `${statusLabel} | ${bytesText}`;
+      : `${statusLabel}, ${bytesText}`;
 
   return {
     statusLabel,

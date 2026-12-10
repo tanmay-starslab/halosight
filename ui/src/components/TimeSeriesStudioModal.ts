@@ -1122,7 +1122,7 @@ export class TimeSeriesStudioModal {
               </button>
             </div>
             <div class="ts-transport-right">
-              <span class="ts-time-readout" data-slot="time-readout">z = 2.00 | t_lb = 10.51 Gyr | t = 0.00 / 7.00</span>
+              <span class="ts-time-readout" data-slot="time-readout">z = 2.00, t_lb = 10.51 Gyr, t = 0.00 / 7.00</span>
             </div>
           </div>
 
@@ -1564,13 +1564,13 @@ export class TimeSeriesStudioModal {
     maxCached: number,
   ): void {
     const nEpochs = this.manifest?.sequence.epochs.length ?? 0;
-    this.statusPill.textContent = `${nEpochs} epochs | Cache ${cached}/${maxCached} | MPB Locked`;
+    this.statusPill.textContent = `${nEpochs} epochs, Cache ${cached}/${maxCached}, MPB Locked`;
     this.lockedBadge.textContent = `Locked [${bounds[0].toFixed(2)}, ${bounds[1].toFixed(2)}] ${formatTimeSeriesFieldUnits(units)}`;
   }
 
   private updateReadouts(frame: TimeSeriesFrameResponse): void {
     const maxT = this.maxT();
-    this.timeReadout.textContent = `z = ${frame.redshift.toFixed(2)} | t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr | t = ${frame.t_float.toFixed(2)} / ${maxT.toFixed(2)}`;
+    this.timeReadout.textContent = `z = ${frame.redshift.toFixed(2)}, t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr, t = ${frame.t_float.toFixed(2)} / ${maxT.toFixed(2)}`;
 
     const m = frame.metrics;
     this.readoutStrip.innerHTML = `
@@ -1731,12 +1731,12 @@ export class TimeSeriesStudioModal {
     const orbitDeg = maxT > 0 ? (frame.t_float / maxT) * 180.0 : 0;
     const hudLines = [
       `${frame.field_label} (${frame.view === 'edge' ? 'Edge-on' : 'Face-on'})`,
-      `z = ${frame.redshift.toFixed(2)} | t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr`,
+      `z = ${frame.redshift.toFixed(2)}   t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr`,
     ];
     if (this.showOrbitHud) {
-      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)} | Orbit ${orbitDeg.toFixed(0)} deg`);
+      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)}   Orbit ${orbitDeg.toFixed(0)} deg`);
     } else {
-      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)} | Frame ${frame.t_float.toFixed(2)}/${maxT.toFixed(1)}`);
+      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)}   Frame ${frame.t_float.toFixed(2)}/${maxT.toFixed(1)}`);
     }
 
     const hudPadX = 9;

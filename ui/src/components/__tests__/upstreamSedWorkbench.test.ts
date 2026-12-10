@@ -221,7 +221,7 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
         await new Promise((r) => setTimeout(r, 30));
 
         assert.ok(
-          modal.el.textContent?.includes('n/a | n/a'),
+          modal.el.textContent?.includes('n/a, n/a'),
           'null sfr_msun_yr and m_uv must render as n/a without throwing TypeError',
         );
         modal.destroy();

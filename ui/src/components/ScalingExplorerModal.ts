@@ -912,7 +912,7 @@ export class ScalingExplorerModal {
         </div>
 
         <div class="se-footer">
-          <span class="se-footer-hint" data-slot="se-footer-hint">Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref</span>
+          <span class="se-footer-hint" data-slot="se-footer-hint">Click any dot to load in 3D + Spectra, Shift+Click to pin as Ref</span>
           <div class="se-footer-exports">
             <button type="button" class="se-export-btn" data-se-export-csv data-cursor="pointer" data-tooltip="Download filtered sample table as CSV">
               ${iconSvg('download', 12)}<span>Export CSV</span>
@@ -1132,7 +1132,7 @@ export class ScalingExplorerModal {
         store.selectObject(found);
       }
       this.close({ silent: true });
-      this.opts.onNotify?.(`Loaded ${found.name} in 3D`, `${found.suite} | ${found.scale}`);
+      this.opts.onNotify?.(`Loaded ${found.name} in 3D`, `${found.suite}, ${found.scale}`);
     });
 
     this.presetBarEl.addEventListener('click', (e) => {
@@ -1411,8 +1411,8 @@ export class ScalingExplorerModal {
     this.suppEmptyEl.hidden = !isSupp || hasCatalogs || showSuppLoading;
     this.dossierDrawerEl.hidden = !isSupp || !this.suppDossier;
     this.footerHintEl.textContent = isSupp
-      ? 'Click any point to inspect Subhalo Supplementary Dossier | Hover for joined values'
-      : 'Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref';
+      ? 'Click any point to inspect Subhalo Supplementary Dossier, Hover for joined values'
+      : 'Click any dot to load in 3D + Spectra, Shift+Click to pin as Ref';
     this.cvdBadgeEl.hidden = !store.get().colorblindSafe;
   }
 
@@ -1446,7 +1446,7 @@ export class ScalingExplorerModal {
     if (this.mode === 'supplementary' && subtitleEl) {
       subtitleEl.textContent =
         count > 0
-          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'} | ${overview.row_count.toLocaleString('en-US')} rows | ${overview.columns.length} columns`
+          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'}, ${overview.row_count.toLocaleString('en-US')} rows, ${overview.columns.length} columns`
           : 'No supplementary catalogs loaded';
     }
 
@@ -1584,7 +1584,7 @@ export class ScalingExplorerModal {
       this.applySuppOverview(ov);
       this.opts.onNotify?.(
         'Loaded Demo TNG50-1 Supplementary Bundle',
-        `${ov.loaded_count} tables | ${ov.row_count} subhalos`,
+        `${ov.loaded_count} tables, ${ov.row_count} subhalos`,
       );
     } catch (err) {
       this.opts.onNotify?.(
@@ -1649,11 +1649,11 @@ export class ScalingExplorerModal {
       const p = this.suppHoveredPoint.raw;
       const cStr =
         q.color_meta && typeof p.color === 'number' && Number.isFinite(p.color)
-          ? ` | ${q.color_meta.label}: ${formatAxisNumber(p.color)}`
+          ? `, ${q.color_meta.label}: ${formatAxisNumber(p.color)}`
           : '';
-      this.actionSummaryEl.textContent = `SubfindID ${p.id} | ${q.x_meta.label}: ${formatAxisNumber(p.x)} | ${q.y_meta.label}: ${formatAxisNumber(p.y)}${cStr}`;
+      this.actionSummaryEl.textContent = `SubfindID ${p.id}, ${q.x_meta.label}: ${formatAxisNumber(p.x)}, ${q.y_meta.label}: ${formatAxisNumber(p.y)}${cStr}`;
     } else if (this.suppSelectedId !== null) {
-      this.actionSummaryEl.textContent = `Selected SubfindID ${this.suppSelectedId} | Inspecting Supplementary Dossier`;
+      this.actionSummaryEl.textContent = `Selected SubfindID ${this.suppSelectedId}, Inspecting Supplementary Dossier`;
     } else {
       const families = (this.suppOverview?.catalogs ?? []).map((c) => c.family_label).slice(0, 3).join(' + ');
       this.actionSummaryEl.textContent = `Joined: ${families}${(this.suppOverview?.loaded_count ?? 0) > 3 ? ` +${(this.suppOverview?.loaded_count ?? 0) - 3} more` : ''}`;
@@ -1673,7 +1673,7 @@ export class ScalingExplorerModal {
     if (q.slope !== null && Number.isFinite(q.slope)) {
       parts.push(`m = ${q.slope.toFixed(2)}`);
     }
-    this.statsReadoutEl.textContent = parts.join(' | ');
+    this.statsReadoutEl.textContent = parts.join(', ');
   }
 
   private async openSubhaloDossier(subhaloId: number): Promise<void> {
@@ -1935,7 +1935,7 @@ export class ScalingExplorerModal {
     const logMstar = toLogMass(focusObj.mstar);
     const logM200 = toLogMass(focusObj.m200c);
 
-    this.actionSummaryEl.textContent = `${isActive ? 'Active' : 'Focus'}: ${focusObj.name} | ${focusObj.suite} | log M★ ${logMstar !== null ? logMstar.toFixed(1) : 'N/A'} | log M₂₀₀c ${logM200 !== null ? logM200.toFixed(1) : 'N/A'}`;
+    this.actionSummaryEl.textContent = `${isActive ? 'Active' : 'Focus'}: ${focusObj.name}, ${focusObj.suite}, log M★ ${logMstar !== null ? logMstar.toFixed(1) : 'N/A'}, log M₂₀₀c ${logM200 !== null ? logM200.toFixed(1) : 'N/A'}`;
 
     const ref = this.pinnedRef;
     if (ref) {
@@ -1952,7 +1952,7 @@ export class ScalingExplorerModal {
     }
 
     const r = computePearsonR(this.plottedPoints);
-    const rText = r !== null ? ` | r = ${r.toFixed(2)}` : '';
+    const rText = r !== null ? `, r = ${r.toFixed(2)}` : '';
     const sampleText =
       this.plottedPoints.length === this.filteredCount
         ? `${this.plottedPoints.length} plotted`
@@ -2069,12 +2069,12 @@ export class ScalingExplorerModal {
       ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`HaloSight | ${preset.title}`, bounds.left, 22);
+      ctx.fillText(`HaloSight   ${preset.title}`, bounds.left, 22);
       ctx.fillStyle = tickColor;
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'right';
       const scaleTag = this.scaleFilter === 'ALL' ? 'All Scales' : this.scaleFilter;
-      ctx.fillText(`${this.plottedPoints.length} objects | ${scaleTag}`, bounds.right, 22);
+      ctx.fillText(`${this.plottedPoints.length} objects   ${scaleTag}`, bounds.right, 22);
     }
 
     // Plot interior background
@@ -2617,12 +2617,12 @@ export class ScalingExplorerModal {
       ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`HaloSight | ${q.y_meta.label} vs. ${q.x_meta.label}`, left, 22);
+      ctx.fillText(`HaloSight   ${q.y_meta.label} vs. ${q.x_meta.label}`, left, 22);
       ctx.fillStyle = tickColor;
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'right';
-      const rTxt = q.pearson_r !== null ? ` | r = ${q.pearson_r.toFixed(2)}` : '';
-      const rhoTxt = q.spearman_rho !== null ? ` | rho = ${q.spearman_rho.toFixed(2)}` : '';
+      const rTxt = q.pearson_r !== null ? `   r = ${q.pearson_r.toFixed(2)}` : '';
+      const rhoTxt = q.spearman_rho !== null ? `   rho = ${q.spearman_rho.toFixed(2)}` : '';
       ctx.fillText(`N = ${q.total_matched.toLocaleString('en-US')}${rTxt}${rhoTxt}`, right, 22);
     }
 
@@ -2807,7 +2807,7 @@ export class ScalingExplorerModal {
         q.spearman_rho !== null ? `rho = ${q.spearman_rho.toFixed(2)}` : null,
       ]
         .filter(Boolean)
-        .join('  |  ');
+        .join('   ');
       ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
       const tw = ctx.measureText(statLine).width;
       ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(12, 15, 22, 0.86)';
@@ -2987,7 +2987,7 @@ export class ScalingExplorerModal {
       store.selectObject(hit.obj);
     }
     this.close({ silent: true });
-    this.opts.onNotify?.(`Loaded ${hit.obj.name}`, `${hit.obj.suite} | ${hit.obj.scale}`);
+    this.opts.onNotify?.(`Loaded ${hit.obj.name}`, `${hit.obj.suite}, ${hit.obj.scale}`);
   }
 
   private showSuppHoverCard(pt: SuppPlottedPoint, wrapW: number, wrapH: number): void {
@@ -3015,7 +3015,7 @@ export class ScalingExplorerModal {
         <span class="se-hc-title mono">SubfindID ${pt.raw.id}</span>
         <span class="se-hc-badges">${badgeHtml}</span>
       </div>
-      <div class="se-hc-metrics mono">${metricsParts.join(' | ')}</div>
+      <div class="se-hc-metrics mono">${metricsParts.join(', ')}</div>
       <div class="se-hc-hint">Click to inspect full Supplementary Dossier</div>
     `;
     this.hoverCardEl.hidden = false;
@@ -3077,8 +3077,8 @@ export class ScalingExplorerModal {
         <span class="se-hc-title">${escapeHtml(obj.name)}</span>
         <span class="se-hc-badges">${badges.join('')}</span>
       </div>
-      <div class="se-hc-metrics mono">${metricsParts.join(' | ')}</div>
-      <div class="se-hc-hint">Click to load in 3D + Spectra | Shift+Click to pin as Ref</div>
+      <div class="se-hc-metrics mono">${metricsParts.join(', ')}</div>
+      <div class="se-hc-hint">Click to load in 3D + Spectra, Shift+Click to pin as Ref</div>
     `;
 
     this.hoverCardEl.hidden = false;
@@ -3209,7 +3209,7 @@ export class ScalingExplorerModal {
       uisfx.play(ok ? 'select' : 'click');
       this.opts.onNotify?.(
         ok ? 'Copied ApJ LaTeX binned median table' : 'ApJ LaTeX table generated',
-        `${q.median_y_binned.length} bins | ${q.total_matched} rows`,
+        `${q.median_y_binned.length} bins, ${q.total_matched} rows`,
       );
       return;
     }
@@ -3268,7 +3268,7 @@ export class ScalingExplorerModal {
     uisfx.play(ok ? 'select' : 'click');
     this.opts.onNotify?.(
       ok ? 'Copied ApJ LaTeX table' : 'ApJ LaTeX table generated',
-      `${entries.length} suites | ${this.plottedPoints.length} objects`,
+      `${entries.length} suites, ${this.plottedPoints.length} objects`,
     );
   }
 

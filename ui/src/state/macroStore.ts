@@ -757,31 +757,31 @@ export function describeMacroStep(step: MacroStep): string {
         ? `preset=${k.preset}${k.projection ? ` / ${k.projection}` : ''}`
         : `az=${isFiniteNum(k.azimuth_deg) ? Math.round(k.azimuth_deg) : 0} deg el=${isFiniteNum(k.elevation_deg) ? Math.round(k.elevation_deg) : 0} deg`;
     case 'set_rendering':
-      return `${k.render_mode} | ${k.field}${k.colormap ? ` | ${k.colormap}` : ''}`;
+      return `${k.render_mode}, ${k.field}${k.colormap ? `, ${k.colormap}` : ''}`;
     case 'cast_sightline':
-      return `b=${isFiniteNum(k.impact_kpc) ? k.impact_kpc.toFixed(1) : '0.0'} kpc | ${k.ion ?? 'OVI'} | ${k.lsf ? (k.lsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R=${isFiniteNum(k.resolving_power) ? Math.round(k.resolving_power) : 18000}`} SNR=${isFiniteNum(k.snr) ? Math.round(k.snr) : 25}`;
+      return `b=${isFiniteNum(k.impact_kpc) ? k.impact_kpc.toFixed(1) : '0.0'} kpc, ${k.ion ?? 'OVI'}, ${k.lsf ? (k.lsf === 'cos_g160m_lp4' ? 'COS G160M' : 'COS G130M') : `R=${isFiniteNum(k.resolving_power) ? Math.round(k.resolving_power) : 18000}`} SNR=${isFiniteNum(k.snr) ? Math.round(k.snr) : 25}`;
     case 'fit_voigt_multiplet':
-      return `${k.ion ?? 'OVI'} | ${isFiniteNum(k.components) ? k.components : 1} comp | [${isFiniteNum(k.v_min_kms) ? Math.round(k.v_min_kms) : -300}, ${isFiniteNum(k.v_max_kms) ? Math.round(k.v_max_kms) : 300}] km/s`;
+      return `${k.ion ?? 'OVI'}, ${isFiniteNum(k.components) ? k.components : 1} comp, [${isFiniteNum(k.v_min_kms) ? Math.round(k.v_min_kms) : -300}, ${isFiniteNum(k.v_max_kms) ? Math.round(k.v_max_kms) : 300}] km/s`;
     case 'compute_radial_profiles':
       return `${isFiniteNum(k.n_bins) ? k.n_bins : 24} shells${isFiniteNum(k.r_max_kpc) && k.r_max_kpc > 0 ? ` (r <= ${Math.round(k.r_max_kpc)} kpc)` : ''}`;
     case 'compute_galaxy_props':
       return `H2=${k.h2_model ?? 'BR06'}${k.compute_ks ? ' + KS' : ''}`;
     case 'run_bayesian_absorber':
-      return `${k.ion ?? 'OVI'} | ${isFiniteNum(k.n_walkers) ? k.n_walkers : 0} walkers x ${isFiniteNum(k.n_steps) ? k.n_steps : 0} steps`;
+      return `${k.ion ?? 'OVI'}, ${isFiniteNum(k.n_walkers) ? k.n_walkers : 0} walkers x ${isFiniteNum(k.n_steps) ? k.n_steps : 0} steps`;
     case 'run_outflow_analysis':
-      return `r=${isFiniteNum(k.r_shell_kpc) ? k.r_shell_kpc.toFixed(1) : '0.0'} kpc | v>${isFiniteNum(k.v_cut_kms) ? Math.round(k.v_cut_kms) : 0} km/s`;
+      return `r=${isFiniteNum(k.r_shell_kpc) ? k.r_shell_kpc.toFixed(1) : '0.0'} kpc, v>${isFiniteNum(k.v_cut_kms) ? Math.round(k.v_cut_kms) : 0} km/s`;
     case 'run_dm_halo_fit':
       return `${k.profile_model ?? 'NFW'} (r <= ${isFiniteNum(k.r_max_kpc) ? Math.round(k.r_max_kpc) : 0} kpc)`;
     case 'run_igm_p1d':
-      return `z=${isFiniteNum(k.redshift) ? k.redshift.toFixed(2) : '0.00'} | ${isFiniteNum(k.n_skewers) ? k.n_skewers : 0} skewers`;
+      return `z=${isFiniteNum(k.redshift) ? k.redshift.toFixed(2) : '0.00'}, ${isFiniteNum(k.n_skewers) ? k.n_skewers : 0} skewers`;
     case 'run_mhd_topology':
-      return `${k.field} | ${isFiniteNum(k.grid_size) ? k.grid_size : 0}^3${k.compute_rm ? ' + RM' : ''}`;
+      return `${k.field}, ${isFiniteNum(k.grid_size) ? k.grid_size : 0}^3${k.compute_rm ? ' + RM' : ''}`;
     case 'export_fits':
       return `${k.kind} -> ${k.output_path}`;
     case 'export_votable':
       return `${k.kind} -> ${k.output_path}${k.broadcast_samp ? ' (+SAMP)' : ''}`;
     case 'generate_bibtex':
-      return `${k.suite} | ${k.cloudy_model}`;
+      return `${k.suite}, ${k.cloudy_model}`;
   }
 }
 

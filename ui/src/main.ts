@@ -4312,7 +4312,7 @@ function bootstrap(): () => void {
     const curTab = getActiveRightTab(spectra.el);
     const saved = saveCustomWorkspacePreset({
       name: `Saved ${st.activeScale} (${curTab})`,
-      description: `${st.layoutMode} (${Math.round(split.getRatio() * 100)}%) | ${curTab} | ${st.theme} | ${lastCameraPreset}`,
+      description: `${st.layoutMode} (${Math.round(split.getRatio() * 100)}%), ${curTab}, ${st.theme}, ${lastCameraPreset}`,
       layoutMode: st.layoutMode,
       splitRatio: split.getRatio(),
       rightTab: curTab,

@@ -659,7 +659,7 @@ export class StarforgeGmcModal {
     this.mapCanvasEl.addEventListener('mousemove', (e) => this.handleMapHover(e));
     this.mapCanvasEl.addEventListener('mouseleave', () => {
       if (!this.data) return;
-      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm^-2 | ${this.data.sinks.length} PartType5 sinks shown`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm^-2, ${this.data.sinks.length} PartType5 sinks shown`);
     });
   }
 
@@ -835,7 +835,7 @@ export class StarforgeGmcModal {
       {
         label: formatMathHtml('Cloud Mass $M_{\\rm cloud}$'),
         value: formatMathHtml(`$${(d.preset.m_cloud_msun / 1e4).toFixed(1)}\\times 10^4\\,M_\\odot$`),
-        sub: `${d.preset.r_cloud_pc.toFixed(0)} pc radius | ${d.preset.min_spatial_res_au.toFixed(0)} AU min`,
+        sub: `${d.preset.r_cloud_pc.toFixed(0)} pc radius, ${d.preset.min_spatial_res_au.toFixed(0)} AU min`,
       },
       {
         label: formatMathHtml('Virial Param. $\\alpha_{\\rm vir}$'),
@@ -1067,7 +1067,7 @@ export class StarforgeGmcModal {
       });
     });
 
-    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${d.column_map.mean_log10_nh2.toFixed(2)} cm^-2 | ${d.sinks.length} PartType5 sinks shown`);
+    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${d.column_map.mean_log10_nh2.toFixed(2)} cm^-2, ${d.sinks.length} PartType5 sinks shown`);
   }
 
   private redrawActiveCanvas(): void {
@@ -1291,7 +1291,7 @@ export class StarforgeGmcModal {
     ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `${barPc.toFixed(0)} pc | min dx = ${d.preset.min_spatial_res_au.toFixed(0)} AU`,
+      `${barPc.toFixed(0)} pc, min dx = ${d.preset.min_spatial_res_au.toFixed(0)} AU`,
       ox + 18,
       oy + 38,
     );
@@ -1382,9 +1382,9 @@ export class StarforgeGmcModal {
       }
     }
     if (best) {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log N_{\\rm H₂}$ = ${logNh2.toFixed(2)} | Sink #${best.particle_id}: ${best.mass_msun.toFixed(2)} $M_\\odot$ (${best.stage.replace(/_/g, ' ')})`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log N_{\\rm H₂}$ = ${logNh2.toFixed(2)}, Sink #${best.particle_id}: ${best.mass_msun.toFixed(2)} $M_\\odot$ (${best.stage.replace(/_/g, ' ')})`);
     } else {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc | $\\log_{10} N_{\\rm H₂}$ = ${logNh2.toFixed(2)} cm^-2`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log_{10} N_{\\rm H₂}$ = ${logNh2.toFixed(2)} cm^-2`);
     }
   }
 
@@ -1562,7 +1562,7 @@ export class StarforgeGmcModal {
     ctx.restore();
     ctx.fillText('Kroupa (2001) Broken PL', lx + 30, ly + 56.5);
 
-    this.imfReadoutEl.textContent = `M_peak = ${d.imf.m_peak_msun.toFixed(2)} M\u2609 | Chabrier D_KS = ${d.imf.ks_d_chabrier05.toFixed(3)} (p = ${d.imf.ks_p_chabrier05.toFixed(3)})`;
+    this.imfReadoutEl.textContent = `M_peak = ${d.imf.m_peak_msun.toFixed(2)} M\u2609, Chabrier D_KS = ${d.imf.ks_d_chabrier05.toFixed(3)} (p = ${d.imf.ks_p_chabrier05.toFixed(3)})`;
   }
 
   private drawNpdfChart(): void {
@@ -1751,7 +1751,7 @@ export class StarforgeGmcModal {
     ctx.stroke();
     drawMathText(ctx, `Power-Law Tail (α = ${d.npdf.powerlaw_alpha.toFixed(2)})`, lx + 32, ly + 56.5, { align: 'left', size: 10, color: c.text });
 
-    this.npdfReadoutEl.innerHTML = formatMathHtml(`$\\sigma_{\\rm ln}$ = ${d.npdf.sigma_ln_sigma.toFixed(2)} | $\\alpha_{\\rm tail}$ = ${d.npdf.powerlaw_alpha.toFixed(2)} | $f(>10^{22})$ = ${(d.npdf.dense_mass_fraction_1e22 * 100).toFixed(1)}%`);
+    this.npdfReadoutEl.innerHTML = formatMathHtml(`$\\sigma_{\\rm ln}$ = ${d.npdf.sigma_ln_sigma.toFixed(2)}, $\\alpha_{\\rm tail}$ = ${d.npdf.powerlaw_alpha.toFixed(2)}, $f(>10^{22})$ = ${(d.npdf.dense_mass_fraction_1e22 * 100).toFixed(1)}%`);
   }
 
   private drawSfeChart(): void {
@@ -1899,6 +1899,6 @@ export class StarforgeGmcModal {
     });
     ctx.restore();
 
-    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${d.t_over_tff.toFixed(2)}\\,t_{\\rm ff}$ (${d.t_myr.toFixed(2)} Myr) | SFE = ${(d.sfe_current * 100).toFixed(2)}% | $\\alpha_{\\rm vir}$ = ${d.virial.alpha_vir.toFixed(2)}`);
+    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${d.t_over_tff.toFixed(2)}\\,t_{\\rm ff}$ (${d.t_myr.toFixed(2)} Myr), SFE = ${(d.sfe_current * 100).toFixed(2)}%, $\\alpha_{\\rm vir}$ = ${d.virial.alpha_vir.toFixed(2)}`);
   }
 }
