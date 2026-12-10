@@ -17,6 +17,7 @@ import {
   type UploadedDatasetInspection,
   type UpstreamRunResponse,
 } from '../lib/wave3dRealTools';
+import { joinInlineParts } from '../lib/inlineParts';
 export { fmtSci };
 
 export interface ObservedSpectrum1D {
@@ -1982,7 +1983,7 @@ export class LinetoolsToolkitModal {
 
       ctx.fillStyle = light ? '#334155' : '#cbd5e1';
       ctx.textAlign = 'right';
-      const summary = `W_r = ${fmtFinite(a.ew_rest_ma, 0)} m\u212b | log\u2081\u2080 N\u2090 = ${fmtFinite(a.log_n_a, 2)}`;
+      const summary = joinInlineParts([`W_r = ${fmtFinite(a.ew_rest_ma, 0)} m\u212b`, `log\u2081\u2080 N\u2090 = ${fmtFinite(a.log_n_a, 2)}`]);
       ctx.fillText(summary, padL + plotW - 8, yTop + 14);
 
       // Y-axis ticks (0 and 1)

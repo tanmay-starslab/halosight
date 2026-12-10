@@ -107,6 +107,19 @@ IONS_16 = [
 # quantizes to 1 and n_e collapses to its neutral floor (#2783).
 IONS_EXTRA = [("OII", "Oxygen", 1), ("OIII", "Oxygen", 2), ("NII", "Nitrogen", 1), ("HII", "Hydrogen", 1)]
 
+# Fifth extra row "NE": CLOUDY's own electron density, n_e / (NE_NORM n_H), rebuilt from the saved
+# ion fractions of all ten elements (sum over elements of A_X * sum_k k f_k). The (1.16 f(H II) +
+# 1e-4 f(H I)) closure omits the electrons from C, Mg, Si, S, Fe in cool dense gas, where the
+# floor undershoots CLOUDY by 0.4-0.5 dex at n_H >= 100 and T ~ 6300 K, and so the [O II]
+# emissivity by 0.3-0.6 dex (#2783). NE_NORM keeps the ratio <= 1 inside the u8 range
+# (fully ionized H + He + metals at [Z] = 1 gives n_e/n_H ~ 1.3).
+NE_NORM = 1.5
+# log10 A_X / A_H, Grevesse, Asplund, Sauval & Scott 2010 (Ap&SS 328, 179) = CLOUDY "abundances GASS10".
+LOG_ABUND_GASS10 = {
+    "Helium": -1.07, "Carbon": -3.57, "Nitrogen": -4.17, "Oxygen": -3.31, "Neon": -4.07,
+    "Magnesium": -4.40, "Silicon": -4.49, "Sulphur": -4.88, "Iron": -4.50,
+}
+
 # CLOUDY c23.01 line labels saved per model (exact c23 labels, so CLOUDY never substitutes a
 # "best match"; O  8 18.9689A is the c23 Lyman-alpha doublet blend).
 EMISSION_LABELS = [
@@ -419,19 +432,34 @@ def cmd_pack(a: argparse.Namespace) -> None:
     import h5py
 
     dest = Path(a.dest)
+    def q8(logf):
+        norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
+        return np.round(norm * 255.0).astype(np.uint8)
+
     def quantize(f, rows):
         ion_q = []
         for _, el, st in rows:
             logf = f[el][st].astype(np.float64)  # (z, nH, Z, T)
             if np.isnan(logf).any():
                 sys.exit(f"{el} stage {st + 1}: {int(np.isnan(logf).sum())} missing models; re-run them first")
-            norm = np.clip((logf - LOGF_MIN) / (LOGF_MAX - LOGF_MIN), 0.0, 1.0)
-            ion_q.append(np.round(norm * 255.0).astype(np.uint8))
+            ion_q.append(q8(logf))
         return np.stack(ion_q, axis=0)
+
+    def electron_row(f):
+        """log10(n_e / (NE_NORM n_H)) on the (z, nH, Z, T) grid; metals scale with 10**[Z]."""
+        zscale = 10.0 ** METALS[None, None, : f['Hydrogen'].shape[3], None]  # full grid: all 6 [Z]
+        ne = 10.0 ** f["Hydrogen"][1].astype(np.float64)
+        for el, la in LOG_ABUND_GASS10.items():
+            fr = 10.0 ** f[el][:].astype(np.float64)  # (stage, z, nH, Z, T), log10 -> linear
+            charge = np.arange(fr.shape[0]).reshape(-1, 1, 1, 1, 1)
+            ne = ne + 10.0 ** la * (1.0 if el == "Helium" else zscale) * (charge * fr).sum(axis=0)
+        if np.isnan(ne).any():
+            sys.exit("electron row: missing models; re-run them first")
+        return q8(np.log10(ne / NE_NORM))[None]
 
     with h5py.File(a.h5, "r") as f:
         ion_lut = quantize(f, IONS_16)  # (16, 5, 56, 6, 61), same order as IonId::index()
-        extra_lut = quantize(f, IONS_EXTRA)  # (4, 5, 56, 6, 61), same per-ion layout
+        extra_lut = np.concatenate([quantize(f, IONS_EXTRA), electron_row(f)])  # (5, 5, 56, 6, 61)
         cpu_h = float(f.attrs.get("cpu_hours", 0.0))
         exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
         trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
@@ -459,7 +487,9 @@ def cmd_pack(a: argparse.Namespace) -> None:
         "extra": {
             "file": "cloudy_ions_extra_c23_fg20.bin",
             "shape": list(extra_lut.shape),
-            "ions": [x[0] for x in IONS_EXTRA],
+            "ions": [x[0] for x in IONS_EXTRA] + ["NE"],
+            "ne_norm": NE_NORM,
+            "ne_abundances": "GASS10 (Grevesse et al. 2010, Ap&SS 328, 179), metals scaled by 10^[Z]",
             "raw_sha256": hashlib.sha256(extra_bytes).hexdigest(),
         },
         "provenance": {

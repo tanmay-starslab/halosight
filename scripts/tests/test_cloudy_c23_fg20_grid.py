@@ -108,7 +108,9 @@ def test_pack_rejects_missing_models_and_records_trim(tmp_path):
     assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # HDF5 predates the trim line
     # Extra stages: Oxygen stage 2 (O III) packed from its own row, -3 dex -> q = round(255 * 9 / 12).
     extra = np.frombuffer((tmp_path / "cloudy_ions_extra_c23_fg20.bin").read_bytes(), np.uint8)
-    assert extra.size == 4 * 2 and (extra == 191).all()
+    assert extra.size == 5 * 2 and (extra[:8] == 191).all()
+    # NE row: n_e/n_H ~ 1e-3 (H II) plus a little He/metals, normalized by 1.5: q ~ 190, not the 191 of 1e-3.
+    assert (extra[8:] > 180).all() and (extra[8:] < 191).all()
 
     with h5py.File(h5, "a") as f:
         f.attrs["cloudy_trim"] = g.TRIM
@@ -138,9 +140,9 @@ def test_shipped_lut_matches_meta_and_generator():
     assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # built before 'set trim -20'
     extra = (data / meta["extra"]["file"]).read_bytes()
     assert hashlib.sha256(extra).hexdigest() == meta["extra"]["raw_sha256"]
-    assert meta["extra"]["shape"] == [len(g.IONS_EXTRA)] + meta["shape"][1:]
+    assert meta["extra"]["shape"] == [len(g.IONS_EXTRA) + 1] + meta["shape"][1:]
     assert len(extra) == int(np.prod(meta["extra"]["shape"]))
-    assert meta["extra"]["ions"] == [x[0] for x in g.IONS_EXTRA] == ["OII", "OIII", "NII", "HII"]
+    assert meta["extra"]["ions"] == [x[0] for x in g.IONS_EXTRA] + ["NE"] == ["OII", "OIII", "NII", "HII", "NE"]
 
 
 def test_gather_and_resume_reject_shards_run_without_trim(tmp_path, monkeypatch):

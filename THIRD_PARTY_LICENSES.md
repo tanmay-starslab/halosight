@@ -77,7 +77,7 @@ Desktop releases (`.github/workflows/release.yml`, bundled inside `toolkits/envs
 HaloSight's Rust engine (`cgs-core`, `cgs-server`, `cgs-cli`, 274 external workspace crates) and Tauri desktop shell (`halosight-desktop` in `src-tauri/`, 591 external crates) link against crates.io dependencies under the following licenses (verified via `cargo metadata`):
 
 - **Permissive licenses:** `MIT`, `Apache-2.0`, `MIT OR Apache-2.0` (including `WITH LLVM-exception`), `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unlicense`, `0BSD`, `BSL-1.0`, `CC0-1.0`, `MIT-0`, `Unicode-3.0` (`icu_*`), `CDLA-Permissive-2.0` (`webpki-roots`).
-- **Weak-copyleft / dual-licensed crates:** `MPL-2.0` (Tauri Linux GTK/WebKit/tray bindings and transitive helpers), and `LGPL-2.1-or-later` only as a disjunctive alternative in dual/triple-licensed crates (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, where the permissive `MIT` / `Apache-2.0` option applies).
+- **Weak-copyleft / dual-licensed crates:** `MPL-2.0` (Tauri Linux GTK/WebKit/tray bindings and transitive helpers; also `lightningcss`, a dev-only npm build dependency of vite 8 that is not shipped), and `LGPL-2.1-or-later` only as a disjunctive alternative in dual/triple-licensed crates (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, where the permissive `MIT` / `Apache-2.0` option applies).
 - **Direct workspace dependencies:** `axum`, `tokio`, `tokio-util`, `tower`, `tower-http`, `http-body-util`, `reqwest`, `rayon`, `kiddo`, `serde`, `serde_json`, `thiserror`, `byteorder`, `bytes`, `flate2`, `zip`, `clap`, `sysinfo`, `tracing`, `tracing-subscriber`, `portable-pty`, `toml`, `libc`, and `tauri` / `tauri-build` / `tauri-plugin-updater` / `tauri-plugin-opener` / `getrandom` / `webkit2gtk` in `src-tauri`.
 
 ---
