@@ -252,7 +252,8 @@ mod tests {
         ] {
             let payload = serde_json::json!({
                 "instrument": inst_id,
-                "redshift": 0.05,
+                // NIRSpec high-res gratings start at 8100 A, so H-alpha needs z >~ 0.23.
+                "redshift": if inst_id == "jwst_nirspec_ifu" { 0.5 } else { 0.05 },
                 "nx": 12,
                 "ny": 12,
                 "n_wave": 48,
