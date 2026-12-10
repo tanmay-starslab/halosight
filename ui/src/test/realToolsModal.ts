@@ -100,7 +100,7 @@ export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void>
       assert.ok(fresh.every((n) => re.test(n)), `${c.file}: ${sel} raised ${JSON.stringify(fresh)}`);
     }
     // hygiene: no dot or bullet separators, no native title tooltips
-    assert.equal(/[·•]/.test(root.textContent ?? ''), false, `${c.file}: no middle-dot or bullet separators`);
+    assert.equal(/[\u00b7\u2022]/.test(root.textContent ?? ''), false, `${c.file}: no middle-dot or bullet separators`);
     assert.equal(root.querySelectorAll('[title]').length, 0, `${c.file}: no native title= tooltips`);
   });
 }
