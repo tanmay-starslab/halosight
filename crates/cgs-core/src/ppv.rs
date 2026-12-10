@@ -740,10 +740,11 @@ mod tests {
 
     #[test]
     fn default_channels_widen_to_hold_a_broad_lsf() {
-        // O VII 21.6 with XRISM: R = E / 5 eV ~ 115, an LSF FWHM ~ 2600 km/s.
-        let snap = snapshot(&[([0.0; 3], [0.0; 3], 1.0e6)], 3.0, 0.0);
-        let mut req = request(&snap, "OVII_21.6", 8);
-        req.n_chan = 128;
+        // Fe XXV 1.85 with XRISM: R = E / 5 eV ~ 1340, an LSF FWHM ~ 224 km/s. O VII 21.6 is
+        // below the 1.7 keV gate-valve-closed cutoff, so the window is narrowed to make it broad.
+        let snap = snapshot(&[([0.0; 3], [0.0; 3], 5.0e7)], 3.0, 0.0);
+        let mut req = request(&snap, "FeXXV_1.85", 8);
+        req.n_chan = 16;
         req.instrument = Some(SyntheticIfuInstrument::XrismResolve);
         req.dv_kms = Some(10.0);
         let narrow = render_ppv_cube(&snap, &req).unwrap();

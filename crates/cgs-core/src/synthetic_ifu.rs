@@ -5,9 +5,9 @@
 //! flagship observatories spanning X-ray to mid-infrared wavelengths:
 //!
 //! - **VLT/MUSE WFM** (4650–9300 Å, `R = 3000`, `0.20"` spaxel, `0.65"` PSF; Bacon et al. 2010)
-//! - **Keck/KCWI Blue Medium** (3500–5600 Å, `R = 4000`, `0.29"` spaxel, `0.80"` PSF; Morrissey et al. 2018)
-//! - **JWST/NIRSpec IFU** (0.6–5.3 μm, `R = 2700`, `0.10"` spaxel, `0.12"` PSF; Jakobsen et al. 2022)
-//! - **XRISM/Resolve** (0.3–12.0 keV / 1.03–41.33 Å, `R = 1340` at 6.7 keV, `30"` spaxel, `78"` PSF; Tashiro et al. 2020)
+//! - **Keck/KCWI Blue Medium** (3500–5500 Å, `R = 4000`, `0.29"` spaxel, `0.80"` PSF; Morrissey et al. 2018)
+//! - **JWST/NIRSpec IFU** (0.81–5.27 μm, high-resolution gratings, `R = 2700`, `0.10"` spaxel, `0.12"` PSF; Jakobsen et al. 2022)
+//! - **XRISM/Resolve** (1.7–12.0 keV / 1.03–7.29 Å, gate valve closed, `R = 1340` at 6.7 keV, `30"` spaxel, `78"` mirror HPD; Tashiro et al. 2020)
 //!
 //! Pipeline stages:
 //! 1. Spatially resolved exponential surface-brightness and rotating + turbulent kinematic field.
@@ -46,11 +46,11 @@ pub enum SyntheticIfuInstrument {
     /// VLT/MUSE Wide-Field Mode (optical, 4650–9300 Å, R ≈ 3000).
     #[default]
     MuseWfm,
-    /// Keck/KCWI Blue Medium Slicer (blue optical, 3500–5600 Å, R ≈ 4000).
+    /// Keck/KCWI Blue Medium Slicer (blue optical, 3500–5500 Å, R ≈ 4000).
     KcwiBlueMedium,
-    /// JWST/NIRSpec IFU High-Resolution (near-IR, 6000–53000 Å, R ≈ 2700).
+    /// JWST/NIRSpec IFU High-Resolution (near-IR, 8100–52700 Å, R ≈ 2700).
     JwstNirspecIfu,
-    /// XRISM/Resolve X-ray Microcalorimeter IFU (0.3–12 keV / 1.03–41.33 Å, R ≈ 1340 at Fe-K).
+    /// XRISM/Resolve X-ray Microcalorimeter IFU (1.7–12 keV / 1.03–7.29 Å with the gate valve closed, R ≈ 1340 at Fe-K).
     XrismResolve,
 }
 
@@ -118,6 +118,10 @@ impl SyntheticIfuInstrument {
                     display_name: "VLT/MUSE WFM".to_string(),
                     observatory: "ESO VLT (UT4)".to_string(),
                     band: "Optical".to_string(),
+                    // ESO MUSE page: nominal 4800-9300 A, WFM extended mode down to 4650 A;
+                    // R = 1770 (4650 A) to 3590 (9300 A), so 3000 is the ~7000 A value; 1 arcmin
+                    // WFM field, 0.2" sampling, read noise 2.6 e-. The 0.65" PSF is a seeing
+                    // assumption, not an instrument constant. Gain is not sourced.
                     wavelength_min_a: 4650.0,
                     wavelength_max_a: 9300.0,
                     resolving_power: r,
@@ -140,8 +144,12 @@ impl SyntheticIfuInstrument {
                     display_name: "Keck/KCWI Blue Medium".to_string(),
                     observatory: "W. M. Keck Observatory (Keck II)".to_string(),
                     band: "Blue Optical / Near-UV".to_string(),
+                    // Keck KCWI configurations page: BM total range 3500-5500 A (BL is 3500-5600 A),
+                    // R = 4000 and a 16.5" x 20.4" field with the Medium slicer. The 0.29" spaxel
+                    // is the 2x-binned along-slice pixel (unverified), the 0.80" PSF is a seeing
+                    // assumption, and sensitivity/gain are not sourced.
                     wavelength_min_a: 3500.0,
-                    wavelength_max_a: 5600.0,
+                    wavelength_max_a: 5500.0,
                     resolving_power: r,
                     lsf_fwhm_kms: C_KMS / r,
                     spaxel_arcsec: 0.29,
@@ -161,9 +169,13 @@ impl SyntheticIfuInstrument {
                     id: self.as_str().to_string(),
                     display_name: "JWST/NIRSpec IFU (High-Res)".to_string(),
                     observatory: "James Webb Space Telescope".to_string(),
-                    band: "Near-Infrared (0.6-5.3 um)".to_string(),
-                    wavelength_min_a: 6000.0,
-                    wavelength_max_a: 53_000.0,
+                    band: "Near-Infrared (0.81-5.27 um)".to_string(),
+                    // JWST docs, NIRSpec Dispersers and Filters: the R~2700 H gratings cover
+                    // 0.81 (G140H/F070LP) to 5.27 um (G395H/F290LP); 0.6-5.3 um is the R~100 prism.
+                    // IFU field 3" x 3", 30 slices of 0.1". Along-slice sampling, PSF, sensitivity
+                    // and gain are not sourced.
+                    wavelength_min_a: 8100.0,
+                    wavelength_max_a: 52_700.0,
                     resolving_power: r,
                     lsf_fwhm_kms: C_KMS / r,
                     spaxel_arcsec: 0.10,
@@ -181,15 +193,18 @@ impl SyntheticIfuInstrument {
                 }
             }
             Self::XrismResolve => {
-                // 0.3 - 12.0 keV => 1.0332 - 41.328 A; 5 eV FWHM at Fe XXV 6.7004 keV => R = 1340
+                // 1.7 - 12.0 keV (gate valve closed; HEASARC XRISM POG, Resolve) => 1.0332 - 7.2932 A;
+                // POG: 3.05' array, 30" pixels, mirror HPD 1.3' (= the 78" below, an HPD not a FWHM),
+                // 4.5-4.8 eV expected, "better than 5 eV" over 1.7-12 keV, so 5 eV is conservative;
+                // 5 eV FWHM at Fe XXV 6.7004 keV => R = 1340
                 let r = 1340.0;
                 InstrumentMetadata {
                     id: self.as_str().to_string(),
                     display_name: "XRISM/Resolve Microcalorimeter".to_string(),
                     observatory: "XRISM (JAXA/NASA/ESA)".to_string(),
-                    band: "X-ray (0.3-12.0 keV)".to_string(),
+                    band: "X-ray (1.7-12.0 keV)".to_string(),
                     wavelength_min_a: 1.033,
-                    wavelength_max_a: 41.328,
+                    wavelength_max_a: 7.2932,
                     resolving_power: r,
                     lsf_fwhm_kms: C_KMS / r,
                     spaxel_arcsec: 30.0,
@@ -895,7 +910,7 @@ fn validate_and_resolve(
     }
 
     // XRISM/Resolve is an X-ray microcalorimeter with approximately constant energy resolution
-    // (~5 eV FWHM across 0.3-12 keV), so its resolving power R = E / dE scales inversely with
+    // (~5 eV FWHM across 1.7-12 keV), so its resolving power R = E / dE scales inversely with
     // observed wavelength unless the caller explicitly specifies a resolving_power override.
     if req.instrument == SyntheticIfuInstrument::XrismResolve && req.resolving_power.is_none() {
         let eff_r = effective_resolving_power(req.instrument, primary_obs_a)?;
@@ -1669,8 +1684,11 @@ mod tests {
         // the vacuum value, NIST ASD H I 2-3: 6564.60 A observed; 6564.614 = Morton (2000) of 6562.801.
         const HA_VAC_MARKER_A: f64 = 6564.614;
         for inst in [SyntheticIfuInstrument::MuseWfm, SyntheticIfuInstrument::JwstNirspecIfu] {
+            // H-alpha must land in band: NIRSpec high-res gratings start at 8100 A (z >~ 0.23).
+            let redshift = if inst == SyntheticIfuInstrument::JwstNirspecIfu { 0.5 } else { 0.05 };
             let req = SyntheticIfuRequest {
                 instrument: inst,
+                redshift,
                 nx: 9,
                 ny: 9,
                 n_wave: 129,
@@ -1711,13 +1729,13 @@ mod tests {
 
         let kcwi = SyntheticIfuInstrument::KcwiBlueMedium.metadata();
         assert!((kcwi.wavelength_min_a - 3500.0).abs() < 1e-6);
-        assert!((kcwi.wavelength_max_a - 5600.0).abs() < 1e-6);
+        assert!((kcwi.wavelength_max_a - 5500.0).abs() < 1e-6);
         assert!((kcwi.resolving_power - 4000.0).abs() < 1e-6);
         assert!((kcwi.spaxel_arcsec - 0.29).abs() < 1e-6);
 
         let jwst = SyntheticIfuInstrument::JwstNirspecIfu.metadata();
-        assert!((jwst.wavelength_min_a - 6000.0).abs() < 1e-6);
-        assert!((jwst.wavelength_max_a - 53_000.0).abs() < 1e-6);
+        assert!((jwst.wavelength_min_a - 8100.0).abs() < 1e-6);
+        assert!((jwst.wavelength_max_a - 52_700.0).abs() < 1e-6);
         assert!((jwst.resolving_power - 2700.0).abs() < 1e-6);
         assert!((jwst.spaxel_arcsec - 0.10).abs() < 1e-6);
         // Vacuum H-alpha (NIST ASD 6564.60 A); NIRSpec cubes are on a vacuum scale.
@@ -1725,7 +1743,7 @@ mod tests {
         assert!((muse.default_line_rest_a - 6562.801).abs() < 1e-9, "MUSE stays air (AWAV)");
 
         let xrism = SyntheticIfuInstrument::XrismResolve.metadata();
-        assert!(xrism.wavelength_min_a < 1.1 && xrism.wavelength_max_a > 40.0);
+        assert!(xrism.wavelength_min_a < 1.1 && (xrism.wavelength_max_a - 7.2932).abs() < 1e-4);
         assert!((xrism.resolving_power - 1340.0).abs() < 1e-6);
         assert!((xrism.spaxel_arcsec - 30.0).abs() < 1e-6);
         assert!((xrism.read_noise_e - 0.0).abs() < 1e-12);
@@ -1744,7 +1762,7 @@ mod tests {
         for instrument in SyntheticIfuInstrument::ALL {
             let req = SyntheticIfuRequest {
                 instrument,
-                redshift: 0.05,
+                redshift: if instrument == SyntheticIfuInstrument::JwstNirspecIfu { 0.5 } else { 0.05 },
                 nx: 16,
                 ny: 16,
                 n_wave: 64,
@@ -1781,7 +1799,7 @@ mod tests {
         // High spatial resolution, zero PSF blurring, no noise -> exact velocity gradient recovery.
         let req = SyntheticIfuRequest {
             instrument: SyntheticIfuInstrument::JwstNirspecIfu,
-            redshift: 0.1,
+            redshift: 0.5,
             nx: 21,
             ny: 21,
             n_wave: 96,
@@ -1981,7 +1999,7 @@ mod tests {
             res_fe.instrument.resolving_power
         );
 
-        // O VIII Ly-alpha at z=0 (18.969 A = 653.6 eV => R ≈ 130.7)
+        // Si XIII He-alpha w at z=0 (6.648 A = 1865 eV => R ≈ 373); O VIII (0.65 keV) is below the 1.7 keV gate-valve-closed cutoff.
         let req_o8 = SyntheticIfuRequest {
             instrument: SyntheticIfuInstrument::XrismResolve,
             redshift: 0.0,
@@ -1991,24 +2009,24 @@ mod tests {
             half_window_kms: 3000.0,
             include_noise: false,
             features: vec![SpectralFeatureSpec {
-                name: "O VIII Lya".to_string(),
-                rest_wavelength_a: 18.969,
+                name: "Si XIII He-a w".to_string(),
+                rest_wavelength_a: 6.648,
                 amplitude: 15.0,
                 is_absorption: false,
                 intrinsic_sigma_kms: Some(100.0),
             }],
             ..Default::default()
         };
-        let res_o8 = synthesize_ifu_cube(&req_o8).expect("XRISM O VIII should succeed");
-        let expected_r = (HC_EV_ANGSTROM / 18.969) / XRISM_RESOLVE_FWHM_EV;
+        let res_o8 = synthesize_ifu_cube(&req_o8).expect("XRISM Si XIII should succeed");
+        let expected_r = (HC_EV_ANGSTROM / 6.648) / XRISM_RESOLVE_FWHM_EV;
         assert!(
             (res_o8.instrument.resolving_power - expected_r).abs() < 1.0,
-            "expected O VIII R≈{expected_r:.1}, got {}",
+            "expected Si XIII R≈{expected_r:.1}, got {}",
             res_o8.instrument.resolving_power
         );
         assert!(
-            res_o8.instrument.lsf_fwhm_kms > 9.0 * res_fe.instrument.lsf_fwhm_kms,
-            "O VIII LSF FWHM should be ~10x broader in velocity than Fe-K"
+            res_o8.instrument.lsf_fwhm_kms > 3.0 * res_fe.instrument.lsf_fwhm_kms,
+            "Si XIII LSF FWHM should be ~3.6x broader in velocity than Fe-K"
         );
 
         // Explicit resolving_power override must still be respected.
