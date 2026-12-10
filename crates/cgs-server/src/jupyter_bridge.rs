@@ -2542,8 +2542,9 @@ mod tests {
         let app = build_router(state);
         // Print immediately and flush, then spawn a detached-ish child (same pgrp) and sleep past timeout.
         let payload = serde_json::json!({
-            "code": "import sys, time\nprint('PARTIAL_BEFORE_TIMEOUT_MARKER', flush=True)\ntime.sleep(10)\n",
-            "timeout_secs": 1
+            "code": "import sys, time\nprint('PARTIAL_BEFORE_TIMEOUT_MARKER', flush=True)\ntime.sleep(60)\n",
+            // 1 s raced the Python harness start-up (import cost) and lost on loaded or NFS-backed hosts.
+            "timeout_secs": 5
         });
         let resp = app
             .oneshot(
