@@ -2791,6 +2791,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
         ne_cm3: Vec::new(),
         sfr_msun_yr,
         dust_msun,
+        eeos_hi: None,
         stars: Some(stars),
         black_holes: Some(bhs),
         element_abundances: None,

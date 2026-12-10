@@ -1534,8 +1534,8 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
                 "model": {"type": "string"},
                 "hi_model": {
                     "type": "string",
-                    "enum": ["snapshot", "cloudy"],
-                    "description": "H I neutral-fraction source ('snapshot' default or 'cloudy').",
+                    "enum": ["snapshot", "cloudy", "eeos"],
+                    "description": "H I neutral-fraction source ('snapshot' default, 'cloudy' or 'eeos').",
                 },
                 "include_absorbers": {
                     "type": "boolean",
@@ -2898,11 +2898,11 @@ class CgsMcpServer:
                     payload[opt_key] = arguments[opt_key]
             if "hi_model" in arguments and arguments["hi_model"] is not None:
                 raw_hi = arguments["hi_model"]
-                if raw_hi not in ("snapshot", "cloudy"):
+                if raw_hi not in ("snapshot", "cloudy", "eeos"):
                     return self._err(
                         req_id,
                         JSONRPC_INVALID_PARAMS,
-                        "halosight_raycast_two_point 'hi_model' must be 'snapshot' or 'cloudy'",
+                        "halosight_raycast_two_point 'hi_model' must be 'snapshot', 'cloudy' or 'eeos'",
                     )
                 payload["hi_model"] = raw_hi
             if arguments.get("include_absorbers") is True:

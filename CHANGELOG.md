@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Opt-in `hi_model: eeos` (`--hi-model eeos`): atomic H I of eEOS star-forming cells from the SH03 cold fraction times `1 - f_H2` (BR06); default unchanged (#1517)
 - Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
 ### Fixed
 

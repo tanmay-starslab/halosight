@@ -2516,6 +2516,7 @@ mod tests {
                 ne_cm3: Vec::new(),
                 sfr_msun_yr: Vec::new(),
                 dust_msun: Vec::new(),
+                eeos_hi: None,
                 stars: Some(StarParticles {
                     x_kpc: star_offsets.iter().map(|p| (p[0] + sx) as f32).collect(),
                     y_kpc: star_offsets.iter().map(|p| (p[1] + sy) as f32).collect(),

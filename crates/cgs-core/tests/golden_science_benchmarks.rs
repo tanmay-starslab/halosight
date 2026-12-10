@@ -1214,6 +1214,7 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
         ne_cm3: Vec::new(),
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
+        eeos_hi: None,
         stars: None,
         black_holes: None,
         element_abundances: Some(ElementAbundances {

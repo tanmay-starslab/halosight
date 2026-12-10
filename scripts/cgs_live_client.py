@@ -1236,8 +1236,8 @@ class HaloSightLiveClient:
 
         payload: dict[str, Any] = {"ray": ray, **kwargs}
         if hi_model is not None:
-            if hi_model not in ("snapshot", "cloudy"):
-                raise ValueError(f"Invalid hi_model {hi_model!r}: expected 'snapshot' or 'cloudy'")
+            if hi_model not in ("snapshot", "cloudy", "eeos"):
+                raise ValueError(f"Invalid hi_model {hi_model!r}: expected 'snapshot', 'cloudy' or 'eeos'")
             payload["hi_model"] = hi_model
         if include_absorbers:
             payload["include_absorbers"] = True

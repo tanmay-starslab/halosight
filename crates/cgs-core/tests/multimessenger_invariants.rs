@@ -98,6 +98,7 @@ fn build_uniform_slab_snapshot(
         ne_cm3: vec![ne_cm3; n],
         sfr_msun_yr: Vec::new(),
         dust_msun: Vec::new(),
+        eeos_hi: None,
         x_hi: Vec::new(),
         element_abundances: None,
         stars: None,

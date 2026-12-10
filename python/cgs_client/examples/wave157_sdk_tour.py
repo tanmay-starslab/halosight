@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         "--hi-model",
         default="cloudy",
         choices=list(VALID_HI_MODELS),
-        help="H I neutral-fraction model ('snapshot' or 'cloudy')",
+        help="H I neutral-fraction model ('snapshot', 'cloudy' or 'eeos')",
     )
     parser.add_argument(
         "--salsa-compat",

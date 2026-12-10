@@ -2294,6 +2294,7 @@ mod tests {
             ne_cm3: vec![ne as f32; n],
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes: None,
             element_abundances: None,
@@ -2568,6 +2569,7 @@ mod tests {
             ne_cm3: Vec::new(),
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: Some(StarParticles {
                 x_kpc: vec![0.0],
                 y_kpc: vec![0.0],
