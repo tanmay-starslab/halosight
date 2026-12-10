@@ -113,7 +113,6 @@
   "ui/src/lib/mcmcSimRealTools.ts": 4,
   "ui/src/lib/offlineDataPacks.ts": 1,
   "ui/src/lib/tngSpectraClient.ts": 4,
-  "ui/src/lib/toolkitRegistry.ts": 77,
   "ui/src/lib/velocityBrush.ts": 1,
   "ui/src/lib/wave3dRealTools.ts": 3,
   "ui/src/main.ts": 3,
