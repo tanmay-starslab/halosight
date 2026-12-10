@@ -1054,7 +1054,7 @@ export class GrbAfterglowModal {
       const json = (await res.json()) as GrbAfterglowResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `Ready | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `Ready\u2003${json.elapsed_ms.toFixed(1)} ms`;
       this.renderKpis();
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
@@ -1108,11 +1108,11 @@ export class GrbAfterglowModal {
     }
     const badgeJet = this.el.querySelector('[data-badge="jet-badge"]');
     if (badgeJet) {
-      badgeJet.textContent = `${d.jet_structure_label} | \u03b8v = ${d.theta_v_deg.toFixed(1)}\u00b0`;
+      badgeJet.textContent = `${d.jet_structure_label}\u2003\u03b8v = ${d.theta_v_deg.toFixed(1)}\u00b0`;
     }
     const badgeSed = this.el.querySelector('[data-badge="sed-badge"]');
     if (badgeSed) {
-      badgeSed.textContent = `t = ${fmtDays(d.sed_epoch_days)} | Y = ${d.compton_y_at_sed.toFixed(2)}`;
+      badgeSed.textContent = `t = ${fmtDays(d.sed_epoch_days)}\u2003Y = ${d.compton_y_at_sed.toFixed(2)}`;
     }
     const badgeNu = this.el.querySelector('[data-badge="nu-badge"]');
     if (badgeNu) {
@@ -1123,7 +1123,7 @@ export class GrbAfterglowModal {
       <div class="grb-kpi grb-kpi-accent">
         <div class="grb-kpi-label">Beaming-Corrected E<sub>true</sub></div>
         <div class="grb-kpi-val mono">10<sup>${d.log10_e_true_erg.toFixed(2)}</sup> erg</div>
-        <div class="grb-kpi-sub">f<sub>b</sub> = ${fmtSci(d.beaming_factor_fb, 2)} | E<sub>iso</sub> 10<sup>${d.log10_ek_iso_erg.toFixed(1)}</sup></div>
+        <div class="grb-kpi-sub">f<sub>b</sub> = ${fmtSci(d.beaming_factor_fb, 2)}\u2003E<sub>iso</sub> 10<sup>${d.log10_ek_iso_erg.toFixed(1)}</sup></div>
       </div>
       <div class="grb-kpi">
         <div class="grb-kpi-label">Jet Break Time t<sub>j</sub></div>
@@ -1148,7 +1148,7 @@ export class GrbAfterglowModal {
       <div class="grb-kpi">
         <div class="grb-kpi-label">X-Ray Closure (&#945;, &#946;)</div>
         <div class="grb-kpi-val mono">${d.alpha_xray_sed.toFixed(2)}, ${d.beta_xray_sed.toFixed(2)}</div>
-        <div class="grb-kpi-sub">p = ${d.electron_p.toFixed(2)} | Late &#945; = ${d.alpha_late_radio.toFixed(2)}</div>
+        <div class="grb-kpi-sub">p = ${d.electron_p.toFixed(2)}\u2003Late &#945; = ${d.alpha_late_radio.toFixed(2)}</div>
       </div>
     `;
   }
