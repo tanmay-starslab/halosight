@@ -2001,18 +2001,20 @@ mod oii_emissivity_golden {
     }
 
     /// Dense, cool gas (n_H >= 100, T ~ 6300 K): CLOUDY's n_e includes the electrons from He, C, Mg,
-    /// Si, S, Fe (n_e/n_H = 2.6e-4 at log n_H = 3, log T = 3.8), which the old
-    /// `1.16 f(H II) + 1e-4 f(H I)` closure undershot by 0.4-0.5 dex; the code now uses the
-    /// packed CLOUDY n_e (extra LUT row 4). CLOUDY -27.93, -27.03 at log n_H = 2, 3 (log T = 3.8),
-    /// -25.76, -24.14 at log T = 4.0. The five-level atom with the CLOUDY n_e gives -27.26 at
-    /// log n_H = 3, 0.23 dex below CLOUDY, so a residual of up to 0.3 dex is the atomic model,
-    /// not n_e (see the #2783 comment).
+    /// Si, S, Fe (n_e/n_H = 2.6e-4 at log n_H = 3, log T = 3.8; packed LUT row 4), and CLOUDY
+    /// collides with n_e + 1.7e-4 n(H0) (`dense.EdenHCorr`, c23.01 `temp_change.cpp`; Drawin 1969,
+    /// Z. Phys. 225, 483), which dominates n_e in neutral gas. CLOUDY -27.93, -27.03 at log n_H = 2,
+    /// 3 (log T = 3.8), -25.76, -24.14 at log T = 4.0. Without the H0 term the code and an
+    /// independent five-level atom (PyNeb 1.1.32, Kisielius et al. 2009 Upsilon) sat 0.11 to 0.23 dex
+    /// low at log T = 3.8; CLOUDY's emission divided by that atom is exactly 1 + 1.7e-4 n(H0)/n_e
+    /// (log n_H = 0, 1, 2, 3, 3.5 and T = 4e3, 1e4 K, checked with c23.01 decks; 1.00 where
+    /// n(H0) ~ 0). Tolerance 0.05 dex (u8 quantization 0.047 dex).
     #[test]
-    fn oii_3727_dense_cool_gas_matches_cloudy_n_e() {
+    fn oii_3727_dense_cool_gas_matches_cloudy_h0_collisions() {
         for (lnh, lt, cloudy) in [(2.0, 3.8, -27.93), (3.0, 3.8, -27.03), (2.0, 4.0, -25.76), (3.0, 4.0, -24.14)] {
             let r = evaluate_all_emissivities_at_z_with_model(lnh, lt, 0.2, 1.0, 0.0, crate::ionization::IonizationModel::Cloudy23Fg20);
             let got = r.lines.iter().find(|l| l.id == "OII_3727").unwrap().log_emissivity;
-            assert!((got - cloudy).abs() < 0.3, "dense [O II] at {:?}: {got:.2} vs CLOUDY {cloudy:.2}", (lnh, lt));
+            assert!((got - cloudy).abs() < 0.05, "dense [O II] at {:?}: {got:.2} vs CLOUDY {cloudy:.2}", (lnh, lt));
         }
     }
 
