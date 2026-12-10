@@ -394,6 +394,11 @@ def test_pipe_separator_ignores_unions_bitwise_tables_regex_comments_tooltips() 
     assert audit.count_pipe_separators(PIPE_GOOD) == []
 
 
+def test_pipe_separator_ignores_shell_pipelines_in_copyable_commands() -> None:
+    assert audit.count_pipe_separators("const c = 'curl -s u | python3 -m json.tool | head -n 40';\n") == []
+    assert len(audit.count_pipe_separators("const c = 'A | B';\n")) == 1
+
+
 def test_pipe_separator_baseline_is_shrink_only(tmp_path: Path) -> None:
     root = _tree(tmp_path, {"ui/src/components/A.ts": PIPE_BAD})
     rel = "ui/src/components/A.ts"
