@@ -1000,11 +1000,13 @@ class TestDocsAccuracy(unittest.TestCase):
         sections_with_1864 = [
             sections[i] for i in range(1, len(sections), 2) if "#1864" in sections[i + 1]
         ]
+        # Must live in exactly one section: [Unreleased] until a release cuts it, then that release.
         self.assertEqual(
-            sections_with_1864,
-            ["Unreleased"],
-            f"PR #1864 should appear only under [Unreleased], found in: {sections_with_1864}",
+            len(sections_with_1864),
+            1,
+            f"PR #1864 should appear in exactly one section, found in: {sections_with_1864}",
         )
+        self.assertIn(sections_with_1864[0], {"Unreleased", "0.9.0"})
 
 
 if __name__ == "__main__":
