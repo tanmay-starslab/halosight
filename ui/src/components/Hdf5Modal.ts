@@ -1175,8 +1175,11 @@ export class Hdf5Modal {
           <button
             type="button"
             class="sim-modal-tab"
+            id="sim-tab-dreams"
             role="tab"
+            tabindex="-1"
             aria-selected="false"
+            aria-controls="sim-panel-dreams"
             data-sim-tab="dreams"
           >
             ${renderShellGlassIcon('status-orbit', 15)}
@@ -1396,6 +1399,9 @@ export class Hdf5Modal {
         void this.browseDir(localPath);
       },
     });
+    this.dreamsTab.el.id = 'sim-panel-dreams';
+    this.dreamsTab.el.setAttribute('role', 'tabpanel');
+    this.dreamsTab.el.setAttribute('aria-labelledby', 'sim-tab-dreams');
     const dreamsHost = this.el.querySelector('[data-slot="dreams-tab-host"]');
     dreamsHost?.replaceWith(this.dreamsTab.el);
 
