@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
+  createRealDataBridgeBar,
   augmentScriptWithUpload,
   buildReproducibleProvenanceBundle,
   resolveHonestEngineProvenance,
@@ -161,12 +161,46 @@ describe('toolkitRealDataBridge (Wave 3b real upload, honest provenance, hand-of
     );
   });
 
-  it('satisfies UI hygiene invariants (zero forbidden dots, zero native title=, light theme)', () => {
-    const src = readFileSync(resolve(process.cwd(), 'src/lib/toolkitRealDataBridge.ts'), 'utf8');
-    assert.ok(!src.includes('\u00b7'), 'Must not contain middle dot U+00B7');
-    assert.ok(!src.includes('\u2022'), 'Must not contain bullet U+2022');
-    assert.ok(!src.includes(' title="'), 'Must use data-tooltip instead of native title attribute');
-    assert.match(src, /\[data-theme="light"\] \.hs-real-bridge-bar/);
-    assert.match(src, /\/api\/toolkit-upload\/inspect/);
+  it('mounted bar: data-tooltip only, no dot separators, light theme restyle, inspect endpoint', async () => {
+    await withDom(async ({ document }) => {
+      const requests: string[] = [];
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input instanceof Request ? input.url : input);
+        requests.push(url);
+        return new Response(JSON.stringify(SAMPLE_UPLOAD), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as typeof fetch;
+      try {
+        const bar = createRealDataBridgeBar({ toolkit: 'arepo-sublink', toolkitName: 'Arepo', upstreamLabel: 'arepo', envGroup: 'cgm' });
+        document.body.appendChild(bar.element);
+        const el = bar.element;
+        assert.equal(el.getAttribute('title'), null);
+        assert.equal(el.querySelectorAll('[title]').length, 0, 'native title= tooltips are forbidden');
+        const buttons = Array.from(el.querySelectorAll('button'));
+        assert.ok(buttons.length >= 4);
+        for (const b of buttons) assert.ok(b.dataset.tooltip, `button "${b.textContent}" needs data-tooltip`);
+        assert.equal(/[\u00b7\u2022]/.test(el.textContent ?? ''), false, 'no middle dot or bullet');
+        assert.equal(el.querySelector('[data-role="env-install-btn"]')?.textContent, 'Install cgm env');
+
+        const dark = getComputedStyle(el).color;
+        document.documentElement.setAttribute('data-theme', 'light');
+        const probe = createRealDataBridgeBar({ toolkit: 'arepo-sublink', toolkitName: 'Arepo', upstreamLabel: 'arepo' });
+        document.body.appendChild(probe.element);
+        const light = getComputedStyle(probe.element).color;
+        probe.destroy();
+        assert.notEqual(light, dark, `bar must restyle under light: ${dark} vs ${light}`);
+
+        const input = el.querySelector<HTMLInputElement>('[data-role="real-upload-input"]')!;
+        Object.defineProperty(input, 'files', { value: [new File(['x'], 'snap_099.hdf5')], configurable: true });
+        input.dispatchEvent(new Event('change'));
+        for (let k = 0; k < 50 && !bar.getUpload(); k++) await new Promise((r) => setTimeout(r, 5));
+        assert.ok(requests.some((u) => u.includes('/api/toolkit-upload/inspect?toolkit=arepo-sublink&filename=snap_099.hdf5')));
+        assert.equal(bar.getUpload()?.filename, 'snap_099.hdf5');
+        assert.match(el.querySelector('[data-role="real-upload-summary"]')?.textContent ?? '', /^snap_099\.hdf5: /);
+        bar.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

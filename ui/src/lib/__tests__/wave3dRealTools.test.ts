@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { assertRealToolsModal, type RealToolsModalCase } from '../../test/realToolsModal';
+import { GalpyToolkitModal } from '../../components/GalpyToolkitModal';
+import { LinetoolsToolkitModal } from '../../components/LinetoolsToolkitModal';
+import { PynbodyToolkitModal } from '../../components/PynbodyToolkitModal';
+import { PynebToolkitModal } from '../../components/PynebToolkitModal';
+import { TridentYtToolkitModal } from '../../components/TridentYtToolkitModal';
 import {
   Wave3dRealToolsBar,
   buildWave3dProvenanceJsonPayload,
@@ -16,9 +20,6 @@ import {
   validateUploadExtension,
   type Wave3dToolkitId,
 } from '../wave3dRealTools';
-
-const readComponent = (name: string) =>
-  readFileSync(resolve(process.cwd(), 'src/components', name), 'utf8');
 
 describe('wave3dRealTools pure helpers', () => {
   it('validates allowed extensions and rejects unsafe ones', () => {
@@ -255,29 +256,16 @@ describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
     });
   });
 
-  it('wires Wave3dRealToolsBar cleanly into all 5 Wave 3d modals with zero dot separators', () => {
-    const modals = [
-      { file: 'GalpyToolkitModal.ts', id: 'galpy', group: 'dyn' },
-      { file: 'PynebToolkitModal.ts', id: 'pyneb', group: 'cgm' },
-      { file: 'LinetoolsToolkitModal.ts', id: 'linetools', group: 'cgm' },
-      { file: 'PynbodyToolkitModal.ts', id: 'pynbody', group: 'cgm' },
-      { file: 'TridentYtToolkitModal.ts', id: 'trident-yt', group: 'cgm' },
-    ];
-    for (const m of modals) {
-      const code = readComponent(m.file);
-      assert.ok(code.includes('Wave3dRealToolsBar'), `${m.file} must wire Wave3dRealToolsBar`);
-      assert.ok(code.includes(`toolkit: '${m.id}'`), `${m.file} must specify toolkit '${m.id}'`);
-      assert.ok(code.includes(`envGroup: '${m.group}'`), `${m.file} must specify envGroup '${m.group}'`);
-      assert.ok(code.includes('refreshEnvStatus'), `${m.file} must refresh managed env status on open`);
-      assert.ok(code.includes('getScriptExport'), `${m.file} must provide reproducible script export`);
-      assert.ok(code.includes('getJsonExport'), `${m.file} must provide JSON export`);
-      assert.ok(code.includes('getCsvExport'), `${m.file} must provide CSV export`);
-      assert.ok(code.includes('onStatusChanged'), `${m.file} must sync header badge via onStatusChanged`);
-      assert.equal(
-        code.includes('\u00b7') || code.includes('\u2022'),
-        false,
-        `${m.file} must not contain middle-dot or bullet separators`,
-      );
-    }
-  });
+  const MODALS: ReadonlyArray<[string, string, string, RealToolsModalCase['create']]> = [
+    ['GalpyToolkitModal', 'galpy', 'dyn', (onNotify) => new GalpyToolkitModal({ onNotify })],
+    ['PynebToolkitModal', 'pyneb', 'cgm', (onNotify) => new PynebToolkitModal({ onNotify })],
+    ['LinetoolsToolkitModal', 'linetools', 'cgm', (onNotify) => new LinetoolsToolkitModal({ onNotify })],
+    ['PynbodyToolkitModal', 'pynbody', 'cgm', (onNotify) => new PynbodyToolkitModal({ onNotify })],
+    ['TridentYtToolkitModal', 'trident-yt', 'cgm', (onNotify) => new TridentYtToolkitModal({ onNotify })],
+  ];
+  for (const [file, toolkit, group, create] of MODALS) {
+    it(`${file} mounts Wave3dRealToolsBar for '${toolkit}' (${group}) with env refresh, upstream run and exports`, async () => {
+      await assertRealToolsModal({ file, toolkit, group, runPath: '/api/wave3d/upstream-run', create });
+    });
+  }
 });
