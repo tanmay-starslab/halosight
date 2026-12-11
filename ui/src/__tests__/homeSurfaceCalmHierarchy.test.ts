@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { StudioWorkspace } from '../components/StudioWorkspace';
+import { withDom } from '../test/domHarness';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -64,26 +66,44 @@ describe('Wave 85C: Calm Graphite Home / Overview & Left-Rail Declutter', () => 
     assert.equal(getCssVar(lightBlock, '--calm-hairline'), 'rgba(0, 0, 0, 0.08)');
   });
 
-  it('maintains clear scannable hierarchy with 1 primary action and zero removed actions in StudioWorkspace', () => {
-    assert.match(studioSrc, /class="cgs-studio-heading"/);
-    assert.match(studioSrc, /<h1 class="cgs-studio-title">Studio Workspace<\/h1>/);
-    assert.match(studioSrc, /class="cgs-studio-subtitle"/);
-
-    const primaryMatches = studioSrc.match(/class="cgs-studio-quick-btn is-primary"/g) ?? [];
-    assert.equal(primaryMatches.length, 1, 'StudioWorkspace must have exactly 1 primary quick action');
-
-    for (const actionKey of [
-      'onOpenAgentDashboard',
-      'onOpenWorkflowWorkbench',
-      'onToggleNotebookConsole',
-      'onOpenRemoteCompute',
-      'onOpenUniversalImporter',
-    ]) {
-      assert.ok(
-        studioSrc.includes(`data-studio-action="${actionKey}"`),
-        `StudioWorkspace must preserve quick action "${actionKey}"`,
-      );
-    }
+  it('maintains clear scannable hierarchy with 1 primary action and zero removed actions in StudioWorkspace', async () => {
+    await withDom(async ({ document }) => {
+      const clicked: string[] = [];
+      const keys = [
+        'onOpenAgentDashboard',
+        'onOpenWorkflowWorkbench',
+        'onToggleNotebookConsole',
+        'onOpenRemoteCompute',
+        'onOpenUniversalImporter',
+      ];
+      const actions = Object.fromEntries(keys.map((k) => [k, () => clicked.push(k)]));
+      const ws = new StudioWorkspace({ actions: actions as never });
+      document.body.appendChild(ws.el);
+      try {
+        assert.ok(ws.el.querySelector('.cgs-studio-heading'));
+        assert.equal(ws.el.querySelector('h1.cgs-studio-title')?.textContent, 'Studio Workspace');
+        assert.ok(ws.el.querySelector('.cgs-studio-subtitle'));
+        assert.equal(
+          ws.el.querySelectorAll('.cgs-studio-quick-btn.is-primary').length,
+          1,
+          'StudioWorkspace must have exactly 1 primary quick action',
+        );
+        for (const key of keys) {
+          const btn = ws.el.querySelector<HTMLButtonElement>(`[data-studio-action="${key}"]`);
+          assert.ok(btn, `StudioWorkspace must preserve quick action "${key}"`);
+          btn.click();
+        }
+        assert.deepEqual(clicked, keys, 'every quick action still fires its handler');
+        // single tooltip system, no dot separators, no emoji in the rendered workspace
+        assert.equal(ws.el.querySelectorAll('[title]').length, 0, 'no native title= in the rendered workspace');
+        assert.ok(ws.el.querySelectorAll('[data-tooltip]').length > 0);
+        const text = ws.el.textContent ?? '';
+        assert.equal(/[\u00b7\u2022]/.test(text), false, 'no dot separators in rendered text');
+        assert.equal(EMOJI_RE.test(text), false, 'no emoji in rendered text');
+      } finally {
+        ws.destroy?.();
+      }
+    });
   });
 
   it('replaces heavy bordered pill chrome with quiet borderless ghost actions and flat hairline cards', () => {

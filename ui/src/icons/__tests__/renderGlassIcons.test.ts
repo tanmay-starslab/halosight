@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { FitsWorkspace } from '../../components/FitsWorkspace';
+import { SpectraPane } from '../../components/SpectraPane';
 import {
   RENDER_GLASS_ICONS,
   RENDER_GLASS_ICON_NAMES,
@@ -210,55 +213,42 @@ describe('HaloSight Glossy Prismatic-Glass Icon System - Pack I2', () => {
     }
   });
 
-  it('is wired cleanly into FitsWorkspace.ts, SpectraPane.ts, and RenderStudioPanel.ts', () => {
-    const fitsSrc = readFileSync(
-      resolve(process.cwd(), 'src', 'components', 'FitsWorkspace.ts'),
-      'utf8',
-    );
-    const spectraSrc = readFileSync(
-      resolve(process.cwd(), 'src', 'components', 'SpectraPane.ts'),
-      'utf8',
-    );
-    const renderStudioSrc = readFileSync(
-      resolve(process.cwd(), 'src', 'components', 'RenderStudioPanel.ts'),
-      'utf8',
-    );
+  it('is wired into the mounted FitsWorkspace and SpectraPane controls', async () => {
+    await withDom(async () => {
+      const fits = new FitsWorkspace();
+      document.body.appendChild(fits.el);
+      const iconsIn = (root: Element) => Array.from(root.querySelectorAll('svg.hs-render-glass-icon')).map((e) => e.getAttribute('data-icon'));
+      const fitsIcons = iconsIn(fits.el);
+      for (const name of ['map-live-sync', 'export-fits', 'export-png', 'map-open-fits', 'map-ifu-cube']) {
+        assert.ok(fitsIcons.includes(name), `FitsWorkspace renders the ${name} glossy icon`);
+      }
+      const buttonWith = (name: string) => fits.el.querySelector(`button svg[data-icon="${name}"]`)?.closest('button');
+      assert.equal(buttonWith('export-fits')?.textContent?.trim(), 'FITS');
+      assert.equal(buttonWith('export-png')?.textContent?.trim(), 'PNG');
 
-    assert.ok(
-      fitsSrc.includes("from '../icons/renderGlassIcons'"),
-      'FitsWorkspace.ts should import renderGlassIcons',
-    );
-    assert.ok(
-      fitsSrc.includes("renderControlGlassIcon('map-live-sync'") &&
-        fitsSrc.includes("renderControlGlassIcon('export-fits'") &&
-        fitsSrc.includes("renderControlGlassIcon('export-png'"),
-      'FitsWorkspace.ts should wire live-sync and export glossy icons',
-    );
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.appendChild(pane.el);
+      const specIcons = iconsIn(pane.el);
+      for (const name of ['spec-lsf', 'spec-voigt', 'spec-frame-rest', 'map-sightline']) {
+        assert.ok(specIcons.includes(name), `SpectraPane renders the ${name} glossy icon`);
+      }
+      assert.equal(pane.el.querySelector('svg[data-icon="map-sightline"]')?.closest('button')?.textContent?.trim(), 'Cast');
+    });
 
+    // RenderStudioPanel needs a WebGL viewport to mount, so its wiring stays a source check.
+    const fitsSrc = readFileSync(resolve(process.cwd(), 'src', 'components', 'FitsWorkspace.ts'), 'utf8');
+    const spectraSrc = readFileSync(resolve(process.cwd(), 'src', 'components', 'SpectraPane.ts'), 'utf8');
+    const renderStudioSrc = readFileSync(resolve(process.cwd(), 'src', 'components', 'RenderStudioPanel.ts'), 'utf8');
+    assert.ok(fitsSrc.includes("from '../icons/renderGlassIcons'"), 'FitsWorkspace.ts should import renderGlassIcons');
     assert.ok(
       spectraSrc.includes("from '../icons/coreControlIcons'"),
       'SpectraPane.ts should import coreControlIcons directly so renderGlassIcons stays lazy',
     );
+    assert.ok(renderStudioSrc.includes("from '../icons/renderGlassIcons'"), 'RenderStudioPanel.ts should import renderGlassIcons');
     assert.ok(
-      spectraSrc.includes("renderControlGlassIcon('spec-lsf'") &&
-        spectraSrc.includes("renderControlGlassIcon('spec-voigt'") &&
-        spectraSrc.includes("renderControlGlassIcon('spec-frame-rest'") &&
-        spectraSrc.includes("renderControlGlassIcon('map-sightline'"),
-      'SpectraPane.ts should wire LSF, Voigt, rest-frame, and sightline glossy icons',
-    );
-
-    assert.ok(
-      renderStudioSrc.includes("from '../icons/renderGlassIcons'"),
-      'RenderStudioPanel.ts should import renderGlassIcons',
-    );
-    assert.ok(
-      renderStudioSrc.includes("'ctrl-volume'") &&
-        renderStudioSrc.includes("'ctrl-stars-dust'") &&
-        renderStudioSrc.includes("'ctrl-camera'") &&
-        renderStudioSrc.includes("'ctrl-postfx'") &&
-        renderStudioSrc.includes("'ctrl-slice-overlays'") &&
-        renderStudioSrc.includes("'ctrl-presets'") &&
-        renderStudioSrc.includes("'cam-reset'"),
+      ['ctrl-volume', 'ctrl-stars-dust', 'ctrl-camera', 'ctrl-postfx', 'ctrl-slice-overlays', 'ctrl-presets', 'cam-reset'].every((n) =>
+        renderStudioSrc.includes(`'${n}'`),
+      ),
       'RenderStudioPanel.ts should wire all 6 studio tab icons and camera bookmark/reset icons',
     );
   });

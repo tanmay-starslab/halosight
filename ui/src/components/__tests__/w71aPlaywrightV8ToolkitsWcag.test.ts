@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { modalRules, type StyleRule } from '../../test/modalStyles';
+import { VoigtfitToolkitModal } from '../VoigtfitToolkitModal';
+import { PianistpyToolkitModal } from '../PianistpyToolkitModal';
+import { LinetoolsToolkitModal } from '../LinetoolsToolkitModal';
+import { MsaexpToolkitModal } from '../MsaexpToolkitModal';
+import { PyigmToolkitModal } from '../PyigmToolkitModal';
+import { ThorToolkitModal } from '../ThorToolkitModal';
+import { GalaxToolkitModal } from '../GalaxToolkitModal';
+import { HaloxToolkitModal } from '../HaloxToolkitModal';
 
-const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -30,219 +36,103 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-describe('Wave 71A Playwright v8 WCAG 2.2 AA contrast fixes (Toolkits 31-36 + Galax/Halox)', () => {
-  it('VoigtfitToolkitModal Light-theme .vf-tk-btn and .vf-tk-section use warm light surfaces >= 4.5:1', () => {
-    const src = readSrc('components/VoigtfitToolkitModal.ts');
+const HEX = /^#[0-9a-fA-F]{6}$/;
+const MODALS = {
+  voigtfit: () => new VoigtfitToolkitModal(),
+  pianistpy: () => new PianistpyToolkitModal(),
+  linetools: () => new LinetoolsToolkitModal(),
+  msaexp: () => new MsaexpToolkitModal(),
+  pyigm: () => new PyigmToolkitModal(),
+  thor: () => new ThorToolkitModal(),
+  galax: () => new GalaxToolkitModal(),
+  halox: () => new HaloxToolkitModal(),
+};
+type Name = keyof typeof MODALS;
+const rulesOf = (name: Name): Promise<StyleRule[]> => modalRules(name, MODALS[name]);
+/** Every declaration block the opened modal ships for exactly this selector. */
+const blocks = (rules: StyleRule[], sel: string) => rules.filter((r) => r.selector === sel).map((r) => r.style);
 
-    const btnLight = src.match(/\[data-theme="light"\]\s+\.vf-tk-btn\s*\{([^}]*)\}/);
+describe('Wave 71A Playwright v8 WCAG 2.2 AA contrast fixes (Toolkits 31-36 + Galax/Halox), read from mounted modal stylesheets', () => {
+  it('VoigtfitToolkitModal Light-theme .vf-tk-btn and .vf-tk-section use warm light surfaces >= 4.5:1', async () => {
+    const rules = await rulesOf('voigtfit');
+    const [btnLight] = blocks(rules, '[data-theme="light"] .vf-tk-btn');
     assert.ok(btnLight, '[data-theme="light"] .vf-tk-btn override must exist');
-    const btnBg = btnLight[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    const btnFg = btnLight[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(btnBg && btnFg, 'Light .vf-tk-btn must declare explicit hex background and color');
-    assert.ok(
-      contrastRatio(btnFg, btnBg) >= 4.5,
-      `VoigtFit Light .vf-tk-btn ${btnFg} on ${btnBg} contrast ${contrastRatio(btnFg, btnBg).toFixed(2)} < 4.5`,
-    );
+    assert.ok(HEX.test(btnLight.background) && HEX.test(btnLight.color), 'Light .vf-tk-btn must declare explicit hex background and color');
+    assert.ok(contrastRatio(btnLight.color, btnLight.background) >= 4.5, `VoigtFit Light .vf-tk-btn contrast ${contrastRatio(btnLight.color, btnLight.background).toFixed(2)} < 4.5`);
 
-    const sectionLight = src.match(/\[data-theme="light"\]\s+\.vf-tk-section\s*\{([^}]*)\}/);
+    const [sectionLight] = blocks(rules, '[data-theme="light"] .vf-tk-section');
     assert.ok(sectionLight, '[data-theme="light"] .vf-tk-section override must exist');
-    const secBg = sectionLight[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(secBg, 'Light .vf-tk-section must declare an explicit hex background');
-
-    // Verify Light-theme primary (#111318) and secondary (#2c313c, #475569) text on .vf-tk-section
+    assert.ok(HEX.test(sectionLight.background), 'Light .vf-tk-section must declare an explicit hex background');
     for (const fg of ['#111318', '#2c313c', '#475569']) {
-      const ratio = contrastRatio(fg, secBg);
-      assert.ok(
-        ratio >= 4.5,
-        `VoigtFit Light .vf-tk-section ${fg} on ${secBg} contrast ${ratio.toFixed(2)} < 4.5`,
-      );
+      const ratio = contrastRatio(fg, sectionLight.background);
+      assert.ok(ratio >= 4.5, `VoigtFit Light .vf-tk-section ${fg} on ${sectionLight.background} contrast ${ratio.toFixed(2)} < 4.5`);
     }
 
-    const primaryLight = src.match(/\[data-theme="light"\]\s+\.vf-tk-btn\.primary\s*\{([^}]*)\}/);
+    const [primaryLight] = blocks(rules, '[data-theme="light"] .vf-tk-btn.primary');
     assert.ok(primaryLight, '[data-theme="light"] .vf-tk-btn.primary override must exist');
-    const pBg = primaryLight[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    const pFg = primaryLight[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(pBg && pFg, 'Light .vf-tk-btn.primary must declare explicit hex background and color');
-    assert.notEqual(pBg.toLowerCase(), '#0284c7', 'Light .vf-tk-btn.primary must not use #0284c7');
-    assert.ok(
-      contrastRatio(pFg, pBg) >= 4.5,
-      `VoigtFit Light .vf-tk-btn.primary ${pFg} on ${pBg} contrast ${contrastRatio(pFg, pBg).toFixed(2)} < 4.5`,
-    );
+    assert.ok(HEX.test(primaryLight.background) && HEX.test(primaryLight.color), 'Light primary must declare explicit hex background and color');
+    assert.notEqual(primaryLight.background.toLowerCase(), '#0284c7', 'Light .vf-tk-btn.primary must not use #0284c7');
+    assert.ok(contrastRatio(primaryLight.color, primaryLight.background) >= 4.5, 'Light .vf-tk-btn.primary contrast >= 4.5');
   });
 
-  it('Toolkits 31-36, Galax, and Halox primary & active preset buttons meet WCAG AA >= 4.5:1 in Dark theme (no #0284c7)', () => {
-    const targets: Array<{ file: string; selector: RegExp; label: string }> = [
-      {
-        file: 'components/PianistpyToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.hs-pianistpy-btn-primary\s*\{([^}]*)\}/g,
-        label: 'PIANISTpy .hs-pianistpy-btn-primary',
-      },
-      {
-        file: 'components/PianistpyToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.hs-pianistpy-btn-primary:hover\s*\{([^}]*)\}/g,
-        label: 'PIANISTpy .hs-pianistpy-btn-primary:hover',
-      },
-      {
-        file: 'components/LinetoolsToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.lt-tk-btn\.primary\s*\{([^}]*)\}/g,
-        label: 'linetools .lt-tk-btn.primary',
-      },
-      {
-        file: 'components/LinetoolsToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.lt-tk-btn\.primary:hover\s*\{([^}]*)\}/g,
-        label: 'linetools .lt-tk-btn.primary:hover',
-      },
-      {
-        file: 'components/VoigtfitToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.vf-tk-btn\.primary\s*\{([^}]*)\}/g,
-        label: 'VoigtFit .vf-tk-btn.primary',
-      },
-      {
-        file: 'components/VoigtfitToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.vf-tk-btn\.primary:hover\s*\{([^}]*)\}/g,
-        label: 'VoigtFit .vf-tk-btn.primary:hover',
-      },
-      {
-        file: 'components/MsaexpToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.msaexp-btn-primary\s*\{([^}]*)\}/g,
-        label: 'msaexp .msaexp-btn-primary',
-      },
-      {
-        file: 'components/MsaexpToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.msaexp-btn-primary:hover\s*\{([^}]*)\}/g,
-        label: 'msaexp .msaexp-btn-primary:hover',
-      },
-      {
-        file: 'components/MsaexpToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.msaexp-preset-btn\.active\s*\{([^}]*)\}/g,
-        label: 'msaexp .msaexp-preset-btn.active',
-      },
-      {
-        file: 'components/PyigmToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.pyigm-tk-btn\.primary\s*\{([^}]*)\}/g,
-        label: 'pyigm .pyigm-tk-btn.primary',
-      },
-      {
-        file: 'components/PyigmToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.pyigm-tk-btn\.primary:hover\s*\{([^}]*)\}/g,
-        label: 'pyigm .pyigm-tk-btn.primary:hover',
-      },
-      {
-        file: 'components/ThorToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.thor-btn-primary\s*\{([^}]*)\}/g,
-        label: 'THOR .thor-btn-primary',
-      },
-      {
-        file: 'components/ThorToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.thor-btn-primary:hover\s*\{([^}]*)\}/g,
-        label: 'THOR .thor-btn-primary:hover',
-      },
-      {
-        file: 'components/ThorToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.thor-preset-btn\.active\s*\{([^}]*)\}/g,
-        label: 'THOR .thor-preset-btn.active',
-      },
-      {
-        file: 'components/GalaxToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.galax-tk-btn\.primary\s*\{([^}]*)\}/g,
-        label: 'Galax .galax-tk-btn.primary',
-      },
-      {
-        file: 'components/GalaxToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.galax-tk-btn\.primary:hover\s*\{([^}]*)\}/g,
-        label: 'Galax .galax-tk-btn.primary:hover',
-      },
-      {
-        file: 'components/HaloxToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.halox-btn-primary\s*\{([^}]*)\}/g,
-        label: 'Halox .halox-btn-primary',
-      },
-      {
-        file: 'components/HaloxToolkitModal.ts',
-        selector: /(?:^|\n)\s*\.halox-btn-primary:hover\s*\{([^}]*)\}/g,
-        label: 'Halox .halox-btn-primary:hover',
-      },
+  it('Toolkits 31-36, Galax, and Halox primary & active preset buttons meet WCAG AA >= 4.5:1 in Dark theme (no #0284c7)', async () => {
+    const targets: Array<[Name, string]> = [
+      ['pianistpy', '.hs-pianistpy-btn-primary'],
+      ['pianistpy', '.hs-pianistpy-btn-primary:hover'],
+      ['linetools', '.lt-tk-btn.primary'],
+      ['linetools', '.lt-tk-btn.primary:hover'],
+      ['voigtfit', '.vf-tk-btn.primary'],
+      ['voigtfit', '.vf-tk-btn.primary:hover'],
+      ['msaexp', '.msaexp-btn-primary'],
+      ['msaexp', '.msaexp-btn-primary:hover'],
+      ['msaexp', '.msaexp-preset-btn.active'],
+      ['pyigm', '.pyigm-tk-btn.primary'],
+      ['pyigm', '.pyigm-tk-btn.primary:hover'],
+      ['thor', '.thor-btn-primary'],
+      ['thor', '.thor-btn-primary:hover'],
+      ['thor', '.thor-preset-btn.active'],
+      ['galax', '.galax-tk-btn.primary'],
+      ['galax', '.galax-tk-btn.primary:hover'],
+      ['halox', '.halox-btn-primary'],
+      ['halox', '.halox-btn-primary:hover'],
     ];
-
-    for (const { file, selector, label } of targets) {
-      const src = readSrc(file);
-      const matches = Array.from(src.matchAll(selector));
-      assert.ok(matches.length > 0, `${label} must be defined in ${file}`);
-      for (const m of matches) {
-        const block = m[1];
-        const bg = block.match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-        const fg = block.match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1] ?? '#ffffff';
-        assert.ok(bg, `${label} must define hex background`);
-        assert.notEqual(bg.toLowerCase(), '#0284c7', `${label} must not use #0284c7 (4.10:1)`);
-        const ratio = contrastRatio(fg, bg);
-        assert.ok(
-          ratio >= 4.5,
-          `${label} ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`,
-        );
+    for (const [name, sel] of targets) {
+      const found = blocks(await rulesOf(name), sel);
+      assert.ok(found.length > 0, `${sel} must be defined by ${name}`);
+      for (const st of found) {
+        const bg = st.background;
+        const fg = HEX.test(st.color) ? st.color : '#ffffff';
+        assert.ok(HEX.test(bg), `${sel} must define hex background`);
+        assert.notEqual(bg.toLowerCase(), '#0284c7', `${sel} must not use #0284c7 (4.10:1)`);
+        assert.ok(contrastRatio(fg, bg) >= 4.5, `${sel} ${fg} on ${bg} contrast ${contrastRatio(fg, bg).toFixed(2)} < 4.5`);
       }
     }
   });
 
-  it('PIANISTpy and all Light-theme primary/active buttons use white text on >= 4.5:1 background', () => {
-    // PIANISTpy specifically had [data-theme="light"] .hs-pianistpy-btn { color: #0f172a } overriding primary text
-    const pianistSrc = readSrc('components/PianistpyToolkitModal.ts');
-    const lightBtnIdx = pianistSrc.indexOf('[data-theme="light"] .hs-pianistpy-btn {');
-    const lightPrimaryMatch = pianistSrc.match(/\[data-theme="light"\]\s+\.hs-pianistpy-btn-primary\s*\{([^}]*)\}/);
-    assert.ok(lightPrimaryMatch, '[data-theme="light"] .hs-pianistpy-btn-primary override must exist');
-    assert.ok(
-      lightPrimaryMatch.index! > lightBtnIdx,
-      'Light .hs-pianistpy-btn-primary must appear after Light .hs-pianistpy-btn to preserve white text',
-    );
-    const pBg = lightPrimaryMatch[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    const pFg = lightPrimaryMatch[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(pBg && pFg, 'Light .hs-pianistpy-btn-primary must specify hex background and color');
-    assert.equal(pFg.toLowerCase(), '#ffffff', 'Light .hs-pianistpy-btn-primary must use #ffffff text');
-    assert.ok(
-      contrastRatio(pFg, pBg) >= 4.5,
-      `PIANISTpy Light primary ${pFg} on ${pBg} contrast ${contrastRatio(pFg, pBg).toFixed(2)} < 4.5`,
-    );
+  it('PIANISTpy and all Light-theme primary/active buttons use white text on >= 4.5:1 background', async () => {
+    const pianist = await rulesOf('pianistpy');
+    const lightBtnIdx = pianist.findIndex((r) => r.selector === '[data-theme="light"] .hs-pianistpy-btn');
+    const lightPrimaryIdx = pianist.findIndex((r) => r.selector === '[data-theme="light"] .hs-pianistpy-btn-primary');
+    assert.ok(lightPrimaryIdx >= 0, '[data-theme="light"] .hs-pianistpy-btn-primary override must exist');
+    assert.ok(lightPrimaryIdx > lightBtnIdx, 'Light primary must follow Light .hs-pianistpy-btn to preserve white text');
+    const p = pianist[lightPrimaryIdx].style;
+    assert.ok(HEX.test(p.background) && HEX.test(p.color), 'Light primary must specify hex background and color');
+    assert.equal(p.color.toLowerCase(), '#ffffff', 'Light .hs-pianistpy-btn-primary must use #ffffff text');
+    assert.ok(contrastRatio(p.color, p.background) >= 4.5, 'PIANISTpy Light primary contrast >= 4.5');
 
-    const lightPrimaryTargets: Array<{ file: string; selector: RegExp; label: string }> = [
-      {
-        file: 'components/LinetoolsToolkitModal.ts',
-        selector: /\[data-theme="light"\]\s+\.lt-tk-btn\.primary\s*\{([^}]*)\}/,
-        label: 'linetools Light .lt-tk-btn.primary',
-      },
-      {
-        file: 'components/MsaexpToolkitModal.ts',
-        selector: /\[data-theme="light"\]\s+\.msaexp-preset-btn\.active\s*\{([^}]*)\}/,
-        label: 'msaexp Light .msaexp-btn-primary / .msaexp-preset-btn.active',
-      },
-      {
-        file: 'components/PyigmToolkitModal.ts',
-        selector: /\[data-theme="light"\]\s+\.pyigm-tk-btn\.primary\s*\{([^}]*)\}/,
-        label: 'pyigm Light .pyigm-tk-btn.primary',
-      },
-      {
-        file: 'components/ThorToolkitModal.ts',
-        selector: /\[data-theme="light"\]\s+\.thor-preset-btn\.active\s*\{([^}]*)\}/,
-        label: 'THOR Light .thor-btn-primary / .thor-preset-btn.active',
-      },
-      {
-        file: 'components/HaloxToolkitModal.ts',
-        selector: /\[data-theme="light"\]\s+\.halox-btn-primary\s*\{([^}]*)\}/,
-        label: 'Halox Light .halox-btn-primary',
-      },
+    const targets: Array<[Name, string]> = [
+      ['linetools', '[data-theme="light"] .lt-tk-btn.primary'],
+      ['msaexp', '[data-theme="light"] .msaexp-preset-btn.active'],
+      ['pyigm', '[data-theme="light"] .pyigm-tk-btn.primary'],
+      ['thor', '[data-theme="light"] .thor-preset-btn.active'],
+      ['halox', '[data-theme="light"] .halox-btn-primary'],
     ];
-
-    for (const { file, selector, label } of lightPrimaryTargets) {
-      const src = readSrc(file);
-      const m = src.match(selector);
-      assert.ok(m, `${label} must be defined in ${file}`);
-      const bg = m[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-      const fg = m[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-      assert.ok(bg && fg, `${label} must specify hex background and color`);
-      assert.notEqual(bg.toLowerCase(), '#0284c7', `${label} must not use #0284c7`);
-      const ratio = contrastRatio(fg, bg);
-      assert.ok(
-        ratio >= 4.5,
-        `${label} ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`,
-      );
+    for (const [name, sel] of targets) {
+      const [st] = blocks(await rulesOf(name), sel);
+      assert.ok(st, `${sel} must be defined by ${name}`);
+      assert.ok(HEX.test(st.background) && HEX.test(st.color), `${sel} must specify hex background and color`);
+      assert.notEqual(st.background.toLowerCase(), '#0284c7', `${sel} must not use #0284c7`);
+      assert.ok(contrastRatio(st.color, st.background) >= 4.5, `${sel} ${st.color} on ${st.background} contrast < 4.5`);
     }
   });
 });
