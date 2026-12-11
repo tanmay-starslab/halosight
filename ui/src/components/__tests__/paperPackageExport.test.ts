@@ -131,6 +131,7 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
       assert.equal(btn.disabled, false, 'button must be re-enabled after failure');
       const status = modal.el.querySelector('[data-export-status]')!;
       assert.ok((status.textContent ?? '').includes('simulated server failure'), 'error shown to the user');
+      assert.ok(status.classList.contains('is-error'), 'error tone (was statusCalls tone === error in the old test)');
       modal.close({ silent: true });
     }).finally(() => {
       globalThis.fetch = prevFetch;
