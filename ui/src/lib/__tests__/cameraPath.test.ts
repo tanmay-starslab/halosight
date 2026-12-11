@@ -154,12 +154,8 @@ describe('camera path wiring', () => {
       assert.ok(bridge.includes(`type: "${t}-result"`), `${t}-result`);
     }
     assert.match(read('src/components/Viewport3D.ts'), /requestViewer\(type: string/);
-    const panel = read('src/components/RenderStudioPanel.ts');
-    for (const a of ['data-rs-campath-add', 'data-rs-campath-list', 'data-rs-movie-render', 'data-rs-movie-size', 'data-rs-movie-fps']) {
-      assert.ok(panel.includes(a), a);
-    }
+    // the panel controls and the movie request flow are mounted in cameraPathPanelMounted
     for (const r of ['/api/movie/frame', '/api/movie/finish', '/api/movie/mp4']) {
-      assert.ok(panel.includes(r), r);
       assert.ok(read('../crates/cgs-server/src/routes_labs.rs').includes(`"${r}"`), r);
     }
   });
