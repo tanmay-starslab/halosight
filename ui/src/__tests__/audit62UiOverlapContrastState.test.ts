@@ -1,4 +1,4 @@
-// Source-level on purpose: asserts CSS offsets, @media rules and colour contrast that happy-dom cannot lay out; real behaviour covered by e2e_hud_layout.py and e2e_a11y_smoke.py.
+// Source-level on purpose: what remains asserts CSS offsets and clamps of the 3D HUD, WCAG contrast arithmetic on stylesheet declarations, raw title= bans and the FitsWorkspace canvas-size clamp (which needs real getBoundingClientRect geometry); no covering test for the contrast and offset rules (e2e_hud_layout.py measures only the standalone 3D page and e2e_a11y_smoke.py runs axe on its audited surfaces). A62-05 media rules and A62-11 blink are mounted in fitsWorkspaceMounted.test.ts.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -152,16 +152,6 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
       /const\s+cssH\s*=\s*Math\.max\(\s*1\s*,\s*Math\.floor\(rect\.height\)\s*\);/,
       'FitsWorkspace.redrawCanvas must use Math.max(1, Math.floor(rect.height))',
     );
-    assert.match(
-      fitsWorkspaceSrc,
-      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.cgs-fits-body\s*>\s*\.obs2d-pv-panel\.visible\s*\{[^}]*height:\s*112px;/,
-      'FitsWorkspace must tighten .obs2d-pv-panel.visible height at max-height: 680px',
-    );
-    assert.match(
-      obs2dCss,
-      /@media\s*\(max-height:\s*680px\)\s*\{\s*\.obs2d-drawer\s*\{[^}]*height:\s*92px;/,
-      'observatory-2d-inspector.css must tighten .obs2d-drawer height at max-height: 680px',
-    );
   });
 
   it('A62-06: settled .cgs-lod-hud maintains >= 4.5:1 WCAG contrast in dark and light themes', () => {
@@ -283,22 +273,5 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
       );
     }
   });
-
-  it('A62-11: Observatory2DInspector exposes pauseBlink/resumeBlink and FitsWorkspace.setActive invokes them', () => {
-    assert.match(
-      obs2dInspectorSrc,
-      /pauseBlink\(\):\s*void\s*\{[\s\S]*?this\.blinkPausedByDeactivation\s*=\s*true;[\s\S]*?this\.blinkCtrl\.stop\(\);[\s\S]*?this\.opts\.onBlinkStep\?\.\(0\);[\s\S]*?this\.syncBlinkUi\(\);/,
-      'Observatory2DInspector.pauseBlink() must stop active blinkCtrl, synchronize frame index to 0 via onBlinkStep(0), and sync blink UI',
-    );
-    assert.match(
-      obs2dInspectorSrc,
-      /resumeBlink\(\):\s*void\s*\{[\s\S]*?if\s*\(!this\.blinkPausedByDeactivation\)\s*return;[\s\S]*?this\.blinkPausedByDeactivation\s*=\s*false;[\s\S]*?this\.blinkCtrl\.start\(\);/,
-      'Observatory2DInspector.resumeBlink() must restart blinkCtrl only when paused by deactivation',
-    );
-    assert.match(
-      fitsWorkspaceSrc,
-      /setActive\(next:\s*boolean\):\s*void\s*\{[\s\S]*?this\.inspector\.resumeBlink\(\);[\s\S]*?\}\s*else\s*\{[\s\S]*?this\.inspector\.pauseBlink\(\);/,
-      'FitsWorkspace.setActive(true/false) must resume/pause Observatory2DInspector blink timer',
-    );
-  });
+  // A62-11 (blink pause/resume) and the max-height: 680px drawer rules of A62-05 are mounted in components/__tests__/fitsWorkspaceMounted.test.ts.
 });
