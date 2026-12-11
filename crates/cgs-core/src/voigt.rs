@@ -170,6 +170,45 @@ pub fn faddeeva_voigt_h(a: f64, u: f64) -> f64 {
 
 const INV_SQRT_PI: f64 = 0.564_189_583_547_756_3;
 
+/// Real and imaginary parts `(H, L)` of the Faddeeva function `w(u + i a) = H + i L`, for `a > 0`
+/// and any real `u`, from the same 40-term Weideman expansion as [`faddeeva_voigt_h`] (no wing
+/// shortcut, so `L` is available everywhere). Used for the analytic Voigt derivatives
+/// `dH/du = -2 (u H - a L)` and `dH/da = 2 (u L + a H) - 2 / sqrt(pi)`.
+pub fn faddeeva_w_parts(a: f64, u: f64) -> (f64, f64) {
+    if !a.is_finite() || !u.is_finite() {
+        return (0.0, 0.0);
+    }
+    let a = a.max(1e-14);
+    let tbl = weideman_table();
+    let l = tbl.l_param;
+    let u2 = u * u;
+    let dr = l + a;
+    let inv_denom = 1.0 / (dr * dr + u2);
+    let inv_d_re = dr * inv_denom;
+    let inv_d_im = u * inv_denom;
+    let nr = l - a;
+    let zr = nr * inv_d_re - u * inv_d_im;
+    let zi = nr * inv_d_im + u * inv_d_re;
+    let p2 = 2.0 * zr;
+    let neg_z2 = -(zr * zr + zi * zi);
+    let mut b0 = tbl.coeffs_desc[0];
+    let mut b1 = tbl.coeffs_desc[1] + p2 * b0;
+    let coeffs = &tbl.coeffs_desc[2..];
+    let mut j = 0usize;
+    while j < 38 {
+        b0 = p2 * b1 + neg_z2 * b0 + coeffs[j];
+        b1 = p2 * b0 + neg_z2 * b1 + coeffs[j + 1];
+        j += 2;
+    }
+    let pr = b1 - zr * b0;
+    let pi = zi * b0;
+    let inv_d2_re = inv_d_re * inv_d_re - inv_d_im * inv_d_im;
+    let inv_d2_im = 2.0 * inv_d_re * inv_d_im;
+    let h = 2.0 * (pr * inv_d2_re - pi * inv_d2_im) + INV_SQRT_PI * inv_d_re;
+    let lv = 2.0 * (pr * inv_d2_im + pi * inv_d2_re) + INV_SQRT_PI * inv_d_im;
+    (h, lv)
+}
+
 /// Exact 8-point Gauss-Hermite positive nodes $t_k^2$ and weights $c_k = 2 w_k / \pi$.
 /// For $|z|^2 = x^2 + a^2 \ge 100$ (i.e. $|z| \ge 10$), the strictly-positive 4-term real sum
 /// $H(x, a) = \sum_{k=0}^{3} c_k \frac{a (r^2 + t_k^2)}{(x^2 - a^2 - t_k^2)^2 + 4 a^2 x^2}$

@@ -400,6 +400,8 @@ pub fn mount_science_lab_routes(
             post(selection_api::selection_export_handler),
         )
         .route("/api/voigt/fit", post(voigt_api::voigt_fit_handler))
+        .route("/api/voigt/sensitivity", post(voigt_api::voigt_sensitivity_handler))
+        .route("/api/voigt/influence", post(voigt_api::voigt_influence_handler))
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route(
             "/api/voigt/parse-spectrum",

@@ -34,6 +34,9 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::fmt::Write as FmtWrite;
 
+mod influence;
+pub use influence::*;
+
 /// Minimum allowed flux floor when evaluating $\tau_a(v) = -\ln(\max(F, F_{\rm floor}))$.
 const AOD_FLUX_FLOOR: f64 = 0.005;
 

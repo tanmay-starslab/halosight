@@ -79,6 +79,8 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
 | `/api/voigt/fit` | `POST` | Damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitter (`cgs-core::voigt_fit`) with covariance $1\sigma$ errors, AIC/BIC, residuals, and ApJ LaTeX/CSV export. |
+| `/api/voigt/sensitivity` | `POST` | Analytic Jacobian $\partial M/\partial(v,\log N,b)$, Gauss-Newton and full Hessians of the Voigt fit at its optimum (`fit.refit=false` evaluates at the given components). |
+| `/api/voigt/influence` | `POST` | For ray-cell edits (remove, `t_factor`, `z_factor`, `nh_factor`) predicts the change of every fitted component's $(v,\log N,b)$ by implicit differentiation with the component count fixed, with `unstable` flags; `verify=true` adds the brute-force refit. |
 | `/api/voigt/aod` | `POST` | Apparent Optical Depth (AOD) column-density profiles &amp; saturation diagnostics. |
 | `/api/voigt/parse-spectrum` | `POST` | Parse uploaded observed ASCII/TSV or FITS 1D spectra + continuum node normalization. |
 | `/api/voigt/line-catalog` | `GET` | Built-in UV/optical/X-ray atomic line identification catalog. |
