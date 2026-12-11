@@ -1,5 +1,7 @@
 """compare_cloudy_c23_fg20_tables.py flags a changed live cell and ignores revived floor cells."""
-import json, subprocess, sys
+import json
+import subprocess
+import sys
 from pathlib import Path
 import numpy as np
 
@@ -22,9 +24,12 @@ def test_flags_changed_live_cells_only(tmp_path):
     base = np.full((1, 1000), 100, np.uint8)
     base[0, :10] = 0
     extra = np.full((1, 1000), 50, np.uint8)
-    revived = base.copy(); revived[0, :10] = 90  # trim revival: expected, still clean
-    _write(tmp_path / "old", base, extra); _write(tmp_path / "rev", revived, extra)
+    revived = base.copy()
+    revived[0, :10] = 90  # trim revival: expected, still clean
+    _write(tmp_path / "old", base, extra)
+    _write(tmp_path / "rev", revived, extra)
     assert "VERDICT: CLEAN" in _run(tmp_path / "old", tmp_path / "rev")
-    moved = base.copy(); moved[0, 500:510] = 110  # 10 live cells move by 0.47 dex (1 % of cells)
+    moved = base.copy()
+    moved[0, 500:510] = 110  # 10 live cells move by 0.47 dex (1 % of cells)
     _write(tmp_path / "mov", moved, extra)
     assert "NOT CLEAN" in _run(tmp_path / "old", tmp_path / "mov")

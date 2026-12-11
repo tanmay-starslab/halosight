@@ -15,11 +15,10 @@ is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
 * ``set trim -20`` (not in the temet deck): CLOUDY otherwise drops ion stages below
   ``trimhi = 1e-6`` / ``trimlo = 1e-10`` (c23.01 ``ionbal.cpp``) and reports them as -30, so
   upper stages fall off a cliff from about log f = -6 straight to the -12 LUT floor. The
-  shipped ``cloudy_ions_16_c23_fg20.bin`` was built before this line was added and still has
-  those cliffs: it holds q = 0 next to a T or nH neighbour with log f >= -10 in 804 (Si IV) to
-  2,064 (Fe XVII) of 102,480 cells per ion, and its lowest finite O VIII and O VII values are
-  -6.90 and -10.78. Treat q = 0 in high ions as "below about 1e-6 to 1e-7 or trimmed", not as
-  "below 1e-12", until the table is regenerated with this deck;
+  shipped ``cloudy_ions_16_c23_fg20.bin`` was rebuilt with this line (#1540); the previous table,
+  built with CLOUDY's default trim, held q = 0 next to a T or nH neighbour with log f >= -10 in
+  876 (Si IV) to 2,388 (Fe XVII) of 102,480 cells per ion (recounted for the old table, T and nH neighbours at f >= -10; 12 to 474
+  remain in the rebuilt one, so q = 0 in high ions can still be a residual trim edge);
 * UVB attenuated above 1 Ryd by the Rahmati et al. (2013, MNRAS 430, 2427,
   doi:10.1093/mnras/stt066) self-shielding fit (frequency dependence through the Verner et al.
   1996 H I cross-section). Two coefficient modes are supported via ``--shielding``:

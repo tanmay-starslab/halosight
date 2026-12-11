@@ -7,7 +7,8 @@ Delta = new - old in dex after dequantizing (u8, 12/255 = 0.047 dex per step). C
 the floor (q = 0, the CLOUDY default trim) are reported separately: there the new table is expected to differ.
 Verdict "clean": on cells with old q > 0, <= 0.1 % of cells differ by more than 0.1 dex and the median delta is 0.
 """
-import argparse, json
+import argparse
+import json
 from pathlib import Path
 import numpy as np
 
@@ -24,7 +25,9 @@ def load(d):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("old"); ap.add_argument("new"); ap.add_argument("--json")
+    ap.add_argument("old")
+    ap.add_argument("new")
+    ap.add_argument("--json")
     a = ap.parse_args()
     (o, names), (n, names2) = load(a.old), load(a.new)
     assert names == names2 and o.shape == n.shape
