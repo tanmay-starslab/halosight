@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts WGSL/GLSL shader text that no DOM environment compiles; real behaviour covered by the e2e_smoke_qa.py and tooltip_sweep.py Playwright jobs (3D portal on a real GPU context).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

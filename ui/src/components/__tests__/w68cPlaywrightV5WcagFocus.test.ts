@@ -2,9 +2,49 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { resolveLabsHubRestoreFocusTarget, type FocusRestoreCandidate } from '../LabsHubModal';
+import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
+import { withDom } from '../../test/domHarness';
+import { mounted, type ModalLike } from '../../test/toolkitModalProUx';
+import { EnzoGrackleToolkitModal } from '../EnzoGrackleToolkitModal';
+import { GalfitToolkitModal } from '../GalfitToolkitModal';
+import { GizmoFireToolkitModal } from '../GizmoFireToolkitModal';
+import { HalotoolsToolkitModal } from '../HalotoolsToolkitModal';
+import { LabsHubModal, resolveLabsHubRestoreFocusTarget, type FocusRestoreCandidate } from '../LabsHubModal';
+import { PynebToolkitModal } from '../PynebToolkitModal';
+import { XspecToolkitModal } from '../XspecToolkitModal';
 
-const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
+/** Resolved colour of an element in the mounted modal, as a 6-digit hex (happy-dom reports hex or rgb()). */
+function hexOf(value: string): string {
+  const m = value.match(/^rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+  if (m) return '#' + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+  assert.match(value, /^#[0-9a-f]{6}$/i, `unparseable colour "${value}"`);
+  return value.toLowerCase();
+}
+
+async function colours(
+  name: string,
+  create: () => ModalLike,
+  selector: string,
+  theme: 'dark' | 'light',
+  prep?: (el: HTMLElement) => void,
+): Promise<{ fg: string; bg: string }> {
+  let out: { fg: string; bg: string } | undefined;
+  await mounted(
+    { name, create, runPath: '/api/__none__', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+    'pending',
+    async (body) => {
+      await new Promise((r) => setTimeout(r, 20));
+      const el = body.querySelector<HTMLElement>(selector);
+      assert.ok(el, `${name}: ${selector} must render in the opened modal`);
+      prep?.(el);
+      const cs = getComputedStyle(el);
+      out = { fg: hexOf(cs.color), bg: cs.backgroundColor ? hexOf(cs.backgroundColor) : '' };
+    },
+    { theme },
+  );
+  assert.ok(out);
+  return out;
+}
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -31,120 +71,104 @@ function contrastRatio(fgHex: string, bgHex: string): number {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-describe('Wave 68C Playwright v5 WCAG 2.2 AA contrast fixes', () => {
-  it('XspecToolkitModal dark-theme primary CTA and active tab meet WCAG AA >= 4.5:1', () => {
-    const src = readSrc('components/XspecToolkitModal.ts');
-
-    const primaryMatch = src.match(/\.xspec-btn-primary\s*\{([^}]*)\}/);
-    const activeTabMatch = src.match(/\.xspec-tab\.active\s*\{([^}]*)\}/);
-    const lightOverrideMatch = src.match(
-      /\[data-theme='light'\]\s+\.xspec-btn-primary,\s*\[data-theme='light'\]\s+\.xspec-tab\.active\s*\{([^}]*)\}/,
-    );
-
-    assert.ok(primaryMatch, '.xspec-btn-primary rule must exist');
-    assert.ok(activeTabMatch, '.xspec-tab.active rule must exist');
-    assert.ok(lightOverrideMatch, 'Light theme override for .xspec-btn-primary and .xspec-tab.active must exist');
-
-    for (const [name, block] of [
-      ['.xspec-btn-primary', primaryMatch[1]],
-      ['.xspec-tab.active', activeTabMatch[1]],
-    ] as const) {
-      const colorMatch = block.match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/);
-      assert.ok(colorMatch, `${name} must declare an explicit hex color`);
-      const fg = colorMatch[1];
-      const darkAccents = ['#60a5fa', '#e4e4e7', '#dca843', '#34d399', '#a78bfa', '#d4d4d8'];
-      for (const bg of darkAccents) {
+describe('Wave 68C Playwright v5 WCAG 2.2 AA contrast fixes (resolved styles of the mounted modals)', () => {
+  it('XspecToolkitModal primary CTA and active tab meet WCAG AA >= 4.5:1 in dark and light themes', async () => {
+    for (const theme of ['dark', 'light'] as const) {
+      for (const sel of ['.xspec-btn-primary', '.xspec-tab.active']) {
+        const { fg, bg } = await colours('xspec', () => new XspecToolkitModal(), sel, theme);
         const ratio = contrastRatio(fg, bg);
-        assert.ok(
-          ratio >= 4.5,
-          `${name} Dark theme ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`,
-        );
+        assert.ok(ratio >= 4.5, `Xspec ${sel} ${theme} ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`);
       }
     }
-
-    const lightBg = lightOverrideMatch[1].match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    const lightFg = lightOverrideMatch[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(lightBg && lightFg, 'Light override must define hex background and color');
-    assert.ok(
-      contrastRatio(lightFg, lightBg) >= 4.5,
-      `Xspec Light override ${lightFg} on ${lightBg} must be >= 4.5:1`,
-    );
   });
 
-  it('HalotoolsToolkitModal Light-theme ready badge meets WCAG AA >= 4.5:1 on #f3f3ef', () => {
-    const src = readSrc('components/HalotoolsToolkitModal.ts');
-    const lightBadge = src.match(/\[data-theme=["']light["']\]\s+\.ht-badge\.ready\s*\{([^}]*)\}/);
-    assert.ok(lightBadge, '[data-theme="light"] .ht-badge.ready override must exist');
-
-    const fg = lightBadge[1].match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1];
-    assert.ok(fg, 'Light .ht-badge.ready must specify a hex foreground color');
-
+  it('HalotoolsToolkitModal ready badge meets WCAG AA >= 4.5:1 on the light surface #f3f3ef', async () => {
+    const { fg } = await colours('halotools', () => new HalotoolsToolkitModal(), '#ht-engine-badge', 'light', (el) =>
+      el.classList.add('ready'),
+    );
     const ratio = contrastRatio(fg, '#f3f3ef');
-    assert.ok(
-      ratio >= 4.5,
-      `Halotools Light .ht-badge.ready ${fg} on #f3f3ef contrast ${ratio.toFixed(2)} < 4.5`,
-    );
+    assert.ok(ratio >= 4.5, `Halotools Light .ht-badge.ready ${fg} on #f3f3ef contrast ${ratio.toFixed(2)} < 4.5`);
   });
 
-  it('GizmoFire, PyNeb, Galfit, and EnzoGrackle primary buttons use >= 4.5:1 backgrounds (no #0284c7)', () => {
-    const targets: Array<{ file: string; selector: RegExp; label: string }> = [
-      {
-        file: 'components/GizmoFireToolkitModal.ts',
-        selector: /\.gizmo-fire-btn-primary\s*\{([^}]*)\}/g,
-        label: 'GizmoFire .gizmo-fire-btn-primary',
-      },
-      {
-        file: 'components/PynebToolkitModal.ts',
-        selector: /\.pyneb-btn-primary\s*\{([^}]*)\}/g,
-        label: 'PyNeb .pyneb-btn-primary',
-      },
-      {
-        file: 'components/GalfitToolkitModal.ts',
-        selector: /\.gf-btn-primary\s*\{([^}]*)\}/g,
-        label: 'Galfit .gf-btn-primary',
-      },
-      {
-        file: 'styles/enzo-grackle-toolkit-modal.css',
-        selector: /\.enzo-btn-primary\s*\{([^}]*)\}/g,
-        label: 'EnzoGrackle .enzo-btn-primary',
-      },
+  it('GizmoFire, PyNeb, Galfit, and EnzoGrackle primary buttons use >= 4.5:1 backgrounds (no #0284c7)', async () => {
+    const cases: Array<[string, () => ModalLike, string]> = [
+      ['gizmo-fire', () => new GizmoFireToolkitModal(), '.gizmo-fire-btn-primary'],
+      ['pyneb', () => new PynebToolkitModal(), '.pyneb-btn-primary'],
+      ['galfit', () => new GalfitToolkitModal(), '.gf-btn-primary'],
+      ['enzo-grackle', () => new EnzoGrackleToolkitModal(), '.enzo-btn-primary'],
     ];
-
-    for (const { file, selector, label } of targets) {
-      const src = readSrc(file);
-      const matches = Array.from(src.matchAll(selector));
-      assert.ok(matches.length > 0, `${label} must be defined in ${file}`);
-      for (const m of matches) {
-        const block = m[1];
-        const bg = block.match(/(?:^|[;\s])background:\s*(#[0-9a-fA-F]{6})/)?.[1];
-        const fg = block.match(/(?:^|[;\s])color:\s*(#[0-9a-fA-F]{6})/)?.[1] ?? '#ffffff';
-        assert.ok(bg, `${label} must define hex background`);
-        assert.notEqual(bg.toLowerCase(), '#0284c7', `${label} must not use #0284c7 (4.10:1)`);
-        const ratio = contrastRatio(fg, bg);
-        assert.ok(
-          ratio >= 4.5,
-          `${label} ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`,
-        );
-      }
+    for (const [name, create, sel] of cases) {
+      // The Enzo sheet ships as a CSS file, which the test bundler stubs out: load it into the document.
+      const prep = name === 'enzo-grackle'
+        ? (el: HTMLElement) => {
+            const style = el.ownerDocument.createElement('style');
+            style.textContent = readFileSync(resolve(process.cwd(), 'src/styles/enzo-grackle-toolkit-modal.css'), 'utf8');
+            el.ownerDocument.head.appendChild(style);
+          }
+        : undefined;
+      const { fg, bg } = await colours(name, create, sel, 'dark', prep);
+      assert.notEqual(bg, '#0284c7', `${name} must not use #0284c7 (4.10:1)`);
+      const ratio = contrastRatio(fg, bg);
+      assert.ok(ratio >= 4.5, `${name} ${fg} on ${bg} contrast ${ratio.toFixed(2)} < 4.5`);
     }
-
-    // Verify hover #075985 also meets WCAG AA
+    // Hover #075985 also meets WCAG AA
     assert.ok(contrastRatio('#ffffff', '#075985') >= 4.5, '#ffffff on #075985 must be >= 4.5:1');
   });
 });
 
 describe('Wave 68C LabsHubModal Escape focus restoration', () => {
-  it('suppresses opener focus restoration on modal/floating handoffs while restoring focus on normal Escape/close', () => {
-    const src = readSrc('components/LabsHubModal.ts');
-    const handoffMatches = src.match(/this\.close\(\{\s*silent:\s*true,\s*restoreFocus:\s*false\s*\}\)/g) ?? [];
-    assert.ok(
-      handoffMatches.length >= 6,
-      `Expected all 6 handoff paths (openBackendSettings, 2x float-toolkit, open-toolkit, lab card, mission card) to pass restoreFocus: false; found ${handoffMatches.length}`,
-    );
-    assert.ok(
-      src.includes('resolveLabsHubRestoreFocusTarget('),
-      'Normal Escape/close dismissal must still resolve a safe visible restore-focus target',
-    );
+  async function hubScenario(act: (hub: LabsHubModal, doc: Document, calls: string[]) => void, expectOpener: boolean): Promise<void> {
+    await withDom(async ({ document }) => {
+      const calls: string[] = [];
+      const actions: Record<string, unknown> = {};
+      for (const e of LABS_HUB_CATALOG) actions[e.actionKey] = () => calls.push(e.actionKey);
+      const opener = document.createElement('button');
+      opener.textContent = 'Open Labs';
+      document.body.appendChild(opener);
+      opener.focus();
+      const hub = new LabsHubModal({ ...(actions as object), onFloatToolkit: (id: string) => calls.push(`float:${id}`) });
+      document.body.appendChild(hub.el);
+      try {
+        hub.open();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.notEqual(document.activeElement, opener, 'focus moves into the hub on open');
+        act(hub, document, calls);
+        assert.equal(hub.isOpen(), false, 'hub closes');
+        assert.equal(document.activeElement === opener, expectOpener, expectOpener ? 'normal close restores opener focus' : 'handoff must not restore opener focus');
+      } finally {
+        hub.destroy();
+      }
+    });
+  }
+
+  it('hands off without restoring opener focus: lab card, mission card, float button', async () => {
+    await hubScenario((hub, _d, calls) => {
+      hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-card')!.click();
+      assert.equal(calls.length, 1, 'lab card runs its action');
+    }, false);
+    await hubScenario((hub, _d, calls) => {
+      hub.el.querySelector<HTMLElement>('.labs-hub-mission-card')!.click();
+      assert.ok(calls.length <= 1);
+    }, false);
+    await hubScenario((hub, _d, calls) => {
+      hub.el.querySelector<HTMLElement>('[data-action="float-toolkit"]')!.click();
+      assert.ok(calls.some((c) => c.startsWith('float:')), 'float button hands the toolkit off');
+    }, false);
+  });
+
+  it('hands off without restoring opener focus: open-toolkit button and backend settings', async () => {
+    await hubScenario((hub) => {
+      hub.el.querySelector<HTMLElement>('[data-action="open-toolkit"]')!.click();
+    }, false);
+    await hubScenario((hub) => {
+      const btn = hub.el.querySelector<HTMLElement>('[data-action="open-backend-settings"]');
+      assert.ok(btn, 'a backend-settings button must render');
+      btn.click();
+    }, false);
+  });
+
+  it('restores opener focus on a normal Escape/close dismissal', async () => {
+    await hubScenario((hub) => hub.close(), true);
   });
 
   it('resolveLabsHubRestoreFocusTarget returns a visible non-body trigger and never falls back to <body>', () => {
