@@ -3,6 +3,24 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 
+import { withDom } from '../../test/domHarness';
+import { GalapyToolkitModal } from '../../components/GalapyToolkitModal';
+import { ExportModal } from '../../components/ExportModal';
+import { Hdf5Modal } from '../../components/Hdf5Modal';
+import { ProjectBundleModal } from '../../components/ProjectBundleModal';
+import { RoiBundlePanel } from '../../components/RoiBundlePanel';
+import { sanitizeProjectBundle } from '../projectBundle';
+import { LabsHubModal } from '../../components/LabsHubModal';
+import { LinetoolsToolkitModal } from '../../components/LinetoolsToolkitModal';
+import { MsaexpToolkitModal } from '../../components/MsaexpToolkitModal';
+import { PianistpyToolkitModal } from '../../components/PianistpyToolkitModal';
+import { PyigmToolkitModal } from '../../components/PyigmToolkitModal';
+import { RbcodesToolkitModal } from '../../components/RbcodesToolkitModal';
+import { ShortcutsModal } from '../../components/ShortcutsModal';
+import { SpectrumExplainerModal } from '../../components/SpectrumExplainerModal';
+import { ThorToolkitModal } from '../../components/ThorToolkitModal';
+import { VoInteropModal } from '../../components/VoInteropModal';
+import { VoigtfitToolkitModal } from '../../components/VoigtfitToolkitModal';
 import {
   hasModalRelevantMutation,
   type MutationRecordLike,
@@ -14,6 +32,14 @@ import {
 } from '../rovingTablist';
 
 const uiSrc = (...parts: string[]) => readFileSync(resolve(process.cwd(), 'src', ...parts), 'utf8');
+
+const exportCtx = () => ({
+  scale: 'CGM', objectId: 'o', galaxyLabel: 'g', suite: 'TNG50-1', bKpc: 45, rVirKpc: 215, redshift: 0.25, activeField: 'OVI', activeTab: 'spectra',
+  theme: 'dark', rUV: 20000, snr: 30, azimuthDeg: 0, inclinationDeg: 0, capture3dDataUrl: async () => null, captureRightCanvases: () => [],
+  serializeSession: () => ({ schemaVersion: 1 }), getCatalogRows: () => [],
+});
+const newExportModal = () => new ExportModal({ getContext: () => exportCtx() as never, onImportSession: () => {} });
+const newProjectBundle = () => new ProjectBundleModal({ captureCurrentBundle: () => sanitizeProjectBundle({}).bundle, applyProjectBundle: () => {}, onCopyText: async () => true });
 
 function makeFakeTab(selected = false): TabElementLike & {
   focused: boolean;
@@ -107,6 +133,7 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     assert.equal(hasModalRelevantMutation([bodyRecord], MODAL_WATCH_SELECTOR, []), false);
     assert.equal(hasModalRelevantMutation([plainRecord], MODAL_WATCH_SELECTOR, []), false);
 
+    // Source-level on purpose: main.ts bootstrap wiring needs the whole app shell; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
     const mainTs = uiSrc('main.ts');
     assert.match(mainTs, /\.obs2d-ds9-overlay\.open/);
     assert.match(mainTs, /\.obs2d-ds9-overlay,\s*\[role="dialog"\]/);
@@ -161,35 +188,58 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     assert.equal(ignored, null);
   });
 
-  it('uses deterministic LIFO consumeEscapeEvent and defaultPrevented guards across Escape listeners', () => {
-    const modalEscapeFiles = [
-      'ExportModal.ts',
-      'LabsHubModal.ts',
-      'ShortcutsModal.ts',
-      'SpectrumExplainerModal.ts',
-      'IonZoomModal.ts',
-      'GalapyToolkitModal.ts',
-      'LinetoolsToolkitModal.ts',
-      'MsaexpToolkitModal.ts',
-      'PianistpyToolkitModal.ts',
-      'PyigmToolkitModal.ts',
-      'RbcodesToolkitModal.ts',
-      'ThorToolkitModal.ts',
-      'VoigtfitToolkitModal.ts',
+  it('Escape closes each modal once, consumes the event, and ignores an already-handled (defaultPrevented) Escape', async () => {
+    const cases: Array<[string, () => { open(): void; isOpen: boolean | (() => boolean); el?: HTMLElement }]> = [
+      ['LabsHubModal', () => new LabsHubModal({}) as never],
+      ['ExportModal', () => newExportModal() as never],
+      ['ShortcutsModal', () => new ShortcutsModal() as never],
+      ['SpectrumExplainerModal', () => new SpectrumExplainerModal() as never],
+      ['GalapyToolkitModal', () => new GalapyToolkitModal() as never],
+      ['LinetoolsToolkitModal', () => new LinetoolsToolkitModal() as never],
+      ['MsaexpToolkitModal', () => new MsaexpToolkitModal() as never],
+      ['PianistpyToolkitModal', () => new PianistpyToolkitModal() as never],
+      ['PyigmToolkitModal', () => new PyigmToolkitModal() as never],
+      ['RbcodesToolkitModal', () => new RbcodesToolkitModal() as never],
+      ['ThorToolkitModal', () => new ThorToolkitModal() as never],
+      ['VoigtfitToolkitModal', () => new VoigtfitToolkitModal() as never],
     ];
-    for (const file of modalEscapeFiles) {
-      const src = uiSrc('components', file);
-      assert.match(src, /consumeEscapeEvent/, `${file} must import/call consumeEscapeEvent`);
-      assert.match(src, /defaultPrevented/, `${file} must guard against defaultPrevented`);
+    for (const [name, create] of cases) {
+      await withDom(async ({ document, window }) => {
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+        try {
+          const m = create();
+          if (m.el && !m.el.isConnected) document.body.appendChild(m.el);
+          const isOpen = () => (typeof m.isOpen === 'function' ? m.isOpen() : m.isOpen);
+          m.open();
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(isOpen(), true, `${name} opens`);
+          const press = (prevented: boolean) => {
+            const ev = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+            if (prevented) ev.preventDefault();
+            (document.activeElement ?? document.body).dispatchEvent(ev as unknown as Event);
+            return ev;
+          };
+          press(true);
+          await new Promise((r) => setTimeout(r, 10));
+          assert.equal(isOpen(), true, `${name} must ignore a defaultPrevented Escape`);
+          const ev = press(false);
+          await new Promise((r) => setTimeout(r, 10));
+          assert.equal(isOpen(), false, `${name} closes on Escape`);
+          assert.equal(ev.defaultPrevented, true, `${name} must consume the Escape it handled`);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
     }
+  });
 
-    const overlayGuardedFiles = [
-      'AnalysisView.ts',
-      'TopHeader.ts',
-      'ObsOverlayPicker.ts',
-      'TngApiTab.ts',
-    ];
-    for (const file of overlayGuardedFiles) {
+  it('wires consumeEscapeEvent and overlay guards in the modals and overlays not mounted above', () => {
+    // Source-level on purpose: IonZoomModal needs a rendered spectrum context and the other four are app-shell overlays; ExportModal's Escape is mounted above. Real behaviour covered by the e2e_smoke_qa.py and e2e_a11y_smoke.py Playwright jobs.
+    const src = uiSrc('components', 'IonZoomModal.ts');
+    assert.match(src, /consumeEscapeEvent/, 'IonZoomModal.ts must import/call consumeEscapeEvent');
+    assert.match(src, /defaultPrevented/, 'IonZoomModal.ts must guard against defaultPrevented');
+    for (const file of ['AnalysisView.ts', 'TopHeader.ts', 'ObsOverlayPicker.ts', 'TngApiTab.ts']) {
       const src = uiSrc('components', file);
       assert.match(src, /consumeEscapeEvent/, `${file} must import/call consumeEscapeEvent`);
       assert.match(src, /hasOpenModalOverlay/, `${file} must check hasOpenModalOverlay`);
@@ -197,20 +247,44 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     }
   });
 
-  it('wires bindRovingTablist in core studio dialogs', () => {
-    for (const file of [
-      'ExportModal.ts',
-      'Hdf5Modal.ts',
-      'ProjectBundleModal.ts',
-      'VoInteropModal.ts',
-      'RoiBundlePanel.ts',
-    ]) {
-      const src = uiSrc('components', file);
-      assert.match(src, /bindRovingTablist\s*\(/, `${file} must wire bindRovingTablist`);
+  it('arrow, Home and End keys move through the tabs of the Export, Project Bundle, ROI, Hdf5 and VO Interop dialogs', async () => {
+    const cases: Array<[string, () => { open(): void; el: HTMLElement }]> = [
+      ['ExportModal', () => newExportModal() as never],
+      ['ProjectBundleModal', () => newProjectBundle() as never],
+      ['RoiBundlePanel', () => new RoiBundlePanel() as never],
+      ['Hdf5Modal', () => new Hdf5Modal() as never],
+      ['VoInteropModal', () => new VoInteropModal({ getContext: (() => ({ serializeSession: () => ({}) })) as never, onImportSession: () => {} }) as never],
+    ];
+    for (const [name, create] of cases) {
+      await withDom(async ({ document, window }) => {
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+        try {
+          const m = create();
+          if (!m.el.isConnected) document.body.appendChild(m.el);
+          m.open();
+          await new Promise((r) => setTimeout(r, 30));
+          const tabs = Array.from(m.el.querySelector('[role="tablist"]')!.querySelectorAll<HTMLElement>('[role="tab"]'));
+          assert.ok(tabs.length >= 3, `${name} renders its tabs`);
+          tabs[0].focus();
+          const key = (k: string) =>
+            document.activeElement!.dispatchEvent(new window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }) as unknown as Event);
+          key('ArrowRight');
+          assert.ok(document.activeElement === tabs[1], `${name}: ArrowRight focuses the next tab`);
+          assert.equal(tabs[1].getAttribute('aria-selected'), 'true', `${name}: ArrowRight selects it`);
+          key('End');
+          assert.ok(document.activeElement === tabs[tabs.length - 1], `${name}: End focuses the last tab`);
+          key('Home');
+          assert.ok(document.activeElement === tabs[0], `${name}: Home focuses the first tab`);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
     }
   });
 
   it('enforces focus-visible on .ion-zoom-lsf-select and responsive narrow-viewport CSS', () => {
+    // Source-level on purpose: @media rules, rule order and :focus-visible need real layout that happy-dom cannot do; real behaviour covered by the e2e_hud_layout.py and e2e_a11y_smoke.py Playwright jobs.
     const css = uiSrc('styles', 'studio.css');
     const ionZoomCss = uiSrc('styles', 'ion-zoom-modal.css');
     assert.match(ionZoomCss, /\.ion-zoom-lsf-select:focus-visible\s*\{/);
@@ -240,6 +314,7 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
   });
 
   it('uses drawMathText instead of raw underscore fillText across the 11 toolkit/science canvases', () => {
+    // Source-level on purpose: canvas text is not observable in happy-dom (no-op 2D context); real behaviour covered by the e2e_smoke_qa.py Playwright job (renders the canvases, no text check).
     const files = [
       'PyigmToolkitModal.ts',
       'GalaxToolkitModal.ts',

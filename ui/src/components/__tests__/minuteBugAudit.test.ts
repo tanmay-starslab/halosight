@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts CSS rules, window listener and ResizeObserver cleanup counts and formatter call sites that happy-dom cannot lay out or observe; real behaviour covered by the Playwright smoke and sweep jobs (e2e_smoke_qa.py, e2e_a11y_smoke.py, tooltip_sweep.py).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

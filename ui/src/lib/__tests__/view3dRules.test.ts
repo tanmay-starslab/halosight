@@ -131,6 +131,7 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
   it('Colorblind-Safe locks the 3D colour map selector in unified3d with its reason', () => {
     assert.equal(rules({ ...CGM, colorblindSafe: true }).colorblindSafe, COLORBLIND_CMAP_REASON);
     assert.equal(rules({ ...CGM, colorblindSafe: false }).colorblindSafe, null);
+    // Source-level on purpose: the unified3d portal is an inline script that needs WebGL to boot; real behaviour covered by the tooltip_sweep.py page:/portals/unified3d Playwright job.
     const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
     assert.match(html, /colorblindSafe:\s*\["#v3-cmap"\]/);
     assert.match(html, /colorblindSafe:\s*colorblindSafeMode/);
@@ -139,6 +140,7 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
   });
 
   it('unified3d keeps the WebGPU support flag the synchronous panel init sets (no later re-initialiser)', () => {
+    // Source-level on purpose: var declaration order in the portal's inline script is only observable in a real browser; real behaviour covered by the tooltip_sweep.py page:/portals/unified3d Playwright job.
     const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
     const decls = [...html.matchAll(/\bvar\s+webgpuUsable\s*=/g)].map((m) => m.index ?? -1);
     const init = html.indexOf('(function initOptionalWebGpuPanel()');

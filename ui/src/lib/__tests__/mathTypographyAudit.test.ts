@@ -1,3 +1,4 @@
+// Source-level on purpose: tests 2 to 4 lint every component source for raw math in canvas fillText and tooltip text, a whole-tree invariant that cannot be mounted in happy-dom (no-op 2D context); real behaviour covered by the e2e_smoke_qa.py and tooltip_sweep.py Playwright jobs. Test 1 runs the real formatters.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
