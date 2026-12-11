@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts CSS offsets, media queries and portal shader text; real behaviour covered by e2e_hud_layout.py and e2e_smoke_qa.py.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

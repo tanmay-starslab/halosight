@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts CSS offsets, @media rules and colour contrast that happy-dom cannot lay out; real behaviour covered by e2e_hud_layout.py and e2e_a11y_smoke.py.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

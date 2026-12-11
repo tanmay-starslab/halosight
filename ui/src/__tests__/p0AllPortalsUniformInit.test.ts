@@ -1,3 +1,4 @@
+// Source-level on purpose: checks init order across the vendored portal JS files, which need a browser WebGL context; real behaviour covered by e2e_smoke_qa.py.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

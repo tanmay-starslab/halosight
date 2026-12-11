@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts injected CSS cursors, skeleton classes and reduced-motion rules of three canvas modals; its one mounted test is at the bottom; real behaviour covered by e2e_a11y_smoke.py.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';

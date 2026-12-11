@@ -1,3 +1,4 @@
+// Source-level on purpose: the four portal viewer3d.js files are global WebGL scripts whose query-handle, dispose and listener wiring has no DOM output; real behaviour covered by e2e_smoke_qa.py.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

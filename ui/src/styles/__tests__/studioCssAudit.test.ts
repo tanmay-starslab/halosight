@@ -1,3 +1,4 @@
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule; real behaviour covered by e2e_hud_layout.py and e2e_a11y_smoke.py.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

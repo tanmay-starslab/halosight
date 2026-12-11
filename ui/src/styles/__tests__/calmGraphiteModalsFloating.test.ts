@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts stylesheet rules (floating windows, z-order, theme tokens); real behaviour covered by e2e_hud_layout.py.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

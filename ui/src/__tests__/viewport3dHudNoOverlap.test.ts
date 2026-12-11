@@ -1,3 +1,4 @@
+// Source-level on purpose: HUD overlap is CSS layout and portal shader text that happy-dom cannot compute; real behaviour covered by e2e_hud_layout.py.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

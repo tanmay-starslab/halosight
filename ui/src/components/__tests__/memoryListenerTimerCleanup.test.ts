@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts add/remove listener and timer pairs in dispose paths, which are unobservable from the DOM; real behaviour covered by the mounted Finding 4 and the cached-modal regression in this file.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

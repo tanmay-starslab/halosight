@@ -1,3 +1,4 @@
+// Source-level on purpose: audits the static docs-site HTML for tool counts and contrast, not a mountable component; real behaviour covered by the docs-site build and docsSiteRuntime.test.ts.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

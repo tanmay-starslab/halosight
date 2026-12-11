@@ -1,7 +1,19 @@
+// Source-level on purpose: the remaining parts are a repo-wide reduced-motion lint and row or drawer code that needs result data or app wiring to render (the aria-live banners and Hdf5 list are mounted); real behaviour covered by e2e_a11y_smoke.py.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { BlindFinderModal } from '../BlindFinderModal';
+import { EazySextractorToolkitModal } from '../EazySextractorToolkitModal';
+import { Hdf5Modal } from '../Hdf5Modal';
+import { LensingPhaseSpaceModal } from '../LensingPhaseSpaceModal';
+import { PpxfToolkitModal } from '../PpxfToolkitModal';
+import { ProjectBundleModal } from '../ProjectBundleModal';
+import { RemoteComputeModal } from '../RemoteComputeModal';
+import { SedFitterModal } from '../SedFitterModal';
+import { ShocksCavitiesModal } from '../ShocksCavitiesModal';
+import { sanitizeProjectBundle } from '../../lib/projectBundle';
 
 const COMPONENTS_DIR = resolve(process.cwd(), 'src', 'components');
 
@@ -39,13 +51,23 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
     );
   });
 
-  it('Hdf5Modal filesystem list avoids nested interactive controls and marks feedback banners live', () => {
+  it('Hdf5Modal mounts a role=list entries container and live feedback banners', async () => {
+    await withDom(async ({ document }) => {
+      globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+      const m = new Hdf5Modal();
+      document.body.appendChild(m.el);
+      m.open();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(m.el.querySelector('[data-slot="fs-entries"][role="list"]'), 'fs-entries hosts row + sibling action buttons as a list');
+      for (const slot of ['feedback', 'cat-feedback']) {
+        assert.ok(m.el.querySelector(`[data-slot="${slot}"][role="status"][aria-live="polite"]`), `${slot} banner must be aria-live polite`);
+      }
+    });
+  });
+
+  it('Hdf5Modal row actions are native buttons', () => {
+    // Source-level on purpose: the rows only exist after a filesystem listing from a backend; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
     const src = readComponent('Hdf5Modal.ts');
-    assert.match(
-      src,
-      /data-slot="fs-entries"\s+role="list"/,
-      'fs-entries container should use role="list" to host row + sibling action buttons',
-    );
     assert.match(
       src,
       /const rowMain = document\.createElement\('button'\)/,
@@ -60,16 +82,6 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
       src,
       /const openTag = document\.createElement\('button'\)/,
       'Open inline action must be a native button',
-    );
-    assert.match(
-      src,
-      /data-slot="feedback"\s+role="status"\s+aria-live="polite"/,
-      'Hdf5Modal local feedback banner must be aria-live="polite"',
-    );
-    assert.match(
-      src,
-      /data-slot="cat-feedback"\s+role="status"\s+aria-live="polite"/,
-      'Hdf5Modal catalog feedback banner must be aria-live="polite"',
     );
   });
 
@@ -126,22 +138,42 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
     );
   });
 
-  it('Async status and error banners across RemoteCompute, ProjectBundle, Science & Toolkit modals declare aria-live', () => {
-    const checks: Array<[string, RegExp]> = [
-      ['RemoteComputeModal.ts', /data-slot="error-banner"\s+role="alert"\s+aria-live="polite"/],
-      ['RemoteComputeModal.ts', /class="rcm-probe-status"\s+role="status"\s+aria-live="polite"/],
-      ['ProjectBundleModal.ts', /data-slot="status-banner"\s+role="status"\s+aria-live="polite"/],
-      ['EazySextractorToolkitModal.ts', /class="ezs-status error"\s+role="alert"\s+aria-live="polite"/],
-      ['PpxfToolkitModal.ts', /class="ppxf-error"\s+role="alert"\s+aria-live="polite"/],
-      ['BlindFinderModal.ts', /data-slot="status"\s+role="status"\s+aria-live="polite"/],
-      ['LensingPhaseSpaceModal.ts', /class="lp-status-banner"\s+role="alert"\s+aria-live="polite"/],
-      ['ShocksCavitiesModal.ts', /class="sc-status-banner"\s+role="alert"\s+aria-live="polite"/],
-      ['HelpModal.ts', /class="update-status-box"\s+role="status"\s+aria-live="polite"/],
-      ['SedFitterModal.ts', /data-el="status"\s+role="status"\s+aria-live="polite"/],
+  it('Async status and error banners across RemoteCompute, ProjectBundle, Science & Toolkit modals declare aria-live', async () => {
+    const live = (extra: string) => `${extra}[aria-live="polite"]`;
+    const cases: Array<[string, () => { el: HTMLElement; open?: () => void }, string]> = [
+      ['RemoteComputeModal', () => new RemoteComputeModal() as never, live('[data-slot="error-banner"][role="alert"]')],
+      ['ProjectBundleModal', () => new ProjectBundleModal({ captureCurrentBundle: () => sanitizeProjectBundle({}).bundle, applyProjectBundle: () => {}, onCopyText: async () => true }) as never, live('[data-slot="status-banner"][role="status"]')],
+      ['EazySextractorToolkitModal', () => new EazySextractorToolkitModal() as never, live('.ezs-status.error[role="alert"]')],
+      ['PpxfToolkitModal', () => new PpxfToolkitModal() as never, live('.ppxf-error[role="alert"]')],
+      ['BlindFinderModal', () => new BlindFinderModal() as never, live('[data-slot="status"][role="status"]')],
+      ['LensingPhaseSpaceModal', () => new LensingPhaseSpaceModal() as never, live('.lp-status-banner[role="alert"]')],
+      ['ShocksCavitiesModal', () => new ShocksCavitiesModal() as never, live('.sc-status-banner[role="alert"]')],
+      ['SedFitterModal', () => new SedFitterModal() as never, live('[data-el="status"][role="status"]')],
     ];
-    for (const [file, pattern] of checks) {
-      const src = readComponent(file);
-      assert.match(src, pattern, `${file}: expected ${pattern}`);
+    for (const [name, create, selector] of cases) {
+      await withDom(async ({ document }) => {
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+        try {
+          const m = create();
+          document.body.appendChild(m.el);
+          m.open?.();
+          await new Promise((r) => setTimeout(r, 30));
+          assert.ok(m.el.querySelector(selector), `${name}: expected ${selector}`);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
+    }
+  });
+
+  it('RemoteCompute probe status and Help update status declare aria-live', () => {
+    // Source-level on purpose: both banners are created only after a live probe or on a lazily built Help tab; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
+    for (const [file, pattern] of [
+      ['RemoteComputeModal.ts', /class="rcm-probe-status"\s+role="status"\s+aria-live="polite"/],
+      ['HelpModal.ts', /class="update-status-box"\s+role="status"\s+aria-live="polite"/],
+    ] as Array<[string, RegExp]>) {
+      assert.match(readComponent(file), pattern, `${file}: expected ${pattern}`);
     }
   });
 
