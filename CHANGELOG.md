@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
 ### Fixed
 
+- c23-fg20 ion table rebuilt with CLOUDY `set trim -20`: high-ion cliffs at f < 1e-6 are gone (O VI, Ne VIII, C IV, N V, Si IV, O VII, O VIII, Fe XVII revived at the old floor), Si III at logT 3.0-3.6 is 0.1-1 dex lower (default trim overestimated it), and O II / N II / H II move down by up to 0.11 dex at nH >= 10^3.2, logT 3.8-3.9; f > 1e-6 elsewhere moves by at most one u8 step (#1540)
 - c23-fg20 line emissivities use CLOUDY's own electron density (new packed row), closing the 0.4-0.6 dex dense cool gas [O II] deficit (#2783)
 - Synthetic IFU presets now match instrument handbooks: KCWI BM 3500-5500 A, NIRSpec IFU high-res gratings 0.81-5.27 um, XRISM Resolve 1.7-12 keV with the gate valve closed (#1455)
 
