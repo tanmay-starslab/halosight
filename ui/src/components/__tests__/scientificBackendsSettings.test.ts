@@ -160,7 +160,7 @@ describe('Phase A1: SettingsModal Scientific Backends UI (mounted)', () => {
     await withBackends(async (el) => {
       const panel = el.querySelector<HTMLElement>('#cgs-settings-panel-scientific_backends')!;
       assert.equal(panel.querySelectorAll('[title]').length, 0, 'no raw title attributes');
-      assert.equal(/[·•]/.test(panel.textContent ?? ''), false, 'no middle dots or bullets');
+      assert.equal(/[\u00b7\u2022]/.test(panel.textContent ?? ''), false, 'no middle dots or bullets');
       assert.equal(panel.querySelectorAll('[data-tip]').length, 0, 'no legacy data-tip');
       for (const b of panel.querySelectorAll<HTMLElement>('[data-backend-mode-btn], [data-backends-cmd-flavor]')) {
         assert.ok(b.dataset.tooltip, `${b.textContent?.trim()} has a data-tooltip`);
