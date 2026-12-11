@@ -137,7 +137,7 @@ def test_shipped_lut_matches_meta_and_generator():
     assert (meta["nH_min"], meta["nH_max"], meta["T_min"], meta["T_max"]) == (-7.0, 4.0, 3.0, 9.0)
     assert meta["ions"] == [x[0] for x in g.IONS_16]
     assert meta["provenance"]["uvb_sha256"] == g.FG20_SHA256
-    assert meta["provenance"]["cloudy_trim"] == g.TRIM_DEFAULT_NOTE  # built before 'set trim -20'
+    assert meta["provenance"]["cloudy_trim"] == g.TRIM  # rebuilt with 'set trim -20' (#1540)
     extra = (data / meta["extra"]["file"]).read_bytes()
     assert hashlib.sha256(extra).hexdigest() == meta["extra"]["raw_sha256"]
     assert meta["extra"]["shape"] == [len(g.IONS_EXTRA) + 1] + meta["shape"][1:]

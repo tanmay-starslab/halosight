@@ -4574,13 +4574,24 @@ mod tests {
     }
 
     #[test]
-    fn test_cloudy23_fg20_shipped_table_keeps_cloudy_default_trim_floor() {
-        // The shipped c23 table was built without `set trim -20`, so CLOUDY dropped O VI at
-        // (z = 0, log nH = -3, [Z] = 0.2, log T = 4.0) and the LUT holds q = 0 there, while a
-        // direct run with the trimmed deck gives log f = -7.095. If this fails, the table was
-        // regenerated: move the point into the golden CASES above with -7.095.
-        let got = log10_ion_fraction_with_model(IonId::OVI, -3.0, 0.2, 4.0, 0.0, IonizationModel::Cloudy23Fg20);
-        assert!(got.is_infinite() || got <= LOGF_MIN, "O VI trim floor changed: {got}");
+    fn test_cloudy23_fg20_shipped_table_is_trim_20_converged() {
+        // The table is built with `set trim -20` (#1540). Pinned values are direct single-model
+        // CLOUDY c23.01 runs at exact grid nodes with `set trim -20`; each was reproduced to the
+        // printed digits with `set trim -30`, and differs from the CLOUDY default trim (the old
+        // table) by 0.07-0.95 dex. Tolerance: half a u8 step, 0.0236 dex.
+        // (z, log nH, [Z], log T, ion, log f)
+        for (z, lnh, lz, lt, ion, want) in [
+            (0.0, -3.0, 0.2, 4.0, IonId::OVI, -7.095), // old table: floor (q = 0)
+            (1.0, 1.2, -1.4, 3.2, IonId::SiIII, -7.823), // old table: -6.88
+            (0.0, 0.8, -3.0, 3.1, IonId::SiIII, -8.496), // old table: -7.53
+            (1.0, -2.4, -3.0, 5.2, IonId::NeVIII, -6.051), // old table: -5.98
+        ] {
+            let got = log10_ion_fraction_with_model(ion, lnh, lz, lt, z, IonizationModel::Cloudy23Fg20);
+            assert!((got - want).abs() <= 0.0236, "{ion:?} at ({z}, {lnh}, {lz}, {lt}): LUT {got:.4} vs CLOUDY trim -20 {want}");
+        }
+        // Si III below the old trim plateau sits at the LUT floor.
+        let got = log10_ion_fraction_with_model(IonId::SiIII, 4.0, -1.4, 3.1, 3.0, IonizationModel::Cloudy23Fg20);
+        assert!(got <= LOGF_MIN + 1e-9, "Si III at (3, 4.0, -1.4, 3.1): {got}");
     }
 
     #[test]

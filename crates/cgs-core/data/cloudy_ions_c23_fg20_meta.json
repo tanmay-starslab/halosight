@@ -45,7 +45,7 @@
     "OVIII",
     "FeXVII"
   ],
-  "raw_sha256": "124f316db23168ddab91e7e31aa3c298901230cfe7d49708f901dd5c02a13f13",
+  "raw_sha256": "b846e9b6130a338504d8b37c8ea80661de0f39b1f308fce455998093409c31c9",
   "extra": {
     "file": "cloudy_ions_extra_c23_fg20.bin",
     "shape": [
@@ -64,7 +64,7 @@
     ],
     "ne_norm": 1.5,
     "ne_abundances": "GASS10 (Grevesse et al. 2010, Ap&SS 328, 179), metals scaled by 10^[Z]",
-    "raw_sha256": "fa715cad164952edcef8e7f82699ed6552cf9417ca83c146fb5ed1bc1eb2f045"
+    "raw_sha256": "0681807f962c52d5b7423bf7145969d16b50df3e3584cce922f0622689abf3b7"
   },
   "provenance": {
     "cloudy_version": "c23.01",
@@ -72,8 +72,8 @@
     "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)",
     "uvb_sha256": "d0c04468e1fe8543d682ac67da2534404b9a999ab92f302450ddaf86f0b2bafe",
     "deck_reference": "temet cosmo/cloudyGrid.py @ 47cd5aa3ee9b6b19aee7bd1b96373ae09a0681f8",
-    "model_wall_hours": 292.51,
-    "cloudy_trim": "CLOUDY default (trimhi 1e-6, trimlo 1e-10): trimmed stages are stored as q = 0, so q = 0 in an upper ion stage can mean anything below about 1e-6",
+    "model_wall_hours": 453.97,
+    "cloudy_trim": "set trim -20",
     "self_shielding": "temet-fg09",
     "generator": "scripts/cloudy_c23_fg20_grid.py"
   }
