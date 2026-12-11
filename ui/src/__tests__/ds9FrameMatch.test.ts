@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -9,6 +7,7 @@ import {
   prepareStretchContext,
 } from "../components/Observatory2DInspector";
 import { FitsWorkspace } from "../components/FitsWorkspace";
+import { withDom } from "../test/domHarness";
 
 function ramp(n: number, lo: number, hi: number): number[] {
   return Array.from({ length: n }, (_, i) => lo + ((hi - lo) * i) / (n - 1));
@@ -187,21 +186,35 @@ describe("DS9 frame match: inspector toggle and FitsWorkspace wiring (#1403)", (
     assert.equal(limits(frameB), null);
   });
 
-  it("exposes the Match control with data-tooltip and aria-pressed", () => {
-    const src = readFileSync(
-      resolve(process.cwd(), "src/components/Observatory2DInspector.ts"),
-      "utf8",
-    );
-    const btn =
-      src.match(/<button[^>]*data-obs2d-blink-match[^>]*>/)?.[0] ?? "";
-    assert.ok(
-      btn.includes("data-tooltip="),
-      "Match button uses the data-tooltip system",
-    );
-    assert.ok(
-      btn.includes("aria-pressed="),
-      "Match button exposes aria-pressed",
-    );
-    assert.ok(!/\stitle\s*=/.test(btn));
+  it("exposes the Match control with data-tooltip and aria-pressed", async () => {
+    await withDom(async ({ document }) => {
+      const map = {
+        values: new Float32Array(16).fill(1),
+        width: 4,
+        height: 4,
+        label: "HI Column",
+        unit: "cm^-2",
+        halfExtentKpc: 50,
+        redshift: 0.05,
+        distanceMpc: 200,
+        yUp: false,
+      };
+      const inspector = new Observatory2DInspector({
+        scopeId: "ds9-match",
+        getActiveMap: () => map,
+        onRedraw: () => {},
+        isHostOpen: () => true,
+      });
+      document.body.appendChild(inspector.toolbarEl);
+      try {
+        const btn = inspector.toolbarEl.querySelector("[data-obs2d-blink-match]")!;
+        assert.ok(btn, "Match button is mounted");
+        assert.ok((btn.getAttribute("data-tooltip") ?? "").trim() !== "", "Match button uses the data-tooltip system");
+        assert.ok(btn.hasAttribute("aria-pressed"), "Match button exposes aria-pressed");
+        assert.equal(btn.hasAttribute("title"), false);
+      } finally {
+        inspector.destroy();
+      }
+    });
   });
 });
