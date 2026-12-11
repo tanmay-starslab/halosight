@@ -41,6 +41,8 @@ export interface HostedVizManifest {
       {
         encoding?: string;
         kind?: string;
+        /** Optional dataset root (absolute, trailing slash) holding this field's cube files; default is `obj.vizBaseUrl`. */
+        base_url?: string;
         vmin?: number;
         vmax?: number;
         cubes: Record<
@@ -287,6 +289,27 @@ async function webpPixels(blob: Blob): Promise<Uint8ClampedArray> {
   } finally {
     bmp.close();
   }
+}
+
+const HOSTED_FIELD_BASE_PREFIX = 'https://huggingface.co/datasets/tanmay-starslab/';
+
+/** Directory a field's cube files live in: its own `base_url` (derived cubes in a separate dataset), else the object's pack. */
+function fieldBaseUrl(obj: CosmicObject, fieldEntry: { base_url?: string } | undefined): string {
+  const b = fieldEntry?.base_url;
+  if (b === undefined) return obj.vizBaseUrl ?? '';
+  if (!b.startsWith(HOSTED_FIELD_BASE_PREFIX) || !b.endsWith('/') || /\.\.|%2e|%5c|[?#\\]/i.test(b)) {
+    throw new Error(`hosted field base_url '${b}' is not a tanmay-starslab dataset directory`);
+  }
+  return b;
+}
+
+/** URL of one cube file; a `..`/encoded-dot path would let fetch() normalise out of the allowed dataset prefix. */
+function fieldFileUrl(obj: CosmicObject, fieldEntry: { base_url?: string } | undefined, path: string): string {
+  const base = fieldBaseUrl(obj, fieldEntry);
+  if (fieldEntry?.base_url !== undefined && (/\.\.|%2e|%5c|[?#\\]/i.test(path) || path.startsWith('/') || path.includes(':'))) {
+    throw new Error(`hosted field path '${path}' escapes its base_url`);
+  }
+  return `${base}${path}`;
 }
 
 async function fetchBytes(url: string, signal: AbortSignal): Promise<Response> {
@@ -627,7 +650,7 @@ export async function fetchHostedGasCube(
       MAX_HOSTED_VIZ_GUNZIP_BYTES,
       expectedBytes + Math.max(4096, Math.ceil(expectedBytes * 0.1)),
     );
-    const resp = await fetchBytes(`${obj.vizBaseUrl}${spec.gz.path}`, signal);
+    const resp = await fetchBytes(fieldFileUrl(obj, fieldEntry, spec.gz.path), signal);
     const compressedOrRaw = await readResponseBytesBounded(resp, maxCompressedBytes);
     raw = await gunzipIfNeeded(compressedOrRaw, expectedBytes);
   } catch (err) {
@@ -635,7 +658,7 @@ export async function fetchHostedGasCube(
     if (signal.aborted || !spec.webp?.paths?.length) throw err;
     const blobs = await Promise.all(
       spec.webp.paths.map(async (p) => {
-        const resp = await fetchBytes(`${obj.vizBaseUrl}${p}`, signal);
+        const resp = await fetchBytes(fieldFileUrl(obj, fieldEntry, p), signal);
         const bytes = await readResponseBytesBounded(resp, MAX_HOSTED_VIZ_GUNZIP_BYTES);
         return new Blob([bytes]);
       }),
