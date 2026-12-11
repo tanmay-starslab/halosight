@@ -291,6 +291,9 @@ describe('Wave 87B TNG API Persistence, Multi-Field Search & SALSA Catalog Parit
     const src = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
     assert.equal(/\.title\s*=/.test(src), false, 'TngApiTab.ts must not assign .title =');
     assert.equal(/\btitle="/.test(src), false, 'TngApiTab.ts must not contain raw title="..."');
+    // Source-level on purpose: the mounted test only sees the initial render, not error/result states built later.
+    assert.equal(src.includes('\u00b7'), false, 'TngApiTab.ts must not contain middle dot');
+    assert.equal(src.includes('\u2022'), false, 'TngApiTab.ts must not contain bullet');
   });
 
   it('keeps the TngApiTab fallback search fields identical to the server allowlist', () => {
