@@ -613,3 +613,53 @@ describe('R13 Finding 1, 5 & 7: hostedVizCube manifest validation, HTTP sha256 f
     }
   });
 });
+
+describe('per-field base_url (derived cubes in a separate dataset)', () => {
+  const n = 4;
+  let seq = 0; // loadManifest caches per URL: a fresh pack path per run
+  const run = async (base?: string): Promise<{ urls: string[]; obj: CosmicObject }> => {
+    const k = `tngc_test${seq++}`;
+    const root = `https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/${k}/viz/`;
+    const obj = {
+      id: `icm-${k}`, rawId: k, name: 'TNG-Cluster Test', scale: 'ICM', suite: 'TNG-Cluster', redshift: 0, boxSize: 2, unit: 'Mpc',
+      vizBaseUrl: root, vizManifestUrl: `${root}manifest_v2.json`,
+    } as CosmicObject;
+    const manifest = {
+      schema: 'tng50-viz/2',
+      frame: { rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+      levels: { L0: { half_kpc: 4000, n, voxel_kpc: 2000 } },
+      gas: {
+        levels: ['L0'],
+        fields: {
+          rho: { encoding: 'log10-u8', ...(base === undefined ? {} : { base_url: base }), cubes: { L0: { vmin: -27, vmax: -24, raw_bytes: n ** 3, gz: { path: 'gas/L0/rho.gz' } } } },
+        },
+      },
+    };
+    const urls: string[] = [];
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        urls.push(u);
+        if (u.includes('manifest_v2.json')) return new Response(JSON.stringify(manifest));
+        return new Response(await gzip(new Uint8Array(n ** 3).fill(128)));
+      }) as typeof fetch;
+      await fetchHostedGasCube(obj, 'rho', new AbortController().signal);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+    return { urls, obj };
+  };
+  it('reads the field from its base_url, not the object pack', async () => {
+    const derived = 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-derived-0/resolve/main/tngc_x/viz/';
+    const { urls } = await run(derived);
+    assert.ok(urls.some((u) => decodeURIComponent(u).includes(`${derived}gas/L0/rho.gz`)), urls.join('\n'));
+  });
+  it('falls back to the object pack without base_url', async () => {
+    const { urls, obj } = await run(undefined);
+    assert.ok(urls.some((u) => decodeURIComponent(u).includes(`${obj.vizBaseUrl}gas/L0/rho.gz`)), urls.join('\n'));
+  });
+  it('rejects a base_url outside the project datasets', async () => {
+    await assert.rejects(run('https://evil.example/x/'), /base_url/);
+  });
+});
