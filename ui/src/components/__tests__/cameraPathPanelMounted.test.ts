@@ -97,4 +97,45 @@ describe('Render Studio camera path and movie controls (mounted)', () => {
       }
     });
   });
+
+  it('downloads the MP4 from /api/movie/mp4 when the server reports one', async () => {
+    await withDom(async ({ document }) => {
+      const host: RenderStudioHost = {
+        applyRenderStudio() {}, applyStudioCamera() {}, applyStudioPostFx() {}, applyStudioClip() {},
+        async requestViewer(type) {
+          if (type === 'cgs:camera-pose') return { pose: pose(1) };
+          if (type === 'cgs:movie-frame') return { png: new ArrayBuffer(8) };
+          return {};
+        },
+      };
+      const fetched: string[] = [];
+      let frames = 0;
+      const origFetch = globalThis.fetch;
+      const origCreate = URL.createObjectURL;
+      URL.createObjectURL = (() => 'blob:test') as typeof URL.createObjectURL;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const path = String(input instanceof Request ? input.url : input).replace(/^https?:\/\/[^/]+/, '').split('?')[0];
+        fetched.push(path);
+        if (path === '/api/movie/frame') frames++;
+        if (path === '/api/movie/finish') return new Response(JSON.stringify({ dir: '/tmp/m', frames, ffmpeg: true, mp4: true }), { status: 200 });
+        if (path === '/api/movie/mp4') return new Response(new Blob(['mp4']), { status: 200 });
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch;
+      const panel = new RenderStudioPanel(host);
+      document.body.appendChild(panel.el);
+      try {
+        const add = panel.el.querySelector<HTMLButtonElement>('[data-rs-campath-add]')!;
+        add.click();
+        add.click();
+        await until(() => panel.el.querySelectorAll('[data-rs-campath-key]').length === 2, 'two key rows');
+        panel.el.querySelector<HTMLButtonElement>('[data-rs-movie-render]')!.click();
+        await until(() => /Saved MP4/.test(panel.el.textContent ?? ''), 'MP4 saved status');
+        assert.ok(fetched.includes('/api/movie/mp4'), 'mp4 route must be requested');
+      } finally {
+        globalThis.fetch = origFetch;
+        URL.createObjectURL = origCreate;
+        panel.dispose();
+      }
+    });
+  });
 });
