@@ -61,11 +61,9 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
   const studioCss = readUi('src/styles/studio.css');
   const settingsModalCss = readUi('src/styles/settings-modal.css');
   const spectraObsCss = readUi('src/styles/spectra-observatory.css');
-  const obs2dCss = readUi('src/styles/observatory-2d-inspector.css');
   const workflowModalCss = readUi('src/styles/workflow-workbench-modal.css');
   const mainTs = readUi('src/main.ts');
   const fitsWorkspaceSrc = readUi('src/components/FitsWorkspace.ts');
-  const obs2dInspectorSrc = readUi('src/components/Observatory2DInspector.ts');
 
   it('A62-01: offsets #v3d-subset-badge right of .cgs-cam-preset-pill and clamps pill on short viewports', () => {
     const subsetMatch = unified3dHtml.match(/#v3d-subset-badge\s*\{([^}]*)\}/);
