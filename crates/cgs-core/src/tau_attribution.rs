@@ -29,6 +29,10 @@ pub struct CellTau {
     pub tau_sum: f64,
     /// `tau_sum` divided by the window total.
     pub fraction: f64,
+    /// This cell's own tau at each window pixel (same grid as [`TauAttribution::velocity_kms`]).
+    /// Filled for the returned top cells only when profiles are requested; empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile: Vec<f64>,
 }
 
 /// Optical-depth attribution of one ion over a velocity window.
@@ -93,6 +97,19 @@ pub fn attribute_tau(
     cfg: &SynthesisConfig,
     v_lo_kms: f64,
     v_hi_kms: f64,
+) -> TauAttribution {
+    attribute_tau_with_profiles(ion, samples, cfg, v_lo_kms, v_hi_kms, false)
+}
+
+/// As [`attribute_tau`]; with `cell_profiles` each returned cell also carries its own tau profile
+/// over the window (recomputed for the top cells only, so memory stays bounded).
+pub fn attribute_tau_with_profiles(
+    ion: IonId,
+    samples: &[RayCellSample],
+    cfg: &SynthesisConfig,
+    v_lo_kms: f64,
+    v_hi_kms: f64,
+    cell_profiles: bool,
 ) -> TauAttribution {
     if !v_lo_kms.is_finite() || !v_hi_kms.is_finite() {
         return empty_attribution(ion, 0.0, 0.0);
@@ -160,6 +177,7 @@ pub fn attribute_tau(
                 log_z: log_z_opt.unwrap_or(-10.0),
                 tau_sum: sum,
                 fraction: 0.0,
+                profile: Vec::new(),
             });
         }
     }
@@ -229,6 +247,26 @@ pub fn attribute_tau(
         let inv_tot = 1.0 / tau_total;
         for c in &mut cells {
             c.fraction = c.tau_sum * inv_tot;
+        }
+    }
+
+    if cell_profiles && !cells.is_empty() {
+        // Key on (cell, path) so a cell the ray enters twice (periodic wrap) keeps one profile per entry.
+        let key = |idx: usize, s: f64| (idx, if s.is_finite() { s.to_bits() } else { 0.0_f64.to_bits() });
+        let slot: std::collections::HashMap<(usize, u64), usize> =
+            cells.iter().enumerate().map(|(i, c)| (key(c.cell_index, c.s_kpc), i)).collect();
+        for cell in samples {
+            if let Some(&i) = slot.get(&key(cell.cell_index, cell.s_kpc)) {
+                if eval.eval_cell_into(cell, &mut t_cell) {
+                    let p = &mut cells[i].profile;
+                    if p.is_empty() {
+                        p.resize(n, 0.0);
+                    }
+                    for (a, b) in p.iter_mut().zip(&t_cell[..n]) {
+                        *a += b;
+                    }
+                }
+            }
         }
     }
 
@@ -620,6 +658,51 @@ mod tests {
             assert!(a.mean_log_nh.is_none());
             assert!(a.mean_log_z.is_none());
             assert!(a.mean_s_kpc.is_none());
+        }
+    }
+
+    #[test]
+    fn cell_profiles_sum_to_tau_sum_and_json_contract_holds() {
+        let (ion, samples, cfg) = two_slabs();
+        let plain = attribute_tau(ion, &samples, &cfg, -600.0, 600.0);
+        assert!(plain.cells.iter().all(|c| c.profile.is_empty()));
+        let a = attribute_tau_with_profiles(ion, &samples, &cfg, -600.0, 600.0, true);
+        assert_eq!(a.cells.len(), 2);
+        for c in &a.cells {
+            assert_eq!(c.profile.len(), a.velocity_kms.len());
+            let sum: f64 = c.profile.iter().sum();
+            assert!((sum - c.tau_sum).abs() <= 1e-9 * c.tau_sum.max(1e-30));
+        }
+        let total: Vec<f64> = (0..a.tau.len())
+            .map(|i| a.cells.iter().map(|c| c.profile[i]).sum())
+            .collect();
+        for (t, x) in a.tau.iter().zip(&total) {
+            assert!((t - x).abs() <= 1e-9 * t.abs().max(1e-30));
+        }
+        // Keys the UI reads (ui/src/lib/cellContribution.ts).
+        let j = serde_json::to_value(&a).unwrap();
+        for k in ["velocity_kms", "tau", "tau_total", "num_contributing", "cells"] {
+            assert!(j.get(k).is_some(), "missing {k}");
+        }
+        for k in ["cell_index", "s_kpc", "v_los_kms", "log_t", "log_nh", "log_z", "tau_sum", "fraction", "profile"] {
+            assert!(j["cells"][0].get(k).is_some(), "missing cells[0].{k}");
+        }
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json["cells"][0].get("profile").is_none());
+    }
+
+    #[test]
+    fn cell_profiles_keep_one_profile_per_entry_when_a_cell_is_entered_twice() {
+        let ion = IonId::CIV;
+        let samples = vec![
+            slab(ion, 7, -40.0, -200.0, 1.0e4, 1e-3, 3e-9),
+            slab(ion, 7, 80.0, 150.0, 1.0e4, 1e-3, 3e-9),
+        ];
+        let a = attribute_tau_with_profiles(ion, &samples, &SynthesisConfig::default(), -600.0, 600.0, true);
+        assert_eq!(a.cells.len(), 2);
+        for c in &a.cells {
+            let sum: f64 = c.profile.iter().sum();
+            assert!((sum - c.tau_sum).abs() <= 1e-9 * c.tau_sum.max(1e-30));
         }
     }
 }

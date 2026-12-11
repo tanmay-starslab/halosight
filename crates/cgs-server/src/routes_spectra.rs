@@ -1751,13 +1751,7 @@ pub(crate) async fn ray_cast_handler(
             model,
         );
         let attribution = req.attribution.as_ref().map(|a| {
-            cgs_core::tau_attribution::attribute_tau(
-                a.ion,
-                &rc.samples,
-                &req.synthesis,
-                a.v_lo_kms,
-                a.v_hi_kms,
-            )
+            a.run(&rc.samples, &req.synthesis)
         });
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -2544,6 +2538,26 @@ pub struct AttributionRequest {
     pub ion: cgs_core::IonId,
     pub v_lo_kms: f64,
     pub v_hi_kms: f64,
+    /// Also return each top cell's own tau profile over the window (for the cell contribution view).
+    #[serde(default)]
+    pub cell_profiles: bool,
+}
+
+impl AttributionRequest {
+    pub(crate) fn run(
+        &self,
+        samples: &[cgs_core::RayCellSample],
+        cfg: &cgs_core::SynthesisConfig,
+    ) -> cgs_core::tau_attribution::TauAttribution {
+        cgs_core::tau_attribution::attribute_tau_with_profiles(
+            self.ion,
+            samples,
+            cfg,
+            self.v_lo_kms,
+            self.v_hi_kms,
+            self.cell_profiles,
+        )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2836,13 +2850,7 @@ async fn execute_spectrum_request(
             model,
         );
         let attribution = attribution_req.map(|a| {
-            cgs_core::tau_attribution::attribute_tau(
-                a.ion,
-                &rc.samples,
-                &synthesis,
-                a.v_lo_kms,
-                a.v_hi_kms,
-            )
+            a.run(&rc.samples, &synthesis)
         });
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;

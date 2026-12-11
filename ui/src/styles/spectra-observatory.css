@@ -1148,3 +1148,71 @@
         transition: none !important;
       }
     }
+/* Cell contribution strip: height is fixed per state so the canvas above does not jitter while data arrives. */
+.spectra-cells {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+.spectra-cells[hidden] { display: none !important; }
+.spectra-cells.is-note { flex-direction: row; align-items: center; gap: 12px; min-height: 36px; }
+.spectra-cells-head { display: flex; align-items: center; gap: 10px; min-height: 24px; }
+.spectra-cells-title { font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.spectra-cells-note { color: var(--text-muted); font-size: 10.5px; }
+.spectra-cells-spacer { flex: 1 1 auto; }
+.spectra-cells-color { display: inline-flex; align-items: center; gap: 4px; }
+.spectra-cells-color button { min-width: 24px; height: 24px; padding: 0 6px; font-size: 10.5px; }
+.spectra-cells-color button[aria-pressed='true'] { background: var(--bg-surface-2); color: var(--text-primary); box-shadow: inset 0 0 0 1px var(--border-strong); }
+.spectra-cells-legend { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; font-size: 9.5px; color: var(--text-muted); }
+.spectra-cells-ramp { width: 44px; height: 6px; border-radius: 3px; display: inline-block; }
+.spectra-cells-csv { height: 24px; padding: 0 8px; font-size: 10.5px; }
+.spectra-cells-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; height: 108px; }
+.spectra-cells-state { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; color: var(--text-muted); }
+.spectra-cells-strip { display: flex; flex-direction: column; min-width: 0; }
+.spectra-cells-track {
+  position: relative;
+  flex: 1 1 auto;
+  margin: 0 4px;
+  border-bottom: 1px solid var(--border-strong);
+  background: repeating-linear-gradient(0deg, transparent 0, transparent 24px, var(--border-hairline) 24px, var(--border-hairline) 25px);
+}
+.spectra-cells-bar {
+  position: absolute;
+  bottom: 0;
+  width: 7px;
+  min-width: 7px;
+  margin-left: -3px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px 2px 0 0;
+  cursor: pointer;
+  opacity: 0.88;
+  /* ramp ends are dark on Calm Graphite and pale on the light theme: a hairline keeps each bar at 3:1 */
+  box-shadow: 0 0 0 1px var(--text-muted);
+}
+/* 24 px hit area without changing the drawn bar */
+.spectra-cells-bar::after { content: ''; position: absolute; inset: 0 -9px; }
+.spectra-cells-bar:hover, .spectra-cells-bar.is-hover { opacity: 1; outline: 2px solid var(--text-primary); outline-offset: 1px; z-index: 2; }
+.spectra-cells-bar:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; z-index: 2; }
+.spectra-cells-axis { display: flex; justify-content: space-between; margin: 2px 4px 0; font-size: 9.5px; color: var(--text-muted); }
+.spectra-cells-list { overflow: auto; min-width: 0; }
+.spectra-cells-table { width: 100%; border-collapse: collapse; font-size: 10.5px; }
+.spectra-cells-table th { position: sticky; top: 0; background: var(--bg-surface); text-align: right; font-weight: 500; color: var(--text-muted); padding: 1px 6px; }
+.spectra-cells-table td { text-align: right; padding: 1px 6px; font-variant-numeric: tabular-nums; }
+.spectra-cells-table th:first-child, .spectra-cells-table td:first-child { text-align: left; }
+.spectra-cells-table tbody tr { height: 20px; cursor: default; }
+.spectra-cells-table tbody tr:hover, .spectra-cells-table tbody tr.is-hover { background: var(--bg-surface-2); }
+.spectra-cells-table tbody tr:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
+.spectra-cells-swatch { box-shadow: 0 0 0 1px var(--text-muted); display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+.spectra-comp-chip { cursor: pointer; }
+.spectra-comp-chip:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+@media (max-width: 760px) {
+  .spectra-cells-body { grid-template-columns: 1fr; height: 168px; }
+}
+@media (prefers-reduced-motion: reduce) { .spectra-cells-bar { transition: none; } }
