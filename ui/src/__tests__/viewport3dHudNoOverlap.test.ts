@@ -1,4 +1,4 @@
-// Source-level on purpose: HUD overlap is CSS layout and portal shader text that happy-dom cannot compute; real behaviour covered by e2e_hud_layout.py.
+// Source-level on purpose: HUD overlap is CSS arithmetic over portal stylesheet text at widths from 450px to 1440px, which needs real layout; partly covered by e2e_hud_layout.py (1440x900 and 1280x720, dark and light, standalone 3D page only); no covering test for the 450px to 900px widths and the portal shader text.
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

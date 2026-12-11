@@ -1,4 +1,4 @@
-// Source-level on purpose: audits the static docs-site HTML for tool counts and contrast, not a mountable component; real behaviour covered by the docs-site build and docsSiteRuntime.test.ts.
+// Source-level on purpose: audits the static docs-site HTML (tool counts, TOC links, contrast), which is a page and not a component; it already parses the page with happy-dom; real behaviour covered by docsSiteRuntime.test.ts (mounts the page) and the docs-site build.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

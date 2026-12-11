@@ -1,4 +1,4 @@
-// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule; real behaviour covered by e2e_hud_layout.py and e2e_a11y_smoke.py.
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (45 tests; three already compute style in happy-dom); the rest regex-match rule text and were not converted to computed-style checks (see calmGraphiteModalsFloatingComputed.test.ts for the pattern); no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

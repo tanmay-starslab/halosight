@@ -1,4 +1,4 @@
-// Source-level on purpose: checks init order across the vendored portal JS files, which need a browser WebGL context; real behaviour covered by e2e_smoke_qa.py.
+// Source-level on purpose: checks init order across the vendored portal JS files, which need a browser WebGL context to execute; no covering test (tooltip-sweep.yml opens the four portal pages but asserts only tooltips, and e2e_smoke_qa.py watches page errors on the main app only).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

@@ -1,4 +1,4 @@
-// Source-level on purpose: HiDPI scale, themed backgrounds and axis drawing happen on a stub 2D context with no pixels in happy-dom; real behaviour covered by the pure formatter and colorbar tests in this file (the per-modal export wiring is source-checked only, no browser job covers it).
+// Source-level on purpose: per-modal HiDPI export wiring (scale, themed background, axis drawing) of FigureComposer, MockSps, FitsWorkspace, SWIFT and Export modals needs full result payloads to render; the MapPanel export is mounted in mapPanelExportMounted.test.ts and the pure formatter and colorbar tests in this file are real; no covering test for the other modals' export wiring.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -183,17 +183,7 @@ describe('Audit 36: UI Chart Axes, Legends, Tooltips & Publication Export Fideli
     );
   });
 
-  it('Finding 6: MapPanel.renderExportToCanvas fills opaque theme background and re-renders directly at HiDPI', () => {
-    const src = readComponent('MapPanel.ts');
-    assert.ok(
-      src.includes('this.drawToContext(ctx, w, h, themeOverride, true)'),
-      'MapPanel.renderExportToCanvas must re-render directly via drawToContext with opaque background',
-    );
-    assert.ok(
-      src.includes("const bg = isLight ? '#ffffff' : '#090a0e'"),
-      'MapPanel must fill a theme-appropriate background on export',
-    );
-  });
+  // Finding 6 (MapPanel.renderExportToCanvas opaque background and direct HiDPI draw) is mounted in mapPanelExportMounted.test.ts.
 
   it('Finding 7: ExportModal Journal Light export re-renders natively without ctx.filter invert()', () => {
     const src = readComponent('ExportModal.ts');

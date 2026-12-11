@@ -1,4 +1,4 @@
-// Source-level on purpose: the four portal viewer3d.js files are global WebGL scripts whose query-handle, dispose and listener wiring has no DOM output; real behaviour covered by e2e_smoke_qa.py.
+// Source-level on purpose: the four portal viewer3d.js files are 3000 to 4300 line WebGL closures (three.js WebGLRenderer, GL queries) whose dispose, query-handle and race guards have no DOM output and need a real GL context to run; no covering test (tooltip-sweep.yml opens the four portal pages for tooltips only, and no job asserts a clean dispose).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

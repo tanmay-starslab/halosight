@@ -1,4 +1,4 @@
-// Source-level on purpose: asserts the CSS split kept every rule, which is stylesheet text; real behaviour covered by e2e_hud_layout.py.
+// Source-level on purpose: asserts the lazy CSS split (sentinel rules moved out of eager sheets, import order in lazy components, balanced braces, no emoji), which is bundle wiring and stylesheet text with no DOM output; no covering test (e2e_hud_layout.py does not load these stylesheets; a missing rule would only show visually).
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
