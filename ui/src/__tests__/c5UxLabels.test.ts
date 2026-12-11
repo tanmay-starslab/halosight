@@ -34,6 +34,14 @@ describe('c5 UX labels', () => {
     });
   });
 
+  it('spectra footer after data arrives: no component count, ray ID never footer text (source-level)', () => {
+    // Source check kept on purpose: the footer is rendered by a private function that needs a full hosted-spectra
+    // payload; the mounted test above only covers the pre-data state, so these two old protections stay as greps.
+    const spectra = src('components/SpectraPane.ts');
+    assert.doesNotMatch(spectra, /\$\{this\.totalComponents\} comps|totalComponents\} comps`/);
+    assert.doesNotMatch(spectra, /<span>\$\{escapeHtml\(this\.activeHosted\.sid\)\}<\/span>/, 'ray ID is not footer text');
+  });
+
   it('3D colourbar star line is short in every portal, full stretch in its tip', () => {
     for (const p of ['cgm', 'icm', 'igm', 'ism']) {
       const v = repo(`portals/${p}/js/viewer3d.js`);
