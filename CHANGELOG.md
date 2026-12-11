@@ -7,18 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- Voigt fit sensitivities: `POST /api/voigt/sensitivity` returns the analytic Jacobian of the model flux with respect to each component's (v, log N, b) with the Gauss-Newton and full Hessians, and `POST /api/voigt/influence` predicts by implicit differentiation how the fitted components respond to removing or rescaling (T, Z, n_H) ray cells, with the component count held fixed and an `unstable` flag; `verify` adds the brute-force refit (core: `voigt_fit::{fit_sensitivity, fit_influence, InfluenceSession}`)
-- Opt-in `hi_model: eeos` (`--hi-model eeos`): atomic H I of eEOS star-forming cells from the SH03 cold fraction times `1 - f_H2` (BR06); default unchanged (#1517)
-- Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
-### Fixed
-
-- c23-fg20 ion table rebuilt with CLOUDY `set trim -20`: high-ion cliffs at f < 1e-6 are gone (O VI, Ne VIII, C IV, N V, Si IV, O VII, O VIII, Fe XVII revived at the old floor), Si III at logT 3.0-3.6 is 0.1-1 dex lower (default trim overestimated it), and O II / N II / H II move down by up to 0.11 dex at nH >= 10^3.2, logT 3.8-3.9; f > 1e-6 elsewhere moves by at most one u8 step (#1540)
-- c23-fg20 line emissivities use CLOUDY's own electron density (new packed row), closing the 0.4-0.6 dex dense cool gas [O II] deficit (#2783)
-- [O II] 3727 and [O III] 5007 in c23-fg20 add CLOUDY's 1.7e-4 n(H0) collider term (Drawin 1969), closing the remaining 0.2 dex [O II] deficit at log n_H = 3, log T = 3.8; the other lines in this mode do not carry the term yet (#2783)
-- Synthetic IFU presets now match instrument handbooks: KCWI BM 3500-5500 A, NIRSpec IFU high-res gratings 0.81-5.27 um, XRISM Resolve 1.7-12 keV with the gate valve closed (#1455)
-
-
 ## [0.9.0] - 2026-12-09
 
 One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
@@ -66,6 +54,9 @@ One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-note
 - `GET /api/splats/range?pack=&start=&count=` returns the pack header plus one record slice (at most 1,048,575 records, under the 64 MiB response cap)
 - `ScaleLinePreset::sightline_length_kpc` scale default sightline lengths and the THOR/SALSA validation note `docs/VALIDATION_THOR_SALSA.md` (also in the `/docs` portal)
 - Spectrum-by-spectrum comparison against published SALSA TNG50-1 spectra
+- Voigt fit sensitivities: `POST /api/voigt/sensitivity` returns the analytic Jacobian of the model flux with respect to each component's (v, log N, b) with the Gauss-Newton and full Hessians, and `POST /api/voigt/influence` predicts by implicit differentiation how the fitted components respond to removing or rescaling (T, Z, n_H) ray cells, with the component count held fixed and an `unstable` flag; `verify` adds the brute-force refit (core: `voigt_fit::{fit_sensitivity, fit_influence, InfluenceSession}`)
+- Opt-in `hi_model: eeos` (`--hi-model eeos`): atomic H I of eEOS star-forming cells from the SH03 cold fraction times `1 - f_H2` (BR06); default unchanged (#1517)
+- Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
 
 ### Changed
 - Default TNG cutouts carry tracked metals (#1628, #2104)
@@ -157,6 +148,10 @@ One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-note
 - Fe XVII 15.01 atomic data
 - CLOUDY c17.03 / FG11 provenance, model-aware sightline diagnostics, FG11/HM12 separation, and multi-redshift validation (#1802)
 - Slurm fresh `jobs_dir`, `sacct`/`sinfo` parsing, and bounded `.meta.json` I/O (#1979)
+- c23-fg20 ion table rebuilt with CLOUDY `set trim -20`: high-ion cliffs at f < 1e-6 are gone (O VI, Ne VIII, C IV, N V, Si IV, O VII, O VIII, Fe XVII revived at the old floor), Si III at logT 3.0-3.6 is 0.1-1 dex lower (default trim overestimated it), and O II / N II / H II move down by up to 0.11 dex at nH >= 10^3.2, logT 3.8-3.9; f > 1e-6 elsewhere moves by at most one u8 step (#1540)
+- c23-fg20 line emissivities use CLOUDY's own electron density (new packed row), closing the 0.4-0.6 dex dense cool gas [O II] deficit (#2783)
+- [O II] 3727 and [O III] 5007 in c23-fg20 add CLOUDY's 1.7e-4 n(H0) collider term (Drawin 1969), closing the remaining 0.2 dex [O II] deficit at log n_H = 3, log T = 3.8; the other lines in this mode do not carry the term yet (#2783)
+- Synthetic IFU presets now match instrument handbooks: KCWI BM 3500-5500 A, NIRSpec IFU high-res gratings 0.81-5.27 um, XRISM Resolve 1.7-12 keV with the gate valve closed (#1455)
 
 ### Security
 - `cgs-server` router: auth now also covers unmatched `/api/*`, `/ws*` and `/live*` paths (401, no SPA fallback); `/auth/embed` issues expiring, scoped session cookies that are refused on host, filesystem, cluster, exec and admin routes (and, since #2154, on upstream, upload, `mcmc-sim` and `wave3d` routes); `/portals/*` remote fallback needs auth when `CGS_AUTH_TOKEN` is set; `X-Forwarded-Proto` is honoured only from `CGS_TRUSTED_PROXIES`; non-loopback binds no longer allow localhost CORS origins by default; `serve()` refuses a non-loopback bind without `CGS_AUTH_TOKEN` unless `CGS_ALLOW_UNAUTHENTICATED_REMOTE=1`; request timeout, per-peer rate limit and bounded response buffering (#1770, #2154)
