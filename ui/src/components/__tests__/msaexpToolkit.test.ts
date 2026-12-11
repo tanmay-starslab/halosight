@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell, assertRequestLifecycle } from '../../test/modalShell';
 import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 import { getToolkitGlassIcon, hasToolkitGlassIcon, resolveToolkitGlassIconId } from '../../icons/toolkitGlassIcons';
 import { parseDeepLinkParams } from '../../lib/deepLinks';
@@ -19,6 +20,7 @@ import {
   msaexpStatusMessage,
   serializeMsaexpCsv,
   type MsaexpToolkitResponse,
+  MsaexpToolkitModal,
 } from '../MsaexpToolkitModal';
 import {
   formatPosteriorQuantile,
@@ -70,6 +72,20 @@ function mockResponse(over: Partial<MsaexpToolkitResponse> = {}): MsaexpToolkitR
 }
 
 describe('Dual-Engine msaexp JWST NIRSpec MSA Toolkit', () => {
+  it('opens as an accessible dialog without a tab strip, no dot separators, no native titles and the shipped theme rules', async () => {
+    await assertModalShell({ name: 'MsaexpToolkitModal', create: () => new MsaexpToolkitModal(), tabs: 0, themeRules: true, canvases: true, liveRegion: true });
+  });
+
+  it('asks the status endpoint on open, posts the run, and aborts the in-flight run on close', async () => {
+    await assertRequestLifecycle({
+      name: 'MsaexpToolkitModal',
+      create: () => new MsaexpToolkitModal(),
+      statusPath: '/api/toolkits/msaexp/status',
+      runPath: '/api/toolkits/msaexp/run',
+      runSelector: '[data-action="run"]',
+    });
+  });
+
   it('registers msaexp in toolkitRegistry, deepLinks, LabsHub catalog, and CommandPalette/main wiring', () => {
     assert.equal(normalizeToolkitId('msaexp'), 'msaexp');
     assert.equal(normalizeToolkitId('msaexp-toolkit'), 'msaexp');
@@ -92,6 +108,7 @@ describe('Dual-Engine msaexp JWST NIRSpec MSA Toolkit', () => {
     assert.ok(entry, 'Expected msaexp entry in LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenMsaexpToolkit');
 
+    // Source-level on purpose (main.ts wiring only): main.ts boots the whole app and cannot be imported; real behaviour covered by the Playwright smoke job.
     const mainSrc = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     assert.match(mainSrc, /MsaexpToolkitModal/);
     assert.match(mainSrc, /onOpenMsaexpToolkit:/);
