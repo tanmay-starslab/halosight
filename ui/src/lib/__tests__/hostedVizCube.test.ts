@@ -617,7 +617,7 @@ describe('R13 Finding 1, 5 & 7: hostedVizCube manifest validation, HTTP sha256 f
 describe('per-field base_url (derived cubes in a separate dataset)', () => {
   const n = 4;
   let seq = 0; // loadManifest caches per URL: a fresh pack path per run
-  const run = async (base?: string): Promise<{ urls: string[]; obj: CosmicObject }> => {
+  const run = async (base?: string, path = 'gas/L0/rho.gz'): Promise<{ urls: string[]; obj: CosmicObject }> => {
     const k = `tngc_test${seq++}`;
     const root = `https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/${k}/viz/`;
     const obj = {
@@ -631,7 +631,7 @@ describe('per-field base_url (derived cubes in a separate dataset)', () => {
       gas: {
         levels: ['L0'],
         fields: {
-          rho: { encoding: 'log10-u8', ...(base === undefined ? {} : { base_url: base }), cubes: { L0: { vmin: -27, vmax: -24, raw_bytes: n ** 3, gz: { path: 'gas/L0/rho.gz' } } } },
+          rho: { encoding: 'log10-u8', ...(base === undefined ? {} : { base_url: base }), cubes: { L0: { vmin: -27, vmax: -24, raw_bytes: n ** 3, gz: { path } } } },
         },
       },
     };
@@ -661,5 +661,11 @@ describe('per-field base_url (derived cubes in a separate dataset)', () => {
   });
   it('rejects a base_url outside the project datasets', async () => {
     await assert.rejects(run('https://evil.example/x/'), /base_url/);
+  });
+  it('rejects traversal in base_url and in the cube path', async () => {
+    const ok = 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-derived-0/resolve/main/x/viz/';
+    await assert.rejects(run('https://huggingface.co/datasets/tanmay-starslab/../evil/'), /base_url/);
+    await assert.rejects(run('https://huggingface.co/datasets/tanmay-starslab/%2e%2e/evil/'), /base_url/);
+    await assert.rejects(run(ok, '../../../other/rho.gz'), /escapes|base_url|HTTP|no gz/);
   });
 });
