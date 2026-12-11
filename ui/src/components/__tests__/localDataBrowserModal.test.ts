@@ -231,7 +231,7 @@ describe('Wave-75B LocalDataBrowserModal', () => {
       assert.ok(el.querySelector(`#${dialog.getAttribute('aria-labelledby')}`), 'dialog labelled by its title');
 
       assert.equal(el.querySelectorAll('[title]').length, 0, 'no native title attributes');
-      assert.ok(!/[·•]/.test(el.textContent ?? ''), 'no middle dot or bullet separators');
+      assert.ok(!/[\u00b7\u2022]/.test(el.textContent ?? ''), 'no middle dot or bullet separators');
       for (const b of el.querySelectorAll<HTMLElement>('button')) {
         assert.ok(b.dataset.tooltip, `button "${b.textContent?.trim() || b.dataset.action}" carries data-tooltip`);
       }

@@ -180,7 +180,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(!/\btitle=/.test(tabSrc), 'no raw title= in DreamsProjectTab.ts');
       for (const s of [tabSrc, libSrc]) assert.ok(!s.includes('\u00b7') && !s.includes('\u2022'), 'no separators in DREAMS source');
       assert.equal(tab.el.querySelectorAll('[title]').length, 0, 'no native title tooltips');
-      assert.ok(!/[·•]/.test(tab.el.textContent ?? ''), 'no dot separators');
+      assert.ok(!/[\u00b7\u2022]/.test(tab.el.textContent ?? ''), 'no dot separators');
       for (const b of tab.el.querySelectorAll<HTMLElement>('button')) {
         if (b.dataset.action !== 'dreams-info') assert.ok(b.dataset.tip, `button ${b.dataset.action} has a tooltip`);
       }
@@ -245,7 +245,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       }
       assert.ok(!text.includes('/DREAMS/') && !text.includes('DREAMS_GLOBUS_ENDPOINT_ID'), 'no invented endpoints');
       assert.equal(doc.querySelectorAll('[title]').length, 0, 'no native title tooltips');
-      assert.ok(!/[·•]/.test(doc.body.textContent ?? ''), 'no dot separators');
+      assert.ok(!/[\u00b7\u2022]/.test(doc.body.textContent ?? ''), 'no dot separators');
       // Source-level: attributes, comments, <style> and error/notice strings are not in the mounted text.
       const html = readRepoFile('docs-site/index.html');
       assert.ok(!html.includes('\u00b7') && !html.includes('\u2022'), 'no separators anywhere in the page source');
