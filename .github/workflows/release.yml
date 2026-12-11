@@ -221,7 +221,7 @@ jobs:
           npm --prefix ui ci
           npm --prefix ui run build
           cargo build --locked --release --manifest-path src-tauri/Cargo.toml
-          python3 scripts/release_checks.py glibc --max 2.35 src-tauri/target/release/halosight
+          python3 scripts/release_checks.py glibc --max 2.35 src-tauri/target/release/halosight-desktop
 
       - name: Build & publish Tauri desktop installers
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
