@@ -1,3 +1,4 @@
+// Source-level on purpose: HiDPI scale, themed backgrounds and axis drawing happen on a stub 2D context with no pixels in happy-dom; real behaviour covered by the pure formatter and colorbar tests in this file (the per-modal export wiring is source-checked only, no browser job covers it).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
