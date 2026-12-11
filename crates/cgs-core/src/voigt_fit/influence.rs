@@ -26,7 +26,7 @@ use crate::voigt::{
 };
 
 const LN10: f64 = std::f64::consts::LN_10;
-const FRAC_2_SQRT_PI: f64 = 1.128_379_167_095_512_6;
+const FRAC_2_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 /// Relative eigenvalue floor below which a Hessian direction is treated as unconstrained.
 const EIG_REL_FLOOR: f64 = 1e-10;
 
@@ -705,6 +705,8 @@ pub struct InfluenceSession {
     tau_sum: Vec<f64>,
     ev: CellTauEvaluator,
     noise: Vec<f64>,
+    /// Oversampling factor of the unedited ray when verification re-synthesis must reuse it.
+    verify_k: Option<usize>,
 }
 
 impl InfluenceSession {
@@ -790,8 +792,16 @@ impl InfluenceSession {
         let noise: Vec<f64> = (0..n_pix).map(|i| spec.flux_observed[i] - spec.flux_lsf[i]).collect();
         Ok(Self {
             ion, samples, cfg, spec, pr, sens, solver_full, solver_gn, guesses, comps, theta,
-            comp_tau, tau_sum, ev, noise,
+            comp_tau, tau_sum, ev, noise, verify_k: None,
         })
+    }
+
+    /// Make `verify` re-synthesise edited rays with the unedited ray's fine-grid oversampling factor.
+    /// A plain re-synthesis recomputes the factor from the narrowest remaining line, so removing that
+    /// cell also changes the numerical discretisation of tau (a synthesis artefact, not the edit).
+    pub fn set_verify_fixed_oversampling(&mut self, on: bool) {
+        self.verify_k = on
+            .then(|| crate::voigt::oversample_factor(self.ion, &self.samples, &self.cfg));
     }
 
     pub fn samples(&self) -> &[RayCellSample] {
@@ -862,7 +872,17 @@ impl InfluenceSession {
         let dtau: Vec<f64> = (0..n_pix).map(|i| t_new[i] - t_old[i]).collect();
         let ft = &self.spec.flux_true;
         let d_lin: Vec<f64> = (0..n_pix).map(|i| -ft[i] * dtau[i]).collect();
-        let d_sec: Vec<f64> = (0..n_pix).map(|i| ft[i] * ((-dtau[i]).exp() - 1.0)).collect();
+        // exp(-dtau) overflows when a saturated cell is removed (dtau ~ -1e8): use the edited tau directly.
+        let tau0 = &self.spec.tau;
+        let d_sec: Vec<f64> = (0..n_pix)
+            .map(|i| {
+                if -dtau[i] > 30.0 {
+                    (-(tau0[i] + dtau[i]).clamp(0.0, 500.0)).exp() - ft[i]
+                } else {
+                    ft[i] * ((-dtau[i]).exp() - 1.0)
+                }
+            })
+            .collect();
         let dy_lin = apply_synthesis_lsf(&self.spec, &self.cfg, &d_lin);
         let dy_sec = apply_synthesis_lsf(&self.spec, &self.cfg, &d_sec);
         let rhs = |dy: &[f64]| -> Vec<f64> {
@@ -924,7 +944,10 @@ impl InfluenceSession {
         let (refit, refit_unstable) = if verify {
             let mut v = self.samples.clone();
             v[e.sample_index] = edited;
-            let spec_e = synthesize_ion_spectrum(self.ion, &v, &self.cfg);
+            let spec_e = match self.verify_k {
+                Some(k) => crate::voigt::synthesize_ion_spectrum_with_k(self.ion, &v, &self.cfg, k),
+                None => synthesize_ion_spectrum(self.ion, &v, &self.cfg),
+            };
             let y_edit: Vec<f64> = (0..n_pix).map(|i| spec_e.flux_lsf[i] + self.noise[i]).collect();
             let (th, bad) = refit_fixed_k(self.ion, &self.spec, &self.cfg, &y_edit, &self.guesses)?;
             let d: Vec<f64> = (0..p).map(|q| th[q] - self.theta[q]).collect();
@@ -1025,7 +1048,7 @@ pub fn tau_subtraction_residual(
     let dtau = |a: &IonSpectrum| (0..sub.len()).map(|i| (sub[i] - a.tau[i]).abs()).fold(0.0_f64, f64::max);
     let dflux = |a: &IonSpectrum| {
         (0..sub.len())
-            .map(|i| ((-sub[i].max(0.0).min(500.0)).exp() - (-a.tau[i].min(500.0)).exp()).abs())
+            .map(|i| ((-sub[i].clamp(0.0, 500.0)).exp() - (-a.tau[i].min(500.0)).exp()).abs())
             .fold(0.0_f64, f64::max)
     };
     TauSubtractionResidual {
@@ -1216,5 +1239,27 @@ mod tests {
         let pr = z.predicted[kmax].d_log_n_dex;
         assert!(pr < 0.0 && t < 0.0, "pred {pr} refit {t}");
         assert!((pr - t).abs() < 0.3 * t.abs(), "pred {pr} refit {t}");
+    }
+
+    /// Removing a saturated cell (dtau ~ -1e7) must not overflow the secant prediction.
+    #[test]
+    fn secant_is_finite_for_saturated_removal() {
+        let ion = IonId::HI;
+        let mut rs = ray(ion);
+        rs.push(cell(ion, 7.0, 0.0, 2.0e4, 3.0e19, 2.0));
+        let n = rs.len() - 1;
+        let rep = fit_influence(&InfluenceRequest {
+            ion,
+            samples: rs,
+            synthesis: cfg(),
+            components: None,
+            edits: vec![CellEdit { sample_index: n, remove: true, t_factor: 1.0, z_factor: 1.0, nh_factor: 1.0 }],
+            grow_to: None,
+            verify: false,
+        })
+        .unwrap();
+        for c in &rep.edits[0].predicted_secant {
+            assert!(c.d_log_n_dex.is_finite() && c.d_b_kms.is_finite() && c.d_v_kms.is_finite());
+        }
     }
 }
