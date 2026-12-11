@@ -5,6 +5,7 @@ import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 }
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
+import { parseCellAttribution, type CellAttribution } from '../lib/cellContribution';
 import {
   DEFAULT_COALESCER_TTL_MS,
   RequestCoalescer,
@@ -3519,66 +3520,107 @@ export async function castSightlineRay(params: {
   }
 }
 
-async function castSightlineRayInternal(params: {
+export interface CellAttributionParams extends RayCastParams {
   engineMode: EngineMode;
-  object: CosmicObject;
-  ray: RayGeometry;
-  controls: SpectraControls;
-  sightlineId?: string | null;
-  customRay?: boolean;
-  matchRayGeometry?: boolean;
-  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
   model?: 'c17-fg11' | 'c23-fg20';
-  bypassLsf?: boolean;
-  zObs?: number;
+  /** Backend ion name (`IONS_16[].ion`, e.g. `OVI`). */
+  ion: string;
+  vLoKms: number;
+  vHiKms: number;
   signal?: AbortSignal;
-}): Promise<CastSightlineResult> {
-  const {
-    engineMode,
-    object,
-    ray,
-    controls,
-    sightlineId,
-    customRay,
-    matchRayGeometry,
-    rayEndpoints,
-    model,
-    bypassLsf = false,
-    zObs,
-    signal,
-  } = params;
-  const t0 = performance.now();
+}
+
+const CELL_ATTRIBUTION_CACHE_MAX = 24;
+const cellAttributionCache = new Map<string, CellAttribution>();
+
+/**
+ * Trace the optical depth of one ion in a velocity window back to the ray's gas cells
+ * (`attribution` on `POST /api/ray/cast` for local snapshots, `POST /api/hosted/raycast` for hosted
+ * Option B cells). Requested lazily by the Spectra pane and cached per ray, ion and window. The server
+ * re-casts the ray; LSF and noise do not enter tau, so they stay out of the cache key.
+ */
+export async function fetchCellAttribution(params: CellAttributionParams): Promise<CellAttribution> {
+  const { object, engineMode, model, ion, rayEndpoints, signal, controls } = params;
   const isLocalSnapshot =
     engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
-  let lastError: string | undefined;
-
-  // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
-  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
-    try {
-      const hostedRes = await fetchRealHostedSightlineSpectrum({
-        object,
-        ray,
-        controls,
-        sightlineId,
-        matchRayGeometry,
-        bypassLsf,
-        signal,
-      });
-      if (hostedRes) {
-        return hostedRes;
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      lastError = err instanceof Error ? err.message : String(err);
-    }
+  const { rayPayload, synthesisPayload, halfBoxKpc } = buildRayRequest(params);
+  const vWin = controls.velWindow;
+  const lo = Math.max(-vWin, Math.min(params.vLoKms, params.vHiKms));
+  const hi = Math.min(vWin, Math.max(params.vLoKms, params.vHiKms));
+  if (!(hi > lo)) throw new Error('Velocity window is outside the spectrum');
+  const key = JSON.stringify([
+    isLocalSnapshot ? 'local' : 'hosted',
+    object.id,
+    object.baseUrl ?? null,
+    rayPayload,
+    rayEndpoints ?? null,
+    model ?? null,
+    synthesisPayload.v_min_kms,
+    synthesisPayload.redshift,
+    ion,
+    lo,
+    hi,
+  ]);
+  const hit = cellAttributionCache.get(key);
+  if (hit) {
+    cellAttributionCache.delete(key);
+    cellAttributionCache.set(key, hit);
+    return hit;
   }
+  const body = {
+    ray: rayPayload,
+    ...(model ? { model } : {}),
+    synthesis: synthesisPayload,
+    include_samples: false,
+    include_absorbers: false,
+    include_flux_true: false,
+    include_flux_lsf: false,
+    attribution: { ion, v_lo_kms: lo, v_hi_kms: hi, cell_profiles: true },
+    ...(isLocalSnapshot
+      ? {}
+      : {
+          object_id: object.id,
+          ...(object.baseUrl ? { base_url: object.baseUrl } : {}),
+          ...(rayEndpoints ? { p0: rayEndpoints.p0, p1: rayEndpoints.p1 } : {}),
+          scale: object.scale,
+          suite: object.suite,
+          box_size: halfBoxKpc * 2,
+        }),
+  };
+  const res = await fetch(
+    `${API_BASE}${isLocalSnapshot ? '/api/ray/cast' : '/api/hosted/raycast'}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+      body: JSON.stringify(body),
+      signal,
+    },
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(`HTTP ${res.status}: ${err.error ?? res.statusText}`);
+  }
+  const json = await readPayload<any>(res);
+  if (json.synthetic === true || (!isLocalSnapshot && json.source !== 'hosted_option_b')) {
+    throw new Error('Not simulation cells');
+  }
+  const parsed = parseCellAttribution(json.attribution, rayPayload.length_kpc);
+  if (!parsed) throw new Error('Server returned no attribution');
+  cellAttributionCache.set(key, parsed);
+  if (cellAttributionCache.size > CELL_ATTRIBUTION_CACHE_MAX) {
+    cellAttributionCache.delete(cellAttributionCache.keys().next().value as string);
+  }
+  return parsed;
+}
 
-  // 2. Live Rust SALSA + CLOUDY raycast:
-  //    - Local HDF5 via POST /api/ray/cast
-  //    - Hosted catalog custom ray: POST /api/hosted/raycast first (HF Option B CGS1 gas cells, if a bundle is
-  //      published); otherwise POST /api/spectrum on the procedural object model. Callers read `dataProvenance`.
-  const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
+type RayCastParams = Pick<
+  Parameters<typeof castSightlineRay>[0],
+  'object' | 'ray' | 'controls' | 'rayEndpoints' | 'bypassLsf' | 'zObs'
+>;
 
+/** Ray and synthesis request bodies shared by the spectrum cast and the cell attribution call. */
+function buildRayRequest(params: RayCastParams) {
+  const { object, ray, controls, rayEndpoints, bypassLsf = false, zObs } = params;
   const phi = (ray.azimuthDeg * Math.PI) / 180;
   const theta = (ray.inclinationDeg * Math.PI) / 180;
   const dx = Math.sin(theta) * Math.cos(phi);
@@ -3651,6 +3693,70 @@ async function castSightlineRayInternal(params: {
     noise_seed: 42,
     run_voigt_fit: false,
   };
+
+  return { rayPayload, synthesisPayload, halfBoxKpc, rayLengthKpc };
+}
+
+async function castSightlineRayInternal(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  ray: RayGeometry;
+  controls: SpectraControls;
+  sightlineId?: string | null;
+  customRay?: boolean;
+  matchRayGeometry?: boolean;
+  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
+  model?: 'c17-fg11' | 'c23-fg20';
+  bypassLsf?: boolean;
+  zObs?: number;
+  signal?: AbortSignal;
+}): Promise<CastSightlineResult> {
+  const {
+    engineMode,
+    object,
+    ray,
+    controls,
+    sightlineId,
+    customRay,
+    matchRayGeometry,
+    rayEndpoints,
+    model,
+    bypassLsf = false,
+    signal,
+  } = params;
+  const t0 = performance.now();
+  const isLocalSnapshot =
+    engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
+  let lastError: string | undefined;
+
+  // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
+  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
+    try {
+      const hostedRes = await fetchRealHostedSightlineSpectrum({
+        object,
+        ray,
+        controls,
+        sightlineId,
+        matchRayGeometry,
+        bypassLsf,
+        signal,
+      });
+      if (hostedRes) {
+        return hostedRes;
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      lastError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  // 2. Live Rust SALSA + CLOUDY raycast:
+  //    - Local HDF5 via POST /api/ray/cast
+  //    - Hosted catalog custom ray: POST /api/hosted/raycast first (HF Option B CGS1 gas cells, if a bundle is
+  //      published); otherwise POST /api/spectrum on the procedural object model. Callers read `dataProvenance`.
+  const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
+
+  const { rayPayload, synthesisPayload, halfBoxKpc } = buildRayRequest(params);
 
   let hostedFallbackReason: string | undefined;
   if (!isLocalSnapshot) {

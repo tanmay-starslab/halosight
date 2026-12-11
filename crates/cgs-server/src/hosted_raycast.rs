@@ -927,13 +927,7 @@ pub(crate) async fn hosted_raycast_handler(
             model,
         );
         let attribution = attribution_req.as_ref().map(|a| {
-            cgs_core::tau_attribution::attribute_tau(
-                a.ion,
-                &rc.samples,
-                &synthesis,
-                a.v_lo_kms,
-                a.v_hi_kms,
-            )
+            a.run(&rc.samples, &synthesis)
         });
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
@@ -1166,6 +1160,54 @@ mod tests {
         assert_eq!(body2["cache_status"], "MEMORY-HIT");
         assert_eq!(body2["source"], "hosted_option_b");
         assert_eq!(body2["synthetic"], false);
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_attribution_returns_cell_shares_and_profiles_on_request() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-attr");
+        let cache_dir = tmp.join("cache");
+        let cached_file = cache_dir
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, make_real_arepo_cgs1_bytes()).unwrap();
+        let app = crate::build_router(AppState::new(tmp.join("ui"), cache_dir));
+        let base = serde_json::json!({
+            "object_id": "cgm-488530",
+            "p0": [20.0, -150.0, 0.0],
+            "p1": [20.0, 150.0, 0.0],
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "prefer_local": true,
+            "include_flux_true": false,
+            "include_flux_lsf": false
+        });
+        let (st0, plain) = post_json(&app, "/api/hosted/raycast", base.clone()).await;
+        assert_eq!(st0, StatusCode::OK, "body={plain}");
+        assert!(plain.get("attribution").is_none());
+
+        let mut req = base;
+        req["attribution"] = serde_json::json!({"ion": "HI", "v_lo_kms": -400.0, "v_hi_kms": 400.0, "cell_profiles": true});
+        let (st, body) = post_json(&app, "/api/hosted/raycast", req.clone()).await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["data_provenance"], "simulation_cells");
+        let a = &body["attribution"];
+        let cells = a["cells"].as_array().unwrap();
+        assert!(!cells.is_empty());
+        let n = a["velocity_kms"].as_array().unwrap().len();
+        let frac: f64 = cells.iter().map(|c| c["fraction"].as_f64().unwrap()).sum();
+        assert!(frac > 0.0 && frac <= 1.0 + 1e-9, "{frac}");
+        for c in cells {
+            assert_eq!(c["profile"].as_array().unwrap().len(), n);
+            assert!(c["s_kpc"].as_f64().unwrap().is_finite());
+        }
+        // Profiles stay opt-in: the default response omits them.
+        req["attribution"]["cell_profiles"] = serde_json::json!(false);
+        let (_, lean) = post_json(&app, "/api/hosted/raycast", req).await;
+        assert!(lean["attribution"]["cells"][0].get("profile").is_none());
     }
 
     #[tokio::test]
