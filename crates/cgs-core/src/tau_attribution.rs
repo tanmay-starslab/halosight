@@ -251,10 +251,12 @@ pub fn attribute_tau_with_profiles(
     }
 
     if cell_profiles && !cells.is_empty() {
-        let slot: std::collections::HashMap<usize, usize> =
-            cells.iter().enumerate().map(|(i, c)| (c.cell_index, i)).collect();
+        // Key on (cell, path) so a cell the ray enters twice (periodic wrap) keeps one profile per entry.
+        let key = |idx: usize, s: f64| (idx, if s.is_finite() { s.to_bits() } else { 0.0_f64.to_bits() });
+        let slot: std::collections::HashMap<(usize, u64), usize> =
+            cells.iter().enumerate().map(|(i, c)| (key(c.cell_index, c.s_kpc), i)).collect();
         for cell in samples {
-            if let Some(&i) = slot.get(&cell.cell_index) {
+            if let Some(&i) = slot.get(&key(cell.cell_index, cell.s_kpc)) {
                 if eval.eval_cell_into(cell, &mut t_cell) {
                     let p = &mut cells[i].profile;
                     if p.is_empty() {
@@ -687,5 +689,20 @@ mod tests {
         }
         let plain_json = serde_json::to_value(&plain).unwrap();
         assert!(plain_json["cells"][0].get("profile").is_none());
+    }
+
+    #[test]
+    fn cell_profiles_keep_one_profile_per_entry_when_a_cell_is_entered_twice() {
+        let ion = IonId::CIV;
+        let samples = vec![
+            slab(ion, 7, -40.0, -200.0, 1.0e4, 1e-3, 3e-9),
+            slab(ion, 7, 80.0, 150.0, 1.0e4, 1e-3, 3e-9),
+        ];
+        let a = attribute_tau_with_profiles(ion, &samples, &SynthesisConfig::default(), -600.0, 600.0, true);
+        assert_eq!(a.cells.len(), 2);
+        for c in &a.cells {
+            let sum: f64 = c.profile.iter().sum();
+            assert!((sum - c.tau_sum).abs() <= 1e-9 * c.tau_sum.max(1e-30));
+        }
     }
 }

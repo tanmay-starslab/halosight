@@ -1193,6 +1193,8 @@
   border-radius: 2px 2px 0 0;
   cursor: pointer;
   opacity: 0.88;
+  /* ramp ends are dark on Calm Graphite and pale on the light theme: a hairline keeps each bar at 3:1 */
+  box-shadow: 0 0 0 1px var(--text-muted);
 }
 /* 24 px hit area without changing the drawn bar */
 .spectra-cells-bar::after { content: ''; position: absolute; inset: 0 -9px; }
@@ -1207,7 +1209,7 @@
 .spectra-cells-table tbody tr { height: 20px; cursor: default; }
 .spectra-cells-table tbody tr:hover, .spectra-cells-table tbody tr.is-hover { background: var(--bg-surface-2); }
 .spectra-cells-table tbody tr:focus-visible { outline: 2px solid var(--accent-text); outline-offset: -2px; }
-.spectra-cells-swatch { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+.spectra-cells-swatch { box-shadow: 0 0 0 1px var(--text-muted); display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
 .spectra-comp-chip { cursor: pointer; }
 .spectra-comp-chip:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
 @media (max-width: 760px) {
