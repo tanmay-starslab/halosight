@@ -4,6 +4,8 @@
  * the notifications it raises, instead of grepping the modal source.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { withDom } from './domHarness';
 import { invalidateStatusCaches } from '../api/coreClient';
 
@@ -114,5 +116,8 @@ export async function assertRealToolsModal(c: RealToolsModalCase): Promise<void>
     // hygiene: no dot or bullet separators, no native title tooltips
     assert.equal(/[\u00b7\u2022]/.test(root.textContent ?? ''), false, `${c.file}: no middle-dot or bullet separators`);
     assert.equal(root.querySelectorAll('[title]').length, 0, `${c.file}: no native title= tooltips`);
+    // source-level: strings that are not rendered in the default state (errors, empty states) can still hold separators
+    const src = readFileSync(resolve(process.cwd(), 'src/components', `${c.file}.ts`), 'utf8');
+    assert.equal(/[\u00b7\u2022]/.test(src), false, `${c.file}: no middle-dot or bullet separators in modal source`);
   });
 }
