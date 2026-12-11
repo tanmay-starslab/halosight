@@ -1,4 +1,4 @@
-// Source-level on purpose: asserts injected CSS cursors, skeleton classes and reduced-motion rules of three canvas modals; its one mounted test is at the bottom; real behaviour covered by e2e_a11y_smoke.py.
+// Source-level on purpose: the two remaining checks grep the IonZoom and VoigtLab async-task calls, which only run on server fit, COG and thermal results; no covering test (the cursor, skeleton, theme and 24px checks moved to specModalsProUxMounted.test.ts and the Explainer lifecycle test below is mounted).
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,47 +12,10 @@ function readUiFile(relPath: string): string {
 }
 
 describe('Wave 171B Spectral Modals Pro-Studio UX', () => {
-  describe('Semantic data-cursor contracts (#2178)', () => {
-    it('applies crosshair cursor to spectral canvases and pointer cursor to interactive controls in IonZoomModal', () => {
+  // Cursors, skeleton markup, light theme, 24px targets and reduced-motion rules are mounted in specModalsProUxMounted.test.ts.
+  describe('Async-task wiring that needs fit, COG and thermal results to run (#2217 / Wave 161)', () => {
+    it('IonZoomModal begins and ends its cog, refit, thermal and export tasks and toggles the stale state', () => {
       const src = readUiFile('components/IonZoomModal.ts');
-      assert.match(src, /class="ion-zoom-canvas"[\s\S]{0,180}data-cursor="crosshair"/);
-      assert.match(src, /data-action="refit-voigt"[\s\S]{0,120}data-cursor="pointer"/);
-      assert.match(src, /data-zoom-view="voigt"\s+data-cursor="pointer"/);
-      assert.match(src, /data-zoom-view="cog"\s+data-cursor="pointer"/);
-      assert.match(src, /data-zoom-view="thermal"\s+data-cursor="pointer"/);
-      assert.match(src, /data-action="close"[\s\S]{0,120}data-cursor="pointer"/);
-      assert.match(src, /data-zoom-lsf-compare[\s\S]{0,120}data-cursor="pointer"/);
-    });
-
-    it('applies crosshair cursor with drag ew-resize feedback and pointer controls in VoigtLabModal', () => {
-      const src = readUiFile('components/VoigtLabModal.ts');
-      assert.match(src, /class="vl-canvas"[\s\S]{0,120}data-cursor="crosshair"/);
-      assert.match(src, /setAttribute\('data-cursor', 'ew-resize'\)/);
-      assert.match(src, /setAttribute\('data-cursor', 'crosshair'\)/);
-      assert.match(src, /data-vl-fit[\s\S]{0,120}data-cursor="pointer"/);
-      assert.match(src, /data-line-preset="1215\.67"\s+data-cursor="pointer"/);
-      assert.match(src, /data-vl-close[\s\S]{0,120}data-cursor="pointer"/);
-      assert.match(src, /<summary data-cursor="pointer">/);
-    });
-
-    it('applies pointer cursor to interactive header controls in SpectrumExplainerModal', () => {
-      const src = readUiFile('components/SpectrumExplainerModal.ts');
-      assert.match(src, /data-explainer-fullscreen[\s\S]{0,120}data-cursor="pointer"/);
-      assert.match(src, /data-explainer-close[\s\S]{0,120}data-cursor="pointer"/);
-    });
-  });
-
-  describe('Non-blocking loading & shimmer skeleton contracts (#2217 / Wave 161)', () => {
-    it('wires shimmer skeletons and stale-while-revalidate indicators in IonZoomModal', () => {
-      const src = readUiFile('components/IonZoomModal.ts');
-      assert.match(src, /class="ion-zoom-canvas-wrap cgs-stale-surface"/);
-      assert.match(src, /class="cgs-loading-hairline" data-slot="zoom-loading-hairline"/);
-      assert.match(src, /class="cgs-computing-pill"[\s\S]{0,140}role="status"/);
-      assert.match(src, /class="cgs-computing-dot"/);
-      assert.match(src, /data-slot="zoom-cold-skeleton"[\s\S]{0,140}role="status"/);
-      assert.match(src, /cgs-skeleton-stack/);
-      assert.match(src, /cgs-skeleton-card/);
-      assert.match(src, /cgs-skeleton-line/);
       assert.match(src, /setAttribute\('aria-busy', showColdSkeleton \? 'true' : 'false'\)/);
       assert.match(src, /classList\.toggle\('is-stale-loading'/);
       assert.match(src, /beginAsyncTask\('cog'/);
@@ -63,64 +26,15 @@ describe('Wave 171B Spectral Modals Pro-Studio UX', () => {
       assert.match(src, /beginAsyncTask\('export'/);
     });
 
-    it('wires shimmer skeletons and stale-while-revalidate indicators in VoigtLabModal', () => {
+    it('VoigtLabModal begins its fit and AOD tasks and toggles the stale state', () => {
       const src = readUiFile('components/VoigtLabModal.ts');
-      assert.match(src, /class="vl-canvas-wrap cgs-stale-surface"/);
-      assert.match(src, /class="cgs-loading-hairline" data-slot="vl-loading-hairline"/);
-      assert.match(src, /class="cgs-computing-pill"[\s\S]{0,140}role="status"/);
-      assert.match(src, /class="cgs-computing-dot"/);
-      assert.match(src, /data-slot="vl-cold-skeleton"[\s\S]{0,140}role="status"/);
-      assert.match(src, /cgs-skeleton-stack/);
-      assert.match(src, /cgs-skeleton-card/);
-      assert.match(src, /cgs-skeleton-line/);
-      assert.match(src, /<tr role="status" aria-busy="true" aria-label="Loading rest-wavelength line matches">/);
       assert.match(src, /setAttribute\('aria-busy', showColdSkeleton \? 'true' : 'false'\)/);
       assert.match(src, /classList\.toggle\('is-stale-loading'/);
       assert.match(src, /beginAsyncTask\('fit', 'Refitting Voigt profile…'\)/);
       assert.match(src, /beginAsyncTask\('aod', 'Computing AOD optical depth…'\)/);
     });
-
-    it('wires shimmer skeletons and stale-while-revalidate indicators in SpectrumExplainerModal', () => {
-      const src = readUiFile('components/SpectrumExplainerModal.ts');
-      assert.match(src, /class="explainer-frame-wrap cgs-stale-surface"/);
-      assert.match(src, /class="cgs-loading-hairline" data-explainer-loading-hairline/);
-      assert.match(src, /class="cgs-computing-pill"[\s\S]{0,140}role="status"/);
-      assert.match(src, /class="cgs-computing-dot"/);
-      assert.match(src, /data-explainer-skeleton[\s\S]{0,140}role="status"/);
-      assert.match(src, /cgs-skeleton-stack/);
-      assert.match(src, /cgs-skeleton-card/);
-      assert.match(src, /cgs-skeleton-line/);
-      assert.match(src, /setAttribute\('aria-busy', showColdSkeleton \? 'true' : 'false'\)/);
-      assert.match(src, /classList\.toggle\('is-stale-loading'/);
-    });
   });
 
-  describe('Reduced motion, dark/light themes, and WCAG >= 24x24px touch targets', () => {
-    it('preserves prefers-reduced-motion, theme parity, and >= 24px controls across all 3 modals', () => {
-      const explainerSrc = readUiFile('components/SpectrumExplainerModal.ts');
-      const ionZoomSrc = readUiFile('components/IonZoomModal.ts');
-      const voigtCss = readUiFile('styles/voigt-lab-modal.css');
-      const nonblockingCss = readUiFile('styles/nonblocking-loading.css');
-
-      // Reduced motion support
-      assert.match(explainerSrc, /@media \(prefers-reduced-motion: reduce\)/);
-      assert.match(ionZoomSrc, /@media \(prefers-reduced-motion: reduce\)/);
-      assert.match(nonblockingCss, /@media \(prefers-reduced-motion: reduce\)/);
-
-      // Light & dark theme parity
-      assert.match(explainerSrc, /\[data-theme='light'\] \.explainer-skeleton-overlay/);
-      assert.match(ionZoomSrc, /\.ion-zoom-cold-skeleton[\s\S]{0,160}background: var\(--canvas-bg\)/);
-      assert.match(nonblockingCss, /\[data-theme='light'\] \.cgs-loading-hairline/);
-      assert.match(nonblockingCss, /\[data-theme='light'\] \.cgs-computing-pill/);
-      assert.match(nonblockingCss, /\[data-theme='light'\] \.cgs-skeleton-card/);
-
-      // WCAG >= 24x24px touch targets
-      assert.match(explainerSrc, /\.explainer-fullscreen-btn[\s\S]{0,100}min-height: 24px/);
-      assert.match(explainerSrc, /\.explainer-close-btn[\s\S]{0,100}min-width: 24px/);
-      assert.match(ionZoomSrc, /\.ion-zoom-blink-btn[\s\S]{0,120}width: 24px;\s*height: 24px/);
-      assert.match(voigtCss, /\.vl-btn-sm[\s\S]{0,80}height: 24px/);
-    });
-  });
 
   describe('SpectrumExplainerModal live DOM loading lifecycle', () => {
     it('transitions cleanly from cold shimmer skeleton to stale-while-revalidate without blocking', async () => {
