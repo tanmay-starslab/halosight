@@ -4,6 +4,8 @@
  * provider switch behaviour and model-capability disabling.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import { SettingsModal } from '../SettingsModal';
@@ -30,6 +32,12 @@ async function withModal(fn: (el: HTMLElement, modal: SettingsModal) => void | P
 const CATEGORIES = ['appearance', 'rendering', 'spectra', 'data_hpc', 'ai_providers', 'shortcuts'];
 
 describe('SettingsModal mounted', () => {
+  it('source has no middle-dot or bullet separators', () => {
+    // source-level on purpose: separators in strings that are not rendered by default (errors, hints) are invisible to the DOM check
+    const src = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+    assert.equal(/[\u00b7\u2022]/.test(src), false);
+  });
+
   it('renders the Orca-style categories as a WAI-ARIA tablist with roving tabindex and no dot separators', async () => {
     await withModal((el) => {
       for (const cat of CATEGORIES) {
