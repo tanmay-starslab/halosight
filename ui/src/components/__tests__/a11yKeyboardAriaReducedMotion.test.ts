@@ -1,4 +1,4 @@
-// Source-level on purpose: the remaining parts are a repo-wide reduced-motion lint and row or drawer code that needs result data or app wiring to render (the aria-live banners and Hdf5 list are mounted); real behaviour covered by e2e_a11y_smoke.py.
+// Source-level on purpose: the remaining checks are the clickable-row keyboard markup of eleven science modals, which render only from full /run result payloads, and a repo-wide reduced-motion lint over component sources; no covering test (e2e_a11y_smoke.py does not open these modals or evaluate reduced motion). Upload modal, Hdf5 rows, notebook drawer focus return and the RemoteCompute and Help live regions are mounted in a11yKeyboardMounted.test.ts.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -22,35 +22,6 @@ function readComponent(fileName: string): string {
 }
 
 describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & prefers-reduced-motion', () => {
-  it('ObsOverlayPicker upload modal supports Escape dismissal, focus restoration, keyboard file button, and live error banner', () => {
-    const src = readComponent('ObsOverlayPicker.ts');
-    assert.match(src, /role="alert"\s+aria-live="polite"/, 'obs-upload-err must be a live alert region');
-    assert.match(
-      src,
-      /<button type="button" class="obs-btn-sec" data-obs-up-file-btn>Load File\.\.\.<\/button>/,
-      'Load File must be a native keyboard-reachable button',
-    );
-    assert.doesNotMatch(
-      src,
-      /<label[^>]*>[\s\S]*?data-obs-up-file[\s\S]*?display:\s*none/,
-      'File input must not be hidden inside a non-focusable label wrapper',
-    );
-    assert.match(src, /e\.key === 'Escape'/, 'openUploadModal must handle Escape dismissal');
-    assert.match(src, /window\.addEventListener\('keydown',\s*onKeyDown,\s*true\)/);
-    assert.match(src, /window\.removeEventListener\('keydown',\s*onKeyDown,\s*true\)/);
-    assert.match(src, /previousFocus/, 'openUploadModal must restore focus on close');
-    assert.match(
-      src,
-      /!this\.popoverEl\.contains\(el\)/,
-      'openUploadModal must fall back to visible picker trigger when previousFocus is inside hidden popover',
-    );
-    assert.match(
-      src,
-      /!el\.closest\('\[hidden\], \[inert\]'\)/,
-      'openUploadModal must not attempt to focus an element inside a hidden or inert ancestor',
-    );
-  });
-
   it('Hdf5Modal mounts a role=list entries container and live feedback banners', async () => {
     await withDom(async ({ document }) => {
       globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
@@ -63,26 +34,6 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
         assert.ok(m.el.querySelector(`[data-slot="${slot}"][role="status"][aria-live="polite"]`), `${slot} banner must be aria-live polite`);
       }
     });
-  });
-
-  it('Hdf5Modal row actions are native buttons', () => {
-    // Source-level on purpose: the rows only exist after a filesystem listing from a backend; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
-    const src = readComponent('Hdf5Modal.ts');
-    assert.match(
-      src,
-      /const rowMain = document\.createElement\('button'\)/,
-      'Primary row trigger must be a dedicated sibling button',
-    );
-    assert.match(
-      src,
-      /const browseBtn = document\.createElement\('button'\)/,
-      'Shards inline action must be a native button',
-    );
-    assert.match(
-      src,
-      /const openTag = document\.createElement\('button'\)/,
-      'Open inline action must be a native button',
-    );
   });
 
   it('Clickable <tr> rows across Science Modals are keyboard-operable without nested button roles', () => {
@@ -126,18 +77,6 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
     }
   });
 
-  it('NotebookConsoleDrawer restores focus on close and marks execution status live', () => {
-    const src = readComponent('NotebookConsoleDrawer.ts');
-    assert.match(src, /private returnFocusEl:\s*HTMLElement \| null = null/);
-    assert.match(src, /this\.returnFocusEl\s*=/, 'open() must capture activeElement before moving focus');
-    assert.match(src, /target\.focus\(\{\s*preventScroll:\s*true\s*\}\)/, 'close() must restore focus');
-    assert.match(
-      src,
-      /data-slot="output-status"\s+role="status"\s+aria-live="polite"/,
-      'Execution status must be an aria-live="polite" status region',
-    );
-  });
-
   it('Async status and error banners across RemoteCompute, ProjectBundle, Science & Toolkit modals declare aria-live', async () => {
     const live = (extra: string) => `${extra}[aria-live="polite"]`;
     const cases: Array<[string, () => { el: HTMLElement; open?: () => void }, string]> = [
@@ -164,16 +103,6 @@ describe('Accessibility: keyboard operability, Escape/focus traps, aria-live & p
           globalThis.fetch = realFetch;
         }
       });
-    }
-  });
-
-  it('RemoteCompute probe status and Help update status declare aria-live', () => {
-    // Source-level on purpose: both banners are created only after a live probe or on a lazily built Help tab; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
-    for (const [file, pattern] of [
-      ['RemoteComputeModal.ts', /class="rcm-probe-status"\s+role="status"\s+aria-live="polite"/],
-      ['HelpModal.ts', /class="update-status-box"\s+role="status"\s+aria-live="polite"/],
-    ] as Array<[string, RegExp]>) {
-      assert.match(readComponent(file), pattern, `${file}: expected ${pattern}`);
     }
   });
 

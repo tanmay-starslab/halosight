@@ -232,7 +232,7 @@ describe('Components release window/document listeners, timers and observers on 
         onLiveDrag: (a) => { dragging = a; },
       });
       const svg = host.querySelector('svg.cgs-brush-svg') as Element;
-      svg.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 20, clientY: 20 }));
+      svg.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 20, clientY: 20 }) as unknown as Event);
       assert.equal(dragging, true, 'pointerdown must start a drag');
       const during = [...live.listeners].filter((k) => k.startsWith('window:pointer'));
       assert.equal(during.length, 3, 'drag should register pointermove/up/cancel on window');

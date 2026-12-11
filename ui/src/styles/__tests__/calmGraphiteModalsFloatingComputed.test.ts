@@ -66,11 +66,6 @@ function compositeOver(fg: Rgba, bg: Rgb): Rgb {
   ];
 }
 
-function resolveColorOver(raw: string, tokens: Record<string, string>, backdrop: Rgb): Rgb {
-  const resolved = resolveCssValue(raw, tokens);
-  return compositeOver(parseCssColor(resolved), backdrop);
-}
-
 function relativeLuminance([r, g, b]: Rgb): number {
   const toLinear = (c: number) => {
     const s = c / 255;
