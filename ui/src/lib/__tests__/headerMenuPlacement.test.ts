@@ -1,3 +1,4 @@
+// Source-level on purpose (stylesheet test only): getComputedStyle/layout of the CSS max-width and ellipsis rules is not computed by happy-dom; real behaviour covered by the Playwright smoke and sweep jobs.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { starLayerBackSync, starToggleReasons, type View3dView } from '../controlGate';
+import { publishView3dRules, starLayerBackSync, starToggleReasons, type View3dView } from '../controlGate';
+import { withDom } from '../../test/domHarness';
+import { TopHeader } from '../../components/TopHeader';
+import { store } from '../../state/store';
 // @ts-expect-error -- plain JS shared portal module
 import { view3dControlRules } from '../../../../portals/shared/js/view3d_rules.js';
 
@@ -10,6 +13,7 @@ type Rules = Record<string, string | null>;
 const rules = (f: Record<string, unknown>): Rules => view3dControlRules(f) as Rules;
 const LAYERS = { stars: true, dust: true, dustLaw: 'skirt' as const };
 
+// Source-level on purpose (unified3d test only): the portal page is inline script in a standalone iframe document; real behaviour covered by the Playwright smoke job.
 describe('Header stars and dust toggles follow the 3D rules (render.scene.layers F5)', () => {
   it('starsToggle is set only when the manifest has no stars, never while it loads', () => {
     assert.equal(rules({ starsAvailable: false, starsOn: false }).starsToggle, 'No star particles in this object');
@@ -30,14 +34,42 @@ describe('Header stars and dust toggles follow the 3D rules (render.scene.layers
     assert.deepEqual(starToggleReasons(null), { stars: null, dust: null }, 'enabled before the iframe reports');
   });
 
-  it('TopHeader gates both items from the rules and its click handler honours aria-disabled', () => {
-    const src = readFileSync(resolve(process.cwd(), 'src/components/TopHeader.ts'), 'utf8');
-    assert.match(src, /starToggleReasons\(latestView3dRules\(\)\?\.rules\)/);
-    assert.match(src, /\['toggle-stars', starReasons\.stars\], \['toggle-dust', starReasons\.dust\]/);
-    assert.match(src, /window\.addEventListener\(VIEW3D_RULES_EVENT, this\.onView3dRules\)/);
-    assert.match(src, /if \(btn\.getAttribute\('aria-disabled'\) === 'true'\) return;/);
-    // A gated item shows no check (not drawn) while the stored choice is kept.
-    assert.match(src, /state\.layers\[key\] && !gatedOff\[key\] \? '✓' : ''/);
+  it('TopHeader gates both items from the rules and its click handler honours aria-disabled', async () => {
+    await withDom(({ document }) => {
+      const header = new TopHeader({ onRecenter() {}, onExportCsv() {}, onSavePng() {}, onToggleHandsFree() {} });
+      document.body.appendChild(header.el);
+      const item = (cmd: string) => header.el.querySelector<HTMLElement>(`[data-cmd="${cmd}"]`)!;
+      const publish = (f: Record<string, unknown>) =>
+        publishView3dRules({ rules: rules(f) as never, view: { starsAvailable: null, ...f } as View3dView });
+      try {
+        // The rules event re-syncs the open header, no store change needed.
+        publish({ starsAvailable: false, starsOn: false });
+        for (const cmd of ['toggle-stars', 'toggle-dust']) {
+          assert.equal(item(cmd).getAttribute('aria-disabled'), 'true', cmd);
+          assert.equal(item(cmd).dataset.tooltip, 'No star particles in this object', cmd);
+        }
+        // Gated item: click does nothing and the stored layer choice is kept.
+        const before = store.get().layers.stars;
+        item('toggle-stars').click();
+        assert.equal(store.get().layers.stars, before);
+        assert.equal(item('toggle-stars').getAttribute('aria-checked'), 'false');
+        assert.equal(document.querySelector('[data-check="stars"]')?.textContent, '', 'no check on a gated item');
+
+        publish({ starsAvailable: true, starsOn: false });
+        assert.equal(item('toggle-stars').getAttribute('aria-disabled'), 'false');
+        assert.equal(item('toggle-stars').dataset.tooltip, undefined);
+        assert.equal(item('toggle-dust').getAttribute('aria-disabled'), 'true');
+        assert.equal(item('toggle-dust').dataset.tooltip, 'Turn on stars first');
+
+        // Enabled: a click reaches the store.
+        item('toggle-stars').click();
+        assert.equal(store.get().layers.stars, !before);
+      } finally {
+        store.updateLayers({ stars: LAYERS.stars });
+        publishView3dRules({ rules: {} as never, view: {} });
+        header.destroy();
+      }
+    });
   });
 
   it('unified3d reports starsAvailable from the manifest (null until it loads)', () => {
