@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertRealToolsModal, type RealToolsModalCase } from '../../test/realToolsModal';
+import { EazySextractorToolkitModal } from '../../components/EazySextractorToolkitModal';
+import { EmceeDynestyToolkitModal } from '../../components/EmceeDynestyToolkitModal';
+import { EnzoGrackleToolkitModal } from '../../components/EnzoGrackleToolkitModal';
+import { GalfitToolkitModal } from '../../components/GalfitToolkitModal';
+import { SwiftToolkitModal } from '../../components/SwiftToolkitModal';
 import {
   buildProvenanceJsonPayload,
   buildReproducibleScriptHeader,
@@ -14,9 +18,6 @@ import {
   validateUploadExtension,
   type UploadedDatasetInspection,
 } from '../mcmcSimRealTools';
-
-const readComponent = (name: string) =>
-  readFileSync(resolve(process.cwd(), 'src/components', name), 'utf8');
 
 describe('mcmcSimRealTools shared real-tools helpers', () => {
   it('encodes Uint8Array bytes to RFC 4648 base64 accurately', () => {
@@ -182,28 +183,16 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     assert.equal(runRes.upstream_available, false);
   });
 
-  it('wires McmcSimRealToolsBar cleanly into all 5 Wave 3c modals with zero dot separators', () => {
-    const modals = [
-      { file: 'EmceeDynestyToolkitModal.ts', id: 'emcee-dynesty', group: 'cgm' },
-      { file: 'GalfitToolkitModal.ts', id: 'galfit', group: 'sed' },
-      { file: 'EazySextractorToolkitModal.ts', id: 'eazy-sextractor', group: 'sed' },
-      { file: 'SwiftToolkitModal.ts', id: 'swift', group: 'cgm' },
-      { file: 'EnzoGrackleToolkitModal.ts', id: 'enzo-grackle', group: 'cgm' },
-    ];
-    for (const m of modals) {
-      const code = readComponent(m.file);
-      assert.ok(code.includes('McmcSimRealToolsBar'), `${m.file} must wire McmcSimRealToolsBar`);
-      assert.ok(code.includes(`toolkit: '${m.id}'`), `${m.file} must specify toolkit '${m.id}'`);
-      assert.ok(code.includes(`envGroup: '${m.group}'`), `${m.file} must specify envGroup '${m.group}'`);
-      assert.ok(code.includes('refreshEnvStatus'), `${m.file} must refresh managed env status on open`);
-      assert.ok(code.includes('getScriptExport'), `${m.file} must provide reproducible script export`);
-      assert.ok(code.includes('getJsonExport'), `${m.file} must provide JSON export`);
-      assert.ok(code.includes('getCsvExport'), `${m.file} must provide CSV export`);
-      assert.equal(
-        code.includes('\u00b7') || code.includes('\u2022'),
-        false,
-        `${m.file} must not contain middle-dot or bullet separators`,
-      );
-    }
-  });
+  const MODALS: ReadonlyArray<[string, string, string, RealToolsModalCase['create']]> = [
+    ['EmceeDynestyToolkitModal', 'emcee-dynesty', 'cgm', (onNotify) => new EmceeDynestyToolkitModal({ onNotify })],
+    ['GalfitToolkitModal', 'galfit', 'sed', (onNotify) => new GalfitToolkitModal({ onNotify })],
+    ['EazySextractorToolkitModal', 'eazy-sextractor', 'sed', (onNotify) => new EazySextractorToolkitModal({ onNotify })],
+    ['SwiftToolkitModal', 'swift', 'cgm', (onNotify) => new SwiftToolkitModal({ onNotify })],
+    ['EnzoGrackleToolkitModal', 'enzo-grackle', 'cgm', (onNotify) => new EnzoGrackleToolkitModal({ onNotify })],
+  ];
+  for (const [file, toolkit, group, create] of MODALS) {
+    it(`${file} mounts McmcSimRealToolsBar for '${toolkit}' (${group}) with env refresh, upstream run and exports`, async () => {
+      await assertRealToolsModal({ file, toolkit, group, runPath: '/api/mcmc-sim/upstream-run', create });
+    });
+  }
 });
