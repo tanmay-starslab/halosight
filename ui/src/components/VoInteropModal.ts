@@ -772,7 +772,7 @@ export class VoInteropModal {
         <div class="vo-header">
           <div class="vo-title-group">
             <div id="cgs-vo-modal-title" class="vo-title">Virtual Observatory, Session Bundles &amp; Auto-BibTeX</div>
-            <div class="vo-subtitle mono" data-vo-subtitle>IVOA VOTable 1.4 | SAMP 1.3 Hub Bridge | Reproducible .cgs.json | ADS Citations</div>
+            <div class="vo-subtitle mono" data-vo-subtitle>IVOA VOTable 1.4, SAMP 1.3 Hub Bridge, Reproducible .cgs.json, ADS Citations</div>
           </div>
           <div class="vo-header-right">
             <div class="vo-tabs" role="tablist" aria-label="VO Interoperability sections">
@@ -991,7 +991,7 @@ export class VoInteropModal {
 
         <div class="vo-footer">
           <span class="vo-status-msg" data-vo-footer-status role="status" aria-live="polite">IVOA VOTable 1.4 / SAMP 1.3 / Reproducible Provenance Engine</span>
-          <span class="mono">Loopback-Only SAMP Security | Pure-Rust Core</span>
+          <span class="mono">Loopback-Only SAMP Security, Pure-Rust Core</span>
         </div>
       </div>
     `;
@@ -1145,7 +1145,7 @@ export class VoInteropModal {
   private updateSubtitle(): void {
     const st = store.get();
     const obj = st.activeObject;
-    this.subtitleEl.textContent = `${obj.name} (${obj.suite} | ${st.activeScale} | z = ${obj.redshift.toFixed(2)})`;
+    this.subtitleEl.textContent = `${obj.name} (${obj.suite}, ${st.activeScale}, z = ${obj.redshift.toFixed(2)})`;
   }
 
   private setFooterStatus(msg: string, tone: 'default' | 'ok' | 'warn' = 'default'): void {
@@ -1307,7 +1307,7 @@ export class VoInteropModal {
       const data = (await res.json()) as VotableJsonEnvelope;
       if (!this.isFetchCurrent('votable', ctrl, seq)) return;
       this.lastVotable = data;
-      this.votMetaEl.textContent = `${data.table_name} | ${data.row_count} rows | ${data.field_count} IVOA fields (${data.filename})`;
+      this.votMetaEl.textContent = `${data.table_name}, ${data.row_count} rows, ${data.field_count} IVOA fields (${data.filename})`;
       this.votUcdRowEl.innerHTML = data.fields
         .map((f) => {
           const ucd = f.ucd ? ` ${escapeHtml(f.ucd)}` : '';
@@ -1381,7 +1381,7 @@ export class VoInteropModal {
         return;
       }
       const fieldCount = json.fields?.length ?? 0;
-      this.votParseStatusEl.textContent = `Validated "${file.name}": ${json.table_name || 'Table'} | ${json.row_count ?? 0} rows | ${fieldCount} fields`;
+      this.votParseStatusEl.textContent = `Validated "${file.name}": ${json.table_name || 'Table'}, ${json.row_count ?? 0} rows, ${fieldCount} fields`;
       this.votParseStatusEl.className = 'vo-status-msg ok';
       this.setFooterStatus(`Parsed uploaded VOTable (${file.name})`, 'ok');
     } catch (err) {
@@ -1725,7 +1725,7 @@ export class VoInteropModal {
       const report = (await res.json()) as SessionValidationResponse;
       if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       if (!report.valid || !report.normalized_bundle) {
-        this.sessionValStatusEl.textContent = `Validation failed: ${report.errors.join(' | ') || 'Invalid bundle'}`;
+        this.sessionValStatusEl.textContent = `Validation failed: ${report.errors.join('; ') || 'Invalid bundle'}`;
         this.sessionValStatusEl.className = 'vo-status-msg warn';
         return;
       }
@@ -1738,7 +1738,7 @@ export class VoInteropModal {
       const integrityTag = report.integrity_verified
         ? `SHA-256 verified (${report.computed_sha256.slice(0, 12)})`
         : report.warnings[0] || 'Restored without signature match';
-      this.sessionValStatusEl.textContent = `Restored ${sourceLabel} | ${integrityTag}`;
+      this.sessionValStatusEl.textContent = `Restored ${sourceLabel}, ${integrityTag}`;
       this.sessionValStatusEl.className = 'vo-status-msg ok';
       this.setFooterStatus(`Restored session from ${sourceLabel}`, 'ok');
       this.updateSubtitle();
@@ -1902,7 +1902,7 @@ export class VoInteropModal {
               <span>${escapeHtml(e.short_label)}</span>
               <span class="vo-cite-tag">${escapeHtml(e.category)}</span>
             </div>
-            <div class="vo-cite-reason">${escapeHtml(e.reason)} | <span class="mono">${escapeHtml(e.bibcode)}</span></div>
+            <div class="vo-cite-reason">${escapeHtml(e.reason)}, <span class="mono">${escapeHtml(e.bibcode)}</span></div>
           </div>`,
         )
         .join('');

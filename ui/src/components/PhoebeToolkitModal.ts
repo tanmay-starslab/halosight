@@ -1437,8 +1437,8 @@ export class PhoebeToolkitModal {
           : data.derived.is_eclipsing
             ? 'Partial Eclipse'
             : 'Non-Eclipsing Ellipsoidal';
-        const fallbackNote = data.fallback_reason ? ` | Fallback: ${data.fallback_reason}` : '';
-        statusLine.textContent = `${data.config.target_name} | ${eclipseTag} | Engine: ${data.engine_label}${fallbackNote}`;
+        const fallbackNote = data.fallback_reason ? `, Fallback: ${data.fallback_reason}` : '';
+        statusLine.textContent = `${data.config.target_name}, ${eclipseTag}, Engine: ${data.engine_label}${fallbackNote}`;
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -1743,7 +1743,7 @@ export class PhoebeToolkitModal {
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `12px ${UI_SANS}`;
     ctx.fillText(
-      `Equatorial Roche Cross-Section (${roche.morphology}) | R1/RL1=${roche.r1_over_rl1.toFixed(2)} | R2/RL2=${roche.r2_over_rl2.toFixed(2)}`,
+      `Equatorial Roche Cross-Section (${roche.morphology}), R1/RL1=${roche.r1_over_rl1.toFixed(2)}, R2/RL2=${roche.r2_over_rl2.toFixed(2)}`,
       18,
       24,
     );

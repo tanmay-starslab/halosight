@@ -776,7 +776,7 @@ export class SedFitterModal {
         lambda_eff_um: b.lambda_eff_um,
         width_um: b.width_um,
       }));
-      this.statusEl.textContent = `χ²/ν = ${res.reduced_chi2.toFixed(2)} | Acc ${(res.acceptance_fraction * 100).toFixed(0)}% | ${elapsed} ms`;
+      this.statusEl.textContent = `χ²/ν = ${res.reduced_chi2.toFixed(2)}, Acc ${(res.acceptance_fraction * 100).toFixed(0)}%, ${elapsed} ms`;
       this.renderKpis(res);
       this.renderPosteriorTable(res);
       this.renderPhotometryTable(res);
@@ -818,7 +818,7 @@ export class SedFitterModal {
     kpiItems.push({
       label: '<i>&#967;</i><sup>2</sup><sub>&#957;</sub>',
       val: safeFixed(res.reduced_chi2, 2),
-      sub: `dof ${res.dof} | ${res.n_posterior_draws} draws`,
+      sub: `dof ${res.dof}, ${res.n_posterior_draws} draws`,
     });
 
     this.kpiStripEl.innerHTML = kpiItems

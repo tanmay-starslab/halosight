@@ -854,7 +854,7 @@ export class UpstreamSedWorkbenchModal {
           </div>
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">SFR / UV Mag</div>
-            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${fmtNullable(res.best_fit.sfr_msun_yr, 1)} | ${fmtNullable(res.best_fit.m_uv, 1)}</div>
+            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${fmtNullable(res.best_fit.sfr_msun_yr, 1)}, ${fmtNullable(res.best_fit.m_uv, 1)}</div>
           </div>`}
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Fit Quality χ²/dof</div>
@@ -988,7 +988,7 @@ export class UpstreamSedWorkbenchModal {
             <div style="background:var(--bg-elevated,#161d2b);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span style="font-size:12.5px;font-weight:600;">Best-Fit SED &amp; Normalized Residuals</span>
-                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? `${res.n_points} pts | ${res.sampler_used}` : 'Ready'}</span>
+                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? `${res.n_points} pts, ${res.sampler_used}` : 'Ready'}</span>
               </div>
               <canvas role="img" id="used-sed-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used SED plot"></canvas>
             </div>
@@ -996,7 +996,7 @@ export class UpstreamSedWorkbenchModal {
             <div style="background:var(--bg-elevated,#161d2b);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
               <div style="display:flex;justify-content:space-between;align-items:center;">
                 <span style="font-size:12.5px;font-weight:600;">2D Posterior Corner Marginals</span>
-                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? (res.log_evidence === null ? 'χ² grid' : `${res.n_samples} draws | ln Z = ${res.log_evidence.toFixed(1)}`) : ''}</span>
+                <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? (res.log_evidence === null ? 'χ² grid' : `${res.n_samples} draws, ln Z = ${res.log_evidence.toFixed(1)}`) : ''}</span>
               </div>
               <canvas role="img" id="used-corner-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used corner posterior plot"></canvas>
             </div>

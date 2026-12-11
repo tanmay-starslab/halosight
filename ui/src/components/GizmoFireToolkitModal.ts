@@ -1258,7 +1258,7 @@ export class GizmoFireToolkitModal {
         const modeTag = data.upstream_executed
           ? `Upstream gizmo_analysis${data.upstream_version ? ` v${data.upstream_version}` : ''}`
           : 'Analytical Preview';
-        statusEl.textContent = `${modeTag} | Regime: ${data.summary.feedback_regime} | R_vir = ${fmtFinite(
+        statusEl.textContent = `${modeTag}\u2003Regime: ${data.summary.feedback_regime}\u2003R_vir = ${fmtFinite(
           data.summary.r_vir_kpc,
           1,
         )} kpc`;

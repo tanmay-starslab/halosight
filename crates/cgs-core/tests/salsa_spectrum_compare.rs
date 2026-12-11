@@ -103,6 +103,7 @@ fn snapshot_like_bridge(samples: &[RayCellSample], el: [&[f64]; 7], x_h: &[f64])
         ne_cm3: Vec::new(),
         sfr_msun_yr: vec![0.0; n],
         dust_msun: Vec::new(),
+        eeos_hi: None,
         stars: None,
         black_holes: None,
         element_abundances: Some(ElementAbundances {

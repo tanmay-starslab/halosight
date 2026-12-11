@@ -2553,6 +2553,7 @@ mod tests {
             ne_cm3: vec![spec.ne_cm3],
             sfr_msun_yr: vec![spec.sfr],
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes: None,
             element_abundances: None,

@@ -720,7 +720,7 @@ export class MergerHistoryModal {
           <section class="mh-col-right" aria-label="Interactive SubLink Merger Tree DAG">
             <div class="mh-pane-bar">
               <span class="mh-pane-title">SubLink Merger Tree DAG</span>
-              <span class="mh-pane-readout mono" data-slot="mh-dag-readout">${formatMathHtml('Radius: log M★ | Color: f_gas')}</span>
+              <span class="mh-pane-readout mono" data-slot="mh-dag-readout">${formatMathHtml('Radius: log M★, Color: f_gas')}</span>
             </div>
             <div class="mh-canvas-wrap" data-slot="mh-dag-wrap">
               <canvas role="img" class="mh-canvas" data-slot="mh-dag-canvas" aria-label="Merger History mh dag plot"></canvas>
@@ -730,8 +730,8 @@ export class MergerHistoryModal {
         </div>
 
         <div class="mh-footer">
-          <span class="mono">${formatMathHtml('Planck 2015 flat-ΛCDM (H_0=67.74, Ω_m=0.3089) | Weinberger+17 χ(M_BH)=min[0.002(M_BH/10^8 M_sun)^2, 0.1]')}</span>
-          <span class="mono">Click merger pin or DAG node to lock readout | Esc to close</span>
+          <span class="mono">${formatMathHtml('Planck 2015 flat-ΛCDM (H_0=67.74, Ω_m=0.3089), Weinberger+17 χ(M_BH)=min[0.002(M_BH/10^8 M_sun)^2, 0.1]')}</span>
+          <span class="mono">Click merger pin or DAG node to lock readout, Esc to close</span>
         </div>
       </div>
     `;
@@ -770,7 +770,7 @@ export class MergerHistoryModal {
 
     const toggleLoaderBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-toggle-loader]');
     toggleLoaderBtn?.addEventListener('click', () => {
-      const nextOpen = this.loaderDrawerEl.hidden;
+      const nextOpen = Boolean(this.loaderDrawerEl.hidden);
       this.loaderDrawerEl.hidden = !nextOpen;
       toggleLoaderBtn.classList.toggle('active', nextOpen);
       toggleLoaderBtn.setAttribute('aria-expanded', String(nextOpen));
@@ -985,8 +985,8 @@ export class MergerHistoryModal {
       .sort((a, b) => a.t_lb_gyr - b.t_lb_gyr)[0];
     this.selectedMergerId = major?.merger_id ?? hist.mergers[0]?.merger_id ?? null;
 
-    this.subtitleEl.textContent = `${hist.meta.sim_name} | SubfindID ${hist.meta.subhalo_id} | ${hist.meta.n_snaps} snaps | ${hist.dag_nodes.length} DAG nodes`;
-    this.dagReadoutEl.innerHTML = formatMathHtml(`${hist.dag_nodes.length} nodes | ${hist.meta.n_mergers_total} mergers | Color: f_gas`);
+    this.subtitleEl.textContent = `${hist.meta.sim_name}, SubfindID ${hist.meta.subhalo_id}, ${hist.meta.n_snaps} snaps, ${hist.dag_nodes.length} DAG nodes`;
+    this.dagReadoutEl.innerHTML = formatMathHtml(`${hist.dag_nodes.length} nodes, ${hist.meta.n_mergers_total} mergers, Color: f_gas`);
     const mergersCsvBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-export-mergers-csv]');
     if (mergersCsvBtn) {
       mergersCsvBtn.disabled = hist.mergers.length === 0;
@@ -1030,7 +1030,7 @@ export class MergerHistoryModal {
       <div class="mh-badge-card${m.n_major_mergers > 0 ? ' is-gold' : ''}">
         <span class="mh-badge-label">Major Mergers</span>
         <span class="mh-badge-val mono">${m.n_major_mergers} Major</span>
-        <span class="mh-badge-sub mono">${m.n_minor_mergers} minor | ${m.n_mergers_total} total</span>
+        <span class="mh-badge-sub mono">${m.n_minor_mergers} minor, ${m.n_mergers_total} total</span>
       </div>
       <div class="mh-badge-card">
         <span class="mh-badge-label">Last Major Merger</span>
@@ -1125,7 +1125,7 @@ export class MergerHistoryModal {
     this.eventCardEl.innerHTML = `
       <div class="mh-event-head">
         <span>Merger #${ev.merger_id} (SubfindID ${ev.progenitor_subfind_id})</span>
-        <span class="mh-event-tag ${clsClass}">${clsText} | ${ev.is_wet ? 'Wet' : 'Dry'}</span>
+        <span class="mh-event-tag ${clsClass}">${clsText}, ${ev.is_wet ? 'Wet' : 'Dry'}</span>
       </div>
       <div class="mh-event-grid mono">
         <span>${formatMathHtml('z')} = <strong>${ev.redshift.toFixed(2)}</strong></span>
@@ -1151,7 +1151,7 @@ export class MergerHistoryModal {
     const logMstar = safeLog10(pt.mstar_msun, 0).toFixed(2);
     const logSsfr = safeLog10(pt.ssfr_yr_inv, -14).toFixed(1);
     const logLam = safeLog10(pt.eddington_ratio, -6).toFixed(1);
-    this.timelineReadoutEl.textContent = `Snap ${pt.snap_num} | z=${pt.redshift.toFixed(2)} | t=${pt.lookback_gyr.toFixed(2)} Gyr | M★=${logMstar} | sSFR=${logSsfr} | λ=${logLam}`;
+    this.timelineReadoutEl.textContent = `Snap ${pt.snap_num}, z=${pt.redshift.toFixed(2)}, t=${pt.lookback_gyr.toFixed(2)} Gyr, M★=${logMstar}, sSFR=${logSsfr}, λ=${logLam}`;
   }
 
   private handleTimelinePointer(e: MouseEvent, isClick: boolean): void {
@@ -1787,7 +1787,7 @@ export class MergerHistoryModal {
       ctx.fillText(tr.title, padL + 8, tr.y0 + 13);
 
       ctx.font = '10px system-ui, -apple-system, sans-serif';
-      const egyText = `E_kin ${formatSciErg(last.cum_egy_kin_erg)} | E_th ${formatSciErg(last.cum_egy_therm_erg)}`;
+      const egyText = `E_kin ${formatSciErg(last.cum_egy_kin_erg)}, E_th ${formatSciErg(last.cum_egy_therm_erg)}`;
       ctx.fillStyle = c.muted;
       drawMathText(ctx, egyText, padL + plotW - 6, tr.y0 + 13, { align: 'right' });
     }
@@ -2109,7 +2109,7 @@ export class MergerHistoryModal {
     triggerBlobDownload(new Blob([mpbCsv], { type: 'text/csv;charset=utf-8' }), filename);
 
     uisfx.play('click');
-    this.opts.onNotify?.('Exported MPB timeline CSV', `${h.mpb.length} snaps | ${filename}`);
+    this.opts.onNotify?.('Exported MPB timeline CSV', `${h.mpb.length} snaps, ${filename}`);
   }
 
   private exportMergersCsv(): void {
@@ -2124,7 +2124,7 @@ export class MergerHistoryModal {
     triggerBlobDownload(new Blob([mergersCsv], { type: 'text/csv;charset=utf-8' }), filename);
 
     uisfx.play('click');
-    this.opts.onNotify?.('Exported merger catalog CSV', `${h.mergers.length} mergers | ${filename}`);
+    this.opts.onNotify?.('Exported merger catalog CSV', `${h.mergers.length} mergers, ${filename}`);
   }
 
   private exportPng(): void {
@@ -2149,7 +2149,7 @@ export class MergerHistoryModal {
     ctx.font = '600 16px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Cosmic Assembly History & Merger Tree | ${h.meta.sim_name} SubfindID ${h.meta.subhalo_id}`,
+      `Cosmic Assembly History & Merger Tree, ${h.meta.sim_name} SubfindID ${h.meta.subhalo_id}`,
       18,
       28,
     );

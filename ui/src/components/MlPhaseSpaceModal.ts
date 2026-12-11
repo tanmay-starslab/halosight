@@ -419,7 +419,7 @@ export class MlPhaseSpaceModal {
             <span class="mlps-title-icon">${iconSvg('scatter', 16)}</span>
             <div>
               <h2 class="mlps-title">ML Phase-Space &amp; Bayesian Anomaly</h2>
-              <p class="mlps-subtitle">${formatMathHtml('Unsupervised phase clustering ($k$-Means++, GMM EM, DBSCAN) | Exact Jacobi PCA & Diffusion Manifold | Hogg+10 Bayesian Outliers')}</p>
+              <p class="mlps-subtitle">${formatMathHtml('Unsupervised phase clustering ($k$-Means++, GMM EM, DBSCAN), Exact Jacobi PCA & Diffusion Manifold, Hogg+10 Bayesian Outliers')}</p>
             </div>
           </div>
           <div class="mlps-header-actions">
@@ -595,7 +595,7 @@ export class MlPhaseSpaceModal {
 
         <div class="mlps-footer">
           <span class="mlps-status mono" data-slot="status-text" role="status" aria-live="polite">Ready</span>
-          <span class="mlps-footer-note">${formatMathHtml('100% Pure-Rust Rayon Engine | Features: $\\log n_{\\rm H}, \\log T, Z/Z_\\odot, r/R_{200}, v_r, v_{\\rm rot}, P_{\\rm th}, t_{\\rm cool}/t_{\\rm ff}, |B|$')}</span>
+          <span class="mlps-footer-note">${formatMathHtml('100% Pure-Rust Rayon Engine, Features: $\\log n_{\\rm H}, \\log T, Z/Z_\\odot, r/R_{200}, v_r, v_{\\rm rot}, P_{\\rm th}, t_{\\rm cool}/t_{\\rm ff}, |B|$')}</span>
         </div>
       </div>
     `;
@@ -867,7 +867,7 @@ export class MlPhaseSpaceModal {
       this.renderClusterTable();
       this.renderAnomalyTable();
       this.redrawAll();
-      this.statusTextEl.textContent = `Completed in ${data.elapsed_ms.toFixed(1)} ms | ${data.n_samples} gas cells | ${data.chosen_k} clusters | ${data.flagged_anomaly_count} anomalies`;
+      this.statusTextEl.textContent = `Completed in ${data.elapsed_ms.toFixed(1)} ms, ${data.n_samples} gas cells, ${data.chosen_k} clusters, ${data.flagged_anomaly_count} anomalies`;
     } catch (err) {
       if (ctrl.signal.aborted) return;
       this.loading = false;
@@ -932,7 +932,7 @@ export class MlPhaseSpaceModal {
       this.renderKpis();
       this.renderAnomalyTable();
       this.redrawAll();
-      this.statusTextEl.textContent = `Updated Bayesian outlier prior (eps_out = ${this.outlierPrior.toFixed(2)}) in ${anom.elapsed_ms.toFixed(1)} ms | ${anom.flagged_count} flagged`;
+      this.statusTextEl.textContent = `Updated Bayesian outlier prior (eps_out = ${this.outlierPrior.toFixed(2)}) in ${anom.elapsed_ms.toFixed(1)} ms, ${anom.flagged_count} flagged`;
     } catch {
       if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       // ignore transient slider error
@@ -970,7 +970,7 @@ export class MlPhaseSpaceModal {
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported ML Phase-Space CSV' : 'Exported ApJ LaTeX deluxetable*',
-        `${this.result.chosen_k} clusters | ${this.result.n_samples} cells`,
+        `${this.result.chosen_k} clusters, ${this.result.n_samples} cells`,
       );
     } catch (err) {
       this.opts.onNotify?.('Export failed', err instanceof Error ? err.message : 'Unknown error');
@@ -1028,7 +1028,7 @@ export class MlPhaseSpaceModal {
     this.drawScatter();
     this.opts.onNotify?.(
       `Highlighted ${label} in 3D`,
-      `f_M = ${(cluster.mass_fraction * 100).toFixed(1)}% | log T = ${cluster.median_log10_t.toFixed(2)}`,
+      `f_M = ${(cluster.mass_fraction * 100).toFixed(1)}%, log T = ${cluster.median_log10_t.toFixed(2)}`,
     );
   }
 
@@ -1078,7 +1078,7 @@ export class MlPhaseSpaceModal {
     this.clear3dBtnEl.hidden = false;
     this.opts.onNotify?.(
       `Focused Anomaly #${anom.rank} in 3D`,
-      `(${anom.x_kpc.toFixed(1)}, ${anom.y_kpc.toFixed(1)}, ${anom.z_kpc.toFixed(1)}) kpc | p_out = ${anom.bayesian_outlier_prob.toFixed(3)}`,
+      `(${anom.x_kpc.toFixed(1)}, ${anom.y_kpc.toFixed(1)}, ${anom.z_kpc.toFixed(1)}) kpc, p_out = ${anom.bayesian_outlier_prob.toFixed(3)}`,
     );
   }
 
@@ -1092,10 +1092,10 @@ export class MlPhaseSpaceModal {
     const maxP = r.top_anomalies[0]?.bayesian_outlier_prob ?? 0;
     const algoMetricHtml =
       r.algorithm === 'dbscan'
-        ? `<span class="mlps-kpi-val mono">${formatMathHtml(`$\\epsilon = ${r.dbscan_eps.toFixed(2)}$`)} | ${r.dbscan_noise_count} noise</span>`
+        ? `<span class="mlps-kpi-val mono">${formatMathHtml(`$\\epsilon = ${r.dbscan_eps.toFixed(2)}$`)}, ${r.dbscan_noise_count} noise</span>`
         : r.algorithm === 'gmm'
-          ? `<span class="mlps-kpi-val mono">BIC ${r.gmm_bic.toFixed(0)} | opt k=${r.optimal_k_bic}</span>`
-          : `<span class="mlps-kpi-val mono">CH ${r.calinski_harabasz.toFixed(0)} | opt k=${r.optimal_k_silhouette}</span>`;
+          ? `<span class="mlps-kpi-val mono">BIC ${r.gmm_bic.toFixed(0)}, opt k=${r.optimal_k_bic}</span>`
+          : `<span class="mlps-kpi-val mono">CH ${r.calinski_harabasz.toFixed(0)}, opt k=${r.optimal_k_silhouette}</span>`;
 
     this.kpiStripEl.innerHTML = `
       <div class="mlps-kpi">
@@ -1104,7 +1104,7 @@ export class MlPhaseSpaceModal {
       </div>
       <div class="mlps-kpi">
         <span class="mlps-kpi-lbl">Clusters &amp; Silhouette</span>
-        <span class="mlps-kpi-val mono">k = ${r.chosen_k} | S = ${r.silhouette_score.toFixed(3)}</span>
+        <span class="mlps-kpi-val mono">k = ${r.chosen_k}, S = ${r.silhouette_score.toFixed(3)}</span>
       </div>
       <div class="mlps-kpi">
         <span class="mlps-kpi-lbl">Model Criterion</span>
@@ -1116,7 +1116,7 @@ export class MlPhaseSpaceModal {
       </div>
       <div class="mlps-kpi mlps-kpi-warn">
         <span class="mlps-kpi-lbl">Bayesian Outliers</span>
-        <span class="mlps-kpi-val mono">${r.flagged_anomaly_count} flagged | max ${formatMathHtml(`$p_{\\rm out} = ${maxP.toFixed(3)}$`)}</span>
+        <span class="mlps-kpi-val mono">${r.flagged_anomaly_count} flagged, max ${formatMathHtml(`$p_{\\rm out} = ${maxP.toFixed(3)}$`)}</span>
       </div>
     `;
   }
@@ -1297,7 +1297,7 @@ export class MlPhaseSpaceModal {
     const cidLabel = pt.cluster_id < 0 ? 'Noise' : `C${pt.cluster_id + 1}`;
     const phase = cl ? cl.phase_label : 'Phase Parcel';
     this.hoverBarEl.innerHTML = formatMathHtml(
-      `${cidLabel} (${escapeHtml(phase)}) | $\\log n_{\\rm H} = ${pt.log10_nh.toFixed(2)}$ | $\\log T = ${pt.log10_t.toFixed(2)}$ | $Z = ${pt.z_zsun.toFixed(2)}\\,Z_\\odot$ | $v_r = ${fmtSigned(pt.vr_kms, 0)}\\,\\mathrm{km\\,s^{-1}}$ | $p_{\\rm out} = ${pt.bayesian_outlier_prob.toFixed(3)}$ | $s_{\\rm iso} = ${pt.isolation_score.toFixed(3)}$`,
+      `${cidLabel} (${escapeHtml(phase)}), $\\log n_{\\rm H} = ${pt.log10_nh.toFixed(2)}$, $\\log T = ${pt.log10_t.toFixed(2)}$, $Z = ${pt.z_zsun.toFixed(2)}\\,Z_\\odot$, $v_r = ${fmtSigned(pt.vr_kms, 0)}\\,\\mathrm{km\\,s^{-1}}$, $p_{\\rm out} = ${pt.bayesian_outlier_prob.toFixed(3)}$, $s_{\\rm iso} = ${pt.isolation_score.toFixed(3)}$`,
     );
   }
 

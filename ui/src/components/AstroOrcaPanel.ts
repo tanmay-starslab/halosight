@@ -2772,10 +2772,10 @@ export class AstroOrcaPanel {
         const summaryText = document.createElement('div');
         summaryText.className = 'astro-orca-slurm-bar-text';
         const jobPart = selected.slurm_job_id
-          ? ` | Job ID: ${selected.slurm_job_id}`
+          ? `\u2003Job ID: ${selected.slurm_job_id}`
           : '';
         const statusPart = selected.slurm_status
-          ? ` | Status: ${selected.slurm_status}`
+          ? `\u2003Status: ${selected.slurm_status}`
           : '';
         summaryText.textContent = `Slurm Resources: ${formatSlurmResourceSummary(selected.slurm_spec)}${statusPart}${jobPart}`;
 
@@ -2886,7 +2886,7 @@ export class AstroOrcaPanel {
           if (selected.approval_gate.note) {
             metaParts.push(`Note: ${selected.approval_gate.note}`);
           }
-          decisionMeta.textContent = metaParts.join(' | ');
+          decisionMeta.textContent = metaParts.join('\u2003');
           gateBox.append(decisionMeta);
         }
 

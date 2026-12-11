@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { formatTickValue } from '../AnalysisView';
+import { SedFitterModal } from '../SedFitterModal';
+import { mounted, waitFor } from '../../test/toolkitModalProUx';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -85,14 +87,33 @@ describe('Scientific number formatting & KPI NaN/nullish hardening', () => {
     assert.ok(!code.includes('b.model_flux_ujy.toExponential(2)'));
   });
 
-  it('SedFitterModal guards KPIs, posterior/r_hat table, and photometry input values', () => {
-    const code = readSrc('components/SedFitterModal.ts');
-    assert.ok(code.includes("import { safeFixed, safePrecision } from '../utils/safeFormat';"));
-    assert.ok(code.includes("safePrecision(b.flux_obs_ujy, 4, '')"));
-    assert.ok(code.includes("safePrecision(b.flux_err_ujy, 3, '')"));
-    assert.ok(code.includes('safeFixed(p.r_hat, 3)'));
-    assert.ok(!code.includes('p.r_hat.toFixed(3)'));
-    assert.ok(!code.includes('b.flux_obs_ujy.toPrecision(4)'));
+  it('SedFitterModal renders null posterior and photometry values as dashes or empty inputs, never "null", "NaN" or "undefined"', async () => {
+    const nums = { p16: null, p50: null, p84: null, mean: null, std: null, map_value: null, r_hat: null };
+    const result = {
+      redshift: 1.2, cosmic_age_gyr: 5, luminosity_distance_mpc: 8000, dust_law: 'calzetti', include_agn: false, apply_igm: true,
+      n_walkers: 8, n_steps: 10, burn_steps: 3, n_posterior_draws: 4, acceptance_fraction: 0.3,
+      chi2_best: 3, dof: 2, reduced_chi2: 1.5, log_likelihood_best: -1, best_fit_log_sfr: 1, best_fit_mass_weighted_age_gyr: 1,
+      posteriors: ['log_mstar', 'a_v'].map((name) => ({ name, label: name, unit: '', ...nums })),
+      band_residuals: [{ band: 'F150W', survey: 'JWST', lambda_eff_um: 1.5, width_um: 0.3, flux_obs_ujy: null, flux_err_ujy: null, flux_model_ujy: null, ab_mag_obs: null, ab_mag_model: null, residual_sigma: null }],
+      sed_curve: [], samples: [], csv_export: '', latex_export: '',
+    };
+    await mounted(
+      { name: 'sed-fitter', create: () => new SedFitterModal(), runPath: '/api/sed-fitter/run', success: () => result, skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'success',
+      async (body) => {
+        await waitFor(() => body.querySelectorAll('.sed-kpi').length > 0, 'KPI strip');
+        await waitFor(() => body.querySelectorAll('input[data-phot-field]').length > 0, 'photometry rows');
+        const text = body.textContent ?? '';
+        assert.doesNotMatch(text, /\b(null|undefined|NaN)\b/, 'no raw non-finite text in the rendered fit');
+        const kpi = body.querySelector('.sed-kpi .sed-kpi-val')!.textContent;
+        assert.equal(kpi, '\u2014', 'a null posterior median shows an em dash');
+        const rows = Array.from(body.querySelectorAll('tbody tr')).map((r) => r.textContent ?? '');
+        assert.ok(rows.some((r) => r.includes('\u2014')), 'r_hat and model flux cells show an em dash');
+        for (const inp of Array.from(body.querySelectorAll<HTMLInputElement>('input[data-phot-field]'))) {
+          assert.equal(inp.value, '', 'null observed flux or error leaves the input empty');
+        }
+      },
+    );
   });
 
   it('AnalysisView guards LOS sample tooltip, highlight, and parcel formatting against non-finite values', () => {

@@ -753,7 +753,7 @@ export function exportWorkflowPython(
     `HaloSight -- Guided Science Workflow Pipeline`,
     `Workflow  : ${wf.title} (${wf.id})`,
     `Category  : ${wf.categoryLabel}`,
-    `Scale     : ${scale} | Target: ${objectName} (${suite})`,
+    `Scale     : ${scale}; Target: ${objectName} (${suite})`,
     `References: ${wf.citations.join('; ')}`,
     `Share URL : ${buildWorkflowShareUrl(wf.id, 0)}`,
     `"""`,

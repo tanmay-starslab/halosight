@@ -1323,12 +1323,12 @@ export class LensingPhaseSpaceModal {
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('$\\Sigma_{\\rm crit}(z_l, z_s)$')}</div>
           <div class="lp-kpi-v">${safeRoundLocale(d.cosmology?.sigma_crit_msun_pc2)} ${formatMathHtml('$M_\\odot\\,\\mathrm{pc}^{-2}$')}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$D_l=${safeFixed(d.cosmology?.d_l_mpc, 0)}$ Mpc | $D_s=${safeFixed(d.cosmology?.d_s_mpc, 0)}$ Mpc`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$D_l=${safeFixed(d.cosmology?.d_l_mpc, 0)}$ Mpc, $D_s=${safeFixed(d.cosmology?.d_s_mpc, 0)}$ Mpc`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Einstein Radius $\\theta_E$')}</div>
           <div class="lp-kpi-v">${safeFixed(d.theta_e_arcsec, 2)}''</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$R_E = ${safeFixed(d.r_e_kpc, 1)}$ kpc | ${safeFixed(d.cosmology?.kpc_per_arcsec, 2)} kpc/''`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$R_E = ${safeFixed(d.r_e_kpc, 1)}$ kpc, ${safeFixed(d.cosmology?.kpc_per_arcsec, 2)} kpc/''`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Peak Convergence $\\kappa_{\\max}$')}</div>
@@ -1346,7 +1346,7 @@ export class LensingPhaseSpaceModal {
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Background Source $(\\beta_x, \\beta_y)$')}</div>
           <div class="lp-kpi-v" data-slot="beta-kpi">(${safeFixed(d.mock_arcs?.beta_x_arcsec, 2)}'', ${safeFixed(d.mock_arcs?.beta_y_arcsec, 2)}'')</div>
-          <div class="lp-kpi-sub" data-slot="rt-ms-sub">Ray-trace ${safeFixed(d.mock_arcs?.elapsed_ms, 2)} ms | Drag on map</div>
+          <div class="lp-kpi-sub" data-slot="rt-ms-sub">Ray-trace ${safeFixed(d.mock_arcs?.elapsed_ms, 2)} ms, Drag on map</div>
         </div>
       </div>
       <div class="lp-split-main">
@@ -1367,7 +1367,7 @@ export class LensingPhaseSpaceModal {
         <div class="lp-panel">
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('Weak-Lensing Excess Surface Density $\\Delta\\Sigma(R)$')}</span>
-            <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${safeLog10Fixed(d.m200c_msun, 2)}$ | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</span>
+            <span class="lp-panel-meta">${formatMathHtml(`$\\log_{10} M_{200c} = ${safeLog10Fixed(d.m200c_msun, 2)}$, $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</span>
           </div>
           <div class="lp-canvas-wrap">
             <canvas role="img" class="lp-canvas" data-canvas="delta-sigma" data-cursor="crosshair" aria-label="Lensing Phase Space delta sigma plot"></canvas>
@@ -1500,7 +1500,7 @@ export class LensingPhaseSpaceModal {
           }
           const rtMsSub = this.bodyEl.querySelector('[data-slot="rt-ms-sub"]');
           if (rtMsSub) {
-            rtMsSub.textContent = `Ray-trace ${safeFixed(arc.elapsed_ms, 2)} ms | Drag on map`;
+            rtMsSub.textContent = `Ray-trace ${safeFixed(arc.elapsed_ms, 2)} ms, Drag on map`;
           }
           this.drawLensingMapCanvas();
         }
@@ -1560,12 +1560,12 @@ export class LensingPhaseSpaceModal {
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Host Halo $M_{200c}$ & $R_{200c}$')}</div>
           <div class="lp-kpi-v">${formatMathHtml(`$10^{${safeLog10Fixed(d.m200c_msun, 2)}}\\,M_\\odot$`)}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$R_{200c} = ${safeFixed(d.r200c_kpc, 0)}$ kpc | $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$R_{200c} = ${safeFixed(d.r200c_kpc, 0)}$ kpc, $c_{200c} = ${safeFixed(d.c200c, 1)}$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Velocity Dispersion $\\sigma_v$')}</div>
           <div class="lp-kpi-v">${safeFixed(d.sigma_v_kms, 0)} ${formatMathHtml('km/s')}</div>
-          <div class="lp-kpi-sub">${formatMathHtml(`$N_{\\rm sat} = ${nSatStr}$ satellites | $z = ${safeFixed(d.redshift, 2)}$`)}</div>
+          <div class="lp-kpi-sub">${formatMathHtml(`$N_{\\rm sat} = ${nSatStr}$ satellites, $z = ${safeFixed(d.redshift, 2)}$`)}</div>
         </div>
         <div class="lp-kpi-card">
           <div class="lp-kpi-k">${formatMathHtml('Quenched Fraction $f_{\\rm quenched}$')}</div>
@@ -1582,7 +1582,7 @@ export class LensingPhaseSpaceModal {
         <div class="lp-panel">
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('Projected Phase-Space ($r_{\\rm proj}/R_{200c}$ vs. $|v_{\\rm los}|/\\sigma_v$)')}</span>
-            <span class="lp-panel-meta">Rhee+17 Zones A-E | Oman+13 Caustic</span>
+            <span class="lp-panel-meta">Rhee+17 Zones A-E, Oman+13 Caustic</span>
           </div>
           <div class="lp-canvas-wrap">
             <canvas role="img" class="lp-canvas" data-canvas="phase-space" data-cursor="crosshair" aria-label="Lensing Phase Space phase diagram space plot"></canvas>
@@ -1657,7 +1657,7 @@ export class LensingPhaseSpaceModal {
         setElementCursor(canvas, best ? 'pointer' : 'crosshair');
         if (best) {
           badge.style.display = 'block';
-          badge.textContent = `Subhalo #${best.id} | Zone ${best.zone_code} | r/R200=${best.r_over_r200.toFixed(2)} | |v|/sv=${best.abs_v_over_sigma.toFixed(2)} | t_infall=${best.t_infall_gyr.toFixed(1)} Gyr | ${best.is_quenched ? 'Quenched' : 'Star-Forming'}`;
+          badge.textContent = `Subhalo #${best.id}, Zone ${best.zone_code}, r/R200=${best.r_over_r200.toFixed(2)}, |v|/sv=${best.abs_v_over_sigma.toFixed(2)}, t_infall=${best.t_infall_gyr.toFixed(1)} Gyr, ${best.is_quenched ? 'Quenched' : 'Star-Forming'}`;
         } else {
           badge.style.display = 'none';
         }

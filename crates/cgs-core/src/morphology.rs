@@ -2110,6 +2110,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            eeos_hi: None,
             stars: Some(stars.clone()),
             black_holes: None,
             element_abundances: None,

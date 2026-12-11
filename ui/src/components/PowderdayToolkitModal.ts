@@ -817,7 +817,7 @@ export class PowderdayToolkitModal {
             <span class="pd-icon">${iconMarkup}</span>
             <div>
               <h2>Powderday / Firefly Dust-RT &amp; Spectral Inversion</h2>
-              <p class="pd-subtitle">Hydro-Snapshot FSPS SEDs | 3D Dust Radiative Equilibrium | Multi-Band Mock Images | Firefly Full-Spectrum Inversion</p>
+              <p class="pd-subtitle">Hydro-Snapshot FSPS SEDs, 3D Dust Radiative Equilibrium, Multi-Band Mock Images, Firefly Full-Spectrum Inversion</p>
             </div>
           </div>
           <div class="pd-header-actions">
@@ -1593,9 +1593,9 @@ export class PowderdayToolkitModal {
       const s = this.result.summary;
       const ff = this.result.firefly;
       this.statusText.textContent =
-        `Solved ${this.result.snapshot_suite_label} at z = ${this.result.redshift.toFixed(2)} | ` +
-        `Energy Balance = ${s.energy_balance_ratio.toFixed(4)} | ` +
-        `Firefly Age (LW/MW) = ${ff.light_weighted_age_gyr.toFixed(2)} / ${ff.mass_weighted_age_gyr.toFixed(2)} Gyr | ` +
+        `Solved ${this.result.snapshot_suite_label} at z = ${this.result.redshift.toFixed(2)}, ` +
+        `Energy Balance = ${s.energy_balance_ratio.toFixed(4)}, ` +
+        `Firefly Age (LW/MW) = ${ff.light_weighted_age_gyr.toFixed(2)} / ${ff.mass_weighted_age_gyr.toFixed(2)} Gyr, ` +
         `Reduced Chi2 = ${ff.reduced_chi2.toFixed(2)}`;
     } catch (err) {
       if (reqSeq !== this.runRequestSeq || controller.signal.aborted) return;
@@ -1860,8 +1860,8 @@ export class PowderdayToolkitModal {
       ctx.fillStyle = subColor;
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'center';
-      drawMathText(ctx, `m_{AB} = ${img.ab_mag.toFixed(1)} | ${img.flux_mjy.toFixed(2)} mJy`, x0 + imgSide / 2, y0 + imgSide + 18);
-      ctx.fillText(`R50 = ${img.half_light_r_kpc.toFixed(2)} kpc | FoV ${img.fov_kpc.toFixed(1)} kpc`, x0 + imgSide / 2, y0 + imgSide + 34);
+      drawMathText(ctx, `m_{AB} = ${img.ab_mag.toFixed(1)}, ${img.flux_mjy.toFixed(2)} mJy`, x0 + imgSide / 2, y0 + imgSide + 18);
+      ctx.fillText(`R50 = ${img.half_light_r_kpc.toFixed(2)} kpc, FoV ${img.fov_kpc.toFixed(1)} kpc`, x0 + imgSide / 2, y0 + imgSide + 34);
     });
   }
 

@@ -371,44 +371,9 @@ describe('settingsStore', () => {
     }
   });
 
-  it('SettingsModal includes all 6 Orca-style categories, WCAG 2.2 AA ARIA wiring, instant search, and zero dot separators', () => {
-    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+  it('studio.css wires --cgs-font-scale and the settings rail is at least 264px (CSS values are not computable in happy-dom; tabs, search and dots are covered by settingsModalMounted)', () => {
     const cssSrc = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
     const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
-
-    for (const cat of ['appearance', 'rendering', 'spectra', 'data_hpc', 'ai_providers', 'shortcuts']) {
-      assert.ok(modalSrc.includes(`data-settings-nav="${cat}"`), `Missing nav tab ${cat}`);
-      assert.ok(modalSrc.includes(`data-settings-pane="${cat}"`), `Missing pane ${cat}`);
-      assert.ok(
-        modalSrc.includes(`id="cgs-settings-tab-${cat}"`),
-        `Missing tab id for ${cat}`,
-      );
-      assert.ok(
-        modalSrc.includes(`aria-controls="cgs-settings-panel-${cat}"`),
-        `Missing aria-controls for ${cat}`,
-      );
-      assert.ok(
-        modalSrc.includes(`id="cgs-settings-panel-${cat}"`),
-        `Missing panel id for ${cat}`,
-      );
-      assert.ok(
-        modalSrc.includes(`aria-labelledby="cgs-settings-tab-${cat}"`),
-        `Missing aria-labelledby for ${cat}`,
-      );
-    }
-    assert.ok(modalSrc.includes("btn.setAttribute('tabindex', isCurrentTab ? '0' : '-1')"), 'Missing roving tabindex update');
-    assert.ok(
-      modalSrc.includes('data-slot="settings-search-count" role="status" aria-live="polite" aria-atomic="true"'),
-      'Missing aria-live polite/atomic on search count',
-    );
-    assert.ok(
-      modalSrc.includes('data-slot="settings-search-empty" role="status" aria-live="polite" aria-atomic="true"'),
-      'Missing aria-live polite/atomic on search empty state',
-    );
-    assert.ok(modalSrc.includes('data-slot="settings-search"'), 'Missing instant settings search');
-    assert.ok(!modalSrc.includes('\u00b7'), 'SettingsModal must not contain middle-dot separators');
-    assert.ok(!modalSrc.includes('\u2022'), 'SettingsModal must not contain bullet dot separators');
-
     assert.ok(cssSrc.includes('var(--cgs-font-scale'), 'studio.css must wire var(--cgs-font-scale)');
     assert.ok(settingsCss.includes('264px'), 'settings-modal.css must widen settings sidebar rail to at least 264px');
   });
@@ -482,10 +447,6 @@ describe('settingsStore', () => {
       /\[data-ui-brightness\]:not\(\[data-ui-brightness='1\.00'\]\)\s+\.studio-shell\s*\{\s*filter:\s*brightness\(var\(--cgs-ui-brightness,\s*1\)\);/,
       'studio.css must apply uiBrightness filter to .studio-shell wrapper rather than <html>',
     );
-
-    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
-    assert.ok(modalSrc.includes('data-setting-seg="brandLogo"'), 'SettingsModal must render brandLogo picker tiles');
-    assert.ok(modalSrc.includes('BRAND_LOGO_OPTIONS'), 'SettingsModal must render all BRAND_LOGO_OPTIONS');
   });
 
   it('supports independent multi-provider profiles including OpenRouter with tuning clamps', () => {
@@ -727,28 +688,8 @@ describe('settingsStore', () => {
     }
   });
 
-  it('SettingsModal aborts in-flight probes and clears/remasks key input on provider switch, and meets 24px target size on .settings-link-btn', () => {
-    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
+  it('.settings-link-btn meets the 24px target size (provider switch and key remasking are covered by settingsModalMounted)', () => {
     const settingsCss = readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8');
-
-    const cardBlockMatch = modalSrc.match(
-      /\[data-ai-provider-card\][\s\S]*?settingsStore\.update\(\{\s*aiProvider:\s*nextProvider\s*\}\);/,
-    );
-    assert.ok(cardBlockMatch, 'Expected [data-ai-provider-card] click handler in SettingsModal.ts');
-    assert.ok(
-      cardBlockMatch[0].includes('this.abortAiTestProbe()'),
-      'Provider card switch must abort in-flight AI test probe',
-    );
-    assert.ok(
-      cardBlockMatch[0].includes('this.resetAiKeyInputState()'),
-      'Provider card switch must clear and remask unsaved AI key input',
-    );
-
-    const resetHelperMatch = modalSrc.match(/private resetAiKeyInputState\(\): void \{[\s\S]*?\n  \}/);
-    assert.ok(resetHelperMatch, 'Expected resetAiKeyInputState helper in SettingsModal.ts');
-    assert.ok(resetHelperMatch[0].includes('this.aiKeyVisible = false;'));
-    assert.ok(resetHelperMatch[0].includes("aiKeyInput.value = '';"));
-    assert.ok(resetHelperMatch[0].includes("aiKeyInput.type = 'password';"));
 
     const linkBtnMatch = settingsCss.match(/\.settings-link-btn\s*\{[\s\S]*?\}/);
     assert.ok(linkBtnMatch, 'Expected .settings-link-btn rule in settings-modal.css');
@@ -1084,11 +1025,5 @@ describe('settingsStore', () => {
       fixedTemperature: 1,
       tokenParam: 'max_tokens',
     });
-
-    const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
-    assert.ok(modalSrc.includes('getAiModelCapabilities('));
-    assert.ok(modalSrc.includes("btn.setAttribute('aria-disabled', 'true')"));
-    assert.ok(modalSrc.includes("tempInput.setAttribute('aria-disabled', 'true')"));
-    assert.ok(modalSrc.includes('tempInput.dataset.tooltip ='));
   });
 });

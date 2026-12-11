@@ -442,7 +442,7 @@ export class CosmoEvolutionModal {
             <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="2" data-cursor="pointer">z=2</button>
             <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="1" data-cursor="pointer">z=1</button>
             <button type="button" class="cosmo-evo-epoch-chip mono" data-jump-z="0" data-cursor="pointer">z=0</button>
-            <span class="cosmo-evo-epoch-readout mono" data-slot="epoch-readout">z = 0.00 | t = 13.79 Gyr</span>
+            <span class="cosmo-evo-epoch-readout mono" data-slot="epoch-readout">z = 0.00\u2003t = 13.79 Gyr</span>
           </div>
         </div>
 
@@ -524,7 +524,7 @@ export class CosmoEvolutionModal {
               <div class="cosmo-evo-physics-title">Coupled Baryon-Cycle Physics</div>
               <div class="cosmo-evo-physics-line">Fakhouri+10 DM Growth (<i>z</i> = 10 to 0)</div>
               <div class="cosmo-evo-physics-line">Dekel &amp; Birnboim (2006) Cold Streams</div>
-              <div class="cosmo-evo-physics-line"><i>f</i><sub>b</sub> = 0.156 | Recycling <i>R</i> = 0.43 | <i>y</i><sub>Z</sub> = 0.032</div>
+              <div class="cosmo-evo-physics-line"><i>f</i><sub>b</sub> = 0.156\u2003Recycling <i>R</i> = 0.43\u2003<i>y</i><sub>Z</sub> = 0.032</div>
               <div class="cosmo-evo-physics-line">Quench Cut: sSFR &lt; 0.2 / <i>t</i><sub>H</sub>(<i>z</i>)</div>
             </div>
           </aside>
@@ -929,7 +929,7 @@ export class CosmoEvolutionModal {
   private syncEpochReadout(): void {
     const st = this.activeStep();
     if (!st) return;
-    this.epochReadoutEl.textContent = `z = ${st.z.toFixed(2)} | t = ${st.t_univ_gyr.toFixed(2)} Gyr`;
+    this.epochReadoutEl.textContent = `z = ${st.z.toFixed(2)}\u2003t = ${st.t_univ_gyr.toFixed(2)} Gyr`;
   }
 
   private applyPreset(id: CosmoEvoPresetId): void {
@@ -1049,7 +1049,7 @@ export class CosmoEvolutionModal {
       this.epochSlider.value = String(this.epochIdx);
 
       const errPct = (this.data.max_baryon_conservation_err * 100).toFixed(3);
-      this.statusEl.textContent = `${this.data.steps.length} epochs | Δb ${errPct}% | ${this.data.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${this.data.steps.length} epochs\u2003Δb ${errPct}%\u2003${this.data.elapsed_ms.toFixed(1)} ms`;
       this.syncEpochReadout();
       this.renderKpis();
       this.renderBadges();
@@ -1118,7 +1118,7 @@ export class CosmoEvolutionModal {
   private renderScanTable(): void {
     const r = this.scanResult;
     if (!r) return;
-    this.scanStatusEl.textContent = `${r.matched_count} snapshots | ${r.detected_suite} | ${r.total_size_mb.toFixed(2)} MB`;
+    this.scanStatusEl.textContent = `${r.matched_count} snapshots\u2003${r.detected_suite}\u2003${r.total_size_mb.toFixed(2)} MB`;
     if (r.entries.length === 0) {
       this.scanTableBodyEl.innerHTML = `
         <tr>
@@ -1181,11 +1181,11 @@ export class CosmoEvolutionModal {
       d.z_shock_crossing !== null ? `<i>z</i><sub>shock</sub> = ${d.z_shock_crossing.toFixed(2)}` : 'Pure Cold Mode';
     const quenchStr =
       d.z_quench !== null ? `Quenched at <i>z</i> = ${d.z_quench.toFixed(2)}` : 'Star-Forming to <i>z</i> = 0';
-    setBadge('badge-mass', `${escapeHtml(d.suite)} | ${shockStr}`);
+    setBadge('badge-mass', `${escapeHtml(d.suite)}\u2003${shockStr}`);
     setBadge('badge-budget', `Retained ${(d.final_f_baryon_halo_over_fb * 100).toFixed(0)}% of <i>f</i><sub>b</sub>`);
-    setBadge('badge-sfh', `${quenchStr} | Peak ${formatSfr(d.peak_sfr_msun_yr)} M<sub>⊙</sub>/yr`);
+    setBadge('badge-sfh', `${quenchStr}\u2003Peak ${formatSfr(d.peak_sfr_msun_yr)} M<sub>⊙</sub>/yr`);
     setBadge('badge-shmr', `SHMR(0) = ${(d.steps[d.steps.length - 1].shmr_fstar * 100).toFixed(1)}%`);
-    setBadge('badge-accretion', `<i>f</i><sub>cold</sub>(0) = ${(d.final_f_cold * 100).toFixed(0)}% | log <i>M</i><sub>shock</sub> = ${d.log10_m_shock.toFixed(2)}`);
+    setBadge('badge-accretion', `<i>f</i><sub>cold</sub>(0) = ${(d.final_f_cold * 100).toFixed(0)}%\u2003log <i>M</i><sub>shock</sub> = ${d.log10_m_shock.toFixed(2)}`);
     setBadge('badge-metals', `<i>f</i><sub>Z</sub>(0) = ${(d.final_f_z_retained * 100).toFixed(0)}% vs. Peeples+14 (72%)`);
   }
 
@@ -1200,34 +1200,34 @@ export class CosmoEvolutionModal {
 
     this.kpiStripEl.innerHTML = `
       <div class="cosmo-evo-kpi cosmo-evo-kpi-accent">
-        <span class="cosmo-evo-kpi-label">Active Epoch (<i>z</i> | <i>t</i><sub>univ</sub>)</span>
+        <span class="cosmo-evo-kpi-label">Active Epoch (<i>z</i>\u2003<i>t</i><sub>univ</sub>)</span>
         <span class="cosmo-evo-kpi-val mono"><i>z</i> = ${st.z.toFixed(2)}</span>
-        <span class="cosmo-evo-kpi-sub mono">${st.t_univ_gyr.toFixed(2)} Gyr | LB ${st.lookback_gyr.toFixed(2)} Gyr</span>
+        <span class="cosmo-evo-kpi-sub mono">${st.t_univ_gyr.toFixed(2)} Gyr\u2003LB ${st.lookback_gyr.toFixed(2)} Gyr</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Virial Halo Mass <i>M</i><sub>vir</sub></span>
         <span class="cosmo-evo-kpi-val mono">${formatMassCompact(st.m_vir_msun)} M<sub>⊙</sub></span>
-        <span class="cosmo-evo-kpi-sub mono"><i>R</i><sub>vir</sub> ${st.r_vir_kpc.toFixed(0)} kpc | <i>V</i><sub>vir</sub> ${st.v_vir_kms.toFixed(0)} km/s</span>
+        <span class="cosmo-evo-kpi-sub mono"><i>R</i><sub>vir</sub> ${st.r_vir_kpc.toFixed(0)} kpc\u2003<i>V</i><sub>vir</sub> ${st.v_vir_kms.toFixed(0)} km/s</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Stellar Mass <i>M</i><sub>★</sub> &amp; SHMR</span>
         <span class="cosmo-evo-kpi-val mono">${formatMassCompact(st.m_star_msun)} M<sub>⊙</sub></span>
-        <span class="cosmo-evo-kpi-sub mono">SHMR ${(st.shmr_fstar * 100).toFixed(1)}% | <i>M</i><sub>BH</sub> 10<sup>${st.log10_m_bh.toFixed(1)}</sup></span>
+        <span class="cosmo-evo-kpi-sub mono">SHMR ${(st.shmr_fstar * 100).toFixed(1)}%\u2003<i>M</i><sub>BH</sub> 10<sup>${st.log10_m_bh.toFixed(1)}</sup></span>
       </div>
       <div class="cosmo-evo-kpi ${sfClass}">
         <span class="cosmo-evo-kpi-label">SFR &amp; SFMS Offset</span>
         <span class="cosmo-evo-kpi-val mono">${formatSfr(st.sfr_msun_yr)} M<sub>⊙</sub>/yr</span>
-        <span class="cosmo-evo-kpi-sub mono">${sfState} | ΔsSFR ${st.delta_log_ssfr_s14 >= 0 ? '+' : '\u2212'}${Math.abs(st.delta_log_ssfr_s14).toFixed(2)} dex</span>
+        <span class="cosmo-evo-kpi-sub mono">${sfState}\u2003ΔsSFR ${st.delta_log_ssfr_s14 >= 0 ? '+' : '\u2212'}${Math.abs(st.delta_log_ssfr_s14).toFixed(2)} dex</span>
       </div>
       <div class="cosmo-evo-kpi ${coldClass}">
         <span class="cosmo-evo-kpi-label">Cold-Stream Fraction <i>f</i><sub>cold</sub></span>
         <span class="cosmo-evo-kpi-val mono">${(st.f_cold * 100).toFixed(1)}%</span>
-        <span class="cosmo-evo-kpi-sub mono"><i>T</i><sub>vir</sub> 10<sup>${st.log10_t_vir_k.toFixed(2)}</sup> K | Γ = ${st.gamma_acc.toFixed(2)}</span>
+        <span class="cosmo-evo-kpi-sub mono"><i>T</i><sub>vir</sub> 10<sup>${st.log10_t_vir_k.toFixed(2)}</sup> K\u2003Γ = ${st.gamma_acc.toFixed(2)}</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Halo Baryons &amp; Metals</span>
         <span class="cosmo-evo-kpi-val mono">${(st.f_baryon_halo_over_fb * 100).toFixed(1)}% <i>f</i><sub>b</sub></span>
-        <span class="cosmo-evo-kpi-sub mono"><i>f</i><sub>Z</sub> ${(st.f_z_retained * 100).toFixed(0)}% | <i>Z</i><sub>CGM</sub> ${st.z_cgm_solar.toFixed(2)} Z<sub>⊙</sub></span>
+        <span class="cosmo-evo-kpi-sub mono"><i>f</i><sub>Z</sub> ${(st.f_z_retained * 100).toFixed(0)}%\u2003<i>Z</i><sub>CGM</sub> ${st.z_cgm_solar.toFixed(2)} Z<sub>⊙</sub></span>
       </div>
     `;
   }

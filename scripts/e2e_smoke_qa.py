@@ -472,7 +472,7 @@ def check_6_scale_ladder_and_exoplanet_launch(
     page.wait_for_function(
         """() => {
             const st = document.querySelector('.exospec-backdrop.open [data-slot="status"]');
-            return Boolean(st && st.textContent && st.textContent.includes('|'));
+            return Boolean(st && st.textContent && st.textContent.includes(' ms'));
         }""",
         polling=100,
         timeout=timeout_ms,

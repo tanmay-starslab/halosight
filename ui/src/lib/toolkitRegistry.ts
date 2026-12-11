@@ -1838,7 +1838,7 @@ export function generateCanonicalDeckPreview(
     case 'prospector':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale}`,
+        `# Target: ${target}; Scale: ${scale}`,
         `run_params = {`,
         `    "object_name": ${JSON.stringify(target)},`,
         `    "zred": ${z.toFixed(4)},`,
@@ -1902,7 +1902,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import VoigtFit`,
-        `# Target: ${target} | z_sys=${z.toFixed(4)}`,
+        `# Target: ${target}; z_sys=${z.toFixed(4)}`,
         `dataset = VoigtFit.DataSet(${z.toFixed(4)})`,
         `dataset.add_line('HI_1215', velspan=350.0)`,
         `dataset.add_line('FeII_1608', velspan=220.0)`,
@@ -1914,7 +1914,7 @@ export function generateCanonicalDeckPreview(
     case 'vpfit':
       return [
         `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `! Target: ${target} | b/Rvir=${b.toFixed(2)} | z=${z.toFixed(4)}`,
+        `! Target: ${target}; b/Rvir=${b.toFixed(2)}; z=${z.toFixed(4)}`,
         `%% ${targetStem}_cos.asc 1 1210.0 1225.0`,
         `HI    ${z.toFixed(6)}  0.000010  22.50  1.50  14.85  0.10`,
         `CIV   ${z.toFixed(6)}  0.000010  18.00  1.20  13.90  0.10`,
@@ -1925,7 +1925,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from ppxf.ppxf import ppxf`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `pp = ppxf(`,
         `    templates, galaxy_flux, noise, velscale,`,
         `    start=[0.0, 180.0],  # [V (km/s), sigma (km/s)]`,
@@ -1938,7 +1938,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import swiftsimio as sw`,
         `import unyt`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `data = sw.load(${JSON.stringify(`${targetStem}.hdf5`)})`,
         `n_h = data.gas.densities.to("g/cm**3") / unyt.mh`,
         `temp_k = data.gas.temperatures.to("K")`,
@@ -1965,7 +1965,7 @@ export function generateCanonicalDeckPreview(
     case 'mesa':
       return [
         `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `! Target: ${target} | Scale: ${scale}`,
+        `! Target: ${target}; Scale: ${scale}`,
         `&star_job`,
         `  create_pre_main_sequence_model = .true.`,
         `  save_model_filename = '${targetStem}_final.mod'`,
@@ -1984,7 +1984,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import numpy as np`,
         `import phoebe`,
-        `# Target: ${target} | Inclination: ${inc.toFixed(1)} deg`,
+        `# Target: ${target}; Inclination: ${inc.toFixed(1)} deg`,
         `b = phoebe.default_binary()`,
         `b.set_value('period@binary', 4.20)`,
         `b.set_value('q@binary', 0.78)`,
@@ -1997,7 +1997,7 @@ export function generateCanonicalDeckPreview(
     case 'athena':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | Reference: Stone+20, Mignone+07`,
+        `# Target: ${target}; Scale: ${scale}; Reference: Stone+20, Mignone+07`,
         `<job>`,
         `problem_id = ${targetStem}`,
         `<time>`,
@@ -2015,7 +2015,7 @@ export function generateCanonicalDeckPreview(
     case 'rebound':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale}`,
+        `# Target: ${target}; Scale: ${scale}`,
         `import rebound`,
         `sim = rebound.Simulation()`,
         `sim.integrator = "whfast"`,
@@ -2033,7 +2033,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from halotools.empirical_models import PrebuiltHodModelFactory`,
         `from halomod import TracerHaloModel`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `model = PrebuiltHodModelFactory("zheng07", redshift=${z.toFixed(4)})`,
         `model.param_dict.update({`,
         `    "logMmin": 12.78, "sigma_logM": 0.68,`,
@@ -2047,7 +2047,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from colossus.cosmology import cosmology`,
         `from colossus.halo import concentration, mass_defs, splashback`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `cosmo = cosmology.setCosmology("planck18")`,
         `c200c = concentration.concentration(1e14, "200c", ${z.toFixed(4)}, model="diemer19")`,
         `M200m, R200m, _ = mass_defs.changeMassDefinition(1e14, c200c, ${z.toFixed(4)}, "200c", "200m")`,
@@ -2060,7 +2060,7 @@ export function generateCanonicalDeckPreview(
         `import gala.potential as gp`,
         `from gala.units import galactic`,
         `from galpy.potential import MWPotential2014`,
-        `# Target: ${target} | Scale: ${scale}`,
+        `# Target: ${target}; Scale: ${scale}`,
         `pot = gp.MilkyWayPotential()`,
         `ham = gp.Hamiltonian(pot)`,
         `# Integrate orbit & Staeckel actions via galpy.actionAngle.actionAngleStaeckel`,
@@ -2070,7 +2070,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from galapy.Galaxy import GXY`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `gxy = GXY(age=4.5e8, redshift=${z.toFixed(4)}, sfh={"model": "insitu"}, synchrotron=True)`,
         `wl_obs, fnu_mjy = gxy.wl(obs=True), gxy.get_SED()`,
       ].join('\n');
@@ -2079,7 +2079,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import jax, jax.numpy as jnp, unxt as u`,
         `import galax.potential as gp, galax.dynamics as gd`,
-        `# Target: ${target} | Scale: ${scale}`,
+        `# Target: ${target}; Scale: ${scale}`,
         `pot = gp.MilkyWayPotential()`,
         `# Evaluate symplectic orbit & forward-mode jax.jacfwd sensitivities d(orbit)/d(M_vir, R_s)`,
       ].join('\n');
@@ -2090,7 +2090,7 @@ export function generateCanonicalDeckPreview(
         `from astropy import units as u`,
         `from linetools.lists.linelist import LineList`,
         `from linetools.spectralline import AbsLine`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `ism = LineList("ISM")`,
         `aline = AbsLine("OVI 1031", z=${z.toFixed(4)}, linelist=ism)`,
         `aline.limits.set([-150.0, 150.0] * u.km / u.s)`,
@@ -2100,7 +2100,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `from astropy.cosmology import Planck18`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `# Run RASCAS / COLT Ly-alpha resonant-line MCRT & mock MUSE/KCWI IFU synthesis`,
         `REDSHIFT = ${z.toFixed(4)}`,
         `LINE = "HI-1216"`,
@@ -2111,7 +2111,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `# ch-var/SMART Radiative-Transfer Bayesian MCMC SED Fit`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `from cgs_client import CgsClient`,
         `client = CgsClient("http://127.0.0.1:8790")`,
         `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
@@ -2122,7 +2122,7 @@ export function generateCanonicalDeckPreview(
     case 'thor':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `from cgs_client import CgsClient`,
         `client = CgsClient("http://127.0.0.1:8790")`,
         `res = client.run_thor(preset_id="lya_outflow_shell", redshift=${z.toFixed(4)}, v_exp_kms=200.0, n_photons=2500)`,
@@ -2133,7 +2133,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import pynbody, tangos`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `s = pynbody.load(${JSON.stringify(`${targetStem}.01024`)})`,
         `s.physical_units()`,
         `h = s.halos()[1]`,
@@ -2144,7 +2144,7 @@ export function generateCanonicalDeckPreview(
     case 'rockstar':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `FILE_FORMAT = "GADGET2"`,
         `MASS_DEFINITION = "vir"`,
         `FOF_LINKING_LENGTH = 0.280`,
@@ -2157,7 +2157,7 @@ export function generateCanonicalDeckPreview(
     case 'eazy-sextractor':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z_init=${z.toFixed(4)}`,
         `FILTERS_RES          FILTER.RES.latest`,
         `TEMPLATES_FILE       templates/tweak_fsps_QSF_12_v3.param`,
         `CATALOG_FILE         photometry_${targetStem}.cat`,
@@ -2174,7 +2174,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import bagpipes as pipes`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `fit_instructions = {`,
         `    "redshift": ${z.toFixed(4)},`,
         `    "dblplaw": {"tau": (0.1, 10.0), "alpha": (0.2, 100.0), "beta": (0.2, 100.0), "massformed": (7.0, 12.5), "metallicity": (0.02, 2.5)},`,
@@ -2191,7 +2191,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import numpy as np`,
         `from pyigm.fN.fnmodel import FNModel`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `fN_model = FNModel.default_model(use_mcmc=False)`,
         `log_NHI = np.linspace(12.0, 22.0, 80)`,
         `log_fN = fN_model.evaluate(log_NHI, ${z.toFixed(4)})`,
@@ -2204,7 +2204,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import pyneb as pn`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `diags = pn.Diagnostics()`,
         `tem, den = diags.getCrossTemDen("[OIII] 4363/5007", "[SII] 6731/6716", 0.0046, 1.0 / 0.85)`,
         `O3 = pn.Atom("O", 3)`,
@@ -2214,7 +2214,7 @@ export function generateCanonicalDeckPreview(
     case 'cigale':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `data_file = ${targetStem}_photometry.txt`,
         `sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, dl2014, skirtor2016, radio, redshifting`,
         `analysis_method = pdf_analysis`,
@@ -2231,7 +2231,7 @@ export function generateCanonicalDeckPreview(
     case 'enzo-grackle':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `ProblemType = 30`,
         `TopGridDimensions = 128 128 128`,
         `CosmologyFinalRedshift = ${z.toFixed(4)}`,
@@ -2247,7 +2247,7 @@ export function generateCanonicalDeckPreview(
     case 'ramses':
       return [
         `! ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `! Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `! Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `&RUN_PARAMS`,
         `cosmo=.true.`,
         `hydro=.true.`,
@@ -2270,7 +2270,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import camb`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `pars = camb.set_params(H0=67.36, ombh2=0.02237, omch2=0.1200, mnu=0.06, tau=0.0544, As=2.1e-9, ns=0.9649)`,
         `pars.set_matter_power(redshifts=[${z.toFixed(4)}], kmax=10.0)`,
         `results = camb.get_results(pars)`,
@@ -2280,7 +2280,7 @@ export function generateCanonicalDeckPreview(
     case 'lenstronomy':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z_lens=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z_lens=${z.toFixed(4)}`,
         `from lenstronomy.LensModel.lens_model import LensModel`,
         `from lenstronomy.LensModel.Solver.lens_equation_solver import LensEquationSolver`,
         `lens_model = LensModel(['SIE', 'SHEAR'])`,
@@ -2292,7 +2292,7 @@ export function generateCanonicalDeckPreview(
     case 'arepo-sublink':
       return [
         `% ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `% Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `% Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `InitCondFile             ics_${targetStem}`,
         `OutputDir                output_${targetStem}`,
         `ReferenceGasPartMass     5.758e-06`,
@@ -2306,7 +2306,7 @@ export function generateCanonicalDeckPreview(
     case 'xspec':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `data 1:1 ${targetStem}.pha`,
         `ignore **-0.3 10.0-**`,
         `statistic cstat`,
@@ -2329,7 +2329,7 @@ export function generateCanonicalDeckPreview(
       return [
         `<?xml version="1.0" encoding="UTF-8"?>`,
         `<!-- ${deckHeaderName} (HaloSight Dual-Engine Bridge: SKIRT 9 / RADMC-3D) -->`,
-        `<!-- Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)} -->`,
+        `<!-- Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)} -->`,
         `<skirt-simulation-hierarchy type="MonteCarloSimulation" format="9">`,
         `  <MonteCarloSimulation numPackets="1000000">`,
         `    <instrumentSystem type="InstrumentSystem">`,
@@ -2343,7 +2343,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import gizmo_analysis as gizmo`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `part = gizmo.io.Read.read_snapshots(`,
         `    ["gas", "star"], "redshift", ${z.toFixed(4)},`,
         `    simulation_directory=${JSON.stringify(`./${targetStem}`)},`,
@@ -2356,7 +2356,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import emcee`,
         `import dynesty`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `sampler = emcee.EnsembleSampler(24, 3, log_prob, moves=emcee.moves.StretchMove(a=2.0))`,
         `sampler.run_mcmc(p0, 360, progress=False)`,
         `dsampler = dynesty.DynamicNestedSampler(log_likelihood, prior_transform, ndim=3)`,
@@ -2370,7 +2370,7 @@ export function generateCanonicalDeckPreview(
         `import jax.numpy as jnp`,
         `import jax_cosmo as jc`,
         `from halox import bias as hx_bias, hmf as hx_hmf`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `masses = jnp.logspace(10.0, 15.5, 64)  # [h^-1 Msun]`,
         `def log_dn_dlnm(s8):`,
         `    cosmo = jc.Cosmology(Omega_c=0.2660, Omega_b=0.0493, Omega_k=0.0, h=0.6736, n_s=0.9649, sigma8=s8, w0=-1.0, wa=0.0)`,
@@ -2387,7 +2387,7 @@ export function generateCanonicalDeckPreview(
         `import jax.numpy as jnp`,
         `from dsps import calc_rest_sed_sfh_table_lognormal_mdf`,
         `from diffstar import sfh_singlegal`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `theta = jnp.array([11.8, 15.0, 0.55])  # [lgm_crit, t_quench_gyr, A_V]`,
       ].join('\n');
 
@@ -2395,7 +2395,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: narayanan/powderday + moustakas/firefly)`,
         `import powderday.front_ends.front_end_controller as pd_fec`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `# Assign FSPS stellar+nebular SEDs, solve 3D dust-RT T_dust(r), and run Firefly chi^2 inversion`,
         `print("Powderday/Firefly bridge ready for ${targetStem} at z=${z.toFixed(4)}")`,
       ].join('\n');
@@ -2404,7 +2404,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight grizli Bridge: gbrammer/grizli)`,
         `from grizli import multifit, utils`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
         `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
         `fit, fig = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], templates=t0)`,
@@ -2415,7 +2415,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,
         `import msaexp.spectrum`,
-        `# Target: ${target} | Scale: ${scale} | z_init=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z_init=${z.toFixed(4)}`,
         `# msaexp >= 0.9 returns (Figure, astropy Table, dict); the best redshift is data["z"]`,
         `fig, sp, data = msaexp.spectrum.fit_redshift(`,
         `    ${JSON.stringify(`${targetStem}_prism_clear_spec.fits`)},`,
@@ -2432,7 +2432,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: GalacticDynamics-Oxford/Agama)`,
         `import agama`,
         `agama.setUnits(mass=1.0, length=1.0, velocity=1.0)`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `pot = agama.Potential(`,
         `    dict(type="Hernquist", mass=9.0e9, scaleRadius=0.7),`,
         `    dict(type="MiyamotoNagai", mass=5.5e10, scaleRadius=3.0, scaleHeight=0.35),`,
@@ -2447,7 +2447,7 @@ export function generateCanonicalDeckPreview(
       return [
         `# ${deckHeaderName} (HaloSight Native yt Workbench)`,
         `import yt`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `ds = yt.load("DD0010/DD0010")`,
         `sp = ds.sphere("c", (150.0, "kpc"))`,
         `p = yt.ProjectionPlot(ds, "z", ("gas", "density"), data_source=sp)`,
@@ -2457,7 +2457,7 @@ export function generateCanonicalDeckPreview(
     default:
       return [
         `# ${deckHeaderName} (${sanitizeDeckSingleLine(spec.externalCodeName, spec.id, 64)})`,
-        `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
+        `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `# Install: ${sanitizeDeckSingleLine(spec.installCmd, '', 160)}`,
       ].join('\n');
   }

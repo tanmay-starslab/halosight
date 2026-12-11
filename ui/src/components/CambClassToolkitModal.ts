@@ -1956,7 +1956,7 @@ export class CambClassToolkitModal {
       bb: 'CMB B-Mode Polarization D(\u2113) BB (\u03bcK\u00b2) - Total (blue) vs Lensing (amber)',
       phiphi: 'CMB Lensing Potential 10\u2077 [L(L+1)]\u00b2 C_L / 2\u03c0',
     };
-    const uploadSuffix = uploaded ? ` | User data (${uploaded.xs.length} pts)` : '';
+    const uploadSuffix = uploaded ? `\u2003User data (${uploaded.xs.length} pts)` : '';
     ctx.textAlign = 'left';
     ctx.fillStyle = palette.title;
     ctx.font = `12px ${UI_SANS}`;
@@ -2116,7 +2116,7 @@ export class CambClassToolkitModal {
     ctx.fillText('P(k) (h\u207b\u00b3 Mpc\u00b3)', 0, 0);
     ctx.restore();
 
-    const uploadSuffix = uploaded ? ` | User data (${uploaded.xs.length} pts)` : '';
+    const uploadSuffix = uploaded ? `\u2003User data (${uploaded.xs.length} pts)` : '';
     ctx.textAlign = 'left';
     ctx.fillStyle = palette.title;
     ctx.font = `12px ${UI_SANS}`;

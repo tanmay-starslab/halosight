@@ -166,7 +166,7 @@ export function applyMacroSetCamera(
   if (typeof k.distance_kpc === 'number' && Number.isFinite(k.distance_kpc)) {
     details.push(`d=${k.distance_kpc.toFixed(0)} kpc`);
   }
-  return { applied: true, ...(details.length > 0 ? { detail: details.join(' | ') } : {}) };
+  return { applied: true, ...(details.length > 0 ? { detail: details.join(', ') } : {}) };
 }
 
 export function applyMacroSetRendering(
@@ -317,7 +317,7 @@ export async function applyMacroLabOrExportStep(
         vCutKms: k.v_cut_kms,
         phases: k.phases,
       });
-      return { applied: true, detail: `r=${k.r_shell_kpc} kpc | v>${k.v_cut_kms}` };
+      return { applied: true, detail: `r=${k.r_shell_kpc} kpc, v>${k.v_cut_kms}` };
     }
     case 'run_dm_halo_fit': {
       const err = await ensureObject(k.object_id);
@@ -335,7 +335,7 @@ export async function applyMacroLabOrExportStep(
         kMinSKm: k.k_min_s_km,
         kMaxSKm: k.k_max_s_km,
       });
-      return { applied: true, detail: `z=${k.redshift.toFixed(2)} | ${k.n_skewers} skewers` };
+      return { applied: true, detail: `z=${k.redshift.toFixed(2)}, ${k.n_skewers} skewers` };
     }
     case 'run_mhd_topology': {
       const err = await ensureObject(k.object_id);
@@ -370,7 +370,7 @@ export async function applyMacroLabOrExportStep(
         cloudyModel: k.cloudy_model,
         activeOverlays: k.active_overlays,
       });
-      return { applied: true, detail: `${k.suite} | ${k.cloudy_model}` };
+      return { applied: true, detail: `${k.suite}, ${k.cloudy_model}` };
     }
     default:
       return { applied: false, detail: `Unsupported lab/export step: ${k.type}` };

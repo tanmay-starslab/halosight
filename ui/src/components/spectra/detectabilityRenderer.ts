@@ -113,8 +113,8 @@ export function drawDetectabilityCanvas(
   ctx.fillStyle = pal.textPrimary;
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
-  const fullTitle = `5σ Detectability — ${obsState.preset.shortName} (z = ${obsState.zObs.toFixed(2)})  |  ${st.activeObject.name}, ${bHeader}`;
-  const midTitle = `5σ Detectability — ${obsState.preset.shortName} (z = ${obsState.zObs.toFixed(2)})  |  ${st.activeObject.name}`;
+  const fullTitle = `5σ Detectability — ${obsState.preset.shortName} (z = ${obsState.zObs.toFixed(2)})   ${st.activeObject.name}, ${bHeader}`;
+  const midTitle = `5σ Detectability — ${obsState.preset.shortName} (z = ${obsState.zObs.toFixed(2)})   ${st.activeObject.name}`;
   const shortTitle = `5σ Detectability — ${obsState.preset.shortName} (z = ${obsState.zObs.toFixed(2)})`;
   const maxTitleW = Math.max(120, w - plotX - 16);
   const titleText =
@@ -780,7 +780,7 @@ export function renderEmissionSbStripDom(
         ? `above ${facility} limit (${limitLogSb.toFixed(1)})`
         : `${facility} limit ${limitLogSb.toFixed(1)}`;
       const lineLabel = entry?.label || spec.short;
-      const tooltip = `${lineLabel} (${modelLabel}, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)}) | log₁₀ SB = ${titleVal} | ${statusText}`;
+      const tooltip = `${lineLabel} (${modelLabel}, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc, z=${z.toFixed(2)}), log₁₀ SB = ${titleVal}, ${statusText}`;
 
       return `
         <span

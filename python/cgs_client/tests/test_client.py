@@ -1614,7 +1614,7 @@ def test_wave151_157_hi_model_salsa_compat_prefer_upstream_and_local_viz() -> No
     assert len(CANONICAL_TOOLKIT_SLUGS) == 46
     assert len(REAL_UPSTREAM_TOOLKIT_SLUGS) == 35
     assert set(REAL_UPSTREAM_TOOLKIT_SLUGS).issubset(set(CANONICAL_TOOLKIT_SLUGS))
-    assert VALID_HI_MODELS == ("snapshot", "cloudy")
+    assert VALID_HI_MODELS == ("snapshot", "cloudy", "eeos")
     assert VALID_ENGINE_MODES == ("auto", "preview", "upstream")
 
     calls: list[tuple[str, str, Any, Any]] = []

@@ -596,8 +596,8 @@ export class TransientsModal {
 
             <div class="trn-physics-box">
               <div class="trn-physics-title">Multi-Messenger Models</div>
-              <div class="trn-physics-line">${formatMathHtml('Arnett (1982) $^{56}\\mathrm{Ni}$ | Popov (1993) II-P')}</div>
-              <div class="trn-physics-line">${formatMathHtml('Metzger (2019) $r$-process | Hills (1975) TDE')}</div>
+              <div class="trn-physics-line">${formatMathHtml('Arnett (1982) $^{56}\\mathrm{Ni}$, Popov (1993) II-P')}</div>
+              <div class="trn-physics-line">${formatMathHtml('Metzger (2019) $r$-process, Hills (1975) TDE')}</div>
               <div class="trn-physics-line">${formatMathHtml('Kim & Ostriker (2015) $p_{\\rm term}(n_H, Z)$')}</div>
             </div>
           </aside>
@@ -1163,16 +1163,16 @@ export class TransientsModal {
       const el = this.el.querySelector(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
-    setBadge('lc-badge', `r_peak = ${lc.peak_mag_r.toFixed(2)} AB | z_max = ${lc.lsst_horizon_z_r.toFixed(2)}`);
+    setBadge('lc-badge', `r_peak = ${lc.peak_mag_r.toFixed(2)} AB, z_max = ${lc.lsst_horizon_z_r.toFixed(2)}`);
     setBadge('bol-badge', `tau_m = ${lc.tau_diff_days.toFixed(1)} d`);
-    setBadge('kn-chi2-badge', `chi2_red = ${kn.at2017gfo_chi2_red.toFixed(2)} | D = 40 Mpc`);
+    setBadge('kn-chi2-badge', `chi2_red = ${kn.at2017gfo_chi2_red.toFixed(2)}, D = 40 Mpc`);
     setBadge('kn-color-badge', `1d->5d: +${kn.delta_g_ks_1_to_5d.toFixed(2)} mag`);
     setBadge(
       'tde-hills-badge',
       tde.is_direct_capture_kerr ? 'Direct Capture (Swallowed)' : `Disruptable (Rₜ = ${tde.r_tidal_over_r_schw.toFixed(1)} Rₛ)`,
     );
     setBadge('tde-edd-badge', `Ṁ/Ṁ(Edd) = ${fmtSci(tde.eddington_ratio_peak, 2)}`);
-    setBadge('snr-phase-badge', `t(sf) = ${(snr.t_sf_yr / 1e3).toFixed(1)} kyr | R(sf) = ${snr.r_sf_pc.toFixed(1)} pc`);
+    setBadge('snr-phase-badge', `t(sf) = ${(snr.t_sf_yr / 1e3).toFixed(1)} kyr, R(sf) = ${snr.r_sf_pc.toFixed(1)} pc`);
     const shortSnap = snr.snapshot_env?.snapshot_name.split('(')[0].trim().slice(0, 18) ?? '';
     this.snrSnapBadgeEl.textContent =
       snr.from_snapshot && snr.snapshot_env
@@ -1197,7 +1197,7 @@ export class TransientsModal {
       [
         'ZTF Single Visit (r = 20.6)',
         `${lc.ztf_detectable_days_r.toFixed(0)} days visible`,
-        `g_peak = ${lc.peak_mag_g.toFixed(2)} | i_peak = ${lc.peak_mag_i.toFixed(2)}`,
+        `g_peak = ${lc.peak_mag_g.toFixed(2)}, i_peak = ${lc.peak_mag_i.toFixed(2)}`,
       ],
     ];
     if (lc.plateau_days !== null) {
@@ -1280,7 +1280,7 @@ export class TransientsModal {
         <td class="mono">${(snr.t_merge_yr / 1e3).toFixed(0)} kyr</td>
         <td class="mono">${snr.r_merge_pc.toFixed(1)} pc</td>
         <td class="mono">p_term = ${fmtSci(snr.p_term_msun_kms, 2)} M☉ km/s</td>
-        <td>Boost = ${snr.p_boost_factor.toFixed(1)}x initial | ${escapeHtml(envNote)}</td>
+        <td>Boost = ${snr.p_boost_factor.toFixed(1)}x initial, ${escapeHtml(envNote)}</td>
       </tr>
     `;
   }
@@ -1657,7 +1657,7 @@ export class TransientsModal {
     drawMathText(ctx, 'T_eff [K]', 0, 0, { size: 10, weight: 600, color: th.cyan, align: 'center' });
     ctx.restore();
 
-    drawMathText(ctx, 'L_bol (solid) | L_rad/fb (dashed) | T_eff (cyan)', padL + 8, padT + 14, {
+    drawMathText(ctx, 'L_bol (solid)   L_rad/fb (dashed)   T_eff (cyan)', padL + 8, padT + 14, {
       size: 9.4,
       weight: 600,
       color: th.textSec,
@@ -1915,7 +1915,7 @@ export class TransientsModal {
     }
     ctx.stroke();
 
-    drawMathText(ctx, 'g - K_s (rose) | g - r (cyan) — rapid lanthanide reddening', padL + 8, padT + 14, {
+    drawMathText(ctx, 'g - K_s (rose)   g - r (cyan) — rapid lanthanide reddening', padL + 8, padT + 14, {
       size: 9.5,
       weight: 600,
       color: th.textSec,
@@ -1992,7 +1992,7 @@ export class TransientsModal {
     drawLumCurve((p) => p.l_blue_erg_s, th.cyan, 1.9, [5, 3]);
     drawLumCurve((p) => p.l_red_erg_s, th.red, 1.9, [3, 3]);
 
-    drawMathText(ctx, 'L_tot (gold) | L_blue (cyan) | L_red (red)', padL + 8, botY + 14, {
+    drawMathText(ctx, 'L_tot (gold)   L_blue (cyan)   L_red (red)', padL + 8, botY + 14, {
       size: 9.5,
       weight: 600,
       color: th.textSec,
@@ -2340,7 +2340,7 @@ export class TransientsModal {
       }
       ctx.stroke();
 
-      drawMathText(ctx, 'L_fallback ~ (t/t_fb)^-5/3 (cyan dashed) | Slim-Disk Cap (gold)', padL + 8, padT + plotH - 12, {
+      drawMathText(ctx, 'L_fallback ~ (t/t_fb)^-5/3 (cyan dashed)   Slim-Disk Cap (gold)', padL + 8, padT + plotH - 12, {
         size: 9.5,
         weight: 600,
         color: th.textSec,
@@ -2484,7 +2484,7 @@ export class TransientsModal {
     ctx.stroke();
     ctx.restore();
 
-    drawMathText(ctx, 'R_SNR (gold, t^2/5 -> t^2/7) | v_shock (rose dashed)', padL + 8, padT + plotH - 11, {
+    drawMathText(ctx, 'R_SNR (gold, t^2/5 -> t^2/7)   v_shock (rose dashed)', padL + 8, padT + plotH - 11, {
       size: 9.4,
       weight: 600,
       color: th.textSec,
@@ -2638,7 +2638,7 @@ export class TransientsModal {
       },
     );
 
-    drawMathText(ctx, 'Z = 0.1 Z_sun (cyan) | 1.0 Z_sun (green) | 2.0 Z_sun (orange)', padL + 8, padT + plotH - 11, {
+    drawMathText(ctx, 'Z = 0.1 Z_sun (cyan)   1.0 Z_sun (green)   2.0 Z_sun (orange)', padL + 8, padT + plotH - 11, {
       size: 9.4,
       weight: 600,
       color: th.textSec,

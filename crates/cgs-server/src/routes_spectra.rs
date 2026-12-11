@@ -112,7 +112,7 @@ pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationMo
     }
 }
 
-/// Parse an optional `hi_model` string (`"snapshot"` default, or `"cloudy"`).
+/// Parse an optional `hi_model` string (`"snapshot"` default, `"cloudy"` or `"eeos"`).
 /// An unknown value is rejected with HTTP 400 rather than silently falling back.
 pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, Box<Response>> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -123,7 +123,7 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": format!(
-                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy"
+                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy, eeos"
                         ),
                     })),
                 )
@@ -155,9 +155,7 @@ pub(crate) fn apply_ionization_model_to_raycast(
             redshift,
             model,
         );
-        if hi_model == cgs_core::HiModel::Snapshot {
-            snapshot.apply_snapshot_hi(sample.cell_index, &mut sample.ion_densities);
-        }
+        snapshot.apply_hi_model(sample.cell_index, &mut sample.ion_densities, hi_model);
         snapshot.apply_tracked_abundances(sample.cell_index, &mut sample.ion_densities);
         let dl_cm = sample.dl_kpc * KPC_TO_CM;
         for (i, col) in column_densities_cm2.iter_mut().enumerate() {
@@ -1375,7 +1373,7 @@ pub struct RayCastApiRequest {
     /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
     #[serde(default)]
     pub model: Option<String>,
-    /// Optional H I neutral-fraction mode (`snapshot` default, or `cloudy`).
+    /// Optional H I neutral-fraction mode (`snapshot` default, `cloudy` or `eeos`).
     #[serde(default)]
     pub hi_model: Option<String>,
     /// Optional optical-depth attribution of one ion over a velocity window.
@@ -1488,7 +1486,7 @@ pub struct RayCastApiResponse {
     pub data_provenance: &'static str,
     pub model: &'static str,
     pub model_label: &'static str,
-    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,
@@ -1868,7 +1866,7 @@ pub struct CompoundRayCastApiResponse {
     pub synthetic: bool,
     pub model: &'static str,
     pub model_label: &'static str,
-    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,
@@ -2031,7 +2029,7 @@ pub(crate) async fn compound_ray_cast_handler(
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if model != IonizationModel::Cloudy17Fg11 || hi_model == cgs_core::HiModel::Cloudy {
+        if model != IonizationModel::Cloudy17Fg11 || hi_model != cgs_core::HiModel::Snapshot {
             // Re-evaluate per-sample ion densities at each sample's local z(s) under active model
             let mut cols = [0.0_f64; 16];
             for (sample, &z_cell) in compound
@@ -2050,9 +2048,7 @@ pub(crate) async fn compound_ray_cast_handler(
                     z_cell,
                     model,
                 );
-                if hi_model == cgs_core::HiModel::Snapshot {
-                    loaded.snapshot.apply_snapshot_hi(sample.cell_index, &mut dens);
-                }
+                loaded.snapshot.apply_hi_model(sample.cell_index, &mut dens, hi_model);
                 loaded.snapshot.apply_tracked_abundances(sample.cell_index, &mut dens);
                 sample.ion_densities = dens;
                 let dl_cm = sample.dl_kpc * 3.085_677_581_491_367e21;
@@ -2565,7 +2561,7 @@ pub struct SpectrumApiResponse {
     pub remote_hf_fallback: Option<bool>,
     pub model: &'static str,
     pub model_label: &'static str,
-    /// Where H I comes from (`snapshot_x_HI` or `cloudy_table`).
+    /// Where H I comes from (`snapshot_x_HI`, `cloudy_table` or `eeos_sh03_br06`).
     pub hi_source: &'static str,
     /// Where metal abundances come from (`tracked_element_fractions` or `solar_scaled_Z`).
     pub abundance_source: &'static str,

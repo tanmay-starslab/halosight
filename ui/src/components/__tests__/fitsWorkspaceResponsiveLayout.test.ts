@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 
 import {
   FitsWorkspace,
@@ -15,60 +16,71 @@ function readUi(relPath: string): string {
   return readFileSync(resolve(UI_ROOT, relPath), 'utf8');
 }
 
+type Rule = CSSRule & { selectorText?: string; conditionText?: string; media?: { mediaText: string }; cssRules?: CSSRule[]; style?: CSSStyleDeclaration };
+const mediaOf = (r: Rule) => r.conditionText ?? r.media?.mediaText ?? '';
+
+// The component injects its stylesheet once per process; keep the text so every test gets it.
+let workspaceCss = '';
+
+/** Mount FitsWorkspace in happy-dom plus the lazily loaded tactile stylesheet. */
+async function withFits<T>(fn: (ws: FitsWorkspace, sheet: Rule[]) => T | Promise<T>, width = 1440): Promise<T> {
+  return withDom(async () => {
+    const ws = new FitsWorkspace();
+    document.body.appendChild(ws.el);
+    const tactile = document.createElement('style');
+    tactile.id = 'fits-tactile-under-test';
+    tactile.textContent = readUi('src/styles/fits-workspace-tactile.css');
+    document.head.appendChild(tactile);
+    let own = document.getElementById('cgs-fits-workspace-styles') as HTMLStyleElement | null;
+    if (own) workspaceCss = own.textContent ?? '';
+    else {
+      own = document.createElement('style');
+      own.id = 'cgs-fits-workspace-styles';
+      own.textContent = workspaceCss;
+      document.head.appendChild(own);
+    }
+    const sheet = Array.from(own.sheet!.cssRules) as Rule[];
+    return fn(ws, sheet);
+  }, { width });
+}
+
 function rectsOverlap(a: FitsCanvasRect, b: FitsCanvasRect): boolean {
   return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 }
 
 describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill', () => {
-  const fitsSrc = readUi('src/components/FitsWorkspace.ts');
-  const fitsTactileCss = readUi('src/styles/fits-workspace-tactile.css');
+  it('mounted workspace: no horizontal max-width caps, desktop docked rail, rail collapse, 176px cards', async () => {
+    await withFits((ws, sheet) => {
+      for (const sel of ['.cgs-fits-workspace', '.cgs-fits-body', '.cgs-fits-canvas-stage']) {
+        const el = sel === '.cgs-fits-workspace' ? ws.el : ws.el.querySelector<HTMLElement>(sel)!;
+        const cs = getComputedStyle(el);
+        assert.equal(cs.width, '100%', `${sel} expands across 100% width`);
+        assert.equal(cs.maxWidth, 'none', `${sel} has no max-width cap`);
+      }
+      const body = ws.el.querySelector<HTMLElement>('.cgs-fits-body')!;
+      assert.equal(getComputedStyle(body).display, 'grid', 'desktop body is a grid (docked rail)');
 
-  it('removes horizontal max-width caps and defines full-width desktop docked rail in cascade order', () => {
-    assert.match(
-      fitsSrc,
-      /\.cgs-fits-workspace\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/,
-      '.cgs-fits-workspace must expand across 100% width with max-width: none',
-    );
-    assert.match(
-      fitsSrc,
-      /\.cgs-fits-body\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/,
-      '.cgs-fits-body must expand across 100% width with max-width: none',
-    );
-    assert.match(
-      fitsSrc,
-      /\.cgs-fits-canvas-stage\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/,
-      '.cgs-fits-canvas-stage must expand across 100% width with max-width: none',
-    );
-    assert.match(
-      fitsTactileCss,
-      /\.cgs-fits-workspace\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*none;/,
-      'fits-workspace-tactile.css must enforce width: 100% and max-width: none on .cgs-fits-workspace',
-    );
+      const idx = (q: string) => sheet.findIndex((r) => mediaOf(r) === q);
+      const max1320 = idx('(max-width: 1320px)');
+      const max960 = idx('(max-width: 960px)');
+      const min1024 = idx('(min-width: 1024px)');
+      assert.ok(max1320 >= 0 && max960 > max1320, 'Expected 1320px and 960px breakpoints in cascade order');
+      assert.ok(min1024 > max960, 'min-width 1024px docked-rail rules come after the max-width rules');
 
-    const max1320Idx = fitsSrc.indexOf('@media (max-width: 1320px)');
-    const max960Idx = fitsSrc.indexOf('@media (max-width: 960px)');
-    const min1024Idx = fitsSrc.indexOf('@media (min-width: 1024px)');
-    assert.ok(max1320Idx > 0 && max960Idx > max1320Idx, 'Expected 1320px and 960px breakpoints');
-    assert.ok(
-      min1024Idx > max960Idx,
-      '@media (min-width: 1024px) desktop docked rail rules must appear after max-width: 1320px/960px rules in cascade',
-    );
+      const desktop = sheet[min1024].cssRules as unknown as Rule[];
+      const bodyRule = Array.from(desktop).find((r) => r.selectorText === '.cgs-fits-body')!;
+      assert.equal(bodyRule.style!.display, 'grid');
+      assert.equal(bodyRule.style!.gridTemplateColumns, 'minmax(0, 1fr) clamp(280px, 24vw, 380px)', 'canvas 1fr beside compact right rail');
+      const collapsed = Array.from(desktop).find((r) => /\.cgs-fits-body\.is-rail-collapsed/.test(r.selectorText ?? ''))!;
+      assert.equal(collapsed.style!.gridTemplateColumns, 'minmax(0, 1fr)', 'collapsed rail gives the canvas full width');
 
-    assert.match(
-      fitsSrc,
-      /@media\s*\(min-width:\s*1024px\)\s*\{[\s\S]*?\.cgs-fits-body\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+clamp\(280px,\s*24vw,\s*380px\);/,
-      'Desktop >= 1024px must dock inspector in a compact right rail beside the 1fr canvas stage',
-    );
-    assert.match(
-      fitsSrc,
-      /\.cgs-fits-body\.is-rail-collapsed[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\);/,
-      'Collapsed inspector rail must expand canvas stage to full 1fr width',
-    );
-    assert.match(
-      fitsSrc,
-      /\.cgs-fits-body\s*>\s*\.obs2d-drawer\s*>\s*\.obs2d-card\s*\{[^}]*min-height:\s*176px;/,
-      'Docked inspector cards must reserve >= 176px min-height so stacked KPI + 76px histogram never clips',
-    );
+      const card = ws.el.querySelector<HTMLElement>('.cgs-fits-body > .obs2d-drawer > .obs2d-card')!;
+      assert.equal(getComputedStyle(card).minHeight, '176px', 'docked cards reserve 176px so KPI + histogram never clip');
+
+      // The tactile sheet also keeps the workspace uncapped.
+      const tactileRule = Array.from((document.getElementById('fits-tactile-under-test') as HTMLStyleElement).sheet!.cssRules as unknown as Rule[]).find((r) => r.selectorText === '.cgs-fits-workspace' && r.style?.maxWidth === 'none' && r.style?.width === '100%');
+      assert.ok(tactileRule, 'the tactile sheet itself keeps .cgs-fits-workspace at width 100% and max-width none');
+    });
   });
 
   it('preserves exact 1:1 physical aspect ratio, symmetric composite centering, and zero HUD overlap across all 4 viewports + FHD/ultrawide', () => {
@@ -151,68 +163,44 @@ describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill'
     );
   });
 
-  it('syncs .is-rail-collapsed state dynamically and observes both canvas stage and canvas in ResizeObserver', () => {
-    assert.match(
-      fitsSrc,
-      /this\.ro\.observe\(this\.canvasStageEl\);\s*this\.ro\.observe\(this\.canvasEl\);/,
-      'FitsWorkspace must observe both canvasStageEl and canvasEl via ResizeObserver for responsive HiDPI redraws',
-    );
-
-    const makeClassList = (initial: string[] = []) => {
-      const set = new Set(initial);
-      return {
-        contains: (cls: string) => set.has(cls),
-        toggle: (cls: string, force?: boolean) => {
-          const next = force === undefined ? !set.has(cls) : force;
-          if (next) set.add(cls);
-          else set.delete(cls);
-          return next;
-        },
+  it('syncs .is-rail-collapsed state dynamically and observes both canvas stage and canvas in ResizeObserver', async () => {
+    await withDom(() => {
+      const observed: Element[] = [];
+      (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
+        observe(el: Element) { observed.push(el); }
+        unobserve() {}
+        disconnect() {}
       };
-    };
+      const ws = new FitsWorkspace();
+      document.body.appendChild(ws.el);
+      assert.ok(observed.includes(ws.el.querySelector('.cgs-fits-canvas-stage')!), 'canvas stage observed');
+      assert.ok(observed.includes((ws as unknown as { canvasEl: Element }).canvasEl), 'canvas observed for HiDPI redraws');
 
-    const bodyClassList = makeClassList();
-    const drawerClassList = makeClassList();
-    const pvClassList = makeClassList();
-
-    const ws = Object.create(FitsWorkspace.prototype) as {
-      bodyEl: { classList: ReturnType<typeof makeClassList> };
-      inspector: {
-        drawerEl: { classList: ReturnType<typeof makeClassList> };
-        pvPanelEl: { classList: ReturnType<typeof makeClassList> };
-      };
-      syncBodyRailState: () => void;
-    };
-    ws.bodyEl = { classList: bodyClassList };
-    ws.inspector = {
-      drawerEl: { classList: drawerClassList },
-      pvPanelEl: { classList: pvClassList },
-    };
-
-    // Drawer open, PV hidden -> rail active
-    ws.syncBodyRailState();
-    assert.equal(bodyClassList.contains('is-rail-collapsed'), false);
-
-    // Drawer collapsed, PV hidden -> rail collapses so canvas fills 100% width
-    drawerClassList.toggle('collapsed', true);
-    ws.syncBodyRailState();
-    assert.equal(bodyClassList.contains('is-rail-collapsed'), true);
-
-    // Drawer collapsed, PV visible -> rail re-opens for PV diagram
-    pvClassList.toggle('visible', true);
-    ws.syncBodyRailState();
-    assert.equal(bodyClassList.contains('is-rail-collapsed'), false);
-
-    // PV hidden again -> rail collapses cleanly
-    pvClassList.toggle('visible', false);
-    ws.syncBodyRailState();
-    assert.equal(bodyClassList.contains('is-rail-collapsed'), true);
+      const body = ws.el.querySelector<HTMLElement>('.cgs-fits-body')!;
+      const insp = (ws as unknown as { inspector: { drawerEl: HTMLElement; pvPanelEl: HTMLElement } }).inspector;
+      const sync = () => (ws as unknown as { syncBodyRailState(): void }).syncBodyRailState();
+      insp.drawerEl.classList.remove('collapsed');
+      sync();
+      assert.equal(body.classList.contains('is-rail-collapsed'), false, 'drawer open, PV hidden: rail active');
+      insp.drawerEl.classList.add('collapsed');
+      sync();
+      assert.equal(body.classList.contains('is-rail-collapsed'), true, 'drawer collapsed: canvas fills width');
+      insp.pvPanelEl.classList.add('visible');
+      sync();
+      assert.equal(body.classList.contains('is-rail-collapsed'), false, 'PV visible re-opens the rail');
+      insp.pvPanelEl.classList.remove('visible');
+      sync();
+      assert.equal(body.classList.contains('is-rail-collapsed'), true, 'PV hidden again: rail collapses');
+    });
   });
 
-  it('maintains WCAG/tooltip invariants with zero raw title= attributes in FitsWorkspace', () => {
-    assert.equal(/\stitle\s*=/.test(fitsSrc), false, 'FitsWorkspace must not use raw title= attributes');
-    const opens = (fitsTactileCss.match(/\{/g) ?? []).length;
-    const closes = (fitsTactileCss.match(/\}/g) ?? []).length;
-    assert.equal(opens, closes, 'fits-workspace-tactile.css must have balanced braces');
+  it('maintains tooltip invariants: no native title= in the mounted workspace, controls use data-tip, stylesheets parse', async () => {
+    await withFits((ws, sheet) => {
+      assert.equal(ws.el.querySelectorAll('[title]').length, 0, 'FitsWorkspace must not render title= attributes');
+      assert.ok(ws.el.querySelectorAll('[data-tip]').length >= 10, 'controls carry data-tip hints');
+      assert.ok(sheet.length > 20, 'workspace stylesheet parsed into rules');
+    });
+    const css = readUi('src/styles/fits-workspace-tactile.css');
+    assert.equal((css.match(/\{/g) ?? []).length, (css.match(/\}/g) ?? []).length, 'fits-workspace-tactile.css has balanced braces');
   });
 });

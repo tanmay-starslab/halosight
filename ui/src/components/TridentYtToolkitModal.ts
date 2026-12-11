@@ -959,7 +959,7 @@ export class TridentYtToolkitModal {
     const extLabel = this.engineStatus.external_bridge_ready
       ? `yt ${this.engineStatus.yt_version ?? ''}, Trident ${this.engineStatus.trident_version ?? ''} detected`.replace(/\s+/g, ' ').replace(/ ,/g, ',')
       : 'Local yt/Trident: Script Export';
-    badge.textContent = `Analytical Preview | ${extLabel}`;
+    badge.textContent = `Analytical Preview, ${extLabel}`;
     badge.dataset.tooltip = this.engineStatus.external_bridge_ready
       ? `Detected at ${this.engineStatus.python_executable ?? 'python3'}; click Run Upstream for real yt/Trident execution`
       : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
@@ -1028,7 +1028,7 @@ export class TridentYtToolkitModal {
         <div class="tyt-header">
           <div class="tyt-title-group">
             <h2 class="tyt-title">yt / Trident / SALSA Multi-Code</h2>
-            <div class="tyt-subtitle">Turk+11 | Hummels+17 | Boyd+20</div>
+            <div class="tyt-subtitle">Turk+11, Hummels+17, Boyd+20</div>
           </div>
           <div class="tyt-header-actions">
             <span class="tyt-engine-badge" data-role="engine-badge">Analytical Preview</span>
@@ -1395,7 +1395,7 @@ export class TridentYtToolkitModal {
       : r.sim_meta.yt_frontend;
     const kpi2Label = upRes ? 'Upstream Ray / log N(H)' : 'Impact Parameter b / R<sub>200c</sub>';
     const kpi2Val = upRes
-      ? `${Number(upRes.ray_length_kpc ?? 0).toFixed(1)} kpc | log N = ${upRes.log10_h_col_dens_cm2 != null ? Number(upRes.log10_h_col_dens_cm2).toFixed(2) : 'n/a'}`
+      ? `${Number(upRes.ray_length_kpc ?? 0).toFixed(1)} kpc, log N = ${upRes.log10_h_col_dens_cm2 != null ? Number(upRes.log10_h_col_dens_cm2).toFixed(2) : 'n/a'}`
       : `${r.impact_param_kpc.toFixed(0)} kpc (${r.b_over_r200.toFixed(2)})`;
     const kpi3Label = upRes ? 'Mean T (Upstream)' : 'Instrument LSF';
     const kpi3Val = upRes
@@ -1440,7 +1440,7 @@ export class TridentYtToolkitModal {
       <div class="tyt-canvas-card">
         <div class="tyt-canvas-head">
           <span>${specSourceTag}: ${escapeHtml(specLineLabel)} (&#955;<sub>obs</sub> = ${specObsWave.toFixed(2)} &#8491;)</span>
-          <span>S/N = ${specSnr.toFixed(0)} | FWHM = ${specFwhm.toFixed(1)} km s<sup>&#8722;1</sup></span>
+          <span>S/N = ${specSnr.toFixed(0)}, FWHM = ${specFwhm.toFixed(1)} km s<sup>&#8722;1</sup></span>
         </div>
         <canvas role="img" class="tyt-canvas" data-canvas="spectrum" data-cursor="crosshair" width="880" height="195" aria-label="Trident Yt spectrum plot"></canvas>
       </div>

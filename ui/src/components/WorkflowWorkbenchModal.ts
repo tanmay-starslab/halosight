@@ -500,7 +500,7 @@ export class WorkflowWorkbenchModal {
       0,
     );
     const totalAllSteps = SCIENCE_WORKFLOWS.reduce((acc, w) => acc + w.steps.length, 0);
-    this.footerMetaEl.textContent = `Deep-linkable via ?workflow=<id>&step=<n> | ${totalCompletedSteps}/${totalAllSteps} total steps completed across ${SCIENCE_WORKFLOWS.length} pipelines`;
+    this.footerMetaEl.textContent = `Deep-linkable via ?workflow=<id>&step=<n>; ${totalCompletedSteps}/${totalAllSteps} total steps completed across ${SCIENCE_WORKFLOWS.length} pipelines`;
   }
 
   private renderDynamic(): void {

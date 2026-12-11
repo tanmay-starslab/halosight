@@ -2262,7 +2262,7 @@ export class VoigtfitToolkitModal {
     const lsfTag = line.used_cos_lsf ? 'COS LSF' : `R = ${Math.round(res.resolving_power)}`;
     drawMathText(
       ctx,
-      `${line.label}  |  W_{r} = ${fmtFinite(line.ew_rest_ma, 1)} m\u00c5  |  \u03c7^{2}_{\u03bd} = ${fmtFinite(line.reduced_chi2, 2)}  |  ${lsfTag}`,
+      `${line.label}   W_{r} = ${fmtFinite(line.ew_rest_ma, 1)} m\u00c5   \u03c7^{2}_{\u03bd} = ${fmtFinite(line.reduced_chi2, 2)}   ${lsfTag}`,
       padL,
       16,
     );

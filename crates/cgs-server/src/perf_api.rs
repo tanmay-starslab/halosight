@@ -135,8 +135,7 @@ fn sample_process_rss() -> (f64, Option<f64>, &'static str) {
     if let Some((rss_mb, hwm_mb)) = read_proc_self_status_rss() {
         return (round2(rss_mb), hwm_mb.map(round2), "/proc/self/status");
     }
-    let mut sys = sysinfo::System::new();
-    if let Ok(pid) = sysinfo::get_current_pid() {
+    if let (Ok(mut sys), Ok(pid)) = (sysinfo::System::new(), sysinfo::get_current_pid()) {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         if let Some(proc_info) = sys.process(pid) {
             let rss_mb = (proc_info.memory() as f64) / (1024.0 * 1024.0);

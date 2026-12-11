@@ -110,7 +110,9 @@ fn hangup_then_kill_group(pid: u32) {
     }
     // SAFETY: POSIX kill on the shell's own process group (SIGHUP, as a closing terminal sends).
     unsafe { kill(-sid, 1) };
-    let mut sys = sysinfo::System::new();
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return;
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     for (member, proc_) in sys.processes() {
         if proc_.session_id() == Some(sysinfo::Pid::from_u32(pid)) {

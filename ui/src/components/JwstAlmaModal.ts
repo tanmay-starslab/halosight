@@ -913,7 +913,7 @@ export class JwstAlmaModal {
       this.setColdLoadingSkeletons(false);
       this.cachedMapKey = '';
       this.linkedSpaxel = null;
-      this.statusEl.textContent = `${json.bpt.fractions.n_detected} spaxels | ${json.elapsed_ms.toFixed(0)} ms`;
+      this.statusEl.textContent = `${json.bpt.fractions.n_detected} spaxels, ${json.elapsed_ms.toFixed(0)} ms`;
       this.renderKpis();
       this.updateBptLegend();
       this.renderPhotometryTable();
@@ -989,11 +989,11 @@ export class JwstAlmaModal {
       },
       {
         label: formatMathHtml('$L_{\\mathrm{IR}}$ & IRX / $\\beta_{\\mathrm{UV}}$'),
-        val: `${formatMathHtml(`$10^{${Math.log10(Math.max(1, sed.l_ir_lsun)).toFixed(2)}}\\,L_\\odot$`)} | ${sed.irx_log10 >= 0 ? '+' : ''}${sed.irx_log10.toFixed(2)} / ${sed.uv_beta_slope.toFixed(2)}`,
+        val: `${formatMathHtml(`$10^{${Math.log10(Math.max(1, sed.l_ir_lsun)).toFixed(2)}}\\,L_\\odot$`)}, ${sed.irx_log10 >= 0 ? '+' : ''}${sed.irx_log10.toFixed(2)} / ${sed.uv_beta_slope.toFixed(2)}`,
       },
       {
         label: 'JWST F444W / ALMA B6',
-        val: `${jwstF444 ? `${jwstF444.ab_mag.toFixed(1)} AB` : '--'} | ${almaB6 ? formatFluxMjy(almaB6.flux_mjy) : '--'}`,
+        val: `${jwstF444 ? `${jwstF444.ab_mag.toFixed(1)} AB` : '--'}, ${almaB6 ? formatFluxMjy(almaB6.flux_mjy) : '--'}`,
       },
     ];
 
@@ -2070,8 +2070,8 @@ export class JwstAlmaModal {
       return;
     }
     const sp = this.linkedSpaxel;
-    this.bptReadoutEl.textContent = `${bptClassName(sp.bpt_class)} | N2=${sp.log_nii_ha.toFixed(2)} O3=${sp.log_oiii_hb.toFixed(2)}`;
-    this.mapReadoutEl.textContent = `R=${sp.r_kpc.toFixed(1)} kpc | E(B-V)=${sp.ebv.toFixed(2)} | O/H=${sp.oh_true.toFixed(2)}`;
+    this.bptReadoutEl.textContent = `${bptClassName(sp.bpt_class)}, N2=${sp.log_nii_ha.toFixed(2)} O3=${sp.log_oiii_hb.toFixed(2)}`;
+    this.mapReadoutEl.textContent = `R=${sp.r_kpc.toFixed(1)} kpc, E(B-V)=${sp.ebv.toFixed(2)}, O/H=${sp.oh_true.toFixed(2)}`;
   }
 
   private handleMetalHover(e: MouseEvent): void {
@@ -2103,7 +2103,7 @@ export class JwstAlmaModal {
       return;
     }
     const b = this.hoverRadBin;
-    this.metalReadoutEl.textContent = `R=${b.r_kpc.toFixed(1)} kpc | True ${b.oh_true.toFixed(2)} | O3N2 ${b.oh_o3n2.toFixed(2)} | N2 ${b.oh_n2.toFixed(2)}`;
+    this.metalReadoutEl.textContent = `R=${b.r_kpc.toFixed(1)} kpc, True ${b.oh_true.toFixed(2)}, O3N2 ${b.oh_o3n2.toFixed(2)}, N2 ${b.oh_n2.toFixed(2)}`;
   }
 
   private handleSedHover(e: MouseEvent): void {

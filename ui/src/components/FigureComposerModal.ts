@@ -577,7 +577,7 @@ export class FigureComposerModal {
         <div class="composer-header">
           <div>
             <div id="cgs-composer-title" class="composer-title">Publication Multi-Panel Figure Composer</div>
-            <div class="composer-subtitle mono" data-slot="composer-sub">ApJ / MNRAS Multi-Panel Builder (300 DPI PNG | Vector SVG | LaTeX)</div>
+            <div class="composer-subtitle mono" data-slot="composer-sub">ApJ / MNRAS Multi-Panel Builder (300 DPI PNG\u2003Vector SVG\u2003LaTeX)</div>
           </div>
           <button type="button" class="icon-btn" data-composer-close aria-label="Close Figure Composer" data-tooltip="Close (Esc)">
             ${iconSvg('close', 14)}
@@ -971,7 +971,7 @@ export class FigureComposerModal {
 
     g.fillStyle = muted;
     g.font = `500 ${Math.round(11 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
-    const subtitle = `${ctx.scale}  |  ${ctx.suite}  |  b = ${formatNum(ctx.bKpc, 1)} kpc  |  R200c = ${formatNum(ctx.rVirKpc, 0)} kpc  |  z = ${formatNum(ctx.redshift, 2)}`;
+    const subtitle = `${ctx.scale}\u2003${ctx.suite}\u2003b = ${formatNum(ctx.bKpc, 1)} kpc\u2003R200c = ${formatNum(ctx.rVirKpc, 0)} kpc\u2003z = ${formatNum(ctx.redshift, 2)}`;
     g.fillText(subtitle, pad, pad + Math.round(21 * scale));
 
     const rects = this.computePanelRects(w, h);
@@ -1015,7 +1015,7 @@ export class FigureComposerModal {
     g.textBaseline = 'bottom';
     const journalSpec = JOURNAL_SPECS[this.journal];
     g.fillText(
-      `HaloSight  |  ${journalSpec.label}  |  300 DPI Publication Composite`,
+      `HaloSight\u2003${journalSpec.label}\u2003300 DPI Publication Composite`,
       pad,
       h - Math.round(pad * 0.5),
     );
@@ -1146,10 +1146,10 @@ export class FigureComposerModal {
     const lineH = Math.round(18 * scale);
     const rows: Array<[string, string]> = [
       ['Target Halo', `${ctx.galaxyLabel} (${ctx.suite})`],
-      ['Cosmic Scale', `${ctx.scale}  |  z = ${formatNum(ctx.redshift, 2)}`],
+      ['Cosmic Scale', `${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`],
       ['Impact Param', `b = ${formatNum(ctx.bKpc, 1)} kpc (${formatNum(ctx.bKpc / Math.max(1, ctx.rVirKpc), 2)} R200c)`],
       ['Virial Radius', `R200c = ${formatNum(ctx.rVirKpc, 1)} kpc`],
-      ['Spectrograph', `R = ${Math.round(ctx.resolvingPower)}  |  S/N = ${Math.round(ctx.snr)}`],
+      ['Spectrograph', `R = ${Math.round(ctx.resolvingPower)}\u2003S/N = ${Math.round(ctx.snr)}`],
       ['Active Field', ctx.fieldLabel],
     ];
     for (const [k, v] of rows) {
@@ -1350,9 +1350,9 @@ export class FigureComposerModal {
       } else if (slot.kind === 'metadata-summary') {
         const metaLines = [
           `Target: ${ctx.galaxyLabel} (${ctx.suite})`,
-          `Scale: ${ctx.scale} | z = ${formatNum(ctx.redshift, 2)}`,
+          `Scale: ${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`,
           `Impact: b = ${formatNum(ctx.bKpc, 1)} kpc (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`,
-          `Instrument: R = ${Math.round(ctx.resolvingPower)} | S/N = ${Math.round(ctx.snr)}`,
+          `Instrument: R = ${Math.round(ctx.resolvingPower)}\u2003S/N = ${Math.round(ctx.snr)}`,
           `Field: ${ctx.fieldLabel}`,
         ];
         metaLines.forEach((line, idx) => {
@@ -1400,7 +1400,7 @@ export class FigureComposerModal {
       panelSvgChunks.push(`<g data-panel="${escapeXml(slot.kind)}">${parts.join('')}</g>`);
     }
 
-    const subtitle = `${ctx.scale} | ${ctx.suite} | b = ${formatNum(ctx.bKpc, 1)} kpc | R200c = ${formatNum(ctx.rVirKpc, 0)} kpc | z = ${formatNum(ctx.redshift, 2)}`;
+    const subtitle = `${ctx.scale}\u2003${ctx.suite}\u2003b = ${formatNum(ctx.bKpc, 1)} kpc\u2003R200c = ${formatNum(ctx.rVirKpc, 0)} kpc\u2003z = ${formatNum(ctx.redshift, 2)}`;
     const svgCmapStops = getColormapGradientStops(ctx.colormap || 'inferno', 7)
       .map((s) => `<stop offset="${Math.round(s.offset * 100)}%" stop-color="${s.color}"/>`)
       .join('');
@@ -1413,7 +1413,7 @@ export class FigureComposerModal {
       `<text x="${pad}" y="${pad + 16}" fill="${ink}" font-size="16" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.figureTitle || ctx.galaxyLabel)}</text>`,
       `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(subtitle)}</text>`,
       ...panelSvgChunks,
-      `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`HaloSight | ${JOURNAL_SPECS[this.journal].label} | Vector SVG`)}</text>`,
+      `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`HaloSight\u2003${JOURNAL_SPECS[this.journal].label}\u2003Vector SVG`)}</text>`,
       `</svg>`,
     ].join('\n');
   }
@@ -1428,7 +1428,7 @@ export class FigureComposerModal {
     this.renderFigureToCanvas(this.previewCanvas, previewDims.width, previewDims.height);
     this.updateLatexPreview();
     const spec = JOURNAL_SPECS[this.journal];
-    this.footerMetaEl.textContent = `${fullDims.width} × ${fullDims.height} px @ 300 DPI  |  ${spec.shortLabel}  |  ${LAYOUT_SPECS[this.layout].label}`;
+    this.footerMetaEl.textContent = `${fullDims.width} × ${fullDims.height} px @ 300 DPI\u2003${spec.shortLabel}\u2003${LAYOUT_SPECS[this.layout].label}`;
   }
 
   private async copyLatexSnippet(): Promise<void> {

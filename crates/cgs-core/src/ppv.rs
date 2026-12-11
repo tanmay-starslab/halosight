@@ -535,6 +535,7 @@ mod tests {
             ne_cm3: vec![1.16e-2; n],
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            eeos_hi: None,
             stars: None,
             black_holes: None,
             element_abundances: None,

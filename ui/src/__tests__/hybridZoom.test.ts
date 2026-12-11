@@ -1,3 +1,4 @@
+// Source-level on purpose: the shader grep checks GLSL text, and the planner tests above it are already pure-function tests; real behaviour covered by the e2e_smoke_qa.py Playwright job (loads the portal in a real WebGL browser).
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

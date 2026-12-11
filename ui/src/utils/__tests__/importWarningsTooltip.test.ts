@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { Hdf5Modal } from '../../components/Hdf5Modal';
+import { withDom } from '../../test/domHarness';
 import { formatMathHtml } from '../mathFormat';
 
 // Bridge unit_warnings come from untrusted snapshot files and reach the tooltip body through
@@ -26,10 +26,29 @@ describe('import warnings in the load-status tooltip', () => {
     }
   });
 
-  it('Hdf5Modal renders the list through the unified tooltip, not a title attribute', () => {
-    const src = readFileSync(resolve(process.cwd(), 'src/components/Hdf5Modal.ts'), 'utf8');
-    const body = src.slice(src.indexOf('private renderLoadFeedback'), src.indexOf('private formatStreamingTelemetry'));
-    assert.match(body, /setAttribute\('data-tip', this\.lastLoadWarnings\.join\('\\n'\)\)/);
-    assert.ok(!/\.title\s*=|'title'/.test(body));
+  it('Hdf5Modal renders the list through the unified tooltip, not a title attribute', async () => {
+    await withDom(async ({ document }) => {
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+      try {
+        const m = modal as unknown as { lastLoadWarnings: string[]; renderLoadFeedback: () => void; feedbackEl: HTMLElement };
+        m.lastLoadWarnings = ['Gas Density not found; placeholder', 'UnitLength_in_cm not found, assuming kpc/h'];
+        m.renderLoadFeedback();
+        const warn = m.feedbackEl.querySelector<HTMLElement>('.hdf5-load-warn');
+        assert.ok(warn, 'warning chip rendered');
+        assert.equal(warn.textContent, '2 import warnings');
+        assert.equal(warn.getAttribute('data-tip'), m.lastLoadWarnings.join('\n'));
+        assert.equal(warn.hasAttribute('title'), false);
+        assert.equal(m.feedbackEl.querySelectorAll('[title]').length, 0);
+        m.lastLoadWarnings = ['one'];
+        m.renderLoadFeedback();
+        assert.equal(m.feedbackEl.querySelector('.hdf5-load-warn')?.textContent, '1 import warning');
+        m.lastLoadWarnings = [];
+        m.renderLoadFeedback();
+        assert.equal(m.feedbackEl.querySelector('.hdf5-load-warn'), null, 'no chip without warnings');
+      } finally {
+        modal.el.remove();
+      }
+    });
   });
 });

@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts @media rules and button width boxes, which need real layout; real behaviour covered by the e2e_hud_layout.py Playwright job (390px phone viewport).
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

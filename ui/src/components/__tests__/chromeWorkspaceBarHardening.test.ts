@@ -6,7 +6,10 @@ import { FitsWorkspace } from '../FitsWorkspace';
 import { Observatory2DInspector, type Map2DDescriptor } from '../Observatory2DInspector';
 import { SplitPane } from '../SplitPane';
 import { TngApiTab } from '../TngApiTab';
-import { resolveEffectiveWorkspaceTab } from '../WorkspaceBar';
+import { resolveEffectiveWorkspaceTab, WorkspaceBar } from '../WorkspaceBar';
+import { Hdf5Modal } from '../Hdf5Modal';
+import { StudioWorkspace } from '../StudioWorkspace';
+import { withDom } from '../../test/domHarness';
 import { WORKSPACES } from '../../state/workspaceRouter';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -125,15 +128,30 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
   });
 
   it('Finding 2: DS9 dialog has aria-modal="true", handles Escape from textarea/select, and manages focus', async () => {
-    const src = uiSrc('components/Observatory2DInspector.ts');
-    assert.match(src, /class="obs2d-ds9-dialog"\s+role="dialog"\s+aria-modal="true"/);
-
-    // Verify Escape check precedes the INPUT/TEXTAREA/SELECT early return in keydownHandler
-    const handlerStart = src.indexOf('this.keydownHandler = (e: KeyboardEvent) => {');
-    const escIdx = src.indexOf("e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')", handlerStart);
-    const guardIdx = src.indexOf("target.tagName === 'TEXTAREA'", handlerStart);
-    assert.ok(handlerStart > 0 && escIdx > handlerStart, 'keydownHandler should check Escape for DS9 overlay');
-    assert.ok(escIdx < guardIdx, 'Escape check must run before TEXTAREA/SELECT early return');
+    await withDom(async ({ document, window }) => {
+      const insp = new Observatory2DInspector({
+        scopeId: 'ds9a11y',
+        isHostOpen: () => true,
+        getActiveMap: () => makeTestMap(),
+        onRedraw: () => {},
+      });
+      document.body.append(insp.toolbarEl, insp.ds9OverlayEl);
+      try {
+        const dialog = document.querySelector('.obs2d-ds9-dialog');
+        assert.ok(dialog, 'DS9 dialog is in the DOM');
+        assert.equal(dialog!.getAttribute('role'), 'dialog');
+        assert.equal(dialog!.getAttribute('aria-modal'), 'true');
+        const overlay = insp.ds9OverlayEl;
+        // Escape typed inside the textarea still closes the open dialog (before the INPUT/TEXTAREA early return).
+        await (insp as unknown as { openDs9Dialog: () => Promise<void> }).openDs9Dialog();
+        assert.equal(overlay.classList.contains('open'), true);
+        const ta = dialog!.querySelector('textarea')!;
+        ta.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event);
+        assert.equal(overlay.classList.contains('open'), false, 'Escape from the textarea closes the dialog');
+      } finally {
+        insp.destroy();
+      }
+    });
 
     // Behavioral focus move on openDs9Dialog and focus restore on closeDs9Dialog
     let textareaFocused = 0;
@@ -229,17 +247,47 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
       globalThis.document = origDoc;
     }
 
-    const hdf5Src = uiSrc('components/Hdf5Modal.ts');
-    assert.match(hdf5Src, /this\.tngTab\?\.destroy\(\)/);
   });
 
-  it('Finding 4: TngApiTab active filter chips use keyboard-accessible <button> with aria-label and focus-visible CSS', () => {
-    const tngSrc = uiSrc('components/TngApiTab.ts');
-    assert.match(tngSrc, /const editBtn = document\.createElement\('button'\)/);
-    assert.match(tngSrc, /editBtn\.type = 'button'/);
-    assert.match(tngSrc, /editBtn\.className = 'tng-filter-chip-text'/);
-    assert.match(tngSrc, /editBtn\.setAttribute\('aria-label', `Edit \$\{spec\?\.label \?\? filter\.field\} filter`\)/);
+  it('Finding 3b: Hdf5Modal.destroy() destroys its TngApiTab', async () => {
+    await withDom(() => {
+      const modal = new Hdf5Modal();
+      const tab = (modal as unknown as { tngTab: { destroy: () => void } }).tngTab;
+      let destroyed = 0;
+      const orig = tab.destroy.bind(tab);
+      tab.destroy = () => {
+        destroyed += 1;
+        orig();
+      };
+      modal.destroy();
+      assert.equal(destroyed, 1);
+    });
+  });
 
+  it('Finding 4: TngApiTab active filter chips use keyboard-accessible <button> with aria-label', async () => {
+    await withDom(({ document }) => {
+      const tab = new TngApiTab({ onOpenCutout: async () => {} });
+      document.body.appendChild(tab.el);
+      try {
+        const t = tab as unknown as { activeFilters: Array<{ field: string; min?: number }>; renderActiveFilterChips: () => void };
+        t.activeFilters = [{ field: 'mass_stars', min: 9 }];
+        t.renderActiveFilterChips();
+        const edit = tab.el.querySelector<HTMLButtonElement>('.tng-filter-chip-text');
+        assert.ok(edit, 'chip text is rendered');
+        assert.equal(edit!.tagName, 'BUTTON');
+        assert.equal(edit!.type, 'button');
+        assert.match(edit!.getAttribute('aria-label') ?? '', /^Edit .+ filter$/);
+        const rm = tab.el.querySelector<HTMLButtonElement>('.tng-filter-chip-rm');
+        assert.equal(rm?.tagName, 'BUTTON');
+        assert.equal(rm?.getAttribute('aria-label'), 'Remove mass_stars filter');
+      } finally {
+        tab.destroy();
+      }
+    });
+  });
+
+  // Source-level on purpose: happy-dom does not resolve the cascade for pseudo-classes or appearance; real behaviour covered by the Playwright smoke and sweep jobs.
+  it('Finding 4b: filter chip text button keeps its reset and focus-visible styles', () => {
     const css = uiSrc('styles/hdf5-modal.css');
     assert.match(css, /\.tng-filter-chip-text\s*\{[^}]*appearance:\s*none;/s);
     assert.match(css, /\.tng-filter-chip-text:focus-visible\s*\{/);
@@ -384,30 +432,33 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
     assert.equal(overlayDrawCalls, 2);
   });
 
-  it('Finding 7: WorkspaceBar tabs link via id/aria-controls to role="tabpanel" panels across all workspaces', () => {
-    const barSrc = uiSrc('components/WorkspaceBar.ts');
-    assert.match(barSrc, /id="cgs-ws-tab-\$\{ws\.id\}"/);
-    assert.match(barSrc, /aria-controls="cgs-ws-panel-\$\{ws\.id\}"/);
-
-    const panelSources = [
-      uiSrc('components/SplitPane.ts'),
-      uiSrc('components/FitsWorkspace.ts'),
-      uiSrc('components/StudioWorkspace.ts'),
-    ].join('\n');
-
-    for (const ws of WORKSPACES) {
-      assert.ok(
-        panelSources.includes(`cgs-ws-panel-${ws.id}`),
-        `Missing tabpanel id cgs-ws-panel-${ws.id} for workspace ${ws.id}`,
-      );
-      assert.ok(
-        panelSources.includes(`cgs-ws-tab-${ws.id}`),
-        `Missing aria-labelledby cgs-ws-tab-${ws.id} for workspace ${ws.id}`,
-      );
-    }
-    assert.match(uiSrc('components/FitsWorkspace.ts'), /setAttribute\('role', 'tabpanel'\)/);
-    assert.match(uiSrc('components/StudioWorkspace.ts'), /setAttribute\('role', 'tabpanel'\)/);
-    assert.match(uiSrc('components/SplitPane.ts'), /setAttribute\('role', 'tabpanel'\)/);
+  it('Finding 7: WorkspaceBar tabs link via id/aria-controls to role="tabpanel" panels across all workspaces', async () => {
+    await withDom(({ document }) => {
+      const bar = new WorkspaceBar({ onSelectWorkspace() {}, onPopOutWorkspace() {} });
+      const left = document.createElement('div');
+      const right = document.createElement('div');
+      const split = new SplitPane(left, right);
+      const fits = new FitsWorkspace();
+      const studio = new StudioWorkspace({ actions: {} as never });
+      document.body.append(bar.el, split.el, fits.el, studio.el);
+      try {
+        for (const ws of WORKSPACES) {
+          const tab = bar.el.querySelector<HTMLElement>(`#cgs-ws-tab-${ws.id}`);
+          assert.ok(tab, `tab for ${ws.id}`);
+          assert.equal(tab!.getAttribute('role'), 'tab');
+          assert.equal(tab!.getAttribute('aria-controls'), `cgs-ws-panel-${ws.id}`);
+          const panel = document.getElementById(`cgs-ws-panel-${ws.id}`);
+          assert.ok(panel, `Missing tabpanel id cgs-ws-panel-${ws.id}`);
+          assert.equal(panel!.getAttribute('role'), 'tabpanel', ws.id);
+          assert.equal(panel!.getAttribute('aria-labelledby'), `cgs-ws-tab-${ws.id}`, ws.id);
+        }
+      } finally {
+        split.destroy();
+        fits.destroy();
+        studio.destroy();
+        bar.destroy();
+      }
+    });
   });
 
   it('Codex P2: workspace tab selection stays predictable and SplitPane tabpanel semantics stay synchronized across layout transitions', () => {

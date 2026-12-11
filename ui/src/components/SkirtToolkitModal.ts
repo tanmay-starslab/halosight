@@ -711,7 +711,7 @@ export class SkirtToolkitModal {
               </div>
             </div>
             <div id="skirt-panel-export" class="skirt-pane" data-pane="export" role="tabpanel" aria-labelledby="skirt-tab-export">
-              <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active | Checking local SKIRT 9 / RADMC-3D binaries...</div>
+              <div class="skirt-hover-bar" data-role="engine-status">Analytical Preview active, Checking local SKIRT 9 / RADMC-3D binaries...</div>
               <div class="skirt-code-bar">
                 <div style="display:flex;gap:6px;flex-wrap:wrap;">
                   <button type="button" class="skirt-btn" data-cursor="pointer" data-export-tab="ski" aria-pressed="true">halosight.ski (XML)</button>
@@ -1253,9 +1253,9 @@ export class SkirtToolkitModal {
       const radmcTag = eng.radmc3d_cli_detected
         ? 'RADMC-3D CLI detected (upstream executable)'
         : 'RADMC-3D export ready (python3 run_radmc3d.py)';
-      const noteSuffix = this.upstreamRunNote ? ` | ${this.upstreamRunNote}` : '';
+      const noteSuffix = this.upstreamRunNote ? `, ${this.upstreamRunNote}` : '';
       this.engineStatusEl.textContent =
-        `${prov.modeLabel} | ${skirtTag} | ${radmcTag}${noteSuffix}`;
+        `${prov.modeLabel}, ${skirtTag}, ${radmcTag}${noteSuffix}`;
       if (this.provenancePillEl) {
         this.provenancePillEl.textContent = this.upstreamExecuted
           ? `Real Upstream (${this.upstreamVersion ?? 'RADMC-3D'})`
@@ -1372,7 +1372,7 @@ export class SkirtToolkitModal {
     const almaVal = this.data.alma_map[idx] ?? 0;
     const tauVal = this.data.tau_v_map[idx] ?? 0;
     this.hoverReadoutEl.textContent =
-      `x = ${xKpc.toFixed(2)} kpc, y = ${yKpc.toFixed(2)} kpc | Optical: ${fmtNum(optVal, 2)} MJy/sr | ALMA: ${fmtNum(almaVal, 2)} MJy/sr | τ(V): ${fmtNum(tauVal, 2)}`;
+      `x = ${xKpc.toFixed(2)} kpc, y = ${yKpc.toFixed(2)} kpc, Optical: ${fmtNum(optVal, 2)} MJy/sr, ALMA: ${fmtNum(almaVal, 2)} MJy/sr, τ(V): ${fmtNum(tauVal, 2)}`;
   }
 
   private drawSedPlot(): void {

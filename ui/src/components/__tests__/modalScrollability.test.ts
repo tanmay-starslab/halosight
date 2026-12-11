@@ -2,45 +2,65 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { Hdf5Modal } from '../Hdf5Modal';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
-describe('Global modal scrollability rules', () => {
-  it('excludes .sim-modal-card from the global overflow: hidden modal card rule', () => {
-    const css = uiSrc('styles/lab-modal-scrollability.css');
-    const hdf5 = uiSrc('components/Hdf5Modal.ts');
+/** Mount a real Hdf5Modal plus a stand-in generic lab modal, with the global scrollability sheet applied. */
+async function withModals<T>(fn: (sim: HTMLElement, generic: HTMLElement, plain: HTMLElement) => T): Promise<T> {
+  const prev = globalThis.fetch;
+  globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+  try {
+    return await withDom(async () => {
+      const style = document.createElement('style');
+      style.textContent = uiSrc('styles/lab-modal-scrollability.css');
+      document.head.appendChild(style);
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      await new Promise((r) => setTimeout(r, 20));
+      const sim = modal.el.querySelector<HTMLElement>('.sim-modal-card')!;
+      const mk = (html: string) => {
+        const bd = document.createElement('div');
+        bd.className = 'modal-backdrop';
+        bd.innerHTML = html;
+        document.body.appendChild(bd);
+        return bd.firstElementChild as HTMLElement;
+      };
+      const generic = mk('<div role="dialog" class="x-modal"></div>');
+      const plain = mk('<div class="demo-card"></div>');
+      try {
+        return fn(sim, generic, plain);
+      } finally {
+        modal.close({ silent: true });
+      }
+    });
+  } finally {
+    globalThis.fetch = prev;
+  }
+}
 
-    // Hdf5Modal renders .sim-modal-card with both class="... -card" and role="dialog"
-    assert.match(hdf5, /class="[^"]*\bsim-modal-card\b[^"]*"[^>]*role="dialog"/);
-
-    // Both matching selectors in the global overflow: hidden block must exclude .sim-modal-card
-    const globalSectionIdx = css.indexOf('/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */');
-    assert.ok(globalSectionIdx !== -1, 'Global modal scrollability CSS section missing');
-    const globalSection = css.slice(globalSectionIdx);
-
-    assert.match(
-      globalSection,
-      /\.modal-backdrop\s*>\s*\[role='dialog'\][^{]*:not\(\.sim-modal-card\)[^{]*\{[^}]*overflow:\s*hidden;/,
-      '[role="dialog"] global overflow: hidden rule must exclude .sim-modal-card',
-    );
-    assert.match(
-      globalSection,
-      /\.modal-backdrop\s*>\s*\[class\$='-card'\][^{]*:not\(\.sim-modal-card\)[^{]*\{[^}]*overflow:\s*hidden;/,
-      '[class$="-card"] global overflow: hidden rule must exclude .sim-modal-card',
-    );
+describe('Global modal scrollability rules (mounted Hdf5Modal)', () => {
+  it('Hdf5Modal renders .sim-modal-card as the dialog and the global overflow: hidden rule leaves it alone', async () => {
+    await withModals((sim, generic, plain) => {
+      assert.equal(sim.getAttribute('role'), 'dialog', 'Hdf5Modal renders .sim-modal-card with role="dialog"');
+      assert.ok(sim.parentElement?.classList.contains('modal-backdrop'), '.sim-modal-card sits directly in .modal-backdrop');
+      assert.notEqual(getComputedStyle(sim).overflow, 'hidden', '.sim-modal-card must be excluded from global overflow: hidden');
+      // The exclusion is narrow: other dialogs and -card surfaces keep the clipped shell.
+      assert.equal(getComputedStyle(generic).overflow, 'hidden', '[role="dialog"] still clipped');
+      assert.equal(getComputedStyle(plain).overflow, 'hidden', '[class$="-card"] still clipped');
+    });
   });
 
-  it('preserves vertical scrolling and viewport max-height on .sim-modal-card', () => {
-    const css = uiSrc('styles/lab-modal-scrollability.css');
-    const globalSectionIdx = css.indexOf('/* ===== Global Lab Modal Scrollability & Zero Bottom Clipping ===== */');
-    assert.ok(globalSectionIdx !== -1, 'Global modal scrollability CSS section missing');
-    const globalSection = css.slice(globalSectionIdx);
-
-    const simRuleMatch = globalSection.match(/\.modal-backdrop\s*>\s*\.sim-modal-card\s*\{([^}]*)\}/);
-    assert.ok(simRuleMatch, 'Expected explicit .modal-backdrop > .sim-modal-card scroll rule');
-    const body = simRuleMatch[1];
-    assert.match(body, /max-height:\s*calc\(var\(--vh, 100vh\) - 32px\)\s*!important;/);
-    assert.match(body, /overflow-y:\s*auto;/);
-    assert.doesNotMatch(body, /(^|[;\s])overflow:\s*hidden\b/);
+  it('preserves vertical scrolling and viewport max-height on .sim-modal-card', async () => {
+    await withModals((sim) => {
+      const cs = getComputedStyle(sim);
+      assert.match(cs.maxHeight, /^calc\(.+ - 32px\)$/, 'viewport max-height minus 32px');
+      assert.equal(cs.overflowY, 'auto');
+      assert.notEqual(cs.overflow, 'hidden');
+      // !important is not observable through computed style.
+      assert.match(uiSrc('styles/lab-modal-scrollability.css'), /\.sim-modal-card\s*\{\s*max-height:[^;]*!important;/);
+    });
   });
 });

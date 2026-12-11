@@ -966,15 +966,15 @@ export class RadialProfilesPanel {
       code === 'SCC' ? 'is-scc' : code === 'NCC' ? 'is-ncc' : 'is-wcc',
     );
     this.ccPillEl.innerHTML = formatMathHtml(
-      `${code} | t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)} | K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
+      `${code}, t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)}, K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
     );
-    this.ccPillEl.dataset.tooltip = `${sc.classification} | min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)} | t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
+    this.ccPillEl.dataset.tooltip = `${sc.classification}, min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)}, t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
 
     const isLocal = res.source_kind.toLowerCase().includes('voronoi');
     const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
     const msStr = res.elapsed_ms < 10 ? res.elapsed_ms.toFixed(1) : Math.round(res.elapsed_ms).toString();
-    this.sourceTagEl.textContent = `${shortSrc} | ${msStr} ms`;
-    this.sourceTagEl.dataset.tooltip = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
+    this.sourceTagEl.textContent = `${shortSrc}, ${msStr} ms`;
+    this.sourceTagEl.dataset.tooltip = `${res.source_kind}, ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''}, Computed in ${res.elapsed_ms.toFixed(1)} ms`;
 
     const relaxCls = sc.relaxedness_label === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
     const bhseStr = sc.b_hse_median != null && Number.isFinite(sc.b_hse_median)
@@ -1075,7 +1075,7 @@ export class RadialProfilesPanel {
     ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 13px ${UI_SANS}`;
     const title = this.data
-      ? `${this.data.snapshot_name} | ${this.data.source_kind} | ${this.data.scorecard.classification}`
+      ? `${this.data.snapshot_name}, ${this.data.source_kind}, ${this.data.scorecard.classification}`
       : 'Radial Thermodynamic Profiles';
     ctx.fillText(title, pad + 2, 22);
 
@@ -1108,7 +1108,7 @@ export class RadialProfilesPanel {
       const sc = this.data.scorecard;
       ctx.fillStyle = pal.textSecondary;
       ctx.font = `500 11px ${UI_SANS}`;
-      const foot = `K_0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2 | t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | c_SB = ${sc.c_sb.toFixed(3)} | alpha_SB = ${sc.alpha_sb.toFixed(2)} | min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 1)} | Δr/R_200c = ${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
+      const foot = `K_0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2, t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, c_SB = ${sc.c_sb.toFixed(3)}, alpha_SB = ${sc.alpha_sb.toFixed(2)}, min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 1)}, Δr/R_200c = ${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
       drawMathText(ctx, foot, pad + 2, height - 9, { maxWidth: width - pad * 2 - 4 });
     }
     ctx.restore();
@@ -2009,13 +2009,13 @@ export class RadialProfilesPanel {
 
     const b = this.data.bins[bestIdx];
     const lines = [
-      `r = ${fmtCompact(b.r_mid_kpc, 1)} kpc (${b.r_over_r200.toFixed(3)} R200c) | N=${b.cell_count.toLocaleString()}`,
-      `nₑ = ${fmtSci(b.ne_cm3, 2)} cm⁻³ | T(mw) = ${fmtSci(b.t_mw_k, 2)} K${b.t_sl_kev != null ? ` | T(sl) = ${b.t_sl_kev.toFixed(2)} keV` : ''}`,
-      `K = ${fmtCompact(b.entropy_kev_cm2, 1)} keV cm² | t(cool)/t(ff) = ${fmtCompact(b.tcool_over_tff, 2)} (${fmtCompact(b.tcool_gyr, 2)}/${fmtCompact(b.tff_gyr, 2)} Gyr)`,
-      `Ṁ [M☉ yr⁻¹] Cold ${b.mdot_in_cold.toFixed(1)}/+${b.mdot_out_cold.toFixed(1)} | Hot ${b.mdot_in_hot.toFixed(1)}/+${b.mdot_out_hot.toFixed(1)} | Net ${b.mdot_net_msun_yr >= 0 ? '+' : ''}${b.mdot_net_msun_yr.toFixed(1)}`,
+      `r = ${fmtCompact(b.r_mid_kpc, 1)} kpc (${b.r_over_r200.toFixed(3)} R200c), N=${b.cell_count.toLocaleString()}`,
+      `nₑ = ${fmtSci(b.ne_cm3, 2)} cm⁻³, T(mw) = ${fmtSci(b.t_mw_k, 2)} K${b.t_sl_kev != null ? `, T(sl) = ${b.t_sl_kev.toFixed(2)} keV` : ''}`,
+      `K = ${fmtCompact(b.entropy_kev_cm2, 1)} keV cm², t(cool)/t(ff) = ${fmtCompact(b.tcool_over_tff, 2)} (${fmtCompact(b.tcool_gyr, 2)}/${fmtCompact(b.tff_gyr, 2)} Gyr)`,
+      `Ṁ [M☉ yr⁻¹] Cold ${b.mdot_in_cold.toFixed(1)}/+${b.mdot_out_cold.toFixed(1)}, Hot ${b.mdot_in_hot.toFixed(1)}/+${b.mdot_out_hot.toFixed(1)}, Net ${b.mdot_net_msun_yr >= 0 ? '+' : ''}${b.mdot_net_msun_yr.toFixed(1)}`,
     ];
     if (b.b_hse != null && Number.isFinite(b.b_hse)) {
-      lines.push(`b(HSE) = ${b.b_hse >= 0 ? '+' : ''}${b.b_hse.toFixed(2)} | M(enc) = ${fmtSci(b.m_enc_total_msun, 2)} M☉`);
+      lines.push(`b(HSE) = ${b.b_hse >= 0 ? '+' : ''}${b.b_hse.toFixed(2)}, M(enc) = ${fmtSci(b.m_enc_total_msun, 2)} M☉`);
     }
 
     this.showTooltip(canvas, px, py, lines.join('\n'));

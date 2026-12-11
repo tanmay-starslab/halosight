@@ -83,7 +83,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 1,
     shortLabel: 'Exoplanets',
     title: 'Exoplanet Atmospheres',
-    scaleRangeLabel: '10⁴ km  |  10⁻⁹ pc',
+    scaleRangeLabel: '10⁴ km ,  10⁻⁹ pc',
     parsecTag: '10⁻⁹ pc',
     log10Pc: -9.0,
     log10PcMin: -9.5,
@@ -126,7 +126,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 2,
     shortLabel: 'Proto-Disks',
     title: 'Protoplanetary Disks',
-    scaleRangeLabel: '10–300 AU  |  10⁻⁴ pc',
+    scaleRangeLabel: '10–300 AU ,  10⁻⁴ pc',
     parsecTag: '10⁻⁴ pc',
     log10Pc: -3.5,
     log10PcMin: -4.4,
@@ -169,7 +169,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 3,
     shortLabel: 'GMCs',
     title: 'Giant Molecular Clouds & Protostars',
-    scaleRangeLabel: '0.01–20 pc  |  10⁰ pc',
+    scaleRangeLabel: '0.01–20 pc ,  10⁰ pc',
     parsecTag: '10⁰ pc',
     log10Pc: 0.0,
     log10PcMin: -2.0,
@@ -216,7 +216,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 4,
     shortLabel: 'ISM & Transients',
     title: 'Stellar Remnants, Transients & Galactic ISM',
-    scaleRangeLabel: '0.1–10 kpc  |  10³ pc',
+    scaleRangeLabel: '0.1–10 kpc ,  10³ pc',
     parsecTag: '10³ pc',
     log10Pc: 2.7,
     log10PcMin: 1.8,
@@ -267,7 +267,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 5,
     shortLabel: 'SMBH & AGN',
     title: 'Supermassive Black Holes & Active Nuclei',
-    scaleRangeLabel: '10⁻⁴–1 kpc  |  Nucleus',
+    scaleRangeLabel: '10⁻⁴–1 kpc ,  Nucleus',
     parsecTag: '10⁻⁴–1 kpc',
     log10Pc: 3.9,
     log10PcMin: 3.3,
@@ -314,7 +314,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 6,
     shortLabel: 'CGM Halos',
     title: 'Circumgalactic Medium (CGM) Halos',
-    scaleRangeLabel: '10–350 kpc  |  10⁵ pc',
+    scaleRangeLabel: '10–350 kpc ,  10⁵ pc',
     parsecTag: '10⁵ pc',
     log10Pc: 5.2,
     log10PcMin: 4.5,
@@ -369,7 +369,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 7,
     shortLabel: 'Clusters / ICM',
     title: 'Galaxy Clusters & Intracluster Medium (ICM)',
-    scaleRangeLabel: '0.5–5 Mpc  |  10⁶ pc',
+    scaleRangeLabel: '0.5–5 Mpc ,  10⁶ pc',
     parsecTag: '10⁶ pc',
     log10Pc: 6.5,
     log10PcMin: 5.9,
@@ -416,7 +416,7 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
     index: 8,
     shortLabel: 'Cosmic Web',
     title: 'Cosmic Web, IGM & Large-Scale Structure',
-    scaleRangeLabel: '10 Mpc–1 Gpc  |  10⁸–10⁹ pc',
+    scaleRangeLabel: '10 Mpc–1 Gpc ,  10⁸–10⁹ pc',
     parsecTag: '10⁸–10⁹ pc',
     log10Pc: 8.6,
     log10PcMin: 7.4,
@@ -1327,7 +1327,7 @@ export class ScaleLadderModal {
             <div class="sl-ruler-readout">
               <span>Current Scale:</span>
               <span class="sl-ruler-primary mono" data-slot="readout-primary" role="status" aria-live="polite">158 kpc</span>
-              <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
+              <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc, Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
               <button type="button" class="sl-step-btn" data-action="prev-rung" data-cursor="pointer" data-tooltip="Zoom inward one cosmic rung">← Zoom In</button>
@@ -1502,7 +1502,7 @@ export class ScaleLadderModal {
 
     this.scrubberInput.value = logPc.toFixed(2);
     this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
-    this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc | Light travel: ${escapeHtml(lightTime)}`;
+    this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc, Light travel: ${escapeHtml(lightTime)}`;
 
     const rungTabs: HTMLButtonElement[] = [];
     for (const rung of COSMIC_RUNGS) {
@@ -1617,7 +1617,7 @@ export class ScaleLadderModal {
     this.detailColEl.innerHTML = `
       <div class="sl-detail-top">
         <div>
-          <div class="sl-rung-badge mono">Rung 0${rung.index} of 08 | ${isExplorer ? 'Explorer View' : 'Research View'}</div>
+          <div class="sl-rung-badge mono">Rung 0${rung.index} of 08, ${isExplorer ? 'Explorer View' : 'Research View'}</div>
           <h3 class="sl-rung-title">${escapeHtml(rung.title)}</h3>
         </div>
         <div class="sl-scale-pill mono">${scaleDisplayHtml}</div>

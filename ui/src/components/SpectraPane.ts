@@ -2824,7 +2824,7 @@ export class SpectraPane {
         ? String(Math.round(payload.resolution_r))
         : '\u2014';
     this.lastProvenance = sanitizeDots(
-      `${payload.name} | ${payload.instrument} R=${resLabel} | z=${safeFixed(payload.z_abs, 4)} | ${modeTag}`,
+      `${payload.name}   ${payload.instrument} R=${resLabel}   z=${safeFixed(payload.z_abs, 4)}   ${modeTag}`,
     );
     this.viewMode = 'spectra';
     const st = store.get();

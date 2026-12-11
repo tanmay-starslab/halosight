@@ -1214,7 +1214,7 @@ export class SmartToolkitModal {
     const stdoutTail = typeof this.upstreamResult.stdout_tail === 'string' ? this.upstreamResult.stdout_tail : '';
     slot.innerHTML = `<div class="sm-tk-kpi" data-slot="upstream-result-card" style="margin-bottom:10px;border-color:rgba(16,185,129,0.45);">
       <div class="sm-tk-kpi-label">Real Upstream Result (${escapeHtml(label)})</div>
-      <div style="font-size:12px;margin-top:4px;">${escapeHtml(note)} | ${specArr.length} SED points | ${fmtFinite(elapsed, 0)} ms</div>
+      <div style="font-size:12px;margin-top:4px;">${escapeHtml(note)}, ${specArr.length} SED points, ${fmtFinite(elapsed, 0)} ms</div>
       ${stdoutTail ? `<div class="sm-tk-subtitle" style="margin-top:4px;">${escapeHtml(stdoutTail)}</div>` : ''}
     </div>`;
   }
@@ -1756,7 +1756,7 @@ export class SmartToolkitModal {
         <tbody>${paramRows}</tbody>
       </table>
       <div style="font-size:12px;margin-bottom:12px;">
-        \u03C7\u00B2 = ${fmtFinite(d.chi2, 2)} | Reduced \u03C7\u00B2 = ${fmtFinite(d.reduced_chi2, 2)} (dof = ${d.dof}) | AIC = ${fmtFinite(d.aic, 1)} | BIC = ${fmtFinite(d.bic, 1)} | Acceptance = ${fmtFinite(d.acceptance_rate * 100, 1)}% | d_L = ${fmtFinite(d.luminosity_distance_mpc, 1)} Mpc
+        \u03C7\u00B2 = ${fmtFinite(d.chi2, 2)}, Reduced \u03C7\u00B2 = ${fmtFinite(d.reduced_chi2, 2)} (dof = ${d.dof}), AIC = ${fmtFinite(d.aic, 1)}, BIC = ${fmtFinite(d.bic, 1)}, Acceptance = ${fmtFinite(d.acceptance_rate * 100, 1)}%, d_L = ${fmtFinite(d.luminosity_distance_mpc, 1)} Mpc
       </div>
       <h3 style="margin:0 0 8px;font-size:13px;">JWST / HST / ALMA Broadband Photometry Fit</h3>
       <table class="sm-tk-table">

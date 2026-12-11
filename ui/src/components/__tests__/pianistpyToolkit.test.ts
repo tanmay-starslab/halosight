@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { assertModalShell, assertRequestLifecycle } from '../../test/modalShell';
 import { LABS_HUB_CATALOG } from '../../data/labsHubCatalog';
 import { getToolkitGlassIcon, TOOLKIT_GLASS_ICONS } from '../../icons/toolkitGlassIcons';
 import { normalizeDeepLinkLabId } from '../../lib/deepLinks';
@@ -13,9 +14,25 @@ import {
   PIANISTPY_PRESET_IDS,
   resolvePianistpyPresetRequest,
   type PianistpyToolkitResponse,
+  PianistpyToolkitModal,
 } from '../PianistpyToolkitModal';
 
 describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
+  it('opens as an accessible dialog with 4 selectable tabs, no dot separators, no native titles and the shipped theme rules', async () => {
+    await assertModalShell({ name: 'PianistpyToolkitModal', create: () => new PianistpyToolkitModal(), tabs: 4, themeRules: true, canvases: true, liveRegion: true });
+  });
+
+  it('asks the status endpoint on open, posts the run, and aborts the in-flight run on close', async () => {
+    await assertRequestLifecycle({
+      name: 'PianistpyToolkitModal',
+      create: () => new PianistpyToolkitModal(),
+      statusPath: '/api/toolkits/pianistpy/status',
+      runPath: '/api/toolkits/pianistpy/run',
+      runSelector: '[data-action="run"]',
+      statusNotAbortable: true,
+    });
+  });
+
   it('exposes valid defaults, preset IDs, and deterministic CSV/ASCII exporters', () => {
     const req = defaultPianistpyRequest();
     assert.equal(req.preset_id, 'mw_nfw_om');
@@ -85,6 +102,7 @@ describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
     assert.ok(entry, 'Expected pianistpy in LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenPianistpyToolkit');
 
+    // Source-level on purpose (main.ts wiring only): main.ts boots the whole app and cannot be imported; real behaviour covered by the Playwright smoke job.
     const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
     assert.match(mainSrc, /PianistpyToolkitModal/);
     assert.match(mainSrc, /onOpenPianistpyToolkit:/);

@@ -879,7 +879,7 @@ export class FrbTomographyModal {
           <div class="frb-title-group">
             <span class="frb-icon-badge">${iconSvg('radio-dish', 14)}</span>
             <h2 class="frb-title">FRB Tomography &amp; Missing-Baryons Lab</h2>
-            <span class="frb-badge-pill" data-slot="header-pill">Planck18 | Macquart+20 | FLIMFLAM DR1</span>
+            <span class="frb-badge-pill" data-slot="header-pill">Planck18\u2003Macquart+20\u2003FLIMFLAM DR1</span>
           </div>
           <div class="frb-header-right">
             <div class="frb-tabs" role="tablist" aria-label="FRB Tomography Lab Views">
@@ -961,7 +961,7 @@ export class FrbTomographyModal {
         <!-- Tab 3: Baryon Partition -->
         <div class="frb-subbar frb-hidden" data-subbar="partition">
           <div class="frb-controls">
-            <span class="frb-slider">Planck18 ${formatMathHtml('$\\Omega_b = 0.0493$')}, ${formatMathHtml('$H_0 = 67.4$')} km s<sup>−1</sup> Mpc<sup>−1</sup> | Bayesian 2D Grid over (${formatMathHtml('$f_{\\rm IGM}$')}, ${formatMathHtml('$f_{\\rm CGM}$')})</span>
+            <span class="frb-slider">Planck18 ${formatMathHtml('$\\Omega_b = 0.0493$')}, ${formatMathHtml('$H_0 = 67.4$')} km s<sup>−1</sup> Mpc<sup>−1</sup>\u2003Bayesian 2D Grid over (${formatMathHtml('$f_{\\rm IGM}$')}, ${formatMathHtml('$f_{\\rm CGM}$')})</span>
           </div>
           <div class="frb-controls">
             <button type="button" class="frb-btn" data-action="export-latex" data-cursor="pointer"
@@ -1562,7 +1562,7 @@ export class FrbTomographyModal {
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">⟨${formatMathHtml('$\\mathrm{DM}_{\\rm cosmic}(z=1)$')}⟩</span>
         <span class="frb-kpi-v">${d.dm_cosmic_z1.toFixed(1)} pc cm<sup>−3</sup></span>
-        <span class="frb-kpi-sub">Planck18 | ${formatMathHtml(`$f_d = ${d.f_d.toFixed(2)}$`)}</span>
+        <span class="frb-kpi-sub">Planck18\u2003${formatMathHtml(`$f_d = ${d.f_d.toFixed(2)}$`)}</span>
       </div>
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">Cosmic Scatter ${formatMathHtml('$\\sigma_{\\rm DM}(z=0.5)$')}</span>
@@ -1577,7 +1577,7 @@ export class FrbTomographyModal {
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">Localized FRB Sample</span>
         <span class="frb-kpi-v">${d.catalog.length} bursts</span>
-        <span class="frb-kpi-sub">z = 0.011 to 1.354 | 5 surveys</span>
+        <span class="frb-kpi-sub">z = 0.011 to 1.354\u20035 surveys</span>
       </div>
     `;
     const normPill = this.el.querySelector('[data-slot="pdf-norm-pill"]');
@@ -1610,7 +1610,7 @@ export class FrbTomographyModal {
       kpiHost.innerHTML = `
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Target Halo ${formatMathHtml('$M_{200c}$')} / ${formatMathHtml('$R_{200c}$')}</span>
-          <span class="frb-kpi-v">10<sup>${d.log_m200c.toFixed(1)}</sup> | ${d.r200c_kpc.toFixed(0)} kpc</span>
+          <span class="frb-kpi-v">10<sup>${d.log_m200c.toFixed(1)}</sup>\u2003${d.r200c_kpc.toFixed(0)} kpc</span>
           <span class="frb-kpi-sub">${formatMathHtml(`$c_{200} = ${d.c200.toFixed(2)}$`)}, ${formatMathHtml(`$z_h = ${d.z_halo.toFixed(2)}$`)}</span>
         </div>
         <div class="frb-kpi-card">
@@ -1809,10 +1809,10 @@ export class FrbTomographyModal {
         if (best) {
           const fgLine =
             best.log_mhalo_fg !== null && best.impact_kpc !== null
-              ? ` | Foreground halo: log M = ${best.log_mhalo_fg.toFixed(2)}, b = ${best.impact_kpc.toFixed(0)} kpc`
+              ? `\u2003Foreground halo: log M = ${best.log_mhalo_fg.toFixed(2)}, b = ${best.impact_kpc.toFixed(0)} kpc`
               : '';
           box.innerHTML =
-            `<strong>${escapeHtml(best.name)}</strong> (${escapeHtml(best.survey)}) | ${formatMathHtml(`$z = ${best.z.toFixed(4)}$`)} | ${formatMathHtml(`$\\mathrm{DM}_{\\rm obs} = ${best.dm_obs.toFixed(1)}$`)}, ${formatMathHtml(`$\\mathrm{DM}_{\\rm ext} = ${best.dm_ext.toFixed(1)}$`)} pc cm<sup>−3</sup> | ${formatMathHtml(`$\\mathrm{RM} = ${best.rm_rad_m2 !== null ? best.rm_rad_m2.toFixed(1) : '--'}$`)} rad m<sup>−2</sup>${escapeHtml(fgLine)}`;
+            `<strong>${escapeHtml(best.name)}</strong> (${escapeHtml(best.survey)})\u2003${formatMathHtml(`$z = ${best.z.toFixed(4)}$`)}\u2003${formatMathHtml(`$\\mathrm{DM}_{\\rm obs} = ${best.dm_obs.toFixed(1)}$`)}, ${formatMathHtml(`$\\mathrm{DM}_{\\rm ext} = ${best.dm_ext.toFixed(1)}$`)} pc cm<sup>−3</sup>\u2003${formatMathHtml(`$\\mathrm{RM} = ${best.rm_rad_m2 !== null ? best.rm_rad_m2.toFixed(1) : '--'}$`)} rad m<sup>−2</sup>${escapeHtml(fgLine)}`;
         } else {
           box.textContent =
             'Move cursor across the Macquart plot to inspect individual localized FRB sightlines, host residuals, and foreground halo impact parameters.';

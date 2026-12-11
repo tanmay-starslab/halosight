@@ -3117,6 +3117,9 @@ pub const ATOMIC_ARCSEC2_PER_SR: f64 = 4.254_517_029_615_22e10;
 pub const ATOMIC_CM_PER_KPC: f64 = 3.085_677_581_491_367_3e21;
 /// Collisional excitation prefactor `h^2 / (2 * pi * m_e)^(3/2) / k_B^(1/2)` = `8.629e-6 cm^3 s^-1 K^(1/2)`.
 const COLL_EXCIT_PREFACTOR_CGS: f64 = 8.629e-6;
+/// CLOUDY's neutral-hydrogen collider weight: collision rates use `n_e + 1.7e-4 n(H0)`
+/// (`dense.EdenHCorr`, c23.01 `temp_change.cpp`; Drawin 1969, Z. Phys. 225, 483).
+const CLOUDY_H0_COLLIDER_FACTOR: f64 = 1.7e-4;
 
 /// Canonical 10 CGM/ICM/ISM emission lines evaluated with exact atomic collision strengths
 /// (`Upsilon(T)`), critical-density quenching (forbidden lines), and Case B recombination.
@@ -3640,16 +3643,24 @@ where
             };
             let o_abund = IonId::OI.spec().solar_abundance;
             let n_ion = n_h_cm3 * o_abund * z_pos * f_ion;
+            // CLOUDY c23.01 collides with n_e + 1.7e-4 n(H0) (Drawin 1969; `dense.EdenHCorr`,
+            // temp_change.cpp). Applied only with the embedded CLOUDY table so other models keep
+            // n_e (#2783).
+            let n_coll = if exact_hii.is_some() {
+                n_e_cm3 + CLOUDY_H0_COLLIDER_FACTOR * n_h_cm3 * f_hi
+            } else {
+                n_e_cm3
+            };
             let quench = match spec.n_crit_1e4_cm3 {
                 Some(nc4) => {
                     let n_crit = nc4
                         * (temp_k / 1.0e4).max(1.0e-3).sqrt()
                         * (spec.upsilon_ref / upsilon.max(1e-12));
-                    1.0 / (1.0 + n_e_cm3 / n_crit)
+                    1.0 / (1.0 + n_coll / n_crit)
                 }
                 None => 1.0,
             };
-            let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio * quench;
+            let coll = n_coll * n_ion * q_lu * h_nu_erg * spec.branching_ratio * quench;
             (f_ion, n_ion, 0.0, coll)
         }
         AtomicEmissionLine::Ovii21_6 => {
@@ -5818,8 +5829,9 @@ with h5py.File(out_path, "w") as hf:
         let expected_eps =
             ev.n_e_cm3 * ev.n_ion_cm3 * q_lu * h_nu * spec.branching_ratio * quench_exact;
         let rel_err = (ev.emissivity_erg_s_cm3 - expected_eps).abs() / expected_eps.max(1e-60);
+        // 1e-8: the c23 table also adds CLOUDY's 1.7e-4 n(H0) collider term (rel. 5e-10 here).
         assert!(
-            rel_err < 1e-12,
+            rel_err < 1e-8,
             "[O II] 3727 emissivity with Upsilon-scaled n_crit(T) rel_err={rel_err:e}"
         );
     }

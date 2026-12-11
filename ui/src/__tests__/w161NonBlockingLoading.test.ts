@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { FitsWorkspace } from '../components/FitsWorkspace';
+import { SpectraPane } from '../components/SpectraPane';
+import { withDom } from '../test/domHarness';
 import {
   KeyedAbortController,
   createDebouncedAbortableTask,
@@ -166,16 +169,12 @@ describe('Wave 161 Non-Blocking Loading, AbortController Cancellation & Stale-Wh
 
   it('FitsWorkspace, SpectraPane, Viewport3D, and StatusBar wire stale-while-revalidate indicators and rAF/abort hygiene', () => {
     const fitsSrc = readUiFile('components/FitsWorkspace.ts');
-    assert.match(fitsSrc, /data-slot="fits-loading-hairline"/);
-    assert.match(fitsSrc, /data-slot="fits-computing-pill"/);
     assert.match(fitsSrc, /cgs-stale-surface/);
     assert.match(fitsSrc, /scheduleRedraw\(\): void/);
     assert.match(fitsSrc, /this\.levelsAbort\?\.abort\(\)/);
     assert.match(fitsSrc, /inFlightTracker\.begin/);
 
     const spectraSrc = readUiFile('components/SpectraPane.ts');
-    assert.match(spectraSrc, /data-slot="spectra-loading-hairline"/);
-    assert.match(spectraSrc, /data-slot="spectra-computing-pill"/);
     assert.match(spectraSrc, /this\.xcorrAbort\?\.abort\(\)/);
     assert.match(spectraSrc, /private scheduleCast\(debounceMs = 0\): void/);
     assert.match(spectraSrc, /private setStaleLoadingUi\(active: boolean\): void/);
@@ -190,5 +189,33 @@ describe('Wave 161 Non-Blocking Loading, AbortController Cancellation & Stale-Wh
     const statusBarSrc = readUiFile('components/StatusBar.ts');
     assert.match(statusBarSrc, /data-slot="sb-computing-pill"/);
     assert.match(statusBarSrc, /inFlightTracker\.subscribe/);
+  });
+
+  it('mounted FitsWorkspace and SpectraPane carry a hidden aria-hidden loading hairline and a polite hidden computing pill', async () => {
+    await withDom(async ({ document }) => {
+      const fits = new FitsWorkspace();
+      const pane = new SpectraPane({ deferInitialCast: true });
+      document.body.append(fits.el, pane.el);
+      try {
+        for (const [root, hair, pill] of [
+          [fits.el, 'fits-loading-hairline', 'fits-computing-pill'],
+          [pane.el, 'spectra-loading-hairline', 'spectra-computing-pill'],
+        ] as const) {
+          const h = root.querySelector<HTMLElement>(`[data-slot="${hair}"]`);
+          assert.ok(h, `${hair} missing`);
+          assert.equal(h.hidden, true);
+          assert.equal(h.getAttribute('aria-hidden'), 'true');
+          assert.ok(h.classList.contains('cgs-loading-hairline'));
+          const p = root.querySelector<HTMLElement>(`[data-slot="${pill}"]`);
+          assert.ok(p, `${pill} missing`);
+          assert.equal(p.hidden, true);
+          assert.equal(p.getAttribute('role'), 'status');
+          assert.equal(p.getAttribute('aria-live'), 'polite');
+        }
+      } finally {
+        pane.destroy();
+        fits.destroy();
+      }
+    });
   });
 });

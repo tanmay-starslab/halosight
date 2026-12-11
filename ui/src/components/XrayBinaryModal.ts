@@ -899,7 +899,7 @@ export class XrayBinaryModal {
       const json = (await res.json()) as XrayBinaryResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `Solved in ${json.elapsed_ms.toFixed(1)} ms | ${json.spectral_state}`;
+      this.statusEl.textContent = `Solved in ${json.elapsed_ms.toFixed(1)} ms, ${json.spectral_state}`;
       this.renderKpis();
       this.renderCatalogAndDiagnostics();
       this.renderActiveTabVisuals();
@@ -969,7 +969,7 @@ export class XrayBinaryModal {
       <div class="xrb-kpi ${isSoft ? 'xrb-kpi-good' : 'xrb-kpi-warn'}">
         <span class="xrb-kpi-label">Spectral State</span>
         <span class="xrb-kpi-val">${escapeHtml(d.spectral_state)}</span>
-        <span class="xrb-kpi-sub mono">HR = ${d.hardness_ratio.toFixed(2)} | &#915; = ${d.photon_index_gamma.toFixed(2)}</span>
+        <span class="xrb-kpi-sub mono">HR = ${d.hardness_ratio.toFixed(2)}, &#915; = ${d.photon_index_gamma.toFixed(2)}</span>
       </div>
       <div class="xrb-kpi">
         <span class="xrb-kpi-label">5 GHz Radio / FP</span>
@@ -982,12 +982,12 @@ export class XrayBinaryModal {
       const el = this.el.querySelector(`[data-badge="${key}"]`);
       if (el) el.textContent = txt;
     };
-    setBadge('feka-badge', `a* = ${d.spin_a >= 0 ? '+' : ''}${d.spin_a.toFixed(2)} | i = ${d.inclination_deg.toFixed(0)} deg`);
-    setBadge('kerr-badge', `r(ISCO) = ${d.r_isco_rg.toFixed(2)} rg | eta = ${(d.eta_efficiency * 100).toFixed(1)}%`);
+    setBadge('feka-badge', `a* = ${d.spin_a >= 0 ? '+' : ''}${d.spin_a.toFixed(2)}, i = ${d.inclination_deg.toFixed(0)} deg`);
+    setBadge('kerr-badge', `r(ISCO) = ${d.r_isco_rg.toFixed(2)} rg, eta = ${(d.eta_efficiency * 100).toFixed(1)}%`);
     setBadge('sed-badge', `F(2-10) = ${fmtSci(d.flux_2_10_cgs, 2)} erg/s/cm2`);
-    setBadge('radial-badge', `kT(in) = ${d.kt_in_kev.toFixed(2)} keV | q = ${d.emissivity_q.toFixed(1)}`);
-    setBadge('hid-badge', `${d.spectral_state} | HR = ${d.hardness_ratio.toFixed(2)}`);
-    setBadge('fp-badge', `log Lx = ${d.log10_lx_2_10.toFixed(2)} | log Lr = ${d.log10_lr_state_5ghz.toFixed(2)}`);
+    setBadge('radial-badge', `kT(in) = ${d.kt_in_kev.toFixed(2)} keV, q = ${d.emissivity_q.toFixed(1)}`);
+    setBadge('hid-badge', `${d.spectral_state}, HR = ${d.hardness_ratio.toFixed(2)}`);
+    setBadge('fp-badge', `log Lx = ${d.log10_lx_2_10.toFixed(2)}, log Lr = ${d.log10_lr_state_5ghz.toFixed(2)}`);
   }
 
   private renderCatalogAndDiagnostics(): void {
