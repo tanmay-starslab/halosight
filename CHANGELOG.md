@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Voigt fit sensitivities: `POST /api/voigt/sensitivity` returns the analytic Jacobian of the model flux with respect to each component's (v, log N, b) with the Gauss-Newton and full Hessians, and `POST /api/voigt/influence` predicts by implicit differentiation how the fitted components respond to removing or rescaling (T, Z, n_H) ray cells, with the component count held fixed and an `unstable` flag; `verify` adds the brute-force refit (core: `voigt_fit::{fit_sensitivity, fit_influence, InfluenceSession}`)
 - Opt-in `hi_model: eeos` (`--hi-model eeos`): atomic H I of eEOS star-forming cells from the SH03 cold fraction times `1 - f_H2` (BR06); default unchanged (#1517)
 - Help menu and command palette: Report a Problem, Send Feedback and Copy Diagnostics, with GitHub issue forms
 ### Fixed

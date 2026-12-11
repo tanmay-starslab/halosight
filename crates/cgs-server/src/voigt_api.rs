@@ -1,6 +1,8 @@
 //! Axum HTTP handlers for Wave 40B (GitHub Issue #158) — Jdaviz/Specviz-Grade Interactive Voigt Lab:
 //! - `POST /api/voigt/fit`: Damped Levenberg-Marquardt single-line or joint-doublet Voigt fitter
 //!   with exact Jacobian covariance $1\sigma$ uncertainties, $\chi^2_\nu$, AIC, BIC, and ApJ LaTeX table.
+//! - `POST /api/voigt/sensitivity`: analytic Jacobian and Hessians of the fit (`cgs_core::voigt_fit::fit_sensitivity`).
+//! - `POST /api/voigt/influence`: predicted response of the fitted components to ray-cell edits (implicit function theorem).
 //! - `POST /api/voigt/aod`: Savage & Sembach (1991) Apparent Optical Depth $N_a(v)$ & hidden saturation check.
 //! - `POST /api/voigt/parse-spectrum`: 1D FITS / ASCII / CSV / VPFIT / demo spectrum loader +
 //!   interactive PCHIP continuum spline normalization.
@@ -14,9 +16,9 @@ use axum::{
 };
 use cgs_core::voigt_fit::{
     build_demo_spectrum, compute_aod_profile, decode_base64, fit_voigt_lm_with_max_components,
-    identify_lines_at_wavelength, normalize_continuum_nodes, parse_ascii_spectrum,
+    fit_influence, fit_sensitivity, identify_lines_at_wavelength, normalize_continuum_nodes, parse_ascii_spectrum,
     parse_observed_spectrum, AodRequest, AtomicLineEntry, ContinuumNode, LineIdMatch,
-    VoigtLmRequest, LINE_ID_CATALOG,
+    InfluenceRequest, VoigtLmRequest, VoigtSensitivityRequest, LINE_ID_CATALOG,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -55,6 +57,33 @@ pub async fn voigt_fit_with_max_components(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Voigt LM task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/voigt/sensitivity`: Jacobian `dM/d(v, log N, b)` and Gauss-Newton and full Hessians of the fit.
+pub async fn voigt_sensitivity_handler(Json(req): Json<VoigtSensitivityRequest>) -> Response {
+    blocking_json("Voigt sensitivity", move || fit_sensitivity(&req)).await
+}
+
+/// `POST /api/voigt/influence`: predicted change of the fitted components for edits of ray cells.
+pub async fn voigt_influence_handler(Json(req): Json<InfluenceRequest>) -> Response {
+    blocking_json("Voigt influence", move || fit_influence(&req)).await
+}
+
+async fn blocking_json<T: Serialize + Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(msg)) => {
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("{what} task failed: {e}") })),
         )
             .into_response(),
     }
@@ -560,5 +589,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_err_mismatch.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_voigt_sensitivity_returns_jacobian_and_hessian() {
+        let app = test_router();
+        let vel: Vec<f64> = (0..201).map(|i| -200.0 + 2.0 * i as f64).collect();
+        let flux: Vec<f64> = vel
+            .iter()
+            .map(|v| 1.0 - 0.6 * (-((v - 10.0) / 18.0_f64).powi(2)).exp())
+            .collect();
+        let body = serde_json::json!({
+            "fit": {
+                "resolving_power": 20000.0,
+                "initial_components": [{"v_center_kms": 10.0, "log10_n_cm2": 14.2, "b_kms": 20.0}],
+                "transitions": [{
+                    "line_id": "OVI_1032", "vel_kms": vel, "flux": flux,
+                    "flux_err": vec![0.03; 201]
+                }]
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voigt/sensitivity")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(j["n_params"], 3);
+        assert_eq!(j["jacobian"].as_array().unwrap().len(), 3 * j["n_data"].as_u64().unwrap() as usize);
+        assert_eq!(j["hessian"].as_array().unwrap().len(), 9);
     }
 }
