@@ -113,6 +113,7 @@ export async function assertRequestLifecycle(c: RequestLifecycleCase): Promise<v
       assert.ok(run?.signal && !run.signal.aborted, `${c.name}: run signal live while open`);
       modal.close?.({ silent: true });
       assert.ok(run.signal.aborted, `${c.name}: closing aborts the run request`);
+      if (!c.statusNotAbortable) assert.ok(seen.find((r) => r.path.endsWith(c.statusPath))?.signal?.aborted, `${c.name}: closing aborts the status request`);
     });
   } finally {
     globalThis.fetch = orig;

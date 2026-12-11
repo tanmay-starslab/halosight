@@ -16,6 +16,8 @@ import {
   validateGalaxRawInputs,
   type GalaxToolkitResponse,
 } from '../GalaxToolkitModal';
+import { withDom } from '../../test/domHarness';
+import { waitFor } from '../../test/toolkitModalProUx';
 import { assertModalShell, assertRequestLifecycle } from '../../test/modalShell';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
@@ -73,6 +75,41 @@ describe('GalaxToolkitModal configuration, icon, registration, and UI invariants
       runPath: '/api/toolkits/galax/run',
       runSelector: '[data-galax-run]',
     });
+  });
+
+  it('ignores a run response that arrives after a newer run started', async () => {
+    const calls: ((r: Response) => void)[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      return new Promise<Response>((res) => {
+        // Ignores the abort signal on purpose: models a response already in flight.
+        if (url.endsWith('/api/toolkits/galax/run')) calls.push(res);
+      });
+    }) as typeof fetch;
+    const fail = (msg: string) => new Response(JSON.stringify({ error: msg }), { status: 500 });
+    try {
+      await withDom(async ({ document }) => {
+        const modal = new GalaxToolkitModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        try {
+          await waitFor(() => calls.length > 0, 'first run');
+          document.body.querySelector<HTMLElement>('[data-galax-run]')!.click();
+          await waitFor(() => calls.length > 1, 'second run');
+          const err = () => modal.el.querySelector('[data-galax-error]')?.textContent ?? '';
+          calls[0](fail('stale-A'));
+          await new Promise((r) => setTimeout(r, 10));
+          assert.equal(err(), '', 'the superseded run must not show its error');
+          calls.at(-1)!(fail('fresh-B'));
+          await waitFor(() => err() === 'fresh-B', 'latest run error shown');
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = orig;
+    }
   });
 
   it('is registered in toolkitGlassIcons, toolkitRegistry, LabsHubModal, CommandPalette, deepLinks, and main.ts', () => {
