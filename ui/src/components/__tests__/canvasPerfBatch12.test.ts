@@ -1,3 +1,4 @@
+// Source-level on purpose: rAF coalescing, offscreen static layers and LUT caches are internal perf wiring in eight large canvas components that happy-dom stubs cannot time or rasterise; real behaviour of the helpers covered by utils/__tests__/canvasPerf.test.ts (adoption by each component is source-checked only, no browser job covers it).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
