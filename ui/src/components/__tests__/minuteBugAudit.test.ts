@@ -1,3 +1,4 @@
+// Source-level on purpose: the remaining checks assert studio.css rules (WCAG colours, 24px boxes), a canvas label and safeFormat imports, none of which happy-dom lays out or rasterises; no covering test (e2e_a11y_smoke.py checks axe contrast and target size only on its audited surfaces, not these selectors).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -10,50 +11,8 @@ function readUi(relPath: string): string {
 }
 
 describe('UI minute-bug audit regressions', () => {
-  it('cleans up window listeners and ResizeObservers in modal destroy() methods', () => {
-    const modals = [
-      'components/VoigtLabModal.ts',
-      'components/MultiMessengerModal.ts',
-      'components/RadioObservatoryModal.ts',
-      'components/AgentDashboardModal.ts',
-      'components/LensingPhaseSpaceModal.ts',
-      'components/ShocksCavitiesModal.ts',
-      'components/TimeSeriesStudioModal.ts',
-      'components/RemoteComputeModal.ts',
-    ];
-
-    for (const file of modals) {
-      const src = readUi(file);
-      const added = (src.match(/window\.addEventListener\(/g) ?? []).length;
-      const removed = (src.match(/window\.removeEventListener\(/g) ?? []).length;
-      assert.ok(
-        removed >= added,
-        `${file}: expected removeEventListener (${removed}) >= addEventListener (${added})`,
-      );
-      if (added === 0) {
-        assert.match(src, /focusTrap\??\.destroy\(\)/, `${file}: must clean up focusTrap in destroy()`);
-      }
-      assert.match(src, /\bdestroy\s*\(\s*\)\s*:\s*void/, `${file}: missing destroy(): void`);
-      if (src.includes('new ResizeObserver(')) {
-        assert.match(src, /\.disconnect\(\)/, `${file}: ResizeObserver must call disconnect()`);
-      }
-    }
-  });
-
-  it('wires aria-label on all icon-only buttons in BrushOverlay and BayesianAbsorberModal', () => {
-    const brush = readUi('components/BrushOverlay.ts');
-    for (const mode of ['union', 'intersect', 'subtract', 'invert']) {
-      const re = new RegExp(`data-combine-mode="${mode}"[^>]*aria-label="[^"]+"`);
-      assert.match(brush, re, `BrushOverlay button ${mode} must define aria-label`);
-    }
-
-    const bayes = readUi('components/BayesianAbsorberModal.ts');
-    assert.match(
-      bayes,
-      /class="ba-del-btn"[^>]*aria-label="Remove ion constraint"/,
-      'BayesianAbsorberModal delete button must define aria-label',
-    );
-  });
+  // Modal destroy() listener/ResizeObserver cleanup and the icon-only aria-labels are mounted in
+  // memoryListenerTimerCleanupMounted.test.ts and minuteBugAuditMounted.test.ts.
 
   it('uses proper solar mass symbol and theme-aware strokes in StarforgeGmcModal', () => {
     const src = readUi('components/StarforgeGmcModal.ts');

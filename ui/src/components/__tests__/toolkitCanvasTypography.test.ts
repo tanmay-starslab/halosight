@@ -1,9 +1,13 @@
+// Source-level on purpose: the canvas fillText strings below are not observable in happy-dom (its 2D context is a no-op) and need per-modal result fixtures to render; real behaviour covered by the e2e_smoke_qa.py Playwright job (draws the canvases, no text check). The HTML labels are also asserted on the mounted DOM in the last test.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { formatTimeSeriesFieldUnits } from '../TimeSeriesStudioModal';
 import { formatEmceeCanvasLabel, formatEmceeSymbol } from '../EmceeDynestyToolkitModal';
+import { CambClassToolkitModal } from '../CambClassToolkitModal';
+import { PynbodyToolkitModal } from '../PynbodyToolkitModal';
+import { mounted, type ModalLike } from '../../test/toolkitModalProUx';
 
 const readComponent = (name: string): string =>
   readFileSync(resolve(process.cwd(), 'src', 'components', name), 'utf8');
@@ -165,5 +169,23 @@ describe('Toolkit canvas fillText and scientific HTML typography (Audit 23)', ()
     assert.equal(radex.includes('Quantum Number J_up'), false);
     assert.equal(radex.includes('Optical Depth tau vs J_up'), false);
     assert.match(radex, /Optical Depth \\u03c4 vs J\(up\)/);
+  });
+
+  it('9. mounted Camb and Pynbody controls render sub/superscript HTML and no raw ASCII symbols', async () => {
+    const cases: Array<[string, () => ModalLike, RegExp[], string[]]> = [
+      ['camb', () => new CambClassToolkitModal(), [/ln\(10<sup>10<\/sup> A<sub>s<\/sub>\)/], ["ln(10^10 A_s)", 'Sum m_nu', 'sigma_8 (z = 0)']],
+      ['pynbody', () => new PynbodyToolkitModal(), [/f<sub>gas<\/sub>/, /Q<sub>eff<\/sub>/], ['f_gas', 'Q_eff']],
+    ];
+    for (const [name, create, wanted, raw] of cases) {
+      await mounted(
+        { name, create, runPath: '/api/__none__', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+        'pending',
+        async (body) => {
+          await new Promise((r) => setTimeout(r, 20));
+          for (const re of wanted) assert.match(body.innerHTML, re, `${name}: ${re}`);
+          for (const r of raw) assert.ok(!(body.textContent ?? '').includes(r), `${name}: raw "${r}" leaked into the UI`);
+        },
+      );
+    }
   });
 });

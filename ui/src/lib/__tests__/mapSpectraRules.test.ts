@@ -35,6 +35,10 @@ import {
 import { mapStoreFieldTo2DField } from '../fitsFieldMeta';
 import { Live2DSyncController } from '../fitsWorkspaceSync';
 
+import { withDom } from '../../test/domHarness';
+import { StatusBar } from '../../components/StatusBar';
+import { Observatory2DInspector, type Map2DDescriptor } from '../../components/Observatory2DInspector';
+
 const readUi = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 const realMap: Maps2DFacts = {
@@ -199,17 +203,48 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   });
 });
 
+// Source-level on purpose (SpectraPane and FitsWorkspace lines only): they need a live ray cast and a loaded FITS pipeline that the happy-dom stubs do not run; real behaviour covered by the Playwright smoke job. StatusBar and Observatory2DInspector below are mounted.
 describe('surfaces read the rule table', () => {
   const spectraSrc = readUi('components/SpectraPane.ts');
   const fitsSrc = readUi('components/FitsWorkspace.ts');
-  const inspectorSrc = readUi('components/Observatory2DInspector.ts');
-  const statusSrc = readUi('components/StatusBar.ts');
+  const map2d = (): Map2DDescriptor => ({
+    values: new Float32Array(16 * 16).fill(1),
+    width: 16,
+    height: 16,
+    label: 'Test Map',
+    unit: 'Jy/beam',
+    halfExtentKpc: 10,
+    redshift: 0.01,
+    distanceMpc: 20,
+    yUp: true,
+  });
+  const mountInspector = (notes: string[] = []) =>
+    new Observatory2DInspector({
+      scopeId: 'rules',
+      isHostOpen: () => true,
+      getActiveMap: map2d,
+      onRedraw: () => {},
+      onNotify: (m) => notes.push(m),
+    });
 
-  it('Spectra sends only the effective LSF to the cast and the status bar', () => {
+  it('Spectra sends only the effective LSF to the cast and the status bar', async () => {
     assert.match(spectraSrc, /controls: \{ \.\.\.st\.spectraControls, uvLsf: this\.castUvLsf\(st\) \}/);
     assert.doesNotMatch(spectraSrc, /Boolean\(\w+\.spectraControls\.uvLsf\) && settingsStore/);
-    assert.match(statusSrc, /this\.spectraState\.lsfLabel/);
-    assert.doesNotMatch(statusSrc, /sc\.uvLsf \? 'COS LSF'/);
+    await withDom(({ document }) => {
+      const bar = new StatusBar();
+      document.body.appendChild(bar.el);
+      try {
+        bar.setActiveWorkspace('spectra');
+        const val = () => bar.el.querySelector('[data-slot="spectra-lsf-val"]')?.textContent;
+        bar.setSpectraState({ lsfLabel: 'COS G130M LP4' });
+        assert.equal(val(), 'COS G130M LP4', 'status bar shows the LSF the rule table reports');
+        bar.setSpectraState({ lsfLabel: 'Gaussian R 20,000' });
+        assert.equal(val(), 'Gaussian R 20,000');
+        assert.ok(!(bar.el.textContent ?? '').includes('COS LSF'), 'no legacy COS LSF label');
+      } finally {
+        bar.destroy();
+      }
+    });
   });
 
   it('a non-COS observatory clears the COS kernel and a COS kernel selects HST/COS', () => {
@@ -217,18 +252,63 @@ describe('surfaces read the rule table', () => {
     assert.match(spectraSrc, /if \(uvLsf && getObservatoryState\(\)\.presetId !== 'hst-cos'\) setObservatoryPreset\('hst-cos'\);/);
   });
 
-  it('2D actions are guarded, not only their buttons', () => {
+  it('2D actions are guarded, not only their buttons', async () => {
     assert.match(fitsSrc, /if \(nextTool === 'slit' && this\.mapRules\(\)\.pvSlit\) return;/);
     assert.match(fitsSrc, /if \(!desc \|\| this\.mapRules\(\)\.export\) \{/);
-    assert.match(inspectorSrc, /if \(this\.tool === next \|\| this\.toolReason\(next\)\) return;/);
-    assert.match(inspectorSrc, /if \(this\.ruleReasons\.blink && !this\.blinkCtrl\.isActive\(\)\) return false;/);
     assert.doesNotMatch(fitsSrc, /fallbackBlinkRefMap/);
-    assert.match(inspectorSrc, /const map = this\.ruleReasons\.regionTools \? null : this\.opts\.getActiveMap\(\);/);
     assert.match(fitsSrc, /rules\['mode:column'\] \?\? base,/);
+    await withDom(() => {
+      const notes: string[] = [];
+      const insp = mountInspector(notes);
+      try {
+        const tool = (t: string) => insp.toolbarEl.querySelector<HTMLButtonElement>(`[data-obs2d-tool="${t}"]`)!;
+        insp.applyControlRules({ regionTools: NO_MAP_REASON, pvSlit: PV_NONE_REASON, export: NO_MAP_REASON });
+        assert.equal(tool('circle').disabled, true);
+        assert.equal(tool('slit').disabled, true);
+        assert.equal(tool('cursor').disabled, false);
+        assert.equal(tool('slit').getAttribute('data-tip-title'), PV_NONE_REASON);
+        // The method, not only the button, refuses a gated tool and the gated export.
+        insp.setTool('circle');
+        assert.equal(tool('cursor').getAttribute('aria-pressed'), 'true');
+        assert.equal(tool('circle').getAttribute('aria-pressed'), 'false');
+        void insp.exportActiveMapFits(null);
+        assert.deepEqual(notes, ['No 2D map loaded']);
+        // Lifting the rules re-enables the tool.
+        insp.applyControlRules({});
+        assert.equal(tool('circle').disabled, false);
+        insp.setTool('circle');
+        assert.equal(tool('circle').getAttribute('aria-pressed'), 'true');
+        // A tool made unavailable while active falls back to the cursor.
+        insp.applyControlRules({ regionTools: NO_MAP_REASON });
+        assert.equal(tool('cursor').getAttribute('aria-pressed'), 'true');
+      } finally {
+        insp.destroy();
+      }
+    });
   });
 
-  it('finding 15: the FITS export keeps its icon', () => {
-    assert.doesNotMatch(inspectorSrc, /btn\.textContent = 'Exporting FITS\.\.\.'/);
-    assert.match(inspectorSrc, /btn\.setAttribute\('aria-busy', 'true'\)/);
+  it('finding 15: the FITS export keeps its icon', async () => {
+    await withDom(async () => {
+      const realFetch = globalThis.fetch;
+      let release: (r: Response) => void = () => {};
+      globalThis.fetch = (() => new Promise<Response>((res) => (release = res))) as typeof fetch;
+      const insp = mountInspector();
+      try {
+        const btn = insp.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-export-fits]')!;
+        const label = btn.textContent;
+        const run = insp.exportActiveMapFits(btn);
+        assert.equal(btn.getAttribute('aria-busy'), 'true');
+        assert.equal(btn.disabled, true);
+        assert.equal(btn.textContent, label, 'label unchanged while busy');
+        assert.ok(!/Exporting/.test(btn.textContent ?? ''));
+        release(new Response('', { status: 500 }));
+        await run;
+        assert.equal(btn.hasAttribute('aria-busy'), false);
+        assert.equal(btn.disabled, false);
+      } finally {
+        globalThis.fetch = realFetch;
+        insp.destroy();
+      }
+    });
   });
 });

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { ExportModal, type ExportContext } from '../../components/ExportModal';
 import {
   ADS_ABSTRACT_BASE_URL,
   ADS_BIBCODE_RE,
@@ -187,7 +189,7 @@ describe('Verified NASA ADS Literature Registry', () => {
     assert.equal(findUnescapedMathCharsOutsideMathMode('title = "{foo\\_bar}"').length, 0);
   });
 
-  it('builds deduplicated context BibTeX bundles and exposes Copy Citations in ExportModal and CommandPalette', () => {
+  it('builds deduplicated context BibTeX bundles and exposes Copy Citations in ExportModal and CommandPalette', async () => {
     const tngBib = buildContextCitationsBibtex({ suite: 'TNG50-1', scale: 'CGM', ions: ['OVI'] });
     assert.ok(tngBib.includes('@ARTICLE{Morton2003,'));
     assert.ok(tngBib.includes('@ARTICLE{Tumlinson2017,'));
@@ -203,9 +205,14 @@ describe('Verified NASA ADS Literature Registry', () => {
     const dedup = formatBibtexBundle([morton, morton]);
     assert.equal((dedup.match(/@ARTICLE\{Morton2003,/g) ?? []).length, 1);
 
-    const exportSrc = readSrc('components/ExportModal.ts');
+    await withDom(() => {
+      const modal = new ExportModal({ getContext: () => ({}) as ExportContext, onImportSession: () => {} });
+      document.body.appendChild(modal.el);
+      const labels = Array.from(modal.el.querySelectorAll('button')).map((b) => b.textContent?.trim());
+      assert.ok(labels.includes('Copy Citations (BibTeX)'), 'ExportModal must expose Copy Citations (BibTeX)');
+      assert.ok(!/[\u00b7\u2022]/.test(modal.el.textContent ?? ''), 'mounted ExportModal has no middle dots or bullets');
+    });
     const paletteSrc = readSrc('components/CommandPalette.ts');
-    assert.ok(exportSrc.includes('Copy Citations (BibTeX)'), 'ExportModal must expose Copy Citations (BibTeX)');
     assert.ok(paletteSrc.includes('Copy Citations (BibTeX)'), 'CommandPalette must expose Copy Citations (BibTeX)');
   });
 

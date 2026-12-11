@@ -122,13 +122,10 @@ test('all four portal viewers carry the updated literature DUST_LAWS table', () 
   const expected = Object.fromEntries(DUST_LAWS.map((d) => [d.id, { vec: d.vec, scat: d.scat }]));
   for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
     const src = readFileSync(resolve(repoRoot, `portals/${portal}/js/viewer3d.js`), 'utf8');
-    const body = src.match(/const DUST_LAWS = \{([\s\S]*?)\n  \};/)?.[1] ?? '';
-    const parsed = Object.fromEntries(
-      [...body.matchAll(/(\w+):\s*\{vec: \[([^\]]+)\],(?:\s*)scat: ([\d.]+)/g)].map((m) => [
-        m[1],
-        { vec: m[2].split(',').map(Number), scat: Number(m[3]) },
-      ]),
-    );
+    const body = src.match(/const DUST_LAWS = (\{[\s\S]*?\n  \});/)?.[1] ?? '';
+    // Evaluate the portal's own object literal instead of regex-parsing its fields.
+    const table = new Function(`return ${body}`)() as Record<string, { vec: number[]; scat: number }>;
+    const parsed = Object.fromEntries(Object.entries(table).map(([id, d]) => [id, { vec: d.vec, scat: d.scat }]));
     assert.deepEqual(parsed, expected, `portals/${portal}/js/viewer3d.js DUST_LAWS mismatch`);
   }
 });

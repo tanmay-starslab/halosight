@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { waitFor } from '../../test/toolkitModalProUx';
 import {
   buildPaperPackageRequestPayload,
   buildPaperPackageSummarySvg,
@@ -37,19 +37,22 @@ function makeMockContext(overrides: Partial<ExportContext> = {}): ExportContext 
 }
 
 describe('Wave 74H: Export Paper Package (.zip)', () => {
-  it('renders Tactile Elevated Paper Package (.zip) action with single unified data-tooltip', () => {
-    const src = readFileSync(resolve(process.cwd(), 'src/components/ExportModal.ts'), 'utf8');
-    const btnMatch = src.match(/<button\b[^>]*data-export-paper-package[^>]*>[\s\S]*?<\/button>/);
-    assert.ok(btnMatch, 'ExportModal must render a button with data-export-paper-package');
-    const btnHtml = btnMatch[0];
-    assert.ok(btnHtml.includes('Paper Package (.zip)'), 'button must be labeled Paper Package (.zip)');
-    assert.ok(btnHtml.includes('export-paper-package-btn'), 'button must use Tactile Elevated CSS class');
-    assert.ok(btnHtml.includes('data-tooltip="'), 'button must define a single unified data-tooltip');
-    assert.ok(!/\btitle=/.test(btnHtml), 'button must not use native title attribute');
-    assert.ok(!/\bdata-tip=/.test(btnHtml), 'button must not use legacy data-tip attribute');
-    assert.ok(src.includes('.export-paper-package-btn:hover:not(:disabled)'), 'Tactile Elevated hover style required');
-    assert.ok(src.includes('/api/export/paper-package'), 'ExportModal must call POST /api/export/paper-package');
-    assert.ok(!/[\u00b7\u2022]/.test(btnHtml), 'button copy must not contain middle dots or bullets');
+  it('mounted ExportModal renders the Paper Package (.zip) action with one data-tooltip and no title or dot separators', async () => {
+    await withDom(async () => {
+      const modal = new ExportModal({ getContext: () => makeMockContext(), onImportSession: () => {} });
+      document.body.appendChild(modal.el);
+      const btn = modal.el.querySelector<HTMLButtonElement>('[data-export-paper-package]');
+      assert.ok(btn, 'ExportModal must render a button with data-export-paper-package');
+      assert.equal(btn.textContent?.trim(), 'Paper Package (.zip)');
+      assert.ok(btn.classList.contains('export-paper-package-btn'), 'Tactile Elevated class');
+      assert.ok(btn.dataset.tooltip && btn.dataset.tooltip.includes('.zip'), 'single unified data-tooltip');
+      assert.equal(btn.hasAttribute('title'), false, 'no native title attribute');
+      assert.equal(btn.hasAttribute('data-tip'), false, 'no legacy data-tip attribute');
+      assert.ok(!/[\u00b7\u2022]/.test(btn.outerHTML), 'no middle dots or bullets');
+      const css = Array.from(document.querySelectorAll('style')).map((s) => s.textContent).join('');
+      assert.ok(css.includes('.export-paper-package-btn:hover:not(:disabled)'), 'Tactile Elevated hover style injected');
+      modal.close({ silent: true });
+    });
   });
 
   it('buildPaperPackageSummarySvg escapes XML entities and supports light/dark themes', () => {
@@ -105,11 +108,11 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
     assert.deepEqual(payload.session_metadata, { schemaVersion: 1, splitRatio: 0.42 });
   });
 
-  it('downloadPaperPackage posts to /api/export/paper-package and handles error recovery cleanly', async () => {
+  it('clicking Paper Package posts to /api/export/paper-package and recovers cleanly from a server error', async () => {
     const prevFetch = globalThis.fetch;
-    let capturedUrl = '';
-    let capturedBody = '';
-    try {
+    await withDom(async () => {
+      let capturedUrl = '';
+      let capturedBody = '';
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         capturedUrl = String(input);
         capturedBody = String(init?.body ?? '');
@@ -118,33 +121,20 @@ describe('Wave 74H: Export Paper Package (.zip)', () => {
           headers: { 'Content-Type': 'application/json' },
         });
       }) as typeof fetch;
-
-      const ctx = makeMockContext();
-      const statusCalls: Array<{ text: string; tone?: string }> = [];
-      const btn = { disabled: false };
-      const modal = Object.create(ExportModal.prototype) as Record<string, unknown>;
-      modal.opts = { getContext: () => ctx };
-      modal.paperPackageBtn = btn;
-      modal.figureTheme = 'light';
-      modal.resolution = 2;
-      modal.cached3dDataUrl = null;
-      modal.cached3dImg = null;
-      modal.cachedRightCanvases = [];
-      modal.refreshPreview = async () => {};
-      modal.setFigureStatus = (text: string, tone?: string) => {
-        statusCalls.push({ text, tone });
-      };
-
-      await (modal.downloadPaperPackage as () => Promise<void>).call(modal);
-
+      const modal = new ExportModal({ getContext: () => makeMockContext(), onImportSession: () => {} });
+      document.body.appendChild(modal.el);
+      const btn = modal.el.querySelector<HTMLButtonElement>('[data-export-paper-package]')!;
+      btn.click();
+      await waitFor(() => capturedUrl !== '' && !btn.disabled, 'paper package request settles');
       assert.ok(capturedUrl.endsWith('/api/export/paper-package'));
-      const parsed = JSON.parse(capturedBody) as Record<string, unknown>;
-      assert.equal(parsed.object_id, 'tng50_halo_99');
+      assert.equal((JSON.parse(capturedBody) as Record<string, unknown>).object_id, 'tng50_halo_99');
       assert.equal(btn.disabled, false, 'button must be re-enabled after failure');
-      assert.equal(statusCalls[statusCalls.length - 1]?.tone, 'error');
-      assert.ok(statusCalls[statusCalls.length - 1]?.text.includes('simulated server failure'));
-    } finally {
+      const status = modal.el.querySelector('[data-export-status]')!;
+      assert.ok((status.textContent ?? '').includes('simulated server failure'), 'error shown to the user');
+      assert.ok(status.classList.contains('is-error'), 'error tone (was statusCalls tone === error in the old test)');
+      modal.close({ silent: true });
+    }).finally(() => {
       globalThis.fetch = prevFetch;
-    }
+    });
   });
 });

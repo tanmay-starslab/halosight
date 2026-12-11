@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   LENSTRONOMY_PRESETS,
+  LenstronomyToolkitModal,
   buildLenstronomyRunPayload,
   fmtDelayDays,
   fmtFinite,
@@ -17,7 +18,12 @@ import {
   type LenstronomyResponse,
 } from '../LenstronomyToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { getToolkitById } from '../../lib/toolkitRegistry';
+import { withDom } from '../../test/domHarness';
+import { assertModalShell, assertRequestLifecycle } from '../../test/modalShell';
+import { waitFor } from '../../test/toolkitModalProUx';
 
+// Source-level on purpose (canvas label colours, main.ts and registry wiring): happy-dom's stub 2D context cannot observe draws and main.ts cannot be imported; real behaviour covered by the Playwright smoke job.
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and registration', () => {
@@ -76,29 +82,103 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     assert.equal(fmtMassSci(Number.NaN), '--');
   });
 
-  it('enforces WCAG 2.2 AA dialog, focus trap, roving tabindex, AbortController, and zero forbidden glyphs', () => {
-    const modalSrc = src('components/LenstronomyToolkitModal.ts');
-    assert.match(modalSrc, /role="dialog"/);
-    assert.match(modalSrc, /aria-modal="true"/);
-    assert.match(modalSrc, /role="tablist"/);
-    assert.match(modalSrc, /ArrowRight/);
-    assert.match(modalSrc, /ArrowLeft/);
-    assert.match(modalSrc, /tabIndex = isSelected \? 0 : -1/);
-    assert.match(modalSrc, /e\.key === 'Tab'/);
-    assert.match(modalSrc, /this\.previousFocus\.focus\(\)/);
-    assert.match(modalSrc, /\/api\/toolkits\/lenstronomy\/run/);
-    assert.match(modalSrc, /\/api\/toolkits\/lenstronomy\/status/);
-    assert.match(modalSrc, /new AbortController\(\)/);
-    assert.match(modalSrc, /this\.runAbort\?\.abort\(\)/);
-    assert.match(modalSrc, /this\.statusAbort\?\.abort\(\)/);
-    assert.match(modalSrc, /this\.params\.preset = null/);
-    assert.match(modalSrc, /this\.el\.className = 'modal-backdrop lenstronomy-backdrop'/);
-    assert.ok(!modalSrc.includes('studio-modal-backdrop'), 'Must use .modal-backdrop defined in studio.css');
-    assert.match(modalSrc, /isOpen\(\): boolean/);
-    assert.match(modalSrc, /this\.el\.classList\.add\('open'\)/);
-    assert.match(modalSrc, /this\.el\.classList\.remove\('open'\)/);
-    assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
-    assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
+  it('opens as an accessible dialog on the studio backdrop with four tabs, no dot separators, no native titles and the shipped theme rules', async () => {
+    await assertModalShell({
+      name: 'LenstronomyToolkitModal',
+      create: () => new LenstronomyToolkitModal(),
+      tabs: 4,
+      panels: 4,
+      liveRegion: true,
+      canvases: true,
+      themeRules: true,
+    });
+  });
+
+  it('toggles the open class and isOpen, wraps Tab inside the dialog and returns focus to the opener on close', async () => {
+    await withDom(async ({ document }) => {
+      const opener = document.createElement('button');
+      document.body.appendChild(opener);
+      opener.focus();
+      const modal = new LenstronomyToolkitModal();
+      document.body.appendChild(modal.el);
+      assert.ok(modal.el.classList.contains('modal-backdrop') && modal.el.classList.contains('lenstronomy-backdrop'));
+      assert.ok(!modal.el.className.includes('studio-modal-backdrop'), 'Must use .modal-backdrop defined in studio.css');
+      assert.equal(modal.isOpen(), false);
+      modal.open();
+      assert.equal(modal.isOpen(), true);
+      assert.ok(modal.el.classList.contains('open'));
+      const focusables = Array.from(modal.el.querySelectorAll<HTMLElement>('button, input, select, textarea, [tabindex]')).filter((e) => !e.hasAttribute('disabled') && e.getAttribute('tabindex') !== '-1');
+      const last = focusables[focusables.length - 1];
+      last.focus();
+      const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      window.dispatchEvent(tab);
+      assert.equal(tab.defaultPrevented, true, 'Tab from the last control must be intercepted to wrap');
+      assert.ok(modal.el.contains(document.activeElement), 'focus stays inside the dialog');
+      modal.close({ silent: true });
+      assert.equal(modal.isOpen(), false);
+      assert.ok(!modal.el.classList.contains('open'));
+      assert.equal(document.activeElement, opener, 'focus returns to the opener');
+    });
+  });
+
+  it('roves tabindex with ArrowRight and ArrowLeft', async () => {
+    await withDom(async ({ document }) => {
+      const modal = new LenstronomyToolkitModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      try {
+        const tabs = () => Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tab"]'));
+        assert.deepEqual(tabs().map((t) => t.tabIndex), [0, -1, -1, -1]);
+        tabs()[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+        assert.deepEqual(tabs().map((t) => t.getAttribute('aria-selected')), ['false', 'true', 'false', 'false']);
+        assert.deepEqual(tabs().map((t) => t.tabIndex), [-1, 0, -1, -1]);
+        tabs()[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+        assert.equal(tabs()[0].getAttribute('aria-selected'), 'true');
+      } finally {
+        modal.close({ silent: true });
+      }
+    });
+  });
+
+  it('asks the status endpoint on open and aborts the in-flight status and run requests on close', async () => {
+    await assertRequestLifecycle({
+      name: 'LenstronomyToolkitModal',
+      create: () => new LenstronomyToolkitModal(),
+      statusPath: '/api/toolkits/lenstronomy/status',
+      runPath: '/api/toolkits/lenstronomy/run',
+    });
+  });
+
+  it('marks the run as a custom lens (preset null) once a slider is edited', async () => {
+    const bodies: Record<string, unknown>[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith('/api/toolkits/lenstronomy/run')) bodies.push(JSON.parse(String(init?.body)));
+      return new Promise<Response>(() => {});
+    }) as typeof fetch;
+    try {
+      await withDom(async ({ document }) => {
+        const modal = new LenstronomyToolkitModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        try {
+          await waitFor(() => bodies.length > 0, 'first run');
+          assert.notEqual(bodies[0].preset, null, 'the opened preset is named');
+          const n = bodies.length;
+          const theta = modal.el.querySelector<HTMLInputElement>('[data-param="thetaE"]')!;
+          theta.value = '1.3';
+          theta.dispatchEvent(new Event('input', { bubbles: true }));
+          await waitFor(() => bodies.length > n, 'run after edit');
+          assert.equal(bodies.at(-1)!.preset, null);
+          assert.equal(bodies.at(-1)!.theta_e_arcsec, 1.3);
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = orig;
+    }
   });
 
   it('preserves hidden preset fields in POST payload when transitioning to custom edit', () => {
@@ -136,9 +216,7 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     assert.ok(entry, 'lenstronomy-toolkit entry missing from LABS_HUB_CATALOG');
     assert.equal(entry.actionKey, 'onOpenLenstronomyToolkit');
 
-    const registrySrc = src('lib/toolkitRegistry.ts');
-    assert.match(registrySrc, /id:\s*'lenstronomy'/);
-    assert.match(registrySrc, /deepLinkLabId:\s*'lenstronomy-toolkit'/);
+    assert.equal(getToolkitById('lenstronomy')?.deepLinkLabId, 'lenstronomy-toolkit');
 
     const mainSrc = src('main.ts');
     assert.match(mainSrc, /createLazyModal\(\s*'lenstronomyToolkit'/);
@@ -146,21 +224,30 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     assert.match(mainSrc, /case 'lenstronomy-toolkit':/);
   });
 
-  it('exposes honest engine badge, upload/export controls, subhalo (x,y), light-theme labels, and no silent z_source coercion', () => {
+  it('exposes honest engine badge, upload and export controls, subhalo (x,y) inputs and light-theme canvas labels', async () => {
+    await withDom(async ({ document }) => {
+      const modal = new LenstronomyToolkitModal();
+      document.body.appendChild(modal.el);
+      modal.open();
+      try {
+        const text = modal.el.textContent ?? '';
+        assert.ok(!text.includes('Dual-Engine Strong Lensing Studio'));
+        assert.equal(modal.el.querySelector('[data-role="engine"]')?.textContent, 'Analytical Preview');
+        const upload = modal.el.querySelector<HTMLInputElement>('[data-role="obs-upload"]');
+        assert.equal(upload?.type, 'file');
+        assert.equal(upload?.accept, '.fits,.fit,.hdf5,.h5,.csv,.dat,.txt,.json');
+        for (const a of ['download-csv', 'download-json', 'download-tex', 'download-png']) {
+          assert.ok(modal.el.querySelector(`[data-action="${a}"]`), a);
+        }
+        for (const p of ['subhaloX', 'subhaloY', 'gammaExtPaDeg', 'fovHalfArcsec']) {
+          assert.ok(modal.el.querySelector(`[data-param="${p}"]`), p);
+        }
+      } finally {
+        modal.close({ silent: true });
+      }
+    });
+    // Canvas drawing cannot be observed under happy-dom's stub 2D context.
     const modalSrc = src('components/LenstronomyToolkitModal.ts');
-    assert.ok(!modalSrc.includes('Dual-Engine Strong Lensing Studio'));
-    assert.match(modalSrc, /Analytical Preview/);
-    assert.match(modalSrc, /data-role="obs-upload"/);
-    assert.match(modalSrc, /accept="\.fits,\.fit,\.hdf5,\.h5,\.csv,\.dat,\.txt,\.json"/);
-    assert.match(modalSrc, /data-action="download-csv"/);
-    assert.match(modalSrc, /data-action="download-json"/);
-    assert.match(modalSrc, /data-action="download-tex"/);
-    assert.match(modalSrc, /data-action="download-png"/);
-    assert.match(modalSrc, /data-param="subhaloX"/);
-    assert.match(modalSrc, /data-param="subhaloY"/);
-    assert.match(modalSrc, /data-param="gammaExtPaDeg"/);
-    assert.match(modalSrc, /data-param="fovHalfArcsec"/);
-    // Light-theme contrast-safe label fill + halo stroke
     assert.match(modalSrc, /const labelFill = isLight \? '#0f172a' : '#ffffff'/);
     assert.match(modalSrc, /ctx\.strokeText\(img\.label/);
 

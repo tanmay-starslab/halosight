@@ -1,3 +1,4 @@
+// Source-level on purpose: what remains asserts portal viewer3d.js and index.html CSS offsets, media queries and shader text (A55B-02 to A55B-13), which need a real WebGL context or layout; no covering test for the shader and star/dust clamp code (e2e_hud_layout.py measures HUD overlap on the standalone 3D page at 1440x900 and 1280x720 only, and its 1280x720 case is the only short viewport).
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -8,19 +9,7 @@ function readRepoFile(relFromUi: string): string {
 }
 
 describe('Wave-78C: 3D Render Studio overlap, tooltip, camera, and Post-FX regressions (Audit 55B)', () => {
-  it('A55B-01: .cgs-cam-preset-pill clears #v3d-left-rail (top >= 374px) and hides below 564px height', () => {
-    const vpSrc = readRepoFile('src/components/Viewport3D.ts');
-    const pillRule = vpSrc.match(/\.cgs-cam-preset-pill\s*\{([^}]*)\}/)?.[1] ?? '';
-    const topMatch = pillRule.match(/top:\s*(\d+)px/);
-    assert.ok(topMatch, 'Expected top in px on .cgs-cam-preset-pill');
-    assert.ok(Number(topMatch[1]) >= 374, `Expected .cgs-cam-preset-pill top >= 374px, got ${topMatch[1]}px`);
-    assert.doesNotMatch(pillRule, /top:\s*246px/, 'Stale top: 246px must be removed');
-    assert.ok(
-      vpSrc.includes('height < 564'),
-      'updatePresetPillVisibility() must hide pill when viewport height < 564px',
-    );
-  });
-
+  // A55B-01 (camera preset pill offset and short-stage hiding) is mounted in viewport3dPresetPillMounted.test.ts.
   it('A55B-02: hosted ICM, IGM, and ISM viewer3d.js wire shared Render Studio & star/dust parity', () => {
     const compatSrc = readRepoFile('../portals/cgm/js/renderStudioCompat.js');
     for (const sym of [

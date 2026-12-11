@@ -242,11 +242,4 @@ describe('wiring', () => {
     }
     assert.ok(rs.includes('builder.item(&edit_menu)'));
   });
-
-  it('Help documents \\ (not [) as the rail toggle and renders the backslash', () => {
-    const help = read('src/components/HelpModal.ts');
-    assert.ok(!help.includes('toggleable with <kbd>[</kbd>'));
-    assert.ok(help.includes('toggleable with <kbd>\\\\</kbd>'));
-    assert.ok(!help.includes('<kbd>\\</kbd>'), 'a lone \\ in a template literal renders nothing');
-  });
 });

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   GALAX_PRESET_IDS,
+  GalaxToolkitModal,
   defaultGalaxRequest,
   fmtGalaxFinite,
   fmtGalaxSci,
@@ -15,11 +16,14 @@ import {
   validateGalaxRawInputs,
   type GalaxToolkitResponse,
 } from '../GalaxToolkitModal';
+import { withDom } from '../../test/domHarness';
+import { waitFor } from '../../test/toolkitModalProUx';
+import { assertModalShell, assertRequestLifecycle } from '../../test/modalShell';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
 import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../../icons/toolkitGlassIcons';
-
+// Source-level on purpose (main.ts wiring only): main.ts boots the whole app and cannot be imported; real behaviour covered by the Playwright smoke job.
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
 describe('GalaxToolkitModal configuration, icon, registration, and UI invariants', () => {
@@ -50,27 +54,62 @@ describe('GalaxToolkitModal configuration, icon, registration, and UI invariants
     assert.equal(fmtGalaxSci(Number.NaN, 1), '--');
   });
 
-  it('satisfies WCAG 2.2 AA modal semantics, AbortController lifecycle, and clean typography', () => {
-    const modalSrc = src('components/GalaxToolkitModal.ts');
-    assert.ok(!modalSrc.includes('\u00b7'), 'Must not contain middle dot U+00B7');
-    assert.ok(!modalSrc.includes('\u2022'), 'Must not contain bullet U+2022');
-    assert.ok(!/\btitle=/.test(modalSrc), 'Must use data-tooltip instead of native title attribute');
-    assert.match(modalSrc, /role="dialog"/);
-    assert.match(modalSrc, /aria-modal="true"/);
-    assert.match(modalSrc, /role="tablist"/);
-    assert.match(modalSrc, /role="tab"/);
-    assert.match(modalSrc, /aria-selected=/);
-    assert.match(modalSrc, /:focus-visible/);
-    assert.match(modalSrc, /prefers-reduced-motion:\s*reduce/);
-    assert.match(modalSrc, /\/api\/toolkits\/galax\/status/);
-    assert.match(modalSrc, /\/api\/toolkits\/galax\/run/);
-    assert.match(modalSrc, /new AbortController\(\)/);
-    assert.match(modalSrc, /runRequestGen/);
-    assert.match(modalSrc, /statusRequestGen/);
-    assert.match(modalSrc, /abortPendingRequests\(\)/);
-    assert.match(modalSrc, /\[data-theme="light"\]\s+\.galax-tk-badge/);
-    assert.match(modalSrc, /\[data-theme="light"\]\s+\.galax-tk-kpi/);
-    assert.match(modalSrc, /\[data-theme="light"\]\s+\.galax-tk-code/);
+  it('opens as an accessible dialog with four selectable tabs, no dot separators, no native titles and the shipped theme and focus rules', async () => {
+    await assertModalShell({
+      name: 'GalaxToolkitModal',
+      create: () => new GalaxToolkitModal(),
+      tabs: 4,
+      panels: 4,
+      tooltips: true,
+      themeRules: true,
+      canvases: true,
+      cssRules: [/:focus-visible/, /\[data-theme="light"\]\s+\.galax-tk-badge/, /\[data-theme="light"\]\s+\.galax-tk-kpi/, /\[data-theme="light"\]\s+\.galax-tk-code/],
+    });
+  });
+
+  it('asks the status endpoint on open, posts the run, and aborts the in-flight run on close', async () => {
+    await assertRequestLifecycle({
+      name: 'GalaxToolkitModal',
+      create: () => new GalaxToolkitModal(),
+      statusPath: '/api/toolkits/galax/status',
+      runPath: '/api/toolkits/galax/run',
+      runSelector: '[data-galax-run]',
+    });
+  });
+
+  it('ignores a run response that arrives after a newer run started', async () => {
+    const calls: ((r: Response) => void)[] = [];
+    const orig = globalThis.fetch;
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input);
+      return new Promise<Response>((res) => {
+        // Ignores the abort signal on purpose: models a response already in flight.
+        if (url.endsWith('/api/toolkits/galax/run')) calls.push(res);
+      });
+    }) as typeof fetch;
+    const fail = (msg: string) => new Response(JSON.stringify({ error: msg }), { status: 500 });
+    try {
+      await withDom(async ({ document }) => {
+        const modal = new GalaxToolkitModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        try {
+          await waitFor(() => calls.length > 0, 'first run');
+          document.body.querySelector<HTMLElement>('[data-galax-run]')!.click();
+          await waitFor(() => calls.length > 1, 'second run');
+          const err = () => modal.el.querySelector('[data-galax-error]')?.textContent ?? '';
+          calls[0](fail('stale-A'));
+          await new Promise((r) => setTimeout(r, 10));
+          assert.equal(err(), '', 'the superseded run must not show its error');
+          calls.at(-1)!(fail('fresh-B'));
+          await waitFor(() => err() === 'fresh-B', 'latest run error shown');
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = orig;
+    }
   });
 
   it('is registered in toolkitGlassIcons, toolkitRegistry, LabsHubModal, CommandPalette, deepLinks, and main.ts', () => {

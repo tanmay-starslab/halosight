@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { AGENT_DASHBOARD_TABS } from '../AgentDashboardModal';
 import {
   ClusterWorkbenchPanel,
   SLURM_TOOLKIT_PRESETS,
@@ -83,19 +85,77 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
     assert.equal(formatRamGb(512 * 1024), '512 GB');
   });
 
-  it('enforces UI invariants: zero dot separators, zero raw title=, unified data-tooltip, no localStorage, wired into AgentDashboardModal', () => {
-    const panelCode = readSrc('components/ClusterWorkbenchPanel.ts');
-    const modalCode = readSrc('components/AgentDashboardModal.ts');
-    const codeNoComments = panelCode.replace(/\/\/.*$/gm, '');
+  it('mounted panel: no dot or bullet separators, no title=, data-tooltip on controls, 24+ partitions, cancel and recent jobs, no localStorage', async () => {
+    await withDom(async ({ document }) => {
+      const storageCalls: string[] = [];
+      const ls = globalThis.localStorage;
+      const origGet = ls.getItem.bind(ls);
+      const origSet = ls.setItem.bind(ls);
+      ls.getItem = (k: string) => (storageCalls.push(k), origGet(k));
+      ls.setItem = (k: string, v: string) => (storageCalls.push(k), origSet(k, v));
+      const partitions = Array.from({ length: 24 }, (_, i) => ({
+        name: `part${i}`,
+        availability: 'up',
+        timelimit: '4:00:00',
+        nodes: 4,
+        state: 'idle',
+        cpus_per_node: '64',
+        memory_mb: '256000',
+        gres: 'none',
+      }));
+      const fetchImpl: typeof fetch = async () =>
+        new Response(
+          JSON.stringify({
+            slurm_available: true,
+            binaries: { squeue: true, sinfo: true, sacct: true, sbatch: true, scancel: true },
+            hostname: 'compute01<img src=x data-xss=host>',
+            cpu_cores: 32,
+            ram_total_mb: 320000,
+            ram_available_mb: 250000,
+            workspace_jobs_dir: '/tmp/slurm_jobs',
+            partitions,
+            active_jobs: [
+              { job_id: '420001', name: 'yt', partition: 'part0', state: 'RUNNING', elapsed: '0:10', timelimit: '1:00:00', nodes: 1, cpus: 4, nodelist_or_reason: 'n1', log_available: true },
+              { job_id: '420002', name: 'cloudy', partition: 'part1', state: 'PENDING', elapsed: '0:00', timelimit: '1:00:00', nodes: 1, cpus: 4, nodelist_or_reason: 'Priority', log_available: false },
+            ],
+            recent_jobs: [
+              { job_id: '419900', name: 'old', partition: 'part0', state: 'COMPLETED', exit_code: '0:0', elapsed: '00:12:00', log_available: true },
+            ],
+            warnings: [],
+          }),
+          { status: 200 },
+        );
+      const panel = new ClusterWorkbenchPanel({ apiBase: 'http://127.0.0.1:8765', fetchImpl });
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      try {
+        panel.mount(host);
+        await panel.refreshStatus();
+        const text = host.textContent ?? '';
+        assert.ok(!text.includes('\u00b7'), 'must not contain middle dot separators');
+        assert.ok(!text.includes('\u2022'), 'must not contain bullet separators');
+        assert.equal(host.querySelectorAll('[title]').length, 0, 'must not use raw title= attributes');
+        const tipped = host.querySelectorAll('button[data-tooltip]');
+        assert.ok(tipped.length > 0, 'controls use the unified data-tooltip attribute');
+        for (const b of host.querySelectorAll('button[disabled]')) {
+          assert.ok(b.getAttribute('data-tooltip') || b.textContent?.trim(), 'disabled control is still labelled');
+        }
+        assert.equal(host.querySelectorAll('[data-cluster-cancel-job]').length, 2, 'Cancel button for each active job');
+        assert.ok(host.querySelector('[data-cluster-recent-jobs]'), 'sacct recent jobs table renders');
+        assert.equal(host.querySelectorAll('img[data-xss]').length, 0, 'dynamic text is escaped, not parsed as HTML');
+        assert.ok(text.includes('<img src=x data-xss=host>'), 'hostile hostname shown as literal text');
+        for (const p of partitions) assert.ok(text.includes(p.name), `partition ${p.name} listed (no 20-row slice)`);
+        assert.deepEqual(storageCalls, [], 'must not touch localStorage');
+      } finally {
+        panel.destroy();
+      }
+    });
+  });
 
-    assert.ok(!panelCode.includes('\u00b7'), 'must not contain middle dot separators');
-    assert.ok(!panelCode.includes('\u2022'), 'must not contain bullet separators');
-    assert.ok(!/\btitle=/.test(panelCode), 'must not use raw HTML title= attributes');
-    assert.ok(panelCode.includes('data-tooltip='), 'must use unified data-tooltip attributes');
-    assert.ok(!codeNoComments.includes('localStorage'), 'must not touch localStorage');
-    assert.ok(panelCode.includes('escapeHtml('), 'must escape dynamic HTML content');
-    assert.ok(modalCode.includes('ClusterWorkbenchPanel'), 'AgentDashboardModal must wire ClusterWorkbenchPanel');
-    assert.ok(modalCode.includes("id: 'cluster'"), 'AgentDashboardModal must register cluster tab');
+  it('is registered as the cluster tab of AgentDashboardModal', () => {
+    assert.ok(AGENT_DASHBOARD_TABS.some((t) => t.id === 'cluster'), 'AgentDashboardModal must register cluster tab');
+    // residual source check: constructing the whole modal needs the agent runtime, not mountable here
+    assert.ok(readSrc('components/AgentDashboardModal.ts').includes('new ClusterWorkbenchPanel('));
   });
 
   it('handles cluster status, preview, confirmation-gated submit, and log tail via fetchImpl', async () => {
@@ -411,10 +471,5 @@ describe('ClusterWorkbenchPanel (Phase A4 HPC / Slurm Orchestrator)', () => {
     await panel.cancelJob('420001');
     assert.ok(cancelledUrl.endsWith('/api/cluster/jobs/420001/cancel'));
     panel.destroy();
-
-    const code = readSrc('components/ClusterWorkbenchPanel.ts');
-    assert.ok(!code.includes('parts.slice(0, 20)'), 'must not slice partitions to 20 rows');
-    assert.ok(code.includes('data-cluster-cancel-job'), 'must render Cancel button for active jobs');
-    assert.ok(code.includes('data-cluster-recent-jobs'), 'must render sacct recent jobs table');
   });
 });

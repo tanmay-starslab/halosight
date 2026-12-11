@@ -1,3 +1,4 @@
+// Source-level on purpose: asserts WGSL and GLSL shader text that no DOM environment compiles (the WebGPU engine needs a GPU adapter and no CI job drives it); the camera basis maths imported here is tested by calling it; no covering test for the shader text.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

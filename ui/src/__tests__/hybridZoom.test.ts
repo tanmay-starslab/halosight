@@ -1,3 +1,4 @@
+// Source-level on purpose: the shader grep checks GLSL text, and the planner tests above it are already pure-function tests; no covering test for shader compilation (e2e_smoke_qa.py boots the main app only and never loads a portal; e2e_hud_layout.py loads the standalone 3D page but measures layout, not shader build).
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

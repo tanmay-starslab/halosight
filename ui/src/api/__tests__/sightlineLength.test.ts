@@ -30,10 +30,20 @@ describe('sightlineLengthKpc', () => {
 });
 
 describe('3D overlay ray length', () => {
+  // The page script is inline in the portal HTML: run its real rayEndpoints with the page globals supplied.
+  const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+  const fnSrc = html.slice(html.indexOf('function rayEndpoints('), html.indexOf('class UnifiedStudioApp'));
+  type Rays = (half: number, b: number, az: number, inc: number) => { p0: number[]; p1: number[] };
+  const rays = (scale: string, r200c: string): Rays =>
+    new Function('qs', 'scale', `${fnSrc}; return rayEndpoints;`)(new URLSearchParams(r200c ? { r200c } : {}), scale) as Rays;
+  const length = (r: { p0: number[]; p1: number[] }) => Math.hypot(r.p1[0] - r.p0[0], r.p1[1] - r.p0[1], r.p1[2] - r.p0[2]);
+
   it('unified3d draws the per-scale default, not 1.1 x box', () => {
-    const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
-    const fn = html.slice(html.indexOf('function rayEndpoints('), html.indexOf('class UnifiedStudioApp'));
-    assert.match(fn, /\(scale === "CGM" \|\| scale === "ICM"\) && r200 > 0 \? Math\.min\(r200, halfKpc\) : halfKpc/);
-    assert.doesNotMatch(fn, /halfKpc \* 1\.1/);
+    // CGM/ICM: 2 x r200c, clamped to the box; otherwise one box crossing (2 x half).
+    assert.ok(Math.abs(length(rays('CGM', '300')(500, 0, 0, 90)) - 600) < 1e-6);
+    assert.ok(Math.abs(length(rays('CGM', '900')(500, 0, 0, 90)) - 1000) < 1e-6, 'clamped to the box');
+    assert.ok(Math.abs(length(rays('CGM', '')(500, 0, 0, 90)) - 1000) < 1e-6, 'one box crossing without r200c');
+    assert.ok(Math.abs(length(rays('IGM', '300')(500, 0, 0, 90)) - 1000) < 1e-6, 'r200c ignored outside CGM and ICM');
+    assert.ok(length(rays('IGM', '')(500, 0, 0, 90)) < 1.1 * 1000 - 1, 'never 1.1 x box');
   });
 });

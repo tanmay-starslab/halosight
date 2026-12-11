@@ -2,6 +2,8 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { TngApiTab } from '../components/TngApiTab';
+import { withDom } from '../test/domHarness';
 
 import {
   clearTngApiKey,
@@ -238,46 +240,58 @@ describe('Wave 87B TNG API Persistence, Multi-Field Search & SALSA Catalog Parit
     assert.equal(forbiddenCalls, 1);
   });
 
-  it('enforces all 14 multi-field search keys and Calm Graphite UX invariants in TngApiTab.ts', () => {
+  it('mounted TngApiTab renders all 14 multi-field search keys and Calm Graphite UX invariants', async () => {
+    await withDom(async ({ document }) => {
+      const tab = new TngApiTab({ onOpenCutout: async () => {} });
+      document.body.appendChild(tab.el);
+      try {
+        const html = tab.el.innerHTML;
+        const requiredFields = [
+          'mass_log_msun',
+          'mass_stars',
+          'mass_gas',
+          'mass_dm',
+          'sfr',
+          'halfmassrad',
+          'halfmassrad_stars',
+          'vmax',
+          'veldisp',
+          'gasmetallicity',
+          'starmetallicity',
+          'primary_flag',
+          'subhaloflag',
+          'id',
+        ];
+        for (const field of requiredFields) {
+          assert.ok(
+            new RegExp(`["'\\s>(]${field}["'\\s<)]`).test(html),
+            `TngApiTab must render search field '${field}'`,
+          );
+        }
+
+        const text = tab.el.textContent ?? '';
+        assert.ok(text.includes('Remember key locally'));
+        assert.ok(text.includes('Clear saved key'));
+
+        const modes = [...tab.el.querySelectorAll('[data-mode-alias]')].map((e) => e.getAttribute('data-mode-alias'));
+        assert.deepEqual(modes, ['cutout-only', 'spectra-only', 'both']);
+
+        // Calm Graphite UX invariants: zero raw title=, uses data-tooltip, zero middle dots or bullets
+        assert.equal(tab.el.querySelectorAll('[title]').length, 0, 'TngApiTab must not render raw title attributes');
+        assert.ok(tab.el.querySelectorAll('[data-tooltip]').length > 0, 'TngApiTab must use data-tooltip');
+        assert.equal(text.includes('\u00b7'), false, 'no middle dot in rendered text');
+        assert.equal(text.includes('\u2022'), false, 'no bullet in rendered text');
+      } finally {
+        tab.destroy();
+      }
+    });
+  });
+
+  it('keeps TngApiTab source free of .title assignment (no native tooltips set from script)', () => {
     const src = readFileSync(resolve(process.cwd(), 'src/components/TngApiTab.ts'), 'utf8');
-
-    // All 14 required TNG search fields must be present
-    const requiredFields = [
-      'mass_log_msun',
-      'mass_stars',
-      'mass_gas',
-      'mass_dm',
-      'sfr',
-      'halfmassrad',
-      'halfmassrad_stars',
-      'vmax',
-      'veldisp',
-      'gasmetallicity',
-      'starmetallicity',
-      'primary_flag',
-      'subhaloflag',
-      'id',
-    ];
-    for (const field of requiredFields) {
-      assert.ok(
-        src.includes(`key: '${field}'`),
-        `TngApiTab.ts must include search field '${field}'`,
-      );
-    }
-
-    // Persistent key labels
-    assert.ok(src.includes('Remember key locally'));
-    assert.ok(src.includes('Clear saved key'));
-
-    // Mode aliases
-    assert.ok(src.includes('data-mode-alias="cutout-only"'));
-    assert.ok(src.includes('data-mode-alias="spectra-only"'));
-    assert.ok(src.includes('data-mode-alias="both"'));
-
-    // Calm Graphite UX invariants: zero raw title=, uses data-tooltip, zero middle dots
-    assert.equal(/\btitle="/.test(src), false, 'TngApiTab.ts must not contain raw title="..."');
     assert.equal(/\.title\s*=/.test(src), false, 'TngApiTab.ts must not assign .title =');
-    assert.ok(src.includes('data-tooltip="'), 'TngApiTab.ts must use data-tooltip');
+    assert.equal(/\btitle="/.test(src), false, 'TngApiTab.ts must not contain raw title="..."');
+    // Source-level on purpose: the mounted test only sees the initial render, not error/result states built later.
     assert.equal(src.includes('\u00b7'), false, 'TngApiTab.ts must not contain middle dot');
     assert.equal(src.includes('\u2022'), false, 'TngApiTab.ts must not contain bullet');
   });
