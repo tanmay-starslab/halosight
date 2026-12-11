@@ -5,7 +5,11 @@ import { describe, it } from 'node:test';
 
 import { withDom } from '../../test/domHarness';
 import { GalapyToolkitModal } from '../../components/GalapyToolkitModal';
+import { ExportModal } from '../../components/ExportModal';
 import { Hdf5Modal } from '../../components/Hdf5Modal';
+import { ProjectBundleModal } from '../../components/ProjectBundleModal';
+import { RoiBundlePanel } from '../../components/RoiBundlePanel';
+import { sanitizeProjectBundle } from '../projectBundle';
 import { LabsHubModal } from '../../components/LabsHubModal';
 import { LinetoolsToolkitModal } from '../../components/LinetoolsToolkitModal';
 import { MsaexpToolkitModal } from '../../components/MsaexpToolkitModal';
@@ -28,6 +32,14 @@ import {
 } from '../rovingTablist';
 
 const uiSrc = (...parts: string[]) => readFileSync(resolve(process.cwd(), 'src', ...parts), 'utf8');
+
+const exportCtx = () => ({
+  scale: 'CGM', objectId: 'o', galaxyLabel: 'g', suite: 'TNG50-1', bKpc: 45, rVirKpc: 215, redshift: 0.25, activeField: 'OVI', activeTab: 'spectra',
+  theme: 'dark', rUV: 20000, snr: 30, azimuthDeg: 0, inclinationDeg: 0, capture3dDataUrl: async () => null, captureRightCanvases: () => [],
+  serializeSession: () => ({ schemaVersion: 1 }), getCatalogRows: () => [],
+});
+const newExportModal = () => new ExportModal({ getContext: () => exportCtx() as never, onImportSession: () => {} });
+const newProjectBundle = () => new ProjectBundleModal({ captureCurrentBundle: () => sanitizeProjectBundle({}).bundle, applyProjectBundle: () => {}, onCopyText: async () => true });
 
 function makeFakeTab(selected = false): TabElementLike & {
   focused: boolean;
@@ -179,6 +191,7 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
   it('Escape closes each modal once, consumes the event, and ignores an already-handled (defaultPrevented) Escape', async () => {
     const cases: Array<[string, () => { open(): void; isOpen: boolean | (() => boolean); el?: HTMLElement }]> = [
       ['LabsHubModal', () => new LabsHubModal({}) as never],
+      ['ExportModal', () => newExportModal() as never],
       ['ShortcutsModal', () => new ShortcutsModal() as never],
       ['SpectrumExplainerModal', () => new SpectrumExplainerModal() as never],
       ['GalapyToolkitModal', () => new GalapyToolkitModal() as never],
@@ -222,12 +235,10 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
   });
 
   it('wires consumeEscapeEvent and overlay guards in the modals and overlays not mounted above', () => {
-    // Source-level on purpose: these need the full app shell or rich context objects to mount; real behaviour covered by the e2e_smoke_qa.py and e2e_a11y_smoke.py Playwright jobs.
-    for (const file of ['ExportModal.ts', 'IonZoomModal.ts']) {
-      const src = uiSrc('components', file);
-      assert.match(src, /consumeEscapeEvent/, `${file} must import/call consumeEscapeEvent`);
-      assert.match(src, /defaultPrevented/, `${file} must guard against defaultPrevented`);
-    }
+    // Source-level on purpose: IonZoomModal needs a rendered spectrum context and the other four are app-shell overlays; ExportModal's Escape is mounted above. Real behaviour covered by the e2e_smoke_qa.py and e2e_a11y_smoke.py Playwright jobs.
+    const src = uiSrc('components', 'IonZoomModal.ts');
+    assert.match(src, /consumeEscapeEvent/, 'IonZoomModal.ts must import/call consumeEscapeEvent');
+    assert.match(src, /defaultPrevented/, 'IonZoomModal.ts must guard against defaultPrevented');
     for (const file of ['AnalysisView.ts', 'TopHeader.ts', 'ObsOverlayPicker.ts', 'TngApiTab.ts']) {
       const src = uiSrc('components', file);
       assert.match(src, /consumeEscapeEvent/, `${file} must import/call consumeEscapeEvent`);
@@ -236,8 +247,11 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
     }
   });
 
-  it('arrow, Home and End keys move through the tabs of the Hdf5 and VO Interop dialogs', async () => {
+  it('arrow, Home and End keys move through the tabs of the Export, Project Bundle, ROI, Hdf5 and VO Interop dialogs', async () => {
     const cases: Array<[string, () => { open(): void; el: HTMLElement }]> = [
+      ['ExportModal', () => newExportModal() as never],
+      ['ProjectBundleModal', () => newProjectBundle() as never],
+      ['RoiBundlePanel', () => new RoiBundlePanel() as never],
       ['Hdf5Modal', () => new Hdf5Modal() as never],
       ['VoInteropModal', () => new VoInteropModal({ getContext: (() => ({ serializeSession: () => ({}) })) as never, onImportSession: () => {} }) as never],
     ];
@@ -266,14 +280,6 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
           globalThis.fetch = realFetch;
         }
       });
-    }
-  });
-
-  it('wires bindRovingTablist in the dialogs not mounted above', () => {
-    // Source-level on purpose: these dialogs need rich context objects or backend data to render enabled tabs; real behaviour covered by the e2e_a11y_smoke.py Playwright job.
-    for (const file of ['ExportModal.ts', 'ProjectBundleModal.ts', 'RoiBundlePanel.ts']) {
-      const src = uiSrc('components', file);
-      assert.match(src, /bindRovingTablist\s*\(/, `${file} must wire bindRovingTablist`);
     }
   });
 

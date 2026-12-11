@@ -1215,6 +1215,38 @@ def check_portal_exports_invariant(root: Path) -> Tuple[int, List[str]]:
     return mod.check_portal_exports(root)
 
 
+_TEST_READS_SOURCE = re.compile(r"readFileSync\(|readdirSync\(|\?raw")
+_TEST_RUNS_CODE = re.compile(r"withDom\(|mounted\(|from 'happy-dom'|from 'node:vm'|^import\s+(?!type\b)[^;]*?from\s+'\.[^']*(?<!domHarness)(?<!toolkitModalProUx)(?<!modalShell)'", re.M | re.S)
+
+
+def check_source_only_tests(root: Path) -> Tuple[int, List[str]]:
+    """UI tests that read source text and never run or mount project code must be allowlisted.
+
+    scripts/source_only_tests_allowlist.json maps each accepted exception to its reason, and the
+    test file must start with 'Source-level on purpose: <reason>; real behaviour covered by <job or test>'.
+    New grep-only tests fail here until they mount the component or are added with a reason.
+    """
+    import json
+
+    allow_path = root / "scripts" / "source_only_tests_allowlist.json"
+    allow = json.loads(allow_path.read_text(encoding="utf-8")) if allow_path.is_file() else {}
+    violations: List[str] = []
+    checked = 0
+    for path in sorted((root / "ui" / "src").rglob("__tests__/*.test.ts")):
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        checked += 1
+        if _TEST_READS_SOURCE.search(text) and not _TEST_RUNS_CODE.search(text) and rel not in allow:
+            violations.append(f"{rel}: reads source text and never mounts or imports project code; mount it or add it to scripts/source_only_tests_allowlist.json with a reason")
+    for rel in allow:
+        path = root / rel
+        if not path.is_file():
+            violations.append(f"{rel}: allowlisted but missing")
+        elif "Source-level on purpose:" not in path.read_text(encoding="utf-8", errors="replace")[:4000]:
+            violations.append(f"{rel}: allowlisted but lacks the top-of-file 'Source-level on purpose:' comment")
+    return checked, violations
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit HaloSight UI & README invariants.")
     parser.add_argument(
@@ -1245,6 +1277,7 @@ def main() -> int:
         ("One tooltip system: no CSS attr() pseudo-tooltips or SVG <title>", check_single_tooltip_system),
         ("No raw native title= / .title (data-tooltip only)", check_no_raw_title),
         ("Vendored portal ES module imports & exports resolve", check_portal_exports_invariant),
+        ("Grep-only UI tests are allowlisted with a reason", check_source_only_tests),
     ]
 
     all_violations: List[str] = []
