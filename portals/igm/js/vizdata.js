@@ -189,6 +189,7 @@ export async function loadManifestV2(url, {timeoutMs = 10000, fetchText = null} 
 }
 
 /* Mirrors tngsight.vizpack.validate_manifest_v2's key/type checks (design §3.3); throws Error naming the first problem. */
+const SKIPPED = new Set();   // warn once per unknown key
 export function validateManifestV2(m) {
   const bad = (where, what) => { throw new Error(`viz manifest: ${where}: ${what}`); };
   const need = (o, where, keys) => { if (!isObj(o)) bad(where, "missing or not an object"); for (const [k, t] of keys) if (!t(o[k])) bad(`${where}.${k}`, "missing or wrong type"); };
@@ -233,7 +234,8 @@ export function validateManifestV2(m) {
       for (const L of m.gas.levels) cube(f.cubes[L], `${w}.cubes.${L}`, "gas", L, f.vmin, f.vmax);
       continue;
     }
-    if (!VOL_KEYS.includes(k)) bad(w, "unknown field");
+    /* a field this viewer cannot draw (e.g. rho, OVIII, Pth, K, sigv*) is dropped, not fatal: the rest of the 3D view still works */
+    if (!VOL_KEYS.includes(k)) { if (!SKIPPED.has(k)) { SKIPPED.add(k); console.warn(`viz manifest: skipping unknown gas field "${k}"`); } delete m.gas.fields[k]; continue; }
     if (f.encoding !== undefined && !["log", "log10-u8"].includes(f.encoding)) bad(`${w}.encoding`, "unknown encoding");   // missing = log
     need(f, w, [["label", isStr], ["units", isStr], ["kind", x => ["density", "mass_weighted"].includes(x)], ["vmin", isNum], ["vmax", isNum],
       ["cmap", isStr], ["proj", isObj], ["vol_window", x => isVec(x, 2)], ["cubes", isObj]]);
