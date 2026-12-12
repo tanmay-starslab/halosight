@@ -86,7 +86,7 @@ def find_problems(vw: float, vh: float, rects: List[Dict]) -> List[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--url", default="http://127.0.0.1:8790")
-    ap.add_argument("--timeout-ms", type=int, default=20000)
+    ap.add_argument("--timeout-ms", type=int, default=120000)  # software GL (CI runners) now loads the real volume: the main thread blocks 15 s+ per viewport
     ap.add_argument("--shot-dir", type=Path, default=None, help="save a screenshot per case")
     ap.add_argument("--shift", default=None, help="SEL=TARGET: move SEL on top of TARGET (self-check only)")
     args = ap.parse_args(argv)
