@@ -213,7 +213,16 @@ export function createLodQueue(cfg) {
   const {par, isReady, isPending, fetch, isStopped = () => false} = cfg;
   const retryDelayMs = cfg.retryDelayMs ?? 3000, setTimer = cfg.setTimer || setTimeout;
   let plan = [], first = new Set(), active = 0;
-  const failed = new Map(), waiters = new Map(), tries = new Map();
+  const failed = new Map(), waiters = new Map(), tries = new Map(), cool = new Set(), spins = new Map();
+  // A fetch that resolves or is cancelled while its key is still not ready must not be re-requested in the same
+  // microtask chain: that spun the main thread forever. Two quick re-requests are allowed (a view change can cancel
+  // and re-ask), then the key is held out of pump() for a beat.
+  function hold(key) {
+    if (isReady(key)) { spins.delete(key); return; }
+    const n = (spins.get(key) || 0) + 1; spins.set(key, n);
+    if (n <= 2 || cool.has(key)) return; cool.add(key);
+    setTimer(() => { cool.delete(key); if (!isStopped()) pump(); }, cfg.cooldownMs ?? 250);
+  }
   function settle(key, err) {
     const ws = waiters.get(key); if (!ws) return; waiters.delete(key);
     for (const [res, rej] of ws) (err ? rej(err) : res());
@@ -226,11 +235,11 @@ export function createLodQueue(cfg) {
   function pump() {
     if (isStopped()) return;
     for (const key of plan) {
-      if (isReady(key) || isPending(key) || failed.has(key)) continue;
+      if (isReady(key) || isPending(key) || failed.has(key) || cool.has(key)) continue;
       const isFirst = first.has(key); if (!isFirst && active >= par) break;
       active++;
-      Promise.resolve(fetch(key, isFirst ? 0 : 1)).then(() => { cfg.onLoaded?.(key); settle(key, null); },
-        x => { if (x?.cancelled) { settle(key, x); return; }
+      Promise.resolve(fetch(key, isFirst ? 0 : 1)).then(() => { cfg.onLoaded?.(key); settle(key, null); hold(key); },
+        x => { if (x?.cancelled) { settle(key, x); hold(key); return; }
           failed.set(key, x); cfg.onFailed?.(key, x); settle(key, x);
           const n = (tries.get(key) || 0) + 1; tries.set(key, n);
           if (!isFirst && n <= 2) setTimer(() => { if (!isStopped() && failed.get(key) === x) { failed.delete(key); pump(); } }, retryDelayMs * n); })
@@ -242,7 +251,7 @@ export function createLodQueue(cfg) {
       waiters.delete(key);
       for (const w of ws) w[1](Object.assign(new Error("superseded by a newer view"), {cancelled: true}));
     }
-    plan = keys; first = new Set(firstKeys); failed.clear(); pump();
+    plan = keys; first = new Set(firstKeys); failed.clear(); cool.clear(); spins.clear(); pump();
   }
   return {setPlan, pump, wait, failed, get plan() { return plan; }, get active() { return active; }};
 }

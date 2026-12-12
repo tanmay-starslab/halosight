@@ -2106,6 +2106,8 @@ export class Viewport3D {
         window.location.href || 'http://localhost/',
       );
       url.searchParams.set('_v', String(Date.now()));
+      // drop the old object's "Refining N%" pill; the new stage reports its own
+      if (this.lodHudEl) this.lodHudEl.hidden = true;
       this.iframe.src = url.toString();
     }, RAPID_SWITCH_DEBOUNCE_MS);
   }

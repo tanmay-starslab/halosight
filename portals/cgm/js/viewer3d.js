@@ -2979,6 +2979,7 @@ void main() {
     return {...rangeState};
   }
   function setProjectionMode(m) {
+    const prevMode = projMode;
     const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
     const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
     if (next !== projMode) {
@@ -3005,23 +3006,25 @@ void main() {
     q('[data-v3d-proj="ortho"]')?.setAttribute("aria-pressed", String(projMode === "ortho"));
     const fovRow = q("#v3-fov-row"); if (fovRow) fovRow.style.opacity = projMode === "ortho" ? "0.55" : "";
     render();
-    viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov});
+    if (projMode !== prevMode) viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov}); // hook only on a real change: the host echoes our state back and an unconditional hook loops forever
     return projMode;
   }
   function setFov(deg) {
     const v = Math.max(15, Math.min(90, Math.round(Number(deg) || FOV)));
+    const fovChanged = v !== curFov;
     curFov = v; perspCam.fov = v; perspCam.updateProjectionMatrix();
     const elF = q("[data-v3d-fov]"), outF = q("#v3-fov-o");
     if (elF) elF.value = String(v);
     if (outF) outF.textContent = `${v}°`;
     fillRanges(); render();
-    viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov});
+    if (fovChanged) viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov});
     return curFov;
   }
   function setDepthBounds(startFrac = 0, endFrac = 1) {
     let s = Number.isFinite(+startFrac) ? Math.max(0, Math.min(0.99, +startFrac)) : 0;
     let e = Number.isFinite(+endFrac) ? Math.max(0.01, Math.min(1, +endFrac)) : 1;
     if (e < s + 0.01) { e = Math.min(1, s + 0.01); s = Math.max(0, e - 0.01); }
+    const prevBounds = depthBounds;
     depthBounds = [+(s.toFixed(3)), +(e.toFixed(3))];
     if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
     const nEl = q("[data-v3d-depth-near]"), fEl = q("[data-v3d-depth-far]");
@@ -3033,7 +3036,7 @@ void main() {
     fillRanges();
     if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: false});
     render();
-    viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
+    if (depthBounds[0] !== prevBounds[0] || depthBounds[1] !== prevBounds[1]) viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
     return [...depthBounds];
   }
   {
