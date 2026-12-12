@@ -23,6 +23,6 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[ARCHITECTURE.md](../ARCHITECTURE.md)** — System invariants (C1–C6), crate/UI map, binary wire contracts &amp; ADRs 1–7
 - **[USEOFDATA.md](../USEOFDATA.md)** — ApJ/JOSS simulation DOIs, CLOUDY `c17.03` (FG11) &amp; `c23.01` (FG20) provenance &amp; physical limitations
 - **[DEMO.md](../DEMO.md)** — Timed 2-minute conference &amp; referee demo script
-- **[CHANGELOG.md](../CHANGELOG.md)** — Full Keep-a-Changelog history through `v0.9.0` and `[Unreleased]`
+- **[CHANGELOG.md](../CHANGELOG.md)** — Full Keep-a-Changelog history through `v0.9.1` and `[Unreleased]`
 - **[THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)** — Third-party software &amp; data license notices
 - **[CONTRIBUTING.md](../CONTRIBUTING.md)** — Development workflow, invariants &amp; PR checklist

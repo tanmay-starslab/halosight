@@ -217,7 +217,7 @@ If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cf
   author       = {Singh, Tanmay},
   title        = {{HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations}},
   year         = {2026},
-  version      = {0.9.0},
+  version      = {0.9.1},
   institution  = {School of Earth and Space Exploration, Arizona State University},
   url          = {https://github.com/tanmay-starslab/halosight},
   license      = {MIT}
