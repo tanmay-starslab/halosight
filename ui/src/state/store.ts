@@ -548,7 +548,7 @@ export class StudioStore {
       activeScale: initial.scale,
       activeObject: initial.object,
       renderMode: 'volume',
-      activeField: 'OVI',
+      activeField: 'nH',
       activeEmissionLine: 'Ha_6563',
       cloudyModel: 'c17-fg11',
       layers: {

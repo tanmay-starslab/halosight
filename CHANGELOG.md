@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 3D view said "3D data not available (viz manifest: gas.fields.rho: unknown field)" for every hosted galaxy whose manifest lists extra gas fields (rho, OVIII, Pth, K, sigvx, sigvy, sigvz). The viewers now skip a gas field they cannot draw (one console warning per key) and validate the rest; a malformed known field still fails.
+- The desktop 3D view opened on O VI instead of n_H: the studio's default field was O VI since 0.1.0 and 0.9.0 started forwarding it to the viewer on first mount. The default is now n_H.
+
 ## [0.9.1] - 2026-12-11
 
 Patch release for the 0.9.0 desktop lag: the app could sit at 100% CPU, the ISM/CGM/ICM/IGM buttons did nothing, Render Studio would not open and the HUD stuck at "Refining 98%".
