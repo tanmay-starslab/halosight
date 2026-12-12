@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-11
+
+Patch release for the 0.9.0 desktop lag: the app could sit at 100% CPU, the ISM/CGM/ICM/IGM buttons did nothing, Render Studio would not open and the HUD stuck at "Refining 98%".
+
+### Fixed
+
+- Projection/depth echo loop (the main cause of the 0.9.0 lag): the viewers announced every field-of-view, projection and depth change back to the host even when nothing changed, so the host and the viewer kept echoing each other thousands of times a second. They now report only real changes (#2879).
+- IGM viewer crash on open: it referenced an emission-line setter that was never defined, so the IGM view failed to mount (#2879).
+- LOD fetch queue spin: a tile that finished loading (or was cancelled) without becoming ready was re-requested in a tight loop; it now waits 250 ms after two quick retries (#2879).
+- Stale "Refining N%" pill: the pill of the previous object stayed up while the next scale or galaxy loaded; it is now hidden when the stage reloads (#2879).
+
 ## [0.9.0] - 2026-12-09
 
 One line per change. Full unabridged entries: [docs/releases/0.9.0-detailed-notes.md](docs/releases/0.9.0-detailed-notes.md).
@@ -259,7 +270,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/tanmay-starslab/halosight/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/tanmay-starslab/halosight/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/tanmay-starslab/halosight/compare/v0.8.0...v0.8.1

@@ -1,4 +1,4 @@
-# HaloSight — User Guide (v0.9.0)
+# HaloSight — User Guide (v0.9.1)
 
 **HaloSight** unifies 3D volumetric exploration, exact 16-ion FP64 Voigt absorption-line spectroscopy, CLOUDY c17.03 ionization and emission diagnostics, and local simulation analysis across **4 cosmic scales** spanning 12 orders of magnitude — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
 

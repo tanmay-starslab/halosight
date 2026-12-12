@@ -53,7 +53,7 @@ import time
 import urllib.parse
 from typing import Any, Iterable, Mapping, Sequence
 
-SDK_VERSION = "0.9.0"
+SDK_VERSION = "0.9.1"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_WS_HANDSHAKE_HEADER_BYTES = 64 * 1024  # 64 KiB
 MAX_WS_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB

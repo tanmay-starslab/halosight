@@ -269,7 +269,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "cgs-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "cgs-core",
  "cgs-server",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "cgs-core"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "byteorder",
  "flate2",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "cgs-server"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "axum",
  "bytes",
