@@ -155,4 +155,35 @@ describe('3D render mode survives an object switch', () => {
         (vp as unknown as { destroy?: () => void }).destroy?.();
       }
     }));
+
+  it('a viewer created after a reload starts in the saved mode, not only after an object switch', () =>
+    withDom(() => {
+      writeDisplayPrefs({ renderMode3d: 'voronoi' });
+      const vp = new Viewport3D({ deferInitialMount: true });
+      try {
+        assert.equal(vp.getRenderMode(), 'voronoi');
+      } finally {
+        (vp as unknown as { destroy?: () => void }).destroy?.();
+        resetDisplayPrefs();
+      }
+    }));
+
+  it('an automatic (silent) clipmap fallback from the viewer is not saved, a menu pick is', () =>
+    withDom(() => {
+      const vp = new Viewport3D({ deferInitialMount: true });
+      const v = vp as unknown as { handleMessage(e: unknown): void; isTrustedIframeMessage(e: unknown): boolean; iframeReady: boolean; voronoiCapable: boolean };
+      try {
+        v.isTrustedIframeMessage = () => true;
+        v.iframeReady = true;
+        v.voronoiCapable = true;
+        vp.setRenderMode('voronoi');
+        v.handleMessage({ data: { type: 'cgs-render-mode-state', mode: 'clipmap', silent: true } });
+        assert.equal(readDisplayPrefs().renderMode3d, 'voronoi', 'field-driven fallback must not overwrite the choice');
+        v.handleMessage({ data: { type: 'cgs-render-mode-state', mode: 'slice', silent: false } });
+        assert.equal(readDisplayPrefs().renderMode3d, 'slice');
+      } finally {
+        (vp as unknown as { destroy?: () => void }).destroy?.();
+        resetDisplayPrefs();
+      }
+    }));
 });

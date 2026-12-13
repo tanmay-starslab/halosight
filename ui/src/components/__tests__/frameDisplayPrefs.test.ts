@@ -88,4 +88,15 @@ describe('3D viewer display prefs (iframe side)', () => {
     assert.equal(JSON.parse(localStorage.getItem(KEY)!).host.layers.starMix, 0.2);
     a.dom.teardown();
   });
+
+  it('restores the mode before colour map and opacity so they land in the mode that is shown', () => {
+    const a = page();
+    const order: string[] = [];
+    document.addEventListener('change', (e) => order.push((e.target as HTMLInputElement).id || (e.target as HTMLInputElement).value));
+    document.addEventListener('input', (e) => order.push((e.target as HTMLInputElement).id));
+    localStorage.setItem(KEY, JSON.stringify({ v: 1, frame: { cmap: 'ice', op: 0.8, mode: 'volume' } }));
+    restoreFrame(document);
+    assert.deepEqual(order, ['volume', 'v3-cmap', 'v3-op']);
+    a.dom.teardown();
+  });
 });

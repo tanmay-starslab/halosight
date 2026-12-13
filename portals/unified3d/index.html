@@ -4578,13 +4578,13 @@ function setRenderMode(rawMode, { silent = false } = {}) {
   if (next !== "clipmap" && !voronoiInspectorAvailable) {
     currentRenderMode = "clipmap";
     syncRenderModeUI();
-    postToParent({ type: "cgs-render-mode-state", mode: "clipmap" });
+    postToParent({ type: "cgs-render-mode-state", mode: "clipmap", silent: true });
     return false;
   }
   const changed = next !== currentRenderMode;
   currentRenderMode = next;
   syncRenderModeUI();
-  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode });
+  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode, silent });
   if (!silent && changed) sfx("select");
 
   if (currentRenderMode === "clipmap") {

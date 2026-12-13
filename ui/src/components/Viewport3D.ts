@@ -874,8 +874,9 @@ export class Viewport3D {
   private handsFreeBridgeLoading: Promise<HandsFreeBridgeController | null> | null = null;
   private destroyed = false;
   private activeCameraPreset: CameraPreset | null = null;
-  private pendingRenderMode: RenderMode | null = null;
-  private activeRenderMode: RenderMode = 'clipmap';
+  // The saved mode applies on the first mount too, not only after an object switch (see scheduleReload).
+  private activeRenderMode: RenderMode = readDisplayPrefs().renderMode3d ?? 'clipmap';
+  private pendingRenderMode: RenderMode | null = this.activeRenderMode === 'clipmap' ? null : this.activeRenderMode;
   private activeSplatRenderMode: SplatRenderModeConfig = {
     engineMode: 'volume-raymarch',
     radiativeTransfer: 'optically-thin',
@@ -3107,8 +3108,8 @@ export class Viewport3D {
       const rm = msg.mode;
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
-        // A mode picked in the viewer's own menu; ignore the clipmap fallback an incapable object reports.
-        if (this.iframeReady && this.voronoiCapable) writeDisplayPrefs({ renderMode3d: rm });
+        // Save only a mode picked in the viewer's own menu; silent reports are the page's automatic fallbacks or echoes of a host post.
+        if (this.iframeReady && this.voronoiCapable && !msg.silent) writeDisplayPrefs({ renderMode3d: rm });
       }
     } else if (msg.type === 'cgs:view3d-rules') {
       if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {

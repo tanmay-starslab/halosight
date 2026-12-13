@@ -36,6 +36,11 @@ function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); 
 /** Put the saved values back into the controls. Values the new object cannot show (no such colour map, disabled mode) are skipped but stay saved. */
 export function restoreFrame(doc, storage) {
   const f = readFrame(storage);
+  // Mode first: the viewer keeps colour map and opacity per mode, so they must land in the mode that will be shown.
+  if (typeof f.mode === "string") {
+    const r = Array.from(doc.querySelectorAll('input[name="v3-mode"]')).find((x) => x.value === f.mode);
+    if (r && !r.disabled && !r.checked) { r.checked = true; fire(r, "change"); }
+  }
   for (const [id, c] of Object.entries(CONTROLS)) {
     const el = doc.getElementById(id), v = f[c.key];
     if (!el || v === undefined) continue;
@@ -50,10 +55,6 @@ export function restoreFrame(doc, storage) {
       el.value = String(next);
     }
     fire(el, c.event);
-  }
-  if (typeof f.mode === "string") {
-    const r = Array.from(doc.querySelectorAll('input[name="v3-mode"]')).find((x) => x.value === f.mode);
-    if (r && !r.disabled && !r.checked) { r.checked = true; fire(r, "change"); }
   }
 }
 
