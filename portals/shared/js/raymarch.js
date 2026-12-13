@@ -30,7 +30,7 @@ uniform vec2 uDepthBounds; uniform int uOrtho; uniform vec3 uCamDir;
 uniform vec2 uWin; uniform sampler2D uLut; uniform float uOpacity, uSpv; uniform int uExact, uFrame;
 uniform float uGasMix, uStarMix, uStarQ, uStarS0; uniform vec3 uStarBal, uBg;
 uniform float uFadeDex, uStarKnee, uStarOcc;
-uniform float uPxAng, uAccW, uStarSat; uniform vec2 uLodC, uNear;
+uniform float uPxAng, uAccW, uStarSat, uLumaLift; uniform vec2 uLodC, uNear;
 uniform float uVolK, uVolGain, uStarFloor, uGasW; uniform vec2 uOccRange; uniform int uCompMode;
 uniform sampler3D uVel0, uVel1, uVel2; uniform vec3 uVelHave; uniform float uVelV; uniform int uVq; uniform vec2 uWWin;
 uniform sampler2D uTF; uniform int uTFOn, uTF2D, uTFW; uniform vec2 uTFWin; uniform float uShade, uGradMax, uGamma, uWRef;
@@ -336,8 +336,8 @@ void main() {
     /* #1436: occlusion changes the hue under the stars, never the brightness. The occluded composite is scaled up to the
        Rec. 601 luma of the plain screen of the un-occluded gas layer (recovered from g: occ only scales g - uBg), which is
        monotonic in the starlight, so the isophote where occ ramps up no longer shows as a dark shell around every
-       stellar body. Dark backgrounds (screen blend) only; capped so no channel exceeds 1 (hue kept) */
-    if (starOn && dot(uBg, vec3(0.299, 0.587, 0.114)) <= 0.5) {
+       stellar body. Off by default (uLumaLift 0, the v0.8.2 look: dust and starlight dim the gas under the stars). Dark backgrounds (screen blend) only; capped so no channel exceeds 1 (hue kept) */
+    if (uLumaLift > 0.5 && starOn && dot(uBg, vec3(0.299, 0.587, 0.114)) <= 0.5) {
       vec3 c0 = 1.0 - (1.0 - (uBg + (g - uBg) / max(1.0 - occ, 1e-3))) * (1.0 - star);
       float l = dot(fragColor.rgb, vec3(0.299, 0.587, 0.114)), l0 = dot(c0, vec3(0.299, 0.587, 0.114));
       if (l0 > l && l > 1e-6) fragColor.rgb *= min(l0 / l, 1.0 / max(fragColor.r, max(fragColor.g, fragColor.b))); }
@@ -415,7 +415,7 @@ export function makeMaterial(T, opts = {}) {
     uGasMix: u(1.0), uStarMix: u(0.0), uStarQ: u(8.0), uStarS0: u(10 ** (0.4 * (36.57212566588 - 21.5))), uStarBal: u(V3(1, 1, 1)),
     uBg: u(V3(5 / 255, 7 / 255, 11 / 255)),
     uFadeDex: u(1.0), uStarKnee: u(0.75), uStarOcc: u(0.9),
-    uSub: u(V2(0, 0)), uPxAng: u(0), uAccW: u(1), uLodC: u(V2(0, 0)), uNear: u(V2(0, 0)), uStarSat: u(1),
+    uSub: u(V2(0, 0)), uPxAng: u(0), uAccW: u(1), uLodC: u(V2(0, 0)), uNear: u(V2(0, 0)), uStarSat: u(1), uLumaLift: u(0),
     uVolK: u(0.25), uVolGain: u(1.0), uStarFloor: u(0.0), uGasW: u(1.0), uOccRange: u(V2(0.04, 0.45)), uCompMode: u(0),
     /* vel3d: packed velocity cubes (13 of the 16 texture units with the 9 cubes and the LUT), ±V of the linear encoding,
        the view (0 = none), and the weight's log window (column floor in integral mode, volume window in volume mode) */

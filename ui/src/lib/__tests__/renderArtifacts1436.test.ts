@@ -113,3 +113,19 @@ for (const p of ['cgm', 'icm', 'igm', 'ism']) test(`${p} viewer3d.js decides the
   // the shader patch target must still exist in the raymarch source, or the uniform is never declared
   assert.ok(SHARED_FRAG.includes('in vec3 vPos;'));
 });
+
+// v0.9.2 regression: the luma lift made every stellar body paler and washed the gas colour out, and the owner saw the
+// stars and dust as wrong. The lift stays available but off by default, so the composite is the v0.8.2 one.
+for (const [name, frag] of Object.entries(FRAGS)) test(`${name} raymarch.js luma lift is gated by uLumaLift, default 0 (v0.8.2 composite)`, () => {
+  assert.ok(/uniform float [^;]*\buLumaLift\b/.test(frag), 'uLumaLift declared');
+  assert.ok(frag.includes('if (uLumaLift > 0.5 && starOn && dot(uBg,'), 'lift runs only when uLumaLift is set');
+  const src = read(name === 'shared' ? 'portals/shared/js/raymarch.js' : 'portals/learn/shared/js/raymarch.js');
+  assert.ok(/uLumaLift: u\(0\)/.test(src), 'material default is 0');
+});
+
+test('with the lift off the composite is the plain occluded screen, as in v0.8.2 (dust still dims gas under stars)', () => {
+  const bg: V3 = [5 / 255, 7 / 255, 11 / 255], gas: V3 = [0.55, 0.2, 0.5], star: V3 = [0.5, 0.39, 0.22];
+  const off = dot(composite(gas, star, bg, 0.85, 1.0, 0.9, [0.08, 0.25], false), Y);
+  const on = dot(composite(gas, star, bg, 0.85, 1.0, 0.9, [0.08, 0.25], true), Y);
+  assert.ok(on > off + 0.02, `lift brightens (${off} -> ${on}); default must not apply it`);
+});
