@@ -58,6 +58,7 @@ HALOSIGHT_KEEP=(
   "cgm/js/renderStudioCompat.js"
   "cgm/js/webgpu_engine.js"
   "shared/js/view3d_rules.js"
+  "shared/js/displayprefs.js"
   "shared/js/svo_zoom_ladder.js"
   "shared/js/astroSplatStageController.js"
   "shared/js/gaussianSplatRenderer.js"

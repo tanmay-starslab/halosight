@@ -1,3 +1,5 @@
+import { bindDisplayPrefs, RESET_DISPLAY_EVENT } from './state/displayPrefs';
+import { installRailResize } from './lib/railResize';
 import './styles/fonts.css';
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
@@ -795,6 +797,9 @@ function bootstrap(): () => void {
         window.open(popOutDocsUrl, '_blank', 'noopener,noreferrer');
       });
   };
+
+  const displayPrefs = bindDisplayPrefs(store);
+  disposers.push(displayPrefs.dispose);
 
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
@@ -5767,6 +5772,14 @@ function bootstrap(): () => void {
     };
   });
   workspaceRouter.announcePresence();
+
+  disposers.push(installRailResize(rail.el));
+  const onResetDisplay = () => {
+    displayPrefs.reset();
+    viewport.resetDisplay();
+  };
+  window.addEventListener(RESET_DISPLAY_EVENT, onResetDisplay);
+  disposers.push(() => window.removeEventListener(RESET_DISPLAY_EVENT, onResetDisplay));
 
   const body = document.createElement('div');
   body.className = 'studio-body';

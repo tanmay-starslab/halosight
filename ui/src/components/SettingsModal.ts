@@ -91,6 +91,7 @@ import { formatShortcutLabel } from '../lib/shortcutKeys';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
+import { RESET_DISPLAY_EVENT } from '../state/displayPrefs';
 import {
   FPS_CAP_OPTIONS,
   IONIZATION_TABLE_OPTIONS,
@@ -2012,6 +2013,16 @@ export class SettingsModal {
 
               <div class="settings-reset-bar">
                 <div class="settings-row-text">
+                  <div class="settings-row-title">Reset Display Settings</div>
+                  <div class="settings-row-sub">Layers, colour map, transfer and render mode return to defaults. Panel width is kept.</div>
+                </div>
+                <button type="button" class="settings-danger-btn" data-action="reset-display">
+                  Reset Display
+                </button>
+              </div>
+
+              <div class="settings-reset-bar">
+                <div class="settings-row-text">
                   <div class="settings-row-title">Reset All Settings</div>
                   <div class="settings-row-sub">Restore workspace, 3D, spectra, HPC, and AI provider preferences to defaults.</div>
                 </div>
@@ -2666,6 +2677,12 @@ export class SettingsModal {
       });
     });
 
+    this.el.querySelector('[data-action="reset-display"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
+      this.opts.onNotify?.('Display settings restored to defaults');
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-action="reset-settings"]').forEach((btn) => {
       btn.addEventListener('click', () => {
         if (btn.dataset.resetArmed !== 'true') {
@@ -2690,6 +2707,7 @@ export class SettingsModal {
         this.disarmResetButtons();
         uisfx.play('select');
         settingsStore.reset();
+        window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
         store.patch({ swapPanes: false });
         setPreferLocalOfflinePacks(true);
         this.syncOfflineDataPacksUI();

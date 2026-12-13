@@ -26,7 +26,7 @@ def test_keep_list_names_the_progressive_lod_files_and_they_exist():
     assert "shared/js/progressive_lod.js" in keep
     assert "cgm/js/viewer3d.js" in keep
     # HaloSight-born modules with no upstream copy: the 3D rule table and the fork Render Studio shim
-    for rel in ("shared/js/view3d_rules.js", "cgm/js/renderStudioCompat.js", "cgm/js/webgpu_engine.js"):
+    for rel in ("shared/js/view3d_rules.js", "shared/js/displayprefs.js", "cgm/js/renderStudioCompat.js", "cgm/js/webgpu_engine.js"):
         assert rel in keep, rel
     # HaloSight-diverged modules whose exports/URLs are imported by kept viewers, unified3d, or ui tests (#1567)
     for rel in (

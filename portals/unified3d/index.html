@@ -2613,6 +2613,7 @@ import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
 import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
+import { restoreFrame, installFramePrefs } from "/portals/shared/js/displayprefs.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
 import { createTelemetryTracker, compositeStageOverlays } from "/portals/shared/js/studioHostBridge.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
@@ -4577,13 +4578,13 @@ function setRenderMode(rawMode, { silent = false } = {}) {
   if (next !== "clipmap" && !voronoiInspectorAvailable) {
     currentRenderMode = "clipmap";
     syncRenderModeUI();
-    postToParent({ type: "cgs-render-mode-state", mode: "clipmap" });
+    postToParent({ type: "cgs-render-mode-state", mode: "clipmap", silent: true });
     return false;
   }
   const changed = next !== currentRenderMode;
   currentRenderMode = next;
   syncRenderModeUI();
-  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode });
+  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode, silent });
   if (!silent && changed) sfx("select");
 
   if (currentRenderMode === "clipmap") {
@@ -9878,6 +9879,8 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
       updateParcelOverlayDOM();
       syncOrbitTrackingLoop();
     }
+    restoreFrame(document);
+    installFramePrefs(document);
     if (colorblindSafeMode) {
       applyColorblindSafeMode(true);
     }

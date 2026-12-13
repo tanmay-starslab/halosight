@@ -12,3 +12,14 @@ declare module '*portals/shared/js/colormaps.js' {
   export function lut(name: string, n?: number): Uint8Array;
   export function cssGradient(name: string, n?: number): string;
 }
+
+declare module '*portals/shared/js/displayprefs.js' {
+  export const KEY: string;
+  export function readFrame(storage?: Storage): Record<string, unknown>;
+  export function saveFrame(key: string, value: unknown, storage?: Storage): boolean;
+  export function restoreFrame(doc: Document, storage?: Storage): void;
+  export function installFramePrefs(
+    doc: Document,
+    opts?: { storage?: Storage; assumeTrusted?: boolean },
+  ): () => void;
+}
