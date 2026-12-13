@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 3D view said "3D data not available (viz manifest: gas.fields.rho: unknown field)" for every hosted galaxy whose manifest lists extra gas fields (rho, OVIII, Pth, K, sigvx, sigvy, sigvz). The viewers now skip a gas field they cannot draw (one console warning per key) and validate the rest; a malformed known field still fails.
 - The desktop 3D view opened on O VI instead of n_H: the studio's default field was O VI since 0.1.0 and 0.9.0 started forwarding it to the viewer on first mount. The default is now n_H.
 
+## [0.9.2] - 2026-12-12
+
+Patch release: hosted galaxies load their 3D view again.
+
+### Fixed
+
+- The 3D view of hosted galaxies refused manifests that list newer gas fields; the viewers now skip fields they do not know and load the rest (#2881).
+- The default 3D field is nH again (#2881).
+- Test setup limits for software GL: the browser smoke job and the HUD layout test now allow the time software-rendered runners need (#2881).
+
 ## [0.9.1] - 2026-12-11
 
 Patch release for the 0.9.0 desktop lag: the app could sit at 100% CPU, the ISM/CGM/ICM/IGM buttons did nothing, Render Studio would not open and the HUD stuck at "Refining 98%".
@@ -275,7 +285,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/tanmay-starslab/halosight/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/tanmay-starslab/halosight/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/tanmay-starslab/halosight/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/tanmay-starslab/halosight/compare/v0.8.1...v0.8.2
