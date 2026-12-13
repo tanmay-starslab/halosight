@@ -1,0 +1,40 @@
+name: OpenQodex
+
+# Advisory scanner run (secrets, SAST, dependency vulns, lint, workflow checks). Not a required check;
+# "CI Required Gate" is unchanged. review: off keeps it scanners-only, so no model service is called
+# and no secret is used. Enabling the AI review is an owner decision (needs the ANTHROPIC_API_KEY secret).
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+  actions: read
+
+# Same fast-CI rule as ci.yml: a newer push cancels the older run of the same PR.
+concurrency:
+  group: openqodex-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DO_NOT_TRACK: "1"
+  OPENQODEX_TELEMETRY: "0"
+
+jobs:
+  scan:
+    name: OpenQodex Scan
+    # Dependabot PRs are skipped as noise; they get a read-only token and no SARIF upload anyway.
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the scan needs the PR base commit
+          persist-credentials: false
+      - name: OpenQodex scan
+        uses: openqodex/openqodex@beec7519c2cc1c03bcb10d1657a06e98c3dff3f8 # v0 (0.29.3)
+        with:
+          review: "off"
+          # Fork PRs get a read-only token, so the SARIF upload would fail there.
+          upload-sarif: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
