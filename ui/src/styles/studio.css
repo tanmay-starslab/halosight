@@ -3728,7 +3728,8 @@ input[type='range']::-webkit-slider-thumb:hover {
 
 /* Full-Height VS Code / Orca-Style Left Activity Rail */
 .scale-rail {
-  width: 296px;
+  position: relative;
+  width: var(--cgs-rail-w, 296px);
   flex-direction: row;
   overflow: hidden;
   transition: width 220ms var(--ease-spring);
@@ -3736,6 +3737,41 @@ input[type='range']::-webkit-slider-thumb:hover {
 
 .scale-rail.collapsed {
   width: 48px;
+}
+
+/* Drag handle on the rail's right edge; the width transition is off while dragging so the edge follows the pointer. */
+.scale-rail.is-resizing {
+  transition: none;
+}
+
+body.rail-resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.rail-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 3;
+  touch-action: none;
+}
+
+.rail-resize-handle:hover,
+.scale-rail.is-resizing .rail-resize-handle {
+  background: var(--accent-soft, rgba(96, 165, 250, 0.22));
+}
+
+.rail-resize-handle:focus-visible {
+  outline: 2px solid var(--focus-ring, #60a5fa);
+  outline-offset: -2px;
+}
+
+.scale-rail.collapsed .rail-resize-handle {
+  display: none;
 }
 
 .rail-activity-strip {
@@ -3895,7 +3931,7 @@ input[type='range']::-webkit-slider-thumb:hover {
 
 @media (max-width: 1180px) {
   .scale-rail {
-    width: 238px;
+    width: var(--cgs-rail-w, 238px);
   }
 
   .scale-rail.collapsed {

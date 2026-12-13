@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
+- Settings: Reset Display Settings.
+
+### Changed
+
+- Layers, colour map, transfer, 3D render mode and the viewer's colour map, opacity, gas mix and mode now stay as set when you switch object or scale or reload the page.
+
 ### Fixed
 
 - Stars and dust in the 3D view looked paler and washed out since 0.9.0: the #1436 luma lift brightened the gas under every stellar body. It is now off by default (uLumaLift 0), which restores the 0.8.2 composite; the lift code and its tests stay.

@@ -1,3 +1,4 @@
+import { readDisplayPrefs, writeDisplayPrefs } from '../state/displayPrefs';
 import {
   API_BASE,
   fetchHostedCatalog,
@@ -2058,12 +2059,13 @@ export class Viewport3D {
     }
     this.drawerOpen = false;
     this.voronoiCapable = false;
-    this.activeRenderMode = 'clipmap';
-    this.pendingRenderMode = null;
     if (this.pendingStudioCamera) {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    // Saved mode survives the switch; the ready handler falls back to clipmap if the object cannot render it.
+    this.activeRenderMode = readDisplayPrefs().renderMode3d ?? 'clipmap';
+    this.pendingRenderMode = this.activeRenderMode === 'clipmap' ? null : this.activeRenderMode;
     this.detachIframeInteractionBridge();
     this.cancelCameraFlyTo();
     this.cameraHistory.clear();
@@ -3105,6 +3107,8 @@ export class Viewport3D {
       const rm = msg.mode;
       if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
         this.activeRenderMode = rm;
+        // A mode picked in the viewer's own menu; ignore the clipmap fallback an incapable object reports.
+        if (this.iframeReady && this.voronoiCapable) writeDisplayPrefs({ renderMode3d: rm });
       }
     } else if (msg.type === 'cgs:view3d-rules') {
       if (msg.rules && typeof msg.rules === 'object' && msg.view && typeof msg.view === 'object') {
@@ -3332,12 +3336,21 @@ export class Viewport3D {
     if (!this.iframeReady) {
       this.activeRenderMode = mode;
       this.pendingRenderMode = mode;
+      writeDisplayPrefs({ renderMode3d: mode });
       return;
     }
     if (mode !== 'clipmap' && !this.voronoiCapable) return;
     this.activeRenderMode = mode;
     this.pendingRenderMode = null;
+    writeDisplayPrefs({ renderMode3d: mode });
     this.post({ type: 'cgs:set-render-mode', mode });
+  }
+
+  /** Display settings were reset: drop the render mode and reload the view so the iframe starts from its defaults. */
+  resetDisplay(): void {
+    this.activeRenderMode = 'clipmap';
+    this.pendingRenderMode = null;
+    if (this.iframe) this.scheduleReload();
   }
 
   setLocalResolution(n: 128 | 256): void {

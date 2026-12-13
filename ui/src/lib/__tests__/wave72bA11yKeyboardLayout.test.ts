@@ -293,8 +293,8 @@ describe('Wave-72B WCAG 2.2 AA accessibility, keyboard, layout & canvas math', (
 
     // Codex P2: @media (max-width: 820px) .scale-rail { width: 48px; } must come after all base .scale-rail width rules
     const lastBaseRailIdx = Math.max(
-      css.lastIndexOf('.scale-rail {\n    width: 238px;'),
-      css.lastIndexOf('.scale-rail {\n  width: 296px;'),
+      css.lastIndexOf('.scale-rail {\n    width: var(--cgs-rail-w, 238px);'),
+      css.lastIndexOf('.scale-rail {\n  position: relative;\n  width: var(--cgs-rail-w, 296px);'),
     );
     const narrowMediaIdx = css.lastIndexOf('@media (max-width: 820px)');
     assert.ok(lastBaseRailIdx >= 0 && narrowMediaIdx > lastBaseRailIdx, '@media (max-width: 820px) must appear after base .scale-rail width declarations');
