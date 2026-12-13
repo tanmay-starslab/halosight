@@ -769,7 +769,7 @@ function ensureFitsWorkspaceStyles(): void {
       padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
       border: 1px solid var(--border-subtle); background: transparent; color: inherit;
     }
-    .cgs-fits-chip[aria-pressed="true"] { background: var(--accent, #4a90d9); color: #fff; }
+    .cgs-fits-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
     .cgs-fits-chip:disabled { opacity: 0.4; cursor: not-allowed; }
     .cgs-fits-set-note { margin: 0; min-height: 1.3em; font-size: 11px; opacity: 0.75; }
     .cgs-fits-check { display: flex; align-items: center; gap: 6px; }
