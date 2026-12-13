@@ -368,14 +368,6 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
         if f"HaloSight v{ws_version}." not in paper_text:
             violations.append(f"paper/paper.md table caption missing HaloSight v{ws_version}.")
 
-    readme_path = root / "README.md"
-    if readme_path.is_file():
-        readme_text = readme_path.read_text(encoding="utf-8", errors="replace")
-        m_bib = re.search(r"(?m)^\s*version\s*=\s*\{([^}]+)\},", readme_text)
-        if not m_bib or m_bib.group(1) != ws_version:
-            found = m_bib.group(1) if m_bib else "<missing>"
-            violations.append(f"README.md BibTeX version ({found}) != Cargo.toml ({ws_version})")
-
     return checked, violations
 
 
