@@ -66,18 +66,15 @@ export async function fetchText(url, timeoutMs = 10000) {
 
 let _gl = null, _glFailed = false;
 function getDecodeGL() {
-  if (_glFailed || typeof document === "undefined") return null;
+  /* The GL readback is the only lossless decode: the hosted star WebPs keep RGB under alpha = 0, and a 2D canvas
+     premultiplies it away. Workers (no document) and software GL must use it too, as the Atlas does. */
+  if (_glFailed) return null;
   if (_gl && !_gl.isContextLost?.()) return _gl;
   try {
     const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1)
       : (typeof document !== "undefined" ? Object.assign(document.createElement("canvas"), {width: 1, height: 1}) : null);
     const gl = cv?.getContext?.("webgl2", {alpha: true, premultipliedAlpha: false, antialias: false, depth: false, stencil: false});
-    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") {
-      const dbg = gl.getExtension?.("WEBGL_debug_renderer_info");
-      const ren = String((dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter?.(gl.RENDERER)) || "");
-      if (/SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(ren)) { _glFailed = true; return null; }
-      _gl = gl; return _gl;
-    }
+    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") { _gl = gl; return _gl; }
   } catch { /* fall back to 2d canvas */ }
   _glFailed = true; return null;
 }
@@ -325,8 +322,9 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
       try { const r = await verified(rc => gzOnce(cube, U, rc, prio, signal), [U.gz]); if (errs[0]) r.webpError = errs[0].message; return r; }
       catch (x) {
         if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
-        if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes)
-          return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message};
+        if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes) {
+          console.warn(`vizload: ${cube.webp?.paths?.[0]}: ${errs[0].message}; no gzip copy hosted, using the inexact decode`);
+          return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message}; }
         errs.push(x);
       } }
     const e = new Error([...new Set(errs.map(x => x.message))].join("; "));      // final: no "Failed to fetch; Failed to fetch"
