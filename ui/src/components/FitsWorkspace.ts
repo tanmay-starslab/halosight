@@ -766,7 +766,7 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-set-h { margin: 0; font-size: 11px; font-weight: 600; color: var(--text-muted, inherit); }
     .cgs-fits-set-row { display: flex; flex-wrap: wrap; gap: 4px; }
     .cgs-fits-chip {
-      padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
+      min-height: 24px; min-width: 24px; padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
       border: 1px solid var(--border-subtle); background: transparent; color: inherit;
     }
     .cgs-fits-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
