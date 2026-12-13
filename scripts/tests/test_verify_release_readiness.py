@@ -239,7 +239,7 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
                 encoding="utf-8",
             )
             (repo / "paper/paper.md").write_text("**HaloSight** (v0.8.1, MIT)\nHaloSight v0.8.1.\n", encoding="utf-8")
-            (repo / "README.md").write_text("  version      = {0.8.1},\n", encoding="utf-8")
+            (repo / "README.md").write_text("## Citation\n\nSingh et al. (in prep.)\n", encoding="utf-8")
             hpc = repo / "scripts" / "halosight-hpc"
             hpc.chmod(0o644)
 
@@ -248,7 +248,7 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
             self.assertIn("Cargo.lock package cgs-core (0.8.1)", joined)
             self.assertIn("src-tauri/Cargo.lock package halosight-desktop (0.8.1)", joined)
             self.assertIn("paper/paper.md", joined)
-            self.assertIn("README.md BibTeX version (0.8.1)", joined)
+            self.assertNotIn("README.md BibTeX", joined)
             self.assertIn("scripts/halosight-hpc is not executable", joined)
 
     def test_fails_closed_when_git_base_ref_is_unavailable(self) -> None:

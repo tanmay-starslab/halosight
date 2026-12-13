@@ -128,10 +128,6 @@ def collect_version_mismatches(root: Path = ROOT) -> list[str]:
     if f"# HaloSight — User Guide (v{expected})" not in guide_md:
         errors.append(f"docs/GUIDE.md missing heading v{expected}")
 
-    readme_md = _read("README.md", root)
-    if f"version      = {{{expected}}}," not in readme_md:
-        errors.append(f"README.md missing BibTeX version {expected}")
-
     changelog_md = _read("CHANGELOG.md", root)
     cl_m = re.search(rf"(?m)^##\s+\[{re.escape(expected)}\](?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$", changelog_md)
     if not cl_m:
