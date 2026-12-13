@@ -210,19 +210,7 @@ Help, Report a Problem and Help, Send Feedback open a pre-filled GitHub issue in
 
 ## Citation
 
-If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cff), together with the simulations and CLOUDY tables listed in [USEOFDATA.md](USEOFDATA.md).
-
-```bibtex
-@software{Singh2026HaloSight,
-  author       = {Singh, Tanmay},
-  title        = {{HaloSight: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations}},
-  year         = {2026},
-  version      = {0.9.2},
-  institution  = {School of Earth and Space Exploration, Arizona State University},
-  url          = {https://github.com/tanmay-starslab/halosight},
-  license      = {MIT}
-}
-```
+Singh et al. (in prep.)
 
 ## License
 

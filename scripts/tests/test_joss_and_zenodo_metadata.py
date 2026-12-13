@@ -418,12 +418,11 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
                     checked += 1
         self.assertGreaterEqual(checked, 4, "expected the paper, CFF, Zenodo, DEMO and GUIDE range claims")
 
-    def test_readme_bibtex_title_matches_citation_cff(self) -> None:
-        cff = _load_yaml_dict(CITATION_PATH)
+    def test_readme_citation_is_singh_et_al_in_prep(self) -> None:
         readme = README_PATH.read_text(encoding="utf-8")
-        m = re.search(r"@software\{[^,]+,.*?title\s*=\s*\{\{(.*?)\}\}", readme, re.S)
-        self.assertIsNotNone(m, "README must carry a @software BibTeX entry")
-        self.assertEqual(m.group(1), cff["title"])
+        m = re.search(r"## Citation\n\n(.*?)\n\n## ", readme, re.S)
+        self.assertIsNotNone(m, "README must have a Citation section")
+        self.assertEqual(m.group(1).strip(), "Singh et al. (in prep.)")
 
     def test_paper_benchmark_version_matches_summary(self) -> None:
         cargo_text = CARGO_TOML_PATH.read_text(encoding="utf-8")
