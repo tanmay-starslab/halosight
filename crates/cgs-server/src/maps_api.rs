@@ -10,7 +10,8 @@ use axum::{
     Json,
 };
 use cgs_core::maps::{
-    export_field_map_fits, render_field_map, render_panel_grid, resolve_half_extent_kpc, FieldMap,
+    api_max_map_pix, export_field_map_fits, map_mem_budget_bytes, plan_map_memory,
+    render_field_map_opts, render_panel_grid, MapOpts, resolve_half_extent_kpc, FieldMap,
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
@@ -40,8 +41,15 @@ pub struct MapRenderRequest {
     /// LOS depth (or slice thickness) in units of the image width.
     #[serde(default)]
     pub depth_fac: Option<f64>,
+    /// Square side length in pixels: 16 up to `CGS_MAX_MAP_PIX` (default 2048); out of range is rejected.
     #[serde(default)]
     pub n_pix: Option<usize>,
+    /// Multiplier on every cell's smoothing support (temet `hsmlFac`); default 1.
+    #[serde(default)]
+    pub hsml_fac: Option<f64>,
+    /// Gaussian post-smoothing FWHM [kpc] (temet `smoothFWHM`); default 0 = off.
+    #[serde(default)]
+    pub smooth_fwhm_kpc: Option<f64>,
     /// Forces a demo snapshot (`cgm` or `icm`) even when a snapshot is loaded.
     #[serde(default)]
     pub demo_scale: Option<String>,
@@ -61,6 +69,53 @@ pub struct MapRenderRequest {
     /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
+}
+
+fn err_json(status: StatusCode, body: serde_json::Value) -> Box<Response> {
+    Box::new((status, Json(body)).into_response())
+}
+
+/// Bytes reserved by field maps currently running, so concurrent big maps cannot exceed the budget.
+static MAP_BYTES_IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct MemReservation(&'static std::sync::atomic::AtomicU64, u64);
+
+impl Drop for MemReservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn reserve_bytes(
+    counter: &'static std::sync::atomic::AtomicU64,
+    bytes: u64,
+    budget: u64,
+) -> Option<MemReservation> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut cur = counter.load(SeqCst);
+    loop {
+        if cur + bytes > budget {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + bytes, SeqCst, SeqCst) {
+            Ok(_) => return Some(MemReservation(counter, bytes)),
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservation> {
+    reserve_bytes(&MAP_BYTES_IN_FLIGHT, bytes, budget)
+}
+
+/// `GET /api/maps/limits`: pixel and memory limits of `POST /api/maps/render`.
+pub async fn maps_limits_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "min_pix": 16,
+        "max_pix": api_max_map_pix(),
+        "mem_budget_mb": map_mem_budget_bytes() >> 20,
+        "in_flight_mb": MAP_BYTES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) >> 20,
+    }))
 }
 
 fn bad_request(msg: String) -> Box<Response> {
@@ -133,7 +188,54 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     // Slices default to 10% of the image width.
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
-    let n_pix = req.n_pix.unwrap_or(256).clamp(16, MAX_MAP_PIX);
+    let n_pix = req.n_pix.unwrap_or(256);
+    let max_pix = api_max_map_pix();
+    if n_pix < 16 {
+        return Err(err_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": format!("n_pix must be at least 16, got {n_pix}"), "min": 16 }),
+        ));
+    }
+    if n_pix > max_pix {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": format!("n_pix {n_pix} exceeds the server limit {max_pix}"),
+                "requested": n_pix, "max": max_pix,
+                "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
+            }),
+        ));
+    }
+    let hsml_fac = req.hsml_fac.unwrap_or(1.0);
+    let smooth_fwhm_kpc = req.smooth_fwhm_kpc.unwrap_or(0.0);
+    if !(hsml_fac.is_finite() && hsml_fac > 0.0) || !(smooth_fwhm_kpc.is_finite() && smooth_fwhm_kpc >= 0.0) {
+        return Err(err_json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            serde_json::json!({ "error": "hsml_fac must be finite and > 0, smooth_fwhm_kpc finite and >= 0" }),
+        ));
+    }
+    let budget = map_mem_budget_bytes();
+    let threads = rayon::current_num_threads();
+    let Some((est, max_accumulators)) =
+        plan_map_memory(n_pix, method, field == MapField::VelSigmaLos, threads, budget)
+    else {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": format!("a {n_pix} x {n_pix} map does not fit the memory budget of {} MB", budget >> 20),
+                "requested": n_pix, "budget_mb": budget >> 20,
+                "hint": "ask for fewer pixels, or raise CGS_MAP_MEM_MB on the server",
+            }),
+        ));
+    };
+    let Some(reservation) = reserve_map_bytes(est, budget) else {
+        let mut resp = err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "error": "other large maps are running; retry shortly", "estimate_mb": est >> 20 }),
+        );
+        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+        return Err(resp);
+    };
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
         bad_request(format!(
@@ -156,7 +258,14 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             deposition,
             model,
         };
-        render_field_map(&loaded.snapshot, &map_req)
+        let _held = reservation;
+        let opts = MapOpts {
+            max_pix,
+            hsml_fac,
+            smooth_fwhm_kpc,
+            max_accumulators: Some(max_accumulators),
+        };
+        render_field_map_opts(&loaded.snapshot, &map_req, &opts)
     })
     .await;
     match res {
@@ -839,5 +948,20 @@ mod tests {
             (grid_half - 120.0).abs() < 1e-6,
             "expected panel-grid half_extent_kpc = 120.0 when rvir_kpc == 0, got {grid_half}"
         );
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[test]
+    fn concurrent_reservations_respect_budget_and_release() {
+        let a = reserve_bytes(&C, 90, 100).expect("first fits");
+        assert!(reserve_bytes(&C, 20, 100).is_none(), "second must wait");
+        assert!(reserve_bytes(&C, 10, 100).is_some());
+        drop(a);
+        assert!(reserve_bytes(&C, 100, 100).is_some());
     }
 }
