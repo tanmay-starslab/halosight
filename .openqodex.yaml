@@ -1,0 +1,16 @@
+version: 1
+# Scanners-only OpenQodex run (see .github/workflows/openqodex.yml). The action reads this file
+# from the PR base commit, so edits here apply to later PRs, not the PR that changes it.
+review:
+  paths:
+    exclude:
+      - "**/vendor/**"
+      - "**/*.min.js"
+      - "**/*.lock"
+      - "Cargo.lock"
+      - "**/package-lock.json"
+      - "**/fixtures/**"
+      - "toolkits/envs/**"
+      - "docs-site/**"
+      - "assets/**"
+      - "**/*.svg"

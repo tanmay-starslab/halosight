@@ -145,7 +145,7 @@ def test_python_sdk_ci_tests_sdist_wheel_and_halosight_mcp() -> None:
 
 def test_workflow_actions_pinned_to_commit_shas_and_supply_chain_audited() -> None:
     sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-    for wf_file in ("ci.yml", "ruff.yml", "release.yml", "joss-paper.yml", "tooltip-sweep.yml"):
+    for wf_file in ("ci.yml", "ruff.yml", "release.yml", "joss-paper.yml", "tooltip-sweep.yml", "openqodex.yml"):
         wf = _load_yaml(WORKFLOWS / wf_file)
         for job_id, job in wf["jobs"].items():
             if "uses" in job:
