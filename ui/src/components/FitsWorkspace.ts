@@ -1,3 +1,17 @@
+import {
+  fetchMapsMaxPix,
+  histogramCounts,
+  loadMaps2DPrefs,
+  MAPS2D_DEFAULT_MAX_PIX,
+  MAPS2D_PIX_PRESETS,
+  MAPS2D_WIDTH_MAX,
+  MAPS2D_WIDTH_MIN,
+  parseNPix,
+  parseWidthRvir,
+  pixelMismatchNote,
+  saveMaps2DPrefs,
+  type Maps2DPrefs,
+} from '../lib/maps2dControls';
 import '../styles/fits-workspace-tactile.css';
 import { sanitizeErrorMessage } from './ErrorBoundary';
 import { hashSeed } from '../utils/sharedHelpers';
@@ -737,6 +751,31 @@ function ensureFitsWorkspaceStyles(): void {
       overflow: hidden;
       position: relative;
     }
+    .cgs-fits-settings {
+      flex: 0 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      padding: 6px 10px;
+      min-width: 0;
+      overflow: auto;
+      border-bottom: 1px solid var(--border-subtle);
+      font-size: 12px;
+    }
+    .cgs-fits-set-group { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+    .cgs-fits-set-h { margin: 0; font-size: 11px; font-weight: 600; color: var(--text-muted, inherit); }
+    .cgs-fits-set-row { display: flex; flex-wrap: wrap; gap: 4px; }
+    .cgs-fits-chip {
+      min-height: 24px; min-width: 24px; padding: 2px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
+      border: 1px solid var(--border-subtle); background: transparent; color: inherit;
+    }
+    .cgs-fits-chip[aria-pressed="true"] { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+    .cgs-fits-chip:disabled { opacity: 0.4; cursor: not-allowed; }
+    .cgs-fits-set-note { margin: 0; min-height: 1.3em; font-size: 11px; opacity: 0.75; }
+    .cgs-fits-check { display: flex; align-items: center; gap: 6px; }
+    .cgs-fits-hist { width: 100%; height: 64px; display: block; }
+    .cgs-fits-settings [disabled] { opacity: 0.5; }
+    @media (max-width: 1023px) { .cgs-fits-set-group:last-child { display: none; } }
     .cgs-fits-body > .obs2d-pv-panel {
       flex-shrink: 0;
       height: clamp(148px, 24vh, 220px);
@@ -1153,21 +1192,29 @@ function ensureFitsWorkspaceStyles(): void {
     @media (min-width: 1024px) {
       .cgs-fits-body {
         display: grid;
-        grid-template-columns: minmax(0, 1fr) clamp(280px, 24vw, 380px);
+        grid-template-columns: clamp(200px, 16vw, 260px) minmax(0, 1fr) clamp(280px, 24vw, 380px);
         grid-template-rows: minmax(0, 1fr) auto;
         gap: 0;
       }
       .cgs-fits-body.is-rail-collapsed,
       .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
-        grid-template-columns: minmax(0, 1fr);
+        grid-template-columns: clamp(200px, 16vw, 260px) minmax(0, 1fr);
+      }
+      .cgs-fits-body > .cgs-fits-settings {
+        grid-column: 1;
+        grid-row: 1 / -1;
+        flex-direction: column;
+        flex-wrap: nowrap;
+        border-bottom: none;
+        border-right: 1px solid var(--border-subtle);
       }
       .cgs-fits-body > .cgs-fits-canvas-stage {
-        grid-column: 1;
+        grid-column: 2;
         grid-row: 1 / -1;
         padding: 4px 6px;
       }
       .cgs-fits-body > .obs2d-drawer {
-        grid-column: 2;
+        grid-column: 3;
         grid-row: 1;
         display: flex;
         flex-direction: column;
@@ -1201,7 +1248,7 @@ function ensureFitsWorkspaceStyles(): void {
         padding: 6px;
       }
       .cgs-fits-body > .obs2d-pv-panel.visible {
-        grid-column: 2;
+        grid-column: 3;
         grid-row: 2;
         height: clamp(168px, 30vh, 260px);
         min-height: 136px;
@@ -1398,6 +1445,13 @@ export class FitsWorkspace {
   private emptySwitchNhBtn!: HTMLButtonElement;
   private ytMode: Volume2DDisplayMode = 'column';
   private ytModePinnedByUser = false;
+  /** Settings-column choices: kept across objects and reloads, never reset by an object change. */
+  private prefs: Maps2DPrefs = loadMaps2DPrefs();
+  private maxPix = MAPS2D_DEFAULT_MAX_PIX;
+  /** Hand-set vmin/vmax per field, kept when the object changes; presets and Reset clear it. */
+  private readonly manualLimits = new Map<string, [number, number]>();
+  private lastServerNote = '';
+  private settingsEl!: HTMLElement;
   private sliceOffsetFrac = 0.5;
   private activeVolumeCube: VolumeCube | null = null;
   private activeWeightCube: VolumeCube | null = null;
@@ -1674,6 +1728,39 @@ export class FitsWorkspace {
         </div>
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
+        <aside class="cgs-fits-settings" data-slot="maps-settings" aria-label="Map settings">
+          <section class="cgs-fits-set-group">
+            <h3 class="cgs-fits-set-h">Pixels</h3>
+            <div class="cgs-fits-set-row" data-slot="pix-presets" role="group" aria-label="Pixels per side">
+              ${MAPS2D_PIX_PRESETS.map((n) => `<button type="button" class="cgs-fits-chip" data-pix="${n}" aria-pressed="false">${n}</button>`).join('')}
+            </div>
+            <input type="number" class="cgs-fits-num" data-slot="pix-input" step="1" min="16" aria-label="Pixels per side" data-tooltip="Pixels per side of the server map" />
+            <p class="cgs-fits-set-note" data-slot="pix-note" role="status" aria-live="polite"></p>
+          </section>
+          <section class="cgs-fits-set-group">
+            <h3 class="cgs-fits-set-h">Kernel</h3>
+            <select class="cgs-fits-select" data-slot="kernel-select" aria-label="Deposition kernel" data-tooltip="Fast, or exact cubic or Wendland kernel integration">
+              <option value="fast">Fast</option>
+              <option value="exact_cubic">Exact cubic</option>
+              <option value="exact_wendland">Exact Wendland</option>
+            </select>
+          </section>
+          <section class="cgs-fits-set-group">
+            <h3 class="cgs-fits-set-h">Width in Rvir</h3>
+            <input type="number" class="cgs-fits-num" data-slot="width-input" step="0.25" min="${MAPS2D_WIDTH_MIN}" max="${MAPS2D_WIDTH_MAX}" aria-label="Map width in virial radii" data-tooltip="Field of view of the server map" />
+          </section>
+          <section class="cgs-fits-set-group">
+            <h3 class="cgs-fits-set-h">Overlays</h3>
+            <label class="cgs-fits-check" data-tooltip="Show the sightline on the map">
+              <input type="checkbox" data-slot="sightline-toggle" />
+              <span>Sightline</span>
+            </label>
+          </section>
+          <section class="cgs-fits-set-group">
+            <h3 class="cgs-fits-set-h">Values</h3>
+            <canvas class="cgs-fits-hist" data-slot="hist-canvas" width="240" height="64" role="img" aria-label="Histogram of map values with vmin and vmax"></canvas>
+          </section>
+        </aside>
         <div class="cgs-fits-canvas-stage cgs-stale-surface" data-slot="canvas-stage">
           <div class="cgs-loading-hairline" data-slot="fits-loading-hairline" hidden aria-hidden="true"></div>
           <div class="cgs-computing-pill" data-slot="fits-computing-pill" role="status" aria-live="polite" hidden>
@@ -1712,6 +1799,8 @@ export class FitsWorkspace {
     this.fileInputEl = this.el.querySelector('[data-slot="fits-file-input"]')!;
     this.bodyEl = this.el.querySelector('[data-slot="fits-body"]')!;
     this.canvasStageEl = this.el.querySelector('[data-slot="canvas-stage"]')!;
+    this.settingsEl = this.el.querySelector('[data-slot="maps-settings"]')!;
+    this.wireSettingsColumn();
     this.canvasEl = this.el.querySelector('[data-slot="fits-canvas"]')!;
     this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
     this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
@@ -2114,6 +2203,7 @@ export class FitsWorkspace {
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
+      this.requestMapLimits();
       if (
         (this.syncCtrl.isLiveSynced() && (this.needsRefresh || !this.currentMap)) ||
         (!this.currentMap && !this.loadedFits)
@@ -3528,11 +3618,13 @@ export class FitsWorkspace {
         field,
         axis,
         obj.scale,
-        256,
-        2.0,
+        this.prefs.nPix,
+        this.prefs.widthRvir,
         isLocalSnapshot,
         this.ytMode,
         st.cloudyModel,
+        this.prefs.deposition,
+        this.maxPix,
       );
       const res = await fetch(`${API_BASE}/api/maps/render`, {
         method: 'POST',
@@ -3563,6 +3655,7 @@ export class FitsWorkspace {
         Number.isFinite(resp.half_extent_kpc) && (resp.half_extent_kpc ?? 0) > 0
           ? (resp.half_extent_kpc as number)
           : Math.max(10, obj.boxSize * 0.5);
+      this.lastServerNote = pixelMismatchNote(reqBody.n_pix, w, h);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
       const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
       if (identity.dataSource === 'backend-demo' && !isLocalSnapshot) {
@@ -3769,7 +3862,8 @@ export class FitsWorkspace {
       this.referenceMap = this.currentMap;
     }
     if (!this.currentMap || this.currentMap.label !== next.label) {
-      this.customLimits = null;
+      // A hand-set range for this field survives a new object; otherwise the range is automatic.
+      this.customLimits = this.manualLimits.get(this.syncCtrl.getSnapshot().field) ?? null;
     }
     this.currentMap = next;
     // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
@@ -4087,6 +4181,7 @@ export class FitsWorkspace {
     clipRect?: { x: number; y: number; w: number; h: number },
   ): void {
     const clip = clipRect ?? mapRect;
+    if (!this.prefs.showSightline) return;
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
     const obj = st.activeObject;
@@ -4312,6 +4407,7 @@ export class FitsWorkspace {
     const raw = desc ? computeDataRange(desc.values) : { min: 0, max: 1, finiteCount: 0 };
     const clamped = clampVminVmax(vmin, vmax, raw.min, raw.max);
     this.customLimits = clamped;
+    this.manualLimits.set(this.syncCtrl.getSnapshot().field, clamped);
     this.syncColorbarStudioUi();
     this.redrawCanvas();
   }
@@ -4331,6 +4427,7 @@ export class FitsWorkspace {
   /** Programmatic API: 1-click quick-scale presets (100% client-side, zero fetch). */
   applyQuickScale(preset: 'auto_1_99' | 'minmax' | 'sym_max' | 'reset'): void {
     const desc = this.getDisplayMap();
+    this.manualLimits.delete(this.syncCtrl.getSnapshot().field);
     if (preset === 'reset') {
       this.customLimits = null;
       this.customColormap = null;
@@ -4351,6 +4448,139 @@ export class FitsWorkspace {
     }
     this.syncColorbarStudioUi();
     this.redrawCanvas();
+  }
+
+  private commitPrefs(patch: Partial<Maps2DPrefs>, refetch: boolean): void {
+    this.prefs = { ...this.prefs, ...patch };
+    saveMaps2DPrefs(this.prefs);
+    this.syncSettingsColumn();
+    if (refetch && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
+    else if (this.active) this.redrawCanvas();
+  }
+
+  /** True when the shown map comes from a hosted cube or a local file, so server settings do not apply. */
+  private serverSettingsLocked(): boolean {
+    return Boolean(this.loadedFits) || this.activeVolumeCube !== null;
+  }
+
+  private wireSettingsColumn(): void {
+    const q = <T extends HTMLElement>(slot: string): T => this.settingsEl.querySelector<T>(`[data-slot="${slot}"]`)!;
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-pix]').forEach((b) =>
+      b.addEventListener('click', () => {
+        uisfx.play('select');
+        this.commitPrefs({ nPix: Number(b.dataset.pix) }, true);
+      }),
+    );
+    q<HTMLInputElement>('pix-input').addEventListener('change', (e) => {
+      const el = e.target as HTMLInputElement;
+      const n = parseNPix(el.value, this.maxPix);
+      if (n === null) {
+        this.syncSettingsColumn();
+        return;
+      }
+      this.commitPrefs({ nPix: n }, true);
+    });
+    q<HTMLSelectElement>('kernel-select').addEventListener('change', (e) => {
+      const v = (e.target as HTMLSelectElement).value;
+      if (v === 'fast' || v === 'exact_cubic' || v === 'exact_wendland') this.commitPrefs({ deposition: v }, true);
+    });
+    q<HTMLInputElement>('width-input').addEventListener('change', (e) => {
+      const w = parseWidthRvir((e.target as HTMLInputElement).value);
+      if (w === null) {
+        this.syncSettingsColumn();
+        return;
+      }
+      this.commitPrefs({ widthRvir: w }, true);
+    });
+    q<HTMLInputElement>('sightline-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ showSightline: (e.target as HTMLInputElement).checked }, false);
+    });
+  }
+
+  private limitsRequested = false;
+  /** Asked once, when the tab first opens, so a closed tab costs no request. */
+  private requestMapLimits(): void {
+    if (this.limitsRequested) return;
+    this.limitsRequested = true;
+    void fetchMapsMaxPix(API_BASE).then((m) => {
+      if (this.destroyed) return;
+      this.maxPix = m;
+      if (this.prefs.nPix > m) this.prefs = { ...this.prefs, nPix: m };
+      this.syncSettingsColumn();
+    });
+  }
+
+  private syncSettingsColumn(): void {
+    if (!this.settingsEl) return;
+    const locked = this.serverSettingsLocked();
+    const fits = Boolean(this.loadedFits);
+    const set = (slot: string, fn: (el: HTMLElement) => void): void => {
+      const el = this.settingsEl.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      if (el) fn(el);
+    };
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-pix]').forEach((b) => {
+      const n = Number(b.dataset.pix);
+      b.setAttribute('aria-pressed', String(n === this.prefs.nPix));
+      b.disabled = locked || n > this.maxPix;
+    });
+    set('pix-input', (el) => {
+      const i = el as HTMLInputElement;
+      if (document.activeElement !== i) i.value = String(this.prefs.nPix);
+      i.max = String(this.maxPix);
+      i.disabled = locked;
+    });
+    set('kernel-select', (el) => {
+      const i = el as HTMLSelectElement;
+      i.value = this.prefs.deposition;
+      i.disabled = locked;
+    });
+    set('width-input', (el) => {
+      const i = el as HTMLInputElement;
+      if (document.activeElement !== i) i.value = String(this.prefs.widthRvir);
+      i.disabled = locked;
+    });
+    set('sightline-toggle', (el) => {
+      const i = el as HTMLInputElement;
+      i.checked = this.prefs.showSightline && !fits;
+      i.disabled = fits;
+      i.parentElement?.setAttribute(
+        'data-tooltip',
+        fits ? 'A local FITS file has no sightline' : 'Show the sightline on the map',
+      );
+    });
+    set('pix-note', (el) => {
+      el.textContent = fits
+        ? 'Local file, fixed grid'
+        : locked
+          ? 'Hosted cube, fixed grid'
+          : this.lastServerNote || (this.prefs.nPix >= this.maxPix ? `Server cap ${this.maxPix}` : '');
+    });
+  }
+
+  private drawHistogram(desc: Map2DDescriptor, lo: number, hi: number): void {
+    const c = this.settingsEl?.querySelector<HTMLCanvasElement>('[data-slot="hist-canvas"]');
+    const ctx = c?.getContext('2d');
+    if (!c || !ctx) return;
+    const raw = computeDataRange(desc.values);
+    const W = c.width;
+    const H = c.height;
+    ctx.clearRect(0, 0, W, H);
+    if (!(raw.max > raw.min)) return;
+    const bins = histogramCounts(desc.values, raw.min, raw.max, 64);
+    const peak = Math.log1p(Math.max(...bins));
+    const css = getComputedStyle(c);
+    ctx.fillStyle = css.color || '#888';
+    ctx.globalAlpha = 0.55;
+    bins.forEach((n, i) => {
+      const h = peak > 0 ? (Math.log1p(n) / peak) * (H - 2) : 0;
+      ctx.fillRect((i * W) / bins.length, H - h, W / bins.length - 1, h);
+    });
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = '#e8a33d';
+    for (const v of [lo, hi]) {
+      const x = Math.round(((v - raw.min) / (raw.max - raw.min)) * (W - 1));
+      ctx.fillRect(Math.max(0, Math.min(W - 2, x)), 0, 2, H);
+    }
   }
 
   private setCmapPopoverOpen(open: boolean): void {
@@ -4540,6 +4770,7 @@ export class FitsWorkspace {
         if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + span * 0.002);
       }
       this.customLimits = clampVminVmax(loVal, hiVal, sLo, sHi);
+      this.manualLimits.set(this.syncCtrl.getSnapshot().field, this.customLimits);
       this.vminInputEl.value = this.formatScaleInputVal(this.customLimits[0]);
       this.vmaxInputEl.value = this.formatScaleInputVal(this.customLimits[1]);
       this.redrawCanvas();
@@ -4548,16 +4779,22 @@ export class FitsWorkspace {
     this.vminSliderEl.addEventListener('input', () => onSliderChange('vmin'));
     this.vmaxSliderEl.addEventListener('input', () => onSliderChange('vmax'));
 
-    const onNumericCommit = (): void => {
+    const onNumericCommit = (): boolean => {
+      // An empty box is not zero: Number('') would silently set a bound of 0.
+      const blank = this.vminInputEl.value.trim() === '' || this.vmaxInputEl.value.trim() === '';
       const loRaw = Number(this.vminInputEl.value);
       const hiRaw = Number(this.vmaxInputEl.value);
-      if (!Number.isFinite(loRaw) || !Number.isFinite(hiRaw)) return;
-      if (loRaw >= hiRaw) return;
+      if (blank || !Number.isFinite(loRaw) || !Number.isFinite(hiRaw) || loRaw >= hiRaw) return false;
       this.setVminVmax(loRaw, hiRaw);
+      return true;
+    };
+    // On blur or Enter a refused entry reverts to the active range.
+    const onNumericChange = (): void => {
+      if (!onNumericCommit()) this.syncColorbarStudioUi();
     };
 
-    this.vminInputEl.addEventListener('change', onNumericCommit);
-    this.vmaxInputEl.addEventListener('change', onNumericCommit);
+    this.vminInputEl.addEventListener('change', onNumericChange);
+    this.vmaxInputEl.addEventListener('change', onNumericChange);
     this.vminInputEl.addEventListener('input', onNumericCommit);
     this.vmaxInputEl.addEventListener('input', onNumericCommit);
 
@@ -4620,6 +4857,7 @@ export class FitsWorkspace {
       });
     }
 
+    this.syncSettingsColumn();
     if (!desc) return;
     const raw = computeDataRange(desc.values);
     const activeLo = this.customLimits
@@ -4634,6 +4872,7 @@ export class FitsWorkspace {
         : raw.max;
 
     const [safeLo, safeHi] = clampVminVmax(activeLo, activeHi, raw.min, raw.max);
+    this.drawHistogram(desc, safeLo, safeHi);
     let sLo = Math.min(raw.min, safeLo);
     let sHi = Math.max(raw.max, safeHi);
     if (desc.diverging) {

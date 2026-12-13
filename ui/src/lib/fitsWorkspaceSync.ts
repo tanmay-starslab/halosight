@@ -211,6 +211,8 @@ export function buildLive2DMapRequest(
   isLocalSnapshot = false,
   ytMode?: Volume2DDisplayMode,
   model?: string,
+  deposition?: MapRenderBody['deposition'],
+  maxPix = 512,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
   const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
@@ -230,7 +232,8 @@ export function buildLive2DMapRequest(
     weight: 'mass',
     view: axis,
     width_rvir: Math.min(20, Math.max(0.05, widthRvir)),
-    n_pix: Math.min(512, Math.max(32, Math.round(nPix))),
+    n_pix: Math.min(maxPix, Math.max(16, Math.round(nPix))),
+    ...(deposition && deposition !== 'fast' && method !== 'maxip' ? { deposition } : {}),
     ...(scale ? { scale } : {}),
     ...(demoScale ? { demo_scale: demoScale } : {}),
     ...(model ? { model } : {}),
