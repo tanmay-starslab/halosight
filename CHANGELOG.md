@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Stars and dust in the 3D view looked paler and washed out since 0.9.0: the #1436 luma lift brightened the gas under every stellar body. It is now off by default (uLumaLift 0), which restores the 0.8.2 composite; the lift code and its tests stay.
 - 3D view said "3D data not available (viz manifest: gas.fields.rho: unknown field)" for every hosted galaxy whose manifest lists extra gas fields (rho, OVIII, Pth, K, sigvx, sigvy, sigvz). The viewers now skip a gas field they cannot draw (one console warning per key) and validate the rest; a malformed known field still fails.
 - The desktop 3D view opened on O VI instead of n_H: the studio's default field was O VI since 0.1.0 and 0.9.0 started forwarding it to the viewer on first mount. The default is now n_H.
 
