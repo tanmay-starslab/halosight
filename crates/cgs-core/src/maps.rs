@@ -295,6 +295,9 @@ pub fn plan_map_memory(
     Some((fixed + per * k as u64, k))
 }
 
+/// Widest Gaussian post-smoothing accepted, in sigma pixels (kernel cost grows with it).
+pub const MAX_SMOOTH_SIGMA_PIX: f64 = 256.0;
+
 /// Alias for [`MapRequest`] matching the field-map API naming.
 pub type FieldMapRequest = MapRequest;
 
@@ -959,6 +962,12 @@ pub fn render_field_map_opts(
     let mut g = g;
     if opts.smooth_fwhm_kpc > 0.0 {
         let sigma_pix = opts.smooth_fwhm_kpc / (2.0 * (2.0 * std::f64::consts::LN_2).sqrt()) / pix;
+        // A kernel taps 10 sigma wide per pixel: unbounded sigma would allocate or spin without limit.
+        if sigma_pix > MAX_SMOOTH_SIGMA_PIX {
+            return Err(format!(
+                "smooth_fwhm_kpc is {sigma_pix:.0} sigma pixels wide at this resolution; the limit is {MAX_SMOOTH_SIGMA_PIX}"
+            ));
+        }
         gaussian_blur_reflect(&mut g.a, n, sigma_pix);
         if !g.b.is_empty() {
             gaussian_blur_reflect(&mut g.b, n, sigma_pix);
@@ -4949,6 +4958,17 @@ mod pixel_opts_tests {
         mx.half_extent_kpc = 60.0;
         assert!(render_field_map_opts(&snap, &mx, &MapOpts { smooth_fwhm_kpc: 2.0, ..Default::default() }).is_err());
         assert!(render_field_map_opts(&snap, &r, &MapOpts { smooth_fwhm_kpc: -1.0, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn smoothing_wider_than_limit_is_refused() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Histo);
+        r.half_extent_kpc = 60.0;
+        for f in [1e6, 1e300, f64::MAX] {
+            let o = MapOpts { smooth_fwhm_kpc: f, ..Default::default() };
+            assert!(render_field_map_opts(&snap, &r, &o).is_err(), "fwhm {f}");
+        }
     }
 
     #[test]
