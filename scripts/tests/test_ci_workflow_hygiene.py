@@ -191,7 +191,7 @@ def test_ci_no_duplicate_tag_trigger_and_full_tooltip_sweep_sharded() -> None:
     for state in ("tab:(cgm", "split-view", "page:/portals/unified3d"):
         assert state in ui_e2e_runs, f"ui-e2e tooltip sweep must cover {state}"
 
-    sweep_wf = _load_yaml(WORKFLOWS / "tooltip-sweep.yml", "openqodex.yml")
+    sweep_wf = _load_yaml(WORKFLOWS / "tooltip-sweep.yml")
     assert "schedule" in sweep_wf[True]
     pr_paths = sweep_wf[True]["pull_request"]["paths"]
     for path in ("ui/**", "portals/**", "scripts/tooltip_sweep.py", ".github/workflows/tooltip-sweep.yml"):
