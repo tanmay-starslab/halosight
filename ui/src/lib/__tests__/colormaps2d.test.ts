@@ -218,6 +218,7 @@ describe('FitsWorkspace Colorbar Studio Runtime & Zero-Fetch Re-Render', () => {
         font: '',
         textAlign: 'left',
         textBaseline: 'top',
+        clearRect: () => {},
         imageSmoothingEnabled: false,
       } as unknown as CanvasRenderingContext2D;
 

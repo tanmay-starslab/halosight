@@ -289,6 +289,7 @@ describe('w160b ErrorBoundary, empty states, and disconnected-backend recovery',
       ws.titleEl = dom.win.document.createElement('span');
       ws.metaEl = dom.win.document.createElement('span');
       ws.active = false;
+      ws.manualLimits = new Map();
       ws.syncCtrl = {
         setDataSource: () => {},
         getSnapshot: () => ({ field: 'vel_los', dataSource: 'live-backend' }),
