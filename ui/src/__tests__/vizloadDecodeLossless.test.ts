@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,12 +35,12 @@ class FakeOffscreen {
 
 describe('vizload lossless WebP decode', () => {
   it('uses the WebGL readback in a worker (no document) on software GL, keeping RGB under alpha 0', async () => {
-    // vizload.js imports ./vizdata.js, which is deployed per portal; point it at the cgm copy in a temp module
+    // vizload.js imports ./vizdata.js, which is deployed per portal: copy both into a temp dir (Node ignores the ?v= query)
     const portals = resolve(process.cwd(), '..', 'portals');
-    const src = readFileSync(join(portals, 'shared/js/vizload.js'), 'utf8')
-      .replace(/"\.\/vizdata\.js\?v=[^"]*"/, JSON.stringify(pathToFileURL(join(portals, 'cgm/js/vizdata.js')).href));
-    const tmp = join(mkdtempSync(join(tmpdir(), 'vizload-')), 'vizload.mjs');
-    writeFileSync(tmp, src);
+    const dir = mkdtempSync(join(tmpdir(), 'vizload-'));
+    copyFileSync(join(portals, 'shared/js/vizload.js'), join(dir, 'vizload.js'));
+    copyFileSync(join(portals, 'cgm/js/vizdata.js'), join(dir, 'vizdata.js'));
+    const tmp = join(dir, 'vizload.js');
     const { imageData } = await import(pathToFileURL(tmp).href);
     g.document = undefined;
     g.OffscreenCanvas = FakeOffscreen;
