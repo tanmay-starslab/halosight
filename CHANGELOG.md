@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- 2D Maps settings column: Color scale group (vmin, vmax, auto range 1 to 99, min max, 15 to 99.5, Last auto) that stays reachable with the inspector closed; Match canvas pixel preset and a size, memory and time estimate line from `GET /api/maps/estimate`; maps of 4 megapixels or more run as server jobs with an estimated progress bar and Cancel; Face-on, Edge-on and Oblique view presets; level contours drawn in the browser; velocity arrows from two small weighted maps; Particles selector (stars and dark matter listed off with the reason).
 
 - Async field maps: `POST /api/maps/jobs`, `GET` and `DELETE /api/maps/jobs/{id}` with estimated progress, cancel and bounded concurrency, and `GET /api/maps/estimate` for megapixels, memory and a rough time; both advertised in `/api/maps/limits` (`async_jobs`, `size_estimate`).
 - Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.

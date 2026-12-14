@@ -1824,10 +1824,10 @@ export class FitsWorkspace {
               <label class="cgs-fits-field"><span>vmax</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmax" aria-label="Colorbar maximum value (vmax)" data-tooltip="Highest value on the color scale, recolors at once" /></label>
             </div>
             <div class="cgs-fits-set-pair">
-              <select class="cgs-fits-select" data-slot="auto-select" aria-label="Auto range" data-tooltip="Auto range from the shown map">
-                <option value="p1_99">1 to 99 percent</option>
-                <option value="minmax">Min to max</option>
-                <option value="temet">15 to 99.5 percent</option>
+              <select class="cgs-fits-select" data-slot="auto-select" aria-label="Auto range" data-tooltip="Auto range from the shown map, in percentiles, or min and max. 15 to 99.5 is the temet default">
+                <option value="p1_99">1 to 99</option>
+                <option value="minmax">Min max</option>
+                <option value="temet">15 to 99.5</option>
               </select>
               <button type="button" class="cgs-fits-chip" data-slot="auto-reset" data-tooltip="Back to the last auto range">Last auto</button>
             </div>
@@ -1930,9 +1930,9 @@ export class FitsWorkspace {
               <input type="checkbox" data-slot="sightline-toggle" />
               <span>Sightline</span>
             </label>
-            <label class="cgs-fits-check" data-slot="contour-label" data-tooltip="Iso-lines of the shown map">
+            <label class="cgs-fits-check" data-slot="contour-label" data-tooltip="Iso-lines of the shown map at levels you choose, drawn in the browser. The toolbar Contours tool uses sigma presets from the server">
               <input type="checkbox" data-slot="contour-toggle" />
-              <span>Contours</span>
+              <span>Level contours</span>
             </label>
             <div class="cgs-fits-set-pair">
               <label class="cgs-fits-field"><span>Count</span><input type="number" class="cgs-fits-num" data-slot="contour-count" step="1" min="1" max="12" aria-label="Number of contour levels" data-tooltip="Evenly spaced levels between vmin and vmax" /></label>
@@ -5010,7 +5010,8 @@ export class FitsWorkspace {
         ctx.fillStyle = 'rgba(255,255,255,0.95)';
         ctx.shadowColor = 'rgba(0,0,0,0.8)';
         ctx.shadowBlur = 3;
-        ctx.fillText(`longest arrow ${vd.maxMag.toPrecision(3)} ${vd.unit}`, rect.x + 6, rect.y + rect.h - 6);
+        ctx.textAlign = 'right';
+        ctx.fillText(`longest arrow ${vd.maxMag.toPrecision(3)} ${vd.unit}`, rect.x + rect.w - 6, rect.y + rect.h - 6);
       }
     }
     ctx.restore();
