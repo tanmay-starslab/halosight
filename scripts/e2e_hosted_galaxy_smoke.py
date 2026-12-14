@@ -47,7 +47,7 @@ OBJECTS: Tuple[Tuple[str, str, str], ...] = (
     ("IGM", "igm-tng100_cosmic_web", "tng100_cosmic_web"),
 )
 SETTLE_TIMEOUT_S = 240.0  # software GL: a settled HUD takes ~20 s on a laptop and ~100 s on a shared runner
-QUIET_MAX_S = 60.0
+QUIET_MAX_S = 90.0
 IDLE_WINDOW_S = 5.0
 MAX_LONGTASK_TOTAL_MS = 1000.0  # blocked main-thread time in the idle window
 MAX_LONGTASK_ONE_MS = 500.0
@@ -58,7 +58,9 @@ EXPECTED_FAILED_RESOURCES = (re.compile(r"/api/hybrid-zoom/[^/]+/meta$"), re.com
 INIT_JS = """
 try { sessionStorage.setItem('tng50.gpuLite', '1'); } catch (e) {}
 (() => {
-  const S = window.__smoke = {long: [], msgs: 0};
+  const S = window.__smoke = {long: [], msgs: 0, raf: 0};
+  const raf = window.requestAnimationFrame;
+  window.requestAnimationFrame = f => raf.call(window, t => { S.raf++; f(t); });
   window.addEventListener('message', () => { S.msgs++; }, true);
   try { new PerformanceObserver(l => { for (const e of l.getEntries()) S.long.push([e.startTime, e.duration]); })
     .observe({type: 'longtask', buffered: true}); } catch (e) {}
@@ -255,17 +257,27 @@ class Run:
             page.wait_for_timeout(300)
         self.fail(f"{what}: the 3D view did not mount in {SETTLE_TIMEOUT_S:.0f} s ({last})")
 
+    def _draws(self, page) -> Tuple[int, int]:
+        """(animation frames of the 3D iframe, long tasks of the app) so far."""
+        frame = self.viewer_frame(page)
+        try:
+            raf = frame.evaluate("() => window.__smoke ? window.__smoke.raf : 0") if frame else 0
+        except Exception:  # the iframe is navigating
+            raf = -1
+        return raf, len(page.evaluate(SMOKE_JS)["long"])
+
     def idle(self, page, what: str) -> None:
         """5 s with nothing touched: bounded long tasks, /ws/live frames and postMessage events."""
         page.wait_for_timeout(3500)  # the HUD fades 2.8 s after Loaded
-        # Software GL finishes first frames, shader builds and star decodes late on a slow runner: wait for 2.5 s without a
-        # long task (at most QUIET_MAX_S) so the budget below measures idle, not the tail of the load. A view that never
-        # goes quiet is measured anyway and fails the budget.
+        # The viewers draw a burst of refinement frames after they mount; with software GL on a slow runner each frame is a
+        # multi-second task and the burst lasts tens of seconds. Wait until the 3D view draws nothing for 4 s (at most
+        # QUIET_MAX_S) so the budget below measures idle, not the tail of the load. A view that never goes quiet is
+        # measured anyway and fails the budget.
         t0 = time.time()
         while time.time() - t0 < QUIET_MAX_S:
-            n0 = len(page.evaluate(SMOKE_JS)["long"])
-            page.wait_for_timeout(2500)
-            if len(page.evaluate(SMOKE_JS)["long"]) == n0:
+            n0 = self._draws(page)
+            page.wait_for_timeout(4000)
+            if self._draws(page) == n0:
                 break
         a, ws0 = page.evaluate(SMOKE_JS), self.ws_frames
         page.wait_for_timeout(int(IDLE_WINDOW_S * 1000))
