@@ -1,4 +1,5 @@
 /** Pure helpers for the 2D Maps settings column: pixels, kernel, field of view, overlays, persistence. */
+import { computeDataRange, computePercentileRange } from './colormaps2d';
 import type { MapDepositionUi, MapRenderBody } from './mapRequest';
 
 export const MAPS2D_PREFS_KEY = 'cgs.maps2d.v1';
@@ -13,6 +14,8 @@ export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip'
 export type MapProjectionUi = 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
 export type MapFovUnit = 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';
 export type MapExportFormat = 'png' | 'fits' | 'npy';
+export type AutoRangeMode = 'p1_99' | 'minmax' | 'temet';
+const AUTO_RANGES: readonly AutoRangeMode[] = ['p1_99', 'minmax', 'temet'];
 
 const DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
 const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'histo', 'voronoi_slice'];
@@ -52,6 +55,12 @@ export interface Maps2DPrefs {
   rasterW: number;
   rasterH: number;
   resample: 'nearest' | 'bilinear';
+  autoRange: AutoRangeMode;
+  showContours: boolean;
+  contourCount: number;
+  /** Typed levels in displayed units; empty means `contourCount` even levels. */
+  contourLevels: string;
+  showVectors: boolean;
 }
 
 export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
@@ -79,6 +88,11 @@ export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   rasterW: 0,
   rasterH: 0,
   resample: 'nearest',
+  autoRange: 'p1_99',
+  showContours: false,
+  contourCount: 5,
+  contourLevels: '',
+  showVectors: false,
 };
 
 /** What `GET /api/maps/limits` says this server accepts; `legacy` when the endpoint is missing. */
@@ -93,6 +107,8 @@ export interface MapsLimits {
   exportFormats: string[];
   caps: Record<string, boolean>;
   angleRange: [number, number];
+  /** Megapixels from which a map should run as a job. */
+  asyncThresholdMpix: number;
 }
 
 /** Servers without the limits endpoint: square maps, the old methods, nothing else. */
@@ -107,6 +123,7 @@ export const LEGACY_MAP_LIMITS: MapsLimits = {
   exportFormats: [],
   caps: {},
   angleRange: [-360, 360],
+  asyncThresholdMpix: Infinity,
 };
 
 const strList = (v: unknown, fallback: string[]): string[] =>
@@ -129,6 +146,8 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
   const incl = ranges.inclination_deg;
   const angle: [number, number] =
     Array.isArray(incl) && incl.length === 2 && incl.every((x) => Number.isFinite(x)) ? [Number(incl[0]), Number(incl[1])] : L.angleRange;
+  const jobs = (r.async_jobs ?? {}) as Record<string, unknown>;
+  const asyncThreshold = Number(jobs.threshold_mpix) > 0 ? Number(jobs.threshold_mpix) : Infinity;
   return {
     legacy: false,
     minPix: Number.isInteger(mn) && mn >= 1 ? mn : L.minPix,
@@ -140,6 +159,7 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
     exportFormats: strList(r.export_formats, L.exportFormats),
     caps,
     angleRange: angle,
+    asyncThresholdMpix: asyncThreshold,
   };
 }
 
@@ -253,6 +273,11 @@ export function sanitizeMaps2DPrefs(raw: unknown): Maps2DPrefs {
     rasterW: Math.round(clampNum(r.rasterW, 0, 16384, d.rasterW)),
     rasterH: Math.round(clampNum(r.rasterH, 0, 16384, d.rasterH)),
     resample: r.resample === 'bilinear' ? 'bilinear' : 'nearest',
+    autoRange: pick(r.autoRange, AUTO_RANGES, d.autoRange),
+    showContours: r.showContours === true,
+    contourCount: Math.round(clampNum(r.contourCount, 1, 12, d.contourCount)),
+    contourLevels: typeof r.contourLevels === 'string' && r.contourLevels.length <= 200 ? r.contourLevels : d.contourLevels,
+    showVectors: r.showVectors === true,
   };
 }
 
@@ -410,4 +435,104 @@ export function histogramCounts(values: ArrayLike<number | null>, lo: number, hi
     out[Math.min(bins - 1, Math.floor((v - lo) * k))]++;
   }
   return out;
+}
+
+/** Face-on, edge-on and one oblique view as tilt and turn from the chosen base view. */
+export const VIEW_PRESETS: Record<'face' | 'edge' | 'oblique', { inclinationDeg: number; azimuthDeg: number }> = {
+  face: { inclinationDeg: 0, azimuthDeg: 0 },
+  edge: { inclinationDeg: 90, azimuthDeg: 0 },
+  oblique: { inclinationDeg: 60, azimuthDeg: 45 },
+};
+
+/** Which preset the angles match, or null for custom angles. */
+export function activeViewPreset(p: Pick<Maps2DPrefs, 'inclinationDeg' | 'azimuthDeg'>): keyof typeof VIEW_PRESETS | null {
+  for (const [k, v] of Object.entries(VIEW_PRESETS)) {
+    if (v.inclinationDeg === p.inclinationDeg && v.azimuthDeg === p.azimuthDeg) return k as keyof typeof VIEW_PRESETS;
+  }
+  return null;
+}
+
+/** Pixels that fill the canvas one to one: `ceil(css size x device ratio)`, within the server limits. */
+export function matchCanvasPixels(
+  cssW: number,
+  cssH: number,
+  dpr: number,
+  lim: Pick<MapsLimits, 'minPix' | 'maxPix' | 'legacy' | 'caps'>,
+): Pick<Maps2DPrefs, 'rect' | 'nPix' | 'nPixX' | 'nPixY'> {
+  const r = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const clamp = (n: number): number => Math.min(lim.maxPix, Math.max(lim.minPix, Number.isFinite(n) ? Math.ceil(n * r) : lim.minPix));
+  const x = clamp(cssW);
+  const y = clamp(cssH);
+  const canRect = !lim.legacy && lim.caps.rectangular_pixels === true;
+  return canRect ? { rect: true, nPix: Math.min(x, y), nPixX: x, nPixY: y } : { rect: false, nPix: Math.min(x, y), nPixX: x, nPixY: y };
+}
+
+export interface MapEstimate {
+  megapixels: number;
+  /** Peak memory in MB, or null when only the local size is known. */
+  memoryMb: number | null;
+  timeS: number | null;
+  timeBasis: string;
+  asyncRecommended: boolean;
+}
+
+/** Estimate from the pixel count alone, used when the server has no estimate endpoint. */
+export function localEstimate(w: number, h: number, lim: Pick<MapsLimits, 'asyncThresholdMpix'>): MapEstimate {
+  const mp = (w * h) / 1e6;
+  return { megapixels: mp, memoryMb: null, timeS: null, timeBasis: 'Size only, this server gives no time estimate', asyncRecommended: mp >= lim.asyncThresholdMpix };
+}
+
+/** Estimate from `GET /api/maps/estimate`; null when the answer is not the expected shape. */
+export function parseEstimate(raw: unknown): MapEstimate | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const mp = Number(r.megapixels);
+  if (!Number.isFinite(mp) || mp <= 0) return null;
+  const mb = Number(r.memory_mb);
+  const t = Number(r.time_s);
+  return {
+    megapixels: mp,
+    memoryMb: Number.isFinite(mb) ? mb : null,
+    timeS: Number.isFinite(t) ? t : null,
+    timeBasis: typeof r.time_basis === 'string' ? r.time_basis : '',
+    asyncRecommended: r.async_recommended === true,
+  };
+}
+
+const sig = (n: number): string => (n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2));
+
+/** One line: size, memory, time, and whether it runs as a job. */
+export function formatEstimate(e: MapEstimate): string {
+  const parts = [`${sig(e.megapixels)} MPix`];
+  if (e.memoryMb !== null) parts.push(`${sig(e.memoryMb)} MB memory`);
+  if (e.timeS !== null) parts.push(`about ${sig(e.timeS)} s`);
+  if (e.asyncRecommended) parts.push('runs as a job');
+  return parts.join(', ');
+}
+
+/** Pixel size a body asks for, null when a sky map picks its own height. */
+export function bodyMegapixels(b: { n_pix: number; n_pix_x?: number; n_pix_y?: number }): number {
+  return ((b.n_pix_x ?? b.n_pix) * (b.n_pix_y ?? b.n_pix)) / 1e6;
+}
+
+/** True when a map of this size should go through the job endpoint. */
+export function shouldUseJob(megapixels: number, lim: MapsLimits): boolean {
+  return hasCap(lim, 'async_jobs') && megapixels >= lim.asyncThresholdMpix;
+}
+
+/** vmin and vmax for an auto mode; temet uses 15 to 99.5 percent, 5 to 99.5 for signed maps. */
+export function autoRangeBounds(values: ArrayLike<number | null>, mode: AutoRangeMode, signed = false): [number, number] {
+  if (mode === 'minmax') {
+    const r = computeDataRange(values);
+    return r.max > r.min ? [r.min, r.max] : [r.min, r.min + 1];
+  }
+  return mode === 'temet' ? computePercentileRange(values, signed ? 5 : 15, 99.5) : computePercentileRange(values, 1, 99);
+}
+
+/** Typed vmin and vmax: both finite and vmin below vmax, else null. */
+export function parseRange(loText: string, hiText: string): [number, number] | null {
+  if (loText.trim() === '' || hiText.trim() === '') return null;
+  const lo = Number(loText);
+  const hi = Number(hiText);
+  return Number.isFinite(lo) && Number.isFinite(hi) && lo < hi ? [lo, hi] : null;
 }

@@ -7,6 +7,18 @@ import {
   histogramCounts,
   LEGACY_MAP_LIMITS,
   loadMaps2DPrefs,
+  activeViewPreset,
+  autoRangeBounds,
+  bodyMegapixels,
+  formatEstimate,
+  localEstimate,
+  matchCanvasPixels,
+  parseEstimate,
+  parseRange,
+  shouldUseJob,
+  VIEW_PRESETS,
+  type AutoRangeMode,
+  type MapEstimate,
   MAPS2D_PIX_PRESETS,
   optionApplicability,
   parseAngle,
@@ -23,6 +35,7 @@ import {
   type Maps2DPrefs,
   type MapsLimits,
 } from '../lib/maps2dControls';
+import { arrowField, contourLevels, contourSegments, VIEW_PLANE_FIELDS, type Arrow } from '../lib/maps2dOverlays';
 import '../styles/fits-workspace-tactile.css';
 import { sanitizeErrorMessage } from './ErrorBoundary';
 import { hashSeed } from '../utils/sharedHelpers';
@@ -54,7 +67,6 @@ import {
   clampVminVmax,
   colormap2DCssGradient,
   computeDataRange,
-  computePercentileRange,
   computeSymmetricMaxRange,
   getColormap2DLut,
   isColormap2DId,
@@ -805,6 +817,10 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-field > .cgs-fits-num { width: 100%; box-sizing: border-box; }
     .cgs-fits-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; min-height: 5.6em; }
     .cgs-fits-status .cgs-fits-set-note { min-height: 5.4em; flex: 1 1 auto; overflow-wrap: anywhere; }
+    .cgs-fits-bar { height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; visibility: hidden; width: 100%; box-sizing: border-box; flex-shrink: 0; }
+    .cgs-fits-bar.is-on { visibility: visible; }
+    .cgs-fits-bar > i { display: block; height: 100%; width: 0; background: var(--accent-blue, #38bdf8); }
+    .cgs-fits-num[aria-invalid="true"] { outline: 2px solid var(--accent-warn, #e8a33d); }
     .cgs-fits-set-note.is-error { color: var(--accent-warn, #e8a33d); opacity: 1; }
     .cgs-fits-status [data-slot="cancel-btn"][aria-hidden="true"] { visibility: hidden; }
     .cgs-fits-values-body { display: flex; flex-direction: column; gap: 8px; padding: 6px; min-width: 0; }
@@ -1497,6 +1513,16 @@ export class FitsWorkspace {
   /** Settings-column choices: kept across objects and reloads, never reset by an object change. */
   private prefs: Maps2DPrefs = loadMaps2DPrefs();
   private limits: MapsLimits = LEGACY_MAP_LIMITS;
+  private estimate: MapEstimate | null = null;
+  private estimateError = '';
+  private estimateTimer: ReturnType<typeof setTimeout> | null = null;
+  private estimateAbort: AbortController | null = null;
+  /** Estimated progress 0 to 1 of a running map job; null when no job runs. */
+  private jobProgress: number | null = null;
+  private contourCache: { map: Map2DDescriptor; key: string; lines: number[][] } | null = null;
+  private vectorData: { key: string; arrows: Arrow[]; maxMag: number; w: number; h: number; unit: string } | null = null;
+  private vectorNote = '';
+  private vectorAbort: AbortController | null = null;
   /** Plain text of the last refused or failed map request; empty when the last one worked. */
   private mapError = '';
   /** Projection of the shown server map, `ortho` for everything else. */
@@ -1790,6 +1816,22 @@ export class FitsWorkspace {
             <p class="cgs-fits-set-note" data-slot="status-note" role="status" aria-live="polite"></p>
             <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" aria-hidden="true" tabindex="-1" data-tooltip="Stop this request">Cancel</button>
           </div>
+          <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true"><i data-slot="job-fill"></i></div>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Color scale</summary>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>vmin</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmin" aria-label="Colorbar minimum value (vmin)" data-tooltip="Lowest value on the color scale, recolors at once" /></label>
+              <label class="cgs-fits-field"><span>vmax</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmax" aria-label="Colorbar maximum value (vmax)" data-tooltip="Highest value on the color scale, recolors at once" /></label>
+            </div>
+            <div class="cgs-fits-set-pair">
+              <select class="cgs-fits-select" data-slot="auto-select" aria-label="Auto range" data-tooltip="Auto range from the shown map">
+                <option value="p1_99">1 to 99 percent</option>
+                <option value="minmax">Min to max</option>
+                <option value="temet">15 to 99.5 percent</option>
+              </select>
+              <button type="button" class="cgs-fits-chip" data-slot="auto-reset" data-tooltip="Back to the last auto range">Last auto</button>
+            </div>
+          </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Pixels</summary>
             <div class="cgs-fits-set-row" data-slot="pix-presets" role="group" aria-label="Pixels per side">
@@ -1803,11 +1845,21 @@ export class FitsWorkspace {
               <label class="cgs-fits-field"><span data-slot="pix-cap">Side</span><input type="number" class="cgs-fits-num" data-slot="pix-input" step="1" min="16" aria-label="Pixels per side" data-tooltip="Pixels per side of the server map" /></label>
               <label class="cgs-fits-field" data-slot="pix-y-field" hidden><span>Height</span><input type="number" class="cgs-fits-num" data-slot="pix-y-input" step="1" min="16" aria-label="Pixels in height" data-tooltip="Pixels in height" /></label>
             </div>
+            <button type="button" class="cgs-fits-chip" data-slot="match-canvas" data-tooltip="Pixels that fill this canvas one to one">Match canvas</button>
             <p class="cgs-fits-set-note" data-slot="pix-note" role="status" aria-live="polite"></p>
+            <p class="cgs-fits-set-note" data-slot="est-note" role="status" aria-live="polite"></p>
             <label class="cgs-fits-check" data-slot="demo-label" data-tooltip="Draw the server demo halo with every option, instead of this object">
               <input type="checkbox" data-slot="demo-toggle" />
               <span>Server demo halo</span>
             </label>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Particles</summary>
+            <select class="cgs-fits-select" data-slot="particle-select" aria-label="Particle type" data-tooltip="Gas cells. Stars and dark matter maps need particle data this server does not load">
+              <option value="gas">Gas</option>
+              <option value="stars" disabled>Stars</option>
+              <option value="dm" disabled>Dark matter</option>
+            </select>
           </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Projection</summary>
@@ -1862,6 +1914,11 @@ export class FitsWorkspace {
           </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">View angles</summary>
+            <div class="cgs-fits-set-row" data-slot="view-presets" role="group" aria-label="View presets">
+              <button type="button" class="cgs-fits-chip" data-view-preset="face" aria-pressed="false" data-tooltip="Face-on, no tilt from the base view">Face-on</button>
+              <button type="button" class="cgs-fits-chip" data-view-preset="edge" aria-pressed="false" data-tooltip="Edge-on, tilted 90 degrees from the base view">Edge-on</button>
+              <button type="button" class="cgs-fits-chip" data-view-preset="oblique" aria-pressed="false" data-tooltip="Oblique, tilt 60 and turn 45 degrees">Oblique</button>
+            </div>
             <div class="cgs-fits-set-pair">
               <label class="cgs-fits-field"><span>Tilt deg</span><input type="number" class="cgs-fits-num" data-slot="incl-input" step="any" aria-label="Inclination in degrees" data-tooltip="Tilt from the base view in degrees, face plus 90 is edge-on" /></label>
               <label class="cgs-fits-field"><span>Turn deg</span><input type="number" class="cgs-fits-num" data-slot="azim-input" step="any" aria-label="Azimuth in degrees" data-tooltip="Turn about the base line of sight in degrees" /></label>
@@ -1872,6 +1929,18 @@ export class FitsWorkspace {
             <label class="cgs-fits-check" data-tooltip="Show the sightline on the map">
               <input type="checkbox" data-slot="sightline-toggle" />
               <span>Sightline</span>
+            </label>
+            <label class="cgs-fits-check" data-slot="contour-label" data-tooltip="Iso-lines of the shown map">
+              <input type="checkbox" data-slot="contour-toggle" />
+              <span>Contours</span>
+            </label>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>Count</span><input type="number" class="cgs-fits-num" data-slot="contour-count" step="1" min="1" max="12" aria-label="Number of contour levels" data-tooltip="Evenly spaced levels between vmin and vmax" /></label>
+              <label class="cgs-fits-field"><span>Levels</span><input type="text" class="cgs-fits-num" data-slot="contour-levels" aria-label="Contour levels" data-tooltip="Levels in the colorbar units, separated by commas. Empty uses the count" /></label>
+            </div>
+            <label class="cgs-fits-check" data-slot="vector-label" data-tooltip="Mass-weighted velocity arrows">
+              <input type="checkbox" data-slot="vector-toggle" />
+              <span>Velocity vectors</span>
             </label>
           </details>
           <details class="cgs-fits-set-group" open>
@@ -2488,6 +2557,7 @@ export class FitsWorkspace {
       }
 
       this.drawSightlineOverlay(ctx, mapRect);
+      this.drawMapExtras(ctx, mapRect, desc);
       this.inspector.drawMapOverlays(ctx, mapRect, desc);
 
       // Coordinate axis frame and ticks
@@ -3377,7 +3447,66 @@ export class FitsWorkspace {
     }
   }
 
-  /** Text and elapsed time for a request that takes a while; the server gives no finer progress. */
+  /** Big maps run as a server job: start it, poll its estimated progress, then fetch the map. */
+  private async runMapJob(body: MapRenderBody, signal: AbortSignal): Promise<BackendFieldMapResponse> {
+    const fail = async (res: Response): Promise<never> => {
+      let b: unknown = null;
+      try {
+        b = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      throw new MapHttpError(res.status === 404 ? 'The map job expired' : describeMapHttpError(res.status, b, res.headers.get('Retry-After')));
+    };
+    const made = await fetch(`${API_BASE}/api/maps/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!made.ok) return fail(made);
+    const id = String(((await made.json()) as { id?: unknown }).id ?? '');
+    if (!id) throw new Error('Invalid map job answer');
+    const url = `${API_BASE}/api/maps/jobs/${encodeURIComponent(id)}`;
+    this.jobProgress = 0;
+    let dropped = false;
+    const drop = (): void => {
+      if (dropped) return;
+      dropped = true;
+      void fetch(url, { method: 'DELETE' }).catch(() => {});
+    };
+    signal.addEventListener('abort', drop, { once: true });
+    try {
+      for (;;) {
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 400);
+          signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+        });
+        const st = await fetch(`${url}?result=false`, { signal });
+        if (!st.ok) return fail(st);
+        const j = (await st.json()) as { state?: string; progress?: number; error?: unknown; error_status?: number };
+        if (Number.isFinite(j.progress)) this.jobProgress = Math.min(1, Math.max(this.jobProgress ?? 0, Number(j.progress)));
+        this.syncSettingsColumn();
+        if (j.state === 'failed') {
+          const e = j.error && typeof j.error === 'object' ? j.error : { error: String(j.error ?? '') };
+          throw new MapHttpError(describeMapHttpError(Number(j.error_status) || 500, e));
+        }
+        if (j.state === 'cancelled') throw new MapHttpError('Stopped');
+        if (j.state === 'done') break;
+      }
+      const full = await fetch(url, { headers: { Accept: BINARY_ACCEPT }, signal });
+      if (!full.ok) return fail(full);
+      const payload = await readPayload<{ result?: BackendFieldMapResponse }>(full);
+      if (!payload.result) throw new Error('Invalid backend 2D map payload');
+      return payload.result;
+    } finally {
+      // The map is in hand, or the request is over: free the server's copy either way.
+      drop();
+      this.jobProgress = null;
+    }
+  }
+
+  /** Text and elapsed time for a request that takes a while; jobs add an estimated progress. */
   private beginProgress(body: { n_pix: number; n_pix_x?: number; n_pix_y?: number }): void {
     this.endProgress();
     this.mapError = '';
@@ -3401,6 +3530,7 @@ export class FitsWorkspace {
     this.fetchAbort = null;
     ++this.fetchGen;
     this.fetching = false;
+    this.jobProgress = null;
     this.endProgress();
     this.syncLoading();
     this.mapError = 'Stopped';
@@ -3809,22 +3939,27 @@ export class FitsWorkspace {
       );
       const [reqW, reqH] = requestedPixels(reqBody);
       this.beginProgress(reqBody);
-      const res = await fetch(`${API_BASE}/api/maps/render`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
-        body: JSON.stringify(reqBody),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        let body: unknown = null;
-        try {
-          body = await res.json();
-        } catch {
-          /* no JSON body */
+      let resp: BackendFieldMapResponse;
+      if (shouldUseJob(bodyMegapixels(reqBody), this.limits)) {
+        resp = await this.runMapJob(reqBody, ctrl.signal);
+      } else {
+        const res = await fetch(`${API_BASE}/api/maps/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+          body: JSON.stringify(reqBody),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          let body: unknown = null;
+          try {
+            body = await res.json();
+          } catch {
+            /* no JSON body */
+          }
+          throw new MapHttpError(describeMapHttpError(res.status, body, res.headers.get('Retry-After')));
         }
-        throw new MapHttpError(describeMapHttpError(res.status, body, res.headers.get('Retry-After')));
+        resp = await readPayload<BackendFieldMapResponse>(res);
       }
-      const resp = await readPayload<BackendFieldMapResponse>(res);
       if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
       const w = Number(resp.width);
       const h = Number(resp.height);
@@ -3911,6 +4046,8 @@ export class FitsWorkspace {
         },
       });
       this.lastRenderBody = reqBody;
+      this.contourCache = null;
+      void this.ensureVectors();
       this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
@@ -4650,10 +4787,11 @@ export class FitsWorkspace {
     }
     if (!desc) return;
     if (preset === 'auto_1_99') {
-      this.customLimits = computePercentileRange(desc.values, 1, 99);
+      this.applyAutoRange('p1_99');
+      return;
     } else if (preset === 'minmax') {
-      const { min, max } = computeDataRange(desc.values);
-      this.customLimits = clampVminVmax(min, max, 0, 1);
+      this.applyAutoRange('minmax');
+      return;
     } else if (preset === 'sym_max') {
       this.customLimits = computeSymmetricMaxRange(desc.values);
     }
@@ -4664,9 +4802,244 @@ export class FitsWorkspace {
   private commitPrefs(patch: Partial<Maps2DPrefs>, refetch: boolean): void {
     this.prefs = { ...this.prefs, ...patch };
     saveMaps2DPrefs(this.prefs);
+    if (refetch) this.scheduleEstimate();
     this.syncSettingsColumn();
     if (refetch && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
     else if (this.active) this.redrawCanvas();
+    if (!refetch && ('showVectors' in patch)) void this.ensureVectors();
+  }
+
+  /** Size, memory and time of the map the settings would ask for; the server answers when it can. */
+  private scheduleEstimate(): void {
+    if (this.estimateTimer !== null) clearTimeout(this.estimateTimer);
+    this.estimateTimer = setTimeout(() => void this.refreshEstimate(), 150);
+  }
+
+  private async refreshEstimate(): Promise<void> {
+    this.estimateTimer = null;
+    this.estimateAbort?.abort();
+    const ac = new AbortController();
+    this.estimateAbort = ac;
+    const body = this.previewBody();
+    const [w, h] = requestedPixels(body);
+    const sky = h === null;
+    const hh = h ?? (this.prefs.projection === 'azimuthal' ? w : Math.round(w / 2));
+    this.estimateError = '';
+    if (!hasCap(this.limits, 'size_estimate')) {
+      this.estimate = localEstimate(w, hh, this.limits);
+      this.syncSettingsColumn();
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/maps/estimate?n_pix_x=${w}&n_pix_y=${hh}&method=${encodeURIComponent(body.method)}`, { signal: ac.signal });
+      let json: unknown = null;
+      try {
+        json = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      if (ac.signal.aborted || this.destroyed) return;
+      if (res.ok) {
+        const e = parseEstimate(json);
+        this.estimate = e ?? localEstimate(w, hh, this.limits);
+      } else {
+        this.estimate = null;
+        this.estimateError = describeMapHttpError(res.status, json);
+      }
+    } catch {
+      if (ac.signal.aborted || this.destroyed) return;
+      this.estimate = localEstimate(w, hh, this.limits);
+    }
+    if (sky && this.estimate) this.estimate = { ...this.estimate, timeBasis: `${this.estimate.timeBasis} Sky map height is the projection's own` };
+    this.syncSettingsColumn();
+  }
+
+  /** Why velocity arrows cannot be drawn now, or null when they can. */
+  private vectorWhy(): string | null {
+    const p = this.prefs;
+    if (this.loadedFits) return 'A local FITS file has no velocity data';
+    if (this.activeVolumeCube !== null) return 'Hosted object, fixed cube. Use Server demo halo for arrows';
+    if (this.lastRenderBody === null) return 'No server map to draw arrows on';
+    if (this.shownProjection !== 'ortho') return 'Arrows need a flat view, not a sky map';
+    if (p.inclinationDeg !== 0 || p.azimuthDeg !== 0) return 'Arrows follow the base view, set tilt and turn to 0';
+    if (!VIEW_PLANE_FIELDS[this.lastRenderBody.view]) return 'This view has no fixed picture plane';
+    return null;
+  }
+
+  /** Mass-weighted in-plane velocity on a coarse grid from two small server maps; drawn as arrows. */
+  private async ensureVectors(): Promise<void> {
+    this.vectorAbort?.abort();
+    const body = this.lastRenderBody;
+    if (!this.prefs.showVectors || !body || this.vectorWhy() !== null) {
+      this.vectorNote = '';
+      this.syncSettingsColumn();
+      return;
+    }
+    const comps = VIEW_PLANE_FIELDS[body.view];
+    const nx = body.n_pix_x ?? body.n_pix;
+    const ny = body.n_pix_y ?? body.n_pix;
+    const k = Math.max(1, Math.min(Math.ceil(Math.max(nx, ny) / 32), Math.floor(Math.min(nx, ny) / 16)));
+    const gx = Math.max(this.limits.minPix, Math.round(nx / k));
+    const gy = Math.max(this.limits.minPix, Math.round(ny / k));
+    const mk = (field: string): MapRenderBody => ({
+      ...body,
+      field,
+      method: 'weighted',
+      weight: 'mass',
+      n_pix: gx,
+      ...(body.n_pix_x && body.n_pix_y ? { n_pix_x: gx, n_pix_y: gy } : {}),
+    });
+    const { field: _f, method: _m, weight: _w, n_pix: _n, n_pix_x: _x, n_pix_y: _y, ...shared } = body;
+    const key = JSON.stringify([shared, gx, gy, comps]);
+    if (this.vectorData?.key === key) {
+      this.vectorNote = '';
+      this.syncSettingsColumn();
+      if (this.active) this.redrawCanvas();
+      return;
+    }
+    const ac = new AbortController();
+    this.vectorAbort = ac;
+    this.vectorNote = 'Computing arrows';
+    this.syncSettingsColumn();
+    try {
+      const get = async (field: string): Promise<BackendFieldMapResponse> => {
+        const res = await fetch(`${API_BASE}/api/maps/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+          body: JSON.stringify(mk(field)),
+          signal: ac.signal,
+        });
+        if (!res.ok) {
+          let b: unknown = null;
+          try {
+            b = await res.json();
+          } catch {
+            /* no JSON body */
+          }
+          throw new MapHttpError(describeMapHttpError(res.status, b, res.headers.get('Retry-After')));
+        }
+        return readPayload<BackendFieldMapResponse>(res);
+      };
+      const [a, b] = await Promise.all([get(comps[0]), get(comps[1])]);
+      if (ac.signal.aborted || this.destroyed || this.lastRenderBody !== body) return;
+      const w = Number(a.width);
+      const h = Number(a.height);
+      if (!(w > 0 && h > 0) || Number(b.width) !== w || Number(b.height) !== h || !isNumericArray(a.values) || !isNumericArray(b.values)) {
+        throw new Error('The velocity maps did not match');
+      }
+      const { arrows, maxMag } = arrowField(a.values, b.values, w, h);
+      this.vectorData = { key, arrows, maxMag, w, h, unit: formatMapUnitUnicode(a.unit || 'km/s') };
+      this.vectorNote = arrows.length === 0 ? 'No velocity in this field of view' : '';
+    } catch (err) {
+      if (ac.signal.aborted || this.destroyed) return;
+      this.vectorData = null;
+      this.vectorNote = err instanceof MapHttpError ? err.message : 'Velocity maps are not available here';
+    }
+    this.syncSettingsColumn();
+    if (this.active) this.redrawCanvas();
+  }
+
+  /** Iso-lines and velocity arrows over the map; `rect` is where the map sits, `clip` where it may draw. */
+  private drawMapExtras(
+    ctx: CanvasRenderingContext2D,
+    rect: { x: number; y: number; w: number; h: number },
+    desc: Map2DDescriptor,
+    clip: { x: number; y: number; w: number; h: number } = rect,
+  ): void {
+    const p = this.prefs;
+    if (!p.showContours && !p.showVectors) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
+    ctx.clip();
+    // Pixel (i, j) of a yUp map sits at its own height from the bottom edge.
+    const px = (i: number, w: number): number => rect.x + (i / w) * rect.w;
+    const py = (j: number, h: number): number => rect.y + rect.h - (j / h) * rect.h;
+    if (p.showContours) {
+      const lines = this.contourLines(desc);
+      const trace = (): void => {
+        ctx.beginPath();
+        for (const segs of lines) {
+          for (let k = 0; k < segs.length; k += 4) {
+            ctx.moveTo(px(segs[k], desc.width), py(segs[k + 1], desc.height));
+            ctx.lineTo(px(segs[k + 2], desc.width), py(segs[k + 3], desc.height));
+          }
+        }
+      };
+      ctx.lineJoin = 'round';
+      trace();
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      trace();
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    const vd = p.showVectors && this.vectorWhy() === null ? this.vectorData : null;
+    if (vd && vd.arrows.length > 0) {
+      const stepX = rect.w / vd.w;
+      const stepY = rect.h / vd.h;
+      const arrowPath = (): void => {
+        ctx.beginPath();
+        for (const a of vd.arrows) {
+          const x0 = px(a.x, vd.w);
+          const y0 = py(a.y, vd.h);
+          const x1 = x0 + a.dx * stepX;
+          const y1 = y0 - a.dy * stepY;
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          const ang = Math.atan2(y1 - y0, x1 - x0);
+          const head = Math.min(5, Math.hypot(x1 - x0, y1 - y0) * 0.4);
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x1 - head * Math.cos(ang - 0.45), y1 - head * Math.sin(ang - 0.45));
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45));
+        }
+      };
+      arrowPath();
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      arrowPath();
+      ctx.strokeStyle = 'rgba(125,211,252,0.95)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (typeof ctx.fillText === 'function') {
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = 'rgba(255,255,255,0.95)';
+        ctx.shadowColor = 'rgba(0,0,0,0.8)';
+        ctx.shadowBlur = 3;
+        ctx.fillText(`longest arrow ${vd.maxMag.toPrecision(3)} ${vd.unit}`, rect.x + 6, rect.y + rect.h - 6);
+      }
+    }
+    ctx.restore();
+  }
+
+  /** The iso-lines of the shown map at the chosen levels, kept until the map, range or levels change. */
+  private contourLines(desc: Map2DDescriptor): number[][] {
+    const range = this.getVminVmax();
+    if (!range) return [];
+    const levels = contourLevels(this.prefs.contourCount, this.prefs.contourLevels, range[0], range[1]);
+    const key = levels.join(',');
+    if (this.contourCache && this.contourCache.map === desc && this.contourCache.key === key) return this.contourCache.lines;
+    const lines = levels.map((lv) => contourSegments(desc.values, desc.width, desc.height, lv));
+    this.contourCache = { map: desc, key, lines };
+    return lines;
+  }
+
+  /** vmin and vmax from an auto mode; remembered as the one Last auto returns to. */
+  private applyAutoRange(mode: AutoRangeMode): void {
+    const desc = this.getDisplayMap();
+    this.prefs = { ...this.prefs, autoRange: mode };
+    saveMaps2DPrefs(this.prefs);
+    if (desc) {
+      this.manualLimits.delete(this.syncCtrl.getSnapshot().field);
+      const [lo, hi] = autoRangeBounds(desc.values, mode, Boolean(desc.diverging));
+      this.customLimits = clampVminVmax(lo, hi, 0, 1);
+    }
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
   }
 
   /** The request the current settings would send, used to tell which controls have an effect. */
@@ -4799,6 +5172,61 @@ export class FitsWorkspace {
     };
     rasterInput('raster-w-input', 'rasterW');
     rasterInput('raster-h-input', 'rasterH');
+    q<HTMLButtonElement>('match-canvas').addEventListener('click', () => {
+      const r = this.canvasEl.getBoundingClientRect();
+      const m = computeFitsCanvasHudLayout(r.width, r.height, r.width / Math.max(1, r.height)).mapRect;
+      this.commitPrefs(matchCanvasPixels(m.w, m.h, getCappedDpr(), this.limits), true);
+    });
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) =>
+      b.addEventListener('click', () => {
+        uisfx.play('select');
+        const v = VIEW_PRESETS[b.dataset.viewPreset as keyof typeof VIEW_PRESETS];
+        if (v) this.commitPrefs(v, true);
+      }),
+    );
+    // Color scale: typed bounds recolor from the cached map, no request.
+    const lo = q<HTMLInputElement>('set-vmin');
+    const hi = q<HTMLInputElement>('set-vmax');
+    const commitRange = (): boolean => {
+      const r = parseRange(lo.value, hi.value);
+      for (const el of [lo, hi]) {
+        if (r) el.removeAttribute('aria-invalid');
+        else el.setAttribute('aria-invalid', 'true');
+      }
+      if (r) this.setVminVmax(r[0], r[1]);
+      return r !== null;
+    };
+    for (const el of [lo, hi]) {
+      el.addEventListener('input', () => void commitRange());
+      el.addEventListener('change', () => void commitRange());
+      // A refused entry stays flagged until the box loses focus, then the active range comes back.
+      el.addEventListener('blur', () => {
+        lo.removeAttribute('aria-invalid');
+        hi.removeAttribute('aria-invalid');
+        this.syncColorbarStudioUi();
+      });
+    }
+    q<HTMLSelectElement>('auto-select').addEventListener('change', (e) => {
+      this.applyAutoRange((e.target as HTMLSelectElement).value as AutoRangeMode);
+    });
+    q<HTMLButtonElement>('auto-reset').addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyAutoRange(this.prefs.autoRange);
+    });
+    q<HTMLInputElement>('contour-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ showContours: (e.target as HTMLInputElement).checked }, false);
+    });
+    numberInput('contour-count', (t) => (t.trim() === '' || !Number.isFinite(Number(t)) ? null : Math.min(12, Math.max(1, Math.round(Number(t))))), 'contourCount');
+    q<HTMLInputElement>('contour-count').addEventListener('change', () => {
+      this.contourCache = null;
+      if (this.active) this.redrawCanvas();
+    });
+    q<HTMLInputElement>('contour-levels').addEventListener('change', (e) => {
+      this.commitPrefs({ contourLevels: (e.target as HTMLInputElement).value.slice(0, 200) }, false);
+    });
+    q<HTMLInputElement>('vector-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ showVectors: (e.target as HTMLInputElement).checked }, false);
+    });
     q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap());
     q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender());
   }
@@ -4822,6 +5250,7 @@ export class FitsWorkspace {
         rasterW: this.prefs.rasterW > 0 ? clamp(this.prefs.rasterW) : 0,
         rasterH: this.prefs.rasterH > 0 ? clamp(this.prefs.rasterH) : 0,
       };
+      this.scheduleEstimate();
       this.syncSettingsColumn();
     });
     return this.limitsRequested;
@@ -4997,6 +5426,45 @@ export class FitsWorkspace {
       sl.parentElement?.setAttribute('data-tooltip', fits ? 'A local FITS file has no sightline' : sky ? 'The sightline is not drawn on a sky map' : 'Show the sightline on the map');
     }
 
+    // Particle type: only gas has a server map.
+    const part = q<HTMLSelectElement>('particle-select');
+    if (part) part.value = 'gas';
+    // Pixels: presets, estimate line
+    const est = q<HTMLElement>('est-note');
+    if (est) {
+      est.textContent = locked ? '' : this.estimateError || (this.estimate ? formatEstimate(this.estimate) : '');
+      est.setAttribute('data-tooltip', this.estimate?.timeBasis ?? 'Size, memory and time of the map these pixels ask for');
+      est.classList.toggle('is-error', Boolean(this.estimateError));
+    }
+    gate('match-canvas', null, 'Pixels that fill this canvas one to one');
+    // View presets
+    const vp = activeViewPreset(p);
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.viewPreset === vp));
+      b.disabled = locked || lim.legacy || !hasCap(lim, 'inclination_azimuth');
+    });
+    // Color scale and overlays
+    const autoSel = q<HTMLSelectElement>('auto-select');
+    if (autoSel && document.activeElement !== autoSel) autoSel.value = p.autoRange;
+    const ct = q<HTMLInputElement>('contour-toggle');
+    if (ct) ct.checked = p.showContours;
+    const cc = q<HTMLInputElement>('contour-count');
+    if (cc && document.activeElement !== cc) cc.value = String(p.contourCount);
+    const cl = q<HTMLInputElement>('contour-levels');
+    if (cl) {
+      if (document.activeElement !== cl) cl.value = p.contourLevels;
+      const r = p.showContours ? this.getVminVmax() : null;
+      const shown = r ? contourLevels(p.contourCount, p.contourLevels, r[0], r[1]) : [];
+      cl.placeholder = shown.map((v) => Number(v.toPrecision(3))).join(', ');
+    }
+    const vt = q<HTMLInputElement>('vector-toggle');
+    if (vt) {
+      const why = this.vectorWhy();
+      vt.checked = p.showVectors && why === null;
+      vt.disabled = why !== null;
+      vt.parentElement?.setAttribute('data-tooltip', why ?? 'Mass-weighted velocity in the picture plane, from two small server maps');
+    }
+
     // Export
     const exportWhy = locked ? `${lockWhy}. Use the FITS and PNG buttons above for this map` : this.lastRenderBody === null ? 'No server map to save yet' : legacyWhy('export');
     const fmt = p.exportFormat;
@@ -5023,11 +5491,12 @@ export class FitsWorkspace {
       p.serverDemo && !ownSnapshot && !fits ? 'Server demo halo, not this object' : '',
       lim.legacy ? 'Older server: square maps only' : '',
       this.lastServerNote,
+      this.vectorNote,
     ].filter(Boolean);
     const status = this.mapError
       ? this.mapError
       : this.renderStartedAt
-        ? `Computing ${this.renderSize}${secs >= 1 ? `, ${secs} s` : ''}`
+        ? `Computing ${this.renderSize}${this.jobProgress !== null ? `, estimated ${Math.round(this.jobProgress * 100)} percent` : ''}${secs >= 1 ? `, ${secs} s` : ''}`
         : locked
           ? lockWhy
           : notes.join('. ');
@@ -5042,6 +5511,15 @@ export class FitsWorkspace {
       const on = this.renderStartedAt > 0;
       cancel.setAttribute('aria-hidden', String(!on));
       cancel.tabIndex = on ? 0 : -1;
+    }
+    const bar = q<HTMLElement>('job-bar');
+    if (bar) {
+      const on = this.jobProgress !== null;
+      bar.classList.toggle('is-on', on);
+      bar.setAttribute('aria-hidden', String(!on));
+      if (on) bar.setAttribute('aria-valuenow', String(Math.round((this.jobProgress ?? 0) * 100)));
+      const fill = bar.firstElementChild as HTMLElement | null;
+      if (fill) fill.style.width = `${Math.round((this.jobProgress ?? 0) * 100)}%`;
     }
     const pn = q<HTMLElement>('pix-note');
     if (pn) {
@@ -5618,6 +6096,10 @@ export class FitsWorkspace {
     if (document.activeElement !== this.vmaxInputEl) {
       this.vmaxInputEl.value = this.formatScaleInputVal(safeHi);
     }
+    const sLoEl = this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmin"]');
+    const sHiEl = this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmax"]');
+    if (sLoEl && document.activeElement !== sLoEl) sLoEl.value = this.formatScaleInputVal(safeLo);
+    if (sHiEl && document.activeElement !== sHiEl) sHiEl.value = this.formatScaleInputVal(safeHi);
   }
 
   private buildStretchContext(
@@ -5857,6 +6339,7 @@ export class FitsWorkspace {
       ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 
       this.drawSightlineOverlay(ctx, viewMapRect, mapRect);
+      this.drawMapExtras(ctx, viewMapRect, desc, mapRect);
       this.inspector.drawMapOverlays(ctx, viewMapRect, desc, mapRect);
 
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;

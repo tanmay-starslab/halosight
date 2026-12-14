@@ -349,6 +349,7 @@ describe('Wave 97D: 2D Maps Calm Graphite Polish & Colorbar/Scalebar Contrast', 
         ws.mapRules = () => ({ export: false });
         ws.redrawCanvas = () => {};
         ws.drawSightlineOverlay = () => {};
+        ws.drawMapExtras = () => {};
         ws.inspector = {
           drawMapOverlays() {},
           getStretch: () => mode,
