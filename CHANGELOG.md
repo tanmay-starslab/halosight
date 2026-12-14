@@ -7,28 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-14
+
+2D Maps get the full set of controls from TNG Viz, plus a fix for the stars and dust look.
+
 ### Added
-- 2D Maps settings column: Color scale group (vmin, vmax, auto range 1 to 99, min max, 15 to 99.5, Last auto) that stays reachable with the inspector closed; Match canvas pixel preset and a size, memory and time estimate line from `GET /api/maps/estimate`; maps of 4 megapixels or more run as server jobs with an estimated progress bar and Cancel; Face-on, Edge-on and Oblique view presets; level contours drawn in the browser; velocity arrows from two small weighted maps; Particles selector (stars and dark matter listed off with the reason).
 
-- Async field maps: `POST /api/maps/jobs`, `GET` and `DELETE /api/maps/jobs/{id}` with estimated progress, cancel and bounded concurrency, and `GET /api/maps/estimate` for megapixels, memory and a rough time; both advertised in `/api/maps/limits` (`async_jobs`, `size_estimate`).
-- Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
-- Settings: Reset Display Settings.
-- Field maps API: rectangular pixels (`n_pix_x`, `n_pix_y`), field of view in rvir, kpc, pc, arcsec or arcmin, depth in kpc, view inclination and azimuth, centre shift, Voronoi slice on native cells, equirectangular, Mollweide and azimuthal sky projections, and `POST /api/maps/export` (FITS, PNG, NPY with the settings). `GET /api/maps/limits` lists every capability. See docs/MAPS_API.md.
-- 2D Maps settings column now has every field maps option the server lists: rectangular pixels, projection (orthographic and the three sky projections), method including nearest bin and Voronoi slice, weight field, depth, kernel, smoothing length factor, Gaussian smoothing, field of view units, centre shift, tilt and turn, and export (PNG at a chosen size, FITS, NPY). Controls a method cannot use say why in their tooltip.
-- 2D Maps inspector opens by itself from 1280 px wide with a draggable colour range histogram, min and max boxes, cursor readout and a radial profile.
-- Hosted catalog objects can switch to the server demo halo to use every option, labelled as a demo.
-- Desktop: the app checks for a new version 25 seconds after launch and every 6 hours, and shows a corner card with Install and restart (signed builds), or a Download button when automatic install is off for the build, with Later and Skip this version. Failures stay silent. Setup steps for signed updates are in docs/RELEASE_SIGNING.md.
-- CI: a browser check opens a hosted CGM, ICM, ISM and IGM object from local fixtures and fails on console errors, a busy main thread at idle, a LOD HUD that does not settle, unknown gas fields, a wrong default field or a lossy star decode.
-
-### Changed
-
-- Layers, colour map, transfer, 3D render mode and the viewer's colour map, opacity, gas mix and mode now stay as set when you switch object or scale or reload the page.
+- 2D Maps: pixel counts up to the server cap, rectangular maps, projections (orthographic, the sky projections and a Voronoi slice), kernels and smoothing, weights, field of view in several units, depth, tilt and turn with face-on, edge-on and oblique presets, auto range modes, contours, velocity arrows, a histogram inspector, and export as PNG, FITS or NPY with the settings written into the header.
+- Big maps run as background jobs with a progress bar.
+- The left panel can be dragged to any width.
+- Display settings now stay as set across object, scale and reload, with a Reset button.
+- The desktop app checks for a new version at launch and shows a corner card, with a Download button for unsigned builds.
+- CI opens hosted galaxies in a browser and fails on console errors or a frozen page.
+- A dataset of derived cubes for the ICM.
 
 ### Fixed
 
-- Stars and dust in the 3D view looked paler and washed out since 0.9.0: the #1436 luma lift brightened the gas under every stellar body. It is now off by default (uLumaLift 0), which restores the 0.8.2 composite; the lift code and its tests stay.
-- 3D view said "3D data not available (viz manifest: gas.fields.rho: unknown field)" for every hosted galaxy whose manifest lists extra gas fields (rho, OVIII, Pth, K, sigvx, sigvy, sigvz). The viewers now skip a gas field they cannot draw (one console warning per key) and validate the rest; a malformed known field still fails.
-- The desktop 3D view opened on O VI instead of n_H: the studio's default field was O VI since 0.1.0 and 0.9.0 started forwarding it to the viewer on first mount. The default is now n_H.
+- Stars and dust look as before 0.9.0: the luma lift is off by default, and stars decode losslessly so galaxies without a gzip copy no longer draw as a ring.
+- The default 3D field is nH again.
+- The README citation.
+- A flaky terminal test.
+- The bibliography check no longer fails on HTTP 405.
 
 ## [0.9.2] - 2026-12-12
 
@@ -303,7 +302,8 @@ See [docs/V0_8_0_RELEASE_NOTES.md](docs/V0_8_0_RELEASE_NOTES.md) for the full na
 ### Added
 - Initial public prototype of the Rust (`cgs-core`, `cgs-server`, `cgs-cli`), TypeScript/WebGL2 (`ui/`), and Tauri 2.0 circumgalactic medium visualization and synthetic spectroscopy workbench.
 
-[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v0.9.3...HEAD
+[0.9.3]: https://github.com/tanmay-starslab/halosight/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/tanmay-starslab/halosight/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/tanmay-starslab/halosight/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/tanmay-starslab/halosight/compare/v0.8.2...v0.9.0
