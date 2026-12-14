@@ -204,18 +204,23 @@ pub const DEFAULT_EXACT_3D_EVAL_BUDGET: u64 = 6_000_000;
 /// particle at `(px, py)` with support `h` (both in pixel units) on an `n x n` map.
 #[inline]
 pub fn exact_2d_pixel_evals(px: f64, py: f64, h: f64, n: usize) -> u64 {
-    let last = n as i64 - 1;
-    if last < 0 || !(px.is_finite() && py.is_finite()) {
+    exact_2d_pixel_evals_rect(px, py, h, n, n)
+}
+
+/// [`exact_2d_pixel_evals`] on an `nx x ny` grid.
+pub fn exact_2d_pixel_evals_rect(px: f64, py: f64, h: f64, gx: usize, gy: usize) -> u64 {
+    let (lx, ly) = (gx as i64 - 1, gy as i64 - 1);
+    if lx < 0 || ly < 0 || !(px.is_finite() && py.is_finite()) {
         return 0;
     }
     if !(h.is_finite() && h > 1e-9) {
         let (ix, iy) = (px.floor() as i64, py.floor() as i64);
-        return u64::from((0..=last).contains(&ix) && (0..=last).contains(&iy));
+        return u64::from((0..=lx).contains(&ix) && (0..=ly).contains(&iy));
     }
     let (x0, x1) = cell_span(px, h);
     let (y0, y1) = cell_span(py, h);
-    let nx = (x1.min(last) - x0.max(0) + 1).max(0) as u64;
-    let ny = (y1.min(last) - y0.max(0) + 1).max(0) as u64;
+    let nx = (x1.min(lx) - x0.max(0) + 1).max(0) as u64;
+    let ny = (y1.min(ly) - y0.max(0) + 1).max(0) as u64;
     nx.saturating_mul(ny)
 }
 
@@ -416,28 +421,41 @@ pub fn pixel_fractions(
     n: usize,
     out: &mut Vec<(usize, f64)>,
 ) {
+    pixel_fractions_rect(kernel, px, py, h, n, n, out)
+}
+
+/// [`pixel_fractions`] on an `gx x gy` grid (row-major `iy * gx + ix`).
+pub fn pixel_fractions_rect(
+    kernel: SphKernel,
+    px: f64,
+    py: f64,
+    h: f64,
+    gx: usize,
+    gy: usize,
+    out: &mut Vec<(usize, f64)>,
+) {
     out.clear();
-    let last = n as i64 - 1;
+    let (lx, ly) = (gx as i64 - 1, gy as i64 - 1);
     if !(px.is_finite() && py.is_finite()) {
         return;
     }
     if !(h.is_finite() && h > 1e-9) {
         let (ix, iy) = (px.floor() as i64, py.floor() as i64);
-        if (0..=last).contains(&ix) && (0..=last).contains(&iy) {
-            out.push((iy as usize * n + ix as usize, 1.0));
+        if (0..=lx).contains(&ix) && (0..=ly).contains(&iy) {
+            out.push((iy as usize * gx + ix as usize, 1.0));
         }
         return;
     }
     let (x0, x1) = cell_span(px, h);
     let (y0, y1) = cell_span(py, h);
-    let inside = x0 >= 0 && y0 >= 0 && x1 <= last && y1 <= last;
+    let inside = x0 >= 0 && y0 >= 0 && x1 <= lx && y1 <= ly;
     let inv_h = 1.0 / h;
     let inv_h2 = inv_h * inv_h;
     let mut sum = 0.0;
-    for iy in y0.max(0)..=y1.min(last) {
+    for iy in y0.max(0)..=y1.min(ly) {
         let (ya, yb) = ((iy as f64).max(py - h), ((iy + 1) as f64).min(py + h));
         let dy_near = (py.clamp(ya, yb) - py).abs();
-        for ix in x0.max(0)..=x1.min(last) {
+        for ix in x0.max(0)..=x1.min(lx) {
             let (xa, xb) = ((ix as f64).max(px - h), ((ix + 1) as f64).min(px + h));
             let dx_near = (px.clamp(xa, xb) - px).abs();
             if dx_near * dx_near + dy_near * dy_near >= h * h {
@@ -447,7 +465,7 @@ pub fn pixel_fractions(
             let f = acc * inv_h2;
             if f > 0.0 {
                 sum += f;
-                out.push((iy as usize * n + ix as usize, f));
+                out.push((iy as usize * gx + ix as usize, f));
             }
         }
     }

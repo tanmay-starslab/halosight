@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Async field maps: `POST /api/maps/jobs`, `GET` and `DELETE /api/maps/jobs/{id}` with estimated progress, cancel and bounded concurrency, and `GET /api/maps/estimate` for megapixels, memory and a rough time; both advertised in `/api/maps/limits` (`async_jobs`, `size_estimate`).
 - Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
 - Settings: Reset Display Settings.
+- Field maps API: rectangular pixels (`n_pix_x`, `n_pix_y`), field of view in rvir, kpc, pc, arcsec or arcmin, depth in kpc, view inclination and azimuth, centre shift, Voronoi slice on native cells, equirectangular, Mollweide and azimuthal sky projections, and `POST /api/maps/export` (FITS, PNG, NPY with the settings). `GET /api/maps/limits` lists every capability. See docs/MAPS_API.md.
 - Desktop: the app checks for a new version 25 seconds after launch and every 6 hours, and shows a corner card with Install and restart (signed builds), or a Download button when automatic install is off for the build, with Later and Skip this version. Failures stay silent. Setup steps for signed updates are in docs/RELEASE_SIGNING.md.
 - CI: a browser check opens a hosted CGM, ICM, ISM and IGM object from local fixtures and fails on console errors, a busy main thread at idle, a LOD HUD that does not settle, unknown gas fields, a wrong default field or a lossy star decode.
 

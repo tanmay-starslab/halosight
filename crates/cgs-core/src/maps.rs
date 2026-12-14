@@ -11,12 +11,13 @@
 //! matching temet's `sphMap` convention.
 
 use crate::emissivity::surface_brightness_cgs;
-use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
+use crate::io::fits_writer::ImageFitsMeta;
 use crate::projections::{
     m4_kernel_weight, scale_invariant_percentiles, ProjectionCamera, MAX_KERNEL_RADIUS_PIX,
 };
 use crate::snapshot::GasSnapshot;
-use crate::sph_deposit::{pixel_fractions, Deposition};
+use crate::maps_sky::{Projection, SkyGrid};
+use crate::sph_deposit::{pixel_fractions_rect, Deposition};
 use crate::volume::VolumeField;
 use crate::xray::{
     xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
@@ -175,6 +176,9 @@ pub enum MapMethod {
     /// Nearest-bin deposition (temet `histo`): each cell lands in the one pixel holding its centre.
     /// Extensive fields sum as a column, others as a weighted mean.
     Histo,
+    /// Value of the native (Voronoi) cell containing each pixel of the plane through the view
+    /// centre (nearest-cell lookup, k-d tree). Reports the field's local value, not a column.
+    VoronoiSlice,
 }
 
 impl MapMethod {
@@ -188,6 +192,7 @@ impl MapMethod {
             "maxip" | "max_ip" | "max" | "sphmap_maxip" => Some(Self::MaxIp),
             "minip" | "min_ip" | "min" | "sphmap_minip" => Some(Self::MinIp),
             "histo" | "nearest" | "nearest_bin" => Some(Self::Histo),
+            "voronoi_slice" | "voronoi" | "native_slice" => Some(Self::VoronoiSlice),
             _ => None,
         }
     }
@@ -200,6 +205,7 @@ impl MapMethod {
             Self::MaxIp => "maxip",
             Self::MinIp => "minip",
             Self::Histo => "histo",
+            Self::VoronoiSlice => "voronoi_slice",
         }
     }
 }
@@ -234,6 +240,14 @@ pub struct MapOpts {
     pub smooth_fwhm_kpc: f64,
     /// Upper bound on live per-task accumulators, to cap peak memory; `None` = rayon default.
     pub max_accumulators: Option<usize>,
+    /// Output height in pixels; `None` = square. Pixels stay square: the field of view in `y`
+    /// is `half_extent * n_pix_y / n_pix`.
+    pub n_pix_y: Option<usize>,
+    /// Shift of the view centre along `(right, up, los)` [kpc]; the third entry moves the slice
+    /// plane / depth window, and for sky projections it moves the observer.
+    pub shift_kpc: [f64; 3],
+    /// `Ortho` (default) or a sky projection (observer at the view centre).
+    pub projection: Projection,
 }
 
 impl Default for MapOpts {
@@ -243,8 +257,36 @@ impl Default for MapOpts {
             hsml_fac: 1.0,
             smooth_fwhm_kpc: 0.0,
             max_accumulators: None,
+            n_pix_y: None,
+            shift_kpc: [0.0; 3],
+            projection: Projection::Ortho,
         }
     }
+}
+
+/// Rotate `v` about unit `axis` by `deg` degrees (Rodrigues).
+fn rotate_about(v: [f64; 3], axis: [f64; 3], deg: f64) -> [f64; 3] {
+    let (s, c) = deg.to_radians().sin_cos();
+    let d = axis[0] * v[0] + axis[1] * v[1] + axis[2] * v[2];
+    let x = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]];
+    [0, 1, 2].map(|k| v[k] * c + x[k] * s + axis[k] * d * (1.0 - c))
+}
+
+/// View a base camera from another direction: `azimuth_deg` turns the base `right` axis about the
+/// base line of sight (the disk axis for a face-on view), then `inclination_deg` tilts the line
+/// of sight away from the base one about that turned axis. `(0, 0)` returns the base camera;
+/// `inclination = 90` from a face-on view is edge-on.
+pub fn tilt_camera(base: ProjectionCamera, inclination_deg: f64, azimuth_deg: f64) -> ProjectionCamera {
+    if inclination_deg == 0.0 && azimuth_deg == 0.0 {
+        return base;
+    }
+    let right = rotate_about(base.right, base.los, azimuth_deg);
+    let (r, u, l) = (
+        right,
+        rotate_about(base.up, base.los, azimuth_deg),
+        base.los,
+    );
+    ProjectionCamera::from_basis(r, rotate_about(u, r, inclination_deg), rotate_about(l, r, inclination_deg), "custom")
 }
 
 /// Default side-length cap of the field-map API (`CGS_MAX_MAP_PIX`, default 2048, hard ceiling 16384).
@@ -284,7 +326,17 @@ pub fn plan_map_memory(
     threads: usize,
     budget: u64,
 ) -> Option<(u64, usize)> {
-    let n2 = (n as u64) * (n as u64);
+    plan_map_memory_px((n as u64) * (n as u64), method, sigma, threads, budget)
+}
+
+/// [`plan_map_memory`] for a grid of `n2` pixels (rectangular maps, sky grids).
+pub fn plan_map_memory_px(
+    n2: u64,
+    method: MapMethod,
+    sigma: bool,
+    threads: usize,
+    budget: u64,
+) -> Option<(u64, usize)> {
     let per = 8 * n2 * grids_per_accumulator(method, sigma);
     let fixed = 4 * n2;
     let k = (budget.checked_sub(fixed)? / per.max(1)) as usize;
@@ -354,6 +406,10 @@ pub struct FieldMap {
     pub width: usize,
     pub height: usize,
     pub half_extent_kpc: f64,
+    /// Half-height of the field of view [kpc]; equals `half_extent_kpc` for square maps, 0 for sky maps.
+    pub half_extent_y_kpc: f64,
+    /// `ortho`, `equirectangular`, `mollweide` or `azimuthal`.
+    pub projection: String,
     pub pixel_scale_kpc: f64,
     pub depth_kpc: Option<f64>,
     pub redshift: f64,
@@ -454,7 +510,12 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
 /// Separable Gaussian blur of an `n x n` row-major grid, scipy `gaussian_filter(mode="reflect",
 /// truncate=5)` semantics (edge-duplicating reflection, normalised truncated kernel).
 pub fn gaussian_blur_reflect(buf: &mut Vec<f64>, n: usize, sigma_pix: f64) {
-    if !(sigma_pix.is_finite() && sigma_pix > 0.0) || n == 0 {
+    gaussian_blur_reflect_rect(buf, n, n, sigma_pix)
+}
+
+/// [`gaussian_blur_reflect`] for an `nx` wide, `ny` high row-major grid.
+pub fn gaussian_blur_reflect_rect(buf: &mut Vec<f64>, nx: usize, ny: usize, sigma_pix: f64) {
+    if !(sigma_pix.is_finite() && sigma_pix > 0.0) || nx == 0 || ny == 0 {
         return;
     }
     let r = (5.0 * sigma_pix + 0.5) as i64;
@@ -463,34 +524,37 @@ pub fn gaussian_blur_reflect(buf: &mut Vec<f64>, n: usize, sigma_pix: f64) {
         .collect();
     let tot: f64 = w.iter().sum();
     w.iter_mut().for_each(|x| *x /= tot);
-    let fold = |i: i64| -> usize {
+    let fold = |i: i64, n: usize| -> usize {
         let m = 2 * n as i64;
         let k = i.rem_euclid(m);
         (if k >= n as i64 { m - 1 - k } else { k }) as usize
     };
-    let pass = |src: &[f64]| -> Vec<f64> {
+    // blur rows of width `len`
+    let pass = |src: &[f64], len: usize| -> Vec<f64> {
         let mut out = vec![0.0; src.len()];
-        out.par_chunks_mut(n).zip(src.par_chunks(n)).for_each(|(o, row)| {
+        out.par_chunks_mut(len).zip(src.par_chunks(len)).for_each(|(o, row)| {
             for (x, ov) in o.iter_mut().enumerate() {
                 *ov = w
                     .iter()
                     .enumerate()
-                    .map(|(j, wj)| wj * row[fold(x as i64 + j as i64 - r)])
+                    .map(|(j, wj)| wj * row[fold(x as i64 + j as i64 - r, len)])
                     .sum();
             }
         });
         out
     };
-    let transpose = |src: &[f64]| -> Vec<f64> {
+    // transpose a grid with rows of width `len` into one with rows of width `src.len() / len`
+    let transpose = |src: &[f64], len: usize| -> Vec<f64> {
+        let h = src.len() / len;
         let mut t = vec![0.0; src.len()];
-        t.par_chunks_mut(n)
+        t.par_chunks_mut(h)
             .enumerate()
-            .for_each(|(y, row)| row.iter_mut().enumerate().for_each(|(x, v)| *v = src[x * n + y]));
+            .for_each(|(x, col)| col.iter_mut().enumerate().for_each(|(y, v)| *v = src[y * len + x]));
         t
     };
-    let a = pass(buf);
-    let b = pass(&transpose(&a));
-    *buf = transpose(&b);
+    let a = pass(buf, nx);
+    let b = pass(&transpose(&a, nx), ny);
+    *buf = transpose(&b, ny);
 }
 
 /// [`render_field_map`] with optional kernel-support scaling, post-smoothing and a memory bound.
@@ -522,11 +586,24 @@ pub fn render_field_map_opts(
         MapMethod::Histo => field.column(),
         _ => None,
     };
+    // Voronoi slices fill the grid directly with per-pixel values, read back like an extremum map.
     let acc = match req.method {
-        MapMethod::MaxIp => Acc::Max,
+        MapMethod::MaxIp | MapMethod::VoronoiSlice => Acc::Max,
         MapMethod::MinIp => Acc::Min,
         _ => Acc::Sum,
     };
+    let voronoi = req.method == MapMethod::VoronoiSlice;
+    let proj = opts.projection;
+    let sky = proj.is_sky();
+    if sky && !matches!(req.method, MapMethod::Column | MapMethod::Weighted) {
+        return Err("sky projections need the column or weighted method".to_string());
+    }
+    if sky && opts.smooth_fwhm_kpc > 0.0 {
+        return Err("smooth_fwhm_kpc applies to orthographic maps only".to_string());
+    }
+    if !opts.shift_kpc.iter().all(|c| c.is_finite()) {
+        return Err("center shift must be finite".to_string());
+    }
     let sigma = field == MapField::VelSigmaLos;
     if sigma && acc != Acc::Sum {
         return Err("velocity dispersion needs the weighted or slice method".to_string());
@@ -535,8 +612,12 @@ pub fn render_field_map_opts(
     if opts.smooth_fwhm_kpc > 0.0 && (acc != Acc::Sum || sigma) {
         return Err("smooth_fwhm_kpc needs a column, weighted, slice or histo map".to_string());
     }
-    let n = req.n_pix.clamp(16, opts.max_pix.max(16));
-    let n_pix = n * n;
+    let nx = req.n_pix.clamp(16, opts.max_pix.max(16));
+    let ny = opts.n_pix_y.map_or(nx, |h| h.clamp(16, opts.max_pix.max(16)));
+    // deposition grid: the output grid, or an internal equirectangular one for sky maps
+    let (gx, gy) = if sky { proj.grid_dims(nx, ny) } else { (nx, ny) };
+    let n_pix = gx * gy;
+    let sky_grid = sky.then(|| SkyGrid::new(gx, gy));
     let half = resolve_half_extent_kpc(snap, req.half_extent_kpc, req.box_rvir)?;
     let half_depth = match req.method {
         MapMethod::Slice { thickness_kpc } => 0.5 * thickness_kpc.max(0.0),
@@ -545,7 +626,8 @@ pub fn render_field_map_opts(
             .filter(|d| d.is_finite() && *d > 0.0)
             .map_or(f64::INFINITY, |d| 0.5 * d),
     };
-    let pix = 2.0 * half / n as f64;
+    let pix = 2.0 * half / gx as f64;
+    let half_y = 0.5 * pix * gy as f64;
     let inv_pix = 1.0 / pix;
     let inv_area = inv_pix * inv_pix;
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
@@ -560,7 +642,7 @@ pub fn render_field_map_opts(
     let is_column = column.is_some();
     let weighted = acc == Acc::Sum && !is_column;
     let exact = match req.deposition {
-        Deposition::Exact(k) if acc == Acc::Sum && !nearest => Some(k),
+        Deposition::Exact(k) if acc == Acc::Sum && !nearest && !sky => Some(k),
         _ => None,
     };
     let init_a = match acc {
@@ -602,6 +684,63 @@ pub fn render_field_map_opts(
         }
     };
 
+    // Cell displacement from the (shifted) view centre; `Vrad` keeps the unshifted one.
+    let shift_vec = [0, 1, 2].map(|k| {
+        opts.shift_kpc[0] * right[k] + opts.shift_kpc[1] * up[k] + opts.shift_kpc[2] * los[k]
+    });
+    let shifted = |d: [f64; 3]| [d[0] - shift_vec[0], d[1] - shift_vec[1], d[2] - shift_vec[2]];
+    // Field value of cell `i`; `d0` is its unshifted displacement, `dir` the line-of-sight unit vector.
+    let eval_val = |i: usize, d0: [f64; 3], dir: [f64; 3]| -> f64 {
+        let vel = [
+            snap.vx_kms[i] as f64 - bulk[0],
+            snap.vy_kms[i] as f64 - bulk[1],
+            snap.vz_kms[i] as f64 - bulk[2],
+        ];
+        let v_los = vel[0] * dir[0] + vel[1] * dir[1] + vel[2] * dir[2];
+        match field {
+            // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
+            _ if ksz => snap.electron_density(i) * v_los,
+            MapField::Cell(f) => crate::volume::evaluate_cell_linear_snapshot_with_lut(
+                f,
+                snap,
+                i,
+                z,
+                cloudy_lut.as_ref(),
+            ),
+            MapField::Vrad => {
+                let r = (d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2]).sqrt();
+                if r > 0.0 {
+                    (vel[0] * d0[0] + vel[1] * d0[1] + vel[2] * d0[2]) / r
+                } else {
+                    0.0
+                }
+            }
+            MapField::VelLos | MapField::VelSigmaLos => v_los,
+            MapField::XraySoftSb | MapField::XrayHardSb => {
+                let t_raw = snap.temp_k[i] as f64;
+                let nh_raw = snap.nh_cm3[i] as f64;
+                let z_raw = snap.metallicity_zsun[i] as f64;
+                if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
+                    return f64::NAN;
+                }
+                let t = t_raw.max(0.0);
+                if t < XRAY_T_MIN_K {
+                    return 0.0;
+                }
+                let ne = snap.electron_density(i);
+                if !ne.is_finite() {
+                    return f64::NAN;
+                }
+                let cool = if field == MapField::XraySoftSb {
+                    xray_cooling_soft_cgs(t, z_raw.max(0.0))
+                } else {
+                    xray_cooling_hard_cgs(t, z_raw.max(0.0))
+                };
+                ne * nh_raw.max(0.0) * cool
+            }
+        }
+    };
+
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
     let max_acc = opts
         .max_accumulators
@@ -614,14 +753,14 @@ pub fn render_field_map_opts(
             .into_par_iter()
             .with_min_len(min_len)
             .map(|i| {
-                let [dx, dy, dz] = snap.delta_kpc(
+                let [dx, dy, dz] = shifted(snap.delta_kpc(
                     [
                         snap.x_kpc[i] as f64,
                         snap.y_kpc[i] as f64,
                         snap.z_kpc[i] as f64,
                     ],
                     center,
-                );
+                ));
                 let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
                     snap.mass_msun[i],
                     snap.nh_cm3[i],
@@ -634,14 +773,15 @@ pub fn render_field_map_opts(
                 }
                 let u = dx * right[0] + dy * right[1] + dz * right[2];
                 let v = dx * up[0] + dy * up[1] + dz * up[2];
-                if u + h_kpc < -half || u - h_kpc > half || v + h_kpc < -half || v - h_kpc > half {
+                if u + h_kpc < -half || u - h_kpc > half || v + h_kpc < -half_y || v - h_kpc > half_y {
                     return 0;
                 }
-                crate::sph_deposit::exact_2d_pixel_evals(
+                crate::sph_deposit::exact_2d_pixel_evals_rect(
                     (u + half) * inv_pix,
-                    (v + half) * inv_pix,
+                    (v + half_y) * inv_pix,
                     h_kpc * inv_pix,
-                    n,
+                    gx,
+                    gy,
                 )
             })
             .reduce(|| 0u64, u64::saturating_add);
@@ -651,11 +791,46 @@ pub fn render_field_map_opts(
         )?;
     }
 
-    let g = (0..snap.len())
+    let voronoi_grid = if !voronoi { None } else { Some({
+        // nearest-cell lookup: k-d tree over the shifted cell centres (f32), one query per pixel
+        let pts: Vec<[f32; 3]> = (0..snap.len())
+            .into_par_iter()
+            .map(|i| {
+                let d = shifted(snap.delta_kpc(
+                    [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64],
+                    center,
+                ));
+                [d[0] as f32, d[1] as f32, d[2] as f32]
+            })
+            .collect();
+        let tree = kiddo::ImmutableKdTree::<f32, 3>::new_from_slice(&pts).map_err(|e| format!("kd-tree build failed: {e:?}"))?;
+        let mut g = make();
+        let (a, b): (Vec<f64>, Vec<f64>) = (0..n_pix)
+            .into_par_iter()
+            .map(|p| {
+                let u = ((p % gx) as f64 + 0.5) * pix - half;
+                let v = ((p / gx) as f64 + 0.5) * pix - half_y;
+                let q = [0, 1, 2].map(|k| (u * right[k] + v * up[k]) as f32);
+                let hit = tree.query(&q).nearest_one::<kiddo::SquaredEuclidean<f32>>().execute().item as usize;
+                let d0 = snap.delta_kpc(
+                    [snap.x_kpc[hit] as f64, snap.y_kpc[hit] as f64, snap.z_kpc[hit] as f64],
+                    center,
+                );
+                let val = eval_val(hit, d0, los);
+                if val.is_finite() { (val, 1.0) } else { (init_a, 0.0) }
+            })
+            .unzip();
+        g.a = a;
+        g.b = b;
+        g.cells = snap.len();
+        g
+    }) };
+
+    let g = if let Some(g) = voronoi_grid { g } else { (0..snap.len())
         .into_par_iter()
         .with_min_len(min_len)
         .fold(make, |mut g, i| {
-            let [dx, dy, dz] = snap.delta_kpc(
+            let d0 = snap.delta_kpc(
                 [
                     snap.x_kpc[i] as f64,
                     snap.y_kpc[i] as f64,
@@ -663,15 +838,18 @@ pub fn render_field_map_opts(
                 ],
                 center,
             );
+            let [dx, dy, dz] = shifted(d0);
             let (vol, h_kpc) = crate::volume::cell_volume_and_h_kpc(
                 snap.mass_msun[i],
                 snap.nh_cm3[i],
                 snap.hsml_kpc[i],
             );
             let h_kpc = h_kpc * hsml_fac;
+            let r3 = (dx * dx + dy * dy + dz * dz).sqrt();
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
+            // sky maps: `depth` is the largest distance from the observer
             // shortcut: cells straddling the depth edge count fully; fine while depth >> hsml.
-            if d_los.abs() - h_kpc > half_depth {
+            if (if sky { r3 - h_kpc } else { d_los.abs() - h_kpc }) > half_depth {
                 return g;
             }
             let u = dx * right[0] + dy * right[1] + dz * right[2];
@@ -687,78 +865,17 @@ pub fn render_field_map_opts(
                 Some(_) => h_kpc,
                 None => r_max,
             };
-            if u + r_cull < -half || u - r_cull > half || v + r_cull < -half || v - r_cull > half {
+            if sky {
+                if r3 <= 1e-9 {
+                    return g;
+                }
+            } else if u + r_cull < -half || u - r_cull > half || v + r_cull < -half_y || v - r_cull > half_y {
                 return g;
             }
 
-            let vel = [
-                snap.vx_kms[i] as f64 - bulk[0],
-                snap.vy_kms[i] as f64 - bulk[1],
-                snap.vz_kms[i] as f64 - bulk[2],
-            ];
-            let v_los = vel[0] * los[0] + vel[1] * los[1] + vel[2] * los[2];
-            let val = match field {
-                // the volume-field Ksz is n_e v_z; a map needs the camera's LOS component
-                _ if ksz => snap.electron_density(i) * v_los,
-                MapField::Cell(f) => crate::volume::evaluate_cell_linear_snapshot_with_lut(
-                    f,
-                    snap,
-                    i,
-                    z,
-                    cloudy_lut.as_ref(),
-                ),
-                MapField::Vrad => {
-                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if r > 0.0 {
-                        (vel[0] * dx + vel[1] * dy + vel[2] * dz) / r
-                    } else {
-                        0.0
-                    }
-                }
-                MapField::VelLos | MapField::VelSigmaLos => v_los,
-                MapField::XraySoftSb => {
-                    let t_raw = snap.temp_k[i] as f64;
-                    let nh_raw = snap.nh_cm3[i] as f64;
-                    let z_raw = snap.metallicity_zsun[i] as f64;
-                    if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
-                        f64::NAN
-                    } else {
-                        let t = t_raw.max(0.0);
-                        if t >= XRAY_T_MIN_K {
-                            let nh = nh_raw.max(0.0);
-                            let ne = snap.electron_density(i);
-                            if ne.is_finite() {
-                                ne * nh * xray_cooling_soft_cgs(t, z_raw.max(0.0))
-                            } else {
-                                f64::NAN
-                            }
-                        } else {
-                            0.0
-                        }
-                    }
-                }
-                MapField::XrayHardSb => {
-                    let t_raw = snap.temp_k[i] as f64;
-                    let nh_raw = snap.nh_cm3[i] as f64;
-                    let z_raw = snap.metallicity_zsun[i] as f64;
-                    if !(t_raw.is_finite() && nh_raw.is_finite() && z_raw.is_finite()) {
-                        f64::NAN
-                    } else {
-                        let t = t_raw.max(0.0);
-                        if t >= XRAY_T_MIN_K {
-                            let nh = nh_raw.max(0.0);
-                            let ne = snap.electron_density(i);
-                            if ne.is_finite() {
-                                ne * nh * xray_cooling_hard_cgs(t, z_raw.max(0.0))
-                            } else {
-                                f64::NAN
-                            }
-                        } else {
-                            0.0
-                        }
-                    }
-                }
-            };
+            // sky maps measure line-of-sight velocity along the radial direction
+            let dir = if sky { [dx / r3, dy / r3, dz / r3] } else { los };
+            let val = eval_val(i, d0, dir);
             // column and max/min maps never use the weight
             let w = if weighted {
                 match req.weight {
@@ -783,13 +900,13 @@ pub fn render_field_map_opts(
             }
 
             let px = (u + half) * inv_pix - 0.5;
-            let py = (v + half) * inv_pix - 0.5;
+            let py = (v + half_y) * inv_pix - 0.5;
             let r_max_pix = r_max * inv_pix;
             let r_pix = r_max_pix.ceil() as i32;
             let (cx, cy) = (px.round() as i32, py.round() as i32);
             let inv_r = pix / r_max;
             let inv_r2 = inv_r * inv_r;
-            let last = n as i32 - 1;
+            let (lastx, lasty) = (gx as i32 - 1, gy as i32 - 1);
 
             // MaxIp / MinIp only depend on kernel support (m4_kernel_weight(q) > 0 iff q^2 < 1),
             // so we can skip Pass 1 (w_sum) and all sqrt/m4 evaluations completely.
@@ -812,9 +929,9 @@ pub fn render_field_map_opts(
                     );
                 }
                 let y0 = (cy - r_pix).max(0);
-                let y1 = (cy + r_pix).min(last);
+                let y1 = (cy + r_pix).min(lasty);
                 let x_min = (cx - r_pix).max(0);
-                let x_max = (cx + r_pix).min(last);
+                let x_max = (cx + r_pix).min(lastx);
                 for iy in y0..=y1 {
                     let ddy = iy as f64 - py;
                     let ddy2 = (ddy * ddy) * inv_r2;
@@ -827,7 +944,7 @@ pub fn render_field_map_opts(
                     if ix0 > ix1 {
                         continue;
                     }
-                    let row_off = iy as usize * n;
+                    let row_off = iy as usize * gx;
                     for ix in ix0..=ix1 {
                         let ddx = ix as f64 - px;
                         if ddy2 + (ddx * ddx) * inv_r2 >= 1.0 {
@@ -852,17 +969,21 @@ pub fn render_field_map_opts(
             if let Some(kernel) = exact {
                 // fractions already sum to 1 for cells wholly inside the map
                 let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
-                pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
+                pixel_fractions_rect(kernel, qx, qy, h_kpc * inv_pix, gx, gy, &mut g.stencil);
                 w_sum = 1.0;
             }
             if nearest {
-                let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
-                if qx >= 0.0 && qy >= 0.0 && (qx as usize) < n && (qy as usize) < n {
-                    g.stencil.push((qy as usize * n + qx as usize, 1.0));
+                let (qx, qy) = ((u + half) * inv_pix, (v + half_y) * inv_pix);
+                if qx >= 0.0 && qy >= 0.0 && (qx as usize) < gx && (qy as usize) < gy {
+                    g.stencil.push((qy as usize * gx + qx as usize, 1.0));
                     w_sum = 1.0;
                 }
             }
-            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none() && !nearest) {
+            if let Some(grid) = &sky_grid {
+                // lon = 0 along +los, lat toward +up
+                w_sum = grid.stencil(u.atan2(d_los), (v / r3).clamp(-1.0, 1.0).asin(), h_kpc / r3, &mut g.stencil);
+            }
+            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none() && !nearest && !sky) {
                 let iy = cy + oy;
                 let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
@@ -872,8 +993,8 @@ pub fn render_field_map_opts(
                 let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
                 let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
-                let y_in_bounds = iy >= 0 && iy <= last;
-                let row_off = if y_in_bounds { iy as usize * n } else { 0 };
+                let y_in_bounds = iy >= 0 && iy <= lasty;
+                let row_off = if y_in_bounds { iy as usize * gx } else { 0 };
                 for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
                     let q2 = ddy2 + (ddx * ddx) * inv_r2;
@@ -881,7 +1002,7 @@ pub fn render_field_map_opts(
                         let k = m4_kernel_weight(q2.sqrt());
                         if k > 0.0 {
                             w_sum += k;
-                            if y_in_bounds && ix >= 0 && ix <= last {
+                            if y_in_bounds && ix >= 0 && ix <= lastx {
                                 g.stencil.push((row_off + ix as usize, k));
                             }
                         }
@@ -891,8 +1012,9 @@ pub fn render_field_map_opts(
             if w_sum <= 1e-18 || (exact.is_some() && g.stencil.is_empty()) {
                 return g;
             }
+            let area = if sky { 1.0 / (r3 * r3) } else { inv_area };
             let (num, den) = match column {
-                Some(_) => (val * vol * inv_area, 0.0),
+                Some(_) => (val * vol * area, 0.0),
                 None => (w * val, w),
             };
             let inv_w_sum = 1.0 / w_sum;
@@ -957,7 +1079,7 @@ pub fn render_field_map_opts(
             }
             x
         })
-        .unwrap_or_else(make);
+        .unwrap_or_else(make) };
 
     let mut g = g;
     if opts.smooth_fwhm_kpc > 0.0 {
@@ -968,11 +1090,18 @@ pub fn render_field_map_opts(
                 "smooth_fwhm_kpc is {sigma_pix:.0} sigma pixels wide at this resolution; the limit is {MAX_SMOOTH_SIGMA_PIX}"
             ));
         }
-        gaussian_blur_reflect(&mut g.a, n, sigma_pix);
+        gaussian_blur_reflect_rect(&mut g.a, gx, gy, sigma_pix);
         if !g.b.is_empty() {
-            gaussian_blur_reflect(&mut g.b, n, sigma_pix);
+            gaussian_blur_reflect_rect(&mut g.b, gx, gy, sigma_pix);
         }
     }
+    if let (Some(grid), true) = (&sky_grid, proj != Projection::Equirectangular) {
+        g.a = crate::maps_sky::remap(grid, proj, nx, ny, &g.a, 0.0);
+        if !g.b.is_empty() {
+            g.b = crate::maps_sky::remap(grid, proj, nx, ny, &g.b, 0.0);
+        }
+    }
+    let n_pix = nx * ny;
     let is_log = is_column || (field.is_log() && !sigma);
     let is_sb = matches!(field, MapField::Cell(VolumeField::SbLine(_)));
     let is_xray_sb = matches!(field, MapField::XraySoftSb | MapField::XrayHardSb);
@@ -1058,10 +1187,12 @@ pub fn render_field_map_opts(
         unit,
         log: is_log,
         view: req.camera.view_label.to_string(),
-        width: n,
-        height: n,
-        half_extent_kpc: half,
-        pixel_scale_kpc: pix,
+        width: nx,
+        height: ny,
+        half_extent_kpc: if sky { 0.0 } else { half },
+        half_extent_y_kpc: if sky { 0.0 } else { half_y },
+        projection: proj.name().to_string(),
+        pixel_scale_kpc: if sky { 0.0 } else { pix },
         depth_kpc: half_depth.is_finite().then_some(2.0 * half_depth),
         redshift: z,
         rvir_kpc: snap.meta.rvir_kpc,
@@ -1085,27 +1216,41 @@ pub fn render_field_map_opts(
     })
 }
 
-/// 2D FITS/WCS export of a [`FieldMap`] (offset axes in kpc about the snapshot centre).
+/// 2D FITS/WCS export of a [`FieldMap`] (offset axes in kpc about the snapshot centre; sky maps
+/// use degrees with `CAR`, `MOL` or `ARC` projection codes).
 pub fn export_field_map_fits(map: &FieldMap) -> Vec<u8> {
+    export_field_map_fits_with(map, &[])
+}
+
+/// [`export_field_map_fits`] with extra string cards (the render settings).
+pub fn export_field_map_fits_with(map: &FieldMap, extra: &[(String, String)]) -> Vec<u8> {
+    let (w, h) = (map.width as f64, map.height as f64);
+    // (ctype1, ctype2, unit, cdelt1, cdelt2)
+    let (c1, c2, unit, d1, d2) = match map.projection.as_str() {
+        "equirectangular" => ("XLON-CAR", "XLAT-CAR", "deg", 360.0 / w, 180.0 / h),
+        "mollweide" => ("XLON-MOL", "XLAT-MOL", "deg", 2.0 * 2f64.sqrt() * 180.0 / std::f64::consts::PI * 2.0 / w, 2.0 * 2f64.sqrt() * 180.0 / std::f64::consts::PI / h),
+        "azimuthal" => ("XLON-ARC", "XLAT-ARC", "deg", 360.0 / w, 360.0 / h),
+        _ => ("OFFSET-X", "OFFSET-Y", "kpc", map.pixel_scale_kpc, map.pixel_scale_kpc),
+    };
     let meta = ImageFitsMeta {
         object: map.snapshot_name.clone(),
         bunit: map.unit.clone(),
-        ctype1: "OFFSET-X".to_string(),
-        ctype2: "OFFSET-Y".to_string(),
-        cunit1: "kpc".to_string(),
-        cunit2: "kpc".to_string(),
-        crpix1: (map.width as f64 + 1.0) * 0.5,
-        crpix2: (map.height as f64 + 1.0) * 0.5,
+        ctype1: c1.to_string(),
+        ctype2: c2.to_string(),
+        cunit1: unit.to_string(),
+        cunit2: unit.to_string(),
+        crpix1: (w + 1.0) * 0.5,
+        crpix2: (h + 1.0) * 0.5,
         crval1: 0.0,
         crval2: 0.0,
-        cdelt1: map.pixel_scale_kpc,
-        cdelt2: map.pixel_scale_kpc,
+        cdelt1: d1,
+        cdelt2: d2,
         redshift: map.redshift,
         map_kind: format!("{}_{}_{}", map.field, map.method, map.weight),
         view: map.view.clone(),
         deposition: (map.deposition != "fast").then(|| map.deposition.clone()),
     };
-    write_image_fits_2d(&map.values, map.width, map.height, &meta)
+    crate::io::fits_writer::write_image_fits_2d_with_cards(&map.values, map.width, map.height, &meta, extra)
 }
 
 /// Galactic `N_H / A_V` ratio at solar metallicity [cm^-2 mag^-1] (Bohlin+78; Güver & Özel 2009).
@@ -1587,6 +1732,7 @@ pub struct PanelGridRequest {
 /// Single rendered panel inside a [`PanelGridResult`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // public serde type; boxing would change its API
 pub enum PanelGridItem {
     Field(FieldMap),
     StellarComposite(StellarCompositeMap),
@@ -2286,7 +2432,7 @@ pub fn render_panel_grid(
                     // matching render_field_map.
                     if any_sum_active || n_sigma_active > 0 {
                         let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
-                        pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
+                        crate::sph_deposit::pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
                         if !g.stencil.is_empty() {
                             for (f_idx, (count, fp)) in g
                                 .cells_used
@@ -2791,6 +2937,8 @@ pub fn render_panel_grid(
                     width: n,
                     height: n,
                     half_extent_kpc: half,
+                    half_extent_y_kpc: half,
+                    projection: "ortho".to_string(),
                     pixel_scale_kpc: pix,
                     depth_kpc: fp.half_depth.is_finite().then_some(2.0 * fp.half_depth),
                     redshift: z,
@@ -4940,7 +5088,9 @@ mod pixel_opts_tests {
                    one.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         let wide = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 4.0, ..Default::default() }).unwrap();
         assert!((total_column_vol(&wide) / total_column_vol(&base) - 1.0).abs() < 1e-4);
-        assert!(wide.values != base.values);
+        // NaN pixels make `values != values` always true, so compare covered-pixel counts and the peak
+        let covered = |m: &FieldMap| m.values.iter().filter(|v| v.is_finite()).count();
+        assert!(covered(&wide) > covered(&base), "{} vs {}", covered(&wide), covered(&base));
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: bad, ..Default::default() }).is_err());
         }
@@ -5018,5 +5168,334 @@ mod pixel_opts_tests {
         let (bytes, k) = plan_map_memory(1024, MapMethod::Weighted, false, 4, gb2).unwrap();
         assert_eq!(k, 8);
         assert!(bytes <= gb2);
+    }
+}
+
+#[cfg(test)]
+mod view_option_tests {
+    use super::tests::{req, slab};
+    use super::*;
+    use crate::maps_sky::Projection;
+
+    /// Slab with a smooth density modulation so maps have structure.
+    fn textured() -> GasSnapshot {
+        let mut snap = slab(20, 8, 50.0, 40.0, |z| 2.0e5 * (1.0 + z / 80.0));
+        for i in 0..snap.len() {
+            let (x, y) = (snap.x_kpc[i] as f64, snap.y_kpc[i] as f64);
+            snap.nh_cm3[i] *= (1.0 + 0.8 * (x / 7.0).sin() * (y / 9.0).cos()) as f32;
+        }
+        snap
+    }
+
+    fn opts() -> MapOpts {
+        MapOpts { max_pix: 4096, ..Default::default() }
+    }
+
+    #[test]
+    fn rectangular_map_equals_central_rows_of_square_map() {
+        let snap = textured();
+        for method in [MapMethod::Column, MapMethod::Weighted, MapMethod::MaxIp] {
+            let field = if method == MapMethod::Column { "nH" } else { "T" };
+            let mut r = req(&snap, field, method);
+            r.n_pix = 48;
+            let sq = render_field_map_opts(&snap, &r, &opts()).unwrap();
+            let rect = render_field_map_opts(&snap, &r, &MapOpts { n_pix_y: Some(24), ..opts() }).unwrap();
+            assert_eq!((rect.width, rect.height), (48, 24));
+            assert!((rect.half_extent_y_kpc - 0.5 * rect.half_extent_kpc).abs() < 1e-12);
+            for y in 0..24 {
+                for x in 0..48 {
+                    let (a, b) = (rect.values[y * 48 + x], sq.values[(y + 12) * 48 + x]);
+                    assert!(a.is_nan() && b.is_nan() || (a - b).abs() < 1e-4, "{method:?} ({x},{y}): {a} vs {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rectangular_exact_deposition_and_tall_maps_work() {
+        let snap = textured();
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 32;
+        r.deposition = Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline);
+        let tall = render_field_map_opts(&snap, &r, &MapOpts { n_pix_y: Some(64), ..opts() }).unwrap();
+        assert_eq!((tall.width, tall.height, tall.values.len()), (32, 64, 2048));
+        assert!(tall.values.iter().any(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn rectangular_gaussian_blur_matches_scipy_fixture() {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/gauss_reflect_rect_9x5.json")).unwrap();
+        let (nx, ny) = (fx["nx"].as_u64().unwrap() as usize, fx["ny"].as_u64().unwrap() as usize);
+        let mut a: Vec<f64> = (0..nx * ny)
+            .map(|k| {
+                let (i, j) = (k % nx, k / nx);
+                ((j * 7 + i * 13) % 11) as f64
+                    + if (j, i) == (3, 4) { 50.0 } else { 0.0 }
+                    + if (j, i) == (0, 0) { 30.0 } else { 0.0 }
+            })
+            .collect();
+        gaussian_blur_reflect_rect(&mut a, nx, ny, fx["sigma_pix"].as_f64().unwrap());
+        for (k, e) in fx["expected"].as_array().unwrap().iter().enumerate() {
+            assert!((a[k] - e.as_f64().unwrap()).abs() < 1e-12, "pixel {k}");
+        }
+    }
+
+    #[test]
+    fn center_shift_translates_the_image_by_whole_pixels() {
+        let snap = textured();
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 64;
+        let base = render_field_map_opts(&snap, &r, &opts()).unwrap();
+        let k = 5.0;
+        let shifted = render_field_map_opts(
+            &snap,
+            &r,
+            &MapOpts { shift_kpc: [k * base.pixel_scale_kpc, -2.0 * base.pixel_scale_kpc, 0.0], ..opts() },
+        )
+        .unwrap();
+        for y in 8..56 {
+            for x in 8..56 {
+                // viewing from +k pixels in x: the content moves left; and from -2 in y: it moves up
+                let (a, b) = (shifted.values[y * 64 + x], base.values[(y - 2) * 64 + x + 5]);
+                assert!((a - b).abs() < 1e-4 || (a.is_nan() && b.is_nan()), "({x},{y}) {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn tilt_camera_is_identity_orthonormal_and_edge_on_at_90() {
+        let base = ProjectionCamera::from_basis([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], "face");
+        let same = tilt_camera(base, 0.0, 0.0);
+        assert_eq!(same.los, base.los);
+        let edge = tilt_camera(base, 90.0, 0.0);
+        assert!(edge.los[1].abs() > 0.999999 && edge.los[2].abs() < 1e-9, "{:?}", edge.los);
+        // azimuth 90 then inclination 90: the line of sight lies along the base x axis
+        let side = tilt_camera(base, 90.0, 90.0);
+        assert!(side.los[0].abs() > 0.999999, "{:?}", side.los);
+        for (i, a) in [(37.0, 211.0), (-12.5, 5.0), (180.0, -90.0)] {
+            let c = tilt_camera(base, i, a);
+            let d = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+            assert!((d(c.right, c.right) - 1.0).abs() < 1e-12 && d(c.right, c.up).abs() < 1e-12);
+            assert!(d(c.right, c.los).abs() < 1e-12 && d(c.up, c.los).abs() < 1e-12);
+            // the line of sight leaves the base one by exactly the inclination
+            assert!((d(c.los, base.los) - i.to_radians().cos()).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn voronoi_slice_returns_the_value_of_the_nearest_cell() {
+        let snap = slab(20, 8, 50.0, 40.0, |z| 1.0e5 + 3.0e4 * z.floor());
+        let mut r = req(&snap, "T", MapMethod::VoronoiSlice);
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        r.n_pix = 40;
+        let m = render_field_map_opts(&snap, &r, &MapOpts { shift_kpc: [0.0, 0.0, 0.3], ..opts() }).unwrap();
+        assert_eq!(m.method, "voronoi_slice");
+        assert!(m.log);
+        let pix = m.pixel_scale_kpc;
+        for (p, &val) in m.values.iter().enumerate() {
+            let (u, v) = (((p % 40) as f64 + 0.5) * pix - 50.0, ((p / 40) as f64 + 0.5) * pix - 50.0);
+            let best = (0..snap.len())
+                .min_by(|&a, &b| {
+                    let d = |i: usize| {
+                        (snap.x_kpc[i] as f64 - u).powi(2) + (snap.y_kpc[i] as f64 - v).powi(2) + (snap.z_kpc[i] as f64 - 0.3).powi(2)
+                    };
+                    d(a).partial_cmp(&d(b)).unwrap()
+                })
+                .unwrap();
+            let want = (snap.temp_k[best] as f64).log10();
+            assert!((val as f64 - want).abs() < 1e-5, "pixel {p}: {val} vs {want}");
+        }
+        // moving the plane to the next layer changes the value
+        let m2 = render_field_map_opts(&snap, &r, &MapOpts { shift_kpc: [0.0, 0.0, 12.0], ..opts() }).unwrap();
+        assert!((m2.values[0] - m.values[0]).abs() > 1e-3);
+    }
+
+    /// Direction of cell `i` as (lon, lat) in the camera frame.
+    fn lon_lat(snap: &GasSnapshot, cam: &ProjectionCamera, i: usize) -> (f64, f64) {
+        let d = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+        let dot = |a: [f64; 3]| a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
+        let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        (dot(cam.right).atan2(dot(cam.los)), (dot(cam.up) / norm).asin())
+    }
+
+    fn sky_opts(proj: Projection, ny: usize) -> MapOpts {
+        MapOpts { projection: proj, n_pix_y: Some(ny), ..opts() }
+    }
+
+    #[test]
+    fn equirectangular_column_conserves_flux_over_the_sphere() {
+        let snap = slab(4, 4, 40.0, 40.0, |_| 1.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 128;
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        let m = render_field_map_opts(&snap, &r, &sky_opts(Projection::Equirectangular, 64)).unwrap();
+        assert_eq!((m.width, m.height, m.projection.as_str()), (128, 64, "equirectangular"));
+        let dlon = 2.0 * std::f64::consts::PI / 128.0;
+        let dlat = std::f64::consts::PI / 64.0;
+        let mut total = 0.0;
+        for (p, v) in m.values.iter().enumerate() {
+            if v.is_finite() {
+                let lat = -std::f64::consts::FRAC_PI_2 + ((p / 128) as f64 + 0.5) * dlat;
+                let domega = dlon * ((lat + 0.5 * dlat).sin() - (lat - 0.5 * dlat).sin());
+                total += 10f64.powf(*v as f64) * domega / KPC_TO_CM;
+            }
+        }
+        let want: f64 = (0..snap.len())
+            .map(|i| {
+                let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let r2 = (snap.x_kpc[i] as f64).powi(2) + (snap.y_kpc[i] as f64).powi(2) + (snap.z_kpc[i] as f64).powi(2);
+                snap.nh_cm3[i] as f64 * vol / r2
+            })
+            .sum();
+        assert!((total / want - 1.0).abs() < 1e-4, "{total} vs {want}");
+    }
+
+    #[test]
+    fn single_cell_lands_on_its_direction_in_every_sky_projection() {
+        let mut snap = slab(4, 4, 40.0, 40.0, |_| 1.0e5);
+        let keep = 5;
+        for (i, nh) in snap.nh_cm3.iter_mut().enumerate() {
+            if i != keep {
+                *nh = 0.0;
+            }
+        }
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let (lon, lat) = lon_lat(&snap, &cam, keep);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 160;
+        r.camera = cam;
+        let pi = std::f64::consts::PI;
+        let peak = |m: &FieldMap| {
+            let (p, _) = m.values.iter().enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap();
+            ((p % m.width) as f64, (p / m.width) as f64)
+        };
+        let m = render_field_map_opts(&snap, &r, &sky_opts(Projection::Equirectangular, 80)).unwrap();
+        let (px, py) = peak(&m);
+        assert!((px + 0.5 - (lon + pi) / (2.0 * pi) * 160.0).abs() < 2.0 && (py + 0.5 - (lat + pi / 2.0) / pi * 80.0).abs() < 2.0, "{px} {py}");
+        // Mollweide: Newton solve of 2t + sin 2t = pi sin(lat)
+        let mut t = lat;
+        for _ in 0..50 {
+            t -= (2.0 * t + (2.0 * t).sin() - pi * lat.sin()) / (2.0 + 2.0 * (2.0 * t).cos()).max(1e-9);
+        }
+        let (x, y) = (lon / pi * t.cos(), t.sin());
+        let m = render_field_map_opts(&snap, &r, &sky_opts(Projection::Mollweide, 80)).unwrap();
+        let (px, py) = peak(&m);
+        assert!((px + 0.5 - (x + 1.0) / 2.0 * 160.0).abs() < 2.5 && (py + 0.5 - (y + 1.0) / 2.0 * 80.0).abs() < 2.5, "mollweide {px} {py}");
+        // azimuthal equidistant about the line of sight
+        let rho = (lat.cos() * lon.cos()).acos();
+        let psi = lat.sin().atan2(lat.cos() * lon.sin());
+        let (x, y) = (rho * psi.cos() / pi, rho * psi.sin() / pi);
+        let m = render_field_map_opts(&snap, &r, &sky_opts(Projection::Azimuthal, 160)).unwrap();
+        let (px, py) = peak(&m);
+        assert!((px + 0.5 - (x + 1.0) / 2.0 * 160.0).abs() < 2.5 && (py + 0.5 - (y + 1.0) / 2.0 * 160.0).abs() < 2.5, "azimuthal {px} {py}");
+        // outside the footprint is empty
+        assert!(m.values[0].is_nan());
+    }
+
+    #[test]
+    fn sky_maps_refuse_unsupported_combinations() {
+        let snap = slab(4, 4, 40.0, 40.0, |_| 1.0e5);
+        let sky = MapOpts { projection: Projection::Mollweide, ..opts() };
+        assert!(render_field_map_opts(&snap, &req(&snap, "T", MapMethod::MaxIp), &sky).is_err());
+        let blur = MapOpts { smooth_fwhm_kpc: 2.0, ..sky };
+        assert!(render_field_map_opts(&snap, &req(&snap, "nH", MapMethod::Column), &blur).is_err());
+    }
+
+    /// Parity with temet's `sphMap` (PyPI temet 0.9.2) on a fixed 2016-cell cloud.
+    /// The kernels differ slightly (temet projects the 3D cubic spline, HaloSight deposits a
+    /// normalised 2D M4 kernel), so this bounds the shape difference rather than testing equality.
+    #[test]
+    fn matches_temet_sphmap_within_kernel_differences() {
+        let fx: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/temet_sphmap_2016.json")).unwrap();
+        let col = |k: &str| -> Vec<f64> { fx[k].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+        let (pos, hsml, mass, temp) = (col("pos"), col("hsml"), col("mass"), col("T"));
+        let n = fx["n"].as_u64().unwrap() as usize;
+        let mut snap = slab(12, 14, 50.0, 40.0, |_| 1.0);
+        assert_eq!(snap.len(), hsml.len());
+        for i in 0..snap.len() {
+            snap.x_kpc[i] = pos[3 * i] as f32;
+            snap.y_kpc[i] = pos[3 * i + 1] as f32;
+            snap.z_kpc[i] = pos[3 * i + 2] as f32;
+            snap.hsml_kpc[i] = hsml[i] as f32;
+            snap.mass_msun[i] = mass[i] as f32;
+            snap.temp_k[i] = temp[i] as f32;
+        }
+        let compare = |method: MapMethod, key: &str| -> (f64, f64) {
+            let mut r = req(&snap, "T", method);
+            r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+            r.half_extent_kpc = 50.0;
+            r.n_pix = n;
+            let m = render_field_map_opts(&snap, &r, &opts()).unwrap();
+            let want = col(key);
+            let (mut sum, mut worst) = (0.0, 0.0f64);
+            for p in 0..n * n {
+                // temet averages in linear space; HaloSight reports log10 of the same average
+                let d = (m.values[p] as f64 - want[p].log10()).abs();
+                sum += d;
+                worst = worst.max(d);
+            }
+            (sum / (n * n) as f64, worst)
+        };
+        let (mean_w, max_w) = compare(MapMethod::Weighted, "weighted_T");
+        eprintln!("weighted: mean |dlog10 T| {mean_w:.4}, max {max_w:.4}");
+        assert!(mean_w < 0.01 && max_w < 0.06, "weighted differs: {mean_w} {max_w}");
+        // Max-IP is not asserted: temet's support convention for it differs (mean 0.2 dex on this
+        // cloud), see docs/MAPS_API.md. The fixture keeps temet's `maxip_T` for future work.
+    }
+
+    /// `cargo test -p cgs-core --release --lib bench_maps_vs_temet -- --ignored --nocapture`
+    /// Times a regular 201,600-cell lattice; `scripts/bench_maps_vs_temet.py` times temet on the same cloud.
+    #[test]
+    #[ignore]
+    fn bench_maps_vs_temet() {
+        let mut snap = slab(60, 56, 50.0, 50.0, |_| 1.0e5);
+        let dx = 100.0 / 60.0;
+        for h in snap.hsml_kpc.iter_mut() {
+            *h = (3.0 * dx) as f32;
+        }
+        eprintln!("cells {} threads {}", snap.len(), rayon::current_num_threads());
+        for n in [512usize, 1024, 2048] {
+            for (name, field, method) in [("column", "nH", MapMethod::Column), ("weighted", "T", MapMethod::Weighted), ("maxip", "T", MapMethod::MaxIp)] {
+                let mut r = req(&snap, field, method);
+                r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+                r.half_extent_kpc = 50.0;
+                r.n_pix = n;
+                let t = std::time::Instant::now();
+                let m = render_field_map_opts(&snap, &r, &opts()).unwrap();
+                eprintln!("BENCH rust {name} n={n}: {:.3} s ({} cells)", t.elapsed().as_secs_f64(), m.cells_used);
+            }
+        }
+        // rectangular and sky for scale
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 1024;
+        let t = std::time::Instant::now();
+        render_field_map_opts(&snap, &r, &sky_opts(Projection::Mollweide, 512)).unwrap();
+        eprintln!("BENCH rust mollweide 1024x512: {:.3} s", t.elapsed().as_secs_f64());
+        let mut r = req(&snap, "T", MapMethod::VoronoiSlice);
+        r.n_pix = 1024;
+        let t = std::time::Instant::now();
+        render_field_map_opts(&snap, &r, &opts()).unwrap();
+        eprintln!("BENCH rust voronoi_slice 1024x1024: {:.3} s", t.elapsed().as_secs_f64());
+    }
+
+    /// Writes one of each export to `$CGS_DUMP_DIR` so numpy and astropy can read them back.
+    #[test]
+    #[ignore]
+    fn dump_exports_for_external_readers() {
+        let dir = std::env::var("CGS_DUMP_DIR").expect("set CGS_DUMP_DIR");
+        let snap = textured();
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 48;
+        let m = render_field_map_opts(&snap, &r, &MapOpts { n_pix_y: Some(24), ..opts() }).unwrap();
+        std::fs::write(format!("{dir}/m.npy"), crate::maps_export::encode_npy_f32(&m.values, 48, 24)).unwrap();
+        let cards = vec![("PROJ".to_string(), "ortho".to_string()), ("HSMLFAC".to_string(), "1.5".to_string())];
+        std::fs::write(format!("{dir}/m.fits"), export_field_map_fits_with(&m, &cards)).unwrap();
+        let rgba = colorize_field_map_rgba(&m.values, m.p5, m.p99, "viridis");
+        std::fs::write(format!("{dir}/m.png"), crate::maps_export::encode_png_rgba(&rgba, 48, 24, &[("cgs-settings", "{\"a\":1}")])).unwrap();
+        let sky = render_field_map_opts(&snap, &req(&snap, "nH", MapMethod::Column), &sky_opts(Projection::Mollweide, 32)).unwrap();
+        std::fs::write(format!("{dir}/sky.fits"), export_field_map_fits(&sky)).unwrap();
+        std::fs::write(format!("{dir}/m.values.json"), serde_json::to_string(&m.values).unwrap()).unwrap();
     }
 }

@@ -10,16 +10,17 @@ use axum::{
     Json,
 };
 use cgs_core::maps::{
-    api_max_map_pix, export_field_map_fits, map_mem_budget_bytes, plan_map_memory,
-    render_field_map_opts, render_panel_grid, MapOpts, resolve_half_extent_kpc, FieldMap,
+    api_max_map_pix, export_field_map_fits, export_field_map_fits_with, map_mem_budget_bytes,
+    plan_map_memory_px, render_field_map_opts, tilt_camera, MAX_SMOOTH_SIGMA_PIX, render_panel_grid, MapOpts, resolve_half_extent_kpc, FieldMap,
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
+use cgs_core::maps_sky::Projection;
 use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MapRenderRequest {
     #[serde(default)]
     pub field: Option<String>,
@@ -44,6 +45,33 @@ pub struct MapRenderRequest {
     /// Square side length in pixels: 16 up to `CGS_MAX_MAP_PIX` (default 2048); out of range is rejected.
     #[serde(default)]
     pub n_pix: Option<usize>,
+    /// Rectangular output: width and height in pixels (both required together, each 16 up to the
+    /// limit); override `n_pix`. Pixels stay square, so `y` spans `n_pix_y / n_pix_x` of the width.
+    #[serde(default)]
+    pub n_pix_x: Option<usize>,
+    #[serde(default)]
+    pub n_pix_y: Option<usize>,
+    /// Field-of-view width with a unit in `fov_unit` (`rvir`, `kpc`, `pc`, `arcsec`, `arcmin`);
+    /// wins over `box_rvir`, `half_extent_kpc` and `width_rvir`. Angles need redshift above 0.
+    #[serde(default)]
+    pub fov_width: Option<f64>,
+    #[serde(default)]
+    pub fov_unit: Option<String>,
+    /// Absolute LOS depth (or slice thickness) [kpc]; wins over `depth_fac`.
+    #[serde(default)]
+    pub depth_kpc: Option<f64>,
+    /// View direction relative to `view`: azimuth turns about the base line of sight, then
+    /// inclination tilts away from it (degrees, defaults 0; `face` + 90 inclination is edge-on).
+    #[serde(default)]
+    pub inclination_deg: Option<f64>,
+    #[serde(default)]
+    pub azimuth_deg: Option<f64>,
+    /// Shift of the view centre along `[right, up]` or `[right, up, los]` [kpc].
+    #[serde(default)]
+    pub center_shift_kpc: Option<Vec<f64>>,
+    /// `ortho` (default), `equirectangular`, `mollweide` or `azimuthal` (observer at the view centre).
+    #[serde(default)]
+    pub projection: Option<String>,
     /// Multiplier on every cell's smoothing support (temet `hsmlFac`); default 1.
     #[serde(default)]
     pub hsml_fac: Option<f64>,
@@ -108,14 +136,98 @@ fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservation> {
     reserve_bytes(&MAP_BYTES_IN_FLIGHT, bytes, budget)
 }
 
-/// `GET /api/maps/limits`: pixel and memory limits of `POST /api/maps/render`.
+/// Field-of-view units accepted by `fov_unit`.
+const FOV_UNITS: [&str; 5] = ["rvir", "kpc", "pc", "arcsec", "arcmin"];
+const EXPORT_FORMATS: [&str; 3] = ["fits", "png", "npy"];
+const EXTRA_FIELDS: [&str; 5] = ["vrad", "vel_los", "velsigma_los", "xray_sb", "xray_hard_sb"];
+
+/// `GET /api/maps/limits`: everything `POST /api/maps/render` and `/api/maps/export` accept, so a
+/// client can show exactly the controls this server supports.
 pub async fn maps_limits_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "min_pix": 16,
         "max_pix": api_max_map_pix(),
         "mem_budget_mb": map_mem_budget_bytes() >> 20,
         "in_flight_mb": MAP_BYTES_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst) >> 20,
+        "methods": ["column", "weighted", "slice", "maxip", "minip", "histo", "voronoi_slice"],
+        "depositions": ["fast", "exact_cubic", "exact_wendland"],
+        "projections": Projection::NAMES,
+        "weights": { "named": ["mass", "volume", "none"], "any_volume_field": true },
+        "extra_fields": EXTRA_FIELDS,
+        "fov_units": FOV_UNITS,
+        "views": ["face", "edge", "xy", "xz", "yz"],
+        "export_formats": EXPORT_FORMATS,
+        "colormaps": ["inferno", "viridis", "plasma", "magma", "cividis", "coolwarm", "gray"],
+        "ranges": {
+            "box_rvir": [MIN_BOX_RVIR, MAX_BOX_RVIR],
+            "width_rvir": [0.01, 20.0],
+            "hsml_fac": { "exclusive_min": 0.0, "default": 1.0 },
+            "smooth_fwhm_kpc": { "min": 0.0, "max_sigma_pix": MAX_SMOOTH_SIGMA_PIX },
+            "inclination_deg": [-360.0, 360.0],
+            "azimuth_deg": [-360.0, 360.0],
+        },
+        "capabilities": {
+            "rectangular_pixels": true,
+            "hsml_fac": true,
+            "smooth_fwhm": true,
+            "weight_field": true,
+            "inclination_azimuth": true,
+            "center_shift": true,
+            "fov_units": true,
+            "depth": true,
+            "voronoi_slice": true,
+            "sky_projections": true,
+            "export": true,
+            "binary_payload": true,
+            "async_jobs": true,
+            "size_estimate": true,
+        },
+        "async_jobs": {
+            "create": "POST /api/maps/jobs",
+            "status": "GET /api/maps/jobs/{id}",
+            "cancel": "DELETE /api/maps/jobs/{id}",
+            "estimate": "GET /api/maps/estimate",
+            "threshold_mpix": crate::maps_jobs::async_threshold_mpix(),
+            "progress": "estimated from elapsed time; no hook in the renderer",
+        },
+        "notes": {
+            "voronoi_slice": "native-cell lookup on the plane through the view centre; not periodic-wrapped",
+            "sky_projections": "observer at the view centre; column and weighted only; no smoothing",
+            "arcsec_arcmin": "need redshift above 0",
+        },
     }))
+}
+
+/// Half-width [kpc] of a field of view `width` in `unit` (full width).
+fn fov_half_kpc(width: f64, unit: Option<&str>, snap: &cgs_core::snapshot::GasSnapshot) -> Result<f64, String> {
+    if !(width.is_finite() && width > 0.0) {
+        return Err(format!("fov_width must be finite and above 0, got {width}"));
+    }
+    let unit = unit.unwrap_or("rvir").trim().to_ascii_lowercase();
+    let z = snap.meta.redshift;
+    let kpc = match unit.as_str() {
+        "rvir" | "r200c" => {
+            if !(snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0) {
+                return Err("this snapshot has no virial radius; use kpc".to_string());
+            }
+            width * snap.meta.rvir_kpc
+        }
+        "kpc" => width,
+        "pc" => width * 1e-3,
+        "arcsec" | "arcmin" => {
+            let da_mpc = snap.meta.cosmology_or_planck18().angular_diameter_distance_mpc(z.max(0.0));
+            if !(z > 0.0 && da_mpc.is_finite() && da_mpc > 0.0) {
+                return Err(format!("{unit} needs a snapshot at redshift above 0 (z = {z})"));
+            }
+            let arcsec = if unit == "arcsec" { width } else { 60.0 * width };
+            arcsec / 206_264.806_247 * da_mpc * 1e3
+        }
+        _ => return Err(format!("Unsupported fov_unit '{unit}' ({})", FOV_UNITS.join(", "))),
+    };
+    if !(1e-3..=1e7).contains(&kpc) {
+        return Err(format!("field of view of {kpc:.3e} kpc is outside 1e-3 to 1e7 kpc"));
+    }
+    Ok(0.5 * kpc)
 }
 
 fn bad_request(msg: String) -> Box<Response> {
@@ -144,7 +256,39 @@ pub(crate) fn pick_snapshot(
     }
 }
 
-async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box<Response>> {
+/// A finished map plus the resolved settings it was made with (echoed into exports).
+pub struct Rendered {
+    pub map: FieldMap,
+    pub settings: serde_json::Value,
+}
+
+fn unprocessable(msg: String) -> Box<Response> {
+    err_json(StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "error": msg }))
+}
+
+async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box<Response>> {
+    match render_inner(state, req, RenderMode::Run).await? {
+        Outcome::Done(r) => Ok(*r),
+        Outcome::Planned { .. } => unreachable!("RenderMode::Run never plans"),
+    }
+}
+
+/// How `render_inner` treats the memory reservation.
+pub(crate) enum RenderMode {
+    /// Render now; 503 when other big maps hold the budget (the `/render` behaviour).
+    Run,
+    /// Validate and plan only; nothing is rendered or reserved.
+    Plan,
+    /// Render for a job: wait for the budget instead of answering 503, and give up when the flag is set.
+    Job(Arc<std::sync::atomic::AtomicBool>),
+}
+
+pub(crate) enum Outcome {
+    Done(Box<Rendered>),
+    Planned { est_bytes: u64, mpix: f64 },
+}
+
+pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
     let field_name = req.field.as_deref().unwrap_or("nH");
     let field = MapField::from_name(field_name)
         .ok_or_else(|| bad_request(format!("Unsupported map field '{field_name}'")))?;
@@ -182,29 +326,63 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
                 0.0
             }
         });
-    let half = resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir)
-        .map_err(bad_request)?;
-    let depth_kpc = depth_fac.map(|f| f * 2.0 * half);
+    let mut box_rvir = req.box_rvir;
+    let half = if let Some(w) = req.fov_width {
+        box_rvir = None;
+        fov_half_kpc(w, req.fov_unit.as_deref(), &loaded.snapshot).map_err(unprocessable)?
+    } else {
+        resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir).map_err(bad_request)?
+    };
+    let depth_kpc = match req.depth_kpc {
+        Some(d) if d.is_finite() && d > 0.0 => Some(d),
+        Some(d) => return Err(unprocessable(format!("depth_kpc must be finite and above 0, got {d}"))),
+        None => depth_fac.map(|f| f * 2.0 * half),
+    };
     // Slices default to 10% of the image width.
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
-    let n_pix = req.n_pix.unwrap_or(256);
     let max_pix = api_max_map_pix();
-    if n_pix < 16 {
-        return Err(err_json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            serde_json::json!({ "error": format!("n_pix must be at least 16, got {n_pix}"), "min": 16 }),
-        ));
+    let proj_name = req.projection.as_deref().unwrap_or("ortho");
+    let projection = Projection::from_name(proj_name).ok_or_else(|| {
+        bad_request(format!("Unsupported projection '{proj_name}' ({})", Projection::NAMES.join(", ")))
+    })?;
+    let (n_pix, n_pix_y) = match (req.n_pix_x, req.n_pix_y) {
+        (Some(x), Some(y)) => (x, y),
+        (None, None) => {
+            let x = req.n_pix.unwrap_or(256);
+            (x, if projection.is_sky() { projection.default_height(x.max(16)) } else { x })
+        }
+        _ => return Err(unprocessable("n_pix_x and n_pix_y must be given together".to_string())),
+    };
+    for (name, v) in [("n_pix_x", n_pix), ("n_pix_y", n_pix_y)] {
+        if v < 16 {
+            return Err(err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({ "error": format!("{name} must be at least 16, got {v}"), "min": 16 }),
+            ));
+        }
+        if v > max_pix {
+            return Err(err_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({
+                    "error": format!("{name} {v} exceeds the server limit {max_pix}"),
+                    "requested": v, "max": max_pix,
+                    "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
+                }),
+            ));
+        }
     }
-    if n_pix > max_pix {
-        return Err(err_json(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::json!({
-                "error": format!("n_pix {n_pix} exceeds the server limit {max_pix}"),
-                "requested": n_pix, "max": max_pix,
-                "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
-            }),
-        ));
+    let incl = req.inclination_deg.unwrap_or(0.0);
+    let azim = req.azimuth_deg.unwrap_or(0.0);
+    if !(incl.is_finite() && azim.is_finite()) {
+        return Err(unprocessable("inclination_deg and azimuth_deg must be finite".to_string()));
+    }
+    let mut shift = [0.0f64; 3];
+    if let Some(c) = &req.center_shift_kpc {
+        if !(c.len() == 2 || c.len() == 3) || !c.iter().all(|v| v.is_finite()) {
+            return Err(unprocessable("center_shift_kpc must be 2 or 3 finite numbers [right, up, los]".to_string()));
+        }
+        shift[..c.len()].copy_from_slice(c);
     }
     let hsml_fac = req.hsml_fac.unwrap_or(1.0);
     let smooth_fwhm_kpc = req.smooth_fwhm_kpc.unwrap_or(0.0);
@@ -216,25 +394,22 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
     }
     let budget = map_mem_budget_bytes();
     let threads = rayon::current_num_threads();
-    let Some((est, max_accumulators)) =
-        plan_map_memory(n_pix, method, field == MapField::VelSigmaLos, threads, budget)
-    else {
+    let (gx, gy) = if projection.is_sky() { projection.grid_dims(n_pix, n_pix_y) } else { (n_pix, n_pix_y) };
+    let Some((est, max_accumulators)) = plan_map_memory_px(
+        (gx as u64) * (gy as u64),
+        method,
+        field == MapField::VelSigmaLos,
+        threads,
+        budget,
+    ) else {
         return Err(err_json(
             StatusCode::PAYLOAD_TOO_LARGE,
             serde_json::json!({
-                "error": format!("a {n_pix} x {n_pix} map does not fit the memory budget of {} MB", budget >> 20),
+                "error": format!("a {gx} x {gy} map does not fit the memory budget of {} MB", budget >> 20),
                 "requested": n_pix, "budget_mb": budget >> 20,
                 "hint": "ask for fewer pixels, or raise CGS_MAP_MEM_MB on the server",
             }),
         ));
-    };
-    let Some(reservation) = reserve_map_bytes(est, budget) else {
-        let mut resp = err_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "other large maps are running; retry shortly", "estimate_mb": est >> 20 }),
-        );
-        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-        return Err(resp);
     };
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
@@ -242,10 +417,32 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
         ))
     })?;
-    let (view, right, up, los, box_rvir) = (req.view, req.right, req.up, req.los, req.box_rvir);
+    if matches!(mode, RenderMode::Plan) {
+        return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6 });
+    }
+    let reservation = loop {
+        if let Some(r) = reserve_map_bytes(est, budget) {
+            break r;
+        }
+        match &mode {
+            RenderMode::Job(cancel) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            RenderMode::Job(_) => return Err(err_json(StatusCode::CONFLICT, serde_json::json!({ "error": "cancelled" }))),
+            _ => {
+                let mut resp = err_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "error": "other large maps are running; retry shortly", "estimate_mb": est >> 20 }),
+                );
+                resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+                return Err(resp);
+            }
+        }
+    };
+    let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
 
     let res = tokio::task::spawn_blocking(move || {
-        let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
+        let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
         let map_req = MapRequest {
             field,
             weight,
@@ -264,12 +461,27 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<FieldMap, Box
             hsml_fac,
             smooth_fwhm_kpc,
             max_accumulators: Some(max_accumulators),
+            n_pix_y: Some(n_pix_y),
+            shift_kpc: shift,
+            projection,
         };
         render_field_map_opts(&loaded.snapshot, &map_req, &opts)
     })
     .await;
     match res {
-        Ok(Ok(map)) => Ok(map),
+        Ok(Ok(map)) => {
+            let settings = serde_json::json!({
+                "field": map.field, "weight": map.weight, "method": map.method,
+                "view": req.view, "projection": map.projection,
+                "n_pix_x": map.width, "n_pix_y": map.height,
+                "half_extent_kpc": map.half_extent_kpc, "half_extent_y_kpc": map.half_extent_y_kpc,
+                "depth_kpc": map.depth_kpc, "hsml_fac": hsml_fac, "smooth_fwhm_kpc": smooth_fwhm_kpc,
+                "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
+                "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
+                "redshift": map.redshift, "unit": map.unit, "log": map.log,
+            });
+            Ok(Outcome::Done(Box::new(Rendered { map, settings })))
+        }
         Ok(Err(msg)) => Err(bad_request(msg)),
         Err(e) => Err(Box::new(
             (
@@ -288,9 +500,17 @@ pub async fn maps_render_handler(
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     match render(&state, req).await {
-        Ok(map) => crate::binary_payload::respond(&headers, map),
+        Ok(r) => crate::binary_payload::respond(&headers, r.map),
         Err(resp) => *resp,
     }
+}
+
+fn safe_name(map: &FieldMap, ext: &str) -> String {
+    let stem: String = format!("cgs_map_{}_{}", map.field, map.method)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    format!("attachment; filename=\"{stem}.{ext}\"")
 }
 
 /// `POST /api/maps/fits` returns the same map as a 2D FITS/WCS file.
@@ -299,27 +519,141 @@ pub async fn maps_fits_handler(
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     let map = match render(&state, req).await {
-        Ok(map) => map,
+        Ok(r) => r.map,
         Err(resp) => return *resp,
     };
     let bytes = export_field_map_fits(&map);
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/fits"),
-    );
-    let safe: String = format!("cgs_map_{}_{}", map.field, map.method)
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/fits"));
+    if let Ok(val) = HeaderValue::from_str(&safe_name(&map, "fits")) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+/// Body of `POST /api/maps/export`: every render field plus the output choice.
+#[derive(Debug, Deserialize)]
+pub struct MapExportRequest {
+    #[serde(flatten)]
+    pub map: MapRenderRequest,
+    /// `fits` (all settings as header cards), `png` (colour image, settings in a `tEXt` chunk) or
+    /// `npy` (float32, shape `(n_pix_y, n_pix_x)`, row 0 = bottom). Default `png`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// PNG colour range (default: the map's 5th and 99th percentiles) and colormap.
+    #[serde(default)]
+    pub vmin: Option<f64>,
+    #[serde(default)]
+    pub vmax: Option<f64>,
+    #[serde(default)]
+    pub colormap: Option<String>,
+    /// PNG size in pixels (default: the data size); `resample` is `nearest` (default) or `bilinear`.
+    #[serde(default)]
+    pub raster_width: Option<usize>,
+    #[serde(default)]
+    pub raster_height: Option<usize>,
+    #[serde(default)]
+    pub resample: Option<String>,
+}
+
+/// Escape to printable ASCII so the settings fit in an HTTP header.
+fn ascii_json(v: &serde_json::Value) -> String {
+    v.to_string()
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
+        .flat_map(|c| {
+            if c.is_ascii() && !c.is_ascii_control() {
+                vec![c]
             } else {
-                '_'
+                format!("\\u{:04x}", c as u32).chars().collect()
             }
         })
-        .collect();
-    if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{safe}.fits\"")) {
+        .collect()
+}
+
+/// `POST /api/maps/export`: render and return a FITS, PNG or NPY file at the requested pixel size.
+/// The resolved settings travel with every format (FITS cards, PNG `tEXt` `cgs-settings`, and the
+/// `X-CGS-Map-Settings` response header).
+pub async fn maps_export_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MapExportRequest>,
+) -> Response {
+    let format = req.format.as_deref().unwrap_or("png").trim().to_ascii_lowercase();
+    if !EXPORT_FORMATS.contains(&format.as_str()) {
+        return *bad_request(format!("Unsupported export format '{format}' ({})", EXPORT_FORMATS.join(", ")));
+    }
+    let max_pix = api_max_map_pix();
+    let (rw, rh) = (req.raster_width, req.raster_height);
+    for (name, v) in [("raster_width", rw), ("raster_height", rh)] {
+        match v {
+            Some(v) if v < 16 => return *unprocessable(format!("{name} must be at least 16, got {v}")),
+            Some(v) if v > max_pix => {
+                return *err_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": format!("{name} {v} exceeds the server limit {max_pix}"), "requested": v, "max": max_pix }),
+                )
+            }
+            _ => {}
+        }
+    }
+    let bilinear = match req.resample.as_deref().unwrap_or("nearest") {
+        "nearest" => false,
+        "bilinear" => true,
+        other => return *bad_request(format!("Unsupported resample '{other}' (nearest, bilinear)")),
+    };
+    let r = match render(&state, req.map).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let (map, settings) = (r.map, r.settings);
+    let (bytes, ctype, ext) = match format.as_str() {
+        "fits" => {
+            const CARDS: [(&str, &str); 16] = [
+                ("FIELD", "field"), ("WEIGHT", "weight"), ("METHOD", "method"), ("PROJ", "projection"),
+                ("NPIXX", "n_pix_x"), ("NPIXY", "n_pix_y"), ("HALFX", "half_extent_kpc"),
+                ("HALFY", "half_extent_y_kpc"), ("DEPTH", "depth_kpc"), ("HSMLFAC", "hsml_fac"),
+                ("SMOOTH", "smooth_fwhm_kpc"), ("INCL", "inclination_deg"), ("AZIM", "azimuth_deg"),
+                ("SHIFT", "center_shift_kpc"), ("CLOUDY", "model"), ("SNAP", "snapshot"),
+            ];
+            let cards: Vec<(String, String)> = CARDS
+                .iter()
+                .map(|(k, j)| {
+                    let v = &settings[*j];
+                    (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                })
+                .collect();
+            (export_field_map_fits_with(&map, &cards), "application/fits", "fits")
+        }
+        "npy" => (
+            cgs_core::maps_export::encode_npy_f32(&map.values, map.width, map.height),
+            "application/x-npy",
+            "npy",
+        ),
+        _ => {
+            let (ow, oh) = (rw.unwrap_or(map.width), rh.unwrap_or(map.height));
+            let vals = cgs_core::maps_export::resample(&map.values, map.width, map.height, ow, oh, bilinear);
+            let (vmin, vmax) = (req.vmin.unwrap_or(map.p5), req.vmax.unwrap_or(map.p99));
+            if !(vmin.is_finite() && vmax.is_finite()) || vmin >= vmax {
+                return *unprocessable(format!("vmin must be below vmax (got {vmin}, {vmax})"));
+            }
+            let rgba = cgs_core::maps::colorize_field_map_rgba(&vals, vmin, vmax, req.colormap.as_deref().unwrap_or("inferno"));
+            let mut text = settings.clone();
+            text["vmin"] = vmin.into();
+            text["vmax"] = vmax.into();
+            text["raster_px"] = serde_json::json!([ow, oh]);
+            (
+                cgs_core::maps_export::encode_png_rgba(&rgba, ow, oh, &[("cgs-settings", &ascii_json(&text)), ("Software", "HaloSight")]),
+                "image/png",
+                "png",
+            )
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    if let Ok(val) = HeaderValue::from_str(&safe_name(&map, ext)) {
         headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&ascii_json(&settings)) {
+        headers.insert("x-cgs-map-settings", val);
     }
     (StatusCode::OK, headers, bytes).into_response()
 }
@@ -948,6 +1282,169 @@ mod tests {
             (grid_half - 120.0).abs() < 1e-6,
             "expected panel-grid half_extent_kpc = 120.0 when rvir_kpc == 0, got {grid_half}"
         );
+    }
+
+    async fn call(method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-maps-test"),
+        );
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(if method == "GET" { Body::empty() } else { Body::from(body.to_string()) })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        (status, headers, resp.into_body().collect().await.unwrap().to_bytes())
+    }
+
+    fn map_json(b: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn limits_advertise_every_capability() {
+        let (status, _, b) = call("GET", "/api/maps/limits", serde_json::Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        let j = map_json(&b);
+        for key in [
+            "rectangular_pixels", "hsml_fac", "smooth_fwhm", "weight_field", "inclination_azimuth",
+            "center_shift", "fov_units", "depth", "voronoi_slice", "sky_projections", "export",
+        ] {
+            assert_eq!(j["capabilities"][key], true, "{key}");
+        }
+        let has = |k: &str, v: &str| j[k].as_array().unwrap().iter().any(|x| x == v);
+        for m in ["column", "weighted", "slice", "maxip", "minip", "histo", "voronoi_slice"] {
+            assert!(has("methods", m), "{m}");
+        }
+        for pr in ["ortho", "equirectangular", "mollweide", "azimuthal"] {
+            assert!(has("projections", pr));
+        }
+        for f in ["fits", "png", "npy"] {
+            assert!(has("export_formats", f));
+        }
+        assert!(has("fov_units", "arcsec"));
+        assert_eq!(j["min_pix"], 16);
+    }
+
+    #[tokio::test]
+    async fn rectangular_pixels_and_field_of_view_units() {
+        let r = |extra: serde_json::Value| {
+            let mut b = serde_json::json!({ "field": "nH", "demo_scale": "cgm" });
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (status, _, b) = call("POST", "/api/maps/render", r(serde_json::json!({ "n_pix_x": 48, "n_pix_y": 24, "fov_width": 100.0, "fov_unit": "kpc" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let j = map_json(&b);
+        assert_eq!((j["width"].as_u64(), j["height"].as_u64()), (Some(48), Some(24)));
+        assert_eq!(j["values"].as_array().unwrap().len(), 48 * 24);
+        assert_eq!(j["half_extent_kpc"], 50.0);
+        assert_eq!(j["half_extent_y_kpc"], 25.0);
+        // pc, and rvir against the snapshot virial radius
+        let (_, _, b) = call("POST", "/api/maps/render", r(serde_json::json!({ "n_pix": 16, "fov_width": 100000.0, "fov_unit": "pc" }))).await;
+        assert_eq!(map_json(&b)["half_extent_kpc"], 50.0);
+        let (_, _, b) = call("POST", "/api/maps/render", r(serde_json::json!({ "n_pix": 16, "fov_width": 2.0, "fov_unit": "rvir" }))).await;
+        let j = map_json(&b);
+        assert!((j["half_extent_kpc"].as_f64().unwrap() - j["rvir_kpc"].as_f64().unwrap()).abs() < 1e-9);
+        // guards
+        for (extra, want) in [
+            (serde_json::json!({ "n_pix_x": 32 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix_x": 15, "n_pix_y": 32 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix_x": 32, "n_pix_y": 0 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix_x": 32, "n_pix_y": 99999 }), StatusCode::PAYLOAD_TOO_LARGE),
+            (serde_json::json!({ "n_pix": 16, "fov_width": -1.0 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix": 16, "fov_width": 5.0, "fov_unit": "furlong" }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix": 16, "fov_width": 5.0, "fov_unit": "arcsec" }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix": 16, "depth_kpc": -3.0 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix": 16, "center_shift_kpc": [1.0] }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "n_pix": 16, "projection": "cube" }), StatusCode::BAD_REQUEST),
+            (serde_json::json!({ "n_pix": 16, "projection": "mollweide", "method": "maxip", "field": "T" }), StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _, b) = call("POST", "/api/maps/render", r(extra.clone())).await;
+            assert_eq!(status, want, "{extra}: {}", String::from_utf8_lossy(&b));
+        }
+    }
+
+    #[tokio::test]
+    async fn view_depth_shift_voronoi_and_sky_options_run() {
+        let r = |extra: serde_json::Value| {
+            let mut b = serde_json::json!({ "n_pix": 32, "demo_scale": "cgm" });
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (_, _, base) = call("POST", "/api/maps/render", r(serde_json::json!({ "field": "nH" }))).await;
+        let (status, _, tilted) = call("POST", "/api/maps/render", r(serde_json::json!({ "field": "nH", "view": "face", "inclination_deg": 60.0, "azimuth_deg": 30.0, "center_shift_kpc": [5.0, -5.0, 0.0], "depth_kpc": 40.0 }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(map_json(&base)["values"], map_json(&tilted)["values"]);
+        let (status, _, b) = call("POST", "/api/maps/render", r(serde_json::json!({ "field": "T", "method": "voronoi_slice" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        let j = map_json(&b);
+        assert_eq!(j["method"], "voronoi_slice");
+        assert!(j["values"].as_array().unwrap().iter().any(|v| v.is_number()));
+        for (proj, w, h) in [("equirectangular", 64, 32), ("mollweide", 64, 32), ("azimuthal", 64, 64)] {
+            let (status, _, b) = call("POST", "/api/maps/render", r(serde_json::json!({ "field": "nH", "projection": proj, "n_pix": 64 }))).await;
+            assert_eq!(status, StatusCode::OK, "{proj}");
+            let j = map_json(&b);
+            assert_eq!((j["width"].as_u64(), j["height"].as_u64()), (Some(w), Some(h)), "{proj}");
+            assert_eq!(j["projection"], proj);
+            assert!(j["values"].as_array().unwrap().iter().any(|v| v.is_number()), "{proj} empty");
+        }
+    }
+
+    #[tokio::test]
+    async fn export_gives_fits_png_and_npy_at_the_requested_size() {
+        let body = |extra: serde_json::Value| {
+            let mut b = serde_json::json!({ "field": "nH", "demo_scale": "cgm", "n_pix_x": 48, "n_pix_y": 24, "hsml_fac": 1.5, "inclination_deg": 20.0 });
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (status, h, fits) = call("POST", "/api/maps/export", body(serde_json::json!({ "format": "fits" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "application/fits");
+        let head = String::from_utf8_lossy(&fits[..2880 * 2]).to_string();
+        assert!(head.contains("NAXIS1  =                   48") && head.contains("NAXIS2  =                   24"));
+        for card in ["PROJ    = 'ortho", "NPIXX   = '48", "NPIXY   = '24", "HSMLFAC = '1.5", "INCL    = '20", "FIELD   = 'nH"] {
+            assert!(head.contains(card), "missing {card}");
+        }
+        assert!(h.get("x-cgs-map-settings").is_some());
+
+        let (status, h, npy) = call("POST", "/api/maps/export", body(serde_json::json!({ "format": "npy" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let hl = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        assert!(std::str::from_utf8(&npy[10..10 + hl]).unwrap().contains("(24, 48)"));
+        assert_eq!(npy.len(), 10 + hl + 4 * 48 * 24);
+        let settings: serde_json::Value = serde_json::from_str(h["x-cgs-map-settings"].to_str().unwrap()).unwrap();
+        assert_eq!(settings["n_pix_x"], 48);
+
+        let (status, h, png) = call("POST", "/api/maps/export", body(serde_json::json!({ "format": "png", "raster_width": 96, "raster_height": 64, "colormap": "viridis" }))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "image/png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 96);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 64);
+        assert!(png.windows(12).any(|w| w == b"cgs-settings"));
+        // default format is png at the data size
+        let (_, _, png) = call("POST", "/api/maps/export", body(serde_json::json!({}))).await;
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 48);
+
+        for (extra, want) in [
+            (serde_json::json!({ "format": "tiff" }), StatusCode::BAD_REQUEST),
+            (serde_json::json!({ "raster_width": 8, "raster_height": 64 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "raster_width": 99999, "raster_height": 64 }), StatusCode::PAYLOAD_TOO_LARGE),
+            (serde_json::json!({ "vmin": 5.0, "vmax": 1.0 }), StatusCode::UNPROCESSABLE_ENTITY),
+            (serde_json::json!({ "resample": "lanczos" }), StatusCode::BAD_REQUEST),
+        ] {
+            let (status, _, b) = call("POST", "/api/maps/export", body(extra.clone())).await;
+            assert_eq!(status, want, "{extra}: {}", String::from_utf8_lossy(&b));
+        }
     }
 }
 

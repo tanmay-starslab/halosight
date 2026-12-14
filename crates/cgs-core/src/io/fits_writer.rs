@@ -469,6 +469,18 @@ pub fn write_image_fits_2d(
     height: usize,
     meta: &ImageFitsMeta,
 ) -> Vec<u8> {
+    write_image_fits_2d_with_cards(data, width, height, meta, &[])
+}
+
+/// [`write_image_fits_2d`] plus extra string cards `(keyword <= 8 chars, value)` before `END`
+/// (render settings, etc.). With no extras the bytes are identical.
+pub fn write_image_fits_2d_with_cards(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    meta: &ImageFitsMeta,
+    extra: &[(String, String)],
+) -> Vec<u8> {
     let w = width.max(1);
     let h = height.max(1);
     let n_pix = w.saturating_mul(h);
@@ -583,6 +595,9 @@ pub fn write_image_fits_2d(
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("fast"))
     {
         cards.push(card_string("DEPOSIT", dep, "SPH kernel deposition method"));
+    }
+    for (k, v) in extra {
+        cards.push(card_string(k, v, "render setting"));
     }
     cards.push(finalize_card("END"));
 
