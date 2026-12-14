@@ -2020,6 +2020,16 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
                 .get("half_extent_kpc")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0),
+            half_extent_y_kpc: body
+                .get("half_extent_y_kpc")
+                .or_else(|| body.get("half_extent_kpc"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0),
+            projection: body
+                .get("projection")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ortho")
+                .to_string(),
             pixel_scale_kpc: body
                 .get("pixel_scale_kpc")
                 .and_then(|v| v.as_f64())

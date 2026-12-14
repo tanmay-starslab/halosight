@@ -2416,6 +2416,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/maps/render", post(maps_api::maps_render_handler))
         .route("/api/maps/limits", get(maps_api::maps_limits_handler))
         .route("/api/maps/fits", post(maps_api::maps_fits_handler))
+        .route("/api/maps/export", post(maps_api::maps_export_handler))
         .route(
             "/api/maps/panel-grid",
             post(maps_api::maps_panel_grid_handler),
