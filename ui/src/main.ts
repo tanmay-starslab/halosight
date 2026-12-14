@@ -6946,6 +6946,11 @@ function bootstrap(): () => void {
 
   requestAnimationFrame(handleResize);
   const idleWarmup = scheduleIdleWarmup();
+  if (isTauriRuntime()) {
+    void Promise.all([import('./lib/autoUpdate'), import('./styles/cgs-update-card.css')])
+      .then(([m]) => disposers.push(m.startAutoUpdate()))
+      .catch(() => {});
+  }
   void checkBackendHealth().then((health) => {
     if (health) {
       store.updateTelemetry({

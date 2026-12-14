@@ -19,6 +19,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** — Sightline-by-sightline comparison against published SALSA TNG50-1 spectra
 - **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** — Real-data validation suite on ASU Sol (`CGS_SOL_DATA_DIR`)
 - **[docs/QA.md](QA.md)** — 69-step Playwright visual regression, accessibility &amp; SSD cache QA harness
+- **[docs/RELEASE_SIGNING.md](RELEASE_SIGNING.md)** — One-time key setup for signed in-app updates
 - **[docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md)** — Symptom-first troubleshooting guide
 - **[docs/V0_8_0_RELEASE_NOTES.md](V0_8_0_RELEASE_NOTES.md)** — Narrative `v0.8.0` release notes (see **[CHANGELOG.md](../CHANGELOG.md)** for `v0.8.1`, `v0.8.2`, and `[Unreleased]`)
 - **[ARCHITECTURE.md](../ARCHITECTURE.md)** — System invariants (C1–C6), crate/UI map, binary wire contracts &amp; ADRs 1–7
