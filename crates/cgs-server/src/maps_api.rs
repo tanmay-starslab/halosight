@@ -20,7 +20,7 @@ use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct MapRenderRequest {
     #[serde(default)]
     pub field: Option<String>,
@@ -179,6 +179,16 @@ pub async fn maps_limits_handler() -> Json<serde_json::Value> {
             "sky_projections": true,
             "export": true,
             "binary_payload": true,
+            "async_jobs": true,
+            "size_estimate": true,
+        },
+        "async_jobs": {
+            "create": "POST /api/maps/jobs",
+            "status": "GET /api/maps/jobs/{id}",
+            "cancel": "DELETE /api/maps/jobs/{id}",
+            "estimate": "GET /api/maps/estimate",
+            "threshold_mpix": crate::maps_jobs::async_threshold_mpix(),
+            "progress": "estimated from elapsed time; no hook in the renderer",
         },
         "notes": {
             "voronoi_slice": "native-cell lookup on the plane through the view centre; not periodic-wrapped",
@@ -257,6 +267,28 @@ fn unprocessable(msg: String) -> Box<Response> {
 }
 
 async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box<Response>> {
+    match render_inner(state, req, RenderMode::Run).await? {
+        Outcome::Done(r) => Ok(*r),
+        Outcome::Planned { .. } => unreachable!("RenderMode::Run never plans"),
+    }
+}
+
+/// How `render_inner` treats the memory reservation.
+pub(crate) enum RenderMode {
+    /// Render now; 503 when other big maps hold the budget (the `/render` behaviour).
+    Run,
+    /// Validate and plan only; nothing is rendered or reserved.
+    Plan,
+    /// Render for a job: wait for the budget instead of answering 503, and give up when the flag is set.
+    Job(Arc<std::sync::atomic::AtomicBool>),
+}
+
+pub(crate) enum Outcome {
+    Done(Box<Rendered>),
+    Planned { est_bytes: u64, mpix: f64 },
+}
+
+pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
     let field_name = req.field.as_deref().unwrap_or("nH");
     let field = MapField::from_name(field_name)
         .ok_or_else(|| bad_request(format!("Unsupported map field '{field_name}'")))?;
@@ -379,20 +411,34 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box
             }),
         ));
     };
-    let Some(reservation) = reserve_map_bytes(est, budget) else {
-        let mut resp = err_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            serde_json::json!({ "error": "other large maps are running; retry shortly", "estimate_mb": est >> 20 }),
-        );
-        resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
-        return Err(resp);
-    };
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
         bad_request(format!(
             "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
         ))
     })?;
+    if matches!(mode, RenderMode::Plan) {
+        return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6 });
+    }
+    let reservation = loop {
+        if let Some(r) = reserve_map_bytes(est, budget) {
+            break r;
+        }
+        match &mode {
+            RenderMode::Job(cancel) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            RenderMode::Job(_) => return Err(err_json(StatusCode::CONFLICT, serde_json::json!({ "error": "cancelled" }))),
+            _ => {
+                let mut resp = err_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "error": "other large maps are running; retry shortly", "estimate_mb": est >> 20 }),
+                );
+                resp.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+                return Err(resp);
+            }
+        }
+    };
     let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
 
     let res = tokio::task::spawn_blocking(move || {
@@ -434,7 +480,7 @@ async fn render(state: &AppState, req: MapRenderRequest) -> Result<Rendered, Box
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
             });
-            Ok(Rendered { map, settings })
+            Ok(Outcome::Done(Box::new(Rendered { map, settings })))
         }
         Ok(Err(msg)) => Err(bad_request(msg)),
         Err(e) => Err(Box::new(

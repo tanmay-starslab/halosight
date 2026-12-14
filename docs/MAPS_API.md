@@ -50,12 +50,29 @@ The data size is `n_pix_x` by `n_pix_y`. Row 0 is the bottom of the image in FIT
 
 The response echoes `width` and `height` actually produced.
 
+## Size estimate and async jobs
+
+`GET /api/maps/estimate?n_pix_x=1024&n_pix_y=512` (or `n_pix=`; optional `method`, `field`) returns `{n_pix_x, n_pix_y, megapixels, memory_mb, budget_mb, time_s, time_basis, async_recommended, async_threshold_mpix}`. `memory_mb` is the peak the render reserves from the budget. `time_s` is a heuristic of 0.5 s per megapixel, not a measurement for your snapshot. Errors: 422 for a side below 16 or only one side given, 413 above `max_pix` or beyond the memory budget.
+
+Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant for jobs; smaller ones, and `/api/maps/render`, behave as before.
+
+| Call | Result |
+|---|---|
+| `POST /api/maps/jobs` with the `/api/maps/render` body | 202 `{id, state: "queued", progress: 0, status_url, estimate: {megapixels, memory_mb, time_s, time_basis}}` and a `Location` header. The same 400, 413 and 422 as `/render` come back now, not later. 429 with `Retry-After` when `CGS_MAP_JOBS_QUEUE` (default 16) jobs are queued or running |
+| `GET /api/maps/jobs/{id}` | `{id, state, progress, progress_kind: "estimated", elapsed_s, megapixels, memory_mb, time_s}` plus `result` (the `/render` map) and `settings` once `state` is `done`, or `error` and `error_status` once `failed`. `Accept: application/x-cgs-bin` works as on `/render`; `?result=false` leaves the map out while polling. 404 for an unknown or expired id |
+| `DELETE /api/maps/jobs/{id}` | queued or running: 200 `{id, state: "cancelled", progress}`; finished: 200 `{id, state: "deleted"}` |
+
+`state` is `queued`, `running`, `done`, `failed` or `cancelled`. `progress` never decreases, is 0 while queued, 1 when done, and while running is estimated from elapsed time against `time_s` and held at 0.95 until the map is finished, because the renderer reports no progress. Cancelling a running job drops its result at once, but the render itself cannot be interrupted: it runs to the end and then frees its memory, and its concurrency slot is held until then. At most `CGS_MAP_JOBS` (default 2) jobs render at once; a job waits for its memory share of `CGS_MAP_MEM_MB` instead of failing with 503. Finished jobs are kept for 10 minutes, at most 8 of them. Jobs live in server memory and are lost on restart.
+
 ## Server settings
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `CGS_MAX_MAP_PIX` | 2048 | side-length limit, between 512 and 16384 |
 | `CGS_MAP_MEM_MB` | 2048 | peak memory budget for field maps; the number of parallel accumulators is reduced to fit it |
+| `CGS_MAP_JOBS` | 2 | jobs rendering at once |
+| `CGS_MAP_JOBS_QUEUE` | 16 | queued plus running jobs before 429 |
+| `CGS_MAP_ASYNC_MPIX` | 4 | megapixels above which `async_recommended` is true |
 
 `GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload`) and short `notes`. A key that is missing means an older server: hide that control.
 
