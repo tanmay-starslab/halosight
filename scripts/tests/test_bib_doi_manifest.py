@@ -366,6 +366,12 @@ class UnreachableTolerance(unittest.TestCase):
         rc, _ = self._run(5, [TimeoutError(), self.OK, self.OK, self.OK, self.OK])
         self.assertEqual(rc, 0)
 
+    def test_waf_405_is_unreachable_but_404_stays_a_failure(self):
+        rc, _ = self._run(5, [urllib.error.HTTPError("https://ui.adsabs.harvard.edu/x", 405, "Not Allowed", {}, None), self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 0)
+        rc, _ = self._run(5, [urllib.error.HTTPError("https://doi.org/x", 404, "Not Found", {}, None), self.OK, self.OK, self.OK, self.OK])
+        self.assertEqual(rc, 1)
+
     def test_too_many_unreachable_fails(self):
         rc, out = self._run(4, [self.TLS, self.TLS, self.OK, self.OK])
         self.assertEqual(rc, 1)
