@@ -172,6 +172,9 @@ pub enum MapMethod {
     },
     MaxIp,
     MinIp,
+    /// Nearest-bin deposition (temet `histo`): each cell lands in the one pixel holding its centre.
+    /// Extensive fields sum as a column, others as a weighted mean.
+    Histo,
 }
 
 impl MapMethod {
@@ -184,6 +187,7 @@ impl MapMethod {
             }),
             "maxip" | "max_ip" | "max" | "sphmap_maxip" => Some(Self::MaxIp),
             "minip" | "min_ip" | "min" | "sphmap_minip" => Some(Self::MinIp),
+            "histo" | "nearest" | "nearest_bin" => Some(Self::Histo),
             _ => None,
         }
     }
@@ -195,6 +199,7 @@ impl MapMethod {
             Self::Slice { .. } => "slice",
             Self::MaxIp => "maxip",
             Self::MinIp => "minip",
+            Self::Histo => "histo",
         }
     }
 }
@@ -217,6 +222,81 @@ pub struct MapRequest {
     /// CLOUDY grid for ion fields and ion weights.
     pub model: crate::ionization::IonizationModel,
 }
+
+/// Optional extras for [`render_field_map_opts`]; `Default` reproduces [`render_field_map`].
+#[derive(Debug, Clone, Copy)]
+pub struct MapOpts {
+    /// Largest accepted side length; larger requests are clamped (callers should reject first).
+    pub max_pix: usize,
+    /// Multiplier on every cell's smoothing support (temet `hsmlFac`); 1 = unchanged.
+    pub hsml_fac: f64,
+    /// Gaussian post-smoothing FWHM [kpc] (temet `smoothFWHM`); 0 = off. Sum-type maps only.
+    pub smooth_fwhm_kpc: f64,
+    /// Upper bound on live per-task accumulators, to cap peak memory; `None` = rayon default.
+    pub max_accumulators: Option<usize>,
+}
+
+impl Default for MapOpts {
+    fn default() -> Self {
+        Self {
+            max_pix: MAX_MAP_PIX,
+            hsml_fac: 1.0,
+            smooth_fwhm_kpc: 0.0,
+            max_accumulators: None,
+        }
+    }
+}
+
+/// Default side-length cap of the field-map API (`CGS_MAX_MAP_PIX`, default 2048, hard ceiling 16384).
+pub fn api_max_map_pix() -> usize {
+    std::env::var("CGS_MAX_MAP_PIX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2048)
+        .clamp(MAX_MAP_PIX, 16384)
+}
+
+/// Peak-memory budget [bytes] for field maps (`CGS_MAP_MEM_MB`, default 2048).
+pub fn map_mem_budget_bytes() -> u64 {
+    std::env::var("CGS_MAP_MEM_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2048)
+        .max(1)
+        << 20
+}
+
+/// Number of `f64` accumulator grids one task holds for this method.
+fn grids_per_accumulator(method: MapMethod, sigma: bool) -> u64 {
+    match method {
+        MapMethod::Column => 1,
+        _ if sigma => 3,
+        _ => 2,
+    }
+}
+
+/// Estimated peak bytes for an `n x n` map and how many accumulators fit `budget`
+/// (`None` if even one does not). Output is `n^2` f32 plus the accumulators.
+pub fn plan_map_memory(
+    n: usize,
+    method: MapMethod,
+    sigma: bool,
+    threads: usize,
+    budget: u64,
+) -> Option<(u64, usize)> {
+    let n2 = (n as u64) * (n as u64);
+    let per = 8 * n2 * grids_per_accumulator(method, sigma);
+    let fixed = 4 * n2;
+    let k = (budget.checked_sub(fixed)? / per.max(1)) as usize;
+    if k == 0 {
+        return None;
+    }
+    let k = k.min(2 * threads.max(1));
+    Some((fixed + per * k as u64, k))
+}
+
+/// Widest Gaussian post-smoothing accepted, in sigma pixels (kernel cost grows with it).
+pub const MAX_SMOOTH_SIGMA_PIX: f64 = 256.0;
 
 /// Alias for [`MapRequest`] matching the field-map API naming.
 pub type FieldMapRequest = MapRequest;
@@ -368,7 +448,69 @@ fn weighted_welford_merge(
 }
 
 pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap, String> {
+    render_field_map_opts(snap, req, &MapOpts::default())
+}
+
+/// Separable Gaussian blur of an `n x n` row-major grid, scipy `gaussian_filter(mode="reflect",
+/// truncate=5)` semantics (edge-duplicating reflection, normalised truncated kernel).
+pub fn gaussian_blur_reflect(buf: &mut Vec<f64>, n: usize, sigma_pix: f64) {
+    if !(sigma_pix.is_finite() && sigma_pix > 0.0) || n == 0 {
+        return;
+    }
+    let r = (5.0 * sigma_pix + 0.5) as i64;
+    let mut w: Vec<f64> = (-r..=r)
+        .map(|k| (-0.5 * (k as f64 / sigma_pix).powi(2)).exp())
+        .collect();
+    let tot: f64 = w.iter().sum();
+    w.iter_mut().for_each(|x| *x /= tot);
+    let fold = |i: i64| -> usize {
+        let m = 2 * n as i64;
+        let k = i.rem_euclid(m);
+        (if k >= n as i64 { m - 1 - k } else { k }) as usize
+    };
+    let pass = |src: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0; src.len()];
+        out.par_chunks_mut(n).zip(src.par_chunks(n)).for_each(|(o, row)| {
+            for (x, ov) in o.iter_mut().enumerate() {
+                *ov = w
+                    .iter()
+                    .enumerate()
+                    .map(|(j, wj)| wj * row[fold(x as i64 + j as i64 - r)])
+                    .sum();
+            }
+        });
+        out
+    };
+    let transpose = |src: &[f64]| -> Vec<f64> {
+        let mut t = vec![0.0; src.len()];
+        t.par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(y, row)| row.iter_mut().enumerate().for_each(|(x, v)| *v = src[x * n + y]));
+        t
+    };
+    let a = pass(buf);
+    let b = pass(&transpose(&a));
+    *buf = transpose(&b);
+}
+
+/// [`render_field_map`] with optional kernel-support scaling, post-smoothing and a memory bound.
+pub fn render_field_map_opts(
+    snap: &GasSnapshot,
+    req: &MapRequest,
+    opts: &MapOpts,
+) -> Result<FieldMap, String> {
     let t0 = Instant::now();
+    if !(opts.hsml_fac.is_finite() && opts.hsml_fac > 0.0) {
+        return Err(format!("hsml_fac must be finite and > 0, got {}", opts.hsml_fac));
+    }
+    if !(opts.smooth_fwhm_kpc.is_finite() && opts.smooth_fwhm_kpc >= 0.0) {
+        return Err(format!(
+            "smooth_fwhm_kpc must be finite and >= 0, got {}",
+            opts.smooth_fwhm_kpc
+        ));
+    }
+    let hsml_fac = opts.hsml_fac;
+    let nearest = req.method == MapMethod::Histo;
     let field = req.field;
     let column = match req.method {
         MapMethod::Column => Some(field.column().ok_or_else(|| {
@@ -377,6 +519,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 field.name()
             )
         })?),
+        MapMethod::Histo => field.column(),
         _ => None,
     };
     let acc = match req.method {
@@ -389,7 +532,10 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         return Err("velocity dispersion needs the weighted or slice method".to_string());
     }
 
-    let n = req.n_pix.clamp(16, MAX_MAP_PIX);
+    if opts.smooth_fwhm_kpc > 0.0 && (acc != Acc::Sum || sigma) {
+        return Err("smooth_fwhm_kpc needs a column, weighted, slice or histo map".to_string());
+    }
+    let n = req.n_pix.clamp(16, opts.max_pix.max(16));
     let n_pix = n * n;
     let half = resolve_half_extent_kpc(snap, req.half_extent_kpc, req.box_rvir)?;
     let half_depth = match req.method {
@@ -414,7 +560,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let is_column = column.is_some();
     let weighted = acc == Acc::Sum && !is_column;
     let exact = match req.deposition {
-        Deposition::Exact(k) if acc == Acc::Sum => Some(k),
+        Deposition::Exact(k) if acc == Acc::Sum && !nearest => Some(k),
         _ => None,
     };
     let init_a = match acc {
@@ -457,7 +603,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     };
 
     // Bound the number of fold accumulators (each holds up to 3 n^2 f64 grids).
-    let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
+    let max_acc = opts
+        .max_accumulators
+        .unwrap_or(2 * rayon::current_num_threads().max(1))
+        .max(1);
+    let min_len = (snap.len() / max_acc).max(4096);
 
     if exact.is_some() {
         let evals: u64 = (0..snap.len())
@@ -477,6 +627,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                     snap.nh_cm3[i],
                     snap.hsml_kpc[i],
                 );
+                let h_kpc = h_kpc * hsml_fac;
                 let d_los = dx * los[0] + dy * los[1] + dz * los[2];
                 if d_los.abs() - h_kpc > half_depth {
                     return 0;
@@ -517,6 +668,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 snap.nh_cm3[i],
                 snap.hsml_kpc[i],
             );
+            let h_kpc = h_kpc * hsml_fac;
             let d_los = dx * los[0] + dy * los[1] + dz * los[2];
             // shortcut: cells straddling the depth edge count fully; fine while depth >> hsml.
             if d_los.abs() - h_kpc > half_depth {
@@ -531,6 +683,7 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 .max(1.35 * pix)
                 .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
             let r_cull = match exact {
+                _ if nearest => 0.0,
                 Some(_) => h_kpc,
                 None => r_max,
             };
@@ -702,7 +855,14 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
                 pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
                 w_sum = 1.0;
             }
-            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none()) {
+            if nearest {
+                let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
+                if qx >= 0.0 && qy >= 0.0 && (qx as usize) < n && (qy as usize) < n {
+                    g.stencil.push((qy as usize * n + qx as usize, 1.0));
+                    w_sum = 1.0;
+                }
+            }
+            for oy in (-r_pix..=r_pix).filter(|_| exact.is_none() && !nearest) {
                 let iy = cy + oy;
                 let ddy = iy as f64 - py;
                 let ddy2 = (ddy * ddy) * inv_r2;
@@ -799,6 +959,20 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         })
         .unwrap_or_else(make);
 
+    let mut g = g;
+    if opts.smooth_fwhm_kpc > 0.0 {
+        let sigma_pix = opts.smooth_fwhm_kpc / (2.0 * (2.0 * std::f64::consts::LN_2).sqrt()) / pix;
+        // A kernel taps 10 sigma wide per pixel: unbounded sigma would allocate or spin without limit.
+        if sigma_pix > MAX_SMOOTH_SIGMA_PIX {
+            return Err(format!(
+                "smooth_fwhm_kpc is {sigma_pix:.0} sigma pixels wide at this resolution; the limit is {MAX_SMOOTH_SIGMA_PIX}"
+            ));
+        }
+        gaussian_blur_reflect(&mut g.a, n, sigma_pix);
+        if !g.b.is_empty() {
+            gaussian_blur_reflect(&mut g.b, n, sigma_pix);
+        }
+    }
     let is_log = is_column || (field.is_log() && !sigma);
     let is_sb = matches!(field, MapField::Cell(VolumeField::SbLine(_)));
     let is_xray_sb = matches!(field, MapField::XraySoftSb | MapField::XrayHardSb);
@@ -874,9 +1048,13 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         field: field.name(),
         weight: req.weight.name(),
         method: req.method.name().to_string(),
-        deposition: if exact.is_some() { req.deposition } else { Deposition::Fast }
-            .name()
-            .to_string(),
+        deposition: if nearest {
+            "nearest".to_string()
+        } else {
+            if exact.is_some() { req.deposition } else { Deposition::Fast }
+                .name()
+                .to_string()
+        },
         unit,
         log: is_log,
         view: req.camera.view_label.to_string(),
@@ -2861,7 +3039,7 @@ mod tests {
     use crate::snapshot::{SimFormat, SnapshotMeta};
 
     /// Uniform slab `[-hxy, hxy]^2 x [-hz, hz]` of `nx*nx*nz` cubic cells; `temp(z)` per layer.
-    fn slab(nx: usize, nz: usize, hxy: f64, hz: f64, temp: impl Fn(f64) -> f64) -> GasSnapshot {
+    pub(super) fn slab(nx: usize, nz: usize, hxy: f64, hz: f64, temp: impl Fn(f64) -> f64) -> GasSnapshot {
         let (dx, dz) = (2.0 * hxy / nx as f64, 2.0 * hz / nz as f64);
         let nh = 1e-3;
         // mass so that cell_volume_kpc3 (= m / rho) is exactly dx*dx*dz
@@ -2934,7 +3112,7 @@ mod tests {
         }
     }
 
-    fn req(snap: &GasSnapshot, field: &str, method: MapMethod) -> MapRequest {
+    pub(super) fn req(snap: &GasSnapshot, field: &str, method: MapMethod) -> MapRequest {
         MapRequest {
             field: MapField::from_name(field).unwrap(),
             weight: MapWeight::Mass,
@@ -4667,5 +4845,178 @@ mod tests {
         let p_oor = p_ovi.lut_out_of_range.expect("ion panel must carry lut_out_of_range");
         assert!(p_oor.z_clamped);
         assert!((p_oor.frac_path_nh_low - oor.frac_path_nh_low).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod pixel_opts_tests {
+    use super::tests::{req, slab};
+    use super::*;
+
+    #[test]
+    fn gaussian_blur_matches_scipy_reflect_fixture() {
+        let fx: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/gauss_reflect_12.json"
+        ))
+        .unwrap();
+        let n = fx["n"].as_u64().unwrap() as usize;
+        let mut a: Vec<f64> = (0..n * n)
+            .map(|k| {
+                let (i, j) = (k / n, k % n);
+                ((i * 7 + j * 13) % 11) as f64
+                    + if (i, j) == (3, 4) { 50.0 } else { 0.0 }
+                    + if (i, j) == (0, 0) { 30.0 } else { 0.0 }
+            })
+            .collect();
+        gaussian_blur_reflect(&mut a, n, fx["sigma_pix"].as_f64().unwrap());
+        for (k, e) in fx["expected"].as_array().unwrap().iter().enumerate() {
+            assert!((a[k] - e.as_f64().unwrap()).abs() < 1e-12, "pixel {k}: {} vs {e}", a[k]);
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_handles_kernel_wider_than_grid() {
+        let mut a = vec![1.0; 16];
+        gaussian_blur_reflect(&mut a, 4, 50.0);
+        assert!(a.iter().all(|v| (v - 1.0).abs() < 1e-12));
+    }
+
+    fn total_column_vol(m: &FieldMap) -> f64 {
+        let a = m.pixel_scale_kpc * m.pixel_scale_kpc;
+        m.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(*v as f64)).sum::<f64>() * a
+            / KPC_TO_CM
+    }
+
+    #[test]
+    fn histo_matches_brute_force_binning_and_conserves() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Histo);
+        r.half_extent_kpc = 64.0; // pixel 2 kpc: no cell centre sits on a pixel edge
+        let m = render_field_map(&snap, &r).unwrap();
+        assert_eq!((m.method.as_str(), m.deposition.as_str()), ("histo", "nearest"));
+        let (n, half) = (m.width, 64.0f64);
+        let mut want = vec![0.0f64; n * n];
+        for i in 0..snap.len() {
+            let (vol, _) = crate::volume::cell_volume_and_h_kpc(
+                snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            let (u, v) = (snap.x_kpc[i] as f64, snap.y_kpc[i] as f64);
+            let (ix, iy) = (((u + half) / m.pixel_scale_kpc) as usize, ((v + half) / m.pixel_scale_kpc) as usize);
+            want[iy * n + ix] += snap.nh_cm3[i] as f64 * vol / (m.pixel_scale_kpc * m.pixel_scale_kpc) * KPC_TO_CM;
+        }
+        for p in 0..n * n {
+            if want[p] > 0.0 {
+                assert!((m.values[p] as f64 - want[p].log10()).abs() < 1e-5, "pixel {p}: got {} want {}", m.values[p], want[p].log10());
+            } else {
+                assert!(m.values[p].is_nan(), "pixel {p} should be empty");
+            }
+        }
+        let vol: f64 = (0..snap.len())
+            .map(|i| snap.nh_cm3[i] as f64 * crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]).0)
+            .sum();
+        assert!((total_column_vol(&m) / vol - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn histo_weighted_field_is_constant_and_edge_cells_are_dropped() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "T", MapMethod::Histo);
+        r.half_extent_kpc = 30.0; // window cuts the slab: outside cells must not wrap or smear
+        let m = render_field_map(&snap, &r).unwrap();
+        assert!(m.cells_used > 0 && m.cells_used < snap.len());
+        for v in m.values.iter().filter(|v| v.is_finite()) {
+            assert!((*v as f64 - 2.0e5f64.log10()).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn hsml_fac_identity_and_conservation() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 3.0);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.half_extent_kpc = 90.0;
+        let base = render_field_map(&snap, &r).unwrap();
+        let one = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 1.0, ..Default::default() }).unwrap();
+        assert_eq!(base.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                   one.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let wide = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 4.0, ..Default::default() }).unwrap();
+        assert!((total_column_vol(&wide) / total_column_vol(&base) - 1.0).abs() < 1e-4);
+        assert!(wide.values != base.values);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: bad, ..Default::default() }).is_err());
+        }
+    }
+
+    #[test]
+    fn smoothing_conserves_total_and_rejects_extremum_maps() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Histo);
+        r.half_extent_kpc = 90.0;
+        let raw = render_field_map(&snap, &r).unwrap();
+        let sm = render_field_map_opts(&snap, &r, &MapOpts { smooth_fwhm_kpc: 8.0, ..Default::default() }).unwrap();
+        assert!((total_column_vol(&sm) / total_column_vol(&raw) - 1.0).abs() < 1e-4);
+        let mut mx = req(&snap, "T", MapMethod::MaxIp);
+        mx.half_extent_kpc = 60.0;
+        assert!(render_field_map_opts(&snap, &mx, &MapOpts { smooth_fwhm_kpc: 2.0, ..Default::default() }).is_err());
+        assert!(render_field_map_opts(&snap, &r, &MapOpts { smooth_fwhm_kpc: -1.0, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn smoothing_wider_than_limit_is_refused() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Histo);
+        r.half_extent_kpc = 60.0;
+        for f in [1e6, 1e300, f64::MAX] {
+            let o = MapOpts { smooth_fwhm_kpc: f, ..Default::default() };
+            assert!(render_field_map_opts(&snap, &r, &o).is_err(), "fwhm {f}");
+        }
+    }
+
+    #[test]
+    fn size_cap_and_accumulator_bound() {
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.n_pix = 600;
+        assert_eq!(render_field_map(&snap, &r).unwrap().width, MAX_MAP_PIX);
+        let big = MapOpts { max_pix: 1024, ..Default::default() };
+        assert_eq!(render_field_map_opts(&snap, &r, &big).unwrap().width, 600);
+        let one = MapOpts { max_pix: 1024, max_accumulators: Some(1), ..Default::default() };
+        let a = render_field_map_opts(&snap, &r, &one).unwrap();
+        let b = render_field_map_opts(&snap, &r, &big).unwrap();
+        assert!((total_column_vol(&a) / total_column_vol(&b) - 1.0).abs() < 1e-5);
+    }
+
+    /// `cargo test -p cgs-core --release -- --ignored --nocapture bench_maps`
+    #[test]
+    #[ignore]
+    fn bench_maps() {
+        let snap = slab(250, 16, 50.0, 40.0, |_| 2.0e5); // 1.0e6 cells
+        for (n, method, smooth) in [
+            (512, MapMethod::Histo, 0.0),
+            (2048, MapMethod::Histo, 0.0),
+            (512, MapMethod::Column, 0.0),
+            (2048, MapMethod::Column, 0.0),
+            (2048, MapMethod::Histo, 6.0),
+        ] {
+            let mut r = req(&snap, "nH", method);
+            r.n_pix = n;
+            r.half_extent_kpc = 60.0;
+            let o = MapOpts { max_pix: 4096, smooth_fwhm_kpc: smooth, ..Default::default() };
+            let t = Instant::now();
+            let m = render_field_map_opts(&snap, &r, &o).unwrap();
+            println!("BENCH cells={} n={n} {} smooth={smooth} total_ms={:.1} (core elapsed {:.1})",
+                snap.len(), m.method, t.elapsed().as_secs_f64() * 1e3, m.elapsed_ms);
+        }
+    }
+
+    #[test]
+    fn memory_plan_limits() {
+        let gb2 = 2048u64 << 20;
+        assert!(plan_map_memory(2048, MapMethod::Column, false, 32, gb2).is_some());
+        assert!(plan_map_memory(4096, MapMethod::Column, false, 32, gb2).is_some_and(|(_, k)| k < 64));
+        assert!(plan_map_memory(16384, MapMethod::Weighted, false, 32, gb2).is_none());
+        assert!(plan_map_memory(16, MapMethod::Weighted, true, 1, 0).is_none());
+        let (bytes, k) = plan_map_memory(1024, MapMethod::Weighted, false, 4, gb2).unwrap();
+        assert_eq!(k, 8);
+        assert!(bytes <= gb2);
     }
 }
