@@ -8,11 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- 2D Maps settings column: Color scale group (vmin, vmax, auto range 1 to 99, min max, 15 to 99.5, Last auto) that stays reachable with the inspector closed; Match canvas pixel preset and a size, memory and time estimate line from `GET /api/maps/estimate`; maps of 4 megapixels or more run as server jobs with an estimated progress bar and Cancel; Face-on, Edge-on and Oblique view presets; level contours drawn in the browser; velocity arrows from two small weighted maps; Particles selector (stars and dark matter listed off with the reason).
 
 - Async field maps: `POST /api/maps/jobs`, `GET` and `DELETE /api/maps/jobs/{id}` with estimated progress, cancel and bounded concurrency, and `GET /api/maps/estimate` for megapixels, memory and a rough time; both advertised in `/api/maps/limits` (`async_jobs`, `size_estimate`).
 - Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
 - Settings: Reset Display Settings.
 - Field maps API: rectangular pixels (`n_pix_x`, `n_pix_y`), field of view in rvir, kpc, pc, arcsec or arcmin, depth in kpc, view inclination and azimuth, centre shift, Voronoi slice on native cells, equirectangular, Mollweide and azimuthal sky projections, and `POST /api/maps/export` (FITS, PNG, NPY with the settings). `GET /api/maps/limits` lists every capability. See docs/MAPS_API.md.
+- 2D Maps settings column now has every field maps option the server lists: rectangular pixels, projection (orthographic and the three sky projections), method including nearest bin and Voronoi slice, weight field, depth, kernel, smoothing length factor, Gaussian smoothing, field of view units, centre shift, tilt and turn, and export (PNG at a chosen size, FITS, NPY). Controls a method cannot use say why in their tooltip.
+- 2D Maps inspector opens by itself from 1280 px wide with a draggable colour range histogram, min and max boxes, cursor readout and a radial profile.
+- Hosted catalog objects can switch to the server demo halo to use every option, labelled as a demo.
 - Desktop: the app checks for a new version 25 seconds after launch and every 6 hours, and shows a corner card with Install and restart (signed builds), or a Download button when automatic install is off for the build, with Later and Skip this version. Failures stay silent. Setup steps for signed updates are in docs/RELEASE_SIGNING.md.
 - CI: a browser check opens a hosted CGM, ICM, ISM and IGM object from local fixtures and fails on console errors, a busy main thread at idle, a LOD HUD that does not settle, unknown gas fields, a wrong default field or a lossy star decode.
 

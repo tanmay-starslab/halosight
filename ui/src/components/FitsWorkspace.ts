@@ -1,17 +1,41 @@
 import {
-  fetchMapsMaxPix,
+  applyMapOptions,
+  buildExportBody,
+  describeMapHttpError,
+  fetchMapsLimits,
+  hasCap,
   histogramCounts,
+  LEGACY_MAP_LIMITS,
   loadMaps2DPrefs,
-  MAPS2D_DEFAULT_MAX_PIX,
+  activeViewPreset,
+  autoRangeBounds,
+  bodyMegapixels,
+  formatEstimate,
+  localEstimate,
+  matchCanvasPixels,
+  parseEstimate,
+  parseRange,
+  shouldUseJob,
+  VIEW_PRESETS,
+  type AutoRangeMode,
+  type MapEstimate,
   MAPS2D_PIX_PRESETS,
-  MAPS2D_WIDTH_MAX,
-  MAPS2D_WIDTH_MIN,
+  optionApplicability,
+  parseAngle,
+  parseDepthKpc,
+  parseFovWidth,
+  parseHsmlFac,
   parseNPix,
-  parseWidthRvir,
+  parseShift,
+  parseSmoothFwhm,
   pixelMismatchNote,
+  requestedPixels,
   saveMaps2DPrefs,
+  type MapFovUnit,
   type Maps2DPrefs,
+  type MapsLimits,
 } from '../lib/maps2dControls';
+import { arrowField, contourLevels, contourSegments, VIEW_PLANE_FIELDS, type Arrow } from '../lib/maps2dOverlays';
 import '../styles/fits-workspace-tactile.css';
 import { sanitizeErrorMessage } from './ErrorBoundary';
 import { hashSeed } from '../utils/sharedHelpers';
@@ -43,7 +67,6 @@ import {
   clampVminVmax,
   colormap2DCssGradient,
   computeDataRange,
-  computePercentileRange,
   computeSymmetricMaxRange,
   getColormap2DLut,
   isColormap2DId,
@@ -58,6 +81,7 @@ import {
   parseSimpleFits2D,
   type ParsedSimpleFits2D,
 } from '../lib/fileDropRouter';
+import type { MapRenderBody } from '../lib/mapRequest';
 import {
   buildLive2DMapRequest,
   formatIon2DProvenanceTag,
@@ -509,6 +533,8 @@ export interface FitsWorkspaceOptions {
 }
 
 interface BackendFieldMapResponse {
+  projection?: string;
+  half_extent_y_kpc?: number;
   snapshot_name?: string;
   field?: string;
   unit?: string;
@@ -523,6 +549,9 @@ interface BackendFieldMapResponse {
   model_label?: string;
   hi_source?: string;
 }
+
+/** A map request the server refused or failed, with text safe to show as is. */
+class MapHttpError extends Error {}
 
 let fitsWorkspaceStylesInjected = false;
 function ensureFitsWorkspaceStyles(): void {
@@ -775,7 +804,40 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-check { display: flex; align-items: center; gap: 6px; }
     .cgs-fits-hist { width: 100%; height: 64px; display: block; }
     .cgs-fits-settings [disabled] { opacity: 0.5; }
-    @media (max-width: 1023px) { .cgs-fits-set-group:last-child { display: none; } }
+    details.cgs-fits-set-group { display: block; }
+    details.cgs-fits-set-group > :not(summary) { margin-top: 6px; }
+    .cgs-fits-body > .obs2d-drawer > .obs2d-card.cgs-fits-values { flex: 0 0 auto; }
+    .cgs-fits-set-h { cursor: pointer; list-style-position: inside; }
+    .cgs-fits-set-h:focus-visible { outline: 2px solid var(--accent-blue, #38bdf8); outline-offset: 1px; }
+    .cgs-fits-set-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px; }
+    .cgs-fits-set-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+    .cgs-fits-set-pair > *, .cgs-fits-set-trio > *, .cgs-fits-settings .cgs-fits-select { width: 100%; min-width: 0; box-sizing: border-box; }
+    .cgs-fits-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 10.5px; color: var(--text-muted, inherit); }
+    .cgs-fits-field[hidden] { display: flex; visibility: hidden; }
+    .cgs-fits-field > .cgs-fits-num { width: 100%; box-sizing: border-box; }
+    .cgs-fits-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; min-height: 5.6em; }
+    .cgs-fits-status .cgs-fits-set-note { min-height: 5.4em; flex: 1 1 auto; overflow-wrap: anywhere; }
+    .cgs-fits-bar { height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; visibility: hidden; width: 100%; box-sizing: border-box; flex-shrink: 0; }
+    .cgs-fits-bar.is-on { visibility: visible; }
+    .cgs-fits-bar > i { display: block; height: 100%; width: 0; background: var(--accent-blue, #38bdf8); }
+    .cgs-fits-num[aria-invalid="true"] { outline: 2px solid var(--accent-warn, #e8a33d); }
+    .cgs-fits-set-note.is-error { color: var(--accent-warn, #e8a33d); opacity: 1; }
+    .cgs-fits-status [data-slot="cancel-btn"][aria-hidden="true"] { visibility: hidden; }
+    .cgs-fits-values-body { display: flex; flex-direction: column; gap: 8px; padding: 6px; min-width: 0; }
+    .cgs-fits-readout { min-height: 1.3em; font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 70%; }
+    .cgs-fits-hist-wrap { position: relative; width: 100%; height: 72px; }
+    .cgs-fits-hist-wrap .cgs-fits-hist { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .cgs-fits-hist-handle {
+      position: absolute; top: 0; bottom: 0; width: 12px; margin-left: -6px; cursor: ew-resize; touch-action: none; z-index: 2;
+    }
+    .cgs-fits-hist-handle::after {
+      content: ''; position: absolute; top: 0; bottom: 0; left: 5px; width: 2px; background: var(--accent-warn, #e8a33d);
+    }
+    .cgs-fits-hist-handle:focus-visible { outline: 2px solid var(--accent-blue, #38bdf8); outline-offset: 1px; }
+    .cgs-fits-hist-handle[aria-disabled="true"] { opacity: 0.35; cursor: default; }
+    .cgs-fits-profile { width: 100%; height: 72px; display: block; color: var(--text-secondary, #aaa); }
+    .cgs-fits-profile[hidden] { display: none; }
+    .cgs-fits-num[aria-invalid="true"] { border-color: var(--accent-warn, #e8a33d); }
     .cgs-fits-body > .obs2d-pv-panel {
       flex-shrink: 0;
       height: clamp(148px, 24vh, 220px);
@@ -1192,13 +1254,13 @@ function ensureFitsWorkspaceStyles(): void {
     @media (min-width: 1024px) {
       .cgs-fits-body {
         display: grid;
-        grid-template-columns: clamp(200px, 16vw, 260px) minmax(0, 1fr) clamp(280px, 24vw, 380px);
+        grid-template-columns: clamp(208px, 17vw, 300px) minmax(0, 1fr) clamp(264px, 21vw, 360px);
         grid-template-rows: minmax(0, 1fr) auto;
         gap: 0;
       }
       .cgs-fits-body.is-rail-collapsed,
       .cgs-fits-body:has(> .obs2d-drawer.collapsed):not(:has(> .obs2d-pv-panel.visible)) {
-        grid-template-columns: clamp(200px, 16vw, 260px) minmax(0, 1fr);
+        grid-template-columns: clamp(208px, 17vw, 300px) minmax(0, 1fr);
       }
       .cgs-fits-body > .cgs-fits-settings {
         grid-column: 1;
@@ -1207,6 +1269,9 @@ function ensureFitsWorkspaceStyles(): void {
         flex-wrap: nowrap;
         border-bottom: none;
         border-right: 1px solid var(--border-subtle);
+        overflow-y: auto;
+        overflow-x: hidden;
+        align-content: flex-start;
       }
       .cgs-fits-body > .cgs-fits-canvas-stage {
         grid-column: 2;
@@ -1447,7 +1512,25 @@ export class FitsWorkspace {
   private ytModePinnedByUser = false;
   /** Settings-column choices: kept across objects and reloads, never reset by an object change. */
   private prefs: Maps2DPrefs = loadMaps2DPrefs();
-  private maxPix = MAPS2D_DEFAULT_MAX_PIX;
+  private limits: MapsLimits = LEGACY_MAP_LIMITS;
+  private estimate: MapEstimate | null = null;
+  private estimateError = '';
+  private estimateTimer: ReturnType<typeof setTimeout> | null = null;
+  private estimateAbort: AbortController | null = null;
+  /** Estimated progress 0 to 1 of a running map job; null when no job runs. */
+  private jobProgress: number | null = null;
+  private contourCache: { map: Map2DDescriptor; key: string; lines: number[][] } | null = null;
+  private vectorData: { key: string; arrows: Arrow[]; maxMag: number; w: number; h: number; unit: string } | null = null;
+  private vectorNote = '';
+  private vectorAbort: AbortController | null = null;
+  /** Plain text of the last refused or failed map request; empty when the last one worked. */
+  private mapError = '';
+  /** Projection of the shown server map, `ortho` for everything else. */
+  private shownProjection = 'ortho';
+  private renderStartedAt = 0;
+  private renderSize = '';
+  private progressTimer: ReturnType<typeof setInterval> | null = null;
+  private valuesEl!: HTMLElement;
   /** Hand-set vmin/vmax per field, kept when the object changes; presets and Reset clear it. */
   private readonly manualLimits = new Map<string, [number, number]>();
   private lastServerNote = '';
@@ -1729,37 +1812,157 @@ export class FitsWorkspace {
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <aside class="cgs-fits-settings" data-slot="maps-settings" aria-label="Map settings">
-          <section class="cgs-fits-set-group">
-            <h3 class="cgs-fits-set-h">Pixels</h3>
+          <div class="cgs-fits-status">
+            <p class="cgs-fits-set-note" data-slot="status-note" role="status" aria-live="polite"></p>
+            <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" aria-hidden="true" tabindex="-1" data-tooltip="Stop this request">Cancel</button>
+          </div>
+          <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true"><i data-slot="job-fill"></i></div>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Color scale</summary>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>vmin</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmin" aria-label="Colorbar minimum value (vmin)" data-tooltip="Lowest value on the color scale, recolors at once" /></label>
+              <label class="cgs-fits-field"><span>vmax</span><input type="text" inputmode="decimal" class="cgs-fits-num" data-slot="set-vmax" aria-label="Colorbar maximum value (vmax)" data-tooltip="Highest value on the color scale, recolors at once" /></label>
+            </div>
+            <div class="cgs-fits-set-pair">
+              <select class="cgs-fits-select" data-slot="auto-select" aria-label="Auto range" data-tooltip="Auto range from the shown map, in percentiles, or min and max. 15 to 99.5 is the temet default">
+                <option value="p1_99">1 to 99</option>
+                <option value="minmax">Min max</option>
+                <option value="temet">15 to 99.5</option>
+              </select>
+              <button type="button" class="cgs-fits-chip" data-slot="auto-reset" data-tooltip="Back to the last auto range">Last auto</button>
+            </div>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Pixels</summary>
             <div class="cgs-fits-set-row" data-slot="pix-presets" role="group" aria-label="Pixels per side">
               ${MAPS2D_PIX_PRESETS.map((n) => `<button type="button" class="cgs-fits-chip" data-pix="${n}" aria-pressed="false">${n}</button>`).join('')}
             </div>
-            <input type="number" class="cgs-fits-num" data-slot="pix-input" step="1" min="16" aria-label="Pixels per side" data-tooltip="Pixels per side of the server map" />
+            <label class="cgs-fits-check" data-slot="rect-label" data-tooltip="Different width and height, pixels stay square">
+              <input type="checkbox" data-slot="rect-toggle" />
+              <span>Rectangular</span>
+            </label>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span data-slot="pix-cap">Side</span><input type="number" class="cgs-fits-num" data-slot="pix-input" step="1" min="16" aria-label="Pixels per side" data-tooltip="Pixels per side of the server map" /></label>
+              <label class="cgs-fits-field" data-slot="pix-y-field" hidden><span>Height</span><input type="number" class="cgs-fits-num" data-slot="pix-y-input" step="1" min="16" aria-label="Pixels in height" data-tooltip="Pixels in height" /></label>
+            </div>
+            <button type="button" class="cgs-fits-chip" data-slot="match-canvas" data-tooltip="Pixels that fill this canvas one to one">Match canvas</button>
             <p class="cgs-fits-set-note" data-slot="pix-note" role="status" aria-live="polite"></p>
-          </section>
-          <section class="cgs-fits-set-group">
-            <h3 class="cgs-fits-set-h">Kernel</h3>
+            <p class="cgs-fits-set-note" data-slot="est-note" role="status" aria-live="polite"></p>
+            <label class="cgs-fits-check" data-slot="demo-label" data-tooltip="Draw the server demo halo with every option, instead of this object">
+              <input type="checkbox" data-slot="demo-toggle" />
+              <span>Server demo halo</span>
+            </label>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Particles</summary>
+            <select class="cgs-fits-select" data-slot="particle-select" aria-label="Particle type" data-tooltip="Gas cells. Stars and dark matter maps need particle data this server does not load">
+              <option value="gas">Gas</option>
+              <option value="stars" disabled>Stars</option>
+              <option value="dm" disabled>Dark matter</option>
+            </select>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Projection</summary>
+            <select class="cgs-fits-select" data-slot="projection-select" aria-label="Projection type" data-tooltip="Flat view, or the whole sky seen from the centre">
+              <option value="ortho">Orthographic</option>
+              <option value="equirectangular">Equirectangular</option>
+              <option value="mollweide">Mollweide</option>
+              <option value="azimuthal">Azimuthal</option>
+            </select>
+            <select class="cgs-fits-select" data-slot="method-select" aria-label="Map method" data-tooltip="How cells combine along the line of sight">
+              <option value="auto">Follow toolbar</option>
+              <option value="column">Column</option>
+              <option value="weighted">Weighted</option>
+              <option value="slice">Slice</option>
+              <option value="maxip">Maximum</option>
+              <option value="minip">Minimum</option>
+              <option value="histo">Nearest bin</option>
+              <option value="voronoi_slice">Voronoi slice</option>
+            </select>
+            <select class="cgs-fits-select" data-slot="weight-select" aria-label="Weight field" data-tooltip="Weight of a weighted or slice map"></select>
+            <label class="cgs-fits-field"><span>Depth kpc</span><input type="number" class="cgs-fits-num" data-slot="depth-input" step="any" min="0" aria-label="Depth in kpc" data-tooltip="Depth or slice thickness in kpc, 0 for the default" /></label>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Kernel</summary>
             <select class="cgs-fits-select" data-slot="kernel-select" aria-label="Deposition kernel" data-tooltip="Fast, or exact cubic or Wendland kernel integration">
               <option value="fast">Fast</option>
               <option value="exact_cubic">Exact cubic</option>
               <option value="exact_wendland">Exact Wendland</option>
             </select>
-          </section>
-          <section class="cgs-fits-set-group">
-            <h3 class="cgs-fits-set-h">Width in Rvir</h3>
-            <input type="number" class="cgs-fits-num" data-slot="width-input" step="0.25" min="${MAPS2D_WIDTH_MIN}" max="${MAPS2D_WIDTH_MAX}" aria-label="Map width in virial radii" data-tooltip="Field of view of the server map" />
-          </section>
-          <section class="cgs-fits-set-group">
-            <h3 class="cgs-fits-set-h">Overlays</h3>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>Size factor</span><input type="number" class="cgs-fits-num" data-slot="hsml-input" step="any" min="0.01" aria-label="Smoothing length factor" data-tooltip="Smoothing length factor, 1 keeps the stored sizes" /></label>
+              <label class="cgs-fits-field"><span>Smooth kpc</span><input type="number" class="cgs-fits-num" data-slot="smooth-input" step="any" min="0" aria-label="Gaussian smoothing FWHM in kpc" data-tooltip="Gaussian smoothing FWHM in kpc, 0 for none" /></label>
+            </div>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Field of view</summary>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>Width</span><input type="number" class="cgs-fits-num" data-slot="width-input" step="any" aria-label="Field of view width" data-tooltip="Width of the field of view" /></label>
+              <select class="cgs-fits-select" data-slot="unit-select" aria-label="Field of view unit" data-tooltip="Unit of the width">
+                <option value="rvir">Rvir</option>
+                <option value="kpc">kpc</option>
+                <option value="pc">pc</option>
+                <option value="arcsec">arcsec</option>
+                <option value="arcmin">arcmin</option>
+              </select>
+            </div>
+            <div class="cgs-fits-set-trio">
+              <label class="cgs-fits-field"><span>Right kpc</span><input type="number" class="cgs-fits-num" data-slot="shift-x-input" step="any" aria-label="Shift right in kpc" data-tooltip="Move the centre right, kpc" /></label>
+              <label class="cgs-fits-field"><span>Up kpc</span><input type="number" class="cgs-fits-num" data-slot="shift-y-input" step="any" aria-label="Shift up in kpc" data-tooltip="Move the centre up, kpc" /></label>
+              <label class="cgs-fits-field"><span>Depth kpc</span><input type="number" class="cgs-fits-num" data-slot="shift-z-input" step="any" aria-label="Shift along the line of sight in kpc" data-tooltip="Move the slice plane or depth window along the line of sight, kpc" /></label>
+            </div>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">View angles</summary>
+            <div class="cgs-fits-set-row" data-slot="view-presets" role="group" aria-label="View presets">
+              <button type="button" class="cgs-fits-chip" data-view-preset="face" aria-pressed="false" data-tooltip="Face-on, no tilt from the base view">Face-on</button>
+              <button type="button" class="cgs-fits-chip" data-view-preset="edge" aria-pressed="false" data-tooltip="Edge-on, tilted 90 degrees from the base view">Edge-on</button>
+              <button type="button" class="cgs-fits-chip" data-view-preset="oblique" aria-pressed="false" data-tooltip="Oblique, tilt 60 and turn 45 degrees">Oblique</button>
+            </div>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>Tilt deg</span><input type="number" class="cgs-fits-num" data-slot="incl-input" step="any" aria-label="Inclination in degrees" data-tooltip="Tilt from the base view in degrees, face plus 90 is edge-on" /></label>
+              <label class="cgs-fits-field"><span>Turn deg</span><input type="number" class="cgs-fits-num" data-slot="azim-input" step="any" aria-label="Azimuth in degrees" data-tooltip="Turn about the base line of sight in degrees" /></label>
+            </div>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Overlays</summary>
             <label class="cgs-fits-check" data-tooltip="Show the sightline on the map">
               <input type="checkbox" data-slot="sightline-toggle" />
               <span>Sightline</span>
             </label>
-          </section>
-          <section class="cgs-fits-set-group">
-            <h3 class="cgs-fits-set-h">Values</h3>
-            <canvas class="cgs-fits-hist" data-slot="hist-canvas" width="240" height="64" role="img" aria-label="Histogram of map values with vmin and vmax"></canvas>
-          </section>
+            <label class="cgs-fits-check" data-slot="contour-label" data-tooltip="Iso-lines of the shown map at levels you choose, drawn in the browser. The toolbar Contours tool uses sigma presets from the server">
+              <input type="checkbox" data-slot="contour-toggle" />
+              <span>Level contours</span>
+            </label>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>Count</span><input type="number" class="cgs-fits-num" data-slot="contour-count" step="1" min="1" max="12" aria-label="Number of contour levels" data-tooltip="Evenly spaced levels between vmin and vmax" /></label>
+              <label class="cgs-fits-field"><span>Levels</span><input type="text" class="cgs-fits-num" data-slot="contour-levels" aria-label="Contour levels" data-tooltip="Levels in the colorbar units, separated by commas. Empty uses the count" /></label>
+            </div>
+            <label class="cgs-fits-check" data-slot="vector-label" data-tooltip="Mass-weighted velocity arrows">
+              <input type="checkbox" data-slot="vector-toggle" />
+              <span>Velocity vectors</span>
+            </label>
+          </details>
+          <details class="cgs-fits-set-group" open>
+            <summary class="cgs-fits-set-h">Export</summary>
+            <div class="cgs-fits-set-pair">
+              <select class="cgs-fits-select" data-slot="export-format" aria-label="Export format" data-tooltip="File type of the export">
+                <option value="png">PNG</option>
+                <option value="fits">FITS</option>
+                <option value="npy">NPY</option>
+              </select>
+              <select class="cgs-fits-select" data-slot="export-resample" aria-label="Resampling" data-tooltip="How a PNG is resized to the chosen pixels">
+                <option value="nearest">Nearest</option>
+                <option value="bilinear">Bilinear</option>
+              </select>
+            </div>
+            <div class="cgs-fits-set-pair">
+              <label class="cgs-fits-field"><span>PNG width</span><input type="number" class="cgs-fits-num" data-slot="raster-w-input" step="1" min="16" aria-label="PNG width in pixels" data-tooltip="PNG width in pixels, empty for the data size" /></label>
+              <label class="cgs-fits-field"><span>PNG height</span><input type="number" class="cgs-fits-num" data-slot="raster-h-input" step="1" min="16" aria-label="PNG height in pixels" data-tooltip="PNG height in pixels, empty for the data size" /></label>
+            </div>
+            <button type="button" class="cgs-fits-btn" data-slot="export-save" data-tooltip="Save this map with the settings above">Save</button>
+            <p class="cgs-fits-set-note" data-slot="export-note" role="status" aria-live="polite"></p>
+          </details>
         </aside>
         <div class="cgs-fits-canvas-stage cgs-stale-surface" data-slot="canvas-stage">
           <div class="cgs-loading-hairline" data-slot="fits-loading-hairline" hidden aria-hidden="true"></div>
@@ -1839,6 +2042,9 @@ export class FitsWorkspace {
     this.syncColorbarStudioUi();
     bodyEl.appendChild(this.inspector.pvPanelEl);
     bodyEl.appendChild(this.inspector.drawerEl);
+    this.buildValuesCard(this.inspector.drawerEl);
+    this.populateWeightOptions();
+    this.syncDrawerDefault();
     this.el.appendChild(this.inspector.ds9OverlayEl);
     this.syncBodyRailState();
 
@@ -1998,6 +2204,7 @@ export class FitsWorkspace {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
+        this.syncDrawerDefault();
         if (this.active) {
           this.scheduleRedraw();
         }
@@ -2203,12 +2410,16 @@ export class FitsWorkspace {
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
-      this.requestMapLimits();
-      if (
+      // The first request waits for the server's limits, so it already carries every option.
+      const wantsRefresh = (): boolean =>
         (this.syncCtrl.isLiveSynced() && (this.needsRefresh || !this.currentMap)) ||
-        (!this.currentMap && !this.loadedFits)
-      ) {
-        this.refreshFromActiveObject();
+        (!this.currentMap && !this.loadedFits);
+      if (this.limitsLoaded) {
+        if (wantsRefresh()) this.refreshFromActiveObject();
+      } else {
+        void this.requestMapLimits().then(() => {
+          if (!this.destroyed && this.active && wantsRefresh()) this.refreshFromActiveObject();
+        });
       }
       this.inspector.resumeBlink();
       if (this.rafId !== null) {
@@ -2346,6 +2557,7 @@ export class FitsWorkspace {
       }
 
       this.drawSightlineOverlay(ctx, mapRect);
+      this.drawMapExtras(ctx, mapRect, desc);
       this.inspector.drawMapOverlays(ctx, mapRect, desc);
 
       // Coordinate axis frame and ticks
@@ -2644,6 +2856,7 @@ export class FitsWorkspace {
   /** Cancel the fetch state and any projection (their results are dropped) and clear the indicator. */
   private stopLoading(): void {
     this.fetching = false;
+    this.endProgress();
     ++this.projGen;
     this.cancelFineLevelWork();
     cancelVolume2DProjection();
@@ -2922,6 +3135,7 @@ export class FitsWorkspace {
         return;
       }
       updateCursor(x, y, mapRect, ev);
+      this.updateCursorReadout(x, y, mapRect);
     };
 
     const endPointer = (ev: PointerEvent) => {
@@ -2960,6 +3174,9 @@ export class FitsWorkspace {
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerleave', () => {
+      if (this.valuesReadoutEl) this.valuesReadoutEl.textContent = '';
+    });
     canvas.addEventListener('pointerup', endPointer);
     canvas.addEventListener('pointercancel', endPointer);
     canvas.addEventListener('dblclick', onDblClick);
@@ -3228,6 +3445,96 @@ export class FitsWorkspace {
     if (this.active) {
       this.redrawCanvas();
     }
+  }
+
+  /** Big maps run as a server job: start it, poll its estimated progress, then fetch the map. */
+  private async runMapJob(body: MapRenderBody, signal: AbortSignal): Promise<BackendFieldMapResponse> {
+    const fail = async (res: Response): Promise<never> => {
+      let b: unknown = null;
+      try {
+        b = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      throw new MapHttpError(res.status === 404 ? 'The map job expired' : describeMapHttpError(res.status, b, res.headers.get('Retry-After')));
+    };
+    const made = await fetch(`${API_BASE}/api/maps/jobs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!made.ok) return fail(made);
+    const id = String(((await made.json()) as { id?: unknown }).id ?? '');
+    if (!id) throw new Error('Invalid map job answer');
+    const url = `${API_BASE}/api/maps/jobs/${encodeURIComponent(id)}`;
+    this.jobProgress = 0;
+    let dropped = false;
+    const drop = (): void => {
+      if (dropped) return;
+      dropped = true;
+      void fetch(url, { method: 'DELETE' }).catch(() => {});
+    };
+    signal.addEventListener('abort', drop, { once: true });
+    try {
+      for (;;) {
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 400);
+          signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+        });
+        const st = await fetch(`${url}?result=false`, { signal });
+        if (!st.ok) return fail(st);
+        const j = (await st.json()) as { state?: string; progress?: number; error?: unknown; error_status?: number };
+        if (Number.isFinite(j.progress)) this.jobProgress = Math.min(1, Math.max(this.jobProgress ?? 0, Number(j.progress)));
+        this.syncSettingsColumn();
+        if (j.state === 'failed') {
+          const e = j.error && typeof j.error === 'object' ? j.error : { error: String(j.error ?? '') };
+          throw new MapHttpError(describeMapHttpError(Number(j.error_status) || 500, e));
+        }
+        if (j.state === 'cancelled') throw new MapHttpError('Stopped');
+        if (j.state === 'done') break;
+      }
+      const full = await fetch(url, { headers: { Accept: BINARY_ACCEPT }, signal });
+      if (!full.ok) return fail(full);
+      const payload = await readPayload<{ result?: BackendFieldMapResponse }>(full);
+      if (!payload.result) throw new Error('Invalid backend 2D map payload');
+      return payload.result;
+    } finally {
+      // The map is in hand, or the request is over: free the server's copy either way.
+      drop();
+      this.jobProgress = null;
+    }
+  }
+
+  /** Text and elapsed time for a request that takes a while; jobs add an estimated progress. */
+  private beginProgress(body: { n_pix: number; n_pix_x?: number; n_pix_y?: number }): void {
+    this.endProgress();
+    this.mapError = '';
+    const w = body.n_pix_x ?? body.n_pix;
+    const h = body.n_pix_y ?? body.n_pix;
+    this.renderSize = `${w} by ${h}`;
+    this.renderStartedAt = Date.now();
+    this.progressTimer = setInterval(() => this.syncSettingsColumn(), 500);
+    this.syncSettingsColumn();
+  }
+
+  private endProgress(): void {
+    if (this.progressTimer !== null) clearInterval(this.progressTimer);
+    this.progressTimer = null;
+    this.renderStartedAt = 0;
+    this.syncSettingsColumn();
+  }
+
+  private cancelRender(): void {
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    ++this.fetchGen;
+    this.fetching = false;
+    this.jobProgress = null;
+    this.endProgress();
+    this.syncLoading();
+    this.mapError = 'Stopped';
+    this.syncSettingsColumn();
   }
 
   private setLoading(next: boolean): void {
@@ -3614,28 +3921,45 @@ export class FitsWorkspace {
     const volField = map2DFieldToVolumeField(field);
 
     const runBackendMapsRender = async (): Promise<void> => {
-      const reqBody = buildLive2DMapRequest(
-        field,
-        axis,
-        obj.scale,
-        this.prefs.nPix,
-        this.prefs.widthRvir,
-        isLocalSnapshot,
-        this.ytMode,
-        st.cloudyModel,
-        this.prefs.deposition,
-        this.maxPix,
+      const reqBody = applyMapOptions(
+        buildLive2DMapRequest(
+          field,
+          axis,
+          obj.scale,
+          this.prefs.nPix,
+          this.prefs.fovUnit === 'rvir' ? this.prefs.fovWidth : 2,
+          isLocalSnapshot,
+          this.ytMode,
+          st.cloudyModel,
+          this.prefs.deposition,
+          this.limits.maxPix,
+        ),
+        this.prefs,
+        this.limits,
       );
-      const res = await fetch(`${API_BASE}/api/maps/render`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
-        body: JSON.stringify(reqBody),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      const [reqW, reqH] = requestedPixels(reqBody);
+      this.beginProgress(reqBody);
+      let resp: BackendFieldMapResponse;
+      if (shouldUseJob(bodyMegapixels(reqBody), this.limits)) {
+        resp = await this.runMapJob(reqBody, ctrl.signal);
+      } else {
+        const res = await fetch(`${API_BASE}/api/maps/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+          body: JSON.stringify(reqBody),
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          let body: unknown = null;
+          try {
+            body = await res.json();
+          } catch {
+            /* no JSON body */
+          }
+          throw new MapHttpError(describeMapHttpError(res.status, body, res.headers.get('Retry-After')));
+        }
+        resp = await readPayload<BackendFieldMapResponse>(res);
       }
-      const resp = await readPayload<BackendFieldMapResponse>(res);
       if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
       const w = Number(resp.width);
       const h = Number(resp.height);
@@ -3644,21 +3968,26 @@ export class FitsWorkspace {
         !Number.isInteger(h) ||
         w <= 0 ||
         h <= 0 ||
-        w > 4096 ||
-        h > 4096 ||
+        w > 16384 ||
+        h > 16384 ||
         !isNumericArray(resp.values) ||
         resp.values.length < w * h
       ) {
         throw new Error('Invalid backend 2D map payload');
       }
-      const halfExtent =
-        Number.isFinite(resp.half_extent_kpc) && (resp.half_extent_kpc ?? 0) > 0
+      const skyMap = typeof resp.projection === 'string' && resp.projection !== 'ortho';
+      // A sky map has no kpc scale; 0 turns the scale bar and physical axes off instead of inventing one.
+      const halfExtent = skyMap
+        ? 0
+        : Number.isFinite(resp.half_extent_kpc) && (resp.half_extent_kpc ?? 0) > 0
           ? (resp.half_extent_kpc as number)
           : Math.max(10, obj.boxSize * 0.5);
-      this.lastServerNote = pixelMismatchNote(reqBody.n_pix, w, h);
+      this.mapError = '';
+      this.shownProjection = typeof resp.projection === 'string' ? resp.projection : 'ortho';
+      this.lastServerNote = reqH === null ? '' : pixelMismatchNote(reqW, w, h, reqH);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
       const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
-      if (identity.dataSource === 'backend-demo' && !isLocalSnapshot) {
+      if (identity.dataSource === 'backend-demo' && !isLocalSnapshot && !this.prefs.serverDemo) {
         // The server only has its built-in demo snapshot: never show it as this catalog object.
         this.showNoMap(obj, meta.label);
         return;
@@ -3670,7 +3999,13 @@ export class FitsWorkspace {
             ? 'Density-Weighted'
             : reqBody.method === 'maxip'
               ? 'Max'
-              : 'Column';
+              : reqBody.method === 'minip'
+                ? 'Min'
+                : reqBody.method === 'histo'
+                  ? 'Nearest Bin'
+                  : reqBody.method === 'voronoi_slice'
+                    ? 'Voronoi Slice'
+                    : 'Column';
 
       const ionTag = formatIon2DProvenanceTag(
         field,
@@ -3710,6 +4045,9 @@ export class FitsWorkspace {
           halfExtentKpc: halfExtent,
         },
       });
+      this.lastRenderBody = reqBody;
+      this.contourCache = null;
+      void this.ensureVectors();
       this.syncToolbarUi();
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
@@ -3722,7 +4060,8 @@ export class FitsWorkspace {
     const runPipeline = async (): Promise<void> => {
       // Wave 92A / #1496: When viewing any catalog halo without a local HDF5 snapshot loaded,
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
-      if (!isLocalSnapshot && hasHostedVizPack(obj) && (field === 'vel_los' || field === 'velsigma_los')) {
+      const useCubes = !isLocalSnapshot && !this.prefs.serverDemo;
+      if (useCubes && hasHostedVizPack(obj) && (field === 'vel_los' || field === 'velsigma_los')) {
         try {
           const axisVel = hostedAxisVelocityFields(axis);
           if (field === 'vel_los') {
@@ -3761,7 +4100,7 @@ export class FitsWorkspace {
         }
       }
 
-      if (!isLocalSnapshot && volField !== null) {
+      if (useCubes && volField !== null) {
         try {
           const isWeighted = this.ytMode === 'density_weighted';
           const needSeparateWeight = isWeighted && volField !== 'nH';
@@ -3805,8 +4144,14 @@ export class FitsWorkspace {
     };
 
     void runPipeline()
-      .catch(() => {
+      .catch((err: unknown) => {
         if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+        if (err instanceof MapHttpError) {
+          // The server said why: keep the map on screen and show the reason, never a stand-in map.
+          this.mapError = err.message;
+          this.syncSettingsColumn();
+          return;
+        }
         this.activeVolumeCube = null;
         this.activeWeightCube = null;
         this.activeSigmaCube = null;
@@ -3824,12 +4169,14 @@ export class FitsWorkspace {
       .finally(() => {
         if (gen === this.fetchGen) {
           this.fetching = false;
+          this.endProgress();
           this.syncLoading();
         }
       });
   }
 
   private showNoMap(obj: CosmicObject, fieldLabel: string): void {
+    this.lastRenderBody = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
     this.activeSigmaCube = null;
@@ -3855,6 +4202,7 @@ export class FitsWorkspace {
 
   private setActiveMap(next: Map2DDescriptor): void {
     this.noMapText = null;
+    this.lastRenderBody = null;
     if (this.emptyStateEl) {
       this.emptyStateEl.hidden = true;
     }
@@ -4181,7 +4529,7 @@ export class FitsWorkspace {
     clipRect?: { x: number; y: number; w: number; h: number },
   ): void {
     const clip = clipRect ?? mapRect;
-    if (!this.prefs.showSightline) return;
+    if (!this.prefs.showSightline || (this.shownProjection !== 'ortho' && this.lastRenderBody !== null)) return;
     if (!this.syncCtrl.isLiveSynced() || !this.currentMap) return;
     const st = store.get();
     const obj = st.activeObject;
@@ -4439,10 +4787,11 @@ export class FitsWorkspace {
     }
     if (!desc) return;
     if (preset === 'auto_1_99') {
-      this.customLimits = computePercentileRange(desc.values, 1, 99);
+      this.applyAutoRange('p1_99');
+      return;
     } else if (preset === 'minmax') {
-      const { min, max } = computeDataRange(desc.values);
-      this.customLimits = clampVminVmax(min, max, 0, 1);
+      this.applyAutoRange('minmax');
+      return;
     } else if (preset === 'sym_max') {
       this.customLimits = computeSymmetricMaxRange(desc.values);
     }
@@ -4453,14 +4802,267 @@ export class FitsWorkspace {
   private commitPrefs(patch: Partial<Maps2DPrefs>, refetch: boolean): void {
     this.prefs = { ...this.prefs, ...patch };
     saveMaps2DPrefs(this.prefs);
+    if (refetch) this.scheduleEstimate();
     this.syncSettingsColumn();
     if (refetch && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
     else if (this.active) this.redrawCanvas();
+    if (!refetch && ('showVectors' in patch)) void this.ensureVectors();
   }
 
-  /** True when the shown map comes from a hosted cube or a local file, so server settings do not apply. */
-  private serverSettingsLocked(): boolean {
-    return Boolean(this.loadedFits) || this.activeVolumeCube !== null;
+  /** Size, memory and time of the map the settings would ask for; the server answers when it can. */
+  private scheduleEstimate(): void {
+    if (this.estimateTimer !== null) clearTimeout(this.estimateTimer);
+    this.estimateTimer = setTimeout(() => void this.refreshEstimate(), 150);
+  }
+
+  private async refreshEstimate(): Promise<void> {
+    this.estimateTimer = null;
+    this.estimateAbort?.abort();
+    const ac = new AbortController();
+    this.estimateAbort = ac;
+    const body = this.previewBody();
+    const [w, h] = requestedPixels(body);
+    const sky = h === null;
+    const hh = h ?? (this.prefs.projection === 'azimuthal' ? w : Math.round(w / 2));
+    this.estimateError = '';
+    if (!hasCap(this.limits, 'size_estimate')) {
+      this.estimate = localEstimate(w, hh, this.limits);
+      this.syncSettingsColumn();
+      return;
+    }
+    try {
+      const res = await fetch(`${API_BASE}/api/maps/estimate?n_pix_x=${w}&n_pix_y=${hh}&method=${encodeURIComponent(body.method)}`, { signal: ac.signal });
+      let json: unknown = null;
+      try {
+        json = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      if (ac.signal.aborted || this.destroyed) return;
+      if (res.ok) {
+        const e = parseEstimate(json);
+        this.estimate = e ?? localEstimate(w, hh, this.limits);
+      } else {
+        this.estimate = null;
+        this.estimateError = describeMapHttpError(res.status, json);
+      }
+    } catch {
+      if (ac.signal.aborted || this.destroyed) return;
+      this.estimate = localEstimate(w, hh, this.limits);
+    }
+    if (sky && this.estimate) this.estimate = { ...this.estimate, timeBasis: `${this.estimate.timeBasis} Sky map height is the projection's own` };
+    this.syncSettingsColumn();
+  }
+
+  /** Why velocity arrows cannot be drawn now, or null when they can. */
+  private vectorWhy(): string | null {
+    const p = this.prefs;
+    if (this.loadedFits) return 'A local FITS file has no velocity data';
+    if (this.activeVolumeCube !== null) return 'Hosted object, fixed cube. Use Server demo halo for arrows';
+    if (this.lastRenderBody === null) return 'No server map to draw arrows on';
+    if (this.shownProjection !== 'ortho') return 'Arrows need a flat view, not a sky map';
+    if (p.inclinationDeg !== 0 || p.azimuthDeg !== 0) return 'Arrows follow the base view, set tilt and turn to 0';
+    if (!VIEW_PLANE_FIELDS[this.lastRenderBody.view]) return 'This view has no fixed picture plane';
+    return null;
+  }
+
+  /** Mass-weighted in-plane velocity on a coarse grid from two small server maps; drawn as arrows. */
+  private async ensureVectors(): Promise<void> {
+    this.vectorAbort?.abort();
+    const body = this.lastRenderBody;
+    if (!this.prefs.showVectors || !body || this.vectorWhy() !== null) {
+      this.vectorNote = '';
+      this.syncSettingsColumn();
+      return;
+    }
+    const comps = VIEW_PLANE_FIELDS[body.view];
+    const nx = body.n_pix_x ?? body.n_pix;
+    const ny = body.n_pix_y ?? body.n_pix;
+    const k = Math.max(1, Math.min(Math.ceil(Math.max(nx, ny) / 32), Math.floor(Math.min(nx, ny) / 16)));
+    const gx = Math.max(this.limits.minPix, Math.round(nx / k));
+    const gy = Math.max(this.limits.minPix, Math.round(ny / k));
+    const mk = (field: string): MapRenderBody => ({
+      ...body,
+      field,
+      method: 'weighted',
+      weight: 'mass',
+      n_pix: gx,
+      ...(body.n_pix_x && body.n_pix_y ? { n_pix_x: gx, n_pix_y: gy } : {}),
+    });
+    const { field: _f, method: _m, weight: _w, n_pix: _n, n_pix_x: _x, n_pix_y: _y, ...shared } = body;
+    const key = JSON.stringify([shared, gx, gy, comps]);
+    if (this.vectorData?.key === key) {
+      this.vectorNote = '';
+      this.syncSettingsColumn();
+      if (this.active) this.redrawCanvas();
+      return;
+    }
+    const ac = new AbortController();
+    this.vectorAbort = ac;
+    this.vectorNote = 'Computing arrows';
+    this.syncSettingsColumn();
+    try {
+      const get = async (field: string): Promise<BackendFieldMapResponse> => {
+        const res = await fetch(`${API_BASE}/api/maps/render`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+          body: JSON.stringify(mk(field)),
+          signal: ac.signal,
+        });
+        if (!res.ok) {
+          let b: unknown = null;
+          try {
+            b = await res.json();
+          } catch {
+            /* no JSON body */
+          }
+          throw new MapHttpError(describeMapHttpError(res.status, b, res.headers.get('Retry-After')));
+        }
+        return readPayload<BackendFieldMapResponse>(res);
+      };
+      const [a, b] = await Promise.all([get(comps[0]), get(comps[1])]);
+      if (ac.signal.aborted || this.destroyed || this.lastRenderBody !== body) return;
+      const w = Number(a.width);
+      const h = Number(a.height);
+      if (!(w > 0 && h > 0) || Number(b.width) !== w || Number(b.height) !== h || !isNumericArray(a.values) || !isNumericArray(b.values)) {
+        throw new Error('The velocity maps did not match');
+      }
+      const { arrows, maxMag } = arrowField(a.values, b.values, w, h);
+      this.vectorData = { key, arrows, maxMag, w, h, unit: formatMapUnitUnicode(a.unit || 'km/s') };
+      this.vectorNote = arrows.length === 0 ? 'No velocity in this field of view' : '';
+    } catch (err) {
+      if (ac.signal.aborted || this.destroyed) return;
+      this.vectorData = null;
+      this.vectorNote = err instanceof MapHttpError ? err.message : 'Velocity maps are not available here';
+    }
+    this.syncSettingsColumn();
+    if (this.active) this.redrawCanvas();
+  }
+
+  /** Iso-lines and velocity arrows over the map; `rect` is where the map sits, `clip` where it may draw. */
+  private drawMapExtras(
+    ctx: CanvasRenderingContext2D,
+    rect: { x: number; y: number; w: number; h: number },
+    desc: Map2DDescriptor,
+    clip: { x: number; y: number; w: number; h: number } = rect,
+  ): void {
+    const p = this.prefs;
+    if (!p.showContours && !p.showVectors) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(clip.x, clip.y, clip.w, clip.h);
+    ctx.clip();
+    // Pixel (i, j) of a yUp map sits at its own height from the bottom edge.
+    const px = (i: number, w: number): number => rect.x + (i / w) * rect.w;
+    const py = (j: number, h: number): number => rect.y + rect.h - (j / h) * rect.h;
+    if (p.showContours) {
+      const lines = this.contourLines(desc);
+      const trace = (): void => {
+        ctx.beginPath();
+        for (const segs of lines) {
+          for (let k = 0; k < segs.length; k += 4) {
+            ctx.moveTo(px(segs[k], desc.width), py(segs[k + 1], desc.height));
+            ctx.lineTo(px(segs[k + 2], desc.width), py(segs[k + 3], desc.height));
+          }
+        }
+      };
+      ctx.lineJoin = 'round';
+      trace();
+      ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      trace();
+      ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    const vd = p.showVectors && this.vectorWhy() === null ? this.vectorData : null;
+    if (vd && vd.arrows.length > 0) {
+      const stepX = rect.w / vd.w;
+      const stepY = rect.h / vd.h;
+      const arrowPath = (): void => {
+        ctx.beginPath();
+        for (const a of vd.arrows) {
+          const x0 = px(a.x, vd.w);
+          const y0 = py(a.y, vd.h);
+          const x1 = x0 + a.dx * stepX;
+          const y1 = y0 - a.dy * stepY;
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          const ang = Math.atan2(y1 - y0, x1 - x0);
+          const head = Math.min(5, Math.hypot(x1 - x0, y1 - y0) * 0.4);
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x1 - head * Math.cos(ang - 0.45), y1 - head * Math.sin(ang - 0.45));
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45));
+        }
+      };
+      arrowPath();
+      ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+      arrowPath();
+      ctx.strokeStyle = 'rgba(125,211,252,0.95)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      if (typeof ctx.fillText === 'function') {
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillStyle = 'rgba(255,255,255,0.95)';
+        ctx.shadowColor = 'rgba(0,0,0,0.8)';
+        ctx.shadowBlur = 3;
+        ctx.textAlign = 'right';
+        ctx.fillText(`longest arrow ${vd.maxMag.toPrecision(3)} ${vd.unit}`, rect.x + rect.w - 6, rect.y + rect.h - 6);
+      }
+    }
+    ctx.restore();
+  }
+
+  /** The iso-lines of the shown map at the chosen levels, kept until the map, range or levels change. */
+  private contourLines(desc: Map2DDescriptor): number[][] {
+    const range = this.getVminVmax();
+    if (!range) return [];
+    const levels = contourLevels(this.prefs.contourCount, this.prefs.contourLevels, range[0], range[1]);
+    const key = levels.join(',');
+    if (this.contourCache && this.contourCache.map === desc && this.contourCache.key === key) return this.contourCache.lines;
+    const lines = levels.map((lv) => contourSegments(desc.values, desc.width, desc.height, lv));
+    this.contourCache = { map: desc, key, lines };
+    return lines;
+  }
+
+  /** vmin and vmax from an auto mode; remembered as the one Last auto returns to. */
+  private applyAutoRange(mode: AutoRangeMode): void {
+    const desc = this.getDisplayMap();
+    this.prefs = { ...this.prefs, autoRange: mode };
+    saveMaps2DPrefs(this.prefs);
+    if (desc) {
+      this.manualLimits.delete(this.syncCtrl.getSnapshot().field);
+      const [lo, hi] = autoRangeBounds(desc.values, mode, Boolean(desc.diverging));
+      this.customLimits = clampVminVmax(lo, hi, 0, 1);
+    }
+    this.syncColorbarStudioUi();
+    this.redrawCanvas();
+  }
+
+  /** The request the current settings would send, used to tell which controls have an effect. */
+  private previewBody(): MapRenderBody {
+    const snap = this.syncCtrl.getSnapshot();
+    const obj = store.get().activeObject;
+    return applyMapOptions(
+      buildLive2DMapRequest(
+        snap.field,
+        snap.axis,
+        obj.scale,
+        this.prefs.nPix,
+        this.prefs.fovUnit === 'rvir' ? this.prefs.fovWidth : 2,
+        Boolean(obj.hdf5Path) || obj.id.startsWith('native-'),
+        this.ytMode,
+        store.get().cloudyModel,
+        this.prefs.deposition,
+        this.limits.maxPix,
+      ),
+      this.prefs,
+      this.limits,
+    );
   }
 
   private wireSettingsColumn(): void {
@@ -4468,104 +5070,602 @@ export class FitsWorkspace {
     this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-pix]').forEach((b) =>
       b.addEventListener('click', () => {
         uisfx.play('select');
-        this.commitPrefs({ nPix: Number(b.dataset.pix) }, true);
+        this.commitPrefs({ nPix: Number(b.dataset.pix), ...(this.prefs.rect ? { nPixX: Number(b.dataset.pix), nPixY: Math.max(this.limits.minPix, Math.round(Number(b.dataset.pix) / 2)) } : {}) }, true);
       }),
     );
+    /** Number box that commits on change; text that does not parse puts the old value back. */
+    const numberInput = (
+      slot: string,
+      parse: (text: string) => number | null,
+      key: keyof Maps2DPrefs,
+      emptyAs?: number,
+    ): void => {
+      const el = q<HTMLInputElement>(slot);
+      el.addEventListener('change', () => {
+        const v = emptyAs !== undefined && el.value.trim() === '' ? emptyAs : parse(el.value);
+        if (v === null) {
+          el.value = String(this.prefs[key]);
+          el.removeAttribute('aria-invalid');
+          return;
+        }
+        // An unchanged value is not a new request.
+        if (v !== this.prefs[key]) this.commitPrefs({ [key]: v } as Partial<Maps2DPrefs>, true);
+        el.value = emptyAs !== undefined && v === emptyAs ? '' : String(v);
+      });
+    };
+    const pix = (t: string): number | null => parseNPix(t, this.limits.maxPix);
     q<HTMLInputElement>('pix-input').addEventListener('change', (e) => {
       const el = e.target as HTMLInputElement;
-      const n = parseNPix(el.value, this.maxPix);
+      const n = pix(el.value);
       if (n === null) {
-        this.syncSettingsColumn();
+        el.value = String(this.prefs.rect ? this.prefs.nPixX : this.prefs.nPix);
         return;
       }
-      this.commitPrefs({ nPix: n }, true);
+      this.commitPrefs(this.prefs.rect ? { nPixX: n } : { nPix: n }, true);
+      el.value = String(n);
     });
+    numberInput('pix-y-input', pix, 'nPixY');
+    q<HTMLInputElement>('rect-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ rect: (e.target as HTMLInputElement).checked }, true);
+    });
+    q<HTMLSelectElement>('projection-select').addEventListener('change', (e) => {
+      const v = (e.target as HTMLSelectElement).value as Maps2DPrefs['projection'];
+      this.commitPrefs({ projection: v }, true);
+    });
+    q<HTMLSelectElement>('method-select').addEventListener('change', (e) => {
+      this.commitPrefs({ method: (e.target as HTMLSelectElement).value as Maps2DPrefs['method'] }, true);
+    });
+    q<HTMLSelectElement>('weight-select').addEventListener('change', (e) => {
+      this.commitPrefs({ weight: (e.target as HTMLSelectElement).value }, true);
+    });
+    numberInput('depth-input', parseDepthKpc, 'depthKpc', 0);
     q<HTMLSelectElement>('kernel-select').addEventListener('change', (e) => {
       const v = (e.target as HTMLSelectElement).value;
       if (v === 'fast' || v === 'exact_cubic' || v === 'exact_wendland') this.commitPrefs({ deposition: v }, true);
     });
+    numberInput('hsml-input', parseHsmlFac, 'hsmlFac');
+    numberInput('smooth-input', parseSmoothFwhm, 'smoothFwhmKpc');
     q<HTMLInputElement>('width-input').addEventListener('change', (e) => {
-      const w = parseWidthRvir((e.target as HTMLInputElement).value);
+      const el = e.target as HTMLInputElement;
+      const w = parseFovWidth(el.value, this.prefs.fovUnit);
       if (w === null) {
-        this.syncSettingsColumn();
+        el.value = String(this.prefs.fovWidth);
         return;
       }
-      this.commitPrefs({ widthRvir: w }, true);
+      this.commitPrefs({ fovWidth: w }, true);
+      el.value = String(w);
+    });
+    q<HTMLSelectElement>('unit-select').addEventListener('change', (e) => {
+      const unit = (e.target as HTMLSelectElement).value as MapFovUnit;
+      const start: Record<MapFovUnit, number> = { rvir: 2, kpc: 400, pc: 4e5, arcsec: 120, arcmin: 2 };
+      this.commitPrefs({ fovUnit: unit, fovWidth: start[unit] }, true);
+    });
+    numberInput('shift-x-input', parseShift, 'shiftX', 0);
+    numberInput('shift-y-input', parseShift, 'shiftY', 0);
+    numberInput('shift-z-input', parseShift, 'shiftZ', 0);
+    const ang = (t: string): number | null => parseAngle(t, this.limits.angleRange);
+    numberInput('incl-input', ang, 'inclinationDeg', 0);
+    numberInput('azim-input', ang, 'azimuthDeg', 0);
+    q<HTMLInputElement>('demo-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ serverDemo: (e.target as HTMLInputElement).checked }, true);
     });
     q<HTMLInputElement>('sightline-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ showSightline: (e.target as HTMLInputElement).checked }, false);
     });
+    q<HTMLSelectElement>('export-format').addEventListener('change', (e) => {
+      this.commitPrefs({ exportFormat: (e.target as HTMLSelectElement).value as Maps2DPrefs['exportFormat'] }, false);
+    });
+    q<HTMLSelectElement>('export-resample').addEventListener('change', (e) => {
+      this.commitPrefs({ resample: (e.target as HTMLSelectElement).value === 'bilinear' ? 'bilinear' : 'nearest' }, false);
+    });
+    const raster = (t: string): number | null => parseNPix(t, this.limits.maxPix);
+    const rasterInput = (slot: string, key: 'rasterW' | 'rasterH'): void => {
+      const el = q<HTMLInputElement>(slot);
+      el.addEventListener('change', () => {
+        const v = el.value.trim() === '' ? 0 : raster(el.value);
+        if (v === null) {
+          el.value = this.prefs[key] > 0 ? String(this.prefs[key]) : '';
+          return;
+        }
+        this.commitPrefs({ [key]: v } as Partial<Maps2DPrefs>, false);
+        el.value = v > 0 ? String(v) : '';
+      });
+    };
+    rasterInput('raster-w-input', 'rasterW');
+    rasterInput('raster-h-input', 'rasterH');
+    q<HTMLButtonElement>('match-canvas').addEventListener('click', () => {
+      const r = this.canvasEl.getBoundingClientRect();
+      const m = computeFitsCanvasHudLayout(r.width, r.height, r.width / Math.max(1, r.height)).mapRect;
+      this.commitPrefs(matchCanvasPixels(m.w, m.h, getCappedDpr(), this.limits), true);
+    });
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) =>
+      b.addEventListener('click', () => {
+        uisfx.play('select');
+        const v = VIEW_PRESETS[b.dataset.viewPreset as keyof typeof VIEW_PRESETS];
+        if (v) this.commitPrefs(v, true);
+      }),
+    );
+    // Color scale: typed bounds recolor from the cached map, no request.
+    const lo = q<HTMLInputElement>('set-vmin');
+    const hi = q<HTMLInputElement>('set-vmax');
+    const commitRange = (): boolean => {
+      const r = parseRange(lo.value, hi.value);
+      for (const el of [lo, hi]) {
+        if (r) el.removeAttribute('aria-invalid');
+        else el.setAttribute('aria-invalid', 'true');
+      }
+      if (r) this.setVminVmax(r[0], r[1]);
+      return r !== null;
+    };
+    for (const el of [lo, hi]) {
+      el.addEventListener('input', () => void commitRange());
+      el.addEventListener('change', () => void commitRange());
+      // A refused entry stays flagged until the box loses focus, then the active range comes back.
+      el.addEventListener('blur', () => {
+        lo.removeAttribute('aria-invalid');
+        hi.removeAttribute('aria-invalid');
+        this.syncColorbarStudioUi();
+      });
+    }
+    q<HTMLSelectElement>('auto-select').addEventListener('change', (e) => {
+      this.applyAutoRange((e.target as HTMLSelectElement).value as AutoRangeMode);
+    });
+    q<HTMLButtonElement>('auto-reset').addEventListener('click', () => {
+      uisfx.play('select');
+      this.applyAutoRange(this.prefs.autoRange);
+    });
+    q<HTMLInputElement>('contour-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ showContours: (e.target as HTMLInputElement).checked }, false);
+    });
+    numberInput('contour-count', (t) => (t.trim() === '' || !Number.isFinite(Number(t)) ? null : Math.min(12, Math.max(1, Math.round(Number(t))))), 'contourCount');
+    q<HTMLInputElement>('contour-count').addEventListener('change', () => {
+      this.contourCache = null;
+      if (this.active) this.redrawCanvas();
+    });
+    q<HTMLInputElement>('contour-levels').addEventListener('change', (e) => {
+      this.commitPrefs({ contourLevels: (e.target as HTMLInputElement).value.slice(0, 200) }, false);
+    });
+    q<HTMLInputElement>('vector-toggle').addEventListener('change', (e) => {
+      this.commitPrefs({ showVectors: (e.target as HTMLInputElement).checked }, false);
+    });
+    q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap());
+    q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender());
   }
 
-  private limitsRequested = false;
+  private limitsRequested: Promise<void> | null = null;
+  private limitsLoaded = false;
   /** Asked once, when the tab first opens, so a closed tab costs no request. */
-  private requestMapLimits(): void {
-    if (this.limitsRequested) return;
-    this.limitsRequested = true;
-    void fetchMapsMaxPix(API_BASE).then((m) => {
+  private requestMapLimits(): Promise<void> {
+    if (this.limitsRequested) return this.limitsRequested;
+    this.limitsRequested = fetchMapsLimits(API_BASE).then((lim) => {
+      this.limitsLoaded = true;
       if (this.destroyed) return;
-      this.maxPix = m;
-      if (this.prefs.nPix > m) this.prefs = { ...this.prefs, nPix: m };
+      this.limits = lim;
+      const cap = lim.maxPix;
+      const clamp = (n: number): number => Math.min(cap, Math.max(lim.minPix, n));
+      this.prefs = {
+        ...this.prefs,
+        nPix: clamp(this.prefs.nPix),
+        nPixX: clamp(this.prefs.nPixX),
+        nPixY: clamp(this.prefs.nPixY),
+        rasterW: this.prefs.rasterW > 0 ? clamp(this.prefs.rasterW) : 0,
+        rasterH: this.prefs.rasterH > 0 ? clamp(this.prefs.rasterH) : 0,
+      };
+      this.scheduleEstimate();
       this.syncSettingsColumn();
     });
+    return this.limitsRequested;
+  }
+
+  /** Last render the server answered for the shown map; null when the shown map came from elsewhere. */
+  private lastRenderBody: MapRenderBody | null = null;
+  private exporting = false;
+
+  private async exportServerMap(): Promise<void> {
+    const body = this.lastRenderBody;
+    const note = this.settingsEl.querySelector<HTMLElement>('[data-slot="export-note"]');
+    if (!body || this.exporting) return;
+    this.exporting = true;
+    this.syncSettingsColumn();
+    const say = (t: string): void => {
+      if (note) note.textContent = t;
+    };
+    say('Saving');
+    try {
+      const range = this.getVminVmax();
+      const cmap = this.getColormap2D().name;
+      const payload = buildExportBody(body, this.prefs, this.limits, range?.[0] ?? null, range?.[1] ?? null, cmap);
+      const res = await fetch(`${API_BASE}/api/maps/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        let err: unknown = null;
+        try {
+          err = await res.json();
+        } catch {
+          /* no JSON body */
+        }
+        say(describeMapHttpError(res.status, err, res.headers.get('Retry-After')));
+        return;
+      }
+      const blob = await res.blob();
+      const name = /filename="?([^";]+)"?/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? `map.${this.prefs.exportFormat}`;
+      if (typeof URL.createObjectURL === 'function') {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+      }
+      say(`Saved ${name}`);
+    } catch (err) {
+      say(err instanceof TypeError ? 'Maps need the local server' : err instanceof Error ? err.message : String(err));
+    } finally {
+      this.exporting = false;
+      this.syncSettingsColumn();
+    }
   }
 
   private syncSettingsColumn(): void {
     if (!this.settingsEl) return;
-    const locked = this.serverSettingsLocked();
+    const lim = this.limits;
+    const p = this.prefs;
     const fits = Boolean(this.loadedFits);
-    const set = (slot: string, fn: (el: HTMLElement) => void): void => {
-      const el = this.settingsEl.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
-      if (el) fn(el);
+    const hosted = !fits && this.activeVolumeCube !== null;
+    const locked = fits || hosted;
+    const body = this.previewBody();
+    const ap = optionApplicability(body.method, p.projection);
+    const sky = p.projection !== 'ortho';
+    const q = <T extends HTMLElement>(slot: string): T | null => this.settingsEl.querySelector<T>(`[data-slot="${slot}"]`);
+    const lockWhy = fits ? 'Local file, fixed grid' : 'Hosted object, fixed 256 cube. The server has no snapshot of it, so use Server demo halo for every option';
+    /** Disables a control and says why in its tooltip; `why` null leaves it enabled. */
+    const gate = (slot: string, why: string | null, enabledTip: string): void => {
+      const el = q<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(slot);
+      if (!el) return;
+      const reason = locked ? lockWhy : why;
+      el.disabled = reason !== null;
+      el.setAttribute('data-tooltip', reason ?? enabledTip);
     };
+    const legacyWhy = (cap: string): string | null => (hasCap(lim, cap) ? null : 'This server is older and lacks this option');
+    const val = (slot: string, v: string): void => {
+      const el = q<HTMLInputElement | HTMLSelectElement>(slot);
+      if (el && document.activeElement !== el) el.value = v;
+    };
+
     this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-pix]').forEach((b) => {
       const n = Number(b.dataset.pix);
-      b.setAttribute('aria-pressed', String(n === this.prefs.nPix));
-      b.disabled = locked || n > this.maxPix;
+      b.setAttribute('aria-pressed', String(n === (p.rect ? p.nPixX : p.nPix)));
+      b.disabled = locked || n > lim.maxPix;
     });
-    set('pix-input', (el) => {
-      const i = el as HTMLInputElement;
-      if (document.activeElement !== i) i.value = String(this.prefs.nPix);
-      i.max = String(this.maxPix);
-      i.disabled = locked;
+    const rect = q<HTMLInputElement>('rect-toggle');
+    if (rect) {
+      rect.checked = p.rect && hasCap(lim, 'rectangular_pixels');
+      const why = locked ? lockWhy : legacyWhy('rectangular_pixels');
+      rect.disabled = why !== null;
+      rect.parentElement?.setAttribute('data-tooltip', why ?? 'Different width and height, pixels stay square');
+    }
+    const rectOn = p.rect && hasCap(lim, 'rectangular_pixels');
+    const py = q<HTMLInputElement>('pix-y-input');
+    const pyf = q<HTMLElement>('pix-y-field');
+    if (pyf) pyf.hidden = !rectOn;
+    const pcap = q<HTMLElement>('pix-cap');
+    if (pcap) pcap.textContent = rectOn ? 'Width' : 'Side';
+    gate('pix-input', null, rectOn ? 'Pixels in width' : 'Pixels per side of the server map');
+    gate('pix-y-input', null, 'Pixels in height');
+    const pi = q<HTMLInputElement>('pix-input');
+    if (pi) pi.max = String(lim.maxPix);
+    if (py) py.max = String(lim.maxPix);
+    val('pix-input', String(rectOn ? p.nPixX : p.nPix));
+    val('pix-y-input', String(p.nPixY));
+
+    // Projection and method
+    gate('projection-select', legacyWhy('sky_projections'), 'Flat view, or the whole sky seen from the centre');
+    q<HTMLSelectElement>('projection-select')?.querySelectorAll('option').forEach((o) => {
+      o.disabled = !lim.projections.includes(o.value);
     });
-    set('kernel-select', (el) => {
-      const i = el as HTMLSelectElement;
-      i.value = this.prefs.deposition;
-      i.disabled = locked;
+    val('projection-select', p.projection);
+    gate('method-select', lim.legacy ? 'This server is older and lacks this option' : null, 'How cells combine along the line of sight');
+    q<HTMLSelectElement>('method-select')?.querySelectorAll('option').forEach((o) => {
+      const v = o.value;
+      o.disabled = v !== 'auto' && (!lim.methods.includes(v) || (sky && v !== 'column' && v !== 'weighted'));
     });
-    set('width-input', (el) => {
-      const i = el as HTMLInputElement;
-      if (document.activeElement !== i) i.value = String(this.prefs.widthRvir);
-      i.disabled = locked;
+    val('method-select', p.method);
+    gate('weight-select', ap.weight ? null : 'Only weighted and slice maps use a weight', 'Weight of a weighted or slice map');
+    val('weight-select', p.weight);
+    gate('depth-input', ap.depth ? legacyWhy('depth') : 'A Voronoi slice is one plane, it has no depth', 'Depth or slice thickness in kpc, 0 for the default');
+    val('depth-input', p.depthKpc > 0 ? String(p.depthKpc) : '');
+
+    // Kernel
+    gate('kernel-select', ap.kernel ? null : 'This method has no kernel', 'Fast, or exact cubic or Wendland kernel integration');
+    val('kernel-select', p.deposition);
+    gate('hsml-input', ap.hsml ? legacyWhy('hsml_fac') : 'This method has no smoothing length', 'Smoothing length factor, 1 keeps the stored sizes');
+    val('hsml-input', String(p.hsmlFac));
+    gate('smooth-input', ap.smooth ? legacyWhy('smooth_fwhm') : 'Sky maps cannot be smoothed', 'Gaussian smoothing FWHM in kpc, 0 for none');
+    val('smooth-input', String(p.smoothFwhmKpc));
+
+    // Field of view
+    const fovWhy = ap.fov ? null : 'Sky maps show the whole sky';
+    gate('width-input', fovWhy, 'Width of the field of view');
+    val('width-input', String(p.fovWidth));
+    gate('unit-select', fovWhy ?? legacyWhy('fov_units'), 'Unit of the width');
+    q<HTMLSelectElement>('unit-select')?.querySelectorAll('option').forEach((o) => {
+      o.disabled = !lim.fovUnits.includes(o.value);
     });
-    set('sightline-toggle', (el) => {
-      const i = el as HTMLInputElement;
-      i.checked = this.prefs.showSightline && !fits;
-      i.disabled = fits;
-      i.parentElement?.setAttribute(
+    val('unit-select', p.fovUnit);
+    for (const [slot, key, tip] of [
+      ['shift-x-input', 'shiftX', 'Move the centre right, kpc'],
+      ['shift-y-input', 'shiftY', 'Move the centre up, kpc'],
+      ['shift-z-input', 'shiftZ', sky ? 'Move the observer along the line of sight, kpc' : 'Move the slice plane or depth window along the line of sight, kpc'],
+    ] as const) {
+      gate(slot, legacyWhy('center_shift'), tip);
+      val(slot, p[key] !== 0 ? String(p[key]) : '');
+    }
+    gate('incl-input', legacyWhy('inclination_azimuth'), 'Tilt from the base view in degrees, face plus 90 is edge-on');
+    val('incl-input', p.inclinationDeg !== 0 ? String(p.inclinationDeg) : '');
+    gate('azim-input', legacyWhy('inclination_azimuth'), 'Turn about the base line of sight in degrees');
+    val('azim-input', p.azimuthDeg !== 0 ? String(p.azimuthDeg) : '');
+
+    const dt = q<HTMLInputElement>('demo-toggle');
+    if (dt) {
+      const obj = store.get().activeObject;
+      const own = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+      dt.checked = p.serverDemo;
+      dt.disabled = fits || own;
+      dt.parentElement?.setAttribute(
         'data-tooltip',
-        fits ? 'A local FITS file has no sightline' : 'Show the sightline on the map',
+        fits ? 'A local FITS file is shown' : own ? 'This object is already a local snapshot' : 'Draw the server demo halo with every option, instead of this object',
       );
+    }
+    // Overlays
+    const sl = q<HTMLInputElement>('sightline-toggle');
+    if (sl) {
+      sl.checked = p.showSightline && !fits;
+      sl.disabled = fits;
+      sl.parentElement?.setAttribute('data-tooltip', fits ? 'A local FITS file has no sightline' : sky ? 'The sightline is not drawn on a sky map' : 'Show the sightline on the map');
+    }
+
+    // Particle type: only gas has a server map.
+    const part = q<HTMLSelectElement>('particle-select');
+    if (part) part.value = 'gas';
+    // Pixels: presets, estimate line
+    const est = q<HTMLElement>('est-note');
+    if (est) {
+      est.textContent = locked ? '' : this.estimateError || (this.estimate ? formatEstimate(this.estimate) : '');
+      est.setAttribute('data-tooltip', this.estimate?.timeBasis ?? 'Size, memory and time of the map these pixels ask for');
+      est.classList.toggle('is-error', Boolean(this.estimateError));
+    }
+    gate('match-canvas', null, 'Pixels that fill this canvas one to one');
+    // View presets
+    const vp = activeViewPreset(p);
+    this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.viewPreset === vp));
+      b.disabled = locked || lim.legacy || !hasCap(lim, 'inclination_azimuth');
     });
-    set('pix-note', (el) => {
-      el.textContent = fits
-        ? 'Local file, fixed grid'
+    // Color scale and overlays
+    const autoSel = q<HTMLSelectElement>('auto-select');
+    if (autoSel && document.activeElement !== autoSel) autoSel.value = p.autoRange;
+    const ct = q<HTMLInputElement>('contour-toggle');
+    if (ct) ct.checked = p.showContours;
+    const cc = q<HTMLInputElement>('contour-count');
+    if (cc && document.activeElement !== cc) cc.value = String(p.contourCount);
+    const cl = q<HTMLInputElement>('contour-levels');
+    if (cl) {
+      if (document.activeElement !== cl) cl.value = p.contourLevels;
+      const r = p.showContours ? this.getVminVmax() : null;
+      const shown = r ? contourLevels(p.contourCount, p.contourLevels, r[0], r[1]) : [];
+      cl.placeholder = shown.map((v) => Number(v.toPrecision(3))).join(', ');
+    }
+    const vt = q<HTMLInputElement>('vector-toggle');
+    if (vt) {
+      const why = this.vectorWhy();
+      vt.checked = p.showVectors && why === null;
+      vt.disabled = why !== null;
+      vt.parentElement?.setAttribute('data-tooltip', why ?? 'Mass-weighted velocity in the picture plane, from two small server maps');
+    }
+
+    // Export
+    const exportWhy = locked ? `${lockWhy}. Use the FITS and PNG buttons above for this map` : this.lastRenderBody === null ? 'No server map to save yet' : legacyWhy('export');
+    const fmt = p.exportFormat;
+    gate('export-format', exportWhy, 'File type of the export');
+    q<HTMLSelectElement>('export-format')?.querySelectorAll('option').forEach((o) => {
+      o.disabled = !lim.exportFormats.includes(o.value);
+    });
+    val('export-format', fmt);
+    gate('export-resample', fmt === 'png' ? exportWhy : 'Only a PNG is resized', 'How a PNG is resized to the chosen pixels');
+    val('export-resample', p.resample);
+    gate('raster-w-input', fmt === 'png' ? exportWhy : 'Only a PNG is resized', 'PNG width in pixels, empty for the data size');
+    gate('raster-h-input', fmt === 'png' ? exportWhy : 'Only a PNG is resized', 'PNG height in pixels, empty for the data size');
+    val('raster-w-input', p.rasterW > 0 ? String(p.rasterW) : '');
+    val('raster-h-input', p.rasterH > 0 ? String(p.rasterH) : '');
+    gate('export-save', exportWhy ?? (this.exporting ? 'Saving' : null), 'Save this map with the settings above');
+    const save = q<HTMLButtonElement>('export-save');
+    if (save && this.exporting) save.disabled = true;
+
+    // Status line: refusal, progress, why the controls are off, then size notes. Cancel is hidden, not removed, so nothing moves.
+    const secs = this.renderStartedAt ? Math.floor((Date.now() - this.renderStartedAt) / 1000) : 0;
+    const obj = store.get().activeObject;
+    const ownSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const notes = [
+      p.serverDemo && !ownSnapshot && !fits ? 'Server demo halo, not this object' : '',
+      lim.legacy ? 'Older server: square maps only' : '',
+      this.lastServerNote,
+      this.vectorNote,
+    ].filter(Boolean);
+    const status = this.mapError
+      ? this.mapError
+      : this.renderStartedAt
+        ? `Computing ${this.renderSize}${this.jobProgress !== null ? `, estimated ${Math.round(this.jobProgress * 100)} percent` : ''}${secs >= 1 ? `, ${secs} s` : ''}`
         : locked
-          ? 'Hosted cube, fixed grid'
-          : this.lastServerNote || (this.prefs.nPix >= this.maxPix ? `Server cap ${this.maxPix}` : '');
-    });
+          ? lockWhy
+          : notes.join('. ');
+    const st = q<HTMLElement>('status-note');
+    if (st) {
+      st.textContent = status;
+      st.setAttribute('role', this.mapError ? 'alert' : 'status');
+      st.classList.toggle('is-error', Boolean(this.mapError));
+    }
+    const cancel = q<HTMLButtonElement>('cancel-btn');
+    if (cancel) {
+      const on = this.renderStartedAt > 0;
+      cancel.setAttribute('aria-hidden', String(!on));
+      cancel.tabIndex = on ? 0 : -1;
+    }
+    const bar = q<HTMLElement>('job-bar');
+    if (bar) {
+      const on = this.jobProgress !== null;
+      bar.classList.toggle('is-on', on);
+      bar.setAttribute('aria-hidden', String(!on));
+      if (on) bar.setAttribute('aria-valuenow', String(Math.round((this.jobProgress ?? 0) * 100)));
+      const fill = bar.firstElementChild as HTMLElement | null;
+      if (fill) fill.style.width = `${Math.round((this.jobProgress ?? 0) * 100)}%`;
+    }
+    const pn = q<HTMLElement>('pix-note');
+    if (pn) {
+      const full = (rectOn ? Math.max(p.nPixX, p.nPixY) : p.nPix) >= lim.maxPix;
+      pn.textContent = locked ? '' : full ? `Server limit ${lim.maxPix}` : '';
+    }
+  }
+
+  /** Weight choices: the three named weights, then every field the server can weight by. */
+  private populateWeightOptions(): void {
+    const sel = this.settingsEl.querySelector<HTMLSelectElement>('[data-slot="weight-select"]');
+    if (!sel) return;
+    const named: Array<[string, string]> = [['mass', 'Mass'], ['volume', 'Volume'], ['none', 'None']];
+    const fields = MAP_2D_FIELDS.filter((f) => map2DFieldToVolumeField(f.id) !== null).map((f): [string, string] => [f.id, f.label]);
+    sel.innerHTML = [...named, ...fields]
+      .map(([v, label]) => `<option value="${escapeHtml(v)}">${escapeHtml(label)}</option>`)
+      .join('');
+  }
+
+  /** The inspector drawer opens by itself from 1280 px wide; a Profiler click still decides after that. */
+  private syncDrawerDefault(): void {
+    this.inspector?.setDrawerDefaultOpen(typeof window !== 'undefined' && window.innerWidth >= 1280);
+  }
+
+  private valuesHistCanvas!: HTMLCanvasElement;
+  private valuesProfileCanvas!: HTMLCanvasElement;
+  private valuesReadoutEl!: HTMLElement;
+  private valuesLoInput!: HTMLInputElement;
+  private valuesHiInput!: HTMLInputElement;
+  private histRange: [number, number] = [0, 1];
+
+  private buildValuesCard(drawer: HTMLElement): void {
+    const card = document.createElement('div');
+    card.className = 'obs2d-card cgs-fits-values';
+    card.dataset.slot = 'values-card';
+    card.innerHTML = `
+      <div class="obs2d-card-head">
+        <span class="obs2d-card-title">Values</span>
+        <span class="obs2d-card-meta cgs-fits-readout" data-slot="cursor-readout" aria-live="off"></span>
+      </div>
+      <div class="cgs-fits-values-body">
+        <div class="cgs-fits-hist-wrap">
+          <canvas class="cgs-fits-hist" data-slot="hist-canvas" width="280" height="72" role="img" aria-label="Histogram of map values with the colour range"></canvas>
+          <div class="cgs-fits-hist-handle" data-slot="hist-lo" role="slider" tabindex="0" aria-label="Minimum of the colour range" data-tooltip="Drag or use arrow keys for the minimum"></div>
+          <div class="cgs-fits-hist-handle" data-slot="hist-hi" role="slider" tabindex="0" aria-label="Maximum of the colour range" data-tooltip="Drag or use arrow keys for the maximum"></div>
+        </div>
+        <div class="cgs-fits-set-pair">
+          <label class="cgs-fits-field"><span>Min</span><input type="number" class="cgs-fits-num" data-slot="range-lo-input" step="any" aria-label="Minimum value" data-tooltip="Minimum of the colour range" /></label>
+          <label class="cgs-fits-field"><span>Max</span><input type="number" class="cgs-fits-num" data-slot="range-hi-input" step="any" aria-label="Maximum value" data-tooltip="Maximum of the colour range" /></label>
+        </div>
+        <canvas class="cgs-fits-profile" data-slot="profile-canvas" width="280" height="72" role="img" aria-label="Radial profile of the map"></canvas>
+      </div>`;
+    drawer.prepend(card);
+    this.valuesEl = card;
+    const q = <T extends HTMLElement>(slot: string): T => card.querySelector<T>(`[data-slot="${slot}"]`)!;
+    this.valuesHistCanvas = q('hist-canvas');
+    this.valuesProfileCanvas = q('profile-canvas');
+    this.valuesReadoutEl = q('cursor-readout');
+    this.valuesLoInput = q('range-lo-input');
+    this.valuesHiInput = q('range-hi-input');
+
+    const commitInputs = (): void => {
+      const lo = Number(this.valuesLoInput.value);
+      const hi = Number(this.valuesHiInput.value);
+      const ok = this.valuesLoInput.value.trim() !== '' && this.valuesHiInput.value.trim() !== '' && Number.isFinite(lo) && Number.isFinite(hi) && lo < hi;
+      this.valuesLoInput.toggleAttribute('aria-invalid', !ok);
+      this.valuesHiInput.toggleAttribute('aria-invalid', !ok);
+      if (!ok) {
+        this.valuesLoInput.setAttribute('aria-invalid', 'true');
+        this.valuesHiInput.setAttribute('aria-invalid', 'true');
+        return;
+      }
+      this.valuesLoInput.removeAttribute('aria-invalid');
+      this.valuesHiInput.removeAttribute('aria-invalid');
+      this.setVminVmax(lo, hi);
+    };
+    this.valuesLoInput.addEventListener('change', commitInputs);
+    this.valuesHiInput.addEventListener('change', commitInputs);
+    this.valuesLoInput.addEventListener('blur', () => this.syncColorbarStudioUi());
+    this.valuesHiInput.addEventListener('blur', () => this.syncColorbarStudioUi());
+
+    // Draggable and keyboard-operable range handles on the histogram.
+    for (const which of ['lo', 'hi'] as const) {
+      const h = q<HTMLElement>(`hist-${which}`);
+      const place = (clientX: number): void => {
+        const r = this.valuesHistCanvas.getBoundingClientRect();
+        if (r.width <= 0) return;
+        const t = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
+        const [a, b] = this.histRange;
+        this.moveRangeHandle(which, a + t * (b - a));
+      };
+      h.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        h.setPointerCapture?.(ev.pointerId);
+        h.dataset.dragging = 'true';
+      });
+      h.addEventListener('pointermove', (ev) => {
+        if (h.dataset.dragging === 'true') place(ev.clientX);
+      });
+      const end = (ev: PointerEvent): void => {
+        delete h.dataset.dragging;
+        h.releasePointerCapture?.(ev.pointerId);
+      };
+      h.addEventListener('pointerup', end);
+      h.addEventListener('pointercancel', end);
+      h.addEventListener('keydown', (ev) => {
+        const step = (this.histRange[1] - this.histRange[0]) / 64;
+        const cur = this.getVminVmax();
+        if (!cur || !(step > 0)) return;
+        const v = which === 'lo' ? cur[0] : cur[1];
+        let next: number | null = null;
+        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') next = v - step * (ev.shiftKey ? 8 : 1);
+        else if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') next = v + step * (ev.shiftKey ? 8 : 1);
+        else if (ev.key === 'Home') next = this.histRange[0];
+        else if (ev.key === 'End') next = this.histRange[1];
+        if (next === null) return;
+        ev.preventDefault();
+        this.moveRangeHandle(which, next);
+      });
+    }
+  }
+
+  /** Moves one end of the colour range; the other end is kept and the two never meet. */
+  private moveRangeHandle(which: 'lo' | 'hi', value: number): void {
+    const cur = this.getVminVmax();
+    if (!cur || !Number.isFinite(value)) return;
+    const gap = Math.max((this.histRange[1] - this.histRange[0]) / 256, 1e-12);
+    if (which === 'lo') this.setVminVmax(Math.min(value, cur[1] - gap), cur[1]);
+    else this.setVminVmax(cur[0], Math.max(value, cur[0] + gap));
   }
 
   private drawHistogram(desc: Map2DDescriptor, lo: number, hi: number): void {
-    const c = this.settingsEl?.querySelector<HTMLCanvasElement>('[data-slot="hist-canvas"]');
+    const c = this.valuesHistCanvas;
     const ctx = c?.getContext('2d');
     if (!c || !ctx) return;
     const raw = computeDataRange(desc.values);
     const W = c.width;
     const H = c.height;
     ctx.clearRect(0, 0, W, H);
-    if (!(raw.max > raw.min)) return;
+    const hasRange = raw.finiteCount > 0 && raw.max > raw.min;
+    this.histRange = hasRange ? [raw.min, raw.max] : [0, 1];
+    const lo2 = Math.max(this.histRange[0], Math.min(lo, this.histRange[1]));
+    const hi2 = Math.max(this.histRange[0], Math.min(hi, this.histRange[1]));
+    this.positionHandles(hasRange, lo2, hi2, lo, hi);
+    if (!hasRange) return;
     const bins = histogramCounts(desc.values, raw.min, raw.max, 64);
     const peak = Math.log1p(Math.max(...bins));
     const css = getComputedStyle(c);
@@ -4576,11 +5676,108 @@ export class FitsWorkspace {
       ctx.fillRect((i * W) / bins.length, H - h, W / bins.length - 1, h);
     });
     ctx.globalAlpha = 1;
-    ctx.fillStyle = '#e8a33d';
-    for (const v of [lo, hi]) {
-      const x = Math.round(((v - raw.min) / (raw.max - raw.min)) * (W - 1));
-      ctx.fillRect(Math.max(0, Math.min(W - 2, x)), 0, 2, H);
+  }
+
+  private positionHandles(hasRange: boolean, lo: number, hi: number, rawLo: number, rawHi: number): void {
+    const [a, b] = this.histRange;
+    for (const [which, v, real] of [['lo', lo, rawLo], ['hi', hi, rawHi]] as const) {
+      const h = this.valuesEl?.querySelector<HTMLElement>(`[data-slot="hist-${which}"]`);
+      if (!h) continue;
+      h.style.left = `${hasRange ? ((v - a) / (b - a)) * 100 : which === 'lo' ? 0 : 100}%`;
+      h.setAttribute('aria-valuemin', String(a));
+      h.setAttribute('aria-valuemax', String(b));
+      h.setAttribute('aria-valuenow', String(real));
+      h.setAttribute('aria-disabled', String(!hasRange));
+      h.tabIndex = hasRange ? 0 : -1;
     }
+  }
+
+  /** Radial mean about the map centre, drawn small in the inspector; not shown for sky maps. */
+  private drawRadialProfile(desc: Map2DDescriptor): void {
+    const c = this.valuesProfileCanvas;
+    const ctx = c?.getContext('2d');
+    if (!c || !ctx) return;
+    ctx.clearRect(0, 0, c.width, c.height);
+    const sky = this.shownProjection !== 'ortho' && this.lastRenderBody !== null;
+    c.hidden = sky;
+    if (sky) return;
+    const { width: w, height: h, values } = desc;
+    const nb = 32;
+    const rmax = Math.min(w, h) / 2;
+    const sum = new Float64Array(nb);
+    const cnt = new Uint32Array(nb);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const v = values[y * w + x];
+        if (v === null || !Number.isFinite(v)) continue;
+        const r = Math.hypot(x + 0.5 - w / 2, y + 0.5 - h / 2);
+        if (r >= rmax) continue;
+        const k = Math.floor((r / rmax) * nb);
+        sum[k] += v;
+        cnt[k]++;
+      }
+    }
+    let lo = Infinity;
+    let hi = -Infinity;
+    const mean = Array.from(sum, (t, i) => (cnt[i] > 0 ? t / cnt[i] : NaN));
+    for (const m of mean) {
+      if (!Number.isFinite(m)) continue;
+      lo = Math.min(lo, m);
+      hi = Math.max(hi, m);
+    }
+    if (!Number.isFinite(lo)) return;
+    const span = hi > lo ? hi - lo : 1;
+    ctx.strokeStyle = getComputedStyle(c).color || '#888';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let pen = false;
+    mean.forEach((m, i) => {
+      if (!Number.isFinite(m)) {
+        pen = false;
+        return;
+      }
+      const x = ((i + 0.5) / nb) * c.width;
+      const y = c.height - 4 - ((m - lo) / span) * (c.height - 8);
+      if (pen) ctx.lineTo(x, y);
+      else ctx.moveTo(x, y);
+      pen = true;
+    });
+    ctx.stroke();
+  }
+
+  /** Value under the pointer, in the units of the map; empty when the pointer is off the map. */
+  private updateCursorReadout(x: number, y: number, mapRect: FitsCanvasRect): void {
+    const desc = this.getDisplayMap();
+    if (!desc || !this.valuesReadoutEl) return;
+    const v = computeViewMapRect(mapRect, this.viewport);
+    const nx = (x - v.x) / Math.max(1e-9, v.w);
+    const ny = (y - v.y) / Math.max(1e-9, v.h);
+    if (nx < 0 || nx >= 1 || ny < 0 || ny >= 1) {
+      this.valuesReadoutEl.textContent = '';
+      return;
+    }
+    const ix = Math.min(desc.width - 1, Math.floor(nx * desc.width));
+    const iy = Math.min(desc.height - 1, Math.floor((desc.yUp ? 1 - ny : ny) * desc.height));
+    const val = desc.values[iy * desc.width + ix];
+    const sky = this.shownProjection !== 'ortho' && this.lastRenderBody !== null;
+    const shown = val === null || !Number.isFinite(val) ? 'no data' : `${Number(val).toPrecision(4)} ${desc.unit}`.trim();
+    const kpc = !sky && desc.halfExtentKpc > 0
+      ? `, ${((nx - 0.5) * 2 * desc.halfExtentKpc).toFixed(1)} ${(((desc.yUp ? 0.5 - ny : ny - 0.5) * 2 * desc.halfExtentKpc * desc.height) / desc.width).toFixed(1)} kpc`
+      : '';
+    this.valuesReadoutEl.textContent = `${shown}${kpc}`;
+  }
+
+  /** Fields of the inspector card that follow the shown map: range inputs and the radial profile. */
+  private syncValuesCard(desc: Map2DDescriptor | null, lo: number, hi: number): void {
+    if (!this.valuesEl) return;
+    if (!desc) {
+      this.valuesLoInput.value = '';
+      this.valuesHiInput.value = '';
+      return;
+    }
+    if (document.activeElement !== this.valuesLoInput) this.valuesLoInput.value = this.formatScaleInputVal(lo);
+    if (document.activeElement !== this.valuesHiInput) this.valuesHiInput.value = this.formatScaleInputVal(hi);
+    this.drawRadialProfile(desc);
   }
 
   private setCmapPopoverOpen(open: boolean): void {
@@ -4858,7 +6055,10 @@ export class FitsWorkspace {
     }
 
     this.syncSettingsColumn();
-    if (!desc) return;
+    if (!desc) {
+      this.syncValuesCard(null, 0, 0);
+      return;
+    }
     const raw = computeDataRange(desc.values);
     const activeLo = this.customLimits
       ? this.customLimits[0]
@@ -4873,6 +6073,7 @@ export class FitsWorkspace {
 
     const [safeLo, safeHi] = clampVminVmax(activeLo, activeHi, raw.min, raw.max);
     this.drawHistogram(desc, safeLo, safeHi);
+    this.syncValuesCard(desc, safeLo, safeHi);
     let sLo = Math.min(raw.min, safeLo);
     let sHi = Math.max(raw.max, safeHi);
     if (desc.diverging) {
@@ -4896,6 +6097,10 @@ export class FitsWorkspace {
     if (document.activeElement !== this.vmaxInputEl) {
       this.vmaxInputEl.value = this.formatScaleInputVal(safeHi);
     }
+    const sLoEl = this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmin"]');
+    const sHiEl = this.settingsEl?.querySelector<HTMLInputElement>('[data-slot="set-vmax"]');
+    if (sLoEl && document.activeElement !== sLoEl) sLoEl.value = this.formatScaleInputVal(safeLo);
+    if (sHiEl && document.activeElement !== sHiEl) sHiEl.value = this.formatScaleInputVal(safeHi);
   }
 
   private buildStretchContext(
@@ -5135,6 +6340,7 @@ export class FitsWorkspace {
       ctx.strokeRect(mapRect.x + 0.5, mapRect.y + 0.5, mapRect.w - 1, mapRect.h - 1);
 
       this.drawSightlineOverlay(ctx, viewMapRect, mapRect);
+      this.drawMapExtras(ctx, viewMapRect, desc, mapRect);
       this.inspector.drawMapOverlays(ctx, viewMapRect, desc, mapRect);
 
       const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
@@ -5151,6 +6357,8 @@ export class FitsWorkspace {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.progressTimer !== null) clearInterval(this.progressTimer);
+    this.progressTimer = null;
     this.fetchAbort?.abort();
     this.levelsAbort?.abort();
     this.levelsAbort = null;

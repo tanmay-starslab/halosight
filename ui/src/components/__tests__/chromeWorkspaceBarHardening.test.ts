@@ -354,6 +354,7 @@ describe('W53 Chrome & Workspace Bar UI Hardening', () => {
         drawMapOverlays: () => {},
       };
       internals.drawSightlineOverlay = () => {};
+      internals.drawMapExtras = () => {};
 
       // First draw allocates offscreen canvas once
       ws.redrawCanvas();

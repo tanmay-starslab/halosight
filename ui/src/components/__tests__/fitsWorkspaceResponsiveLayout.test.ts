@@ -70,9 +70,9 @@ describe('Wave 161: 2D Maps Full-Width Responsive Layout & Adaptive Canvas Fill'
       const desktop = sheet[min1024].cssRules as unknown as Rule[];
       const bodyRule = Array.from(desktop).find((r) => r.selectorText === '.cgs-fits-body')!;
       assert.equal(bodyRule.style!.display, 'grid');
-      assert.equal(bodyRule.style!.gridTemplateColumns, 'clamp(200px, 16vw, 260px) minmax(0, 1fr) clamp(280px, 24vw, 380px)', 'settings column, canvas 1fr, compact right rail');
+      assert.equal(bodyRule.style!.gridTemplateColumns, 'clamp(208px, 17vw, 300px) minmax(0, 1fr) clamp(264px, 21vw, 360px)', 'settings column, canvas 1fr, compact right rail');
       const collapsed = Array.from(desktop).find((r) => /\.cgs-fits-body\.is-rail-collapsed/.test(r.selectorText ?? ''))!;
-      assert.equal(collapsed.style!.gridTemplateColumns, 'clamp(200px, 16vw, 260px) minmax(0, 1fr)', 'collapsed rail gives the canvas the rest of the width');
+      assert.equal(collapsed.style!.gridTemplateColumns, 'clamp(208px, 17vw, 300px) minmax(0, 1fr)', 'collapsed rail gives the canvas the rest of the width');
 
       const card = ws.el.querySelector<HTMLElement>('.cgs-fits-body > .obs2d-drawer > .obs2d-card')!;
       assert.equal(getComputedStyle(card).minHeight, '176px', 'docked cards reserve 176px so KPI + histogram never clip');
