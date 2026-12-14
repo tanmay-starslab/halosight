@@ -14,7 +14,10 @@ from temet.util.sphMap import sphMap
 threads = int(sys.argv[1]) if len(sys.argv) > 1 else 4
 nx, nz, half = 60, 56, 50.0
 dx = 2 * half / nx
-c = lambda n: (np.arange(n) + 0.5) * (2 * half / n) - half
+
+def c(n):
+    return (np.arange(n) + 0.5) * (2 * half / n) - half
+
 x, y, z = np.meshgrid(c(nx), c(nx), c(nz), indexing="ij")
 pos = np.stack([x.ravel(), y.ravel(), z.ravel()], 1).astype(np.float32)
 hsml = np.full(len(pos), 3 * dx, np.float32)

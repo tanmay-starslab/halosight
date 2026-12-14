@@ -1732,6 +1732,7 @@ pub struct PanelGridRequest {
 /// Single rendered panel inside a [`PanelGridResult`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // public serde type; boxing would change its API
 pub enum PanelGridItem {
     Field(FieldMap),
     StellarComposite(StellarCompositeMap),
@@ -5087,7 +5088,9 @@ mod pixel_opts_tests {
                    one.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         let wide = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 4.0, ..Default::default() }).unwrap();
         assert!((total_column_vol(&wide) / total_column_vol(&base) - 1.0).abs() < 1e-4);
-        assert!(wide.values != base.values);
+        // NaN pixels make `values != values` always true, so compare covered-pixel counts and the peak
+        let covered = |m: &FieldMap| m.values.iter().filter(|v| v.is_finite()).count();
+        assert!(covered(&wide) > covered(&base), "{} vs {}", covered(&wide), covered(&base));
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: bad, ..Default::default() }).is_err());
         }
@@ -5276,7 +5279,7 @@ mod view_option_tests {
             assert!((d(c.right, c.right) - 1.0).abs() < 1e-12 && d(c.right, c.up).abs() < 1e-12);
             assert!(d(c.right, c.los).abs() < 1e-12 && d(c.up, c.los).abs() < 1e-12);
             // the line of sight leaves the base one by exactly the inclination
-            assert!((d(c.los, base.los) - (i as f64).to_radians().cos()).abs() < 1e-12);
+            assert!((d(c.los, base.los) - i.to_radians().cos()).abs() < 1e-12);
         }
     }
 
@@ -5290,7 +5293,7 @@ mod view_option_tests {
         assert_eq!(m.method, "voronoi_slice");
         assert!(m.log);
         let pix = m.pixel_scale_kpc;
-        for p in 0..m.values.len() {
+        for (p, &val) in m.values.iter().enumerate() {
             let (u, v) = (((p % 40) as f64 + 0.5) * pix - 50.0, ((p / 40) as f64 + 0.5) * pix - 50.0);
             let best = (0..snap.len())
                 .min_by(|&a, &b| {
@@ -5301,7 +5304,7 @@ mod view_option_tests {
                 })
                 .unwrap();
             let want = (snap.temp_k[best] as f64).log10();
-            assert!((m.values[p] as f64 - want).abs() < 1e-5, "pixel {p}: {} vs {want}", m.values[p]);
+            assert!((val as f64 - want).abs() < 1e-5, "pixel {p}: {val} vs {want}");
         }
         // moving the plane to the next layer changes the value
         let m2 = render_field_map_opts(&snap, &r, &MapOpts { shift_kpc: [0.0, 0.0, 12.0], ..opts() }).unwrap();
@@ -5352,9 +5355,9 @@ mod view_option_tests {
     fn single_cell_lands_on_its_direction_in_every_sky_projection() {
         let mut snap = slab(4, 4, 40.0, 40.0, |_| 1.0e5);
         let keep = 5;
-        for i in 0..snap.len() {
+        for (i, nh) in snap.nh_cm3.iter_mut().enumerate() {
             if i != keep {
-                snap.nh_cm3[i] = 0.0;
+                *nh = 0.0;
             }
         }
         let cam = ProjectionCamera::from_view_name(&snap, "xy");
