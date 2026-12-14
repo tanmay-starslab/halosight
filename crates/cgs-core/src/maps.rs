@@ -5088,7 +5088,9 @@ mod pixel_opts_tests {
                    one.values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
         let wide = render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: 4.0, ..Default::default() }).unwrap();
         assert!((total_column_vol(&wide) / total_column_vol(&base) - 1.0).abs() < 1e-4);
-        assert!(wide.values != base.values);
+        // NaN pixels make `values != values` always true, so compare covered-pixel counts and the peak
+        let covered = |m: &FieldMap| m.values.iter().filter(|v| v.is_finite()).count();
+        assert!(covered(&wide) > covered(&base), "{} vs {}", covered(&wide), covered(&base));
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             assert!(render_field_map_opts(&snap, &r, &MapOpts { hsml_fac: bad, ..Default::default() }).is_err());
         }
