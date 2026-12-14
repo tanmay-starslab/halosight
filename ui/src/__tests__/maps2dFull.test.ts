@@ -522,7 +522,7 @@ describe('2D maps full options: mounted workspace', () => {
     await mount(async (fw) => {
       const col = q(fw, 'maps-settings');
       assert.equal(col.querySelectorAll('[title]').length, 0);
-      assert.doesNotMatch(col.textContent ?? '', /[·•|]/);
+      assert.doesNotMatch(col.textContent ?? '', /[\u00b7\u2022|]/);
       assert.equal(q(fw, 'values-card').querySelectorAll('[title]').length, 0);
     });
   });
