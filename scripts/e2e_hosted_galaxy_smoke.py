@@ -46,7 +46,8 @@ OBJECTS: Tuple[Tuple[str, str, str], ...] = (
     ("ISM", "ism-Superbubble_500pc", "Superbubble_500pc"),
     ("IGM", "igm-tng100_cosmic_web", "tng100_cosmic_web"),
 )
-SETTLE_TIMEOUT_S = 120.0  # software GL: a settled HUD takes ~20 s on a laptop, several times that on a shared runner
+SETTLE_TIMEOUT_S = 240.0  # software GL: a settled HUD takes ~20 s on a laptop and ~100 s on a shared runner
+QUIET_MAX_S = 60.0
 IDLE_WINDOW_S = 5.0
 MAX_LONGTASK_TOTAL_MS = 1000.0  # blocked main-thread time in the idle window
 MAX_LONGTASK_ONE_MS = 500.0
@@ -257,6 +258,15 @@ class Run:
     def idle(self, page, what: str) -> None:
         """5 s with nothing touched: bounded long tasks, /ws/live frames and postMessage events."""
         page.wait_for_timeout(3500)  # the HUD fades 2.8 s after Loaded
+        # Software GL finishes first frames, shader builds and star decodes late on a slow runner: wait for 2.5 s without a
+        # long task (at most QUIET_MAX_S) so the budget below measures idle, not the tail of the load. A view that never
+        # goes quiet is measured anyway and fails the budget.
+        t0 = time.time()
+        while time.time() - t0 < QUIET_MAX_S:
+            n0 = len(page.evaluate(SMOKE_JS)["long"])
+            page.wait_for_timeout(2500)
+            if len(page.evaluate(SMOKE_JS)["long"]) == n0:
+                break
         a, ws0 = page.evaluate(SMOKE_JS), self.ws_frames
         page.wait_for_timeout(int(IDLE_WINDOW_S * 1000))
         b, ws1 = page.evaluate(SMOKE_JS), self.ws_frames
