@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
 - Settings: Reset Display Settings.
+- CI: a browser check opens a hosted CGM, ICM, ISM and IGM object from local fixtures and fails on console errors, a busy main thread at idle, a LOD HUD that does not settle, unknown gas fields, a wrong default field or a lossy star decode.
 
 ### Changed
 
