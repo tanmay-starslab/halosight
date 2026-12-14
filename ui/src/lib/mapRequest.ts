@@ -26,13 +26,28 @@ export interface MapUiState {
 
 export interface MapRenderBody {
   field: string;
-  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip';
-  weight: MapWeightUi;
+  method: 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'voronoi_slice';
+  /** `mass`, `volume`, `none` or any volume field name. */
+  weight: MapWeightUi | string;
   view: MapViewUi;
   width_rvir: number;
   n_pix: number;
   /** Kernel deposition (`fast` default, `exact_cubic`, or `exact_wendland`). */
   deposition?: MapDepositionUi;
+  /** Rectangular output; both together, they override `n_pix`. */
+  n_pix_x?: number;
+  n_pix_y?: number;
+  projection?: 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
+  hsml_fac?: number;
+  smooth_fwhm_kpc?: number;
+  fov_width?: number;
+  fov_unit?: 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';
+  /** Absolute depth or slice thickness; wins over `depth_fac`. */
+  depth_kpc?: number;
+  inclination_deg?: number;
+  azimuth_deg?: number;
+  /** `[right, up]` or `[right, up, los]`. */
+  center_shift_kpc?: number[];
   /** Selected object's scale; the server picks the matching demo when no snapshot is loaded. */
   scale?: string;
   /** Forces a built-in demo snapshot (`cgm` or `icm`) even if a local HDF5 snapshot is loaded. */
@@ -43,6 +58,9 @@ export interface MapRenderBody {
 
 /** Server-side map cap, as for projections. */
 export const MAX_MAP_PIX = 512;
+
+/** Redshift-dependent units need a redshift above 0. */
+export const ANGLE_FOV_UNITS: readonly string[] = ['arcsec', 'arcmin'];
 
 const ION_RE = /^([A-Z][a-z]?)([IVX]+)$/;
 const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
@@ -107,7 +125,7 @@ export function buildMapRequest(
 
 /** Kernel deposition applies to column, weighted and slice maps (not maxip/minip). */
 export function depositionApplies(body: MapRenderBody): boolean {
-  return body.method !== 'maxip' && body.method !== 'minip';
+  return !['maxip', 'minip', 'histo', 'voronoi_slice'].includes(body.method);
 }
 
 /** Network failures and non-JSON replies (static hosting) mean there is no map server. */

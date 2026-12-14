@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { FitsWorkspace } from '../components/FitsWorkspace';
 import {
+  DEFAULT_MAPS2D_PREFS,
   fetchMapsMaxPix,
   histogramCounts,
   loadMaps2DPrefs,
@@ -56,7 +57,7 @@ describe('2D maps controls: pure helpers', () => {
     for (const t of ['', '  ', 'NaN', 'abc', 'Infinity']) assert.equal(parseNPix(t), null, t);
   });
   it('parseWidthRvir clamps', () => {
-    assert.equal(parseWidthRvir('0'), 0.25);
+    assert.equal(parseWidthRvir('0'), 0.01);
     assert.equal(parseWidthRvir('99'), 20);
     assert.equal(parseWidthRvir('2.5'), 2.5);
     assert.equal(parseWidthRvir('x'), null);
@@ -64,9 +65,9 @@ describe('2D maps controls: pure helpers', () => {
   it('sanitize falls back to defaults on corrupt or old data', () => {
     for (const bad of [null, 5, 'x', [], { nPix: 'big', deposition: 'zzz', widthRvir: NaN, showSightline: 'yes' }]) {
       const p = sanitizeMaps2DPrefs(bad);
-      assert.deepEqual(p, { nPix: 256, deposition: 'fast', widthRvir: 2, showSightline: true });
+      assert.deepEqual(p, DEFAULT_MAPS2D_PREFS);
     }
-    assert.equal(sanitizeMaps2DPrefs({ nPix: 99999 }).nPix, 8192);
+    assert.equal(sanitizeMaps2DPrefs({ nPix: 99999 }).nPix, 16384);
     assert.equal(sanitizeMaps2DPrefs({ nPix: 1 }).nPix, 16);
   });
   it('limits fetch degrades to 512 on 404, junk and network error', async () => {
@@ -174,7 +175,7 @@ describe('2D maps controls: mounted workspace', () => {
     await mount(2048, async (fw) => {
       q<HTMLButtonElement>(fw, '[data-pix="1024"]').click();
       await tick();
-      assert.match(q(fw, '[data-slot="pix-note"]').textContent ?? '', /512 by 512/);
+      assert.match(q(fw, '[data-slot="status-note"]').textContent ?? '', /512 by 512/);
     }, 512);
   });
 

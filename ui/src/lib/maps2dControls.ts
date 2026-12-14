@@ -1,58 +1,258 @@
 /** Pure helpers for the 2D Maps settings column: pixels, kernel, field of view, overlays, persistence. */
-import type { MapDepositionUi } from './mapRequest';
+import type { MapDepositionUi, MapRenderBody } from './mapRequest';
 
 export const MAPS2D_PREFS_KEY = 'cgs.maps2d.v1';
 export const MAPS2D_MIN_PIX = 16;
 /** Server cap assumed until `GET /api/maps/limits` says otherwise. */
 export const MAPS2D_DEFAULT_MAX_PIX = 512;
 export const MAPS2D_PIX_PRESETS: readonly number[] = [128, 256, 512, 1024, 2048, 4096];
-export const MAPS2D_WIDTH_MIN = 0.25;
+export const MAPS2D_WIDTH_MIN = 0.01;
 export const MAPS2D_WIDTH_MAX = 20;
+
+export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip' | 'minip' | 'histo' | 'voronoi_slice';
+export type MapProjectionUi = 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
+export type MapFovUnit = 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';
+export type MapExportFormat = 'png' | 'fits' | 'npy';
+
 const DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
+const METHODS: readonly MapMethodChoice[] = ['auto', 'column', 'weighted', 'slice', 'maxip', 'minip', 'histo', 'voronoi_slice'];
+const PROJECTIONS: readonly MapProjectionUi[] = ['ortho', 'equirectangular', 'mollweide', 'azimuthal'];
+const FOV_UNITS: readonly MapFovUnit[] = ['rvir', 'kpc', 'pc', 'arcsec', 'arcmin'];
+const EXPORT_FORMATS: readonly MapExportFormat[] = ['png', 'fits', 'npy'];
+/** Colormaps the server can paint into an exported PNG. */
+export const MAPS2D_SERVER_CMAPS: readonly string[] = ['inferno', 'viridis', 'plasma', 'magma', 'cividis', 'coolwarm', 'gray'];
 
 export interface Maps2DPrefs {
+  /** Square side, used when `rect` is off. */
   nPix: number;
+  rect: boolean;
+  nPixX: number;
+  nPixY: number;
+  method: MapMethodChoice;
+  projection: MapProjectionUi;
+  /** `mass`, `volume`, `none` or a volume field name. */
+  weight: string;
   deposition: MapDepositionUi;
-  widthRvir: number;
+  hsmlFac: number;
+  smoothFwhmKpc: number;
+  fovWidth: number;
+  fovUnit: MapFovUnit;
+  /** 0 means the server default depth. */
+  depthKpc: number;
+  inclinationDeg: number;
+  azimuthDeg: number;
+  shiftX: number;
+  shiftY: number;
+  shiftZ: number;
   showSightline: boolean;
+  /** Hosted catalog objects: draw the server's demo halo with every option instead of the fixed cube. */
+  serverDemo: boolean;
+  exportFormat: MapExportFormat;
+  /** 0 means the data size. */
+  rasterW: number;
+  rasterH: number;
+  resample: 'nearest' | 'bilinear';
 }
 
 export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   nPix: 256,
+  rect: false,
+  nPixX: 512,
+  nPixY: 256,
+  method: 'auto',
+  projection: 'ortho',
+  weight: 'mass',
   deposition: 'fast',
-  widthRvir: 2,
+  hsmlFac: 1,
+  smoothFwhmKpc: 0,
+  fovWidth: 2,
+  fovUnit: 'rvir',
+  depthKpc: 0,
+  inclinationDeg: 0,
+  azimuthDeg: 0,
+  shiftX: 0,
+  shiftY: 0,
+  shiftZ: 0,
   showSightline: true,
+  serverDemo: false,
+  exportFormat: 'png',
+  rasterW: 0,
+  rasterH: 0,
+  resample: 'nearest',
+};
+
+/** What `GET /api/maps/limits` says this server accepts; `legacy` when the endpoint is missing. */
+export interface MapsLimits {
+  legacy: boolean;
+  minPix: number;
+  maxPix: number;
+  methods: string[];
+  depositions: string[];
+  projections: string[];
+  fovUnits: string[];
+  exportFormats: string[];
+  caps: Record<string, boolean>;
+  angleRange: [number, number];
+}
+
+/** Servers without the limits endpoint: square maps, the old methods, nothing else. */
+export const LEGACY_MAP_LIMITS: MapsLimits = {
+  legacy: true,
+  minPix: MAPS2D_MIN_PIX,
+  maxPix: MAPS2D_DEFAULT_MAX_PIX,
+  methods: ['column', 'weighted', 'slice', 'maxip', 'minip'],
+  depositions: [...DEPOSITIONS],
+  projections: ['ortho'],
+  fovUnits: ['rvir'],
+  exportFormats: [],
+  caps: {},
+  angleRange: [-360, 360],
+};
+
+const strList = (v: unknown, fallback: string[]): string[] =>
+  Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string') ? (v as string[]) : fallback;
+
+/** Limits from untrusted JSON; anything malformed falls back to the legacy value for that key. */
+export function parseMapsLimits(raw: unknown): MapsLimits {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return LEGACY_MAP_LIMITS;
+  const r = raw as Record<string, unknown>;
+  // An object without a pixel limit is not this endpoint's answer.
+  if (!Number.isFinite(Number(r.max_pix))) return LEGACY_MAP_LIMITS;
+  const L = LEGACY_MAP_LIMITS;
+  const mx = Number(r.max_pix);
+  const mn = Number(r.min_pix);
+  const caps: Record<string, boolean> = {};
+  if (r.capabilities && typeof r.capabilities === 'object') {
+    for (const [k, v] of Object.entries(r.capabilities as Record<string, unknown>)) caps[k] = v === true;
+  }
+  const ranges = (r.ranges ?? {}) as Record<string, unknown>;
+  const incl = ranges.inclination_deg;
+  const angle: [number, number] =
+    Array.isArray(incl) && incl.length === 2 && incl.every((x) => Number.isFinite(x)) ? [Number(incl[0]), Number(incl[1])] : L.angleRange;
+  return {
+    legacy: false,
+    minPix: Number.isInteger(mn) && mn >= 1 ? mn : L.minPix,
+    maxPix: Number.isInteger(mx) && mx >= MAPS2D_MIN_PIX ? mx : L.maxPix,
+    methods: strList(r.methods, L.methods),
+    depositions: strList(r.depositions, L.depositions),
+    projections: strList(r.projections, L.projections),
+    fovUnits: strList(r.fov_units, L.fovUnits),
+    exportFormats: strList(r.export_formats, L.exportFormats),
+    caps,
+    angleRange: angle,
+  };
+}
+
+/** True when this server advertises the capability (never true on a legacy server). */
+export const hasCap = (lim: MapsLimits, cap: string): boolean => !lim.legacy && lim.caps[cap] === true;
+
+export async function fetchMapsLimits(apiBase: string, signal?: AbortSignal): Promise<MapsLimits> {
+  try {
+    const res = await fetch(`${apiBase}/api/maps/limits`, { signal });
+    if (!res.ok) return LEGACY_MAP_LIMITS;
+    return parseMapsLimits(await res.json());
+  } catch {
+    return LEGACY_MAP_LIMITS;
+  }
+}
+
+/** Server pixel cap from `GET /api/maps/limits`; older servers answer 404 and keep 512. */
+export async function fetchMapsMaxPix(apiBase: string, signal?: AbortSignal): Promise<number> {
+  return (await fetchMapsLimits(apiBase, signal)).maxPix;
+}
+
+const num = (text: string): number | null => {
+  const t = text.trim();
+  if (t === '') return null;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : null;
 };
 
 /** Integer pixel count within `[16, maxPix]`, or null when the text is not a usable number. */
 export function parseNPix(text: string, maxPix = MAPS2D_DEFAULT_MAX_PIX): number | null {
-  const t = text.trim();
-  if (t === '') return null;
-  const n = Number(t);
-  if (!Number.isFinite(n)) return null;
-  return Math.min(maxPix, Math.max(MAPS2D_MIN_PIX, Math.round(n)));
+  const n = num(text);
+  return n === null ? null : Math.min(maxPix, Math.max(MAPS2D_MIN_PIX, Math.round(n)));
 }
 
 export function parseWidthRvir(text: string): number | null {
-  const t = text.trim();
-  if (t === '') return null;
-  const n = Number(t);
-  if (!Number.isFinite(n)) return null;
-  return Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, n));
+  const n = num(text);
+  return n === null ? null : Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, n));
 }
+
+/** Field of view width in the chosen unit: above 0, finite, capped at 1e9. */
+export function parseFovWidth(text: string, unit: MapFovUnit): number | null {
+  const n = num(text);
+  if (n === null) return null;
+  return unit === 'rvir' ? Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, n)) : Math.min(1e9, Math.max(1e-6, n));
+}
+
+/** Smoothing factor above 0. */
+export function parseHsmlFac(text: string): number | null {
+  const n = num(text);
+  return n === null ? null : Math.min(100, Math.max(0.01, n));
+}
+
+/** Gaussian smoothing FWHM in kpc, 0 or more. */
+export function parseSmoothFwhm(text: string): number | null {
+  const n = num(text);
+  return n === null ? null : Math.min(1e4, Math.max(0, n));
+}
+
+/** Depth in kpc; 0 means the server default. */
+export function parseDepthKpc(text: string): number | null {
+  const n = num(text);
+  return n === null ? null : Math.min(1e6, Math.max(0, n));
+}
+
+export function parseAngle(text: string, range: readonly [number, number] = [-360, 360]): number | null {
+  const n = num(text);
+  return n === null ? null : Math.min(range[1], Math.max(range[0], n));
+}
+
+export function parseShift(text: string): number | null {
+  const n = num(text);
+  return n === null ? null : Math.min(1e6, Math.max(-1e6, n));
+}
+
+const clampNum = (v: unknown, lo: number, hi: number, d: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d;
+const pick = <T extends string>(v: unknown, allowed: readonly T[], d: T): T => (allowed.includes(v as T) ? (v as T) : d);
 
 /** Validated prefs from untrusted JSON; unknown or out-of-range keys fall back to defaults. */
 export function sanitizeMaps2DPrefs(raw: unknown): Maps2DPrefs {
   const d = DEFAULT_MAPS2D_PREFS;
   if (!raw || typeof raw !== 'object') return { ...d };
   const r = raw as Record<string, unknown>;
-  const nPix = typeof r.nPix === 'number' && Number.isFinite(r.nPix) ? Math.round(r.nPix) : d.nPix;
-  const w = typeof r.widthRvir === 'number' && Number.isFinite(r.widthRvir) ? r.widthRvir : d.widthRvir;
+  const fovUnit = pick(r.fovUnit, FOV_UNITS, d.fovUnit);
+  // Version 1 stored the width in Rvir as `widthRvir`.
+  const fovRaw = typeof r.fovWidth === 'number' ? r.fovWidth : typeof r.widthRvir === 'number' ? r.widthRvir : d.fovWidth;
+  const fovWidth = fovUnit === 'rvir' ? clampNum(fovRaw, MAPS2D_WIDTH_MIN, MAPS2D_WIDTH_MAX, d.fovWidth) : clampNum(fovRaw, 1e-6, 1e9, d.fovWidth);
+  const weight = typeof r.weight === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(r.weight) ? r.weight : d.weight;
   return {
-    nPix: Math.min(8192, Math.max(MAPS2D_MIN_PIX, nPix)),
-    deposition: DEPOSITIONS.includes(r.deposition as MapDepositionUi) ? (r.deposition as MapDepositionUi) : d.deposition,
-    widthRvir: Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, w)),
+    nPix: Math.round(clampNum(r.nPix, MAPS2D_MIN_PIX, 16384, d.nPix)),
+    rect: r.rect === true,
+    nPixX: Math.round(clampNum(r.nPixX, MAPS2D_MIN_PIX, 16384, d.nPixX)),
+    nPixY: Math.round(clampNum(r.nPixY, MAPS2D_MIN_PIX, 16384, d.nPixY)),
+    method: pick(r.method, METHODS, d.method),
+    projection: pick(r.projection, PROJECTIONS, d.projection),
+    weight,
+    deposition: pick(r.deposition, DEPOSITIONS, d.deposition),
+    hsmlFac: clampNum(r.hsmlFac, 0.01, 100, d.hsmlFac),
+    smoothFwhmKpc: clampNum(r.smoothFwhmKpc, 0, 1e4, d.smoothFwhmKpc),
+    fovWidth,
+    fovUnit,
+    depthKpc: clampNum(r.depthKpc, 0, 1e6, d.depthKpc),
+    inclinationDeg: clampNum(r.inclinationDeg, -360, 360, d.inclinationDeg),
+    azimuthDeg: clampNum(r.azimuthDeg, -360, 360, d.azimuthDeg),
+    shiftX: clampNum(r.shiftX, -1e6, 1e6, d.shiftX),
+    shiftY: clampNum(r.shiftY, -1e6, 1e6, d.shiftY),
+    shiftZ: clampNum(r.shiftZ, -1e6, 1e6, d.shiftZ),
     showSightline: typeof r.showSightline === 'boolean' ? r.showSightline : d.showSightline,
+    serverDemo: r.serverDemo === true,
+    exportFormat: pick(r.exportFormat, EXPORT_FORMATS, d.exportFormat),
+    rasterW: Math.round(clampNum(r.rasterW, 0, 16384, d.rasterW)),
+    rasterH: Math.round(clampNum(r.rasterH, 0, 16384, d.rasterH)),
+    resample: r.resample === 'bilinear' ? 'bilinear' : 'nearest',
   };
 }
 
@@ -73,22 +273,130 @@ export function saveMaps2DPrefs(p: Maps2DPrefs): void {
   }
 }
 
-/** Server pixel cap from `GET /api/maps/limits`; older servers answer 404 and keep 512. */
-export async function fetchMapsMaxPix(apiBase: string, signal?: AbortSignal): Promise<number> {
-  try {
-    const res = await fetch(`${apiBase}/api/maps/limits`, { signal });
-    if (!res.ok) return MAPS2D_DEFAULT_MAX_PIX;
-    const j = (await res.json()) as { max_pix?: unknown };
-    const m = Number(j.max_pix);
-    return Number.isInteger(m) && m >= MAPS2D_MIN_PIX ? m : MAPS2D_DEFAULT_MAX_PIX;
-  } catch {
-    return MAPS2D_DEFAULT_MAX_PIX;
+const KERNEL_FREE: readonly string[] = ['maxip', 'minip', 'histo', 'voronoi_slice'];
+
+/** Which controls the chosen method and projection leave in effect. */
+export function optionApplicability(method: string, projection: MapProjectionUi): {
+  weight: boolean;
+  kernel: boolean;
+  hsml: boolean;
+  smooth: boolean;
+  fov: boolean;
+  depth: boolean;
+  methodChoices: boolean;
+} {
+  const sky = projection !== 'ortho';
+  return {
+    weight: method === 'weighted' || (!sky && method === 'slice'),
+    kernel: !KERNEL_FREE.includes(method),
+    hsml: method !== 'voronoi_slice' && method !== 'histo',
+    smooth: !sky,
+    fov: !sky,
+    depth: method !== 'voronoi_slice',
+    methodChoices: !sky,
+  };
+}
+
+/**
+ * Adds every option the server advertises to a render body built by `buildLive2DMapRequest`.
+ * Options the server does not list are left out, so an older server still gets a valid request.
+ */
+export function applyMapOptions(body: MapRenderBody, p: Maps2DPrefs, lim: MapsLimits): MapRenderBody {
+  const out: MapRenderBody = { ...body };
+  const maxPix = lim.maxPix;
+  const clampPix = (n: number): number => Math.min(maxPix, Math.max(lim.minPix, Math.round(n)));
+  if (hasCap(lim, 'rectangular_pixels') && p.rect) {
+    out.n_pix_x = clampPix(p.nPixX);
+    out.n_pix_y = clampPix(p.nPixY);
   }
+  out.n_pix = clampPix(p.nPix);
+  if (lim.legacy) return out;
+
+  const sky = p.projection !== 'ortho' && lim.projections.includes(p.projection);
+  if (sky) {
+    out.projection = p.projection;
+    // Sky maps are column or weighted only.
+    if (out.method !== 'column' && out.method !== 'weighted') out.method = 'weighted';
+    if (p.method === 'column' || p.method === 'weighted') out.method = p.method;
+  } else if (p.method !== 'auto' && lim.methods.includes(p.method)) {
+    out.method = p.method as MapRenderBody['method'];
+  }
+  const m = out.method;
+  if (m === 'weighted' || m === 'slice') out.weight = p.weight;
+  if (KERNEL_FREE.includes(m)) delete out.deposition;
+  else if (p.deposition !== 'fast') out.deposition = p.deposition;
+  else delete out.deposition;
+  if (hasCap(lim, 'hsml_fac') && p.hsmlFac !== 1 && m !== 'voronoi_slice' && m !== 'histo') out.hsml_fac = p.hsmlFac;
+  if (hasCap(lim, 'smooth_fwhm') && p.smoothFwhmKpc > 0 && !sky) out.smooth_fwhm_kpc = p.smoothFwhmKpc;
+  if (!sky) {
+    if (hasCap(lim, 'fov_units') && p.fovUnit !== 'rvir' && lim.fovUnits.includes(p.fovUnit)) {
+      out.fov_width = p.fovWidth;
+      out.fov_unit = p.fovUnit;
+      delete (out as Partial<MapRenderBody>).width_rvir;
+    } else {
+      out.width_rvir = Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, p.fovUnit === 'rvir' ? p.fovWidth : body.width_rvir));
+    }
+  }
+  if (hasCap(lim, 'depth') && p.depthKpc > 0 && m !== 'voronoi_slice') out.depth_kpc = p.depthKpc;
+  if (hasCap(lim, 'inclination_azimuth')) {
+    if (p.inclinationDeg !== 0) out.inclination_deg = p.inclinationDeg;
+    if (p.azimuthDeg !== 0) out.azimuth_deg = p.azimuthDeg;
+  }
+  if (hasCap(lim, 'center_shift') && (p.shiftX !== 0 || p.shiftY !== 0 || p.shiftZ !== 0)) {
+    out.center_shift_kpc = p.shiftZ !== 0 ? [p.shiftX, p.shiftY, p.shiftZ] : [p.shiftX, p.shiftY];
+  }
+  return out;
+}
+
+/** Plain text for a failed map request, from the status and the JSON body when there is one. */
+export function describeMapHttpError(status: number, body: unknown, retryAfter?: string | null): string {
+  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+  const msg = typeof b.error === 'string' ? b.error : '';
+  if (status === 413) {
+    const detail = Number.isFinite(Number(b.max)) ? ` (limit ${b.max}${Number.isFinite(Number(b.requested)) ? `, asked ${b.requested}` : ''})` : '';
+    return `Map too large${detail}${msg && !detail ? `: ${msg}` : ''}`;
+  }
+  if (status === 422) return msg || 'The server refused these numbers';
+  if (status === 400) return msg || 'The server refused this option';
+  if (status === 503) return `Server busy with other large maps${retryAfter ? `, retry in ${retryAfter} s` : ''}`;
+  if (status === 404) return 'Maps need a newer server';
+  return msg || `HTTP ${status}`;
+}
+
+/** Body for `POST /api/maps/export`: the render body plus the export choices. */
+export function buildExportBody(
+  render: MapRenderBody,
+  p: Maps2DPrefs,
+  lim: MapsLimits,
+  vmin: number | null,
+  vmax: number | null,
+  cmap: string,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { ...render, format: p.exportFormat };
+  if (p.exportFormat !== 'png') return body;
+  if (vmin !== null && vmax !== null && Number.isFinite(vmin) && Number.isFinite(vmax) && vmin < vmax) {
+    body.vmin = vmin;
+    body.vmax = vmax;
+  }
+  body.colormap = MAPS2D_SERVER_CMAPS.includes(cmap) ? cmap : 'inferno';
+  const clampPix = (n: number): number => Math.min(lim.maxPix, Math.max(lim.minPix, Math.round(n)));
+  if (p.rasterW > 0 && p.rasterH > 0) {
+    body.raster_width = clampPix(p.rasterW);
+    body.raster_height = clampPix(p.rasterH);
+  }
+  if (p.resample === 'bilinear') body.resample = 'bilinear';
+  return body;
 }
 
 /** Note shown when the server returned a different size than asked, never silent. */
-export function pixelMismatchNote(requested: number, w: number, h: number): string {
-  return w === requested && h === requested ? '' : `Server returned ${w} by ${h}`;
+export function pixelMismatchNote(requested: number, w: number, h: number, requestedH: number = requested): string {
+  return w === requested && h === requestedH ? '' : `Server returned ${w} by ${h}`;
+}
+
+/** Pixel size the request asks for; sky maps pick their own height, so it is null there. */
+export function requestedPixels(b: MapRenderBody): [number, number | null] {
+  if (b.n_pix_x && b.n_pix_y) return [b.n_pix_x, b.n_pix_y];
+  return [b.n_pix, b.projection && b.projection !== 'ortho' ? null : b.n_pix];
 }
 
 /** Histogram of finite values on `[lo, hi]` (log counts are drawn by the caller). */

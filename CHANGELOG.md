@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Left panel width can be dragged (also arrow keys, Home, End; double click or Enter resets); the width is remembered.
 - Settings: Reset Display Settings.
 - Field maps API: rectangular pixels (`n_pix_x`, `n_pix_y`), field of view in rvir, kpc, pc, arcsec or arcmin, depth in kpc, view inclination and azimuth, centre shift, Voronoi slice on native cells, equirectangular, Mollweide and azimuthal sky projections, and `POST /api/maps/export` (FITS, PNG, NPY with the settings). `GET /api/maps/limits` lists every capability. See docs/MAPS_API.md.
+- 2D Maps settings column now has every field maps option the server lists: rectangular pixels, projection (orthographic and the three sky projections), method including nearest bin and Voronoi slice, weight field, depth, kernel, smoothing length factor, Gaussian smoothing, field of view units, centre shift, tilt and turn, and export (PNG at a chosen size, FITS, NPY). Controls a method cannot use say why in their tooltip.
+- 2D Maps inspector opens by itself from 1280 px wide with a draggable colour range histogram, min and max boxes, cursor readout and a radial profile.
+- Hosted catalog objects can switch to the server demo halo to use every option, labelled as a demo.
 
 ### Changed
 

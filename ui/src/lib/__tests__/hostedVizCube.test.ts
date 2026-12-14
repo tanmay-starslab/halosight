@@ -237,7 +237,7 @@ describe('2D Maps never shows the server demo snapshot as a catalog object', () 
     assert.match(method(ws, 'applyVolumeCubeMap'), /2 \* cube\.halfExtent \* kpcScale/);
   });
   it('a backend-demo response becomes an empty state', () => {
-    assert.match(ws, /identity\.dataSource === 'backend-demo' && !isLocalSnapshot\) \{[\s\S]{0,160}this\.showNoMap\(obj, meta\.label\);/);
+    assert.match(ws, /identity\.dataSource === 'backend-demo' && !isLocalSnapshot && !this\.prefs\.serverDemo\) \{[\s\S]{0,160}this\.showNoMap\(obj, meta\.label\);/);
   });
 
   it('allows <1 pc cubes without clamping to 1e-3 kpc and omits model from hosted cacheKey (Finding 6)', () => {

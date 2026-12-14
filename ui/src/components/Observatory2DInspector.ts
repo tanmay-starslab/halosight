@@ -495,6 +495,7 @@ export class Observatory2DInspector {
   // Drawer stays hidden until it has data (a region or a frozen cut); null = no explicit user choice.
   private drawerCollapsed = true;
   private drawerUserOpen: boolean | null = null;
+  private drawerDefaultOpen = false;
   private moreMenuEl!: HTMLElement;
   private moreTriggerEl!: HTMLButtonElement;
   private moreOutsideHandler: ((e: PointerEvent) => void) | null = null;
@@ -2697,8 +2698,15 @@ export class Observatory2DInspector {
 
   /** Show the drawer once it has data (a drawn region or a frozen cut), unless the user chose. */
   private syncDrawerAuto(): void {
-    const hasData = this.regions.length > 0 || this.frozen;
+    const hasData = this.regions.length > 0 || this.frozen || this.drawerDefaultOpen;
     this.setDrawerCollapsed(this.drawerUserOpen === null ? !hasData : !this.drawerUserOpen);
+  }
+
+  /** Wide windows open the drawer from the start; an explicit Profiler choice still wins. */
+  setDrawerDefaultOpen(open: boolean): void {
+    if (this.drawerDefaultOpen === open) return;
+    this.drawerDefaultOpen = open;
+    this.syncDrawerAuto();
   }
 
   private syncToolbarButtons(): void {
