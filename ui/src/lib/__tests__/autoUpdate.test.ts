@@ -65,19 +65,19 @@ describe('update scheduler', () => {
 
   it('waits the first delay, then repeats on the interval, and stops', async () => {
     let runs = 0;
-    const s = createUpdateScheduler({ run: async () => void runs++, firstDelayMs: 40, intervalMs: 40 });
+    const s = createUpdateScheduler({ run: async () => void runs++, firstDelayMs: 100, intervalMs: 100 });
     s.start();
     try {
-      await tick(15);
+      await tick(30);
       assert.equal(runs, 0, 'nothing before the first delay');
-      await tick(50);
+      await tick(100);
       assert.equal(runs, 1);
-      await tick(40);
+      await tick(100);
       assert.equal(runs, 2);
     } finally {
       s.stop();
     }
-    await tick(90);
+    await tick(250);
     assert.equal(runs, 2, 'no runs after stop');
   });
 
@@ -214,6 +214,20 @@ describe('update card, mounted', () => {
       btns[0].click();
       assert.equal(skipped, '9.9.9');
       assert.equal(document.querySelector('.cgs-update-card'), null);
+      close();
+    });
+  });
+
+  it('Escape consumed by the app handler (menu, modal, hands-free) does not also dismiss the card', async () => {
+    await withDom(({ document }) => {
+      let later = 0;
+      const app = (e: Event) => e.stopImmediatePropagation();
+      window.addEventListener('keydown', app); // registered first, like main.ts
+      const close = mountUpdateCard(document.body, OFFER, { onLater: () => later++, onSkip() {} });
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.equal(later, 0);
+      assert.ok(document.querySelector('.cgs-update-card'));
+      window.removeEventListener('keydown', app);
       close();
     });
   });

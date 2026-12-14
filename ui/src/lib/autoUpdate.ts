@@ -219,7 +219,7 @@ export function mountUpdateCard(host: HTMLElement, offer: UpdateOffer, h: CardHa
 
   let installing = false;
   const close = () => {
-    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('keydown', onKey);
     card.remove();
   };
   const onKey = (e: KeyboardEvent) => {
@@ -230,7 +230,8 @@ export function mountUpdateCard(host: HTMLElement, offer: UpdateOffer, h: CardHa
       close();
     }
   };
-  document.addEventListener('keydown', onKey);
+  // window, registered after the app's own Escape handler: whatever it consumes (menu, modal, hands-free) never reaches the card.
+  window.addEventListener('keydown', onKey);
   skip.addEventListener('click', () => {
     if (installing) return;
     h.onSkip(offer.version);

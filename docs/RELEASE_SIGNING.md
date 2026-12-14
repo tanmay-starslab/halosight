@@ -25,4 +25,6 @@ These steps are one time and need the repository owner. Nothing here has been ru
 
 5. Install that first signed release by hand. Builds without the key (0.9.x) cannot update themselves into it. From then on the app offers Install and restart for every later signed release.
 
-To check: on a signed build, Help, Check for Updates should no longer say that automatic install is off.
+To check: on a signed build, Help, Check for Updates offers Install and restart instead of a download link.
+
+The public key is never typed into `src-tauri/tauri.conf.json` (its `plugins.updater.pubkey` stays empty in the repository); the release workflow passes it through a generated `updater.conf.json` using the `TAURI_UPDATER_PUBKEY` variable.
