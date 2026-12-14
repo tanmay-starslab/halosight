@@ -285,7 +285,8 @@ def _display_path(path: Path) -> str:
 
 
 MAX_UNREACHABLE_FRACTION = 0.25
-_TRANSIENT_HTTP = (429, 500, 502, 503, 504)
+# 405 is how the ADS web application firewall answers automated clients; it is not a registry verdict on the entry.
+_TRANSIENT_HTTP = (405, 429, 500, 502, 503, 504)
 
 
 def _is_unreachable(exc: Exception) -> bool:
