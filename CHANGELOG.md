@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 2D Maps settings column now has every field maps option the server lists: rectangular pixels, projection (orthographic and the three sky projections), method including nearest bin and Voronoi slice, weight field, depth, kernel, smoothing length factor, Gaussian smoothing, field of view units, centre shift, tilt and turn, and export (PNG at a chosen size, FITS, NPY). Controls a method cannot use say why in their tooltip.
 - 2D Maps inspector opens by itself from 1280 px wide with a draggable colour range histogram, min and max boxes, cursor readout and a radial profile.
 - Hosted catalog objects can switch to the server demo halo to use every option, labelled as a demo.
+- Desktop: the app checks for a new version 25 seconds after launch and every 6 hours, and shows a corner card with Install and restart (signed builds), or a Download button when automatic install is off for the build, with Later and Skip this version. Failures stay silent. Setup steps for signed updates are in docs/RELEASE_SIGNING.md.
+- CI: a browser check opens a hosted CGM, ICM, ISM and IGM object from local fixtures and fails on console errors, a busy main thread at idle, a LOD HUD that does not settle, unknown gas fields, a wrong default field or a lossy star decode.
 
 ### Changed
 

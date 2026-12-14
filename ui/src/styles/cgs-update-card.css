@@ -1,0 +1,35 @@
+.cgs-update-card {
+  position: fixed;
+  right: 16px;
+  bottom: 40px;
+  z-index: var(--z-toast);
+  width: min(340px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+.cgs-update-title { font-weight: 600; }
+.cgs-update-notes {
+  max-height: 140px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.cgs-update-notes-head { color: var(--text-primary); font-weight: 600; margin-top: 4px; }
+.cgs-update-notes-item { padding-left: 10px; }
+.cgs-update-line { color: var(--text-secondary); font-size: 11.5px; }
+.cgs-update-line:empty { display: none; }
+.cgs-update-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.cgs-update-actions .mini-pill-btn,
+.cgs-update-actions .primary-btn { height: 28px; padding: 0 12px; display: inline-flex; align-items: center; text-decoration: none; }

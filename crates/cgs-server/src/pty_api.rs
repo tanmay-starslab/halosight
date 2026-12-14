@@ -649,9 +649,14 @@ mod tests {
 
         // Send > PTY_INPUT_QUEUE_CAP (64) distinct frames in a burst; none may be silently dropped.
         let frame_count = PTY_INPUT_QUEUE_CAP + 24;
-        ws.send(WsMsg::Text(r#"{"t":"i","d":"cat\n"}"#.into()))
-            .await
-            .unwrap();
+        // The tty echoes typed bytes only while the shell is not in raw line-edit mode, so the
+        // echo of the burst can arrive before (or without) the reader consuming it. Count a frame
+        // as delivered only when the reader prints it back with a prefix the echo cannot contain.
+        ws.send(WsMsg::Text(
+            r#"{"t":"i","d":"awk '{ print \"GOT_\" $0; fflush() }'\n"}"#.into(),
+        ))
+        .await
+        .unwrap();
         for idx in 0..frame_count {
             let payload = json!({ "t": "i", "d": format!("F_{idx:03}\n") }).to_string();
             ws.send(WsMsg::Text(payload.into())).await.unwrap();
@@ -662,7 +667,7 @@ mod tests {
 
         let mut seen = String::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-        while !seen.contains("BURST_DONE") {
+        while !seen.contains("GOT_BURST_DONE") {
             match tokio::time::timeout_at(deadline, ws.next()).await {
                 Ok(Some(Ok(WsMsg::Binary(b)))) => seen.push_str(&String::from_utf8_lossy(&b)),
                 Ok(Some(Ok(_))) => {}
@@ -670,14 +675,14 @@ mod tests {
             }
         }
         for idx in 0..frame_count {
-            let marker = format!("F_{idx:03}");
+            let marker = format!("GOT_F_{idx:03}");
             assert!(
                 seen.contains(&marker),
                 "frame {marker} was dropped under burst load above PTY_INPUT_QUEUE_CAP"
             );
         }
 
-        // Ctrl+D exits cat, then exit closes shell cleanly.
+        // Ctrl+D exits awk, then exit closes shell cleanly.
         ws.send(WsMsg::Text(r#"{"t":"i","d":"\u0004exit\n"}"#.into()))
             .await
             .unwrap();

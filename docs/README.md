@@ -28,6 +28,7 @@ Find the right guide by what you want to do.
 | Fix macOS Gatekeeper, HDF5 bridge, WebGL2, cache, or port issues | **[docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md)** |
 | Review release history (`v0.8.0` narrative notes, `v0.8.1`/`v0.8.2` changelog, licenses) | **[docs/V0_8_0_RELEASE_NOTES.md](V0_8_0_RELEASE_NOTES.md)**, **[CHANGELOG.md](../CHANGELOG.md)**, and **[THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)** |
 | Browse the flat documentation index | **[docs/DOCUMENTATION.md](DOCUMENTATION.md)** |
+| Turn on signed in-app updates for the desktop app (one-time key setup) | **[docs/RELEASE_SIGNING.md](RELEASE_SIGNING.md)** |
 | Contribute code, build desktop installers, or check PR invariants | **[CONTRIBUTING.md](../CONTRIBUTING.md)** and **[Makefile](../Makefile)** |
 | Inspect offline SVG brand tokens, icons, and paired architecture diagrams | **[assets/brand/README.md](../assets/brand/README.md)** |
 
