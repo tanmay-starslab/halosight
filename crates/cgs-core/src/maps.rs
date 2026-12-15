@@ -3471,17 +3471,18 @@ mod tests {
         let ok = render_field_map(&snap, &r).unwrap();
         assert_eq!(ok.width, 512);
         r.n_pix = 1024;
-        let big = render_field_map(&snap, &r).expect("old fixed cap refused this; the time budget must not");
+        let wide = MapOpts { max_pix: 4096, ..Default::default() };
+        let big = render_field_map_opts(&snap, &r, &wide).expect("old fixed cap refused this; the time budget must not");
         assert_eq!(big.width, 1024);
         let evals = 3200u64 * 154 * 154;
         assert!(evals > DEFAULT_EXACT_2D_EVAL_BUDGET, "test must exceed the legacy cap");
         // a tiny budget refuses with the documented message, nothing is rendered
-        let err = with_exact_budget_s(1e-6, || render_field_map(&snap, &r)).unwrap_err();
+        let err = with_exact_budget_s(1e-6, || render_field_map_opts(&snap, &r, &wide)).unwrap_err();
         assert!(err.starts_with("Exact 2D deposition work budget exceeded: "), "{err}");
         assert!(err.contains("CGS_MAP_EXACT_BUDGET"), "{err}");
         // fast deposition is never budgeted
         r.deposition = Deposition::Fast;
-        assert!(with_exact_budget_s(1e-6, || render_field_map(&snap, &r)).is_ok());
+        assert!(with_exact_budget_s(1e-6, || render_field_map_opts(&snap, &r, &wide)).is_ok());
     }
 
     #[test]
