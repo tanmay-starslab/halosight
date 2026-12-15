@@ -160,3 +160,50 @@ async fn star_maps_export_and_run_as_jobs() {
     }
     panic!("job did not finish");
 }
+
+/// Stars all on one side of an off-origin gas centre: the map is framed on the gas centre, so the
+/// stars land where they are, not at the middle of the star cloud.
+#[tokio::test]
+async fn star_map_is_framed_on_the_gas_centre() {
+    let tmp = std::env::temp_dir().join(format!("cgs-maps-part-frame-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let state = AppState::new(tmp.join("no-ui"), tmp.clone());
+    let mut snap = GasSnapshot::generate_synthetic_cgm(3000, 5);
+    for v in snap.x_kpc.iter_mut() {
+        *v += 100.0;
+    }
+    snap.meta.center_kpc = [100.0, 0.0, 0.0];
+    let c = snap.effective_center_kpc();
+    assert_eq!(c, [100.0, 0.0, 0.0]);
+    // three stars 10 to 20 kpc to the +x side of the gas centre; the star cloud's own middle is at +15
+    let mut st = lattice(1e6, true);
+    st.x_kpc = vec![110.0, 115.0, 120.0];
+    st.y_kpc = vec![0.0; 3];
+    st.z_kpc = vec![0.0; 3];
+    st.hsml_kpc = vec![2.0; 3];
+    st.lum_g.truncate(3);
+    st.lum_r.truncate(3);
+    st.lum_i.truncate(3);
+    st.mass_msun.truncate(3);
+    st.age_gyr.truncate(3);
+    snap.stars = Some(st);
+    let index = SpatialIndex::build(&snap);
+    *state.loaded.write().unwrap() =
+        Some(Arc::new(LoadedSnapshot { snapshot: snap, index, source: "test".into(), version: 1 }));
+    let app = build_router(state);
+    let n = 100usize;
+    let (s, m) = call(&app, "POST", "/api/maps/render", json!({ "particle": "star", "field": "mass", "method": "column",
+        "n_pix": n, "fov_width": 50.0, "fov_unit": "kpc", "view": "xy" })).await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    let pix = 50.0 / n as f64;
+    let (mut tot, mut cx) = (0.0, 0.0);
+    for (p, v) in m["values"].as_array().unwrap().iter().enumerate() {
+        if let Some(v) = v.as_f64().filter(|v| v.is_finite()) {
+            let q = 10f64.powf(v) * pix * pix;
+            tot += q;
+            cx += q * (((p % n) as f64 + 0.5) * pix - 25.0);
+        }
+    }
+    assert!((tot / 3.0e6 - 1.0).abs() < 5e-3, "mass {tot}");
+    assert!((cx / tot - 15.0).abs() < 0.1, "centroid x {} should be 15 kpc from the gas centre", cx / tot);
+}
