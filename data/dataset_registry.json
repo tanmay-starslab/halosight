@@ -1,0 +1,831 @@
+{
+ "schema": "halosight-dataset-registry/1",
+ "note": "One record per catalog (scale, suite). Every capability is \"yes\", \"no: reason\" or \"n/a: reason\". Checked by scripts/dataset_conformance.py; add a dataset by following docs/ADDING_A_DATASET.md.",
+ "capabilities": [
+  "viz_cubes_gas",
+  "viz_cubes_stars",
+  "star_gzip_fallback",
+  "dust_alpha",
+  "cell_bundles",
+  "bricked",
+  "native_pack",
+  "maps_hosted_cells",
+  "sightlines_hosted_raycast",
+  "star_dm_particles"
+ ],
+ "fixtures": [
+  {
+   "id": "tiny-full",
+   "dir": "tiny",
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "yes",
+    "native_pack": "no: not part of the tiny fixture",
+    "maps_hosted_cells": "no: needs a server",
+    "sightlines_hosted_raycast": "no: needs a server",
+    "star_dm_particles": "no: not hosted"
+   }
+  }
+ ],
+ "datasets": [
+  {
+   "id": "ism-rtml-athena",
+   "scale": "ISM",
+   "suite": "RTML-Athena++",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "ism-gronke-oh-cholla-cloud-crushing",
+   "scale": "ISM",
+   "suite": "Gronke-Oh / Cholla Cloud Crushing",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "ism-starforge-silcc-gmc-h-ii-bubble",
+   "scale": "ISM",
+   "suite": "STARFORGE / SILCC GMC & H II Bubble",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "STARFORGE",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "ism-tigress-prfm-clustered-sn-superbubble",
+   "scale": "ISM",
+   "suite": "TIGRESS / PRFM Clustered-SN Superbubble",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "TIGRESS-ISM",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "ism-mccourt-gronke-thermal-instability-mist",
+   "scale": "ISM",
+   "suite": "McCourt-Gronke Thermal Instability Mist",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "ism-tigress-ism",
+   "scale": "ISM",
+   "suite": "TIGRESS-ISM",
+   "hf_repos": [
+    "tanmay-starslab/ism-atlas-3d"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "TIGRESS-ISM",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-tng50-1",
+   "scale": "CGM",
+   "suite": "TNG50-1",
+   "hf_repos": [
+    "tanmay-starslab/tng50-mwm31-web-0",
+    "tanmay-starslab/tng50-mwm31-web-1",
+    "tanmay-starslab/tng50-mwm31-web-2",
+    "tanmay-starslab/tng50-mwm31-web-3"
+   ],
+   "object_count": 198,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded for 194 of 197 mwm31 galaxies in the sample check; scripts/make_star_gz.py writes them, upload in flight",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: only the TNG50 subhalo 488530 pilot exists and it is not uploaded (USEOFDATA.md)",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
+    "star gzip upload: workflow wf_e7948785-d12 (scripts/make_star_gz.py)"
+   ],
+   "exclude_objects": {
+    "cgm-488530": "bundled with the app (data/gal/), no hosted viz or cells URL in the catalog; its hosted viz pack is checked by hand"
+   }
+  },
+  {
+   "id": "cgm-fire-2",
+   "scale": "CGM",
+   "suite": "FIRE-2",
+   "hf_repos": [
+    "tanmay-starslab/fire2-core-web-0",
+    "tanmay-starslab/fire2-core-web-1",
+    "tanmay-starslab/fire2-core-web-2",
+    "tanmay-starslab/fire2-core-web-3"
+   ],
+   "object_count": 23,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "no: only the oversize objects need bricks; none of the sampled objects has one",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "FIRE-2",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-simba-25",
+   "scale": "CGM",
+   "suite": "SIMBA-25",
+   "hf_repos": [
+    "tanmay-starslab/simba-z0-web-0"
+   ],
+   "object_count": 85,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "SIMBA",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-simba-100",
+   "scale": "CGM",
+   "suite": "SIMBA-100",
+   "hf_repos": [
+    "tanmay-starslab/simba-z0-web-0"
+   ],
+   "object_count": 15,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "SIMBA",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-agora-arepo",
+   "scale": "CGM",
+   "suite": "AGORA-AREPO",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "AGORA",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-illustristng",
+   "scale": "CGM",
+   "suite": "CAMELS-IllustrisTNG",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 4,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-simba",
+   "scale": "CGM",
+   "suite": "CAMELS-SIMBA",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 4,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-astrid",
+   "scale": "CGM",
+   "suite": "CAMELS-Astrid",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 4,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-swift-eagle",
+   "scale": "CGM",
+   "suite": "CAMELS-Swift-EAGLE",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 4,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-crocodile",
+   "scale": "CGM",
+   "suite": "CAMELS-CROCODILE",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 4,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-camels-gz28",
+   "scale": "CGM",
+   "suite": "CAMELS-GZ28",
+   "hf_repos": [
+    "tanmay-starslab/public-sims-web-0"
+   ],
+   "object_count": 28,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-auriga",
+   "scale": "CGM",
+   "suite": "Auriga",
+   "hf_repos": [
+    "tanmay-starslab/auriga-z0-web-0"
+   ],
+   "object_count": 67,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "no: only the oversize objects need bricks; none of the sampled objects has one",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Auriga",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-tng100-1",
+   "scale": "CGM",
+   "suite": "TNG100-1",
+   "hf_repos": [
+    "tanmay-starslab/tng-illustris-z0-web-0"
+   ],
+   "object_count": 30,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-tng300-1",
+   "scale": "CGM",
+   "suite": "TNG300-1",
+   "hf_repos": [
+    "tanmay-starslab/tng-illustris-z0-web-0"
+   ],
+   "object_count": 20,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-illustris-1",
+   "scale": "CGM",
+   "suite": "Illustris-1",
+   "hf_repos": [
+    "tanmay-starslab/tng-illustris-z0-web-0"
+   ],
+   "object_count": 20,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "yes",
+    "dust_alpha": "yes",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Illustris-1",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "icm-tng-cluster",
+   "scale": "ICM",
+   "suite": "TNG-Cluster",
+   "hf_repos": [
+    "tanmay-starslab/icm-atlas-3d-0",
+    "tanmay-starslab/icm-atlas-3d-1",
+    "tanmay-starslab/icm-atlas-web-0",
+    "tanmay-starslab/icm-atlas-web-1"
+   ],
+   "object_count": 352,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
+    "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
+    "bricked": "no: no hosted gas.cgsb pack found for any sampled object; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "TNG-Cluster",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "icm-simba-100",
+   "scale": "ICM",
+   "suite": "SIMBA-100",
+   "hf_repos": [
+    "tanmay-starslab/icm-atlas-3d-0",
+    "tanmay-starslab/icm-atlas-web-0"
+   ],
+   "object_count": 10,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
+    "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
+    "bricked": "no: partial, 1 of 5 sampled objects has a pack; build the rest with cgs-core brick_pack, see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "SIMBA",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "icm-tng300-1",
+   "scale": "ICM",
+   "suite": "TNG300-1",
+   "hf_repos": [
+    "tanmay-starslab/icm-atlas-3d-0",
+    "tanmay-starslab/icm-atlas-web-0"
+   ],
+   "object_count": 20,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
+    "bricked": "no: no hosted gas.cgsb pack found for any sampled object; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-simba-100",
+   "scale": "IGM",
+   "suite": "SIMBA-100",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "SIMBA",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-camels-illustristng-l50n512",
+   "scale": "IGM",
+   "suite": "CAMELS-IllustrisTNG-L50n512",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "CAMELS",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-tng50-1",
+   "scale": "IGM",
+   "suite": "TNG50-1",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-tng100-1",
+   "scale": "IGM",
+   "suite": "TNG100-1",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-tng300-1",
+   "scale": "IGM",
+   "suite": "TNG300-1",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "IllustrisTNG",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "igm-illustris-1",
+   "scale": "IGM",
+   "suite": "Illustris-1",
+   "hf_repos": [
+    "tanmay-starslab/igm-atlas-data"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "yes",
+    "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
+    "dust_alpha": "yes",
+    "cell_bundles": "no: no per-cell cutout is hosted for this dataset, only the deposited cubes",
+    "bricked": "no: no hosted gas.cgsb pack found; see docs/bricked-cells.md",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
+   },
+   "licence_key": "Illustris-1",
+   "atlas_parity": "fixture:atlas_parity",
+   "decisions": [
+    "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  }
+ ]
+}

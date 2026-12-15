@@ -15,6 +15,7 @@ Find the right guide by what you want to do.
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
 | Set 2D map pixel limits, nearest-bin method, kernel scale, and smoothing | **[docs/MAPS_API.md](MAPS_API.md)** |
 | Try native-resolution detail on zoom (pilot, one TNG50 subhalo) | **[docs/hybrid-zoom.md](hybrid-zoom.md)** |
+| Add a simulation or data set, or change one, without losing anything (registry, conformance check, upload order, rollback) | **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** |
 | Real cells for objects too big for one bundle (bricked packs) | **[docs/bricked-cells.md](bricked-cells.md)** |
 | Review SALSA almanac catalog parity and TNG Web API subhalo search fields | **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |

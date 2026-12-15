@@ -33,6 +33,7 @@ jobs:
       tauri: ${{ steps.filter.outputs.tauri }}
       grizli: ${{ steps.filter.outputs.grizli }}
       security: ${{ steps.filter.outputs.security }}
+      datasets: ${{ steps.filter.outputs.datasets }}
     steps:
       - name: Checkout repository
         if: github.event_name == 'pull_request'
@@ -69,6 +70,7 @@ jobs:
               "tauri": True,
               "grizli": True,
               "security": True,
+              "datasets": True,
           }
 
           if event != "pull_request":
@@ -107,6 +109,7 @@ jobs:
               "tauri": False,
               "grizli": False,
               "security": False,
+              "datasets": False,
           }
 
           full_re = re.compile(
@@ -129,7 +132,13 @@ jobs:
               r"^(ui/package-lock\.json$|ui/package\.json$|python/cgs_client/pyproject\.toml$|Cargo\.lock$|src-tauri/Cargo\.lock$|deny\.toml$|\.github/requirements/)"
           )
 
+          datasets_re = re.compile(
+              r"^(data/dataset_registry\.json$|ui/src/data/catalog[^/]*\.(ts|json)$|portals/[^/]+/data/(catalog\.json|viz/manifest_v2\.json)$|scripts/(dataset_conformance|_validate_manifest|make_star_gz|upload_[^/]+)\.(py|mjs)$|scripts/tests/(test_dataset_conformance\.py|fixtures/conformance/)|portals/[^/]+/js/vizdata\.js$|USEOFDATA\.md$|docs/ADDING_A_DATASET\.md$)"
+          )
+
           for f in files:
+              if datasets_re.search(f):
+                  flags["datasets"] = True
               if full_re.search(f):
                   flags["full"] = True
               if rust_re.search(f):
@@ -702,6 +711,38 @@ jobs:
           done
           python -m pip_audit ./python/cgs_client --progress-spinner off
 
+  dataset-conformance:
+    name: Dataset Registry & Conformance (offline)
+    needs: [changes]
+    # Fast, no network: registry vs catalog, then the committed tiny fixtures through the real viewer validator. The live check is
+    # .github/workflows/dataset-conformance-live.yml (nightly, not required).
+    if: needs.changes.outputs.full == 'true' || needs.changes.outputs.datasets == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements/python.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r .github/requirements/python.txt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Conformance, offline
+        run: python3 scripts/dataset_conformance.py --all
+
+      - name: Mutation tests for the conformance tool
+        run: python -m pytest -q scripts/tests/test_dataset_conformance.py
+
   ci-gate:
     name: CI Required Gate
     if: always()
@@ -717,6 +758,7 @@ jobs:
       - tauri
       - cross-platform
       - security-audit
+      - dataset-conformance
     runs-on: ubuntu-latest
     steps:
       - name: Checkout gate script

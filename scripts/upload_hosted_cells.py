@@ -63,6 +63,7 @@ def main() -> int:
     ap.add_argument("--repo")
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--skip-conformance", action="store_true", help="upload to a repo that has no registry record (loud warning; do not use for a real release)")
     a = ap.parse_args()
     root = Path(a.root)
     mpath = root / "upload_manifest.json"
@@ -70,6 +71,11 @@ def main() -> int:
     todo = pending(root, manifest, a.repo)
     n = sum(len(v) for v in todo.values())
     print(f"{n} files pending in {len(todo)} datasets")
+    if not a.dry_run:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from dataset_conformance import require_registered_repo
+        for repo in todo:
+            require_registered_repo(repo, a.skip_conformance)
     if a.dry_run or not n:
         for repo, fs in todo.items():
             print(f"  {ORG}/{repo}: {len(fs)} files, {sum(r['bytes'] for _, r in fs) / 1e6:.1f} MB")
