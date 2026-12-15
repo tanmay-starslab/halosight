@@ -22,6 +22,7 @@ Find the right guide by what you want to do.
 | Run the `#[ignore]`d real-data validation suite on ASU Sol | **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** |
 | Call REST endpoints, script `/ws/live` from Python/Jupyter, or run `cgs-cli` | **[docs/API.md](API.md)** |
 | Follow copy-pasteable, binary-verified `cgs` CLI recipes (`health`, `raycast`, `survey`, `map`, `volume`, `toolkit`) | **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** |
+| Run a batch survey from a spec file: sightlines, spectra, Voigt fits, covering fractions, provenance (`cgs survey run`) | **[docs/BATCH_SURVEY.md](BATCH_SURVEY.md)** |
 | Understand crate layout, invariants (C1–C6), binary wire formats, and ADRs | **[ARCHITECTURE.md](../ARCHITECTURE.md)** |
 | Run a 2-minute live conference or referee demonstration | **[DEMO.md](../DEMO.md)** |
 | Run or extend the 69-step Playwright visual regression &amp; a11y suite | **[docs/QA.md](QA.md)** |
