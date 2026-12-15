@@ -15,8 +15,26 @@
 | `projection` | `ortho`, `equirectangular`, `mollweide`, `azimuthal` | `ortho` |
 | `hsml_fac` | multiplier on every cell's smoothing support (temet `hsmlFac`), must be above 0 | 1 |
 | `smooth_fwhm_kpc` | Gaussian post-smoothing FWHM in kpc (temet `smoothFWHM`), 0 is off | 0 |
+| `particle` | `gas`, `star` or `dm`; see Particle types below | `gas` |
 
 `histo` treats extensive fields (column density, SFR, X-ray) as a column and everything else as a weighted mean. `smooth_fwhm_kpc` works on column, weighted, slice and histo maps; it is refused (400) when sigma exceeds 256 pixels at the chosen resolution, and for maxip, minip and velocity dispersion.
+
+## Particle types
+
+`particle: "star"` maps the star particles (PartType4) of the snapshot with the same kernels, projections, weights, depth, smoothing, export and jobs as gas. `field` then names a star quantity and defaults to `mass`:
+
+| `field` | Quantity | Unit | `column` |
+|---|---|---|---|
+| `mass` | stellar mass | `log10(Msun kpc^-2)` as a column, `Msun kpc^-3` otherwise | yes |
+| `age` | age (mass-weighted mean) | Gyr | no |
+| `metallicity` | metallicity (mass-weighted mean) | `log10(Zsun)` | no |
+| `luminosity` | i-band luminosity, snapshot units | `log10(i-band luminosity kpc^-2, snapshot units)` | yes |
+
+A field is offered only when the star block carries it. Each star's smoothing support is its `hsml_kpc`; when that is missing or at the loader floor (1e-3 kpc) it is the distance to the 32nd nearest star (k-d tree), and `hsml_fac` scales it. The view centre and camera are those of the gas snapshot, so gas and star maps line up. A weighted star map with `weight: "mass"` needs stellar masses.
+
+`dm` is refused with 422 (`this snapshot has no dark matter particles`): no loader keeps PartType1, so there is nothing to map. An unknown `particle`, or a gas field name with `particle: "star"`, is 400. A snapshot without stars answers 422 `this snapshot has no star particles (PartType4)`.
+
+`GET /api/maps/limits` adds `particle_types`, a list of `{id, label, available, count, reason}` for `gas`, `star` (plus `fields`) and `dm`, computed for the snapshot a render would use now. `reason` is null when available. Without the key (older server) a client offers gas only. The `settings` echoed with exports and jobs carry `particle`.
 
 ## Voronoi slice
 

@@ -399,12 +399,12 @@ describe('2D maps presets and jobs: mounted workspace', () => {
     });
   });
 
-  it('stars and dark matter are listed but off, with the reason', async () => {
+  it('stars and dark matter are listed but off on a server that does not advertise them, with the reason', async () => {
     await mount(async (fw) => {
       const sel = q<HTMLSelectElement>(fw, 'particle-select');
       const off = Array.from(sel.options).filter((o) => o.disabled).map((o) => o.value);
-      assert.deepEqual(off, ['stars', 'dm']);
-      assert.match(sel.getAttribute('data-tooltip') ?? '', /Stars and dark matter/);
+      assert.deepEqual(off, ['star', 'dm']);
+      assert.match(sel.getAttribute('data-tooltip') ?? '', /Stars: This server maps gas only/);
       assert.equal(sel.value, 'gas');
     });
   });

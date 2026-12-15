@@ -54,6 +54,8 @@ export interface MapRenderBody {
   demo_scale?: string;
   /** CLOUDY grid for ion fields (`c17-fg11` default or `c23-fg20`). */
   model?: string;
+  /** `gas` (default) or `star`; star fields are `mass`, `age`, `metallicity`, `luminosity`. */
+  particle?: 'gas' | 'star' | 'dm';
 }
 
 /** Server-side map cap, as for projections. */
