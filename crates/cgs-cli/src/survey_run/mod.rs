@@ -781,6 +781,8 @@ mod tests {
         assert!(s.contains("#SBATCH --array=0-5") && s.contains("#SBATCH --partition=public"));
         assert!(s.contains("--shard \"${SLURM_ARRAY_TASK_ID}/6\"") && s.contains("--no-collect"));
         assert!(s.contains("--collect-only") && !s.contains("nodelist") && !s.contains("--nodes"));
-        assert!(s.contains("#SBATCH --output=/a/out/slurm/%A_%a.log"));
+        // Path separators differ by platform; compare against the same join the script uses.
+        let logs = Path::new("/a/out").join("slurm");
+        assert!(s.contains(&format!("#SBATCH --output={}/%A_%a.log", logs.display())));
     }
 }
