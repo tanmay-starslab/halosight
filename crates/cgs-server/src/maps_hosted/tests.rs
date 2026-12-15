@@ -433,6 +433,15 @@ async fn provenance_counts_and_support_match_brute_force() {
     assert_eq!(p["bundle_bytes"].as_u64().unwrap(), bytes.len() as u64);
     assert_eq!(p["region"], json!({ "kind": "cutout_400kpc", "outside_bundle": false }));
     assert_eq!((p["particle_types"].clone(), p["requested_source"].clone(), p["deposition"].clone()), (json!(["gas"]), json!("hosted_cells"), json!("fast")));
+    // a pixel between the p10 and p50 support is still "finer than the cells": it separates p50 from p10
+    let wide_view = |n: usize| json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 300.0, "depth_kpc": depth, "n_pix": n });
+    let probe = run(&state, wide_view(64)).await.unwrap().provenance.unwrap();
+    let (p10, p50) = (probe["cell_support_kpc"]["p10"].as_f64().unwrap(), probe["cell_support_kpc"]["p50"].as_f64().unwrap());
+    let n_mid = (600.0 / (0.5 * (p10 + p50))).round().max(16.0) as usize; // the support does not depend on the pixel count
+    let mid = run(&state, wide_view(n_mid)).await.unwrap().provenance.unwrap();
+    let (m10, m50, mp) = (mid["cell_support_kpc"]["p10"].as_f64().unwrap(), mid["cell_support_kpc"]["p50"].as_f64().unwrap(), mid["pixel_kpc"].as_f64().unwrap());
+    assert!(m10 < mp && mp < m50, "setup: pixel {mp} should lie between p10 {m10} and p50 {m50}");
+    assert_eq!(mid["finer_than_cells"], true);
     // pixels smaller than the median cell are flagged; a field wider than the cutout is partly outside
     // (small maps only: the memory reservation of big ones is shared by every test in the process)
     let fine = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 20.0, "n_pix": 64, "hsml_fac": 100.0 })).await.unwrap();
@@ -666,6 +675,13 @@ fn stages_progress_is_monotone_and_rescales_over_skipped_stages() {
     assert_eq!(stage, Some("download"));
     assert!((p1 - 0.25).abs() < 1e-9, "half of a 0.5 band: {p1}");
     assert_eq!(list[0]["bytes_done"], 50);
+    // skipping a stage shrinks the denominator: the raw value would drop, the reported one must not
+    let st2 = Stages::new(1.0, 1.0);
+    st2.begin(0);
+    st2.set_bytes(100, 100);
+    let before = st2.view().2;
+    st2.skip(0);
+    assert!(st2.view().2 >= before, "progress went back after a skip");
     st.finish(0);
     st.finish(1);
     st.begin(2);
