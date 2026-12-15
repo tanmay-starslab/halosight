@@ -184,6 +184,9 @@ fn check_particles(
                     return Err(format!("the stars in this snapshot carry no {}", q.name()));
                 }
             }
+            if matches!(weight, MapWeight::Field(_)) {
+                return Err("a gas field cannot weight a star map; use weight mass, volume or none".to_string());
+            }
             if weight == MapWeight::Mass && matches!(method, "weighted" | "slice") && !have.contains(&PartQty::Mass) {
                 return Err("the stars in this snapshot carry no mass; use weight none or volume".to_string());
             }

@@ -68,6 +68,15 @@ describe('2D maps particle types: pure helpers', () => {
     assert.match(particleDisabledReason(none, 'star') ?? '', /no star particles/);
   });
 
+  it('weight: the chosen one follows a method switched by the field, a gas field falls back to mass', () => {
+    const lim = parseMapsLimits(limitsJson({ available: true, fields: ALL }));
+    const make = (weight: string) =>
+      applyMapOptions(buildLive2DMapRequest('nH', 'xy', undefined, 256, 2, true, 'column'), { ...DEFAULT_MAPS2D_PREFS, particle: 'star', particleField: 'age', weight }, lim, 'column');
+    assert.deepEqual([make('volume').method, make('volume').weight], ['weighted', 'volume']);
+    assert.equal(make('none').weight, 'none');
+    assert.equal(make('T').weight, 'mass');
+  });
+
   it('a star request carries particle and field, and the method follows the field', () => {
     const lim = parseMapsLimits(limitsJson({ available: true, fields: ALL }));
     const body = (field: string, mode?: 'column' | 'density_weighted' | 'slice' | 'max') =>
@@ -148,6 +157,35 @@ describe('2D maps particle types: mounted workspace', () => {
       assert.equal(q<HTMLSelectElement>(fw, 'field-select').disabled, false);
       assert.equal(q<HTMLSelectElement>(fw, 'field-select').value, 'nH');
       assert.equal(fw.el.querySelector('[data-star]'), null);
+    });
+  });
+
+  it('a star map keeps the weight the user chose, and never takes a gas field as weight', async () => {
+    await mount(limitsJson({ available: true, fields: ALL }), async (fw, calls) => {
+      await pick(q<HTMLSelectElement>(fw, 'weight-select'), 'volume');
+      await pick(q<HTMLSelectElement>(fw, 'particle-select'), 'star');
+      await pick(q<HTMLSelectElement>(fw, 'particle-field-select'), 'age');
+      let last = renders(calls).pop()?.body;
+      assert.deepEqual([last?.method, last?.weight], ['weighted', 'volume']);
+      const off = Array.from(q<HTMLSelectElement>(fw, 'weight-select').options).filter((o) => o.disabled).map((o) => o.value);
+      assert.ok(off.includes('T') && !off.includes('mass') && !off.includes('volume') && !off.includes('none'), off.join());
+      await pick(q<HTMLSelectElement>(fw, 'particle-select'), 'gas');
+      assert.equal(Array.from(q<HTMLSelectElement>(fw, 'weight-select').options).some((o) => o.disabled), false);
+      last = renders(calls).pop()?.body;
+      assert.equal(last?.particle, undefined);
+    });
+  });
+
+  it('a star map offers no PV slit and no velocity arrows, because the server cuts the gas', async () => {
+    await mount(limitsJson({ available: true, fields: ALL }), async (fw) => {
+      const map = () => (fw as unknown as { currentMap: { pvSource?: string; pvNoneReason?: string } | null }).currentMap;
+      assert.equal(map()?.pvSource, 'snapshot');
+      await pick(q<HTMLSelectElement>(fw, 'particle-select'), 'star');
+      assert.equal(map()?.pvSource, 'none');
+      assert.match(map()?.pvNoneReason ?? '', /star map/);
+      const arrows = q<HTMLInputElement>(fw, 'vector-toggle');
+      assert.equal(arrows.disabled, true);
+      assert.match(arrows.parentElement?.getAttribute('data-tooltip') ?? '', /gas velocities/);
     });
   });
 
