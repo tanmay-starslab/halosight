@@ -718,10 +718,41 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
+/// SHA-256 of a file, streamed through a 1 MiB buffer (lowercase hex).
+pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde::Deserialize;
+
+    #[test]
+    fn sha256_file_hex_matches_the_in_memory_digest_across_buffer_sizes() {
+        let dir = unique_temp_dir("sha-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        // empty, one byte, and sizes around the 1 MiB read buffer
+        for n in [0usize, 1, 63, 64, 65, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, 3 * (1 << 20) + 17] {
+            let data: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+            let p = dir.join(format!("f{n}"));
+            std::fs::write(&p, &data).unwrap();
+            assert_eq!(sha256_file_hex(&p).unwrap(), sha256_hex(&data), "{n} bytes");
+        }
+        assert!(sha256_file_hex(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::time::{Duration, SystemTime};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {

@@ -21,7 +21,7 @@ use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct MapRenderRequest {
     #[serde(default)]
     pub field: Option<String>,
@@ -102,6 +102,16 @@ pub struct MapRenderRequest {
     /// `metallicity`, `luminosity` (those the snapshot's star block has); see `/api/maps/limits`.
     #[serde(default)]
     pub particle: Option<String>,
+    /// Where the cells come from: `cube` (default: the loaded or demo snapshot), `hosted_cells`
+    /// (the real cells of the hosted object `object_id`) or `auto`; see `docs/MAPS_API.md`.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Hosted object id (as for `/api/hosted/raycast`); needed for `hosted_cells`.
+    #[serde(default)]
+    pub object_id: Option<String>,
+    /// Particle types the client wants; the hosted cells hold gas only.
+    #[serde(default)]
+    pub particle_types: Option<Vec<String>>,
 }
 
 fn err_json(status: StatusCode, body: serde_json::Value) -> Box<Response> {
@@ -238,13 +248,17 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
             "binary_payload": true,
             "async_jobs": true,
             "size_estimate": true,
+            "hosted_cells": true,
+            "hosted_preflight": true,
         },
+        "hosted_cells": crate::maps_hosted::limits_json(&state),
         "async_jobs": {
             "create": "POST /api/maps/jobs",
             "status": "GET /api/maps/jobs/{id}",
             "cancel": "DELETE /api/maps/jobs/{id}",
             "estimate": "GET /api/maps/estimate",
             "threshold_mpix": crate::maps_jobs::async_threshold_mpix(),
+            "hosted_always_async": true,
             "progress": "estimated from elapsed time; no hook in the renderer",
         },
         "notes": {
@@ -317,6 +331,23 @@ pub(crate) fn pick_snapshot(
 pub struct Rendered {
     pub map: FieldMap,
     pub settings: serde_json::Value,
+    /// Where the cells came from; present when the request carried `source`.
+    pub provenance: Option<serde_json::Value>,
+}
+
+/// A map with its `provenance` next to the map keys (one flat JSON object, also in binary form).
+#[derive(serde::Serialize)]
+pub struct MapWithProvenance<'a> {
+    #[serde(flatten)]
+    pub map: &'a FieldMap,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<&'a serde_json::Value>,
+}
+
+impl Rendered {
+    pub fn view(&self) -> MapWithProvenance<'_> {
+        MapWithProvenance { map: &self.map, provenance: self.provenance.as_ref() }
+    }
 }
 
 fn unprocessable(msg: String) -> Box<Response> {
@@ -336,27 +367,73 @@ pub(crate) enum RenderMode {
     Run,
     /// Validate and plan only; nothing is rendered or reserved.
     Plan,
-    /// Render for a job: wait for the budget instead of answering 503, and give up when the flag is set.
-    Job(Arc<std::sync::atomic::AtomicBool>),
+    /// Render for a job: wait for the budget instead of answering 503, and give up when the flag is
+    /// set. The stages follow a hosted-cell job (download, parse, render, encode).
+    Job(Arc<std::sync::atomic::AtomicBool>, Option<Arc<crate::maps_hosted::Stages>>),
+}
+
+/// What a planned hosted-cell job will cost besides the render.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostedPlan {
+    pub download_bytes: u64,
+    pub n_cells: u64,
 }
 
 pub(crate) enum Outcome {
     Done(Box<Rendered>),
-    Planned { est_bytes: u64, mpix: f64 },
+    Planned { est_bytes: u64, mpix: f64, hosted: Option<HostedPlan> },
+}
+
+/// The hosted cells cover a sphere of this radius around the halo centre [kpc].
+pub(crate) const CUTOUT_RADIUS_KPC: f64 = 400.0;
+
+fn hosted_err(e: crate::maps_hosted::HostedErr) -> Box<Response> {
+    e.into_response()
+}
+
+/// A stellar or dark-matter field asked of the gas-only hosted cells.
+fn looks_non_gas(field_name: &str) -> bool {
+    let f = field_name.trim().to_ascii_lowercase();
+    MapField::from_particle_name(&f).is_some() || f.contains("star") || f.contains("stellar") || f == "dm" || f.contains("dark")
+}
+
+/// `exact_budget_exceeded` (413) from the core's budget message, for hosted maps.
+fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Value> {
+    let rest = msg.strip_prefix("Exact 2D deposition work budget exceeded: ")?;
+    let evals: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    let budget = cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET;
+    Some(serde_json::json!({
+        "error": format!("Exact deposition needs {evals} pixel-cell evaluations, over the budget of {budget}; use fast deposition, fewer pixels or a smaller field of view"),
+        "code": "exact_budget_exceeded",
+        "detail": { "pixel_cell_evals": evals, "budget": budget, "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast" },
+    }))
 }
 
 pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
+    let t_req = std::time::Instant::now();
     let particle_name = req.particle.as_deref().unwrap_or("gas");
     let particle = ParticleType::from_name(particle_name).ok_or_else(|| {
         bad_request(format!("Unsupported particle type '{particle_name}' (gas, star, dm)"))
     })?;
+    let sel = crate::maps_hosted::select(&req).map_err(hosted_err)?;
     let field_name = req.field.as_deref().unwrap_or(if particle == ParticleType::Gas { "nH" } else { "mass" });
     let field = if particle == ParticleType::Gas {
         MapField::from_name(field_name)
     } else {
         MapField::from_particle_name(field_name)
     }
-    .ok_or_else(|| bad_request(format!("Unsupported map field '{field_name}' for particle type '{}'", particle.name())))?;
+    .ok_or_else(|| {
+        if sel.is_some() && looks_non_gas(field_name) {
+            return crate::maps_hosted::HostedErr::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "particle_type_unavailable",
+                format!("The hosted cells hold gas only, not '{field_name}'"),
+                serde_json::json!({ "requested": field_name, "available": ["gas"] }),
+            )
+            .into_response();
+        }
+        bad_request(format!("Unsupported map field '{field_name}' for particle type '{}'", particle.name()))
+    })?;
     let weight_name = req.weight.as_deref().unwrap_or("mass");
     let weight = MapWeight::from_name(weight_name)
         .ok_or_else(|| bad_request(format!("Unsupported map weight '{weight_name}'")))?;
@@ -374,7 +451,61 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     }
     let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
     let method_name = req.method.as_deref().unwrap_or("column");
-    let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
+    // Where the cells come from. A planned job does not download: it asks the host for the size.
+    let mut bundle: Option<crate::maps_hosted::Bundle> = None;
+    let mut hosted_plan: Option<HostedPlan> = None;
+    let loaded = match &sel {
+        None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
+        Some(sel) => {
+            use crate::maps_hosted as mh;
+            let peek = mh::peek_cached(state, sel).await;
+            let ready = match (&mode, peek) {
+                (RenderMode::Job(_, st), Some(b)) => {
+                    if let Some(st) = st {
+                        st.skip(0);
+                        st.skip(1);
+                    }
+                    Some(b)
+                }
+                (_, Some(b)) => Some(b),
+                (RenderMode::Job(cancel, stages), None) => {
+                    Some(mh::get_bundle(state, sel, stages.as_ref(), Some(cancel)).await.map_err(hosted_err)?)
+                }
+                (RenderMode::Plan, None) => {
+                    let pf = mh::preflight_info(state, sel).await.map_err(hosted_err)?;
+                    if pf.bytes > mh::max_inmem_bytes() {
+                        return Err(hosted_err(mh::too_large_err(&sel.object_id, pf.bytes)));
+                    }
+                    hosted_plan = Some(HostedPlan { download_bytes: if pf.cached { 0 } else { pf.bytes }, n_cells: pf.n_cells });
+                    None
+                }
+                (RenderMode::Run, None) => {
+                    let pf = mh::preflight_info(state, sel).await.map_err(hosted_err)?;
+                    if pf.bytes > mh::max_inmem_bytes() {
+                        return Err(hosted_err(mh::too_large_err(&sel.object_id, pf.bytes)));
+                    }
+                    if !pf.cached && pf.bytes > mh::SYNC_MAX_DOWNLOAD_BYTES {
+                        return Err(hosted_err(mh::use_jobs_err(&sel.object_id, pf.bytes)));
+                    }
+                    Some(mh::get_bundle(state, sel, None, None).await.map_err(hosted_err)?)
+                }
+            };
+            match ready {
+                Some(b) => {
+                    hosted_plan = Some(HostedPlan { download_bytes: 0, n_cells: b.info.n_cells });
+                    let l = b.loaded.clone();
+                    bundle = Some(b);
+                    l
+                }
+                // planned, bundle not on this server yet: the demo halo only stands in for validation
+                None => pick_snapshot(state, None, None),
+            }
+        }
+    };
+    let unloaded = sel.is_some() && bundle.is_none();
+    let invalid_fov = |m: String| -> Box<Response> {
+        crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
+    };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
@@ -393,11 +524,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             }
         });
     let mut box_rvir = req.box_rvir;
-    let half = if let Some(w) = req.fov_width {
+    let half = if unloaded {
+        1.0
+    } else if let Some(w) = req.fov_width {
         box_rvir = None;
-        fov_half_kpc(w, req.fov_unit.as_deref(), &loaded.snapshot).map_err(unprocessable)?
+        fov_half_kpc(w, req.fov_unit.as_deref(), &loaded.snapshot)
+            .map_err(|m| if sel.is_some() { invalid_fov(m.clone()) } else { unprocessable(m) })?
     } else {
-        resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir).map_err(bad_request)?
+        resolve_half_extent_kpc(&loaded.snapshot, fallback_half, req.box_rvir)
+            .map_err(|m| if sel.is_some() { invalid_fov(m.clone()) } else { bad_request(m) })?
     };
     let depth_kpc = match req.depth_kpc {
         Some(d) if d.is_finite() && d > 0.0 => Some(d),
@@ -407,7 +542,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     // Slices default to 10% of the image width.
     let method = MapMethod::from_name(method_name, Some(depth_kpc.unwrap_or(0.2 * half)))
         .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
-    let max_pix = api_max_map_pix();
+    let max_pix = if sel.is_some() { crate::maps_hosted::hosted_max_pix() } else { api_max_map_pix() };
     let proj_name = req.projection.as_deref().unwrap_or("ortho");
     let projection = Projection::from_name(proj_name).ok_or_else(|| {
         bad_request(format!("Unsupported projection '{proj_name}' ({})", Projection::NAMES.join(", ")))
@@ -428,14 +563,16 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             ));
         }
         if v > max_pix {
-            return Err(err_json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({
-                    "error": format!("{name} {v} exceeds the server limit {max_pix}"),
-                    "requested": v, "max": max_pix,
-                    "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
-                }),
-            ));
+            let mut body = serde_json::json!({
+                "error": format!("{name} {v} exceeds the server limit {max_pix}"),
+                "requested": v, "max": max_pix,
+                "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
+            });
+            if sel.is_some() {
+                body["code"] = "map_too_large".into();
+                body["detail"] = serde_json::json!({ "requested": v, "max": max_pix });
+            }
+            return Err(err_json(StatusCode::PAYLOAD_TOO_LARGE, body));
         }
     }
     let incl = req.inclination_deg.unwrap_or(0.0);
@@ -483,18 +620,51 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
         ))
     })?;
+    // Where the view lies against the 400 kpc of hosted cells.
+    let half_depth_kpc = match method {
+        MapMethod::Slice { thickness_kpc } => 0.5 * thickness_kpc.max(0.0),
+        _ => depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d),
+    };
+    let mut outside_bundle = false;
+    if sel.is_some() && !unloaded {
+        let out_of_region = |half_y: f64| -> Box<Response> {
+            crate::maps_hosted::HostedErr::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "out_of_region",
+                "The view lies beyond the 400 kpc of hosted cells",
+                serde_json::json!({
+                    "region": "cutout_400kpc", "half_extent_kpc": half, "half_extent_y_kpc": half_y,
+                    "center_shift_kpc": shift, "max_radius_kpc": CUTOUT_RADIUS_KPC,
+                }),
+            )
+            .into_response()
+        };
+        if projection.is_sky() {
+            // the observer must sit inside the cells; they end at the cutout edge in every direction
+            if shift.iter().map(|c| c * c).sum::<f64>().sqrt() > CUTOUT_RADIUS_KPC {
+                return Err(out_of_region(0.0));
+            }
+        } else {
+            let half_y = half * n_pix_y as f64 / n_pix as f64;
+            let (wholly, partly) = crate::maps_hosted::footprint_vs_cutout(shift, half, half_y, half_depth_kpc, CUTOUT_RADIUS_KPC);
+            if wholly {
+                return Err(out_of_region(half_y));
+            }
+            outside_bundle = partly;
+        }
+    }
     if matches!(mode, RenderMode::Plan) {
-        return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6 });
+        return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6, hosted: hosted_plan });
     }
     let reservation = loop {
         if let Some(r) = reserve_map_bytes(est, budget) {
             break r;
         }
         match &mode {
-            RenderMode::Job(cancel) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
+            RenderMode::Job(cancel, _) if !cancel.load(std::sync::atomic::Ordering::SeqCst) => {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
-            RenderMode::Job(_) => return Err(err_json(StatusCode::CONFLICT, serde_json::json!({ "error": "cancelled" }))),
+            RenderMode::Job(..) => return Err(err_json(StatusCode::CONFLICT, serde_json::json!({ "error": "cancelled" }))),
             _ => {
                 let mut resp = err_json(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -506,15 +676,20 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         }
     };
     let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
+    let hosted = sel.is_some();
+    if let RenderMode::Job(_, Some(st)) = &mode {
+        st.begin(2);
+    }
 
     let res = tokio::task::spawn_blocking(move || {
         let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {
-            ParticleType::Star => Some(star_cells(&loaded.snapshot).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?),
+            ParticleType::Star => Some(star_cells(&loaded.snapshot).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "error": e })))?),
             _ => None,
         };
-        let center_kpc = star_view.is_some().then(|| loaded.snapshot.effective_center_kpc());
+        // hosted bundles are in the viz-pack disk frame centred on the halo: the origin is the centre
+        let center_kpc = if hosted { Some([0.0; 3]) } else { star_view.is_some().then(|| loaded.snapshot.effective_center_kpc()) };
         let render_snap = star_view.as_ref().unwrap_or(&loaded.snapshot);
         let map_req = MapRequest {
             field,
@@ -539,12 +714,34 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             projection,
             center_kpc,
         };
-        render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| (StatusCode::BAD_REQUEST, e))
+        let t_render = std::time::Instant::now();
+        let map = render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| {
+            match hosted.then(|| exact_budget_body(&e, n_pix, n_pix_y)).flatten() {
+                Some(body) => (StatusCode::PAYLOAD_TOO_LARGE, body),
+                None => (StatusCode::BAD_REQUEST, serde_json::json!({ "error": e })),
+            }
+        })?;
+        let render_ms = t_render.elapsed().as_millis() as u64;
+        // how fine the cells are where the map looks
+        let support = hosted.then(|| {
+            let view = cgs_core::maps_support::SupportView {
+                camera: &camera,
+                center_kpc: [0.0; 3],
+                shift_kpc: shift,
+                half_x_kpc: half,
+                half_y_kpc: half * n_pix_y as f64 / n_pix as f64,
+                half_depth_kpc,
+                hsml_fac,
+                all_cells: projection.is_sky(),
+            };
+            cgs_core::maps_support::cell_support_stats(&loaded.snapshot, &view)
+        });
+        Ok((map, support, render_ms))
     })
     .await;
     match res {
-        Ok(Ok(map)) => {
-            let settings = serde_json::json!({
+        Ok(Ok((map, support, render_ms))) => {
+            let mut settings = serde_json::json!({
                 "particle": particle.name(), "field": map.field, "weight": map.weight, "method": map.method,
                 "view": req.view, "projection": map.projection,
                 "n_pix_x": map.width, "n_pix_y": map.height,
@@ -554,9 +751,31 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
             });
-            Ok(Outcome::Done(Box::new(Rendered { map, settings })))
+            let provenance = match (&sel, &bundle, support) {
+                (Some(sel), Some(bundle), Some((n_in_view, support))) => {
+                    // pixel size of the output grid; sky maps have none
+                    let pixel_kpc = if projection.is_sky() { f64::NAN } else { map.pixel_scale_kpc };
+                    Some(crate::maps_hosted::provenance_json(&crate::maps_hosted::ProvenanceInput {
+                        selection: sel,
+                        bundle,
+                        n_in_view,
+                        support,
+                        pixel_kpc,
+                        outside_bundle,
+                        deposition: &map.deposition,
+                        total_ms: t_req.elapsed().as_millis() as u64,
+                        render_ms,
+                    }))
+                }
+                _ if req.source.is_some() => Some(serde_json::json!({ "source": "server_snapshot" })),
+                _ => None,
+            };
+            if let Some(p) = &provenance {
+                settings["provenance"] = p.clone();
+            }
+            Ok(Outcome::Done(Box::new(Rendered { map, settings, provenance })))
         }
-        Ok(Err((status, msg))) => Err(err_json(status, serde_json::json!({ "error": msg }))),
+        Ok(Err((status, body))) => Err(err_json(status, body)),
         Err(e) => Err(Box::new(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -574,7 +793,7 @@ pub async fn maps_render_handler(
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
     match render(&state, req).await {
-        Ok(r) => crate::binary_payload::respond(&headers, r.map),
+        Ok(r) => crate::binary_payload::respond(&headers, r.view()),
         Err(resp) => *resp,
     }
 }
@@ -688,13 +907,14 @@ pub async fn maps_export_handler(
                 ("SMOOTH", "smooth_fwhm_kpc"), ("INCL", "inclination_deg"), ("AZIM", "azimuth_deg"),
                 ("SHIFT", "center_shift_kpc"), ("CLOUDY", "model"), ("SNAP", "snapshot"),
             ];
-            let cards: Vec<(String, String)> = CARDS
+            let mut cards: Vec<(String, String)> = CARDS
                 .iter()
                 .map(|(k, j)| {
                     let v = &settings[*j];
                     (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
                 })
                 .collect();
+            cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
             (export_field_map_fits_with(&map, &cards), "application/fits", "fits")
         }
         "npy" => (
