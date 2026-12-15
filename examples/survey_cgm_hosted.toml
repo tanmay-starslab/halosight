@@ -1,0 +1,38 @@
+# Worked example for `cgs survey run` (docs/BATCH_SURVEY.md).
+#   cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey
+# One hosted halo, a grid of impact parameters and azimuths, COS-like resolution.
+
+[survey]
+name = "cgm-hosted-demo"
+description = "H I, C IV and O VI around one hosted TNG50 halo"
+
+[[object]]
+id = "cgm-488530"          # hosted Option B bundle, real simulation cells
+
+[sightlines]
+impact_kpc = { min = 25, max = 150, step = 25 }
+azimuth_deg = { min = 0, max = 360, count = 4, endpoint = false }
+inclination_deg = 60
+length_kpc = 400
+
+[observation]
+ions = ["HI", "CIV", "OVI"]
+instrument = "COS-G130M"   # label only; the resolving power below is what is used
+resolving_power = 18000
+snr = 15
+noise_seed = 2026
+velocity_window_kms = [-300, 300]
+
+[model]
+ionization = "c17-fg11"
+
+[fit]
+enabled = true
+
+[covering]
+criterion = "log_n"
+default_log_n_min = 13.0
+
+[covering.log_n_min]
+HI = 14.0
+OVI = 13.5

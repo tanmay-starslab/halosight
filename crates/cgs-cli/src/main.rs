@@ -25,6 +25,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 
+mod survey_run;
+
 /// Structured CLI error distinguishing argument/validation errors (exit code 2)
 /// from runtime/IO/solver failures (exit code 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1241,6 +1243,9 @@ struct VoxelizeArgs {
 
 #[derive(clap::Args)]
 struct SurveyArgs {
+    /// `run SPEC.toml`: batch survey from a spec file (see docs/BATCH_SURVEY.md). Without it, the flags below run a quick Monte Carlo survey.
+    #[command(subcommand)]
+    sub: Option<survey_run::SurveySub>,
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
     #[arg(short, long, default_value = "demo-cgm")]
     snapshot: String,
@@ -2574,7 +2579,7 @@ impl Cli {
             Commands::Maps(args) => args.json,
             Commands::Camels(args) => args.json,
             Commands::Voxelize(args) => args.json,
-            Commands::Survey(args) => args.json,
+            Commands::Survey(args) => args.json || matches!(&args.sub, Some(survey_run::SurveySub::Run(r)) if r.json),
             Commands::Inspect(args) => args.json,
             Commands::Health(args) => args.json,
             Commands::Backends(args) => args.json,
@@ -6682,7 +6687,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         }
         Commands::Survey(args) => {
-            run_survey_command(*args).await?;
+            if let Some(survey_run::SurveySub::Run(run_args)) = args.sub {
+                survey_run::run(*run_args).await?;
+            } else {
+                run_survey_command(*args).await?;
+            }
         }
         Commands::Inspect(args) => {
             run_inspect_command(*args).await?;
@@ -7051,6 +7060,7 @@ async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
         csv,
         out,
         json,
+        sub: _,
     } = args;
 
     if let Some(v) = b_min {
