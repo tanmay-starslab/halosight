@@ -181,24 +181,36 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 <script id="tier-gate">/* device tier (perf R5): html[data-tier] = low | mid | high from cheap signals before first paint; js/tier.js adds
-   the WebGL probe (gl) once per session after first paint. ?tier= overrides; ?gpu= and ?bg= keep their own meaning.
+   the WebGL probe (gl) once per session after first paint. ?tier=low|mid|high overrides (documented in docs/GPU_TIER.md); ?gpu= and ?bg= keep their own meaning.
    decide() is pure (tests/js/tier_unit.mjs). An unknown GPU (no probe yet) is mid, never low. */
 (function (w) {
-  var K = "tng50.tier", WEAK = /mali|adreno|powervr|videocore|tegra|apple gpu|intel.*\b(hd|uhd) graphics/i;
-  function decide(s) {
-    if (s.lost || s.saveData || /2g|3g/.test(s.net || "") || (!s.mobile && ((s.mem > 0 && s.mem <= 2) || (s.cores > 0 && s.cores <= 2))) || (s.gl && s.gl.stills)) return "low";
-    if (s.mobile || !s.gl || (s.mem > 0 && s.mem <= 4) || (s.cores > 0 && s.cores <= 4) || WEAK.test(s.gl.renderer || "")) return "mid";
-    return "high";
+  var K = "tng50.tier", WEAK = /mali|adreno|powervr|videocore|tegra|intel.*\b(hd|uhd) graphics/i, APPLE = /^\s*apple gpu\s*$/i;
+  /* Safari and WKWebView hide the real GPU and report exactly "Apple GPU" on iPhone, iPad AND Mac, so the string cannot decide: a Mac
+     (s.desk: desktop Mac UA, no touch; the HaloSight WKWebView shell too) with it is an M-series with unified memory, a phone or tablet is not */
+  function weak(s) { var r = String(s.gl.renderer || ""); return WEAK.test(r) || (APPLE.test(r) && !s.desk); }
+  function why(s) {
+    var r = s.gl && s.gl.renderer ? s.gl.renderer : "";
+    if (s.lost) return ["low", "context lost earlier"];
+    if (s.lost || s.saveData || /2g|3g/.test(s.net || "") || (!s.mobile && ((s.mem > 0 && s.mem <= 2) || (s.cores > 0 && s.cores <= 2))) || (s.gl && s.gl.stills)) return ["low", "weak device or software GL"];
+    if (s.mobile) return ["mid", "phone or tablet"];
+    if (!s.gl) return ["mid", "GPU not probed yet"];
+    if ((s.mem > 0 && s.mem <= 4) || (s.cores > 0 && s.cores <= 4)) return ["mid", "few cores or little memory"];
+    if (weak(s)) return ["mid", "weak GPU: " + r];
+    return ["high", s.desk && APPLE.test(r) ? "Mac with Apple GPU (M-series)" : "GPU " + (r || "unknown")];
   }
+  function decide(s) { return why(s)[0]; }
+  /* the marker is a timestamp (15 min); "1" is a hand-set or older-build force flag */
+  function lite(v) { return v === "1" || Date.now() - Number(v) < 9e5; }
   function ss(k, v) { try { return v === undefined ? w.sessionStorage.getItem(k) : w.sessionStorage.setItem(k, v); } catch (e) { return null; } }
-  function signals(gl) { var n = w.navigator || {}, c = n.connection || {}, ua = n.userAgent || "", mm = function (q) { return !!(w.matchMedia && w.matchMedia(q).matches); };
-    return {mem: n.deviceMemory, cores: n.hardwareConcurrency, saveData: !!c.saveData, net: c.effectiveType || "", lost: ss("tng50.gpuLite") === "1", gl: gl,
-      mobile: !!(n.userAgentData && n.userAgentData.mobile) || /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1) ||
-        (mm("(pointer: coarse)") && !mm("(any-pointer: fine)")) || mm("(max-width: 720px)")}; }
+  function signals(gl) { var n = w.navigator || {}, c = n.connection || {}, ua = n.userAgent || "", mm = function (q) { return !!(w.matchMedia && w.matchMedia(q).matches); },
+    mobile = !!(n.userAgentData && n.userAgentData.mobile) || /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1) ||
+        (mm("(pointer: coarse)") && !mm("(any-pointer: fine)")) || mm("(max-width: 720px)");
+    return {mem: n.deviceMemory, cores: n.hardwareConcurrency, saveData: !!c.saveData, net: c.effectiveType || "", lost: lite(ss("tng50.gpuLite")) || !!w.tngLost, gl: gl, mobile: mobile,
+      desk: !mobile && (/Macintosh|Mac OS X/.test(ua) || n.platform === "MacIntel") && !(n.maxTouchPoints > 1)}; }
   var q = null, gl = null; try { q = new URLSearchParams(location.search).get("tier"); } catch (e) { /* no URL */ }
   try { gl = JSON.parse(ss(K) || "null"); } catch (e) { gl = null; }
-  var T = w.tngTier = {decide: decide, signals: signals, forced: /^(low|mid|high)$/.test(q || ""), gl: gl,
-    apply: function () { var t = T.forced ? q : decide(signals(T.gl)); document.documentElement.dataset.tier = t; return t; },
+  var T = w.tngTier = {decide: decide, why: why, signals: signals, forced: /^(low|mid|high)$/.test(q || ""), gl: gl,
+    apply: function () { var d = T.forced ? [q, "?tier= override"] : why(signals(T.gl)), e = document.documentElement.dataset; e.tier = d[0]; e.tierWhy = d[1]; return d[0]; },
     probed: function (g) { T.gl = g; ss(K, JSON.stringify(g)); return T.apply(); }};
   T.apply();
 })(window);

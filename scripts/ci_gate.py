@@ -27,6 +27,7 @@ JOB_FLAGS: dict[str, tuple[str, ...]] = {
     "tauri": ("full", "rust", "tauri", "ui"),
     "cross-platform": ("full", "rust", "tauri"),
     "security-audit": ("full", "rust", "tauri", "security"),
+    "dataset-conformance": ("full", "datasets"),
 }
 
 

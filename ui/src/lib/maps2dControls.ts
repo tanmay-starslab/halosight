@@ -77,6 +77,8 @@ export const STAR_MAP_FIELDS: readonly { id: string; label: string; extensive: b
   { id: 'luminosity', label: 'Luminosity', extensive: true },
 ];
 const STAR_FIELD_IDS = STAR_MAP_FIELDS.map((f) => f.id);
+/** Weights a star map takes; a gas field has no meaning for a star. */
+export const STAR_WEIGHTS: readonly string[] = ['mass', 'volume', 'none'];
 
 export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   nPix: 256,
@@ -460,6 +462,8 @@ function applyParticle(
   } else if (out.method === 'column' && !f.extensive) {
     out.method = 'weighted';
   }
+  // The method may have just become weighted, so the weight is set here, and only mass, volume or none apply to stars.
+  if (out.method === 'weighted' || out.method === 'slice') out.weight = STAR_WEIGHTS.includes(p.weight) ? p.weight : 'mass';
   return out;
 }
 
