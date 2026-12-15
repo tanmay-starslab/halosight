@@ -104,6 +104,40 @@ impl Transport {
         }
     }
 
+    /// Engine version of whatever does the physics: this binary, or the server behind `server.url`.
+    async fn engine_version(&self) -> Result<String, CliError> {
+        match self {
+            Transport::Local(_) => Ok(cgs_core::ENGINE_VERSION.to_string()),
+            Transport::Remote {
+                client,
+                base,
+                token,
+            } => {
+                let endpoint = crate::resolve_remote_api_url(base, "/api/health")?;
+                let mut req = client.get(&endpoint);
+                if let Some(t) = token {
+                    req = req.bearer_auth(t);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| CliError::Runtime(format!("Cannot reach server {base}: {e}")))?;
+                let bytes = resp.bytes().await.map_err(|e| {
+                    CliError::Runtime(format!("Cannot read health reply of {base}: {e}"))
+                })?;
+                let v: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                    CliError::Runtime(format!("Server {base} sent no health JSON: {e}"))
+                })?;
+                v.get("version")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .ok_or_else(|| {
+                        CliError::Runtime(format!("Server {base} did not report its version"))
+                    })
+            }
+        }
+    }
+
     async fn post(&self, path: &str, body: Value) -> Result<(u16, Value), String> {
         match self {
             Transport::Local(state) => {
@@ -159,7 +193,7 @@ enum Existing {
     Other,
 }
 
-fn inspect_existing(out: &Path, key: &str, physics_hash: &str) -> Existing {
+fn inspect_existing(out: &Path, key: &str, spec: &Spec, engine: Option<&str>) -> Existing {
     let Ok(text) = std::fs::read_to_string(ray_path(out, key)) else {
         return Existing::Missing;
     };
@@ -170,26 +204,36 @@ fn inspect_existing(out: &Path, key: &str, physics_hash: &str) -> Existing {
     if v.get("ray_key").and_then(Value::as_str) != Some(key) {
         return Existing::Missing;
     }
-    if v.get("physics_hash").and_then(Value::as_str) == Some(physics_hash) {
+    let rec_engine = v
+        .get("engine_version")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let same_spec = v.get("physics_hash").and_then(Value::as_str)
+        == Some(spec.physics_hash(rec_engine).as_str());
+    if same_spec && engine.is_none_or(|e| e == rec_engine) {
         Existing::Done
     } else {
         Existing::Other
     }
 }
 
-fn load_records(out: &Path, plan: &[RayPlan], physics_hash: &str) -> Result<Vec<Value>, String> {
+fn load_records(out: &Path, plan: &[RayPlan], spec: &Spec) -> Result<Vec<Value>, String> {
     let mut recs = Vec::with_capacity(plan.len());
     let mut missing = 0usize;
     for p in plan {
-        match inspect_existing(out, &p.key, physics_hash) {
+        match inspect_existing(out, &p.key, spec, None) {
             Existing::Done => {
                 let text = std::fs::read_to_string(ray_path(out, &p.key)).map_err(|e| e.to_string())?;
-                recs.push(serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?);
+                let mut rec = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
+                // Order and grouping come from the current plan, so extending a spec never leaves stale indices.
+                rec["index"] = json!(p.index);
+                rec["suite"] = json!(p.object.suite);
+                recs.push(rec);
             }
             Existing::Missing => missing += 1,
             Existing::Other => {
                 return Err(format!(
-                    "{} was written with different physics settings than this spec (observation, model, fit, attribution, ray length or engine version). Use a new --out.",
+                    "{} was written with different settings than this spec (observation, model, fit, attribution, ray length) or by a different engine version. Use a new --out.",
                     ray_path(out, &p.key).display()
                 ))
             }
@@ -209,15 +253,35 @@ async fn run_one(
     tr: Arc<Transport>,
     plan: RayPlan,
     out: PathBuf,
-    physics_hash: String,
+    engine_version: String,
 ) -> Result<(), String> {
     let (path, body) = request_for(&spec, &plan);
     let (code, resp) = tr.post(path, body).await?;
     if code >= 400 {
         return Err(error_from_reply(code, &resp));
     }
-    let rec = build_record(&spec, &plan, &physics_hash, &resp)?;
+    let rec = build_record(&spec, &plan, &engine_version, &resp)?;
     write_atomic(&ray_path(&out, &plan.key), rec.to_string().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The command as typed, with any `--token` value removed so the manifest never holds a credential.
+fn redacted_argv() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut hide_next = false;
+    for a in std::env::args() {
+        if hide_next {
+            out.push("<redacted>".to_string());
+            hide_next = false;
+        } else if a == "--token" {
+            out.push(a);
+            hide_next = true;
+        } else if a.starts_with("--token=") {
+            out.push("--token=<redacted>".to_string());
+        } else {
+            out.push(a);
+        }
+    }
+    out
 }
 
 fn sh_quote(s: &str) -> String {
@@ -296,7 +360,6 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}_survey", spec.survey.name)));
     let plan = spec.plan().map_err(CliError::Usage)?;
-    let physics_hash = spec.physics_hash(cgs_core::ENGINE_VERSION);
 
     if let Some(script_path) = &args.slurm {
         std::fs::create_dir_all(out.join("slurm"))?;
@@ -321,17 +384,19 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
     let mut failures: Vec<(String, String)> = Vec::new();
 
     if !args.collect_only {
+        let tr = Arc::new(Transport::new(&spec, args.token.as_deref())?);
+        let engine = tr.engine_version().await?;
         let mut todo: Vec<RayPlan> = Vec::new();
         for p in &plan {
             if shard.is_some_and(|(i, n)| p.index % n != i) {
                 continue;
             }
-            match inspect_existing(&out, &p.key, &physics_hash) {
+            match inspect_existing(&out, &p.key, &spec, Some(&engine)) {
                 Existing::Done => skipped += 1,
                 Existing::Missing => todo.push(p.clone()),
                 Existing::Other => {
                     return Err(CliError::Usage(format!(
-                        "{} holds rays written with different physics settings than this spec (observation, model, fit, attribution, ray length or engine version). Use a new --out.",
+                        "{} holds rays written with different settings than this spec (observation, model, fit, attribution, ray length) or by a different engine version. Use a new --out.",
                         out.display()
                     )))
                 }
@@ -344,7 +409,6 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         } else {
             args.workers
         };
-        let tr = Arc::new(Transport::new(&spec, args.token.as_deref())?);
         let spec_arc = Arc::new(spec.clone());
         let total = todo.len();
         if !args.json {
@@ -362,12 +426,7 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         loop {
             while set.len() < workers {
                 let Some(p) = iter.next() else { break };
-                let (s, t, o, h) = (
-                    spec_arc.clone(),
-                    tr.clone(),
-                    out.clone(),
-                    physics_hash.clone(),
-                );
+                let (s, t, o, h) = (spec_arc.clone(), tr.clone(), out.clone(), engine.clone());
                 let key = p.key.clone();
                 set.spawn(async move { (key, run_one(s, t, p, o, h).await) });
             }
@@ -412,16 +471,8 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
 
     let want_collect = !args.no_collect && shard.is_none() && failures.is_empty();
     if want_collect {
-        let files = collect_all(
-            &spec,
-            &spec_text,
-            &plan,
-            &out,
-            &physics_hash,
-            args.allow_standin,
-            started,
-        )
-        .map_err(CliError::Runtime)?;
+        let files = collect_all(&spec, &spec_text, &plan, &out, args.allow_standin, started)
+            .map_err(CliError::Runtime)?;
         summary["collected"] = json!(files);
     }
 
@@ -457,11 +508,28 @@ fn collect_all(
     spec_text: &str,
     plan: &[RayPlan],
     out: &Path,
-    physics_hash: &str,
     allow_standin: bool,
     started: u64,
 ) -> Result<Vec<String>, String> {
-    let recs = load_records(out, plan, physics_hash)?;
+    let recs = load_records(out, plan, spec)?;
+    let engines: BTreeSet<&str> = recs
+        .iter()
+        .filter_map(|r| r["engine_version"].as_str())
+        .collect();
+    if engines.len() > 1 {
+        return Err(format!("rays in this directory come from several engine versions ({engines:?}); use a new --out"));
+    }
+    let engine_version = engines
+        .iter()
+        .next()
+        .copied()
+        .unwrap_or("unknown")
+        .to_string();
+    let physics_hash = recs
+        .first()
+        .and_then(|r| r["physics_hash"].as_str())
+        .unwrap_or("")
+        .to_string();
     let counts = collect::gate(&recs, allow_standin)?;
     let tables = collect::build_tables(spec, &recs);
     let io = |e: std::io::Error| e.to_string();
@@ -534,6 +602,15 @@ fn collect_all(
         n_rays: recs.len(),
         counts: counts.clone(),
         models: models.clone(),
+        hi_sources: recs
+            .iter()
+            .filter_map(|r| {
+                r["hi_source"]
+                    .as_str()
+                    .filter(|h| !h.is_empty())
+                    .map(String::from)
+            })
+            .collect(),
         n_components,
         version: cgs_core::ENGINE_VERSION.to_string(),
         commit: GIT_COMMIT.to_string(),
@@ -608,17 +685,21 @@ fn collect_all(
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v["commands"].as_array().cloned())
         .unwrap_or_default();
-    commands.push(
-        json!({"utc": collect::utc_iso(started), "argv": std::env::args().collect::<Vec<_>>()}),
-    );
+    commands.push(json!({"utc": collect::utc_iso(started), "argv": redacted_argv()}));
 
     let outputs: Vec<Value> = files.iter().map(|f| collect::file_entry(out, f)).collect();
     let manifest = json!({
         "schema": 1,
         "survey": spec.survey.name,
         "description": spec.survey.description,
-        "tool": {"name": "cgs survey run", "cgs_version": env!("CARGO_PKG_VERSION"), "engine_version": cgs_core::ENGINE_VERSION, "git_commit": GIT_COMMIT},
-        "ray_record_builds": versions,
+        "tool": {"name": "cgs survey run", "cgs_version": env!("CARGO_PKG_VERSION"), "git_commit": GIT_COMMIT,
+                 "note": "cgs_version and git_commit describe the binary that ran this command. The physics ran in the engine below."},
+        "engine": {
+            "version": engine_version,
+            "ran_on": spec.server.url.clone().unwrap_or_else(|| "in-process engine of the cgs binary".into()),
+            "git_commit": if spec.server.url.is_some() { "not reported by the server" } else { GIT_COMMIT },
+        },
+        "client_builds_of_ray_records": versions,
         "commands": commands,
         "started_utc": collect::utc_iso(started),
         "finished_utc": collect::utc_iso(now_secs()),

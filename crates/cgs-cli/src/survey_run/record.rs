@@ -157,7 +157,7 @@ pub fn error_from_reply(code: u16, body: &Value) -> String {
 pub fn build_record(
     spec: &Spec,
     plan: &RayPlan,
-    physics_hash: &str,
+    engine_version: &str,
     resp: &Value,
 ) -> Result<Value, String> {
     if resp.get("available").and_then(Value::as_bool) == Some(false) {
@@ -253,8 +253,8 @@ pub fn build_record(
     Ok(json!({
         "schema": RECORD_SCHEMA,
         "ray_key": plan.key,
-        "physics_hash": physics_hash,
-        "engine_version": cgs_core::ENGINE_VERSION,
+        "physics_hash": spec.physics_hash(engine_version),
+        "engine_version": engine_version,
         "git_commit": crate::survey_run::GIT_COMMIT,
         "index": plan.index,
         "object_id": plan.object.id,
@@ -328,7 +328,7 @@ snr = 20
     fn real_reply_is_classified_real_and_record_has_fit_and_spectrum() {
         let spec = Spec::parse(SPEC).unwrap();
         let plan = &spec.plan().unwrap()[0];
-        let rec = build_record(&spec, plan, "h", &reply("simulation_cells", false)).unwrap();
+        let rec = build_record(&spec, plan, "0.0.0", &reply("simulation_cells", false)).unwrap();
         assert_eq!(rec["provenance"], REAL);
         assert_eq!(rec["ions"][0]["components"][0]["b_kms"], 20.0);
         assert_eq!(rec["ions"][0]["flux_observed"].as_array().unwrap().len(), 4);
@@ -339,12 +339,13 @@ snr = 20
     fn hosted_object_refuses_a_stand_in_reply() {
         let spec = Spec::parse(SPEC).unwrap();
         let plan = &spec.plan().unwrap()[0];
-        let e = build_record(&spec, plan, "h", &reply("procedural_stand_in", true)).unwrap_err();
+        let e =
+            build_record(&spec, plan, "0.0.0", &reply("procedural_stand_in", true)).unwrap_err();
         assert!(e.contains("provenance mismatch"), "{e}");
         // A reply that says nothing about its provenance is not trusted either.
         let mut r = reply("simulation_cells", false);
         r.as_object_mut().unwrap().remove("data_provenance");
-        assert!(build_record(&spec, plan, "h", &r).is_err());
+        assert!(build_record(&spec, plan, "0.0.0", &r).is_err());
         // Synthetic wins over a simulation_cells label.
         assert_eq!(classify(&reply("simulation_cells", true)).0, STAND_IN);
     }
@@ -355,7 +356,7 @@ snr = 20
             Spec::parse(&SPEC.replace("id = \"cgm-1\"", "id = \"cgm-1\"\nsource = \"procedural\""))
                 .unwrap();
         let plan = &spec.plan().unwrap()[0];
-        let rec = build_record(&spec, plan, "h", &reply("procedural_stand_in", true)).unwrap();
+        let rec = build_record(&spec, plan, "0.0.0", &reply("procedural_stand_in", true)).unwrap();
         assert_eq!(rec["provenance"], STAND_IN);
         assert_eq!(request_for(&spec, plan).0, "/api/raycast");
     }
@@ -366,11 +367,11 @@ snr = 20
         let plan = &spec.plan().unwrap()[0];
         let mut r = reply("simulation_cells", false);
         r["spectra"][0]["ion"] = json!("HI");
-        assert!(build_record(&spec, plan, "h", &r)
+        assert!(build_record(&spec, plan, "0.0.0", &r)
             .unwrap_err()
             .contains("no spectrum for ion OVI"));
         let un = json!({"available": false, "fallback_reason": "No Option B CGS1 gas bundle"});
-        assert!(build_record(&spec, plan, "h", &un)
+        assert!(build_record(&spec, plan, "0.0.0", &un)
             .unwrap_err()
             .starts_with("unavailable"));
     }

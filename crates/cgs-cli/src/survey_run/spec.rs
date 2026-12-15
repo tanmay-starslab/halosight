@@ -801,8 +801,13 @@ impl Spec {
                         draw: usize,
                         mode: &str|
          -> Result<(), String> {
+            // A different bundle is a different ray; the extra parts are absent (key unchanged) when unset.
+            let bundle = [("base", &o.base_url), ("bundle", &o.bundle_url)]
+                .iter()
+                .filter_map(|(k, v)| v.as_ref().map(|v| format!("|{k}={v}")))
+                .collect::<String>();
             let tag = format!(
-                "{}|{}|{mode}|{b:.9}|{az:.9}|{inc:.9}|{:.6}|{draw}",
+                "{}|{}|{mode}|{b:.9}|{az:.9}|{inc:.9}|{:.6}|{draw}{bundle}",
                 o.id,
                 o.source.as_str(),
                 sl.length_kpc

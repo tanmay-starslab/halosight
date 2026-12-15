@@ -6,7 +6,9 @@ to every ion on every ray, and writes tables, spectra, covering fractions, a met
 quick-look figure and a provenance record that lets someone else reproduce the numbers.
 
 It uses the routes that already exist (`POST /api/hosted/raycast` for real cells, `POST /api/raycast`
-for procedural stand-ins), so results match `cgs raycast hosted` and the Python SDK ray for ray.
+for procedural stand-ins). For the same geometry a survey ray hits the same cells and gets the same true
+column densities as `cgs raycast hosted` (checked on one ray of the example: 130 cells, identical log N for
+H I, C IV and O VI). Quantities measured on the synthetic spectrum follow the survey's own instrument settings.
 `cgs survey` with its original flags (quick Monte Carlo survey, SPICE absorber catalog) is unchanged.
 
 ## Quick start
@@ -120,7 +122,11 @@ Azimuth is uniform in [0, 360).
 | Section and key | Default | Meaning |
 | --- | --- | --- |
 | `model.ionization` | server default | `c17-fg11` or `c23-fg20`. |
-| `model.hi_model` | server default | `snapshot`, `cloudy` or `eeos`. |
+| `model.hi_model` | server default | Source of the neutral hydrogen fraction: `snapshot`, `cloudy` or `eeos`. |
+
+There is no per-survey shielding option. Self-shielding of the UV background is part of the embedded CLOUDY
+tables (the Rahmati et al. 2013 attenuation prescription named in the engine), and the same tables serve every
+ray. `methods.tex` says so and names the `hi_source` the server reported.
 | `fit.enabled` | true | Automatic multi-component Voigt fit of every ion on every ray. |
 | `attribution.ion` | none | Trace this ion's optical depth back to ray cells. Must be in `observation.ions`. |
 | `attribution.window_kms` | the observation window | Velocity window of the attribution. |
@@ -132,7 +138,7 @@ Attribution covers one ion per survey. Another ion needs another survey.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `criterion` | `log_n` | `log_n`: the engine's true column density at least the threshold. `ew_sigma`: observed W_r over its error at least `min_sigma` (needs `observation.snr`). |
+| `criterion` | `log_n` | `log_n`: the engine's true column density at least the threshold. `ew_sigma`: W_r over its error at least `min_sigma` (needs `observation.snr`). See the note on noise below. |
 | `default_log_n_min` | 13.0 | Threshold for `log_n`. |
 | `log_n_min` | none | Per-ion table, for example `OVI = 13.5`. |
 | `min_sigma` | 3.0 | Threshold for `ew_sigma`. |
@@ -168,8 +174,11 @@ Every ray is labelled `real_cells` or `stand_in`, judged from what the server re
 
 Each finished ray is one file, `rays/<key>.json`, written atomically. Resume is simply "skip rays whose
 file exists". A results directory only resumes with a spec that has the same physics: observation, model,
-fit, attribution, ray length and engine version (`physics_hash` in the manifest). Anything else needs a new
-`--out`. Extending the impact-parameter list, azimuths or objects is allowed.
+fit, attribution and ray length (`physics_hash` in the manifest), and the same engine version. Anything else
+needs a new `--out`. Extending the impact-parameter list, azimuths or objects is allowed: tables take their
+order from the current spec, so an extended and resumed survey gives the same tables as a fresh run of the
+extended spec. With `server.url` set, resuming needs the server to be reachable (its version is checked);
+`--collect-only` does not.
 
 ```bash
 cgs survey run spec.toml --out results --workers 4          # 0 means automatic, at most 4
@@ -222,14 +231,18 @@ rays = read_survey_table("results", "rays")      # list of dicts, numbers parsed
 
 ## Provenance
 
-`manifest.json` holds: the tool version, the engine version and the git commit the binary was built from
-(`-dirty` if the tree had uncommitted changes), every command that touched the directory with its time,
-the SHA-256 of the spec and the physics hash, the noise and sightline seeds with the rule that derives
-each ray's seed, all settings, the models the server reported, per-object bundle URL and cache status,
-counts of real and stand-in rays, and the size and SHA-256 of every output file.
+`manifest.json` holds: the version and git commit of the `cgs` binary that ran the command (`-dirty` if
+the tree had uncommitted changes), the engine that did the physics (in-process, or the server behind
+`server.url` with the engine version its `/api/health` reported; the server's commit is not reported), every
+command that touched the directory with its time (a `--token` value is replaced by `<redacted>`), the SHA-256
+of the spec and the physics hash, the noise and sightline seeds with the rule that derives each ray's seed,
+all settings, the models the server reported, per-object bundle URL and cache status, counts of real and
+stand-in rays, and the size and SHA-256 of every output file.
 
 The server does not return a content hash of the gas bundle it read, so a bundle is identified by URL
-and cache status only. If that is not enough for a paper, record the bundle hash separately.
+and cache status only, and a `resolve/main` URL can change when the dataset is updated. If that is not
+enough for a paper, record the bundle hash separately or pin a revision in `bundle_url`. A different
+`base_url` or `bundle_url` makes different rays, so changing it never reuses rays from another bundle.
 
 ## Methods paragraph and citations
 
@@ -265,6 +278,10 @@ client's token goes to the child process through `CGS_AUTH_TOKEN`, never the com
 
 * Fits are the engine's automatic Voigt fitter on the synthetic spectrum. No fit is better than its
   `fit_reduced_chi2` says; check it.
+* The engine measures W_r, N_AOD, dv90 and the centroid on the noiseless, LSF-convolved spectrum and derives
+  their errors from the S/N. The noise realization (seeded per ray) is in the saved `flux` and `flux_err` and
+  in the Voigt fits, not in `ew_ma`, `log_n_aod` or `dv90_kms`. So `ew_sigma` is an expected significance, and
+  those columns do not change with `noise_seed`.
 * `log_n_true` is the integrated column density along the whole ray, including gas far from the halo.
   Use `criterion = "ew_sigma"` for an observational detection criterion.
 * Covering fractions pool all objects of a bin. Use the `suite` and `object_id` columns of `rays.csv` to

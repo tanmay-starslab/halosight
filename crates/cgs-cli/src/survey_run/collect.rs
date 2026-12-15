@@ -733,6 +733,7 @@ pub struct MethodsFacts {
     pub n_rays: usize,
     pub counts: Counts,
     pub models: BTreeSet<String>,
+    pub hi_sources: BTreeSet<String>,
     pub n_components: usize,
     pub version: String,
     pub commit: String,
@@ -805,6 +806,15 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
             spec.covering.min_sigma
         )
     };
+    let hi = if f.hi_sources.is_empty() {
+        "unreported".to_string()
+    } else {
+        f.hi_sources
+            .iter()
+            .map(|h| tex_esc(h))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut s = String::new();
     if f.counts.stand_in > 0 {
         let _ = writeln!(
@@ -816,7 +826,9 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
     let _ = write!(
         s,
         "We cast {} sightlines through {} object{} ({}) using HaloSight v{} (commit {}), with {}. \
-         Ion abundances were taken from {} tables with the {} ultraviolet background. \
+         Ion abundances were taken from {} tables with the {} ultraviolet background, \
+         attenuated for self-shielding as built into those tables (Rahmati et al. 2013 prescription), \
+         with the neutral hydrogen fraction from the source \\texttt{{{}}}. \
          For each sightline we synthesized Voigt-profile absorption spectra of {} over $[{}, {}]$ km s$^{{-1}}$ in {} pixels at a resolving power of $R = {}$ with {}.{} \
          The covering fraction $f_c$ in each impact-parameter bin is the fraction of sightlines with {}, \
          quoted with 68\\% Wilson score intervals \\citep{{Wilson1927}}.",
@@ -829,6 +841,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         if f.counts.stand_in == 0 { "gas cells from hosted simulation bundles" } else { "a mix of simulation gas cells and procedural stand-in objects (kept separate in all tables)" },
         cloudy,
         uvb,
+        hi,
         ions,
         o.velocity_window_kms[0],
         o.velocity_window_kms[1],
@@ -903,7 +916,7 @@ mod tests {
                 }
                 let mut p = p.clone();
                 p.object.source = spec2.objects[0].source;
-                build_record(&spec2, &p, "h", &r).unwrap()
+                build_record(&spec2, &p, "0.0.0", &r).unwrap()
             })
             .collect()
     }
