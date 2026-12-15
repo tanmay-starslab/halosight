@@ -1,3 +1,4 @@
+// Source-level on purpose: the viewer3d.js shader is a string patch chain inside a 4000 line WebGL closure that needs a real GL context; this test dumps the final fragment shader in node and compares it to the committed CGM Atlas copy. Pixel comparison is scripts/e2e_atlas_parity.py.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
