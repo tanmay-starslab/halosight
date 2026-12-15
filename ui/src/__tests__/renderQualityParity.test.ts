@@ -150,7 +150,7 @@ describe('render info', () => {
       'max 3D texture 2048', 'Device pixel ratio: 2', 'canvas 2880 by 1800', 'settled 1, moving 0.65', 'Bound gas levels: L0 L1', 'Bound star levels: S0', 'Governor: 60fps-crisp, settled',
       'Decode stars S0: webp via main-thread GL', 'Decode gas HI L0: gz exact', 'Decode gas HI L1: 2D canvas inexact', 'Inexact decodes: 1',
       'OffscreenCanvas: yes, WebGL2 on main yes, in worker no', 'GL RGB kept, 2D canvas RGB lost']) assert.ok(t.includes(want), want);
-    for (const l of t.split('\n')) assert.ok(!/[|·•]/.test(l), `no separators: ${l}`);
+    for (const l of t.split('\n')) assert.ok(!/[|\u00b7\u2022]/.test(l), `no separators: ${l}`);
     assert.equal(Object.keys(DECODE_LABELS).length, 7);
   });
   it('says so when the 3D view has not answered', () => {
