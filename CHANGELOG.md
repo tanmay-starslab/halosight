@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 2D Maps: hosted objects are no longer locked to the 256 cube. The cube map still appears at once, labelled `Preview from 256 cube, voxel X kpc`; when the server advertises `capabilities.hosted_cells` the real gas cells are then rendered at any pixel size up to the advertised cap (4096), with stage progress (downloading, parsing, drawing), Cancel, Start for downloads over 100 MB, Retry and Use Fast buttons for the errors that allow them, and one line under the map from the server's provenance: cell size and pixel size, with an amber note when pixels are finer than the cells. Every option and the export now go through the server for hosted objects. Older servers and the static site keep today's behaviour. Tests run against a mock of the contract (`ui/src/test/mockHostedCells.ts`).
+
 ### Fixed
 
 - 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).

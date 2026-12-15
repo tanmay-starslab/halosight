@@ -1,5 +1,6 @@
 /** Pure helpers for the 2D Maps settings column: pixels, kernel, field of view, overlays, persistence. */
 import { computeDataRange, computePercentileRange } from './colormaps2d';
+import { errorCodeOf, hostedErrorInfo, parseHostedCellsLimits, type HostedCellsLimits } from './hostedCells';
 import type { MapDepositionUi, MapRenderBody } from './mapRequest';
 
 export const MAPS2D_PREFS_KEY = 'cgs.maps2d.v1';
@@ -128,6 +129,8 @@ export interface MapsLimits {
   asyncThresholdMpix: number;
   /** What the server's current snapshot can be mapped as; empty on servers that only map gas. */
   particleTypes: ParticleTypeInfo[];
+  /** Real-cell maps of hosted objects; null on servers without them and on the static site. */
+  hostedCells: HostedCellsLimits | null;
 }
 
 export interface ParticleTypeInfo {
@@ -185,6 +188,7 @@ export const LEGACY_MAP_LIMITS: MapsLimits = {
   angleRange: [-360, 360],
   asyncThresholdMpix: Infinity,
   particleTypes: [],
+  hostedCells: null,
 };
 
 const strList = (v: unknown, fallback: string[]): string[] =>
@@ -222,7 +226,13 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
     angleRange: angle,
     asyncThresholdMpix: asyncThreshold,
     particleTypes: parseParticleTypes(r.particle_types),
+    hostedCells: caps.hosted_cells === true ? parseHostedCellsLimits(r.hosted_cells, r.async_jobs) : null,
   };
+}
+
+/** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is the cap the server advertises for those maps. */
+export function hostedMapLimits(lim: MapsLimits): MapsLimits {
+  return lim.hostedCells ? { ...lim, maxPix: lim.hostedCells.maxPix } : lim;
 }
 
 /** True when this server advertises the capability (never true on a legacy server). */
@@ -465,6 +475,9 @@ function applyParticle(
 
 /** Plain text for a failed map request, from the status and the JSON body when there is one. */
 export function describeMapHttpError(status: number, body: unknown, retryAfter?: string | null): string {
+  const coded = errorCodeOf(body);
+  const known = coded ? hostedErrorInfo(coded.code, coded.detail) : null;
+  if (known) return known.text;
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const msg = typeof b.error === 'string' ? b.error : '';
   if (status === 413) {
