@@ -32,7 +32,7 @@ declare -A SOURCES=(
 # Paths (relative to portals/) that HaloSight owns and the sync must not delete or overwrite.
 # shortcut: kept until these changes are upstreamed to the sibling portal repos; then drop them from this list.
 HALOSIGHT_KEEP=(
-  # device-tier gate: Macs with "Apple GPU" are high tier (docs/GPU_TIER.md); upstream index.html still classes them weak
+  # device-tier gate: Macs reporting Apple GPU are high tier (docs/GPU_TIER.md); upstream index.html still classes them weak
   "shared/js/liquidbg.js"
   "cgm/js/liquidbg.js"
   "cgm/index.html"
