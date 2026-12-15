@@ -110,9 +110,20 @@ The bundle (`gas.cgs1`, median 54 MB, 84 bytes per cell, 400 kpc cutout) is fetc
 - Depth: the whole bundle along the line of sight unless `depth_kpc` is given.
 - `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` keep the work budget of `4e7` pixel-cell evaluations; above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `budget`, `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
 - Region: the cells reach 400 kpc from the halo centre. A view wholly outside answers 422 `out_of_region`; a view partly outside renders, leaves the empty pixels NaN and sets `provenance.region.outside_bundle`. Sky projections need the observer inside the cutout.
-- A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`.
+- A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`, unless a bricked pack of the object exists (next section).
 - `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A wait of more than `download_timeout_s` (120) for a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; the transfer carries on and the next request joins it.
 - A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and against the ETag kept with the cached file. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
+
+### Bricked real cells (objects over 512 MiB, ICM, IGM)
+
+When the bundle is over the in-memory limit, or the object has no `gas.cgs1` at all, and its folder holds a `cgs-bricked/1` pack (`gas.cgsb`, `gas.cgsb-idx`, `gas.cgsb.json`, see [bricked-cells.md](bricked-cells.md)), the same requests are served from the pack. The map footprint (field of view, depth window, view direction, centre shift, kernel support of the cells) decides which bricks are range-read; only those are fetched, held and drawn. The pixels equal, within float summation order (the pack keeps its cells in Morton order), the map of the full snapshot: a cell outside the footprint inflated by its own kernel support cannot reach a pixel (tested over random frames, sizes, methods, kernels and `hsml_fac`, bit for bit against the same cells in pack order).
+
+- `provenance.route` is `"bricked"` and `provenance.bricked` has `bricks_used`, `bricks_total`, `bytes_in_view` (bricks the view needs), `bytes_downloaded` (range reads this request, 0 when the bricks were cached), `range_requests`, `cells_loaded`. `bundle_bytes` is the size of the whole pack, `n_cells_total` its cells, `bundle_sha256` the hash of its metadata and index, `n_cells_in_view` and `cell_support_kpc` as for a bundle.
+- A view that needs more brick bytes than `hosted_cells.bricked.max_view_bytes` (the in-memory limit, at most 1 GiB) answers 413 `bricked_view_too_large` with `bytes`, `max_view_bytes`, `bricks`, `bricks_total` and `suggestion: "smaller_view"`, before anything is downloaded. The bricks are held twice while a map is drawn (cache and cells), so the limit bounds memory at about twice that.
+- `voronoi_slice` and sky projections need every cell and answer 422 `bricked_view_unsupported`.
+- Sync `/render` and `/export` ask for a job (409 `use_jobs`, `bytes` = the view's brick bytes) when the view is over `sync_max_download_bytes`. A job's `download` stage is the range read.
+- A pack written before this release has no per-brick kernel bound (`brick_max_map_h_kpc`) and cannot serve maps; the answer stays `bundle_not_found` or `bundle_too_large_use_bricked` with `detail.bricked_pack: "pack_without_map_index"`. Write it again with `brick_pack`. Periodic boxes are not served. Range failures answer 502 `bundle_download_failed` with `detail.reason: "range_read"`.
+- Preflight adds `servable` (cells or a usable pack) and, for a pack, `bricked: {bricks_total, n_cells, pack_bytes, max_view_bytes}`; `route` is `"bricked"` and `bytes` the pack size. `GET /api/maps/limits` adds `capabilities.hosted_cells_bricked` and `hosted_cells.bricked`.
 
 ### `provenance`
 
@@ -129,6 +140,7 @@ Present in the map answer, in a finished job's `result` and `settings`, and in e
 | `particle_types`, `deposition` | `["gas"]`; the deposition actually used |
 | `elapsed_ms` | `total`, `download`, `parse`, `render`, `encode` |
 | `cache` | `{hit, bundle_download_ms, parse_ms}`; on a hit both times are 0 |
+| `route`, `bricked` | only for a bricked pack: `"bricked"` and the bricks and bytes read, see above |
 
 Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL`, and `.npy` has the header only.
 
@@ -156,11 +168,11 @@ Body `{"error": sentence, "code": ..., "detail": {...}}`.
 | Status | `code` |
 |---|---|
 | 404 | `bundle_not_found` |
-| 413 | `bundle_too_large_use_bricked`, `exact_budget_exceeded`, `map_too_large` |
+| 413 | `bundle_too_large_use_bricked`, `bricked_view_too_large`, `exact_budget_exceeded`, `map_too_large` |
 | 502 | `bundle_download_failed` (with `Retry-After`) |
 | 504 | `bundle_download_timeout` (with `Retry-After`) |
 | 409 | `use_jobs` |
-| 422 | `out_of_region`, `particle_type_unavailable`, `invalid_fov`, `missing_object_id` |
+| 422 | `out_of_region`, `particle_type_unavailable`, `invalid_fov`, `missing_object_id`, `bricked_view_unsupported` |
 | 400 | `invalid_source`, `invalid_object_id` |
 
 ## Parity and speed

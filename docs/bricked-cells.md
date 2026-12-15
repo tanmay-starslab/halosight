@@ -36,6 +36,20 @@ they sit. The first pass loads the bricks within twice the largest cell size of 
 crosses. An empty load is never accepted (the radius doubles). The loaded subset's index inherits
 the full snapshot's support (`SpatialIndex::set_support`), so clipping is identical.
 
+## Maps
+
+`cgs_core::bricked_map` draws 2D maps from a pack. `BrickedPack::map_bricks(&MapFootprint)` lists the bricks whose seed
+bounding box, grown by the brick's largest kernel support `H` (times `hsml_fac`, at least 1.35 pixels in the image
+plane, `H` along the line of sight), meets the view slab. No certificate loop is needed: a cell touches a pixel only
+through its kernel, so a cell outside the inflated slab cannot change the map. `resolve_map` fetches those bricks
+(refusing before any fetch above a byte cap) and `assemble_map` builds the snapshot with the full snapshot's bulk
+velocity (`bulk_velocity_kms` in `gas.cgsb.json`; kinematic maps subtract it). `brick_max_map_h_kpc` (per brick, the
+largest `H`, rounded up) is new in the metadata; packs without it serve rays but not maps. Sky projections and
+`voronoi_slice` need all cells (the nearest seed of a pixel has no kernel bound) and are refused. The server route is
+described in [MAPS_API.md](MAPS_API.md). Tests: `cargo test -p cgs-core --lib bricked_map`,
+`cargo test -p cgs-server --lib maps_hosted::tests::bricked`; real objects with
+`cargo run --release -p cgs-core --example bricked_map_check -- gas.cgs1 pack_dir`.
+
 ## Server
 
 `/api/hosted/raycast` first tries the single `gas.cgs1` as before. When that is 404 or over the

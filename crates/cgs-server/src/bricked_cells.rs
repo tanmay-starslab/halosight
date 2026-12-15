@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const GAP_BYTES: u64 = 64 * 1024;
 const MAX_ATTEMPTS: u32 = 5;
 /// One request may pull at most this many bytes of bricks (a ray through a huge dense cluster).
-const MAX_REQUEST_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_REQUEST_BYTES: u64 = 1 << 30;
 
 fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -32,8 +32,15 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
-fn packs() -> &'static Mutex<HashMap<String, Arc<BrickedPack>>> {
-    static P: OnceLock<Mutex<HashMap<String, Arc<BrickedPack>>>> = OnceLock::new();
+/// A pack and the SHA-256 of its metadata and index (the identity shown in map provenance).
+#[derive(Clone)]
+pub struct PackEntry {
+    pub pack: Arc<BrickedPack>,
+    pub sha256: String,
+}
+
+fn packs() -> &'static Mutex<HashMap<String, PackEntry>> {
+    static P: OnceLock<Mutex<HashMap<String, PackEntry>>> = OnceLock::new();
     P.get_or_init(Default::default)
 }
 
@@ -124,6 +131,10 @@ async fn get(url: &str, range: Option<(u64, u64)>) -> Result<Option<Vec<u8>>, St
 
 /// The pack in `base` (a folder URL), or `None` when it has none.
 pub async fn load_pack(base: &str) -> Result<Option<Arc<BrickedPack>>, String> {
+    Ok(load_pack_entry(base).await?.map(|e| e.pack))
+}
+
+pub async fn load_pack_entry(base: &str) -> Result<Option<PackEntry>, String> {
     if let Some(p) = packs().lock().unwrap().get(base) {
         return Ok(Some(p.clone()));
     }
@@ -134,12 +145,15 @@ pub async fn load_pack(base: &str) -> Result<Option<Arc<BrickedPack>>, String> {
         .await?
         .ok_or_else(|| format!("{base}: {META_FILE} present but {INDEX_FILE} missing"))?;
     let p = Arc::new(BrickedPack::parse(&meta, &idx)?);
-    packs().lock().unwrap().insert(base.to_string(), p.clone());
-    Ok(Some(p))
+    let mut both = meta;
+    both.extend_from_slice(&idx);
+    let e = PackEntry { pack: p, sha256: cgs_core::derived_cache::sha256_hex(&both) };
+    packs().lock().unwrap().insert(base.to_string(), e.clone());
+    Ok(Some(e))
 }
 
 /// Bricks `ids` of `base`, through the LRU, as merged range reads. Updates `st`.
-async fn fetch_bricks(
+pub(crate) async fn fetch_bricks(
     base: &str,
     pack: &BrickedPack,
     ids: &[usize],
