@@ -1,0 +1,7 @@
+const STAR_COMP = {mode: 1, occ: [0.4, 0.9], floor: 0.035, core: 0.92, halo: 0.12};   // floor: the stellar envelope fades out below it (raymarch uStarFloor)
+const LOD_C = {gas: 1.0, stars: 0.75, field: {}};
+const NEAR = [0.35, 0.6];
+const FOV = 22;
+const STAR_DEFAULT = {mu0: 22.3, sat: 1.3};
+const STAR_ZOOM = {h: [12, 90], dmag: [-0.5, 1.5], occWide: [0.08, 0.25]};
+const STAR_CLOSE = {occ: [0.06, 0.4], gasW: 0.55};

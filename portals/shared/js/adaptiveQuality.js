@@ -190,7 +190,7 @@ export function createAdaptiveQualityController({baseMaxRung = MOVING_LADDER.len
       if (calibratedExactPR !== null) return Math.min(basePR, calibratedExactPR);
       return basePR;
     },
-    getDprCap: () => dprCap,
+    getDprCap: () => (snapshot?.deviceTier === "low-power" ? dprCap : null),   /* settled frames: Atlas pixel ratio unless low-power */
     getInteractiveDprCap: () => interactiveDprCap,
     getSpvCap: () => (movieActive ? null : spvCap),
     getInteractiveSpvCap: () => (movieActive ? null : interactiveSpvCap),
@@ -224,7 +224,8 @@ export function createAdaptiveQualityController({baseMaxRung = MOVING_LADDER.len
         (spvCap !== null && spvCap < 1.0);
       const exactSpv = studioQualitySpv !== null
         ? (constrained && spvCap !== null ? Math.min(studioQualitySpv, spvCap) : studioQualitySpv)
-        : (spvCap !== null ? Math.min(baseExactSpv, spvCap) : baseExactSpv);
+        : (spvCap !== null && snapshot?.deviceTier === "low-power" ? Math.min(baseExactSpv, spvCap) : baseExactSpv);
+      /* settled frames keep the Atlas sampling on every device but low-power: the shell's stepped-down directive only governs moving frames */
       const rawMoveSpv = studioQualitySpv !== null ? Math.min(movingSpv, studioQualitySpv) : movingSpv;
       const moveSpv = interactiveSpvCap !== null ? Math.min(rawMoveSpv, interactiveSpvCap) : rawMoveSpv;
       return {exactSpv, moveSpv};

@@ -293,7 +293,8 @@ test('viewer3d.js hardens clip planes, gradAt scale, star/dust shaders, LOD hyst
   assert.match(src, /float gv = lg >= 0 && uGasIsNH == 1 \? gasVal\(p, lg\) : \(lw >= 0 \? wVal\(p, lw\) : 0\.0\);/);
   assert.match(src, /float pl = length\(p\);/);
   assert.match(src, /float cosTh = dot\(pl > 1e-5 \? p \/ pl : vec3\(0\.0, 0\.0, 1\.0\), d\);/);
-  assert.doesNotMatch(src, /mix\(0\.885, 1\.0, ms\)/);
+  // Atlas semantics restored (stardust audit 2): keep >= 88.5% of the finer level through the LOD band (starDustVal still fades in)
+  assert.match(src, /sv = mix\(starVal\(p, cs\), sv, mix\(0\.885, 1\.0, ms\)\)/);
   assert.match(src, /float starDustVal\(vec3 p, int l\)/);
   assert.match(src, /vec3 g = lightBg \? mix\(uBg, gas, gm \* \(starOn \? uGasW : 1\.0\) \* \(1\.0 - occ\)\) \* \(starOn \? dustT : 1\.0\)/);
 

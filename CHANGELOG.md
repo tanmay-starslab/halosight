@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
+- A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
+- Guard: `scripts/e2e_atlas_parity.py` (pixel parity with the Atlas shader on synthetic cubes, software GL, in the ui-e2e job) and `starDustAtlasParity.test.ts`. `scripts/make_star_gz.py` writes the missing `.rgba.gz` star copies from the lossless WebPs (not uploaded).
+
 ### Added
 
 - 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.

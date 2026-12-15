@@ -1,0 +1,55 @@
+<!doctype html><meta charset="utf-8"><canvas id="c" width="96" height="96"></canvas>
+<script>
+// Standalone WebGL2 host for a raymarch fragment shader: synthetic star / gas cubes, no network, no three.js.
+// window.renderCase(frag, uniforms, cube) -> RGBA bytes (96x96). Edge-on camera on +x looking at the origin.
+function sh(gl, type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function tex3(gl, unit, n, fmt, data) { const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_3D, t);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage3D(gl.TEXTURE_3D, 0, fmt === "rgba" ? gl.RGBA8 : gl.R8, n, n, n, 0, fmt === "rgba" ? gl.RGBA : gl.RED, gl.UNSIGNED_BYTE, data);
+  for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_3D, p, gl.LINEAR);
+  for (const p of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(gl.TEXTURE_3D, p, gl.CLAMP_TO_EDGE); return t; }
+window.renderCase = (frag, U, cube) => {
+  const cv = document.getElementById("c"), gl = cv.getContext("webgl2", {antialias: false, preserveDrawingBuffer: true, premultipliedAlpha: false});
+  const W = cv.width, Zc = cube.zc, T = Math.tan(cube.fov / 2 * Math.PI / 180), R = Zc + 400;
+  const vs = `#version 300 es
+in vec2 a; out vec3 vPos; uniform vec3 uCamDisk; const float T = ${T}; const float R = ${R}.0;
+void main() { vec3 o = uCamDisk; vPos = o + vec3(-1.0, a.x * T, a.y * T) * R; gl_Position = vec4(a, 0.0, 1.0); }`;
+  const p = gl.createProgram(); gl.attachShader(p, sh(gl, gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl, gl.FRAGMENT_SHADER, "#version 300 es\n" + frag));
+  gl.bindAttribLocation(p, 0, "a"); gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  gl.useProgram(p);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const n = cube.n, e1 = new Uint8Array(1), e4 = new Uint8Array(4);
+  const dummy3 = (u, f) => tex3(gl, u, 1, f, f === "rgba" ? e4 : e1);
+  // sampler units: stars on 0..2, gas 3..5, everything else a 1x1x1 dummy
+  const units = {}; let nu = 0; const names = [];
+  const cnt = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS), act = {};
+  for (let i = 0; i < cnt; i++) { const i2 = gl.getActiveUniform(p, i); act[i2.name.replace(/\[0\]$/, "")] = i2; }
+  const star = cube.star, gas = cube.gas;
+  const bind = {uStar0: ["rgba", star[0]], uStar1: ["rgba", star[1]], uStar2: ["rgba", star[2]], uGas0: ["r", gas[0]], uGas1: ["r", gas[1]], uGas2: ["r", gas[2]]};
+  for (const [name, i2] of Object.entries(act)) {
+    const loc = gl.getUniformLocation(p, name);
+    if (i2.type === gl.SAMPLER_3D) { const u = nu++; const bd = bind[name];
+      if (bd && bd[1]) { tex3(gl, u, n, bd[0], new Uint8Array(bd[1])); } else dummy3(u, /Star|Vel/.test(name) ? "rgba" : "r"); gl.uniform1i(loc, u); continue; }
+    if (i2.type === gl.SAMPLER_2D) { const u = nu++; const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, t);
+      const lw = 256, d = new Uint8Array(lw * 4); for (let i = 0; i < lw; i++) { const x = i / 255; d.set([Math.round(255 * (0.2 + 0.8 * x)), Math.round(255 * (0.3 + 0.4 * x)), Math.round(255 * (1 - 0.8 * x)), 255], i * 4); }
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, lw, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+      for (const q of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, q, gl.LINEAR);
+      for (const q of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, q, gl.CLAMP_TO_EDGE); gl.uniform1i(loc, u); continue; }
+    if (!(name in U)) { if (!/^(uMacro|uEmis)/.test(name)) console.warn("no value for " + name); continue; }
+    const v = [].concat(U[name]);
+    if (i2.type === gl.INT || i2.type === gl.BOOL) gl.uniform1i(loc, v[0]);
+    else if (i2.type === gl.FLOAT) gl.uniform1f(loc, v[0]);
+    else if (i2.type === gl.FLOAT_VEC2) gl.uniform2fv(loc, v);
+    else if (i2.type === gl.FLOAT_VEC3) gl.uniform3fv(loc, v);
+    else if (i2.type === gl.FLOAT_VEC4) gl.uniform4fv(loc, v);
+    else if (i2.type === gl.INT_VEC2) gl.uniform2iv(loc, v);
+    else throw new Error("unhandled uniform type " + name + " " + i2.type);
+  }
+  gl.viewport(0, 0, W, W); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.disable(gl.BLEND);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const out = new Uint8Array(W * W * 4); gl.readPixels(0, 0, W, W, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  return Array.from(out);
+};
+</script>
