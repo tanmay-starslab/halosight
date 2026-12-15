@@ -13,6 +13,7 @@ Find the right guide by what you want to do.
 | See which 46 Dual-Engine Toolkits execute upstream packages vs. native Rust | **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** |
 | Inspect measured live latency, gzip compression, and hosted raycast verification on `sc021` | **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** |
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
+| Check or override the 3D quality tier (Mac "Apple GPU", low/mid/high, context loss) | **[docs/GPU_TIER.md](GPU_TIER.md)** |
 | Set 2D map pixel limits, nearest-bin method, kernel scale, and smoothing | **[docs/MAPS_API.md](MAPS_API.md)** |
 | Try native-resolution detail on zoom (pilot, one TNG50 subhalo) | **[docs/hybrid-zoom.md](hybrid-zoom.md)** |
 | Real cells for objects too big for one bundle (bricked packs) | **[docs/bricked-cells.md](bricked-cells.md)** |

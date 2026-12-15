@@ -32,7 +32,7 @@ function tierGate(scale: string) {
   vm.runInNewContext(m![1].replace('})(window);', '})(window);'), { ...win, window: win, document: win.document, URLSearchParams, JSON });
   return (win.tngTier as { decide: (s: Record<string, unknown>) => string });
 }
-const desktop = { mem: 8, cores: 10, saveData: false, net: '', lost: false, mobile: false };
+const desktop = { mem: 8, cores: 10, saveData: false, net: '', lost: false, mobile: false, desk: true };
 
 describe('tier gate', () => {
   for (const scale of ['cgm', 'icm', 'igm', 'ism']) {
@@ -42,7 +42,7 @@ describe('tier gate', () => {
     });
     it(`${scale}: phones and iPads stay mid even with an Apple GPU, weak GPUs stay mid`, () => {
       const { decide } = tierGate(scale);
-      assert.equal(decide({ ...desktop, mobile: true, gl: { renderer: 'Apple GPU' } }), 'mid');
+      assert.equal(decide({ ...desktop, mobile: true, desk: false, gl: { renderer: 'Apple GPU' } }), 'mid');
       assert.equal(decide({ ...desktop, gl: { renderer: 'Mali-G78' } }), 'mid');
     });
     it(`${scale}: Full is high and ignores a sticky lite, Low power is low, Auto keeps the old rules`, () => {
@@ -57,7 +57,7 @@ describe('tier gate', () => {
   }
   it('the shared WEAK_GPU_RE is the inline one, and has no Apple entry', () => {
     const html = readFileSync(resolve(ROOT, 'portals/cgm/index.html'), 'utf8');
-    const inline = /WEAK = \/(.*?)\/i;/.exec(html)![1];
+    const inline = /WEAK = \/(.*?)\/i[,;]/.exec(html)![1];
     assert.equal(inline, WEAK_GPU_RE.source.replace(/\\\//g, '/'));
     for (const r of APPLE) assert.ok(!WEAK_GPU_RE.test(r), r);
   });
@@ -116,8 +116,9 @@ describe('Render quality setting', () => {
     const src = readFileSync(resolve(ROOT, 'portals/cgm/js/viewer3d.js'), 'utf8');
     const fn = src.slice(src.indexOf('const isMobile = () => {'), src.indexOf('const reduced = ()'));
     assert.ok(fn.indexOf('RQ === "full"') > 0 && fn.indexOf('RQ === "full"') < fn.indexOf('pageTier()'), 'RQ check precedes the tier');
-    assert.ok(fn.indexOf('RQ === "full"') < fn.indexOf('sessionStorage'), 'RQ check precedes the sticky flag');
-    assert.match(src, /if \(RQ !== "full"\) try \{ sessionStorage\.setItem\(LITE_KEY/);
+    assert.ok(fn.indexOf('RQ === "full"') < fn.indexOf('recentLoss()'), 'RQ check precedes the sticky flag');
+    assert.match(src, /const RQ = urlTier\(\) \? "auto" : renderQualityMode\(\)/, 'an explicit ?tier= beats the Render quality');
+    assert.match(src, /nLost >= 2 && RQ !== "full"\) try \{ sessionStorage\.setItem\(LITE_KEY/);
     assert.match(src, /RQ === "full" \? 2\.0 : mobile \? 1\.0 : 2\.0/, 'settled pixel ratio up to 2 on Full');
   });
   it('vizload names the decode path of every cube: gz, worker GL, main-thread GL, 2D canvas inexact', () => {
@@ -130,8 +131,8 @@ describe('Render quality setting', () => {
   it('the 4 portal pages carry the same tier-gate rules', () => {
     for (const s of ['cgm', 'icm', 'igm', 'ism']) {
       const h = readFileSync(resolve(ROOT, `portals/${s}/index.html`), 'utf8');
-      assert.ok(!/WEAK = [^;]*apple gpu/i.test(h), s);
-      assert.match(h, /s\.quality === "full"\) return "high"/);
+      assert.ok(!/WEAK = \/[^/]*apple gpu/i.test(h), s);
+      assert.match(h, /s\.quality === "full"\) return \["high"/);
     }
   });
 });

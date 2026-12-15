@@ -67,6 +67,7 @@ import {
   type LsfMode,
   type MathTypographyMode,
   type RendererPreference,
+  type GpuTierChoice,
   type StudioSettings,
   type SvoBrickBudgetMb,
   type ThemePreference,
@@ -1061,6 +1062,19 @@ export class SettingsModal {
                     <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="120">120 ms</button>
                     <button type="button" class="segmented-btn active" data-setting-seg="tooltipDelayMs" data-value="350">350 ms</button>
                     <button type="button" class="segmented-btn" data-setting-seg="tooltipDelayMs" data-value="650">650 ms</button>
+                  </div>
+                </div>
+
+                <div class="settings-row" data-search-row data-search-keywords="gpu tier quality stars dust resolution mac apple low mid high">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">3D Quality Tier</div>
+                    <div class="settings-row-sub">Auto lets the viewer decide from your device. Applies when the next galaxy loads. Copy Diagnostics shows the tier in use.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="3D quality tier">
+                    <button type="button" class="segmented-btn active" data-setting-seg="gpuTier" data-value="auto">Auto</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="gpuTier" data-value="low">Low</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="gpuTier" data-value="mid">Mid</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="gpuTier" data-value="high">High</button>
                   </div>
                 </div>
 
@@ -2166,6 +2180,9 @@ export class SettingsModal {
         switch (key) {
           case 'experienceMode':
             settingsStore.update({ experienceMode: val as ExperienceMode });
+            break;
+          case 'gpuTier':
+            settingsStore.update({ gpuTier: val as GpuTierChoice });
             break;
           case 'tooltipDelayMs':
             settingsStore.update({ tooltipDelayMs: Number(val) as TooltipDelayMs });
@@ -3826,6 +3843,7 @@ export class SettingsModal {
 
     syncSeg('experienceMode', settings.experienceMode);
     syncSeg('tooltipDelayMs', String(settings.tooltipDelayMs));
+    syncSeg('gpuTier', settings.gpuTier);
     syncSeg('themePreference', settings.themePreference);
     syncSeg('accentTheme', settings.accentTheme);
     syncSeg('workspaceLayoutPreset', activeLayoutPresetId(WORKSPACE_LAYOUT_PRESETS, settings));

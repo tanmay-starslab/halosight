@@ -33,6 +33,7 @@ import type {
   IncomingHandsFreeMessage,
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
+import { setGpuTierInfo } from '../lib/gpuTierInfo';
 import { store } from '../state/store';
 import type { CosmicObject, LayerState, StudioState } from '../types';
 import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
@@ -1447,6 +1448,8 @@ export class Viewport3D {
     if (!settingsStore.get().tooltipsEnabled) {
       params.set('tooltips', '0');
     }
+    const gpuTier = settingsStore.get().gpuTier;
+    if (gpuTier !== 'auto') params.set('tier', gpuTier);
     const curExposure = settingsStore.get().viewportExposure;
     if (Math.abs(curExposure - 1) > 0.005) {
       params.set('exposure', String(curExposure));
@@ -3073,6 +3076,8 @@ export class Viewport3D {
           : null;
         entry.resolve(url);
       }
+    } else if (msg.type === 'cgs:gpu-tier') {
+      setGpuTierInfo(msg);
     } else if (msg.type === 'cgs:telemetry') {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);

@@ -476,13 +476,19 @@ const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5"
    perf R5: with the page's device tier (html[data-tier], js/tier.js, which folds in all of the above) it is every tier
    below high, and the low tier adds pixel ratio 0.75, a 128 MB budget and gas only (lowTier). */
 const LITE_KEY = "tng50.gpuLite";
-const RQ = renderQualityMode();   /* auto | full | low-power, read once per page load */
-const pageTier = () => document.documentElement.dataset.tier || null;
+/* ?tier=low|mid|high forces the device tier (also when the page has no tier gate, as in the unified 3D stage; the desktop app passes its Settings choice this way) */
+const urlTier = () => { try { const q = new URLSearchParams(location.search).get("tier"); return /^(low|mid|high)$/.test(q || "") ? q : null; } catch { return null; } };
+const RQ = urlTier() ? "auto" : renderQualityMode();   /* auto | full | low-power, read once per page load; an explicit ?tier= (the desktop 3D Quality Tier setting) wins over it */
+const pageTier = () => document.documentElement.dataset.tier || urlTier();
+const tierWhy = () => document.documentElement.dataset.tierWhy || (urlTier() ? "?tier= override" : "no page gate: device signals");
+/* a recent repeated context loss (see onCtxLost): a timestamp that expires after 15 min, so one bad moment does not pin the whole session; "1" is a hand-set force flag */
+const liteMark = v => v === "1" || Date.now() - Number(v) < 9e5;
+const recentLoss = () => { try { return !!window.tngLost || liteMark(sessionStorage.getItem(LITE_KEY)); } catch { return !!window.tngLost; } };
 const isMobile = () => {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   if (RQ === "full") return false; if (RQ === "low-power") return true;   // Settings > Rendering; Full is the Atlas profile, no tier gate and no sticky lite
   if (pageTier()) return pageTier() !== "high";
-  try { if (sessionStorage.getItem(LITE_KEY) === "1") return true; } catch { /* private mode */ }
+  if (recentLoss()) return true;
   if (window.self === window.top && matchMedia("(max-width: 720px)").matches) return true;
   if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
   if (navigator.userAgentData?.mobile) return true;
@@ -740,6 +746,8 @@ async function create(app, opts = {}) {
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
   const isSoftGL = /SwiftShader|llvmpipe|softpipe|lavapipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
+  try { if (window.parent !== window) window.parent.postMessage({type: "cgs:gpu-tier", tier: pageTier() || (mobile ? "mid" : "high"), why: tierWhy(), mobile, softGL: isSoftGL, dpr: devicePixelRatio || 1,
+    renderer: String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || "")}, "*"); } catch { /* no parent */ }
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; desktop allows native HiDPI up to 2.0 (phones 1.0) so embedded zoom:1 viewports match full Retina crispness */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
@@ -1742,9 +1750,14 @@ void main() {
     ev.preventDefault(); ctxLost = true; losses++;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     clearCalQueries();
-    /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
-    if (RQ !== "full") try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }   // Full never carries lite into the next load
-    window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
+    /* one lost context on the high tier is restored lighter in place and not remembered (Safari drops contexts under memory
+       pressure); a loss off the high tier, or a second loss in this load, marks the page lite, and a second one also the session (15 min) */
+    const nLost = window.tngLostN = (window.tngLostN || 0) + 1;
+    if (pageTier() !== "high" || nLost >= 2) {
+      window.tngLost = true;
+      if (nLost >= 2 && RQ !== "full") try { sessionStorage.setItem(LITE_KEY, String(Date.now())); } catch { /* private mode */ }
+      window.tngTier?.apply();
+    }
     if (losses >= 2) { giveUp(); return; }
     say("The 3D view ran short of graphics memory. Restoring it with lighter settings…", true);
     clearTimeout(restoreTimer); restoreTimer = setTimeout(giveUp, 4000); };
