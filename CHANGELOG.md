@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `cgs survey run spec.toml`: batch sightline surveys from one spec file (objects or suites, impact parameter lists, ranges or random draws, ions, resolving power and S/N, ionization model). Casts on hosted real cells, fits Voigt components automatically, resumes after interruption, runs in parallel or as a SLURM array (scripts are written, never submitted), and writes CSV and Parquet tables, NPZ spectra, a covering-fraction table with LaTeX, a methods paragraph and a provenance record. Stand-in rays are refused unless `--allow-standin` and are never pooled with real cells. See `docs/BATCH_SURVEY.md`.
+- `run_survey` in the Python client wraps the same command.
+
 ## [0.9.3] - 2026-12-14
 
 2D Maps get the full set of controls from TNG Viz, plus a fix for the stars and dust look.

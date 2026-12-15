@@ -174,6 +174,18 @@ cgs survey \
   --json
 ```
 
+### Batch Survey From a Spec File (`cgs survey run`)
+
+One TOML file describes objects, sightlines, ions, instrument and models; the run writes tables, spectra, fits, a
+covering-fraction table, a methods paragraph and a provenance record, and resumes after interruption. Full grammar
+in [BATCH_SURVEY.md](BATCH_SURVEY.md).
+
+```bash
+cgs survey run examples/survey/tng50_radial.toml --out survey-out/tng50-radial --workers 4
+cgs survey run examples/survey/demo_standin.toml --allow-standin --out survey-out/demo   # procedural stand-in, labelled
+cgs survey run spec.toml --out /scratch/$USER/survey --slurm-script                      # writes sbatch scripts, submits nothing
+```
+
 ### SPICE Absorber Catalog (`--absorbers` & `--salsa-compat`)
 
 ```bash

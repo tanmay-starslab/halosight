@@ -25,6 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tracing_subscriber::EnvFilter;
 
+mod survey_out;
+mod survey_run;
+mod survey_spec;
+
 /// Structured CLI error distinguishing argument/validation errors (exit code 2)
 /// from runtime/IO/solver failures (exit code 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1240,7 +1244,11 @@ struct VoxelizeArgs {
 }
 
 #[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct SurveyArgs {
+    /// `cgs survey run spec.toml`: a batch survey from a spec file (see docs/BATCH_SURVEY.md).
+    #[command(subcommand)]
+    sub: Option<SurveySubcommand>,
     /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
     #[arg(short, long, default_value = "demo-cgm")]
     snapshot: String,
@@ -1286,6 +1294,59 @@ struct SurveyArgs {
     out: Option<PathBuf>,
     /// Emit full machine-readable JSON output.
     #[arg(long, default_value_t = false, conflicts_with = "csv")]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum SurveySubcommand {
+    /// Run a batch survey from a TOML spec: sightlines, spectra, Voigt fits, covering fractions, provenance.
+    Run(Box<SurveyRunArgs>),
+}
+
+#[derive(clap::Args)]
+struct SurveyRunArgs {
+    /// Spec file (TOML). Grammar: docs/BATCH_SURVEY.md.
+    spec: PathBuf,
+    /// Output directory (default `survey-out/<survey name>`); an existing directory is resumed.
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Rays cast at the same time (1..=256).
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=256)
+    )]
+    workers: usize,
+    /// Base URL of a running `cgs serve` to cast hosted objects on, instead of in-process.
+    #[arg(long)]
+    url: Option<String>,
+    /// Bearer token for `--url` (defaults to the CGS_AUTH_TOKEN environment variable).
+    #[arg(long)]
+    token: Option<String>,
+    /// HTTP timeout in milliseconds for `--url` requests (100..=300000).
+    #[arg(
+        long,
+        default_value_t = 120_000,
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(100..=300_000)
+    )]
+    timeout_ms: u64,
+    /// Keep rays cast on a procedural stand-in. They are labelled in every table and never pooled with real cells.
+    #[arg(long, default_value_t = false)]
+    allow_standin: bool,
+    /// Cast only shard I of N (rays with index % N == I) and skip the tables; merge with `--aggregate-only`.
+    #[arg(long, value_name = "I/N")]
+    shard: Option<String>,
+    /// Build tables and provenance from the stored rays without casting anything.
+    #[arg(long, default_value_t = false, conflicts_with = "shard")]
+    aggregate_only: bool,
+    /// Write sbatch array and merge scripts under `<out>/slurm/` and exit; nothing is submitted.
+    #[arg(long, default_value_t = false)]
+    slurm_script: bool,
+    /// Expand and count the rays, then exit.
+    #[arg(long, default_value_t = false)]
+    dry_run: bool,
+    /// Emit a machine-readable summary.
+    #[arg(long, default_value_t = false)]
     json: bool,
 }
 
@@ -2574,7 +2635,10 @@ impl Cli {
             Commands::Maps(args) => args.json,
             Commands::Camels(args) => args.json,
             Commands::Voxelize(args) => args.json,
-            Commands::Survey(args) => args.json,
+            Commands::Survey(args) => match &args.sub {
+                Some(SurveySubcommand::Run(run)) => run.json,
+                None => args.json,
+            },
             Commands::Inspect(args) => args.json,
             Commands::Health(args) => args.json,
             Commands::Backends(args) => args.json,
@@ -6682,7 +6746,38 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
         }
         Commands::Survey(args) => {
-            run_survey_command(*args).await?;
+            if let Some(SurveySubcommand::Run(run)) = args.sub {
+                let spec_name = run.spec.file_stem().map_or_else(
+                    || "survey".to_string(),
+                    |s| s.to_string_lossy().to_string(),
+                );
+                let shard = run
+                    .shard
+                    .as_deref()
+                    .map(survey_run::parse_shard)
+                    .transpose()
+                    .map_err(CliError::Usage)?;
+                survey_run::run_survey_spec(survey_run::RunOptions {
+                    out: run
+                        .out
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("survey-out").join(spec_name)),
+                    spec_path: run.spec,
+                    workers: run.workers,
+                    url: run.url,
+                    token: run.token,
+                    timeout_ms: run.timeout_ms,
+                    allow_standin: run.allow_standin,
+                    shard,
+                    aggregate_only: run.aggregate_only,
+                    slurm_script: run.slurm_script,
+                    dry_run: run.dry_run,
+                    json: run.json,
+                })
+                .await?;
+            } else {
+                run_survey_command(*args).await?;
+            }
         }
         Commands::Inspect(args) => {
             run_inspect_command(*args).await?;
@@ -7037,6 +7132,7 @@ fn format_survey_entries_csv(body: &serde_json::Value) -> String {
 
 async fn run_survey_command(args: SurveyArgs) -> Result<(), CliError> {
     let SurveyArgs {
+        sub: _,
         snapshot,
         demo_cells,
         n_rays,

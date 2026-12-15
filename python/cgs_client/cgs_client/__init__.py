@@ -27,6 +27,7 @@ from .jupyter import (
     embed_workbench,
     render_response_html,
 )
+from .survey import SurveyError, SurveyResult, run_survey
 from .tools import (
     DEFAULT_REGISTRY,
     ToolError,
@@ -53,6 +54,8 @@ __all__ = [
     "HostedRayCastUnavailableError",
     "LiveRpcError",
     "REAL_UPSTREAM_TOOLKIT_SLUGS",
+    "SurveyError",
+    "SurveyResult",
     "TOOLKIT_STATUS_SUBPATH",
     "VALID_ENGINE_MODES",
     "VALID_HI_MODELS",
@@ -73,6 +76,7 @@ __all__ = [
     "load_user_tools_module",
     "radial_profile_summary",
     "render_response_html",
+    "run_survey",
     "validate_base_url",
     "validate_toolkit_id",
     "velocity_width_v90",

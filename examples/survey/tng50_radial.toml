@@ -1,0 +1,36 @@
+# Radial O VI, C IV and H I profile around one TNG50 halo on real simulation cells.
+# Run: cgs survey run examples/survey/tng50_radial.toml --out survey-out/tng50-radial --workers 4
+# The first run downloads the hosted gas bundle (resumable); re-running the same command continues
+# where an interrupted run stopped.
+
+[survey]
+name = "tng50-radial"
+seed = 2026
+description = "O VI, C IV, H I radial profile, TNG50 subhalo 488530, COS G130M like"
+
+[[target]]
+object_id = "cgm-488530"
+simulation = "TNG50-1"      # only used to pick the simulation citation for the methods paragraph
+
+[sightlines]
+b_range = { min = 10.0, max = 200.0, n = 6, spacing = "log" }   # kpc
+azimuth_deg = [0.0, 120.0, 240.0]
+inclination_deg = [60.0]
+length_kpc = 400.0
+
+[observation]
+ions = ["HI", "CIV", "OVI"]
+instrument = "COS-G130M"    # label only; the resolving power below is what is applied
+resolving_power = 18000
+snr = 20                    # per resolution element
+v_min_kms = -400
+v_max_kms = 400
+
+[model]
+ionization = "c17-fg11"
+hi_model = "snapshot"
+
+[covering]
+log_n_min = 13.5
+sigma = 3.0
+bins = [10.0, 30.0, 60.0, 100.0, 200.0]

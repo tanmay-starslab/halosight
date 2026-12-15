@@ -8,6 +8,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** — Docker, Apptainer/Slurm HPC (`halosight-hpc`), reverse-proxy auth/CORS &amp; Python SDK deployment
 - **[docs/API.md](API.md)** — HTTP REST, `/ws/telemetry`, `/ws/live` JSON-RPC 2.0, `cgs_client`, MCP &amp; `cgs-cli` reference
 - **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** — Verified power-user `cgs` CLI recipes (`health`, `inspect`, `raycast`, `survey`, `map`, `volume`, `backends`, `toolkit`, `--json`, `--hi-model`, `--salsa-compat`)
+- **[docs/BATCH_SURVEY.md](BATCH_SURVEY.md)** — `cgs survey run spec.toml`: batch sightlines, spectra, Voigt fits, covering fractions, resume, SLURM array scripts and provenance
 - **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** — Live execution matrix for all 46 Dual-Engine Toolkits &amp; upstream workbenches
 - **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition

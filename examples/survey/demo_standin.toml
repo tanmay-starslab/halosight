@@ -1,0 +1,24 @@
+# Seconds-long smoke test on the procedural demo halo. These are stand-in rays, not simulation data,
+# so the run is refused unless you pass --allow-standin, and every table labels them stand_in.
+# Run: cgs survey run examples/survey/demo_standin.toml --allow-standin --out survey-out/demo
+
+[survey]
+name = "demo-standin"
+seed = 7
+
+[[target]]
+snapshot = "demo-cgm"
+demo_cells = 3000
+
+[sightlines]
+b = [20.0, 60.0, 120.0]
+azimuth_deg = [0.0, 90.0]
+
+[observation]
+ions = ["HI", "CIV", "OVI"]
+resolving_power = 18000
+snr = 20
+
+[covering]
+log_n_min = 13.0
+n_bins = 2

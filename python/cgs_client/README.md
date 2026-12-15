@@ -77,6 +77,20 @@ python3 python/cgs_client/examples/upstream_toolkit_provenance_workflow.py \
   --output-json provenance_report.json
 ```
 
+## Batch Surveys
+
+`run_survey` runs `cgs survey run` (spec grammar in `docs/BATCH_SURVEY.md`) and reads the tables back. It needs the `cgs` binary on `PATH`. Stand-in rays (procedural demo halos) are refused unless `allow_standin=True`.
+
+```python
+from cgs_client import run_survey
+
+res = run_survey("examples/survey/tng50_radial.toml", "survey-out/tng50-radial", workers=4)
+covering = res.table("covering_fraction")   # list of dicts; empty field means null
+print(res.provenance()["validity"])         # real_cells and stand_in counts
+```
+
+A bearer token for `url=` is passed to the child through `CGS_AUTH_TOKEN`, not on the command line.
+
 ## Dual-Engine Toolkit Helpers
 
 - **Generic API (all 46 slugs):** `cgs.toolkit_status(slug)` and `cgs.toolkit_run(slug, payload)` work for every slug in `CANONICAL_TOOLKIT_SLUGS`.
