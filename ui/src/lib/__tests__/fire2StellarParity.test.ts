@@ -66,7 +66,7 @@ test('CGM viewer3d preserves native 2.0 HiDPI DPR, high full-bleed calibration f
   // Native 2.0 desktop DPR cap (not 1.5)
   assert.match(
     src,
-    /isSoftGL \? 0\.5 : lowTier \? 0\.75 : mobile \? 1\.0 : 2\.0/,
+    /isSoftGL \? 0\.5 : lowTier \? 0\.75 : RQ === "full" \? 2\.0 : mobile \? 1\.0 : 2\.0/,
     'Desktop DPR cap must allow native 2.0 HiDPI rendering',
   );
 

@@ -9962,6 +9962,8 @@ window.addEventListener("message", (ev) => {
         render3dCompareOverlay();
       }
     });
+  } else if (msg.type === "cgs:request-render-info") {
+    Promise.resolve(viewer?.getRenderInfo?.()).then((info) => postToParent({ type: "cgs:render-info", info: info || null }), () => postToParent({ type: "cgs:render-info", info: null }));
   } else if (msg.type === "cgs-set-ui-mode") {
     const nextUiMode = msg.mode === "explorer" ? "explorer" : "research";
     document.documentElement.dataset.uiMode = nextUiMode;

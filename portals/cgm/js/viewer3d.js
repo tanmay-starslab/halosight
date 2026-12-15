@@ -45,11 +45,13 @@ import {CLOUDY_LINES, CLOUDY_DEFAULT_LINE, CLOUDY_EPS_MIN, CLOUDY_EPS_MAX, CLOUD
   isCloudyLine, cloudyLineMeta, cloudySbOffset, loadCloudyLut, computeCloudyEmissivityCube} from "./cloudy_emissivity.js";
 import {makeMaterial, applyEmissionMode, macroMax, packMacro, lodWindow, strictPatch} from "./raymarch.js";
 import {planDetail, bricksFromMeta, makeLru, needsRebuild} from "./hybrid_zoom.js";
-import {makeLoader, HostError, fetchText} from "./vizload.js";
+import {makeLoader, HostError, fetchText, imageData} from "./vizload.js";
 import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
   createLodQueue} from "../../shared/js/progressive_lod.js";
 import {MOVING_LADDER, pickMovingRung, createMovingGovernor,
   createAdaptiveQualityController} from "../../shared/js/adaptiveQuality.js";
+import {renderQualityMode} from "../../shared/js/renderQuality.js";
+import {probeRenderEnv} from "../../shared/js/renderInfo.js";
 import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {installUnifiedTooltip} from "./unifiedTooltip.js";
@@ -474,9 +476,11 @@ const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5"
    perf R5: with the page's device tier (html[data-tier], js/tier.js, which folds in all of the above) it is every tier
    below high, and the low tier adds pixel ratio 0.75, a 128 MB budget and gas only (lowTier). */
 const LITE_KEY = "tng50.gpuLite";
+const RQ = renderQualityMode();   /* auto | full | low-power, read once per page load */
 const pageTier = () => document.documentElement.dataset.tier || null;
 const isMobile = () => {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
+  if (RQ === "full") return false; if (RQ === "low-power") return true;   // Settings > Rendering; Full is the Atlas profile, no tier gate and no sticky lite
   if (pageTier()) return pageTier() !== "high";
   try { if (sessionStorage.getItem(LITE_KEY) === "1") return true; } catch { /* private mode */ }
   if (window.self === window.top && matchMedia("(max-width: 720px)").matches) return true;
@@ -543,7 +547,7 @@ async function create(app, opts = {}) {
   const V3 = a => new T.Vector3(a[0], a[1], a[2]);
   const Lv = V3(frame.Lhat).normalize(), Xv = V3(frame.xhat).normalize(), Yv = V3(frame.yhat).normalize();
   T.ColorManagement.enabled = false;                       // LUT and CSS colours are sRGB values: pass them straight through
-  const mobile = isMobile(), lowTier = mobile && pageTier() === "low", deviceMemory = navigator.deviceMemory ?? 8;
+  const mobile = isMobile(), lowTier = RQ === "low-power" || (mobile && pageTier() === "low"), deviceMemory = navigator.deviceMemory ?? 8;
 
   /* ---- DOM: the stage (el, moved between the full host and the thumbnail) and the control column (ctlBox) ---- */
   const MM_SPEC = multiMessengerList(manifest);
@@ -743,7 +747,7 @@ async function create(app, opts = {}) {
   const baseMaxRung = lowTier ? 1 : MOVING_LADDER.length - 1;
   const adaptiveCtl = createAdaptiveQualityController({baseMaxRung});
   const calcPR = () => {
-    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
+    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : RQ === "full" ? 2.0 : mobile ? 1.0 : 2.0) * (isSoftGL ? 1 : cssZoom()));
     const dprCap = adaptiveCtl.getDprCap();
     return dprCap !== null ? Math.min(base, dprCap) : base;
   };
@@ -1465,7 +1469,7 @@ void main() {
       /* tf3d: the TF editor's histograms come from the loaded cube (its bytes are dropped next): code counts of every level,
          and a half-resolution copy of L0 / L1 for the value x gradient histogram of the 2D editor (2 MB each) */
       if (kind === "gas") { try { it.codes = histCodes(r.data, 3); if (L !== "L2") it.sub = half2(r.data, r.n); } catch { /* histogram only */ } }
-      setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: r.format, ms: Math.round(r.ms), decodeMs: Math.round(r.decodeMs || 0), webpError: r.webpError, smoothed: r.smoothed || 0}]);
+      setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: r.format, path: r.decodePath || r.format, ms: Math.round(r.ms), decodeMs: Math.round(r.decodeMs || 0), webpError: r.webpError, smoothed: r.smoothed || 0}]);
       if (r.inexact) { inexactKeys.add(key); lastLod = null; lodStatus(); }
       evict(); return it; })().finally(() => { if (PEND.get(key) === pend) PEND.delete(key); }); PEND.set(key, pend); }
     return PEND.get(key);
@@ -1739,7 +1743,7 @@ void main() {
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     clearCalQueries();
     /* the next viewer in this session (reload, galaxy switch) starts in the constrained profile */
-    try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }
+    if (RQ !== "full") try { sessionStorage.setItem(LITE_KEY, "1"); } catch { /* private mode */ }   // Full never carries lite into the next load
     window.tngTier?.apply();   // perf R5: a context loss puts the page on the low tier for the rest of the session
     if (losses >= 2) { giveUp(); return; }
     say("The 3D view ran short of graphics memory. Restoring it with lighter settings…", true);
@@ -2261,6 +2265,7 @@ void main() {
     exposure: 1.0, contrast: 1.0, saturation: 1.0, toneMapping: "linear",
     bloomStrength: 0.0, bloomThreshold: 0.72, vignette: 0.0, backdrop: "deep-space",
   };
+  let lastSpv = null;
   function draw(exact = true, acc = false) {
     if (disposed) return;
     const drawT0 = viewer.hooks?.onDraw ? performance.now() : 0;
@@ -2273,6 +2278,7 @@ void main() {
     const baseExactSpv = hVis() < 30 ? 2.0 : 1.0;
     const {exactSpv, moveSpv} = adaptiveCtl.computeEffectiveSpv({baseExactSpv, movingSpv, studioQualitySpv});
     const priorBound = hasPriorBound();
+    lastSpv = {exact: exactSpv, moving: moveSpv};
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && !priorBound && (exact || useMovingExact) ? 1 : 0;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? studioDustStrength : 0.0;
@@ -4093,8 +4099,19 @@ void main() {
     render();
   }
 
+  /* Help > Copy Diagnostics and the Render info readout: what this page really runs on (see portals/shared/js/renderInfo.js) */
+  let envP = null;
+  async function getRenderInfo() {
+    const gl = renderer.getContext(), lv = levels(), bound = o => Object.keys(o).filter(k => o[k] === "bound"), loads = stats.loads || [];
+    const decode = {}; for (const l of loads) decode[l.key] = l.path;
+    return {mode: RQ, tier: pageTier() || adaptiveCtl.getSnapshot()?.deviceTier || "none", mobile, lowTier, pr: +curPR.toFixed(2), exactPR: +exactPR.toFixed(2), dpr: devicePixelRatio || 1,
+      canvas: [canvas.width, canvas.height], governor: {...movGov.state(), moving}, adaptive: adaptiveCtl.getSnapshot(), spv: lastSpv,
+      bound: {gas: bound(lv.gas), stars: bound(lv.stars)}, decode, inexact: inexactKeys.size, ...(await (envP ||= probeRenderEnv(gl, imageData)))};
+  }
+
   function setAdaptiveQuality(directive) {
     if (disposed || !directive || typeof directive !== "object") return;
+    if (renderQualityMode() === "full" && directive.deviceTier === "low-power" && !isSoftGL) directive = {...directive, deviceTier: "webgl2-desktop"};   // Full keeps the Atlas settled frame
     const snap = adaptiveCtl.applyDirective(directive);
     if (!snap) return;
     if (adaptiveCtl.isMovieActive()) return;
@@ -4109,7 +4126,7 @@ void main() {
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, setRenderPaused, compositePostFxToCanvas,
     blitMat, getPostFxState: () => ({ ...studioPostFx }),
-    setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(),
+    setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(), getRenderInfo,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames, getExportCube, getCameraPose, renderMovieFrame, endMovie,
     sampleRayVelocityProfile, setSelectedRaySuppressed,

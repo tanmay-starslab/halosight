@@ -57,6 +57,8 @@ export interface DeviceCapabilityProbe {
   rendererPreference?: GovernorRendererPreference;
   /** Optional user FPS cap (e.g. 0 = uncapped, 24, 30, 60, 120). */
   fpsCap?: number;
+  /** Settings, Rendering, Render quality: Full keeps a desktop on the desktop tier, Low power forces the low-power tier. */
+  renderQuality?: 'auto' | 'full' | 'low-power';
 }
 
 export interface DeviceTierProfile {
@@ -201,10 +203,12 @@ const SOFTWARE_OR_LOW_POWER_GPU_RE =
   /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render|warp|mesa offscreen|mali-4|adreno\s*\(tm\)\s*[23]\d\d|powervr\s*sgx/i;
 
 const INTEGRATED_GPU_RE =
-  /intel.*(?:uhd|hd\s*graphics|iris|arc\s*graphics)|amd\s*radeon(?:\(tm\))?\s*(?:graphics|vega\s*[36789]|7[468]0m|6[68]0m)|apple\s*m[1-4](?!\s*(?:pro|max|ultra))|adreno|mali|apple\s*gpu/i;
+  /intel.*(?:uhd|hd\s*graphics|iris|arc\s*graphics)|amd\s*radeon(?:\(tm\))?\s*(?:graphics|vega\s*[36789]|7[468]0m|6[68]0m)|adreno|mali/i;
 
 const DISCRETE_GPU_RE =
   /nvidia|geforce|rtx|gtx|quadro|tesla|radeon\s*(?:rx|pro|vii|vega\s*(?:56|64))|apple\s*m[1-4]\s*(?:pro|max|ultra)|intel\s*arc\s*a\d{3}/i;
+
+const DISPLAY_RATE_SLACK = 1.05;
 
 const DEFAULT_CONFIG: Required<GovernorConfig> = {
   emaAlpha: 0.15,
@@ -282,8 +286,10 @@ export function classifyDeviceTier(probe: DeviceCapabilityProbe = {}): DeviceCla
   const isIntegratedGpu =
     renderer.length > 0 && !isDiscreteGpu && INTEGRATED_GPU_RE.test(renderer);
   const hasWebGl2 = probe.hasWebGl2 !== false;
+  const quality = probe.renderQuality ?? 'auto';
   const isConstrainedHardware =
     !hasWebGl2 ||
+    quality === 'low-power' ||
     powerSave ||
     caveat ||
     isSoftwareGpu ||
@@ -341,7 +347,7 @@ export function classifyDeviceTier(probe: DeviceCapabilityProbe = {}): DeviceCla
     deviceTier = 'webgpu-high';
   } else if (isDiscreteGpu) {
     deviceTier = 'webgl2-desktop';
-  } else if (isIntegratedGpu || isMobile || cores <= 4 || memGb <= 4) {
+  } else if (quality !== 'full' && (isIntegratedGpu || isMobile || cores <= 4 || memGb <= 4)) {
     deviceTier = 'webgl2-integrated';
   } else {
     deviceTier = 'webgl2-desktop';
@@ -726,8 +732,10 @@ export class AdaptiveFpsGovernor {
     if (curIdx > maxAllowedIdx) {
       const nextHigherFps = FPS_TIER_LADDER[curIdx - 1];
       const nextHigherBudgetMs = fpsToBudgetMs(nextHigherFps);
-      const upgradeThresholdMs = nextHigherBudgetMs * this.config.upgradeBudgetRatio;
-      if (this.emaFrameMs < upgradeThresholdMs && clampedMs <= nextHigherBudgetMs) {
+      // A 60 Hz display never delivers frames faster than 16.7 ms, so a threshold under the budget (0.75x) is unreachable there:
+      // running at the display rate (within 5 %) is as good as a frame rate can get.
+      const upgradeThresholdMs = nextHigherBudgetMs * Math.max(this.config.upgradeBudgetRatio, DISPLAY_RATE_SLACK);
+      if (this.emaFrameMs < upgradeThresholdMs && clampedMs <= nextHigherBudgetMs * DISPLAY_RATE_SLACK) {
         this.underBudgetStreak++;
         if (this.underBudgetStreak >= this.config.upgradeConsecutiveSamples) {
           this.targetFps = nextHigherFps;
@@ -892,7 +900,7 @@ export class AdaptiveFpsGovernor {
   updatePreferences(
     patch: Pick<
       DeviceCapabilityProbe,
-      'rendererPreference' | 'fpsCap' | 'powerSaveMode' | 'devicePixelRatio' | 'rendererString'
+      'rendererPreference' | 'fpsCap' | 'powerSaveMode' | 'devicePixelRatio' | 'rendererString' | 'renderQuality'
     >,
   ): FrameStepResult {
     const shouldClearLoss =

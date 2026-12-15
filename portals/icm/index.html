@@ -181,15 +181,19 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
    the WebGL probe (gl) once per session after first paint. ?tier= overrides; ?gpu= and ?bg= keep their own meaning.
    decide() is pure (tests/js/tier_unit.mjs). An unknown GPU (no probe yet) is mid, never low. */
 (function (w) {
-  var K = "tng50.tier", WEAK = /mali|adreno|powervr|videocore|tegra|apple gpu|intel.*\b(hd|uhd) graphics/i;
+  var K = "tng50.tier", WEAK = /mali|adreno|powervr|videocore|tegra|intel.*\b(hd|uhd) graphics/i;   /* no "apple gpu": a Mac is a desktop, phones and iPads are s.mobile */
   function decide(s) {
-    if (s.lost || s.saveData || /2g|3g/.test(s.net || "") || (s.mem > 0 && s.mem <= 2) || (s.cores > 0 && s.cores <= 2) || (s.gl && s.gl.stills)) return "low";
+    if (s.quality === "low-power") return "low";
+    if (s.lost && s.quality !== "full" || s.saveData || /2g|3g/.test(s.net || "") || (s.mem > 0 && s.mem <= 2) || (s.cores > 0 && s.cores <= 2) || (s.gl && s.gl.stills)) return "low";
+    if (s.quality === "full") return "high";   // Settings > Rendering: Full is the Atlas profile on any GPU that is not software
     if (s.mobile || !s.gl || (s.mem > 0 && s.mem <= 4) || (s.cores > 0 && s.cores <= 4) || WEAK.test(s.gl.renderer || "")) return "mid";
     return "high";
   }
   function ss(k, v) { try { return v === undefined ? w.sessionStorage.getItem(k) : w.sessionStorage.setItem(k, v); } catch (e) { return null; } }
   function signals(gl) { var n = w.navigator || {}, c = n.connection || {}, ua = n.userAgent || "", mm = function (q) { return !!(w.matchMedia && w.matchMedia(q).matches); };
-    return {mem: n.deviceMemory, cores: n.hardwareConcurrency, saveData: !!c.saveData, net: c.effectiveType || "", lost: ss("tng50.gpuLite") === "1", gl: gl,
+    var rq = null; try { var p = JSON.parse(w.localStorage.getItem("cgs.display.v1") || "null"); rq = p && p.v === 1 && p.host && p.host.renderQuality; } catch (e) { /* none */ }
+    var mob = !!(n.userAgentData && n.userAgentData.mobile) || /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1) || (mm("(pointer: coarse)") && !mm("(any-pointer: fine)"));
+    return {quality: /^(auto|full|low-power)$/.test(rq || "") ? rq : (mob ? "auto" : "full"), mem: n.deviceMemory, cores: n.hardwareConcurrency, saveData: !!c.saveData, net: c.effectiveType || "", lost: ss("tng50.gpuLite") === "1", gl: gl,
       mobile: !!(n.userAgentData && n.userAgentData.mobile) || /Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(ua) || (/Macintosh/.test(ua) && n.maxTouchPoints > 1) ||
         (mm("(pointer: coarse)") && !mm("(any-pointer: fine)")) || mm("(max-width: 720px)")}; }
   var q = null, gl = null; try { q = new URLSearchParams(location.search).get("tier"); } catch (e) { /* no URL */ }

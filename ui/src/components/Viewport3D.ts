@@ -62,6 +62,8 @@ import type {
   SplatRenderModeConfig,
   RenderStudioTransferFunction2DPayload,
 } from './RenderStudioPanel';
+import { getRenderQuality, RENDER_QUALITY_EVENT } from '../lib/renderQuality';
+import { renderInfoLines, setRenderInfoSource, type HostRenderInfo, type IframeRenderInfo } from '../lib/renderInfo';
 import {
   applyTransferFunction2DPresetToState,
   type TransferFunction2DPresetId,
@@ -129,6 +131,30 @@ function ensureLodHudStyles(): void {
   background: rgba(250, 250, 248, 0.92);
   border-color: rgba(24, 24, 27, 0.14);
   color: #18181b;
+}
+.cgs-render-info-chip {
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+.cgs-render-info-pop {
+  position: absolute;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 18;
+  margin: 0;
+  max-width: min(520px, calc(100% - 24px));
+  max-height: 60%;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-glass-strong, rgba(16, 20, 28, 0.92));
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));
+  color: var(--text-primary, rgba(236, 240, 246, 0.92));
+  font: 11px/1.5 var(--font-mono, monospace);
+  white-space: pre-wrap;
+  user-select: text;
 }
 .cgs-lod-hud[hidden] {
   display: none !important;
@@ -948,6 +974,9 @@ export class Viewport3D {
   private onBrushParcelEventBound: (ev: Event) => void;
   private onSubsetMaskEventBound: (ev: Event) => void;
   private onAdaptiveLodEventBound: (ev: Event) => void;
+  private onRenderQualityBound: () => void;
+  private renderInfoWaiter: ((info: IframeRenderInfo | null) => void) | null = null;
+  private renderInfoChipEl: HTMLButtonElement | null = null;
   private onLocalResEventBound: (ev: Event) => void;
   private onSplatRenderModeEventBound: (ev: Event) => void;
   private onViewportKeyDownBound: (ev: KeyboardEvent) => void;
@@ -966,6 +995,7 @@ export class Viewport3D {
         rendererPreference: initialSettings.rendererPreference,
         fpsCap: initialSettings.fpsCap,
         powerSaveMode: initialSettings.powerSaveMode,
+        renderQuality: getRenderQuality(),
       }),
       {
         emaAlpha: 0.3,
@@ -1283,6 +1313,13 @@ export class Viewport3D {
       }
     });
 
+    this.onRenderQualityBound = () => {
+      const res = this.fpsGovernor.updatePreferences({ renderQuality: getRenderQuality() });
+      if (res.changed) this.postAdaptiveQuality(res.directive);
+    };
+    window.addEventListener(RENDER_QUALITY_EVENT, this.onRenderQualityBound);
+    setRenderInfoSource(() => this.askRenderInfo());
+
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
       if (
         changed.has('rendererPreference') ||
@@ -1296,6 +1333,7 @@ export class Viewport3D {
           rendererPreference: _settings.rendererPreference,
           fpsCap: _settings.fpsCap,
           powerSaveMode: _settings.powerSaveMode,
+          renderQuality: getRenderQuality(),
         });
         if (res.changed) {
           this.postAdaptiveQuality(res.directive);
@@ -2122,6 +2160,49 @@ export class Viewport3D {
     return resolveViewportExpectedOrigin(hostOrigin, iframeSrc, API_BASE);
   }
 
+  /** Ask the 3D page what it runs on (GL strings, decode paths, governor); null after 2.5 s without an answer. */
+  private askRenderInfo(): Promise<{ host: HostRenderInfo; info: IframeRenderInfo | null }> {
+    const d = this.fpsGovernor.getDirective();
+    const host = { quality: getRenderQuality(), tier: d.deviceTier, targetFps: d.targetFps, dpr: window.devicePixelRatio || 1 };
+    if (!this.iframeReady) return Promise.resolve({ host, info: null });
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => done(null), 2500);
+      const done = (info: IframeRenderInfo | null) => {
+        window.clearTimeout(timer);
+        this.renderInfoWaiter = null;
+        resolve({ host, info });
+      };
+      this.renderInfoWaiter = done;
+      this.post({ type: 'cgs:request-render-info' });
+    });
+  }
+
+  /** Small chip in the HUD status lane; click shows the same lines Copy Diagnostics copies. No modal. */
+  private ensureRenderInfoChip(): void {
+    if (this.renderInfoChipEl || this.destroyed) return;
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'cgs-lod-hud cgs-render-info-chip';
+    chip.textContent = 'Render info';
+    chip.setAttribute('data-tooltip', 'GPU, render quality and star decode path of this 3D view');
+    chip.setAttribute('aria-expanded', 'false');
+    const pop = document.createElement('pre');
+    pop.className = 'cgs-render-info-pop';
+    pop.hidden = true;
+    chip.addEventListener('click', async () => {
+      const open = pop.hidden;
+      pop.hidden = !open;
+      chip.setAttribute('aria-expanded', String(open));
+      if (!open) return;
+      pop.textContent = 'Reading';
+      const { host, info } = await this.askRenderInfo();
+      pop.textContent = renderInfoLines(host, info).join('\n');
+    });
+    this.ensureHudStatusLane().appendChild(chip);
+    this.el.appendChild(pop);
+    this.renderInfoChipEl = chip;
+  }
+
   private postRaw(payload: Record<string, unknown>): void {
     try {
       const targetOrigin = this.resolveIframeTargetOrigin();
@@ -2860,6 +2941,7 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
+      this.ensureRenderInfoChip();
       for (const resolve of this.readyWaiters) {
         resolve(true);
       }
@@ -3091,6 +3173,8 @@ export class Viewport3D {
         this.syncActivePresetUI(null);
         this.renderStudioPanel?.clearActiveCameraBookmark();
       }
+    } else if (msg.type === 'cgs:render-info') {
+      this.renderInfoWaiter?.((msg.info as IframeRenderInfo | null) ?? null);
     } else if (msg.type === 'cgs-save-pop-state') {
       if (Boolean(msg.open) && this.renderStudioPanel?.isOpen()) {
         this.renderStudioPanel.setOpen(false);
@@ -4096,6 +4180,8 @@ export class Viewport3D {
     this.iframeReady = false;
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
+    window.removeEventListener(RENDER_QUALITY_EVENT, this.onRenderQualityBound);
+    setRenderInfoSource(null);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
     window.removeEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
     window.removeEventListener('cgs:set-projection', this.onProjectionEventBound);

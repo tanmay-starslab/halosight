@@ -99,6 +99,7 @@ export async function imageData(blob) {
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE && gl.getError() === gl.NO_ERROR) {
         gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
         gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.deleteFramebuffer(fb); gl.deleteTexture(tex); bmp.close?.();
+        out.viaGL = true;   // read by decodeAtlas: the render info reports which decode path ran
         return out;
       }
     } catch { /* fall back to 2d canvas below */ }
@@ -113,7 +114,7 @@ export async function imageData(blob) {
 export async function decodeAtlas(blobs, n, kind) {
   const parts = await Promise.all(blobs.map(imageData));
   const raw = atlasToRaw(parts, n, kind);
-  return {raw, sha: await sha256Hex(raw)};
+  return {raw, sha: await sha256Hex(raw), gl: parts.every(p => p.viaGL)};
 }
 /* FE-10: the same in a 2-worker pool (decode_worker.js), so gas and star cubes decode in parallel off the main thread;
    any worker failure falls back to decodeAtlas on this thread */
@@ -124,7 +125,7 @@ function decodeOffThread(blobs, n, kind) {
     if (dPool.length < 2) {
       const w = new Worker(new URL("./decode_worker.js", import.meta.url), {type: "module"});
       w.onmessage = ev => { const p = dP.get(ev.data.id); dP.delete(ev.data.id); if (!p) return;
-        if (ev.data.error) p.reject(Object.assign(new Error(ev.data.error), {decode: true})); else p.resolve({raw: new Uint8Array(ev.data.raw), sha: ev.data.sha}); };
+        if (ev.data.error) p.reject(Object.assign(new Error(ev.data.error), {decode: true})); else p.resolve({raw: new Uint8Array(ev.data.raw), sha: ev.data.sha, gl: ev.data.gl, worker: true}); };
       w.onerror = ev => { ev.preventDefault?.(); dBroken = true; for (const worker of dPool) worker.terminate(); dPool.length = 0; const ps = [...dP.values()]; dP.clear();
         for (const p of ps) decodeAtlas(p.blobs, p.n, p.kind).then(p.resolve, p.reject); };
       dPool.push(w);
@@ -294,7 +295,7 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     if (r.sha !== cube.raw_sha256)
       throw Object.assign(new Error(`WebP decode is not byte-exact (sha256 ${r.sha.slice(0, 12)} ≠ ${cube.raw_sha256.slice(0, 12)})`), {cached, raw: r.raw});
     got.forEach((g, i) => { if (!g.cached) cachePut(U.webp[i], g.blob); });       // FE-03: cache only verified bytes
-    return {data: r.raw, format: "webp", fetchMs: t1 - t0, decodeMs: performance.now() - t1, bytes: cube.webp.bytes.reduce((a, x) => a + x, 0)};
+    return {data: r.raw, format: "webp", decodePath: `webp-${r.worker ? "worker" : "main"}-${r.gl ? "gl" : "2d"}`, fetchMs: t1 - t0, decodeMs: performance.now() - t1, bytes: cube.webp.bytes.reduce((a, x) => a + x, 0)};
   }
   async function gzOnce(cube, U, readCache, prio, signal) {
     if (signal?.aborted) throw Object.assign(new Error("gz: cancelled"), {cancelled: true});
@@ -308,7 +309,7 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
       if (h !== cube.raw_sha256) throw Object.assign(new Error(`${name}: sha256 mismatch`), {cached: g.cached});
     }
     if (!g.cached) cachePut(U.gz, g.blob);
-    return {data: raw, format: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes ?? g.blob.size};
+    return {data: raw, format: "gz", decodePath: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes ?? g.blob.size};
   }
   /* run once from the cache (if any); a cached copy that fails decoding or the hash is deleted and refetched once */
   async function verified(fn, urls) {
@@ -328,7 +329,7 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
         if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
         if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes) {
           console.error(`vizload: ${cube.webp?.paths?.[0]}: ${errs[0].message}; no gzip copy hosted, using the INEXACT decode (star colours and dust may be wrong)`);
-          return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message, inexact: true}; }
+          return {data: errs[0].raw, format: "webp", decodePath: "canvas2d-inexact", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message, inexact: true}; }
         errs.push(x);
       } }
     const e = new Error([...new Set(errs.map(x => x.message))].join("; "));      // final: no "Failed to fetch; Failed to fetch"

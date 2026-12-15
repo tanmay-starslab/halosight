@@ -91,7 +91,8 @@ import { formatShortcutLabel } from '../lib/shortcutKeys';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
 import { escapeHtml } from '../utils/mathFormat';
-import { RESET_DISPLAY_EVENT } from '../state/displayPrefs';
+import { RESET_DISPLAY_EVENT, RENDER_QUALITIES, type RenderQuality } from '../state/displayPrefs';
+import { getRenderQuality, setRenderQuality } from '../lib/renderQuality';
 import {
   FPS_CAP_OPTIONS,
   IONIZATION_TABLE_OPTIONS,
@@ -1299,6 +1300,18 @@ export class SettingsModal {
                   </div>
                 </div>
 
+                <div class="settings-row" data-search-row data-search-keywords="render quality full low power atlas stars dust resolution">
+                  <div class="settings-row-text">
+                    <div class="settings-row-title">Render quality</div>
+                    <div class="settings-row-sub">Full matches the web Atlas.</div>
+                  </div>
+                  <div class="segmented settings-seg" role="group" aria-label="Render quality">
+                    <button type="button" class="segmented-btn" data-setting-seg="renderQuality" data-value="auto" data-tooltip="Lower quality only on phones and tablets">Auto</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="renderQuality" data-value="full" data-tooltip="Atlas sampling and full pixel ratio on every device">Full</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="renderQuality" data-value="low-power" data-tooltip="Fewer samples and a lower pixel ratio, for battery">Low power</button>
+                  </div>
+                </div>
+
                 <div class="settings-row" data-search-row data-search-keywords="camera projection perspective orthographic 3d">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Default Camera Projection</div>
@@ -2192,6 +2205,17 @@ export class SettingsModal {
             break;
           case 'fpsCap':
             settingsStore.update({ fpsCap: Number(val) as FpsCapOption });
+            break;
+          case 'renderQuality':
+            if (RENDER_QUALITIES.includes(val as RenderQuality)) {
+              setRenderQuality(val as RenderQuality);
+              this.el
+                .querySelectorAll<HTMLButtonElement>('[data-setting-seg="renderQuality"]')
+                .forEach((b) => {
+                  b.classList.toggle('active', b.dataset.value === val);
+                  b.setAttribute('aria-pressed', String(b.dataset.value === val));
+                });
+            }
             break;
           case 'defaultCameraProjection':
             settingsStore.update({ defaultCameraProjection: val as CameraProjectionMode });
@@ -3814,6 +3838,7 @@ export class SettingsModal {
     syncSeg('rendererPreference', effectiveRendererPreference(settings.rendererPreference, settings.powerSaveMode));
     syncSeg('svoBrickBudgetMb', String(settings.svoBrickBudgetMb));
     syncSeg('fpsCap', String(effectiveFpsCap(settings.fpsCap, settings.powerSaveMode)));
+    syncSeg('renderQuality', getRenderQuality());
     syncSeg('defaultCameraProjection', settings.defaultCameraProjection);
     syncSeg('lsfMode', settings.lsfMode);
     syncSeg('velocityFrame', settings.velocityFrame);

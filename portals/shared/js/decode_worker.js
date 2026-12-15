@@ -4,6 +4,6 @@ import {decodeAtlas} from "./vizload.js?v=20261124c";
 let q = Promise.resolve();
 self.onmessage = ev => { const {id, blobs, n, kind} = ev.data;
   q = q.then(async () => {
-    try { const {raw, sha} = await decodeAtlas(blobs, n, kind); self.postMessage({id, raw: raw.buffer, sha}, [raw.buffer]); }
+    try { const {raw, sha, gl} = await decodeAtlas(blobs, n, kind); self.postMessage({id, raw: raw.buffer, sha, gl}, [raw.buffer]); }
     catch (x) { self.postMessage({id, error: String(x && x.message || x)}); }
   }); };

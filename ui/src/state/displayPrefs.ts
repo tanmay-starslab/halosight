@@ -14,6 +14,10 @@ export const RESET_DISPLAY_EVENT = 'cgs:reset-display';
 
 export type Render3dMode = 'clipmap' | 'voronoi' | 'slice';
 
+/** Settings, Rendering, Render quality. Full is the Atlas profile (default on desktop). */
+export type RenderQuality = 'auto' | 'full' | 'low-power';
+export const RENDER_QUALITIES: readonly RenderQuality[] = ['auto', 'full', 'low-power'];
+
 export const PERSISTED_LAYER_KEYS = ['gas', 'stars', 'starMix', 'starMu0', 'dust', 'dustLaw', 'dustOpacity', 'virialShell', 'boundingBox'] as const;
 export const PERSISTED_TRANSFER_KEYS = ['preset', 'densityGain', 'floor', 'gamma', 'shade', 'gmax', 'colormap', 'stretch'] as const;
 
@@ -21,6 +25,7 @@ export interface DisplayPrefs {
   layers?: Partial<LayerState>;
   transfer?: Partial<TransferState>;
   renderMode3d?: Render3dMode;
+  renderQuality?: RenderQuality;
 }
 
 const COLORMAPS: readonly string[] = ['inferno', 'viridis', 'plasma', 'magma', 'cividis', 'tng_dusk', 'ice', 'coolwarm', 'grayscale'];
@@ -72,6 +77,7 @@ export function sanitizeDisplayPrefs(raw: unknown): DisplayPrefs {
   if (host.renderMode3d === 'clipmap' || host.renderMode3d === 'voronoi' || host.renderMode3d === 'slice') {
     out.renderMode3d = host.renderMode3d;
   }
+  if (RENDER_QUALITIES.includes(host.renderQuality as RenderQuality)) out.renderQuality = host.renderQuality as RenderQuality;
   return out;
 }
 

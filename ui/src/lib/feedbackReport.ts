@@ -9,6 +9,7 @@ import { openExternalHttpsUrl, isTauriRuntime } from '../api/coreClient';
 import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import { getLastErrorToast } from './feedbackToastLog';
+import { collectRenderLines } from './renderInfo';
 
 export const FEEDBACK_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 /** GitHub rejects very long URLs (about 8 KB); stay well below. */
@@ -33,6 +34,8 @@ export interface Diagnostics {
   objectId: string;
   view: string;
   lastError?: string;
+  /** Render info lines (GPU strings, quality mode, decode paths); see renderInfo.ts. */
+  render?: string[];
 }
 
 /** Remove home-directory paths, file URLs and drive paths so no user name or path leaves the app. */
@@ -100,6 +103,7 @@ export function diagnosticsLines(d: Diagnostics): string[] {
     `Suite: ${d.suite}`,
     `Object: ${d.objectId}`,
     `View: ${d.view}`,
+    ...(d.render ?? []),
     `Last error message: ${d.lastError ?? 'none'}`,
   ];
   return lines.map((l) => scrubSensitive(l));
@@ -127,7 +131,7 @@ export function buildIssueUrl(kind: FeedbackKind, d: Diagnostics, repo = FEEDBAC
 }
 
 export async function openFeedback(kind: FeedbackKind): Promise<void> {
-  const url = buildIssueUrl(kind, collectDiagnostics());
+  const url = buildIssueUrl(kind, { ...collectDiagnostics(), render: await collectRenderLines() });
   if (isTauriRuntime()) {
     await openExternalHttpsUrl(url);
   } else {
@@ -151,7 +155,7 @@ export async function runFeedbackCommand(
   },
 ): Promise<void> {
   if (cmd === 'copy-diagnostics') {
-    const ok = await copy(diagnosticsText(collectDiagnostics()));
+    const ok = await copy(diagnosticsText({ ...collectDiagnostics(), render: await collectRenderLines() }));
     notify(ok ? 'Copied diagnostics' : 'Could not copy diagnostics');
     return;
   }

@@ -956,6 +956,28 @@ describe('Issue #1733 R8 Settings & AI/Portal Sync Fixes', () => {
     }
   });
 
+  it('Render quality row: shows Full on a desktop, saves the pick with the display settings and tells the viewport', async () => {
+    const env = installTestEnv();
+    try {
+      const modal = new SettingsModal();
+      const btns = Array.from(modal.el.querySelectorAll('[data-setting-seg="renderQuality"]')) as unknown as MiniDomElement[];
+      assert.deepEqual(btns.map((b) => b.dataset.value), ['auto', 'full', 'low-power']);
+      const active = () => btns.filter((b) => b.classList.contains('active')).map((b) => b.dataset.value);
+      assert.deepEqual(active(), ['full'], 'desktop default is Full');
+      let heard = '';
+      (globalThis as Record<string, unknown>).window = Object.assign((globalThis as Record<string, unknown>).window ?? {}, {
+        dispatchEvent: (ev: { type: string; detail?: string }) => { if (ev.type === 'cgs:render-quality') heard = String(ev.detail); return true; },
+      });
+      btns[2].click();
+      assert.deepEqual(active(), ['low-power']);
+      assert.equal(JSON.parse(localStorage.getItem('cgs.display.v1') ?? '{}').host.renderQuality, 'low-power');
+      assert.equal(heard, 'low-power');
+      modal.destroy();
+    } finally {
+      env.restore();
+    }
+  });
+
   it('Finding 5: Reset Defaults restores swapPanes, preferLocalPacks, and server cacheQuotaMb; importJson syncs server quota and backend modes', async () => {
     const env = installTestEnv();
     try {
