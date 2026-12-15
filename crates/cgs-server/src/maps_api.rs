@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use cgs_core::maps::{
+use cgs_core::maps::{view_cell_stats, ViewCellStats,
     api_max_map_pix, export_field_map_fits, export_field_map_fits_with, map_mem_budget_bytes,
     plan_map_memory_px, render_field_map_opts, tilt_camera, MAX_SMOOTH_SIGMA_PIX, render_panel_grid, MapOpts, resolve_half_extent_kpc, FieldMap,
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
@@ -102,6 +102,14 @@ pub struct MapRenderRequest {
     /// `metallicity`, `luminosity` (those the snapshot's star block has); see `/api/maps/limits`.
     #[serde(default)]
     pub particle: Option<String>,
+    /// `loaded` (default): the loaded snapshot or demo halo. `hosted_cells`: the real gas cells of
+    /// the hosted object `object_id` (same ids as `/api/hosted/raycast`), at any pixel size up to
+    /// the server cap. The response carries a `provenance` block; a missing bundle is an error,
+    /// never a silent fall back to the 256 cube.
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
 }
 
 fn err_json(status: StatusCode, body: serde_json::Value) -> Box<Response> {
@@ -238,6 +246,7 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
             "binary_payload": true,
             "async_jobs": true,
             "size_estimate": true,
+            "hosted_cells": true,
         },
         "async_jobs": {
             "create": "POST /api/maps/jobs",
@@ -345,6 +354,131 @@ pub(crate) enum Outcome {
     Planned { est_bytes: u64, mpix: f64 },
 }
 
+/// The parsed gas cells of a hosted object, through the raycast bundle loader and its disk and
+/// memory caches. `local_only` never touches the network (used when only planning a job).
+async fn load_hosted(
+    state: &AppState,
+    object_id: &str,
+    scale: Option<&str>,
+    local_only: bool,
+) -> Result<(Arc<LoadedSnapshot>, String, String), Box<Response>> {
+    use crate::hosted_raycast::{load_or_fetch_hosted_bundle, normalize_hosted_object_id, resolve_option_b_candidate_urls};
+    let raw = normalize_hosted_object_id(object_id).map_err(bad_request)?;
+    let urls = resolve_option_b_candidate_urls(state, object_id, &raw, scale, None, None).map_err(bad_request)?;
+    load_or_fetch_hosted_bundle(state, &urls, local_only).await.map_err(|(status, checked, detail)| {
+        let why = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => format!("The real-cell bundle for {object_id} is over this server's size or memory limit ({detail})."),
+            StatusCode::SERVICE_UNAVAILABLE => format!("The real-cell bundle for {object_id} is not cached here and the host is unreachable ({detail})."),
+            _ => format!("No real-cell bundle is published for {object_id}."),
+        };
+        err_json(
+            status,
+            serde_json::json!({
+                "error": format!("{why} No map was drawn; the 256 cube is not substituted."),
+                "source": "hosted_cells", "available": false, "object_id": object_id, "checked_urls": checked,
+            }),
+        )
+    })
+}
+
+/// Cap on exact 2D pixel-cell evaluations: `CGS_EXACT_2D_EVAL_BUDGET`, else the per-thread default
+/// times the worker threads (the work is parallel over cells, so the wall time stays what the
+/// single-thread default was tuned for). A job may run 4 times longer: it can be cancelled and
+/// shows progress, a blocking request cannot.
+fn exact_eval_budget(job: bool) -> u64 {
+    std::env::var("CGS_EXACT_2D_EVAL_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| {
+            let per_thread = cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET * if job { 4 } else { 1 };
+            per_thread.saturating_mul(rayon::current_num_threads().max(1) as u64)
+        })
+}
+
+/// Where a hosted-cell map came from and how fine the cells are in this view.
+fn provenance_json(
+    object_id: &str,
+    url: &str,
+    cache: &str,
+    cells_total: usize,
+    stats: Option<ViewCellStats>,
+    pixel_kpc: f64,
+) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "source": "hosted_cells", "object_id": object_id, "bundle_url": url, "cache_status": cache,
+        "particle": "gas", "cells_total": cells_total, "pixel_kpc": pixel_kpc,
+        "note": "Real gas cells of the hosted bundle. Gas only: stars and dark matter are not in it.",
+    });
+    if let Some(st) = stats {
+        v["cells_in_view"] = st.cells.into();
+        v["cell_size_median_kpc"] = st.median_kpc.into();
+        v["cell_size_min_kpc"] = st.min_kpc.into();
+        v["cell_size_is"] = "kernel support radius".into();
+        v["finer_than_cells"] = (pixel_kpc > 0.0 && pixel_kpc < st.median_kpc).into();
+    }
+    v
+}
+
+struct PixPlan {
+    n_pix: usize,
+    n_pix_y: usize,
+    gx: usize,
+    gy: usize,
+    est: u64,
+    max_accumulators: usize,
+}
+
+/// Pixel limits and the memory plan of a request; needs no snapshot.
+fn plan_pixels(
+    req: &MapRenderRequest,
+    projection: Projection,
+    method: MapMethod,
+    sigma: bool,
+    max_pix: usize,
+) -> Result<PixPlan, Box<Response>> {
+    let (n_pix, n_pix_y) = match (req.n_pix_x, req.n_pix_y) {
+        (Some(x), Some(y)) => (x, y),
+        (None, None) => {
+            let x = req.n_pix.unwrap_or(256);
+            (x, if projection.is_sky() { projection.default_height(x.max(16)) } else { x })
+        }
+        _ => return Err(unprocessable("n_pix_x and n_pix_y must be given together".to_string())),
+    };
+    for (name, v) in [("n_pix_x", n_pix), ("n_pix_y", n_pix_y)] {
+        if v < 16 {
+            return Err(err_json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({ "error": format!("{name} must be at least 16, got {v}"), "min": 16 }),
+            ));
+        }
+        if v > max_pix {
+            return Err(err_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                serde_json::json!({
+                    "error": format!("{name} {v} exceeds the server limit {max_pix}"),
+                    "requested": v, "max": max_pix,
+                    "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
+                }),
+            ));
+        }
+    }
+    let budget = map_mem_budget_bytes();
+    let threads = rayon::current_num_threads();
+    let (gx, gy) = if projection.is_sky() { projection.grid_dims(n_pix, n_pix_y) } else { (n_pix, n_pix_y) };
+    let Some((est, max_accumulators)) = plan_map_memory_px((gx as u64) * (gy as u64), method, sigma, threads, budget) else {
+        return Err(err_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::json!({
+                "error": format!("a {gx} x {gy} map does not fit the memory budget of {} MB", budget >> 20),
+                "requested": n_pix, "budget_mb": budget >> 20,
+                "hint": "ask for fewer pixels, or raise CGS_MAP_MEM_MB on the server",
+            }),
+        ));
+    };
+    Ok(PixPlan { n_pix, n_pix_y, gx, gy, est, max_accumulators })
+}
+
 pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
     let particle_name = req.particle.as_deref().unwrap_or("gas");
     let particle = ParticleType::from_name(particle_name).ok_or_else(|| {
@@ -374,7 +508,43 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     }
     let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
     let method_name = req.method.as_deref().unwrap_or("column");
-    let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
+    let hosted_id = match req.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("loaded") => None,
+        Some("hosted_cells") => Some(
+            req.object_id
+                .clone()
+                .ok_or_else(|| bad_request("source hosted_cells needs object_id".to_string()))?,
+        ),
+        Some(other) => return Err(bad_request(format!("Unsupported source '{other}' (loaded, hosted_cells)"))),
+    };
+    if hosted_id.is_some() && particle != ParticleType::Gas {
+        return Err(unprocessable(
+            "Hosted bundles hold gas cells only; star and dm maps are not available for hosted objects".to_string(),
+        ));
+    }
+    let mut hosted_info: Option<(String, String, String)> = None;
+    let loaded = match &hosted_id {
+        None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
+        Some(id) => {
+            let plan = matches!(mode, RenderMode::Plan);
+            match load_hosted(state, id, req.scale.as_deref(), plan).await {
+                Ok((l, url, cache)) => {
+                    hosted_info = Some((id.clone(), url, cache));
+                    l
+                }
+                // Planning must not download a bundle: validate the pixels and let the job fetch it.
+                Err(_) if plan => {
+                    let projection = Projection::from_name(req.projection.as_deref().unwrap_or("ortho"))
+                        .ok_or_else(|| bad_request("Unsupported projection".to_string()))?;
+                    let m = MapMethod::from_name(method_name, Some(1.0))
+                        .ok_or_else(|| bad_request(format!("Unsupported map method '{method_name}'")))?;
+                    let p = plan_pixels(&req, projection, m, field == MapField::VelSigmaLos, api_max_map_pix())?;
+                    return Ok(Outcome::Planned { est_bytes: p.est, mpix: (p.gx as f64) * (p.gy as f64) / 1e6 });
+                }
+                Err(resp) => return Err(resp),
+            }
+        }
+    };
     check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
@@ -412,32 +582,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     let projection = Projection::from_name(proj_name).ok_or_else(|| {
         bad_request(format!("Unsupported projection '{proj_name}' ({})", Projection::NAMES.join(", ")))
     })?;
-    let (n_pix, n_pix_y) = match (req.n_pix_x, req.n_pix_y) {
-        (Some(x), Some(y)) => (x, y),
-        (None, None) => {
-            let x = req.n_pix.unwrap_or(256);
-            (x, if projection.is_sky() { projection.default_height(x.max(16)) } else { x })
-        }
-        _ => return Err(unprocessable("n_pix_x and n_pix_y must be given together".to_string())),
-    };
-    for (name, v) in [("n_pix_x", n_pix), ("n_pix_y", n_pix_y)] {
-        if v < 16 {
-            return Err(err_json(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                serde_json::json!({ "error": format!("{name} must be at least 16, got {v}"), "min": 16 }),
-            ));
-        }
-        if v > max_pix {
-            return Err(err_json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                serde_json::json!({
-                    "error": format!("{name} {v} exceeds the server limit {max_pix}"),
-                    "requested": v, "max": max_pix,
-                    "hint": "ask for fewer pixels, or raise CGS_MAX_MAP_PIX on the server",
-                }),
-            ));
-        }
-    }
+    let PixPlan { n_pix, n_pix_y, gx, gy, est, max_accumulators } =
+        plan_pixels(&req, projection, method, field == MapField::VelSigmaLos, max_pix)?;
     let incl = req.inclination_deg.unwrap_or(0.0);
     let azim = req.azimuth_deg.unwrap_or(0.0);
     if !(incl.is_finite() && azim.is_finite()) {
@@ -458,31 +604,13 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             serde_json::json!({ "error": "hsml_fac must be finite and > 0, smooth_fwhm_kpc finite and >= 0" }),
         ));
     }
-    let budget = map_mem_budget_bytes();
-    let threads = rayon::current_num_threads();
-    let (gx, gy) = if projection.is_sky() { projection.grid_dims(n_pix, n_pix_y) } else { (n_pix, n_pix_y) };
-    let Some((est, max_accumulators)) = plan_map_memory_px(
-        (gx as u64) * (gy as u64),
-        method,
-        field == MapField::VelSigmaLos,
-        threads,
-        budget,
-    ) else {
-        return Err(err_json(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::json!({
-                "error": format!("a {gx} x {gy} map does not fit the memory budget of {} MB", budget >> 20),
-                "requested": n_pix, "budget_mb": budget >> 20,
-                "hint": "ask for fewer pixels, or raise CGS_MAP_MEM_MB on the server",
-            }),
-        ));
-    };
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let deposition = Deposition::from_name(dep_name).ok_or_else(|| {
         bad_request(format!(
             "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
         ))
     })?;
+    let budget = map_mem_budget_bytes();
     if matches!(mode, RenderMode::Plan) {
         return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6 });
     }
@@ -506,6 +634,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
         }
     };
     let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
+    let hosted_stats = hosted_info.is_some();
+    let exact_budget = exact_eval_budget(matches!(mode, RenderMode::Job(_)));
 
     let res = tokio::task::spawn_blocking(move || {
         let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
@@ -538,8 +668,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             shift_kpc: shift,
             projection,
             center_kpc,
+            exact_eval_budget: Some(exact_budget),
         };
-        render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| (StatusCode::BAD_REQUEST, e))
+        let stats = hosted_stats.then(|| view_cell_stats(render_snap, &map_req, &opts));
+        let cells_total = render_snap.len();
+        let mut map = render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        if let (Some(stats), Some((id, url, cache))) = (stats, hosted_info) {
+            map.provenance = Some(provenance_json(&id, &url, &cache, cells_total, stats, map.pixel_scale_kpc));
+        }
+        Ok(map)
     })
     .await;
     match res {
@@ -553,6 +690,8 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                 "deposition": map.deposition, "inclination_deg": incl, "azimuth_deg": azim,
                 "center_shift_kpc": shift, "model": map.model, "snapshot": map.snapshot_name,
                 "redshift": map.redshift, "unit": map.unit, "log": map.log,
+                "source": if map.provenance.is_some() { "hosted_cells" } else { "loaded" },
+                "object_id": req.object_id, "provenance": map.provenance,
             });
             Ok(Outcome::Done(Box::new(Rendered { map, settings })))
         }
@@ -1382,6 +1521,208 @@ mod tests {
         serde_json::from_slice(b).unwrap()
     }
 
+    /// An app whose disk cache already holds a small real-format bundle for object 488530, with
+    /// the host prefix pointed at a closed port so nothing can reach the network.
+    fn hosted_app() -> (axum::Router, cgs_core::GasSnapshot, std::path::PathBuf) {
+        let mut snap = cgs_core::GasSnapshot::generate_synthetic_cgm(3000, 11);
+        snap.meta.format = cgs_core::SimFormat::ArepoTng;
+        snap.meta.name = "tng50_sub488530_fixture".to_string();
+        snap.meta.rvir_kpc = 200.0;
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let tmp = crate::test_temp::unique_test_dir("cgs-maps-hosted");
+        let file = tmp.join("cache/hf/tng50-sub488530-viz/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_hosted_raycast_prefix("http://127.0.0.1:1/datasets/tanmay-starslab/");
+        // what the server sees after the round trip through the bundle
+        let loaded = cgs_core::GasSnapshot::from_cgs1_bytes(&bytes, "fixture".to_string()).unwrap();
+        (build_router(state), loaded, tmp)
+    }
+
+    async fn post_app(app: &axum::Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let b = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&b).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn hosted_cells_map_equals_brute_force_deposition_of_the_bundle_cells() {
+        let (app, snap, _tmp) = hosted_app();
+        let n = 64usize;
+        let half = 150.0;
+        // mass-weighted mean T by nearest bin, no cube anywhere: every cell lands in one pixel
+        let (st, j) = post_app(
+            &app,
+            "/api/maps/render",
+            serde_json::json!({
+                "source": "hosted_cells", "object_id": "cgm-488530", "field": "T", "weight": "mass",
+                "method": "histo", "view": "xy", "n_pix": n, "half_extent_kpc": half,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{j}");
+        let c = snap.effective_center_kpc();
+        let pix = 2.0 * half / n as f64;
+        let (mut m, mut mt) = (vec![0.0f64; n * n], vec![0.0f64; n * n]);
+        for i in 0..snap.len() {
+            let d = snap.delta_kpc([snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64], c);
+            let (ix, iy) = (((d[0] + half) / pix).floor(), ((d[1] + half) / pix).floor());
+            if ix < 0.0 || iy < 0.0 || ix >= n as f64 || iy >= n as f64 {
+                continue;
+            }
+            let k = iy as usize * n + ix as usize;
+            m[k] += snap.mass_msun[i] as f64;
+            mt[k] += snap.mass_msun[i] as f64 * snap.temp_k[i] as f64;
+        }
+        let log = j["log"].as_bool().unwrap();
+        let vals = j["values"].as_array().unwrap();
+        let (mut filled, mut bad) = (0, 0);
+        for k in 0..n * n {
+            if m[k] > 0.0 {
+                filled += 1;
+                let mean = mt[k] / m[k];
+                let want = if log { mean.log10() } else { mean };
+                let got = vals[k].as_f64().unwrap_or(f64::NAN);
+                let close = (got - want).abs() <= 1e-4 * want.abs().max(1.0);
+                if !close {
+                    bad += 1;
+                }
+            } else {
+                assert!(vals[k].is_null(), "pixel {k} has no cell but a value");
+            }
+        }
+        assert!(filled > 100, "fixture should fill many pixels, got {filled}");
+        assert_eq!(bad, 0, "{bad} of {filled} pixels differ from the brute force");
+        // the response says where the map came from
+        let p = &j["provenance"];
+        assert_eq!(p["source"], "hosted_cells");
+        assert_eq!(p["object_id"], "cgm-488530");
+        assert_eq!(p["cells_total"], snap.len());
+        assert!(p["cells_in_view"].as_u64().unwrap() > 0);
+        assert!(p["cell_size_median_kpc"].as_f64().unwrap() >= p["cell_size_min_kpc"].as_f64().unwrap());
+        assert!(p["cell_size_min_kpc"].as_f64().unwrap() > 0.0);
+        assert!(p["pixel_kpc"].as_f64().unwrap() > 0.0);
+        assert!(p["finer_than_cells"].is_boolean());
+    }
+
+    #[tokio::test]
+    async fn hosted_cells_column_conserves_gas_at_any_pixel_size_and_flags_interpolation() {
+        let (app, _snap, _tmp) = hosted_app();
+        let total = |j: &serde_json::Value| -> f64 {
+            let pix = j["pixel_scale_kpc"].as_f64().unwrap() * 3.0856775814913673e21;
+            j["values"].as_array().unwrap().iter().filter_map(|v| v.as_f64()).map(|v| 10f64.powf(v) * pix * pix).sum()
+        };
+        let mut sums = Vec::new();
+        let mut finer = Vec::new();
+        for n in [64usize, 256, 1024] {
+            let (st, j) = post_app(
+                &app,
+                "/api/maps/render",
+                serde_json::json!({
+                    "source": "hosted_cells", "object_id": "cgm-488530", "field": "nH", "method": "column",
+                    "view": "xy", "n_pix": n, "half_extent_kpc": 400.0, "deposition": "exact_cubic",
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "n={n}: {j}");
+            assert_eq!(j["width"], n);
+            sums.push(total(&j));
+            finer.push(j["provenance"]["finer_than_cells"].as_bool().unwrap());
+        }
+        for s in &sums[1..] {
+            assert!(((s - sums[0]) / sums[0]).abs() < 2e-3, "column integral changes with pixel size: {sums:?}");
+        }
+        assert!(!finer[0] && finer[2], "finer_than_cells must turn on once pixels pass the cell size: {finer:?}");
+    }
+
+    #[tokio::test]
+    async fn hosted_cells_refuse_stars_a_missing_bundle_and_bad_requests_plainly() {
+        let (app, _snap, _tmp) = hosted_app();
+        let base = serde_json::json!({ "source": "hosted_cells", "object_id": "cgm-488530", "n_pix": 32 });
+        let with = |extra: serde_json::Value| {
+            let mut b = base.clone();
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let (st, j) = post_app(&app, "/api/maps/render", with(serde_json::json!({ "particle": "star", "field": "mass" }))).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(j["error"].as_str().unwrap().contains("gas cells only"), "{j}");
+        let (st, j) = post_app(&app, "/api/maps/render", serde_json::json!({ "source": "hosted_cells", "n_pix": 32 })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(j["error"].as_str().unwrap().contains("object_id"));
+        let (st, _) = post_app(&app, "/api/maps/render", with(serde_json::json!({ "source": "cube" }))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, j) = post_app(&app, "/api/maps/render", with(serde_json::json!({ "n_pix": 999999 }))).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{j}");
+        // an object with no bundle is an error that says so, not a map of something else
+        let (st, j) = post_app(&app, "/api/maps/render", with(serde_json::json!({ "object_id": "cgm-999999" }))).await;
+        assert!(matches!(st, StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE), "{st} {j}");
+        assert!(j["error"].as_str().unwrap().contains("not substituted"), "{j}");
+        assert_eq!(j["available"], false);
+        // the same request without a source still draws the demo halo
+        let (st, j) = post_app(&app, "/api/maps/render", serde_json::json!({ "n_pix": 32, "demo_scale": "cgm" })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(j.get("provenance").is_none());
+    }
+
+    #[tokio::test]
+    async fn hosted_cells_work_through_jobs_and_export() {
+        let (app, _snap, _tmp) = hosted_app();
+        let body = serde_json::json!({ "source": "hosted_cells", "object_id": "cgm-488530", "n_pix": 48, "field": "nH" });
+        let (st, j) = post_app(&app, "/api/maps/jobs", body.clone()).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{j}");
+        let id = j["id"].as_str().unwrap().to_string();
+        let mut done = serde_json::Value::Null;
+        for _ in 0..100 {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(format!("/api/maps/jobs/{id}")).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            if v["state"] == "done" || v["state"] == "failed" {
+                done = v;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(done["result"]["provenance"]["source"], "hosted_cells");
+        assert_eq!(done["settings"]["source"], "hosted_cells");
+        let mut e = body.clone();
+        e["format"] = "npy".into();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/maps/export")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(e.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let hdr = resp.headers()["x-cgs-map-settings"].to_str().unwrap().to_string();
+        assert!(hdr.contains("hosted_cells"), "{hdr}");
+    }
+
+
     #[tokio::test]
     async fn limits_advertise_every_capability() {
         let (status, _, b) = call("GET", "/api/maps/limits", serde_json::Value::Null).await;
@@ -1389,7 +1730,7 @@ mod tests {
         let j = map_json(&b);
         for key in [
             "rectangular_pixels", "hsml_fac", "smooth_fwhm", "weight_field", "inclination_azimuth",
-            "center_shift", "fov_units", "depth", "voronoi_slice", "sky_projections", "export",
+            "center_shift", "fov_units", "depth", "voronoi_slice", "sky_projections", "export", "hosted_cells",
         ] {
             assert_eq!(j["capabilities"][key], true, "{key}");
         }
@@ -1519,6 +1860,19 @@ mod tests {
             let (status, _, b) = call("POST", "/api/maps/export", body(extra.clone())).await;
             assert_eq!(status, want, "{extra}: {}", String::from_utf8_lossy(&b));
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    #[test]
+    fn exact_budget_scales_with_threads_and_a_job_gets_four_times_more() {
+        if std::env::var("CGS_EXACT_2D_EVAL_BUDGET").is_ok() {
+            return; // an explicit override is one number for both
+        }
+        let t = rayon::current_num_threads().max(1) as u64;
+        assert_eq!(super::exact_eval_budget(false), cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET * t);
+        assert_eq!(super::exact_eval_budget(true), 4 * super::exact_eval_budget(false));
     }
 }
 

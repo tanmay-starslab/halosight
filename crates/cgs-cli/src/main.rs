@@ -2065,6 +2065,7 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             lut_out_of_range: body
                 .get("lut_out_of_range")
                 .and_then(|v| serde_json::from_value(v.clone()).ok()),
+            provenance: body.get("provenance").cloned(),
         };
         let bytes = cgs_core::maps::export_field_map_fits(&field_map);
         std::fs::write(path, &bytes).map_err(|e| {

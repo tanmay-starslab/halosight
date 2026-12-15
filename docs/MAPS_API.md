@@ -82,6 +82,35 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 
 `state` is `queued`, `running`, `done`, `failed` or `cancelled`. `progress` never decreases, is 0 while queued, 1 when done, and while running is estimated from elapsed time against `time_s` and held at 0.95 until the map is finished, because the renderer reports no progress. Cancelling a running job drops its result at once, but the render itself cannot be interrupted: it runs to the end and then frees its memory, and its concurrency slot is held until then. At most `CGS_MAP_JOBS` (default 2) jobs render at once; a job waits for its memory share of `CGS_MAP_MEM_MB` instead of failing with 503. Finished jobs are kept for 10 minutes, at most 8 of them. Jobs live in server memory and are lost on restart.
 
+## Hosted cells
+
+`/api/maps/render`, `/api/maps/export` and `/api/maps/jobs` take two more fields.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `source` | `loaded` (the loaded snapshot or demo halo) or `hosted_cells` (the real gas cells of a hosted object) | `loaded` |
+| `object_id` | the hosted object, the same ids as `/api/hosted/raycast` (`cgm-488530` or `488530`); needed with `hosted_cells` | none |
+
+With `hosted_cells` the server resolves the object to its CGS1 gas bundle with the same candidate list, disk cache, memory cache and size and memory limits as `/api/hosted/raycast`, then renders from the cells. Every pixel size up to `CGS_MAX_MAP_PIX`, projection, method, kernel, view, tilt, shift and field of view works as for any snapshot. The bundle sits in the server's frame (the viz-pack disk frame), so `view` names mean the same as in the 3D view.
+
+The map carries a `provenance` block (also in a finished job's `result` and in the export header `X-CGS-Map-Settings`):
+
+| Key | Meaning |
+|---|---|
+| `source`, `object_id`, `bundle_url`, `cache_status` | where the cells came from (`MISS` downloaded now, `HIT` disk cache, `MEMORY-HIT` already parsed) |
+| `cells_total`, `cells_in_view` | cells in the bundle, and cells that touch this view |
+| `cell_size_median_kpc`, `cell_size_min_kpc` | kernel support radius `h` (times `hsml_fac`) of the cells in view; absent for sky projections |
+| `pixel_kpc` | pixel width in kpc |
+| `finer_than_cells` | `true` when the pixel is smaller than the median cell size here, so the extra pixels are interpolation |
+
+Gas only: bundles hold no stars or dark matter, so `particle` other than `gas` is a 422. A missing bundle is an error that says so (404, or 503 when the host cannot be reached and nothing is cached, 413 over the size or memory limit; the body has `source: "hosted_cells"`, `available: false` and `checked_urls`). The server never answers with the 256 cube or another halo instead. `POST /api/maps/jobs` validates pixels and memory at once without downloading; the job fetches the bundle and fails with the same message if it is missing.
+
+The 256 cube stays the instant preview in the app; the app asks for the cell map next and swaps it in. `capabilities.hosted_cells` in `/api/maps/limits` tells a client the server can do this.
+
+## Exact deposition budget
+
+`deposition: exact_cubic` and `exact_wendland` refuse a map when the number of pixel-cell evaluations passes a budget (HTTP 400, body names the count and the limit). The budget used to be a fixed 4e7, which refused every size of the 488530 bundle from 512 pixels up. It is now `CGS_EXACT_2D_EVAL_BUDGET` when set, else 4e7 per worker thread times the thread count, so the wall time a request may take stays what 4e7 meant on one thread. A job may use 4 times that. Measured on the 488530 bundle (2,028,706 cells) with `CGS_EXACT_2D_EVAL_BUDGET` unset: the old fixed budget refused `exact_cubic` at every size from 512 pixels (2.5e8 evaluations over a 400 kpc view at 512, 9.3e8 at 1024, 3.6e9 at 2048). With the scaling a 32-thread server draws 1024 pixels exact (80 s on a shared node, 800 kpc wide) and, as a job, 2048 pixels of a 400 kpc view; an 8-thread laptop passes 512 pixels as a request and 1024 as a job, and needs the variable for 2048. Exact costs about 1 to 4 microseconds of CPU per evaluation (the quadrature subdivides every pixel cut by a kernel edge), so it is minutes at 1024 pixels and more, which is why `fast` stays the default and the app sends exact maps of 0.25 megapixels and up as jobs. `fast` on the same bundle, 8 threads on a shared node: 1024 pixels 1.5 s and 2048 pixels 4.0 s, 400 kpc wide. Banded accumulation was not needed: the accumulators already fit `CGS_MAP_MEM_MB`.
+
 ## Server settings
 
 | Variable | Default | Meaning |
@@ -90,6 +119,7 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 | `CGS_MAP_MEM_MB` | 2048 | peak memory budget for field maps; the number of parallel accumulators is reduced to fit it |
 | `CGS_MAP_JOBS` | 2 | jobs rendering at once |
 | `CGS_MAP_JOBS_QUEUE` | 16 | queued plus running jobs before 429 |
+| `CGS_EXACT_2D_EVAL_BUDGET` | 4e7 per thread | exact deposition work cap, pixel-cell evaluations |
 | `CGS_MAP_ASYNC_MPIX` | 4 | megapixels above which `async_recommended` is true |
 
 `GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload`) and short `notes`. A key that is missing means an older server: hide that control.

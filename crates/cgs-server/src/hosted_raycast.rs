@@ -549,7 +549,7 @@ pub(crate) fn resident_estimate(cells: u64, stars: u64, file_bytes: u64) -> u64 
 const BIG_LOAD_BYTES: u64 = 1024 * MIB as u64;
 static BIG_LOAD_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-async fn load_or_fetch_hosted_bundle(
+pub(crate) async fn load_or_fetch_hosted_bundle(
     state: &AppState,
     candidates: &[String],
     prefer_local: bool,

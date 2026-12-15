@@ -467,6 +467,8 @@ function applyParticle(
 export function describeMapHttpError(status: number, body: unknown, retryAfter?: string | null): string {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const msg = typeof b.error === 'string' ? b.error : '';
+  // A missing or oversize real-cell bundle: the server's own words, never "newer server" or "busy".
+  if (b.source === 'hosted_cells' && msg) return msg;
   if (status === 413) {
     const detail = Number.isFinite(Number(b.max)) ? ` (limit ${b.max}${Number.isFinite(Number(b.requested)) ? `, asked ${b.requested}` : ''})` : '';
     return `Map too large${detail}${msg && !detail ? `: ${msg}` : ''}`;

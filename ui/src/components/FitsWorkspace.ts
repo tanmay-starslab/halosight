@@ -551,6 +551,31 @@ interface BackendFieldMapResponse {
   model?: string;
   model_label?: string;
   hi_source?: string;
+  /** Present when the map was drawn from hosted cells. */
+  provenance?: HostedCellsProvenance;
+}
+
+/** What the server says about a map drawn from hosted cells. */
+interface HostedCellsProvenance {
+  source?: string;
+  cells_in_view?: number;
+  cells_total?: number;
+  cell_size_median_kpc?: number;
+  cell_size_min_kpc?: number;
+  pixel_kpc?: number;
+  finer_than_cells?: boolean;
+}
+
+/** One line for the status note: how real the shown map is. Exported for tests. */
+export function describeHostedCells(p: HostedCellsProvenance): string {
+  const n = Number(p.cells_in_view ?? p.cells_total ?? 0);
+  const size = Number(p.cell_size_median_kpc ?? 0);
+  const fmt = (v: number): string => (v >= 10 ? v.toFixed(0) : v >= 1 ? v.toFixed(1) : v.toFixed(2));
+  const parts = ['Real gas cells'];
+  if (n > 0) parts.push(`${n.toLocaleString('en-US')} in view`);
+  if (size > 0) parts.push(`cell size ${fmt(size)} kpc here`);
+  const line = parts.join(', ');
+  return p.finer_than_cells ? `${line}. Pixels finer than the cells are interpolation` : line;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */
@@ -2403,8 +2428,13 @@ export class FitsWorkspace {
 
   /** `star` only when the server says this snapshot has stars and a server map is shown; else `gas`. */
   private activeParticle(): 'gas' | 'star' {
-    if (this.prefs?.particle !== 'star' || this.loadedFits || this.limits.legacy) return 'gas';
+    if (this.prefs?.particle !== 'star' || this.loadedFits || this.limits.legacy || this.hostedCellsObject()) return 'gas';
     return particleDisabledReason(this.limits, 'star') === null && starFieldChoices(this.limits).length > 0 ? 'star' : 'gas';
+  }
+
+  /** A catalog object whose real gas cells the server can draw (hosted bundle, gas only). */
+  private hostedCellsObject(obj: CosmicObject = store.get().activeObject): boolean {
+    return !this.prefs?.serverDemo && hasHostedVizPack(obj);
   }
 
   /** Label, unit and kind of the shown field: the star field under Particles, else the toolbar's gas field. */
@@ -3964,8 +3994,9 @@ export class FitsWorkspace {
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
-    const runBackendMapsRender = async (): Promise<void> => {
-      const reqBody = applyMapOptions(
+    const cellsOk = !isLocalSnapshot && !starMap && this.hostedCellsObject(obj);
+    const runBackendMapsRender = async (refine = false): Promise<void> => {
+      const built = applyMapOptions(
         buildLive2DMapRequest(
           field,
           axis,
@@ -3982,10 +4013,15 @@ export class FitsWorkspace {
         this.limits,
         this.ytMode,
       );
+      const useCells = cellsOk && (refine || !this.prefs.serverDemo);
+      const { demo_scale: _demo, ...noDemo } = built;
+      const reqBody: MapRenderBody = useCells ? { ...noDemo, source: 'hosted_cells', object_id: obj.id } : built;
       const [reqW, reqH] = requestedPixels(reqBody);
       this.beginProgress(reqBody);
       let resp: BackendFieldMapResponse;
-      if (shouldUseJob(bodyMegapixels(reqBody), this.limits)) {
+      // An exact kernel is minutes of work at 1024 pixels and more: a job can be cancelled and shows progress.
+      const exactKernel = reqBody.deposition !== undefined && reqBody.deposition !== 'fast';
+      if (shouldUseJob(bodyMegapixels(reqBody), this.limits) || (exactKernel && hasCap(this.limits, 'async_jobs') && bodyMegapixels(reqBody) >= 0.25)) {
         resp = await this.runMapJob(reqBody, ctrl.signal);
       } else {
         const res = await fetch(`${API_BASE}/api/maps/render`, {
@@ -4031,7 +4067,10 @@ export class FitsWorkspace {
       this.shownProjection = typeof resp.projection === 'string' ? resp.projection : 'ortho';
       this.lastServerNote = reqH === null ? '' : pixelMismatchNote(reqW, w, h, reqH);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
-      const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
+      const cells = resp.provenance?.source === 'hosted_cells' ? resp.provenance : null;
+      const identity = cells
+        ? { displayObjectName: obj.name, dataSource: 'live-backend' as const, snapshotName: resp.snapshot_name ?? null }
+        : resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
       if (identity.dataSource === 'backend-demo' && !isLocalSnapshot && !this.prefs.serverDemo) {
         // The server only has its built-in demo snapshot: never show it as this catalog object.
         this.showNoMap(obj, meta.label);
@@ -4064,10 +4103,18 @@ export class FitsWorkspace {
           : 'Backend Demo Projection';
       const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : undefined;
 
-      this.activeVolumeCube = null;
-      this.activeWeightCube = null;
-      this.activeSigmaCube = null;
-      this.activeVolumeMeta = null;
+      if (cells) {
+        // The cube stays as the preview store; a finer cube level must not draw over the cell map.
+        this.clearFineOverlay(false);
+        this.hostedLevels = null;
+      } else {
+        this.activeVolumeCube = null;
+        this.activeWeightCube = null;
+        this.activeSigmaCube = null;
+        this.activeVolumeMeta = null;
+      }
+      this.cellsShown = cells !== null;
+      this.cellNote = cells ? describeHostedCells(cells) : '';
       this.syncCtrl.setDataSource(identity.dataSource);
       this.setActiveMap({
         width: w,
@@ -4080,15 +4127,19 @@ export class FitsWorkspace {
         redshift: obj.redshift,
         diverging: meta.signed,
         projectionAxis: axis,
-        volumeProvenance: backendProvenance,
-        pvSource: 'snapshot',
-        pvSnapshot: {
-          view: axis,
-          field,
-          scale: obj.scale,
-          demoScale: reqBody.demo_scale,
-          halfExtentKpc: halfExtent,
-        },
+        volumeProvenance: cells ? joinInlineParts(['Real gas cells', ionTag]) : backendProvenance,
+        ...(cells
+          ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_HOSTED }
+          : {
+              pvSource: 'snapshot' as const,
+              pvSnapshot: {
+                view: axis,
+                field,
+                scale: obj.scale,
+                demoScale: reqBody.demo_scale,
+                halfExtentKpc: halfExtent,
+              },
+            }),
       });
       this.lastRenderBody = reqBody;
       this.contourCache = null;
@@ -4099,6 +4150,30 @@ export class FitsWorkspace {
       if (this.active) {
         this.redrawCanvas();
         this.inspector.redrawInspectorCanvases();
+      }
+    };
+
+    /** The cube map is on screen; draw the same view from the real cells and swap it in when ready. */
+    const refine = async (): Promise<void> => {
+      this.cellsShown = false;
+      if (!cellsOk) {
+        this.cellNote = '';
+        return;
+      }
+      if (this.limits.legacy || !hasCap(this.limits, 'hosted_cells')) {
+        this.cellNote = 'Cube preview only, this server cannot draw the cells';
+        return;
+      }
+      this.cellNote = 'Cube preview, drawing the real cells';
+      this.syncSettingsColumn();
+      try {
+        await runBackendMapsRender(true);
+      } catch (err) {
+        if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+        const why = err instanceof MapHttpError ? err.message : 'the local server did not answer';
+        this.cellNote = `Cube preview only, no cell map: ${why}`;
+        this.mapError = '';
+        this.syncSettingsColumn();
       }
     };
 
@@ -4118,6 +4193,7 @@ export class FitsWorkspace {
               if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
               if (velCube.source !== 'synthetic' && rhoCube.source !== 'synthetic') {
                 await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, null);
+                await refine();
                 return;
               }
             }
@@ -4134,6 +4210,7 @@ export class FitsWorkspace {
               rhoCube.source !== 'synthetic'
             ) {
               await this.applyVolumeCubeMap(obj, field, axis, velCube, rhoCube, ctrl.signal, sigCube);
+              await refine();
               return;
             }
           }
@@ -4169,11 +4246,13 @@ export class FitsWorkspace {
               const weightCube = volField === 'nH' ? primaryCube : fetchedWeightCube;
               if (weightCube && weightCube.source !== 'synthetic') {
                 await this.applyVolumeCubeMap(obj, field, axis, primaryCube, weightCube, ctrl.signal, null);
+                await refine();
                 return;
               }
               // Required real weight cube unavailable: do not publish an unweighted mean labeled Density-Weighted.
             } else {
               await this.applyVolumeCubeMap(obj, field, axis, primaryCube, null, ctrl.signal, null);
+              await refine();
               return;
             }
           }
@@ -4903,7 +4982,7 @@ export class FitsWorkspace {
   private vectorWhy(): string | null {
     const p = this.prefs;
     if (this.loadedFits) return 'A local FITS file has no velocity data';
-    if (this.activeVolumeCube !== null) return 'Hosted object, fixed cube. Use Server demo halo for arrows';
+    if (this.activeVolumeCube !== null && !this.cellsShown) return 'Arrows need the cell map, not the cube preview';
     if (this.lastRenderBody === null) return 'No server map to draw arrows on';
     if (this.shownProjection !== 'ortho') return 'Arrows need a flat view, not a sky map';
     if (p.inclinationDeg !== 0 || p.azimuthDeg !== 0) return 'Arrows follow the base view, set tilt and turn to 0';
@@ -5329,6 +5408,9 @@ export class FitsWorkspace {
 
   /** Last render the server answered for the shown map; null when the shown map came from elsewhere. */
   private lastRenderBody: MapRenderBody | null = null;
+  /** Status line about hosted cells: refining, the cell facts, or why the cube is all there is. */
+  private cellNote = '';
+  private cellsShown = false;
   private exporting = false;
 
   private async exportServerMap(): Promise<void> {
@@ -5384,13 +5466,12 @@ export class FitsWorkspace {
     const lim = this.limits;
     const p = this.prefs;
     const fits = Boolean(this.loadedFits);
-    const hosted = !fits && this.activeVolumeCube !== null;
-    const locked = fits || hosted;
+    const locked = fits;
     const body = this.previewBody();
     const ap = optionApplicability(body.method, p.projection);
     const sky = p.projection !== 'ortho';
     const q = <T extends HTMLElement>(slot: string): T | null => this.settingsEl.querySelector<T>(`[data-slot="${slot}"]`);
-    const lockWhy = fits ? 'Local file, fixed grid' : 'Hosted object, fixed 256 cube. The server has no snapshot of it, so use Server demo halo for every option';
+    const lockWhy = 'Local file, fixed grid';
     /** Disables a control and says why in its tooltip; `why` null leaves it enabled. */
     const gate = (slot: string, why: string | null, enabledTip: string): void => {
       const el = q<HTMLInputElement | HTMLSelectElement | HTMLButtonElement>(slot);
@@ -5500,7 +5581,11 @@ export class FitsWorkspace {
     // Particle type: only what the server says the snapshot holds
     const part = q<HTMLSelectElement>('particle-select');
     if (part) {
-      const why = (id: MapParticle): string | null => (lim.legacy ? 'This server maps gas only' : particleDisabledReason(lim, id));
+      const hostedGas = this.hostedCellsObject();
+      const why = (id: MapParticle): string | null =>
+        hostedGas && id !== 'gas'
+          ? 'Hosted cell bundles are gas only'
+          : lim.legacy ? 'This server maps gas only' : particleDisabledReason(lim, id);
       const tips: string[] = [];
       part.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
         const r = why(o.value as MapParticle);
@@ -5591,6 +5676,7 @@ export class FitsWorkspace {
     const notes = [
       p.serverDemo && !ownSnapshot && !fits ? 'Server demo halo, not this object' : '',
       lim.legacy ? 'Older server: square maps only' : '',
+      this.cellNote,
       this.lastServerNote,
       this.vectorNote,
     ].filter(Boolean);

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- 2D Maps: hosted objects draw their map from the real gas cells at the pixel size you ask for, with a provenance line (cell count, cell size here, interpolation warning). The 256 cube is the instant preview and the cell map replaces it; a missing bundle says so. `source: hosted_cells` and `object_id` on `/api/maps/render`, `/export` and `/jobs`, see `docs/MAPS_API.md`.
+- Exact deposition budget scales with the server's threads (`CGS_EXACT_2D_EVAL_BUDGET` overrides), so exact maps at 512 to 2048 pixels of a hosted bundle are no longer refused.
 
 - 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.
 - `cgs survey run spec.toml`: batch sightline surveys from one spec file (objects or suites, impact-parameter and azimuth rules or a seeded random draw, ions, instrument R and S/N, ionization model, velocity window). Casts on hosted real-cell bundles, fits Voigt components per ray and ion, optional per-cell attribution, and writes CSV and Parquet tables, NPZ spectra, a covering-fraction table (CSV and LaTeX), a methods paragraph with citations, a quick-look figure and a provenance manifest.

@@ -270,6 +270,8 @@ pub struct MapOpts {
     /// View centre in the snapshot frame; `None` = the snapshot's own effective centre. A particle
     /// view passes the gas snapshot's centre so every particle type shares one frame.
     pub center_kpc: Option<[f64; 3]>,
+    /// Cap on exact 2D pixel-cell evaluations; `None` = [`crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET`].
+    pub exact_eval_budget: Option<u64>,
 }
 
 impl Default for MapOpts {
@@ -283,6 +285,7 @@ impl Default for MapOpts {
             shift_kpc: [0.0; 3],
             projection: Projection::Ortho,
             center_kpc: None,
+            exact_eval_budget: None,
         }
     }
 }
@@ -459,6 +462,10 @@ pub struct FieldMap {
     /// snapshot `x_HI` directly).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lut_out_of_range: Option<crate::diagnostics::LutOutOfRange>,
+    /// Where the cells came from and how fine they are in this view; set by the server for
+    /// maps drawn from hosted cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -820,7 +827,7 @@ pub fn render_field_map_opts(
             .reduce(|| 0u64, u64::saturating_add);
         crate::sph_deposit::check_exact_2d_budget(
             evals,
-            crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+            opts.exact_eval_budget.unwrap_or(crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET),
         )?;
     }
 
@@ -1246,7 +1253,59 @@ pub fn render_field_map_opts(
         },
         lut_out_of_range: uses_cloudy_lut
             .then(|| g.lut_acc.finish(g.lut_acc.is_z_outside(z))),
+        provenance: None,
     })
+}
+
+/// Cells seen by an orthographic view and their size (kernel support radius `h`, in kpc, times
+/// `hsml_fac`), so a caller can say how fine the data really is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewCellStats {
+    pub cells: usize,
+    pub median_kpc: f64,
+    pub min_kpc: f64,
+}
+
+/// Count the cells that touch the view of `req`/`opts` and take their median and minimum support
+/// radius. Same selection as the renderer (box, depth window, shift); `None` for sky projections
+/// or when no cell is in view.
+pub fn view_cell_stats(snap: &GasSnapshot, req: &MapRequest, opts: &MapOpts) -> Option<ViewCellStats> {
+    if opts.projection.is_sky() {
+        return None;
+    }
+    let nx = req.n_pix.clamp(16, opts.max_pix.max(16));
+    let ny = opts.n_pix_y.map_or(nx, |h| h.clamp(16, opts.max_pix.max(16)));
+    let half = resolve_half_extent_kpc(snap, req.half_extent_kpc, req.box_rvir).ok()?;
+    let half_y = half * ny as f64 / nx as f64;
+    let half_depth = match req.method {
+        MapMethod::Slice { thickness_kpc } => 0.5 * thickness_kpc.max(0.0),
+        _ => req.depth_kpc.filter(|d| d.is_finite() && *d > 0.0).map_or(f64::INFINITY, |d| 0.5 * d),
+    };
+    let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
+    let center = opts.center_kpc.unwrap_or_else(|| snap.effective_center_kpc());
+    let s = opts.shift_kpc;
+    let mut h: Vec<f32> = (0..snap.len())
+        .into_par_iter()
+        .filter_map(|i| {
+            let [dx, dy, dz] = snap.delta_kpc(
+                [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64],
+                center,
+            );
+            let (_, hk) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            let hk = hk * opts.hsml_fac;
+            let d = |a: [f64; 3]| dx * a[0] + dy * a[1] + dz * a[2];
+            let (u, v, l) = (d(right) - s[0], d(up) - s[1], d(los) - s[2]);
+            let inside = l.abs() - hk <= half_depth && u.abs() - hk <= half && v.abs() - hk <= half_y;
+            (inside && hk.is_finite() && hk > 0.0).then_some(hk as f32)
+        })
+        .collect();
+    if h.is_empty() {
+        return None;
+    }
+    let mid = h.len() / 2;
+    let median = *h.select_nth_unstable_by(mid, f32::total_cmp).1 as f64;
+    let min = h.iter().copied().fold(f32::INFINITY, f32::min) as f64;
+    Some(ViewCellStats { cells: h.len(), median_kpc: median, min_kpc: min })
 }
 
 /// 2D FITS/WCS export of a [`FieldMap`] (offset axes in kpc about the snapshot centre; sky maps
@@ -3003,6 +3062,7 @@ pub fn render_panel_grid(
                     },
                     lut_out_of_range: panel_uses_cloudy_lut[f_idx]
                         .then(|| gas_acc.lut_acc[f_idx].finish(gas_acc.lut_acc[f_idx].is_z_outside(z))),
+                    provenance: None,
                 }));
             }
             PanelKind::StarsGri {
@@ -3365,6 +3425,66 @@ mod tests {
                 assert!((v - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
             }
         }
+    }
+
+    #[test]
+    fn exact_budget_option_gates_and_high_resolution_exact_maps_conserve_the_column() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 3.0);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.half_extent_kpc = 80.0;
+        r.n_pix = 768;
+        r.deposition = Deposition::Exact(SphKernel::CubicSpline);
+        let tight = MapOpts { max_pix: 1024, exact_eval_budget: Some(1000), ..Default::default() };
+        let err = render_field_map_opts(&snap, &r, &tight).unwrap_err();
+        assert!(err.contains("work budget exceeded") && err.contains("limit 1000"), "{err}");
+        // no option = the fixed default of 4e7; wide kernels at this size are far over it
+        let mut wide = snap.clone();
+        wide.hsml_kpc.iter_mut().for_each(|h| *h = 150.0);
+        let dflt = MapOpts { max_pix: 1024, ..Default::default() };
+        let err = render_field_map_opts(&wide, &r, &dflt).unwrap_err();
+        assert!(err.contains("limit 40000000"), "{err}");
+        let roomy = MapOpts { max_pix: 1024, exact_eval_budget: Some(u64::MAX), ..Default::default() };
+        let m = render_field_map_opts(&snap, &r, &roomy).unwrap();
+        let area_cm2 = (m.pixel_scale_kpc * KPC_TO_CM).powi(2);
+        let total: f64 = m.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * area_cm2).sum();
+        let expect = 1e-3 * (100.0 * 100.0 * 80.0) * crate::xray::KPC3_TO_CM3;
+        assert!(((total - expect) / expect).abs() < 1e-5, "{total} vs {expect}");
+    }
+
+    #[test]
+    fn view_cell_stats_count_and_size_match_a_plain_loop() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        for (i, h) in snap.hsml_kpc.iter_mut().enumerate() {
+            *h = 10.0 + i as f32 * 0.01; // all different, so a wrong median index shows
+        }
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.camera = ProjectionCamera::from_view_name(&snap, "xy");
+        let opts = MapOpts { max_pix: 1024, ..Default::default() };
+        let c = snap.effective_center_kpc();
+        for half in [10.0, 30.0, 200.0] {
+            r.half_extent_kpc = half;
+            let mut want: Vec<f64> = (0..snap.len())
+                .filter_map(|i| {
+                    let d = snap.delta_kpc([snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64], c);
+                    let (_, h) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                    let (u, v) = (d[0], d[1]);
+                    (u.abs() - h <= half && v.abs() - h <= half).then_some(h)
+                })
+                .collect();
+            want.sort_by(f64::total_cmp);
+            let got = view_cell_stats(&snap, &r, &opts).expect("cells in view");
+            assert_eq!(got.cells, want.len(), "half {half}");
+            assert!((got.min_kpc - want[0]).abs() < 1e-5);
+            assert!((got.median_kpc - want[want.len() / 2]).abs() < 1e-5);
+        }
+        // a view with nothing in it and a sky map report nothing
+        r.half_extent_kpc = 1.0;
+        let empty = MapOpts { shift_kpc: [5000.0, 0.0, 0.0], ..opts };
+        assert!(view_cell_stats(&snap, &r, &empty).is_none());
+        let sky = MapOpts { projection: Projection::Mollweide, ..opts };
+        assert!(view_cell_stats(&snap, &r, &sky).is_none());
     }
 
     #[test]

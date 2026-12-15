@@ -56,6 +56,9 @@ export interface MapRenderBody {
   model?: string;
   /** `gas` (default) or `star`; star fields are `mass`, `age`, `metallicity`, `luminosity`. */
   particle?: 'gas' | 'star' | 'dm';
+  /** `hosted_cells`: draw from the real gas cells of the hosted object `object_id`. */
+  source?: 'hosted_cells';
+  object_id?: string;
 }
 
 /** Server-side map cap, as for projections. */
