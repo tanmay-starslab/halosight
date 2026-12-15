@@ -357,7 +357,6 @@ struct Prog {
 /// What is known about a bundle once it has been read.
 #[derive(Debug)]
 pub(crate) struct Info {
-    pub url: String,
     pub bytes: u64,
     pub sha256: String,
     pub n_cells: u64,
@@ -613,7 +612,7 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Prog) -> 
         g.insert(mem_key(url), loaded.clone(), crate::estimate_loaded_snapshot_bytes(&loaded));
         state.inc_object_cache_miss();
     }
-    let info = Arc::new(Info { url: url.to_string(), bytes, sha256, n_cells: loaded.snapshot.len() as u64 });
+    let info = Arc::new(Info { bytes, sha256, n_cells: loaded.snapshot.len() as u64 });
     lock(infos()).insert(url.to_string(), info.clone());
     Ok(Some(Bundle { loaded, info, cache_hit: false, download_ms, parse_ms: t_parse.elapsed().as_millis() as u64 }))
 }
@@ -626,7 +625,7 @@ async fn describe_from_disk(path: &std::path::Path, url: &str, n_cells: u64) -> 
     })
     .await
     .unwrap_or_default();
-    let info = Arc::new(Info { url: url.to_string(), bytes, sha256, n_cells });
+    let info = Arc::new(Info { bytes, sha256, n_cells });
     lock(infos()).insert(url.to_string(), info.clone());
     info
 }
@@ -901,8 +900,7 @@ pub(crate) fn provenance_json(p: &ProvenanceInput) -> Value {
 
 /// `(wholly_outside, partly_outside)` of the view box against the cutout sphere around the bundle
 /// origin. The box is `|u| <= half_x`, `|v| <= half_y`, `|w| <= half_depth` about the shifted
-/// centre (camera frame); it is partly outside when some transverse corner lies farther than the
-/// radius from the line of sight through the origin, or a finite depth window reaches past it.
+/// centre (camera frame); it is partly outside when its farthest corner lies farther than the radius from the origin.
 pub(crate) fn footprint_vs_cutout(shift: [f64; 3], half_x: f64, half_y: f64, half_depth: f64, radius: f64) -> (bool, bool) {
     // origin in the camera frame, relative to the view centre
     let o = [-shift[0], -shift[1], -shift[2]];
@@ -912,7 +910,7 @@ pub(crate) fn footprint_vs_cutout(shift: [f64; 3], half_x: f64, half_y: f64, hal
     let corner = |a: f64, b: f64| (a * a + b * b).sqrt();
     let far_t = corner(o[0].abs() + half_x, o[1].abs() + half_y);
     let far_w = if half_depth.is_finite() { o[2].abs() + half_depth } else { 0.0 };
-    (nearest > radius, far_t > radius || far_w > radius)
+    (nearest > radius, far_t.hypot(far_w) > radius)
 }
 
 #[cfg(test)]

@@ -307,6 +307,8 @@ async fn ten_parallel_maps_download_the_bundle_once() {
         hits += usize::from(r.provenance.unwrap()["cache"]["hit"] == true);
     }
     assert_eq!(mock.gets.load(SeqCst), 1, "bundle fetched once");
+    // the download is also deduplicated below this layer; what the shared load adds is one parse
+    assert_eq!(state.counters.object_cache_misses.load(SeqCst), 1, "bundle parsed once");
     // the load is shared; callers that arrive once it is parsed see a hit, the first ones do not
     assert!(hits < 10, "at least the first caller paid for the load");
     // and a later request is a cache hit with no download or parse time
@@ -432,8 +434,12 @@ async fn provenance_counts_and_support_match_brute_force() {
     assert_eq!(p["region"], json!({ "kind": "cutout_400kpc", "outside_bundle": false }));
     assert_eq!((p["particle_types"].clone(), p["requested_source"].clone(), p["deposition"].clone()), (json!(["gas"]), json!("hosted_cells"), json!("fast")));
     // pixels smaller than the median cell are flagged; a field wider than the cutout is partly outside
-    let fine = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 20.0, "n_pix": 2048 })).await.unwrap();
-    assert_eq!(fine.provenance.unwrap()["finer_than_cells"], true);
+    // (small maps only: the memory reservation of big ones is shared by every test in the process)
+    let fine = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 20.0, "n_pix": 64, "hsml_fac": 100.0 })).await.unwrap();
+    let fp = fine.provenance.unwrap();
+    assert!(fp["n_cells_in_view"].as_u64().unwrap() > 0);
+    assert_eq!(fp["finer_than_cells"], true);
+    assert!(fp["pixel_kpc"].as_f64().unwrap() < fp["cell_support_kpc"]["p50"].as_f64().unwrap());
     let wide = run(&state, json!({ "source": "auto", "object_id": "910011", "half_extent_kpc": 500.0, "n_pix": 64 })).await.unwrap();
     let wp = wide.provenance.unwrap();
     assert_eq!((wp["region"]["outside_bundle"].clone(), wp["requested_source"].clone()), (json!(true), json!("auto")));
@@ -454,6 +460,9 @@ fn footprint_against_the_cutout() {
     // a thin window far along the line of sight
     assert_eq!(footprint_vs_cutout([0.0, 0.0, 600.0], 10.0, 10.0, 20.0, 400.0), (true, true));
     assert_eq!(footprint_vs_cutout([0.0, 0.0, 0.0], 10.0, 10.0, 20.0, 400.0), (false, false));
+    // the far corner needs all three axes: 250 x 250 across (354 from the axis) is inside, with a 250 deep half window (433) it is not
+    assert_eq!(footprint_vs_cutout([0.0; 3], 250.0, 250.0, f64::INFINITY, 400.0), (false, false));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 250.0, 250.0, 250.0, 400.0), (false, true));
 }
 
 #[tokio::test]
@@ -689,11 +698,30 @@ async fn real_bundle() {
     let mock = Mock::start().await;
     mock.put("488530", bytes.clone());
     let state = mock.state("maps-hosted-real");
+    {
+        let snap = GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap();
+        let m = &snap.meta;
+        println!("meta: xhat {:?} yhat {:?} lhat {:?} periodic {} box {} rvir {} centre {:?} cells {}", m.xhat, m.yhat, m.lhat, m.periodic, m.box_size_kpc, m.rvir_kpc, m.center_kpc, snap.len());
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for i in 0..snap.len() {
+            for (k, v) in [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]].into_iter().enumerate() {
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+        println!("positions span {lo:?} .. {hi:?}");
+    }
+    // a 163 MiB bundle is not served by a sync render until it is on the server: load it as a job would
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "cgm-488530" }))).unwrap().unwrap();
+    let t = Instant::now();
+    let b = get_bundle(&state, &sel, None, None).await.unwrap();
+    println!("load from loopback (download, sha256, parse): {:.2?}; download {} ms parse {} ms sha {}", t.elapsed(), b.download_ms, b.parse_ms, b.info.sha256);
     let t = Instant::now();
     let first = run(&state, json!({ "source": "hosted_cells", "object_id": "cgm-488530", "n_pix": 64, "half_extent_kpc": 100.0 })).await.unwrap();
-    println!("first map (download from loopback, hash, parse): {:.2?}; provenance {}", t.elapsed(), first.provenance.unwrap());
-    // 256 pixel maps for the cube comparison: nH column, whole 200 kpc depth window of level L1
-    for view in ["face", "edge"] {
+    println!("first map (loopback download, hash, parse, render): {:.2?}; provenance {}", t.elapsed(), first.provenance.unwrap());
+    // 256 pixel maps for the cube comparison: whole 200 kpc depth window of level L1. `xy`, `xz`, `yz`
+    // are the disk-frame axes themselves; `face`, `edge` go through the bundle's own meta axes.
+    for view in ["face", "edge", "xy", "xz", "yz"] {
         let r = run(
             &state,
             json!({ "source": "hosted_cells", "object_id": "488530", "view": view, "half_extent_kpc": 100.0, "depth_kpc": 200.0, "n_pix": 256 }),
@@ -704,7 +732,6 @@ async fn real_bundle() {
         let raw: Vec<u8> = r.map.values.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(format!("{out}/hosted_{view}_256.f32"), raw).unwrap();
         let want = direct_map(&bytes, "nH", "column", view, 100.0, 256, [0.0; 3], 0.0);
-        // direct_map has no depth window: compare bit for bit on the full-depth map instead
         let full = run(&state, json!({ "source": "hosted_cells", "object_id": "488530", "view": view, "half_extent_kpc": 100.0, "n_pix": 256 })).await.unwrap();
         assert!(same_bits(&full.map.values, &want), "{view}: hosted map differs from the full-snapshot map");
         println!("{view}: bit-for-bit equal to the full-snapshot map at 256 px");
