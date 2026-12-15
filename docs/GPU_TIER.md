@@ -30,3 +30,7 @@ a while. It no longer lasts for the whole session. A hand-set `1` still forces i
 `portals/{cgm,icm,igm,ism}/index.html` (the inline `tier-gate`), the four `viewer3d.js` and `liquidbg.js` carry this
 logic and are listed in `HALOSIGHT_KEEP` in `scripts/sync_portals.sh`. `ui/src/__tests__/gpuTierGate.test.ts` runs the
 real inline gate from all four pages.
+
+## Frame-rate governor
+
+The adaptive frame-rate governor (`ui/src/lib/adaptiveFpsGovernor.ts`) classifies the device on its own, apart from the page tier above and from the Settings row `3D Quality Tier`. Apple M1 to M4 and a bare `Apple GPU` count as a desktop there, as on the page. A phone or tablet user agent still lands in the integrated class. The governor upgrades 30 to 60 once frames run within 5 percent of the 16.7 ms budget, because a 60 Hz display never delivers frames faster than that. Tests: `ui/src/__tests__/appleDesktopAndDisplayRate.test.ts`.
