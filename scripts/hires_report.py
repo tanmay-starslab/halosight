@@ -23,7 +23,9 @@ allchecks = []
 for oid, r in runs.items():
     for c in r.get("checks", []): allchecks.append((oid, "run", c))
 for oid, r in extras.items():
-    for c in r.get("checks", []): allchecks.append((oid, "extra", c))
+    for c in r.get("checks", []):
+        if c["name"] == "zoom_cross_res" and c["key"][1] != "nH": c = dict(c, name="zoom_cross_res_TZ_informational")   # unweighted block mean of T and Z: not a verdict
+        allchecks.append((oid, "extra", c))
 names = sorted({c["name"] for _, _, c in allchecks})
 suites = sorted({suite(o) for o, _, _ in allchecks})
 w(f"## Pass counts per invariant and suite (server {TAG})\n")
@@ -166,4 +168,24 @@ if os.path.isdir(f"{O}/failed_cold_504"):
 w("Slowest warm maps\n")
 ms = sorted(((m["wall_s"], o, m["view"], m["field"], m["fov"], m["n"], r["bundle"]["n"] / 1e6) for o, r in runs.items() for m in r["maps"] if m["status"] == 200), reverse=True)[:6]
 table(["wall s", "object", "view", "field", "fov", "px", "Mcells"], [[f"{a:.1f}", b, c, d, int(e), f, f"{g:.2f}"] for a, b, c, d, e, f, g in ms])
+
+cu = [json.load(open(f)) for f in glob.glob(f"{O}/*.cubes.json")]
+if cu:
+    w("## Hosted cell map vs the hosted 256 cube of the same object (batch-built packs, nH column, depth equal to the cube box)\n")
+    rows = []
+    for t in sorted(cu, key=lambda t: t["object_id"]):
+        for c in t["checks"]:
+            rows.append([t["object_id"], suite(t["object_id"]), c["key"][0], c["key"][1], f"{c.get('voxel_kpc', 0):.3f}", f"{c.get('rms_dex', float('nan')):.3f}", f"{c.get('bias_dex', float('nan')):+.3f}", f"{c.get('p99', float('nan')):.3f}", str(c.get("best_orientation")), f"{c.get('identity_rms', float('nan')):.3f} vs {c.get('second_best_rms', float('nan')):.3f}", "PASS" if c["ok"] else "FAIL"])
+    table(["object", "suite", "level", "plane", "voxel kpc", "rms dex", "bias dex", "p99 dex", "best orientation (0,0,0 = same frame)", "identity rms vs next best", "verdict"], rows)
+hl = [json.load(open(f)) for f in glob.glob(f"{O}/*.holes.json")]
+if hl:
+    w("## Empty pixels, Fast vs Exact (nH column, face on; Exact has no support cap so its empty pixels are real voids)\n")
+    rows = []
+    for fov, n in ((400.0, 512), (100.0, 512), (20.0, 512), (100.0, 2048), (20.0, 2048)):
+        rs = [(t["object_id"], r_) for t in hl for r_ in t["rows"] if r_["fov"] == fov and r_["n"] == n]
+        fa = [r_["fast_nan"] for _, r_ in rs if "fast_nan" in r_]; ex = [(o, r_["exact_nan"]) for o, r_ in rs if "exact_nan" in r_]
+        both = [(o, r_["fast_nan"] - r_["exact_nan"]) for o, r_ in rs if "fast_nan" in r_ and "exact_nan" in r_]
+        refused = sum(1 for _, r_ in rs if r_["exact_status"] != 200)
+        rows.append([int(fov), n, len(rs), f"{sum(1 for x in fa if x > 0.01)}/{len(fa)}", f"{sum(1 for _, x in ex if x > 0.01)}/{len(ex)}", f"{sum(1 for _, d in both if d > 0.01)}/{len(both)}", f"{max(both, key=lambda x: x[1])[1]:.3f} ({max(both, key=lambda x: x[1])[0]})" if both else "-", refused])
+    table(["fov kpc", "px", "bundles", "Fast with over 1 percent empty", "Exact with over 1 percent empty", "Fast empty beyond Exact by over 1 percent", "worst excess (bundle)", "Exact refused"], rows)
 open(f"{V}/out/{TAG}/report_tables.md", "w").write("\n".join(out)); print("\n".join(out))

@@ -13,6 +13,8 @@ re-implementation of the Fast deposition (projected cubic spline, pixel-centre s
   temet     temet sphMap on the real cells vs the server
   cap       Fast vs Exact vs temet where pixels are much finer than the cells
   convx     convergence of Fast vs Exact
+  holes     empty-pixel share of Fast vs Exact maps
+  cubes     hosted cell map vs the hosted 256 cube (UI preview) of the same object, levels L1 and L2
   prov      re-check provenance of an existing run.json
   selftest  checks of the reference code, no server
 
@@ -613,6 +615,64 @@ def cmd_convx(a):
             res["rows"].append(row); print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True)
     json.dump(res, open(os.path.join(a.out, f"{oid}.convx.json"), "w"), indent=1, default=str)
 
+def _decode_nh_cube(repo, oid, level):
+    """Hosted viz pack nH cube (log10-u8, WebP atlas of 16 x 4 slices, R = q) as float cm^-3 [k, j, i]; needs Pillow."""
+    import io
+    from PIL import Image
+    base = f"https://huggingface.co/datasets/tanmay-starslab/{repo}/resolve/main/{oid}/viz/"
+    man = json.loads(urllib.request.urlopen(base + "manifest_v2.json", timeout=60).read())
+    lv = man["levels"][level]; n = lv["n"]; spec = man["gas"]["fields"]["nH"]["cubes"][level]
+    q = np.zeros((n, n, n), np.uint8)
+    for pi, path in enumerate(spec["webp"]["paths"]):
+        im = np.asarray(Image.open(io.BytesIO(urllib.request.urlopen(base + path, timeout=120).read())).convert("RGBA"))[..., 0]
+        for s_ in range(64):
+            k = 64 * pi + s_
+            if k >= n: break
+            x0, y0 = (s_ % 16) * n, (s_ // 16) * n
+            q[k] = im[y0:y0 + n, x0:x0 + n]
+    nh = np.where(q == 0, 0.0, 10.0 ** (spec["vmin"] + (q.astype(np.float64) - 1) * (spec["vmax"] - spec["vmin"]) / 254.0))
+    return nh, lv["half_kpc"], lv["voxel_kpc"], man
+
+
+def cmd_cubes(a):
+    """Hosted cell map vs the hosted 256^3 nH cube (the UI preview) of the same object, levels L1 and L2, planes xy, xz, yz."""
+    import itertools
+    S = Srv(a.server); oid = a.object; cat = {r["oid"]: r for r in json.load(open(a.catalog))}
+    S.map(body(oid, "face", "nH", "column", 64, 400.0)); res = dict(object_id=oid, checks=[])
+    for level in ("L1", "L2"):
+        nh, half, vox, man = _decode_nh_cube(cat[oid]["repo"], oid, level); n = nh.shape[0]
+        cols = {"xy": np.log10(np.maximum(nh.sum(axis=0) * vox * KPC_CM, 1e-30)), "xz": np.log10(np.maximum(nh.sum(axis=1) * vox * KPC_CM, 1e-30)), "yz": np.log10(np.maximum(nh.sum(axis=2) * vox * KPC_CM, 1e-30))}
+        yy, xx = np.mgrid[0:n, 0:n]; rr = np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) * vox
+        for view in ("xy", "xz", "yz"):
+            r = S.map(body(oid, view, "nH", "column", n, 2 * half, depth_kpc=2 * half))
+            if r["status"] != 200: res["checks"].append(dict(name="cube_vs_cells", ok=False, key=[level, view], status=r["status"])); continue
+            h = r["vals"].astype(np.float64); c = cols[view]
+            good = np.isfinite(h) & (rr < 0.8 * half) & (c > 16.0) & (h > 16.0)
+            d = (h - c)[good]
+            rows = []
+            for fu, fv, tr in itertools.product([0, 1], [0, 1], [0, 1]):
+                t = c.T if tr else c; t = t[:, ::-1] if fu else t; t = t[::-1, :] if fv else t
+                rows.append(((fu, fv, tr), float(np.sqrt(((h - t)[good] ** 2).mean()))))
+            rows.sort(key=lambda x: x[1]); ident = [x[1] for x in rows if x[0] == (0, 0, 0)][0]
+            rms = float(np.sqrt((d ** 2).mean()))
+            res["checks"].append(dict(name="cube_vs_cells", ok=bool(rows[0][0] == (0, 0, 0) and rms < 0.15 and good.sum() > 1000), key=[level, view], voxel_kpc=vox, half_kpc=half, rms_dex=rms,
+                                      bias_dex=float(d.mean()), p99=float(np.percentile(np.abs(d), 99)), best_orientation=rows[0][0], identity_rms=ident, second_best_rms=rows[1][1], n=int(good.sum())))
+    json.dump(res, open(os.path.join(a.out, f"{oid}.cubes.json"), "w"), indent=1, default=str)
+    for c in res["checks"]: print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in c.items()}))
+
+def cmd_holes(a):
+    """Empty-pixel share of Fast vs Exact nH column maps (Exact has no support cap, so its empty pixels are the real voids)."""
+    S = Srv(a.server); oid = a.object; res = dict(object_id=oid, rows=[])
+    S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    for fov, n in ((400.0, 512), (100.0, 512), (20.0, 512), (100.0, 2048), (20.0, 2048)):
+        f = S.map(body(oid, "face", "nH", "column", n, fov)); e = S.map(body(oid, "face", "nH", "column", n, fov, deposition="exact_cubic"))
+        row = dict(fov=fov, n=n, fast_status=f["status"], exact_status=e["status"], exact_code=e.get("code"))
+        if f["status"] == 200: row["fast_nan"] = float(np.isnan(f["vals"]).mean())
+        if e["status"] == 200: row["exact_nan"] = float(np.isnan(e["vals"]).mean())
+        res["rows"].append(row)
+    json.dump(res, open(os.path.join(a.out, f"{oid}.holes.json"), "w"), indent=1, default=str)
+    print(oid, [(r["fov"], r["n"], round(r.get("fast_nan", -1), 3), round(r.get("exact_nan", -1), 3)) for r in res["rows"]])
+
 # ---------------------------------------------------------------- determinism across servers
 
 def cmd_cmp(a):
@@ -718,16 +778,16 @@ def cmd_temet(a):
 
 def main():
     p = argparse.ArgumentParser(); sp = p.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "extra", "cmp", "temet", "conc", "prov", "cap", "selftest", "convx"):
+    for name in ("run", "extra", "cmp", "temet", "conc", "prov", "cap", "selftest", "convx", "cubes", "holes"):
         q = sp.add_parser(name); q.add_argument("--server", required=(name != "selftest")); q.add_argument("--out", required=(name != "selftest"))
         q.add_argument("--cache"); q.add_argument("--object"); q.add_argument("--pid", type=int)
         q.add_argument("--sha"); q.add_argument("--expected-bytes", type=int)
         q.add_argument("--cube"); q.add_argument("--cube-half", type=float, default=100.0)
         q.add_argument("--server2"); q.add_argument("--objects"); q.add_argument("--clients", type=int, default=8); q.add_argument("--n", type=int, default=2048); q.add_argument("--cold")
-        q.add_argument("--fov", type=float, default=40.0)
+        q.add_argument("--fov", type=float, default=40.0); q.add_argument("--catalog")
     a = p.parse_args()
     if a.cmd != "selftest": os.makedirs(a.out, exist_ok=True)
-    dict(run=cmd_run, extra=cmd_extra, cmp=cmd_cmp, temet=cmd_temet, conc=cmd_conc, prov=cmd_prov, cap=cmd_cap, selftest=cmd_selftest, convx=cmd_convx)[a.cmd](a)
+    dict(run=cmd_run, extra=cmd_extra, cmp=cmd_cmp, temet=cmd_temet, conc=cmd_conc, prov=cmd_prov, cap=cmd_cap, selftest=cmd_selftest, convx=cmd_convx, cubes=cmd_cubes, holes=cmd_holes)[a.cmd](a)
 
 if __name__ == "__main__":
     main()
