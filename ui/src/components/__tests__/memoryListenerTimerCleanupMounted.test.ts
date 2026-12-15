@@ -271,4 +271,34 @@ describe('Components release window/document listeners, timers and observers on 
       assert.equal(live.intervals.size, 0);
     });
   });
+
+  it('RemoteComputeModal.close() and destroy() abort the in-flight connect fetch through its signal', async () => {
+    for (const end of ['close', 'destroy'] as const) {
+      await withDom(async ({ document }) => {
+        const signals: AbortSignal[] = [];
+        const realFetch = globalThis.fetch;
+        globalThis.fetch = ((url: RequestInfo | URL, init?: RequestInit) => {
+          if (String(url).endsWith('/api/remote/connect') && init?.signal) {
+            signals.push(init.signal);
+            return new Promise(() => {}); // never settles: the connect is still in flight
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        }) as typeof fetch;
+        try {
+          const m = new RemoteComputeModal();
+          document.body.appendChild(m.el);
+          m.open();
+          const priv = m as unknown as { draft: { ssh_host: string }; runConnect(): Promise<void> };
+          priv.draft.ssh_host = 'login.example.org';
+          void priv.runConnect();
+          assert.equal(signals.length, 1, 'connect must call fetch with an AbortSignal');
+          assert.equal(signals[0].aborted, false);
+          m[end]();
+          assert.equal(signals[0].aborted, true, `${end}() must abort the connect fetch`);
+        } finally {
+          globalThis.fetch = realFetch;
+        }
+      });
+    }
+  });
 });

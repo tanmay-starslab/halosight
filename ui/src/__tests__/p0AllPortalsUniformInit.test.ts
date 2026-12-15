@@ -1,4 +1,4 @@
-// Source-level on purpose: checks init order across the vendored portal JS files, which need a browser WebGL context to execute; no covering test (tooltip-sweep.yml opens the four portal pages but asserts only tooltips, and e2e_smoke_qa.py watches page errors on the main app only).
+// Source-level on purpose: checks the order in which the vendored portal JS files declare uniforms, which needs a WebGL context to execute and which happy-dom does not provide; scripts/e2e_portal_pages.py now loads all four portals in headless Chromium on software GL and fails on any page or console error, which catches an init that throws at load but not a wrong order that fails silently.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
