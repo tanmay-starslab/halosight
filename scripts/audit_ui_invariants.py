@@ -1216,7 +1216,39 @@ def check_portal_exports_invariant(root: Path) -> Tuple[int, List[str]]:
 
 
 _TEST_READS_SOURCE = re.compile(r"readFileSync\(|readdirSync\(|\?raw")
-_TEST_RUNS_CODE = re.compile(r"withDom\(|mounted\(|from 'happy-dom'|from 'node:vm'|^import\s+(?!type\b)[^;]*?from\s+'\.[^']*(?<!domHarness)(?<!toolkitModalProUx)(?<!modalShell)'", re.M | re.S)
+_TEST_RUNS_CODE = re.compile(r"withDom\(|mounted\(|from 'happy-dom'|from 'node:vm'")
+_TEST_PROJECT_IMPORT = re.compile(r"^import\s+(?!type\b)([^;]*?)from\s+'(\.[^']*)'", re.M | re.S)
+_TEST_HELPER_MODULES = re.compile(r"(domHarness|toolkitModalProUx|modalShell)$")
+
+
+def _imported_bindings(clause: str) -> List[str]:
+    clause = re.sub(r"//[^\n]*", "", clause)
+    names = [
+        part.strip().split(" as ")[-1].strip()
+        for braces in re.findall(r"\{([^}]*)\}", clause)
+        for part in braces.split(",")
+        if part.strip() and not part.strip().startswith("type ")
+    ]
+    rest = re.sub(r"\{[^}]*\}", "", clause)
+    return names + re.findall(r"\*\s+as\s+(\w+)", rest) + re.findall(r"^\s*(\w+)\s*,?\s*$", rest.replace("*", " ").split(" as ")[0], re.M)
+
+
+def test_runs_project_code(text: str) -> bool:
+    """True when the test mounts a DOM, or actually uses a value imported from project code.
+
+    A relative import only counts if one of its bindings is referenced outside the import lines and
+    the module is not a shared test helper (domHarness, toolkitModalProUx, modalShell). Type-only,
+    unused and helper imports no longer make a grep test count as running code.
+    """
+    if _TEST_RUNS_CODE.search(text):
+        return True
+    body = _TEST_PROJECT_IMPORT.sub("", text)
+    for clause, module in _TEST_PROJECT_IMPORT.findall(text):
+        if _TEST_HELPER_MODULES.search(module):
+            continue
+        if any(re.search(rf"\b{re.escape(n)}\b", body) for n in _imported_bindings(clause)):
+            return True
+    return False
 
 
 def check_source_only_tests(root: Path) -> Tuple[int, List[str]]:
@@ -1236,7 +1268,7 @@ def check_source_only_tests(root: Path) -> Tuple[int, List[str]]:
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
         checked += 1
-        if _TEST_READS_SOURCE.search(text) and not _TEST_RUNS_CODE.search(text) and rel not in allow:
+        if _TEST_READS_SOURCE.search(text) and not test_runs_project_code(text) and rel not in allow:
             violations.append(f"{rel}: reads source text and never mounts or imports project code; mount it or add it to scripts/source_only_tests_allowlist.json with a reason")
     for rel in allow:
         path = root / rel

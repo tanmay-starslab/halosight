@@ -1,4 +1,4 @@
-// Source-level on purpose: adoption of rAF coalescing, offscreen static layers and LUT caches in eight large canvas components is checked by source only (not mount-tried: each needs a data-loaded canvas to drive pointer events); the helpers are behaviourally tested in utils/__tests__/canvasPerf.test.ts; no covering test for the adoption.
+// Source-level on purpose: adoption of offscreen static layers, LUT caches and raster buffers in eight large canvas components, plus rAF coalescing in IonZoomModal and Observatory2DInspector, is checked by source only (those two need a data-loaded context to drive pointer events; the others' LUT and layer caches have no DOM output); pointer-move rAF coalescing of SpectraPane, AnalysisView, VoigtLabModal and ScalingExplorerModal is mounted in canvasPerfBatch12Mounted.test.ts; the helpers are behaviourally tested in utils/__tests__/canvasPerf.test.ts.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -13,7 +13,6 @@ function readComponent(name: string): string {
 describe('Core Perf Batch 12 Canvas2D & UI interaction regressions', () => {
   it('SpectraPane uses rAF coalescing, cached dimensions, and offscreen static layer for hover', () => {
     const src = readComponent('SpectraPane.ts');
-    assert.match(src, /pointerMoveScheduler\s*=\s*createRafScheduler/);
     assert.match(src, /ensureStaticLayer\(this\.staticLayer/);
     assert.match(src, /drawSpectraHoverOverlay\(/);
     assert.match(src, /this\.pointerMoveScheduler\?\.cancel\(\)/);
@@ -22,9 +21,6 @@ describe('Core Perf Batch 12 Canvas2D & UI interaction regressions', () => {
   it('AnalysisView caches CSS palette, rAF-coalesces pointer/slider events, and avoids tooltip layout thrashing', () => {
     const src = readComponent('AnalysisView.ts');
     assert.match(src, /cachedAnalysisPalette\s*=\s*createCachedThemePalette/);
-    assert.match(src, /radialMoveScheduler\s*=\s*createRafScheduler/);
-    assert.match(src, /phaseMoveScheduler\s*=\s*createRafScheduler/);
-    assert.match(src, /fcSliderScheduler\s*=\s*createRafScheduler/);
     assert.match(src, /this\.lastTooltipText/);
     assert.match(src, /private draw\(target:\s*'both'\s*\|\s*'radial'\s*\|\s*'phase'\s*=\s*'both'\)/);
   });
@@ -74,14 +70,12 @@ describe('Core Perf Batch 12 Canvas2D & UI interaction regressions', () => {
     assert.match(src, /lineIdAbortCtrl/);
     assert.match(src, /lineIdReqSeq/);
     assert.match(src, /signal:\s*ctrl\.signal/);
-    assert.match(src, /pointerMoveScheduler\s*=\s*createRafScheduler/);
     assert.match(src, /this\.pointerMoveScheduler\.flush\(\)/);
     assert.match(src, /ensureStaticLayer\(this\.staticLayer/);
   });
 
   it('ScalingExplorerModal rAF-coalesces mousemove, skips unchanged hoverCard rebuilds, and caches static scatter layer', () => {
     const src = readComponent('ScalingExplorerModal.ts');
-    assert.match(src, /moveScheduler\s*=\s*createRafScheduler/);
     assert.match(src, /if \(hit === this\.hoveredPoint\)/);
     assert.match(src, /if \(hit === this\.suppHoveredPoint\)/);
     assert.match(src, /lastHoverCardKey/);

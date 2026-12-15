@@ -21,6 +21,7 @@ import re
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -899,6 +900,169 @@ def _decode_f32_le_b64(b64_str: str, shape: tuple[int, int] | None = None, as_nu
         cols = shape[1]
         return [flat[i * cols : (i + 1) * cols] for i in range(shape[0])]
     return flat
+
+
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _toml_key(key: str) -> str:
+    return key if _TOML_BARE_KEY_RE.match(key) else json.dumps(key)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        if not math.isfinite(float(value)):
+            raise ValueError(f"survey spec numbers must be finite, got {value!r}")
+        return repr(float(value))
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    raise ValueError(f"unsupported value in survey spec: {value!r}")
+
+
+def _toml_emit(data: Mapping[str, Any], path: tuple[str, ...], out: list[str]) -> None:
+    tables: list[tuple[str, Mapping[str, Any]]] = []
+    arrays: list[tuple[str, list[Mapping[str, Any]]]] = []
+    for key, value in data.items():
+        if value is None:
+            continue
+        if isinstance(value, Mapping):
+            tables.append((key, value))
+        elif isinstance(value, (list, tuple)) and value and all(isinstance(v, Mapping) for v in value):
+            arrays.append((key, list(value)))
+        else:
+            out.append(f"{_toml_key(key)} = {_toml_value(value)}")
+    for key, value in tables:
+        sub = path + (key,)
+        out.append("")
+        out.append("[" + ".".join(_toml_key(k) for k in sub) + "]")
+        _toml_emit(value, sub, out)
+    for key, items in arrays:
+        sub = path + (key,)
+        for item in items:
+            out.append("")
+            out.append("[[" + ".".join(_toml_key(k) for k in sub) + "]]")
+            _toml_emit(item, sub, out)
+
+
+def survey_spec_to_toml(spec: Mapping[str, Any]) -> str:
+    """Serialize a survey spec dict (same keys as the TOML grammar in docs/BATCH_SURVEY.md) to TOML.
+
+    ``object`` and ``suite`` are lists of dicts; ``None`` values are omitted. Range tables such as
+    ``{"min": 10, "max": 100, "step": 10}`` are written as sub-tables, which the CLI reads identically.
+    """
+    out: list[str] = []
+    _toml_emit(spec, (), out)
+    return "\n".join(out).lstrip("\n") + "\n"
+
+
+def read_survey_table(out_dir: str | os.PathLike[str], name: str = "rays") -> list[dict[str, Any]]:
+    """Read ``<out_dir>/<name>.csv`` from a finished ``cgs survey run`` (``rays``, ``components``,
+    ``covering_fraction``, ``attribution_cells``) as a list of dicts; numeric cells become floats or ints
+    and empty cells become ``None``. Every row carries its ``provenance`` (``real_cells`` or ``stand_in``).
+    """
+    import csv
+
+    if not re.fullmatch(r"[a-z_]+", name):
+        raise ValueError(f"invalid table name {name!r}")
+    path = os.path.join(os.fspath(out_dir), f"{name}.csv")
+    rows: list[dict[str, Any]] = []
+    with open(path, newline="", encoding="utf-8") as fh:
+        for raw in csv.DictReader(fh):
+            row: dict[str, Any] = {}
+            for key, cell in raw.items():
+                if cell == "":
+                    row[key] = None
+                    continue
+                try:
+                    row[key] = int(cell)
+                except ValueError:
+                    try:
+                        row[key] = float(cell)
+                    except ValueError:
+                        row[key] = cell
+            rows.append(row)
+    return rows
+
+
+
+def run_survey(
+    spec: Mapping[str, Any] | str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    *,
+    allow_standin: bool = False,
+    workers: int = 0,
+    shard: str | None = None,
+    collect: bool = True,
+    collect_only: bool = False,
+    client: CgsClient | None = None,
+    cgs_bin: str = "cgs",
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Run a batch survey (`cgs survey run`) and return its JSON summary.
+
+    ``spec`` is a path to a TOML spec or a dict with the same keys (see docs/BATCH_SURVEY.md).
+    With ``client`` given, a dict spec without ``server.url`` is cast on that client's server; the
+    client's token, if any, is passed through the ``CGS_AUTH_TOKEN`` environment variable of the child
+    process, never on its command line and never written to the results. Without ``client`` the
+    in-process engine of the ``cgs`` binary is used.
+    Real-cell and stand-in rays are never mixed in the tables unless ``allow_standin=True``.
+    Re-running with the same ``out_dir`` resumes: finished rays are skipped.
+
+    Raises :class:`CgsError` (status 0) with the CLI's message when the survey fails or is refused.
+    """
+    if not isinstance(out_dir, (str, os.PathLike)) or not os.fspath(out_dir):
+        raise ValueError("out_dir must be a non-empty path")
+    out_path = os.fspath(out_dir)
+    os.makedirs(out_path, exist_ok=True)
+    if isinstance(spec, Mapping):
+        body = {k: (dict(v) if isinstance(v, Mapping) else v) for k, v in spec.items()}
+        server = dict(body.get("server") or {})
+        if client is not None and "url" not in server:
+            server["url"] = client.base_url
+        if server:
+            body["server"] = server
+        spec_path = os.path.join(out_path, "spec_input.toml")
+        with open(spec_path, "w", encoding="utf-8") as fh:
+            fh.write(survey_spec_to_toml(body))
+    else:
+        spec_path = os.fspath(spec)
+    cmd = [cgs_bin, "survey", "run", spec_path, "--out", out_path, "--json", "--workers", str(int(workers))]
+    if allow_standin:
+        cmd.append("--allow-standin")
+    if shard is not None:
+        cmd += ["--shard", str(shard)]
+    if not collect:
+        cmd.append("--no-collect")
+    if collect_only:
+        cmd.append("--collect-only")
+    env = dict(os.environ)
+    if client is not None and client.token:
+        env["CGS_AUTH_TOKEN"] = client.token
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CgsError(0, f"could not run {cgs_bin!r}: {exc}") from exc
+    if proc.returncode != 0:
+        text = (proc.stdout or proc.stderr).strip()
+        message = text.splitlines()[-1] if text else f"cgs survey run exited with {proc.returncode}"
+        try:  # with --json the CLI reports failures as {"error": ..., "ok": false}
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and parsed.get("error"):
+                message = str(parsed["error"])
+        except ValueError:
+            pass
+        raise CgsError(0, message, {"stdout": proc.stdout, "stderr": proc.stderr})
+    try:
+        summary = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise CgsError(0, "cgs survey run did not return JSON", {"stdout": proc.stdout}) from exc
+    return cast("dict[str, Any]", summary)
 
 
 class CgsClient:

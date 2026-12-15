@@ -197,6 +197,22 @@ cgs survey \
   --csv
 ```
 
+### Batch Survey From A Spec File
+
+```bash
+# One spec file: objects, sightline rules, ions, instrument. Real-cell rays, Voigt fits, tables, provenance.
+cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey
+
+# Resume after an interruption (finished rays are skipped), or build tables from rays already on disk
+cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey
+cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey --collect-only
+
+# Emit an sbatch array script (not submitted)
+cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey --slurm run.sbatch
+```
+
+Spec grammar, the real-cells versus stand-in gate, outputs and provenance: [BATCH_SURVEY.md](BATCH_SURVEY.md).
+
 ### Binned Radial Ensemble Statistics
 
 ```bash

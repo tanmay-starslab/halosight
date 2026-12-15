@@ -20,6 +20,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+toml = "1"
+zip.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
