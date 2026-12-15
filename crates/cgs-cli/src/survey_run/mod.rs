@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cgs_core::sha256_hex;
+use cgs_core::{sha256_file_hex, sha256_hex};
 use serde_json::{json, Value};
 
 use self::output::write_atomic;
@@ -81,6 +81,9 @@ pub struct RunArgs {
     /// Emit the run summary as JSON.
     #[arg(long, default_value_t = false)]
     pub json: bool,
+    /// Count the planned rays, how many a run would cast and how many are done, then exit. Writes nothing.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
 }
 
 enum Transport {
@@ -360,6 +363,25 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}_survey", spec.survey.name)));
     let plan = spec.plan().map_err(CliError::Usage)?;
+
+    if args.dry_run {
+        let done = plan
+            .iter()
+            .filter(|p| matches!(inspect_existing(&out, &p.key, &spec, None), Existing::Done))
+            .count();
+        let (n_obj, to_cast) = (spec.all_objects().len(), plan.len() - done);
+        if args.json {
+            println!(
+                "{}",
+                json!({"survey": spec.survey.name, "dry_run": true, "rays_planned": plan.len(), "rays_done": done,
+                "rays_to_cast": to_cast, "objects": n_obj, "standin_objects": standin.len()})
+            );
+        } else {
+            println!("Survey {}: {} rays planned over {n_obj} objects ({} stand-in), {done} done in {}, {to_cast} to cast. Nothing was written.",
+                spec.survey.name, plan.len(), standin.len(), out.display());
+        }
+        return Ok(());
+    }
 
     if let Some(script_path) = &args.slurm {
         std::fs::create_dir_all(out.join("slurm"))?;
@@ -727,7 +749,8 @@ fn collect_all(
         },
         "data": {
             "objects": data.values().collect::<Vec<_>>(),
-            "note": "The server does not return a content hash of the gas bundle it read, so the bundle is identified by URL and cache status only.",
+            "bundles": bundle_hashes(&recs, spec.server.url.is_some(), &crate::resolve_cache_dir(None)),
+            "note": "The server does not return a content hash. `bundles` hashes the cached file this machine holds for each bundle URL (null with a note when it cannot).",
         },
         "counts": {"rays": recs.len(), "ray_ion_rows": tables.rays.rows(), "fitted_components": n_components},
         "outputs": outputs,
@@ -741,6 +764,38 @@ fn collect_all(
     .map_err(io)?;
     files.push("manifest.json".into());
     Ok(files)
+}
+
+const HF_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
+
+/// SHA-256 and size of the cached file behind each bundle URL used by the rays. Never guessed: a
+/// remote server's cache, a URL outside the hosted prefix or a missing file gives `null` and a note.
+fn bundle_hashes(recs: &[Value], remote: bool, cache: &Path) -> Vec<Value> {
+    let urls: BTreeSet<&str> = recs
+        .iter()
+        .filter_map(|r| r["bundle_url"].as_str())
+        .filter(|u| !u.is_empty())
+        .collect();
+    urls.into_iter()
+        .map(|url| {
+            let path = url
+                .strip_prefix(HF_PREFIX)
+                .map(|s| cache.join("hf").join(s));
+            let (sha, bytes, note) = match (&path, remote) {
+                (_, true) => (
+                    None,
+                    None,
+                    "read by a remote server; its cache is not visible here",
+                ),
+                (Some(p), false) if p.is_file() => match sha256_file_hex(p) {
+                    Ok(h) => (Some(h), std::fs::metadata(p).ok().map(|m| m.len()), ""),
+                    Err(_) => (None, None, "cached bundle could not be read"),
+                },
+                _ => (None, None, "bundle is not in this machine's cache"),
+            };
+            json!({"url": url, "sha256": sha, "bytes": bytes, "note": note})
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -776,6 +831,7 @@ mod tests {
             slurm_cpus: 2,
             token: None,
             json: false,
+            dry_run: false,
         };
         let s = slurm_script(&args, Path::new("/a/s.toml"), Path::new("/a/out"), "demo");
         assert!(s.contains("#SBATCH --array=0-5") && s.contains("#SBATCH --partition=public"));
@@ -784,5 +840,33 @@ mod tests {
         // Path separators differ by platform; compare against the same join the script uses.
         let logs = Path::new("/a/out").join("slurm");
         assert!(s.contains(&format!("#SBATCH --output={}/%A_%a.log", logs.display())));
+    }
+
+    #[test]
+    fn bundle_hash_is_the_sha256_of_the_cached_file_and_null_when_unknown() {
+        let dir = std::env::temp_dir().join(format!("cgs-bundle-hash-{}", std::process::id()));
+        let f = dir.join("hf/tng50-x/resolve/main/gas.cgs1");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, b"abc").unwrap();
+        let url = format!("{HF_PREFIX}tng50-x/resolve/main/gas.cgs1");
+        let rec = |u: &str| json!({"bundle_url": u});
+        let h = bundle_hashes(&[rec(&url), rec(&url), rec("")], false, &dir);
+        assert_eq!(h.len(), 1);
+        assert_eq!(
+            h[0]["sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(h[0]["bytes"], 3);
+        // Remote server, a file we do not hold, and a URL outside the hosted prefix are never guessed.
+        assert!(bundle_hashes(&[rec(&url)], true, &dir)[0]["sha256"].is_null());
+        assert!(
+            bundle_hashes(&[rec(&format!("{HF_PREFIX}other/gas.cgs1"))], false, &dir)[0]["sha256"]
+                .is_null()
+        );
+        assert!(
+            bundle_hashes(&[rec("https://example.org/gas.cgs1")], false, &dir)[0]["sha256"]
+                .is_null()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
