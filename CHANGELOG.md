@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.
 - `cgs survey run spec.toml`: batch sightline surveys from one spec file (objects or suites, impact-parameter and azimuth rules or a seeded random draw, ions, instrument R and S/N, ionization model, velocity window). Casts on hosted real-cell bundles, fits Voigt components per ray and ion, optional per-cell attribution, and writes CSV and Parquet tables, NPZ spectra, a covering-fraction table (CSV and LaTeX), a methods paragraph with citations, a quick-look figure and a provenance manifest.
 - Every ray is marked real cells or stand-in from the server's reply; stand-in rays are refused unless `--allow-standin` and are never pooled with real-cell rays.
 - Resume after interruption, `--workers`, `--shard I/N`, and `--slurm` to write an sbatch array script (not submitted).

@@ -14,6 +14,8 @@ export type MapMethodChoice = 'auto' | 'column' | 'weighted' | 'slice' | 'maxip'
 export type MapProjectionUi = 'ortho' | 'equirectangular' | 'mollweide' | 'azimuthal';
 export type MapFovUnit = 'rvir' | 'kpc' | 'pc' | 'arcsec' | 'arcmin';
 export type MapExportFormat = 'png' | 'fits' | 'npy';
+export type MapParticle = 'gas' | 'star' | 'dm';
+const PARTICLES: readonly MapParticle[] = ['gas', 'star', 'dm'];
 export type AutoRangeMode = 'p1_99' | 'minmax' | 'temet';
 const AUTO_RANGES: readonly AutoRangeMode[] = ['p1_99', 'minmax', 'temet'];
 
@@ -61,7 +63,20 @@ export interface Maps2DPrefs {
   /** Typed levels in displayed units; empty means `contourCount` even levels. */
   contourLevels: string;
   showVectors: boolean;
+  /** Which particles are mapped; `gas` keeps the toolbar field. */
+  particle: MapParticle;
+  /** Field of a star map (`mass`, `age`, `metallicity`, `luminosity`). */
+  particleField: string;
 }
+
+/** Fields of a star map in menu order, with whether a projection of them is a column (extensive). */
+export const STAR_MAP_FIELDS: readonly { id: string; label: string; extensive: boolean; signed?: boolean }[] = [
+  { id: 'mass', label: 'Stellar mass', extensive: true },
+  { id: 'age', label: 'Age', extensive: false },
+  { id: 'metallicity', label: 'Metallicity', extensive: false },
+  { id: 'luminosity', label: 'Luminosity', extensive: true },
+];
+const STAR_FIELD_IDS = STAR_MAP_FIELDS.map((f) => f.id);
 
 export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   nPix: 256,
@@ -93,6 +108,8 @@ export const DEFAULT_MAPS2D_PREFS: Maps2DPrefs = {
   contourCount: 5,
   contourLevels: '',
   showVectors: false,
+  particle: 'gas',
+  particleField: 'mass',
 };
 
 /** What `GET /api/maps/limits` says this server accepts; `legacy` when the endpoint is missing. */
@@ -109,6 +126,49 @@ export interface MapsLimits {
   angleRange: [number, number];
   /** Megapixels from which a map should run as a job. */
   asyncThresholdMpix: number;
+  /** What the server's current snapshot can be mapped as; empty on servers that only map gas. */
+  particleTypes: ParticleTypeInfo[];
+}
+
+export interface ParticleTypeInfo {
+  id: MapParticle;
+  label: string;
+  available: boolean;
+  count: number;
+  /** Star fields the snapshot carries, in the server's words. */
+  fields: string[];
+  reason: string | null;
+}
+
+/** Why `id` cannot be mapped now, or null when it can; the words come from the server when it gave any. */
+export function particleDisabledReason(lim: MapsLimits, id: MapParticle): string | null {
+  if (id === 'gas') return null;
+  const info = lim.particleTypes.find((t) => t.id === id);
+  if (!info) return 'This server maps gas only';
+  return info.available ? null : info.reason ?? 'This snapshot has none';
+}
+
+/** Star fields to offer: those the server advertises, in menu order. */
+export function starFieldChoices(lim: MapsLimits) {
+  const have = lim.particleTypes.find((t) => t.id === 'star')?.fields ?? [];
+  return STAR_MAP_FIELDS.filter((f) => have.includes(f.id));
+}
+
+function parseParticleTypes(raw: unknown): ParticleTypeInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ParticleTypeInfo[] = [];
+  for (const t of raw as Record<string, unknown>[]) {
+    if (!t || typeof t !== 'object' || !PARTICLES.includes(t.id as MapParticle)) continue;
+    out.push({
+      id: t.id as MapParticle,
+      label: typeof t.label === 'string' ? t.label : String(t.id),
+      available: t.available === true,
+      count: Number.isFinite(Number(t.count)) ? Number(t.count) : 0,
+      fields: Array.isArray(t.fields) ? t.fields.filter((f): f is string => typeof f === 'string') : [],
+      reason: typeof t.reason === 'string' ? t.reason : null,
+    });
+  }
+  return out;
 }
 
 /** Servers without the limits endpoint: square maps, the old methods, nothing else. */
@@ -124,6 +184,7 @@ export const LEGACY_MAP_LIMITS: MapsLimits = {
   caps: {},
   angleRange: [-360, 360],
   asyncThresholdMpix: Infinity,
+  particleTypes: [],
 };
 
 const strList = (v: unknown, fallback: string[]): string[] =>
@@ -160,6 +221,7 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
     caps,
     angleRange: angle,
     asyncThresholdMpix: asyncThreshold,
+    particleTypes: parseParticleTypes(r.particle_types),
   };
 }
 
@@ -278,6 +340,8 @@ export function sanitizeMaps2DPrefs(raw: unknown): Maps2DPrefs {
     contourCount: Math.round(clampNum(r.contourCount, 1, 12, d.contourCount)),
     contourLevels: typeof r.contourLevels === 'string' && r.contourLevels.length <= 200 ? r.contourLevels : d.contourLevels,
     showVectors: r.showVectors === true,
+    particle: pick(r.particle, PARTICLES, d.particle),
+    particleField: pick(r.particleField, STAR_FIELD_IDS, d.particleField),
   };
 }
 
@@ -326,7 +390,12 @@ export function optionApplicability(method: string, projection: MapProjectionUi)
  * Adds every option the server advertises to a render body built by `buildLive2DMapRequest`.
  * Options the server does not list are left out, so an older server still gets a valid request.
  */
-export function applyMapOptions(body: MapRenderBody, p: Maps2DPrefs, lim: MapsLimits): MapRenderBody {
+export function applyMapOptions(
+  body: MapRenderBody,
+  p: Maps2DPrefs,
+  lim: MapsLimits,
+  mode?: 'column' | 'density_weighted' | 'slice' | 'max',
+): MapRenderBody {
   const out: MapRenderBody = { ...body };
   const maxPix = lim.maxPix;
   const clampPix = (n: number): number => Math.min(maxPix, Math.max(lim.minPix, Math.round(n)));
@@ -369,6 +438,27 @@ export function applyMapOptions(body: MapRenderBody, p: Maps2DPrefs, lim: MapsLi
   }
   if (hasCap(lim, 'center_shift') && (p.shiftX !== 0 || p.shiftY !== 0 || p.shiftZ !== 0)) {
     out.center_shift_kpc = p.shiftZ !== 0 ? [p.shiftX, p.shiftY, p.shiftZ] : [p.shiftX, p.shiftY];
+  }
+  return applyParticle(out, p, lim, mode);
+}
+
+/** Star maps: the particle type and field replace the toolbar's gas field; the method follows the field. */
+function applyParticle(
+  out: MapRenderBody,
+  p: Maps2DPrefs,
+  lim: MapsLimits,
+  mode?: 'column' | 'density_weighted' | 'slice' | 'max',
+): MapRenderBody {
+  if (p.particle !== 'star' || particleDisabledReason(lim, 'star') !== null) return out;
+  const choices = starFieldChoices(lim);
+  const f = choices.find((c) => c.id === p.particleField) ?? choices[0];
+  if (!f) return out;
+  out.particle = 'star';
+  out.field = f.id;
+  if (p.projection === 'ortho' && p.method === 'auto' && (mode === 'column' || mode === 'density_weighted' || mode === undefined)) {
+    out.method = mode === 'density_weighted' || !f.extensive ? 'weighted' : 'column';
+  } else if (out.method === 'column' && !f.extensive) {
+    out.method = 'weighted';
   }
   return out;
 }

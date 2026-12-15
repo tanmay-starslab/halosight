@@ -16,6 +16,7 @@ use cgs_core::maps::{
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
 };
 use cgs_core::maps_sky::Projection;
+use cgs_core::particle_maps::{particle_count, star_cells, star_fields, ParticleType, PartQty};
 use cgs_core::sph_deposit::Deposition;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -97,6 +98,10 @@ pub struct MapRenderRequest {
     /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
+    /// Particle type: `gas` (default), `star` or `dm`. Star fields are `mass`, `age`,
+    /// `metallicity`, `luminosity` (those the snapshot's star block has); see `/api/maps/limits`.
+    #[serde(default)]
+    pub particle: Option<String>,
 }
 
 fn err_json(status: StatusCode, body: serde_json::Value) -> Box<Response> {
@@ -136,15 +141,67 @@ fn reserve_map_bytes(bytes: u64, budget: u64) -> Option<MemReservation> {
     reserve_bytes(&MAP_BYTES_IN_FLIGHT, bytes, budget)
 }
 
+/// `particle_types` of `GET /api/maps/limits`: what the current snapshot can be mapped as.
+fn particle_types_json(snap: &cgs_core::snapshot::GasSnapshot) -> serde_json::Value {
+    let gas = particle_count(snap, ParticleType::Gas);
+    let stars = particle_count(snap, ParticleType::Star);
+    let star_fields: Vec<&str> = star_fields(snap).iter().map(|q| q.name()).collect();
+    let why = |ok: bool, msg: &str| if ok { serde_json::Value::Null } else { msg.into() };
+    serde_json::json!([
+        { "id": "gas", "label": "Gas", "available": gas > 0, "count": gas,
+          "reason": why(gas > 0, "this snapshot has no gas cells") },
+        { "id": "star", "label": "Stars", "available": stars > 0, "count": stars, "fields": star_fields,
+          "reason": why(stars > 0, "this snapshot has no star particles (PartType4)") },
+        { "id": "dm", "label": "Dark matter", "available": false, "count": 0,
+          "reason": "dark matter particles (PartType1) are not loaded; only gas, stars and black holes are kept" },
+    ])
+}
+
 /// Field-of-view units accepted by `fov_unit`.
 const FOV_UNITS: [&str; 5] = ["rvir", "kpc", "pc", "arcsec", "arcmin"];
 const EXPORT_FORMATS: [&str; 3] = ["fits", "png", "npy"];
+/// Why a particle map cannot be made from this snapshot, in plain words; `Ok` when it can.
+fn check_particles(
+    snap: &cgs_core::snapshot::GasSnapshot,
+    particle: ParticleType,
+    field: MapField,
+    weight: MapWeight,
+    method: &str,
+) -> Result<(), String> {
+    match particle {
+        ParticleType::Gas => Ok(()),
+        ParticleType::Dm => Err(
+            "this snapshot has no dark matter particles: PartType1 is not loaded, only gas, stars and black holes are kept"
+                .to_string(),
+        ),
+        ParticleType::Star => {
+            let have = star_fields(snap);
+            if particle_count(snap, particle) == 0 {
+                return Err("this snapshot has no star particles (PartType4)".to_string());
+            }
+            if let MapField::Particle(q) = field {
+                if !have.contains(&q) {
+                    return Err(format!("the stars in this snapshot carry no {}", q.name()));
+                }
+            }
+            if weight == MapWeight::Mass && matches!(method, "weighted" | "slice") && !have.contains(&PartQty::Mass) {
+                return Err("the stars in this snapshot carry no mass; use weight none or volume".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
 const EXTRA_FIELDS: [&str; 5] = ["vrad", "vel_los", "velsigma_los", "xray_sb", "xray_hard_sb"];
 
 /// `GET /api/maps/limits`: everything `POST /api/maps/render` and `/api/maps/export` accept, so a
 /// client can show exactly the controls this server supports.
-pub async fn maps_limits_handler() -> Json<serde_json::Value> {
+pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    // the snapshot a render would use now (loaded one, else the demo halo)
+    let snap = pick_snapshot(&state, None, None);
+    let particle_types = particle_types_json(&snap.snapshot);
     Json(serde_json::json!({
+        "particle_types": particle_types,
         "min_pix": 16,
         "max_pix": api_max_map_pix(),
         "mem_budget_mb": map_mem_budget_bytes() >> 20,
@@ -289,9 +346,17 @@ pub(crate) enum Outcome {
 }
 
 pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: RenderMode) -> Result<Outcome, Box<Response>> {
-    let field_name = req.field.as_deref().unwrap_or("nH");
-    let field = MapField::from_name(field_name)
-        .ok_or_else(|| bad_request(format!("Unsupported map field '{field_name}'")))?;
+    let particle_name = req.particle.as_deref().unwrap_or("gas");
+    let particle = ParticleType::from_name(particle_name).ok_or_else(|| {
+        bad_request(format!("Unsupported particle type '{particle_name}' (gas, star, dm)"))
+    })?;
+    let field_name = req.field.as_deref().unwrap_or(if particle == ParticleType::Gas { "nH" } else { "mass" });
+    let field = if particle == ParticleType::Gas {
+        MapField::from_name(field_name)
+    } else {
+        MapField::from_particle_name(field_name)
+    }
+    .ok_or_else(|| bad_request(format!("Unsupported map field '{field_name}' for particle type '{}'", particle.name())))?;
     let weight_name = req.weight.as_deref().unwrap_or("mass");
     let weight = MapWeight::from_name(weight_name)
         .ok_or_else(|| bad_request(format!("Unsupported map weight '{weight_name}'")))?;
@@ -310,6 +375,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     let model = crate::routes_spectra::resolve_ionization_model(req.model.as_deref())?;
     let method_name = req.method.as_deref().unwrap_or("column");
     let loaded = pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref());
+    check_particles(&loaded.snapshot, particle, field, weight, method_name).map_err(unprocessable)?;
     let snap_rvir = loaded.snapshot.meta.rvir_kpc;
     let fallback_half = req
         .half_extent_kpc
@@ -443,6 +509,13 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
 
     let res = tokio::task::spawn_blocking(move || {
         let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
+        // star maps deposit the star particles in the gas snapshot's frame and centre
+        let star_view = match particle {
+            ParticleType::Star => Some(star_cells(&loaded.snapshot).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?),
+            _ => None,
+        };
+        let center_kpc = star_view.is_some().then(|| loaded.snapshot.effective_center_kpc());
+        let render_snap = star_view.as_ref().unwrap_or(&loaded.snapshot);
         let map_req = MapRequest {
             field,
             weight,
@@ -464,14 +537,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             n_pix_y: Some(n_pix_y),
             shift_kpc: shift,
             projection,
+            center_kpc,
         };
-        render_field_map_opts(&loaded.snapshot, &map_req, &opts)
+        render_field_map_opts(render_snap, &map_req, &opts).map_err(|e| (StatusCode::BAD_REQUEST, e))
     })
     .await;
     match res {
         Ok(Ok(map)) => {
             let settings = serde_json::json!({
-                "field": map.field, "weight": map.weight, "method": map.method,
+                "particle": particle.name(), "field": map.field, "weight": map.weight, "method": map.method,
                 "view": req.view, "projection": map.projection,
                 "n_pix_x": map.width, "n_pix_y": map.height,
                 "half_extent_kpc": map.half_extent_kpc, "half_extent_y_kpc": map.half_extent_y_kpc,
@@ -482,7 +556,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             });
             Ok(Outcome::Done(Box::new(Rendered { map, settings })))
         }
-        Ok(Err(msg)) => Err(bad_request(msg)),
+        Ok(Err((status, msg))) => Err(err_json(status, serde_json::json!({ "error": msg }))),
         Err(e) => Err(Box::new(
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

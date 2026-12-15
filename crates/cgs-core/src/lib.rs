@@ -93,6 +93,7 @@ pub mod macro_recorder;
 pub mod maps;
 pub mod maps_export;
 pub mod maps_sky;
+pub mod particle_maps;
 pub mod bricked;
 pub mod native_pack;
 pub mod ppv;

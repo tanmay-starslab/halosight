@@ -7,6 +7,9 @@ import {
   histogramCounts,
   LEGACY_MAP_LIMITS,
   loadMaps2DPrefs,
+  particleDisabledReason,
+  starFieldChoices,
+  type MapParticle,
   activeViewPreset,
   autoRangeBounds,
   bodyMegapixels,
@@ -1855,11 +1858,13 @@ export class FitsWorkspace {
           </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Particles</summary>
-            <select class="cgs-fits-select" data-slot="particle-select" aria-label="Particle type" data-tooltip="Gas cells. Stars and dark matter maps need particle data this server does not load">
+            <select class="cgs-fits-select" data-slot="particle-select" aria-label="Particle type" data-tooltip="Which particles the map is made from">
               <option value="gas">Gas</option>
-              <option value="stars" disabled>Stars</option>
-              <option value="dm" disabled>Dark matter</option>
+              <option value="star">Stars</option>
+              <option value="dm">Dark matter</option>
             </select>
+            <select class="cgs-fits-select" data-slot="particle-field-select" aria-label="Star map field" data-tooltip="What the star map shows" hidden></select>
+            <p class="cgs-fits-set-note" data-slot="particle-note" role="status" aria-live="polite"></p>
           </details>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Projection</summary>
@@ -2248,7 +2253,7 @@ export class FitsWorkspace {
     const snap = this.syncCtrl.getSnapshot();
     const rules = this.mapRules();
     const axis = snap.axis.toUpperCase() as 'XY' | 'XZ' | 'YZ';
-    const fieldLabel = MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field;
+    const fieldLabel = this.activeParticle() === 'star' ? this.shownFieldMeta(snap.field).label : (MAP_2D_FIELD_BY_ID[snap.field]?.label ?? snap.field);
     return {
       axis,
       fieldLabel,
@@ -2349,6 +2354,23 @@ export class FitsWorkspace {
         ? `Select physical field or ion column density for 2D projection. ${fieldReasons.join(', ')}: needs a loaded snapshot`
         : 'Select physical field or ion column density for 2D projection',
     );
+    // The toolbar names the star field while stars are shown, so it never reads as a gas map.
+    const starOpt = this.fieldSelectEl.querySelector<HTMLOptionElement>('option[data-star]');
+    if (this.activeParticle() === 'star') {
+      const o = starOpt ?? this.fieldSelectEl.appendChild(Object.assign(document.createElement('option'), { value: '' }));
+      o.dataset.star = '1';
+      o.textContent = this.shownFieldMeta(snap.field).label;
+      this.fieldSelectEl.value = '';
+    } else if (starOpt) {
+      starOpt.remove();
+      this.fieldSelectEl.value = snap.field;
+    }
+    if (this.activeParticle() === 'star') {
+      gateControl(this.fieldSelectEl, 'Star maps take their field from Particles in the settings column');
+    } else if (this.fieldSelectEl.dataset.ruleOff !== undefined && this.fieldSelectEl.dataset.starGate === '1') {
+      gateControl(this.fieldSelectEl, null);
+    }
+    this.fieldSelectEl.dataset.starGate = this.activeParticle() === 'star' ? '1' : '0';
     const rules = this.mapRules();
     this.ytMode = effectiveMaps2DMode(this.ytMode, this.fieldExtensive());
     if (this.ytModeSelectEl) {
@@ -2379,9 +2401,29 @@ export class FitsWorkspace {
     this.emitStatusChange();
   }
 
+  /** `star` only when the server says this snapshot has stars and a server map is shown; else `gas`. */
+  private activeParticle(): 'gas' | 'star' {
+    if (this.prefs?.particle !== 'star' || this.loadedFits || this.limits.legacy) return 'gas';
+    return particleDisabledReason(this.limits, 'star') === null && starFieldChoices(this.limits).length > 0 ? 'star' : 'gas';
+  }
+
+  /** Label, unit and kind of the shown field: the star field under Particles, else the toolbar's gas field. */
+  private shownFieldMeta(field: Map2DFieldId): { label: string; unit: string; extensive: boolean; signed: boolean } {
+    if (this.activeParticle() === 'star') {
+      const f = starFieldChoices(this.limits).find((c) => c.id === this.prefs.particleField) ?? starFieldChoices(this.limits)[0];
+      if (f) return { label: f.label, unit: '', extensive: f.extensive, signed: false };
+    }
+    const m = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+    return { label: m.label, unit: m.unit, extensive: m.extensive, signed: m.signed === true };
+  }
+
+  /** Hand-set colour ranges are kept per shown field, so a star map never inherits a gas range. */
+  private limitKey(): string {
+    return this.activeParticle() === 'star' ? `star:${this.prefs.particleField}` : this.syncCtrl.getSnapshot().field;
+  }
+
   private fieldExtensive(): boolean {
-    const meta = MAP_2D_FIELD_BY_ID[this.syncCtrl.getSnapshot().field] ?? MAP_2D_FIELD_BY_ID.nH;
-    return meta.extensive;
+    return this.shownFieldMeta(this.syncCtrl.getSnapshot().field).extensive;
   }
 
   private mapRules(): ControlRules {
@@ -3885,7 +3927,9 @@ export class FitsWorkspace {
     const snap = this.syncCtrl.getSnapshot();
     const field = snap.field;
     const axis = snap.axis;
-    const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
+    const meta = this.shownFieldMeta(field);
+    const starMap = this.activeParticle() === 'star';
+    this.refreshParticleTypes(obj.id);
 
     // A pinned Column falls back to Density-Weighted for intensive fields (a LOS integral of T has no meaning).
     const autoMode: Volume2DDisplayMode = this.ytModePinnedByUser
@@ -3918,7 +3962,7 @@ export class FitsWorkspace {
     // Only objects backed by a loaded local HDF5 snapshot omit demo_scale; catalog objects
     // in rust-local mode still request their matching scale demo unless the backend has that object loaded.
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    const volField = map2DFieldToVolumeField(field);
+    const volField = starMap ? null : map2DFieldToVolumeField(field);
 
     const runBackendMapsRender = async (): Promise<void> => {
       const reqBody = applyMapOptions(
@@ -3936,6 +3980,7 @@ export class FitsWorkspace {
         ),
         this.prefs,
         this.limits,
+        this.ytMode,
       );
       const [reqW, reqH] = requestedPixels(reqBody);
       this.beginProgress(reqBody);
@@ -4060,7 +4105,7 @@ export class FitsWorkspace {
     const runPipeline = async (): Promise<void> => {
       // Wave 92A / #1496: When viewing any catalog halo without a local HDF5 snapshot loaded,
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
-      const useCubes = !isLocalSnapshot && !this.prefs.serverDemo;
+      const useCubes = !isLocalSnapshot && !this.prefs.serverDemo && !starMap;
       if (useCubes && hasHostedVizPack(obj) && (field === 'vel_los' || field === 'velsigma_los')) {
         try {
           const axisVel = hostedAxisVelocityFields(axis);
@@ -4211,7 +4256,7 @@ export class FitsWorkspace {
     }
     if (!this.currentMap || this.currentMap.label !== next.label) {
       // A hand-set range for this field survives a new object; otherwise the range is automatic.
-      this.customLimits = this.manualLimits.get(this.syncCtrl.getSnapshot().field) ?? null;
+      this.customLimits = this.manualLimits.get(this.limitKey()) ?? null;
     }
     this.currentMap = next;
     // Callers set the data source first, so a procedural placeholder never becomes a blink reference.
@@ -4755,7 +4800,7 @@ export class FitsWorkspace {
     const raw = desc ? computeDataRange(desc.values) : { min: 0, max: 1, finiteCount: 0 };
     const clamped = clampVminVmax(vmin, vmax, raw.min, raw.max);
     this.customLimits = clamped;
-    this.manualLimits.set(this.syncCtrl.getSnapshot().field, clamped);
+    this.manualLimits.set(this.limitKey(), clamped);
     this.syncColorbarStudioUi();
     this.redrawCanvas();
   }
@@ -4775,7 +4820,7 @@ export class FitsWorkspace {
   /** Programmatic API: 1-click quick-scale presets (100% client-side, zero fetch). */
   applyQuickScale(preset: 'auto_1_99' | 'minmax' | 'sym_max' | 'reset'): void {
     const desc = this.getDisplayMap();
-    this.manualLimits.delete(this.syncCtrl.getSnapshot().field);
+    this.manualLimits.delete(this.limitKey());
     if (preset === 'reset') {
       this.customLimits = null;
       this.customColormap = null;
@@ -5035,7 +5080,7 @@ export class FitsWorkspace {
     this.prefs = { ...this.prefs, autoRange: mode };
     saveMaps2DPrefs(this.prefs);
     if (desc) {
-      this.manualLimits.delete(this.syncCtrl.getSnapshot().field);
+      this.manualLimits.delete(this.limitKey());
       const [lo, hi] = autoRangeBounds(desc.values, mode, Boolean(desc.diverging));
       this.customLimits = clampVminVmax(lo, hi, 0, 1);
     }
@@ -5062,6 +5107,7 @@ export class FitsWorkspace {
       ),
       this.prefs,
       this.limits,
+      this.ytMode,
     );
   }
 
@@ -5228,8 +5274,31 @@ export class FitsWorkspace {
     q<HTMLInputElement>('vector-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ showVectors: (e.target as HTMLInputElement).checked }, false);
     });
+    q<HTMLSelectElement>('particle-select').addEventListener('change', (e) => {
+      const v = (e.target as HTMLSelectElement).value;
+      if (v === 'gas' || v === 'star' || v === 'dm') this.commitPrefs({ particle: v }, true);
+    });
+    q<HTMLSelectElement>('particle-field-select').addEventListener('change', (e) => {
+      this.commitPrefs({ particleField: (e.target as HTMLSelectElement).value }, true);
+    });
     q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap());
     q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender());
+  }
+
+  private particleObjId = '';
+  /** What the server's snapshot holds depends on the object, so ask again when the object changes. */
+  private refreshParticleTypes(objId: string): void {
+    if (objId === this.particleObjId || !this.limitsLoaded || this.limits.legacy) return;
+    this.particleObjId = objId;
+    void fetchMapsLimits(API_BASE).then((lim) => {
+      if (this.destroyed || this.particleObjId !== objId) return;
+      const before = JSON.stringify(this.limits.particleTypes);
+      this.limits = { ...this.limits, particleTypes: lim.particleTypes };
+      if (JSON.stringify(lim.particleTypes) !== before) {
+        this.syncSettingsColumn();
+        if (this.prefs.particle !== 'gas' && !this.loadedFits && this.syncCtrl.isLiveSynced()) this.refreshFromActiveObject();
+      }
+    });
   }
 
   private limitsRequested: Promise<void> | null = null;
@@ -5241,6 +5310,7 @@ export class FitsWorkspace {
       this.limitsLoaded = true;
       if (this.destroyed) return;
       this.limits = lim;
+      this.particleObjId = store.get().activeObject.id;
       const cap = lim.maxPix;
       const clamp = (n: number): number => Math.min(cap, Math.max(lim.minPix, n));
       this.prefs = {
@@ -5427,9 +5497,39 @@ export class FitsWorkspace {
       sl.parentElement?.setAttribute('data-tooltip', fits ? 'A local FITS file has no sightline' : sky ? 'The sightline is not drawn on a sky map' : 'Show the sightline on the map');
     }
 
-    // Particle type: only gas has a server map.
+    // Particle type: only what the server says the snapshot holds
     const part = q<HTMLSelectElement>('particle-select');
-    if (part) part.value = 'gas';
+    if (part) {
+      const why = (id: MapParticle): string | null => (lim.legacy ? 'This server maps gas only' : particleDisabledReason(lim, id));
+      const tips: string[] = [];
+      part.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
+        const r = why(o.value as MapParticle);
+        o.disabled = r !== null;
+        if (r) tips.push(`${o.textContent}: ${r}`);
+      });
+      part.value = this.activeParticle();
+      gate('particle-select', null, tips.length > 0 ? tips.join('. ') : 'Which particles the map is made from');
+      const pf = q<HTMLSelectElement>('particle-field-select');
+      if (pf) {
+        const star = this.activeParticle() === 'star';
+        pf.hidden = !star;
+        if (star) {
+          const choices = starFieldChoices(lim);
+          const sig = choices.map((c) => c.id).join(',');
+          if (pf.dataset.sig !== sig) {
+            pf.innerHTML = choices.map((c) => `<option value="${c.id}">${c.label}</option>`).join('');
+            pf.dataset.sig = sig;
+          }
+          pf.value = (choices.find((c) => c.id === p.particleField) ?? choices[0])?.id ?? '';
+        }
+        gate('particle-field-select', null, 'What the star map shows');
+      }
+      const note = q<HTMLElement>('particle-note');
+      if (note) {
+        const wanted = p.particle !== 'gas' && this.activeParticle() === 'gas';
+        note.textContent = wanted ? `${p.particle === 'star' ? 'Stars' : 'Dark matter'} unavailable: ${why(p.particle) ?? 'locked'}. Showing gas` : '';
+      }
+    }
     // Pixels: presets, estimate line
     const est = q<HTMLElement>('est-note');
     if (est) {
@@ -5967,7 +6067,7 @@ export class FitsWorkspace {
         if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + span * 0.002);
       }
       this.customLimits = clampVminVmax(loVal, hiVal, sLo, sHi);
-      this.manualLimits.set(this.syncCtrl.getSnapshot().field, this.customLimits);
+      this.manualLimits.set(this.limitKey(), this.customLimits);
       this.vminInputEl.value = this.formatScaleInputVal(this.customLimits[0]);
       this.vmaxInputEl.value = this.formatScaleInputVal(this.customLimits[1]);
       this.redrawCanvas();

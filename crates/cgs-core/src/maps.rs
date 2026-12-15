@@ -51,9 +51,16 @@ pub enum MapField {
     XraySoftSb,
     /// Hard X-ray (2.0-10.0 keV) surface brightness [erg s^-1 cm^-2 arcmin^-2].
     XrayHardSb,
+    /// A star-particle quantity; only valid on a [`crate::particle_maps::star_cells`] view.
+    Particle(crate::particle_maps::PartQty),
 }
 
 impl MapField {
+    /// Field `name` of a particle type other than gas (`mass`, `age`, `metallicity`, `luminosity`).
+    pub fn from_particle_name(name: &str) -> Option<Self> {
+        crate::particle_maps::PartQty::from_name(name).map(Self::Particle)
+    }
+
     pub fn from_name(name: &str) -> Option<Self> {
         let key = name.trim().to_ascii_lowercase().replace(['-', ' '], "_");
         match key.as_str() {
@@ -76,6 +83,7 @@ impl MapField {
             Self::VelSigmaLos => "velsigma_los".to_string(),
             Self::XraySoftSb => "xray_sb".to_string(),
             Self::XrayHardSb => "xray_hard_sb".to_string(),
+            Self::Particle(q) => q.name().to_string(),
         }
     }
 
@@ -94,6 +102,7 @@ impl MapField {
                 !(f.is_linear_velocity() || matches!(f, VolumeField::Mach | VolumeField::SbLine(_)))
             }
             Self::XraySoftSb | Self::XrayHardSb => true,
+            Self::Particle(q) => *q != crate::particle_maps::PartQty::Age,
             _ => false,
         }
     }
@@ -102,6 +111,12 @@ impl MapField {
         match self {
             Self::Cell(f) => f.units(),
             Self::XraySoftSb | Self::XrayHardSb => "erg s^-1 cm^-3",
+            Self::Particle(q) => match q {
+                crate::particle_maps::PartQty::Age => "Gyr",
+                crate::particle_maps::PartQty::Metallicity => "log10(Zsun)",
+                crate::particle_maps::PartQty::Mass => "Msun kpc^-3",
+                crate::particle_maps::PartQty::Luminosity => "i-band luminosity kpc^-3 (snapshot units)",
+            },
             _ => "km/s",
         }
     }
@@ -126,6 +141,10 @@ impl MapField {
             }
             Self::Cell(VolumeField::ComptonY) => Some((1.0, "log10(y)")),
             Self::Cell(VolumeField::Sfr) => Some((1.0, "log10(Msun yr^-1 kpc^-2)")),
+            Self::Particle(crate::particle_maps::PartQty::Mass) => Some((1.0, "log10(Msun kpc^-2)")),
+            Self::Particle(crate::particle_maps::PartQty::Luminosity) => {
+                Some((1.0, "log10(i-band luminosity kpc^-2, snapshot units)"))
+            }
             _ => None,
         }
     }
@@ -248,6 +267,9 @@ pub struct MapOpts {
     pub shift_kpc: [f64; 3],
     /// `Ortho` (default) or a sky projection (observer at the view centre).
     pub projection: Projection,
+    /// View centre in the snapshot frame; `None` = the snapshot's own effective centre. A particle
+    /// view passes the gas snapshot's centre so every particle type shares one frame.
+    pub center_kpc: Option<[f64; 3]>,
 }
 
 impl Default for MapOpts {
@@ -260,6 +282,7 @@ impl Default for MapOpts {
             n_pix_y: None,
             shift_kpc: [0.0; 3],
             projection: Projection::Ortho,
+            center_kpc: None,
         }
     }
 }
@@ -631,7 +654,7 @@ pub fn render_field_map_opts(
     let inv_pix = 1.0 / pix;
     let inv_area = inv_pix * inv_pix;
     let (right, up, los) = (req.camera.right, req.camera.up, req.camera.los);
-    let center = snap.effective_center_kpc();
+    let center = opts.center_kpc.unwrap_or_else(|| snap.effective_center_kpc());
     let z = snap.meta.redshift.max(0.0);
     let ksz = field == MapField::Cell(VolumeField::Ksz);
     let bulk = if ksz || matches!(field, MapField::Vrad | MapField::VelLos) {
@@ -716,6 +739,16 @@ pub fn render_field_map_opts(
                 }
             }
             MapField::VelLos | MapField::VelSigmaLos => v_los,
+            MapField::Particle(q) => {
+                use crate::particle_maps::PartQty;
+                let (vol, _) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                match q {
+                    PartQty::Mass => snap.mass_msun[i] as f64 / vol,
+                    PartQty::Luminosity => snap.sfr_msun_yr[i] as f64 / vol,
+                    PartQty::Age => snap.temp_k[i] as f64,
+                    PartQty::Metallicity => snap.metallicity_zsun[i] as f64,
+                }
+            }
             MapField::XraySoftSb | MapField::XrayHardSb => {
                 let t_raw = snap.temp_k[i] as f64;
                 let nh_raw = snap.nh_cm3[i] as f64;
@@ -1791,6 +1824,8 @@ fn eval_map_field_cell(
         }
         MapField::VelLos => v_los_bulk,
         MapField::VelSigmaLos => v_los_raw,
+        // particle maps are single-field renders; panel grids are gas only
+        MapField::Particle(_) => f64::NAN,
         MapField::XraySoftSb => {
             let t_raw = snap.temp_k[i] as f64;
             let nh_raw = snap.nh_cm3[i] as f64;
@@ -5497,5 +5532,27 @@ mod view_option_tests {
         let sky = render_field_map_opts(&snap, &req(&snap, "nH", MapMethod::Column), &sky_opts(Projection::Mollweide, 32)).unwrap();
         std::fs::write(format!("{dir}/sky.fits"), export_field_map_fits(&sky)).unwrap();
         std::fs::write(format!("{dir}/m.values.json"), serde_json::to_string(&m.values).unwrap()).unwrap();
+    }
+}
+
+/// Fixtures shared with other modules' tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::snapshot::GasSnapshot;
+
+    /// A snapshot with metadata but no gas cells.
+    pub fn empty_gas(name: &str, rvir_kpc: f64) -> GasSnapshot {
+        let mut s = super::tests::slab(4, 2, 50.0, 30.0, |_| 1.0e5);
+        s.meta.name = name.to_string();
+        s.meta.rvir_kpc = rvir_kpc;
+        s.meta.num_cells = 0;
+        for v in [
+            &mut s.x_kpc, &mut s.y_kpc, &mut s.z_kpc, &mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms,
+            &mut s.nh_cm3, &mut s.temp_k, &mut s.metallicity_zsun, &mut s.hsml_kpc, &mut s.mass_msun,
+            &mut s.x_hi, &mut s.bx_ug, &mut s.by_ug, &mut s.bz_ug, &mut s.ne_cm3,
+        ] {
+            v.clear();
+        }
+        s
     }
 }
