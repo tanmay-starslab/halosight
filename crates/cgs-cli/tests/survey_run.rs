@@ -832,3 +832,15 @@ fn remote_runs_list_each_bundle_with_a_null_hash_and_say_why() {
     assert_eq!(b[0]["url"], "https://huggingface.co/datasets/mock/gas.cgs1");
     assert!(b[0]["sha256"].is_null() && b[0]["note"].as_str().unwrap().contains("remote server"));
 }
+
+#[test]
+fn dry_run_refuses_rays_a_real_run_would_refuse() {
+    let d = tmp("dry_other");
+    let out = d.join("o");
+    let spec = write_spec(&d, DEMO);
+    assert!(run(&[spec.to_str().unwrap(), "--out", out.to_str().unwrap(), "--allow-standin", "--no-collect"]).status.success());
+    let changed = write_spec(&d, &DEMO.replace("resolving_power = 20000", "resolving_power = 30000"));
+    let o = run(&[changed.to_str().unwrap(), "--out", out.to_str().unwrap(), "--allow-standin", "--dry-run"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("different settings"), "{}", stderr(&o));
+}

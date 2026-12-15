@@ -365,10 +365,20 @@ pub async fn run(args: RunArgs) -> Result<(), CliError> {
     let plan = spec.plan().map_err(CliError::Usage)?;
 
     if args.dry_run {
-        let done = plan
-            .iter()
-            .filter(|p| matches!(inspect_existing(&out, &p.key, &spec, None), Existing::Done))
-            .count();
+        let mut done = 0usize;
+        for p in &plan {
+            match inspect_existing(&out, &p.key, &spec, None) {
+                Existing::Done => done += 1,
+                Existing::Missing => {}
+                // Same refusal a real run gives. The engine version is not checked: that needs the server.
+                Existing::Other => {
+                    return Err(CliError::Usage(format!(
+                        "{} holds rays written with different settings than this spec. A run would refuse it; use a new --out.",
+                        out.display()
+                    )))
+                }
+            }
+        }
         let (n_obj, to_cast) = (spec.all_objects().len(), plan.len() - done);
         if args.json {
             println!(
