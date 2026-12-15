@@ -838,7 +838,7 @@ pub fn methods_text(spec: &Spec, f: &MethodsFacts) -> String {
         geom,
         f.version,
         f.commit,
-        if f.counts.stand_in == 0 { "gas cells from hosted simulation bundles" } else { "a mix of simulation gas cells and procedural stand-in objects (kept separate in all tables)" },
+        if f.counts.stand_in == 0 { "gas cells from hosted simulation bundles" } else if f.counts.real == 0 { "procedural stand-in objects, which are not simulation data" } else { "a mix of simulation gas cells and procedural stand-in objects (kept separate in all tables)" },
         cloudy,
         uvb,
         hi,
