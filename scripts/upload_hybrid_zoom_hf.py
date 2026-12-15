@@ -81,9 +81,8 @@ def main(argv=None) -> int:
         raise SystemExit(f"not logged in to Hugging Face ({e}); run `huggingface-cli login` or set HF_TOKEN")
     print(f"logged in as {who.get('name')}")
     api.create_repo(a.repo, repo_type="dataset", private=not a.public, exist_ok=True)
-    for name in FILES:   # data files first, pack.json (the manifest) last: a reader never sees a manifest whose files are missing
-        api.upload_file(path_or_fileobj=os.path.join(a.pack, name), path_in_repo=name, repo_id=a.repo, repo_type="dataset",
-                        commit_message=f"Add hybrid-zoom native gas pack: {name}")
+    api.upload_folder(folder_path=a.pack, repo_id=a.repo, repo_type="dataset", allow_patterns=list(FILES),
+                      commit_message="Add hybrid-zoom native gas pack (cgs-native-pack/1)")   # one commit: the files stay consistent with pack.json
     print(f"uploaded; set CGS_HYBRID_ZOOM_SRC_<DATASET>=https://huggingface.co/datasets/{a.repo}/resolve/main")
     return 0
 

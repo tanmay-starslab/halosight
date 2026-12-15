@@ -18,6 +18,7 @@ import gzip
 import hashlib
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -249,14 +250,11 @@ def chk_viz_cubes_stars(o: Obj, ctx) -> tuple[str, str]:
         miss += _present(o.viz, (c.get("webp") or {}).get("paths", []))
     if miss:
         return "FAIL", f"{len(miss)} star WebP parts missing, first {miss[0]}"
-    if not ctx.get("webp_decoded"):                       # one decode per run is enough: it is the same code on every dataset
-        raw, lv = o.star_raw("webp")
-        ctx["webp_decoded"] = True
-        c = o.man["stars"]["cubes"][lv]
-        if raw is None or hashlib.sha256(raw).hexdigest() != c["raw_sha256"]:
-            return "FAIL", f"lossless WebP decode of {lv} does not match raw_sha256"
-        return "PASS", f"parts present, {lv} WebP decode exact"
-    return "PASS", "parts present"
+    raw, lv = o.star_raw("webp")                          # per object: each object's own bytes must decode to its raw_sha256
+    c = o.man["stars"]["cubes"][lv]
+    if raw is None or hashlib.sha256(raw).hexdigest() != c["raw_sha256"]:
+        return "FAIL", f"lossless WebP decode of {lv} does not match raw_sha256"
+    return "PASS", f"parts present, {lv} WebP decode exact"
 
 
 def chk_star_gzip_fallback(o: Obj, ctx) -> tuple[str, str]:
@@ -297,7 +295,8 @@ def chk_cell_bundles(o: Obj, ctx) -> tuple[str, str]:
             h = hashlib.sha256(o.cells.get("gas.cgs1")).hexdigest()
             if h != rec["sha256"] or size != rec["bytes"]:
                 return "FAIL", "gas.cgs1 does not match its gas.cgs1.json record (sha256 or bytes)"
-    um = ctx.get("upload_manifest", {}).get(ctx.get("cells_key", ""))
+    key = re.sub(r"^.*?/datasets/[^/]+/", "", o.cells.base).replace("/resolve/main/", "/") + "gas.cgs1" if not o.cells.local else ""
+    um = ctx.get("upload_manifest", {}).get(key)
     if um and etag and um["sha256"] != etag:
         return "FAIL", "host sha256 differs from the upload manifest"
     return "PASS", f"{size / 1e6:.1f} MB {size_class(size)}" + (", sha256 " + etag[:12] if etag else "")
@@ -445,7 +444,6 @@ def live(reg: dict, ids: list[str], sample: int, ctx: dict) -> tuple[list[str], 
         objs = pick([o for o in groups[(rec["scale"], rec["suite"])] if o["id"] not in rec.get("exclude_objects", {})], sample)
         results[rec["id"]] = {}
         for o in objs:
-            ctx["cells_key"] = ""
             res = run_object(catalog_object(rec, o), rec["capabilities"], ctx)
             results[rec["id"]][o["id"]] = res
             errs += [f"{rec['id']} {o['id']}: {c} {m}" for c, (s, m) in res.items() if s == "FAIL"]
