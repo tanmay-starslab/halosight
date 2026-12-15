@@ -287,6 +287,10 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     let r;
     try { r = await decodeOffThread(got.map(g => g.blob), n, kind); } catch (x) { throw Object.assign(x, {cached}); }
     if (signal?.aborted) throw Object.assign(new Error("webp: cancelled"), {cancelled: true});
+    /* the worker may have no WebGL (WKWebView) and so decoded through the lossy 2D canvas: retry once on this thread, where GL exists */
+    if (r.sha !== cube.raw_sha256 && typeof document !== "undefined") {
+      try { const m = await decodeAtlas(got.map(g => g.blob), n, kind); if (m.sha === cube.raw_sha256) r = m; else if (m.raw?.length === cube.raw_bytes) r = m; } catch { /* keep the worker result */ }
+    }
     if (r.sha !== cube.raw_sha256)
       throw Object.assign(new Error(`WebP decode is not byte-exact (sha256 ${r.sha.slice(0, 12)} ≠ ${cube.raw_sha256.slice(0, 12)})`), {cached, raw: r.raw});
     got.forEach((g, i) => { if (!g.cached) cachePut(U.webp[i], g.blob); });       // FE-03: cache only verified bytes
@@ -323,8 +327,8 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
       catch (x) {
         if (x?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
         if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes) {
-          console.warn(`vizload: ${cube.webp?.paths?.[0]}: ${errs[0].message}; no gzip copy hosted, using the inexact decode`);
-          return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message}; }
+          console.error(`vizload: ${cube.webp?.paths?.[0]}: ${errs[0].message}; no gzip copy hosted, using the INEXACT decode (star colours and dust may be wrong)`);
+          return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message, inexact: true}; }
         errs.push(x);
       } }
     const e = new Error([...new Set(errs.map(x => x.message))].join("; "));      // final: no "Failed to fetch; Failed to fetch"

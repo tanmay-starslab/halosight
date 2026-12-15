@@ -867,10 +867,10 @@ float starDustVal(vec3 p, int l) {
       "if (m > 0.70) c *= (0.70 + 0.30 * (1.0 - exp(-(m - 0.70) / 0.45))) / m;")
     .replace("vec3 sumS = vec3(0.0), C = vec3(0.0);", "vec3 sumS = vec3(0.0), sumS0 = vec3(0.0), transS = vec3(1.0), C = vec3(0.0);")
     .replace("if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, ms); sumS += sv * hw; }",
-      `if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, ms);
+      `if (ls >= 0) { vec3 sv = starVal(p, ls); if (cs >= 0) sv = mix(starVal(p, cs), sv, mix(0.885, 1.0, ms));
         sumS0 += sv * hw;
         if (uDust > 0.0 && uStarHave != vec3(0.0)) {
-          float sa = starDustVal(p, ls); if (cs >= 0 && sa >= 0.0) { float sc2 = starDustVal(p, cs); if (sc2 >= 0.0) sa = mix(sc2, sa, ms); }
+          float sa = starDustVal(p, ls); if (cs >= 0 && sa >= 0.0) { float sc2 = starDustVal(p, cs); if (sc2 >= 0.0) sa = mix(sc2, sa, mix(0.885, 1.0, ms)); }
           float gv = lg >= 0 && uGasIsNH == 1 ? gasVal(p, lg) : (lw >= 0 ? wVal(p, lw) : 0.0);
           float kV = dustDiskKv(p, sv, gv, sa);
           if (kV > 0.0) {
@@ -903,7 +903,7 @@ float starDustVal(vec3 p, int l) {
     star = min(vec3(1.0), star + pow(hi, vec3(1.5)) * (0.45 * uStarBloom));
   }`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
-      "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
+      "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = rawDustT;")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
       "vec3 g = lightBg ? mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ)) * (starOn ? dustT : 1.0) : mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
   U.uClipMin = {value: new T.Vector3(-1, -1, -1)};
@@ -1466,6 +1466,7 @@ void main() {
          and a half-resolution copy of L0 / L1 for the value x gradient histogram of the 2D editor (2 MB each) */
       if (kind === "gas") { try { it.codes = histCodes(r.data, 3); if (L !== "L2") it.sub = half2(r.data, r.n); } catch { /* histogram only */ } }
       setTexReplacePrior(key, it); stats.loads = (stats.loads || []).concat([{key, format: r.format, ms: Math.round(r.ms), decodeMs: Math.round(r.decodeMs || 0), webpError: r.webpError, smoothed: r.smoothed || 0}]);
+      if (r.inexact) { inexactKeys.add(key); lastLod = null; lodStatus(); }
       evict(); return it; })().finally(() => { if (PEND.get(key) === pend) PEND.delete(key); }); PEND.set(key, pend); }
     return PEND.get(key);
   }
@@ -1669,12 +1670,14 @@ void main() {
   function progressSoon() { if (!progT) progT = setTimeout(() => { progT = 0; lodStatus(); if (progMsg) progMsg(); }, 200); }
   const progOf = keys => keys.reduce((a, k) => { const p = PROG.get(k); return p ? [a[0] + p.got, a[1] + p.total] : a; }, [0, 0]);
   let lastLod = "";
+  const inexactKeys = new Set();   /* cubes drawn from a WebP decode that failed the sha256 check and had no gzip copy */
   function lodStatus() {
     const lv = levels(), mark = s => (s === "bound" ? "✓" : s === "loading" ? "…" : "–");
     const activeLabel = mode === "emission" ? (cloudyLineMeta(emisLine)?.label || emisLine) : lab(species);
     /* Phase 3 (C12): one fact per line, no dot separators */
     let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
       `\ngrid ${nCube}^3  GPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
+    if (t && inexactKeys.size) t += `\nINEXACT decode: ${[...inexactKeys].map(k => k.split("|").slice(1).join(" ")).join(", ")}`;
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
     if (t && HZ?.state === "loading") t += "\nnative detail …"; else if (t && HZ?.state === "shown" && HZ.cur) t += `\nnative detail ${HZ.cur.n}^3 ${HZ.cur.deposition}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }

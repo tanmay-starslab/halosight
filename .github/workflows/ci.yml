@@ -117,7 +117,7 @@ jobs:
           )
           tauri_re = re.compile(r"^(src-tauri/|packaging/)")
           ui_re = re.compile(
-              r"^(ui/|docs-site/|portals/|scripts/(audit_ui_invariants\.py|ci_e2e_with_server\.sh|verify_live_e2e\.py|e2e_smoke_qa\.py|e2e_a11y_smoke\.py|e2e_hud_layout\.py|e2e_portal_pages\.py|e2e_hosted_galaxy_smoke\.py|e2e_hosted_fixtures\.py|tooltip_sweep\.py)$)"
+              r"^(ui/|docs-site/|portals/|scripts/(audit_ui_invariants\.py|ci_e2e_with_server\.sh|verify_live_e2e\.py|e2e_smoke_qa\.py|e2e_a11y_smoke\.py|e2e_hud_layout\.py|e2e_portal_pages\.py|e2e_hosted_galaxy_smoke\.py|e2e_hosted_fixtures\.py|e2e_atlas_parity\.py|tests/fixtures/atlas_parity/.*|tooltip_sweep\.py)$)"
           )
           python_re = re.compile(
               r"^(python/|scripts/|toolkits/|paper/|docs/|\.github/|ruff\.toml$|pyproject\.toml$|\.zenodo\.json$|CITATION\.cff$|Dockerfile$|packaging/|\.gitattributes$|LICENSE$|[^/]+\.md$)"
@@ -513,6 +513,9 @@ jobs:
 
       - name: Run Playwright script unit tests
         run: python -m pytest -q scripts/tests/test_tooltip_sweep.py scripts/tests/test_e2e_a11y_smoke.py scripts/tests/test_e2e_hud_layout.py scripts/tests/test_e2e_portal_pages.py scripts/tests/test_audit_source_only.py scripts/tests/test_e2e_hosted_galaxy_smoke.py
+
+      - name: Star and dust parity with the CGM Atlas (software GL, no network)
+        run: python scripts/e2e_atlas_parity.py
 
       - name: Run headless Playwright E2E, a11y/contrast & expanded tooltip smoke
         run: |
