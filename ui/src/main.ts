@@ -1,6 +1,7 @@
 import { bindDisplayPrefs, RESET_DISPLAY_EVENT } from './state/displayPrefs';
 import { installRailResize } from './lib/railResize';
 import { requestUpdateCheck } from './lib/updateBus';
+import { installPopoutSizeMemory } from './lib/popoutWindow';
 import './styles/fonts.css';
 import './styles/studio.css';
 import './styles/tactile-workspaces.css';
@@ -5760,6 +5761,7 @@ function bootstrap(): () => void {
   });
   workspaceRouter.announcePresence();
 
+  installPopoutSizeMemory();
   disposers.push(installRailResize(rail.el));
   const onResetDisplay = () => {
     displayPrefs.reset();

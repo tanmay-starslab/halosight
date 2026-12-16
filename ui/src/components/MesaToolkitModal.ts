@@ -13,6 +13,7 @@ import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist'
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type MesaWindScheme = 'reimers' | 'blocker' | 'dutch' | 'none';
 export type MesaPresetId =
   | 'solar_1msun'
@@ -1299,7 +1300,7 @@ export class MesaToolkitModal {
 
     this.el.querySelector('.mesa-popout-btn')?.addEventListener('click', () => {
       const popoutUrl = buildMesaPopoutUrl(window.location.href, this.config, this.activeTab);
-      window.open(popoutUrl, '_blank', 'noopener,noreferrer');
+      openPopoutWindow(popoutUrl);
     });
 
     this.installEnvBtn?.addEventListener('click', () => {

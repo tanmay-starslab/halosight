@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
+- Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
+
 ### Fixed
 
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
@@ -21,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Left panel: Recent, Activity and Session sections under Quick Shortcuts replace the empty space at the bottom. Open sections share the leftover height and scroll inside, a collapsed one is a thin header, and the open state is remembered. Recent lists the last 10 objects and reopens one on click; Activity shows downloads and tasks from the background activity state with progress, and Cancel for tasks; Session shows the object, its source, the 3D tier and whether the server answers.
 - `cgs survey run`: `manifest.json` records the SHA-256 and size of each cached gas bundle (`data.bundles`; null with a reason when the server holds it), and `--dry-run` counts planned, done and remaining rays without writing. Tests: SIGKILL-and-resume gives byte-identical outputs; remote runs say why the hash is null.
 - Dataset registry and conformance gate for every hosted dataset at every scale: `data/dataset_registry.json` (one record per catalog suite, each capability `yes`, `no: reason` or `n/a: reason`), `scripts/dataset_conformance.py` (real viewer manifest validator, star gzip decode against `raw_sha256`, dust alpha, bundle and brick presence, raycast and maps smoke with a server), a fast offline CI job (`dataset-conformance`, in the required gate) and a nightly non-required live check that keeps one tracking issue. `docs/ADDING_A_DATASET.md` is the onboarding checklist; the upload scripts refuse to send a manifest, bundle or pack that has not passed (`--skip-conformance` warns loudly); `scripts/upload_viz_object.py` uploads files first and the manifest last and saves the old manifest for rollback.
 - 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.
