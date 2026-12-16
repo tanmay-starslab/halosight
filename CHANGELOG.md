@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updates: one pill at the right end of the header replaces the corner card and the Software Update dialog. Hidden while up to date; Update available (Download, Skip this version) on builds that cannot install themselves; on signed builds the update downloads in the background (Downloading 42%) and the pill turns blue as Restart to update, with Later. Help, Check for Updates opens the same popover and ignores Skip. New shell command `desktop_update_download` stages the verified package in memory; `desktop_update_install` installs it and restarts.
+
 ### Fixed
 
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.

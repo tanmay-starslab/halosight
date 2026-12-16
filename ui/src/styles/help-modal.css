@@ -209,6 +209,153 @@
   overflow-wrap: anywhere;
 }
 
+.help-tab-btn {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--text-secondary);
+}
+
+.help-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.help-tab-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 550;
+}
+
+.help-content {
+  flex: 1;
+  min-width: 0;
+  padding: 18px 22px;
+  overflow-y: auto;
+  user-select: text;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.help-content.help-tab-enter {
+  animation: scale-list-enter 200ms var(--ease-flow) both;
+}
+
+.help-content h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.help-content p {
+  margin: 0 0 10px;
+}
+
+.help-content ul {
+  margin: 0 0 12px;
+  padding-left: 18px;
+}
+
+.help-content li {
+  margin-bottom: 6px;
+}
+
+.help-content strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.help-content code,
+.help-content kbd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.help-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 12.5px;
+}
+
+.help-table th,
+.help-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.help-table th {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.help-shortcuts-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.help-shortcut-group {
+  margin-top: 14px;
+}
+
+.help-shortcut-group-title {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.help-shortcut-group-title .shortcuts-scope {
+  display: inline;
+  margin: 0 0 0 6px;
+}
+
+.help-shortcut-tag {
+  display: inline-block;
+  margin: 1px 4px 1px 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.help-shortcut-tag.is-global {
+  color: var(--text-muted);
+}
+
+.bibtex-box {
+  margin: 12px 0 0;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  max-height: 210px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .update-status-box {
   padding: 13px;
   border-radius: 9px;

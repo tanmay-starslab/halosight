@@ -30,6 +30,7 @@ import type { CosmicObject } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
+import { requestUpdateCheck } from '../lib/updateBus';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
 
 interface PaletteItem {
@@ -2453,7 +2454,7 @@ export class CommandPalette {
       'GitHub Releases (GET /api/check-update)',
       'update version release upgrade check',
       18,
-      () => store.openUpdateModal(),
+      () => requestUpdateCheck(),
     );
 
     // Pro-Studio Workspace Shortcuts & Quick Actions (2D Maps, 3D Viewport, Spectra Pane, Analysis)

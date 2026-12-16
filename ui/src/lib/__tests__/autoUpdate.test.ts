@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { withDom } from '../../test/domHarness';
 import {
   CHECK_INTERVAL_MS,
   FIRST_CHECK_DELAY_MS,
   createUpdateScheduler,
   isSkipped,
-  mountUpdateCard,
+  createUpdateController,
+  pillLabel,
+  progressPercent,
+  type ReleaseCheck,
+  type UpdateDeps,
   renderNotes,
   resolveOffer,
   setSkipped,
@@ -176,119 +182,407 @@ describe('offer selection', () => {
   });
 });
 
-const OFFER: UpdateOffer = { version: '9.9.9', notes: '## New\n- **fast** [x](http://e)', kind: 'download', href: 'https://example.test/a', label: 'Download' };
+const NOTES = ['## New', '- one', '- two', '- three', '- four', '- five', '- six', '- seven'].join('\n');
+const DL: UpdateOffer = { version: '9.9.9', notes: NOTES, kind: 'download', href: 'https://example.test/a', label: 'Download' };
+const INST: UpdateOffer = { version: '9.9.9', notes: NOTES, kind: 'install', href: '', label: 'Restart to update' };
 
-describe('update card, mounted', () => {
-  it('renders notes as text only, truncated, with data-tooltip and no title attributes', async () => {
+function fakeDeps(over: Partial<UpdateDeps> & { res?: ReleaseCheck } = {}) {
+  const calls = { skipped: [] as string[], installs: 0, downloads: 0, checks: 0 };
+  const skipped = new Set<string>();
+  const deps: UpdateDeps = {
+    check: async () => {
+      calls.checks++;
+      return over.res ?? { offer: null, verified: true };
+    },
+    download: async () => void calls.downloads++,
+    install: async () => void calls.installs++,
+    isSkipped: (v) => skipped.has(v),
+    skip: (v) => {
+      skipped.add(v);
+      calls.skipped.push(v);
+    },
+    currentVersion: '0.9.3',
+    ...over,
+  };
+  return { deps, calls };
+}
+
+function mkPill(document: Document): HTMLElement {
+  const pill = document.createElement('button');
+  pill.setAttribute('data-slot', 'update-pill');
+  pill.hidden = true;
+  pill.innerHTML = '<span data-slot="update-label"></span>';
+  document.body.append(pill);
+  return pill;
+}
+const label = (pill: HTMLElement) => pill.querySelector('[data-slot="update-label"]')!.textContent;
+const esc = (document: Document, target: EventTarget = document.body) =>
+  target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+
+describe('release notes', () => {
+  it('render as text only, truncated, and capped by line count', async () => {
     await withDom(({ document }) => {
-      const hostile = '<img src=x onerror=alert(1)>\n' + 'x'.repeat(5000);
-      const notes = renderNotes(hostile);
+      const notes = renderNotes('<img src=x onerror=alert(1)>\n' + 'x'.repeat(5000));
       document.body.append(notes);
       assert.equal(document.querySelector('img'), null);
       assert.ok(notes.textContent!.length < 1300);
-      const rich = renderNotes(OFFER.notes);
-      assert.equal(rich.textContent, 'Newfast x');
-      mountUpdateCard(document.body, OFFER, { onLater() {}, onSkip() {} });
-      assert.equal(document.querySelectorAll('.cgs-update-card [title]').length, 0);
-      assert.equal(document.querySelectorAll('.cgs-update-card [data-tooltip]').length, 3);
+      assert.equal(renderNotes('## New\n- **fast** [x](http://e)').textContent, 'Newfast x');
+      assert.equal(renderNotes('a\nb\nc\nd', 2).querySelectorAll('div').length, 3, '2 lines plus the ellipsis');
+    });
+  });
+});
+
+describe('update pill states', () => {
+  it('labels per state, never the word Install', () => {
+    assert.equal(pillLabel({ s: 'idle' }), '');
+    assert.equal(pillLabel({ s: 'available', offer: DL }), 'Update available');
+    assert.equal(pillLabel({ s: 'downloading', offer: INST, pct: 42 }), 'Downloading 42%');
+    assert.equal(pillLabel({ s: 'downloading', offer: INST, pct: null }), 'Downloading');
+    assert.equal(pillLabel({ s: 'ready', offer: INST }), 'Restart to update');
+    assert.equal(pillLabel({ s: 'current', verified: false }), 'Could not check');
+  });
+  it('percent from progress events', () => {
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 50, total_bytes: 200 }), 25);
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 5, total_bytes: null }), null);
+    assert.equal(progressPercent({ stage: 'downloaded', downloaded_bytes: 5, total_bytes: null }), 100);
+  });
+});
+
+describe('update pill, mounted', () => {
+  it('stays hidden while up to date and during a scheduled check', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      let release!: (r: ReleaseCheck) => void;
+      const { deps } = fakeDeps({ check: () => new Promise((r) => (release = r)) });
+      const ctl = createUpdateController(pill, deps);
+      const p = ctl.check(false);
+      assert.equal(pill.hidden, true, 'hidden during the check');
+      release({ offer: null, verified: true });
+      await p;
+      assert.equal(pill.hidden, true);
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
+      ctl.dispose();
     });
   });
 
-  it('does not take focus, Escape means Later, buttons are keyboard-activatable', async () => {
-    await withDom(({ document }) => {
+  it('unsigned build: pill says Update available, popover offers Download and Skip, never install', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps, calls } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
       const viewer = document.createElement('canvas');
       viewer.tabIndex = 0;
       document.body.append(viewer);
       viewer.focus();
-      let later = 0;
-      let skipped = '';
-      const close = mountUpdateCard(document.body, OFFER, { onLater: () => later++, onSkip: (v) => (skipped = v) });
-      assert.equal(document.activeElement, viewer, 'focus stays on the viewer');
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      assert.equal(later, 1);
-      assert.equal(document.querySelector('.cgs-update-card'), null);
+      await ctl.check(false);
+      assert.equal(pill.hidden, false);
+      assert.equal(label(pill), 'Update available');
+      assert.equal(pill.dataset.state, 'available');
+      assert.equal(document.activeElement, viewer, 'appearing never takes focus');
+      assert.equal(document.querySelector('.cgs-update-pop'), null, 'no popup until clicked');
+      assert.equal(calls.downloads, 0, 'unsigned builds never download in the background');
 
-      mountUpdateCard(document.body, OFFER, { onLater: () => later++, onSkip: (v) => (skipped = v) });
-      const btns = [...document.querySelectorAll<HTMLButtonElement>('.cgs-update-card button')];
-      assert.deepEqual(btns.map((b) => b.textContent), ['Skip this version', 'Later']);
-      btns[0].click();
-      assert.equal(skipped, '9.9.9');
-      assert.equal(document.querySelector('.cgs-update-card'), null);
-      close();
-    });
-  });
-
-  it('Escape consumed by the app handler (menu, modal, hands-free) does not also dismiss the card', async () => {
-    await withDom(({ document }) => {
-      let later = 0;
-      const app = (e: Event) => e.stopImmediatePropagation();
-      window.addEventListener('keydown', app); // registered first, like main.ts
-      const close = mountUpdateCard(document.body, OFFER, { onLater: () => later++, onSkip() {} });
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      assert.equal(later, 0);
-      assert.ok(document.querySelector('.cgs-update-card'));
-      window.removeEventListener('keydown', app);
-      close();
-    });
-  });
-
-  it('Escape typed into another field does not dismiss the card', async () => {
-    await withDom(({ document }) => {
-      const input = document.createElement('input');
-      document.body.append(input);
-      let later = 0;
-      mountUpdateCard(document.body, OFFER, { onLater: () => later++, onSkip() {} });
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      assert.equal(later, 0);
-    });
-  });
-
-  it('download variant says automatic install is off and links the installer safely', async () => {
-    await withDom(({ document }) => {
-      mountUpdateCard(document.body, OFFER, { onLater() {}, onSkip() {} });
-      const a = document.querySelector<HTMLAnchorElement>('.cgs-update-card a')!;
+      pill.click();
+      const pop = document.querySelector('.cgs-update-pop')!;
+      assert.match(pop.querySelector('.cgs-update-title')!.textContent!, /9\.9\.9/);
+      assert.ok(pop.querySelectorAll('.cgs-update-notes > div').length <= 6, 'at most 5 note lines plus the ellipsis');
+      const a = pop.querySelector<HTMLAnchorElement>('a.primary-btn')!;
       assert.equal(a.getAttribute('href'), 'https://example.test/a');
       assert.equal(a.rel, 'noopener noreferrer');
-      assert.match(document.querySelector('.cgs-update-card')!.textContent!, /Automatic install is off for this build/);
+      assert.deepEqual([...pop.querySelectorAll('button')].map((b) => b.textContent), ['Skip this version']);
+      assert.match(pop.textContent!, /Automatic install is off for this build/);
+      assert.doesNotMatch(pop.textContent! + pill.textContent!, /Install|Restart/);
+      assert.equal(pop.querySelectorAll('[title]').length + pill.querySelectorAll('[title]').length, 0);
+      assert.ok(pop.querySelectorAll('[data-tooltip]').length >= 2);
+      ctl.dispose();
     });
   });
 
-  it('install variant shows progress, locks Later while installing, and reports failure', async () => {
+  it('Skip hides the pill, scheduled checks stay quiet for that version, manual checks ignore Skip', async () => {
     await withDom(async ({ document }) => {
-      let reject!: (e: Error) => void;
+      const pill = mkPill(document);
+      const { deps, calls } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      pill.click();
+      document.querySelector<HTMLButtonElement>('.cgs-update-pop button')!.click();
+      assert.deepEqual(calls.skipped, ['9.9.9']);
+      assert.equal(pill.hidden, true);
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
+      await ctl.check(false);
+      assert.equal(pill.hidden, true, 'scheduled check respects Skip');
+      await ctl.check(true);
+      assert.equal(pill.hidden, false, 'manual check ignores Skip');
+      assert.equal(label(pill), 'Update available');
+      assert.ok(document.querySelector('.cgs-update-pop'), 'manual check opens the popover');
+      ctl.dispose();
+    });
+  });
+
+  it('signed build: downloads in the background with progress, then Restart to update', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
       let progress!: (p: { stage: 'downloading'; downloaded_bytes: number; total_bytes: number }) => void;
-      const states: boolean[] = [];
-      let later = 0;
-      mountUpdateCard(document.body, { ...OFFER, kind: 'install', label: 'Install and restart' }, {
-        onLater: () => later++,
-        onSkip() {},
-        onInstallState: (r) => states.push(r),
-        install: (_v, p) => {
+      let finish!: () => void;
+      const { deps, calls } = fakeDeps({
+        res: { offer: INST, verified: true },
+        download: (_v, p) => {
           progress = p as typeof progress;
-          return new Promise<void>((_, rej) => (reject = rej));
+          return new Promise<void>((r) => (finish = r));
         },
       });
-      const primary = document.querySelector<HTMLButtonElement>('.cgs-update-card .primary-btn')!;
-      primary.click();
-      progress({ stage: 'downloading', downloaded_bytes: 50, total_bytes: 200 });
-      assert.equal(primary.textContent, 'Downloading… 25%');
-      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-      assert.equal(later, 0, 'Escape ignored mid-install');
-      reject(new Error('bad signature'));
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      assert.equal(label(pill), 'Downloading');
+      progress({ stage: 'downloading', downloaded_bytes: 84, total_bytes: 200 });
+      assert.equal(label(pill), 'Downloading 42%');
+      assert.equal(ctl.busy(), true);
+      finish();
       await tick();
-      assert.equal(primary.textContent, 'Install and restart');
-      assert.match(document.querySelector('.cgs-update-line')!.textContent!, /Install failed: bad signature/);
-      assert.deepEqual(states, [true, false]);
+      assert.equal(label(pill), 'Restart to update');
+      assert.equal(pill.dataset.state, 'ready');
+      assert.equal(calls.installs, 0, 'nothing installs until the user asks');
+
+      pill.click();
+      const pop = document.querySelector('.cgs-update-pop')!;
+      assert.deepEqual([...pop.querySelectorAll('button')].map((b) => b.textContent), ['Later', 'Restart to update']);
+      pop.querySelectorAll('button')[0].click();
+      assert.equal(document.querySelector('.cgs-update-pop'), null, 'Later closes the popover');
+      assert.equal(label(pill), 'Restart to update', 'pill stays until restart');
+      assert.equal(ctl.busy(), true, 'scheduler skips while a download waits');
+
+      pill.click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      await tick();
+      assert.equal(calls.installs, 1);
+      ctl.dispose();
+    });
+  });
+
+  it('download failure returns to Update available with the reason; restart failure keeps Restart to update', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({
+        res: { offer: INST, verified: true },
+        download: async () => { throw new Error('bad signature'); },
+      });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      await tick();
+      assert.equal(label(pill), 'Update available');
+      pill.click();
+      assert.match(document.querySelector('[data-slot="update-line"]')!.textContent!, /Download failed: bad signature/);
+      ctl.dispose();
+
+      const pill2 = mkPill(document);
+      const f = fakeDeps({ res: { offer: INST, verified: true }, install: async () => { throw new Error('locked'); } });
+      const c2 = createUpdateController(pill2, f.deps);
+      await c2.check(false);
+      await tick();
+      pill2.click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      await tick();
+      assert.equal(label(pill2), 'Restart to update');
+      assert.match(document.querySelector('[data-slot="update-line"]')!.textContent!, /Restart failed: locked/);
+      c2.dispose();
+    });
+  });
+
+  it('keyboard: click focuses the popover, Escape closes it and returns focus to the pill', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      pill.focus();
+      pill.click();
+      const pop = document.querySelector('.cgs-update-pop')!;
+      assert.ok(pop.contains(document.activeElement), 'focus moves into the popover');
+      esc(document);
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
+      assert.equal(document.activeElement, pill);
+      assert.equal(pill.hidden, false, 'closing keeps the pill');
+      ctl.dispose();
+    });
+  });
+
+  it('Escape consumed by the app (menu, modal) or typed in another field does not close the popover', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      const input = document.createElement('input');
+      document.body.append(input);
+      const app = (e: Event) => e.stopImmediatePropagation();
+      window.addEventListener('keydown', app);
+      pill.click();
+      esc(document);
+      assert.ok(document.querySelector('.cgs-update-pop'), 'consumed Escape');
+      window.removeEventListener('keydown', app);
+      esc(document, input);
+      assert.ok(document.querySelector('.cgs-update-pop'), 'Escape in an input');
+      ctl.dispose();
+    });
+  });
+
+  it('Escape the app already handled (defaultPrevented) does not also close the popover', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      const prevent = (e: Event) => e.preventDefault();
+      window.addEventListener('keydown', prevent); // registered first, like main.ts
+      pill.click();
+      document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      window.removeEventListener('keydown', prevent);
+      assert.ok(document.querySelector('.cgs-update-pop'));
+      ctl.dispose();
+    });
+  });
+
+  it('Escape pressed on another control (focus left behind by the palette) closes the popover; a manual result takes focus', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      const other = document.createElement('button');
+      document.body.append(other);
+      other.focus();
+      await ctl.check(false);
+      pill.click();
+      other.focus();
+      esc(document, other);
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
+      (document.activeElement as HTMLElement | null)?.blur();
+      await ctl.check(true);
+      assert.ok(document.querySelector('.cgs-update-pop')!.contains(document.activeElement), 'manual result gets focus when nothing has it');
+      ctl.dispose();
+    });
+  });
+
+  it('Escape does not dismiss the popover mid-restart', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: INST, verified: true }, install: () => new Promise(() => {}) });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      await tick();
+      pill.click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      assert.equal(label(pill), 'Restarting');
+      esc(document);
+      assert.ok(document.querySelector('.cgs-update-pop'));
+      ctl.dispose();
+    });
+  });
+
+  it('clicking elsewhere closes the popover without moving focus', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ res: { offer: DL, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      pill.click();
+      document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
+      ctl.dispose();
+    });
+  });
+
+  it('manual check: says up to date, then the pill disappears again; a failed lookup says so', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const f = fakeDeps({ res: { offer: null, verified: true } });
+      const ctl = createUpdateController(pill, f.deps);
+      await ctl.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /0\.9\.3 is up to date/);
+      assert.equal(pill.hidden, false);
+      esc(document);
+      assert.equal(pill.hidden, true);
+      ctl.dispose();
+
+      const pill2 = mkPill(document);
+      const g = fakeDeps({ res: { offer: null, verified: false } });
+      const c2 = createUpdateController(pill2, g.deps);
+      await c2.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
+      c2.dispose();
+    });
+  });
+
+  it('a throwing check is silent on a schedule', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps } = fakeDeps({ check: async () => { throw new Error('net'); } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      assert.equal(pill.hidden, true);
+      ctl.dispose();
+    });
+  });
+
+  it('a manual check while a download waits reopens the popover instead of re-checking', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const { deps, calls } = fakeDeps({ res: { offer: INST, verified: true } });
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      await tick();
+      const before = calls.checks;
+      await ctl.check(true);
+      assert.equal(calls.checks, before);
+      assert.ok(document.querySelector('.cgs-update-pop'));
+      ctl.dispose();
     });
   });
 });
 
 describe('startAutoUpdate', () => {
-  it('does nothing outside the desktop runtime', async () => {
+  it('does nothing without a pill or outside the desktop runtime', async () => {
     await withDom(({ document }) => {
-      const stop = startAutoUpdate(document.body);
+      startAutoUpdate(null)();
+      const pill = mkPill(document);
+      const stop = startAutoUpdate(pill, fakeDeps().deps);
       stop();
-      assert.equal(document.querySelector('.cgs-update-card'), null);
+      assert.equal(pill.hidden, true);
     });
+  });
+});
+
+/** WCAG contrast from the real stylesheets. */
+function hex(css: string, name: string, block: string): [number, number, number] {
+  const b = css.slice(css.indexOf(block));
+  const m = new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6}|rgba?\\([^)]*\\))`).exec(b)!;
+  const v = m[1];
+  if (v.startsWith('#')) return [1, 3, 5].map((i) => parseInt(v.slice(i, i + 2), 16)) as [number, number, number];
+  return v.replace(/rgba?\(|\)/g, '').split(',').slice(0, 3).map((x) => parseFloat(x)) as [number, number, number];
+}
+const lum = (c: number[]) => {
+  const [r, g, b] = c.map((x) => {
+    const s = x / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const ratio = (a: number[], b: number[]) => {
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+describe('update pill colours', () => {
+  const css = readFileSync(resolve(process.cwd(), 'src/styles/cgs-update.css'), 'utf8');
+  const studio = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+  it('Restart to update text is readable (4.5:1) and stands out from the header, dark and light', () => {
+    for (const theme of ["[data-theme='dark']", "[data-theme='light']"]) {
+      const fg = hex(css, '--cgs-update-ready-fg', theme);
+      const rb = hex(css, '--cgs-update-ready-bg', theme);
+      assert.ok(ratio(fg, rb) >= 4.5, `${theme} ready text ${ratio(fg, rb).toFixed(2)}`);
+      const bg = hex(studio, '--bg-glass-strong', theme);
+      const txt = hex(studio, '--text-primary', theme);
+      assert.ok(ratio(txt, bg) >= 4.5, `${theme} neutral pill text ${ratio(txt, bg).toFixed(2)}`);
+      assert.ok(ratio(rb, bg) >= 3, `${theme} ready pill vs header ${ratio(rb, bg).toFixed(2)}`);
+    }
   });
 });

@@ -1,8 +1,19 @@
 # Release signing for in-app updates
 
-Until these steps are done, the desktop app cannot install updates itself. At launch (and every 6 hours) it checks GitHub Releases and shows a card with a Download button for the right installer, and says that automatic install is off for this build.
+The desktop app has one update control: a small pill at the right end of the header. It is hidden while the app is up to date and during a check. The app checks 25 seconds after launch and then every 6 hours, and stays silent when the check fails. Help, Check for Updates (and the command palette entry) runs the same check on request and shows the same popover; a manual check ignores Skip.
 
-Once a release is signed and the matching public key is embedded, the same card offers Install and restart.
+What you see in each state:
+
+| Pill | When | Popover |
+| --- | --- | --- |
+| Update available | A newer release exists and this build cannot install it (every 0.9.x build, or any build without the key) | Version, up to 5 lines of release notes, Download (the installer for your OS and CPU, or the Releases page), Skip this version. It says that automatic install is off for this build. |
+| Downloading 42% | Signed build with the key: the update downloads in the background and is checked against the key | Version, notes, progress |
+| Restart to update (blue) | The download is ready | Later, Restart to update. Nothing is installed until you press Restart to update; Later keeps the pill. |
+| Restarting | After Restart to update | Buttons are locked |
+
+If a background download fails the pill returns to Update available with the reason. Skip this version hides the pill until a newer version appears. Escape closes the popover and returns focus to the pill.
+
+Until the steps below are done, no build can install updates itself: the pill only offers Download. Once a release is signed and the matching public key is embedded, later releases show Downloading, then Restart to update.
 
 These steps are one time and need the repository owner. Nothing here has been run for you and no key exists yet.
 
@@ -23,8 +34,8 @@ These steps are one time and need the repository owner. Nothing here has been ru
 
 4. Cut a release as usual. The release build merges the public key into `plugins.updater.pubkey` and uploads `latest.json` with the signatures.
 
-5. Install that first signed release by hand. Builds without the key (0.9.x) cannot update themselves into it. From then on the app offers Install and restart for every later signed release.
+5. Install that first signed release by hand. Builds without the key (0.9.x) cannot update themselves into it. From then on the app downloads every later signed release in the background and shows Restart to update.
 
-To check: on a signed build, Help, Check for Updates offers Install and restart instead of a download link.
+To check: on a signed build, the pill shows Restart to update once the download has finished, instead of Update available with a download link.
 
 The public key is never typed into `src-tauri/tauri.conf.json` (its `plugins.updater.pubkey` stays empty in the repository); the release workflow passes it through a generated `updater.conf.json` using the `TAURI_UPDATER_PUBKEY` variable.

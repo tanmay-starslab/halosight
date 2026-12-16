@@ -610,7 +610,6 @@ export class StudioStore {
       hdf5ModalOpen: false,
       helpModalOpen: false,
       helpTab: 'quickstart',
-      updateModalOpen: false,
       searchQuery: '',
       suiteFilter: 'ALL',
       sortBy: 'default',
@@ -1091,16 +1090,6 @@ export class StudioStore {
       helpTab: tab,
       paletteOpen: false,
       hdf5ModalOpen: false,
-      updateModalOpen: false,
-    });
-  }
-
-  openUpdateModal(): void {
-    this.patch({
-      updateModalOpen: true,
-      helpModalOpen: false,
-      paletteOpen: false,
-      hdf5ModalOpen: false,
     });
   }
 
@@ -1109,7 +1098,6 @@ export class StudioStore {
       paletteOpen: false,
       hdf5ModalOpen: false,
       helpModalOpen: false,
-      updateModalOpen: false,
     });
   }
 

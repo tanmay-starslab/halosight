@@ -19,6 +19,7 @@ import { latestView3dRules, starToggleReasons, VIEW3D_RULES_EVENT } from '../lib
 import { runFeedbackCommand, type FeedbackCommand } from '../lib/feedbackReport';
 import { WorkspaceBar } from './WorkspaceBar';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { requestUpdateCheck } from '../lib/updateBus';
 import { pinDropdown, scrollSidewaysOnWheel, unpinDropdown } from '../lib/headerMenuPlacement';
 
 let menuDropdownCssReady = false;
@@ -778,6 +779,17 @@ export class TopHeader {
           ${ASK_ICON_SVG}
           <span class="header-ask-label">Ask</span>
         </button>
+
+        <button
+          type="button"
+          class="cgs-update-pill"
+          data-slot="update-pill"
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          hidden
+        >
+          <span data-slot="update-label" aria-live="polite"></span>
+        </button>
       </div>
     `;
 
@@ -1212,7 +1224,7 @@ export class TopHeader {
         break;
       case 'check-updates':
         uisfx.play('popover-open');
-        store.openUpdateModal();
+        requestUpdateCheck();
         break;
       case 'open-settings':
         this.actions.onOpenSettings?.();
@@ -1419,8 +1431,7 @@ export class TopHeader {
       (state.uiMode === 'explorer' ||
         state.paletteOpen ||
         state.hdf5ModalOpen ||
-        state.helpModalOpen ||
-        state.updateModalOpen)
+        state.helpModalOpen)
     ) {
       this.setMenu(null, false);
     }

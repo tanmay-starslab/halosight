@@ -1,0 +1,67 @@
+/* One update UI: a header pill and a small popover under it. */
+[data-theme='dark'] {
+  --cgs-update-ready-bg: #38bdf8;
+  --cgs-update-ready-fg: #04121c;
+}
+[data-theme='light'] {
+  --cgs-update-ready-bg: #0277bd;
+  --cgs-update-ready-fg: #ffffff;
+}
+.cgs-update-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: none;
+}
+.cgs-update-pill[hidden] { display: none; }
+.cgs-update-pill:hover { background: var(--bg-hover); }
+.cgs-update-pill:focus-visible { outline: 2px solid var(--accent-primary-text); outline-offset: 2px; }
+.cgs-update-pill[data-state='ready'] {
+  background: var(--cgs-update-ready-bg);
+  border-color: var(--cgs-update-ready-bg);
+  color: var(--cgs-update-ready-fg);
+}
+.cgs-update-pill[data-state='ready']:hover { filter: brightness(1.08); background: var(--cgs-update-ready-bg); }
+.cgs-update-pop {
+  position: fixed;
+  z-index: var(--z-toast);
+  width: min(320px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+.cgs-update-pop .primary-btn { background: var(--cgs-update-ready-bg); color: var(--cgs-update-ready-fg); }
+.cgs-update-title { font-weight: 600; }
+.cgs-update-notes {
+  max-height: 140px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.cgs-update-notes-head { color: var(--text-primary); font-weight: 600; margin-top: 4px; }
+.cgs-update-notes-item { padding-left: 10px; }
+.cgs-update-line { color: var(--text-secondary); font-size: 11.5px; }
+.cgs-update-line:empty { display: none; }
+.cgs-update-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.cgs-update-actions .mini-pill-btn,
+.cgs-update-actions .primary-btn { height: 28px; padding: 0 12px; display: inline-flex; align-items: center; text-decoration: none; }
