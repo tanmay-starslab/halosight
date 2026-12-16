@@ -3967,8 +3967,8 @@ body.rail-resizing {
   }
 }
 
-/* Below 1080 px the 238 px rail clips its selects and Customize; 264 px fits them (still draggable). */
-@media (min-width: 821px) and (max-width: 1080px) {
+/* Up to 1180 px the 238 px rail clips its selects and Customize; 264 px fits them (still draggable). */
+@media (min-width: 821px) and (max-width: 1180px) {
   .scale-rail:not(.collapsed) {
     width: var(--cgs-rail-w, 264px);
   }

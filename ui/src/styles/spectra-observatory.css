@@ -390,9 +390,9 @@
       display: flex;
       align-items: center;
       gap: 8px;
-      padding: 2px 12px;
-      min-height: 22px;
-      height: 22px;
+      padding: 1px 12px;
+      min-height: 26px; /* holds the 24 px absorber chip */
+      height: 26px;
       border-top: 1px solid var(--border-hairline);
       background: var(--bg-surface);
       font-size: 11px;
@@ -413,6 +413,7 @@
       gap: 4px;
       flex-shrink: 0;
       padding: 1px 6px;
+      min-height: 24px; /* WCAG 2.2 SC 2.5.8 pointer target */
       border: 1px solid var(--border-hairline);
       border-radius: 4px;
       background: transparent;
@@ -420,12 +421,6 @@
       font: inherit;
       cursor: pointer;
       position: relative;
-    }
-    /* Pointer target of 24 px high without growing the strip (WCAG 2.2 SC 2.5.8). */
-    .spectra-abs-chip::after {
-      content: '';
-      position: absolute;
-      inset: -5px 0;
     }
     .spectra-abs-chip:hover,
     .spectra-abs-chip:focus-visible {
