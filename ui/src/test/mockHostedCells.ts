@@ -7,6 +7,8 @@
 export interface MockCellsOptions {
   /** Absent capability means an older server. */
   capability?: boolean;
+  /** Largest n_pix the snapshot /api/maps/estimate accepts; 413 above it, as the real server does. */
+  estimateCap?: number;
   objectId?: string;
   bytes?: number;
   cached?: boolean;
@@ -71,7 +73,7 @@ export function createMockCells(opt: MockCellsOptions = {}) {
       height: h,
       values: Array.from({ length: w * h }, (_, i) => 20 + ((i % w) / w) * 3 + (Math.floor(i / w) / h) * 2),
       half_extent_kpc: half,
-      unit: 'cm^-2',
+      unit: 'cm\u207B\u00B2',
       projection: 'ortho',
       provenance: contractProvenance({ object_id: o.objectId, pixel_kpc: (2 * half) / w, ...o.prov }),
     };
@@ -135,6 +137,7 @@ export function createMockCells(opt: MockCellsOptions = {}) {
     if (!path.startsWith('/api/maps/')) return null;
     calls.push({ method, url: path, body });
     if (path === '/api/maps/limits') return json(limits());
+    if (path.startsWith('/api/maps/estimate') && o.estimateCap && Number(new URL(url, 'http://x').searchParams.get('n_pix_x')) > o.estimateCap) return json({ error: 'too large', max: o.estimateCap, requested: Number(new URL(url, 'http://x').searchParams.get('n_pix_x')) }, 413);
     if (path.startsWith('/api/maps/estimate')) return json({ n_pix_x: 256, n_pix_y: 256, megapixels: 0.07, memory_mb: 4, budget_mb: 4096, time_s: 0.1, time_basis: 'mock', async_recommended: false, async_threshold_mpix: 4 });
     if (path.startsWith('/api/maps/hosted/preflight')) {
       const id = new URL(url, 'http://x').searchParams.get('object_id');

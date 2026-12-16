@@ -57,6 +57,7 @@ def main(argv=None) -> int:
     ap.add_argument("--repo", default=DEFAULT_REPO)
     ap.add_argument("--public", action="store_true", help="create the dataset public (default private)")
     ap.add_argument("--dry-run", action="store_true", help="list files, sizes and sha256; upload nothing")
+    ap.add_argument("--skip-conformance", action="store_true", help="upload to a repo that has no registry record (loud warning)")
     a = ap.parse_args(argv)
     if not a.repo.startswith("tanmay-starslab/"):
         raise SystemExit("repo must be under tanmay-starslab/")
@@ -66,6 +67,9 @@ def main(argv=None) -> int:
     if a.dry_run:
         print(f"dry run: would upload to datasets/{a.repo} ({'public' if a.public else 'private'})")
         return 0
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from dataset_conformance import require_registered_repo
+    require_registered_repo(a.repo, a.skip_conformance)
     try:
         from huggingface_hub import HfApi
     except ImportError:
@@ -78,7 +82,7 @@ def main(argv=None) -> int:
     print(f"logged in as {who.get('name')}")
     api.create_repo(a.repo, repo_type="dataset", private=not a.public, exist_ok=True)
     api.upload_folder(folder_path=a.pack, repo_id=a.repo, repo_type="dataset", allow_patterns=list(FILES),
-                      commit_message="Add hybrid-zoom native gas pack (cgs-native-pack/1)")
+                      commit_message="Add hybrid-zoom native gas pack (cgs-native-pack/1)")   # one commit: the files stay consistent with pack.json
     print(f"uploaded; set CGS_HYBRID_ZOOM_SRC_<DATASET>=https://huggingface.co/datasets/{a.repo}/resolve/main")
     return 0
 

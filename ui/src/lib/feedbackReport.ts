@@ -6,6 +6,7 @@
  * Only the diagnostics listed in `Diagnostics` are included; paths and user names are scrubbed.
  */
 import { openExternalHttpsUrl, isTauriRuntime } from '../api/coreClient';
+import { gpuTierText } from './gpuTierInfo';
 import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import { getLastErrorToast } from './feedbackToastLog';
@@ -32,6 +33,8 @@ export interface Diagnostics {
   suite: string;
   objectId: string;
   view: string;
+  /** 3D tier, GPU name, pixel ratio and why, as reported by the viewer (absent until a 3D view has loaded) */
+  gpuTier?: string;
   lastError?: string;
 }
 
@@ -85,6 +88,7 @@ export function collectDiagnostics(): Diagnostics {
     suite: s.activeObject.suite,
     objectId: s.activeObject.id,
     view: `${s.layoutMode} layout, ${s.renderMode} render, ${s.uiMode} mode`,
+    gpuTier: gpuTierText(),
     lastError: getLastErrorToast() ? scrubSensitive(getLastErrorToast()).slice(0, 300) : undefined,
   };
 }
@@ -100,6 +104,7 @@ export function diagnosticsLines(d: Diagnostics): string[] {
     `Suite: ${d.suite}`,
     `Object: ${d.objectId}`,
     `View: ${d.view}`,
+    ...(d.gpuTier ? [`3D tier: ${d.gpuTier}`] : []),
     `Last error message: ${d.lastError ?? 'none'}`,
   ];
   return lines.map((l) => scrubSensitive(l));

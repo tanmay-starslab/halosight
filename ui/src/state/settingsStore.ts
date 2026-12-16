@@ -555,10 +555,14 @@ export interface AiProviderProfile {
   maxOutputTokens: number;
 }
 
+export type GpuTierChoice = 'auto' | 'low' | 'mid' | 'high';
+
 export interface StudioSettings {
   // Tooltips & Guidance
   tooltipsEnabled: boolean;
   tooltipDelayMs: TooltipDelayMs;
+  /** 3D device tier: auto lets the page decide; low, mid or high forces it (read when a galaxy loads; docs/GPU_TIER.md) */
+  gpuTier: GpuTierChoice;
   tooltipShowShortcuts: boolean;
   tooltipShowPhysics: boolean;
   /** Show the explanatory body text on hover, not just the title. */
@@ -1670,6 +1674,7 @@ export function getDefaultSettings(): StudioSettings {
   return {
     tooltipsEnabled: true,
     tooltipDelayMs: 350,
+    gpuTier: 'auto',
     tooltipShowShortcuts: true,
     tooltipShowPhysics: false,
     tooltipShowDetails: false,
@@ -1765,6 +1770,7 @@ export function sanitizeSettingsPatch(
 ): Partial<StudioSettings> {
   const out: Partial<StudioSettings> = {};
   if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
+  if (raw.gpuTier === 'auto' || raw.gpuTier === 'low' || raw.gpuTier === 'mid' || raw.gpuTier === 'high') out.gpuTier = raw.gpuTier;
   if (typeof raw.tooltipDelayMs === 'number' && Number.isFinite(raw.tooltipDelayMs)) {
     out.tooltipDelayMs = normalizeDelayMs(raw.tooltipDelayMs);
   }

@@ -9,6 +9,7 @@ import {
   LEGACY_MAP_LIMITS,
   loadMaps2DPrefs,
   particleDisabledReason,
+  STAR_WEIGHTS,
   starFieldChoices,
   type MapParticle,
   activeViewPreset,
@@ -1505,6 +1506,7 @@ function buildHaloProjectionMap(
   };
 }
 
+export const PV_NONE_STARS = 'No PV diagram for a star map: the server cuts the gas. Set Particles to Gas';
 export const PV_NONE_HOSTED = 'No PV diagram for this object: its hosted pack has no cell-level velocities';
 
 export class FitsWorkspace {
@@ -4198,8 +4200,11 @@ export class FitsWorkspace {
         diverging: meta.signed,
         projectionAxis: axis,
         volumeProvenance: backendProvenance,
+        // the server's PV slit cuts the gas, so a star map or a real-cell map must not offer one
         ...(hostedProv
           ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_HOSTED }
+          : starMap
+            ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_STARS }
           : {
               pvSource: 'snapshot' as const,
               pvSnapshot: {
@@ -5038,6 +5043,12 @@ export class FitsWorkspace {
       this.syncSettingsColumn();
       return;
     }
+    if (this.hostedCellsOn()) {
+      // /api/maps/estimate knows only the snapshot cap (2048) and would call a real-cell map at 4096 too large; the hosted route has its own cap and its own errors.
+      this.estimate = { ...localEstimate(w, hh, this.limits), timeBasis: 'Size only' };
+      this.syncSettingsColumn();
+      return;
+    }
     try {
       const res = await fetch(`${API_BASE}/api/maps/estimate?n_pix_x=${w}&n_pix_y=${hh}&method=${encodeURIComponent(body.method)}`, { signal: ac.signal });
       let json: unknown = null;
@@ -5066,6 +5077,7 @@ export class FitsWorkspace {
   private vectorWhy(): string | null {
     const p = this.prefs;
     if (this.loadedFits) return 'A local FITS file has no velocity data';
+    if (this.activeParticle() === 'star') return 'Arrows show gas velocities, not stars';
     if (this.activeVolumeCube !== null) return 'Hosted object, fixed cube. Use Server demo halo for arrows';
     if (this.lastRenderBody === null) return 'No server map to draw arrows on';
     if (this.shownProjection !== 'ortho') return 'Arrows need a flat view, not a sky map';
@@ -5627,6 +5639,10 @@ export class FitsWorkspace {
     val('method-select', p.method);
     gate('weight-select', ap.weight ? null : 'Only weighted and slice maps use a weight', 'Weight of a weighted or slice map');
     val('weight-select', p.weight);
+    const starNow = this.activeParticle() === 'star';
+    q<HTMLSelectElement>('weight-select')?.querySelectorAll('option').forEach((o) => {
+      o.disabled = starNow && !STAR_WEIGHTS.includes(o.value);
+    });
     gate('depth-input', ap.depth ? legacyWhy('depth') : 'A Voronoi slice is one plane, it has no depth', 'Depth or slice thickness in kpc, 0 for the default');
     val('depth-input', p.depthKpc > 0 ? String(p.depthKpc) : '');
 

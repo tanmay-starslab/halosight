@@ -116,7 +116,7 @@ describe('hosted cell maps: pure helpers', () => {
       const info = hostedErrorInfo(c, {});
       assert.ok(info, c);
       assert.equal(info.action, a, c);
-      assert.doesNotMatch(info.text, / · |\|/);
+      assert.doesNotMatch(info.text, / \u00b7 |\|/);
     }
     assert.equal(hostedErrorInfo('invalid_fov', { reason: 'rvir missing' })?.text, 'Field of view refused, rvir missing');
     assert.equal(hostedErrorInfo('nope', {}), null);
@@ -288,6 +288,17 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
     });
   });
 
+  it('a real-cell map at the hosted cap shows no too-large error from the snapshot estimate', async () => {
+    await mount({ cached: true, estimateCap: 2048 }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      fw.el.querySelector<HTMLButtonElement>('[data-pix="4096"]')!.click();
+      await until(() => renders(mock).some((c) => c.body?.n_pix === 4096));
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      await new Promise((r) => setTimeout(r, 400));
+      assert.doesNotMatch(fw.el.textContent ?? '', /Map too large/);
+    });
+  });
+
   it('an option change keeps the cell map and never brings the preview back', async () => {
     await mount({ cached: true }, async ({ fw, mock }) => {
       await until(() => /^Real gas cells/.test(cellNote(fw)));
@@ -333,7 +344,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       await until(() => /^Real gas cells/.test(cellNote(fw)));
       assert.equal(fw.el.querySelectorAll('[title]').length, 0);
       for (const slot of ['status-note', 'cell-note', 'hosted-act', 'pix-note']) {
-        assert.doesNotMatch(q(fw, slot).textContent ?? '', /·|•|\|/);
+        assert.doesNotMatch(q(fw, slot).textContent ?? '', /[\u00b7\u2022|]/);
       }
       assert.ok(q(fw, 'hosted-act').getAttribute('data-tooltip'));
     });

@@ -320,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn metallicity_and_luminosity_read_their_own_columns() {
+        // ages differ from metallicities, masses differ from luminosities, so a mixed-up slot shows
+        let mut st = stars(&[[-20.0, 0.0, 0.0], [20.0, 0.0, 0.0]], 1e6, 2.0);
+        st.age_gyr = vec![0.5, 9.0];
+        st.metallicity_zsun = vec![0.25, 2.0];
+        st.lum_i = vec![3.0e3, 7.0e3];
+        let snap = with_stars(st);
+        let view = star_cells(&snap).unwrap();
+        let n = 80;
+        let at = |m: &crate::maps::FieldMap, x: f64| m.values[(n / 2) * n + ((x + 40.0) / 80.0 * n as f64) as usize];
+        let z = render_field_map_opts(&view, &request(&view, PartQty::Metallicity, MapMethod::Weighted, n), &opts(&snap)).unwrap();
+        assert!((at(&z, -20.0) - 0.25f32.log10()).abs() < 1e-4 && (at(&z, 20.0) - 2.0f32.log10()).abs() < 1e-4, "{} {}", at(&z, -20.0), at(&z, 20.0));
+        let lum = render_field_map_opts(&view, &request(&view, PartQty::Luminosity, MapMethod::Column, n), &opts(&snap)).unwrap();
+        let pix = 2.0 * 40.0 / n as f64;
+        let tot: f64 = lum.values.iter().filter(|v| v.is_finite()).map(|v| 10f64.powf(*v as f64) * pix * pix).sum();
+        assert!((tot / 1.0e4 - 1.0).abs() < 2e-3, "luminosity {tot} vs 1e4 (the stellar mass would give 2e6)");
+        assert_eq!(lum.unit, "log10(i-band luminosity kpc^-2, snapshot units)");
+    }
+
+    #[test]
     fn availability_is_reported_plainly() {
         let none = crate::maps::test_support::empty_gas("none", 100.0);
         assert!(star_cells(&none).unwrap_err().contains("no star particles"));
