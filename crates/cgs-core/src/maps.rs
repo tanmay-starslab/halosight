@@ -5913,12 +5913,12 @@ mod wide_cells {
         let ksum: f64 = (0..n * n).map(|p| kern(p % n, p / n)).sum();
         let peak = kern(n / 2, n / 2) / ksum * s.nh_cm3[0] as f64 * vol * KPC3 / (KPC_TO_CM * KPC_TO_CM);
         let (mut worst, mut holes) = (0.0_f64, 0);
-        for p in 0..n * n {
+        for (p, &mv) in m.values.iter().enumerate() {
             let want = kern(p % n, p / n) / ksum * s.nh_cm3[0] as f64 * vol * KPC3 / (KPC_TO_CM * KPC_TO_CM);
-            let got = if m.values[p].is_finite() { 10f64.powf(m.values[p] as f64) } else { 0.0 };
+            let got = if mv.is_finite() { 10f64.powf(mv as f64) } else { 0.0 };
             worst = worst.max((got - want).abs() / peak);
             let r = ((p % n) as f64 - c).hypot((p / n) as f64 - c) / hp;
-            holes += (r < 0.9 && !m.values[p].is_finite()) as usize;
+            holes += (r < 0.9 && !mv.is_finite()) as usize;
         }
         assert_eq!(holes, 0, "pixels inside the support left empty");
         assert!(worst < 6e-3, "max |map - reference| / peak = {worst:.2e}"); // bilinear upsample bound (measured 4.1e-3)
