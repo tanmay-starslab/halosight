@@ -22,29 +22,44 @@ Slurm drivers live in scripts/hires_validation (array_run.sbatch is one task per
 scripts/hires_report.py merges the json into tables). Example for one bundle against a local server:
   validate_hires_maps.py run --server http://127.0.0.1:8801 --cache $CGS_CACHE_DIR --object 488530 --out out/
 """
-import argparse, glob, hashlib, json, math, os, struct, sys, time, urllib.error, urllib.request
+
+import argparse
+import glob
+import hashlib
+import json
+import math
+import os
+import struct
+import time
+import urllib.error
+import urllib.request
 import numpy as np
 
-KPC_CM = 3.08567758e21          # volume.rs
+KPC_CM = 3.08567758e21  # volume.rs
 KPC_TO_CM = 3.085677581491367e21  # maps.rs column unit
 MSUN_G, PROTON_G, XH = 1.988409870698051e33, 1.67262192369e-24, 0.76
-VOLC = MSUN_G * XH / (PROTON_G * KPC_CM ** 3)      # kpc^3 per (Msun / (cm^-3))
+VOLC = MSUN_G * XH / (PROTON_G * KPC_CM**3)  # kpc^3 per (Msun / (cm^-3))
 HGV = 3.0 / (4.0 * math.pi)
-MAXR = 24                                           # MAX_KERNEL_RADIUS_PIX
+MAXR = 24  # MAX_KERNEL_RADIUS_PIX
 SIZES = tuple(int(x) for x in os.environ.get("HV_SIZES", "512,2048,4096").split(","))
-FOVS = (400.0, 100.0, 20.0)                         # full width in kpc
+FOVS = (400.0, 100.0, 20.0)  # full width in kpc
 FIELDS = (("nH", "column"), ("T", "weighted"), ("Z", "weighted"))
 VIEWS = ("face", "edge")
 
 # ---------------------------------------------------------------- HTTP
 
+
 class Srv:
-    def __init__(self, base): self.base = base.rstrip("/")
+    def __init__(self, base):
+        self.base = base.rstrip("/")
 
     def call(self, method, path, body=None, binary=False, timeout=900):
         h = {"content-type": "application/json"}
-        if binary: h["accept"] = "application/x-cgs-bin"
-        req = urllib.request.Request(self.base + path, None if body is None else json.dumps(body).encode(), h, method=method)
+        if binary:
+            h["accept"] = "application/x-cgs-bin"
+        req = urllib.request.Request(
+            self.base + path, None if body is None else json.dumps(body).encode(), h, method=method
+        )
         t0 = time.time()
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -65,46 +80,78 @@ class Srv:
         if st == 409 and isinstance(r, dict) and r.get("code") == "use_jobs":
             path = "job"
             st, j, _ = self.call("POST", "/api/maps/jobs", body)
-            if st != 202: return dict(status=st, err=j, code=j.get("code") if isinstance(j, dict) else None, wall_s=time.time() - t0, path=path)
+            if st != 202:
+                return dict(
+                    status=st,
+                    err=j,
+                    code=j.get("code") if isinstance(j, dict) else None,
+                    wall_s=time.time() - t0,
+                    path=path,
+                )
             jid = j["id"]
             while time.time() - t0 < timeout:
                 s2, g, _ = self.call("GET", f"/api/maps/jobs/{jid}?result=false")
-                if g.get("state") in ("done", "failed", "cancelled"): break
+                if g.get("state") in ("done", "failed", "cancelled"):
+                    break
                 time.sleep(poll)
             if g.get("state") != "done":
-                return dict(status=g.get("error_status", 0), err=g, code=g.get("error_code"), wall_s=time.time() - t0, path=path, stages=g.get("stages"))
+                return dict(
+                    status=g.get("error_status", 0),
+                    err=g,
+                    code=g.get("error_code"),
+                    wall_s=time.time() - t0,
+                    path=path,
+                    stages=g.get("stages"),
+                )
             st, full, _ = self.call("GET", f"/api/maps/jobs/{jid}", binary=True)
-            r = full.get("result", {}); stages = g.get("stages")
+            r = full.get("result", {})
+            stages = g.get("stages")
         else:
             stages = None
         wall = time.time() - t0
-        if st != 200: return dict(status=st, err=r, code=r.get("code") if isinstance(r, dict) else None, wall_s=wall, path=path)
+        if st != 200:
+            return dict(status=st, err=r, code=r.get("code") if isinstance(r, dict) else None, wall_s=wall, path=path)
         v = np.asarray(r["values"], dtype=np.float32) if not isinstance(r["values"], np.ndarray) else r["values"]
         v = np.where(np.isnan(v), np.nan, v).astype(np.float32)
-        return dict(status=200, map=r, vals=v.reshape(r["height"], r["width"]), prov=r.get("provenance"), wall_s=wall, path=path, stages=stages)
+        return dict(
+            status=200,
+            map=r,
+            vals=v.reshape(r["height"], r["width"]),
+            prov=r.get("provenance"),
+            wall_s=wall,
+            path=path,
+            stages=stages,
+        )
 
 
 def decode_bin(raw):
     """CGSBIN01: header json with {"$cgsbin": [dtype, byte_offset, len]} placeholders into the data section."""
     hl = struct.unpack("<I", raw[8:12])[0]
-    hdr = json.loads(raw[12:12 + hl])
-    data = memoryview(raw)[(12 + hl + 7) // 8 * 8:]
+    hdr = json.loads(raw[12 : 12 + hl])
+    data = memoryview(raw)[(12 + hl + 7) // 8 * 8 :]
+
     def walk(o):
         if isinstance(o, dict):
             if "$cgsbin" in o:
                 dt, off, n = o["$cgsbin"]
                 return np.frombuffer(data, dtype="<f4" if dt == "f32" else "<f8", count=n, offset=off).copy()
             return {k: walk(v) for k, v in o.items()}
-        if isinstance(o, list): return [walk(v) for v in o]
+        if isinstance(o, list):
+            return [walk(v) for v in o]
         return o
+
     return walk(hdr)
+
 
 # ---------------------------------------------------------------- bundle reference
 
+
 class Bundle:
     """CGS1 gas bundle read straight from disk (format: snapshot.rs write_cgs1)."""
+
     def __init__(self, path):
-        self.path = path; self.bytes = os.path.getsize(path)
+        self.path = path
+        self.bytes = os.path.getsize(path)
         with open(path, "rb") as f:
             hdr = f.read(72)
             self.magic, self.ver, self.n = struct.unpack("<4sIQ", hdr[:16])
@@ -114,14 +161,17 @@ class Bundle:
             cols = np.fromfile(f, "<f4", 12 * n).reshape(12, n)
             skip = 0
             fl = self.flags
-            if fl & 1: skip += 3
+            if fl & 1:
+                skip += 3
             for b in (1, 2, 3):
-                if fl & (1 << b): skip += 1
-            if fl & (1 << 6): skip += 7 + (1 if fl & (1 << 7) else 0)
+                if fl & (1 << b):
+                    skip += 1
+            if fl & (1 << 6):
+                skip += 7 + (1 if fl & (1 << 7) else 0)
             f.seek(skip * 4 * n, 1)
             fr = struct.unpack("<9d", f.read(72))
             nstar = struct.unpack("<Q", f.read(8))[0]
-        self.xhat, self.yhat, self.lhat = (np.array(fr[i:i + 3]) for i in (0, 3, 6))
+        self.xhat, self.yhat, self.lhat = (np.array(fr[i : i + 3]) for i in (0, 3, 6))
         self.nstar = nstar
         c = cols.astype(np.float64)
         self.x, self.y, self.z, self.vx, self.vy, self.vz, self.nh, self.T, self.Z, self.hsml, self.m, self.xhi = c
@@ -133,12 +183,14 @@ class Bundle:
         hs = np.where(np.isfinite(self.hsml) & (self.hsml > 0), self.hsml, 0.0)
         self.h = np.where(ok, np.where(hs > 0, np.maximum(hgas, hs), hgas), hs)
         r = np.maximum(self.h * 0.5, 1e-4)
-        self.vol = np.where(ok, vol, 4.0 / 3.0 * math.pi * r ** 3)
+        self.vol = np.where(ok, vol, 4.0 / 3.0 * math.pi * r**3)
         self.ok = ok
 
     def cam(self, view):
-        if view == "face": return self.xhat, self.yhat, self.lhat
-        if view == "edge": return self.xhat, self.lhat, -self.yhat
+        if view == "face":
+            return self.xhat, self.yhat, self.lhat
+        if view == "edge":
+            return self.xhat, self.lhat, -self.yhat
         raise ValueError(view)
 
     def uvw(self, view, shift=(0, 0, 0)):
@@ -146,13 +198,21 @@ class Bundle:
         p = self.pos - (shift[0] * r + shift[1] * u + shift[2] * l)
         return p @ r, p @ u, p @ l
 
+
 def find_bundle(cache, oid):
     g = glob.glob(os.path.join(cache, "hf", "**", oid, "gas.cgs1"), recursive=True)
-    if not g and oid in ("488530", "cgm-488530"):   # pilot repo keeps it at <repo>/resolve/main/gas.cgs1, no object directory
-        g = glob.glob(os.path.join(cache, "hf", "**", "tng50-sub488530-viz", "resolve", "main", "gas.cgs1"), recursive=True)
+    if not g and oid in (
+        "488530",
+        "cgm-488530",
+    ):  # pilot repo keeps it at <repo>/resolve/main/gas.cgs1, no object directory
+        g = glob.glob(
+            os.path.join(cache, "hf", "**", "tng50-sub488530-viz", "resolve", "main", "gas.cgs1"), recursive=True
+        )
     return g[0] if g else None
 
+
 # ---------------------------------------------------------------- reference quantities
+
 
 def ref_mass_bounds(B, view, half, n):
     """Gas mass [Msun] (X_H=0.76 bookkeeping used by the kernels) the map must hold: cells wholly inside the
@@ -162,52 +222,75 @@ def ref_mass_bounds(B, view, half, n):
     r = np.clip(B.h, 1.35 * pix, MAXR * pix)
     inside = (np.abs(u) + r <= half) & (np.abs(v) + r <= half)
     reach = (np.abs(u) - r < half) & (np.abs(v) - r < half)
-    mm = B.m * 1.0
-    w = np.where(B.ok, B.m, B.nh * B.vol / VOLC)         # m_i for valid cells, nh V / VOLC otherwise
+    B.m * 1.0
+    w = np.where(B.ok, B.m, B.nh * B.vol / VOLC)  # m_i for valid cells, nh V / VOLC otherwise
     return float(w[inside].sum()), float(w[reach].sum())
+
 
 def capped_mass_frac(B, view, half, n):
     """Mass fraction in cells whose kernel support exceeds the deposit's 24-pixel cap (their footprint is truncated)."""
-    pix = 2 * half / n; u, v, _ = B.uvw(view)
+    pix = 2 * half / n
+    u, v, _ = B.uvw(view)
     inview = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half)
     w = np.where(B.ok, B.m, 0.0)
     tot = w[inview].sum()
     return float(w[inview & (B.h > MAXR * pix)].sum() / tot) if tot > 0 else 0.0
+
 
 def map_mass(vals, half, n):
     pix = 2 * half / n
     lin = np.where(np.isfinite(vals), 10.0 ** vals.astype(np.float64), 0.0)
     return float(lin.sum() * pix * pix / KPC_TO_CM / VOLC)
 
+
 def ref_prov(B, view, half, n, depth=None):
-    pix = 2 * half / n
+    2 * half / n
     u, v, w = B.uvw(view)
     h = B.h
     keep = (np.abs(u) + h >= -half) & (np.abs(u) - h <= half) & (np.abs(v) - h <= half) & (np.abs(v) + h >= -half)
-    if depth: keep &= (np.abs(w) - h <= depth / 2)
-    hs = np.sort(h[keep]); k = len(hs)
-    if k == 0: return k, None
-    at = lambda p: hs[int(math.floor(p / 100 * (k - 1) + 0.5))]   # Rust f64::round: half away from zero
+    if depth:
+        keep &= np.abs(w) - h <= depth / 2
+    hs = np.sort(h[keep])
+    k = len(hs)
+    if k == 0:
+        return k, None
+    def at(p):
+        return hs[int(math.floor(p / 100 * (k - 1) + 0.5))]  # Rust f64::round: half away from zero
     return k, [at(10), at(50), at(90)]
+
 
 def m4_projected_table(nb=512):
     """Projected (line-of-sight integrated) M4 cubic spline, normalised to 1 at the centre, 512 bins."""
-    def W(q): return np.where(q < 0.5, 1 - 6 * q * q + 6 * q ** 3, np.where(q < 1, 2 * (1 - q) ** 3, 0.0))
+
+    def W(q):
+        return np.where(q < 0.5, 1 - 6 * q * q + 6 * q**3, np.where(q < 1, 2 * (1 - q) ** 3, 0.0))
+
     rs = np.arange(nb + 1) / nb
     out = np.zeros(nb + 1)
     for i, b in enumerate(rs[:-1]):
-        zmax = math.sqrt(1 - b * b); zs = (np.arange(4001) + 0.5) / 4001 * zmax
+        zmax = math.sqrt(1 - b * b)
+        zs = (np.arange(4001) + 0.5) / 4001 * zmax
         out[i] = 2 * (W(np.sqrt(b * b + zs * zs)).sum() * zmax / 4001)
-    out /= out[0]; out[0] = 1.0; out[-1] = 0.0
+    out /= out[0]
+    out[0] = 1.0
+    out[-1] = 0.0
     return out
+
+
 _TAB = None
+
+
 def kern(q):
     global _TAB
-    if _TAB is None: _TAB = m4_projected_table()
-    q = np.abs(q); u = np.minimum(q * 512, 511.9999999)
-    i = u.astype(int); t = u - i
+    if _TAB is None:
+        _TAB = m4_projected_table()
+    q = np.abs(q)
+    u = np.minimum(q * 512, 511.9999999)
+    i = u.astype(int)
+    t = u - i
     out = _TAB[i] + t * (_TAB[i + 1] - _TAB[i])
     return np.where(q < 1.0, np.where(q == 0, 1.0, out), 0.0)
+
 
 def brute_fast(B, view, half, n, fields, shift=(0, 0)):
     """Independent numpy Fast deposition for views with a modest number of cells. Returns {field: log10 map}.
@@ -219,14 +302,20 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
     sel = (u + r >= -half) & (u - r <= half) & (v + r >= -half) & (v - r <= half) & B.ok
     u, v, r = u[sel], v[sel], r[sel]
     px, py = (u + half) / pix - 0.5, (v + half) / pix - 0.5
-    rp = r / pix; cx, cy = np.round(px).astype(int), np.round(py).astype(int)
+    rp = r / pix
+    cx, cy = np.round(px).astype(int), np.round(py).astype(int)
     rmax = int(np.ceil(rp.max())) if len(rp) else 0
     wsum = np.zeros(len(u))
     for oy in range(-rmax, rmax + 1):
         for ox in range(-rmax, rmax + 1):
             q = np.hypot(cx + ox - px, cy + oy - py) / rp
             wsum += kern(q) * (q < 1)
-    num = {"nH": B.nh[sel] * B.vol[sel] / (pix * pix), "m": B.m[sel], "T": B.m[sel] * B.T[sel], "Z": B.m[sel] * B.Z[sel]}
+    num = {
+        "nH": B.nh[sel] * B.vol[sel] / (pix * pix),
+        "m": B.m[sel],
+        "T": B.m[sel] * B.T[sel],
+        "Z": B.m[sel] * B.Z[sel],
+    }
     acc = {k: np.zeros(n * n) for k in num}
     inv = np.where(wsum > 1e-18, 1.0 / np.maximum(wsum, 1e-300), 0.0)
     for oy in range(-rmax, rmax + 1):
@@ -248,49 +337,103 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
             out[f] = np.where(lin > 0, np.log10(lin), np.nan).reshape(n, n)
     return out
 
+
 def blockmean(a, f):
-    """Linear block mean of a log map by integer factor, ignoring NaN as zero emission (column) """
+    """Linear block mean of a log map by integer factor, ignoring NaN as zero emission (column)"""
     n = a.shape[0] // f
     lin = np.where(np.isfinite(a), 10.0 ** a.astype(np.float64), 0.0)
     return lin.reshape(n, f, n, f).mean(axis=(1, 3))
 
+
 def dex_stats(a, b, mask):
     d = np.abs(a - b)[mask & np.isfinite(a) & np.isfinite(b)]
-    if d.size == 0: return dict(n=0)
-    return dict(n=int(d.size), p50=float(np.percentile(d, 50)), p99=float(np.percentile(d, 99)), max=float(d.max()), rms=float(np.sqrt((d ** 2).mean())))
+    if d.size == 0:
+        return dict(n=0)
+    return dict(
+        n=int(d.size),
+        p50=float(np.percentile(d, 50)),
+        p99=float(np.percentile(d, 99)),
+        max=float(d.max()),
+        rms=float(np.sqrt((d**2).mean())),
+    )
+
 
 # ---------------------------------------------------------------- run: the main matrix
 
+
 def body(oid, view, field, method, n, fov, **kw):
-    b = dict(source="hosted_cells", object_id=oid, view=view, field=field, method=method, n_pix=n,
-             fov_width=fov, fov_unit="kpc", weight="mass")
-    if method == "column": b.pop("weight")
-    b.update(kw); return b
+    b = dict(
+        source="hosted_cells",
+        object_id=oid,
+        view=view,
+        field=field,
+        method=method,
+        n_pix=n,
+        fov_width=fov,
+        fov_unit="kpc",
+        weight="mass",
+    )
+    if method == "column":
+        b.pop("weight")
+    b.update(kw)
+    return b
+
 
 def cmd_run(a):
-    S = Srv(a.server); oid = a.object; os.makedirs(a.out, exist_ok=True)
+    S = Srv(a.server)
+    oid = a.object
+    os.makedirs(a.out, exist_ok=True)
     t0 = time.time()
     res = dict(object_id=oid, started=time.strftime("%F %T"), maps=[], checks=[], timings={})
     # cold first call: download + parse timing through a small map
     pf = S.call("GET", f"/api/maps/hosted/preflight?object_id={oid}")
     res["preflight_cold"] = pf[1]
     first = S.map(body(oid, "face", "nH", "column", 512, 400.0))
-    res["cold"] = dict(status=first["status"], wall_s=first["wall_s"], path=first["path"], prov=first.get("prov"), stages=first.get("stages"), err=first.get("err") if first["status"] != 200 else None)
+    res["cold"] = dict(
+        status=first["status"],
+        wall_s=first["wall_s"],
+        path=first["path"],
+        prov=first.get("prov"),
+        stages=first.get("stages"),
+        err=first.get("err") if first["status"] != 200 else None,
+    )
     if first["status"] != 200:
-        res["fatal"] = "cold render failed"; json.dump(res, open(os.path.join(a.out, f"{oid}.run.json"), "w"), indent=1, default=str); return
-    path = find_bundle(a.cache, oid); B = Bundle(path)
-    res["bundle"] = dict(bytes=B.bytes, n=int(B.n), sha256=hashlib.sha256(open(path, "rb").read()).hexdigest(), nstar=int(B.nstar), flags=int(B.flags),
-                         n_invalid_cells=int((~B.ok).sum()), expected_sha=a.sha, expected_bytes=a.expected_bytes)
+        res["fatal"] = "cold render failed"
+        json.dump(res, open(os.path.join(a.out, f"{oid}.run.json"), "w"), indent=1, default=str)
+        return
+    path = find_bundle(a.cache, oid)
+    B = Bundle(path)
+    res["bundle"] = dict(
+        bytes=B.bytes,
+        n=int(B.n),
+        sha256=hashlib.sha256(open(path, "rb").read()).hexdigest(),
+        nstar=int(B.nstar),
+        flags=int(B.flags),
+        n_invalid_cells=int((~B.ok).sum()),
+        expected_sha=a.sha,
+        expected_bytes=a.expected_bytes,
+    )
     maps = {}
     for view in VIEWS:
-        for (field, method) in FIELDS:
+        for field, method in FIELDS:
             for fov in FOVS:
                 for n in SIZES:
                     key = (view, field, fov, n)
                     r = S.map(body(oid, view, field, method, n, fov))
-                    rec = dict(view=view, field=field, fov=fov, n=n, status=r["status"], wall_s=round(r["wall_s"], 3), path=r["path"], code=r.get("code"))
+                    rec = dict(
+                        view=view,
+                        field=field,
+                        fov=fov,
+                        n=n,
+                        status=r["status"],
+                        wall_s=round(r["wall_s"], 3),
+                        path=r["path"],
+                        code=r.get("code"),
+                    )
                     if r["status"] == 200:
-                        rec["prov"] = r["prov"]; rec["nan_frac"] = float(np.isnan(r["vals"]).mean()); rec["has_inf"] = bool(np.isinf(r["vals"]).any())
+                        rec["prov"] = r["prov"]
+                        rec["nan_frac"] = float(np.isnan(r["vals"]).mean())
+                        rec["has_inf"] = bool(np.isinf(r["vals"]).any())
                         rec["vmin"] = float(np.nanmin(r["vals"])) if np.isfinite(r["vals"]).any() else None
                         rec["vmax"] = float(np.nanmax(r["vals"])) if np.isfinite(r["vals"]).any() else None
                         maps[key] = r["vals"]
@@ -299,37 +442,76 @@ def cmd_run(a):
                     res["maps"].append(rec)
     # ---- invariants
     chk = res["checks"]
-    def add(name, ok, **kw): chk.append(dict(name=name, ok=bool(ok), **kw))
+
+    def add(name, ok, **kw):
+        chk.append(dict(name=name, ok=bool(ok), **kw))
+
     rec_by = {(m["view"], m["field"], m["fov"], m["n"]): m for m in res["maps"]}
     # 1 mass conservation (nH column)
     for view in VIEWS:
         for fov in FOVS:
             for n in SIZES:
                 k = (view, "nH", fov, n)
-                if k not in maps: add("mass", False, key=k, why="no map"); continue
-                half = fov / 2; lo, hi = ref_mass_bounds(B, view, half, n); M = map_mass(maps[k], half, n)
+                if k not in maps:
+                    add("mass", False, key=k, why="no map")
+                    continue
+                half = fov / 2
+                lo, hi = ref_mass_bounds(B, view, half, n)
+                M = map_mass(maps[k], half, n)
                 tol = 1e-4
                 ok = lo * (1 - tol) <= M <= hi * (1 + tol)
                 tight = (hi - lo) / max(hi, 1e-300) < 1e-3
-                add("mass", ok, key=k, M=M, lo=lo, hi=hi, rel_lo=M / lo - 1 if lo > 0 else None, rel_hi=M / hi - 1 if hi > 0 else None,
-                    tight=tight, exact_rel=(M / hi - 1) if tight else None, cover=(M / hi if hi > 0 else None))
+                add(
+                    "mass",
+                    ok,
+                    key=k,
+                    M=M,
+                    lo=lo,
+                    hi=hi,
+                    rel_lo=M / lo - 1 if lo > 0 else None,
+                    rel_hi=M / hi - 1 if hi > 0 else None,
+                    tight=tight,
+                    exact_rel=(M / hi - 1) if tight else None,
+                    cover=(M / hi if hi > 0 else None),
+                )
     for view in VIEWS:
         for fov in FOVS:
             for n in SIZES:
-                add("kernel_truncation", capped_mass_frac(B, view, fov / 2, n) < 0.01, key=(view, "nH", fov, n), capped_mass_frac=capped_mass_frac(B, view, fov / 2, n))
+                add(
+                    "kernel_truncation",
+                    capped_mass_frac(B, view, fov / 2, n) < 0.01,
+                    key=(view, "nH", fov, n),
+                    capped_mass_frac=capped_mass_frac(B, view, fov / 2, n),
+                )
     # 2 provenance vs brute force on the bundle
     for k, m in rec_by.items():
-        if m["status"] != 200: continue
-        view, field, fov, n = k; half = fov / 2; p = m["prov"]
+        if m["status"] != 200:
+            continue
+        view, field, fov, n = k
+        half = fov / 2
+        p = m["prov"]
         cnt, st = ref_prov(B, view, half, n)
         okc = p["n_cells_in_view"] == cnt
-        oks = (st is None and p["cell_support_kpc"] is None) or (st is not None and p["cell_support_kpc"] is not None and
-              all(abs(p["cell_support_kpc"][q] / s - 1) < 1e-6 for q, s in zip(("p10", "p50", "p90"), st)))
+        oks = (st is None and p["cell_support_kpc"] is None) or (
+            st is not None
+            and p["cell_support_kpc"] is not None
+            and all(abs(p["cell_support_kpc"][q] / s - 1) < 1e-6 for q, s in zip(("p10", "p50", "p90"), st))
+        )
         okp = abs(p["pixel_kpc"] - 2 * half / n) < 1e-9 * max(1, 2 * half / n)
-        okf = (p["finer_than_cells"] == (p["pixel_kpc"] < p["cell_support_kpc"]["p50"])) if p["cell_support_kpc"] else True
+        okf = (
+            (p["finer_than_cells"] == (p["pixel_kpc"] < p["cell_support_kpc"]["p50"]))
+            if p["cell_support_kpc"]
+            else True
+        )
         okt = p["n_cells_total"] == int(B.n) and p["bundle_bytes"] == B.bytes
-        add("provenance", okc and oks and okp and okf and okt, key=k, n_in_view=(p["n_cells_in_view"], cnt),
-            support=(p["cell_support_kpc"], st), ok_parts=[okc, oks, okp, okf, okt])
+        add(
+            "provenance",
+            okc and oks and okp and okf and okt,
+            key=k,
+            n_in_view=(p["n_cells_in_view"], cnt),
+            support=(p["cell_support_kpc"], st),
+            ok_parts=[okc, oks, okp, okf, okt],
+        )
     # 3 resolution convergence
     for view in VIEWS:
         for field, _ in FIELDS:
@@ -337,21 +519,40 @@ def cmd_run(a):
                 lo_k = (view, field, fov, 512)
                 for big in [x for x in SIZES if x > 512]:
                     kb = (view, field, fov, big)
-                    if lo_k not in maps or kb not in maps: continue
-                    f = big // 512; a512 = maps[lo_k]
+                    if lo_k not in maps or kb not in maps:
+                        continue
+                    f = big // 512
+                    a512 = maps[lo_k]
                     if field == "nH":
                         # nH column is a surface density: block mean of the fine map is the coarse map
                         bm = blockmean(maps[kb], f)
-                        with np.errstate(divide="ignore"): bl = np.where(bm > 0, np.log10(bm), np.nan)
+                        with np.errstate(divide="ignore"):
+                            bl = np.where(bm > 0, np.log10(bm), np.nan)
                         w = bm
                     else:
                         wt = blockmean(maps[(view, "nH", fov, big)], f)
-                        bl_num = blockmean(maps[kb], f)  # unweighted, for reference only
-                        num = (np.where(np.isfinite(maps[kb]), 10.0 ** maps[kb].astype(np.float64), 0) * np.where(np.isfinite(maps[(view, "nH", fov, big)]), 10.0 ** maps[(view, "nH", fov, big)].astype(np.float64), 0))
-                        nn = num.reshape(512, f, 512, f).sum(axis=(1, 3)); dd = (np.where(np.isfinite(maps[(view, "nH", fov, big)]), 10.0 ** maps[(view, "nH", fov, big)].astype(np.float64), 0)).reshape(512, f, 512, f).sum(axis=(1, 3))
-                        with np.errstate(divide="ignore", invalid="ignore"): bl = np.where((dd > 0) & (nn > 0), np.log10(nn / dd), np.nan)
+                        blockmean(maps[kb], f)  # unweighted, for reference only
+                        num = np.where(np.isfinite(maps[kb]), 10.0 ** maps[kb].astype(np.float64), 0) * np.where(
+                            np.isfinite(maps[(view, "nH", fov, big)]),
+                            10.0 ** maps[(view, "nH", fov, big)].astype(np.float64),
+                            0,
+                        )
+                        nn = num.reshape(512, f, 512, f).sum(axis=(1, 3))
+                        dd = (
+                            (
+                                np.where(
+                                    np.isfinite(maps[(view, "nH", fov, big)]),
+                                    10.0 ** maps[(view, "nH", fov, big)].astype(np.float64),
+                                    0,
+                                )
+                            )
+                            .reshape(512, f, 512, f)
+                            .sum(axis=(1, 3))
+                        )
+                        with np.errstate(divide="ignore", invalid="ignore"):
+                            bl = np.where((dd > 0) & (nn > 0), np.log10(nn / dd), np.nan)
                         w = wt
-                    ncol = blockmean(maps[(view, "nH", fov, 512)], 1) if field != "nH" else blockmean(a512, 1)
+                    blockmean(maps[(view, "nH", fov, 512)], 1) if field != "nH" else blockmean(a512, 1)
                     mask = w > 1e-2 * w.max() if np.isfinite(w).any() and w.max() > 0 else np.zeros_like(w, bool)
                     s = dex_stats(a512, bl, mask)
                     entry = dict(key=(view, field, fov, big), **s)
@@ -363,95 +564,212 @@ def cmd_run(a):
                     # the deposit floors every kernel at 1.35 pixels, so a map whose cells are smaller than a few
                     # coarse pixels is set by the pixel size, not the data: judged on mass only, per-pixel is informational
                     resolved = bool(sup and sup / (fov / 512) >= 3.0)
-                    entry.update(resolved=resolved, support_pix=(sup / (fov / 512) if sup else None),
-                                 capped_mass_frac_coarse=capped_mass_frac(B, view, fov / 2, 512), capped_mass_frac_fine=capped_mass_frac(B, view, fov / 2, big))
+                    entry.update(
+                        resolved=resolved,
+                        support_pix=(sup / (fov / 512) if sup else None),
+                        capped_mass_frac_coarse=capped_mass_frac(B, view, fov / 2, 512),
+                        capped_mass_frac_fine=capped_mass_frac(B, view, fov / 2, big),
+                    )
                     ok_pix = s.get("n", 0) > 0 and s["p50"] <= 0.02
                     ok_mass = field != "nH" or abs(entry["mass_rel"]) < 2e-3
-                    add("convergence" if resolved else "convergence_floor", ok_mass and (ok_pix or not resolved), **entry)
+                    add(
+                        "convergence" if resolved else "convergence_floor",
+                        ok_mass and (ok_pix or not resolved),
+                        **entry,
+                    )
     # 4 zoom consistency on the matrix: 20 kpc map vs same-pixel-size crop of the 100 kpc map at matching pixel (n20 = 4096, n100 with pix 5x) -> done in `extra`
     # 5 NaN and empty handling
     for k, m in rec_by.items():
         if m["status"] == 200:
-            add("nan_inf", not m["has_inf"] and (m["nan_frac"] < 1.0), key=k, nan_frac=m["nan_frac"], has_inf=m["has_inf"])
+            add(
+                "nan_inf",
+                not m["has_inf"] and (m["nan_frac"] < 1.0),
+                key=k,
+                nan_frac=m["nan_frac"],
+                has_inf=m["has_inf"],
+            )
     # status summary
-    res["status_counts"] = {str(s): sum(1 for m in res["maps"] if m["status"] == s) for s in sorted({m["status"] for m in res["maps"]})}
+    res["status_counts"] = {
+        str(s): sum(1 for m in res["maps"] if m["status"] == s) for s in sorted({m["status"] for m in res["maps"]})
+    }
     res["timings"]["total_s"] = time.time() - t0
     if a.pid:
         try:
             for ln in open(f"/proc/{a.pid}/status"):
-                if ln.startswith(("VmHWM", "VmRSS")): res["timings"][ln.split(":")[0]] = int(ln.split()[1]) * 1024
-        except OSError: pass
-    json.dump(res, open(os.path.join(a.out, f"{oid}.run.json"), "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+                if ln.startswith(("VmHWM", "VmRSS")):
+                    res["timings"][ln.split(":")[0]] = int(ln.split()[1]) * 1024
+        except OSError:
+            pass
+    json.dump(
+        res,
+        open(os.path.join(a.out, f"{oid}.run.json"), "w"),
+        indent=1,
+        default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o),
+    )
     bad = [c for c in chk if not c["ok"]]
     print(f"{oid}: {len(res['maps'])} maps, {len(chk)} checks, {len(bad)} failed, {res['timings']['total_s']:.0f}s")
-    for c in bad[:8]: print("  FAIL", c["name"], c.get("key"), {k: v for k, v in c.items() if k not in ("name", "ok", "key")})
+    for c in bad[:8]:
+        print("  FAIL", c["name"], c.get("key"), {k: v for k, v in c.items() if k not in ("name", "ok", "key")})
+
 
 # ---------------------------------------------------------------- extra: zoom, orientation, edge cases, determinism, brute force
 
+
 def cmd_extra(a):
-    S = Srv(a.server); oid = a.object; os.makedirs(a.out, exist_ok=True)
+    S = Srv(a.server)
+    oid = a.object
+    os.makedirs(a.out, exist_ok=True)
     res = dict(object_id=oid, checks=[], notes=[])
-    def add(name, ok, **kw): res["checks"].append(dict(name=name, ok=bool(ok), **kw)); return ok
+
+    def add(name, ok, **kw):
+        res["checks"].append(dict(name=name, ok=bool(ok), **kw))
+        return ok
+
     r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0))
-    if r0["status"] != 200: res["fatal"] = str(r0.get("err")); json.dump(res, open(os.path.join(a.out, f"{oid}.extra.json"), "w"), indent=1, default=str); return
+    if r0["status"] != 200:
+        res["fatal"] = str(r0.get("err"))
+        json.dump(res, open(os.path.join(a.out, f"{oid}.extra.json"), "w"), indent=1, default=str)
+        return
     B = Bundle(find_bundle(a.cache, oid))
     # zoom. (a) same pixel grid: 100 kpc at 2500 px and 20 kpc at 500 px both have 0.04 kpc pixels, so the 20 kpc map must
     # equal the central 500 x 500 crop of the 100 kpc map. (b) different pixels: 20 kpc at 4000 px block-averaged by 8
     # (0.039 kpc) against the same crop resampled by area overlap (conservative), the case a user sees when zooming.
     for view in VIEWS:
         for field, method in (("nH", "column"), ("T", "weighted"), ("Z", "weighted")):
-            A = S.map(body(oid, view, field, method, 2500, 100.0)); Z1 = S.map(body(oid, view, field, method, 500, 20.0)); Z4 = S.map(body(oid, view, field, method, 4000, 20.0))
+            A = S.map(body(oid, view, field, method, 2500, 100.0))
+            Z1 = S.map(body(oid, view, field, method, 500, 20.0))
+            Z4 = S.map(body(oid, view, field, method, 4000, 20.0))
             if not all(x["status"] == 200 for x in (A, Z4, Z1)):
-                add("zoom_same_grid", False, key=(view, field), why=[x["status"] for x in (A, Z4, Z1)], err=str([x.get("err") for x in (A, Z4, Z1) if x["status"] != 200])[:200]); continue
+                add(
+                    "zoom_same_grid",
+                    False,
+                    key=(view, field),
+                    why=[x["status"] for x in (A, Z4, Z1)],
+                    err=str([x.get("err") for x in (A, Z4, Z1) if x["status"] != 200])[:200],
+                )
+                continue
             crop = A["vals"][1000:1500, 1000:1500]
             both = np.isfinite(crop) & np.isfinite(Z1["vals"])
             d = np.abs(crop - Z1["vals"])[both]
-            add("zoom_same_grid", bool(both.any() and d.max() <= 1e-4 and (np.isnan(crop) == np.isnan(Z1["vals"])).all()), key=(view, field), n=int(both.sum()),
-                max_dex=float(d.max()) if d.size else None, nan_pattern_equal=bool((np.isnan(crop) == np.isnan(Z1["vals"])).all()))
+            add(
+                "zoom_same_grid",
+                bool(both.any() and d.max() <= 1e-4 and (np.isnan(crop) == np.isnan(Z1["vals"])).all()),
+                key=(view, field),
+                n=int(both.sum()),
+                max_dex=float(d.max()) if d.size else None,
+                nan_pattern_equal=bool((np.isnan(crop) == np.isnan(Z1["vals"])).all()),
+            )
             pc = np.where(np.isfinite(crop), 10.0 ** crop.astype(np.float64), 0.0)
             if field == "nH":
-                bz = blockmean(Z4["vals"], 8)                                    # 500 x 500 at 0.04 kpc (4000/8)
+                bz = blockmean(Z4["vals"], 8)  # 500 x 500 at 0.04 kpc (4000/8)
                 cmp_ = np.where(bz > 0, np.log10(np.maximum(bz, 1e-300)), np.nan)
                 m = pc > 1e-2 * pc.max()
             else:
-                bz = blockmean(Z4["vals"], 8); cmp_ = np.where(bz > 0, np.log10(np.maximum(bz, 1e-300)), np.nan)
+                bz = blockmean(Z4["vals"], 8)
+                cmp_ = np.where(bz > 0, np.log10(np.maximum(bz, 1e-300)), np.nan)
                 m = np.isfinite(crop) & np.isfinite(cmp_)
             s_ = dex_stats(crop, cmp_, m)
             pu = capped_mass_frac(B, view, 10.0, 4000)
-            add("zoom_cross_res", s_.get("n", 0) > 0 and s_["p50"] <= 0.03, key=(view, field), capped_mass_frac_fine=pu, **s_)
+            add(
+                "zoom_cross_res",
+                s_.get("n", 0) > 0 and s_["p50"] <= 0.03,
+                key=(view, field),
+                capped_mass_frac_fine=pu,
+                **s_,
+            )
     # orientation: a view that contains every cell holds the same mass whatever the angle
     reach = 0.0
     for v in VIEWS:
-        u, w, _ = B.uvw(v); reach = max(reach, float((np.abs(u) + B.h).max()), float((np.abs(w) + B.h).max()))
+        u, w, _ = B.uvw(v)
+        reach = max(reach, float((np.abs(u) + B.h).max()), float((np.abs(w) + B.h).max()))
     fov = math.ceil(2.02 * reach)
     for n in (512, 2048):
         tot = {}
         for view in VIEWS + ("xy", "xz"):
             r = S.map(body(oid, view, "nH", "column", n, float(fov)))
-            if r["status"] != 200: add("orientation", False, key=(view, n), status=r["status"], err=str(r.get("err"))[:200]); continue
+            if r["status"] != 200:
+                add("orientation", False, key=(view, n), status=r["status"], err=str(r.get("err"))[:200])
+                continue
             tot[view] = map_mass(r["vals"], fov / 2, n)
         if len(tot) >= 2:
-            vals = np.array(list(tot.values())); spread = float(vals.max() / vals.min() - 1)
+            vals = np.array(list(tot.values()))
+            spread = float(vals.max() / vals.min() - 1)
             totref = float(np.where(B.ok, B.m, B.nh * B.vol / VOLC).sum())
-            add("orientation", spread < 1e-3 and abs(vals.mean() / totref - 1) < 2e-3, key=(n, fov), spread=spread, totals=tot, ref_total=totref, vs_ref=float(vals.mean() / totref - 1))
+            add(
+                "orientation",
+                spread < 1e-3 and abs(vals.mean() / totref - 1) < 2e-3,
+                key=(n, fov),
+                spread=spread,
+                totals=tot,
+                ref_total=totref,
+                vs_ref=float(vals.mean() / totref - 1),
+            )
     # edge cases
     far = S.map(body(oid, "face", "nH", "column", 64, 100.0, center_shift_kpc=[900.0, 0.0]))
-    add("edge_out_of_region", far["status"] == 422 and far.get("code") == "out_of_region", status=far["status"], code=far.get("code"))
+    add(
+        "edge_out_of_region",
+        far["status"] == 422 and far.get("code") == "out_of_region",
+        status=far["status"],
+        code=far.get("code"),
+    )
     part = S.map(body(oid, "face", "nH", "column", 256, 200.0, center_shift_kpc=[330.0, 0.0]))
     if part["status"] == 200:
-        add("edge_partial", part["prov"]["region"]["outside_bundle"] is True and np.isnan(part["vals"]).any() and not np.isinf(part["vals"]).any(), nan_frac=float(np.isnan(part["vals"]).mean()), prov_region=part["prov"]["region"])
-    else: add("edge_partial", False, status=part["status"], err=str(part.get("err"))[:200])
+        add(
+            "edge_partial",
+            part["prov"]["region"]["outside_bundle"] is True
+            and np.isnan(part["vals"]).any()
+            and not np.isinf(part["vals"]).any(),
+            nan_frac=float(np.isnan(part["vals"]).mean()),
+            prov_region=part["prov"]["region"],
+        )
+    else:
+        add("edge_partial", False, status=part["status"], err=str(part.get("err"))[:200])
     inside = S.map(body(oid, "face", "nH", "column", 64, 100.0))
-    add("edge_inside_flag", inside["status"] == 200 and inside["prov"]["region"]["outside_bundle"] is False, region=inside.get("prov", {}).get("region"))
-    for name, kw, code in (("star", dict(particle="star", field="mass"), 422), ("dm", dict(particle="dm"), 422), ("stellar_field", dict(field="age", particle="star"), 422)):
-        b = body(oid, "face", "nH", "column", 64, 100.0); b.update(kw); r = S.map(b)
-        add("edge_" + name, r["status"] == code and r.get("code") == "particle_type_unavailable", status=r["status"], code=r.get("code"))
-    r = S.map(body("nonexistent_obj_zz", "face", "nH", "column", 64, 100.0)); add("edge_unknown_id", r["status"] == 404 and r.get("code") == "bundle_not_found", status=r["status"], code=r.get("code"))
-    r = S.map(body(oid, "face", "nH", "column", 8192, 100.0)); add("edge_too_big", r["status"] == 413, status=r["status"], code=r.get("code"))
-    r = S.map(body(oid, "face", "nH", "column", 8, 100.0)); add("edge_too_small", r["status"] in (400, 422), status=r["status"])
-    r = S.map(body(oid, "face", "nH", "column", 64, 100.0, source="bogus")); add("edge_bad_source", r["status"] == 400 and r.get("code") == "invalid_source", status=r["status"], code=r.get("code"))
-    r = S.map(body(oid, "face", "nH", "column", 64, 100.0, source="cube", object_id=oid)); add("edge_cube_source_unchanged", r["status"] == 200 and r["prov"] == {"source": "server_snapshot"}, prov=r.get("prov"))
-    r = S.map(body(oid, "face", "T", "column", 64, 100.0)); add("edge_column_of_T_refused", r["status"] in (400, 422), status=r["status"])
+    add(
+        "edge_inside_flag",
+        inside["status"] == 200 and inside["prov"]["region"]["outside_bundle"] is False,
+        region=inside.get("prov", {}).get("region"),
+    )
+    for name, kw, code in (
+        ("star", dict(particle="star", field="mass"), 422),
+        ("dm", dict(particle="dm"), 422),
+        ("stellar_field", dict(field="age", particle="star"), 422),
+    ):
+        b = body(oid, "face", "nH", "column", 64, 100.0)
+        b.update(kw)
+        r = S.map(b)
+        add(
+            "edge_" + name,
+            r["status"] == code and r.get("code") == "particle_type_unavailable",
+            status=r["status"],
+            code=r.get("code"),
+        )
+    r = S.map(body("nonexistent_obj_zz", "face", "nH", "column", 64, 100.0))
+    add(
+        "edge_unknown_id",
+        r["status"] == 404 and r.get("code") == "bundle_not_found",
+        status=r["status"],
+        code=r.get("code"),
+    )
+    r = S.map(body(oid, "face", "nH", "column", 8192, 100.0))
+    add("edge_too_big", r["status"] == 413, status=r["status"], code=r.get("code"))
+    r = S.map(body(oid, "face", "nH", "column", 8, 100.0))
+    add("edge_too_small", r["status"] in (400, 422), status=r["status"])
+    r = S.map(body(oid, "face", "nH", "column", 64, 100.0, source="bogus"))
+    add(
+        "edge_bad_source",
+        r["status"] == 400 and r.get("code") == "invalid_source",
+        status=r["status"],
+        code=r.get("code"),
+    )
+    r = S.map(body(oid, "face", "nH", "column", 64, 100.0, source="cube", object_id=oid))
+    add(
+        "edge_cube_source_unchanged",
+        r["status"] == 200 and r["prov"] == {"source": "server_snapshot"},
+        prov=r.get("prov"),
+    )
+    r = S.map(body(oid, "face", "T", "column", 64, 100.0))
+    add("edge_column_of_T_refused", r["status"] in (400, 422), status=r["status"])
     # exact deposition: budget behaviour at hi-res
     ex = {}
     for n in (512, 2048):
@@ -462,332 +780,720 @@ def cmd_extra(a):
             half = 50.0
             ex[n].update(mass_exact=map_mass(r["vals"], half, n), mass_fast=map_mass(f["vals"], half, n))
             ex[n]["mass_rel"] = ex[n]["mass_exact"] / ex[n]["mass_fast"] - 1
-            ex[n]["dex"] = dex_stats(r["vals"], f["vals"], (10.0 ** np.where(np.isfinite(f["vals"]), f["vals"], -99)) > 1e-2 * (10.0 ** np.nanmax(f["vals"])))
+            ex[n]["dex"] = dex_stats(
+                r["vals"],
+                f["vals"],
+                (10.0 ** np.where(np.isfinite(f["vals"]), f["vals"], -99)) > 1e-2 * (10.0 ** np.nanmax(f["vals"])),
+            )
     res["exact"] = ex
     # determinism: same request three times, bit equal
-    ref = None; same = True; walls = []
+    ref = None
+    same = True
+    walls = []
     for i in range(3):
-        r = S.map(body(oid, "face", "T", "weighted", 1024, 100.0)); walls.append(r["wall_s"])
-        if r["status"] != 200: same = False; break
-        if ref is None: ref = r["vals"]
-        else: same &= bool(np.array_equal(ref, r["vals"], equal_nan=True))
+        r = S.map(body(oid, "face", "T", "weighted", 1024, 100.0))
+        walls.append(r["wall_s"])
+        if r["status"] != 200:
+            same = False
+            break
+        if ref is None:
+            ref = r["vals"]
+        else:
+            same &= bool(np.array_equal(ref, r["vals"], equal_nan=True))
     add("determinism_repeat", same, walls=walls)
     # brute-force pixel comparison through the whole hosted path (small view so numpy stays cheap)
     for view in VIEWS:
         uu, vv, _ = B.uvw(view)
         for fov, n in ((20.0, 256), (60.0, 256)):
-            while fov > 2.0 and int(((np.abs(uu) - B.h < fov / 2) & (np.abs(vv) - B.h < fov / 2)).sum()) > 120000: fov /= 2   # keep numpy cost bounded
+            while fov > 2.0 and int(((np.abs(uu) - B.h < fov / 2) & (np.abs(vv) - B.h < fov / 2)).sum()) > 120000:
+                fov /= 2  # keep numpy cost bounded
             half = fov / 2
-            fields = ["nH", "T", "Z"]; ref = brute_fast(B, view, half, n, fields)
+            fields = ["nH", "T", "Z"]
+            ref = brute_fast(B, view, half, n, fields)
             for f, meth in FIELDS:
                 r = S.map(body(oid, view, f, meth, n, fov))
-                if r["status"] != 200: add("pixel_bruteforce", False, key=(view, f, fov), status=r["status"]); continue
-                lin = 10.0 ** np.where(np.isfinite(ref["nH"]), ref["nH"], -99); mask = lin > 1e-3 * lin.max()
-                if f != "nH": mask &= np.isfinite(ref[f]) & np.isfinite(r["vals"])
+                if r["status"] != 200:
+                    add("pixel_bruteforce", False, key=(view, f, fov), status=r["status"])
+                    continue
+                lin = 10.0 ** np.where(np.isfinite(ref["nH"]), ref["nH"], -99)
+                mask = lin > 1e-3 * lin.max()
+                if f != "nH":
+                    mask &= np.isfinite(ref[f]) & np.isfinite(r["vals"])
                 # NaN pattern: server NaN where reference has no weight
                 nan_mismatch = int((np.isnan(r["vals"]) != np.isnan(ref[f])).sum())
                 s = dex_stats(r["vals"], ref[f], mask)
-                add("pixel_bruteforce", s.get("n", 0) > 0 and s["p99"] < 1e-3 and nan_mismatch <= max(5, 0.001 * n * n), key=(view, f, fov, n), nan_mismatch=nan_mismatch, **s)
+                add(
+                    "pixel_bruteforce",
+                    s.get("n", 0) > 0 and s["p99"] < 1e-3 and nan_mismatch <= max(5, 0.001 * n * n),
+                    key=(view, f, fov, n),
+                    nan_mismatch=nan_mismatch,
+                    **s,
+                )
     # hosted vs 256 cube (UI preview): local cube pack only exists for 488530
     if a.cube and os.path.exists(a.cube):
-        cube = np.load(a.cube).astype(np.float64); n = 256; half = a.cube_half; vox = 2 * half / n
+        cube = np.load(a.cube).astype(np.float64)
+        n = 256
+        half = a.cube_half
+        vox = 2 * half / n
         nh = np.where(cube == 0, 0.0, 10 ** (-6.0 + (cube - 1) * 6.7 / 254.0))
-        axes = dict(face=("xy", 0), edge=("xz", 1))
-        cols = {"xy": np.log10(np.maximum(nh.sum(axis=0) * vox * KPC_CM, 1e-30)), "xz": np.log10(np.maximum(nh.sum(axis=1) * vox * KPC_CM, 1e-30)), "yz": np.log10(np.maximum(nh.sum(axis=2) * vox * KPC_CM, 1e-30))}
-        yy, xx = np.mgrid[0:n, 0:n]; rr = np.hypot(xx - 127.5, yy - 127.5) * vox
+        dict(face=("xy", 0), edge=("xz", 1))
+        cols = {
+            "xy": np.log10(np.maximum(nh.sum(axis=0) * vox * KPC_CM, 1e-30)),
+            "xz": np.log10(np.maximum(nh.sum(axis=1) * vox * KPC_CM, 1e-30)),
+            "yz": np.log10(np.maximum(nh.sum(axis=2) * vox * KPC_CM, 1e-30)),
+        }
+        yy, xx = np.mgrid[0:n, 0:n]
+        rr = np.hypot(xx - 127.5, yy - 127.5) * vox
         for view in ("xy", "xz", "yz"):
             r = S.map(body(oid, view, "nH", "column", 256, 2 * half, depth_kpc=2 * half))
-            if r["status"] != 200: add("cube_vs_cells", False, key=view, status=r["status"]); continue
-            h = r["vals"].astype(np.float64); c = cols[view]
+            if r["status"] != 200:
+                add("cube_vs_cells", False, key=view, status=r["status"])
+                continue
+            h = r["vals"].astype(np.float64)
+            c = cols[view]
             good = np.isfinite(h) & (rr < 0.8 * half) & (c > 16.0) & (h > 16.0)
             d = (h - c)[good]
-            best = None
             import itertools
+
             rows = []
             for fu, fv, tr in itertools.product([0, 1], [0, 1], [0, 1]):
-                t = c.T if tr else c; t = t[:, ::-1] if fu else t; t = t[::-1, :] if fv else t
+                t = c.T if tr else c
+                t = t[:, ::-1] if fu else t
+                t = t[::-1, :] if fv else t
                 rows.append(((fu, fv, tr), float(np.sqrt(((h - t)[good] ** 2).mean()))))
             rows.sort(key=lambda x: x[1])
-            add("cube_vs_cells", rows[0][0] == (0, 0, 0) and float(np.sqrt((d ** 2).mean())) < 0.1, key=view, rms_dex=float(np.sqrt((d ** 2).mean())), bias_dex=float(d.mean()), p99=float(np.percentile(np.abs(d), 99)),
-                best_orientation=rows[0], identity_rms=[r_[1] for r_ in rows if r_[0] == (0, 0, 0)][0], n=int(good.sum()))
-    json.dump(res, open(os.path.join(a.out, f"{oid}.extra.json"), "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+            add(
+                "cube_vs_cells",
+                rows[0][0] == (0, 0, 0) and float(np.sqrt((d**2).mean())) < 0.1,
+                key=view,
+                rms_dex=float(np.sqrt((d**2).mean())),
+                bias_dex=float(d.mean()),
+                p99=float(np.percentile(np.abs(d), 99)),
+                best_orientation=rows[0],
+                identity_rms=[r_[1] for r_ in rows if r_[0] == (0, 0, 0)][0],
+                n=int(good.sum()),
+            )
+    json.dump(
+        res,
+        open(os.path.join(a.out, f"{oid}.extra.json"), "w"),
+        indent=1,
+        default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o),
+    )
     bad = [c for c in res["checks"] if not c["ok"]]
     print(f"{oid}: extra {len(res['checks'])} checks, {len(bad)} failed")
-    for c in bad[:8]: print("  FAIL", c["name"], {k: v for k, v in c.items() if k not in ("name", "ok")})
+    for c in bad[:8]:
+        print("  FAIL", c["name"], {k: v for k, v in c.items() if k not in ("name", "ok")})
+
 
 def cmd_prov(a):
     """Recompute only the provenance checks of an existing run.json against the bundle (after a harness fix)."""
-    S = Srv(a.server); oid = a.object; f = os.path.join(a.out, f"{oid}.run.json"); res = json.load(open(f))
-    r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0)); print(oid, "warm status", r0["status"], r0.get("code"))
+    S = Srv(a.server)
+    oid = a.object
+    f = os.path.join(a.out, f"{oid}.run.json")
+    res = json.load(open(f))
+    r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    print(oid, "warm status", r0["status"], r0.get("code"))
     B = Bundle(find_bundle(a.cache, oid))
-    res["checks"] = [c for c in res["checks"] if c["name"] != "provenance"]; bad = 0
+    res["checks"] = [c for c in res["checks"] if c["name"] != "provenance"]
+    bad = 0
     for m in res["maps"]:
-        if m["status"] != 200: continue
-        view, fov, n, p = m["view"], m["fov"], m["n"], m["prov"]; half = fov / 2
+        if m["status"] != 200:
+            continue
+        view, fov, n, p = m["view"], m["fov"], m["n"], m["prov"]
+        half = fov / 2
         cnt, st = ref_prov(B, view, half, n)
         okc = p["n_cells_in_view"] == cnt
-        oks = (st is None and p["cell_support_kpc"] is None) or (st is not None and p["cell_support_kpc"] is not None and all(abs(p["cell_support_kpc"][q] / s_ - 1) < 1e-6 for q, s_ in zip(("p10", "p50", "p90"), st)))
+        oks = (st is None and p["cell_support_kpc"] is None) or (
+            st is not None
+            and p["cell_support_kpc"] is not None
+            and all(abs(p["cell_support_kpc"][q] / s_ - 1) < 1e-6 for q, s_ in zip(("p10", "p50", "p90"), st))
+        )
         okp = abs(p["pixel_kpc"] - 2 * half / n) < 1e-9 * max(1, 2 * half / n)
-        okf = (p["finer_than_cells"] == (p["pixel_kpc"] < p["cell_support_kpc"]["p50"])) if p["cell_support_kpc"] else True
+        okf = (
+            (p["finer_than_cells"] == (p["pixel_kpc"] < p["cell_support_kpc"]["p50"]))
+            if p["cell_support_kpc"]
+            else True
+        )
         okt = p["n_cells_total"] == int(B.n) and p["bundle_bytes"] == B.bytes
-        ok = okc and oks and okp and okf and okt; bad += (not ok)
-        res["checks"].append(dict(name="provenance", ok=bool(ok), key=[view, m["field"], fov, n], n_in_view=[p["n_cells_in_view"], cnt], support=[p["cell_support_kpc"], st], ok_parts=[okc, oks, okp, okf, okt]))
-    json.dump(res, open(f, "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)); print(oid, "provenance recheck, failed:", bad)
+        ok = okc and oks and okp and okf and okt
+        bad += not ok
+        res["checks"].append(
+            dict(
+                name="provenance",
+                ok=bool(ok),
+                key=[view, m["field"], fov, n],
+                n_in_view=[p["n_cells_in_view"], cnt],
+                support=[p["cell_support_kpc"], st],
+                ok_parts=[okc, oks, okp, okf, okt],
+            )
+        )
+    json.dump(res, open(f, "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+    print(oid, "provenance recheck, failed:", bad)
+
 
 def cmd_cap(a):
     """Quantify the 24-pixel kernel-support cap of the Fast deposit on real cells: Fast vs Exact (no cap) and vs temet,
     for the views where pixels are much finer than the cells. Writes <obj>.cap.json."""
-    S = Srv(a.server); oid = a.object; res = dict(object_id=oid, rows=[])
-    r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0)); B = Bundle(find_bundle(a.cache, oid))
+    S = Srv(a.server)
+    oid = a.object
+    res = dict(object_id=oid, rows=[])
+    S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    B = Bundle(find_bundle(a.cache, oid))
     try:
         from temet.util.sphMap import sphMap
-    except Exception: sphMap = None
+    except Exception:
+        sphMap = None
     for view in ("face",):
         u, v, w = B.uvw(view)
         for fov, n in ((100.0, 2048), (20.0, 2048), (20.0, 4096)):
-            half = fov / 2; pix = fov / n
-            f = S.map(body(oid, view, "nH", "column", n, fov)); e = S.map(body(oid, view, "nH", "column", n, fov, deposition="exact_cubic"))
-            row = dict(view=view, fov=fov, n=n, pix_kpc=pix, capped_mass_frac=capped_mass_frac(B, view, half, n), fast_status=f["status"], exact_status=e["status"],
-                       exact_code=e.get("code"), fast_wall_s=f["wall_s"], exact_wall_s=e["wall_s"], prov=(f.get("prov") or {}).get("cell_support_kpc"))
+            half = fov / 2
+            pix = fov / n
+            f = S.map(body(oid, view, "nH", "column", n, fov))
+            e = S.map(body(oid, view, "nH", "column", n, fov, deposition="exact_cubic"))
+            row = dict(
+                view=view,
+                fov=fov,
+                n=n,
+                pix_kpc=pix,
+                capped_mass_frac=capped_mass_frac(B, view, half, n),
+                fast_status=f["status"],
+                exact_status=e["status"],
+                exact_code=e.get("code"),
+                fast_wall_s=f["wall_s"],
+                exact_wall_s=e["wall_s"],
+                prov=(f.get("prov") or {}).get("cell_support_kpc"),
+            )
             if f["status"] == 200 and e["status"] == 200:
-                lin = 10.0 ** np.where(np.isfinite(e["vals"]), e["vals"], -99); mask = lin > 1e-2 * lin.max()
+                lin = 10.0 ** np.where(np.isfinite(e["vals"]), e["vals"], -99)
+                mask = lin > 1e-2 * lin.max()
                 row["fast_vs_exact"] = dex_stats(f["vals"], e["vals"], mask)
                 row["mass_rel_fast_vs_exact"] = map_mass(f["vals"], half, n) / map_mass(e["vals"], half, n) - 1
                 # peak column: capped cells are packed into a smaller area, so peaks are too bright
                 row["peak_dex_fast_minus_exact"] = float(np.nanmax(f["vals"]) - np.nanmax(e["vals"]))
             if sphMap is not None and f["status"] == 200:
                 sel = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half) & B.ok
-                pos = np.stack([u[sel], v[sel], w[sel]], 1); L = max(4 * half, 2 * np.abs(pos).max() + 10)
-                col = np.asarray(sphMap(pos, B.h[sel], B.m[sel], None, [0, 1], [fov, fov, L], [L, L, L], [0, 0, 0], [n, n], 3, colDens=False, nThreads=4)).reshape(n, n)
+                pos = np.stack([u[sel], v[sel], w[sel]], 1)
+                L = max(4 * half, 2 * np.abs(pos).max() + 10)
+                col = np.asarray(
+                    sphMap(
+                        pos,
+                        B.h[sel],
+                        B.m[sel],
+                        None,
+                        [0, 1],
+                        [fov, fov, L],
+                        [L, L, L],
+                        [0, 0, 0],
+                        [n, n],
+                        3,
+                        colDens=False,
+                        nThreads=4,
+                    )
+                ).reshape(n, n)
                 t = np.where(col > 0, np.log10(np.maximum(col * VOLC / (pix * pix) * KPC_TO_CM, 1e-300)), np.nan)
-                lin = 10.0 ** np.where(np.isfinite(t), t, -99); mask = lin > 1e-2 * lin.max()
+                lin = 10.0 ** np.where(np.isfinite(t), t, -99)
+                mask = lin > 1e-2 * lin.max()
                 row["fast_vs_temet"] = dex_stats(f["vals"], t, mask)
-                if e["status"] == 200: row["exact_vs_temet"] = dex_stats(e["vals"], t, mask)
-            res["rows"].append(row); print(oid, json.dumps({k: (round(x, 4) if isinstance(x, float) else x) for k, x in row.items() if k != "prov"})[:400], flush=True)
+                if e["status"] == 200:
+                    row["exact_vs_temet"] = dex_stats(e["vals"], t, mask)
+            res["rows"].append(row)
+            print(
+                oid,
+                json.dumps({k: (round(x, 4) if isinstance(x, float) else x) for k, x in row.items() if k != "prov"})[
+                    :400
+                ],
+                flush=True,
+            )
     json.dump(res, open(os.path.join(a.out, f"{oid}.cap.json"), "w"), indent=1, default=str)
+
 
 def cmd_selftest(a):
     """Harness self-checks that need no server: they guard the reference code the verdicts depend on."""
     import tempfile
+
     # 1 the projected kernel table: unit centre, zero at the edge, monotone, integrates to the analytic 2D normalisation
-    k = kern(np.linspace(0, 1, 513)); assert k[0] == 1.0 and k[-1] == 0.0 and (np.diff(k) <= 1e-12).all()
+    k = kern(np.linspace(0, 1, 513))
+    assert k[0] == 1.0 and k[-1] == 0.0 and (np.diff(k) <= 1e-12).all()
+
     # 2 brute_fast on one isolated cell conserves its column mass and is symmetric
     class One(Bundle):
         def __init__(self):
-            self.n = 1; self.ok = np.array([True]); self.pos = np.zeros((1, 3)); self.h = np.array([3.0]); self.vol = np.array([2.0]); self.nh = np.array([1.0])
-            self.m = np.array([2.0 / VOLC]); self.T = np.array([1e5]); self.Z = np.array([0.3]); self.xhat, self.yhat, self.lhat = np.eye(3)
-    o = One(); n, half = 64, 8.0; pix = 2 * half / n
+            self.n = 1
+            self.ok = np.array([True])
+            self.pos = np.zeros((1, 3))
+            self.h = np.array([3.0])
+            self.vol = np.array([2.0])
+            self.nh = np.array([1.0])
+            self.m = np.array([2.0 / VOLC])
+            self.T = np.array([1e5])
+            self.Z = np.array([0.3])
+            self.xhat, self.yhat, self.lhat = np.eye(3)
+
+    o = One()
+    n, half = 64, 8.0
+    pix = 2 * half / n
     out = brute_fast(o, "face", half, n, ["nH", "T", "Z"])
-    lin = 10.0 ** out["nH"]; tot = np.nansum(lin) * pix * pix / KPC_TO_CM
-    assert abs(tot / (o.nh[0] * o.vol[0]) - 1) < 1e-9, tot                          # column mass = nH V
-    assert np.allclose(np.nanmax(np.abs(out["T"] - 5.0)), 0, atol=1e-9) and np.allclose(np.nanmax(np.abs(out["Z"] - math.log10(0.3))), 0, atol=1e-9)
-    assert np.allclose(out["nH"], out["nH"][::-1, ::-1], equal_nan=True)            # point symmetric about the centre
+    lin = 10.0 ** out["nH"]
+    tot = np.nansum(lin) * pix * pix / KPC_TO_CM
+    assert abs(tot / (o.nh[0] * o.vol[0]) - 1) < 1e-9, tot  # column mass = nH V
+    assert np.allclose(np.nanmax(np.abs(out["T"] - 5.0)), 0, atol=1e-9) and np.allclose(
+        np.nanmax(np.abs(out["Z"] - math.log10(0.3))), 0, atol=1e-9
+    )
+    assert np.allclose(out["nH"], out["nH"][::-1, ::-1], equal_nan=True)  # point symmetric about the centre
     # 3 mass bounds bracket the truth for a cell inside / straddling the edge
-    lo, hi = ref_mass_bounds(o, "face", half, n); assert lo == hi == o.m[0]
-    o.pos[0] = [half - 0.5, 0, 0]; lo, hi = ref_mass_bounds(o, "face", half, n); assert lo == 0 and hi == o.m[0]
+    lo, hi = ref_mass_bounds(o, "face", half, n)
+    assert lo == hi == o.m[0]
+    o.pos[0] = [half - 0.5, 0, 0]
+    lo, hi = ref_mass_bounds(o, "face", half, n)
+    assert lo == 0 and hi == o.m[0]
     # 4 blockmean and the cgsbin decoder
-    a_ = np.log10(np.arange(1, 17, dtype=np.float32).reshape(4, 4)); assert abs(blockmean(a_, 2)[0, 0] - np.mean([1, 2, 5, 6])) < 1e-6
-    hdr = json.dumps({"width": 4, "values": {"$cgsbin": ["f32", 0, 4]}}).encode(); hdr += b" " * ((-(12 + len(hdr))) % 8)
+    a_ = np.log10(np.arange(1, 17, dtype=np.float32).reshape(4, 4))
+    assert abs(blockmean(a_, 2)[0, 0] - np.mean([1, 2, 5, 6])) < 1e-6
+    hdr = json.dumps({"width": 4, "values": {"$cgsbin": ["f32", 0, 4]}}).encode()
+    hdr += b" " * ((-(12 + len(hdr))) % 8)
     raw = b"CGSBIN01" + struct.pack("<I", len(hdr)) + hdr + np.array([1, 2, 3, np.nan], "<f4").tobytes()
-    d = decode_bin(raw); assert d["width"] == 4 and d["values"][2] == 3.0 and np.isnan(d["values"][3])
+    d = decode_bin(raw)
+    assert d["width"] == 4 and d["values"][2] == 3.0 and np.isnan(d["values"][3])
     # 5 CGS1 reader on a file we write ourselves (header, 12 columns, element block, frame trailer)
-    n_ = 5; cols = np.arange(12 * n_, dtype="<f4").reshape(12, n_) + 1; cols[10] = 1.0; cols[6] = 1.0
+    n_ = 5
+    cols = np.arange(12 * n_, dtype="<f4").reshape(12, n_) + 1
+    cols[10] = 1.0
+    cols[6] = 1.0
     flags = (1 << 6) | (1 << 7)
     with tempfile.NamedTemporaryFile(suffix=".cgs1", delete=False) as f:
-        f.write(struct.pack("<4sIQ", b"CGS1", 4, n_) + struct.pack("<6d", 0, 0, 0, 0, 0, 100.0) + struct.pack("<II", 0, flags)); f.write(cols.tobytes())
-        f.write(np.zeros((8, n_), "<f4").tobytes()); f.write(struct.pack("<9d", 1, 0, 0, 0, 1, 0, 0, 0, 1)); f.write(struct.pack("<Q", 0))
-    f.close(); b = Bundle(f.name); os.unlink(f.name)
+        f.write(
+            struct.pack("<4sIQ", b"CGS1", 4, n_)
+            + struct.pack("<6d", 0, 0, 0, 0, 0, 100.0)
+            + struct.pack("<II", 0, flags)
+        )
+        f.write(cols.tobytes())
+        f.write(np.zeros((8, n_), "<f4").tobytes())
+        f.write(struct.pack("<9d", 1, 0, 0, 0, 1, 0, 0, 0, 1))
+        f.write(struct.pack("<Q", 0))
+    f.close()
+    b = Bundle(f.name)
+    os.unlink(f.name)
     assert b.n == n_ and np.allclose(b.x, cols[0]) and np.allclose(b.xhat, [1, 0, 0]) and b.nstar == 0
     print("selftest ok")
 
+
 def cmd_convx(a):
     """Convergence of Fast vs Exact: block-average the 2048 map to 512 and compare with the 512 map, same deposition."""
-    S = Srv(a.server); oid = a.object; res = dict(object_id=oid, rows=[])
-    S.map(body(oid, "face", "nH", "column", 64, 400.0)); B = Bundle(find_bundle(a.cache, oid))
+    S = Srv(a.server)
+    oid = a.object
+    res = dict(object_id=oid, rows=[])
+    S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    B = Bundle(find_bundle(a.cache, oid))
     for fov in (100.0, 40.0):
         for dep in ("fast", "exact_cubic"):
-            lo = S.map(body(oid, "face", "nH", "column", 512, fov, deposition=dep)); hi = S.map(body(oid, "face", "nH", "column", 2048, fov, deposition=dep))
-            row = dict(fov=fov, deposition=dep, lo_status=lo["status"], hi_status=hi["status"], hi_code=hi.get("code"), hi_wall_s=hi["wall_s"], capped_mass_frac_2048=capped_mass_frac(B, "face", fov / 2, 2048))
-            if hi["status"] == 200: row["nan_frac_2048"] = float(np.isnan(hi["vals"]).mean())
+            lo = S.map(body(oid, "face", "nH", "column", 512, fov, deposition=dep))
+            hi = S.map(body(oid, "face", "nH", "column", 2048, fov, deposition=dep))
+            row = dict(
+                fov=fov,
+                deposition=dep,
+                lo_status=lo["status"],
+                hi_status=hi["status"],
+                hi_code=hi.get("code"),
+                hi_wall_s=hi["wall_s"],
+                capped_mass_frac_2048=capped_mass_frac(B, "face", fov / 2, 2048),
+            )
+            if hi["status"] == 200:
+                row["nan_frac_2048"] = float(np.isnan(hi["vals"]).mean())
             if lo["status"] == 200 and hi["status"] == 200:
-                bm = blockmean(hi["vals"], 4); bl = np.where(bm > 0, np.log10(np.maximum(bm, 1e-300)), np.nan)
-                m = bm > 1e-2 * bm.max(); row.update(dex_stats(lo["vals"], bl, m)); row["mass_rel"] = map_mass(hi["vals"], fov / 2, 2048) / map_mass(lo["vals"], fov / 2, 512) - 1
-            res["rows"].append(row); print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True)
+                bm = blockmean(hi["vals"], 4)
+                bl = np.where(bm > 0, np.log10(np.maximum(bm, 1e-300)), np.nan)
+                m = bm > 1e-2 * bm.max()
+                row.update(dex_stats(lo["vals"], bl, m))
+                row["mass_rel"] = map_mass(hi["vals"], fov / 2, 2048) / map_mass(lo["vals"], fov / 2, 512) - 1
+            res["rows"].append(row)
+            print(
+                oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True
+            )
     json.dump(res, open(os.path.join(a.out, f"{oid}.convx.json"), "w"), indent=1, default=str)
+
 
 def _decode_nh_cube(repo, oid, level):
     """Hosted viz pack nH cube (log10-u8, WebP atlas of 16 x 4 slices, R = q) as float cm^-3 [k, j, i]; needs Pillow."""
     import io
     from PIL import Image
+
     base = f"https://huggingface.co/datasets/tanmay-starslab/{repo}/resolve/main/{oid}/viz/"
     man = json.loads(urllib.request.urlopen(base + "manifest_v2.json", timeout=60).read())
-    lv = man["levels"][level]; n = lv["n"]; spec = man["gas"]["fields"]["nH"]["cubes"][level]
+    lv = man["levels"][level]
+    n = lv["n"]
+    spec = man["gas"]["fields"]["nH"]["cubes"][level]
     q = np.zeros((n, n, n), np.uint8)
     for pi, path in enumerate(spec["webp"]["paths"]):
-        im = np.asarray(Image.open(io.BytesIO(urllib.request.urlopen(base + path, timeout=120).read())).convert("RGBA"))[..., 0]
+        im = np.asarray(
+            Image.open(io.BytesIO(urllib.request.urlopen(base + path, timeout=120).read())).convert("RGBA")
+        )[..., 0]
         for s_ in range(64):
             k = 64 * pi + s_
-            if k >= n: break
+            if k >= n:
+                break
             x0, y0 = (s_ % 16) * n, (s_ // 16) * n
-            q[k] = im[y0:y0 + n, x0:x0 + n]
-    nh = np.where(q == 0, 0.0, 10.0 ** (spec["vmin"] + (q.astype(np.float64) - 1) * (spec["vmax"] - spec["vmin"]) / 254.0))
+            q[k] = im[y0 : y0 + n, x0 : x0 + n]
+    nh = np.where(
+        q == 0, 0.0, 10.0 ** (spec["vmin"] + (q.astype(np.float64) - 1) * (spec["vmax"] - spec["vmin"]) / 254.0)
+    )
     return nh, lv["half_kpc"], lv["voxel_kpc"], man
 
 
 def cmd_cubes(a):
     """Hosted cell map vs the hosted 256^3 nH cube (the UI preview) of the same object, levels L1 and L2, planes xy, xz, yz."""
     import itertools
-    S = Srv(a.server); oid = a.object; cat = {r["oid"]: r for r in json.load(open(a.catalog))}
-    S.map(body(oid, "face", "nH", "column", 64, 400.0)); res = dict(object_id=oid, checks=[])
+
+    S = Srv(a.server)
+    oid = a.object
+    cat = {r["oid"]: r for r in json.load(open(a.catalog))}
+    S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    res = dict(object_id=oid, checks=[])
     for level in ("L1", "L2"):
-        nh, half, vox, man = _decode_nh_cube(cat[oid]["repo"], oid, level); n = nh.shape[0]
-        cols = {"xy": np.log10(np.maximum(nh.sum(axis=0) * vox * KPC_CM, 1e-30)), "xz": np.log10(np.maximum(nh.sum(axis=1) * vox * KPC_CM, 1e-30)), "yz": np.log10(np.maximum(nh.sum(axis=2) * vox * KPC_CM, 1e-30))}
-        yy, xx = np.mgrid[0:n, 0:n]; rr = np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) * vox
+        nh, half, vox, man = _decode_nh_cube(cat[oid]["repo"], oid, level)
+        n = nh.shape[0]
+        cols = {
+            "xy": np.log10(np.maximum(nh.sum(axis=0) * vox * KPC_CM, 1e-30)),
+            "xz": np.log10(np.maximum(nh.sum(axis=1) * vox * KPC_CM, 1e-30)),
+            "yz": np.log10(np.maximum(nh.sum(axis=2) * vox * KPC_CM, 1e-30)),
+        }
+        yy, xx = np.mgrid[0:n, 0:n]
+        rr = np.hypot(xx - (n - 1) / 2, yy - (n - 1) / 2) * vox
         for view in ("xy", "xz", "yz"):
             r = S.map(body(oid, view, "nH", "column", n, 2 * half, depth_kpc=2 * half))
-            if r["status"] != 200: res["checks"].append(dict(name="cube_vs_cells", ok=False, key=[level, view], status=r["status"])); continue
-            h = r["vals"].astype(np.float64); c = cols[view]
+            if r["status"] != 200:
+                res["checks"].append(dict(name="cube_vs_cells", ok=False, key=[level, view], status=r["status"]))
+                continue
+            h = r["vals"].astype(np.float64)
+            c = cols[view]
             good = np.isfinite(h) & (rr < 0.8 * half) & (c > 16.0) & (h > 16.0)
             d = (h - c)[good]
             rows = []
             for fu, fv, tr in itertools.product([0, 1], [0, 1], [0, 1]):
-                t = c.T if tr else c; t = t[:, ::-1] if fu else t; t = t[::-1, :] if fv else t
+                t = c.T if tr else c
+                t = t[:, ::-1] if fu else t
+                t = t[::-1, :] if fv else t
                 rows.append(((fu, fv, tr), float(np.sqrt(((h - t)[good] ** 2).mean()))))
-            rows.sort(key=lambda x: x[1]); ident = [x[1] for x in rows if x[0] == (0, 0, 0)][0]
-            rms = float(np.sqrt((d ** 2).mean()))
-            res["checks"].append(dict(name="cube_vs_cells", ok=bool(rows[0][0] == (0, 0, 0) and rms < 0.15 and good.sum() > 1000), key=[level, view], voxel_kpc=vox, half_kpc=half, rms_dex=rms,
-                                      bias_dex=float(d.mean()), p99=float(np.percentile(np.abs(d), 99)), best_orientation=rows[0][0], identity_rms=ident, second_best_rms=rows[1][1], n=int(good.sum())))
+            rows.sort(key=lambda x: x[1])
+            ident = [x[1] for x in rows if x[0] == (0, 0, 0)][0]
+            rms = float(np.sqrt((d**2).mean()))
+            res["checks"].append(
+                dict(
+                    name="cube_vs_cells",
+                    ok=bool(rows[0][0] == (0, 0, 0) and rms < 0.15 and good.sum() > 1000),
+                    key=[level, view],
+                    voxel_kpc=vox,
+                    half_kpc=half,
+                    rms_dex=rms,
+                    bias_dex=float(d.mean()),
+                    p99=float(np.percentile(np.abs(d), 99)),
+                    best_orientation=rows[0][0],
+                    identity_rms=ident,
+                    second_best_rms=rows[1][1],
+                    n=int(good.sum()),
+                )
+            )
     json.dump(res, open(os.path.join(a.out, f"{oid}.cubes.json"), "w"), indent=1, default=str)
-    for c in res["checks"]: print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in c.items()}))
+    for c in res["checks"]:
+        print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in c.items()}))
+
 
 def cmd_holes(a):
     """Empty-pixel share of Fast vs Exact nH column maps (Exact has no support cap, so its empty pixels are the real voids)."""
-    S = Srv(a.server); oid = a.object; res = dict(object_id=oid, rows=[])
+    S = Srv(a.server)
+    oid = a.object
+    res = dict(object_id=oid, rows=[])
     S.map(body(oid, "face", "nH", "column", 64, 400.0))
     for fov, n in ((400.0, 512), (100.0, 512), (20.0, 512), (100.0, 2048), (20.0, 2048)):
-        f = S.map(body(oid, "face", "nH", "column", n, fov)); e = S.map(body(oid, "face", "nH", "column", n, fov, deposition="exact_cubic"))
+        f = S.map(body(oid, "face", "nH", "column", n, fov))
+        e = S.map(body(oid, "face", "nH", "column", n, fov, deposition="exact_cubic"))
         row = dict(fov=fov, n=n, fast_status=f["status"], exact_status=e["status"], exact_code=e.get("code"))
-        if f["status"] == 200: row["fast_nan"] = float(np.isnan(f["vals"]).mean())
-        if e["status"] == 200: row["exact_nan"] = float(np.isnan(e["vals"]).mean())
+        if f["status"] == 200:
+            row["fast_nan"] = float(np.isnan(f["vals"]).mean())
+        if e["status"] == 200:
+            row["exact_nan"] = float(np.isnan(e["vals"]).mean())
         res["rows"].append(row)
     json.dump(res, open(os.path.join(a.out, f"{oid}.holes.json"), "w"), indent=1, default=str)
-    print(oid, [(r["fov"], r["n"], round(r.get("fast_nan", -1), 3), round(r.get("exact_nan", -1), 3)) for r in res["rows"]])
+    print(
+        oid,
+        [(r["fov"], r["n"], round(r.get("fast_nan", -1), 3), round(r.get("exact_nan", -1), 3)) for r in res["rows"]],
+    )
+
 
 # ---------------------------------------------------------------- determinism across servers
 
+
 def cmd_cmp(a):
     """Compare the same request on two servers (different thread counts): bit equality."""
-    A, Bsrv = Srv(a.server), Srv(a.server2); out = []
-    for view, f, m, n, fov in (("face", "nH", "column", 1024, 100.0), ("face", "T", "weighted", 1024, 400.0), ("edge", "Z", "weighted", 512, 20.0)):
+    A, Bsrv = Srv(a.server), Srv(a.server2)
+    out = []
+    for view, f, m, n, fov in (
+        ("face", "nH", "column", 1024, 100.0),
+        ("face", "T", "weighted", 1024, 400.0),
+        ("edge", "Z", "weighted", 512, 20.0),
+    ):
         ra, rb = A.map(body(a.object, view, f, m, n, fov)), Bsrv.map(body(a.object, view, f, m, n, fov))
-        if ra["status"] != 200 or rb["status"] != 200: out.append(dict(key=(view, f, n, fov), ok=False, status=(ra["status"], rb["status"]))); continue
-        eq = bool(np.array_equal(ra["vals"], rb["vals"], equal_nan=True)); d = np.nanmax(np.abs(ra["vals"] - rb["vals"])) if not eq else 0.0
-        out.append(dict(key=(view, f, n, fov), ok=eq, max_abs_diff=float(d), n_diff=int((ra["vals"] != rb["vals"]).sum()) - int((np.isnan(ra["vals"]) & np.isnan(rb["vals"])).sum()), wall=(ra["wall_s"], rb["wall_s"])))
-    json.dump(dict(object_id=a.object, checks=out, server=a.server, server2=a.server2), open(os.path.join(a.out, f"{a.object}.threads.json"), "w"), indent=1, default=str)
+        if ra["status"] != 200 or rb["status"] != 200:
+            out.append(dict(key=(view, f, n, fov), ok=False, status=(ra["status"], rb["status"])))
+            continue
+        eq = bool(np.array_equal(ra["vals"], rb["vals"], equal_nan=True))
+        d = np.nanmax(np.abs(ra["vals"] - rb["vals"])) if not eq else 0.0
+        out.append(
+            dict(
+                key=(view, f, n, fov),
+                ok=eq,
+                max_abs_diff=float(d),
+                n_diff=int((ra["vals"] != rb["vals"]).sum()) - int((np.isnan(ra["vals"]) & np.isnan(rb["vals"])).sum()),
+                wall=(ra["wall_s"], rb["wall_s"]),
+            )
+        )
+    json.dump(
+        dict(object_id=a.object, checks=out, server=a.server, server2=a.server2),
+        open(os.path.join(a.out, f"{a.object}.threads.json"), "w"),
+        indent=1,
+        default=str,
+    )
     print(a.object, [(o["key"], o["ok"]) for o in out])
+
 
 # ---------------------------------------------------------------- concurrency
 
+
 def cmd_conc(a):
     import concurrent.futures as cf
-    S = Srv(a.server); ids = a.objects.split(","); res = dict(clients=a.clients)
+
+    S = Srv(a.server)
+    ids = a.objects.split(",")
+    res = dict(clients=a.clients)
     t0 = time.time()
     # warm every object once
-    for i in ids: S.map(body(i, "face", "nH", "column", 64, 400.0))
+    for i in ids:
+        S.map(body(i, "face", "nH", "column", 64, 400.0))
     res["warm_s"] = time.time() - t0
+
     def one(k, mode="sync"):
-        oid = ids[k % len(ids)]; t = time.time(); retries = 0
+        oid = ids[k % len(ids)]
+        t = time.time()
+        retries = 0
         b = body(oid, "face", "T" if k % 2 else "nH", "weighted" if k % 2 else "column", a.n, 100.0)
         while True:
             if mode == "sync":
                 st, r, _ = S.call("POST", "/api/maps/render", b, binary=True)
-                if st in (503, 429) and time.time() - t < 300: retries += 1; time.sleep(1.0); continue
-                return dict(client=k, oid=oid, status=st, code=r.get("code") if isinstance(r, dict) else None, wall_s=time.time() - t, retries=retries, render_ms=((r.get("provenance") or {}).get("elapsed_ms") or {}).get("render") if isinstance(r, dict) else None)
-            st, j, _ = S.call("POST", "/api/maps/jobs", b)           # what the UI does: jobs only, the server queues them
-            if st != 202: return dict(client=k, oid=oid, status=st, code=j.get("code") if isinstance(j, dict) else None, wall_s=time.time() - t, retries=0, render_ms=None)
+                if st in (503, 429) and time.time() - t < 300:
+                    retries += 1
+                    time.sleep(1.0)
+                    continue
+                return dict(
+                    client=k,
+                    oid=oid,
+                    status=st,
+                    code=r.get("code") if isinstance(r, dict) else None,
+                    wall_s=time.time() - t,
+                    retries=retries,
+                    render_ms=((r.get("provenance") or {}).get("elapsed_ms") or {}).get("render")
+                    if isinstance(r, dict)
+                    else None,
+                )
+            st, j, _ = S.call("POST", "/api/maps/jobs", b)  # what the UI does: jobs only, the server queues them
+            if st != 202:
+                return dict(
+                    client=k,
+                    oid=oid,
+                    status=st,
+                    code=j.get("code") if isinstance(j, dict) else None,
+                    wall_s=time.time() - t,
+                    retries=0,
+                    render_ms=None,
+                )
             while True:
                 s2, g, _ = S.call("GET", f"/api/maps/jobs/{j['id']}?result=false")
-                if g.get("state") in ("done", "failed", "cancelled"): break
+                if g.get("state") in ("done", "failed", "cancelled"):
+                    break
                 time.sleep(0.2)
-            return dict(client=k, oid=oid, status=200 if g.get("state") == "done" else g.get("error_status", 0), code=g.get("error_code"), wall_s=time.time() - t, retries=0, render_ms=None, state=g.get("state"))
+            return dict(
+                client=k,
+                oid=oid,
+                status=200 if g.get("state") == "done" else g.get("error_status", 0),
+                code=g.get("error_code"),
+                wall_s=time.time() - t,
+                retries=0,
+                render_ms=None,
+                state=g.get("state"),
+            )
+
     # serial baseline
     res["serial"] = [one(k, "sync") for k in range(min(len(ids), 4))]
     t = time.time()
-    with cf.ThreadPoolExecutor(a.clients) as ex: par = list(ex.map(lambda k: one(k, "sync"), range(a.clients)))
-    res["parallel"] = par; res["parallel_wall_s"] = time.time() - t
+    with cf.ThreadPoolExecutor(a.clients) as ex:
+        par = list(ex.map(lambda k: one(k, "sync"), range(a.clients)))
+    res["parallel"] = par
+    res["parallel_wall_s"] = time.time() - t
     t = time.time()
-    with cf.ThreadPoolExecutor(a.clients) as ex: res["parallel_jobs"] = list(ex.map(lambda k: one(k, "job"), range(a.clients)))
+    with cf.ThreadPoolExecutor(a.clients) as ex:
+        res["parallel_jobs"] = list(ex.map(lambda k: one(k, "job"), range(a.clients)))
     res["parallel_jobs_wall_s"] = time.time() - t
+
     # first-try refusals when the 8 clients do not retry (what a naive client sees)
     def raw(k):
-        oid = ids[k % len(ids)]; st, r, _ = S.call("POST", "/api/maps/render", body(oid, "face", "nH", "column", a.n, 100.0), binary=True); return st
-    with cf.ThreadPoolExecutor(a.clients) as ex: res["parallel_first_try_status"] = list(ex.map(raw, range(a.clients)))
+        oid = ids[k % len(ids)]
+        st, r, _ = S.call("POST", "/api/maps/render", body(oid, "face", "nH", "column", a.n, 100.0), binary=True)
+        return st
+
+    with cf.ThreadPoolExecutor(a.clients) as ex:
+        res["parallel_first_try_status"] = list(ex.map(raw, range(a.clients)))
     # cold stampede: one object, empty cache, 8 clients at once (needs a fresh object id argument)
     if a.cold:
         t = time.time()
+
         def cold(k):
-            tt = time.time(); r = S.map(body(a.cold, "face", "nH", "column", 512, 400.0)); return dict(client=k, status=r["status"], code=r.get("code"), wall_s=time.time() - tt, prov=(r.get("prov") or {}).get("cache"), dl=(r.get("prov") or {}).get("elapsed_ms", {}).get("download"))
-        with cf.ThreadPoolExecutor(a.clients) as ex: res["stampede"] = list(ex.map(cold, range(a.clients)))
+            tt = time.time()
+            r = S.map(body(a.cold, "face", "nH", "column", 512, 400.0))
+            return dict(
+                client=k,
+                status=r["status"],
+                code=r.get("code"),
+                wall_s=time.time() - tt,
+                prov=(r.get("prov") or {}).get("cache"),
+                dl=(r.get("prov") or {}).get("elapsed_ms", {}).get("download"),
+            )
+
+        with cf.ThreadPoolExecutor(a.clients) as ex:
+            res["stampede"] = list(ex.map(cold, range(a.clients)))
         res["stampede_wall_s"] = time.time() - t
     if a.pid:
         for ln in open(f"/proc/{a.pid}/status"):
-            if ln.startswith(("VmHWM", "VmRSS")): res[ln.split(":")[0]] = int(ln.split()[1]) * 1024
+            if ln.startswith(("VmHWM", "VmRSS")):
+                res[ln.split(":")[0]] = int(ln.split()[1]) * 1024
     json.dump(res, open(os.path.join(a.out, "concurrency.json"), "w"), indent=1, default=str)
     ok = sum(1 for p in par if p["status"] == 200)
-    print(f"concurrency: {ok}/{len(par)} ok, wall {res['parallel_wall_s']:.1f}s, serial first {res['serial'][0]['wall_s']:.1f}s")
+    print(
+        f"concurrency: {ok}/{len(par)} ok, wall {res['parallel_wall_s']:.1f}s, serial first {res['serial'][0]['wall_s']:.1f}s"
+    )
+
 
 # ---------------------------------------------------------------- temet reference
 
+
 def cmd_temet(a):
     from temet.util.sphMap import sphMap
-    S = Srv(a.server); oid = a.object
-    r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0)); res = dict(object_id=oid, rows=[])
+
+    S = Srv(a.server)
+    oid = a.object
+    S.map(body(oid, "face", "nH", "column", 64, 400.0))
+    res = dict(object_id=oid, rows=[])
     B = Bundle(find_bundle(a.cache, oid))
     for view in VIEWS:
         for fov in (a.fov,):
-            half = fov / 2; n = a.n; pix = fov / n
-            u, v, w = B.uvw(view); sel = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half) & B.ok
+            half = fov / 2
+            n = a.n
+            pix = fov / n
+            u, v, w = B.uvw(view)
+            sel = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half) & B.ok
             # temet frame: positions (u, v, w) with axes [0,1], box centre 0; hsml = kernel support (same as the server)
-            pos = np.stack([u[sel], v[sel], w[sel]], 1); h = B.h[sel]
+            pos = np.stack([u[sel], v[sel], w[sel]], 1)
+            h = B.h[sel]
             L = max(4 * half, 2 * np.abs(pos).max() + 10)
             for fld, meth in FIELDS:
                 r = S.map(body(oid, view, fld, meth, n, fov))
-                if r["status"] != 200: res["rows"].append(dict(view=view, field=fld, status=r["status"])); continue
+                if r["status"] != 200:
+                    res["rows"].append(dict(view=view, field=fld, status=r["status"]))
+                    continue
                 mass = B.m[sel]
-                col = np.asarray(sphMap(pos, h, mass, None, [0, 1], [fov, fov, L], [L, L, L], [0, 0, 0], [n, n], 3, colDens=False, nThreads=2)).reshape(n, n)  # Msun per pixel; temet normalises each cell to its mass
+                col = np.asarray(
+                    sphMap(
+                        pos,
+                        h,
+                        mass,
+                        None,
+                        [0, 1],
+                        [fov, fov, L],
+                        [L, L, L],
+                        [0, 0, 0],
+                        [n, n],
+                        3,
+                        colDens=False,
+                        nThreads=2,
+                    )
+                ).reshape(n, n)  # Msun per pixel; temet normalises each cell to its mass
                 if fld == "nH":
                     # mass per pixel -> H column: x VOLC (nh V = m VOLC) / pix^2 * KPC_TO_CM
                     t_lin = col * VOLC / (pix * pix) * KPC_TO_CM
                     t = np.where(t_lin > 0, np.log10(np.maximum(t_lin, 1e-300)), np.nan)
-                    mask = (10 ** np.where(np.isfinite(t), t, -99)) > 1e-3 * np.nanmax(10 ** t)
+                    mask = (10 ** np.where(np.isfinite(t), t, -99)) > 1e-3 * np.nanmax(10**t)
                     # mass: sum comparison
-                    srv = map_mass(r["vals"], half, n); trf = float((t_lin.sum()) * pix * pix / KPC_TO_CM / VOLC)
+                    srv = map_mass(r["vals"], half, n)
+                    trf = float((t_lin.sum()) * pix * pix / KPC_TO_CM / VOLC)
                     row = dict(view=view, field=fld, total_rel=srv / trf - 1, **dex_stats(r["vals"], t, mask))
                 else:
                     q = B.T[sel] if fld == "T" else B.Z[sel]
-                    num = np.asarray(sphMap(pos, h, mass * q, None, [0, 1], [fov, fov, L], [L, L, L], [0, 0, 0], [n, n], 3, colDens=False, nThreads=2)).reshape(n, n)
-                    with np.errstate(divide="ignore", invalid="ignore"): t_lin = num / col
+                    num = np.asarray(
+                        sphMap(
+                            pos,
+                            h,
+                            mass * q,
+                            None,
+                            [0, 1],
+                            [fov, fov, L],
+                            [L, L, L],
+                            [0, 0, 0],
+                            [n, n],
+                            3,
+                            colDens=False,
+                            nThreads=2,
+                        )
+                    ).reshape(n, n)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        t_lin = num / col
                     t = np.where(t_lin > 0, np.log10(t_lin), np.nan)
                     mask = np.isfinite(t) & np.isfinite(r["vals"])
                     row = dict(view=view, field=fld, **dex_stats(r["vals"], t, mask))
-                row.update(fov=fov, n=n, cells=int(sel.sum()), cell_pix_med=float(np.median(h) / pix)); res["rows"].append(row)
+                row.update(fov=fov, n=n, cells=int(sel.sum()), cell_pix_med=float(np.median(h) / pix))
+                res["rows"].append(row)
     json.dump(res, open(os.path.join(a.out, f"{oid}.temet.json"), "w"), indent=1, default=str)
-    for r in res["rows"]: print(oid, {k: (round(v, 5) if isinstance(v, float) else v) for k, v in r.items()})
+    for r in res["rows"]:
+        print(oid, {k: (round(v, 5) if isinstance(v, float) else v) for k, v in r.items()})
+
 
 # ---------------------------------------------------------------- main
 
+
 def main():
-    p = argparse.ArgumentParser(); sp = p.add_subparsers(dest="cmd", required=True)
+    p = argparse.ArgumentParser()
+    sp = p.add_subparsers(dest="cmd", required=True)
     for name in ("run", "extra", "cmp", "temet", "conc", "prov", "cap", "selftest", "convx", "cubes", "holes"):
-        q = sp.add_parser(name); q.add_argument("--server", required=(name != "selftest")); q.add_argument("--out", required=(name != "selftest"))
-        q.add_argument("--cache"); q.add_argument("--object"); q.add_argument("--pid", type=int)
-        q.add_argument("--sha"); q.add_argument("--expected-bytes", type=int)
-        q.add_argument("--cube"); q.add_argument("--cube-half", type=float, default=100.0)
-        q.add_argument("--server2"); q.add_argument("--objects"); q.add_argument("--clients", type=int, default=8); q.add_argument("--n", type=int, default=2048); q.add_argument("--cold")
-        q.add_argument("--fov", type=float, default=40.0); q.add_argument("--catalog")
+        q = sp.add_parser(name)
+        q.add_argument("--server", required=(name != "selftest"))
+        q.add_argument("--out", required=(name != "selftest"))
+        q.add_argument("--cache")
+        q.add_argument("--object")
+        q.add_argument("--pid", type=int)
+        q.add_argument("--sha")
+        q.add_argument("--expected-bytes", type=int)
+        q.add_argument("--cube")
+        q.add_argument("--cube-half", type=float, default=100.0)
+        q.add_argument("--server2")
+        q.add_argument("--objects")
+        q.add_argument("--clients", type=int, default=8)
+        q.add_argument("--n", type=int, default=2048)
+        q.add_argument("--cold")
+        q.add_argument("--fov", type=float, default=40.0)
+        q.add_argument("--catalog")
     a = p.parse_args()
-    if a.cmd != "selftest": os.makedirs(a.out, exist_ok=True)
-    dict(run=cmd_run, extra=cmd_extra, cmp=cmd_cmp, temet=cmd_temet, conc=cmd_conc, prov=cmd_prov, cap=cmd_cap, selftest=cmd_selftest, convx=cmd_convx, cubes=cmd_cubes, holes=cmd_holes)[a.cmd](a)
+    if a.cmd != "selftest":
+        os.makedirs(a.out, exist_ok=True)
+    dict(
+        run=cmd_run,
+        extra=cmd_extra,
+        cmp=cmd_cmp,
+        temet=cmd_temet,
+        conc=cmd_conc,
+        prov=cmd_prov,
+        cap=cmd_cap,
+        selftest=cmd_selftest,
+        convx=cmd_convx,
+        cubes=cmd_cubes,
+        holes=cmd_holes,
+    )[a.cmd](a)
+
 
 if __name__ == "__main__":
     main()

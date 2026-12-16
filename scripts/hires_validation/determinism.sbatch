@@ -6,6 +6,7 @@
 #SBATCH -J hv-det
 #SBATCH -o /scratch/tsingh65/cgm_work/hires_validation/logs/det_%j.log
 # Same requests on a 1-thread server and a 16-thread server (and a 5-thread one): bit equality of the maps.
+# shellcheck disable=SC2034
 set -u; source /scratch/tsingh65/cgm_work/hires_validation/scripts/common.sh
 OUT=$V/out/${HV_TAG:-B}; BIN=$V/bin/cgs-server-${HV_BIN:-B}
 start_server det1 $BIN 1 8860 || exit 1; P1=$SRV_PID; U1=$SRV_URL; C1=$CACHE
