@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Toolkit Run tries the real upstream package by default for the 17 labs measured to run it; every run answer carries `engine_provenance` and every lab modal shows one line, `Ran PyNeb 1.1.32, upstream code, 2.6 s` or `Preview: built-in approximation, not the upstream package. Reason: ...`, with an install button when the env is missing (`prefer_upstream` still accepted). The `detected` badge text is now `installed`.
 
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
 - Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).

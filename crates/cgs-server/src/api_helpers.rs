@@ -555,6 +555,24 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         extra_args: &[&str],
         payload: Value,
     ) -> (StatusCode, Value) {
+        let out =
+            run_managed_python_worker_inner(state, toolkit_id, script_name, extra_args, payload)
+                .await;
+        let ok = out.0 == StatusCode::OK && out.1.get("ok").and_then(Value::as_bool) != Some(false);
+        if !ok {
+            let why = out.1.get("error").and_then(Value::as_str).unwrap_or("upstream worker failed");
+            crate::provenance::note_upstream_failure(why);
+        }
+        out
+    }
+
+    async fn run_managed_python_worker_inner(
+        state: &AppState,
+        toolkit_id: &str,
+        script_name: &str,
+        extra_args: &[&str],
+        payload: Value,
+    ) -> (StatusCode, Value) {
         if !payload.is_object() {
             return (
                 StatusCode::BAD_REQUEST,
