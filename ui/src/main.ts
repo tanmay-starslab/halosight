@@ -38,6 +38,8 @@ import type { ProjectBundleTabId } from './components/ProjectBundleModal';
 import type { RoiBoxPayload } from './components/RoiBundlePanel';
 import type { ScaleLadderLabAction } from './components/ScaleLadderModal';
 import { ScaleRail } from './components/ScaleRail';
+import { WelcomeCard } from './components/WelcomeCard';
+import { pickExample, startFirstRun } from './lib/firstRun';
 import { SpectraPane } from './components/SpectraPane';
 import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
@@ -802,6 +804,7 @@ function bootstrap(): () => void {
   const displayPrefs = bindDisplayPrefs(store);
   disposers.push(displayPrefs.dispose);
 
+  const showWelcome = startFirstRun(); // before the rail records the boot object in Recent
   const rail = new ScaleRail({
     onOpenLabsHub: () => openLabsHub(),
     labActions: labsHubActions,
@@ -839,6 +842,19 @@ function bootstrap(): () => void {
     deferInitialMount: shouldDefer3dMount,
   });
   volumeDecodeClient.warmup();
+  const tryExample = (): void => {
+    const example = pickExample(store.get().activeObject.id);
+    if (example) store.selectObject(example);
+  };
+  if (showWelcome) {
+    const welcome = new WelcomeCard({
+      onOpenGalaxy: () => rail.openBrowse(),
+      onLoadFile: () => void localDataBrowserModal.open(),
+      onTryExample: () => tryExample(),
+    });
+    viewport.el.appendChild(welcome.el);
+    disposers.push(() => welcome.destroy());
+  }
 
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
@@ -5345,6 +5361,7 @@ function bootstrap(): () => void {
             },
             onNotify: (msg, sub) => showToast(msg, sub),
             onFitsChange: (fitsPath) => syncActiveFitsPath(fitsPath),
+            onTryExample: tryExample,
             onStatusChange: (mapState) => statusBar.setMap2DState(mapState),
           });
           fitsWorkspaceInstance = fw;

@@ -941,6 +941,20 @@ button {
   display: none !important;
 }
 
+/* Windowed Browse list: the sizer holds the full scroll height, only the rows near the view exist. */
+.rail-vlist-sizer {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.rail-vlist-sizer > .object-item {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
 .rail-active-card {
   display: flex;
   flex-direction: column;

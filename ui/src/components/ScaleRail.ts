@@ -50,6 +50,11 @@ import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGla
 import { replaceChildrenKeepingFocus } from '../lib/replaceChildrenKeepingFocus';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
+/** Browse list windowing: rows are 2 px apart, rows kept beyond the view on each side, sizes used when layout is unavailable. */
+const BROWSE_ROW_GAP = 2;
+const BROWSE_BUFFER = 6;
+const BROWSE_FALLBACK_VIEW = 204;
+const BROWSE_FALLBACK_ROW = 56;
 
 const renderStarOutlineSvg = () => renderShellGlassIcon('star-pin', 16);
 const renderStarFilledSvg = () => renderShellGlassIcon('star-filled', 16);
@@ -231,6 +236,17 @@ export class ScaleRail {
   private lastObjectSelectKey = '';
   private lastBrowseListKey = '';
   private pendingFocusObjectId: string | null = null;
+  /** Windowed Browse list state; null while the list is empty or closed. */
+  private vl: {
+    items: CosmicObject[];
+    rows: Map<number, HTMLElement>;
+    sizer: HTMLElement;
+    rowH: number;
+    roving: number;
+    activeId: string;
+    isSavedMode: boolean;
+  } | null = null;
+  private vlRaf = 0;
   private searchDebounceTimer: number | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubShortcuts: (() => void) | null = null;
@@ -790,6 +806,18 @@ export class ScaleRail {
       store.patch({ searchQuery: '', suiteFilter: keepSaved ? store.get().suiteFilter : 'ALL', sortBy: 'default' });
       this.sync(store.get());
     });
+
+    this.objectListEl.addEventListener(
+      'scroll',
+      () => {
+        if (!this.vl || this.vlRaf) return;
+        this.vlRaf = requestAnimationFrame(() => {
+          this.vlRaf = 0;
+          this.renderWindow();
+        });
+      },
+      { passive: true },
+    );
 
     this.browseToggleBtn.addEventListener('click', () => {
       uisfx.play('click');
@@ -1472,16 +1500,20 @@ export class ScaleRail {
       const rovingIdx = activeFilteredIdx >= 0 ? activeFilteredIdx : 0;
       const browseListKey = `${isSavedMode}|fav:${this.favoritesVersion}|empty:${filtered.length === 0 ? `${q.length > 0}` : filtered.map((o) => o.id).join(',')}`;
 
-      if (browseListKey === this.lastBrowseListKey && filtered.length > 0) {
-        const options = Array.from(this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]'));
-        options.forEach((opt, i) => {
-          const isActive = opt.dataset.objectId === state.activeObject.id;
+      if (browseListKey === this.lastBrowseListKey && filtered.length > 0 && this.vl) {
+        const vl = this.vl;
+        vl.activeId = state.activeObject.id;
+        vl.roving = rovingIdx;
+        for (const [i, opt] of vl.rows) {
+          const isActive = vl.items[i]?.id === vl.activeId;
           opt.classList.toggle('active', isActive);
           opt.setAttribute('aria-selected', String(isActive));
           opt.tabIndex = i === rovingIdx ? 0 : -1;
-        });
+        }
+        this.renderWindow();
       } else {
         this.lastBrowseListKey = browseListKey;
+        this.vl = null;
         const frag = document.createDocumentFragment();
         if (filtered.length === 0) {
           const empty = document.createElement('div');
@@ -1493,126 +1525,47 @@ export class ScaleRail {
             : 'No matching objects.';
           frag.appendChild(empty);
         } else {
-          for (let idx = 0; idx < filtered.length; idx++) {
-            const obj = filtered[idx];
-            const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-            const isFav = this.favorites.has(obj.id);
-            const isActive = state.activeObject.id === obj.id;
-            const isRovingTarget = idx === rovingIdx;
-            const item = document.createElement('div');
-            item.className = `object-item${isActive ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
-            item.setAttribute('role', 'option');
-            item.setAttribute('aria-selected', String(isActive));
-            item.tabIndex = isRovingTarget ? 0 : -1;
-            item.dataset.objectId = obj.id;
-            const optionLabelParts = [
-              isSavedMode ? obj.scale : '',
-              obj.name,
-              shortSuiteLabel(obj.suite),
-              `z=${obj.redshift.toFixed(1)}`,
-              obj.massLabel,
-              isFav ? 'bookmarked' : '',
-            ].filter(Boolean);
-            item.setAttribute('aria-label', optionLabelParts.join(', '));
-            item.setAttribute('aria-keyshortcuts', 'f');
-
-            const safeName = escapeHtml(obj.name);
-            const safeSuite = escapeHtml(obj.suite);
-            const formattedMass = formatCatalogMassHtml(obj.massLabel);
-            const scaleTag = isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
-
-            item.innerHTML = `
-              <div class="object-item-head">
-                <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
-                <button
-                  type="button"
-                  class="rail-fav-btn${isFav ? ' is-fav' : ''}"
-                  data-action="toggle-fav"
-                  tabindex="-1"
-                  aria-hidden="true"
-                  data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
-                >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
-              </div>
-              <div class="object-meta obj-meta">
-                ${scaleTag}
-                <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
-                <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
-                <span class="obj-mass">${formattedMass}</span>
-              </div>
-            `;
-
-            const favBtn = item.querySelector<HTMLButtonElement>('[data-action="toggle-fav"]');
-            favBtn?.addEventListener('click', (e) => {
-              e.stopPropagation();
-              this.toggleFavorite(obj.id);
-            });
-
-            item.addEventListener('click', () => {
-              uisfx.play('select');
-              store.selectObject(obj);
-            });
-            item.addEventListener('keydown', (e) => {
-              if (e.target !== item) return;
-              if (e.key === 'f' || e.key === 'F') {
-                e.preventDefault();
-                e.stopPropagation();
-                this.pendingFocusObjectId = obj.id;
-                this.toggleFavorite(obj.id);
-                return;
-              }
-              if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
-                e.preventDefault();
-                let nextIdx = idx;
-                if (e.key === 'ArrowDown') nextIdx = Math.min(filtered.length - 1, idx + 1);
-                else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
-                else if (e.key === 'Home') nextIdx = 0;
-                else if (e.key === 'End') nextIdx = filtered.length - 1;
-                const nextObj = filtered[nextIdx];
-                if (!nextObj) return;
-                if (nextObj.id === store.get().activeObject.id) {
-                  const options = this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]');
-                  options.forEach((opt, i) => {
-                    opt.tabIndex = i === nextIdx ? 0 : -1;
-                  });
-                  const nextEl = options[nextIdx];
-                  nextEl?.focus();
-                  nextEl?.scrollIntoView({ block: 'nearest' });
-                  return;
-                }
-                this.pendingFocusObjectId = nextObj.id;
-                uisfx.play('select');
-                store.selectObject(nextObj);
-                return;
-              }
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                this.pendingFocusObjectId = obj.id;
-                uisfx.play('select');
-                store.selectObject(obj);
-              }
-            });
-            frag.appendChild(item);
-          }
+          this.vl = {
+            items: filtered,
+            rows: new Map(),
+            sizer: document.createElement('div'),
+            rowH: BROWSE_FALLBACK_ROW,
+            roving: rovingIdx,
+            activeId: state.activeObject.id,
+            isSavedMode,
+          };
+          const vl = this.vl;
+          vl.sizer.className = 'rail-vlist-sizer';
+          vl.sizer.setAttribute('role', 'presentation');
+          frag.appendChild(vl.sizer);
         }
         this.objectListEl.innerHTML = '';
         this.objectListEl.appendChild(frag);
-        this.objectListEl.scrollTop = prevScrollTop;
+        const vl = this.vl;
+        if (vl) {
+          // Measure one real row, then fix every row to that height so the scroll maths holds.
+          vl.sizer.style.height = '0px';
+          const probe = this.buildObjectRow(rovingIdx);
+          probe.style.top = '0px';
+          vl.sizer.appendChild(probe);
+          const h = Math.round(probe.getBoundingClientRect().height);
+          probe.remove();
+          if (h > 0) vl.rowH = h;
+          vl.sizer.style.height = `${Math.max(0, vl.items.length * this.rowStride() - BROWSE_ROW_GAP)}px`;
+          this.objectListEl.scrollTop = prevScrollTop;
+          this.renderWindow();
+        } else {
+          this.objectListEl.scrollTop = prevScrollTop;
+        }
       }
 
       const focusTargetId = this.pendingFocusObjectId ?? (hadFocusInList ? state.activeObject.id : null);
       this.pendingFocusObjectId = null;
       if (focusTargetId) {
-        const options = Array.from(this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]'));
-        const targetEl =
-          options.find((opt) => opt.dataset.objectId === focusTargetId) ??
-          options.find((opt) => opt.tabIndex === 0) ??
-          null;
-        if (targetEl) {
-          targetEl.focus({ preventScroll: true });
-          targetEl.scrollIntoView({ block: 'nearest' });
-        } else if (hadFocusInList) {
-          this.browseToggleBtn.focus({ preventScroll: true });
-        }
+        const targetIdx = filtered.findIndex((o) => o.id === focusTargetId);
+        if (targetIdx >= 0) this.focusRow(targetIdx);
+        else if (filtered.length > 0) this.focusRow(rovingIdx);
+        else if (hadFocusInList) this.browseToggleBtn.focus({ preventScroll: true });
       }
       if (this.lastScale !== null && this.lastScale !== state.activeScale) {
         this.objectListEl.classList.remove('scale-enter');
@@ -1621,6 +1574,162 @@ export class ScaleRail {
       }
     }
     this.lastScale = state.activeScale;
+  }
+
+  /** One Browse row. Rows are built on demand by renderWindow, so a keyboard move may target a row that does not exist yet. */
+  private buildObjectRow(idx: number): HTMLElement {
+    const vl = this.vl!;
+    const obj = vl.items[idx];
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const isFav = this.favorites.has(obj.id);
+    const isActive = vl.activeId === obj.id;
+    const isRovingTarget = idx === vl.roving;
+    const item = document.createElement('div');
+    item.className = `object-item${isActive ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', String(isActive));
+    item.tabIndex = isRovingTarget ? 0 : -1;
+    item.dataset.objectId = obj.id;
+    item.setAttribute('aria-setsize', String(vl.items.length));
+    item.setAttribute('aria-posinset', String(idx + 1));
+    const optionLabelParts = [
+      vl.isSavedMode ? obj.scale : '',
+      obj.name,
+      shortSuiteLabel(obj.suite),
+      `z=${obj.redshift.toFixed(1)}`,
+      obj.massLabel,
+      isFav ? 'bookmarked' : '',
+    ].filter(Boolean);
+    item.setAttribute('aria-label', optionLabelParts.join(', '));
+    item.setAttribute('aria-keyshortcuts', 'f');
+
+    const safeName = escapeHtml(obj.name);
+    const safeSuite = escapeHtml(obj.suite);
+    const formattedMass = formatCatalogMassHtml(obj.massLabel);
+    const scaleTag = vl.isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
+
+    item.innerHTML = `
+      <div class="object-item-head">
+        <span class="object-name obj-name">${isLocal ? `${renderHexLocalSvg()} ` : ''}${safeName}</span>
+        <button
+          type="button"
+          class="rail-fav-btn${isFav ? ' is-fav' : ''}"
+          data-action="toggle-fav"
+          tabindex="-1"
+          aria-hidden="true"
+          data-tooltip="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+        >${isFav ? renderStarFilledSvg() : renderStarOutlineSvg()}</button>
+      </div>
+      <div class="object-meta obj-meta">
+        ${scaleTag}
+        <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
+        <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
+        <span class="obj-mass">${formattedMass}</span>
+      </div>
+    `;
+
+    const favBtn = item.querySelector<HTMLButtonElement>('[data-action="toggle-fav"]');
+    favBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleFavorite(obj.id);
+    });
+
+    item.addEventListener('click', () => {
+      uisfx.play('select');
+      store.selectObject(obj);
+    });
+    item.addEventListener('keydown', (e) => {
+      if (e.target !== item) return;
+      if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.pendingFocusObjectId = obj.id;
+        this.toggleFavorite(obj.id);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        let nextIdx = idx;
+        if (e.key === 'ArrowDown') nextIdx = Math.min(vl.items.length - 1, idx + 1);
+        else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = vl.items.length - 1;
+        const nextObj = vl.items[nextIdx];
+        if (!nextObj) return;
+        if (nextObj.id === store.get().activeObject.id) {
+        this.focusRow(nextIdx);
+        return;
+      }
+      this.pendingFocusObjectId = nextObj.id;
+        uisfx.play('select');
+        store.selectObject(nextObj);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        this.pendingFocusObjectId = obj.id;
+        uisfx.play('select');
+        store.selectObject(obj);
+      }
+    });
+    return item;
+  }
+
+  private rowStride(): number {
+    return this.vl!.rowH + BROWSE_ROW_GAP;
+  }
+
+  /** Create, position and keep only the rows near the scroll view, plus the roving (tab stop) and the focused row. */
+  private renderWindow(): void {
+    const vl = this.vl;
+    if (!vl) return;
+    const stride = this.rowStride();
+    const view = this.objectListEl.clientHeight || BROWSE_FALLBACK_VIEW;
+    const top = this.objectListEl.scrollTop;
+    const first = Math.max(0, Math.floor(top / stride) - BROWSE_BUFFER);
+    const last = Math.min(vl.items.length - 1, Math.ceil((top + view) / stride) + BROWSE_BUFFER);
+    for (const [i, el] of vl.rows) {
+      if ((i < first || i > last) && i !== vl.roving && el !== document.activeElement) {
+        el.remove();
+        vl.rows.delete(i);
+      }
+    }
+    const want = new Set<number>();
+    for (let i = first; i <= last; i++) want.add(i);
+    if (vl.roving >= 0 && vl.roving < vl.items.length) want.add(vl.roving);
+    for (const i of [...want].sort((a, b) => a - b)) {
+      if (vl.rows.has(i)) continue;
+      const el = this.buildObjectRow(i);
+      el.style.top = `${i * stride}px`;
+      el.style.height = `${vl.rowH}px`;
+      let next: HTMLElement | null = null;
+      for (const [j, other] of vl.rows) if (j > i && (!next || j < Number(next.dataset.idx))) next = other;
+      el.dataset.idx = String(i);
+      vl.sizer.insertBefore(el, next);
+      vl.rows.set(i, el);
+    }
+  }
+
+  /** Scroll row idx into view, make it the tab stop and focus it. */
+  private focusRow(idx: number): void {
+    const vl = this.vl;
+    if (!vl || idx < 0 || idx >= vl.items.length) return;
+    const list = this.objectListEl;
+    const top = idx * this.rowStride();
+    const bottom = top + vl.rowH;
+    const view = list.clientHeight || BROWSE_FALLBACK_VIEW;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + view) list.scrollTop = bottom - view;
+    vl.roving = idx;
+    this.renderWindow();
+    for (const [i, el] of vl.rows) el.tabIndex = i === idx ? 0 : -1;
+    vl.rows.get(idx)?.focus({ preventScroll: true });
+  }
+
+  /** Public entry for the first-run card: open Browse and put the cursor in search. */
+  openBrowse(): void {
+    if (!this.browseExpanded) this.browseToggleBtn.click();
+    this.searchInput.focus({ preventScroll: true });
   }
 
   private selectScale(scaleId: ScaleId): void {
@@ -1648,6 +1757,7 @@ export class ScaleRail {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.vlRaf) cancelAnimationFrame(this.vlRaf);
     this.clearSearchDebounce();
     if (this.iconHydrateTimer !== null) {
       window.clearTimeout(this.iconHydrateTimer);

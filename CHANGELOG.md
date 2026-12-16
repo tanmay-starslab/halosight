@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Browse in the left rail draws only the rows near the scroll view (windowed list): opening it takes about 40 ms instead of about 590 ms in headless Chrome with 507 objects; keyboard, search, counts and roles are unchanged.
+- First run shows a small Get started card over the 3D View (Open a galaxy, Load a file, Try an example), remembered once dismissed and never shown when Recent already has objects. The 2D Maps empty state offers Try an example.
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
 - Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
 
