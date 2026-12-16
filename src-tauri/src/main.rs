@@ -1481,7 +1481,7 @@ fn main() {
     });
 
     let app = app
-        .on_window_event(|window, event| track_main_window(window, event))
+        .on_window_event(track_main_window)
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
             take_pending_open_files,
