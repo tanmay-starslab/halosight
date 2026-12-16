@@ -1016,7 +1016,7 @@ export class LabsHubModal {
             >
               <span class="${iconClass}" aria-hidden="true">${iconMarkup}</span>
               <span class="labs-hub-card-text">
-                <span class="labs-hub-card-title">${escapeHtml(entry.title)}</span>
+                <span class="labs-hub-card-title" data-tooltip="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
                 <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
               </span>
             </button>

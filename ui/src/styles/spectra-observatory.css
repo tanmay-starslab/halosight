@@ -419,6 +419,13 @@
       color: inherit;
       font: inherit;
       cursor: pointer;
+      position: relative;
+    }
+    /* Pointer target of 24 px high without growing the strip (WCAG 2.2 SC 2.5.8). */
+    .spectra-abs-chip::after {
+      content: '';
+      position: absolute;
+      inset: -5px 0;
     }
     .spectra-abs-chip:hover,
     .spectra-abs-chip:focus-visible {
