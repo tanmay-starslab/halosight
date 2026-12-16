@@ -664,6 +664,29 @@ async fn render_response_and_exports_carry_provenance() {
     assert!(plain.get("provenance").is_none());
 }
 
+#[tokio::test]
+async fn fits_route_and_raster_limit_follow_the_source() {
+    let mock = Mock::start().await;
+    mock.put("910016", bundle_bytes(2000, 910016));
+    let app = crate::build_router(mock.state("maps-hosted-fits-limit"));
+    let body = json!({ "source": "hosted_cells", "object_id": "910016", "n_pix": 32, "half_extent_kpc": 60.0 });
+    // /api/maps/fits carries the same provenance cards as /export
+    let (s, _, bytes) = call(&app, "POST", "/api/maps/fits", body.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes[..2880 * 2]).to_string();
+    for k in ["SOURCE", "OBJID", "BSHA256", "NCELLS", "CELLP50"] {
+        assert!(text.contains(&format!("{k:<8}=")), "FITS card {k}");
+    }
+    assert!(text.contains("910016"));
+    // raster size: hosted cells allow the hosted cap (4096), the cube keeps the 2048 limit
+    let mut hosted = body.clone();
+    hosted["raster_width"] = 4096.into();
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", hosted).await;
+    assert_eq!(s, StatusCode::OK, "hosted raster_width 4096");
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", json!({ "n_pix": 32, "raster_width": 4096 })).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "cube raster_width 4096");
+}
+
 #[test]
 fn stages_progress_is_monotone_and_rescales_over_skipped_stages() {
     let st = Stages::new(1.0, 1.0);

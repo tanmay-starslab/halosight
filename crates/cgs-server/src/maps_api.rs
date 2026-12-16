@@ -10,7 +10,7 @@ use axum::{
     Json,
 };
 use cgs_core::maps::{
-    api_max_map_pix, export_field_map_fits, export_field_map_fits_with, map_mem_budget_bytes,
+    api_max_map_pix, export_field_map_fits_with, map_mem_budget_bytes,
     plan_map_memory_px, render_field_map_opts, tilt_camera, MAX_SMOOTH_SIGMA_PIX, render_panel_grid, MapOpts, resolve_half_extent_kpc, FieldMap,
     MapField, MapMethod, MapRequest, MapWeight, PanelGridRequest, PanelKind, MAX_BOX_RVIR,
     MAX_MAP_PIX, MAX_PANEL_GRID_PANELS, MIN_BOX_RVIR,
@@ -809,16 +809,37 @@ fn safe_name(map: &FieldMap, ext: &str) -> String {
     format!("attachment; filename=\"{stem}.{ext}\"")
 }
 
+/// FITS header cards for a render: the settings plus the hosted-cell provenance cards.
+fn fits_cards_for(settings: &serde_json::Value) -> Vec<(String, String)> {
+    const CARDS: [(&str, &str); 16] = [
+        ("FIELD", "field"), ("WEIGHT", "weight"), ("METHOD", "method"), ("PROJ", "projection"),
+        ("NPIXX", "n_pix_x"), ("NPIXY", "n_pix_y"), ("HALFX", "half_extent_kpc"),
+        ("HALFY", "half_extent_y_kpc"), ("DEPTH", "depth_kpc"), ("HSMLFAC", "hsml_fac"),
+        ("SMOOTH", "smooth_fwhm_kpc"), ("INCL", "inclination_deg"), ("AZIM", "azimuth_deg"),
+        ("SHIFT", "center_shift_kpc"), ("CLOUDY", "model"), ("SNAP", "snapshot"),
+    ];
+    let mut cards: Vec<(String, String)> = CARDS
+        .iter()
+        .map(|(k, j)| {
+            let v = &settings[*j];
+            (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
+        })
+        .collect();
+    cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
+    cards
+}
+
 /// `POST /api/maps/fits` returns the same map as a 2D FITS/WCS file.
 pub async fn maps_fits_handler(
     State(state): State<AppState>,
     Json(req): Json<MapRenderRequest>,
 ) -> Response {
-    let map = match render(&state, req).await {
-        Ok(r) => r.map,
+    let r = match render(&state, req).await {
+        Ok(r) => r,
         Err(resp) => return *resp,
     };
-    let bytes = export_field_map_fits(&map);
+    let (map, settings) = (r.map, r.settings);
+    let bytes = export_field_map_fits_with(&map, &fits_cards_for(&settings));
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/fits"));
     if let Ok(val) = HeaderValue::from_str(&safe_name(&map, "fits")) {
@@ -877,7 +898,11 @@ pub async fn maps_export_handler(
     if !EXPORT_FORMATS.contains(&format.as_str()) {
         return *bad_request(format!("Unsupported export format '{format}' ({})", EXPORT_FORMATS.join(", ")));
     }
-    let max_pix = api_max_map_pix();
+    // Same limit the render itself applies for this source.
+    let max_pix = match crate::maps_hosted::select(&req.map) {
+        Ok(Some(_)) => crate::maps_hosted::hosted_max_pix(),
+        _ => api_max_map_pix(),
+    };
     let (rw, rh) = (req.raster_width, req.raster_height);
     for (name, v) in [("raster_width", rw), ("raster_height", rh)] {
         match v {
@@ -903,21 +928,7 @@ pub async fn maps_export_handler(
     let (map, settings) = (r.map, r.settings);
     let (bytes, ctype, ext) = match format.as_str() {
         "fits" => {
-            const CARDS: [(&str, &str); 16] = [
-                ("FIELD", "field"), ("WEIGHT", "weight"), ("METHOD", "method"), ("PROJ", "projection"),
-                ("NPIXX", "n_pix_x"), ("NPIXY", "n_pix_y"), ("HALFX", "half_extent_kpc"),
-                ("HALFY", "half_extent_y_kpc"), ("DEPTH", "depth_kpc"), ("HSMLFAC", "hsml_fac"),
-                ("SMOOTH", "smooth_fwhm_kpc"), ("INCL", "inclination_deg"), ("AZIM", "azimuth_deg"),
-                ("SHIFT", "center_shift_kpc"), ("CLOUDY", "model"), ("SNAP", "snapshot"),
-            ];
-            let mut cards: Vec<(String, String)> = CARDS
-                .iter()
-                .map(|(k, j)| {
-                    let v = &settings[*j];
-                    (k.to_string(), v.as_str().map_or_else(|| v.to_string(), str::to_string))
-                })
-                .collect();
-            cards.extend(crate::maps_hosted::fits_cards(&settings["provenance"]));
+            let cards = fits_cards_for(&settings);
             (export_field_map_fits_with(&map, &cards), "application/fits", "fits")
         }
         "npy" => (
