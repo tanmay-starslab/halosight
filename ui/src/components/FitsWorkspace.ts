@@ -171,7 +171,7 @@ import {
   errorCodeOf,
   hostedErrorInfo,
   HOSTED_CONFIRM_BYTES,
-  INTERPOLATION_NOTE,
+  cellWarning,
   NO_SERVER_NOTE,
   parsePreflight,
   parseProvenance,
@@ -5830,7 +5830,7 @@ export class FitsWorkspace {
     if (cn) {
       const cell = this.cellMap && this.cellMap.objId === store.get().activeObject.id ? this.cellMap.prov : null;
       const main = !hostedOn ? '' : cell ? provenanceLine(cell) : this.cubePreview && this.activeVolumeCube ? previewLabel(this.cubePreview.dim, this.cubePreview.voxelKpc) : '';
-      const warn = hostedOn && cell?.finerThanCells ? INTERPOLATION_NOTE : '';
+      const warn = hostedOn && cell ? cellWarning(cell) : '';
       const m = cn.querySelector<HTMLElement>('[data-slot="cell-note-main"]');
       const w = cn.querySelector<HTMLElement>('[data-slot="cell-note-warn"]');
       if (m) m.textContent = main;

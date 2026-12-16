@@ -32,6 +32,8 @@ export interface HostedProvenance {
   cellSupport: { p10: number; p50: number; p90: number } | null;
   pixelKpc: number;
   finerThanCells: boolean;
+  /** Cells the server still cut at 24 pixels (max, min and sigma maps); 0 or absent for column and weighted maps. */
+  supportCappedCells: number;
   outsideBundle: boolean;
 }
 
@@ -87,6 +89,7 @@ export function parseProvenance(raw: unknown): HostedProvenance | null {
     cellSupport: p10 !== null && p50 !== null && p90 !== null ? { p10, p50, p90 } : null,
     pixelKpc: fin(raw.pixel_kpc) ?? 0,
     finerThanCells: raw.finer_than_cells === true,
+    supportCappedCells: fin(raw.support_capped_cells) ?? 0,
     outsideBundle: region.outside_bundle === true,
   };
 }
@@ -106,7 +109,13 @@ export const previewLabel = (dim: number, voxelKpc: number | null): string =>
   voxelKpc !== null && voxelKpc > 0 ? `Preview from ${dim} cube, voxel ${sig2(voxelKpc)} kpc` : `Preview from ${dim} cube`;
 
 export const REFINING_NOTE = 'Refining with real cells';
-export const INTERPOLATION_NOTE = 'Pixels finer than the cells are interpolation.';
+export const INTERPOLATION_NOTE = 'Pixels finer than the cells show the smoothing kernel of each cell, with no new information.';
+export const CAPPED_NOTE = 'Some wide cells were cut at 24 pixels in this map.';
+
+/** The warning under the map: kernel smoothing when pixels are finer than the cells, and cut cells when the server reports them. */
+export function cellWarning(p: HostedProvenance): string {
+  return [p.finerThanCells ? INTERPOLATION_NOTE : '', p.supportCappedCells > 0 ? CAPPED_NOTE : ''].filter(Boolean).join(' ');
+}
 export const NO_SERVER_NOTE = 'Real-cell maps need the HaloSight server or desktop app.';
 export const downloadLine = (bytes: number): string => `Download ${megabytes(bytes)} MB of real cells, once`;
 

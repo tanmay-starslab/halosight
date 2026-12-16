@@ -165,7 +165,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       await until(() => /Downloading|Parsing|Drawing|Finishing/.test(text(fw, 'status-note')));
       assert.match(text(fw, 'status-note'), /^Refining with real cells, (Downloading \d+%|Parsing|Drawing|Finishing)/);
       await until(() => /^Real gas cells/.test(cellNote(fw)), 8000);
-      assert.equal(cellNote(fw), 'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.78 kpc. Pixels finer than the cells are interpolation.');
+      assert.equal(cellNote(fw), 'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.78 kpc. Pixels finer than the cells show the smoothing kernel of each cell, with no new information.');
       const pre = mock.calls.find((c) => c.url.startsWith('/api/maps/hosted/preflight'))!;
       assert.match(pre.url, new RegExp(`object_id=${MOCK_OBJECT_ID}`));
       const job = mock.calls.find((c) => c.url === '/api/maps/jobs' && c.method === 'POST')!;
@@ -181,11 +181,18 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
   it('amber note when pixels are finer than the cells, none otherwise', async () => {
     await mount({ cached: true, prov: { finer_than_cells: true } }, async ({ fw }) => {
       await until(() => /^Real gas cells/.test(cellNote(fw)));
-      assert.equal(text(fw, 'cell-note-warn'), 'Pixels finer than the cells are interpolation.');
+      assert.equal(text(fw, 'cell-note-warn'), 'Pixels finer than the cells show the smoothing kernel of each cell, with no new information.');
     });
     await mount({ cached: true, prov: { finer_than_cells: false } }, async ({ fw }) => {
       await until(() => /^Real gas cells/.test(cellNote(fw)));
       assert.equal(text(fw, 'cell-note-warn'), '');
+    });
+  });
+
+  it('says so when the server cut wide cells', async () => {
+    await mount({ cached: true, prov: { finer_than_cells: false, support_capped_cells: 12 } }, async ({ fw }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      assert.equal(text(fw, 'cell-note-warn'), 'Some wide cells were cut at 24 pixels in this map.');
     });
   });
 
