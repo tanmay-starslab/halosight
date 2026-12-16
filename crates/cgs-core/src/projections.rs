@@ -512,10 +512,7 @@ pub fn try_project_multi_messenger_maps_with(
 ) -> Result<ProjectionBundleResult, String> {
     if matches!(deposition, crate::sph_deposit::Deposition::Exact(_)) {
         let evals = estimate_exact_projection_evals(snapshot, cfg);
-        crate::sph_deposit::check_exact_2d_budget(
-            evals,
-            crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
-        )?;
+        crate::sph_deposit::check_exact_2d_time_budget(evals)?;
     }
     Ok(project_multi_messenger_maps_with(snapshot, cfg, deposition))
 }
@@ -2348,7 +2345,7 @@ mod tests {
 
     #[test]
     fn test_try_project_exact_budget_exceeded() {
-        // Construct cells whose exact 2D pixel evaluations exceed DEFAULT_EXACT_2D_EVAL_BUDGET (40M):
+        // Construct cells whose exact 2D pixel evaluations exceed the (test-forced) time budget:
         // 500 cells at size=512 with h_kpc >= 2 * half_extent => each cell touches 512*512 = 262_144 pixels => ~131M evals.
         let n = 500usize;
         let mut snap = build_uniform_slab_snapshot(10, 10, 5, 10.0, 10.0, 1e-3, 1.16e-3, 1e7, 0.0, 0.0);
@@ -2362,11 +2359,13 @@ mod tests {
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
             ionization_model: IonizationModel::Cloudy17Fg11,
         };
-        let err = try_project_multi_messenger_maps_with(
-            &snap,
-            &cfg,
-            crate::sph_deposit::Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline),
-        )
+        let err = crate::sph_deposit::with_exact_budget_s(1e-6, || {
+            try_project_multi_messenger_maps_with(
+                &snap,
+                &cfg,
+                crate::sph_deposit::Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline),
+            )
+        })
         .expect_err("exact projection exceeding budget must return Err");
         assert!(
             err.to_ascii_lowercase().contains("budget") || err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("exceed"),

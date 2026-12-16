@@ -405,7 +405,7 @@ fn looks_non_gas(field_name: &str) -> bool {
 fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Value> {
     let rest = msg.strip_prefix("Exact 2D deposition work budget exceeded: ")?;
     let evals: u64 = rest.split_whitespace().next()?.parse().ok()?;
-    let budget = cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET;
+    let budget = cgs_core::sph_deposit::exact_2d_eval_budget(); // the time limit as a count on this pool
     // the core's sentence carries the time estimate and limit; the old fixed count stays for old clients
     let secs = |key: &str| -> Option<f64> {
         let tail = msg.split(key).nth(1)?;
