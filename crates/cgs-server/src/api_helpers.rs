@@ -204,7 +204,8 @@ pub mod cosmo_igm_upstream {
     use tokio::io::AsyncWriteExt;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+    // Cold import of yt, statmorph or jax from a network filesystem takes over 60 s on first use.
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
     #[derive(Debug, Clone)]

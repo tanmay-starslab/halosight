@@ -9,7 +9,7 @@ Measured 2026-12-16 (v0.9.3 server, managed envs installed, headless through the
 upstream code, not 35. The 35 below is the number of toolkits with an upstream path wired, not the number that ran.
 `POST /api/toolkits/<id>/run` now tries the real package by default for 17 labs (`radex`, `lenstronomy`, `phoebe`,
 `trident-yt`, `galfit`, `voigtfit`, `eazy-sextractor`, `camb-class`, `bagpipes`, `rockstar`, `pynbody-tangos`,
-`galpy-gala`, `galax`, `halox`, `dsps`, `linetools`, `rebound`) and every answer carries `engine_provenance`
+`galpy-gala`, `galax`, `halox`, `dsps`, `linetools`, `rebound`; `ppxf` already did) and every answer carries `engine_provenance`
 (`kind`, `package`, `version`, `call`, `run_ms`, `reason`, `install_group`). A lab whose env is missing or whose upstream
 call fails answers as a preview with the reason; `prefer_upstream: false` still asks for the preview. PyNeb runs upstream
 through `/api/labs`. Still preview in every measured run: prospector (`SpecModel failed`), pyigm (`imp` removed in Python
