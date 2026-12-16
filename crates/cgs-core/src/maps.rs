@@ -5313,12 +5313,6 @@ mod pixel_opts_tests {
     use super::tests::{req, slab};
     use super::*;
 
-    /// The tests share the process-wide mutation switch, so they run one at a time.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn serial() -> std::sync::MutexGuard<'static, ()> {
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     #[test]
     fn gaussian_blur_matches_scipy_reflect_fixture() {
         let fx: serde_json::Value = serde_json::from_str(include_str!(
@@ -5846,6 +5840,12 @@ pub(crate) mod test_support {
 mod wide_cells {
     use super::tests::{req, slab};
     use super::*;
+
+    /// The tests share the process-wide mutation switch, so they run one at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     const KPC3: f64 = crate::xray::KPC3_TO_CM3;
 
