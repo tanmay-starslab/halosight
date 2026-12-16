@@ -39,7 +39,7 @@ export class RailSections {
           <svg class="rail-sec-chev" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3 2l4 3-4 3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
           <span class="rail-sec-title">${TITLES[id]}</span><span class="rail-sec-count" data-count></span>
         </button>
-        <div class="rail-sec-body" id="rail-sec-b-${id}" role="region" aria-labelledby="rail-sec-h-${id}"></div>
+        <div class="rail-sec-body" id="rail-sec-b-${id}" tabindex="0" role="region" aria-labelledby="rail-sec-h-${id}"></div>
       </section>`,
     ).join('');
     this.el.addEventListener('click', (e) => this.onClick(e));

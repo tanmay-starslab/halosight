@@ -32,7 +32,7 @@
 .rail-row {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: center;
   width: 100%; padding: 4px 6px; border: 0; border-radius: 6px; background: transparent;
-  color: var(--text-secondary); font-size: 12px; text-align: left; min-width: 0;
+  color: var(--text-secondary); font-size: 12px; text-align: left; min-width: 0; min-height: 24px;
 }
 button.rail-row { cursor: pointer; }
 button.rail-row:hover { background: var(--accent-soft); color: var(--text-primary); }

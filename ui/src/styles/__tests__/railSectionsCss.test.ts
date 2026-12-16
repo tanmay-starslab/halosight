@@ -31,4 +31,10 @@ describe('rail sections layout contract', () => {
     assert.ok(!/\btitle="/.test(src));
     assert.ok(!new RegExp(`[${String.fromCharCode(0xb7, 0x2022)}]`).test(src));
   });
+  test('rows meet the 24px target size and scroll bodies are keyboard focusable', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles/rail-sections.css'), 'utf8');
+    assert.match(css, /\.rail-row \{[^}]*min-height:\s*24px/);
+    const src = readFileSync(resolve(process.cwd(), 'src/components/RailSections.ts'), 'utf8');
+    assert.match(src, /class="rail-sec-body"[^>]*tabindex="0"/);
+  });
 });
