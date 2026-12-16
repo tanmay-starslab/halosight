@@ -26,6 +26,7 @@ pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
 pub use api_helpers::cosmo_igm_upstream;
+pub use api_helpers::toolkit_guard;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dreams_api;
@@ -2291,6 +2292,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(routes_system::fs_list_handler))
         .route("/api/fs/read", get(routes_system::fs_read_handler))
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
+        .route("/api/toolkit-engines", get(toolkit_guard::engines_handler))
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
         .route("/api/backends/install", post(backends_install::backends_install_handler))
@@ -3185,6 +3187,13 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let rate_limit_state = state.clone();
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn(toolkit_engine_used_middleware))
+        .layer(axum::middleware::from_fn(
+            toolkit_guard::toolkit_input_guard_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            toolkit_guard::toolkit_status_engine_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             status_cache::status_probe_cache_middleware,

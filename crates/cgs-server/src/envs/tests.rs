@@ -882,6 +882,10 @@ async fn a_failed_install_leaves_nothing_behind() {
         done["error"].as_str().unwrap().contains("sync failed"),
         "{done}"
     );
+    // The reason is in the error, and survives in the status for a UI that reloads.
+    assert!(done["error"].as_str().unwrap().contains("hash mismatch"), "{done}");
+    let g = m.status(false)["groups"][0].clone();
+    assert!(g["last_error"]["error"].as_str().unwrap().contains("hash mismatch"), "{g}");
     assert!(fake_uv::env_dirs(&m, "mini").is_empty());
     assert_eq!(fake_uv::state(&m), "absent");
 }

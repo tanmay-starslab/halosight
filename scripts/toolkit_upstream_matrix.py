@@ -332,6 +332,8 @@ def render(obs: dict, date: str) -> str:
         "error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.",
         "`scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.",
         "",
+        "`docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the \"35\" below counts toolkits with an upstream code path, not toolkits that ran upstream (18 of 46 did in the v0.9.3 audit).",
+        "",
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
