@@ -94,6 +94,12 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 
 `GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload`) and short `notes`. A key that is missing means an older server: hide that control.
 
+## Parity and speed
+
+Checked in `crates/cgs-core/src/maps.rs` (`view_option_tests`): rectangular maps equal the central rows of the square map; the rectangular Gaussian blur matches scipy (`tests/fixtures/gauss_reflect_rect_9x5.json`); a whole-pixel centre shift translates the image; Voronoi slices equal a brute-force nearest-cell search; single cells land on the analytic pixel in every sky projection; equirectangular columns conserve flux; weighted maps agree with temet 0.9.2 `sphMap` on a 2016-cell cloud (`tests/fixtures/temet_sphmap_2016.json`) to a mean 0.004 dex and at most 0.04 dex in log T. Max-IP does not match temet (mean 0.2 dex): temet's support convention for it differs and is not reproduced. `scripts/bench_maps_vs_temet.py` times temet on the lattice used by the ignored Rust bench `bench_maps_vs_temet`.
+
+The live projection RPC, the panel grid and the stellar composite keep their 512 limit.
+
 ## Wide cells
 
 The `fast` deposition no longer cuts a cell's kernel at 24 pixels. Cells wider than 48 pixels are
@@ -102,9 +108,3 @@ reports `coarse_cells` (cells that took this path) and `support_capped_cells` (c
 pixels: `maxip`, `minip` and velocity-dispersion maps only). When pixels are finer than the cell support,
 the extra pixels show the smoothing kernel of the cells; they carry no new information. Details and
 accuracy in `docs/SPH_DEPOSITION.md`.
-
-## Parity and speed
-
-Checked in `crates/cgs-core/src/maps.rs` (`view_option_tests`): rectangular maps equal the central rows of the square map; the rectangular Gaussian blur matches scipy (`tests/fixtures/gauss_reflect_rect_9x5.json`); a whole-pixel centre shift translates the image; Voronoi slices equal a brute-force nearest-cell search; single cells land on the analytic pixel in every sky projection; equirectangular columns conserve flux; weighted maps agree with temet 0.9.2 `sphMap` on a 2016-cell cloud (`tests/fixtures/temet_sphmap_2016.json`) to a mean 0.004 dex and at most 0.04 dex in log T. Max-IP does not match temet (mean 0.2 dex): temet's support convention for it differs and is not reproduced. `scripts/bench_maps_vs_temet.py` times temet on the lattice used by the ignored Rust bench `bench_maps_vs_temet`.
-
-The live projection RPC, the panel grid and the stellar composite keep their 512 limit.
