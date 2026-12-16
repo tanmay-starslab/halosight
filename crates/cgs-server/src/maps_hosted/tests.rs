@@ -21,7 +21,7 @@ use tower::ServiceExt;
 const SHARD: &str = "test-shard";
 
 /// Cells with a 50 kpc kernel support: any exact deposition at a few hundred pixels is far over the work budget.
-// Every cell covers the whole map: at 2048 px the Exact estimate (2.5e11 pixel-cell evaluations) is far over
+// Every cell covers the whole map: at 4096 px the Exact estimate (1e12 pixel-cell evaluations) is far over
 // the time budget on any machine, so the refusal path is exercised (the budget is time, not a fixed count).
 fn wide_kernel_bundle(seed: u64) -> Vec<u8> {
     let mut snap = GasSnapshot::generate_synthetic_cgm(60_000, seed);
@@ -493,7 +493,7 @@ async fn request_errors_use_contract_codes() {
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "n_pix": 5000 })).await), (413, "map_too_large".into()));
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "fov_width": 3.0, "fov_unit": "arcsec" })).await), (422, "invalid_fov".into()));
     // exact deposition over the work budget
-    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 2048, "half_extent_kpc": 25.0 })).await.err().unwrap();
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 4096, "half_extent_kpc": 25.0 })).await.err().unwrap();
     assert_eq!((s.as_u16(), e["code"].as_str()), (413, Some("exact_budget_exceeded")), "{e}");
     assert_eq!(e["detail"]["suggestion"], "fast");
     assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
@@ -541,7 +541,10 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
     let h = &lim["hosted_cells"];
     assert_eq!(h["max_bundle_bytes_inmem"], 536_870_912u64);
     assert!(h["lru_bytes"].as_u64().unwrap() > 0);
-    assert_eq!(h["exact_budget_pixel_cells"], 40_000_000u64);
+    assert_eq!(h["exact_budget_s"].as_f64(), Some(cgs_core::sph_deposit::exact_2d_time_budget_s()));
+    assert_eq!(h["exact_budget_pixel_cells"].as_u64(), Some(cgs_core::sph_deposit::exact_2d_eval_budget()));
+    assert_ne!(h["exact_budget_pixel_cells"], 40_000_000u64, "the legacy fixed cap is no longer reported");
+    assert!(h["exact_ns_per_eval"].as_f64().unwrap() > 0.0 && h["exact_threads"].as_u64().unwrap() >= 1);
     assert_eq!((h["max_pix"].clone(), h["max_pix_default"].clone(), h["sync_max_download_bytes"].clone()), (json!(4096), json!(4096), json!(16_777_216u64)));
     assert_eq!((h["sources"].clone(), h["particle_types"].clone(), h["region"].clone()), (json!(["cube", "hosted_cells", "auto"]), json!(["gas"]), json!("cutout_400kpc")));
     assert!(h["download_timeout_s"].as_u64().is_some());
@@ -610,7 +613,7 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
         &app,
         "POST",
         "/api/maps/jobs",
-        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 2048, "half_extent_kpc": 25.0, "deposition": "exact_cubic" }),
+        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 4096, "half_extent_kpc": 25.0, "deposition": "exact_cubic" }),
     )
     .await;
     let id3 = created3["id"].as_str().unwrap().to_string();

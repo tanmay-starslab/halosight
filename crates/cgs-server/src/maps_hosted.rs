@@ -845,7 +845,12 @@ pub(crate) fn limits_json(state: &AppState) -> Value {
     json!({
         "max_bundle_bytes_inmem": max_inmem_bytes(),
         "lru_bytes": lru,
-        "exact_budget_pixel_cells": cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+        // Exact deposition is limited by estimated time, not a fixed count: the seconds are the contract,
+        // the cell count is the same limit on this server's thread pool (deprecated alias, kept for older UIs).
+        "exact_budget_s": cgs_core::sph_deposit::exact_2d_time_budget_s(),
+        "exact_budget_pixel_cells": cgs_core::sph_deposit::exact_2d_eval_budget(),
+        "exact_ns_per_eval": cgs_core::sph_deposit::exact_2d_ns_per_eval(),
+        "exact_threads": rayon::current_num_threads(),
         "max_pix": hosted_max_pix(),
         "max_pix_default": HOSTED_MAX_PIX_DEFAULT,
         "sync_max_download_bytes": SYNC_MAX_DOWNLOAD_BYTES,
