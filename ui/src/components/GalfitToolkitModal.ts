@@ -22,6 +22,7 @@ import {
   type UploadedDatasetInspection,
   type UpstreamRunResponse,
 } from '../lib/mcmcSimRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export interface GalfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -1108,7 +1109,7 @@ export class GalfitToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'galfit');
       url.searchParams.set('preset', this.presetId);
-      window.open(url.toString(), '_blank', 'noopener');
+      openPopoutWindow(url.toString());
     });
 
     root.querySelector<HTMLButtonElement>('[data-gf-close]')?.addEventListener('click', () => {

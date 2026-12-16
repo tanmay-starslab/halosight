@@ -22,6 +22,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -849,7 +850,7 @@ export class VpfitToolkitModal {
       url.searchParams.delete('lab');
       url.searchParams.set('toolkit', 'vpfit');
       url.searchParams.set('preset', this.presetId);
-      window.open(url.toString(), '_blank', 'noopener');
+      openPopoutWindow(url.toString());
     });
 
     this.presetSelectEl.addEventListener('change', () => {
