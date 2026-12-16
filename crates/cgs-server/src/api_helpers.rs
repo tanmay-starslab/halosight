@@ -1001,13 +1001,13 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
 /// One source of truth for which engine a toolkit uses, plus input guarding for toolkit runs.
 ///
 /// - [`ENGINE_POLICY`] lists, for each of the 46 canonical toolkits, the Python module its upstream
-/// package is imported as and whether a default `Run` (empty body) already tries upstream.
+///   package is imported as and whether a default `Run` (empty body) already tries upstream.
 /// - [`engine_view`] turns the policy, the toolkit's backend mode and one managed-env probe into the
-/// answer. `GET /api/toolkit-engines`, the `engine` block added to every
-/// `GET /api/toolkits/<slug>/status` and the generated `docs/TOOLKIT_UPSTREAM_MATRIX.md` all use it,
-/// so they cannot disagree.
+///   answer. `GET /api/toolkit-engines`, the `engine` block added to every
+///   `GET /api/toolkits/<slug>/status` and the generated `docs/TOOLKIT_ENGINE_STATUS.md` all use it,
+///   so they cannot disagree.
 /// - [`toolkit_input_guard_middleware`] turns a silent clamp of an out-of-range number into a
-/// `400 {"error", "field"}`, the same shape as the typed validation errors.
+///   `400 {"error", "field"}`, the same shape as the typed validation errors.
 pub mod toolkit_guard {
 
     use super::cosmo_igm_upstream::probe_managed_packages;
