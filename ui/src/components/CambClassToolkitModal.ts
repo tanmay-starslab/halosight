@@ -21,6 +21,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type CambClassPresetId =
   | 'planck18_lcdm'
   | 'desi_dr1_w0wa'
@@ -887,7 +888,7 @@ export class CambClassToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'camb-class');
       if (this.params.preset) url.searchParams.set('preset', this.params.preset);
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      openPopoutWindow(url.toString());
     });
 
     const presetSel = this.root.querySelector<HTMLSelectElement>('#camb-preset-select');

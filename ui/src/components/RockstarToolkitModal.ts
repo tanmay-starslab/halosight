@@ -24,6 +24,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export { formatFinite };
 export type RockstarMassDef = 'vir' | 'm200c' | 'm500c' | 'm200b';
 
@@ -1390,7 +1391,7 @@ export class RockstarToolkitModal {
     url.searchParams.delete('workflow');
     url.searchParams.delete('step');
     url.searchParams.delete('lab');
-    const win = window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1280,height=860');
+    const win = openPopoutWindow(url.toString());
     if (win) {
       try {
         win.opener = null;

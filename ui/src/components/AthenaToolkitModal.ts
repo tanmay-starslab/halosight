@@ -22,6 +22,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type AthenaPresetId =
   | 'sod_shock_tube'
   | 'brio_wu_mhd'
@@ -922,7 +923,7 @@ export class AthenaToolkitModal {
           url.searchParams.delete('workspace');
           url.searchParams.set('toolkit', 'athena');
           url.searchParams.set('popout', '1');
-          const win = window.open(url.toString(), '_blank', 'noopener,noreferrer');
+          const win = openPopoutWindow(url.toString());
           if (win) win.opener = null;
         }
         return;

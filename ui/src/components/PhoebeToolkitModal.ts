@@ -9,6 +9,7 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
 export type PhoebeEngineMode = 'auto' | 'upstream' | 'preview';
@@ -948,7 +949,7 @@ export class PhoebeToolkitModal {
       url.searchParams.set('toolkit', 'phoebe');
       url.searchParams.set('preset', this.activePreset);
       url.searchParams.set('phoebe_cfg', serializePhoebePopoutConfig(this.config));
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      openPopoutWindow(url.toString());
     });
 
     // Presets
