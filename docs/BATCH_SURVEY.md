@@ -20,7 +20,7 @@ cgs survey run examples/survey_cgm_hosted.toml --out cgm_hosted_survey
 The worked example is [`examples/survey_cgm_hosted.toml`](../examples/survey_cgm_hosted.toml): one hosted
 halo, six impact parameters (25 to 150 kpc), four azimuths, H I, C IV and O VI at R = 18000 and
 S/N = 15 per resolution element. Run on a development build with the hosted bundle already cached it took
-about 20 s for 24 rays on 4 workers. The O VI part of its covering-fraction table:
+about 20 s for 24 rays on 4 workers. A 20-ray grid (five impact parameters, four azimuths, same ions) on the real TNG50 488530 bundle took 41 s on one worker with the bundle cached, and 1 and 4 workers gave byte-identical tables. The O VI part of its covering-fraction table:
 
 ```
 ion   b (kpc)   rays   detected   f_c    68% Wilson interval   log N threshold
@@ -124,13 +124,14 @@ Azimuth is uniform in [0, 360).
 | `model.ionization` | server default | `c17-fg11` or `c23-fg20`. |
 | `model.hi_model` | server default | Source of the neutral hydrogen fraction: `snapshot`, `cloudy` or `eeos`. |
 
-There is no per-survey shielding option. Self-shielding of the UV background is part of the embedded CLOUDY
-tables (the Rahmati et al. 2013 attenuation prescription named in the engine), and the same tables serve every
-ray. `methods.tex` says so and names the `hi_source` the server reported.
 | `fit.enabled` | true | Automatic multi-component Voigt fit of every ion on every ray. |
 | `attribution.ion` | none | Trace this ion's optical depth back to ray cells. Must be in `observation.ions`. |
 | `attribution.window_kms` | the observation window | Velocity window of the attribution. |
 | `attribution.top_cells` | 5 | Cells kept per ray, 1 to 64. |
+
+There is no per-survey shielding option. Self-shielding of the UV background is part of the embedded CLOUDY
+tables (the Rahmati et al. 2013 attenuation prescription named in the engine), and the same tables serve every
+ray. `methods.tex` says so and names the `hi_source` the server reported.
 
 Attribution covers one ion per survey. Another ion needs another survey.
 
@@ -185,6 +186,7 @@ cgs survey run spec.toml --out results --workers 4          # 0 means automatic,
 cgs survey run spec.toml --out results --shard 3/8          # rays with index mod 8 = 3, no tables
 cgs survey run spec.toml --out results --collect-only       # tables from rays already on disk
 cgs survey run spec.toml --no-collect                       # cast only
+cgs survey run spec.toml --out results --dry-run            # count rays and how many are done; writes nothing
 ```
 
 If any ray fails, the others are still saved, `failures.json` lists the failures, no tables are built and
@@ -239,10 +241,13 @@ of the spec and the physics hash, the noise and sightline seeds with the rule th
 all settings, the models the server reported, per-object bundle URL and cache status, counts of real and
 stand-in rays, and the size and SHA-256 of every output file.
 
-The server does not return a content hash of the gas bundle it read, so a bundle is identified by URL
-and cache status only, and a `resolve/main` URL can change when the dataset is updated. If that is not
-enough for a paper, record the bundle hash separately or pin a revision in `bundle_url`. A different
-`base_url` or `bundle_url` makes different rays, so changing it never reuses rays from another bundle.
+The server does not return a content hash of the gas bundle, so `manifest.json` has `data.bundles`: for each
+bundle URL the SHA-256 and size of the cached file on the machine that wrote the tables. The hash is `null`
+with a note when the survey used `server.url` (the cache is the server's), when the URL is not under the
+hosted Hugging Face prefix, or when the file is not in this machine's cache (for example `--collect-only` on
+another machine). It is never guessed. A `resolve/main` URL can change when the dataset is updated; the hash
+tells you which version you used. To pin one, put a revision in `bundle_url`. A different `base_url` or
+`bundle_url` makes different rays, so changing it never reuses rays from another bundle.
 
 ## Methods paragraph and citations
 

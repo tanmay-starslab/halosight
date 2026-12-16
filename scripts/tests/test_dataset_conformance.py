@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Mutation tests for scripts/dataset_conformance.py: every kind of loss must be caught, and the real registry must be clean."""
+from __future__ import annotations
+
+import copy
+import gzip
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import dataset_conformance as dc  # noqa: E402
+
+TINY = dc.FIXTURES / "tiny"
+REG = dc.load_registry()
+CAPS = REG["fixtures"][0]["capabilities"]
+
+
+class Staged(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="conf-test-"))
+        self.d = self.tmp / "tiny"
+        shutil.copytree(TINY, self.d)
+        self.man_path = self.d / "viz" / "manifest_v2.json"
+        self.man = json.loads(self.man_path.read_text())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_obj(self, caps=CAPS):
+        return dc.run_object(dc.fixture_obj(self.d), caps, {})
+
+    def save(self):
+        self.man_path.write_text(json.dumps(self.man))
+
+
+class TestMutations(Staged):
+    def test_clean_fixture_passes_everything_declared_yes(self):
+        res = self.run_obj()
+        bad = {c: r for c, r in res.items() if r[0] == "FAIL"}
+        self.assertEqual(bad, {})
+        for c in ("manifest", "viz_cubes_gas", "viz_cubes_stars", "star_gzip_fallback", "dust_alpha", "cell_bundles", "bricked"):
+            self.assertEqual(res[c][0], "PASS", (c, res[c]))
+
+    def test_broken_manifest_fails(self):
+        del self.man["galaxy"]
+        self.save()
+        self.assertEqual(self.run_obj()["manifest"][0], "FAIL")
+
+    def test_unreadable_manifest_fails(self):
+        self.man_path.write_text("{")
+        with self.assertRaises(ValueError):
+            self.run_obj()
+
+    def test_missing_manifest_fails_every_yes(self):
+        self.man_path.unlink()
+        res = self.run_obj()
+        self.assertEqual(res["manifest"][0], "FAIL")
+        self.assertEqual(res["star_gzip_fallback"][0], "FAIL")
+
+    def test_dropped_gzip_fails(self):
+        (self.d / "viz" / self.man["stars"]["cubes"]["S0"]["gz"]["path"]).unlink()
+        self.assertEqual(self.run_obj()["star_gzip_fallback"][0], "FAIL")
+
+    def test_gzip_with_wrong_bytes_fails_the_sha256_check(self):
+        p = self.d / "viz" / self.man["stars"]["cubes"]["S0"]["gz"]["path"]
+        raw = bytearray(gzip.decompress(p.read_bytes()))
+        raw[0] ^= 1
+        p.write_bytes(gzip.compress(bytes(raw), 9, mtime=0))
+        r = self.run_obj()["star_gzip_fallback"]
+        self.assertEqual(r[0], "FAIL")
+        self.assertIn("raw_sha256", r[1])
+
+    def test_flipped_raw_sha256_fails(self):
+        c = self.man["stars"]["cubes"]["S0"]
+        c["raw_sha256"] = ("0" if c["raw_sha256"][0] != "0" else "1") + c["raw_sha256"][1:]
+        self.save()
+        res = self.run_obj()
+        self.assertEqual(res["manifest"][0], "FAIL")      # the viewer validator ties the file names to the hash
+        self.assertEqual(res["star_gzip_fallback"][0], "FAIL")
+
+    def test_flipped_webp_content_fails_the_exact_decode(self):
+        p = self.d / "viz" / self.man["stars"]["cubes"]["S0"]["webp"]["paths"][0]
+        from PIL import Image
+        import numpy as np
+        a = np.array(Image.open(p).convert("RGBA"))
+        a[0, 0, 0] ^= 1
+        Image.fromarray(a, "RGBA").save(p, lossless=True, exact=True)
+        self.assertEqual(self.run_obj()["viz_cubes_stars"][0], "FAIL")
+
+    def test_missing_webp_part_fails(self):
+        (self.d / "viz" / self.man["stars"]["cubes"]["S0"]["webp"]["paths"][1]).unlink()
+        self.assertEqual(self.run_obj()["viz_cubes_stars"][0], "FAIL")
+
+    def test_no_dust_alpha_fails(self):
+        import numpy as np
+        c = self.man["stars"]["cubes"]["S0"]
+        p = self.d / "viz" / c["gz"]["path"]
+        raw = np.frombuffer(gzip.decompress(p.read_bytes()), np.uint8).copy()
+        raw[3::4] = 255
+        import hashlib
+        c["raw_sha256"] = hashlib.sha256(raw.tobytes()).hexdigest()   # the validator is not what this test is about
+        p.write_bytes(gzip.compress(raw.tobytes(), 9, mtime=0))
+        self.save()
+        self.assertEqual(self.run_obj()["dust_alpha"][0], "FAIL")
+
+    def test_bundle_that_differs_from_its_record_fails(self):
+        (self.d / "cells" / "gas.cgs1").write_bytes(b"x" * 4096)
+        self.assertEqual(self.run_obj()["cell_bundles"][0], "FAIL")
+
+    def test_missing_bundle_fails(self):
+        (self.d / "cells" / "gas.cgs1").unlink()
+        self.assertEqual(self.run_obj()["cell_bundles"][0], "FAIL")
+
+    def test_missing_brick_index_fails(self):
+        (self.d / "cells" / "gas.cgsb-idx").unlink()
+        self.assertEqual(self.run_obj()["bricked"][0], "FAIL")
+
+    def test_declared_absent_gzip_is_not_a_failure_but_a_present_one_warns(self):
+        caps = dict(CAPS, star_gzip_fallback="no: not uploaded yet")
+        self.assertEqual(self.run_obj(caps)["star_gzip_fallback"][0], "WARN")
+        (self.d / "viz" / self.man["stars"]["cubes"]["S0"]["gz"]["path"]).unlink()
+        self.assertEqual(self.run_obj(caps)["star_gzip_fallback"][0], "DECL")
+
+    def test_server_checks_skip_not_pass_without_a_server(self):
+        caps = dict(CAPS, sightlines_hosted_raycast="yes", maps_hosted_cells="yes")
+        res = self.run_obj(caps)
+        self.assertEqual(res["sightlines_hosted_raycast"][0], "SKIP")
+        self.assertEqual(res["maps_hosted_cells"][0], "SKIP")
+
+    def test_upload_gate(self):
+        dc.require_conformance(self.d, None, skip=False)    # clean: no exception
+        (self.d / "viz" / self.man["stars"]["cubes"]["S0"]["gz"]["path"]).unlink()
+        with self.assertRaises(SystemExit):
+            dc.require_conformance(self.d, None, skip=False)
+        dc.require_conformance(self.d, None, skip=True)      # loud warning, no exception
+        with self.assertRaises(SystemExit):
+            dc.require_conformance(self.d, "no-such-dataset", skip=False)
+
+
+class TestRegistry(unittest.TestCase):
+    def problems(self, reg):
+        return dc.registry_problems(reg)
+
+    def test_real_registry_is_clean_and_offline_run_passes(self):
+        self.assertEqual(self.problems(REG), [])
+        errs, _ = dc.offline(REG, {})
+        self.assertEqual(errs, [])
+
+    def test_every_catalog_suite_has_a_record(self):
+        self.assertEqual({(r["scale"], r["suite"]) for r in REG["datasets"]}, set(dc.catalog_groups()))
+
+    def test_removed_record_fails(self):
+        reg = copy.deepcopy(REG)
+        gone = reg["datasets"].pop(3)
+        self.assertTrue(any(gone["suite"] in e and "no registry record" in e for e in self.problems(reg)))
+
+    def test_missing_capability_fails(self):
+        reg = copy.deepcopy(REG)
+        del reg["datasets"][0]["capabilities"]["bricked"]
+        self.assertTrue(any("'bricked' missing" in e for e in self.problems(reg)))
+
+    def test_no_without_reason_fails(self):
+        reg = copy.deepcopy(REG)
+        reg["datasets"][0]["capabilities"]["bricked"] = "no:"
+        self.assertTrue(any("must be 'yes'" in e for e in self.problems(reg)))
+        reg["datasets"][0]["capabilities"]["bricked"] = "maybe"
+        self.assertTrue(self.problems(reg))
+
+    def test_wrong_object_count_fails(self):
+        reg = copy.deepcopy(REG)
+        reg["datasets"][0]["object_count"] += 1
+        self.assertTrue(any("object_count" in e for e in self.problems(reg)))
+
+    def test_missing_licence_entry_and_parity_fixture_fail(self):
+        reg = copy.deepcopy(REG)
+        reg["datasets"][0]["licence_key"] = "No Such Simulation"
+        reg["datasets"][1]["atlas_parity"] = "fixture:nope"
+        errs = self.problems(reg)
+        self.assertTrue(any("USEOFDATA" in e for e in errs))
+        self.assertTrue(any("atlas_parity" in e for e in errs))
+
+    def test_yes_without_its_prerequisite_fails(self):
+        reg = copy.deepcopy(REG)
+        c = reg["datasets"][0]["capabilities"]
+        c["viz_cubes_stars"], c["dust_alpha"] = "no: x", "yes"
+        self.assertTrue(any("dust_alpha" in e for e in self.problems(reg)))
+
+    def test_yes_that_no_fixture_exercises_fails(self):
+        reg = copy.deepcopy(REG)
+        reg["fixtures"][0]["capabilities"]["cell_bundles"] = "no: x"
+        errs, _ = dc.offline(reg, {})
+        self.assertTrue(any("'cell_bundles'" in e and "no committed fixture" in e for e in errs))
+
+
+if __name__ == "__main__":
+    unittest.main()

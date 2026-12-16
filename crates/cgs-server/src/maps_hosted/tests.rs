@@ -21,8 +21,10 @@ use tower::ServiceExt;
 const SHARD: &str = "test-shard";
 
 /// Cells with a 50 kpc kernel support: any exact deposition at a few hundred pixels is far over the work budget.
+// Every cell covers the whole map: at 2048 px the Exact estimate (2.5e11 pixel-cell evaluations) is far over
+// the time budget on any machine, so the refusal path is exercised (the budget is time, not a fixed count).
 fn wide_kernel_bundle(seed: u64) -> Vec<u8> {
-    let mut snap = GasSnapshot::generate_synthetic_cgm(1500, seed);
+    let mut snap = GasSnapshot::generate_synthetic_cgm(60_000, seed);
     snap.meta.format = SimFormat::ArepoTng;
     snap.meta.box_size_kpc = 800.0;
     snap.meta.periodic = false;
@@ -540,10 +542,10 @@ async fn request_errors_use_contract_codes() {
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "n_pix": 5000 })).await), (413, "map_too_large".into()));
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "fov_width": 3.0, "fov_unit": "arcsec" })).await), (422, "invalid_fov".into()));
     // exact deposition over the work budget
-    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 512, "half_extent_kpc": 100.0 })).await.err().unwrap();
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 2048, "half_extent_kpc": 25.0 })).await.err().unwrap();
     assert_eq!((s.as_u16(), e["code"].as_str()), (413, Some("exact_budget_exceeded")), "{e}");
     assert_eq!(e["detail"]["suggestion"], "fast");
-    assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap());
+    assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
     // without `source` nothing changes: the demo halo, and no provenance
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
@@ -657,7 +659,7 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
         &app,
         "POST",
         "/api/maps/jobs",
-        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 512, "half_extent_kpc": 100.0, "deposition": "exact_cubic" }),
+        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 2048, "half_extent_kpc": 25.0, "deposition": "exact_cubic" }),
     )
     .await;
     let id3 = created3["id"].as_str().unwrap().to_string();
@@ -711,6 +713,29 @@ async fn render_response_and_exports_carry_provenance() {
     // a map without `source` is exactly as before
     let (_, plain) = call_json(&app, "POST", "/api/maps/render", json!({ "n_pix": 32 })).await;
     assert!(plain.get("provenance").is_none());
+}
+
+#[tokio::test]
+async fn fits_route_and_raster_limit_follow_the_source() {
+    let mock = Mock::start().await;
+    mock.put("910016", bundle_bytes(2000, 910016));
+    let app = crate::build_router(mock.state("maps-hosted-fits-limit"));
+    let body = json!({ "source": "hosted_cells", "object_id": "910016", "n_pix": 32, "half_extent_kpc": 60.0 });
+    // /api/maps/fits carries the same provenance cards as /export
+    let (s, _, bytes) = call(&app, "POST", "/api/maps/fits", body.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes[..2880 * 2]).to_string();
+    for k in ["SOURCE", "OBJID", "BSHA256", "NCELLS", "CELLP50"] {
+        assert!(text.contains(&format!("{k:<8}=")), "FITS card {k}");
+    }
+    assert!(text.contains("910016"));
+    // raster size: hosted cells allow the hosted cap (4096), the cube keeps the 2048 limit
+    let mut hosted = body.clone();
+    hosted["raster_width"] = 4096.into();
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", hosted).await;
+    assert_eq!(s, StatusCode::OK, "hosted raster_width 4096");
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", json!({ "n_pix": 32, "raster_width": 4096 })).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "cube raster_width 4096");
 }
 
 #[test]

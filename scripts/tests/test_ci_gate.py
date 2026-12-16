@@ -33,7 +33,7 @@ def _needs(flags: dict[str, bool], **results: str) -> dict:
     return needs
 
 
-NO_FLAGS = dict.fromkeys(("full", "rust", "ui", "python", "tauri", "grizli", "security"), False)
+NO_FLAGS = dict.fromkeys(("full", "rust", "ui", "python", "tauri", "grizli", "security", "datasets"), False)
 
 
 def test_job_flags_match_every_gated_job_if_expression() -> None:

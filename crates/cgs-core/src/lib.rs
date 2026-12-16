@@ -341,7 +341,8 @@ pub use cosmic_rays::{
     IonShiftSummary,
 };
 pub use derived_cache::{
-    sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
+    sha256_file_hex, sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache,
+    DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
     compute_ray_lut_out_of_range, flag_compound_ray_anomalies,
