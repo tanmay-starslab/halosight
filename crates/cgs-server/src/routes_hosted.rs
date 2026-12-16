@@ -294,7 +294,7 @@ pub(crate) fn is_hf_hub_origin(url: &str) -> bool {
     })
 }
 
-fn apply_hf_token_if_hub(
+pub(crate) fn apply_hf_token_if_hub(
     req: reqwest::RequestBuilder,
     upstream_url: &str,
     hf_token: Option<&str>,
@@ -814,7 +814,7 @@ fn extract_hf_cache_meta(headers: &reqwest::header::HeaderMap) -> HfCacheMeta {
     }
 }
 
-fn part_paths_for_dest(confined_dest: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn part_paths_for_dest(confined_dest: &Path) -> (PathBuf, PathBuf) {
     let file_name = confined_dest
         .file_name()
         .and_then(|s| s.to_str())
@@ -828,6 +828,13 @@ fn part_paths_for_dest(confined_dest: &Path) -> (PathBuf, PathBuf) {
 fn read_hf_meta_confined(cache_root: &Path, meta_path: &Path) -> Option<HfCacheMeta> {
     let file = open_confined_cache_file_nofollow(cache_root, meta_path).ok()?;
     serde_json::from_reader(file).ok()
+}
+
+/// The `ETag` stored next to a cached download (quotes and a weak prefix stripped), if any.
+pub(crate) fn cached_etag(cache_root: &Path, cache_path: &Path) -> Option<String> {
+    let sidecar = cgs_core::atlas::cache_meta_sidecar_path(cache_path)?;
+    let etag = read_hf_meta_confined(cache_root, &sidecar)?.etag?;
+    Some(etag.trim_start_matches("W/").trim_matches('"').to_string())
 }
 
 fn write_hf_meta_confined(
@@ -863,7 +870,7 @@ fn write_hf_meta_confined(
     Ok(())
 }
 
-fn remove_confined_if_exists(cache_root: &Path, path: &Path) {
+pub(crate) fn remove_confined_if_exists(cache_root: &Path, path: &Path) {
     if let Ok(confined) = validate_cache_path_no_symlink(cache_root, path, false) {
         if let Ok(meta) = std::fs::symlink_metadata(&confined) {
             if !meta.file_type().is_symlink() && meta.is_file() {

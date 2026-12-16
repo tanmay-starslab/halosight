@@ -71,6 +71,7 @@ pub mod rbcodes_toolkit_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod maps_api;
+pub mod maps_hosted;
 pub mod maps_jobs;
 pub mod mesa_toolkit_api;
 pub mod mhd_api;
@@ -2418,6 +2419,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/maps/render", post(maps_api::maps_render_handler))
         .route("/api/maps/limits", get(maps_api::maps_limits_handler))
         .route("/api/maps/estimate", get(maps_jobs::maps_estimate_handler))
+        .route("/api/maps/hosted/preflight", get(maps_hosted::maps_hosted_preflight_handler))
         .route("/api/maps/jobs", post(maps_jobs::maps_job_create_handler))
         .route(
             "/api/maps/jobs/{id}",

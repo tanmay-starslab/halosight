@@ -94,6 +94,87 @@ Maps above `async_threshold_mpix` (`CGS_MAP_ASYNC_MPIX`, default 4) are meant fo
 
 `GET /api/maps/limits` returns `min_pix`, `max_pix`, `mem_budget_mb`, `in_flight_mb`, and everything a client needs to show only what this server supports: `methods`, `depositions`, `projections`, `weights`, `extra_fields`, `fov_units`, `views`, `export_formats`, `colormaps`, `ranges`, a `capabilities` object of booleans (`rectangular_pixels hsml_fac smooth_fwhm weight_field inclination_azimuth center_shift fov_units depth voronoi_slice sky_projections export binary_payload`) and short `notes`. A key that is missing means an older server: hide that control.
 
+## Real hosted cells (`source`)
+
+By default a map is drawn from the snapshot the server has loaded, or from a demo halo. With `source` the same endpoints draw the **real gas cells of a hosted object** instead (`/render`, `/export`, `/fits` and `/jobs` all take it). Everything is additive: a request without `source` behaves as before.
+
+| Field | Meaning | Default |
+|---|---|---|
+| `source` | `cube`: the loaded or demo snapshot (`object_id` is ignored). `hosted_cells`: the real cells of `object_id`. `auto`: `hosted_cells` when `object_id` is given, else `cube`. The server never switches source on its own: an object without a bundle answers 404 `bundle_not_found`, never the demo halo | `cube` |
+| `object_id` | same ids as `/api/hosted/raycast` (`cgm-488530` or `488530`); needed for `hosted_cells` | none |
+| `particle_types` | the bundles hold gas only; any other entry, a `particle` other than `gas`, or a stellar or dark-matter field gives 422 `particle_type_unavailable` | `["gas"]` |
+
+The bundle (`gas.cgs1`, median 54 MB, 84 bytes per cell, 400 kpc cutout) is fetched like the raycast bundles (same candidate URLs, disk cache), parsed once and kept in the parsed-snapshot LRU shared with `/api/hosted/raycast`. Concurrent requests for one object wait on one download. The kernels are the ones used for every other map, run unchanged on the cells: a hosted map equals, bit for bit, the map made from the same cells loaded as a full snapshot (tested). Bundles are in the viz-pack disk frame centred on the halo, so `view`, `inclination_deg`, `azimuth_deg`, `right/up/los` and `center_shift_kpc` are relative to that frame and to the halo centre.
+
+- Pixels: 16 up to `hosted_cells.max_pix` (4096 unless `CGS_MAX_MAP_PIX` is set, which wins). Above it: 413 `map_too_large` with `requested` and `max`.
+- Depth: the whole bundle along the line of sight unless `depth_kpc` is given.
+- `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` are limited by estimated time, not a fixed count: the number of pixel-cell evaluations times a per-process calibrated cost, divided by the threads, must not exceed `CGS_MAP_EXACT_BUDGET` seconds (default 30). Above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `estimated_s`, `budget_s`, `budget` (the same limit as a count on this server's pool), `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
+- Region: the cells reach 400 kpc from the halo centre. A view wholly outside answers 422 `out_of_region`; a view partly outside renders, leaves the empty pixels NaN and sets `provenance.region.outside_bundle`. Sky projections need the observer inside the cutout.
+- A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`, unless a bricked pack of the object exists (next section).
+- `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A wait of more than `download_timeout_s` (120) for a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; the transfer carries on and the next request joins it.
+- A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and against the ETag kept with the cached file. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
+
+### Bricked real cells (objects over 512 MiB, ICM, IGM)
+
+When the bundle is over the in-memory limit, or the object has no `gas.cgs1` at all, and its folder holds a `cgs-bricked/1` pack (`gas.cgsb`, `gas.cgsb-idx`, `gas.cgsb.json`, see [bricked-cells.md](bricked-cells.md)), the same requests are served from the pack. The map footprint (field of view, depth window, view direction, centre shift, kernel support of the cells) decides which bricks are range-read; only those are fetched, held and drawn. The pixels equal, within float summation order (the pack keeps its cells in Morton order), the map of the full snapshot: a cell outside the footprint inflated by its own kernel support cannot reach a pixel (tested over random frames, sizes, methods, kernels and `hsml_fac`, bit for bit against the same cells in pack order).
+
+- `provenance.route` is `"bricked"` and `provenance.bricked` has `bricks_used`, `bricks_total`, `bytes_in_view` (bricks the view needs), `bytes_downloaded` (range reads this request, 0 when the bricks were cached), `range_requests`, `cells_loaded`. `bundle_bytes` is the size of the whole pack, `n_cells_total` its cells, `bundle_sha256` the hash of its metadata and index, `n_cells_in_view` and `cell_support_kpc` as for a bundle.
+- A view that needs more brick bytes than `hosted_cells.bricked.max_view_bytes` (the in-memory limit, at most 1 GiB) answers 413 `bricked_view_too_large` with `bytes`, `max_view_bytes`, `bricks`, `bricks_total` and `suggestion: "smaller_view"`, before anything is downloaded. The bricks are held twice while a map is drawn (cache and cells), so the limit bounds memory at about twice that.
+- `voronoi_slice` and sky projections need every cell and answer 422 `bricked_view_unsupported`.
+- Sync `/render` and `/export` ask for a job (409 `use_jobs`, `bytes` = the view's brick bytes) when the view is over `sync_max_download_bytes`. A job's `download` stage is the range read.
+- A pack written before this release has no per-brick kernel bound (`brick_max_map_h_kpc`) and cannot serve maps; the answer stays `bundle_not_found` or `bundle_too_large_use_bricked` with `detail.bricked_pack: "pack_without_map_index"`. Write it again with `brick_pack`. Periodic boxes are not served. Range failures answer 502 `bundle_download_failed` with `detail.reason: "range_read"`.
+- Preflight adds `servable` (cells or a usable pack) and, for a pack, `bricked: {bricks_total, n_cells, pack_bytes, max_view_bytes}`; `route` is `"bricked"` and `bytes` the pack size. `GET /api/maps/limits` adds `capabilities.hosted_cells_bricked` and `hosted_cells.bricked`.
+
+### `provenance`
+
+Present in the map answer, in a finished job's `result` and `settings`, and in export headers whenever the request carried `source`. For `cube` it is `{"source": "server_snapshot"}`.
+
+| Key | Meaning |
+|---|---|
+| `source`, `requested_source`, `object_id` | what was drawn, what was asked, the object |
+| `bundle_sha256`, `bundle_bytes`, `n_cells_total` | the bytes served; same id and hash means the same map for the same request |
+| `n_cells_in_view` | cells whose kernel support meets the view box (width, height and depth window) |
+| `cell_support_kpc` | `p10`, `p50`, `p90` of the kernel support radius of those cells, times `hsml_fac` (the size the kernels use); `null` when none |
+| `pixel_kpc`, `finer_than_cells` | pixel size; true when it is below `p50`, meaning most of the extra pixels are interpolation |
+| `region` | `{kind: "cutout_400kpc", outside_bundle}` |
+| `particle_types`, `deposition` | `["gas"]`; the deposition actually used |
+| `elapsed_ms` | `total`, `download`, `parse`, `render`, `encode` |
+| `cache` | `{hit, bundle_download_ms, parse_ms}`; on a hit both times are 0 |
+| `route`, `bricked` | only for a bricked pack: `"bricked"` and the bricks and bytes read, see above |
+
+Exports echo it: the `X-CGS-Map-Settings` header and the PNG `cgs-settings` chunk carry the block under `provenance`, FITS gets the cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL`, and `.npy` has the header only.
+
+### `GET /api/maps/hosted/preflight?object_id=...`
+
+No render and no full download (a HEAD request, or the file already on disk): `{object_id, available, bytes, cached, n_cells, n_cells_exact, fits_in_memory, route: "cells" | "bricked", est_download_s, est_render_s, estimate_basis}`. `n_cells` is exact when cached, else `bytes / 84`. The estimates are heuristics. 404 `bundle_not_found` when there is no bundle (no `available` key then).
+
+### Jobs with stages
+
+`POST /api/maps/jobs` takes `source` like `/render`; the 202 adds `source` and `estimate.download_bytes` (0 when cached). `GET /api/maps/jobs/{id}` adds `stage` (while running), `stages` (`download`, `parse`, `render`, `encode`, each `pending`, `running`, `done` or `skipped`, with `progress` and `kind` once started and `bytes_done`, `bytes_total` for the download) and `progress_kind: "mixed"`. `progress` is monotone and mapped from fixed bands over the stages that are not skipped (download 0.50, parse 0.10, render 0.38, encode 0.02). A cache hit skips download and parse. A failed job carries `error_code` and `error_detail`. Several jobs for one object share one download; cancelling one does not stop the others.
+
+### Limits
+
+`GET /api/maps/limits` adds `capabilities.hosted_cells`, `capabilities.hosted_preflight`, `async_jobs.hosted_always_async` and the block `hosted_cells`: `max_bundle_bytes_inmem`, `lru_bytes`, `exact_budget_s` (the Exact time limit in seconds), `exact_ns_per_eval` (calibrated cost of one pixel-cell evaluation on one thread), `exact_threads`, `exact_budget_pixel_cells` (deprecated: the same limit as a count on this pool, not a constant), `max_pix`, `max_pix_default`, `sync_max_download_bytes`, `download_timeout_s`, `sources`, `particle_types`, `region`. A server without these keys cannot draw hosted cells.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CGS_HOSTED_CELLS_MAX_MB` | 512 | largest bundle file held in memory for maps |
+| `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S` | 120 | how long one request waits for a bundle |
+
+### Contract errors
+
+Body `{"error": sentence, "code": ..., "detail": {...}}`.
+
+| Status | `code` |
+|---|---|
+| 404 | `bundle_not_found` |
+| 413 | `bundle_too_large_use_bricked`, `bricked_view_too_large`, `exact_budget_exceeded`, `map_too_large` |
+| 502 | `bundle_download_failed` (with `Retry-After`) |
+| 504 | `bundle_download_timeout` (with `Retry-After`) |
+| 409 | `use_jobs` |
+| 422 | `out_of_region`, `particle_type_unavailable`, `invalid_fov`, `missing_object_id`, `bricked_view_unsupported` |
+| 400 | `invalid_source`, `invalid_object_id` |
+
 ## Parity and speed
 
 Checked in `crates/cgs-core/src/maps.rs` (`view_option_tests`): rectangular maps equal the central rows of the square map; the rectangular Gaussian blur matches scipy (`tests/fixtures/gauss_reflect_rect_9x5.json`); a whole-pixel centre shift translates the image; Voronoi slices equal a brute-force nearest-cell search; single cells land on the analytic pixel in every sky projection; equirectangular columns conserve flux; weighted maps agree with temet 0.9.2 `sphMap` on a 2016-cell cloud (`tests/fixtures/temet_sphmap_2016.json`) to a mean 0.004 dex and at most 0.04 dex in log T. Max-IP does not match temet (mean 0.2 dex): temet's support convention for it differs and is not reproduced. `scripts/bench_maps_vs_temet.py` times temet on the lattice used by the ignored Rust bench `bench_maps_vs_temet`.
