@@ -40,6 +40,7 @@ import {
 } from '../state/shortcutsStore';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
+import { RailSections } from './RailSections';
 import { workspaceRouter, type WorkspaceId } from '../state/workspaceRouter';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { formatCatalogMassHtml, escapeHtml } from '../utils/mathFormat';
@@ -243,6 +244,7 @@ export class ScaleRail {
   private lazyIconsLoading = false;
   private iconHydrateTimer: number | null = null;
   private destroyed = false;
+  private sections: RailSections | null = null;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
     if (ev.key === FAVORITES_STORAGE_KEY) {
       this.favorites = readSavedFavorites();
@@ -620,9 +622,11 @@ export class ScaleRail {
             </div>
           </section>
         </div>
+        <div data-slot="rail-sections"></div>
       </div>
     `;
 
+    this.sections = new RailSections(this.el.querySelector('[data-slot="rail-sections"]')!);
     this.scalesWrap = this.el.querySelector('[data-slot="scales"]')!;
     this.suiteSelect = this.el.querySelector('[data-suite-filter]')!;
     this.massSelect = this.el.querySelector('[data-slot="mass-select"]')!;
@@ -1659,6 +1663,7 @@ export class ScaleRail {
     this.unsubWorkspace = null;
     this.unsubCatalog?.();
     this.unsubCatalog = null;
+    this.sections?.destroy();
     window.removeEventListener('storage', this.onWindowStorage);
     this.el.remove();
   }
