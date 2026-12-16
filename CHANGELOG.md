@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
 - Guard: `scripts/e2e_atlas_parity.py` (pixel parity with the Atlas shader on synthetic cubes, software GL, in the ui-e2e job) and `starDustAtlasParity.test.ts`. `scripts/make_star_gz.py` writes the missing `.rgba.gz` star copies from the lossless WebPs (not uploaded).
 
+### Changed
+
+- 2D `exact` deposition is fast and bounded. Pixel mass fractions come from a tabulated cumulative projected kernel (a four-corner difference per pixel, validated against direct integration to 1e-6 relative), about 100 times faster than the adaptive quadrature, and the fixed 40 million pixel-cell refusal is replaced by a time budget from a once-per-process cost calibration (`CGS_MAP_EXACT_BUDGET` seconds, default 30). Same error text when exceeded. On the 2.03 M cell 488530 bundle a 2048 by 2048 exact map takes 4.8 s on 32 threads. Mass is conserved for every cell inside the view.
+
 ### Added
 
 - `cgs survey run`: `manifest.json` records the SHA-256 and size of each cached gas bundle (`data.bundles`; null with a reason when the server holds it), and `--dry-run` counts planned, done and remaining rays without writing. Tests: SIGKILL-and-resume gives byte-identical outputs; remote runs say why the hash is null.
