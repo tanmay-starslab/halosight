@@ -249,7 +249,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))] // stub interpreter is a shell script
 mod http_tests {
     //! CI-safe: a stub interpreter stands in for the managed `jax` env, so no real package is needed.
     use crate::{build_router, AppState};
