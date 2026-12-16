@@ -3967,6 +3967,13 @@ body.rail-resizing {
   }
 }
 
+/* Below 1080 px the 238 px rail clips its selects and Customize; 264 px fits them (still draggable). */
+@media (min-width: 821px) and (max-width: 1080px) {
+  .scale-rail:not(.collapsed) {
+    width: var(--cgs-rail-w, 264px);
+  }
+}
+
 /* Keep a transient loading pill from being clipped behind the center actions at laptop widths. */
 @media (max-width: 1320px) {
   .status-bar .status-group-right .sb-btn-label {
