@@ -38,7 +38,7 @@ describe('engine provenance line', () => {
   it('never calls a preview upstream and has no dot or pipe separators', () => {
     const t = buildProvenanceLine(pre('x', null));
     assert.ok(!/upstream code/.test(t));
-    assert.ok(!/[|·•]/.test(t));
+    assert.ok(!/[|\u00b7\u2022]/.test(t));
   });
 
   it('renders the line in the modal of every registered toolkit', async () => {

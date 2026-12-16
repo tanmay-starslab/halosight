@@ -140,7 +140,6 @@ pub async fn voigtfit_run_handler(
             }
             Ok(Err(err_msg)) => crate::provenance::note_upstream_failure(err_msg),
             Err(e) => crate::provenance::note_upstream_failure(e.to_string()),
-            _ => {}
         }
     }
 
