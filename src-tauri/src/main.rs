@@ -1936,6 +1936,7 @@ mod tests {
                 "allow-get-embedded-server-config",
                 "allow-take-pending-open-files",
                 "allow-desktop-update-check",
+                "allow-desktop-update-download",
                 "allow-desktop-update-install",
                 "allow-start-openrouter-oauth-listener",
                 "allow-await-openrouter-oauth-callback",
