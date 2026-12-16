@@ -58,6 +58,21 @@ pub struct BrickedMeta {
     pub support: IndexSupport,
     /// Per brick: max over cells of `max(hsml, r_eq)` [kpc].
     pub brick_max_size_kpc: Vec<f32>,
+    /// Per brick: max over cells of the 2D-map kernel support radius `H` [kpc] (the `h` of
+    /// `volume::cell_volume_and_h_kpc`, rounded up to f32). Empty in packs written before maps
+    /// were supported; such a pack serves rays only.
+    #[serde(default)]
+    pub brick_max_map_h_kpc: Vec<f32>,
+    /// Bulk gas velocity of the FULL snapshot [km/s]: the kinematic maps subtract it, and a
+    /// footprint subset would give another value.
+    #[serde(default)]
+    pub bulk_velocity_kms: Option<[f64; 3]>,
+}
+
+/// Smallest f32 that is `>= v`.
+fn f32_ceil(v: f64) -> f32 {
+    let f = v as f32;
+    if (f as f64) >= v { f } else { f32::from_bits(f.to_bits() + 1) }
 }
 
 fn columns_of(s: &GasSnapshot) -> Vec<(String, &[f32])> {
@@ -153,8 +168,9 @@ pub fn write_pack(snap: &GasSnapshot, dir: &Path, brick_cells: usize) -> Result<
     );
     let mut bricks = Vec::new();
     let mut max_size = Vec::new();
+    let mut max_h = Vec::new();
     for (bi, chunk) in order.chunks(brick_cells).enumerate() {
-        let (mut bmin, mut bmax, mut ms) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0.0f32);
+        let (mut bmin, mut bmax, mut ms, mut mh) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3], 0.0f32, 0.0f32);
         for &(_, i) in chunk {
             let i = i as usize;
             for (k, (_, c)) in cols.iter().enumerate() {
@@ -170,6 +186,10 @@ pub fn write_pack(snap: &GasSnapshot, dir: &Path, brick_cells: usize) -> Result<
             if s.is_finite() {
                 ms = ms.max(s);
             }
+            let (_, h) = crate::volume::cell_volume_and_h_kpc_pub(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            if h.is_finite() {
+                mh = mh.max(f32_ceil(h));
+            }
         }
         bricks.push(SpatialBrick {
             key: chunk[0].0,
@@ -180,6 +200,7 @@ pub fn write_pack(snap: &GasSnapshot, dir: &Path, brick_cells: usize) -> Result<
             bbox_max: bmax,
         });
         max_size.push(ms);
+        max_h.push(mh);
     }
     out.flush().map_err(|e| e.to_string())?;
     let bd = BrickDirectory::new(lo, hi, 1, bricks);
@@ -194,6 +215,8 @@ pub fn write_pack(snap: &GasSnapshot, dir: &Path, brick_cells: usize) -> Result<
         snapshot: snap.meta.clone(),
         support,
         brick_max_size_kpc: max_size,
+        brick_max_map_h_kpc: max_h,
+        bulk_velocity_kms: Some(snap.bulk_velocity_kms()),
     };
     std::fs::write(dir.join(META_FILE), serde_json::to_vec(&meta).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -233,6 +256,7 @@ impl BrickedPack {
         if dir.total_cells != meta.n_cells
             || meta.record_bytes != 4 * meta.columns.len()
             || meta.brick_max_size_kpc.len() != dir.bricks.len()
+            || !(meta.brick_max_map_h_kpc.is_empty() || meta.brick_max_map_h_kpc.len() == dir.bricks.len())
             || meta.columns.len() < CORE.len()
             || meta.columns[..CORE.len()] != CORE
         {
@@ -441,7 +465,7 @@ impl BrickedPack {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Deterministic cloud of `n` cells with element fractions, ne, and varied sizes.
