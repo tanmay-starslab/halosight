@@ -39,7 +39,7 @@
   "log_mass": 10.5,
   "logzsol": -0.2,
   "redshift": 0.7,
-  "sfh_model": "continuity_nonparametric"
+  "sfh_model": "continuity_leja19"
  },
  "pyigm": {
   "cddf_model": "prochaska2014",

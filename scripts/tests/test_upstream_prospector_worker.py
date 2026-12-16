@@ -83,3 +83,16 @@ def test_prospector_builds_model_with_nebular_and_no_sps_home(monkeypatch: pytes
     assert res["fsps_sps_executed"] is False
     assert "FSPS data not installed" in res["fsps_note"]  # honest: no spectra without FSPS data
     monkeypatch.delenv("SPS_HOME", raising=False)
+
+
+def test_modal_sfh_names_select_the_continuity_template() -> None:
+    import re
+
+    ts = (Path(__file__).resolve().parents[2] / "ui/src/components/ProspectorToolkitModal.ts").read_text()
+    modal = re.search(r"type ProspectorSfhModel = ([^;]+);", ts).group(1)
+    names = re.findall(r"'(\w+)'", modal)
+    assert "continuity_leja19" in names
+    import upstream_bagpipes_prospector_worker as w
+
+    for n in names:
+        assert (n in w.CONTINUITY_SFH_NAMES) == n.startswith("continuity"), n

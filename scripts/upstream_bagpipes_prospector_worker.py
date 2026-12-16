@@ -265,6 +265,10 @@ def run_upstream_bagpipes(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# The modal sends "continuity_leja19"; before this it fell through to the parametric template unnoticed.
+CONTINUITY_SFH_NAMES = ("continuity_leja19", "continuity_nonparametric", "continuity", "nonparametric")
+
+
 def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute real upstream astro-prospector (`prospect.models.SpecModel` + `sedpy` + optional FSPS)."""
     quiet = io.StringIO()
@@ -296,7 +300,7 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
     log_mass = _clamp(payload.get("log_mass", 10.5), 6.0, 13.0, 10.5)
     logzsol = _clamp(payload.get("logzsol", -0.2), -2.0, 0.3, -0.2)
     sfh_raw = str(payload.get("sfh_model", "continuity_nonparametric")).strip().lower()
-    is_continuity = sfh_raw in ("continuity_nonparametric", "continuity", "nonparametric")
+    is_continuity = sfh_raw in CONTINUITY_SFH_NAMES
     tage_gyr = _clamp(payload.get("tage_gyr", 5.0), 0.05, t_univ, min(5.0, t_univ * 0.6))
     tau_gyr = _clamp(payload.get("tau_gyr", 1.5), 0.05, 20.0, 1.5)
     dust2 = _clamp(payload.get("dust2", 0.4), 0.0, 4.0, 0.4)
