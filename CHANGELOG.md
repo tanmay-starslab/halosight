@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- UI audit of v0.9.3: the Command Palette hint text meets 4.5:1 contrast, Labs Hub card titles show their full name on hover, Spectra absorber chips have a 24 px pointer target, the rail fits its selects and Customize at 1024 px (264 px wide below 1080 px), accent theme names are no longer cut off in Settings, and the Help menu says "Search Documentation".
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
 - 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
 - A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
