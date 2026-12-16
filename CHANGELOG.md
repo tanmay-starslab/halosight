@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- Updates: one pill at the right end of the header replaces the corner card and the Software Update dialog. Hidden while up to date; Update available (Download, Skip this version) on builds that cannot install themselves; on signed builds the update downloads in the background (Downloading 42%) and the pill turns blue as Restart to update, with Later. Help, Check for Updates opens the same popover and ignores Skip. New shell command `desktop_update_download` stages the verified package in memory; `desktop_update_install` installs it and restarts.
-
 ### Fixed
 
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
@@ -20,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updates: one pill at the right end of the header replaces the corner card and the Software Update dialog. Hidden while up to date; Update available (Download, Skip this version) on builds that cannot install themselves; on signed builds the update downloads in the background (Downloading 42%) and the pill turns blue as Restart to update, with Later. Help, Check for Updates opens the same popover and ignores Skip. New shell command `desktop_update_download` stages the verified package in memory; `desktop_update_install` installs it and restarts.
 - 2D `exact` deposition is fast and bounded. Pixel mass fractions come from a tabulated cumulative projected kernel (a four-corner difference per pixel, validated against direct integration to 1e-6 relative), about 100 times faster than the adaptive quadrature, and the fixed 40 million pixel-cell refusal is replaced by a time budget from a once-per-process cost calibration (`CGS_MAP_EXACT_BUDGET` seconds, default 30). Same error text when exceeded. On the 2.03 M cell 488530 bundle a 2048 by 2048 exact map takes 4.8 s on 32 threads. Mass is conserved for every cell inside the view.
 
 ### Added
