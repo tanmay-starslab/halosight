@@ -21,6 +21,7 @@ import {
   parseUploadedToolkitFile,
   triggerToolkitEnvInstall,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
 export type PpxfEngineMode = 'auto' | 'upstream' | 'preview';
 export type PpxfPresetId =
@@ -990,7 +991,7 @@ export class PpxfToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'ppxf');
       url.searchParams.set('preset', this.preset);
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      openPopoutWindow(url.toString());
     });
 
     this.el.querySelector('[data-ppxf-preset]')?.addEventListener('change', (ev) => {

@@ -526,6 +526,19 @@ fn weighted_welford_merge(
     *wa = new_w;
 }
 
+/// Stride coprime to `n` (about `0.618 n`): `k -> k * stride mod n` is a bijection on `0..n` that
+/// sends neighbouring indices far apart, used to balance the exact deposition across rayon chunks.
+fn exact_stride(n: usize) -> u64 {
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let mut s = ((n as f64 * 0.618_033_988_749_894_9) as u64).max(1);
+    while gcd(s, n.max(1) as u64) != 1 {
+        s += 1;
+    }
+    s
+}
+
 pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap, String> {
     render_field_map_opts(snap, req, &MapOpts::default())
 }
@@ -818,10 +831,7 @@ pub fn render_field_map_opts(
                 )
             })
             .reduce(|| 0u64, u64::saturating_add);
-        crate::sph_deposit::check_exact_2d_budget(
-            evals,
-            crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
-        )?;
+        crate::sph_deposit::check_exact_2d_time_budget(evals)?;
     }
 
     let voronoi_grid = if !voronoi { None } else { Some({
@@ -859,10 +869,15 @@ pub fn render_field_map_opts(
         g
     }) };
 
+    let (n_cells, stride) = (snap.len(), exact_stride(snap.len()));
     let g = if let Some(g) = voronoi_grid { g } else { (0..snap.len())
         .into_par_iter()
         .with_min_len(min_len)
-        .fold(make, |mut g, i| {
+        .fold(make, |mut g, k| {
+            // Exact: cells in snapshot order are spatially clustered, so a zoom puts every big-footprint
+            // cell in a few chunks. A coprime stride spreads them over all chunks (work balance only;
+            // sums are reordered, results agree to rounding).
+            let i = if exact.is_some() { (k as u64 * stride % n_cells as u64) as usize } else { k };
             let d0 = snap.delta_kpc(
                 [
                     snap.x_kpc[i] as f64,
@@ -2316,10 +2331,7 @@ pub fn render_panel_grid(
                     )
                 })
                 .reduce(|| 0u64, u64::saturating_add);
-            crate::sph_deposit::check_exact_2d_budget(
-                evals,
-                crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
-            )?;
+            crate::sph_deposit::check_exact_2d_time_budget(evals)?;
         }
 
         (0..snap.len())
@@ -3363,6 +3375,131 @@ mod tests {
             for x in 16..48 {
                 let v = m.values[y * 64 + x] as f64;
                 assert!((v - 2.0e5_f64.log10()).abs() < 1e-5, "T map {v}");
+            }
+        }
+    }
+
+    /// Smoothly varying cell masses so that column maps are not flat.
+    fn wavy_mass(snap: &mut GasSnapshot) {
+        for i in 0..snap.len() {
+            let f = 1.0 + 0.8 * (0.2 * snap.x_kpc[i]).cos() * (0.15 * snap.y_kpc[i]).cos();
+            snap.mass_msun[i] *= f;
+        }
+    }
+
+    fn total_h(m: &FieldMap) -> f64 {
+        let area_cm2 = (m.pixel_scale_kpc * KPC_TO_CM).powi(2);
+        m.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * area_cm2).sum()
+    }
+
+    #[test]
+    fn exact_conserves_mass_for_every_npix_and_zoom() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        let expect = 1e-3 * (100.0 * 100.0 * 80.0) * crate::xray::KPC3_TO_CM3;
+        let mut worst = 0.0_f64;
+        let snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        // view always contains every cell's support; n_pix and zoom (pixel size) vary together
+        for n_pix in [16usize, 31, 64, 128, 256] {
+            for half in [75.0, 100.0, 250.0, 1000.0] {
+                for kernel in [SphKernel::CubicSpline, SphKernel::WendlandC2] {
+                    let mut r = req(&snap, "nH", MapMethod::Column);
+                    r.half_extent_kpc = half;
+                    r.n_pix = n_pix;
+                    r.deposition = Deposition::Exact(kernel);
+                    let m = render_field_map(&snap, &r).unwrap();
+                    let rel = ((total_h(&m) - expect) / expect).abs();
+                    worst = worst.max(rel);
+                    // the map stores f32 log10 (ulp 1.9e-6 at log N = 19), so a one-pixel map cannot do better;
+                    // the deposition itself is checked to 1e-12 in sph_deposit tests
+                    assert!(rel < 4e-6, "n={n_pix} half={half} {kernel:?}: {rel:.2e}");
+                }
+            }
+        }
+        println!("exact mass conservation, worst relative error {worst:.3e} (map stored as f32 log10)");
+    }
+
+    #[test]
+    fn exact_agrees_with_fast_where_cells_are_resolved() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        // support H = 12 kpc on 2.5 kpc pixels (about 10 pixels across): both paths resolve the cells
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 12.0);
+        wavy_mass(&mut snap);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.half_extent_kpc = 80.0;
+        let fast = render_field_map(&snap, &r).unwrap();
+        r.deposition = Deposition::Exact(SphKernel::CubicSpline);
+        let exact = render_field_map(&snap, &r).unwrap();
+        let inner = (20..44).flat_map(|y| (20..44).map(move |x| y * 64 + x));
+        let worst = inner.map(|p| (fast.values[p] - exact.values[p]).abs()).fold(0.0_f32, f32::max);
+        println!("exact vs fast, resolved cells: max |dlog10 N| = {worst:.3e}");
+        assert!(worst < 2e-2, "{worst}");
+    }
+
+    #[test]
+    fn exact_map_is_invariant_under_thread_count() {
+        use crate::sph_deposit::{Deposition, SphKernel};
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 7.0);
+        wavy_mass(&mut snap);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.half_extent_kpc = 80.0;
+        r.n_pix = 96;
+        r.deposition = Deposition::Exact(SphKernel::CubicSpline);
+        let run = |t: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+            pool.install(|| render_field_map(&snap, &r).unwrap())
+        };
+        let (a, b) = (run(1), run(4));
+        // float sums are reordered by the parallel fold: allow one f32 ulp of the log value
+        let worst = a.values.iter().zip(&b.values).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+        println!("1 vs 4 threads: max |dlog10 N| = {worst:.3e}");
+        assert!(worst <= 4.0 * f32::EPSILON * 24.0, "{worst}");
+        assert!(((total_h(&a) - total_h(&b)) / total_h(&a)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn exact_work_check_is_a_time_budget_not_the_old_fixed_cap() {
+        use crate::sph_deposit::{with_exact_budget_s, Deposition, SphKernel, DEFAULT_EXACT_2D_EVAL_BUDGET};
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 2.0e5);
+        snap.hsml_kpc.iter_mut().for_each(|h| *h = 12.0);
+        let mut r = req(&snap, "nH", MapMethod::Column);
+        r.half_extent_kpc = 80.0;
+        r.n_pix = 512;
+        r.deposition = Deposition::Exact(SphKernel::CubicSpline);
+        // 3200 cells; at 1024 pixels each covers about 154 x 154 pixels (7.6e7 evaluations, over the legacy 4e7 cap)
+        let ok = render_field_map(&snap, &r).unwrap();
+        assert_eq!(ok.width, 512);
+        r.n_pix = 1024;
+        let wide = MapOpts { max_pix: 4096, ..Default::default() };
+        let big = render_field_map_opts(&snap, &r, &wide).expect("old fixed cap refused this; the time budget must not");
+        assert_eq!(big.width, 1024);
+        let evals = 3200u64 * 154 * 154;
+        assert!(evals > DEFAULT_EXACT_2D_EVAL_BUDGET, "test must exceed the legacy cap");
+        // a tiny budget refuses with the documented message, nothing is rendered
+        let err = with_exact_budget_s(1e-6, || render_field_map_opts(&snap, &r, &wide)).unwrap_err();
+        assert!(err.starts_with("Exact 2D deposition work budget exceeded: "), "{err}");
+        assert!(err.contains("CGS_MAP_EXACT_BUDGET"), "{err}");
+        // fast deposition is never budgeted
+        r.deposition = Deposition::Fast;
+        assert!(with_exact_budget_s(1e-6, || render_field_map_opts(&snap, &r, &wide)).is_ok());
+    }
+
+    #[test]
+    fn exact_stride_is_a_bijection_that_spreads_neighbours() {
+        for n in [1usize, 2, 3, 10, 97, 1000, 4096, 65_537, 2_028_706] {
+            let s = exact_stride(n);
+            let mut seen = vec![false; n.min(70_000)];
+            if n <= 70_000 {
+                for k in 0..n {
+                    let i = (k as u64 * s % n as u64) as usize;
+                    assert!(!seen[i], "n={n}: {i} hit twice");
+                    seen[i] = true;
+                }
+            }
+            if n > 100 {
+                let gap = |k: u64| ((k + 1) * s % n as u64).abs_diff(k * s % n as u64);
+                assert!(gap(5) > n as u64 / 20 || n as u64 - gap(5) > n as u64 / 20, "n={n} neighbours stay close");
             }
         }
     }

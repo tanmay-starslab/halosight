@@ -15,6 +15,7 @@ import {
   type RealDataBridgeBarHandle,
   type ToolkitUploadInspectResult,
 } from '../lib/toolkitRealDataBridge';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
   | 'm12f_bursty_z2'
@@ -911,7 +912,7 @@ export class GizmoFireToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'gizmo-fire');
       url.searchParams.set('preset', this.config.preset);
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      openPopoutWindow(url.toString());
     });
 
     const presetEl = root.querySelector<HTMLSelectElement>('#gf-preset');

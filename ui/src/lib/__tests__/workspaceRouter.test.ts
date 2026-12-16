@@ -353,7 +353,7 @@ test('WorkspaceRouter popOut avoids noopener null-return bug and nulls opener', 
   try {
     const res = router.popOut('fits');
     assert.equal(res.opened, true);
-    assert.equal(seenFeatures, undefined);
+    assert.ok(!String(seenFeatures ?? '').includes('noopener'));
     assert.equal(fakeWin.opener, null);
     assert.equal(new URL(res.url).searchParams.get('workspace'), 'fits');
 

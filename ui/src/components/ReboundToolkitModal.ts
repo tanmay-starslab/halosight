@@ -22,6 +22,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
 export type ReboundEngineMode = 'auto' | 'upstream' | 'preview';
 export type ReboundPresetId =
@@ -1170,7 +1171,7 @@ export class ReboundToolkitModal {
       url.searchParams.delete('workflow');
       url.searchParams.delete('step');
       url.searchParams.delete('lab');
-      const win = window.open(url.toString(), '_blank', 'noopener,noreferrer');
+      const win = openPopoutWindow(url.toString());
       if (win) win.opener = null;
     });
 
