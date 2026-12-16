@@ -10,6 +10,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** — Verified power-user `cgs` CLI recipes (`health`, `inspect`, `raycast`, `survey`, `map`, `volume`, `backends`, `toolkit`, `--json`, `--hi-model`, `--salsa-compat`)
 - **[docs/BATCH_SURVEY.md](BATCH_SURVEY.md)** — Batch survey from one spec file (`cgs survey run`): sightline rules, Voigt fits, covering fractions, resume, Slurm, provenance
 - **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** — Live execution matrix for all 46 Dual-Engine Toolkits &amp; upstream workbenches
+- **[docs/TOOLKIT_ENGINE_STATUS.md](TOOLKIT_ENGINE_STATUS.md)** — Generated engine status for all 46 toolkits: default Run versus requested upstream Run
 - **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition
 - **[docs/GPU_TIER.md](GPU_TIER.md)** — 3D quality tier by device, the Mac "Apple GPU" rule, override and context-loss behaviour
