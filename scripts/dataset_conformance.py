@@ -154,8 +154,11 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
         if r.get("licence_key") and r["licence_key"].lower() not in lic:
             errs.append(f"{rid}: licence_key '{r['licence_key']}' has no entry in USEOFDATA.md")
         ap = r.get("atlas_parity", "")
-        if not (ap.startswith("none:") and ap[5:].strip()) and not (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir()):
-            errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>' or 'none: reason', got {ap!r}")
+        live_ids = {g["dataset"] for g in json.loads((FIXTURES.parent / "atlas_parity_live" / "galaxies.json").read_text())["galaxies"]}
+        if not ((ap.startswith("none:") and ap[5:].strip()) or (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir())
+                or (ap == "live:atlas_parity_live" and rid in live_ids)):
+            errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>', 'live:atlas_parity_live' (the dataset has a galaxy in "
+                        f"scripts/tests/fixtures/atlas_parity_live/galaxies.json) or 'none: reason', got {ap!r}")
         if not r.get("decisions"):
             errs.append(f"{rid}: decisions is empty (link the owner decision or write 'none: reason')")
         key = (r.get("scale"), r.get("suite"))

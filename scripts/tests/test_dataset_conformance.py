@@ -184,6 +184,16 @@ class TestRegistry(unittest.TestCase):
         self.assertTrue(any("USEOFDATA" in e for e in errs))
         self.assertTrue(any("atlas_parity" in e for e in errs))
 
+    def test_live_parity_needs_a_galaxy_in_the_live_list(self):
+        reg = copy.deepcopy(REG)
+        ids = [r["id"] for r in reg["datasets"] if r["atlas_parity"] == "live:atlas_parity_live"]
+        self.assertTrue(ids)
+        other = next(r for r in reg["datasets"] if r["id"] not in ids)
+        other["atlas_parity"] = "live:atlas_parity_live"
+        errs = [e for e in self.problems(reg) if "atlas_parity" in e]
+        self.assertEqual(len(errs), 1)
+        self.assertIn(other["id"], errs[0])
+
     def test_yes_without_its_prerequisite_fails(self):
         reg = copy.deepcopy(REG)
         c = reg["datasets"][0]["capabilities"]

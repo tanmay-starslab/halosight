@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/e2e_atlas_parity_live.py` and the weekly, non-required workflow `atlas-parity-live.yml`: 12 real hosted galaxies (TNG50 default and sets 0 to 3, Auriga, FIRE-2, SIMBA, Illustris, TNG100, TNG300, CAMELS) rendered in the CGM Atlas (HEAD) and in HaloSight with the same camera and software GL; fails on a mean abs difference over 2, a star cube without a hosted gzip copy, or an INEXACT decode, uploads montages and keeps one tracking issue (#2918).
+
 ### Changed
 
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
