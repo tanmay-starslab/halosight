@@ -23,6 +23,7 @@
         "height": 900,
         "minWidth": 1024,
         "minHeight": 700,
+        "maximized": true,
         "resizable": true,
         "onNewWindow": {
           "action": "allowTauriWindow",

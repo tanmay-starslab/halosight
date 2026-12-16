@@ -31,6 +31,7 @@ import {
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
 import { setInlineParts } from '../lib/inlineParts';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -904,7 +905,7 @@ export class ProspectorToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'prospector');
       url.searchParams.set('preset', this.activePreset);
-      window.open(url.toString(), '_blank', 'noopener');
+      openPopoutWindow(url.toString());
     });
 
     // Preset selector

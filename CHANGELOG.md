@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
+- Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
+
 ### Fixed
 
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.

@@ -12,6 +12,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
 export type RadexPresetId =
@@ -825,7 +826,7 @@ export class RadexToolkitModal {
     this.el.querySelector('[data-radex-popout]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       const popoutUrl = buildRadexPopoutUrl(window.location.href, this.config, this.activePreset);
-      window.open(popoutUrl, '_blank', 'noopener,noreferrer');
+      openPopoutWindow(popoutUrl);
     });
 
     this.installEnvBtnEl?.addEventListener('click', () => {

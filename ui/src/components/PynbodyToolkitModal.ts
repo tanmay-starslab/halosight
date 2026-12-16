@@ -15,6 +15,7 @@ import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist'
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -1313,7 +1314,7 @@ export class PynbodyToolkitModal {
     url.searchParams.delete('workflow');
     url.searchParams.delete('step');
     url.searchParams.delete('lab');
-    window.open(url.toString(), '_blank', 'noopener,noreferrer,width=1360,height=900');
+    openPopoutWindow(url.toString());
   }
 
   private syncControlsFromParams(): void {
