@@ -438,6 +438,13 @@ pub struct FieldMap {
     pub redshift: f64,
     pub rvir_kpc: f64,
     pub cells_used: usize,
+    /// Cells wider than `DIRECT_SUPPORT_PIX` pixels, deposited on a coarse grid and upsampled
+    /// (no cell is cut). 0 when every cell was sampled on the output grid.
+    #[serde(default)]
+    pub coarse_cells: usize,
+    /// Cells whose kernel was still cut at `MAX_KERNEL_RADIUS_PIX` (extremum and sigma maps only).
+    #[serde(default)]
+    pub support_capped_cells: usize,
     pub min: f64,
     pub max: f64,
     pub p5: f64,
@@ -468,11 +475,25 @@ enum Acc {
     Min,
 }
 
+/// Coarse accumulator for cells whose support is too wide to sample at pixel centres cheaply
+/// (see [`DIRECT_SUPPORT_PIX`]): `s x s` fine pixels per coarse pixel, one padding ring.
+struct Level {
+    s: usize,
+    w: usize,
+    a: Vec<f64>,
+    b: Vec<f64>,
+}
+
 struct Grids {
     a: Vec<f64>,
     b: Vec<f64>,
     c: Vec<f64>,
     cells: usize,
+    /// Cells deposited on a coarse level and upsampled.
+    coarse_cells: usize,
+    /// Cells whose support was still cut at `MAX_KERNEL_RADIUS_PIX` (extremum, sigma maps).
+    capped_cells: usize,
+    levels: Vec<Option<Level>>,
     lut_acc: crate::diagnostics::LutOutOfRangeAcc,
     stencil: Vec<(usize, f64)>,
 }
@@ -593,6 +614,58 @@ pub fn gaussian_blur_reflect_rect(buf: &mut Vec<f64>, nx: usize, ny: usize, sigm
     *buf = transpose(&b, ny);
 }
 
+/// Widest kernel support (pixels) sampled directly at pixel centres on the output grid. Wider
+/// cells go to a coarse level with a support of `DIRECT_SUPPORT_PIX / 2 .. DIRECT_SUPPORT_PIX`
+/// coarse pixels and are upsampled bilinearly, so the work per cell stays bounded and no cell is cut.
+pub(crate) const DIRECT_SUPPORT_PIX: f64 = 48.0;
+
+/// Test-only switch that restores the old 24 pixel cut, to prove the tests would catch it.
+#[cfg(test)]
+pub(crate) static RESTORE_OLD_CAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Coarse level `k` (block `2^k`) for a support of `r_pix` pixels; 0 = sample directly.
+fn coarse_level(r_pix: f64) -> usize {
+    if r_pix <= DIRECT_SUPPORT_PIX {
+        0
+    } else {
+        ((r_pix / DIRECT_SUPPORT_PIX).log2().ceil() as usize).min(20)
+    }
+}
+
+impl Level {
+    fn new(s: usize, gx: usize, gy: usize, column: bool) -> Self {
+        let (w, h) = (gx.div_ceil(s) + 2, gy.div_ceil(s) + 2);
+        Level { s, w, a: vec![0.0; w * h], b: if column { Vec::new() } else { vec![0.0; w * h] } }
+    }
+}
+
+/// Add the bilinear upsample of coarse grid `src` (mass per coarse pixel) to the fine grid `dst`.
+/// Fine pixel `i` sits at coarse coordinate `(i - (s-1)/2) / s`; the weights sum to `s^2` over each
+/// coarse pixel's footprint, so total mass is kept.
+fn upsample_add(dst: &mut [f64], gx: usize, gy: usize, lv: &Level, src: &[f64]) {
+    let sf = lv.s as f64;
+    let inv_s2 = 1.0 / (sf * sf);
+    let axis = |n: usize| -> Vec<(usize, f64)> {
+        (0..n)
+            .map(|i| {
+                let t = (i as f64 - (sf - 1.0) * 0.5) / sf;
+                let i0 = t.floor();
+                ((i0 as i64 + 1) as usize, t - i0)
+            })
+            .collect()
+    };
+    let (tx, ty) = (axis(gx), axis(gy));
+    let w = lv.w;
+    dst.par_chunks_mut(gx).zip(ty).for_each(|(row, (j0, fy))| {
+        let (r0, r1) = (j0 * w, (j0 + 1) * w);
+        for (v, &(i0, fx)) in row.iter_mut().zip(&tx) {
+            let lo = (1.0 - fx) * src[r0 + i0] + fx * src[r0 + i0 + 1];
+            let hi = (1.0 - fx) * src[r1 + i0] + fx * src[r1 + i0 + 1];
+            *v += inv_s2 * ((1.0 - fy) * lo + fy * hi);
+        }
+    });
+}
+
 /// [`render_field_map`] with optional kernel-support scaling, post-smoothing and a memory bound.
 pub fn render_field_map_opts(
     snap: &GasSnapshot,
@@ -691,6 +764,9 @@ pub fn render_field_map_opts(
         b: if is_column { Vec::new() } else { vec![0.0; n_pix] },
         c: if sigma { vec![0.0; n_pix] } else { Vec::new() },
         cells: 0,
+        coarse_cells: 0,
+        capped_cells: 0,
+        levels: Vec::new(),
         lut_acc: crate::diagnostics::LutOutOfRangeAcc::new(),
         stencil: Vec::with_capacity(128),
     };
@@ -905,9 +981,17 @@ pub fn render_field_map_opts(
             // Support convention reconciled with `volume::cell_volume_and_h_kpc` (full support
             // radius H = max(2 r_cell, hsml)). Exact deposition uses H directly with no pixel floor
             // or cap.
-            let r_max = h_kpc
-                .max(1.35 * pix)
-                .min(MAX_KERNEL_RADIUS_PIX as f64 * pix);
+            // Sum maps never cut a cell: wide ones go to a coarse level. Only extremum and sigma
+            // maps keep the `MAX_KERNEL_RADIUS_PIX` cap (they cannot be upsampled).
+            let r_floor = h_kpc.max(1.35 * pix);
+            #[cfg(test)]
+            let old_cap = RESTORE_OLD_CAP.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(not(test))]
+            let old_cap = false;
+            let coarse_ok = !old_cap && acc == Acc::Sum && exact.is_none() && !nearest && !sky && !sigma;
+            let level_k = if coarse_ok { coarse_level(r_floor * inv_pix) } else { 0 };
+            let capped_kpc = MAX_KERNEL_RADIUS_PIX as f64 * pix;
+            let r_max = if coarse_ok { r_floor } else { r_floor.min(capped_kpc) };
             let r_cull = match exact {
                 _ if nearest => 0.0,
                 Some(_) => h_kpc,
@@ -947,14 +1031,24 @@ pub fn render_field_map_opts(
                 return g;
             }
 
-            let px = (u + half) * inv_pix - 0.5;
-            let py = (v + half_y) * inv_pix - 0.5;
-            let r_max_pix = r_max * inv_pix;
+            // Level 0 is the output grid; level k samples on blocks of s = 2^k pixels with one
+            // padding ring (identical arithmetic at s = 1).
+            let sf = (1usize << level_k) as f64;
+            let pad = if level_k > 0 { 1 } else { 0 };
+            let (lgx, lgy) = if level_k > 0 {
+                (gx.div_ceil(1 << level_k) + 2, gy.div_ceil(1 << level_k) + 2)
+            } else {
+                (gx, gy)
+            };
+            let (inv_lp, lpix) = (inv_pix / sf, pix * sf);
+            let px = (u + half) * inv_lp - 0.5 + pad as f64;
+            let py = (v + half_y) * inv_lp - 0.5 + pad as f64;
+            let r_max_pix = r_max * inv_lp;
             let r_pix = r_max_pix.ceil() as i32;
             let (cx, cy) = (px.round() as i32, py.round() as i32);
-            let inv_r = pix / r_max;
+            let inv_r = lpix / r_max;
             let inv_r2 = inv_r * inv_r;
-            let (lastx, lasty) = (gx as i32 - 1, gy as i32 - 1);
+            let (lastx, lasty) = (lgx as i32 - 1, lgy as i32 - 1);
 
             // MaxIp / MinIp only depend on kernel support (m4_kernel_weight(q) > 0 iff q^2 < 1),
             // so we can skip Pass 1 (w_sum) and all sqrt/m4 evaluations completely.
@@ -1042,7 +1136,7 @@ pub fn render_field_map_opts(
                 let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
                 let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
                 let y_in_bounds = iy >= 0 && iy <= lasty;
-                let row_off = if y_in_bounds { iy as usize * gx } else { 0 };
+                let row_off = if y_in_bounds { iy as usize * lgx } else { 0 };
                 for ix in ix0..=ix1 {
                     let ddx = ix as f64 - px;
                     let q2 = ddy2 + (ddx * ddx) * inv_r2;
@@ -1069,6 +1163,11 @@ pub fn render_field_map_opts(
             let num_s = num * inv_w_sum;
             let den_s = den * inv_w_sum;
             g.cells += 1;
+            if level_k > 0 {
+                g.coarse_cells += 1;
+            } else if !coarse_ok && !nearest && !sky && exact.is_none() && r_floor > capped_kpc {
+                g.capped_cells += 1;
+            }
             if uses_cloudy_lut {
                 g.lut_acc.push(
                     h_kpc,
@@ -1079,7 +1178,23 @@ pub fn render_field_map_opts(
                 );
             }
 
-            if column.is_some() {
+            if level_k > 0 {
+                if g.levels.len() <= level_k {
+                    g.levels.resize_with(level_k + 1, || None);
+                }
+                let lv = g.levels[level_k]
+                    .get_or_insert_with(|| Level::new(1 << level_k, gx, gy, is_column));
+                if is_column {
+                    for &(p, k) in &g.stencil {
+                        lv.a[p] += num_s * k;
+                    }
+                } else {
+                    for &(p, k) in &g.stencil {
+                        lv.a[p] += num_s * k;
+                        lv.b[p] += den_s * k;
+                    }
+                }
+            } else if column.is_some() {
                 for &(p, k) in &g.stencil {
                     g.a[p] += num_s * k;
                 }
@@ -1122,6 +1237,21 @@ pub fn render_field_map_opts(
                 }
             }
             x.cells += y.cells;
+            x.coarse_cells += y.coarse_cells;
+            x.capped_cells += y.capped_cells;
+            if x.levels.len() < y.levels.len() {
+                x.levels.resize_with(y.levels.len(), || None);
+            }
+            for (xl, yl) in x.levels.iter_mut().zip(y.levels) {
+                match (xl.as_mut(), yl) {
+                    (Some(xl), Some(yl)) => {
+                        xl.a.iter_mut().zip(&yl.a).for_each(|(p, q)| *p += q);
+                        xl.b.iter_mut().zip(&yl.b).for_each(|(p, q)| *p += q);
+                    }
+                    (None, yl) => *xl = yl,
+                    _ => {}
+                }
+            }
             if uses_cloudy_lut {
                 x.lut_acc.merge(y.lut_acc);
             }
@@ -1130,6 +1260,12 @@ pub fn render_field_map_opts(
         .unwrap_or_else(make) };
 
     let mut g = g;
+    for lv in std::mem::take(&mut g.levels).into_iter().flatten() {
+        upsample_add(&mut g.a, gx, gy, &lv, &lv.a);
+        if !g.b.is_empty() {
+            upsample_add(&mut g.b, gx, gy, &lv, &lv.b);
+        }
+    }
     if opts.smooth_fwhm_kpc > 0.0 {
         let sigma_pix = opts.smooth_fwhm_kpc / (2.0 * (2.0 * std::f64::consts::LN_2).sqrt()) / pix;
         // A kernel taps 10 sigma wide per pixel: unbounded sigma would allocate or spin without limit.
@@ -1245,6 +1381,8 @@ pub fn render_field_map_opts(
         redshift: z,
         rvir_kpc: snap.meta.rvir_kpc,
         cells_used: g.cells,
+        coarse_cells: g.coarse_cells,
+        support_capped_cells: g.capped_cells,
         min,
         max,
         p5,
@@ -2991,6 +3129,8 @@ pub fn render_panel_grid(
                     redshift: z,
                     rvir_kpc: snap.meta.rvir_kpc,
                     cells_used: gas_acc.cells_used[f_idx],
+                    coarse_cells: 0,
+                    support_capped_cells: 0,
                     min,
                     max,
                     p5,
@@ -5173,6 +5313,12 @@ mod pixel_opts_tests {
     use super::tests::{req, slab};
     use super::*;
 
+    /// The tests share the process-wide mutation switch, so they run one at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn gaussian_blur_matches_scipy_reflect_fixture() {
         let fx: serde_json::Value = serde_json::from_str(include_str!(
@@ -5691,5 +5837,173 @@ pub(crate) mod test_support {
             v.clear();
         }
         s
+    }
+}
+
+/// Fast deposition of cells wider than the old 24 pixel cap (issue 2928): no cell is cut, mass is
+/// kept, the profile matches a brute-force pixel-centre reference, and resolution and zoom agree.
+#[cfg(test)]
+mod wide_cells {
+    use super::tests::{req, slab};
+    use super::*;
+
+    const KPC3: f64 = crate::xray::KPC3_TO_CM3;
+
+    /// `slab(k, 1, ..)` with every cell's support set from `h_pix` (cycled) at pixel `pix` kpc.
+    fn field(k: usize, h_pix: &[f64], pix: f64) -> GasSnapshot {
+        let mut s = slab(k, 1, 20.0, 10.0, |_| 1.0e5);
+        for (i, h) in s.hsml_kpc.iter_mut().enumerate() {
+            *h = (h_pix[i % h_pix.len()] * pix) as f32;
+        }
+        s
+    }
+
+    fn render(s: &GasSnapshot, half: f64, n: usize) -> FieldMap {
+        let mut r = req(s, "nH", MapMethod::Column);
+        (r.half_extent_kpc, r.n_pix) = (half, n);
+        render_field_map_opts(s, &r, &MapOpts { max_pix: 8192, ..Default::default() }).unwrap()
+    }
+
+    /// Total H in the map, from the f32 log10 values.
+    fn total(m: &FieldMap) -> f64 {
+        let a = (m.pixel_scale_kpc * KPC_TO_CM).powi(2);
+        m.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * a).sum()
+    }
+
+    fn expected(s: &GasSnapshot) -> f64 {
+        (0..s.len())
+            .map(|i| {
+                let (vol, _) =
+                    crate::volume::cell_volume_and_h_kpc(s.mass_msun[i], s.nh_cm3[i], s.hsml_kpc[i]);
+                s.nh_cm3[i] as f64 * vol * KPC3
+            })
+            .sum()
+    }
+
+    #[test]
+    fn mass_is_conserved_for_cells_straddling_the_old_cap() {
+        let _g = serial();
+        // pixel 1 kpc; supports 10..200 pixels straddle the old cap (24), the direct limit (48)
+        // and several coarse levels. 1, 9 and 10000 cells; the view holds every support.
+        let h = [10.0, 24.0, 25.0, 40.0, 48.0, 49.0, 96.0, 100.0, 200.0];
+        for k in [1usize, 3, 100] {
+            let s = field(k, &h, 1.0);
+            let m = render(&s, 256.0, 512);
+            let rel = ((total(&m) - expected(&s)) / expected(&s)).abs();
+            assert!(rel < 5e-6, "{} cells: {rel:.2e}", s.len()); // f32 log10 storage limits this
+            assert!(m.coarse_cells > 0 || k == 1, "k={k} coarse {}", m.coarse_cells);
+            assert_eq!(m.support_capped_cells, 0);
+        }
+    }
+
+    #[test]
+    fn wide_cell_matches_brute_force_pixel_centre_profile() {
+        let _g = serial();
+        // one cell of support 100 px at the centre: map value = M k(r)/sum k at every pixel
+        let (n, hp) = (512usize, 100.0);
+        let s = field(1, &[hp], 1.0);
+        let m = render(&s, 256.0, n);
+        let (vol, h) = crate::volume::cell_volume_and_h_kpc(s.mass_msun[0], s.nh_cm3[0], s.hsml_kpc[0]);
+        assert!((h - hp).abs() < 1e-3, "support {h}");
+        let c = 0.5 * n as f64 - 0.5;
+        let kern = |ix: usize, iy: usize| {
+            let r = ((ix as f64 - c).powi(2) + (iy as f64 - c).powi(2)).sqrt() / hp;
+            if r < 1.0 { m4_kernel_weight(r) } else { 0.0 }
+        };
+        let ksum: f64 = (0..n * n).map(|p| kern(p % n, p / n)).sum();
+        let peak = kern(n / 2, n / 2) / ksum * s.nh_cm3[0] as f64 * vol * KPC3 / (KPC_TO_CM * KPC_TO_CM);
+        let (mut worst, mut holes) = (0.0_f64, 0);
+        for p in 0..n * n {
+            let want = kern(p % n, p / n) / ksum * s.nh_cm3[0] as f64 * vol * KPC3 / (KPC_TO_CM * KPC_TO_CM);
+            let got = if m.values[p].is_finite() { 10f64.powf(m.values[p] as f64) } else { 0.0 };
+            worst = worst.max((got - want).abs() / peak);
+            let r = ((p % n) as f64 - c).hypot((p / n) as f64 - c) / hp;
+            holes += (r < 0.9 && !m.values[p].is_finite()) as usize;
+        }
+        assert_eq!(holes, 0, "pixels inside the support left empty");
+        assert!(worst < 6e-3, "max |map - reference| / peak = {worst:.2e}"); // bilinear upsample bound (measured 4.1e-3)
+    }
+
+    #[test]
+    fn worst_case_20kpc_4096_is_not_empty() {
+        let _g = serial();
+        // validation worst case: supports of 3-9 kpc on a 20 kpc view at 4096 px (600-1800 pixels)
+        let pix = 20.0 / 4096.0;
+        let s = field(10, &[3.0 / pix, 5.0 / pix, 9.0 / pix], pix);
+        let m = render(&s, 10.0, 4096);
+        let empty = m.values.iter().filter(|v| !v.is_finite()).count() as f64 / m.values.len() as f64;
+        assert!(empty < 1e-3, "empty fraction {empty}");
+        assert_eq!(m.support_capped_cells, 0);
+    }
+
+    #[test]
+    fn resolution_and_zoom_agree() {
+        let _g = serial();
+        let h_kpc = [6.0, 9.0, 14.0];
+        let lin = |m: &FieldMap| -> Vec<f64> {
+            m.values.iter().map(|&v| if v.is_finite() { 10f64.powf(v as f64) } else { 0.0 }).collect()
+        };
+        let s = field(8, &[1.0], 1.0);
+        let mut s = s;
+        s.hsml_kpc.iter_mut().enumerate().for_each(|(i, h)| *h = h_kpc[i % 3] as f32);
+        let block = |v: &[f64], n: usize, f: usize| -> Vec<f64> {
+            let m = n / f;
+            (0..m * m)
+                .map(|p| {
+                    let (bx, by) = (p % m, p / m);
+                    (0..f * f).map(|q| v[(by * f + q / f) * n + bx * f + q % f]).sum::<f64>() / (f * f) as f64
+                })
+                .collect()
+        };
+        let lo = lin(&render(&s, 40.0, 256));
+        let hi = block(&lin(&render(&s, 40.0, 2048)), 2048, 8);
+        let peak = lo.iter().cloned().fold(0.0, f64::max);
+        let worst = lo.iter().zip(&hi).map(|(a, b)| (a - b).abs() / peak).fold(0.0, f64::max);
+        assert!(worst < 3e-3, "2048 block-averaged vs 256: {worst:.2e}");
+        // crop: 20 kpc at 1024 px (pixel 0.039) against the central part of 40 kpc at 2048 px
+        let (a, b) = (lin(&render(&s, 10.0, 1024)), lin(&render(&s, 20.0, 2048)));
+        let worst = (0..1024 * 1024)
+            .map(|p| {
+                let (x, y) = (p % 1024, p / 1024);
+                (a[p] - b[(y + 512) * 2048 + x + 512]).abs() / peak
+            })
+            .fold(0.0, f64::max);
+        assert!(worst < 1e-3, "crop vs wide at equal pixel size: {worst:.2e}");
+    }
+
+    #[test]
+    fn result_does_not_depend_on_thread_count() {
+        let _g = serial();
+        let pix = 0.2;
+        let s = field(30, &[20.0, 60.0, 300.0, 700.0], pix);
+        let run = |t: usize| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(t).build().unwrap();
+            pool.install(|| render(&s, 256.0 * pix, 512))
+        };
+        let (a, b) = (run(1), run(5));
+        // f64 accumulation order changes with the split; after the f32 log10 rounding that is 1 ulp at most
+        let worst = a.values.iter().zip(&b.values).map(|(x, y)| if x.is_nan() && y.is_nan() { 0.0 } else { (x - y).abs() }).fold(0.0, f32::max);
+        assert!(worst < 1e-5, "1 vs 5 threads: {worst}");
+    }
+
+    #[test]
+    fn restoring_the_24_pixel_cap_fails_these_checks() {
+        let _g = serial();
+        RESTORE_OLD_CAP.store(true, std::sync::atomic::Ordering::Relaxed);
+        // worst case of issue 2928: 20 kpc view at 4096 px, supports of 3-9 kpc
+        let pix = 20.0 / 4096.0;
+        let s = field(10, &[3.0 / pix, 5.0 / pix, 9.0 / pix], pix);
+        let old = render(&s, 10.0, 4096);
+        // brute-force profile of one 100 pixel cell
+        let s1 = field(1, &[100.0], 1.0);
+        let one = render(&s1, 256.0, 512);
+        RESTORE_OLD_CAP.store(false, std::sync::atomic::Ordering::Relaxed);
+        let empty = old.values.iter().filter(|v| !v.is_finite()).count() as f64 / old.values.len() as f64;
+        assert!(empty > 0.01, "old cap should leave holes, empty fraction {empty}");
+        assert!(old.support_capped_cells == 0 && old.coarse_cells == 0);
+        let holes = (0..512 * 512)
+            .filter(|p| ((p % 512) as f64 - 255.5).hypot((p / 512) as f64 - 255.5) < 90.0 && !one.values[*p].is_finite())
+            .count();
+        assert!(holes > 1000, "old cap should leave the outer part of a 100 pixel cell empty, {holes}");
     }
 }

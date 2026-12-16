@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fast 2D maps no longer cut cells off at 24 pixels (issue 2928). A cell wider than 48 pixels is deposited on a coarse grid and upsampled bilinearly, so mass and shape are kept at any pixel count: 20 kpc at 4096 px on TNG50-1 488530 had 5.0 percent empty pixels, now none; block-averaging 4096 px to 512 px changes the map by a median 0.0006 dex (was 0.155); against `exact_cubic` the median difference is 0.0001 dex (was 0.166). Cost is 1.2x to 1.7x of the old Fast. `FieldMap` reports `coarse_cells` and `support_capped_cells` (extremum and sigma maps keep the cap and count the cells it cuts).
 - 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
 - 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
 - A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
