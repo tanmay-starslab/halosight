@@ -201,10 +201,17 @@ const SOFTWARE_OR_LOW_POWER_GPU_RE =
   /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render|warp|mesa offscreen|mali-4|adreno\s*\(tm\)\s*[23]\d\d|powervr\s*sgx/i;
 
 const INTEGRATED_GPU_RE =
-  /intel.*(?:uhd|hd\s*graphics|iris|arc\s*graphics)|amd\s*radeon(?:\(tm\))?\s*(?:graphics|vega\s*[36789]|7[468]0m|6[68]0m)|apple\s*m[1-4](?!\s*(?:pro|max|ultra))|adreno|mali|apple\s*gpu/i;
+  /intel.*(?:uhd|hd\s*graphics|iris|arc\s*graphics)|amd\s*radeon(?:\(tm\))?\s*(?:graphics|vega\s*[36789]|7[468]0m|6[68]0m)|adreno|mali/i;
 
 const DISCRETE_GPU_RE =
   /nvidia|geforce|rtx|gtx|quadro|tesla|radeon\s*(?:rx|pro|vii|vega\s*(?:56|64))|apple\s*m[1-4]\s*(?:pro|max|ultra)|intel\s*arc\s*a\d{3}/i;
+
+// Apple silicon is deliberately not in the integrated list: M1-M4 and the bare 'Apple GPU' of Safari are desktop-class on a Mac.
+// Phones and tablets still land in the integrated tier through the isMobile user-agent check.
+// shortcut: an iPad that reports a Mac user agent is read as a desktop, same as docs/GPU_TIER.md.
+
+// A 60 Hz display never delivers frames faster than 16.7 ms, so the upgrade rule needs 5% of slack to be reachable there.
+const DISPLAY_RATE_SLACK = 1.05;
 
 const DEFAULT_CONFIG: Required<GovernorConfig> = {
   emaAlpha: 0.15,
@@ -726,8 +733,8 @@ export class AdaptiveFpsGovernor {
     if (curIdx > maxAllowedIdx) {
       const nextHigherFps = FPS_TIER_LADDER[curIdx - 1];
       const nextHigherBudgetMs = fpsToBudgetMs(nextHigherFps);
-      const upgradeThresholdMs = nextHigherBudgetMs * this.config.upgradeBudgetRatio;
-      if (this.emaFrameMs < upgradeThresholdMs && clampedMs <= nextHigherBudgetMs) {
+      const upgradeThresholdMs = nextHigherBudgetMs * Math.max(this.config.upgradeBudgetRatio, DISPLAY_RATE_SLACK);
+      if (this.emaFrameMs < upgradeThresholdMs && clampedMs <= nextHigherBudgetMs * DISPLAY_RATE_SLACK) {
         this.underBudgetStreak++;
         if (this.underBudgetStreak >= this.config.upgradeConsecutiveSamples) {
           this.targetFps = nextHigherFps;

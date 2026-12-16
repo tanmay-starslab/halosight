@@ -1,0 +1,239 @@
+{
+ "schema": "tng50-viz/2",
+ "created": "2026-11-22T17:12:26Z",
+ "generator": {
+  "deposit": "tngsight.deposit/1",
+  "vizpack": "tngsight.vizpack/1",
+  "gas": "tngsight.volume/2",
+  "stars": "tngsight.stars/1",
+  "pillow": "13.0.0",
+  "libwebp": "1.6.0",
+  "numpy": "1.26.4"
+ },
+ "galaxy": {
+  "sim": "TNG50-1",
+  "snapshot": 99,
+  "redshift": 0.0,
+  "subhalo_id": 488530,
+  "TNG_H": 0.6774,
+  "center_kpc": [
+   41686.448184233835,
+   29121.34632418069,
+   6969.309123117804
+  ],
+  "R200c_kpc": 246.35226737104722,
+  "Lhat": [
+   0.04170790684964916,
+   -0.8403492677980035,
+   -0.5404383023228281
+  ],
+  "xhat": [
+   -0.9968862719846454,
+   -0.07122981073705145,
+   0.03382417465245191
+  ],
+  "yhat": [
+   -0.0669194383925682,
+   0.5373447889146441,
+   -0.8407034950513171
+  ],
+  "SubhaloVel_kms": [
+   85.6135,
+   -84.1245,
+   44.9702
+  ]
+ },
+ "frame": {
+  "name": "disk",
+  "origin": "galaxy.center_kpc",
+  "units": "physical kpc",
+  "rows": [
+   [
+    -0.9968862719846454,
+    -0.07122981073705145,
+    0.03382417465245191
+   ],
+   [
+    -0.0669194383925682,
+    0.5373447889146441,
+    -0.8407034950513171
+   ],
+   [
+    0.04170790684964916,
+    -0.8403492677980035,
+    -0.5404383023228281
+   ]
+  ],
+  "definition": "d = R (x_box_kpc - center_kpc); cube axes (i,j,k) = (x_d, y_d, z_d), z_d along Lhat"
+ },
+ "order": "x-fastest: index = i + n*(j + n*k); voxel centre = -half_kpc + (i + 0.5) * voxel_kpc",
+ "kernel": {
+  "name": "cubic_spline",
+  "support": "h",
+  "h_gas": "2.0*(3*m/(4*pi*rho))**(1/3)",
+  "h_stars": "StellarHsml/TNG_H",
+  "h_min_voxels": 1.0,
+  "h_min_voxels_gas": 2.0,
+  "k_max": 16,
+  "prolongation": "conservative minmod-linear"
+ },
+ "encoding": {
+  "type": "log10-u8",
+  "empty": 0,
+  "q_min": 1,
+  "q_max": 255,
+  "decode": "log10(v) = vmin + (q - 1) * (vmax - vmin) / 254",
+  "clamp_low": "q = 1 also encodes v < 10^vmin"
+ },
+ "formats": {
+  "webp": {
+   "parts": 4,
+   "slices_per_part": 64,
+   "cols": 16,
+   "rows": 4,
+   "part_px": [
+    4096,
+    1024
+   ],
+   "map": "part p, slice k = 64p + s; pixel (x = (s % 16)*n + i, y = floor(s / 16)*n + j)",
+   "gas_channels": "R=G=B=q",
+   "star_channels": "R=q_i G=q_r B=q_g",
+   "lossless": true
+  },
+  "gz": {
+   "gzip": "level 9, mtime 0, no name",
+   "gas_raw": "n^3 bytes",
+   "star_raw": "4 n^3 bytes RGBA, A = 255 if R|G|B else 0"
+  }
+ },
+ "levels": {
+  "L0": {
+   "half_kpc": 8.0,
+   "n": 16,
+   "voxel_kpc": 1.0,
+   "r_mask_kpc": 8.0
+  },
+  "S0": {
+   "half_kpc": 8.0,
+   "n": 16,
+   "voxel_kpc": 1.0,
+   "r_mask_kpc": 8.0
+  }
+ },
+ "gas": {
+  "levels": [
+   "L0"
+  ],
+  "fields": {
+   "nH": {
+    "label": "n_H",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','H_nuclei_density') * V_cell",
+    "vmin": -6.0,
+    "vmax": 0.7,
+    "cmap": "tng_dusk",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 19.3,
+     "vmax": 22.5
+    },
+    "vol_window": [
+     -4.4,
+     0.7
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 4096,
+      "raw_sha256": "2b31f00d6fe020c06de57bfbb0185a4cd7c0f40516ee373eb7a90ddf1927c31f",
+      "webp": {
+       "paths": [
+        "gas/L0/nH.2b31f00d6fe0.p0.webp",
+        "gas/L0/nH.2b31f00d6fe0.p1.webp",
+        "gas/L0/nH.2b31f00d6fe0.p2.webp",
+        "gas/L0/nH.2b31f00d6fe0.p3.webp"
+       ],
+       "bytes": [
+        4674,
+        40,
+        40,
+        40
+       ],
+       "sha256": [
+        "ae69193bca40288f60ab47a7a5d9c5da613acd85c5056d280f4d9685de68e112",
+        "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935",
+        "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935",
+        "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/nH.2b31f00d6fe0.u8.gz",
+       "bytes": 4119,
+       "sha256": "45192302d635b20d5547d2d8b3528c4fe48962453611c7159a4713dce304c208"
+      }
+     }
+    }
+   }
+  }
+ },
+ "stars": {
+  "levels": [
+   "S0"
+  ],
+  "bands": [
+   "i",
+   "r",
+   "g"
+  ],
+  "units": "L_AB0 kpc^-3 (L_AB0 = luminosity of an M_AB = 0 source)",
+  "photometry": "GFM_StellarPhotometrics columns i=6 r=5 g=4",
+  "exclude": "GFM_StellarFormationTime <= 0",
+  "display": {
+   "Q": 8.0,
+   "mu0": 21.5,
+   "mu_zero": 36.57212566588,
+   "balance": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "formula": "lupton2004"
+  },
+  "cubes": {
+   "S0": {
+    "vmin": -8.6,
+    "vmax": 6.2,
+    "raw_bytes": 16384,
+    "raw_sha256": "f81370a8c6f9ead6283fc8b9b176a19700968687fdd48d30813fbe8e97542621",
+    "webp": {
+     "paths": [
+      "stars/S0/gri.f81370a8c6f9.p0.webp",
+      "stars/S0/gri.f81370a8c6f9.p1.webp",
+      "stars/S0/gri.f81370a8c6f9.p2.webp",
+      "stars/S0/gri.f81370a8c6f9.p3.webp"
+     ],
+     "bytes": [
+      15764,
+      40,
+      40,
+      40
+     ],
+     "sha256": [
+      "45879796f6f3c784715f2860a2443f7024c42e20e93a083e1681aec882c2a91b",
+      "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935",
+      "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935",
+      "c8cd7b06763bf627098ae3c7ae4c8fbcbc916f7f283c65f23bf59d48ff649935"
+     ]
+    },
+    "gz": {
+     "path": "stars/S0/gri.f81370a8c6f9.rgba.gz",
+     "bytes": 15979,
+     "sha256": "b68535b113ad601cb823b1750f87e591242eb301561a53d1c8e087b5ba925820"
+    }
+   }
+  }
+ }
+}

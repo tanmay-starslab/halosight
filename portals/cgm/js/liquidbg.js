@@ -77,7 +77,7 @@ void main(){
 export function gpuLite() {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   const t = tier(); if (t) return t !== "high";
-  try { if (sessionStorage.getItem("tng50.gpuLite") === "1") return true; } catch { /* private mode */ }
+  try { if (window.tngLost || (v => v === "1" || Date.now() - Number(v) < 9e5)(sessionStorage.getItem("tng50.gpuLite"))) return true; } catch { /* private mode */ }
   if (matchMedia("(max-width: 720px)").matches) return true;
   if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
   if (navigator.userAgentData?.mobile) return true;

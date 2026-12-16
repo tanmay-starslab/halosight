@@ -764,3 +764,83 @@ fn rays_from_another_engine_version_are_not_resumed_but_can_still_be_collected()
     let o = run(&[spec.to_str().unwrap(), "--out", out.to_str().unwrap(), "--collect-only"]);
     assert!(o.status.success(), "{}", stderr(&o));
 }
+
+// ---------------------------------------------------------------- reconcile additions
+
+#[test]
+fn a_run_killed_with_sigkill_resumes_to_byte_identical_outputs() {
+    let d = tmp("kill9");
+    let many = DEMO.replace("[20, 60]", "[10, 20, 30, 40, 50, 60, 70, 80]");
+    let spec = write_spec(&d, &many);
+    let (s, a) = (spec.to_str().unwrap(), "--allow-standin");
+    let out = d.join("o");
+    let mut child = Command::new(cgs_bin())
+        .args(["survey", "run", s, "--out", out.to_str().unwrap(), a, "--workers", "1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    while ray_files(&out) < 2 && child.try_wait().unwrap().is_none() && t0.elapsed().as_secs() < 60 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.kill().unwrap(); // SIGKILL on unix: no cleanup code runs
+    child.wait().unwrap();
+    let partial = ray_files(&out);
+    // No half-written ray file may be left behind, whenever the kill landed.
+    assert!(std::fs::read_dir(out.join("rays")).unwrap().all(|e| e.unwrap().path().extension().is_some_and(|x| x == "json")));
+    let o = run(&[s, "--out", out.to_str().unwrap(), a, "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let sum: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(sum["rays_skipped_already_done"].as_u64().unwrap() as usize, partial);
+    assert_eq!(sum["rays_run"].as_u64().unwrap() as usize, 8 - partial);
+    let fresh = d.join("fresh");
+    assert!(run(&[s, "--out", fresh.to_str().unwrap(), a, "--workers", "3"]).status.success());
+    for f in ["rays.csv", "rays.parquet", "components.csv", "spectra.npz", "covering_fraction.csv", "covering_fraction.tex", "methods.tex", "quicklook.svg"] {
+        assert_eq!(read(out.join(f)), read(fresh.join(f)), "{f} differs after kill -9 and resume");
+    }
+}
+
+#[test]
+fn dry_run_counts_rays_and_writes_nothing() {
+    let d = tmp("dry");
+    let spec = write_spec(&d, DEMO);
+    let (s, a) = (spec.to_str().unwrap(), "--allow-standin");
+    let out = d.join("o");
+    let o = run(&[s, "--out", out.to_str().unwrap(), a, "--dry-run", "--json"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((v["rays_planned"].as_u64(), v["rays_done"].as_u64(), v["rays_to_cast"].as_u64()), (Some(2), Some(0), Some(2)));
+    assert!(!out.exists(), "a dry run must not create the results directory");
+    assert!(run(&[s, "--out", out.to_str().unwrap(), a, "--shard", "0/2"]).status.success());
+    let v: Value = serde_json::from_slice(&run(&[s, "--out", out.to_str().unwrap(), a, "--dry-run", "--json"]).stdout).unwrap();
+    assert_eq!((v["rays_done"].as_u64(), v["rays_to_cast"].as_u64()), (Some(1), Some(1)));
+    // The gate still applies.
+    assert!(!run(&[s, "--out", out.to_str().unwrap(), "--dry-run"]).status.success());
+}
+
+#[test]
+fn remote_runs_list_each_bundle_with_a_null_hash_and_say_why() {
+    let mock = spawn_mock();
+    let d = tmp("bundlehash");
+    let spec = write_spec(&d, &HOSTED.replace("__URL__", &mock.url));
+    let out = d.join("o");
+    assert!(run(&[spec.to_str().unwrap(), "--out", out.to_str().unwrap()]).status.success());
+    let m: Value = serde_json::from_slice(&read(out.join("manifest.json"))).unwrap();
+    let b = m["data"]["bundles"].as_array().unwrap();
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0]["url"], "https://huggingface.co/datasets/mock/gas.cgs1");
+    assert!(b[0]["sha256"].is_null() && b[0]["note"].as_str().unwrap().contains("remote server"));
+}
+
+#[test]
+fn dry_run_refuses_rays_a_real_run_would_refuse() {
+    let d = tmp("dry_other");
+    let out = d.join("o");
+    let spec = write_spec(&d, DEMO);
+    assert!(run(&[spec.to_str().unwrap(), "--out", out.to_str().unwrap(), "--allow-standin", "--no-collect"]).status.success());
+    let changed = write_spec(&d, &DEMO.replace("resolving_power = 20000", "resolving_power = 30000"));
+    let o = run(&[changed.to_str().unwrap(), "--out", out.to_str().unwrap(), "--allow-standin", "--dry-run"]);
+    assert!(!o.status.success());
+    assert!(stderr(&o).contains("different settings"), "{}", stderr(&o));
+}

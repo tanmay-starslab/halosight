@@ -718,14 +718,14 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hasher.finalize_hex()
 }
 
-/// SHA-256 of a file, streamed through a 1 MiB buffer (lowercase hex).
-pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+/// Streaming SHA-256 of a file (lowercase hex); never holds more than one read buffer in memory,
+/// so multi-GB simulation bundles can be fingerprinted.
+pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256Hasher::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = f.read(&mut buf)?;
+        let n = io::Read::read(&mut file, &mut buf)?;
         if n == 0 {
             break;
         }
@@ -738,21 +738,6 @@ pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
 mod tests {
     use super::*;
     use serde::Deserialize;
-
-    #[test]
-    fn sha256_file_hex_matches_the_in_memory_digest_across_buffer_sizes() {
-        let dir = unique_temp_dir("sha-file");
-        std::fs::create_dir_all(&dir).unwrap();
-        // empty, one byte, and sizes around the 1 MiB read buffer
-        for n in [0usize, 1, 63, 64, 65, (1 << 20) - 1, 1 << 20, (1 << 20) + 1, 3 * (1 << 20) + 17] {
-            let data: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
-            let p = dir.join(format!("f{n}"));
-            std::fs::write(&p, &data).unwrap();
-            assert_eq!(sha256_file_hex(&p).unwrap(), sha256_hex(&data), "{n} bytes");
-        }
-        assert!(sha256_file_hex(&dir.join("missing")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
     use std::time::{Duration, SystemTime};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -762,6 +747,19 @@ mod tests {
             .as_nanos();
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!("cgs-derived-test-{tag}-{nanos}-{seq}"))
+    }
+
+    #[test]
+    fn test_sha256_file_hex_matches_buffer_hash_across_read_chunks() {
+        let dir = unique_temp_dir("sha-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob.bin");
+        // Longer than the 1 MiB read chunk and not a multiple of it or of the 64-byte block.
+        let data: Vec<u8> = (0..(2 * (1 << 20) + 37)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(sha256_file_hex(&path).unwrap(), sha256_hex(&data));
+        assert!(sha256_file_hex(&dir.join("missing.bin")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

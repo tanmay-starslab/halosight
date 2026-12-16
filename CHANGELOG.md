@@ -9,12 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
 - 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
 - A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
 - Guard: `scripts/e2e_atlas_parity.py` (pixel parity with the Atlas shader on synthetic cubes, software GL, in the ui-e2e job) and `starDustAtlasParity.test.ts`. `scripts/make_star_gz.py` writes the missing `.rgba.gz` star copies from the lossless WebPs (not uploaded).
 
 ### Added
 
+- `cgs survey run`: `manifest.json` records the SHA-256 and size of each cached gas bundle (`data.bundles`; null with a reason when the server holds it), and `--dry-run` counts planned, done and remaining rays without writing. Tests: SIGKILL-and-resume gives byte-identical outputs; remote runs say why the hash is null.
+- Dataset registry and conformance gate for every hosted dataset at every scale: `data/dataset_registry.json` (one record per catalog suite, each capability `yes`, `no: reason` or `n/a: reason`), `scripts/dataset_conformance.py` (real viewer manifest validator, star gzip decode against `raw_sha256`, dust alpha, bundle and brick presence, raycast and maps smoke with a server), a fast offline CI job (`dataset-conformance`, in the required gate) and a nightly non-required live check that keeps one tracking issue. `docs/ADDING_A_DATASET.md` is the onboarding checklist; the upload scripts refuse to send a manifest, bundle or pack that has not passed (`--skip-conformance` warns loudly); `scripts/upload_viz_object.py` uploads files first and the manifest last and saves the old manifest for rollback.
 - 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.
 - `cgs survey run spec.toml`: batch sightline surveys from one spec file (objects or suites, impact-parameter and azimuth rules or a seeded random draw, ions, instrument R and S/N, ionization model, velocity window). Casts on hosted real-cell bundles, fits Voigt components per ray and ion, optional per-cell attribution, and writes CSV and Parquet tables, NPZ spectra, a covering-fraction table (CSV and LaTeX), a methods paragraph with citations, a quick-look figure and a provenance manifest.
 - Every ray is marked real cells or stand-in from the server's reply; stand-in rays are refused unless `--allow-standin` and are never pooled with real-cell rays.
