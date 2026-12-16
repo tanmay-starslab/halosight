@@ -392,7 +392,7 @@ export class ProjectBundleModal {
           <div class="pb-header-left">
             <span class="pb-header-icon" aria-hidden="true">${renderShellGlassIcon('rail-layers', 24)}</span>
             <div class="pb-title-wrap">
-              <h2 class="pb-title">Project Bundler &amp; Reproducibility</h2>
+              <h2 class="pb-title">Project Bundle</h2>
               <span class="pb-subtitle">Versioned .cgsproj.json snapshots, shareable deep-link URLs, starter projects &amp; JOSS / ApJ citations</span>
             </div>
           </div>

@@ -466,7 +466,7 @@ export class UniversalImporterModal {
           <div class="uimp-title-group">
             <span class="uimp-icon">${iconSvg('folder-layers', 16)}</span>
             <div>
-              <h2 id="uimp-title" class="uimp-title">Universal Multi-Code Simulation Importer</h2>
+              <h2 id="uimp-title" class="uimp-title">Import Simulation from Other Codes</h2>
               <p class="uimp-subtitle">Pure-Rust format fingerprinting, unit conversion &amp; live schema mapping into 3D</p>
             </div>
           </div>

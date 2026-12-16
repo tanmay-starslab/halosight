@@ -428,7 +428,7 @@ export class ScaleRail {
             class="rail-activity-btn rail-utility-btn"
             data-rail-util="open-docs"
             aria-label="Documentation Portal"
-            data-tooltip="Open Searchable Documentation (/docs)"
+            data-tooltip="Open Documentation"
             data-tip-placement="right"
           >
             ${ACTIVITY_DOCS_SVG}

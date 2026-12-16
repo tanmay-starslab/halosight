@@ -797,7 +797,7 @@ export class SettingsModal {
                 <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="accent theme color palette sapphire solar emerald amethyst graphite contrast">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Accent Theme</div>
-                    <div class="settings-row-sub">WCAG AA accent palette synced across dark and light modes.</div>
+                    <div class="settings-row-sub">Accent color for dark and light modes.</div>
                   </div>
                   <div class="settings-accent-grid" role="group" aria-label="Accent theme">
                     ${ACCENT_THEME_OPTIONS.map(

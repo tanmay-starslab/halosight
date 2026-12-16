@@ -445,7 +445,7 @@ export class TopHeader {
                 <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
-                <span>Universal Multi-Code Importer…</span>
+                <span>Import Simulation from Other Codes…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster…</span>
@@ -460,7 +460,7 @@ export class TopHeader {
                 <span>Publication Figure Composer…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
-                <span>Virtual Observatory, SAMP &amp; Auto-BibTeX…</span>
+                <span>Send to Other Astronomy Tools…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
                 <span>Python Macro &amp; Jupyter (.ipynb)…</span>
@@ -473,7 +473,7 @@ export class TopHeader {
                 </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
-                <span>Project Bundler (.cgsproj) &amp; Deep Links…</span>
+                <span>Save Project Bundle…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-figure">
                 <span>Export Publication Figure…</span>
@@ -633,17 +633,11 @@ export class TopHeader {
                 <span>How Was This Spectrum Made?</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-docs-portal">
-                <span>Searchable Documentation (/docs)</span>
+                <span>Documentation</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-shortcuts">
                 <span>Keyboard Shortcuts</span>
                 <span class="menu-kbd">?</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="help-docs">
-                <span>Documentation &amp; User Guide</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="help-shortcuts">
-                <span>Shortcuts &amp; Deep-Link Guide</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-credits">
                 <span>Data Credits &amp; Citations</span>
@@ -1397,14 +1391,9 @@ export class TopHeader {
         uisfx.play('popover-open');
         this.actions.onOpenDocs?.();
         break;
-      case 'help-docs':
       case 'help-about':
         uisfx.play('popover-open');
         store.openHelp('quickstart');
-        break;
-      case 'help-shortcuts':
-        uisfx.play('popover-open');
-        store.openHelp('shortcuts');
         break;
       case 'help-credits':
         uisfx.play('popover-open');
