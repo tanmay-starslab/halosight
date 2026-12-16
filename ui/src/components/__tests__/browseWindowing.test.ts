@@ -66,7 +66,7 @@ describe('Browse list windowing', () => {
       assert.ok(r.length < 60);
       assert.ok(r.some((o) => Number(o.getAttribute('aria-posinset')) > 200), 'window moved down');
       assert.ok(!early.isConnected, 'a row that left the window is removed');
-      assert.ok(r.some((o) => o.tabIndex === 0 && o.getAttribute('aria-posinset') === '1'), 'the tab stop row stays rendered');
+      assert.equal(r.filter((o) => o.tabIndex === 0).length, 1, 'the tab stop row stays rendered');
     });
   });
 
