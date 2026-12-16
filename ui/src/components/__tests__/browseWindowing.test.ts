@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { ensureFullCatalogLoaded } from '../../data/catalog';
+import { CATALOG_OBJECTS, ensureFullCatalogLoaded } from '../../data/catalog';
 import { withDom } from '../../test/domHarness';
 import { store } from '../../state/store';
 import { workspaceRouter } from '../../state/workspaceRouter';
@@ -30,6 +30,17 @@ async function mount(run: (ctx: { rail: ScaleRail; list: HTMLElement; browse: HT
 const rows = (list: HTMLElement) => Array.from(list.querySelectorAll<HTMLElement>('[role="option"]'));
 
 describe('Browse list windowing', () => {
+  it('a far-down active object keeps its tab-stop row rendered when Browse opens at the top', async () => {
+    await mount(async ({ list, browse }) => {
+      const far = 300;
+      store.selectObject(CATALOG_OBJECTS.filter((o) => o.scale === 'CGM')[300]);
+      browse.click();
+      const stop = rows(list).filter((o) => o.tabIndex === 0);
+      assert.equal(stop.length, 1, `one tab stop (far=${far})`);
+      assert.ok(Number(stop[0].getAttribute('aria-posinset')) > 200, 'row far below the window exists');
+    });
+  });
+
   it('renders a window of rows, not all 507, and keeps the full count and set size', async () => {
     await mount(async ({ list, browse, rail }) => {
       browse.click();
@@ -61,9 +72,11 @@ describe('Browse list windowing', () => {
 
   it('Home and End reach rows that were never rendered and keep exactly one tab stop', async () => {
     await mount(async ({ list, browse, key }) => {
+      Object.defineProperty(list, 'scrollTop', { value: 0, writable: true, configurable: true });
       browse.click();
       rows(list)[0].focus();
       key('End');
+      assert.ok(list.scrollTop > 1000, 'End scrolls the list to the bottom');
       const focused = document.activeElement as HTMLElement;
       assert.equal(focused.getAttribute('aria-posinset'), '507');
       assert.equal(store.get().activeObject.id, focused.dataset.objectId);
@@ -72,6 +85,7 @@ describe('Browse list windowing', () => {
       assert.equal((document.activeElement as HTMLElement).getAttribute('aria-posinset'), '506');
       key('Home');
       assert.equal((document.activeElement as HTMLElement).getAttribute('aria-posinset'), '1');
+      assert.equal(list.scrollTop, 0, 'Home scrolls back to the top');
     });
   });
 
