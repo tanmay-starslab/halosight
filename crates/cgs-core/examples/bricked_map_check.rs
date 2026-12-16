@@ -30,12 +30,13 @@ fn main() -> Result<(), String> {
     let pack = BrickedPack::parse(&std::fs::read(dir.join(META_FILE)).map_err(|e| e.to_string())?, &std::fs::read(dir.join(INDEX_FILE)).map_err(|e| e.to_string())?)?;
     let data = std::fs::File::open(dir.join(DATA_FILE)).map_err(|e| e.to_string())?;
     let read = |ids: &[usize]| -> Result<cgs_core::bricked::Fetched, String> {
-        use std::os::unix::fs::FileExt;
+        use std::io::{Read, Seek, SeekFrom};
         ids.iter()
             .map(|&i| {
                 let (s, e) = pack.span(i);
                 let mut b = vec![0u8; (e - s) as usize];
-                data.read_exact_at(&mut b, s).map_err(|e| e.to_string())?;
+                let mut f = &data;
+                f.seek(SeekFrom::Start(s)).and_then(|_| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
                 Ok((i, Arc::new(b)))
             })
             .collect()
