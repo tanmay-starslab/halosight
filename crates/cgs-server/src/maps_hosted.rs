@@ -1,0 +1,968 @@
+//! Field maps drawn from the real hosted gas cells (`source = hosted_cells` of `/api/maps/*`).
+//!
+//! An object id becomes its CGS1 bundle (same candidate URLs, disk cache and parsed-snapshot LRU
+//! as `/api/hosted/raycast`), the existing map kernels run on it unchanged, and the answer says how
+//! fine the cells really are (`provenance`). One load per object at a time: concurrent requests
+//! wait on the same download and parse, and a client that goes away does not stop it.
+
+use crate::routes_hosted::{
+    apply_hf_token_if_hub, cached_etag, confined_upstream_url, fetch_and_cache_to_disk_capped,
+    part_paths_for_dest, remove_confined_if_exists, safe_join_relative,
+};
+use crate::{hosted_raycast, maps_api::MapRenderRequest, AppState, LoadedSnapshot};
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{GasSnapshot, SimFormat, SpatialIndex};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub(crate) const SOURCES: [&str; 3] = ["cube", "hosted_cells", "auto"];
+const MIB: u64 = 1 << 20;
+/// Pixel side cap for hosted maps when `CGS_MAX_MAP_PIX` is not set.
+pub(crate) const HOSTED_MAX_PIX_DEFAULT: usize = 4096;
+/// A sync `/render` or `/export` may download at most this much; larger bundles go through jobs.
+pub(crate) const SYNC_MAX_DOWNLOAD_BYTES: u64 = 16 * MIB;
+/// Bytes per gas cell in a CGS1 v4 bundle (21 f32 columns), for estimates from a file size.
+const BYTES_PER_CELL: u64 = 84;
+const ASSUMED_DOWNLOAD_BYTES_PER_S: f64 = 20.0e6;
+const EST_S_PER_MCELL: f64 = 0.5;
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|v| *v > 0).unwrap_or(default)
+}
+
+/// Largest bundle file served from memory (`CGS_HOSTED_CELLS_MAX_MB`, default 512).
+pub(crate) fn max_inmem_bytes() -> u64 {
+    env_u64("CGS_HOSTED_CELLS_MAX_MB", 512) * MIB
+}
+
+pub(crate) fn download_timeout_s() -> u64 {
+    env_u64("CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S", 120)
+}
+
+/// Side cap for hosted maps: `CGS_MAX_MAP_PIX` when set (it wins), else 4096.
+pub(crate) fn hosted_max_pix() -> usize {
+    if std::env::var("CGS_MAX_MAP_PIX").is_ok() {
+        cgs_core::maps::api_max_map_pix()
+    } else {
+        HOSTED_MAX_PIX_DEFAULT
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// errors
+
+/// A contract error: `{"error": sentence, "code": snake_case, "detail": {...}}`.
+#[derive(Clone, Debug)]
+pub(crate) struct HostedErr {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub msg: String,
+    pub detail: Value,
+    pub retry_after_s: Option<u64>,
+}
+
+impl HostedErr {
+    pub(crate) fn new(status: StatusCode, code: &'static str, msg: impl Into<String>, detail: Value) -> Self {
+        Self { status, code, msg: msg.into(), detail, retry_after_s: None }
+    }
+    pub(crate) fn body(&self) -> Value {
+        json!({ "error": self.msg, "code": self.code, "detail": self.detail })
+    }
+    pub(crate) fn into_response(self) -> Box<Response> {
+        let mut r = (self.status, Json(self.body())).into_response();
+        if let Some(s) = self.retry_after_s {
+            if let Ok(v) = HeaderValue::from_str(&s.to_string()) {
+                r.headers_mut().insert(header::RETRY_AFTER, v);
+            }
+        }
+        Box::new(r)
+    }
+    pub(crate) fn too_large(object_id: &str, bytes: u64) -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "bundle_too_large_use_bricked",
+            format!("The real cells of {object_id} are too large to hold in memory ({} MiB); use the cube preview", bytes / MIB),
+            json!({ "object_id": object_id, "bytes": bytes, "max_bundle_bytes_inmem": max_inmem_bytes() }),
+        )
+    }
+    fn not_found(object_id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "bundle_not_found",
+            format!("No real cells are hosted for {object_id}"),
+            json!({ "object_id": object_id }),
+        )
+    }
+    fn download_failed(object_id: &str, http_status: u16, reason: &str, msg: String) -> Self {
+        let mut e = Self::new(
+            StatusCode::BAD_GATEWAY,
+            "bundle_download_failed",
+            msg,
+            json!({ "object_id": object_id, "http_status": http_status, "retry_after_s": 5, "reason": reason }),
+        );
+        e.retry_after_s = Some(5);
+        e
+    }
+}
+
+pub(crate) fn too_large_err(object_id: &str, bytes: u64) -> HostedErr {
+    HostedErr::too_large(object_id, bytes)
+}
+
+pub(crate) fn use_jobs_err(object_id: &str, bytes: u64) -> HostedErr {
+    HostedErr::new(
+        StatusCode::CONFLICT,
+        "use_jobs",
+        format!("The real cells of {object_id} are not on this server yet ({} MiB); start a job with POST /api/maps/jobs", bytes.div_ceil(MIB)),
+        json!({ "preflight_url": format!("/api/maps/hosted/preflight?object_id={object_id}"), "bytes": bytes }),
+    )
+}
+
+/// FITS cards `SOURCE OBJID BSHA256 NCELLS CELLP50 PIXKPC FINERCEL` from a provenance block
+/// (nothing for a map that is not from hosted cells).
+pub(crate) fn fits_cards(p: &Value) -> Vec<(String, String)> {
+    if p["source"] != "hosted_cells" {
+        return Vec::new();
+    }
+    let num = |v: &Value| v.as_f64().map_or_else(String::new, |x| format!("{x:.6e}"));
+    vec![
+        ("SOURCE".into(), "hosted_cells".into()),
+        ("OBJID".into(), p["object_id"].as_str().unwrap_or("").into()),
+        ("BSHA256".into(), p["bundle_sha256"].as_str().unwrap_or("").into()),
+        ("NCELLS".into(), p["n_cells_total"].to_string()),
+        ("CELLP50".into(), num(&p["cell_support_kpc"]["p50"])),
+        ("PIXKPC".into(), num(&p["pixel_kpc"])),
+        ("FINERCEL".into(), if p["finer_than_cells"] == true { "T" } else { "F" }.into()),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// request selection
+
+/// A request that asks for the real cells of one hosted object.
+#[derive(Clone, Debug)]
+pub(crate) struct Selection {
+    pub object_id: String,
+    pub raw_id: String,
+    /// The `source` the client sent (`hosted_cells` or `auto`).
+    pub requested: &'static str,
+}
+
+/// `Ok(None)` when the request is served from the server snapshot (no `source`, `cube`, or `auto`
+/// without an `object_id`).
+pub(crate) fn select(req: &MapRenderRequest) -> Result<Option<Selection>, HostedErr> {
+    let Some(src) = req.source.as_deref() else { return Ok(None) };
+    let src = src.trim().to_ascii_lowercase();
+    let requested = match src.as_str() {
+        "cube" => return Ok(None),
+        "hosted_cells" => "hosted_cells",
+        "auto" => "auto",
+        other => {
+            return Err(HostedErr::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_source",
+                format!("Unsupported source '{other}' ({})", SOURCES.join(", ")),
+                json!({ "sources": SOURCES }),
+            ))
+        }
+    };
+    let object_id = req.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let Some(object_id) = object_id else {
+        if requested == "auto" {
+            return Ok(None);
+        }
+        return Err(HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "missing_object_id", "source hosted_cells needs an object_id", json!({})));
+    };
+    let raw_id = hosted_raycast::normalize_hosted_object_id(object_id)
+        .map_err(|m| HostedErr::new(StatusCode::BAD_REQUEST, "invalid_object_id", m, json!({ "object_id": object_id })))?;
+    // bundles hold gas only
+    let particle = req.particle.as_deref().unwrap_or("gas").trim().to_ascii_lowercase();
+    let bad = std::iter::once(particle)
+        .chain(req.particle_types.iter().flatten().map(|p| p.trim().to_ascii_lowercase()))
+        .find(|p| p != "gas");
+    if let Some(requested_type) = bad {
+        return Err(HostedErr::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "particle_type_unavailable",
+            format!("The hosted cells hold gas only, not {requested_type}"),
+            json!({ "requested": requested_type, "available": ["gas"] }),
+        ));
+    }
+    Ok(Some(Selection { object_id: object_id.to_string(), raw_id, requested }))
+}
+
+// ---------------------------------------------------------------------------------------------
+// stages (job progress)
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum St {
+    Pending,
+    Running,
+    Done,
+    Skipped,
+}
+
+const STAGE_NAMES: [&str; 4] = ["download", "parse", "render", "encode"];
+const STAGE_BANDS: [f64; 4] = [0.50, 0.10, 0.38, 0.02];
+const STAGE_KINDS: [&str; 4] = ["measured", "estimated", "estimated", "none"];
+
+struct StagesInner {
+    st: [St; 4],
+    started: [Option<Instant>; 4],
+    bytes_done: u64,
+    bytes_total: u64,
+    est_s: [f64; 4],
+    last: f64,
+}
+
+/// Progress of the four stages of a hosted-cell job.
+pub(crate) struct Stages(Mutex<StagesInner>);
+
+impl Stages {
+    pub(crate) fn new(est_parse_s: f64, est_render_s: f64) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(StagesInner {
+            st: [St::Pending; 4],
+            started: [None; 4],
+            bytes_done: 0,
+            bytes_total: 0,
+            est_s: [0.0, est_parse_s.max(0.05), est_render_s.max(0.05), 0.0],
+            last: 0.0,
+        })))
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, StagesInner> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub(crate) fn begin(&self, i: usize) {
+        let mut g = self.lock();
+        if g.st[i] == St::Pending {
+            g.st[i] = St::Running;
+            g.started[i] = Some(Instant::now());
+        }
+    }
+    pub(crate) fn finish(&self, i: usize) {
+        let mut g = self.lock();
+        g.st[i] = St::Done;
+    }
+    pub(crate) fn skip(&self, i: usize) {
+        let mut g = self.lock();
+        if matches!(g.st[i], St::Pending | St::Running) {
+            g.st[i] = St::Skipped;
+        }
+    }
+    pub(crate) fn set_bytes(&self, done: u64, total: u64) {
+        let mut g = self.lock();
+        g.bytes_done = done.max(g.bytes_done);
+        g.bytes_total = total;
+    }
+    /// Copy the state of a shared load into this job.
+    fn mirror(&self, p: &Prog) {
+        match p.phase.load(SeqCst) {
+            PH_DOWNLOAD => {
+                self.begin(0);
+                self.set_bytes(p.bytes_done.load(SeqCst), p.bytes_total.load(SeqCst));
+            }
+            PH_PARSE => {
+                if p.download_skipped.load(SeqCst) {
+                    self.skip(0);
+                } else {
+                    self.set_bytes(p.bytes_total.load(SeqCst), p.bytes_total.load(SeqCst));
+                    self.finish(0);
+                }
+                self.begin(1);
+            }
+            _ => {}
+        }
+    }
+    fn stage_progress(g: &StagesInner, i: usize) -> f64 {
+        match g.st[i] {
+            St::Done => 1.0,
+            St::Pending | St::Skipped => 0.0,
+            St::Running if i == 0 => {
+                if g.bytes_total > 0 {
+                    (g.bytes_done as f64 / g.bytes_total as f64).min(1.0)
+                } else {
+                    0.0
+                }
+            }
+            St::Running => {
+                let e = g.started[i].map_or(0.0, |s| s.elapsed().as_secs_f64());
+                (e / g.est_s[i].max(1e-3)).min(0.95)
+            }
+        }
+    }
+    /// `(current stage, stages array, overall progress)`. Progress is monotone, mapped from fixed
+    /// bands over the stages that are not skipped, and 1 only when every one of them is done.
+    pub(crate) fn view(&self) -> (Option<&'static str>, Value, f64) {
+        let mut g = self.lock();
+        let (mut num, mut den) = (0.0, 0.0);
+        let mut running = None;
+        let mut stages = Vec::with_capacity(4);
+        for i in 0..4 {
+            let p = Self::stage_progress(&g, i);
+            if g.st[i] != St::Skipped {
+                num += STAGE_BANDS[i] * p;
+                den += STAGE_BANDS[i];
+            }
+            if g.st[i] == St::Running && running.is_none() {
+                running = Some(STAGE_NAMES[i]);
+            }
+            let state = match g.st[i] {
+                St::Pending => "pending",
+                St::Running => "running",
+                St::Done => "done",
+                St::Skipped => "skipped",
+            };
+            let mut s = json!({ "name": STAGE_NAMES[i], "state": state });
+            if matches!(g.st[i], St::Running | St::Done) {
+                s["progress"] = json!(p);
+                s["kind"] = json!(STAGE_KINDS[i]);
+            }
+            if i == 0 && matches!(g.st[i], St::Running | St::Done) {
+                s["bytes_done"] = json!(g.bytes_done);
+                s["bytes_total"] = json!(g.bytes_total);
+            }
+            stages.push(s);
+        }
+        let raw = if den > 0.0 { num / den } else { 1.0 };
+        let all_done = g.st.iter().all(|s| matches!(s, St::Done | St::Skipped));
+        let p = if all_done { 1.0 } else { raw.min(0.999) }.max(g.last);
+        g.last = p;
+        (running, Value::Array(stages), p)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// bundle load: one flight per object
+
+const PH_DOWNLOAD: u8 = 0;
+const PH_PARSE: u8 = 1;
+const PH_DONE: u8 = 2;
+
+/// Shared progress of one load.
+struct Prog {
+    phase: AtomicU8,
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    download_skipped: AtomicBool,
+}
+
+/// What is known about a bundle once it has been read.
+#[derive(Debug)]
+pub(crate) struct Info {
+    pub bytes: u64,
+    pub sha256: String,
+    pub n_cells: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Bundle {
+    pub loaded: Arc<LoadedSnapshot>,
+    pub info: Arc<Info>,
+    pub cache_hit: bool,
+    pub download_ms: u64,
+    pub parse_ms: u64,
+}
+
+type FlightResult = Result<Bundle, HostedErr>;
+
+struct Flight {
+    tx: tokio::sync::watch::Sender<Option<FlightResult>>,
+    prog: Arc<Prog>,
+}
+
+static FLIGHTS: OnceLock<Mutex<HashMap<String, Arc<Flight>>>> = OnceLock::new();
+/// url -> what was learned when the bundle was read (survives LRU eviction; small).
+static INFOS: OnceLock<Mutex<HashMap<String, Arc<Info>>>> = OnceLock::new();
+/// raw object id -> the bundle url that served it.
+static RESOLVED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn flights() -> &'static Mutex<HashMap<String, Arc<Flight>>> {
+    FLIGHTS.get_or_init(Default::default)
+}
+fn infos() -> &'static Mutex<HashMap<String, Arc<Info>>> {
+    INFOS.get_or_init(Default::default)
+}
+fn resolved() -> &'static Mutex<HashMap<String, String>> {
+    RESOLVED.get_or_init(Default::default)
+}
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn mem_key(url: &str) -> String {
+    format!("hosted-option-b:{url}")
+}
+
+fn mem_get(state: &AppState, url: &str) -> Option<Arc<LoadedSnapshot>> {
+    state.object_cache.write().ok().and_then(|mut g| g.get(&mem_key(url)).cloned())
+}
+
+/// Candidate bundle URLs for an object: the ones `/api/hosted/raycast` tries, then every shard
+/// repo of the CGM atlas (`<repo>/resolve/main/<id>/gas.cgs1`); the url that served it last first.
+pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) -> Result<Vec<String>, HostedErr> {
+    let mut v = hosted_raycast::resolve_option_b_candidate_urls(state, object_id, raw_id, None, None, None)
+        .map_err(|m| HostedErr::new(StatusCode::BAD_REQUEST, "invalid_object_id", m, json!({ "object_id": object_id })))?;
+    let prefix = hosted_raycast::allowed_hf_prefix(state).to_string();
+    let is_cgm = !object_id.starts_with("icm-") && !object_id.starts_with("igm-") && !object_id.starts_with("ism-");
+    if let (true, Some(entry)) = (is_cgm, state.registry.get(cgs_core::atlas::AtlasScale::Cgm)) {
+        for repo in &entry.hf_shard_repos {
+            let name = repo.rsplit('/').next().unwrap_or(repo);
+            let url = format!("{prefix}{name}/resolve/main/{raw_id}/gas.cgs1");
+            if confined_upstream_url(&url, &prefix).is_some() && !v.contains(&url) {
+                v.push(url);
+            }
+        }
+    }
+    if let Some(known) = lock(resolved()).get(raw_id).cloned() {
+        v.retain(|u| *u != known);
+        v.insert(0, known);
+    }
+    Ok(v)
+}
+
+enum Head {
+    /// Size in bytes and the published SHA-256 of the file, when the host states them.
+    Found(Option<u64>, Option<String>),
+    NotFound,
+    Failed(u16),
+}
+
+/// A client that does not follow redirects: Hugging Face answers a `resolve` URL with a redirect
+/// whose own headers carry the file size and its SHA-256 (`x-linked-size`, `x-linked-etag`).
+fn head_client() -> &'static reqwest::Client {
+    static C: OnceLock<reqwest::Client> = OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default()
+    })
+}
+
+async fn head(state: &AppState, url: &str) -> Head {
+    let rb = apply_hf_token_if_hub(head_client().head(url), url, state.hf_token.as_deref());
+    match rb.timeout(Duration::from_secs(15)).send().await {
+        Ok(r) => {
+            let s = r.status();
+            if s == StatusCode::NOT_FOUND {
+                return Head::NotFound;
+            }
+            if s.is_success() || s.is_redirection() {
+                let h = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
+                let n = |name: &str| h(name).and_then(|v| v.parse::<u64>().ok());
+                let sha = h("x-linked-etag").map(|e| e.trim_start_matches("W/").trim_matches('"').to_ascii_lowercase());
+                let sha = sha.filter(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit()));
+                let size = n("x-linked-size").or_else(|| if s.is_success() { n("content-length") } else { None });
+                return Head::Found(size.filter(|n| *n > 0), sha);
+            }
+            Head::Failed(s.as_u16())
+        }
+        Err(_) => Head::Failed(0),
+    }
+}
+
+fn cache_path_for(state: &AppState, url: &str) -> Option<std::path::PathBuf> {
+    let prefix = hosted_raycast::allowed_hf_prefix(state);
+    safe_join_relative(&state.cache.root().join("hf"), url.strip_prefix(prefix)?)
+}
+
+async fn disk_len(path: &std::path::Path) -> Option<u64> {
+    tokio::fs::metadata(path).await.ok().filter(|m| m.is_file()).map(|m| m.len())
+}
+
+/// Read, check and parse the bundle at `url`; fills the caches. `Ok(None)` means this url has no
+/// bundle (try the next one).
+async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Prog) -> Result<Option<Bundle>, HostedErr> {
+    let max = max_inmem_bytes();
+    let Some(cache_path) = cache_path_for(state, url) else { return Ok(None) };
+    if let Some(loaded) = mem_get(state, url) {
+        let known = lock(infos()).get(url).cloned();
+        let info = match known {
+            Some(i) => i,
+            None => describe_from_disk(&cache_path, url, loaded.snapshot.len() as u64).await,
+        };
+        prog.download_skipped.store(true, SeqCst);
+        return Ok(Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 }));
+    }
+    let local = disk_len(&cache_path).await;
+    let mut expect_sha: Option<String> = None;
+    let total = match local {
+        Some(n) => n,
+        None => match head(state, url).await {
+            Head::NotFound => return Ok(None),
+            Head::Found(n, sha) => {
+                expect_sha = sha;
+                n.unwrap_or(0)
+            }
+            // the transfer itself will say what is wrong
+            Head::Failed(_) => 0,
+        },
+    };
+    if total > max {
+        return Err(HostedErr::too_large(object_id, total));
+    }
+    prog.bytes_total.store(total, SeqCst);
+    // bytes of a running download: the size of its partial file
+    let poll = {
+        let part = part_paths_for_dest(&cache_path).0;
+        let (done, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (d2, s2) = (done.clone(), stop.clone());
+        let h = tokio::spawn(async move {
+            while !s2.load(SeqCst) {
+                if let Some(n) = disk_len(&part).await {
+                    d2.store(n, SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        (done, stop, h)
+    };
+    let t_dl = Instant::now();
+    let fetched = {
+        // mirror the poller into the shared progress while the transfer runs
+        let fut = fetch_and_cache_to_disk_capped(state, url, &cache_path, None, false, true, max as usize);
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    prog.bytes_done.store(poll.0.load(SeqCst), SeqCst);
+                }
+            }
+        }
+    };
+    poll.1.store(true, SeqCst);
+    poll.2.abort();
+    let cache_header = match fetched {
+        Ok((_file, hdr)) => hdr,
+        Err((StatusCode::NOT_FOUND, _)) => return Ok(None),
+        Err((StatusCode::PAYLOAD_TOO_LARGE, _)) => return Err(HostedErr::too_large(object_id, total.max(max + 1))),
+        Err((status, msg)) => {
+            return Err(HostedErr::download_failed(object_id, status.as_u16(), "transfer", format!("Could not fetch the real cells of {object_id}: {msg}")));
+        }
+    };
+    let download_ms = if cache_header == "HIT" { 0 } else { t_dl.elapsed().as_millis() as u64 };
+    if cache_header == "HIT" {
+        prog.download_skipped.store(true, SeqCst);
+    }
+    let bytes = disk_len(&cache_path).await.unwrap_or(0);
+    prog.bytes_done.store(bytes, SeqCst);
+    prog.bytes_total.store(bytes, SeqCst);
+    if bytes > max {
+        return Err(HostedErr::too_large(object_id, bytes));
+    }
+    prog.phase.store(PH_PARSE, SeqCst);
+    let t_parse = Instant::now();
+    let discard = |reason: &str, msg: String| {
+        let root = state.cache.root().to_path_buf();
+        remove_confined_if_exists(&root, &cache_path);
+        if let Some(side) = cgs_core::atlas::cache_meta_sidecar_path(&cache_path) {
+            remove_confined_if_exists(&root, &side);
+        }
+        HostedErr::download_failed(object_id, 200, reason, msg)
+    };
+    // header first: a bundle too big to parse is refused before anything is allocated
+    let probe_path = cache_path.clone();
+    let header = tokio::task::spawn_blocking(move || GasSnapshot::inspect_cgs1_header(&probe_path)).await;
+    let header = match header {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return Err(discard("corrupt_bundle", format!("The downloaded cells of {object_id} are not a valid bundle: {e}"))),
+        Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
+    };
+    let resident = hosted_raycast::resident_estimate(header.num_cells, header.num_stars, bytes);
+    if resident > hosted_raycast::hosted_limits(state.cache.max_bytes()).max_resident_bytes as u64 {
+        return Err(HostedErr::too_large(object_id, bytes));
+    }
+    // checksum of the bytes served; checked against the server's ETag when that is a SHA-256
+    let sum_path = cache_path.clone();
+    let sha256 = match tokio::task::spawn_blocking(move || cgs_core::derived_cache::sha256_file_hex(&sum_path)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(discard("unreadable", format!("Could not read the downloaded cells of {object_id}: {e}"))),
+        Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
+    };
+    // the host's own statement of the hash: the HEAD answer, else the ETag stored with the file
+    let published = expect_sha.or_else(|| cached_etag(state.cache.root(), &cache_path).filter(|e| e.len() == 64 && e.bytes().all(|b| b.is_ascii_hexdigit())));
+    if published.is_some_and(|p| !p.eq_ignore_ascii_case(&sha256)) {
+        return Err(discard("sha256_mismatch", format!("The downloaded cells of {object_id} do not match their published SHA-256")));
+    }
+    let (load_path, label) = (cache_path.clone(), format!("hf-option-b:{url}"));
+    let parsed = tokio::task::spawn_blocking(move || {
+        let snap = GasSnapshot::load_cgs1_file(&load_path).map_err(|e| e.to_string())?;
+        if snap.is_empty() {
+            return Err("the bundle holds no gas cells".to_string());
+        }
+        if snap.meta.format == SimFormat::Synthetic {
+            return Err("the bundle is marked synthetic, not real simulation cells".to_string());
+        }
+        let index = SpatialIndex::build(&snap);
+        Ok::<_, String>(Arc::new(LoadedSnapshot { snapshot: snap, index, source: label, version: 0 }))
+    })
+    .await;
+    let loaded = match parsed {
+        Ok(Ok(l)) => l,
+        Ok(Err(e)) => return Err(discard("corrupt_bundle", format!("The cells of {object_id} could not be read: {e}"))),
+        Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
+    };
+    if let Ok(mut g) = state.object_cache.write() {
+        g.insert(mem_key(url), loaded.clone(), crate::estimate_loaded_snapshot_bytes(&loaded));
+        state.inc_object_cache_miss();
+    }
+    let info = Arc::new(Info { bytes, sha256, n_cells: loaded.snapshot.len() as u64 });
+    lock(infos()).insert(url.to_string(), info.clone());
+    Ok(Some(Bundle { loaded, info, cache_hit: false, download_ms, parse_ms: t_parse.elapsed().as_millis() as u64 }))
+}
+
+/// Info for a bundle that another route (the raycast) loaded: hash what is on disk.
+async fn describe_from_disk(path: &std::path::Path, url: &str, n_cells: u64) -> Arc<Info> {
+    let p = path.to_path_buf();
+    let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+        (std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), cgs_core::derived_cache::sha256_file_hex(&p).unwrap_or_default())
+    })
+    .await
+    .unwrap_or_default();
+    let info = Arc::new(Info { bytes, sha256, n_cells });
+    lock(infos()).insert(url.to_string(), info.clone());
+    info
+}
+
+async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> FlightResult {
+    let urls = candidate_urls(&state, &selection.object_id, &selection.raw_id)?;
+    let mut err: Option<HostedErr> = None;
+    for url in &urls {
+        match load_one(&state, &selection.object_id, url, &prog).await {
+            Ok(Some(b)) => {
+                lock(resolved()).insert(selection.raw_id.clone(), url.clone());
+                return Ok(b);
+            }
+            Ok(None) => {}
+            // the bundle exists here but cannot be served: do not look elsewhere
+            Err(e) => match e.code {
+                "bundle_too_large_use_bricked" => return Err(e),
+                _ => {
+                    err.get_or_insert(e);
+                }
+            },
+        }
+    }
+    Err(err.unwrap_or_else(|| HostedErr::not_found(&selection.object_id)))
+}
+
+/// A bundle already parsed in memory, with its info, without touching the network.
+pub(crate) async fn peek_cached(state: &AppState, selection: &Selection) -> Option<Bundle> {
+    let known = lock(resolved()).get(&selection.raw_id).cloned()?;
+    let loaded = mem_get(state, &known)?;
+    let info = lock(infos()).get(&known).cloned()?;
+    Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 })
+}
+
+/// The bundle of `selection`: from memory, or loaded once however many callers ask at the same
+/// time. Gives up with 504 after `download_timeout_s` (the load carries on and the next request
+/// joins it) and with 409 `cancelled` when `cancel` is set. `stages` follows the load.
+pub(crate) async fn get_bundle(
+    state: &AppState,
+    selection: &Selection,
+    stages: Option<&Arc<Stages>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Bundle, HostedErr> {
+    get_bundle_within(state, selection, stages, cancel, Duration::from_secs(download_timeout_s())).await
+}
+
+async fn get_bundle_within(
+    state: &AppState,
+    selection: &Selection,
+    stages: Option<&Arc<Stages>>,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<Bundle, HostedErr> {
+    if let Some(b) = peek_cached(state, selection).await {
+        if let Some(s) = stages {
+            s.skip(0);
+            s.skip(1);
+        }
+        return Ok(b);
+    }
+    let flight = {
+        let mut map = lock(flights());
+        match map.get(&selection.raw_id) {
+            Some(f) => f.clone(),
+            None => {
+                let (tx, _rx) = tokio::sync::watch::channel(None);
+                let prog = Arc::new(Prog {
+                    phase: AtomicU8::new(PH_DOWNLOAD),
+                    bytes_done: AtomicU64::new(0),
+                    bytes_total: AtomicU64::new(0),
+                    download_skipped: AtomicBool::new(false),
+                });
+                let f = Arc::new(Flight { tx, prog: prog.clone() });
+                map.insert(selection.raw_id.clone(), f.clone());
+                let (st, sel, fl) = (state.clone(), selection.clone(), f.clone());
+                tokio::spawn(async move {
+                    let res = run_load(st, sel.clone(), prog.clone()).await;
+                    prog.phase.store(PH_DONE, SeqCst);
+                    let _ = fl.tx.send_replace(Some(res));
+                    lock(flights()).remove(&sel.raw_id);
+                });
+                f
+            }
+        }
+    };
+    let mut rx = flight.tx.subscribe();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(s) = stages {
+            s.mirror(&flight.prog);
+        }
+        if let Some(res) = rx.borrow().clone() {
+            if let (Some(s), Ok(b)) = (stages, &res) {
+                if b.cache_hit {
+                    s.skip(0);
+                    s.skip(1);
+                } else {
+                    s.finish(0);
+                    s.finish(1);
+                }
+            }
+            return res;
+        }
+        if cancel.is_some_and(|c| c.load(SeqCst)) {
+            return Err(HostedErr::new(StatusCode::CONFLICT, "cancelled", "cancelled", json!({})));
+        }
+        if Instant::now() >= deadline {
+            let mut e = HostedErr::new(
+                StatusCode::GATEWAY_TIMEOUT,
+                "bundle_download_timeout",
+                format!("The real cells of {} did not arrive in {} s; the transfer continues, retry shortly", selection.object_id, timeout.as_secs_f64().round()),
+                json!({
+                    "object_id": selection.object_id,
+                    "bytes_done": flight.prog.bytes_done.load(SeqCst),
+                    "bytes_total": flight.prog.bytes_total.load(SeqCst),
+                    "download_timeout_s": timeout.as_secs_f64().round() as u64,
+                }),
+            );
+            e.retry_after_s = Some(5);
+            return Err(e);
+        }
+        tokio::select! {
+            _ = rx.changed() => {}
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// preflight
+
+pub(crate) struct Preflight {
+    pub bytes: u64,
+    pub cached: bool,
+    pub n_cells: u64,
+    pub n_cells_exact: bool,
+}
+
+/// What a map from this object would cost, without downloading it.
+pub(crate) async fn preflight_info(state: &AppState, selection: &Selection) -> Result<Preflight, HostedErr> {
+    if let Some(b) = peek_cached(state, selection).await {
+        return Ok(Preflight { bytes: b.info.bytes, cached: true, n_cells: b.info.n_cells, n_cells_exact: true });
+    }
+    let mut failed: Option<u16> = None;
+    for url in candidate_urls(state, &selection.object_id, &selection.raw_id)? {
+        let Some(cache_path) = cache_path_for(state, &url) else { continue };
+        if let Some(bytes) = disk_len(&cache_path).await {
+            let p = cache_path.clone();
+            let cells = tokio::task::spawn_blocking(move || GasSnapshot::inspect_cgs1_header(&p).ok().map(|h| h.num_cells)).await.ok().flatten();
+            return Ok(Preflight {
+                bytes,
+                cached: true,
+                n_cells: cells.unwrap_or(bytes / BYTES_PER_CELL),
+                n_cells_exact: cells.is_some(),
+            });
+        }
+        match head(state, &url).await {
+            Head::Found(Some(bytes), _) => {
+                return Ok(Preflight { bytes, cached: false, n_cells: bytes / BYTES_PER_CELL, n_cells_exact: false })
+            }
+            Head::Found(None, _) => failed = Some(502),
+            Head::NotFound => {}
+            Head::Failed(s) => failed = Some(s),
+        }
+    }
+    match failed {
+        Some(s) => Err(HostedErr::download_failed(&selection.object_id, s, "preflight", format!("Could not ask the host about {}", selection.object_id))),
+        None => Err(HostedErr::not_found(&selection.object_id)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct PreflightQuery {
+    object_id: Option<String>,
+}
+
+/// `GET /api/maps/hosted/preflight?object_id=...`
+pub async fn maps_hosted_preflight_handler(State(state): State<AppState>, Query(q): Query<PreflightQuery>) -> Response {
+    let req = MapRenderRequest {
+        source: Some("hosted_cells".into()),
+        object_id: q.object_id,
+        ..MapRenderRequest::default()
+    };
+    let sel = match select(&req) {
+        Ok(Some(s)) => s,
+        Ok(None) => unreachable!("hosted_cells always selects"),
+        Err(e) => return *e.into_response(),
+    };
+    let pf = preflight_info(&state, &sel).await;
+    // too large for memory, or no single file at all: a bricked pack may still serve maps
+    let (pf, pack) = match pf {
+        Ok(p) if p.bytes <= max_inmem_bytes() => (Some(p), None),
+        Ok(p) => {
+            let first = HostedErr::too_large(&sel.object_id, p.bytes);
+            (Some(p), bricked::fallback(&state, &sel, first).await.ok())
+        }
+        Err(e) => match bricked::fallback(&state, &sel, e).await {
+            Ok(pr) => (None, Some(pr)),
+            Err(e) => return *e.into_response(),
+        },
+    };
+    let (bytes, cached, n_cells, n_cells_exact) = match (&pf, &pack) {
+        (Some(p), _) => (p.bytes, p.cached, p.n_cells, p.n_cells_exact),
+        (None, Some(pr)) => (pr.bytes(), false, pr.pack.meta.n_cells, true),
+        (None, None) => unreachable!("an error returned above"),
+    };
+    let fits = pf.as_ref().is_some_and(|p| p.bytes <= max_inmem_bytes());
+    let est_download = if cached { 0.0 } else { (bytes as f64 / ASSUMED_DOWNLOAD_BYTES_PER_S * 10.0).round() / 10.0 };
+    let mut out = json!({
+        "object_id": sel.object_id,
+        "available": true,
+        "bytes": bytes,
+        "cached": cached,
+        "n_cells": n_cells,
+        "n_cells_exact": n_cells_exact,
+        "fits_in_memory": fits,
+        "route": if fits { "cells" } else { "bricked" },
+        "servable": fits || pack.is_some(),
+        "est_download_s": est_download,
+        "est_render_s": (n_cells as f64 / 1e6 * EST_S_PER_MCELL * 10.0).round() / 10.0,
+        "estimate_basis": "bytes/20 MB/s download; 0.5 s/Mcell parse+render heuristic",
+    });
+    if let Some(pr) = &pack {
+        // a bricked map reads only the bricks of its view; the download is a share of the pack
+        out["bytes"] = json!(pr.bytes());
+        out["cached"] = json!(false);
+        out["est_download_s"] = json!(null);
+        out["est_render_s"] = json!(null);
+        out["bricked"] = json!({
+            "bricks_total": pr.pack.dir.bricks.len(),
+            "n_cells": pr.pack.meta.n_cells,
+            "pack_bytes": pr.bytes(),
+            "max_view_bytes": bricked::PackRef::view_cap_bytes(),
+        });
+    }
+    Json(out).into_response()
+}
+
+// ---------------------------------------------------------------------------------------------
+// limits
+
+/// The `hosted_cells` block of `GET /api/maps/limits`.
+pub(crate) fn limits_json(state: &AppState) -> Value {
+    let lru = state.object_cache.read().map(|g| g.max_bytes()).unwrap_or(0);
+    json!({
+        "max_bundle_bytes_inmem": max_inmem_bytes(),
+        "lru_bytes": lru,
+        // Exact deposition is limited by estimated time, not a fixed count: the seconds are the contract,
+        // the cell count is the same limit on this server's thread pool (deprecated alias, kept for older UIs).
+        "exact_budget_s": cgs_core::sph_deposit::exact_2d_time_budget_s(),
+        "exact_budget_pixel_cells": cgs_core::sph_deposit::exact_2d_eval_budget(),
+        "exact_ns_per_eval": cgs_core::sph_deposit::exact_2d_ns_per_eval(),
+        "exact_threads": rayon::current_num_threads(),
+        "max_pix": hosted_max_pix(),
+        "max_pix_default": HOSTED_MAX_PIX_DEFAULT,
+        "sync_max_download_bytes": SYNC_MAX_DOWNLOAD_BYTES,
+        "download_timeout_s": download_timeout_s(),
+        "sources": SOURCES,
+        "particle_types": ["gas"],
+        "region": "cutout_400kpc",
+        "bricked": {
+            "max_view_bytes": bricked::PackRef::view_cap_bytes(),
+            "methods_unavailable": ["voronoi_slice"],
+            "projections_unavailable": "sky",
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// provenance
+
+pub(crate) struct ProvenanceInput<'a> {
+    pub selection: &'a Selection,
+    pub bundle: &'a Bundle,
+    pub n_in_view: usize,
+    pub support: Option<[f64; 3]>,
+    pub pixel_kpc: f64,
+    pub outside_bundle: bool,
+    pub deposition: &'a str,
+    pub total_ms: u64,
+    pub render_ms: u64,
+    /// Present when the cells were read from a bricked pack.
+    pub bricked: Option<Value>,
+}
+
+pub(crate) fn provenance_json(p: &ProvenanceInput) -> Value {
+    let mut out = provenance_base(p);
+    if let (Some(b), Some(o)) = (&p.bricked, out.as_object_mut()) {
+        o.insert("route".into(), json!("bricked"));
+        o.insert("bricked".into(), b.clone());
+    }
+    out
+}
+
+fn provenance_base(p: &ProvenanceInput) -> Value {
+    let (support, finer) = match p.support {
+        Some([a, b, c]) => (json!({ "p10": a, "p50": b, "p90": c }), p.pixel_kpc < b),
+        None => (Value::Null, false),
+    };
+    json!({
+        "source": "hosted_cells",
+        "requested_source": p.selection.requested,
+        "object_id": p.selection.object_id,
+        "bundle_sha256": p.bundle.info.sha256,
+        "bundle_bytes": p.bundle.info.bytes,
+        "n_cells_total": p.bundle.info.n_cells,
+        "n_cells_in_view": p.n_in_view,
+        "cell_support_kpc": support,
+        "pixel_kpc": p.pixel_kpc,
+        "finer_than_cells": finer,
+        "region": { "kind": "cutout_400kpc", "outside_bundle": p.outside_bundle },
+        "particle_types": ["gas"],
+        "deposition": p.deposition,
+        "elapsed_ms": {
+            "total": p.total_ms, "download": p.bundle.download_ms, "parse": p.bundle.parse_ms,
+            "render": p.render_ms, "encode": 0,
+        },
+        "cache": { "hit": p.bundle.cache_hit, "bundle_download_ms": p.bundle.download_ms, "parse_ms": p.bundle.parse_ms },
+    })
+}
+
+/// `(wholly_outside, partly_outside)` of the view box against the cutout sphere around the bundle
+/// origin. The box is `|u| <= half_x`, `|v| <= half_y`, `|w| <= half_depth` about the shifted
+/// centre (camera frame); it is partly outside when its farthest corner lies farther than the radius from the origin.
+pub(crate) fn footprint_vs_cutout(shift: [f64; 3], half_x: f64, half_y: f64, half_depth: f64, radius: f64) -> (bool, bool) {
+    // origin in the camera frame, relative to the view centre
+    let o = [-shift[0], -shift[1], -shift[2]];
+    let gap = |c: f64, half: f64| (c.abs() - half).max(0.0);
+    let dw = if half_depth.is_finite() { gap(o[2], half_depth) } else { 0.0 };
+    let nearest = (gap(o[0], half_x).powi(2) + gap(o[1], half_y).powi(2) + dw.powi(2)).sqrt();
+    let corner = |a: f64, b: f64| (a * a + b * b).sqrt();
+    let far_t = corner(o[0].abs() + half_x, o[1].abs() + half_y);
+    let far_w = if half_depth.is_finite() { o[2].abs() + half_depth } else { 0.0 };
+    (nearest > radius, far_t.hypot(far_w) > radius)
+}
+
+pub(crate) mod bricked;
+
+#[cfg(test)]
+mod tests;
