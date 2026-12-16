@@ -7,16 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
-- 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
-- A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
-- Guard: `scripts/e2e_atlas_parity.py` (pixel parity with the Atlas shader on synthetic cubes, software GL, in the ui-e2e job) and `starDustAtlasParity.test.ts`. `scripts/make_star_gz.py` writes the missing `.rgba.gz` star copies from the lossless WebPs (not uploaded).
-
 ### Added
 
 - 2D Maps: hosted objects are no longer locked to the 256 cube. The cube map still appears at once, labelled `Preview from 256 cube, voxel X kpc`; when the server advertises `capabilities.hosted_cells` the real gas cells are then rendered at any pixel size up to the advertised cap (4096), with stage progress (downloading, parsing, drawing), Cancel, Start for downloads over 100 MB, Retry and Use Fast buttons for the errors that allow them, and one line under the map from the server's provenance: cell size and pixel size, with an amber note when pixels are finer than the cells. Every option and the export now go through the server for hosted objects. Older servers and the static site keep today's behaviour. Tests run against a mock of the contract (`ui/src/test/mockHostedCells.ts`).
+- Left panel: Recent, Activity and Session sections under Quick Shortcuts replace the empty space at the bottom. Open sections share the leftover height and scroll inside, a collapsed one is a thin header, and the open state is remembered. Recent lists the last 10 objects and reopens one on click; Activity shows downloads and tasks from the background activity state with progress, and Cancel for tasks; Session shows the object, its source, the 3D tier and whether the server answers.
 - `cgs survey run`: `manifest.json` records the SHA-256 and size of each cached gas bundle (`data.bundles`; null with a reason when the server holds it), and `--dry-run` counts planned, done and remaining rays without writing. Tests: SIGKILL-and-resume gives byte-identical outputs; remote runs say why the hash is null.
 - Dataset registry and conformance gate for every hosted dataset at every scale: `data/dataset_registry.json` (one record per catalog suite, each capability `yes`, `no: reason` or `n/a: reason`), `scripts/dataset_conformance.py` (real viewer manifest validator, star gzip decode against `raw_sha256`, dust alpha, bundle and brick presence, raycast and maps smoke with a server), a fast offline CI job (`dataset-conformance`, in the required gate) and a nightly non-required live check that keeps one tracking issue. `docs/ADDING_A_DATASET.md` is the onboarding checklist; the upload scripts refuse to send a manifest, bundle or pack that has not passed (`--skip-conformance` warns loudly); `scripts/upload_viz_object.py` uploads files first and the manifest last and saves the old manifest for rollback.
 - 2D Maps: Stars in the particle menu. Stellar mass, age, metallicity and luminosity maps from the snapshot's star particles, with the same kernels, projections, exports and jobs as gas. Dark matter stays off, with the reason, because no loader keeps PartType1.
@@ -25,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resume after interruption, `--workers`, `--shard I/N`, and `--slurm` to write an sbatch array script (not submitted).
 - Python SDK: `run_survey`, `survey_spec_to_toml`, `read_survey_table`.
 - `docs/BATCH_SURVEY.md` and `examples/survey_cgm_hosted.toml`.
+
+### Changed
+
+- The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
+- Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
+- 2D `exact` deposition is fast and bounded. Pixel mass fractions come from a tabulated cumulative projected kernel (a four-corner difference per pixel, validated against direct integration to 1e-6 relative), about 100 times faster than the adaptive quadrature, and the fixed 40 million pixel-cell refusal is replaced by a time budget from a once-per-process cost calibration (`CGS_MAP_EXACT_BUDGET` seconds, default 30). Same error text when exceeded. On the 2.03 M cell 488530 bundle a 2048 by 2048 exact map takes 4.8 s on 32 threads. Mass is conserved for every cell inside the view.
+
+### Fixed
+
+- 2D Maps star maps: a gas field as weight is refused (it read the star's age as a temperature), the chosen weight is kept when the field switches the method, and a star map offers no PV slit or velocity arrows because those cut the gas.
+- 3D stars and dust match the CGM Atlas again: the star LOD cross-fade keeps at least 88.5% of the finer level, dustT is the plain transmitted ratio (no faint-light gate), and settled frames are no longer capped by the desktop quality directive (low-power tier excepted).
+- A star cube whose WebP decode fails the sha256 check is retried on the main thread (WebGL there) before the inexact bytes are used; when they are used the HUD now shows `INEXACT decode: ...` and the console logs an error.
+- Guard: `scripts/e2e_atlas_parity.py` (pixel parity with the Atlas shader on synthetic cubes, software GL, in the ui-e2e job) and `starDustAtlasParity.test.ts`. `scripts/make_star_gz.py` writes the missing `.rgba.gz` star copies from the lossless WebPs (not uploaded).
 
 ## [0.9.3] - 2026-12-14
 
