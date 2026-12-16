@@ -1,0 +1,789 @@
+//! Maps from hosted cells, against a mock bundle host on loopback (no network).
+
+use super::*;
+use crate::maps_api::{render_inner, Outcome, RenderMode};
+use axum::{
+    body::Body,
+    extract::State as AxState,
+    http::{Method, Request, Uri},
+    routing::any,
+    Router,
+};
+use cgs_core::maps::{
+    plan_map_memory_px, render_field_map_opts, tilt_camera, MapField, MapMethod, MapOpts, MapRequest, MapWeight,
+};
+use cgs_core::sph_deposit::Deposition;
+use http_body_util::BodyExt;
+use std::sync::atomic::AtomicUsize;
+use std::time::Instant;
+use tower::ServiceExt;
+
+const SHARD: &str = "test-shard";
+
+/// Cells with a 50 kpc kernel support: any exact deposition at a few hundred pixels is far over the work budget.
+// Every cell covers the whole map: at 4096 px the Exact estimate (1e12 pixel-cell evaluations) is far over
+// the time budget on any machine, so the refusal path is exercised (the budget is time, not a fixed count).
+fn wide_kernel_bundle(seed: u64) -> Vec<u8> {
+    let mut snap = GasSnapshot::generate_synthetic_cgm(60_000, seed);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.periodic = false;
+    snap.hsml_kpc = vec![50.0; snap.len()];
+    snap.to_cgs1_bytes().unwrap()
+}
+
+fn bundle_bytes(n: usize, seed: u64) -> Vec<u8> {
+    let mut snap = GasSnapshot::generate_synthetic_cgm(n, seed);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.name = format!("tng50_sub{seed}_optionb");
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.rvir_kpc = 200.0;
+    snap.meta.redshift = 0.0;
+    snap.meta.periodic = false;
+    snap.to_cgs1_bytes().expect("serialize fixture")
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    Ok,
+    Truncated,
+    BadEtag,
+    /// HEAD publishes a SHA-256 that the bytes do not have (the Hugging Face way).
+    BadLinkedEtag,
+    /// HEAD publishes the right SHA-256.
+    GoodLinkedEtag,
+    Status(u16),
+    /// HEAD reports 600 MiB.
+    Huge,
+    /// Wait this many ms before sending the body.
+    Slow(u64),
+}
+
+type Files = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
+
+struct Mock {
+    prefix: String,
+    gets: Arc<AtomicUsize>,
+    mode: Arc<Mutex<Mode>>,
+    files: Files,
+}
+
+impl Mock {
+    async fn start() -> Mock {
+        let gets = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(Mutex::new(Mode::Ok));
+        let files: Files = Arc::default();
+        #[derive(Clone)]
+        struct S(Arc<AtomicUsize>, Arc<Mutex<Mode>>, Files);
+        async fn serve(AxState(s): AxState<S>, method: Method, uri: Uri) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let path = uri.path().to_string();
+            let Some(bytes) = s.2.lock().unwrap().get(&path).cloned() else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let mode = *s.1.lock().unwrap();
+            if let Mode::Status(c) = mode {
+                return StatusCode::from_u16(c).unwrap().into_response();
+            }
+            if method == Method::HEAD {
+                let size = if mode == Mode::Huge { 600 * (1u64 << 20) } else { bytes.len() as u64 };
+                let sha = match mode {
+                    Mode::BadLinkedEtag => Some("cd".repeat(32)),
+                    Mode::GoodLinkedEtag => Some(cgs_core::derived_cache::sha256_hex(&bytes)),
+                    _ => None,
+                };
+                let mut r = ([("x-linked-size", size.to_string())], StatusCode::OK).into_response();
+                if let Some(h) = sha {
+                    r.headers_mut().insert("x-linked-etag", format!("\"{h}\"").parse().unwrap());
+                }
+                return r;
+            }
+            s.0.fetch_add(1, SeqCst);
+            match mode {
+                Mode::Truncated => {
+                    // announces the full length, delivers 60% of it
+                    let cut = bytes.len() * 6 / 10;
+                    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(bytes[..cut].to_vec())]);
+                    let mut r = Body::from_stream(stream).into_response();
+                    r.headers_mut().insert("content-length", bytes.len().to_string().parse().unwrap());
+                    r
+                }
+                Mode::BadEtag => ([("etag", format!("\"{}\"", "ab".repeat(32)))], (*bytes).clone()).into_response(),
+                Mode::Slow(ms) => {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    (*bytes).clone().into_response()
+                }
+                _ => (*bytes).clone().into_response(),
+            }
+        }
+        let app = Router::new().fallback(any(serve)).with_state(S(gets.clone(), mode.clone(), files.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, files }
+    }
+    fn put(&self, raw_id: &str, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let b = Arc::new(bytes);
+        let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/{raw_id}/gas.cgs1");
+        self.files.lock().unwrap().insert(path, b.clone());
+        b
+    }
+    fn state(&self, tag: &str) -> AppState {
+        let tmp = crate::test_temp::unique_test_dir(tag);
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&self.prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let mut reg = (*state.registry).clone();
+        for a in &mut reg.atlases {
+            if a.scale == cgs_core::atlas::AtlasScale::Cgm {
+                a.hf_shard_repos = vec![format!("tanmay-starslab/{SHARD}")];
+            }
+        }
+        state.registry = Arc::new(reg);
+        state
+    }
+}
+
+fn req(body: Value) -> MapRenderRequest {
+    serde_json::from_value(body).unwrap()
+}
+
+async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
+    match render_inner(state, req(body), RenderMode::Run).await {
+        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(_) => unreachable!(),
+        Err(resp) => {
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            Err((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        }
+    }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let r = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    (status, headers, resp.into_body().collect().await.unwrap().to_bytes().to_vec())
+}
+
+async fn call_json(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (s, _, b) = call(app, method, uri, body).await;
+    (s, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The map the kernels give for the same cells loaded as a full snapshot, with the settings the
+/// server uses for a hosted object (centre at the bundle origin).
+#[allow(clippy::too_many_arguments)]
+fn direct_map(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64) -> Vec<f32> {
+    let snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
+    let cam = tilt_camera(crate::xray_maps_api::resolve_camera(&snap, Some(view), None, None, None), incl, 0.0);
+    let m = MapMethod::from_name(method, Some(0.2 * half)).unwrap();
+    let (_, max_acc) = plan_map_memory_px((n * n) as u64, m, false, rayon::current_num_threads(), cgs_core::maps::map_mem_budget_bytes()).unwrap();
+    let r = MapRequest {
+        field: MapField::from_name(field).unwrap(),
+        weight: MapWeight::Mass,
+        method: m,
+        camera: cam,
+        half_extent_kpc: half,
+        box_rvir: None,
+        depth_kpc: None,
+        n_pix: n,
+        deposition: Deposition::Fast,
+        model: Default::default(),
+    };
+    let o = MapOpts {
+        max_pix: hosted_max_pix(),
+        max_accumulators: Some(max_acc),
+        n_pix_y: Some(n),
+        shift_kpc: shift,
+        center_kpc: Some([0.0; 3]),
+        ..Default::default()
+    };
+    render_field_map_opts(&snap, &r, &o).unwrap().values
+}
+
+// (a) a hosted-cell map is the map of the same cells loaded as a full snapshot
+#[tokio::test]
+async fn hosted_map_equals_the_full_snapshot_map_bit_for_bit() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910001", bundle_bytes(6000, 910001));
+    let state = mock.state("maps-hosted-eq");
+    for (field, method, view, half, shift, incl) in [
+        ("nH", "column", "face", 120.0, [0.0; 3], 0.0),
+        ("nH", "column", "edge", 60.0, [10.0, -5.0, 0.0], 0.0),
+        ("T", "weighted", "face", 90.0, [0.0; 3], 33.0),
+        ("nH", "maxip", "xz", 150.0, [0.0; 3], 0.0),
+        ("T", "histo", "face", 80.0, [0.0, 0.0, 5.0], 0.0),
+    ] {
+        let got = run(
+            &state,
+            json!({ "source": "hosted_cells", "object_id": "cgm-910001", "field": field, "method": method, "view": view,
+                    "half_extent_kpc": half, "n_pix": 96, "center_shift_kpc": shift, "inclination_deg": incl }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{field} {method} {view}: {e:?}"));
+        let want = direct_map(&bytes, field, method, view, half, 96, shift, incl);
+        assert!(same_bits(&got.map.values, &want), "{field} {method} {view} differs from the full-snapshot map");
+        assert_eq!(got.provenance.as_ref().unwrap()["source"], "hosted_cells");
+    }
+}
+
+// (b) frame: a cell at known disk-frame coordinates lands on the analytic pixel, face-on and edge-on
+#[tokio::test]
+async fn frame_places_a_known_cell_on_the_analytic_pixel() {
+    let mut snap = GasSnapshot::generate_synthetic_cgm(1, 1);
+    // one cell at (x, y, z) = (30, -20, 10) kpc; face: right = x, up = y; edge: right = x, up = z
+    snap.x_kpc = vec![30.0];
+    snap.y_kpc = vec![-20.0];
+    snap.z_kpc = vec![10.0];
+    snap.hsml_kpc = vec![1.0];
+    snap.mass_msun = vec![1.0e6];
+    snap.nh_cm3 = vec![1.0];
+    snap.temp_k = vec![1.0e4];
+    snap.vx_kms = vec![0.0];
+    snap.vy_kms = vec![0.0];
+    snap.vz_kms = vec![0.0];
+    snap.metallicity_zsun = vec![1.0];
+    for v in [&mut snap.x_hi, &mut snap.bx_ug, &mut snap.by_ug, &mut snap.bz_ug, &mut snap.ne_cm3, &mut snap.sfr_msun_yr, &mut snap.dust_msun] {
+        v.truncate(1);
+    }
+    snap.stars = None;
+    snap.black_holes = None;
+    snap.element_abundances = None;
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.periodic = false;
+    snap.meta.center_kpc = [123.0, -77.0, 9.0]; // a box-frame centre must not matter
+    let mock = Mock::start().await;
+    mock.put("910002", snap.to_cgs1_bytes().unwrap());
+    let state = mock.state("maps-hosted-frame");
+    let (half, n) = (50.0, 100usize);
+    for (view, want_u, want_v) in [("face", 30.0, -20.0), ("edge", 30.0, 10.0)] {
+        let r = run(&state, json!({ "source": "hosted_cells", "object_id": "910002", "view": view, "half_extent_kpc": half, "n_pix": n }))
+            .await
+            .unwrap();
+        let (mut best, mut at) = (f32::NEG_INFINITY, (0, 0));
+        for (i, v) in r.map.values.iter().enumerate() {
+            if v.is_finite() && *v > best {
+                best = *v;
+                at = (i % n, i / n);
+            }
+        }
+        let pix = 2.0 * half / n as f64;
+        let (px, py) = ((want_u + half) / pix, (want_v + half) / pix);
+        assert!(
+            (at.0 as f64 + 0.5 - px).abs() <= 1.0 && (at.1 as f64 + 0.5 - py).abs() <= 1.0,
+            "{view}: peak at {at:?}, expected near ({px:.1}, {py:.1})"
+        );
+    }
+}
+
+// (c) ten parallel requests for one object download it once
+#[tokio::test]
+async fn ten_parallel_maps_download_the_bundle_once() {
+    let mock = Mock::start().await;
+    mock.put("910003", bundle_bytes(4000, 910003));
+    *mock.mode.lock().unwrap() = Mode::Slow(300);
+    let state = mock.state("maps-hosted-conc");
+    let mut tasks = Vec::new();
+    for i in 0..10 {
+        let st = state.clone();
+        tasks.push(tokio::spawn(async move {
+            run(&st, json!({ "source": "hosted_cells", "object_id": "cgm-910003", "half_extent_kpc": 50.0 + i as f64, "n_pix": 32 })).await
+        }));
+    }
+    let mut hits = 0;
+    for t in tasks {
+        let r = t.await.unwrap().expect("map");
+        hits += usize::from(r.provenance.unwrap()["cache"]["hit"] == true);
+    }
+    assert_eq!(mock.gets.load(SeqCst), 1, "bundle fetched once");
+    // the download is also deduplicated below this layer; what the shared load adds is one parse
+    assert_eq!(state.counters.object_cache_misses.load(SeqCst), 1, "bundle parsed once");
+    // the load is shared; callers that arrive once it is parsed see a hit, the first ones do not
+    assert!(hits < 10, "at least the first caller paid for the load");
+    // and a later request is a cache hit with no download or parse time
+    let r = run(&state, json!({ "source": "hosted_cells", "object_id": "910003", "n_pix": 32, "half_extent_kpc": 40.0 })).await.unwrap();
+    let p = r.provenance.unwrap();
+    assert_eq!((p["cache"]["hit"].clone(), p["cache"]["bundle_download_ms"].clone(), p["cache"]["parse_ms"].clone()), (json!(true), json!(0), json!(0)));
+    assert_eq!(mock.gets.load(SeqCst), 1);
+}
+
+// (d) failure injection
+#[tokio::test]
+async fn failures_have_contract_codes_and_leave_no_bad_bundle_behind() {
+    let mock = Mock::start().await;
+    let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "n_pix": 32, "half_extent_kpc": 50.0 });
+    let state = mock.state("maps-hosted-fail");
+
+    // 404
+    let (s, e) = run(&state, body("910404")).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found")));
+    assert_eq!(e["detail"]["object_id"], "910404");
+    // auto with an id that has no bundle is the same answer, never the demo halo
+    let (s, e) = run(&state, json!({ "source": "auto", "object_id": "910404", "n_pix": 32 })).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found")));
+
+    // truncated transfer: the length was promised, the body stops early
+    mock.put("910005", bundle_bytes(3000, 910005));
+    *mock.mode.lock().unwrap() = Mode::Truncated;
+    let (s, e) = run(&state, body("910005")).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed")), "{e}");
+    assert_eq!(e["detail"]["retry_after_s"], 5);
+    // nothing broken is cached: once the host is healthy the same request works
+    *mock.mode.lock().unwrap() = Mode::Ok;
+    run(&state, body("910005")).await.expect("recovers after a truncated download");
+
+    // an etag that is a SHA-256 which the bytes do not match
+    mock.put("910006", bundle_bytes(3000, 910006));
+    *mock.mode.lock().unwrap() = Mode::BadEtag;
+    let (s, e) = run(&state, body("910006")).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str(), e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed"), Some("sha256_mismatch")), "{e}");
+    // the bad file was removed; a healthy host serves it
+    *mock.mode.lock().unwrap() = Mode::Ok;
+    run(&state, body("910006")).await.expect("recovers after a checksum mismatch");
+
+    // the published hash arrives with the HEAD answer, as on Hugging Face
+    mock.put("910016", bundle_bytes(3000, 910016));
+    *mock.mode.lock().unwrap() = Mode::BadLinkedEtag;
+    let (s, e) = run(&state, body("910016")).await.err().unwrap();
+    assert_eq!((s, e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("sha256_mismatch")), "{e}");
+    *mock.mode.lock().unwrap() = Mode::GoodLinkedEtag;
+    run(&state, body("910016")).await.expect("a matching published hash is accepted");
+
+    // host answers 502
+    mock.put("910007", bundle_bytes(3000, 910007));
+    *mock.mode.lock().unwrap() = Mode::Status(502);
+    let (s, e) = run(&state, body("910007")).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed")), "{e}");
+
+    // a file that is not a bundle at all
+    *mock.mode.lock().unwrap() = Mode::Ok;
+    mock.put("910008", b"this is not a CGS1 bundle at all".to_vec());
+    let (s, e) = run(&state, body("910008")).await.err().unwrap();
+    assert_eq!((s, e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("corrupt_bundle")), "{e}");
+
+    // too large for memory: refused from the size alone, nothing downloaded
+    mock.put("910009", bundle_bytes(2000, 910009));
+    *mock.mode.lock().unwrap() = Mode::Huge;
+    let before = mock.gets.load(SeqCst);
+    let (s, e) = run(&state, body("910009")).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("bundle_too_large_use_bricked")));
+    assert_eq!(e["detail"]["max_bundle_bytes_inmem"], 512u64 << 20);
+    assert_eq!(mock.gets.load(SeqCst), before);
+}
+
+// the wait for a bundle has a deadline, and the load goes on without the waiter
+#[tokio::test]
+async fn a_slow_download_times_out_but_keeps_going_for_the_next_request() {
+    let mock = Mock::start().await;
+    mock.put("910010", bundle_bytes(3000, 910010));
+    *mock.mode.lock().unwrap() = Mode::Slow(1500);
+    let state = mock.state("maps-hosted-timeout");
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910010" }))).unwrap().unwrap();
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(300)).await.err().unwrap();
+    assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"));
+    assert!(e.detail["bytes_total"].as_u64().unwrap() > 0 && e.retry_after_s == Some(5));
+    // the same load finishes; the next request gets it without a second download
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(20)).await.unwrap();
+    assert_eq!(b.info.n_cells, 3000);
+    assert_eq!(mock.gets.load(SeqCst), 1);
+}
+
+// (e) provenance against brute force, and the region flags
+#[tokio::test]
+async fn provenance_counts_and_support_match_brute_force() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910011", bundle_bytes(8000, 910011));
+    let state = mock.state("maps-hosted-prov");
+    let snap = GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap();
+    let (half, depth) = (40.0f64, 30.0f64);
+    let r = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": half, "depth_kpc": depth, "n_pix": 64 }))
+        .await
+        .unwrap();
+    let p = r.provenance.unwrap();
+    // brute force over the plain columns: face view, centre at the origin
+    let mut hs: Vec<f64> = (0..snap.len())
+        .filter_map(|i| {
+            let (_, h) = cgs_core::volume::cell_volume_and_h_kpc_pub(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            let (x, y, z) = (snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64);
+            (z.abs() - h <= 0.5 * depth && x.abs() - h <= half && y.abs() - h <= half).then_some(h)
+        })
+        .collect();
+    hs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let q = |pc: f64| hs[(pc / 100.0 * (hs.len() as f64 - 1.0)).round() as usize];
+    assert_eq!(p["n_cells_in_view"], hs.len());
+    assert_eq!(p["cell_support_kpc"]["p10"].as_f64().unwrap(), q(10.0));
+    assert_eq!(p["cell_support_kpc"]["p50"].as_f64().unwrap(), q(50.0));
+    assert_eq!(p["cell_support_kpc"]["p90"].as_f64().unwrap(), q(90.0));
+    assert_eq!(p["n_cells_total"], 8000);
+    let pix = 2.0 * half / 64.0;
+    assert_eq!(p["pixel_kpc"].as_f64().unwrap(), pix);
+    assert_eq!(p["finer_than_cells"], pix < q(50.0));
+    assert_eq!(p["bundle_sha256"].as_str().unwrap(), cgs_core::derived_cache::sha256_hex(&bytes));
+    assert_eq!(p["bundle_bytes"].as_u64().unwrap(), bytes.len() as u64);
+    assert_eq!(p["region"], json!({ "kind": "cutout_400kpc", "outside_bundle": false }));
+    assert_eq!((p["particle_types"].clone(), p["requested_source"].clone(), p["deposition"].clone()), (json!(["gas"]), json!("hosted_cells"), json!("fast")));
+    // a pixel between the p10 and p50 support is still "finer than the cells": it separates p50 from p10
+    let wide_view = |n: usize| json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 300.0, "depth_kpc": depth, "n_pix": n });
+    let probe = run(&state, wide_view(64)).await.unwrap().provenance.unwrap();
+    let (p10, p50) = (probe["cell_support_kpc"]["p10"].as_f64().unwrap(), probe["cell_support_kpc"]["p50"].as_f64().unwrap());
+    let n_mid = (600.0 / (0.5 * (p10 + p50))).round().max(16.0) as usize; // the support does not depend on the pixel count
+    let mid = run(&state, wide_view(n_mid)).await.unwrap().provenance.unwrap();
+    let (m10, m50, mp) = (mid["cell_support_kpc"]["p10"].as_f64().unwrap(), mid["cell_support_kpc"]["p50"].as_f64().unwrap(), mid["pixel_kpc"].as_f64().unwrap());
+    assert!(m10 < mp && mp < m50, "setup: pixel {mp} should lie between p10 {m10} and p50 {m50}");
+    assert_eq!(mid["finer_than_cells"], true);
+    // pixels smaller than the median cell are flagged; a field wider than the cutout is partly outside
+    // (small maps only: the memory reservation of big ones is shared by every test in the process)
+    let fine = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 20.0, "n_pix": 64, "hsml_fac": 100.0 })).await.unwrap();
+    let fp = fine.provenance.unwrap();
+    assert!(fp["n_cells_in_view"].as_u64().unwrap() > 0);
+    assert_eq!(fp["finer_than_cells"], true);
+    assert!(fp["pixel_kpc"].as_f64().unwrap() < fp["cell_support_kpc"]["p50"].as_f64().unwrap());
+    let wide = run(&state, json!({ "source": "auto", "object_id": "910011", "half_extent_kpc": 500.0, "n_pix": 64 })).await.unwrap();
+    let wp = wide.provenance.unwrap();
+    assert_eq!((wp["region"]["outside_bundle"].clone(), wp["requested_source"].clone()), (json!(true), json!("auto")));
+    // wholly outside: 422 out_of_region
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910011", "half_extent_kpc": 50.0, "n_pix": 64, "center_shift_kpc": [2000.0, 0.0] }))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!((s, e["code"].as_str(), e["detail"]["max_radius_kpc"].as_f64()), (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_region"), Some(400.0)));
+}
+
+#[test]
+fn footprint_against_the_cutout() {
+    // centred: inside; a half width past the radius: partly outside; shifted far away: wholly outside
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, 50.0, f64::INFINITY, 400.0), (false, false));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 500.0, 500.0, f64::INFINITY, 400.0), (false, true));
+    assert_eq!(footprint_vs_cutout([2000.0, 0.0, 0.0], 50.0, 50.0, f64::INFINITY, 400.0), (true, true));
+    // a thin window far along the line of sight
+    assert_eq!(footprint_vs_cutout([0.0, 0.0, 600.0], 10.0, 10.0, 20.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0, 0.0, 0.0], 10.0, 10.0, 20.0, 400.0), (false, false));
+    // the far corner needs all three axes: 250 x 250 across (354 from the axis) is inside, with a 250 deep half window (433) it is not
+    assert_eq!(footprint_vs_cutout([0.0; 3], 250.0, 250.0, f64::INFINITY, 400.0), (false, false));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 250.0, 250.0, 250.0, 400.0), (false, true));
+}
+
+#[tokio::test]
+async fn request_errors_use_contract_codes() {
+    let mock = Mock::start().await;
+    mock.put("910012", wide_kernel_bundle(910012));
+    let state = mock.state("maps-hosted-req");
+    let code = |r: Result<crate::maps_api::Rendered, (StatusCode, Value)>| {
+        let (s, e) = r.err().expect("an error");
+        (s.as_u16(), e["code"].as_str().unwrap_or("").to_string())
+    };
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells" })).await), (422, "missing_object_id".into()));
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "particle_types": ["gas", "star"] })).await), (422, "particle_type_unavailable".into()));
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "particle": "star" })).await), (422, "particle_type_unavailable".into()));
+    assert_eq!(code(run(&state, json!({ "source": "nope", "object_id": "910012" })).await), (400, "invalid_source".into()));
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "a/b" })).await), (400, "invalid_object_id".into()));
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "n_pix": 5000 })).await), (413, "map_too_large".into()));
+    assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "fov_width": 3.0, "fov_unit": "arcsec" })).await), (422, "invalid_fov".into()));
+    // exact deposition over the work budget
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 4096, "half_extent_kpc": 25.0 })).await.err().unwrap();
+    assert_eq!((s.as_u16(), e["code"].as_str()), (413, Some("exact_budget_exceeded")), "{e}");
+    assert_eq!(e["detail"]["suggestion"], "fast");
+    assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
+    // without `source` nothing changes: the demo halo, and no provenance
+    let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
+    assert!(plain.provenance.is_none());
+    assert_ne!(plain.map.snapshot_name, "tng50_sub910012_optionb");
+    let cube = run(&state, json!({ "n_pix": 32, "source": "cube", "object_id": "910012" })).await.unwrap();
+    assert_eq!(cube.provenance.unwrap(), json!({ "source": "server_snapshot" }));
+}
+
+#[tokio::test]
+async fn sync_render_of_an_uncached_big_bundle_asks_for_a_job() {
+    let mock = Mock::start().await;
+    // a bundle just over the 16 MiB sync limit
+    mock.put("910013", bundle_bytes(450_000, 910013));
+    let state = mock.state("maps-hosted-usejobs");
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910013", "n_pix": 32, "half_extent_kpc": 50.0 })).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("use_jobs")), "{e}");
+    assert!(e["detail"]["bytes"].as_u64().unwrap() > SYNC_MAX_DOWNLOAD_BYTES);
+    assert_eq!(mock.gets.load(SeqCst), 0, "nothing was downloaded");
+}
+
+async fn wait_state(app: &Router, id: &str, want: &str) -> Value {
+    loop {
+        let (_, j) = call_json(app, "GET", &format!("/api/maps/jobs/{id}?result=false"), Value::Null).await;
+        if j["state"] == want {
+            return j;
+        }
+        assert!(!matches!(j["state"].as_str(), Some("failed" | "cancelled" | "done")) || want == j["state"], "job ended as {}: {j}", j["state"]);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn preflight_limits_and_job_stages_follow_the_contract() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910014", bundle_bytes(5000, 910014));
+    mock.put("910017", wide_kernel_bundle(910017));
+    let app = crate::build_router(mock.state("maps-hosted-api"));
+
+    let (s, lim) = call_json(&app, "GET", "/api/maps/limits", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((lim["capabilities"]["hosted_cells"].clone(), lim["capabilities"]["hosted_preflight"].clone()), (json!(true), json!(true)));
+    let h = &lim["hosted_cells"];
+    assert_eq!(h["max_bundle_bytes_inmem"], 536_870_912u64);
+    assert!(h["lru_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(h["exact_budget_s"].as_f64(), Some(cgs_core::sph_deposit::exact_2d_time_budget_s()));
+    assert_eq!(h["exact_budget_pixel_cells"].as_u64(), Some(cgs_core::sph_deposit::exact_2d_eval_budget()));
+    assert_ne!(h["exact_budget_pixel_cells"], 40_000_000u64, "the legacy fixed cap is no longer reported");
+    assert!(h["exact_ns_per_eval"].as_f64().unwrap() > 0.0 && h["exact_threads"].as_u64().unwrap() >= 1);
+    assert_eq!((h["max_pix"].clone(), h["max_pix_default"].clone(), h["sync_max_download_bytes"].clone()), (json!(4096), json!(4096), json!(16_777_216u64)));
+    assert_eq!((h["sources"].clone(), h["particle_types"].clone(), h["region"].clone()), (json!(["cube", "hosted_cells", "auto"]), json!(["gas"]), json!("cutout_400kpc")));
+    assert!(h["download_timeout_s"].as_u64().is_some());
+    assert_eq!(lim["async_jobs"]["hosted_always_async"], true);
+    assert_eq!(lim["async_jobs"]["threshold_mpix"], 4.0);
+
+    // preflight before the first map
+    let (s, pf) = call_json(&app, "GET", "/api/maps/hosted/preflight?object_id=cgm-910014", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{pf}");
+    assert_eq!((pf["available"].clone(), pf["cached"].clone(), pf["bytes"].clone(), pf["n_cells_exact"].clone()), (json!(true), json!(false), json!(bytes.len()), json!(false)));
+    assert_eq!((pf["route"].clone(), pf["fits_in_memory"].clone(), pf["n_cells"].clone()), (json!("cells"), json!(true), json!(bytes.len() / 84)));
+    assert!(pf["est_download_s"].is_number() && pf["est_render_s"].is_number() && pf["estimate_basis"].is_string());
+    let (s, e) = call_json(&app, "GET", "/api/maps/hosted/preflight?object_id=910404", Value::Null).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found")));
+    assert!(e.get("available").is_none());
+    let (s, e) = call_json(&app, "GET", "/api/maps/hosted/preflight", Value::Null).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("missing_object_id")));
+
+    // a job: stages, monotone progress, provenance in the result
+    let job = json!({ "source": "hosted_cells", "object_id": "cgm-910014", "n_pix": 64, "half_extent_kpc": 60.0 });
+    let (s, created) = call_json(&app, "POST", "/api/maps/jobs", job.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    assert_eq!(created["source"], "hosted_cells");
+    assert_eq!(created["estimate"]["download_bytes"], bytes.len());
+    let id = created["id"].as_str().unwrap().to_string();
+    let mut last = 0.0f64;
+    let done = loop {
+        let (_, j) = call_json(&app, "GET", &format!("/api/maps/jobs/{id}?result=false"), Value::Null).await;
+        let p = j["progress"].as_f64().unwrap();
+        assert!(p >= last, "progress went back: {last} -> {p}");
+        last = p;
+        let names: Vec<_> = j["stages"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["download", "parse", "render", "encode"]);
+        assert_eq!(j["progress_kind"], "mixed");
+        if j["state"] == "queued" {
+            assert!(j.get("stage").is_none());
+        }
+        if matches!(j["state"].as_str(), Some("done" | "failed")) {
+            break j;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!((done["state"].clone(), done["progress"].clone()), (json!("done"), json!(1.0)));
+    let states: Vec<_> = done["stages"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap().to_string()).collect();
+    assert_eq!(states, ["done", "done", "done", "done"]);
+    let (_, full) = call_json(&app, "GET", &format!("/api/maps/jobs/{id}"), Value::Null).await;
+    assert_eq!(full["result"]["provenance"]["source"], "hosted_cells");
+    assert_eq!(full["result"]["width"], 64);
+    assert_eq!(full["settings"]["provenance"]["object_id"], "cgm-910014");
+
+    // second job: cached, download and parse skipped, download_bytes 0
+    let (_, created2) = call_json(&app, "POST", "/api/maps/jobs", job).await;
+    assert_eq!(created2["estimate"]["download_bytes"], 0);
+    let id2 = created2["id"].as_str().unwrap().to_string();
+    let done2 = wait_state(&app, &id2, "done").await;
+    let states2: Vec<_> = done2["stages"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap().to_string()).collect();
+    assert_eq!(states2, ["skipped", "skipped", "done", "done"]);
+    assert_eq!(mock.gets.load(SeqCst), 1);
+
+    // an unknown object fails at job creation with its code (nothing to wait for)
+    let (s, e) = call_json(&app, "POST", "/api/maps/jobs", json!({ "source": "hosted_cells", "object_id": "910404", "n_pix": 64 })).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found")));
+
+    // a job that fails while running carries error_code and error_detail
+    let (_, created3) = call_json(
+        &app,
+        "POST",
+        "/api/maps/jobs",
+        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 4096, "half_extent_kpc": 25.0, "deposition": "exact_cubic" }),
+    )
+    .await;
+    let id3 = created3["id"].as_str().unwrap().to_string();
+    let failed = wait_state(&app, &id3, "failed").await;
+    assert_eq!((failed["error_status"].clone(), failed["error_code"].clone()), (json!(413), json!("exact_budget_exceeded")));
+    assert_eq!(failed["error_detail"]["suggestion"], "fast");
+}
+
+#[tokio::test]
+async fn render_response_and_exports_carry_provenance() {
+    let mock = Mock::start().await;
+    mock.put("910015", bundle_bytes(5000, 910015));
+    let app = crate::build_router(mock.state("maps-hosted-export"));
+    let body = json!({ "source": "hosted_cells", "object_id": "910015", "n_pix": 48, "half_extent_kpc": 60.0 });
+    let (s, j) = call_json(&app, "POST", "/api/maps/render", body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["provenance"]["object_id"], "910015");
+    assert_eq!(j["width"], 48);
+    assert_eq!(j["values"].as_array().unwrap().len(), 48 * 48);
+    // binary payload keeps the provenance next to the arrays
+    let r = Request::builder()
+        .method("POST")
+        .uri("/api/maps/render")
+        .header("content-type", "application/json")
+        .header("accept", "application/x-cgs-bin")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(r).await.unwrap();
+    let bin = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(bin.starts_with(b"CGSBIN01") && bin.windows(10).any(|w| w == b"provenance"));
+
+    for fmt in ["png", "fits", "npy"] {
+        let mut b = body.clone();
+        b["format"] = fmt.into();
+        let (s, h, bytes) = call(&app, "POST", "/api/maps/export", b).await;
+        assert_eq!(s, StatusCode::OK, "{fmt}");
+        let settings: Value = serde_json::from_str(h.get("x-cgs-map-settings").unwrap().to_str().unwrap()).unwrap();
+        assert_eq!(settings["provenance"]["source"], "hosted_cells", "{fmt} header");
+        match fmt {
+            "png" => assert!(bytes.windows(12).any(|w| w == b"cgs-settings") && bytes.windows(10).any(|w| w == b"provenance")),
+            "fits" => {
+                let text = String::from_utf8_lossy(&bytes[..2880 * 2]).to_string();
+                for k in ["SOURCE", "OBJID", "BSHA256", "NCELLS", "CELLP50", "PIXKPC", "FINERCEL"] {
+                    assert!(text.contains(&format!("{k:<8}=")), "FITS card {k}");
+                }
+                assert!(text.contains(settings["provenance"]["bundle_sha256"].as_str().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    // a map without `source` is exactly as before
+    let (_, plain) = call_json(&app, "POST", "/api/maps/render", json!({ "n_pix": 32 })).await;
+    assert!(plain.get("provenance").is_none());
+}
+
+#[tokio::test]
+async fn fits_route_and_raster_limit_follow_the_source() {
+    let mock = Mock::start().await;
+    mock.put("910016", bundle_bytes(2000, 910016));
+    let app = crate::build_router(mock.state("maps-hosted-fits-limit"));
+    let body = json!({ "source": "hosted_cells", "object_id": "910016", "n_pix": 32, "half_extent_kpc": 60.0 });
+    // /api/maps/fits carries the same provenance cards as /export
+    let (s, _, bytes) = call(&app, "POST", "/api/maps/fits", body.clone()).await;
+    assert_eq!(s, StatusCode::OK);
+    let text = String::from_utf8_lossy(&bytes[..2880 * 2]).to_string();
+    for k in ["SOURCE", "OBJID", "BSHA256", "NCELLS", "CELLP50"] {
+        assert!(text.contains(&format!("{k:<8}=")), "FITS card {k}");
+    }
+    assert!(text.contains("910016"));
+    // raster size: hosted cells allow the hosted cap (4096), the cube keeps the 2048 limit
+    let mut hosted = body.clone();
+    hosted["raster_width"] = 4096.into();
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", hosted).await;
+    assert_eq!(s, StatusCode::OK, "hosted raster_width 4096");
+    let (s, _, _) = call(&app, "POST", "/api/maps/export", json!({ "n_pix": 32, "raster_width": 4096 })).await;
+    assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "cube raster_width 4096");
+}
+
+#[test]
+fn stages_progress_is_monotone_and_rescales_over_skipped_stages() {
+    let st = Stages::new(1.0, 1.0);
+    let (stage, _, p0) = st.view();
+    assert_eq!((stage, p0), (None, 0.0));
+    st.begin(0);
+    st.set_bytes(50, 100);
+    let (stage, list, p1) = st.view();
+    assert_eq!(stage, Some("download"));
+    assert!((p1 - 0.25).abs() < 1e-9, "half of a 0.5 band: {p1}");
+    assert_eq!(list[0]["bytes_done"], 50);
+    // skipping a stage shrinks the denominator: the raw value would drop, the reported one must not
+    let st2 = Stages::new(1.0, 1.0);
+    st2.begin(0);
+    st2.set_bytes(100, 100);
+    let before = st2.view().2;
+    st2.skip(0);
+    assert!(st2.view().2 >= before, "progress went back after a skip");
+    st.finish(0);
+    st.finish(1);
+    st.begin(2);
+    let (_, _, p2) = st.view();
+    assert!(p2 >= p1 && p2 < 1.0);
+    st.finish(2);
+    st.finish(3);
+    assert_eq!(st.view().2, 1.0);
+    // cache hit: download and parse skipped, the remaining bands are rescaled to 1
+    let st = Stages::new(1.0, 1.0);
+    st.skip(0);
+    st.skip(1);
+    st.finish(2);
+    let (_, list, p) = st.view();
+    assert!((p - 0.38 / 0.40).abs() < 1e-9, "{p}");
+    assert_eq!(list[0]["state"], "skipped");
+}
+
+/// Real bundle check, run by hand: `CGS_HOSTED_REAL_BUNDLE=/path/gas.cgs1 CGS_HOSTED_REAL_OUT=/dir cargo test ... -- --ignored real_bundle`.
+/// Serves the file as object 488530, checks hosted maps against the full-snapshot maps bit for bit,
+/// times 2048 and 4096 pixel maps, and writes 256 pixel face-on and edge-on column maps (f32, row 0 =
+/// bottom) for the cube comparison.
+#[tokio::test]
+#[ignore]
+async fn real_bundle() {
+    let (Ok(path), Ok(out)) = (std::env::var("CGS_HOSTED_REAL_BUNDLE"), std::env::var("CGS_HOSTED_REAL_OUT")) else {
+        panic!("set CGS_HOSTED_REAL_BUNDLE and CGS_HOSTED_REAL_OUT");
+    };
+    let bytes = std::fs::read(&path).unwrap();
+    let mock = Mock::start().await;
+    mock.put("488530", bytes.clone());
+    let state = mock.state("maps-hosted-real");
+    {
+        let snap = GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap();
+        let m = &snap.meta;
+        println!("meta: xhat {:?} yhat {:?} lhat {:?} periodic {} box {} rvir {} centre {:?} cells {}", m.xhat, m.yhat, m.lhat, m.periodic, m.box_size_kpc, m.rvir_kpc, m.center_kpc, snap.len());
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for i in 0..snap.len() {
+            for (k, v) in [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]].into_iter().enumerate() {
+                lo[k] = lo[k].min(v);
+                hi[k] = hi[k].max(v);
+            }
+        }
+        println!("positions span {lo:?} .. {hi:?}");
+    }
+    // a 163 MiB bundle is not served by a sync render until it is on the server: load it as a job would
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "cgm-488530" }))).unwrap().unwrap();
+    let t = Instant::now();
+    let b = get_bundle(&state, &sel, None, None).await.unwrap();
+    println!("load from loopback (download, sha256, parse): {:.2?}; download {} ms parse {} ms sha {}", t.elapsed(), b.download_ms, b.parse_ms, b.info.sha256);
+    let t = Instant::now();
+    let first = run(&state, json!({ "source": "hosted_cells", "object_id": "cgm-488530", "n_pix": 64, "half_extent_kpc": 100.0 })).await.unwrap();
+    println!("first map (loopback download, hash, parse, render): {:.2?}; provenance {}", t.elapsed(), first.provenance.unwrap());
+    // 256 pixel maps for the cube comparison: whole 200 kpc depth window of level L1. `xy`, `xz`, `yz`
+    // are the disk-frame axes themselves; `face`, `edge` go through the bundle's own meta axes.
+    for view in ["face", "edge", "xy", "xz", "yz"] {
+        let r = run(
+            &state,
+            json!({ "source": "hosted_cells", "object_id": "488530", "view": view, "half_extent_kpc": 100.0, "depth_kpc": 200.0, "n_pix": 256 }),
+        )
+        .await
+        .unwrap();
+        println!("{view}: field {} unit {} log {} p5 {} p99 {}", r.map.field, r.map.unit, r.map.log, r.map.p5, r.map.p99);
+        let raw: Vec<u8> = r.map.values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(format!("{out}/hosted_{view}_256.f32"), raw).unwrap();
+        let want = direct_map(&bytes, "nH", "column", view, 100.0, 256, [0.0; 3], 0.0);
+        let full = run(&state, json!({ "source": "hosted_cells", "object_id": "488530", "view": view, "half_extent_kpc": 100.0, "n_pix": 256 })).await.unwrap();
+        assert!(same_bits(&full.map.values, &want), "{view}: hosted map differs from the full-snapshot map");
+        println!("{view}: bit-for-bit equal to the full-snapshot map at 256 px");
+    }
+    for (half, n) in [(200.0, 2048usize), (200.0, 4096), (20.0, 2048)] {
+        let t = Instant::now();
+        let r = run(&state, json!({ "source": "hosted_cells", "object_id": "488530", "half_extent_kpc": half, "n_pix": n })).await.unwrap();
+        let p = r.provenance.unwrap();
+        println!("half {half} n {n}: {:.2?} total; {} ; support {} finer {}", t.elapsed(), p["elapsed_ms"], p["cell_support_kpc"], p["finer_than_cells"]);
+    }
+}

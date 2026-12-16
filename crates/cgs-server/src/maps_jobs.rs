@@ -6,6 +6,7 @@
 //! its result at once while the render itself runs to the end and then frees its memory.
 
 use crate::maps_api::{render_inner, MapRenderRequest, Outcome, RenderMode, Rendered};
+use crate::maps_hosted::Stages;
 use crate::AppState;
 use axum::{
     extract::{Path, Query, State},
@@ -69,12 +70,15 @@ struct Job {
     frozen_progress: f64,
     result: Option<Arc<Rendered>>,
     error: Option<(u16, Value)>,
+    /// Download, parse, render, encode of a hosted-cell job.
+    stages: Option<Arc<Stages>>,
 }
 
 impl Job {
     fn progress(&self) -> f64 {
         match self.state {
             JobState::Queued => 0.0,
+            JobState::Running if self.stages.is_some() => self.stages.as_ref().map_or(0.0, |s| s.view().2),
             JobState::Running => {
                 let e = self.started.map_or(0.0, |s| s.elapsed().as_secs_f64());
                 (0.05 + 0.9 * e / self.time_s.max(1e-3)).min(0.95)
@@ -179,8 +183,8 @@ pub async fn maps_estimate_handler(Query(q): Query<EstimateQuery>) -> Response {
 /// `POST /api/maps/jobs` takes the `/api/maps/render` body. Validation errors (400, 413, 422)
 /// come back now; otherwise 202 with the job id.
 pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): Json<MapRenderRequest>) -> Response {
-    let (est_bytes, mpix) = match render_inner(&state, req.clone(), RenderMode::Plan).await {
-        Ok(Outcome::Planned { est_bytes, mpix }) => (est_bytes, mpix),
+    let (est_bytes, mpix, hosted) = match render_inner(&state, req.clone(), RenderMode::Plan).await {
+        Ok(Outcome::Planned { est_bytes, mpix, hosted }) => (est_bytes, mpix, hosted),
         Ok(Outcome::Done(_)) => unreachable!("RenderMode::Plan never renders"),
         Err(resp) => return *resp,
     };
@@ -189,6 +193,8 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
         let _ = getrandom::fill(&mut b);
         b.iter().map(|x| format!("{x:02x}")).collect::<String>()
     };
+    // a hosted job also parses the bundle: about 0.3 s per million cells
+    let stages = hosted.map(|h| Stages::new(h.n_cells as f64 * 0.3e-6, mpix * SEC_PER_MPIX));
     let cancel = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
     {
@@ -204,7 +210,7 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
             Job {
                 state: JobState::Queued, cancel: cancel.clone(), wake: wake.clone(), started: None, finished: None,
                 created: Instant::now(), mpix, est_mb: est_bytes.div_ceil(1 << 20), time_s: mpix * SEC_PER_MPIX,
-                frozen_progress: 0.0, result: None, error: None,
+                frozen_progress: 0.0, result: None, error: None, stages: stages.clone(),
             },
         );
     }
@@ -228,8 +234,16 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
         if !go {
             return;
         }
-        let out = match render_inner(&state, req, RenderMode::Job(cancel)).await {
-            Ok(Outcome::Done(r)) => Ok(*r),
+        let task_stages = stages.clone();
+        let out = match render_inner(&state, req, RenderMode::Job(cancel, stages)).await {
+            Ok(Outcome::Done(r)) => {
+                if let Some(st) = &task_stages {
+                    st.finish(2);
+                    st.begin(3);
+                    st.finish(3);
+                }
+                Ok(*r)
+            }
             Ok(Outcome::Planned { .. }) => unreachable!(),
             Err(resp) => {
                 let status = resp.status().as_u16();
@@ -259,7 +273,8 @@ pub async fn maps_job_create_handler(State(state): State<AppState>, Json(req): J
         Json(json!({
             "id": id, "state": JobState::Queued, "progress": 0.0, "status_url": format!("/api/maps/jobs/{id}"),
             "estimate": { "megapixels": mpix, "memory_mb": est_bytes.div_ceil(1 << 20), "time_s": mpix * SEC_PER_MPIX,
-                          "time_basis": TIME_BASIS },
+                          "time_basis": TIME_BASIS, "download_bytes": hosted.map(|h| h.download_bytes) },
+            "source": if hosted.is_some() { "hosted_cells" } else { "cube" },
         })),
     )
         .into_response();
@@ -275,6 +290,10 @@ struct JobView<'a> {
     state: JobState,
     progress: f64,
     progress_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stages: Option<Value>,
     elapsed_s: f64,
     megapixels: f64,
     memory_mb: u64,
@@ -284,30 +303,42 @@ struct JobView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     error_status: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_detail: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     settings: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<&'a cgs_core::maps::FieldMap>,
+    result: Option<crate::maps_api::MapWithProvenance<'a>>,
 }
 
 /// `GET /api/maps/jobs/{id}`: state, progress (estimated), and the map in `result` once done
 /// (`Accept: application/x-cgs-bin` as for `/render`; `?result=false` leaves the map out).
 pub async fn maps_job_get_handler(Path(id): Path<String>, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
-    let (state, progress, elapsed, mpix, mb, time_s, error, result) = {
+    let (state, progress, elapsed, mpix, mb, time_s, error, result, stages) = {
         let mut jobs = registry().lock().unwrap();
         prune(&mut jobs);
         let Some(j) = jobs.get(&id) else {
             return err(StatusCode::NOT_FOUND, json!({ "error": "unknown or expired job", "id": id }));
         };
         let elapsed = j.finished.unwrap_or_else(Instant::now).duration_since(j.started.unwrap_or(j.created)).as_secs_f64();
-        (j.state, j.progress(), elapsed, j.mpix, j.est_mb, j.time_s, j.error.clone(), j.result.clone())
+        (j.state, j.progress(), elapsed, j.mpix, j.est_mb, j.time_s, j.error.clone(), j.result.clone(), j.stages.clone())
     };
     let want = q.get("result").map(|v| v != "false" && v != "0").unwrap_or(true);
     let view = JobView {
-        id: &id, state, progress, progress_kind: "estimated", elapsed_s: elapsed, megapixels: mpix, memory_mb: mb, time_s,
+        id: &id, state, progress, progress_kind: "estimated", stage: None, stages: None, elapsed_s: elapsed, megapixels: mpix, memory_mb: mb, time_s,
         error: error.as_ref().map(|e| &e.1), error_status: error.as_ref().map(|e| e.0),
+        error_code: error.as_ref().and_then(|e| e.1.get("code")), error_detail: error.as_ref().and_then(|e| e.1.get("detail")),
         settings: result.as_ref().filter(|_| want).map(|r| &r.settings),
-        result: result.as_ref().filter(|_| want).map(|r| &r.map),
+        result: result.as_ref().filter(|_| want).map(|r| r.view()),
     };
+    let mut view = view;
+    if let Some(st) = &stages {
+        let (stage, list, _) = st.view();
+        view.progress_kind = "mixed";
+        view.stage = if state == JobState::Running { stage } else { None };
+        view.stages = Some(list);
+    }
     crate::binary_payload::respond(&headers, view)
 }
 
