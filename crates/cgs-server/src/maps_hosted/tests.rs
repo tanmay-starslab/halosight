@@ -61,11 +61,21 @@ enum Mode {
 
 type Files = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
 
+/// What the mock saw of `Range` requests.
+#[derive(Default)]
+struct RangeLog {
+    bytes: AtomicUsize,
+    reqs: AtomicUsize,
+    /// false: answer a range request with the whole file and 200 (a host that ignores `Range`)
+    ignore: std::sync::atomic::AtomicBool,
+}
+
 struct Mock {
     prefix: String,
     gets: Arc<AtomicUsize>,
     mode: Arc<Mutex<Mode>>,
     files: Files,
+    ranges: Arc<RangeLog>,
 }
 
 impl Mock {
@@ -73,9 +83,10 @@ impl Mock {
         let gets = Arc::new(AtomicUsize::new(0));
         let mode = Arc::new(Mutex::new(Mode::Ok));
         let files: Files = Arc::default();
+        let ranges: Arc<RangeLog> = Arc::default();
         #[derive(Clone)]
-        struct S(Arc<AtomicUsize>, Arc<Mutex<Mode>>, Files);
-        async fn serve(AxState(s): AxState<S>, method: Method, uri: Uri) -> axum::response::Response {
+        struct S(Arc<AtomicUsize>, Arc<Mutex<Mode>>, Files, Arc<RangeLog>);
+        async fn serve(AxState(s): AxState<S>, method: Method, uri: Uri, headers: axum::http::HeaderMap) -> axum::response::Response {
             use axum::response::IntoResponse;
             let path = uri.path().to_string();
             let Some(bytes) = s.2.lock().unwrap().get(&path).cloned() else {
@@ -99,6 +110,15 @@ impl Mock {
                 return r;
             }
             s.0.fetch_add(1, SeqCst);
+            if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
+                if !s.3.ignore.load(SeqCst) {
+                    let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                    let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
+                    s.3.bytes.fetch_add(e + 1 - a, SeqCst);
+                    s.3.reqs.fetch_add(1, SeqCst);
+                    return (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {a}-{e}/{}", bytes.len()))], bytes[a..=e].to_vec()).into_response();
+                }
+            }
             match mode {
                 Mode::Truncated => {
                     // announces the full length, delivers 60% of it
@@ -116,19 +136,29 @@ impl Mock {
                 _ => (*bytes).clone().into_response(),
             }
         }
-        let app = Router::new().fallback(any(serve)).with_state(S(gets.clone(), mode.clone(), files.clone()));
+        let app = Router::new().fallback(any(serve)).with_state(S(gets.clone(), mode.clone(), files.clone(), ranges.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, files }
+        Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, files, ranges }
     }
     fn put(&self, raw_id: &str, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         let b = Arc::new(bytes);
         let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/{raw_id}/gas.cgs1");
         self.files.lock().unwrap().insert(path, b.clone());
         b
+    }
+    /// Host the three files of a bricked pack for `raw_id` (no `gas.cgs1`).
+    fn put_pack(&self, raw_id: &str, snap: &GasSnapshot, brick_cells: usize) -> u64 {
+        let dir = crate::test_temp::unique_test_dir(&format!("maps-pack-{raw_id}"));
+        cgs_core::bricked::write_pack(snap, &dir, brick_cells).unwrap();
+        for f in [cgs_core::bricked::DATA_FILE, cgs_core::bricked::INDEX_FILE, cgs_core::bricked::META_FILE] {
+            let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/{raw_id}/{f}");
+            self.files.lock().unwrap().insert(path, Arc::new(std::fs::read(dir.join(f)).unwrap()));
+        }
+        std::fs::metadata(dir.join(cgs_core::bricked::DATA_FILE)).unwrap().len()
     }
     fn state(&self, tag: &str) -> AppState {
         let tmp = crate::test_temp::unique_test_dir(tag);
@@ -151,6 +181,20 @@ fn req(body: Value) -> MapRenderRequest {
 
 async fn run(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
     match render_inner(state, req(body), RenderMode::Run).await {
+        Ok(Outcome::Done(r)) => Ok(*r),
+        Ok(_) => unreachable!(),
+        Err(resp) => {
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            Err((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        }
+    }
+}
+
+/// Like `run`, as a job does (no sync download limit).
+async fn run_job(state: &AppState, body: Value) -> Result<crate::maps_api::Rendered, (StatusCode, Value)> {
+    let mode = RenderMode::Job(Arc::new(std::sync::atomic::AtomicBool::new(false)), None);
+    match render_inner(state, req(body), mode).await {
         Ok(Outcome::Done(r)) => Ok(*r),
         Ok(_) => unreachable!(),
         Err(resp) => {
@@ -186,6 +230,11 @@ fn same_bits(a: &[f32], b: &[f32]) -> bool {
 /// server uses for a hosted object (centre at the bundle origin).
 #[allow(clippy::too_many_arguments)]
 fn direct_map(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64) -> Vec<f32> {
+    direct_map_depth(bytes, field, method, view, half, n, shift, incl, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn direct_map_depth(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n: usize, shift: [f64; 3], incl: f64, depth: Option<f64>) -> Vec<f32> {
     let snap = GasSnapshot::from_cgs1_bytes(bytes, "direct".into()).unwrap();
     let cam = tilt_camera(crate::xray_maps_api::resolve_camera(&snap, Some(view), None, None, None), incl, 0.0);
     let m = MapMethod::from_name(method, Some(0.2 * half)).unwrap();
@@ -197,7 +246,7 @@ fn direct_map(bytes: &[u8], field: &str, method: &str, view: &str, half: f64, n:
         camera: cam,
         half_extent_kpc: half,
         box_rvir: None,
-        depth_kpc: None,
+        depth_kpc: depth,
         n_pix: n,
         deposition: Deposition::Fast,
         model: Default::default(),
@@ -786,4 +835,277 @@ async fn real_bundle() {
         let p = r.provenance.unwrap();
         println!("half {half} n {n}: {:.2?} total; {} ; support {} finer {}", t.elapsed(), p["elapsed_ms"], p["cell_support_kpc"], p["finer_than_cells"]);
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// bricked packs: the real cells of objects too big for one bundle
+
+/// Bricked tests share one view cap override and one set of range counters.
+static BRICKED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn pack_world(n: usize, seed: u64) -> GasSnapshot {
+    let mut snap = GasSnapshot::generate_synthetic_cgm(n, seed);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.name = format!("tng50_sub{seed}_optionb");
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.rvir_kpc = 200.0;
+    snap.meta.redshift = 0.0;
+    snap.meta.periodic = false;
+    // cell sizes that grow with radius like a halo's (the kernel support H = 1.5 + 0.03 r kpc), so a
+    // zoom touches few bricks; the synthetic cloud's own sizes are all large
+    for i in 0..snap.len() {
+        let r = (snap.x_kpc[i].powi(2) + snap.y_kpc[i].powi(2) + snap.z_kpc[i].powi(2)).sqrt();
+        snap.hsml_kpc[i] = 0.5;
+        snap.nh_cm3[i] = 1e-3;
+        snap.mass_msun[i] = 1e5;
+        let (_, h0) = cgs_core::volume::cell_volume_and_h_kpc_pub(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+        snap.mass_msun[i] *= ((1.5 + 0.03 * r as f64) / h0).powi(3) as f32;
+    }
+    snap
+}
+
+/// Equal up to the float summation order (a pack keeps its cells in Morton order, a bundle in file order).
+fn close_maps(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (x - y).abs() <= 2e-5 * x.abs().max(y.abs()))
+}
+
+fn bricks(p: &Value) -> (u64, u64, u64) {
+    let b = &p["bricked"];
+    (b["bricks_used"].as_u64().unwrap(), b["bricks_total"].as_u64().unwrap(), b["bytes_downloaded"].as_u64().unwrap())
+}
+
+// (e) a pack with no bundle file gives the map of the same cells as a bundle, reads only the bricks of the view, and says so
+#[tokio::test]
+async fn bricked_map_equals_the_bundle_map_and_reads_only_the_view() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(60_000, 920001);
+    let bundle = snap.to_cgs1_bytes().unwrap();
+    mock.put("920002", bundle.clone()); // the same cells as a bundle, for the provenance comparison
+    let pack_bytes = mock.put_pack("920001", &snap, 256);
+    let state = mock.state("maps-bricked-eq");
+    let mut table = Vec::new();
+    for (field, method, view, half, shift, incl) in [
+        ("nH", "column", "face", 25.0, [0.0; 3], 0.0),
+        ("nH", "column", "edge", 60.0, [10.0, -5.0, 0.0], 0.0),
+        ("T", "weighted", "face", 40.0, [0.0; 3], 33.0),
+        ("nH", "maxip", "xz", 150.0, [0.0; 3], 0.0),
+        ("T", "histo", "face", 80.0, [0.0, 0.0, 5.0], 0.0),
+        ("nH", "column", "face", 300.0, [0.0; 3], 0.0),
+    ] {
+        // depth window of twice the half width, except the last two maps, which take the whole depth
+        let depth = if half < 100.0 { json!(2.0 * half) } else { Value::Null };
+        let body = |id: &str| json!({ "source": "hosted_cells", "object_id": id, "field": field, "method": method, "view": view,
+                    "half_extent_kpc": half, "n_pix": 96, "center_shift_kpc": shift, "inclination_deg": incl, "depth_kpc": depth });
+        let got = run(&state, body("cgm-920001")).await.unwrap_or_else(|e| panic!("{field} {method} {view} {half}: {e:?}"));
+        let want = direct_map_depth(&bundle, field, method, view, half, 96, shift, incl, depth.as_f64());
+        assert!(close_maps(&got.map.values, &want), "{field} {method} {view} {half}: differs from the bundle map");
+        let p = got.provenance.unwrap();
+        assert_eq!((p["source"].clone(), p["route"].clone(), p["n_cells_total"].clone(), p["bundle_bytes"].clone()), (json!("hosted_cells"), json!("bricked"), json!(60_000), json!(pack_bytes)));
+        assert_eq!(p["bundle_sha256"].as_str().map(str::len), Some(64));
+        // the identity is the hash of the pack's metadata and index as served
+        let key = |f: &str| format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/920001/{f}");
+        let mut both = mock.files.lock().unwrap()[&key(cgs_core::bricked::META_FILE)].to_vec();
+        both.extend_from_slice(&mock.files.lock().unwrap()[&key(cgs_core::bricked::INDEX_FILE)]);
+        assert_eq!(p["bundle_sha256"], json!(cgs_core::derived_cache::sha256_hex(&both)));
+        // the same view of the same cells as a bundle: the same count in view and the same cell sizes
+        let b = run(&state, body("cgm-920002")).await.unwrap().provenance.unwrap();
+        assert_eq!((&p["n_cells_in_view"], &p["cell_support_kpc"]), (&b["n_cells_in_view"], &b["cell_support_kpc"]), "{field} {method} {view} {half}");
+        let (used, total, _) = bricks(&p);
+        table.push((half, used, total, p["bricked"]["bytes_in_view"].as_u64().unwrap()));
+    }
+    // a zoom reads fewer bricks than the full field, which reads (nearly) the whole pack
+    println!("half_kpc bricks_used bricks_total bytes_in_view of {pack_bytes}: {table:?}");
+    assert!(table[0].1 * 2 < table[0].2, "a 25 kpc zoom read {} of {} bricks", table[0].1, table[0].2);
+    assert!(table[0].1 < table[1].1 && table[1].1 < table[5].1, "{table:?}");
+    assert!(table[5].1 * 10 >= table[5].2 * 9, "the full field reads the pack: {table:?}");
+}
+
+// (f) the read is counted exactly, cached bricks are not read twice, a job shows the range read as its download
+#[tokio::test]
+async fn bricked_reads_are_counted_cached_and_shown_as_job_stages() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(40_000, 920003);
+    let pack_bytes = mock.put_pack("920003", &snap, 256);
+    let app = crate::build_router(mock.state("maps-bricked-job"));
+    let (s, pf) = call_json(&app, "GET", "/api/maps/hosted/preflight?object_id=cgm-920003", Value::Null).await;
+    assert_eq!(s, StatusCode::OK, "{pf}");
+    assert_eq!((pf["route"].clone(), pf["servable"].clone(), pf["fits_in_memory"].clone(), pf["n_cells_exact"].clone()), (json!("bricked"), json!(true), json!(false), json!(true)));
+    assert_eq!((pf["bytes"].clone(), pf["n_cells"].clone(), pf["bricked"]["pack_bytes"].clone()), (json!(pack_bytes), json!(40_000), json!(pack_bytes)));
+    assert!(pf["bricked"]["bricks_total"].as_u64().unwrap() > 100 && pf["bricked"]["max_view_bytes"].as_u64().unwrap() > 0);
+    let (_, lim) = call_json(&app, "GET", "/api/maps/limits", Value::Null).await;
+    assert_eq!(lim["capabilities"]["hosted_cells_bricked"], true);
+    assert_eq!(lim["hosted_cells"]["bricked"]["methods_unavailable"], json!(["voronoi_slice"]));
+
+    let job = json!({ "source": "hosted_cells", "object_id": "cgm-920003", "n_pix": 64, "half_extent_kpc": 30.0, "depth_kpc": 60.0 });
+    let (s, created) = call_json(&app, "POST", "/api/maps/jobs", job.clone()).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{created}");
+    let planned = created["estimate"]["download_bytes"].as_u64().unwrap();
+    assert!(planned > 0 && planned < pack_bytes / 2, "planned {planned} of {pack_bytes}");
+    let id = created["id"].as_str().unwrap().to_string();
+    let done = wait_state(&app, &id, "done").await;
+    let states: Vec<_> = done["stages"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap().to_string()).collect();
+    assert_eq!(states, ["done", "done", "done", "done"]);
+    assert_eq!(done["stages"][0]["bytes_total"].as_u64().unwrap(), planned);
+    let (_, full) = call_json(&app, "GET", &format!("/api/maps/jobs/{id}"), Value::Null).await;
+    let p = &full["result"]["provenance"];
+    // bytes the server reported equal bytes the host served (merged ranges may add small gaps)
+    let served = mock.ranges.bytes.load(SeqCst) as u64;
+    assert_eq!(p["bricked"]["bytes_downloaded"].as_u64().unwrap(), served);
+    assert_eq!(p["bricked"]["range_requests"].as_u64().unwrap() as usize, mock.ranges.reqs.load(SeqCst));
+    assert!(served >= planned && served <= planned + planned / 4 + 65_536 * p["bricked"]["range_requests"].as_u64().unwrap(), "served {served} planned {planned}");
+    assert_eq!(p["cache"]["hit"], false);
+    // the same view again: every brick is cached, the host sees nothing
+    let reqs = mock.ranges.reqs.load(SeqCst);
+    let (_, created2) = call_json(&app, "POST", "/api/maps/jobs", job).await;
+    let id2 = created2["id"].as_str().unwrap().to_string();
+    wait_state(&app, &id2, "done").await;
+    let (_, full2) = call_json(&app, "GET", &format!("/api/maps/jobs/{id2}"), Value::Null).await;
+    assert_eq!(full2["result"]["provenance"]["bricked"]["bytes_downloaded"], 0);
+    assert_eq!(full2["result"]["provenance"]["cache"]["hit"], true);
+    assert_eq!(mock.ranges.reqs.load(SeqCst), reqs);
+    assert_eq!(full["result"]["values"], full2["result"]["values"]);
+}
+
+// (g) an oversize bundle with a pack is served from the pack; without one the old answer stands
+#[tokio::test]
+async fn an_oversize_bundle_with_a_pack_is_served_from_the_pack() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(20_000, 920004);
+    let bundle = snap.to_cgs1_bytes().unwrap();
+    mock.put("920004", bundle.clone());
+    mock.put("920005", bundle.clone());
+    mock.put_pack("920004", &snap, 128);
+    *mock.mode.lock().unwrap() = Mode::Huge; // HEAD says 600 MiB, over the in-memory limit
+    let state = mock.state("maps-bricked-huge");
+    let r = run(&state, json!({ "source": "hosted_cells", "object_id": "920004", "n_pix": 48, "half_extent_kpc": 30.0 })).await.unwrap();
+    assert_eq!(r.provenance.unwrap()["route"], "bricked");
+    assert!(close_maps(&r.map.values, &direct_map(&bundle, "nH", "column", "face", 30.0, 48, [0.0; 3], 0.0)));
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "920005", "n_pix": 48 })).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("bundle_too_large_use_bricked")), "{e}");
+    let app = crate::build_router(mock.state("maps-bricked-huge-pf"));
+    let (_, a) = call_json(&app, "GET", "/api/maps/hosted/preflight?object_id=920004", Value::Null).await;
+    let (_, b) = call_json(&app, "GET", "/api/maps/hosted/preflight?object_id=920005", Value::Null).await;
+    assert_eq!((a["route"].clone(), a["servable"].clone()), (json!("bricked"), json!(true)));
+    assert_eq!((b["route"].clone(), b["servable"].clone(), b.get("bricked").is_none()), (json!("bricked"), json!(false), true));
+}
+
+// (h) refusals and failure injection
+#[tokio::test]
+async fn bricked_refusals_and_failures_have_codes() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(20_000, 920006);
+    mock.put_pack("920006", &snap, 128);
+    let state = mock.state("maps-bricked-fail");
+    let ask = |extra: Value| {
+        let mut b = json!({ "source": "hosted_cells", "object_id": "920006", "n_pix": 48, "half_extent_kpc": 40.0 });
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    // methods and projections that need every cell
+    for extra in [json!({ "method": "voronoi_slice" }), json!({ "projection": "mollweide" })] {
+        let (s, e) = run(&state, ask(extra.clone())).await.err().unwrap();
+        assert_eq!((s, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("bricked_view_unsupported")), "{extra} {e}");
+    }
+    // a view above the cap is refused before any download
+    let before = mock.ranges.reqs.load(SeqCst);
+    bricked::CAP_OVERRIDE.store(50_000, SeqCst);
+    let r = run(&state, ask(json!({ "half_extent_kpc": 400.0 }))).await;
+    bricked::CAP_OVERRIDE.store(0, SeqCst);
+    let (s, e) = r.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("bricked_view_too_large")), "{e}");
+    assert_eq!(e["detail"]["max_view_bytes"], 50_000);
+    assert!(e["detail"]["bytes"].as_u64().unwrap() > 50_000 && e["detail"]["suggestion"] == "smaller_view");
+    assert_eq!(mock.ranges.reqs.load(SeqCst), before, "nothing was read");
+    // a host that ignores Range
+    mock.ranges.ignore.store(true, SeqCst);
+    let (s, e) = run(&state, ask(json!({ "half_extent_kpc": 20.0 }))).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str(), e["detail"]["reason"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed"), Some("range_read")), "{e}");
+    mock.ranges.ignore.store(false, SeqCst);
+    // the data file vanishes
+    let key = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/920006/gas.cgsb");
+    let data = mock.files.lock().unwrap().remove(&key).unwrap();
+    let (s, e) = run(&state, ask(json!({ "half_extent_kpc": 21.0 }))).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("bundle_download_failed")), "{e}");
+    mock.files.lock().unwrap().insert(key, data);
+    // and everything works again, with no bad brick left in the cache
+    let ok = run(&state, ask(json!({ "half_extent_kpc": 20.0 }))).await.unwrap();
+    assert!(ok.map.values.iter().any(|v| v.is_finite()));
+    // a pack written before maps were supported says so and stays on the old answer
+    let meta_key = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/920007/gas.cgsb.json");
+    mock.put_pack("920007", &snap, 128);
+    let mut meta: Value = serde_json::from_slice(&mock.files.lock().unwrap()[&meta_key]).unwrap();
+    meta["brick_max_map_h_kpc"] = json!([]);
+    mock.files.lock().unwrap().insert(meta_key, Arc::new(serde_json::to_vec(&meta).unwrap()));
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "920007", "n_pix": 48 })).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str(), e["detail"]["bricked_pack"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found"), Some("pack_without_map_index")), "{e}");
+}
+
+/// Real oversize object, run by hand:
+/// `CGS_BRICKED_REAL_PACK=<pack dir> CGS_BRICKED_REAL_CGS1=<gas.cgs1> cargo test -p cgs-server --lib --release -- --ignored real_pack`.
+/// Serves the pack from loopback with `Range`, draws maps through the server route and compares them with the same
+/// cells read from the bundle file; prints bricks, bytes and range requests per view.
+#[tokio::test]
+#[ignore]
+async fn real_pack() {
+    let (Ok(pack_dir), Ok(cgs1)) = (std::env::var("CGS_BRICKED_REAL_PACK"), std::env::var("CGS_BRICKED_REAL_CGS1")) else {
+        eprintln!("set CGS_BRICKED_REAL_PACK and CGS_BRICKED_REAL_CGS1");
+        return;
+    };
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    for f in [cgs_core::bricked::DATA_FILE, cgs_core::bricked::INDEX_FILE, cgs_core::bricked::META_FILE] {
+        let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/930001/{f}");
+        mock.files.lock().unwrap().insert(path, Arc::new(std::fs::read(format!("{pack_dir}/{f}")).unwrap()));
+    }
+    let bytes = std::fs::read(&cgs1).unwrap();
+    let state = mock.state("maps-bricked-real");
+    let rvir = GasSnapshot::from_cgs1_bytes(&bytes, "x".into()).unwrap().meta.rvir_kpc;
+    for (half, depth, n) in [(0.05 * rvir, Some(0.1 * rvir), 512usize), (0.25 * rvir, Some(0.5 * rvir), 512), (rvir, None, 256), (400.0, None, 256)] {
+        let (r0, b0) = (mock.ranges.reqs.load(SeqCst), mock.ranges.bytes.load(SeqCst));
+        let t = Instant::now();
+        let got = run_job(&state, json!({ "source": "hosted_cells", "object_id": "930001", "half_extent_kpc": half, "depth_kpc": depth, "n_pix": n })).await;
+        let got = match got {
+            Ok(g) => g,
+            // the whole pack is over the view cap: refused before any read
+            Err((s, e)) => {
+                assert_eq!((s, e["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("bricked_view_too_large")), "{e}");
+                assert_eq!(mock.ranges.reqs.load(SeqCst), r0);
+                println!("half {half:.1} depth {depth:?} n {n}: refused, needs {} MiB, limit {} MiB, nothing read", e["detail"]["bytes"].as_u64().unwrap() >> 20, e["detail"]["max_view_bytes"].as_u64().unwrap() >> 20);
+                continue;
+            }
+        };
+        let ms = t.elapsed().as_millis();
+        let want = direct_map_depth(&bytes, "nH", "column", "face", half, n, [0.0; 3], 0.0, depth);
+        assert!(close_maps(&got.map.values, &want), "half {half}: differs from the bundle map");
+        let p = got.provenance.unwrap();
+        println!(
+            "half {half:.1} depth {depth:?} n {n}: {ms} ms, bricks {}/{}, {:.1} MiB read, {} range requests (server saw {} bytes, {} requests); cells in view {}, support {}, finer {}",
+            p["bricked"]["bricks_used"], p["bricked"]["bricks_total"], p["bricked"]["bytes_downloaded"].as_f64().unwrap() / 1048576.0,
+            p["bricked"]["range_requests"], mock.ranges.bytes.load(SeqCst) - b0, mock.ranges.reqs.load(SeqCst) - r0, p["n_cells_in_view"], p["cell_support_kpc"], p["finer_than_cells"]
+        );
+    }
+}
+
+// (i) a sync render of a view that needs more than 16 MiB of bricks asks for a job and reads nothing; a small view is served at once
+#[tokio::test]
+async fn bricked_sync_render_of_a_big_view_asks_for_a_job() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(450_000, 920010);
+    mock.put_pack("920010", &snap, 256);
+    let state = mock.state("maps-bricked-sync");
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "920010", "n_pix": 32, "half_extent_kpc": 400.0 })).await.err().unwrap();
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("use_jobs")), "{e}");
+    assert!(e["detail"]["bytes"].as_u64().unwrap() > SYNC_MAX_DOWNLOAD_BYTES);
+    assert_eq!(mock.ranges.reqs.load(SeqCst), 0, "nothing was read");
+    let ok = run(&state, json!({ "source": "hosted_cells", "object_id": "920010", "n_pix": 32, "half_extent_kpc": 10.0, "depth_kpc": 20.0 })).await.unwrap();
+    assert!(ok.provenance.unwrap()["bricked"]["bytes_in_view"].as_u64().unwrap() <= SYNC_MAX_DOWNLOAD_BYTES);
+    assert!(mock.ranges.reqs.load(SeqCst) > 0);
 }

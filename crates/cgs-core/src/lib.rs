@@ -96,6 +96,7 @@ pub mod maps_sky;
 pub mod maps_support;
 pub mod particle_maps;
 pub mod bricked;
+pub mod bricked_map;
 pub mod native_pack;
 pub mod ppv;
 pub(crate) mod math_util;

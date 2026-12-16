@@ -257,7 +257,7 @@ impl Stages {
             g.st[i] = St::Skipped;
         }
     }
-    fn set_bytes(&self, done: u64, total: u64) {
+    pub(crate) fn set_bytes(&self, done: u64, total: u64) {
         let mut g = self.lock();
         g.bytes_done = done.max(g.bytes_done);
         g.bytes_total = total;
@@ -814,26 +814,54 @@ pub async fn maps_hosted_preflight_handler(State(state): State<AppState>, Query(
         Ok(None) => unreachable!("hosted_cells always selects"),
         Err(e) => return *e.into_response(),
     };
-    let pf = match preflight_info(&state, &sel).await {
-        Ok(p) => p,
-        Err(e) => return *e.into_response(),
+    let pf = preflight_info(&state, &sel).await;
+    // too large for memory, or no single file at all: a bricked pack may still serve maps
+    let (pf, pack) = match pf {
+        Ok(p) if p.bytes <= max_inmem_bytes() => (Some(p), None),
+        Ok(p) => {
+            let first = HostedErr::too_large(&sel.object_id, p.bytes);
+            (Some(p), bricked::fallback(&state, &sel, first).await.ok())
+        }
+        Err(e) => match bricked::fallback(&state, &sel, e).await {
+            Ok(pr) => (None, Some(pr)),
+            Err(e) => return *e.into_response(),
+        },
     };
-    let fits = pf.bytes <= max_inmem_bytes();
-    let est_download = if pf.cached { 0.0 } else { (pf.bytes as f64 / ASSUMED_DOWNLOAD_BYTES_PER_S * 10.0).round() / 10.0 };
-    Json(json!({
+    let (bytes, cached, n_cells, n_cells_exact) = match (&pf, &pack) {
+        (Some(p), _) => (p.bytes, p.cached, p.n_cells, p.n_cells_exact),
+        (None, Some(pr)) => (pr.bytes(), false, pr.pack.meta.n_cells, true),
+        (None, None) => unreachable!("an error returned above"),
+    };
+    let fits = pf.as_ref().is_some_and(|p| p.bytes <= max_inmem_bytes());
+    let est_download = if cached { 0.0 } else { (bytes as f64 / ASSUMED_DOWNLOAD_BYTES_PER_S * 10.0).round() / 10.0 };
+    let mut out = json!({
         "object_id": sel.object_id,
         "available": true,
-        "bytes": pf.bytes,
-        "cached": pf.cached,
-        "n_cells": pf.n_cells,
-        "n_cells_exact": pf.n_cells_exact,
+        "bytes": bytes,
+        "cached": cached,
+        "n_cells": n_cells,
+        "n_cells_exact": n_cells_exact,
         "fits_in_memory": fits,
         "route": if fits { "cells" } else { "bricked" },
+        "servable": fits || pack.is_some(),
         "est_download_s": est_download,
-        "est_render_s": (pf.n_cells as f64 / 1e6 * EST_S_PER_MCELL * 10.0).round() / 10.0,
+        "est_render_s": (n_cells as f64 / 1e6 * EST_S_PER_MCELL * 10.0).round() / 10.0,
         "estimate_basis": "bytes/20 MB/s download; 0.5 s/Mcell parse+render heuristic",
-    }))
-    .into_response()
+    });
+    if let Some(pr) = &pack {
+        // a bricked map reads only the bricks of its view; the download is a share of the pack
+        out["bytes"] = json!(pr.bytes());
+        out["cached"] = json!(false);
+        out["est_download_s"] = json!(null);
+        out["est_render_s"] = json!(null);
+        out["bricked"] = json!({
+            "bricks_total": pr.pack.dir.bricks.len(),
+            "n_cells": pr.pack.meta.n_cells,
+            "pack_bytes": pr.bytes(),
+            "max_view_bytes": bricked::PackRef::view_cap_bytes(),
+        });
+    }
+    Json(out).into_response()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -858,6 +886,11 @@ pub(crate) fn limits_json(state: &AppState) -> Value {
         "sources": SOURCES,
         "particle_types": ["gas"],
         "region": "cutout_400kpc",
+        "bricked": {
+            "max_view_bytes": bricked::PackRef::view_cap_bytes(),
+            "methods_unavailable": ["voronoi_slice"],
+            "projections_unavailable": "sky",
+        },
     })
 }
 
@@ -874,9 +907,20 @@ pub(crate) struct ProvenanceInput<'a> {
     pub deposition: &'a str,
     pub total_ms: u64,
     pub render_ms: u64,
+    /// Present when the cells were read from a bricked pack.
+    pub bricked: Option<Value>,
 }
 
 pub(crate) fn provenance_json(p: &ProvenanceInput) -> Value {
+    let mut out = provenance_base(p);
+    if let (Some(b), Some(o)) = (&p.bricked, out.as_object_mut()) {
+        o.insert("route".into(), json!("bricked"));
+        o.insert("bricked".into(), b.clone());
+    }
+    out
+}
+
+fn provenance_base(p: &ProvenanceInput) -> Value {
     let (support, finer) = match p.support {
         Some([a, b, c]) => (json!({ "p10": a, "p50": b, "p90": c }), p.pixel_kpc < b),
         None => (Value::Null, false),
@@ -917,6 +961,8 @@ pub(crate) fn footprint_vs_cutout(shift: [f64; 3], half_x: f64, half_y: f64, hal
     let far_w = if half_depth.is_finite() { o[2].abs() + half_depth } else { 0.0 };
     (nearest > radius, far_t.hypot(far_w) > radius)
 }
+
+pub(crate) mod bricked;
 
 #[cfg(test)]
 mod tests;
