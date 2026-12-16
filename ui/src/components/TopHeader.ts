@@ -788,7 +788,8 @@ export class TopHeader {
           aria-expanded="false"
           hidden
         >
-          <span data-slot="update-label" aria-live="polite"></span>
+          <svg class="cgs-update-icon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.25"/><path d="M8 11.25V4.9M5.3 7.4 8 4.7l2.7 2.7"/></svg>
+          <span class="cgs-update-text" data-slot="update-label" aria-live="polite"></span>
         </button>
       </div>
     `;

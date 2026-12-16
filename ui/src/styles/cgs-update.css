@@ -23,6 +23,21 @@
   box-shadow: none;
 }
 .cgs-update-pill[hidden] { display: none; }
+.cgs-update-pill { gap: 6px; }
+.cgs-update-icon { display: none; flex-shrink: 0; }
+/* Windows up to 1360px wide: the header has no room for a text pill, so it becomes an icon with the same colours and states. */
+@media (max-width: 1360px) {
+  .cgs-update-pill { width: 28px; padding: 0; justify-content: center; }
+  .cgs-update-icon { display: block; }
+  .cgs-update-text {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+}
 .cgs-update-pill:hover { background: var(--bg-hover); }
 .cgs-update-pill:focus-visible { outline: 2px solid var(--accent-primary-text); outline-offset: 2px; }
 .cgs-update-pill[data-state='ready'] {

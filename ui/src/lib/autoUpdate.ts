@@ -260,10 +260,8 @@ export function createUpdateController(
     label.textContent = pillLabel(view);
     pill.setAttribute('aria-expanded', String(Boolean(pop)));
     const o = offerOf();
-    pill.setAttribute(
-      'data-tooltip',
-      view.s === 'ready' ? 'Restart HaloSight to finish the update' : o ? `HaloSight ${o.version}` : 'Software update',
-    );
+    pill.setAttribute('data-tooltip', o ? `${pillLabel(view)}, HaloSight ${o.version}` : pillLabel(view) || 'Software update');
+    pill.setAttribute('aria-label', pillLabel(view) || 'Software update');
   }
 
   function place() {

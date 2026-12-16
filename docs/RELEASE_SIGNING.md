@@ -11,7 +11,7 @@ What you see in each state:
 | Restart to update (blue) | The download is ready | Later, Restart to update. Nothing is installed until you press Restart to update; Later keeps the pill. |
 | Restarting | After Restart to update | Buttons are locked |
 
-If a background download fails the pill returns to Update available with the reason. Skip this version hides the pill until a newer version appears. Escape closes the popover and returns focus to the pill.
+If a background download fails the pill returns to Update available with the reason. Skip this version hides the pill until a newer version appears. Escape closes the popover and returns focus to the pill. In windows up to 1360 pixels wide the pill is an icon with the same colours and tooltip, so the header never overlaps.
 
 Until the steps below are done, no build can install updates itself: the pill only offers Download. Once a release is signed and the matching public key is embedded, later releases show Downloading, then Restart to update.
 

@@ -108,6 +108,25 @@ for (const theme of ['dark', 'light']) {
         const a = items[i], b = items[j];
         if (a.l < b.r - EPS && b.l < a.r - EPS && a.t < b.b - EPS && b.t < a.b - EPS) fail(`${tag} ${text}: ${a.name} overlaps ${b.name}`);
       }
+      const leaves = await page.evaluate(() => {
+        const out = [];
+        document.querySelectorAll('.top-header *').forEach((el) => {
+          if (el.children.length && el.tagName !== 'svg') return;
+          if (el.closest('svg') && el.tagName !== 'svg') return;
+          const st = getComputedStyle(el);
+          const r = el.getBoundingClientRect();
+          if (st.display === 'none' || st.visibility === 'hidden' || el.closest('[hidden]') || r.width < 2 || r.height < 2) return;
+          if (el.closest('.menu-dropdown, [role="menu"]') || el.classList.contains('cgs-ws-tab-indicator')) return;
+          const host = el.closest('button, a, .segmented') || el;
+          out.push({ n: (host.dataset.slot || host.className || host.tagName).toString().split(' ')[0] + ':' + (el.textContent || '').trim().slice(0, 14), host: host.__id ??= Math.random(), l: r.left, r: r.right, t: r.top, b: r.bottom });
+        });
+        return out;
+      });
+      for (let i = 0; i < leaves.length; i++) for (let j = i + 1; j < leaves.length; j++) {
+        const a = leaves[i], b = leaves[j];
+        if (a.host === b.host) continue;
+        if (a.l < b.r - EPS && b.l < a.r - EPS && a.t < b.b - EPS && b.t < a.b - EPS) fail(`${tag} ${text}: content of ${a.n} overlaps ${b.n}`);
+      }
       for (const i of items) if (i.r > vw + EPS) fail(`${tag} ${text}: ${i.name} leaves the viewport`);
       if (text === 'Restart to update') await page.screenshot({ path: `${outDir}/${tag}-ready.png`, clip: { x: 0, y: 0, width: w, height: 90 } });
     }
