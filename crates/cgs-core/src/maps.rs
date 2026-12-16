@@ -6000,7 +6000,7 @@ mod wide_cells {
         RESTORE_OLD_CAP.store(false, std::sync::atomic::Ordering::Relaxed);
         let empty = old.values.iter().filter(|v| !v.is_finite()).count() as f64 / old.values.len() as f64;
         assert!(empty > 0.01, "old cap should leave holes, empty fraction {empty}");
-        assert!(old.support_capped_cells == 0 && old.coarse_cells == 0);
+        assert!(old.support_capped_cells > 0 && old.coarse_cells == 0, "the counter must see the cut");
         let holes = (0..512 * 512)
             .filter(|p| ((p % 512) as f64 - 255.5).hypot((p / 512) as f64 - 255.5) < 90.0 && !one.values[*p].is_finite())
             .count();
