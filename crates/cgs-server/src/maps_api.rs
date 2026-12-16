@@ -405,10 +405,18 @@ fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Valu
     let rest = msg.strip_prefix("Exact 2D deposition work budget exceeded: ")?;
     let evals: u64 = rest.split_whitespace().next()?.parse().ok()?;
     let budget = cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET;
+    // the core's sentence carries the time estimate and limit; the old fixed count stays for old clients
+    let secs = |key: &str| -> Option<f64> {
+        let tail = msg.split(key).nth(1)?;
+        tail.split_whitespace().next()?.parse().ok()
+    };
     Some(serde_json::json!({
-        "error": format!("Exact deposition needs {evals} pixel-cell evaluations, over the budget of {budget}; use fast deposition, fewer pixels or a smaller field of view"),
+        "error": msg,
         "code": "exact_budget_exceeded",
-        "detail": { "pixel_cell_evals": evals, "budget": budget, "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast" },
+        "detail": {
+            "pixel_cell_evals": evals, "budget": budget, "estimated_s": secs("estimated"), "budget_s": secs("limit"),
+            "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast",
+        },
     }))
 }
 

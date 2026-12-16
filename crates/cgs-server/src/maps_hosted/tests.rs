@@ -21,8 +21,10 @@ use tower::ServiceExt;
 const SHARD: &str = "test-shard";
 
 /// Cells with a 50 kpc kernel support: any exact deposition at a few hundred pixels is far over the work budget.
+// Every cell covers the whole map: at 2048 px the Exact estimate (2.5e11 pixel-cell evaluations) is far over
+// the time budget on any machine, so the refusal path is exercised (the budget is time, not a fixed count).
 fn wide_kernel_bundle(seed: u64) -> Vec<u8> {
-    let mut snap = GasSnapshot::generate_synthetic_cgm(1500, seed);
+    let mut snap = GasSnapshot::generate_synthetic_cgm(60_000, seed);
     snap.meta.format = SimFormat::ArepoTng;
     snap.meta.box_size_kpc = 800.0;
     snap.meta.periodic = false;
@@ -491,10 +493,10 @@ async fn request_errors_use_contract_codes() {
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "n_pix": 5000 })).await), (413, "map_too_large".into()));
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "fov_width": 3.0, "fov_unit": "arcsec" })).await), (422, "invalid_fov".into()));
     // exact deposition over the work budget
-    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 512, "half_extent_kpc": 100.0 })).await.err().unwrap();
+    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 2048, "half_extent_kpc": 25.0 })).await.err().unwrap();
     assert_eq!((s.as_u16(), e["code"].as_str()), (413, Some("exact_budget_exceeded")), "{e}");
     assert_eq!(e["detail"]["suggestion"], "fast");
-    assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap());
+    assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
     // without `source` nothing changes: the demo halo, and no provenance
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
@@ -608,7 +610,7 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
         &app,
         "POST",
         "/api/maps/jobs",
-        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 512, "half_extent_kpc": 100.0, "deposition": "exact_cubic" }),
+        json!({ "source": "hosted_cells", "object_id": "910017", "n_pix": 2048, "half_extent_kpc": 25.0, "deposition": "exact_cubic" }),
     )
     .await;
     let id3 = created3["id"].as_str().unwrap().to_string();
