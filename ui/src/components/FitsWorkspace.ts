@@ -533,6 +533,8 @@ export interface FitsWorkspaceOptions {
   onOpenIfuViewer?: (initialPath?: string) => void;
   onNotify?: (message: string, sub?: string) => void;
   onFitsChange?: (fitsPath: string | null) => void;
+  /** Opens a hosted example object; offered from the empty state so it is never a dead end. */
+  onTryExample?: () => void;
   onStatusChange?: (status: FitsWorkspaceStatusSnapshot) => void;
 }
 
@@ -1983,7 +1985,8 @@ export class FitsWorkspace {
               <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
               <p class="cgs-fits-empty-desc" data-slot="fits-empty-desc">Load a local FITS image or HDF5 snapshot, or switch to a supported field.</p>
               <div class="cgs-fits-empty-actions">
-                <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-open-fits">Open Local FITS</button>
+                <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-example">Try an example</button>
+                <button type="button" class="cgs-fits-empty-btn" data-action="empty-open-fits">Open Local FITS</button>
                 <button type="button" class="cgs-fits-empty-btn" data-action="empty-switch-nh">Switch to nH</button>
                 <button type="button" class="cgs-fits-empty-btn" data-action="empty-retry">Retry</button>
               </div>
@@ -2017,6 +2020,12 @@ export class FitsWorkspace {
     this.emptyDescEl = this.el.querySelector('[data-slot="fits-empty-desc"]')!;
     this.emptySwitchNhBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-switch-nh"]')!;
 
+    const exampleBtn = this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-example"]');
+    if (exampleBtn) exampleBtn.hidden = !this.opts.onTryExample;
+    exampleBtn?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.opts.onTryExample?.();
+    });
     this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-open-fits"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.fileInputEl.click();
@@ -4243,7 +4252,7 @@ export class FitsWorkspace {
     if (this.emptyStateEl) {
       this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
       this.emptyDescEl.textContent =
-        'This field requires a loaded local HDF5 snapshot or FITS image. Open a local FITS file, switch to a supported field, or retry.';
+        'This field needs a local HDF5 snapshot or FITS image. Try a hosted example or open a file.';
       this.emptySwitchNhBtn.hidden = this.syncCtrl.getSnapshot().field === 'nH';
       this.emptyStateEl.hidden = false;
     }
