@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Labs Hub is one compact list in a near full window: one 36 px row per lab, plain-word status (Real upstream, Preview, Needs setup) instead of pills, arrow keys walk the rows.
+
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
 - Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
 - 2D `exact` deposition is fast and bounded. Pixel mass fractions come from a tabulated cumulative projected kernel (a four-corner difference per pixel, validated against direct integration to 1e-6 relative), about 100 times faster than the adaptive quadrature, and the fixed 40 million pixel-cell refusal is replaced by a time budget from a once-per-process cost calibration (`CGS_MAP_EXACT_BUDGET` seconds, default 30). Same error text when exceeded. On the 2.03 M cell 488530 bundle a 2048 by 2048 exact map takes 4.8 s on 32 threads. Mass is conserved for every cell inside the view.

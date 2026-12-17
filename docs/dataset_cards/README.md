@@ -1,0 +1,15 @@
+# Dataset cards
+
+Ready-to-upload `README.md` cards for Hugging Face datasets, one file per dataset. They are not uploaded yet: the owner decides. Each states the publisher's own data terms with the source and the date read, or says "terms not found". The full record is `USEOFDATA.md` Section 7. A new dataset adds a card here (see `docs/ADDING_A_DATASET.md`).
+
+- [icm-atlas-3d-0](icm-atlas-3d-0.md) ICM galaxy-cluster atlas, icm-atlas-3d-0
+- [icm-atlas-3d-1](icm-atlas-3d-1.md) ICM galaxy-cluster atlas, icm-atlas-3d-1
+- [icm-atlas-derived-0](icm-atlas-derived-0.md) ICM atlas derived cubes
+- [icm-atlas-web-0](icm-atlas-web-0.md) ICM galaxy-cluster atlas, icm-atlas-web-0
+- [icm-atlas-web-1](icm-atlas-web-1.md) ICM galaxy-cluster atlas, icm-atlas-web-1
+- [igm-atlas-data](igm-atlas-data.md) IGM cosmic-web atlas
+- [ism-atlas-3d](ism-atlas-3d.md) Multiphase ISM 3D and sightline atlas
+- [public-sims-web-0](public-sims-web-0.md) AGORA and CAMELS CGM explorer web pack
+- [tng50-mwm31-cutouts](tng50-mwm31-cutouts.md) TNG50-1 MW and M31 analogue slim cutouts
+- [tng50-sub488530-cgm](tng50-sub488530-cgm.md) TNG50-1 subhalo 488530 CGM cutout
+- [tng50-sub488530-native](tng50-sub488530-native.md) TNG50-1 subhalo 488530 native gas pack
