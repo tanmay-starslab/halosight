@@ -15,25 +15,47 @@ import sys
 from typing import Any
 
 
+# Constants and forward models mirror crates/cgs-core/src/emcee_dynesty_toolkit.rs (evaluate_forward_model),
+# so upstream emcee/dynesty sample the same likelihood as the built-in preview. All models have 3 parameters.
+_LOG10_04_LN10 = -0.03572431997257432
+_G_KPC_KMS2_MSUN = 4.30091727003628e-6
+_RHO_CRIT_MSUN_KPC3 = 277.536627 * 0.6736**2
+_HC_OVER_K_UM_K = 14387.76877
+_N_PARAMS = 3
+
+
+def _nfw_f(c: Any, np: Any) -> Any:
+    return np.log1p(c) - c / (1.0 + c)
+
+
 def _eval_model(model: str, x: Any, theta: Any) -> Any:
     import numpy as np  # type: ignore
 
     if model == "exoplanet_rv":
-        # K * sin(2*pi*x / P + phi) + gamma
-        k_amp, period, phase, gamma = theta[0], theta[1], theta[2], theta[3]
-        return k_amp * np.sin(2.0 * math.pi * x / np.maximum(period, 1e-3) + phase) + gamma
+        k_amp, period, phase = theta[0], max(theta[1], 0.2), theta[2]
+        return k_amp * np.sin(2.0 * math.pi * x / period + phase)
     if model == "galaxy_rotation":
-        # v_max * sqrt(1 - exp(-x / r_s)) + v_off
-        v_max, r_s, v_off = theta[0], theta[1], theta[2]
-        return v_max * np.sqrt(np.maximum(1.0 - np.exp(-x / np.maximum(r_s, 1e-3)), 0.0)) + v_off
+        r_kpc = np.maximum(x, 0.2)
+        m200 = 10.0 ** theta[0]
+        c200 = max(theta[1], 1.0)
+        v_disk = max(theta[2], 0.0)
+        r200 = (3.0 * m200 / (4.0 * math.pi * 200.0 * _RHO_CRIT_MSUN_KPC3)) ** (1.0 / 3.0)
+        cu = c200 * np.maximum(r_kpc / max(r200, 1.0), 1e-4)
+        v_nfw_sq = (_G_KPC_KMS2_MSUN * m200 / r_kpc) * _nfw_f(cu, np) / max(float(_nfw_f(c200, np)), 1e-9)
+        y = r_kpc / 3.2
+        s_ = np.sqrt(1.0 + 0.55 * y * y)
+        disk_shape = (y / (s_ * np.sqrt(s_))) * 1.48
+        return np.sqrt(np.maximum(v_nfw_sq, 0.0) + (v_disk * disk_shape) ** 2)
     if model == "schechter_lf":
-        # log10(phi*) + (alpha + 1)*(x - m_star) - (10^(x - m_star))/ln(10)
-        log_phi, m_star, alpha = theta[0], theta[1], theta[2]
-        dx = np.clip(x - m_star, -10.0, 2.0)
-        return log_phi + (alpha + 1.0) * dx - np.power(10.0, dx) / math.log(10.0)
-    # powerlaw_sed or generic linear/powerlaw: a * x + b
-    a, b = theta[0], theta[1]
-    return a * x + b
+        dm = 0.4 * (theta[1] - x)
+        l_ratio = 10.0 ** np.clip(dm, -6.0, 2.5)
+        return _LOG10_04_LN10 + theta[0] + dm * (theta[2] + 1.0) - l_ratio / math.log(10.0)
+    # powerlaw_sed: x = log10(lambda / um), y = log10(flux)
+    lam_um = 10.0 ** x
+    pl = 1.2 * lam_um ** theta[0]
+    exponent = np.clip(_HC_OVER_K_UM_K / (lam_um * max(theta[1], 5.0)), 1e-3, 180.0)
+    bb = (100.0 / lam_um) ** 4.8 / np.maximum(np.expm1(exponent), 1e-30)
+    return np.log10(np.maximum(pl + 10.0 ** theta[2] * 0.85 * bb, 1e-12))
 
 
 def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
@@ -54,19 +76,13 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     x = np.asarray([float(pt["x"]) for pt in data], dtype=np.float64)
-    y = np.asarray([float(pt["y"]) for pt in data], dtype=np.float64)
+    y = np.asarray([float(pt["y"] if "y" in pt else pt["y_obs"]) for pt in data], dtype=np.float64)  # the server sends y_obs
     y_err = np.maximum(
         np.asarray([float(pt.get("y_err", 0.1)) for pt in data], dtype=np.float64),
         1e-6,
     )
 
-    # Match parameter vector dimension to the model
-    expected_dim = {
-        "exoplanet_rv": 4,
-        "galaxy_rotation": 3,
-        "schechter_lf": 3,
-        "powerlaw_sed": 2,
-    }.get(model, 2)
+    expected_dim = _N_PARAMS
     used_params = params[:expected_dim]
     if len(used_params) < expected_dim:
         return {
@@ -94,12 +110,9 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
         ),
         1e-3,
     )
-    lo = centers - 5.0 * scales
-    hi = centers + 5.0 * scales
-    if model == "exoplanet_rv":
-        lo[1] = max(lo[1], 0.05)
-    elif model == "galaxy_rotation":
-        lo[1] = max(lo[1], 0.05)
+    # Uniform prior box exactly as in the preview (prior_min/prior_max); +-5 sigma around the guess if absent.
+    lo = np.asarray([float(p["prior_min"]) if "prior_min" in p else c - 5.0 * sc for p, c, sc in zip(used_params, centers, scales)])
+    hi = np.asarray([float(p["prior_max"]) if "prior_max" in p else c + 5.0 * sc for p, c, sc in zip(used_params, centers, scales)])
 
     def log_prob(theta: Any) -> float:
         if np.any(theta < lo) or np.any(theta > hi):
