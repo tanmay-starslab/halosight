@@ -17,8 +17,8 @@
 }
 
 .labs-hub-window {
-  width: min(92vw, 1200px);
-  height: min(86vh, 840px);
+  width: min(98vw, 2000px);
+  height: min(96vh, 1400px);
   display: flex;
   flex-direction: column;
   background: var(--bg-surface-1);

@@ -162,7 +162,7 @@
   outline-offset: 2px;
 }
 
-.labs-hub-provenance-pill {
+.labs-hub-status {
   display: inline-flex;
   align-items: center;
   min-height: 24px;
@@ -178,12 +178,12 @@
   transition: color 140ms ease;
 }
 
-.labs-hub-provenance-pill:hover {
+.labs-hub-status:hover {
   color: var(--text-primary);
   text-decoration: underline;
 }
 
-.labs-hub-provenance-pill:focus-visible {
+.labs-hub-status:focus-visible {
   outline: 2px solid var(--accent, #38bdf8);
   outline-offset: 2px;
 }
@@ -208,7 +208,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .labs-hub-provenance-pill,
+  .labs-hub-status,
   .labs-hub-backends-shortcut {
     transition: none;
   }
@@ -250,7 +250,7 @@
  * ---------------------------------------------------------------------------- */
 
 .labs-hub-window .labs-hub-header {
-  padding: 18px 24px 16px;
+  padding: 10px 16px 8px;
   border-bottom: 1px solid var(--calm-hairline);
 }
 
@@ -289,7 +289,7 @@
 
 .labs-hub-window .labs-hub-tabs.cgs-swipe-pills {
   margin: 0;
-  padding: 10px 24px;
+  padding: 4px 16px;
   border-radius: 0;
   background: transparent;
   border: none;
@@ -305,12 +305,10 @@
 }
 
 .labs-hub-window .labs-hub-body {
-  padding: 20px 24px 28px;
+  padding: 8px 12px 12px;
 }
 
-.labs-hub-window .labs-hub-card-shell,
-.labs-hub-window .labs-hub-mission-card,
-.labs-hub-window .labs-hub-toolkit-card {
+.labs-hub-window .labs-hub-mission-card {
   border-radius: 10px !important;
   border: 1px solid var(--calm-hairline) !important;
   background: var(--calm-surface) !important;
@@ -318,17 +316,11 @@
   transition: border-color 140ms ease, background-color 140ms ease !important;
 }
 
-.labs-hub-window .labs-hub-card-shell:hover,
-.labs-hub-window .labs-hub-mission-card:hover,
-.labs-hub-window .labs-hub-toolkit-card:hover {
+.labs-hub-window .labs-hub-mission-card:hover {
   transform: none !important;
   border-color: var(--calm-hairline-hover) !important;
   background: var(--calm-surface) !important;
   box-shadow: none !important;
-}
-
-.labs-hub-window .labs-hub-toolkit-card.is-starred {
-  border-color: var(--calm-hairline-hover) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
