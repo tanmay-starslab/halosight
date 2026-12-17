@@ -532,7 +532,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
       try {
         hub.open();
         const win = hub.el.querySelector<HTMLElement>('.labs-hub-window')!;
-        for (const sel of ['.labs-hub-tab-count', '.cgs-starred-count', '.labs-hub-toolkit-badge', '.cgs-cat-pill']) {
+        for (const sel of ['.labs-hub-tab-count', '.cgs-starred-count', '.labs-hub-toolkit-badge', '.cgs-cat-pill', '.labs-hub-provenance-pill', '.labs-hub-toolkit-badges']) {
           assert.equal(win.querySelectorAll(sel).length, 0, `${sel} must not render`);
         }
         const toolkitsBtn = win.querySelector<HTMLButtonElement>('[data-action="toggle-toolkits-filter"]')!;
@@ -542,11 +542,11 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         const cards = win.querySelectorAll<HTMLElement>('.labs-hub-toolkit-card');
         assert.ok(cards.length > 0);
         for (const card of cards) {
-          const labels = card.querySelectorAll<HTMLButtonElement>('.labs-hub-provenance-pill');
+          const labels = card.querySelectorAll<HTMLButtonElement>('.labs-hub-status');
           assert.equal(labels.length, 1, 'exactly one engine label per toolkit card');
-          assert.match(labels[0].textContent ?? '', /^(Real upstream|Preview)$/);
+          assert.match(labels[0].textContent ?? '', /^(Real upstream|Preview|Needs setup)$/);
         }
-        const first = cards[0].querySelector<HTMLButtonElement>('.labs-hub-provenance-pill')!;
+        const first = cards[0].querySelector<HTMLButtonElement>('.labs-hub-status')!;
         first.click();
         assert.equal(openedBackendSettings, cards[0].dataset.toolkitId, 'engine label still opens Scientific Backends');
 
@@ -561,9 +561,9 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
           total_packages: 2, installed_packages: 1, modes: {}, packages: [pkg('cloudy', true), pkg('prospector', false)],
         } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
         const engineText = (id: string) =>
-          hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-provenance-pill`)?.textContent?.trim();
+          hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-status`)?.textContent?.trim();
         assert.equal(engineText('cloudy'), 'Real upstream');
-        assert.equal(engineText('prospector'), 'Preview');
+        assert.equal(engineText('prospector'), 'Needs setup');
         resetBackendsStatusCacheForTests();
 
         // Upstream code names stay searchable after the bridge badge is gone.
@@ -572,6 +572,74 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         search.value = 'FSPS';
         search.dispatchEvent(new window.Event('input') as unknown as Event);
         assert.ok(hub.el.querySelector('[data-slot="toolkits-grid"] [data-toolkit-id="prospector"]'));
+      } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('lists labs as compact rows with three plain status words and arrow-key walking', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      const hub = new LabsHubModal(createStubActions());
+      document.body.appendChild(hub.el);
+      try {
+        hub.open();
+        const win = hub.el.querySelector<HTMLElement>('.labs-hub-window')!;
+        // Old pill and badge classes are gone for good.
+        for (const sel of ['.labs-hub-provenance-pill', '.labs-hub-toolkit-badges', '.labs-hub-mission-badge-pill']) {
+          assert.equal(win.querySelectorAll(sel).length, 0, `${sel} must not exist`);
+        }
+        const rows = win.querySelectorAll('.labs-hub-toolkit-card, .labs-hub-card-shell');
+        assert.ok(rows.length > 100, 'one row per toolkit and per tool');
+        // Status text: only the three words, one per toolkit row, none on tools without a toolkit.
+        for (const el of win.querySelectorAll('.labs-hub-status')) {
+          assert.match(el.textContent ?? '', /^(Real upstream|Preview|Needs setup)$/);
+        }
+        for (const row of win.querySelectorAll('.labs-hub-toolkit-card')) {
+          assert.equal(row.querySelectorAll('.labs-hub-status').length, 1);
+        }
+        const pkg = (id: string, installed: boolean) => ({
+          id, toolkit_id: id, name: id, category: 'test', kind: 'python', import_name: id, pip_package: id,
+          installed, version: installed ? '1' : null, mode: 'auto', install_cmd: `pip install ${id}`,
+        });
+        setCachedBackendsStatus({
+          ok: true, python_version: '3.11.9', python_executable: '/usr/bin/python3', env_type: 'venv', env_name: 't',
+          total_packages: 2, installed_packages: 1, modes: {}, packages: [pkg('cloudy', true), pkg('prospector', false)],
+        } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
+        const text = (id: string) =>
+          hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-status`)?.textContent?.trim();
+        hub.close(); hub.open();
+        assert.equal(text('cloudy'), 'Real upstream');
+        assert.equal(text('prospector'), 'Needs setup');
+        resetBackendsStatusCacheForTests();
+        hub.close(); hub.open();
+        assert.equal(text('prospector'), 'Preview');
+
+        // Search filters instantly.
+        const search = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
+        search.value = 'voigt';
+        search.dispatchEvent(new window.Event('input') as unknown as Event);
+        const n = hub.el.querySelectorAll('.labs-hub-toolkit-card, .labs-hub-card-shell').length;
+        assert.ok(n > 0 && n < rows.length);
+
+        // Arrow keys walk the rows and ArrowUp from the first row returns to search.
+        search.value = '';
+        search.dispatchEvent(new window.Event('input') as unknown as Event);
+        const opens = Array.from(hub.el.querySelectorAll<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card'));
+        opens[0].focus();
+        const key = (k: string) =>
+          opens.length && document.activeElement!.dispatchEvent(
+            new window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }) as unknown as Event,
+          );
+        key('ArrowDown');
+        assert.equal(document.activeElement, opens[1]);
+        key('ArrowUp');
+        assert.equal(document.activeElement, opens[0]);
+        key('ArrowUp');
+        assert.equal(document.activeElement, search);
       } finally {
         hub.destroy();
       }

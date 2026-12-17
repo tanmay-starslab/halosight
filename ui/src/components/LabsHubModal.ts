@@ -2,6 +2,7 @@ import '../styles/workspace-card-pills-stars.css';
 import '../styles/labs-hub-tactile-calm.css';
 import '../styles/labs-hub-modal.css';
 import '../styles/physical-intuition-strip.css';
+import '../styles/labs-hub-list.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import {
   fetchBackendsStatus,
@@ -106,23 +107,25 @@ export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate
   return null;
 }
 
-/** Hub engine labels: one neutral label per toolkit (owner rule: no coloured pills). */
-export function labsHubEngineLabel(kind: BackendProvenanceSummary['kind']): 'Real upstream' | 'Preview' {
-  return kind === 'native' ? 'Real upstream' : 'Preview';
+/** One plain status per lab: Real upstream, Preview (built-in engine) or Needs setup (upstream package known but not installed). */
+export function labsHubStatusText(prov: BackendProvenanceSummary): 'Real upstream' | 'Preview' | 'Needs setup' {
+  if (prov.kind === 'native') return 'Real upstream';
+  return prov.probed && !prov.installed && prov.packageIds.length > 0 ? 'Needs setup' : 'Preview';
 }
 
 function renderEngineLabel(
   spec: { id: string; name: string; nativeEngineLabel: string; externalCodeName: string },
   prov: BackendProvenanceSummary,
 ): string {
-  const label = labsHubEngineLabel(prov.kind);
+  const label = labsHubStatusText(prov);
   const tip = `${prov.tooltip} Engines: ${spec.externalCodeName} (upstream), ${spec.nativeEngineLabel} (preview).`;
   return `<button
     type="button"
-    class="labs-hub-provenance-pill is-${prov.kind}"
+    class="labs-hub-status"
     data-action="open-backend-settings"
     data-toolkit-id="${escapeHtml(spec.id)}"
     data-provenance="${prov.kind}"
+    data-status="${label === 'Real upstream' ? 'real' : label === 'Needs setup' ? 'setup' : 'preview'}"
     aria-label="${escapeHtml(spec.name)} engine: ${label}. Open Settings Scientific Backends"
     data-tooltip="${escapeHtml(tip)}"
   >${label}</button>`;
@@ -264,6 +267,7 @@ export class LabsHubModal {
         <button
           type="button"
           class="labs-hub-mission-card"
+          data-tooltip="${escapeHtml(mission.summary)}"
           data-mission-id="${escapeHtml(mission.id)}"
           data-action-key="${escapeHtml(mission.actionKey)}"
           ${mission.fallbackActionKey ? `data-fallback-action-key="${escapeHtml(mission.fallbackActionKey)}"` : ''}
@@ -622,6 +626,20 @@ export class LabsHubModal {
       }
     });
 
+    // Arrow keys walk the rows (toolkits first, then tools); ArrowUp from the first row returns to search.
+    this.bodyEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const cur = (e.target as HTMLElement | null)?.closest<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card');
+      if (!cur) return;
+      const rows = Array.from(this.bodyEl.querySelectorAll<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card')).filter(
+        (el) => !el.closest('[hidden]'),
+      );
+      const next = rows[rows.indexOf(cur) + (e.key === 'ArrowDown' ? 1 : -1)];
+      e.preventDefault();
+      (next ?? (e.key === 'ArrowUp' ? this.searchInput : cur)).focus();
+      next?.scrollIntoView({ block: 'nearest' });
+    });
+
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     bindRovingTablist(this.tabsWrap, '[role="tab"]');
 
@@ -890,8 +908,8 @@ export class LabsHubModal {
                 }
               </div>
             </div>
-            <p class="labs-hub-toolkit-summary">${escapeHtml(spec.summary)}</p>
-            <div class="labs-hub-toolkit-badges">
+            <p class="labs-hub-toolkit-summary" data-tooltip="${escapeHtml(spec.summary)}">${escapeHtml(spec.summary)}</p>
+            <div class="labs-hub-toolkit-status">
               ${renderEngineLabel(spec, prov)}
             </div>
           </div>

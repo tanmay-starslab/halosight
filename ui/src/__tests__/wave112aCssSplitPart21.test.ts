@@ -50,7 +50,7 @@ describe('Wave 112A: CSS Split Part 21 — Lazy Workspace & LabsHub Modular Styl
       labsHubTactileCalmCss,
       [
         '.labs-hub-card-shell {',
-        '.labs-hub-provenance-pill {',
+        '.labs-hub-status {',
         '.labs-hub-mission-card {',
         '.labs-hub-window .labs-hub-header {',
         '.labs-hub-window .labs-hub-card-shell,',
