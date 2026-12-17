@@ -1,0 +1,19 @@
+/* First-run card over the 3D View: small, bottom centre, never over the scene centre. */
+.welcome-card {
+  position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 14;
+  width: 232px; box-sizing: border-box; padding: 8px;
+  display: flex; flex-direction: column; gap: 4px;
+  border-radius: 12px; border: 1px solid var(--border-hairline);
+  background: var(--bg-glass-strong); backdrop-filter: var(--glass-blur);
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.28);
+  color: var(--text-primary);
+}
+[data-theme='light'] .welcome-card { background: rgba(255, 255, 253, 0.94); border-color: rgba(17, 19, 24, 0.2); box-shadow: 0 10px 24px rgba(15, 18, 26, 0.14); }
+.welcome-head { display: flex; align-items: center; justify-content: space-between; padding: 0 4px 0 6px; }
+.welcome-title { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.welcome-close, .welcome-action { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.welcome-close { width: 24px; height: 24px; border-radius: 6px; font-size: 16px; line-height: 1; color: var(--text-muted); }
+.welcome-actions { display: flex; flex-direction: column; gap: 2px; }
+.welcome-action { height: 30px; padding: 0 8px; border-radius: 8px; text-align: left; font-size: 13px; color: var(--text-primary); }
+.welcome-action:hover, .welcome-close:hover { background: var(--accent-soft); }
+.welcome-action:focus-visible, .welcome-close:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
