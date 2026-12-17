@@ -1,0 +1,65 @@
+{
+ "note": "Real hosted galaxies for scripts/e2e_atlas_parity_live.py. hash is the page hash (same for the Atlas and HaloSight); dataset is the data/dataset_registry.json record it covers.",
+ "galaxies": [
+  {
+   "label": "TNG50_488530",
+   "hash": "tab=3d",
+   "dataset": "cgm-tng50-1"
+  },
+  {
+   "label": "TNG50s0_388544",
+   "hash": "tab=3d&g=388544",
+   "dataset": "cgm-tng50-1"
+  },
+  {
+   "label": "TNG50s1_358609",
+   "hash": "tab=3d&g=358609",
+   "dataset": "cgm-tng50-1"
+  },
+  {
+   "label": "TNG50s2_372754",
+   "hash": "tab=3d&g=372754",
+   "dataset": "cgm-tng50-1"
+  },
+  {
+   "label": "TNG50s3_342447",
+   "hash": "tab=3d&g=342447",
+   "dataset": "cgm-tng50-1"
+  },
+  {
+   "label": "Auriga_Au26",
+   "hash": "tab=3d&g=Au26",
+   "dataset": "cgm-auriga"
+  },
+  {
+   "label": "FIRE2_m12m",
+   "hash": "tab=3d&g=m12m",
+   "dataset": "cgm-fire-2"
+  },
+  {
+   "label": "SIMBA25_g6",
+   "hash": "tab=3d&g=simba25_g6",
+   "dataset": "cgm-simba-25"
+  },
+  {
+   "label": "Illustris1_357430",
+   "hash": "tab=3d&g=illustris1_sub357430",
+   "dataset": "cgm-illustris-1"
+  },
+  {
+   "label": "TNG100_449267",
+   "hash": "tab=3d&g=tng100_sub449267",
+   "dataset": "cgm-tng100-1"
+  },
+  {
+   "label": "TNG300_1338052",
+   "hash": "tab=3d&g=tng300_sub1338052",
+   "dataset": "cgm-tng300-1"
+  },
+  {
+   "label": "CAMELS-Astrid_mw35",
+   "hash": "tab=3d&g=camels_astrid_mw35",
+   "dataset": "cgm-camels-astrid"
+  }
+ ]
+}
