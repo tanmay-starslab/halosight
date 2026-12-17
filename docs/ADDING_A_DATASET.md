@@ -42,7 +42,13 @@ A capability declared `yes` that fails is an error. A `no` that turns out to be 
 5. Add the registry record. Copy a similar record, then change every field. Count the catalog objects.
 6. Add the licence and citation entry to `USEOFDATA.md` (Section 7: read the simulation's own data-release terms, quote or paraphrase them, give URL and date, never invent a licence; also a card in `docs/dataset_cards/`) and put its name in `licence_key`. DREAMS data stays private.
 7. Atlas parity: if the dataset renders with its own look, add a fixture under `scripts/tests/fixtures/` and run
-   `python scripts/e2e_atlas_parity.py`. Otherwise write `none: reason`.
+   `python scripts/e2e_atlas_parity.py` (synthetic cubes, offline). For a CGM simulation also add one real galaxy to
+   `scripts/tests/fixtures/atlas_parity_live/galaxies.json` and set `atlas_parity` to `live:atlas_parity_live`: after the upload,
+   `python scripts/e2e_atlas_parity_live.py --out DIR --only LABEL` must pass (it renders the hosted galaxy in the CGM Atlas and in HaloSight,
+   software GL, same camera; mean abs difference under 2 on 0 to 255, a gzip copy for every star cube, no INEXACT decode).
+   It covers the coarse star level only (software GL binds nothing finer), not the LOD cross-fade.
+   The weekly workflow `atlas-parity-live.yml` repeats it for every listed galaxy and opens one tracking issue when one fails.
+   Otherwise write `none: reason`.
 8. Check the staged object before anything is sent:
    `python scripts/dataset_conformance.py DATASET_ID --local STAGED_OBJECT_DIR` (STAGED_OBJECT_DIR holds `viz/` and optionally `cells/`).
 9. Upload, files first and the manifest last:

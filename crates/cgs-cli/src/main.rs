@@ -2043,6 +2043,11 @@ fn write_maps_output(path: &Path, body: &serde_json::Value) -> Result<(usize, &'
             redshift: body.get("redshift").and_then(|v| v.as_f64()).unwrap_or(0.0),
             rvir_kpc: body.get("rvir_kpc").and_then(|v| v.as_f64()).unwrap_or(0.0),
             cells_used: body.get("cells_used").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            coarse_cells: body.get("coarse_cells").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            support_capped_cells: body
+                .get("support_capped_cells")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize,
             min: body.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
             max: body.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
             p5: body.get("p5").and_then(|v| v.as_f64()).unwrap_or(f64::NAN),

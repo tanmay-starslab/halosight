@@ -206,13 +206,7 @@ pub async fn pynbody_run_handler(
             .into_response();
     }
 
-    let mode = match state.backends.mode_for("pynbody-tangos") {
-        BackendExecutionMode::Auto => match state.backends.mode_for("pynbody") {
-            BackendExecutionMode::Auto => state.backends.mode_for("tangos"),
-            other => other,
-        },
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "pynbody-tangos");
 
     let want_upstream = prefer_upstream_from_request(mode, &raw);
 

@@ -1360,6 +1360,23 @@ pub fn probe_radex_binary(program: &str, timeout: Duration) -> bool {
     }
 }
 
+/// Python probe run in the toolkit env. A raw literal: `\` line continuations in a normal literal
+/// strip the indentation Python needs.
+pub const RADEX_PROBE_SCRIPT: &str = r#"import importlib.util as u, json, sys
+_out = sys.stdout
+sys.stdout = sys.stderr
+out = {'pythonradex': None, 'despotic': None, 'spectralradex': None}
+for pkg in ('pythonradex', 'despotic', 'spectralradex'):
+    if u.find_spec(pkg) is not None:
+        try:
+            import importlib.metadata as md
+            out[pkg] = md.version(pkg)
+        except Exception:
+            out[pkg] = 'installed'
+_out.write(json.dumps(out) + '\n')
+_out.flush()
+"#;
+
 /// Probe local `radex` binary and Python `pythonradex` / `despotic` / `spectralradex` packages
 /// using an explicit Python executable (or `CGS_PYTHON` / `python3`) and optional `radex` binary path.
 ///
@@ -1384,19 +1401,7 @@ pub fn detect_radex_bridge_with_python(
         })
         .unwrap_or_else(|| "python3".to_string());
 
-    let probe_script = "import importlib.util as u, json, sys\n\
-_out = sys.stdout\n\
-sys.stdout = sys.stderr\n\
-out = {'pythonradex': None, 'despotic': None, 'spectralradex': None}\n\
-for pkg in ('pythonradex', 'despotic', 'spectralradex'):\n\
-    if u.find_spec(pkg) is not None:\n\
-        try:\n\
-            m = __import__(pkg)\n\
-            out[pkg] = str(getattr(m, '__version__', 'installed'))\n\
-        except Exception:\n\
-            out[pkg] = 'installed'\n\
-_out.write(json.dumps(out) + '\\n')\n\
-_out.flush()\n";
+    let probe_script = RADEX_PROBE_SCRIPT;
 
     let mut pythonradex_version = None;
     let mut despotic_version = None;
@@ -1481,6 +1486,16 @@ pub fn detect_radex_bridge() -> RadexBridgeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_script_is_valid_python() {
+        let ok = std::process::Command::new("python3")
+            .args(["-c", "import ast,sys; ast.parse(sys.argv[1])", RADEX_PROBE_SCRIPT])
+            .output();
+        if let Ok(o) = ok {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
 
     #[test]
     fn test_lte_high_density_limit_converges_to_tkin() {

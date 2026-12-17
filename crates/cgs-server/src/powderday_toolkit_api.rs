@@ -105,7 +105,7 @@ pub async fn powderday_run_handler(
     }
 
     // Honor /api/backends/mode for "powderday".
-    let mode = state.backends.mode_for("powderday");
+    let mode = crate::toolkit_guard::backend_mode(&state, "powderday");
 
     if mode == BackendExecutionMode::Preview {
         payload.bridge.bridge_mode = "native_rust_preview".to_string();

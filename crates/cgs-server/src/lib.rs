@@ -26,6 +26,7 @@ pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
 pub use api_helpers::cosmo_igm_upstream;
+pub use api_helpers::toolkit_guard;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dreams_api;
@@ -2292,6 +2293,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(routes_system::fs_list_handler))
         .route("/api/fs/read", get(routes_system::fs_read_handler))
         // Scientific Backends & Upstream Dependency Manager (Phase A1)
+        .route("/api/toolkit-engines", get(toolkit_guard::engines_handler))
         .route("/api/backends/status", get(backends_api::backends_status_handler))
         .route("/api/backends/mode", post(backends_api::backends_mode_handler))
         .route("/api/backends/install", post(backends_install::backends_install_handler))
@@ -3189,9 +3191,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             state.clone(),
             toolkit_engine_used_middleware,
         ))
+        .layer(axum::middleware::from_fn(toolkit_guard::retryable_marker_middleware))
+        .layer(axum::middleware::from_fn(
+            toolkit_guard::toolkit_input_guard_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             status_cache::status_probe_cache_middleware,
+        ))
+        // Outside the status cache: the engine block follows the saved backend mode now, not 60 s ago.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            toolkit_guard::toolkit_status_engine_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -3584,7 +3595,7 @@ async fn toolkit_engine_used_middleware(
         return next.run(req).await;
     };
     let mut req = req;
-    if provenance::DEFAULT_UPSTREAM_IDS.contains(&slug.as_str()) {
+    if toolkit_guard::policy_for(&slug).is_some_and(|p| p.2) {
         let (parts, body) = req.into_parts();
         let bytes = match axum::body::to_bytes(body, 8 * 1024 * 1024).await {
             Ok(b) => b,
@@ -5358,10 +5369,7 @@ async fn eazy_sextractor_run_handler(
             axum::Json(serde_json::json!({ "error": "eazy-sextractor request body must be a JSON object" })),
         ));
     }
-    let backend_pref = match state.backends.mode_for("eazy-sextractor") {
-        backends_api::BackendExecutionMode::Auto => state.backends.mode_for("sep"),
-        other => other,
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "eazy-sextractor");
     let prefer_upstream = cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw);
     let req = serde_json::from_value::<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>(
         raw.clone(),
@@ -5538,7 +5546,7 @@ async fn bagpipes_run_handler(
             })),
         ));
     };
-    let backend_pref = state.backends.mode_for("bagpipes");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "bagpipes");
     let prefer_upstream =
         cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw_payload);
     let preset_id = override_map
@@ -5717,7 +5725,7 @@ async fn prospector_run_handler(
             })),
         ));
     };
-    let backend_pref = state.backends.mode_for("prospector");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "prospector");
     let prefer_upstream =
         cosmo_igm_upstream::prefer_upstream_from_request(backend_pref, &raw_payload);
     let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
@@ -5920,9 +5928,8 @@ async fn xspec_toolkit_run_handler(
     use crate::backends_api::BackendExecutionMode;
     use axum::response::IntoResponse;
 
-    let mode = state.backends.mode_for("xspec");
-    let want_upstream = (req.prefer_upstream && mode != BackendExecutionMode::Preview)
-        || mode == BackendExecutionMode::Upstream;
+    let mode = crate::toolkit_guard::backend_mode(&state, "xspec");
+    let want_upstream = crate::toolkit_guard::wants_upstream(mode, req.prefer_upstream);
 
     let mut resp =
         match tokio::task::spawn_blocking(move || cgs_core::xspec_toolkit::run_xspec_toolkit(&req))
@@ -6042,9 +6049,8 @@ async fn vpfit_toolkit_run_handler(
 ) -> impl axum::response::IntoResponse {
     use crate::backends_api::BackendExecutionMode;
 
-    let mode = state.backends.mode_for("vpfit");
-    let want_upstream = (req.prefer_upstream && mode != BackendExecutionMode::Preview)
-        || mode == BackendExecutionMode::Upstream;
+    let mode = crate::toolkit_guard::backend_mode(&state, "vpfit");
+    let want_upstream = crate::toolkit_guard::wants_upstream(mode, req.prefer_upstream);
 
     let mut res = match tokio::task::spawn_blocking(move || cgs_core::evaluate_vpfit_studio(&req))
         .await
@@ -6251,9 +6257,8 @@ async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let mode = state.backends.mode_for("cloudy");
-    let allow_upstream = req.prefer_upstream
-        || matches!(mode, crate::backends_api::BackendExecutionMode::Upstream);
+    let mode = crate::toolkit_guard::backend_mode(&state, "cloudy");
+    let allow_upstream = crate::toolkit_guard::wants_upstream(mode, req.prefer_upstream);
     let mut resp = match tokio::task::spawn_blocking(move || {
         cgs_core::cloudy_toolkit::run_cloudy_toolkit_with_mode(&req, allow_upstream)
     })
@@ -6390,10 +6395,7 @@ pub async fn cigale_toolkit_run_handler(
             .into_response();
     }
 
-    let mode = match state.backends.mode_for("cigale") {
-        backends_api::BackendExecutionMode::Auto => state.backends.mode_for("pcigale"),
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "cigale");
     let want_upstream = cosmo_igm_upstream::prefer_upstream_from_request(mode, &raw);
 
     let payload = match serde_json::from_value::<CigaleToolkitApiRequest>(raw) {
@@ -6724,9 +6726,8 @@ async fn skirt_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::skirt_toolkit::SkirtToolkitRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let mode = state.backends.mode_for("skirt");
-    let allow_upstream = req.prefer_upstream
-        || matches!(mode, crate::backends_api::BackendExecutionMode::Upstream);
+    let mode = crate::toolkit_guard::backend_mode(&state, "skirt");
+    let allow_upstream = crate::toolkit_guard::wants_upstream(mode, req.prefer_upstream);
 
     match tokio::task::spawn_blocking(move || {
         cgs_core::skirt_toolkit::run_skirt_toolkit_with_mode(&req, allow_upstream)
@@ -7284,7 +7285,7 @@ pub mod ppxf_toolkit_api {
         };
 
         let effective_mode = if prepared.engine_mode == "auto" {
-            match state.backends.mode_for("ppxf") {
+            match crate::toolkit_guard::backend_mode(&state, "ppxf") {
                 crate::backends_api::BackendExecutionMode::Upstream => "upstream",
                 crate::backends_api::BackendExecutionMode::Preview => "preview",
                 crate::backends_api::BackendExecutionMode::Auto => "auto",

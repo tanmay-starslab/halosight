@@ -177,7 +177,7 @@ pub async fn pianistpy_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let backend_pref = state.backends.mode_for("pianistpy");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "pianistpy");
     let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_pianistpy_request(raw) {
         Ok(req) => req,
