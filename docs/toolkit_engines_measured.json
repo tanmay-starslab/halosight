@@ -1,5 +1,5 @@
 {
- "date": "2026-12-16",
+ "date": "2026-12-17",
  "envs_installed": [
   "cgm",
   "radex",
@@ -24,12 +24,12 @@
    "requested": "builtin_rust"
   },
   "bagpipes": {
-   "default": "builtin_rust",
+   "default": "upstream_bagpipes (1.4.1)",
    "requested": "upstream_bagpipes (1.4.1)"
   },
   "camb-class": {
-   "default": "builtin_rust",
-   "requested": "builtin_rust"
+   "default": "upstream_camb",
+   "requested": "upstream_camb"
   },
   "cigale": {
    "default": "Analytical Preview (cgs-core::cigale_toolkit)",
@@ -41,19 +41,19 @@
   },
   "colossus": {
    "default": "cgs-core::colossus_toolkit (Rust Analytical Preview)",
-   "requested": "cgs-core::colossus_toolkit (Rust Analytical Preview)"
+   "requested": "upstream_colossus (1.4.0)"
   },
   "dsps": {
-   "default": "builtin_rust",
+   "default": "upstream_dsps (0.4.8)",
    "requested": "upstream_dsps (0.4.8)"
   },
   "eazy-sextractor": {
-   "default": "builtin_rust",
+   "default": "upstream_sep (1.4.1)",
    "requested": "upstream_sep (1.4.1)"
   },
   "emcee-dynesty": {
    "default": "builtin_rust",
-   "requested": "builtin_rust"
+   "requested": "upstream_emcee (3.1.6)"
   },
   "enzo-grackle": {
    "default": "builtin_rust",
@@ -64,15 +64,15 @@
    "requested": "upstream_galapy (0.6.3)"
   },
   "galax": {
-   "default": "builtin_rust",
+   "default": "upstream_galax (0.1.0)",
    "requested": "upstream_galax (0.1.0)"
   },
   "galfit": {
-   "default": "Analytical Preview (cgs-core::galfit_toolkit)",
+   "default": "upstream_statmorph (0.7.3)",
    "requested": "upstream_statmorph (0.7.3)"
   },
   "galpy-gala": {
-   "default": "builtin_rust",
+   "default": "upstream_galpy (1.12.2)",
    "requested": "upstream_galpy (1.12.2)"
   },
   "gizmo-fire": {
@@ -85,10 +85,10 @@
   },
   "halotools": {
    "default": "native_rust (Analytical Preview)",
-   "requested": "native_rust (Analytical Preview)"
+   "requested": "upstream_halomod (2.2.3)"
   },
   "halox": {
-   "default": "builtin_rust",
+   "default": "upstream_halox (2.1.1)",
    "requested": "upstream_halox (2.1.1)"
   },
   "lenstronomy": {
@@ -96,7 +96,7 @@
    "requested": "upstream"
   },
   "linetools": {
-   "default": "builtin_rust",
+   "default": "upstream_linetools (0.3.2)",
    "requested": "upstream_linetools (0.3.2)"
   },
   "mesa": {
@@ -113,26 +113,26 @@
   },
   "pianistpy": {
    "default": "Analytical Preview (Native Rust PIANISTpy Solver)",
-   "requested": "Analytical Preview (Native Rust PIANISTpy Solver)"
+   "requested": "upstream_pianistpy (0.9.0)"
   },
   "powderday": {
    "default": "builtin_rust",
    "requested": "builtin_rust"
   },
   "ppxf": {
-   "default": "builtin_rust",
-   "requested": "builtin_rust"
+   "default": "upstream_ppxf (9.6.2)",
+   "requested": "upstream_ppxf (9.6.2)"
   },
   "prospector": {
    "default": "builtin_rust",
-   "requested": "builtin_rust"
+   "requested": "upstream_prospector (1.4.1)"
   },
   "pyigm": {
    "default": "native_rust",
-   "requested": "native_rust"
+   "requested": "upstream_pyigm (0.1.dev0)"
   },
   "pynbody-tangos": {
-   "default": "Analytical Preview (cgs-core::pynbody_toolkit)",
+   "default": "upstream_pynbody (2.8.0)",
    "requested": "upstream_pynbody (2.8.0)"
   },
   "pyneb": {
@@ -156,11 +156,11 @@
    "requested": "native_rust_rbcodes"
   },
   "rebound": {
-   "default": "builtin_rust",
-   "requested": "builtin_rust"
+   "default": "upstream_rebound",
+   "requested": "upstream_rebound"
   },
   "rockstar": {
-   "default": "builtin_rust",
+   "default": "upstream",
    "requested": "upstream"
   },
   "skirt": {
@@ -180,11 +180,11 @@
    "requested": "halosight-rust-thor-mcrt"
   },
   "trident-yt": {
-   "default": "Analytical Preview (cgs-core::trident_yt_toolkit)",
+   "default": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)",
    "requested": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)"
   },
   "voigtfit": {
-   "default": "builtin_rust",
+   "default": "upstream_voigtfit (3.22)",
    "requested": "upstream_voigtfit (3.22)"
   },
   "vpfit": {

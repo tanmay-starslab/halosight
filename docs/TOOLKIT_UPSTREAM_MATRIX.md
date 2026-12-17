@@ -5,9 +5,9 @@ in a clean venv with every upstream package that pip could install. pip failed f
 error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.
 `scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.
 
-`docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the "35" below counts toolkits with an upstream code path, not toolkits that ran upstream (18 of 46 did in the v0.9.3 audit).
+`docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the "35" below counts toolkits with an upstream code path, not toolkits that ran upstream (25 of 46 did in the 2026-12-17 measurement: 18 by default, 7 only when requested).
 
-Measured 2026-12-16 (v0.9.3 server, managed envs installed, headless through the API): 18 of 46 toolkits ran real
+Measured 2026-12-17 (v0.9.3 server, managed envs installed, headless through the API): 25 of 46 toolkits ran real
 upstream code, not 35. The 35 below is the number of toolkits with an upstream path wired, not the number that ran.
 `POST /api/toolkits/<id>/run` now tries the real package by default for 17 labs (`radex`, `lenstronomy`, `phoebe`,
 `trident-yt`, `galfit`, `voigtfit`, `eazy-sextractor`, `camb-class`, `bagpipes`, `rockstar`, `pynbody-tangos`,

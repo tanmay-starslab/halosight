@@ -116,6 +116,9 @@ def main() -> int:
                         code, j = fetch(f"{base}/api/toolkits/{s}/run", body)
                         row[k] = str(j.get("engine_used")) if code == 200 else f"HTTP {code}"
                     tk[s] = row
+            # Re-read the snapshot warm: the first read can precede the env probe and say "not importable".
+            _, snap = fetch(base + "/api/toolkit-engines")
+            SNAP.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n")
             MEAS.write_text(json.dumps({"date": args.date, "host": args.host, "server_version": health.get("version", "?"),
                                         "envs_installed": args.envs.split(",") if args.envs else [], "toolkits": tk},
                                        indent=1, sort_keys=True) + "\n")
