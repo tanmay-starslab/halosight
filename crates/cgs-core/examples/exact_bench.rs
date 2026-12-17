@@ -37,7 +37,7 @@ fn main() {
                 Ok(m) => {
                     let area = (m.pixel_scale_kpc * 3.0856775814913673e21).powi(2);
                     let total: f64 = m.values.iter().filter(|v| v.is_finite()).map(|&v| 10f64.powf(v as f64) * area).sum();
-                    println!("n {n} {name}: {:.2}s cells_used {} total_H {total:.9e}", t.elapsed().as_secs_f64(), m.cells_used);
+                    println!("n {n} {name}: {:.2}s cells_used {} coarse {} capped {} total_H {total:.9e}", t.elapsed().as_secs_f64(), m.cells_used, m.coarse_cells, m.support_capped_cells);
                     if let Some(d) = a.get(5) {
                         let bytes: Vec<u8> = m.values.iter().flat_map(|v| v.to_le_bytes()).collect();
                         std::fs::write(format!("{d}/{name}_{n}.f32"), bytes).unwrap();
