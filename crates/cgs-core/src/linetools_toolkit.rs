@@ -2535,23 +2535,23 @@ pub fn linetools_bibtex() -> String {
         .to_string()
 }
 
+/// Python probe run in the toolkit env. A raw literal: `\` line continuations in a normal literal
+/// strip the indentation Python needs.
+pub const LINETOOLS_PROBE_SCRIPT: &str = r#"import json, importlib.util as u, importlib.metadata as md
+out = {'linetools': None, 'astropy': None}
+for name in ('linetools', 'astropy'):
+    if u.find_spec(name) is not None:
+        try:
+            out[name] = md.version(name)
+        except Exception:
+            out[name] = 'installed'
+print(json.dumps(out))"#;
+
 /// Probe an explicit list of `(python_executable, isolate_managed_env)` candidates for
 /// `linetools` and `astropy`. Continues probing subsequent candidates if an earlier interpreter
 /// exits 0 without `linetools` installed.
 pub fn probe_linetools_bridge_candidates(candidates: &[(&str, bool)]) -> LinetoolsBridgeStatus {
-    let probe_script = "import json\n\
-out = {'linetools': None, 'astropy': None}\n\
-try:\n\
-    import linetools\n\
-    out['linetools'] = getattr(linetools, '__version__', 'installed')\n\
-except Exception:\n\
-    pass\n\
-try:\n\
-    import astropy\n\
-    out['astropy'] = getattr(astropy, '__version__', 'installed')\n\
-except Exception:\n\
-    pass\n\
-print(json.dumps(out))";
+    let probe_script = LINETOOLS_PROBE_SCRIPT;
 
     let mut linetools_version: Option<String> = None;
     let mut astropy_version: Option<String> = None;
@@ -2718,6 +2718,16 @@ pub fn run_linetools_toolkit(req: &LinetoolsToolkitRequest) -> Result<LinetoolsT
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn probe_script_is_valid_python() {
+        let ok = std::process::Command::new("python3")
+            .args(["-c", "import ast,sys; ast.parse(sys.argv[1])", super::LINETOOLS_PROBE_SCRIPT])
+            .output();
+        if let Ok(o) = ok {
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        }
+    }
+
     use super::*;
 
     #[test]

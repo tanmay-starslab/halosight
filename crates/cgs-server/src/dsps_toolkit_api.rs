@@ -49,7 +49,7 @@ pub async fn dsps_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let backend_pref = state.backends.mode_for("dsps");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "dsps");
     let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match resolve_dsps_request_from_json(raw) {
         Ok(r) => r,

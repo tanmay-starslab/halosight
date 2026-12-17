@@ -854,7 +854,7 @@ pub struct EnvsManager {
 
 enum StepEnd {
     Ok,
-    Failed(Option<i32>),
+    Failed(Option<i32>, String),
     Cancelled,
     TimedOut,
 }
@@ -1504,6 +1504,10 @@ impl EnvsManager {
             "changes": changes,
             "selftest": read_json("selftest.json"),
             "op": op.map(|o| json!({ "id": o.id, "kind": o.kind })),
+            "last_error": self
+                .group_dir(&g.id)
+                .and_then(|d| std::fs::read_to_string(d.join("last_error.json")).ok())
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok()),
         })
     }
 
@@ -1539,6 +1543,11 @@ impl EnvsManager {
                         (2 * estimate) >> 20
                     ),
                 ));
+            }
+        }
+        if pkgs.iter().any(|p| p.git) {
+            if let Err(msg) = git_preflight(group) {
+                return Err((StatusCode::FAILED_DEPENDENCY, msg));
             }
         }
         let needs_github =
@@ -1683,10 +1692,15 @@ impl EnvsManager {
                 cmd.process_group(0);
                 match run_step(cmd, &mut frame, &op.cancel, deadline).await {
                     Ok(StepEnd::Ok) => {}
-                    Ok(StepEnd::Failed(code)) => {
+                    Ok(StepEnd::Failed(code, reason)) => {
+                        let why = if reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {reason}")
+                        };
                         return Err((
                             format!(
-                                "{} failed (exit code {})",
+                                "{} failed (exit code {}){why}",
                                 step.phase,
                                 code.map_or("none".into(), |c| c.to_string())
                             ),
@@ -1714,8 +1728,22 @@ impl EnvsManager {
         }
         .await;
         match result {
-            Ok(()) => frame(json!({ "t": "done", "ok": true, "cancelled": false, "error": null })),
+            Ok(()) => {
+                if let Some(d) = self.group_dir(&spec.id) {
+                    let _ = std::fs::remove_file(d.join("last_error.json"));
+                }
+                frame(json!({ "t": "done", "ok": true, "cancelled": false, "error": null }))
+            }
             Err((err, cancelled)) => {
+                if !cancelled {
+                    if let Some(d) = self.group_dir(&spec.id) {
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = std::fs::write(
+                            d.join("last_error.json"),
+                            json!({ "error": err, "op": op.kind, "at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as u64) }).to_string(),
+                        );
+                    }
+                }
                 // The child is already reaped; the fresh dir is never `current`, so delete it.
                 if self.read_pointer(&spec.id, "current").as_deref() != Some(dir_name.as_str()) {
                     let _ = std::fs::remove_dir_all(&env_dir);
@@ -1852,6 +1880,30 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Git sources need `git` on the host, and the cigale group (pcigale) also needs git-lfs. Checked
+/// before the install starts so the reason shows at once and not after minutes of building.
+fn git_preflight(group: &str) -> Result<(), String> {
+    let ok = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !ok(&["--version"]) {
+        return Err(format!(
+            "The {group} environment builds packages from git, and git was not found on this machine. Install git and retry."
+        ));
+    }
+    if group == "cigale" && !ok(&["lfs", "version"]) {
+        return Err(
+            "The cigale environment needs git-lfs (pcigale ships its data through it), and git-lfs was not found on this machine. Install git-lfs, run 'git lfs install', and retry."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 async fn run_step(
     mut cmd: tokio::process::Command,
     frame: &mut impl FnMut(Value),
@@ -1891,10 +1943,18 @@ async fn run_step(
         });
     }
     drop(tx);
+    // Last error-looking line of the step, so a failure names its cause and not only an exit code.
+    let mut reason = String::new();
     let end = loop {
         tokio::select! {
             line = rx.recv() => match line {
-                Some(line) => frame(json!({ "t": "log", "line": line })),
+                Some(line) => {
+                    let l = line.trim();
+                    if !l.is_empty() && (l.contains("error") || l.contains("Error") || l.contains("fatal")) {
+                        reason = l.chars().take(240).collect();
+                    }
+                    frame(json!({ "t": "log", "line": line }))
+                }
                 None => break None,
             },
             _ = cancel.cancelled() => break Some(StepEnd::Cancelled),
@@ -1910,7 +1970,7 @@ async fn run_step(
     Ok(if status.success() {
         StepEnd::Ok
     } else {
-        StepEnd::Failed(status.code())
+        StepEnd::Failed(status.code(), reason)
     })
 }
 

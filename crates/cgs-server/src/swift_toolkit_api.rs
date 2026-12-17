@@ -315,10 +315,7 @@ pub async fn swift_toolkit_run_handler(
         }
     };
 
-    let mode = match state.backends.mode_for("swift") {
-        BackendExecutionMode::Auto => state.backends.mode_for("swiftsimio"),
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "swift");
 
     let want_upstream = prefer_upstream_from_request(mode, &raw)
         || (confined_snapshot.is_some() && mode != BackendExecutionMode::Preview);

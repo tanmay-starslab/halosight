@@ -2,31 +2,10 @@
 //!
 //! The record is derived in a single place (the `/run` middleware) from the fields each handler
 //! already returns, and fails closed: anything not explicitly marked as upstream is a preview.
-//! Verified labs (`DEFAULT_UPSTREAM_IDS`) try the real upstream package unless the request says
+//! Labs whose `ENGINE_POLICY` row says default upstream try the real upstream package unless the request says
 //! otherwise; a failed attempt is reported as a preview with the worker's own reason.
 
 use serde_json::{json, Value};
-
-/// Labs measured to run real upstream code (labs-status.md, re-verified in the PR evidence).
-pub const DEFAULT_UPSTREAM_IDS: &[&str] = &[
-    "radex",
-    "lenstronomy",
-    "phoebe",
-    "trident-yt",
-    "galfit",
-    "voigtfit",
-    "eazy-sextractor",
-    "camb-class",
-    "bagpipes",
-    "rockstar",
-    "pynbody-tangos",
-    "galpy-gala",
-    "galax",
-    "halox",
-    "dsps",
-    "linetools",
-    "rebound",
-];
 
 tokio::task_local! {
     /// Reason the last upstream attempt of this request failed (set by the worker runners).
@@ -42,7 +21,7 @@ pub fn note_upstream_failure(msg: impl Into<String>) {
 /// Add `prefer_upstream: true` to the body of a verified lab unless the caller chose an engine.
 /// Returns `None` when the body is left as is.
 pub fn with_default_upstream(slug: &str, body: &[u8]) -> Option<Vec<u8>> {
-    if !DEFAULT_UPSTREAM_IDS.contains(&slug) {
+    if !crate::toolkit_guard::policy_for(slug).is_some_and(|p| p.2) {
         return None;
     }
     // An empty body stays empty so the handler still answers it with its 4xx (toolkits_contract_tests).
@@ -164,7 +143,7 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
         .or_else(|| str_of(body, "provenance_note").map(str::to_string))
     };
     let reason = reason.map(|r| short(&r)).unwrap_or_else(|| {
-        if DEFAULT_UPSTREAM_IDS.contains(&slug) {
+        if crate::toolkit_guard::policy_for(slug).is_some_and(|p| p.2) {
             "the upstream worker ran but reported no reason".to_string()
         } else {
             "this lab's Run uses the built-in model, no upstream call is wired to it".to_string()
@@ -361,7 +340,7 @@ mod http_tests {
         let mut st = AppState::new(tmp.clone(), tmp.join("ui"));
         st.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(Some(root.into()), crate::envs::bundled_groups()));
         let mut bad = vec![];
-        for slug in super::DEFAULT_UPSTREAM_IDS {
+        for (slug, _, _) in crate::toolkit_guard::ENGINE_POLICY.iter().filter(|p| p.2) {
             let j = run(st.clone(), slug, json!({})).await;
             if j["engine_provenance"]["kind"] != "upstream" {
                 bad.push(format!("{slug}: {}", j["engine_provenance"]));

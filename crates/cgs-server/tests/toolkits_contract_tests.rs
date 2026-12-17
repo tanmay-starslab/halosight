@@ -1189,3 +1189,103 @@ exit 1
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+// ---- generic input fuzz (every numeric parameter of every toolkit) and status/engine agreement ----
+
+use cgs_server::toolkit_guard::ENGINE_POLICY;
+use serde_json::Map;
+use std::time::Duration;
+
+
+fn fuzz_app() -> Router {
+    let tmp = std::env::temp_dir().join(format!("cgs-fuzz-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    build_router(AppState::new(tmp.join("no-ui"), tmp.clone()))
+}
+
+async fn fuzz_call(app: &Router, method: Method, uri: &str, body: Option<String>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.unwrap_or_default()))
+        .unwrap();
+    let fut = app.clone().oneshot(req);
+    match tokio::time::timeout(Duration::from_secs(40), fut).await {
+        Err(_) => (StatusCode::GATEWAY_TIMEOUT, json!({"error": "fuzz timeout"})),
+        Ok(resp) => {
+            let resp = resp.unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let v = serde_json::from_slice(&bytes).unwrap_or(json!({"raw": String::from_utf8_lossy(&bytes[..bytes.len().min(200)])}));
+            (status, v)
+        }
+    }
+}
+
+fn fuzz_numeric_keys(resp: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |m: &Map<String, Value>| {
+        for (k, v) in m {
+            if v.is_number() && !out.contains(k) {
+                out.push(k.clone());
+            }
+        }
+    };
+    for k in ["config", "request", "params", "inputs"] {
+        if let Some(m) = resp.get(k).and_then(Value::as_object) {
+            add(m);
+        }
+    }
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_numeric_parameter_rejects_absurd_values_with_a_field_message() {
+    let app = fuzz_app();
+    let only = std::env::var("FUZZ_ONLY").ok();
+    let mut findings: Vec<String> = Vec::new();
+    let mut checked = 0usize;
+    for (slug, _, _) in ENGINE_POLICY {
+        if only.as_deref().is_some_and(|o| o != *slug) {
+            continue;
+        }
+        let (st, base) = fuzz_call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some("{}".into())).await;
+        if st != StatusCode::OK {
+            continue; // needs a dataset or binary: nothing declared to fuzz
+        }
+        for key in fuzz_numeric_keys(&base) {
+            for (label, raw) in [("negative", "-1000000000"), ("huge", "1e30"), ("nonfinite", "1e999")] {
+                checked += 1;
+                let body = format!("{{\"{key}\": {raw}}}");
+                let (st, v) = fuzz_call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(body)).await;
+                let err = v.get("error").and_then(Value::as_str).unwrap_or("");
+                let names_field = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == key) || v.get("field").and_then(Value::as_str) == Some(&key);
+                let ok = st.is_client_error() && !err.is_empty() && (names_field || label == "nonfinite");
+                if !ok {
+                    findings.push(format!("{slug}\t{key}\t{label}\t{}\t{}", st.as_u16(), err.chars().take(100).collect::<String>()));
+                }
+            }
+        }
+    }
+    let report = std::env::var("FUZZ_REPORT").unwrap_or_else(|_| "/tmp/fuzz_report.tsv".into());
+    let _ = std::fs::write(&report, format!("checked\t{checked}\nfindings\t{}\n{}\n", findings.len(), findings.join("\n")));
+    assert!(findings.is_empty(), "{} of {checked} fuzz cases failed, see {report}:\n{}", findings.len(), findings.iter().take(40).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_engine_block_matches_the_engines_route_for_all_46() {
+    let app = fuzz_app();
+    let (st, all) = fuzz_call(&app, Method::GET, "/api/toolkit-engines", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rows = all["toolkits"].as_array().unwrap();
+    assert_eq!(rows.len(), 46);
+    for row in rows {
+        let slug = row["slug"].as_str().unwrap();
+        let (st, s) = fuzz_call(&app, Method::GET, &format!("/api/toolkits/{slug}/status"), None).await;
+        if st != StatusCode::OK {
+            continue; // a few toolkits have no status route; the engines route still covers them
+        }
+        assert_eq!(&s["engine"], row, "{slug}: status engine block differs from /api/toolkit-engines");
+    }
+}

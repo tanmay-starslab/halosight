@@ -1,0 +1,85 @@
+name: Atlas Parity (live real data, weekly)
+
+# NOT a required check, and never part of the PR gate: it reads real hosted galaxies from Hugging Face and clones the CGM Atlas HEAD, so a network
+# hiccup or an Atlas change must never block a PR. It renders 12 hosted galaxies in both viewers (software GL, same camera) and fails when a
+# galaxy differs, has no gzip copy, or draws an INEXACT decode. On failure it opens or updates one tracking issue; a later pass closes it.
+on:
+  schedule:
+    - cron: "40 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Comma list of galaxy labels (default: all 12)"
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  live:
+    name: Real galaxies, HaloSight vs CGM Atlas
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: .github/requirements/ui-e2e.txt
+
+      - name: Install Playwright and headless Chromium
+        run: |
+          python -m pip install -r .github/requirements/ui-e2e.txt
+          python -m playwright install --with-deps chromium-headless-shell
+
+      - name: Render both viewers and compare
+        id: run
+        continue-on-error: true
+        env:
+          ONLY: ${{ github.event.inputs.only }}
+        run: python scripts/e2e_atlas_parity_live.py --out "$RUNNER_TEMP/parity" ${ONLY:+--only "$ONLY"} --jobs 3 | tee "$RUNNER_TEMP/parity.txt"
+
+      - name: Upload the montages and the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: atlas-parity-live
+          path: |
+            ${{ runner.temp }}/parity/montages
+            ${{ runner.temp }}/parity/report.json
+            ${{ runner.temp }}/parity.txt
+          if-no-files-found: warn
+
+      - name: File, update or close the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.run.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Atlas parity failing on real hosted galaxies"
+          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ "$OUTCOME" = "success" ]; then
+            [ -n "$num" ] && gh issue close "$num" --comment "Passed again: $RUN_URL"
+            exit 0
+          fi
+          {
+            echo "The weekly real-data parity check failed: $RUN_URL (montages are in the run artifact)."
+            echo
+            echo 'See `docs/ADDING_A_DATASET.md`. Fix the viewer or the data, never the threshold.'
+            echo
+            echo '```'
+            grep -E "FAIL|^ +(view|no gzip|HaloSight|Atlas)|pass$" "$RUNNER_TEMP/parity.txt" | head -80
+            echo '```'
+          } > "$RUNNER_TEMP/body.md"
+          if [ -n "$num" ]; then gh issue comment "$num" --body-file "$RUNNER_TEMP/body.md"
+          else gh issue create --title "$title" --body-file "$RUNNER_TEMP/body.md" --label "area: 3d" --label "type: test"; fi
+          exit 1

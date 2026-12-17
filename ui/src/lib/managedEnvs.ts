@@ -30,6 +30,8 @@ export interface EnvGroup {
   changes: { name: string; from: string | null; to: string | null }[];
   selftest: { ok?: boolean; python?: string; imports?: Record<string, string> } | null;
   op: { id: string; kind: string } | null;
+  /** Reason the last install, update or repair failed; cleared by the next success. */
+  last_error?: { error: string; op: string; at_ms: number } | null;
 }
 
 export interface EnvsStatus {
@@ -191,4 +193,12 @@ export function formatBytes(n: number | null | undefined): string {
   if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
   if (n < 1024 ** 3) return `${Math.round(n / 1024 ** 2)} MB`;
   return `${(n / 1024 ** 3).toFixed(1)} GB`;
+}
+
+/** Why the group's last install failed: this session's error first, else the one the server saved. */
+export function envFailure(
+  g: Pick<EnvGroup, 'last_error'>,
+  session?: { error: string; log: string[] },
+): { error: string; log: string[] } | undefined {
+  return session ?? (g.last_error ? { error: g.last_error.error, log: [] } : undefined);
 }

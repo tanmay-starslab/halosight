@@ -4,6 +4,7 @@ import {
   clearEnvCache,
   envsUvAvailable,
   fetchEnvs,
+  envFailure,
   followEnvOp,
   formatBytes,
   primaryEnvAction,
@@ -252,7 +253,7 @@ export class ManagedEnvsSection {
            <div class="settings-backend-progress mono" data-env-progress-text>${escapeHtml(this.progressText(run))}</div>
          </div>`
       : '';
-    const failed = !run ? this.lastLog.get(g.id) : undefined;
+    const failed = !run ? envFailure(g, this.lastLog.get(g.id)) : undefined;
     const errorLine = failed ? `<div class="settings-env-error" role="alert">${escapeHtml(failed.error)}</div>` : '';
     const log = run?.log ?? failed?.log ?? [];
     const pkgRows = g.packages
