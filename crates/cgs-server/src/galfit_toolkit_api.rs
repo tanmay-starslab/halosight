@@ -263,10 +263,7 @@ pub async fn galfit_toolkit_run_handler(
         }
     };
 
-    let mode = match state.backends.mode_for("galfit") {
-        BackendExecutionMode::Auto => state.backends.mode_for("statmorph"),
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "galfit");
     let want_upstream = prefer_upstream_from_request(mode, &raw)
         || (confined_image.is_some() && mode != BackendExecutionMode::Preview);
 
@@ -653,7 +650,7 @@ mod tests {
                     .uri("/api/toolkits/galfit/run")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::json!({ "preset": "exp_disk_n1" }).to_string(),
+                        serde_json::json!({ "preset": "exp_disk_n1", "prefer_upstream": false }).to_string(),
                     ))
                     .unwrap(),
             )

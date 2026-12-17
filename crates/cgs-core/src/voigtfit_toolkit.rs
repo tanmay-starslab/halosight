@@ -55,7 +55,8 @@ const MAX_HI_MOCK_PIXELS: usize = 8_192;
 const MAX_PRESET_ID_LEN: usize = 64;
 // `import VoigtFit` pulls in matplotlib and lmfit: 3.2-4.4 s on sc112's trident env, so 3 s
 // reported it missing. A missing package fails fast, and the result is cached.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+// A cold import of VoigtFit from a network filesystem takes more than 15 s on first use.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 static BRIDGE_CACHE: OnceLock<Mutex<Option<(String, Instant, VoigtfitBridgeStatus)>>> =

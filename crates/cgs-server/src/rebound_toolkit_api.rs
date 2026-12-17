@@ -343,7 +343,7 @@ pub async fn rebound_toolkit_run_handler(
         .trim()
         .to_ascii_lowercase();
     let effective_mode = if mode_pref == "auto" {
-        match state.backends.mode_for("rebound") {
+        match crate::toolkit_guard::backend_mode(&state, "rebound") {
             crate::backends_api::BackendExecutionMode::Upstream => "upstream",
             crate::backends_api::BackendExecutionMode::Preview => "preview",
             crate::backends_api::BackendExecutionMode::Auto => "auto",

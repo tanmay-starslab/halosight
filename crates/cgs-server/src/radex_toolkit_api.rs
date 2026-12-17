@@ -17,11 +17,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const UPSTREAM_RADEX_TIMEOUT_SECS: u64 = 60;
+const UPSTREAM_RADEX_TIMEOUT_SECS: u64 = 180; // cold import from a network filesystem takes over 60 s
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_BASE64_BYTES: usize = 16 * 1024 * 1024;
 const ALLOWED_UPLOAD_EXTENSIONS: &[&str] = &[
@@ -126,7 +125,7 @@ async fn invoke_radex_worker(
     let mut stderr_pipe = child.stderr.take();
 
     let wait_res = tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_RADEX_TIMEOUT_SECS),
+        crate::toolkit_guard::worker_timeout(UPSTREAM_RADEX_TIMEOUT_SECS),
         async {
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
@@ -160,7 +159,7 @@ async fn invoke_radex_worker(
         Err(_) => {
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "Upstream RADEX worker timed out".to_string(),
+                format!("Upstream RADEX worker timed out after {}s", crate::toolkit_guard::worker_timeout(UPSTREAM_RADEX_TIMEOUT_SECS).as_secs()),
             ));
         }
     };
@@ -250,7 +249,10 @@ pub async fn radex_run_handler(
         ));
     }
 
-    if mode_str != "preview" {
+    // The same decision the status route reports: saved backend mode, then the request, then the default.
+    let choice = crate::toolkit_guard::choose_engine_for("radex", crate::toolkit_guard::backend_mode(&state, "radex"), &raw_payload);
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
+    if choice != crate::toolkit_guard::EngineChoice::Preview {
         let stdin_json = serde_json::to_string(&sanitized_req).map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -285,7 +287,7 @@ pub async fn radex_run_handler(
                         return Ok(Json(resp));
                     }
                     Err(e) => {
-                        if mode_str == "upstream" {
+                        if strict_upstream {
                             return Err((
                                 StatusCode::BAD_GATEWAY,
                                 Json(json!({
@@ -297,7 +299,7 @@ pub async fn radex_run_handler(
                 }
             }
             Err((status, msg)) => {
-                if mode_str == "upstream" {
+                if strict_upstream {
                     return Err((
                         status,
                         Json(json!({
@@ -315,9 +317,7 @@ pub async fn radex_run_handler(
                             Json(json!({ "error": format!("RADEX solver task failed: {err}") })),
                         )
                     })?;
-                resp.fallback_reason = Some(format!(
-                    "Upstream pythonradex unavailable ({msg}); ran Analytical Preview (Built-in Rust)."
-                ));
+                resp.fallback_reason = Some(crate::toolkit_guard::fallback_reason("pythonradex", status, &msg));
                 return Ok(Json(resp));
             }
         }

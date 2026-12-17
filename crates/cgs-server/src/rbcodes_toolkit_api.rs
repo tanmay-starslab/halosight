@@ -43,7 +43,7 @@ pub async fn rbcodes_run_handler(
     State(state): State<AppState>,
     Json(mut req): Json<RbcodesToolkitRequest>,
 ) -> Response {
-    match state.backends.mode_for("rbcodes") {
+    match crate::toolkit_guard::backend_mode(&state, "rbcodes") {
         BackendExecutionMode::Preview => {
             req.prefer_python_bridge = false;
         }
@@ -307,7 +307,7 @@ mod tests {
             .unwrap();
         assert_eq!(mode_resp.status(), StatusCode::OK);
         assert_eq!(
-            state.backends.mode_for("rbcodes"),
+            crate::toolkit_guard::backend_mode(&state, "rbcodes"),
             crate::backends_api::BackendExecutionMode::Preview
         );
 

@@ -62,7 +62,7 @@ pub async fn colossus_run_handler(
         )
             .into_response();
     }
-    let backend_pref = state.backends.mode_for("colossus");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "colossus");
     let prefer_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,

@@ -261,9 +261,8 @@ pub async fn mesa_run_handler(
     use crate::backends_api::BackendExecutionMode;
 
     let prefer_upstream = req.prefer_upstream;
-    let mode = state.backends.mode_for("mesa");
-    let want_upstream = (prefer_upstream && mode != BackendExecutionMode::Preview)
-        || mode == BackendExecutionMode::Upstream;
+    let mode = crate::toolkit_guard::backend_mode(&state, "mesa");
+    let want_upstream = crate::toolkit_guard::wants_upstream(mode, prefer_upstream);
 
     let core_req = match req.into_core_request() {
         Ok(r) => r,

@@ -10,12 +10,14 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/CLI_COOKBOOK.md](CLI_COOKBOOK.md)** — Verified power-user `cgs` CLI recipes (`health`, `inspect`, `raycast`, `survey`, `map`, `volume`, `backends`, `toolkit`, `--json`, `--hi-model`, `--salsa-compat`)
 - **[docs/BATCH_SURVEY.md](BATCH_SURVEY.md)** — Batch survey from one spec file (`cgs survey run`): sightline rules, Voigt fits, covering fractions, resume, Slurm, provenance
 - **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** — Live execution matrix for all 46 Dual-Engine Toolkits &amp; upstream workbenches
+- **[docs/TOOLKIT_ENGINE_STATUS.md](TOOLKIT_ENGINE_STATUS.md)** — Generated engine status for all 46 toolkits: default Run versus requested upstream Run
 - **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition
 - **[docs/GPU_TIER.md](GPU_TIER.md)** — 3D quality tier by device, the Mac "Apple GPU" rule, override and context-loss behaviour
 - **[docs/MAPS_API.md](MAPS_API.md)** — 2D map pixel limits and errors, nearest-bin method, kernel scale, smoothing
 - **[docs/hybrid-zoom.md](hybrid-zoom.md)** — Native-resolution detail on zoom (pilot, one TNG50 subhalo)
 - **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** — Registry, conformance check, upload order and rollback for any new or changed dataset
+- **[docs/dataset_cards/](dataset_cards/README.md)** — Ready-to-upload Hugging Face dataset cards with each simulation's own data terms
 - **[docs/bricked-cells.md](bricked-cells.md)** — Real cells for objects too big for one bundle (bricked packs)
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields
 - **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** — Closed-form THOR/SALSA absorption, Voigt &amp; curve-of-growth validation

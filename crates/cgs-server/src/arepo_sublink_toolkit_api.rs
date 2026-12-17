@@ -175,10 +175,7 @@ pub async fn arepo_sublink_run_handler(
         return bad_request("Request body must be a JSON object.");
     };
 
-    let backend_pref = match state.backends.mode_for("arepo-sublink") {
-        BackendExecutionMode::Auto => state.backends.mode_for("illustris_python"),
-        other => other,
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "arepo-sublink");
     let explicit_upstream = prefer_upstream_from_request(backend_pref, &raw_value);
 
     // Resolve preset explicitly:

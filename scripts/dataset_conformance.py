@@ -130,6 +130,7 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
     errs: list[str] = []
     catalog = catalog_groups() if catalog is None else catalog
     lic = (ROOT / "USEOFDATA.md").read_text().lower() if licence_text is None else licence_text.lower()
+    lic = lic[lic.find("## 7. data-use terms"):] if "## 7. data-use terms" in lic else lic  # the sourced terms, not the citation tables
     recs = reg.get("datasets", [])
     seen = set()
     for r in recs:
@@ -152,10 +153,13 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
             if c in yes and not (need & yes):
                 errs.append(f"{rid}: '{c}' is yes but none of {sorted(need)} is")
         if r.get("licence_key") and r["licence_key"].lower() not in lic:
-            errs.append(f"{rid}: licence_key '{r['licence_key']}' has no entry in USEOFDATA.md")
+            errs.append(f"{rid}: licence_key '{r['licence_key']}' has no entry in USEOFDATA.md Section 7")
         ap = r.get("atlas_parity", "")
-        if not (ap.startswith("none:") and ap[5:].strip()) and not (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir()):
-            errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>' or 'none: reason', got {ap!r}")
+        live_ids = {g["dataset"] for g in json.loads((FIXTURES.parent / "atlas_parity_live" / "galaxies.json").read_text())["galaxies"]}
+        if not ((ap.startswith("none:") and ap[5:].strip()) or (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir())
+                or (ap == "live:atlas_parity_live" and rid in live_ids)):
+            errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>', 'live:atlas_parity_live' (the dataset has a galaxy in "
+                        f"scripts/tests/fixtures/atlas_parity_live/galaxies.json) or 'none: reason', got {ap!r}")
         if not r.get("decisions"):
             errs.append(f"{rid}: decisions is empty (link the owner decision or write 'none: reason')")
         key = (r.get("scale"), r.get("suite"))

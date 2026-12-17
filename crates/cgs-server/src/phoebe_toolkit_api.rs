@@ -24,11 +24,10 @@ use cgs_core::phoebe_toolkit::{
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const UPSTREAM_PHOEBE_TIMEOUT_SECS: u64 = 60;
+const UPSTREAM_PHOEBE_TIMEOUT_SECS: u64 = 180; // cold import from a network filesystem takes over 60 s
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UPLOAD_BASE64_BYTES: usize = 6 * 1024 * 1024;
@@ -138,7 +137,7 @@ async fn invoke_phoebe_worker(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let wait_res = tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_PHOEBE_TIMEOUT_SECS),
+        crate::toolkit_guard::worker_timeout(UPSTREAM_PHOEBE_TIMEOUT_SECS),
         async {
             let mut out_buf = Vec::new();
             let mut err_buf = Vec::new();
@@ -172,7 +171,7 @@ async fn invoke_phoebe_worker(
         Err(_) => {
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "upstream phoebe worker timed out".to_string(),
+                format!("upstream phoebe worker timed out after {}s", crate::toolkit_guard::worker_timeout(UPSTREAM_PHOEBE_TIMEOUT_SECS).as_secs()),
             ));
         }
     };
@@ -478,14 +477,10 @@ pub async fn phoebe_run_handler(
         }
     };
 
-    let requested_mode = response
-        .config
-        .engine_mode
-        .as_deref()
-        .unwrap_or("auto")
-        .to_string();
-
-    if requested_mode == "preview" {
+    // The same decision the status route reports: saved backend mode, then the request, then the default.
+    let choice = crate::toolkit_guard::choose_engine_for("phoebe", crate::toolkit_guard::backend_mode(&state, "phoebe"), &raw_payload);
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
+    if choice == crate::toolkit_guard::EngineChoice::Preview {
         return (StatusCode::OK, Json(response)).into_response();
     }
 
@@ -503,7 +498,7 @@ pub async fn phoebe_run_handler(
     let phoebe_available = bridge.as_ref().is_some_and(|b| b.phoebe_available);
     if !phoebe_available {
         let msg = "Upstream PHOEBE is not installed in the managed dyn environment; install via Settings -> Environments (dyn) or `pip install phoebe`.".to_string();
-        if requested_mode == "upstream" {
+        if strict_upstream {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(serde_json::json!({
@@ -587,7 +582,7 @@ pub async fn phoebe_run_handler(
         }
         Ok(_) => {
             let msg = "Upstream PHOEBE worker returned mismatched curve lengths".to_string();
-            if requested_mode == "upstream" {
+            if strict_upstream {
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({ "error": msg })),
@@ -600,12 +595,14 @@ pub async fn phoebe_run_handler(
             (StatusCode::OK, Json(response)).into_response()
         }
         Err((status_code, err_msg)) => {
-            if requested_mode == "upstream" {
+            if strict_upstream {
                 return (status_code, Json(serde_json::json!({ "error": err_msg }))).into_response();
             }
-            response.fallback_reason = Some(format!(
-                "Upstream PHOEBE execution failed ({err_msg}); fell back to Analytical Preview (Native Rust)."
-            ));
+            response.fallback_reason = Some(if status_code == StatusCode::GATEWAY_TIMEOUT {
+                crate::toolkit_guard::fallback_reason("PHOEBE", status_code, &err_msg)
+            } else {
+                format!("Upstream PHOEBE execution failed ({err_msg}); fell back to Analytical Preview (Native Rust).")
+            });
             response.engine_label = "Analytical Preview (Native Rust — upstream fallback)".to_string();
             response.env_group = env_group.map(str::to_string);
             (StatusCode::OK, Json(response)).into_response()
