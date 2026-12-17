@@ -4,6 +4,7 @@ import {
   describeMapHttpError,
   fetchMapsLimits,
   hasCap,
+  hostedMapLimits,
   histogramCounts,
   LEGACY_MAP_LIMITS,
   loadMaps2DPrefs,
@@ -85,7 +86,7 @@ import {
   parseSimpleFits2D,
   type ParsedSimpleFits2D,
 } from '../lib/fileDropRouter';
-import type { MapRenderBody } from '../lib/mapRequest';
+import { mapErrorText, type MapRenderBody } from '../lib/mapRequest';
 import {
   buildLive2DMapRequest,
   formatIon2DProvenanceTag,
@@ -165,6 +166,22 @@ import {
   type StretchContext,
 } from './Observatory2DInspector';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from '../api/binaryPayload';
+import {
+  downloadLine,
+  errorCodeOf,
+  hostedErrorInfo,
+  HOSTED_CONFIRM_BYTES,
+  INTERPOLATION_NOTE,
+  NO_SERVER_NOTE,
+  parsePreflight,
+  parseProvenance,
+  previewLabel,
+  provenanceLine,
+  REFINING_NOTE,
+  stageText,
+  type HostedPreflight,
+  type HostedProvenance,
+} from '../lib/hostedCells';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -554,10 +571,27 @@ interface BackendFieldMapResponse {
   model?: string;
   model_label?: string;
   hi_source?: string;
+  /** Real-cell maps: what the server drew from (see `lib/hostedCells.ts`). */
+  provenance?: unknown;
 }
 
 /** A map request the server refused or failed, with text safe to show as is. */
-class MapHttpError extends Error {}
+class MapHttpError extends Error {
+  constructor(
+    message: string,
+    /** Button that goes with the message: retry the request, or switch to the Fast kernel. */
+    readonly action: 'retry' | 'fast' | null = null,
+  ) {
+    super(message);
+  }
+}
+
+/** Error for a refused request; the contract's code decides the words and the button that goes with them. */
+function mapHttpErrorOf(status: number, body: unknown, retryAfter?: string | null): MapHttpError {
+  const coded = errorCodeOf(body);
+  const info = coded ? hostedErrorInfo(coded.code, coded.detail) : null;
+  return new MapHttpError(describeMapHttpError(status, body, retryAfter), info?.action ?? null);
+}
 
 let fitsWorkspaceStylesInjected = false;
 function ensureFitsWorkspaceStyles(): void {
@@ -829,6 +863,16 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-num[aria-invalid="true"] { outline: 2px solid var(--accent-warn, #e8a33d); }
     .cgs-fits-set-note.is-error { color: var(--accent-warn, #e8a33d); opacity: 1; }
     .cgs-fits-status [data-slot="cancel-btn"][aria-hidden="true"] { visibility: hidden; }
+    .cgs-fits-status-actions { display: grid; flex: 0 0 auto; }
+    .cgs-fits-status-actions > * { grid-area: 1 / 1; }
+    .cgs-fits-status [data-slot="hosted-act"][aria-hidden="true"] { visibility: hidden; }
+    .cgs-fits-canvas-stage.has-cell-note { flex-direction: column; gap: 4px; }
+    .cgs-fits-canvas-stage.has-cell-note .cgs-fits-canvas { height: auto; flex: 1 1 0; min-height: 0; }
+    .cgs-fits-cell-note { display: none; flex: 0 0 auto; margin: 0; width: 100%; min-height: 2.6em; font-size: 11px; line-height: 1.3; color: var(--text-muted, inherit); overflow-wrap: anywhere; }
+    .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note { display: block; }
+    .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note[hidden] { visibility: hidden; }
+    .cgs-fits-cell-warn { color: var(--accent-warn, #e8a33d); }
+    [data-theme='light'] .cgs-fits-cell-warn, [data-theme='light'] .cgs-fits-set-note.is-error { color: #8a5300; }
     .cgs-fits-values-body { display: flex; flex-direction: column; gap: 8px; padding: 6px; min-width: 0; }
     .cgs-fits-readout { min-height: 1.3em; font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 70%; }
     .cgs-fits-hist-wrap { position: relative; width: 100%; height: 72px; }
@@ -1520,6 +1564,17 @@ export class FitsWorkspace {
   /** Settings-column choices: kept across objects and reloads, never reset by an object change. */
   private prefs: Maps2DPrefs = loadMaps2DPrefs();
   private limits: MapsLimits = LEGACY_MAP_LIMITS;
+  /** The real-cell map on screen: which object and what the server said about it; null when the map is anything else. */
+  private cellMap: { objId: string; prov: HostedProvenance } | null = null;
+  /** Cube of the preview now on screen, for its label. */
+  private cubePreview: { dim: number; voxelKpc: number } | null = null;
+  private hostedBusy = false;
+  private hostedStatus = '';
+  /** Large download waiting for one click. */
+  private hostedAsk: { objId: string; bytes: number } | null = null;
+  /** The one button next to the status: Start, Retry or Use Fast. */
+  private hostedAct: { label: string; run: () => void } | null = null;
+  private hostedApproved = new Set<string>();
   private estimate: MapEstimate | null = null;
   private estimateError = '';
   private estimateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1821,7 +1876,10 @@ export class FitsWorkspace {
         <aside class="cgs-fits-settings" data-slot="maps-settings" aria-label="Map settings">
           <div class="cgs-fits-status">
             <p class="cgs-fits-set-note" data-slot="status-note" role="status" aria-live="polite"></p>
-            <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" aria-hidden="true" tabindex="-1" data-tooltip="Stop this request">Cancel</button>
+            <div class="cgs-fits-status-actions">
+              <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" aria-hidden="true" tabindex="-1" data-tooltip="Stop this request">Cancel</button>
+              <button type="button" class="cgs-fits-chip" data-slot="hosted-act" aria-hidden="true" tabindex="-1" data-tooltip="Real cells of this object">Start</button>
+            </div>
           </div>
           <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true"><i data-slot="job-fill"></i></div>
           <details class="cgs-fits-set-group" open>
@@ -1980,6 +2038,7 @@ export class FitsWorkspace {
             <span data-slot="fits-computing-text">Computing…</span>
           </div>
           <canvas class="cgs-fits-canvas" data-slot="fits-canvas" tabindex="0" role="img" aria-label="2D projected field and FITS map canvas"></canvas>
+          <p class="cgs-fits-cell-note" data-slot="cell-note" role="status" aria-live="polite" hidden><span data-slot="cell-note-main"></span> <span class="cgs-fits-cell-warn" data-slot="cell-note-warn"></span></p>
           <div class="cgs-fits-empty-state" data-slot="fits-empty-state" role="status" aria-live="polite" hidden>
             <div class="cgs-fits-empty-card">
               <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
@@ -3509,7 +3568,8 @@ export class FitsWorkspace {
       } catch {
         /* no JSON body */
       }
-      throw new MapHttpError(res.status === 404 ? 'The map job expired' : describeMapHttpError(res.status, b, res.headers.get('Retry-After')));
+      if (res.status === 404 && !errorCodeOf(b)) throw new MapHttpError('The map job expired');
+      throw mapHttpErrorOf(res.status, b, res.headers.get('Retry-After'));
     };
     const made = await fetch(`${API_BASE}/api/maps/jobs`, {
       method: 'POST',
@@ -3537,12 +3597,16 @@ export class FitsWorkspace {
         });
         const st = await fetch(`${url}?result=false`, { signal });
         if (!st.ok) return fail(st);
-        const j = (await st.json()) as { state?: string; progress?: number; error?: unknown; error_status?: number };
+        const j = (await st.json()) as {
+          state?: string; progress?: number; error?: unknown; error_status?: number;
+          stage?: unknown; stages?: unknown; error_code?: unknown; error_detail?: unknown;
+        };
         if (Number.isFinite(j.progress)) this.jobProgress = Math.min(1, Math.max(this.jobProgress ?? 0, Number(j.progress)));
+        if (this.hostedBusy) this.hostedStatus = stageText(j.stage, j.stages);
         this.syncSettingsColumn();
         if (j.state === 'failed') {
           const e = j.error && typeof j.error === 'object' ? j.error : { error: String(j.error ?? '') };
-          throw new MapHttpError(describeMapHttpError(Number(j.error_status) || 500, e));
+          throw mapHttpErrorOf(Number(j.error_status) || 500, typeof j.error_code === 'string' ? { ...e, code: j.error_code, detail: j.error_detail } : e);
         }
         if (j.state === 'cancelled') throw new MapHttpError('Stopped');
         if (j.state === 'done') break;
@@ -3575,10 +3639,13 @@ export class FitsWorkspace {
     if (this.progressTimer !== null) clearInterval(this.progressTimer);
     this.progressTimer = null;
     this.renderStartedAt = 0;
+    this.hostedBusy = false;
+    this.hostedStatus = '';
     this.syncSettingsColumn();
   }
 
   private cancelRender(): void {
+    const hosted = this.hostedBusy;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
     ++this.fetchGen;
@@ -3587,6 +3654,8 @@ export class FitsWorkspace {
     this.endProgress();
     this.syncLoading();
     this.mapError = 'Stopped';
+    // A stopped real-cell download keeps its part on the server; one click picks it up again.
+    if (hosted) this.hostedAct = { label: 'Retry', run: () => this.refreshFromActiveObject() };
     this.syncSettingsColumn();
   }
 
@@ -3828,6 +3897,8 @@ export class FitsWorkspace {
             : 'Column';
 
     this.activeVolumeCube = cube;
+    this.cellMap = null;
+    this.cubePreview = { dim, voxelKpc };
     this.activeWeightCube = weightCube;
     this.activeSigmaCube = sigmaCube;
     this.activeVolumeMeta = { objId: obj.id, field, dim, source: cube.source };
@@ -3930,6 +4001,24 @@ export class FitsWorkspace {
     }
   }
 
+  /** What the server knows about this object's cells, without downloading them. */
+  private async hostedPreflight(objId: string, signal: AbortSignal): Promise<HostedPreflight> {
+    const res = await fetch(`${API_BASE}/api/maps/hosted/preflight?object_id=${encodeURIComponent(objId)}`, { signal });
+    if (!res.ok) {
+      let b: unknown = null;
+      try {
+        b = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      throw mapHttpErrorOf(res.status, b, res.headers.get('Retry-After'));
+    }
+    const pre = parsePreflight(await res.json());
+    if (!pre) throw new MapHttpError('The server gave no answer about real cells for this object');
+    if (pre.route === 'bricked' || !pre.fitsInMemory) throw new MapHttpError(hostedErrorInfo('bundle_too_large_use_bricked', {})?.text ?? '');
+    return pre;
+  }
+
   private refreshFromActiveObject(): void {
     if (this.loadedFits) return;
     this.needsRefresh = false;
@@ -3975,8 +4064,13 @@ export class FitsWorkspace {
     const isLocalSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
-    const runBackendMapsRender = async (): Promise<void> => {
-      const reqBody = applyMapOptions(
+    const hostedOn = this.hostedCellsOn();
+    this.hostedAsk = null;
+    this.hostedAct = null;
+    if (hostedOn) this.syncSettingsColumn();
+
+    const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
+      const reqBody = hostedBody ?? applyMapOptions(
         buildLive2DMapRequest(
           field,
           axis,
@@ -3994,9 +4088,27 @@ export class FitsWorkspace {
         this.ytMode,
       );
       const [reqW, reqH] = requestedPixels(reqBody);
+      let pre: HostedPreflight | null = null;
+      if (hostedBody) {
+        this.mapError = '';
+        pre = await this.hostedPreflight(obj.id, ctrl.signal);
+        if (ctrl.signal.aborted || gen !== this.fetchGen) return;
+        if (!pre.cached && pre.bytes > HOSTED_CONFIRM_BYTES && !this.hostedApproved.has(obj.id)) {
+          this.hostedAsk = { objId: obj.id, bytes: pre.bytes };
+          this.hostedAct = { label: 'Start', run: () => { this.hostedApproved.add(obj.id); this.refreshFromActiveObject(); } };
+          this.syncSettingsColumn();
+          return;
+        }
+      }
       this.beginProgress(reqBody);
+      if (pre) this.hostedBusy = true;
       let resp: BackendFieldMapResponse;
-      if (shouldUseJob(bodyMegapixels(reqBody), this.limits)) {
+      const jobsOk = hasCap(this.limits, 'async_jobs');
+      const asJob = pre
+        ? jobsOk && !(pre.cached && !shouldUseJob(bodyMegapixels(reqBody), this.limits))
+        : shouldUseJob(bodyMegapixels(reqBody), this.limits);
+      let jobInstead = false;
+      if (asJob) {
         resp = await this.runMapJob(reqBody, ctrl.signal);
       } else {
         const res = await fetch(`${API_BASE}/api/maps/render`, {
@@ -4012,11 +4124,17 @@ export class FitsWorkspace {
           } catch {
             /* no JSON body */
           }
-          throw new MapHttpError(describeMapHttpError(res.status, body, res.headers.get('Retry-After')));
+          if (pre && jobsOk && errorCodeOf(body)?.code === 'use_jobs') jobInstead = true;
+          else throw mapHttpErrorOf(res.status, body, res.headers.get('Retry-After'));
         }
-        resp = await readPayload<BackendFieldMapResponse>(res);
+        resp = jobInstead ? await this.runMapJob(reqBody, ctrl.signal) : await readPayload<BackendFieldMapResponse>(res);
       }
       if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+      const hostedProv = hostedBody ? parseProvenance(resp.provenance) : null;
+      if (hostedBody && (!hostedProv || hostedProv.objectId !== obj.id)) {
+        // Never label a map as real cells unless the server says so, for this object.
+        throw new MapHttpError('The server did not send real cells for this object, the preview stays');
+      }
       const w = Number(resp.width);
       const h = Number(resp.height);
       if (
@@ -4042,7 +4160,9 @@ export class FitsWorkspace {
       this.shownProjection = typeof resp.projection === 'string' ? resp.projection : 'ortho';
       this.lastServerNote = reqH === null ? '' : pixelMismatchNote(reqW, w, h, reqH);
       const unitLabel = formatMapUnitUnicode(resp.unit || meta.unit);
-      const identity = resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
+      const identity = hostedProv
+        ? { displayObjectName: obj.name, dataSource: 'live-backend' as const, snapshotName: null }
+        : resolveBackendMapIdentity(obj, resp.snapshot_name, isLocalSnapshot);
       if (identity.dataSource === 'backend-demo' && !isLocalSnapshot && !this.prefs.serverDemo) {
         // The server only has its built-in demo snapshot: never show it as this catalog object.
         this.showNoMap(obj, meta.label);
@@ -4069,11 +4189,12 @@ export class FitsWorkspace {
         resp.hi_source,
         false,
       );
-      const baseBadge =
-        identity.dataSource === 'live-backend'
+      const baseBadge = hostedProv
+        ? 'Real cells'
+        : identity.dataSource === 'live-backend'
           ? 'Live Backend Projection'
           : 'Backend Demo Projection';
-      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : undefined;
+      const backendProvenance = ionTag ? joinInlineParts([baseBadge, ionTag]) : hostedProv ? baseBadge : undefined;
 
       this.activeVolumeCube = null;
       this.activeWeightCube = null;
@@ -4092,9 +4213,11 @@ export class FitsWorkspace {
         diverging: meta.signed,
         projectionAxis: axis,
         volumeProvenance: backendProvenance,
-        // the server's PV slit cuts the gas, so a star map must not offer one
-        ...(starMap
-          ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_STARS }
+        // the server's PV slit cuts the gas, so a star map or a real-cell map must not offer one
+        ...(hostedProv
+          ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_HOSTED }
+          : starMap
+            ? { pvSource: 'none' as const, pvNoneReason: PV_NONE_STARS }
           : {
               pvSource: 'snapshot' as const,
               pvSnapshot: {
@@ -4107,6 +4230,7 @@ export class FitsWorkspace {
             }),
       });
       this.lastRenderBody = reqBody;
+      this.cellMap = hostedProv ? { objId: obj.id, prov: hostedProv } : null;
       this.contourCache = null;
       void this.ensureVectors();
       this.syncToolbarUi();
@@ -4118,7 +4242,7 @@ export class FitsWorkspace {
       }
     };
 
-    const runPipeline = async (): Promise<void> => {
+    const runCubes = async (allowBackend: boolean): Promise<void> => {
       // Wave 92A / #1496: When viewing any catalog halo without a local HDF5 snapshot loaded,
       // compute crisp yt-grade ProjectionPlot / SlicePlot directly from the real 256^3 volume cube.
       const useCubes = !isLocalSnapshot && !this.prefs.serverDemo && !starMap;
@@ -4201,7 +4325,43 @@ export class FitsWorkspace {
         }
       }
 
-      await runBackendMapsRender();
+      if (allowBackend) await runBackendMapsRender();
+    };
+
+    /** Real cells of this hosted object: the 256 cube is the instant preview, the cells replace it. */
+    const runHostedCells = async (): Promise<void> => {
+      const eff = hostedMapLimits(this.limits);
+      const { scale: _scale, demo_scale: _demo, ...rest } = applyMapOptions(
+        buildLive2DMapRequest(
+          field,
+          axis,
+          obj.scale,
+          this.prefs.nPix,
+          this.prefs.fovUnit === 'rvir' ? this.prefs.fovWidth : 2,
+          true,
+          this.ytMode,
+          st.cloudyModel,
+          this.prefs.deposition,
+          eff.maxPix,
+        ),
+        this.prefs,
+        eff,
+        this.ytMode,
+      );
+      try {
+        await runBackendMapsRender({ ...rest, source: 'hosted_cells', object_id: obj.id });
+      } catch (err) {
+        if (err instanceof MapHttpError || ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) throw err;
+        // A failed real-cell request never swaps the preview for a stand-in map.
+        throw new MapHttpError(err instanceof TypeError || err instanceof SyntaxError ? mapErrorText(err) : err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    const runPipeline = async (): Promise<void> => {
+      if (!hostedOn) return runCubes(true);
+      if (this.cellMap?.objId !== obj.id) await runCubes(false);
+      if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+      await runHostedCells();
     };
 
     void runPipeline()
@@ -4210,6 +4370,9 @@ export class FitsWorkspace {
         if (err instanceof MapHttpError) {
           // The server said why: keep the map on screen and show the reason, never a stand-in map.
           this.mapError = err.message;
+          this.hostedAct = err.action
+            ? { label: err.action === 'fast' ? 'Use Fast' : 'Retry', run: () => (err.action === 'fast' ? this.commitPrefs({ deposition: 'fast' }, true) : this.refreshFromActiveObject()) }
+            : null;
           this.syncSettingsColumn();
           return;
         }
@@ -4238,6 +4401,7 @@ export class FitsWorkspace {
 
   private showNoMap(obj: CosmicObject, fieldLabel: string): void {
     this.lastRenderBody = null;
+    this.cellMap = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
     this.activeSigmaCube = null;
@@ -4264,6 +4428,7 @@ export class FitsWorkspace {
   private setActiveMap(next: Map2DDescriptor): void {
     this.noMapText = null;
     this.lastRenderBody = null;
+    this.cellMap = null;
     if (this.emptyStateEl) {
       this.emptyStateEl.hidden = true;
     }
@@ -4891,6 +5056,12 @@ export class FitsWorkspace {
       this.syncSettingsColumn();
       return;
     }
+    if (this.hostedCellsOn()) {
+      // /api/maps/estimate knows only the snapshot cap (2048) and would call a real-cell map at 4096 too large; the hosted route has its own cap and its own errors.
+      this.estimate = { ...localEstimate(w, hh, this.limits), timeBasis: 'Size only' };
+      this.syncSettingsColumn();
+      return;
+    }
     try {
       const res = await fetch(`${API_BASE}/api/maps/estimate?n_pix_x=${w}&n_pix_y=${hh}&method=${encodeURIComponent(body.method)}`, { signal: ac.signal });
       let json: unknown = null;
@@ -5120,10 +5291,10 @@ export class FitsWorkspace {
         this.ytMode,
         store.get().cloudyModel,
         this.prefs.deposition,
-        this.limits.maxPix,
+        this.effLimits().maxPix,
       ),
       this.prefs,
-      this.limits,
+      this.effLimits(),
       this.ytMode,
     );
   }
@@ -5156,7 +5327,7 @@ export class FitsWorkspace {
         el.value = emptyAs !== undefined && v === emptyAs ? '' : String(v);
       });
     };
-    const pix = (t: string): number | null => parseNPix(t, this.limits.maxPix);
+    const pix = (t: string): number | null => parseNPix(t, this.effLimits().maxPix);
     q<HTMLInputElement>('pix-input').addEventListener('change', (e) => {
       const el = e.target as HTMLInputElement;
       const n = pix(el.value);
@@ -5221,7 +5392,7 @@ export class FitsWorkspace {
     q<HTMLSelectElement>('export-resample').addEventListener('change', (e) => {
       this.commitPrefs({ resample: (e.target as HTMLSelectElement).value === 'bilinear' ? 'bilinear' : 'nearest' }, false);
     });
-    const raster = (t: string): number | null => parseNPix(t, this.limits.maxPix);
+    const raster = (t: string): number | null => parseNPix(t, this.effLimits().maxPix);
     const rasterInput = (slot: string, key: 'rasterW' | 'rasterH'): void => {
       const el = q<HTMLInputElement>(slot);
       el.addEventListener('change', () => {
@@ -5239,7 +5410,7 @@ export class FitsWorkspace {
     q<HTMLButtonElement>('match-canvas').addEventListener('click', () => {
       const r = this.canvasEl.getBoundingClientRect();
       const m = computeFitsCanvasHudLayout(r.width, r.height, r.width / Math.max(1, r.height)).mapRect;
-      this.commitPrefs(matchCanvasPixels(m.w, m.h, getCappedDpr(), this.limits), true);
+      this.commitPrefs(matchCanvasPixels(m.w, m.h, getCappedDpr(), this.effLimits()), true);
     });
     this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -5300,6 +5471,7 @@ export class FitsWorkspace {
     });
     q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap());
     q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender());
+    q<HTMLButtonElement>('hosted-act').addEventListener('click', () => this.hostedAct?.run());
   }
 
   private particleObjId = '';
@@ -5318,6 +5490,23 @@ export class FitsWorkspace {
     });
   }
 
+  /** Real cells are on offer: a hosted object, a server that says so, gas, and not the demo halo. */
+  private hostedCellsOn(): boolean {
+    return (
+      !this.loadedFits &&
+      this.limits.hostedCells !== null &&
+      hasCap(this.limits, 'hosted_cells') &&
+      hasHostedVizPack(store.get().activeObject) &&
+      !this.prefs.serverDemo &&
+      this.activeParticle() === 'gas'
+    );
+  }
+
+  /** Limits that apply to what is on offer now: real cells allow the hosted pixel cap. */
+  private effLimits(): MapsLimits {
+    return this.hostedCellsOn() ? hostedMapLimits(this.limits) : this.limits;
+  }
+
   private limitsRequested: Promise<void> | null = null;
   private limitsLoaded = false;
   /** Asked once, when the tab first opens, so a closed tab costs no request. */
@@ -5328,7 +5517,7 @@ export class FitsWorkspace {
       if (this.destroyed) return;
       this.limits = lim;
       this.particleObjId = store.get().activeObject.id;
-      const cap = lim.maxPix;
+      const cap = Math.max(lim.maxPix, lim.hostedCells?.maxPix ?? 0);
       const clamp = (n: number): number => Math.min(cap, Math.max(lim.minPix, n));
       this.prefs = {
         ...this.prefs,
@@ -5361,7 +5550,7 @@ export class FitsWorkspace {
     try {
       const range = this.getVminVmax();
       const cmap = this.getColormap2D().name;
-      const payload = buildExportBody(body, this.prefs, this.limits, range?.[0] ?? null, range?.[1] ?? null, cmap);
+      const payload = buildExportBody(body, this.prefs, body.source === 'hosted_cells' ? hostedMapLimits(this.limits) : this.limits, range?.[0] ?? null, range?.[1] ?? null, cmap);
       const res = await fetch(`${API_BASE}/api/maps/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5398,11 +5587,12 @@ export class FitsWorkspace {
 
   private syncSettingsColumn(): void {
     if (!this.settingsEl) return;
-    const lim = this.limits;
+    const hostedOn = this.hostedCellsOn();
+    const lim = hostedOn ? hostedMapLimits(this.limits) : this.limits;
     const p = this.prefs;
     const fits = Boolean(this.loadedFits);
     const hosted = !fits && this.activeVolumeCube !== null;
-    const locked = fits || hosted;
+    const locked = fits || (hosted && !hostedOn);
     const body = this.previewBody();
     const ap = optionApplicability(body.method, p.projection);
     const sky = p.projection !== 'ortho';
@@ -5615,9 +5805,14 @@ export class FitsWorkspace {
       this.lastServerNote,
       this.vectorNote,
     ].filter(Boolean);
+    const hostedRun = [REFINING_NOTE, this.hostedStatus, secs >= 1 ? `${secs} s` : ''].filter(Boolean).join(', ');
     const status = this.mapError
       ? this.mapError
-      : this.renderStartedAt
+      : this.hostedAsk
+        ? downloadLine(this.hostedAsk.bytes)
+        : this.renderStartedAt && this.hostedBusy
+          ? hostedRun
+          : this.renderStartedAt
         ? `Computing ${this.renderSize}${this.jobProgress !== null ? `, estimated ${Math.round(this.jobProgress * 100)} percent` : ''}${secs >= 1 ? `, ${secs} s` : ''}`
         : locked
           ? lockWhy
@@ -5634,6 +5829,27 @@ export class FitsWorkspace {
       cancel.setAttribute('aria-hidden', String(!on));
       cancel.tabIndex = on ? 0 : -1;
     }
+    const act = q<HTMLButtonElement>('hosted-act');
+    if (act) {
+      const on = this.hostedAct !== null && this.renderStartedAt === 0;
+      if (this.hostedAct) act.textContent = this.hostedAct.label;
+      act.setAttribute('aria-hidden', String(!on));
+      act.tabIndex = on ? 0 : -1;
+      act.disabled = !on;
+    }
+    // The line under the map: what it is drawn from. Its space is kept whenever real cells are on offer, so nothing moves.
+    this.canvasStageEl.classList.toggle('has-cell-note', hostedOn);
+    const cn = this.el.querySelector<HTMLElement>('[data-slot="cell-note"]');
+    if (cn) {
+      const cell = this.cellMap && this.cellMap.objId === store.get().activeObject.id ? this.cellMap.prov : null;
+      const main = !hostedOn ? '' : cell ? provenanceLine(cell) : this.cubePreview && this.activeVolumeCube ? previewLabel(this.cubePreview.dim, this.cubePreview.voxelKpc) : '';
+      const warn = hostedOn && cell?.finerThanCells ? INTERPOLATION_NOTE : '';
+      const m = cn.querySelector<HTMLElement>('[data-slot="cell-note-main"]');
+      const w = cn.querySelector<HTMLElement>('[data-slot="cell-note-warn"]');
+      if (m) m.textContent = main;
+      if (w) w.textContent = warn;
+      cn.hidden = main === '';
+    }
     const bar = q<HTMLElement>('job-bar');
     if (bar) {
       const on = this.jobProgress !== null;
@@ -5643,10 +5859,11 @@ export class FitsWorkspace {
       const fill = bar.firstElementChild as HTMLElement | null;
       if (fill) fill.style.width = `${Math.round((this.jobProgress ?? 0) * 100)}%`;
     }
+    const limitsKnownNoCells = this.limitsLoaded && !hostedOn && hasHostedVizPack(obj) && this.limits.hostedCells === null;
     const pn = q<HTMLElement>('pix-note');
     if (pn) {
       const full = (rectOn ? Math.max(p.nPixX, p.nPixY) : p.nPix) >= lim.maxPix;
-      pn.textContent = locked ? '' : full ? `Server limit ${lim.maxPix}` : '';
+      pn.textContent = locked ? (hosted && !fits && limitsKnownNoCells ? NO_SERVER_NOTE : '') : full ? `Server limit ${lim.maxPix}` : '';
     }
   }
 

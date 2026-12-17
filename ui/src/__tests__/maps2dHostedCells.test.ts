@@ -1,0 +1,359 @@
+import assert from 'node:assert/strict';
+import { afterEach, describe, it } from 'node:test';
+import { FitsWorkspace } from '../components/FitsWorkspace';
+import { clearHostedVizManifestCache } from '../lib/hostedVizCube';
+import {
+  downloadLine,
+  errorCodeOf,
+  hostedErrorInfo,
+  parsePreflight,
+  parseProvenance,
+  previewLabel,
+  provenanceLine,
+  sig2,
+  stageText,
+} from '../lib/hostedCells';
+import { hostedMapLimits, parseMapsLimits, describeMapHttpError } from '../lib/maps2dControls';
+import { store } from '../state/store';
+import { withDom } from '../test/domHarness';
+import { contractProvenance, createMockCells, MOCK_OBJECT_ID, type MockCellsOptions } from '../test/mockHostedCells';
+import type { CosmicObject } from '../types';
+
+const tick = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  clearHostedVizManifestCache();
+});
+
+const gzip = async (b: Uint8Array<ArrayBuffer>) =>
+  new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer());
+const sha256 = async (b: Uint8Array<ArrayBuffer>) =>
+  Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', b)), (x) => x.toString(16).padStart(2, '0')).join('');
+
+/** Tiny viz pack: one 8 cube level, 50 kpc voxels, so the preview label reads voxel 50 kpc... L0 half 200 gives 50. */
+async function vizPack() {
+  const n = 8;
+  const raw = new Uint8Array(n ** 3);
+  for (let i = 0; i < raw.length; i++) raw[i] = 60 + (i % 90);
+  const gz = await gzip(raw);
+  const manifest = {
+    schema: 'tng50-viz/2',
+    frame: { rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    levels: { L0: { half_kpc: 200, n, voxel_kpc: 50 } },
+    gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -4, vmax: -1, raw_bytes: raw.length, raw_sha256: await sha256(raw), gz: { path: 'gas/L0/nH.gz' } } } } } },
+  };
+  return { manifest, gz };
+}
+
+const hostedObj = (prev: CosmicObject): CosmicObject =>
+  ({ ...prev, id: MOCK_OBJECT_ID, name: 'Mock Halo', scale: 'CGM', unit: 'kpc', boxSize: 400, hdf5Path: undefined, vizBaseUrl: 'https://example.test/hc/', vizManifestUrl: 'https://example.test/hc/manifest_v2.json' }) as CosmicObject;
+
+interface Ctx { fw: FitsWorkspace; mock: ReturnType<typeof createMockCells>; doc: Document }
+const mount = async (opt: MockCellsOptions, fn: (c: Ctx) => Promise<void>, preset?: (doc: Document) => void) => {
+  const pack = await vizPack();
+  await withDom(async ({ document }) => {
+    localStorage.clear();
+    preset?.(document);
+    const mock = createMockCells(opt);
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      if (u.includes('manifest_v2.json')) return new Response(JSON.stringify(pack.manifest));
+      if (u.includes('gas/L0/nH.gz')) return new Response(pack.gz);
+      return (await mock.handle(input, init)) ?? new Response('{}', { status: 404 });
+    }) as typeof fetch;
+    const prev = store.get().activeObject;
+    store.selectObject(hostedObj(prev));
+    const fw = new FitsWorkspace();
+    document.body.append(fw.el);
+    fw.setActive(true);
+    try {
+      await fn({ fw, mock, doc: document });
+    } finally {
+      fw.destroy();
+      store.selectObject(prev);
+    }
+  });
+};
+const q = <T extends HTMLElement>(fw: FitsWorkspace, slot: string) => fw.el.querySelector<T>(`[data-slot="${slot}"]`)!;
+const text = (fw: FitsWorkspace, slot: string) => (q(fw, slot).textContent ?? '').replace(/\s+/g, ' ').trim();
+const until = async (what: () => boolean, ms = 4000) => {
+  const t0 = Date.now();
+  while (!what() && Date.now() - t0 < ms) await tick(20);
+  assert.ok(what(), 'condition not reached');
+};
+const cellNote = (fw: FitsWorkspace) => `${text(fw, 'cell-note-main')} ${text(fw, 'cell-note-warn')}`.trim();
+const renders = (m: ReturnType<typeof createMockCells>) => m.calls.filter((c) => c.method === 'POST' && /\/api\/maps\/(render|jobs)$/.test(c.url));
+
+describe('hosted cell maps: pure helpers', () => {
+  it('two significant digits, ties up, as in the contract example', () => {
+    assert.equal(sig2(0.0195), '0.020');
+    assert.equal(sig2(0.2), '0.20');
+    assert.equal(sig2(0.78125), '0.78');
+    assert.equal(sig2(12.5), '13');
+  });
+
+  it('the label under the map is the contract sentence, from the server numbers only', () => {
+    const p = parseProvenance(contractProvenance())!;
+    assert.equal(provenanceLine(p), 'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.020 kpc.');
+    assert.equal(
+      provenanceLine({ ...p, outsideBundle: true }),
+      'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.020 kpc. Beyond the 400 kpc of hosted cells, no data.',
+    );
+    assert.equal(previewLabel(256, 0.78125), 'Preview from 256 cube, voxel 0.78 kpc');
+    assert.equal(downloadLine(54e6), 'Download 54 MB of real cells, once');
+    assert.equal(downloadLine(170327552), 'Download 170 MB of real cells, once');
+    assert.equal(parseProvenance({ ...contractProvenance(), source: 'server_snapshot' }), null);
+  });
+
+  it('every contract error code has plain words and the right button', () => {
+    const codes: Array<[string, 'retry' | 'fast' | null]> = [
+      ['bundle_not_found', null], ['bundle_too_large_use_bricked', null], ['bundle_download_failed', 'retry'],
+      ['bundle_download_timeout', 'retry'], ['exact_budget_exceeded', 'fast'], ['out_of_region', null],
+      ['particle_type_unavailable', null], ['invalid_fov', null], ['missing_object_id', null], ['memory_busy', 'retry'], ['queue_full', 'retry'],
+    ];
+    for (const [c, a] of codes) {
+      const info = hostedErrorInfo(c, {});
+      assert.ok(info, c);
+      assert.equal(info.action, a, c);
+      assert.doesNotMatch(info.text, / \u00b7 |\|/);
+    }
+    assert.equal(hostedErrorInfo('invalid_fov', { reason: 'rvir missing' })?.text, 'Field of view refused, rvir missing');
+    assert.equal(hostedErrorInfo('nope', {}), null);
+    assert.deepEqual(errorCodeOf({ error_code: 'queue_full', error_detail: { a: 1 } }), { code: 'queue_full', detail: { a: 1 } });
+    // The code wins over the status: a 413 that is not "map too large" and a 404 that is not "newer server".
+    assert.equal(describeMapHttpError(413, { error: 'x', code: 'bundle_too_large_use_bricked', detail: {} }), 'This object is too large for in-memory cells, the 256 cube stays');
+    assert.equal(describeMapHttpError(404, { error: 'x', code: 'bundle_not_found', detail: {} }), 'No real cells hosted for this object');
+    assert.equal(describeMapHttpError(413, { requested: 9000, max: 4096 }), 'Map too large (limit 4096, asked 9000)');
+  });
+
+  it('stage text and preflight parsing', () => {
+    const stages = [{ name: 'download', state: 'running', progress: 0.62 }];
+    assert.equal(stageText('download', stages), 'Downloading 62%');
+    assert.equal(stageText('parse', stages), 'Parsing');
+    assert.equal(stageText('render', stages), 'Drawing');
+    assert.equal(stageText('encode', stages), 'Finishing');
+    assert.equal(stageText(undefined, stages), '');
+    assert.equal(parsePreflight({ available: false }), null);
+    assert.equal(parsePreflight({ object_id: 'a', available: true, bytes: 5, route: 'bricked' })?.route, 'bricked');
+  });
+
+  it('limits: capability and hosted cap are read, absence means no real cells', () => {
+    const on = createMockCells().handle('/api/maps/limits').then((r) => r!.json());
+    return on.then((j) => {
+      const lim = parseMapsLimits(j);
+      assert.equal(lim.hostedCells?.maxPix, 4096);
+      assert.equal(lim.hostedCells?.alwaysAsync, true);
+      assert.equal(hostedMapLimits(lim).maxPix, 4096);
+      assert.equal(lim.maxPix, 2048);
+      const { capabilities, ...rest } = j as Record<string, unknown>;
+      const old = parseMapsLimits({ ...rest, capabilities: { ...(capabilities as object), hosted_cells: false } });
+      assert.equal(old.hostedCells, null);
+      assert.equal(hostedMapLimits(old).maxPix, 2048);
+    });
+  });
+});
+
+describe('hosted cell maps: mounted workspace against the mock server', () => {
+  it('not cached and small: preview first, then a job with stages, then the real cells and the exact label', async () => {
+    await mount({ bytes: 54e6, pollsPerStage: 2 }, async ({ fw, mock }) => {
+      await until(() => /^Preview from 8 cube, voxel 50 kpc$/.test(cellNote(fw)));
+      assert.equal(q<HTMLElement>(fw, 'cell-note').hidden, false);
+      // The old lock is gone: controls work for a hosted object.
+      assert.equal(q<HTMLSelectElement>(fw, 'method-select').disabled, false);
+      assert.equal(q<HTMLButtonElement>(fw, 'match-canvas').disabled, false);
+      await until(() => /Downloading|Parsing|Drawing|Finishing/.test(text(fw, 'status-note')));
+      assert.match(text(fw, 'status-note'), /^Refining with real cells, (Downloading \d+%|Parsing|Drawing|Finishing)/);
+      await until(() => /^Real gas cells/.test(cellNote(fw)), 8000);
+      assert.equal(cellNote(fw), 'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.78 kpc. Pixels finer than the cells are interpolation.');
+      const pre = mock.calls.find((c) => c.url.startsWith('/api/maps/hosted/preflight'))!;
+      assert.match(pre.url, new RegExp(`object_id=${MOCK_OBJECT_ID}`));
+      const job = mock.calls.find((c) => c.url === '/api/maps/jobs' && c.method === 'POST')!;
+      assert.equal(job.body?.source, 'hosted_cells');
+      assert.equal(job.body?.object_id, MOCK_OBJECT_ID);
+      assert.equal(job.body?.demo_scale, undefined);
+      assert.equal(job.body?.scale, undefined);
+      assert.ok(mock.calls.some((c) => c.method === 'DELETE'), 'the finished job is freed');
+      assert.equal(text(fw, 'status-note'), '');
+    });
+  });
+
+  it('amber note when pixels are finer than the cells, none otherwise', async () => {
+    await mount({ cached: true, prov: { finer_than_cells: true } }, async ({ fw }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      assert.equal(text(fw, 'cell-note-warn'), 'Pixels finer than the cells are interpolation.');
+    });
+    await mount({ cached: true, prov: { finer_than_cells: false } }, async ({ fw }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      assert.equal(text(fw, 'cell-note-warn'), '');
+    });
+  });
+
+  it('cache hit and under the job threshold: one sync render, no job, no download line', async () => {
+    await mount({ cached: true }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      assert.equal(mock.calls.filter((c) => c.url === '/api/maps/jobs').length, 0);
+      const r = mock.calls.filter((c) => c.url === '/api/maps/render' && c.method === 'POST');
+      assert.equal(r.length, 1);
+      assert.equal(r[0].body?.source, 'hosted_cells');
+    });
+  });
+
+  it('a download over 100 MB waits for Start and asks nothing twice', async () => {
+    await mount({ bytes: 240e6 }, async ({ fw, mock }) => {
+      await until(() => text(fw, 'status-note') === 'Download 240 MB of real cells, once');
+      assert.equal(renders(mock).length, 0);
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Start');
+      assert.equal(act.getAttribute('aria-hidden'), 'false');
+      act.click();
+      await until(() => /^Real gas cells/.test(cellNote(fw)), 8000);
+      assert.equal(mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length, 1);
+      assert.equal(q<HTMLButtonElement>(fw, 'hosted-act').getAttribute('aria-hidden'), 'true');
+    });
+  });
+
+  it('Cancel in the middle of the download stops the job and keeps the preview', async () => {
+    await mount({ bytes: 54e6, pollsPerStage: 50 }, async ({ fw, mock }) => {
+      await until(() => /Downloading/.test(text(fw, 'status-note')));
+      assert.equal(q<HTMLButtonElement>(fw, 'cancel-btn').getAttribute('aria-hidden'), 'false');
+      q<HTMLButtonElement>(fw, 'cancel-btn').click();
+      await until(() => mock.calls.some((c) => c.method === 'DELETE'));
+      assert.equal(text(fw, 'status-note'), 'Stopped');
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+      // the stopped download can be taken up again without touching another control
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Retry');
+      assert.equal(act.getAttribute('aria-hidden'), 'false');
+      const before = mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length;
+      act.click();
+      await until(() => mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length > before, 4000);
+    });
+  });
+
+  it('a failed job says why in words, offers Retry, and Retry runs it again', async () => {
+    await mount({ bytes: 54e6, jobFail: [502, 'bundle_download_failed', { object_id: MOCK_OBJECT_ID, http_status: 503, retry_after_s: 5 }] }, async ({ fw, mock }) => {
+      await until(() => text(fw, 'status-note') === 'The download of real cells failed, try again', 8000);
+      assert.equal(q(fw, 'status-note').getAttribute('role'), 'alert');
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Retry');
+      const before = mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length;
+      act.click();
+      await until(() => mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length > before, 4000);
+    });
+  });
+
+  it('a bundle too large for memory keeps the cube and says so', async () => {
+    await mount({ route: 'bricked', bytes: 9e9 }, async ({ fw, mock }) => {
+      await until(() => text(fw, 'status-note') === 'This object is too large for in-memory cells, the 256 cube stays');
+      assert.equal(renders(mock).length, 0);
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+      assert.equal(q<HTMLButtonElement>(fw, 'hosted-act').getAttribute('aria-hidden'), 'true');
+    });
+  });
+
+  it('no bundle hosted: plain words and the cube stays', async () => {
+    await mount({ noBundle: true }, async ({ fw }) => {
+      await until(() => text(fw, 'status-note') === 'No real cells hosted for this object');
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+    });
+  });
+
+  it('a view beyond the hosted region is refused in words', async () => {
+    await mount({ cached: true, renderFail: [422, 'out_of_region', { region: 'cutout_400kpc' }] }, async ({ fw }) => {
+      await until(() => text(fw, 'status-note') === 'This view is beyond the 400 kpc of hosted cells');
+    });
+  });
+
+  it('exact deposition over the budget offers Fast in one click', async () => {
+    await mount({ cached: true, renderFail: [413, 'exact_budget_exceeded', { suggestion: 'fast' }] }, async ({ fw, mock }) => {
+      await until(() => /^Preview from/.test(cellNote(fw)));
+      const sel = q<HTMLSelectElement>(fw, 'kernel-select');
+      sel.value = 'exact_cubic';
+      sel.dispatchEvent(new Event('change'));
+      await until(() => renders(mock).some((c) => c.body?.deposition === 'exact_cubic'));
+      await until(() => /too heavy/.test(text(fw, 'status-note')) && !q<HTMLButtonElement>(fw, 'hosted-act').disabled);
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Use Fast');
+      act.click();
+      await tick(100);
+      assert.equal(q<HTMLSelectElement>(fw, 'kernel-select').value, 'fast');
+      assert.equal(renders(mock).pop()?.body?.deposition, undefined);
+    });
+  });
+
+  it('pixel presets and the box reach the advertised cap, 4096 included', async () => {
+    await mount({ cached: true }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      const b = fw.el.querySelector<HTMLButtonElement>('[data-pix="4096"]')!;
+      assert.equal(b.disabled, false);
+      assert.equal(fw.el.querySelector<HTMLButtonElement>('[data-pix="2048"]')!.disabled, false);
+      b.click();
+      await until(() => renders(mock).some((c) => c.body?.n_pix === 4096));
+      assert.equal(q<HTMLInputElement>(fw, 'pix-input').max, '4096');
+    });
+  });
+
+  it('a real-cell map at the hosted cap shows no too-large error from the snapshot estimate', async () => {
+    await mount({ cached: true, estimateCap: 2048 }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      fw.el.querySelector<HTMLButtonElement>('[data-pix="4096"]')!.click();
+      await until(() => renders(mock).some((c) => c.body?.n_pix === 4096));
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      await new Promise((r) => setTimeout(r, 400));
+      assert.doesNotMatch(fw.el.textContent ?? '', /Map too large/);
+    });
+  });
+
+  it('an option change keeps the cell map and never brings the preview back', async () => {
+    await mount({ cached: true }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      const sel = q<HTMLSelectElement>(fw, 'method-select');
+      sel.value = 'slice';
+      sel.dispatchEvent(new Event('change'));
+      await until(() => renders(mock).some((c) => c.body?.method === 'slice'));
+      assert.doesNotMatch(cellNote(fw), /^Preview/);
+      assert.ok(renders(mock).every((c) => c.body?.source === 'hosted_cells'));
+    });
+  });
+
+  it('export carries source and object id so the file comes from the real cells', async () => {
+    await mount({ cached: true }, async ({ fw, mock }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      q<HTMLButtonElement>(fw, 'export-save').click();
+      await until(() => mock.calls.some((c) => c.url === '/api/maps/export'));
+      const e = mock.calls.find((c) => c.url === '/api/maps/export')!;
+      assert.equal(e.body?.source, 'hosted_cells');
+      assert.equal(e.body?.object_id, MOCK_OBJECT_ID);
+    });
+  });
+
+  it('an older server without the capability keeps today behaviour and says what real cells need', async () => {
+    await mount({ capability: false }, async ({ fw, mock }) => {
+      await until(() => /Hosted object, fixed 256 cube/.test(text(fw, 'status-note')) || /Real-cell maps need/.test(text(fw, 'pix-note')));
+      assert.equal(q<HTMLSelectElement>(fw, 'method-select').disabled, true);
+      assert.equal(text(fw, 'pix-note'), 'Real-cell maps need the HaloSight server or desktop app.');
+      assert.equal(q<HTMLElement>(fw, 'cell-note').hidden, true);
+      assert.equal(mock.calls.filter((c) => /hosted|jobs/.test(c.url)).length, 0);
+    });
+  });
+
+  it('a server that answers without cell provenance is never shown as real cells', async () => {
+    await mount({ cached: true, prov: { source: 'server_snapshot' } }, async ({ fw }) => {
+      await until(() => /did not send real cells/.test(text(fw, 'status-note')));
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+    });
+  });
+
+  it('the new text and controls use data-tooltip only and no dot or pipe separators', async () => {
+    await mount({ cached: true }, async ({ fw }) => {
+      await until(() => /^Real gas cells/.test(cellNote(fw)));
+      assert.equal(fw.el.querySelectorAll('[title]').length, 0);
+      for (const slot of ['status-note', 'cell-note', 'hosted-act', 'pix-note']) {
+        assert.doesNotMatch(q(fw, slot).textContent ?? '', /[\u00b7\u2022|]/);
+      }
+      assert.ok(q(fw, 'hosted-act').getAttribute('data-tooltip'));
+    });
+  });
+});
