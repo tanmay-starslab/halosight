@@ -245,6 +245,8 @@ export class ScaleRail {
     roving: number;
     activeId: string;
     isSavedMode: boolean;
+    probe: HTMLElement;
+    ro: ResizeObserver | null;
   } | null = null;
   private vlRaf = 0;
   private searchDebounceTimer: number | null = null;
@@ -1513,6 +1515,7 @@ export class ScaleRail {
         this.renderWindow();
       } else {
         this.lastBrowseListKey = browseListKey;
+        this.vl?.ro?.disconnect();
         this.vl = null;
         const frag = document.createDocumentFragment();
         if (filtered.length === 0) {
@@ -1533,6 +1536,8 @@ export class ScaleRail {
             roving: rovingIdx,
             activeId: state.activeObject.id,
             isSavedMode,
+            probe: document.createElement('div'),
+            ro: null,
           };
           const vl = this.vl;
           vl.sizer.className = 'rail-vlist-sizer';
@@ -1543,15 +1548,22 @@ export class ScaleRail {
         this.objectListEl.appendChild(frag);
         const vl = this.vl;
         if (vl) {
-          // Measure one real row, then fix every row to that height so the scroll maths holds.
-          vl.sizer.style.height = '0px';
+          // A hidden row of natural height is the ruler: it re-measures on density, font scale, zoom and width changes.
           const probe = this.buildObjectRow(rovingIdx);
-          probe.style.top = '0px';
+          probe.removeAttribute('role');
+          probe.removeAttribute('aria-posinset');
+          probe.removeAttribute('aria-setsize');
+          probe.tabIndex = -1;
+          probe.setAttribute('aria-hidden', 'true');
+          probe.style.cssText = 'top:0;visibility:hidden;pointer-events:none';
+          vl.probe.remove();
+          vl.probe = probe;
           vl.sizer.appendChild(probe);
-          const h = Math.round(probe.getBoundingClientRect().height);
-          probe.remove();
-          if (h > 0) vl.rowH = h;
-          vl.sizer.style.height = `${Math.max(0, vl.items.length * this.rowStride() - BROWSE_ROW_GAP)}px`;
+          this.remeasureRows(false);
+          if (typeof ResizeObserver !== 'undefined') {
+            vl.ro = new ResizeObserver(() => this.remeasureRows(true));
+            vl.ro.observe(probe);
+          }
           this.objectListEl.scrollTop = prevScrollTop;
           this.renderWindow();
         } else {
@@ -1675,6 +1687,26 @@ export class ScaleRail {
     return item;
   }
 
+  /** Read the probe row height; when it moved, resize the sizer, drop the stale rows and keep the top row anchored. */
+  private remeasureRows(rebuild: boolean): void {
+    const vl = this.vl;
+    if (!vl) return;
+    const h = Math.round(vl.probe.getBoundingClientRect().height);
+    if (h > 0 && h !== vl.rowH) {
+      const oldStride = this.rowStride();
+      const list = this.objectListEl;
+      const topIdx = list.scrollTop / oldStride;
+      vl.rowH = h;
+      if (rebuild) {
+        for (const el of vl.rows.values()) el.remove();
+        vl.rows.clear();
+        list.scrollTop = topIdx * this.rowStride();
+      }
+    }
+    vl.sizer.style.height = `${Math.max(0, vl.items.length * this.rowStride() - BROWSE_ROW_GAP)}px`;
+    if (rebuild) this.renderWindow();
+  }
+
   private rowStride(): number {
     return this.vl!.rowH + BROWSE_ROW_GAP;
   }
@@ -1758,6 +1790,7 @@ export class ScaleRail {
   destroy(): void {
     this.destroyed = true;
     if (this.vlRaf) cancelAnimationFrame(this.vlRaf);
+    this.vl?.ro?.disconnect();
     this.clearSearchDebounce();
     if (this.iconHydrateTimer !== null) {
       window.clearTimeout(this.iconHydrateTimer);

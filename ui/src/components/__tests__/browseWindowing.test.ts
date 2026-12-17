@@ -100,4 +100,52 @@ describe('Browse list windowing', () => {
       assert.equal(rows(list)[0].getAttribute('aria-setsize'), '507');
     });
   });
+
+  it('re-measures row height when UI density changes and rebuilds rows and spacer to match', async () => {
+    // happy-dom has no layout: the fake ruler reports a height from the root density, like the real CSS does.
+    const g = globalThis as unknown as { ResizeObserver?: unknown };
+    const prevRO = g.ResizeObserver;
+    const watchers: Array<() => void> = [];
+    let restore = () => {};
+    try {
+      await mount(async ({ list, browse }) => {
+        g.ResizeObserver = class {
+          constructor(cb: () => void) {
+            watchers.push(cb);
+          }
+          observe() {}
+          disconnect() {}
+        };
+        const hFor = () => (document.documentElement.dataset.density === 'compact' ? 40 : 60);
+        const proto = (document.defaultView as unknown as { HTMLElement: { prototype: { getBoundingClientRect: () => unknown } } }).HTMLElement.prototype;
+        const prevRect = proto.getBoundingClientRect;
+        restore = () => {
+          proto.getBoundingClientRect = prevRect;
+        };
+        proto.getBoundingClientRect = () => ({ height: hFor() });
+        browse.click();
+        const sizer = list.firstElementChild as HTMLElement;
+        const check = (h: number) => {
+          const r = rows(list);
+          assert.ok(r.length > 5);
+          for (const el of r) {
+            assert.equal(el.style.height, `${h}px`);
+            assert.equal(parseInt(el.style.top, 10), (Number(el.dataset.idx)) * (h + 2));
+          }
+          assert.equal(parseInt(sizer.style.height, 10), 507 * (h + 2) - 2);
+        };
+        check(60);
+        document.documentElement.dataset.density = 'compact';
+        watchers.forEach((w) => w());
+        check(40);
+        document.documentElement.dataset.density = 'standard';
+        watchers.forEach((w) => w());
+        check(60);
+        delete document.documentElement.dataset.density;
+      });
+    } finally {
+      restore();
+      g.ResizeObserver = prevRO;
+    }
+  });
 });
