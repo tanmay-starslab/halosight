@@ -164,7 +164,7 @@ pub async fn camb_class_toolkit_run_handler(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let backend_pref = state.backends.mode_for("camb-class");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "camb-class");
     let prefer_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,

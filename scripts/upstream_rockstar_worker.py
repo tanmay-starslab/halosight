@@ -454,8 +454,8 @@ def main() -> int:
             "version": "detected" if rockstar_bin else None,
         },
     ]
-
-    if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"] or yt_probe["installed"]):
+    # yt alone runs no analysis below, so it must not turn the answer into "upstream".
+    if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"]):
         print(
             json.dumps(
                 {
