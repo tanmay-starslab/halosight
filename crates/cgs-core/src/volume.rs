@@ -821,6 +821,12 @@ fn sph_m4_from_q2_fast(q2: f32) -> f32 {
     }
 }
 
+/// Test-only public door to [`cell_volume_and_h_kpc`] for other crates' brute-force checks.
+#[doc(hidden)]
+pub fn cell_volume_and_h_kpc_pub(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (f64, f64) {
+    cell_volume_and_h_kpc(mass_msun, nh_cm3, hsml_kpc)
+}
+
 /// Combined single-pass computation of cell physical volume `V_cell [kpc^3]` and gas smoothing
 /// length `h_gas [kpc]` (eliminates redundant density/volume division per active cell).
 #[inline]

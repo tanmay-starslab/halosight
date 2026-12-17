@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const UPSTREAM_PHOEBE_TIMEOUT_SECS: u64 = 60;
+const UPSTREAM_PHOEBE_TIMEOUT_SECS: u64 = 180; // cold import from a network filesystem takes over 60 s
 const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_UPLOAD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_UPLOAD_BASE64_BYTES: usize = 6 * 1024 * 1024;

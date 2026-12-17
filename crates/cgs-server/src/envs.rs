@@ -97,7 +97,27 @@ pub struct GroupSpec {
     pub lock: String,
 }
 
+/// The CIGALE source on gitlab.lam.fr stores its data with git-lfs; `git clone` without it fails
+/// late and unreadably ("It is likely that git-lfs is not installed").
+const GIT_LFS_MISSING_MSG: &str = "pcigale needs git-lfs on this machine. Install it (macOS: brew install git-lfs, Debian or Ubuntu: sudo apt install git-lfs, conda: conda install -c conda-forge git-lfs), run `git lfs install`, then install the cigale environment again. The first install also builds the CIGALE model database, which takes about an hour.";
+
+fn git_lfs_available() -> bool {
+    std::process::Command::new("git")
+        .args(["lfs", "version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 impl GroupSpec {
+    /// True when the lock fetches a source from the CIGALE gitlab (git-lfs data).
+    pub fn needs_git_lfs(&self) -> bool {
+        self.lock.contains("git = \"https://gitlab.lam.fr/cigale/")
+    }
+
     pub fn new(id: &str, pyproject: &str, lock: &str) -> Self {
         Self {
             id: id.to_string(),
@@ -1625,6 +1645,9 @@ impl EnvsManager {
                 .map_err(|e| (e.to_string(), false))?;
             std::fs::write(project.join("uv.lock"), &spec.lock)
                 .map_err(|e| (e.to_string(), false))?;
+            if spec.needs_git_lfs() && !git_lfs_available() {
+                return Err((GIT_LFS_MISSING_MSG.to_string(), false));
+            }
             let deadline = tokio::time::Instant::now() + self.timeout;
             let extra = usize::from(bootstrap.is_some());
             let total = self.plan(Path::new("uv"), &env_dir).len() + extra;

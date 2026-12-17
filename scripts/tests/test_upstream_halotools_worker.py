@@ -34,14 +34,24 @@ def _install_fake_halomod(
     cosmo_mod = types.ModuleType("astropy.cosmology")
 
     class FakeFlatLambdaCDM:
-        def __init__(self, H0: float, Om0: float, Ob0: float) -> None:
+        def __init__(self, H0: float, Om0: float, Ob0: float, **kwargs: Any) -> None:
             self.H0 = H0
             self.Om0 = Om0
             self.Ob0 = Ob0
+            self.kwargs = kwargs  # Tcmb0 must be explicit for hmf/CAMB
 
     cosmo_mod.FlatLambdaCDM = FakeFlatLambdaCDM  # type: ignore[attr-defined]
+    units_mod = types.ModuleType("astropy.units")
+
+    class _Unit:
+        def __rmul__(self, other: Any) -> Any:
+            return other
+
+    units_mod.eV = _Unit()  # type: ignore[attr-defined]
+    astropy_mod.units = units_mod  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "astropy", astropy_mod)
     monkeypatch.setitem(sys.modules, "astropy.cosmology", cosmo_mod)
+    monkeypatch.setitem(sys.modules, "astropy.units", units_mod)
 
     halomod_mod = types.ModuleType("halomod")
     halomod_mod.__version__ = "2.2.3"
@@ -187,6 +197,7 @@ def test_run_halotools_halomod_passes_cosmology_hmf_and_emits_curves(
     assert abs(kw["cosmo_model"].H0 - 68.0) < 1e-12
     assert abs(kw["cosmo_model"].Om0 - 0.305) < 1e-12
     assert abs(kw["cosmo_model"].Ob0 - 0.0485) < 1e-12
+    assert kw["cosmo_model"].kwargs["Tcmb0"] > 2.0  # hmf/CAMB: "CMB temperature must be set explicitly"
 
     assert len(res["hod_curve"]) == 71
     assert len(res["power_spectrum"]) == 96
