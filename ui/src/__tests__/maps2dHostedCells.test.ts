@@ -228,6 +228,13 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       await until(() => mock.calls.some((c) => c.method === 'DELETE'));
       assert.equal(text(fw, 'status-note'), 'Stopped');
       assert.match(cellNote(fw), /^Preview from 8 cube/);
+      // the stopped download can be taken up again without touching another control
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Retry');
+      assert.equal(act.getAttribute('aria-hidden'), 'false');
+      const before = mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length;
+      act.click();
+      await until(() => mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length > before, 4000);
     });
   });
 
