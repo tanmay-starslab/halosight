@@ -216,7 +216,7 @@
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "star gzip upload: workflow wf_e7948785-d12 (scripts/make_star_gz.py)",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ],
    "exclude_objects": {
     "cgm-488530": "bundled with the app (data/gal/), no hosted viz or cells URL in the catalog; its hosted viz pack is checked by hand"
@@ -249,7 +249,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -617,7 +617,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -645,7 +645,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -673,7 +673,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -700,7 +700,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -727,7 +727,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -754,7 +754,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -781,7 +781,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -808,7 +808,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   },
   {
@@ -835,7 +835,7 @@
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "open #2914, not an owner decision: gas .u8.gz copies are listed in the manifests but not hosted (404) for the affected objects (ICM 382, IGM 6, TNG50 mwm31 197, FIRE-2 23). Gas WebP is lossless (R=G=B=q) and is the exact format: the portals read WebP first and the hosted viewer falls back to it, so 3D is complete without the gz. The conformance WARN for viz_cubes_gas stays until the verified copies are uploaded"
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
    ]
   }
  ]
