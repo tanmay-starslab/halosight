@@ -45,11 +45,8 @@ pub fn with_default_upstream(slug: &str, body: &[u8]) -> Option<Vec<u8>> {
     if !DEFAULT_UPSTREAM_IDS.contains(&slug) {
         return None;
     }
-    let mut v: Value = if body.iter().all(u8::is_ascii_whitespace) {
-        json!({})
-    } else {
-        serde_json::from_slice(body).ok()?
-    };
+    // An empty body stays empty so the handler still answers it with its 4xx (toolkits_contract_tests).
+    let mut v: Value = serde_json::from_slice(body).ok()?;
     let o = v.as_object_mut()?;
     let explicit_mode = o
         .get("engine_mode")
@@ -219,6 +216,7 @@ mod tests {
         let b = with_default_upstream("dsps", b"{}").expect("injected");
         assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["prefer_upstream"], true);
         assert!(with_default_upstream("cloudy", b"{}").is_none());
+        assert!(with_default_upstream("dsps", b"").is_none());
         assert!(with_default_upstream("dsps", br#"{"prefer_upstream":false}"#).is_none());
         assert!(with_default_upstream("dsps", br#"{"engine_mode":"preview"}"#).is_none());
         assert!(with_default_upstream("dsps", br#"{"engine_mode":"auto"}"#).is_some());
