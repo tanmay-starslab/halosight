@@ -1212,8 +1212,10 @@ pub mod toolkit_guard {
     /// The engine block for one toolkit, from a probe of the env its `Run` uses.
     pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
         let (slug, module, default_upstream) = policy_for(slug)?;
-        let probe = probe_managed_packages(state, slug, &[module]).await;
-        let version = probe.packages.get(module).cloned().flatten();
+        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), so yt counts as importable.
+        let modules: &[&str] = if slug == "trident-yt" { &[module, "yt"] } else { &[module] };
+        let probe = probe_managed_packages(state, slug, modules).await;
+        let version = modules.iter().find_map(|m| probe.packages.get(*m).cloned().flatten());
         let importable = version.is_some();
         let mode = backend_mode(state, slug);
         Some(json!({

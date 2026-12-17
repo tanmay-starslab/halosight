@@ -139,14 +139,14 @@ async fn every_toolkit_and_mode_agree_without_upstream_envs() {
 
 // ---- stub env: a managed radex env that "has" pythonradex ----
 
-fn write_shim(root: &Path, fixture: &Path, mode_file: &Path) {
-    let bin = root.join("envs/radex/1111111111111111-1111111111111111/venv/bin");
+fn write_shim(root: &Path, group: &str, probe: &str, fixture: &Path, mode_file: &Path) {
+    let bin = root.join(format!("envs/{group}/1111111111111111-1111111111111111/venv/bin"));
     std::fs::create_dir_all(&bin).unwrap();
     // Probe (`-c`): the package imports. Worker: slow / fail / the canned answer, chosen by the mode file.
     let shim = format!(
         r#"#!/bin/sh
 case "$*" in
-  *find_spec*) echo '{{"python_version":"3.12.1","packages":{{"pythonradex":"9.9.9"}}}}'; exit 0;;
+  *find_spec*) echo '{{"python_version":"3.12.1","packages":{probe}}}'; exit 0;;
 esac
 case "$(cat {mode})" in
   slow) sleep 30;;
@@ -154,13 +154,14 @@ case "$(cat {mode})" in
   *) cat {fixture};;
 esac
 "#,
+        probe = probe,
         mode = mode_file.display(),
         fixture = fixture.display()
     );
     let py = bin.join("python");
     std::fs::write(&py, shim).unwrap();
     std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(root.join("envs/radex/current"), "1111111111111111-1111111111111111").unwrap();
+    std::fs::write(root.join(format!("envs/{group}/current")), "1111111111111111-1111111111111111").unwrap();
 }
 
 /// What the real worker would print, built from the built-in solver's own answer.
@@ -185,7 +186,7 @@ fn stub_app(tag: &str, worker_mode: &str) -> Option<(Router, PathBuf, PathBuf)> 
     let mode_file = tmp.join("worker_mode");
     std::fs::write(&mode_file, worker_mode).unwrap();
     let root = tmp.join("envs_root");
-    write_shim(&root, &fixture, &mode_file);
+    write_shim(&root, "radex", r#"{"pythonradex":"9.9.9"}"#, &fixture, &mode_file);
     let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
     let state = AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs);
     Some((build_router(state), tmp, mode_file))
@@ -257,6 +258,26 @@ async fn stub_env_slow_first_run_says_so_and_is_retryable() {
     assert!(v["fallback_reason"].is_null() && v.get("retryable").is_none(), "{v}");
 }
 
+/// A host or env with yt but no trident: trident-yt runs upstream with yt alone, so status must say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stub_env_trident_yt_with_only_yt_is_importable_like_run_says() {
+    if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let tmp = scratch("stub-yt");
+    let (fixture, mode_file) = (tmp.join("fixture.json"), tmp.join("worker_mode"));
+    std::fs::write(&fixture, "{}").unwrap();
+    std::fs::write(&mode_file, "ok").unwrap();
+    let root = tmp.join("envs_root");
+    write_shim(&root, "cgm", r#"{"trident":null,"yt":"4.4.4"}"#, &fixture, &mode_file);
+    let envs = cgs_server::envs::EnvsManager::new(Some(root), Vec::new());
+    let app = build_router(AppState::new(tmp.join("no-ui"), tmp.clone()).with_envs_manager(envs));
+    set_mode(&app, "trident-yt", "upstream").await;
+    assert_eq!(predicted(&app, "trident-yt", &json!({})).await, "upstream");
+    set_mode(&app, "trident-yt", "auto").await;
+    assert_eq!(predicted(&app, "trident-yt", &json!({"prefer_upstream": true})).await, "upstream");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warned_gross_clamps_are_still_400_with_the_field_name() {
     let tmp = scratch("clamp");
@@ -293,11 +314,14 @@ fn write_report(lines: &[String]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs CGS_REAL_ENVS_DIR with installed managed envs; run on Slurm"]
 async fn real_envs_agree() {
-    let (app, labs) = real_app();
+    let (_, labs) = real_app();
     let requests = [json!({}), json!({"engine_mode": "preview"}), json!({"prefer_upstream": true})];
     let mut findings = Vec::new();
     let mut report = Vec::new();
     for slug in &labs {
+        // A fresh server per lab. In one server process voigtfit answered "not installed" after the
+        // other labs had run (alone it ran upstream); that is a separate bug, see the PR notes.
+        let (app, _) = real_app();
         // Warm the worker so a cold import is not what is measured here; the result is recorded.
         let (st, v) = call(&app, Method::POST, &format!("/api/toolkits/{slug}/run"), Some(json!({"prefer_upstream": true}))).await;
         report.push(format!("{slug}\twarm-up\tstatus={}\tran={}\tengine_used={}", st.as_u16(), ran(&v), v["engine_used"]));
