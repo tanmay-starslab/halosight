@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Labs Hub is one compact list in a near full window: one 36 px row per lab, plain-word status (Real upstream, Preview, Needs setup) instead of pills, arrow keys walk the rows.
+
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.
 - Pop-out windows (labs, workspaces, docs) open at 70% x 80% of the monitor work area, at least 1100x760 and never larger than the work area, centred over the opener, wider for spectra labs. A resized pop-out is remembered per lab. One policy for the browser and the desktop shell (`ui/src/lib/popoutWindow.ts`, `src-tauri/src/window_state.rs`).
 

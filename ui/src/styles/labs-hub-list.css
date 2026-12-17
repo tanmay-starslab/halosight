@@ -158,6 +158,7 @@
 }
 .labs-hub-window .labs-hub-card-text {
   display: flex;
+  flex-direction: row;
   align-items: baseline;
   gap: 12px;
   min-width: 0;
