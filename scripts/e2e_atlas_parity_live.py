@@ -55,7 +55,7 @@ def galaxies():
 # ---------------------------------------------------------------- static servers with a retrying Hugging Face cache
 def hf_fetch(url: str, cache: Path) -> tuple[Path, str]:
     """Download url once into cache (shared by every process); retry 429 and 5xx with backoff. Returns (file, content type)."""
-    f = cache / hashlib.sha1(url.encode()).hexdigest()
+    f = cache / hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
     if f.exists():
         return f, f.with_suffix(".ct").read_text()
     last = None

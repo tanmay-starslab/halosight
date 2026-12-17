@@ -27,7 +27,7 @@ class AtlasParityLive(unittest.TestCase):
         heads = []
         with tempfile.TemporaryDirectory() as d:
             url = m.HF_PREFIX + "x/resolve/main/manifest_v2.json"
-            f = Path(d) / m.hashlib.sha1(url.encode()).hexdigest()
+            f = Path(d) / m.hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
             f.write_text(json.dumps(man))
             f.with_suffix(".ct").write_text("application/json")
             m.hf_head = lambda u: heads.append(u)
