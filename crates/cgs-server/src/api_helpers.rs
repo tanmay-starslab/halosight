@@ -544,6 +544,24 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         extra_args: &[&str],
         payload: Value,
     ) -> (StatusCode, Value) {
+        let out =
+            run_managed_python_worker_inner(state, toolkit_id, script_name, extra_args, payload)
+                .await;
+        let ok = out.0 == StatusCode::OK && out.1.get("ok").and_then(Value::as_bool) != Some(false);
+        if !ok {
+            let why = out.1.get("error").and_then(Value::as_str).unwrap_or("upstream worker failed");
+            crate::provenance::note_upstream_failure(why);
+        }
+        out
+    }
+
+    async fn run_managed_python_worker_inner(
+        state: &AppState,
+        toolkit_id: &str,
+        script_name: &str,
+        extra_args: &[&str],
+        payload: Value,
+    ) -> (StatusCode, Value) {
         if !payload.is_object() {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1013,31 +1031,31 @@ pub mod toolkit_guard {
     use std::time::Duration;
 
     /// `(slug, python import name, default Run tries upstream)`.
-    /// `default_upstream` was measured through the server API (v0.9.3 audit); the guard test in
+    /// `default_upstream` rows are the labs that try upstream on a default Run, and the `/run` middleware reads the same rows to inject `prefer_upstream`; the flag is re-measured through the server API; the guard test in
     /// `scripts/tests/test_toolkit_matrix.py` compares it with `docs/toolkit_engines_measured.json`.
     pub const ENGINE_POLICY: &[(&str, &str, bool)] = &[
         ("agama", "agama", false),
         ("arepo-sublink", "illustris_python", false),
         ("athena", "athena_read", false),
-        ("bagpipes", "bagpipes", false),
-        ("camb-class", "camb", false),
+        ("bagpipes", "bagpipes", true),
+        ("camb-class", "camb", true),
         ("cigale", "pcigale", false),
         ("cloudy", "cloudy", false),
         ("colossus", "colossus", false),
-        ("dsps", "dsps", false),
-        ("eazy-sextractor", "eazy", false),
+        ("dsps", "dsps", true),
+        ("eazy-sextractor", "eazy", true),
         ("emcee-dynesty", "emcee", false),
         ("enzo-grackle", "pygrackle", false),
         ("galapy", "galapy", false),
-        ("galax", "galax", false),
-        ("galfit", "statmorph", false),
-        ("galpy-gala", "galpy", false),
+        ("galax", "galax", true),
+        ("galfit", "statmorph", true),
+        ("galpy-gala", "galpy", true),
         ("gizmo-fire", "gizmo_analysis", false),
         ("grizli", "grizli", false),
         ("halotools", "halotools", false),
-        ("halox", "halox", false),
+        ("halox", "halox", true),
         ("lenstronomy", "lenstronomy", true),
-        ("linetools", "linetools", false),
+        ("linetools", "linetools", true),
         ("mesa", "mesa_reader", false),
         ("msaexp", "msaexp", false),
         ("phoebe", "phoebe", true),
@@ -1046,20 +1064,20 @@ pub mod toolkit_guard {
         ("ppxf", "ppxf", false),
         ("prospector", "prospect", false),
         ("pyigm", "pyigm", false),
-        ("pynbody-tangos", "pynbody", false),
+        ("pynbody-tangos", "pynbody", true),
         ("pyneb", "pyneb", false),
         ("radex", "pythonradex", true),
         ("ramses", "osyris", false),
         ("rascas", "rascas", false),
         ("rbcodes", "rbcodes", false),
-        ("rebound", "rebound", false),
-        ("rockstar", "ytree", false),
+        ("rebound", "rebound", true),
+        ("rockstar", "ytree", true),
         ("skirt", "pts", false),
         ("smart", "smart", false),
         ("swift", "swiftsimio", false),
         ("thor", "thor", false),
-        ("trident-yt", "trident", false),
-        ("voigtfit", "VoigtFit", false),
+        ("trident-yt", "trident", true),
+        ("voigtfit", "VoigtFit", true),
         ("vpfit", "vpfit", false),
         ("xspec", "xspec", false),
     ];

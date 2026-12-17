@@ -7,6 +7,18 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 
 `docs/TOOLKIT_ENGINE_STATUS.md` (generated, tested) has the current default-versus-requested numbers; the "35" below counts toolkits with an upstream code path, not toolkits that ran upstream (18 of 46 did in the v0.9.3 audit).
 
+Measured 2026-12-16 (v0.9.3 server, managed envs installed, headless through the API): 18 of 46 toolkits ran real
+upstream code, not 35. The 35 below is the number of toolkits with an upstream path wired, not the number that ran.
+`POST /api/toolkits/<id>/run` now tries the real package by default for 17 labs (`radex`, `lenstronomy`, `phoebe`,
+`trident-yt`, `galfit`, `voigtfit`, `eazy-sextractor`, `camb-class`, `bagpipes`, `rockstar`, `pynbody-tangos`,
+`galpy-gala`, `galax`, `halox`, `dsps`, `linetools`, `rebound`; `ppxf` already did) and every answer carries `engine_provenance`
+(`kind`, `package`, `version`, `call`, `run_ms`, `reason`, `install_group`). A lab whose env is missing or whose upstream
+call fails answers as a preview with the reason; `prefer_upstream: false` still asks for the preview. PyNeb runs upstream
+through `/api/labs`. Still preview in every measured run: prospector (`SpecModel failed`), pyigm (`imp` removed in Python
+3.12), halotools (CAMB needs `T_cmb`), colossus (needs a mass definition), cigale (env needs git-lfs), the binary labs
+(cloudy, vpfit, xspec, skirt, mesa, rascas, thor, athena) and the dataset labs (ramses, arepo-sublink, gizmo-fire, swift,
+enzo-grackle, grizli). `dsps` reports upstream only when the SED itself ran upstream.
+
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
