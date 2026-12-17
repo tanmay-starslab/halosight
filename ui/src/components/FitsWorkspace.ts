@@ -870,6 +870,7 @@ function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note { display: block; }
     .cgs-fits-canvas-stage.has-cell-note .cgs-fits-cell-note[hidden] { visibility: hidden; }
     .cgs-fits-cell-warn { color: var(--accent-warn, #e8a33d); }
+    [data-theme='light'] .cgs-fits-cell-warn, [data-theme='light'] .cgs-fits-set-note.is-error { color: #8a5300; }
     .cgs-fits-values-body { display: flex; flex-direction: column; gap: 8px; padding: 6px; min-width: 0; }
     .cgs-fits-readout { min-height: 1.3em; font-family: var(--font-mono); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 70%; }
     .cgs-fits-hist-wrap { position: relative; width: 100%; height: 72px; }
@@ -3635,6 +3636,7 @@ export class FitsWorkspace {
   }
 
   private cancelRender(): void {
+    const hosted = this.hostedBusy;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
     ++this.fetchGen;
@@ -3643,6 +3645,8 @@ export class FitsWorkspace {
     this.endProgress();
     this.syncLoading();
     this.mapError = 'Stopped';
+    // A stopped real-cell download keeps its part on the server; one click picks it up again.
+    if (hosted) this.hostedAct = { label: 'Retry', run: () => this.refreshFromActiveObject() };
     this.syncSettingsColumn();
   }
 
