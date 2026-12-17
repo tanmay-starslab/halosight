@@ -75,7 +75,7 @@ const measure = () => {
 
 const browser = await chromium.launch({ executablePath: exe || undefined, args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 const results = [];
-for (const [w, h] of [[1024, 768], [1280, 720], [1920, 1080]]) {
+for (const [w, h] of [[1024, 768], [1280, 720], [1440, 900], [1920, 1080]]) {
   for (const theme of ['dark', 'light']) {
     const ctx = await browser.newContext({ viewport: { width: w, height: h }, reducedMotion: 'reduce' });
     const page = await ctx.newPage();
