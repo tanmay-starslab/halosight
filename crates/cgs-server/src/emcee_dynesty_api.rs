@@ -54,13 +54,7 @@ pub async fn emcee_dynesty_run_handler(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let mode = match state.backends.mode_for("emcee-dynesty") {
-        BackendExecutionMode::Auto => match state.backends.mode_for("emcee") {
-            BackendExecutionMode::Auto => state.backends.mode_for("dynesty"),
-            other => other,
-        },
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "emcee-dynesty");
     if mode == BackendExecutionMode::Upstream {
         let (python, group) = state
             .envs

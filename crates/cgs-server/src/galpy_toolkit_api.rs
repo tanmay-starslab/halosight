@@ -72,13 +72,7 @@ pub async fn galpy_run_handler(
         )
             .into_response();
     }
-    let mode = match state.backends.mode_for("galpy-gala") {
-        BackendExecutionMode::Auto => match state.backends.mode_for("galpy") {
-            BackendExecutionMode::Auto => state.backends.mode_for("gala"),
-            other => other,
-        },
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "galpy-gala");
     let prefer_upstream = prefer_upstream_from_request(mode, &raw);
     let requested_engine = raw
         .get("upstream_engine")

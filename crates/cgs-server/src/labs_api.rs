@@ -422,6 +422,32 @@ fn has_allowed_ext(name: &str, slot: &LabInput) -> bool {
             .any(|e| lower.ends_with(&e.to_ascii_lowercase()))
 }
 
+/// Refuse an upload whose content cannot be what the slot asks for, so the job never fails later
+/// with a raw parser error. Only `line_flux_table` is checked today: UTF-8 text with at least one
+/// row of a label followed by a finite number.
+fn check_input_content(kind: &str, label: &str, body: &[u8]) -> Result<(), String> {
+    if kind != "line_flux_table" {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(body).map_err(|_| format!("{label} must be a text file"))?;
+    let has_row = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .any(|l| {
+            l.split(|c: char| c.is_whitespace() || c == ',')
+                .skip(1)
+                .any(|t| t.parse::<f64>().is_ok_and(f64::is_finite))
+        });
+    if has_row {
+        Ok(())
+    } else {
+        Err(format!(
+            "{label} has no numeric rows; expected lines such as 'O3_5007A 424.7'"
+        ))
+    }
+}
+
 // ---------------------------------------------------------------- engine probe
 
 /// Version of the upstream distribution in the lab interpreter, without importing it.
@@ -555,6 +581,9 @@ pub(crate) async fn lab_upload_handler(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("{} is limited to {} bytes", spec.label, spec.max_bytes),
         );
+    }
+    if let Err(e) = check_input_content(&spec.kind, &spec.label, &body) {
+        return err(StatusCode::BAD_REQUEST, e);
     }
     let sdir = match session_dir(&state, &sid) {
         Ok(d) => d.join("inputs"),
@@ -1567,6 +1596,17 @@ def run_script(action, inputs, options):
     }
 
     #[test]
+    fn line_flux_uploads_need_numeric_rows() {
+        let ok = b"LINE A\nH1r_4861A 100\nO3_5007A 424.7\n";
+        assert!(check_input_content("line_flux_table", "Line intensities", ok).is_ok());
+        for bad in [&b"a b c\nd e f\n"[..], b"", b"# only comment\n", b"\xff\xfe"] {
+            let e = check_input_content("line_flux_table", "Line intensities", bad).unwrap_err();
+            assert!(e.starts_with("Line intensities"), "{e}");
+        }
+        assert!(check_input_content("other", "x", b"a b c").is_ok());
+    }
+
+    #[test]
     fn file_names_are_sanitised() {
         assert_eq!(
             sanitize_file_name("../../etc/passwd").as_deref(),
@@ -1598,11 +1638,14 @@ def run_script(action, inputs, options):
         // upload: traversal in the name is stripped, wrong extension and oversize refused
         let up =
             |name: &str| format!("/api/labs/sessions/{sid}/inputs/data?toolkit=demo&name={name}");
-        let (code, v) = call(&app, "POST", &up("..%2F..%2Fx.dat"), Body::from("a b c")).await;
+        let (code, v) = call(&app, "POST", &up("..%2F..%2Fx.dat"), Body::from("a 1 2")).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert_eq!(v["ref"], format!("session:{sid}/data__x.dat"));
         let (code, _) = call(&app, "POST", &up("x.sh"), Body::from("a")).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
+        let (code, v) = call(&app, "POST", &up("junk.dat"), Body::from("a b c\nd e f")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(v["error"].as_str().unwrap().contains("no numeric rows"), "{v}");
         let (code, _) = call(&app, "POST", &up("big.dat"), Body::from(vec![b'a'; 2000])).await;
         assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
 
@@ -1843,7 +1886,7 @@ def run_script(action, inputs, options):
             "POST",
             &format!("/api/labs/sessions/{sid}/inputs/data?toolkit=demo&name=lines.dat"),
             Some("desktop-launch-secret"),
-            Body::from("a b c"),
+            Body::from("a 1 2"),
         )
         .await;
         assert_eq!(up_code, StatusCode::OK, "{up_v}");

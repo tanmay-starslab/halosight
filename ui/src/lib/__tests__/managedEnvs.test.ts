@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   cancelEnvOp,
+  envFailure,
   envsUvAvailable,
   fetchEnvs,
   followEnvOp,
@@ -23,6 +24,14 @@ const ndjson = (chunks: string[]) =>
   );
 
 describe('managed environments client', () => {
+  it('shows the saved failure reason after a reload, and the session one first', () => {
+    const saved = { last_error: { error: 'git-lfs was not found', op: 'install', at_ms: 1 } };
+    assert.equal(envFailure(saved)?.error, 'git-lfs was not found');
+    assert.equal(envFailure(saved, { error: 'now', log: ['x'] })?.error, 'now');
+    assert.equal(envFailure({ last_error: null }), undefined);
+    assert.equal(envFailure({}), undefined);
+  });
+
   it('allows installs when uv is present or the pinned uv will be fetched', () => {
     assert.equal(envsUvAvailable({ uv: '/usr/local/bin/uv', uv_bootstrap: null }), true);
     assert.equal(envsUvAvailable({ uv: null, uv_bootstrap: '0.12.19' }), true);
