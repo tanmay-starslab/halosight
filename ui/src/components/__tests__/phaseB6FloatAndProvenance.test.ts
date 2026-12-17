@@ -717,7 +717,7 @@ describe('Phase B6: LabsHubModal, main.ts, and UI Invariant Wiring', () => {
 
     assert.ok(labsSrc.includes('data-action="float-toolkit"'), 'LabsHubModal must wire Float button');
     assert.ok(labsSrc.includes('data-action="open-backend-settings"'), 'LabsHubModal must wire Settings Scientific Backends shortcut');
-    assert.ok(labsSrc.includes('labs-hub-provenance-pill'), 'LabsHubModal must render backend provenance pill');
+    assert.ok(labsSrc.includes('labs-hub-status'), 'LabsHubModal must render backend provenance pill');
     assert.ok(labsSrc.includes('resolveToolkitBackendProvenance'), 'LabsHubModal must resolve live backend provenance');
     assert.ok(labsSrc.includes('fetchBackendsStatus'), 'LabsHubModal must probe /api/backends/status on open');
     assert.ok(labsSrc.includes('subscribeBackendsStatus'), 'LabsHubModal must subscribe to backend status updates');

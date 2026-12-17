@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Real-browser rail layout test: the left rail and its controls must fit at laptop widths (PR #2942).
+
+Measures `.scale-rail`, its selects and the Customize button at 1024, 1080, 1081, 1180 and
+1280 px wide; fails when a control ends past the rail edge, its text is clipped, or the
+rail width jumps by more than 2 px between neighbouring widths (1080 to 1081, 1180 to 1280 are allowed to differ).
+Also checks that the Spectra absorber chip is at least 24 px high and hit-tests 1 px inside both edges (no clipping by the strip).
+
+Usage: python3 scripts/e2e_rail_layout.py --url http://127.0.0.1:8790
+Exit codes: 0 pass, 1 layout problem, 2 Playwright missing.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Dict, List, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _cgs_http_common import validate_base_url  # noqa: E402
+
+WIDTHS = (1024, 1080, 1081, 1180, 1280)
+EPS = 0.5
+# Widths that must share one rail width (no jump across the 1080/1081 breakpoint).
+SAME_RAIL = ((1024, 1080), (1080, 1081), (1081, 1180))
+
+MEASURE_JS = """() => {
+  const rail = document.querySelector('.scale-rail');
+  const rr = rail.getBoundingClientRect();
+  const ctl = [];
+  for (const s of ['.rail-select', '.rail-sort-select', '.rail-customize-btn', '.rail-shortcuts-head']) {
+    for (const e of rail.querySelectorAll(s)) {
+      const q = e.getBoundingClientRect();
+      if (q.width) ctl.push({ name: s, over: q.right - rr.right, clip: e.scrollWidth - e.clientWidth });
+    }
+  }
+  const strip = document.createElement('div');
+  strip.className = 'spectra-mm-strip spectra-abs-strip mono';
+  strip.style.cssText = 'position:fixed;left:300px;top:300px;z-index:99999;width:400px';
+  strip.innerHTML = '<span class="spectra-mm-items"><button class="spectra-abs-chip">O VI</button></span>';
+  document.body.appendChild(strip);
+  const c = strip.querySelector('button'), cr = c.getBoundingClientRect(), x = cr.left + cr.width / 2;
+  const chip = { h: cr.height, hitTop: document.elementFromPoint(x, cr.top + 1) === c, hitBot: document.elementFromPoint(x, cr.bottom - 1) === c };
+  strip.remove();
+  return { railW: rr.width, ctl, chip };
+}"""
+
+
+def find_problems(m: Dict[int, Dict]) -> List[str]:
+    """Pure check, unit-tested in scripts/tests/test_e2e_rail_layout.py."""
+    out: List[str] = []
+    for w, r in m.items():
+        for c in r["ctl"]:
+            if c["over"] > EPS:
+                out.append(f"{w}px: {c['name']} ends {c['over']:.0f}px past the rail edge")
+            if c["clip"] > 1:
+                out.append(f"{w}px: {c['name']} text clipped by {c['clip']:.0f}px")
+        ch = r["chip"]
+        if ch["h"] < 24 - EPS:
+            out.append(f"{w}px: absorber chip is {ch['h']:.0f}px high, needs 24")
+        if not (ch["hitTop"] and ch["hitBot"]):
+            out.append(f"{w}px: absorber chip misses a point 1px inside its edge")
+    for a, b in SAME_RAIL:
+        if a in m and b in m and abs(m[a]["railW"] - m[b]["railW"]) > 2:
+            out.append(f"rail jumps {m[a]['railW']:.0f} to {m[b]['railW']:.0f}px between {a} and {b}px")
+    return out
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--url", default="http://127.0.0.1:8790")
+    ap.add_argument("--timeout-ms", type=int, default=60000)
+    args = ap.parse_args(argv)
+    validate_base_url(args.url)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("ERROR: playwright is required", file=sys.stderr)
+        return 2
+    m: Dict[int, Dict] = {}
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            for w in WIDTHS:
+                page = browser.new_page(viewport={"width": w, "height": 768})
+                page.set_default_timeout(args.timeout_ms)
+                page.goto(args.url, wait_until="domcontentloaded")
+                page.locator(".scale-rail .rail-customize-btn").first.wait_for(state="visible")
+                page.wait_for_timeout(500)
+                m[w] = page.evaluate(MEASURE_JS)
+                print(f"{w}px rail={m[w]['railW']:.0f} chip={m[w]['chip']['h']:.0f}", flush=True)
+                page.close()
+        finally:
+            browser.close()
+    probs = find_problems(m)
+    for p in probs:
+        print(f"  - {p}")
+    print("FAIL" if probs else "PASS")
+    return 1 if probs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

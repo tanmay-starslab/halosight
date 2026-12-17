@@ -1,0 +1,28 @@
+"""Unit tests for the geometry check in scripts/e2e_rail_layout.py (no browser needed)."""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from e2e_rail_layout import find_problems  # noqa: E402
+
+OK_CHIP = {"h": 24, "hitTop": True, "hitBot": True}
+
+
+def case(rail=264, over=0, chip=OK_CHIP):
+    return {"railW": rail, "ctl": [{"name": ".rail-customize-btn", "over": over, "clip": 0}], "chip": chip}
+
+
+def test_pass():
+    assert find_problems({1024: case(), 1080: case(), 1081: case(), 1180: case()}) == []
+
+
+def test_button_past_edge():
+    assert any("past the rail edge" in p for p in find_problems({1081: case(over=22)}))
+
+
+def test_rail_jump():
+    assert any("jumps" in p for p in find_problems({1080: case(264), 1081: case(238)}))
+
+
+def test_small_chip():
+    assert find_problems({1280: case(chip={"h": 15, "hitTop": False, "hitBot": False})})

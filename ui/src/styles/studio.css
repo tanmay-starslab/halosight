@@ -3957,10 +3957,34 @@ body.rail-resizing {
     gap: 5px;
   }
 
+  /* 1024 px laptops: keep native select text and the shortcuts header on one line. */
+  .rail-select,
+  .rail-sort-select {
+    padding-left: 6px;
+    padding-right: 2px;
+    font-size: 12px;
+  }
+
+  .rail-shortcuts-head {
+    white-space: nowrap;
+    letter-spacing: 0.02em;
+  }
+
+  .rail-customize-btn {
+    flex-shrink: 0;
+  }
+
   .status-bar {
     padding: 0 10px;
     gap: 6px;
     font-size: 11.5px;
+  }
+}
+
+/* Up to 1180 px the 238 px rail clips its selects and Customize; 264 px fits them (still draggable). */
+@media (min-width: 821px) and (max-width: 1180px) {
+  .scale-rail:not(.collapsed) {
+    width: var(--cgs-rail-w, 264px);
   }
 }
 

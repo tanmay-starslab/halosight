@@ -5685,8 +5685,8 @@ export class FitsWorkspace {
       <div class="cgs-fits-values-body">
         <div class="cgs-fits-hist-wrap">
           <canvas class="cgs-fits-hist" data-slot="hist-canvas" width="280" height="72" role="img" aria-label="Histogram of map values with the colour range"></canvas>
-          <div class="cgs-fits-hist-handle" data-slot="hist-lo" role="slider" tabindex="0" aria-label="Minimum of the colour range" data-tooltip="Drag or use arrow keys for the minimum"></div>
-          <div class="cgs-fits-hist-handle" data-slot="hist-hi" role="slider" tabindex="0" aria-label="Maximum of the colour range" data-tooltip="Drag or use arrow keys for the maximum"></div>
+          <div class="cgs-fits-hist-handle" data-slot="hist-lo" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0" aria-disabled="true" aria-label="Minimum of the colour range" data-tooltip="Drag or use arrow keys for the minimum"></div>
+          <div class="cgs-fits-hist-handle" data-slot="hist-hi" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0" aria-disabled="true" aria-label="Maximum of the colour range" data-tooltip="Drag or use arrow keys for the maximum"></div>
         </div>
         <div class="cgs-fits-set-pair">
           <label class="cgs-fits-field"><span>Min</span><input type="number" class="cgs-fits-num" data-slot="range-lo-input" step="any" aria-label="Minimum value" data-tooltip="Minimum of the colour range" /></label>
