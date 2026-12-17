@@ -204,7 +204,8 @@ pub mod cosmo_igm_upstream {
     use tokio::io::AsyncWriteExt;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+    // Cold import of yt, statmorph or jax from a network filesystem takes over 60 s on first use.
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
     #[derive(Debug, Clone)]
@@ -549,6 +550,24 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
     /// uv-managed environment (`state.envs.toolkit_python`), returning `(StatusCode, Value)`
     /// with `env_group` provenance attached.
     pub async fn run_managed_python_worker_value(
+        state: &AppState,
+        toolkit_id: &str,
+        script_name: &str,
+        extra_args: &[&str],
+        payload: Value,
+    ) -> (StatusCode, Value) {
+        let out =
+            run_managed_python_worker_inner(state, toolkit_id, script_name, extra_args, payload)
+                .await;
+        let ok = out.0 == StatusCode::OK && out.1.get("ok").and_then(Value::as_bool) != Some(false);
+        if !ok {
+            let why = out.1.get("error").and_then(Value::as_str).unwrap_or("upstream worker failed");
+            crate::provenance::note_upstream_failure(why);
+        }
+        out
+    }
+
+    async fn run_managed_python_worker_inner(
         state: &AppState,
         toolkit_id: &str,
         script_name: &str,

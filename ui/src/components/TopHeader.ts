@@ -633,7 +633,7 @@ export class TopHeader {
                 <span>How Was This Spectrum Made?</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-docs-portal">
-                <span>Searchable Documentation (/docs)</span>
+                <span>Search Documentation</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-shortcuts">
                 <span>Keyboard Shortcuts</span>

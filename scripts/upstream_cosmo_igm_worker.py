@@ -113,6 +113,9 @@ def _parse_bounded_int(
     return ival
 
 
+RSP_DEFINITIONS = ("sp-apr-mn", "sp-apr-p75", "sp-apr-p87", "sp-apr-p90")
+
+
 def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     try:
         import numpy as np
@@ -179,8 +182,17 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
         f_z = -(1.0 + z) * ((d_hi - d_lo) / max(z_hi - z_lo, 1e-12)) / max(d_z, 1e-12)
 
     c_val = float(concentration.concentration(m_target, mdef, z, model=conc_model))
+    # colossus >= 1.3 needs an Rsp/Msp definition and the peak height of M200m (not of mdef).
+    rsp_def = str(req.get("rsp_definition", "sp-apr-mn")).strip()
+    if rsp_def not in RSP_DEFINITIONS:
+        fail("colossus", f"Unsupported splashback definition '{rsp_def}'; expected one of {', '.join(RSP_DEFINITIONS)}")
+    if mdef == "200m":
+        m200m_for_nu = m_target
+    else:
+        m200m_for_nu = float(mass_defs.changeMassDefinition(m_target, c_val, z, mdef, "200m")[0])
+    nu200m = float(np.asarray(peaks.peakHeight(m200m_for_nu, z), dtype=float).item())
     rsp_res = splashback.splashbackModel(
-        "RspR200m", Gamma=gamma, z=z, model="diemer20", statistic="median"
+        "RspR200m", Gamma=gamma, nu200m=nu200m, z=z, model="diemer20", statistic="median", rspdef=rsp_def
     )
     r_sp_over_r200m = float(
         np.asarray(rsp_res[0] if isinstance(rsp_res, (tuple, list)) else rsp_res).item()
@@ -313,9 +325,17 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
 
     p_nfw = profile_nfw.NFWProfile(M=m200c, c=c200c, z=z, mdef="200c")
     p_ein = profile_einasto.EinastoProfile(M=m200c, c=c200c, z=z, mdef="200c")
-    p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
-        M=m200c, c=c200c, z=z, mdef="200c", outer_terms=["pl"]
-    )
+    # getDK14ProfileWithOuterTerms was removed in colossus 1.3; compositeProfile is its successor.
+    try:
+        from colossus.halo import profile_composite
+
+        p_dk14 = profile_composite.compositeProfile(
+            "dk14", outer_names=["pl"], M=m200c, c=c200c, z=z, mdef="200c", norm=1.0, slope=1.5
+        )
+    except ImportError:  # colossus < 1.3
+        p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
+            M=m200c, c=c200c, z=z, mdef="200c", outer_terms=["pl"]
+        )
     r_ratios = np.geomspace(0.02, 4.0, n_pts)
     r_kpc = r_ratios * r200m_kpc_f
     eps = 0.015
@@ -412,6 +432,7 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             "growth_factor_d": d_z,
             "growth_rate_f": f_z,
             "target_nu": target_nu,
+            "rsp_definition": rsp_def,
             "target_c200c": c200c,
             "target_c200m": c200m_f,
             "target_r200c_kpc_h": r200c_kpc_f,
@@ -790,9 +811,15 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
 
         cosmo = None
         try:
+            import astropy.units as u  # type: ignore
             from astropy.cosmology import FlatLambdaCDM  # type: ignore
 
-            cosmo = FlatLambdaCDM(H0=100.0 * h, Om0=omega_m, Ob0=omega_b)
+            # hmf/CAMB need an explicit T_cmb; with massless neutrinos hmf's growth factor becomes an
+            # array and the non-linear mass root find fails, so use the Planck-like 0.06 eV species.
+            cosmo = FlatLambdaCDM(
+                H0=100.0 * h, Om0=omega_m, Ob0=omega_b, Tcmb0=2.7255,
+                Neff=3.046, m_nu=[0.0, 0.0, 0.06] * u.eV,
+            )
         except Exception:
             cosmo = None
 
@@ -828,6 +855,11 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
             def _interp_m(arr: Any, default_arr: Any) -> Any:
                 if arr is None:
                     return default_arr
+                if callable(arr):  # halomod HOD occupations are methods of mass, not arrays
+                    try:
+                        arr = arr(m_src)
+                    except Exception:
+                        return default_arr
                 vals = np.asarray(arr, dtype=float)
                 if len(vals) != len(lm_src):
                     return default_arr
@@ -1328,7 +1360,36 @@ def _pyigm_cgm_profile(
     return profile, fc_0p5, fc_1p0, r50
 
 
+def _install_imp_shim() -> None:
+    """pyigm still does `import imp` (removed in Python 3.12) and only calls `imp.find_module(pkg)[1]`.
+
+    Provide that one function from importlib instead of editing pyigm or pinning an old Python.
+    """
+    if "imp" in sys.modules:
+        return
+    try:
+        import imp  # noqa: F401  # real module on Python < 3.12
+        return
+    except ModuleNotFoundError:
+        pass
+    import importlib.util
+    import types
+
+    def find_module(name: str, path: Any = None) -> tuple[None, str, tuple[str, str, int]]:
+        spec = importlib.util.find_spec(name)
+        if spec is None:
+            raise ImportError(f"No module named {name!r}", name=name)
+        locs = spec.submodule_search_locations
+        loc = list(locs)[0] if locs else (spec.origin or "")
+        return None, loc, ("", "", 5)
+
+    shim = types.ModuleType("imp")
+    shim.find_module = find_module  # type: ignore[attr-defined]
+    sys.modules["imp"] = shim
+
+
 def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
+    _install_imp_shim()
     try:
         import numpy as np
         import pyigm
@@ -1391,9 +1452,16 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
         / ((299792.458 * 1.0e5) * 8.532e-30)
     ) * 1.0e3
 
+    z_clamped = {"on": False}
+    fn_zmnx = tuple(getattr(fn_active, "zmnx", ()) or ())
+
     def eval_log_fnx(grid_arr: Any, z_eval: float) -> Any:
         if fn_active is not None:
-            raw_vals = np.asarray(fn_active.evaluate(grid_arr, z_eval), dtype=float)
+            if len(fn_zmnx) == 2 and not fn_zmnx[0] <= z_eval <= fn_zmnx[1]:
+                # pyigm calls pdb.set_trace() outside its fit range; hold the edge value and say so.
+                z_eval = min(max(z_eval, fn_zmnx[0]), fn_zmnx[1])
+                z_clamped["on"] = True
+            raw_vals = np.asarray(fn_active.evaluate(grid_arr, z_eval), dtype=float).reshape(-1)  # newer pyigm returns (N, 1)
             if cddf_model == "prochaska2014" and abs(gamma_z - 1.5) > 1e-6:
                 # Apply incremental user gamma_z perturbation relative to Prochaska+14 baseline (1.5)
                 dla_w = 1.0 / (1.0 + np.exp(-2.0 * (np.asarray(grid_arr, dtype=float) - 20.0)))
@@ -1561,6 +1629,8 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
         "upstream_model": upstream_model_label,
         "summary": {
             "redshift": z,
+            "fn_valid_z_range": list(fn_zmnx) or None,
+            "z_clamped_to_fn_range": z_clamped["on"],
             "dx_dz": dx_dz,
             "l_z_plls": lx_plls_now * dx_dz,
             "l_z_lls": lx_lls_now * dx_dz,

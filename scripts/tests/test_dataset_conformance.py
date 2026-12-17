@@ -194,6 +194,15 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(len(errs), 1)
         self.assertIn(other["id"], errs[0])
 
+    def test_licence_key_only_outside_section_7_fails(self):
+        text = (dc.ROOT / "USEOFDATA.md").read_text()
+        head, _, tail = text.partition("## 7. Data-Use Terms")
+        reg = copy.deepcopy(REG)
+        reg["datasets"][0]["licence_key"] = "Zzzsim"
+        self.assertTrue(any("Section 7" in e for e in dc.registry_problems(reg, licence_text=head + "## 7. Data-Use Terms" + tail)))
+        self.assertFalse(any("Section 7" in e for e in dc.registry_problems(reg, licence_text=head + "## 7. Data-Use Terms" + tail + "\nZzzsim")))
+        self.assertTrue(any("Section 7" in e for e in dc.registry_problems(reg, licence_text="Zzzsim\n" + head + "## 7. Data-Use Terms" + tail)))
+
     def test_yes_without_its_prerequisite_fails(self):
         reg = copy.deepcopy(REG)
         c = reg["datasets"][0]["capabilities"]

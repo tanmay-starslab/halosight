@@ -91,7 +91,7 @@
 
 .palette-row-sub {
   font-size: 12px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
 }
 
 .palette-row:focus-visible {
