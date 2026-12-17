@@ -263,10 +263,7 @@ pub async fn galfit_toolkit_run_handler(
         }
     };
 
-    let mode = match state.backends.mode_for("galfit") {
-        BackendExecutionMode::Auto => state.backends.mode_for("statmorph"),
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "galfit");
     let want_upstream = prefer_upstream_from_request(mode, &raw)
         || (confined_image.is_some() && mode != BackendExecutionMode::Preview);
 

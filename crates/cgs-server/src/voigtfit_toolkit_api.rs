@@ -54,7 +54,7 @@ pub async fn voigtfit_run_handler(
         )
             .into_response();
     }
-    let backend_pref = state.backends.mode_for("voigtfit");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "voigtfit");
     let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req = match serde_json::from_value::<VoigtfitToolkitRequest>(raw) {
         Ok(r) => r,

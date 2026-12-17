@@ -95,7 +95,7 @@ pub async fn agama_run_handler(
         )
             .into_response();
     }
-    let backend_pref = state.backends.mode_for("agama");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "agama");
     let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let req: AgamaToolkitRequest = match serde_json::from_value(raw) {
         Ok(parsed) => parsed,

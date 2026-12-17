@@ -267,13 +267,7 @@ pub async fn trident_yt_run_handler(
             .into_response();
     }
 
-    let mode = match state.backends.mode_for("trident-yt") {
-        BackendExecutionMode::Auto => match state.backends.mode_for("trident") {
-            BackendExecutionMode::Auto => state.backends.mode_for("yt"),
-            other => other,
-        },
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "trident-yt");
     let prefer_upstream = prefer_upstream_from_request(mode, &raw);
 
     let req = match serde_json::from_value::<TridentYtRequest>(raw) {

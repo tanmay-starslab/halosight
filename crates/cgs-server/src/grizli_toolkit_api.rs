@@ -500,7 +500,7 @@ pub async fn grizli_run_handler(
     State(state): State<AppState>,
     Json(req): Json<GrizliToolkitRequest>,
 ) -> Response {
-    let backend_pref = state.backends.mode_for("grizli");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "grizli");
     if backend_pref != crate::backends_api::BackendExecutionMode::Preview {
         if let Some(raw_path) = req
             .beams_fits_path

@@ -176,10 +176,7 @@ pub async fn ramses_toolkit_run_handler(
         return bad_request("Request body must be a JSON object.");
     };
 
-    let backend_pref = match state.backends.mode_for("ramses") {
-        BackendExecutionMode::Auto => state.backends.mode_for("osyris"),
-        other => other,
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "ramses");
     let explicit_upstream = prefer_upstream_from_request(backend_pref, &raw);
 
     // Resolve preset semantics:

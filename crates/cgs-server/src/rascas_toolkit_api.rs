@@ -6,7 +6,7 @@
 //!   IFU cubes, 2D narrowband surface-brightness & moment-1/2 maps, radial SB profiles,
 //!   integrated resonant-line spectra, blue/red asymmetry diagnostics, and escape fraction `f_esc`.
 
-use crate::{backends_api::BackendExecutionMode, AppState};
+use crate::AppState;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -59,11 +59,7 @@ pub async fn rascas_run_handler(
     State(state): State<AppState>,
     Json(req): Json<RascasToolkitRequest>,
 ) -> Response {
-    let allow_upstream = req.prefer_upstream
-        || !matches!(
-            state.backends.mode_for("rascas"),
-            BackendExecutionMode::Preview
-        );
+    let allow_upstream = crate::toolkit_guard::wants_upstream(crate::toolkit_guard::backend_mode(&state, "rascas"), req.prefer_upstream);
     let res = tokio::task::spawn_blocking(move || -> Result<RascasToolkitResult, String> {
         run_rascas_toolkit_with_mode(&req, allow_upstream)
     })

@@ -249,7 +249,7 @@ pub async fn msaexp_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let backend_pref = state.backends.mode_for("msaexp");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "msaexp");
     let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let parsed = match resolve_msaexp_request(raw) {
         Ok(parsed) => parsed,

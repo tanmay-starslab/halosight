@@ -305,10 +305,7 @@ pub async fn gizmo_fire_run_handler(
         Err(msg) => return bad_request(msg),
     };
 
-    let backend_pref = match state.backends.mode_for("gizmo-fire") {
-        BackendExecutionMode::Auto => state.backends.mode_for("gizmo_analysis"),
-        other => other,
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "gizmo-fire");
     let engine_mode_wants_upstream = req.engine_mode.as_deref().is_some_and(|s| {
         let m = s.trim();
         m.eq_ignore_ascii_case("upstream") || m.eq_ignore_ascii_case("external_bridge")

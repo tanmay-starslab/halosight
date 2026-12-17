@@ -578,7 +578,7 @@ pub async fn pyneb_toolkit_run_handler(
         }
     };
 
-    let backend_pref = state.backends.mode_for("pyneb");
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "pyneb");
     let use_external = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,

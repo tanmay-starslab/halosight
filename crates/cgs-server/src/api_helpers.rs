@@ -204,7 +204,7 @@ pub mod cosmo_igm_upstream {
     use tokio::io::AsyncWriteExt;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(180); // cold import from a network filesystem takes over 60 s
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
     #[derive(Debug, Clone)]
@@ -528,21 +528,10 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         backend_pref: crate::backends_api::BackendExecutionMode,
         raw: &Value,
     ) -> bool {
-        use crate::backends_api::BackendExecutionMode;
-        match backend_pref {
-            BackendExecutionMode::Preview => false,
-            BackendExecutionMode::Upstream => true,
-            BackendExecutionMode::Auto => {
-                raw.get("prefer_upstream")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || raw.get("engine_mode").and_then(|v| v.as_str()).is_some_and(|s| {
-                        let m = s.trim();
-                        m.eq_ignore_ascii_case("upstream")
-                            || m.eq_ignore_ascii_case("external_bridge")
-                    })
-            }
-        }
+        // Handlers that call this default to the built-in engine; the three labs that default to
+        // upstream (radex, lenstronomy, phoebe) call `toolkit_guard::choose_engine_for` directly.
+        super::toolkit_guard::choose_engine(false, backend_pref, raw)
+            != super::toolkit_guard::EngineChoice::Preview
     }
 
     /// Execute any allowlisted HaloSight Python upstream worker script in the toolkit's
@@ -1021,6 +1010,7 @@ pub mod toolkit_guard {
         Json,
     };
     use serde_json::{json, Map, Value};
+    use std::time::Duration;
 
     /// `(slug, python import name, default Run tries upstream)`.
     /// `default_upstream` was measured through the server API (v0.9.3 audit); the guard test in
@@ -1081,17 +1071,133 @@ pub mod toolkit_guard {
             .map(|(s, m, d)| (*s, *m, *d))
     }
 
+    /// Other backend ids a toolkit's saved mode may be stored under (its upstream package names); used
+    /// when the toolkit's own mode is `auto`.
+    pub const MODE_ALIASES: &[(&str, &[&str])] = &[
+        ("arepo-sublink", &["illustris_python"]),
+        ("cigale", &["pcigale"]),
+        ("eazy-sextractor", &["sep"]),
+        ("emcee-dynesty", &["emcee", "dynesty"]),
+        ("enzo-grackle", &["pygrackle", "yt"]),
+        ("galfit", &["statmorph"]),
+        ("galpy-gala", &["galpy", "gala"]),
+        ("gizmo-fire", &["gizmo_analysis"]),
+        ("halotools", &["halomod"]),
+        ("pynbody-tangos", &["pynbody", "tangos"]),
+        ("ramses", &["osyris"]),
+        ("rockstar", &["ytree"]),
+        ("swift", &["swiftsimio"]),
+        ("trident-yt", &["trident", "yt"]),
+    ];
+
+    /// The saved backend mode of a toolkit: its own unless `auto`, then the first non-`auto` alias.
+    /// Every Run handler and the status routes read the mode through this function.
+    pub fn backend_mode(state: &AppState, slug: &str) -> BackendExecutionMode {
+        let aliases = MODE_ALIASES.iter().find(|(s, _)| *s == slug).map_or(&[][..], |(_, a)| *a);
+        std::iter::once(slug)
+            .chain(aliases.iter().copied())
+            .map(|id| state.backends.mode_for(id))
+            .find(|m| *m != BackendExecutionMode::Auto)
+            .unwrap_or(BackendExecutionMode::Auto)
+    }
+
+    /// What a toolkit's `Run` does about the upstream package.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EngineChoice {
+        /// Built-in engine only.
+        Preview,
+        /// Try the upstream package, fall back to the built-in engine with a reason.
+        TryUpstream,
+        /// Upstream or an error (the caller or the backend setting insisted).
+        RequireUpstream,
+    }
+
+    /// THE decision, used by every toolkit's `Run` handler and by the status routes, so they cannot
+    /// disagree: the saved backend mode wins when it is not `auto`; under `auto` the request decides
+    /// (`engine_mode`, `prefer_upstream`); with neither, the toolkit's default applies.
+    pub fn choose_engine(default_upstream: bool, backend: BackendExecutionMode, request: &Value) -> EngineChoice {
+        match backend {
+            BackendExecutionMode::Preview => return EngineChoice::Preview,
+            BackendExecutionMode::Upstream => return EngineChoice::RequireUpstream,
+            BackendExecutionMode::Auto => {}
+        }
+        let mode = request
+            .get("engine_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let prefer = request.get("prefer_upstream").and_then(Value::as_bool);
+        match (mode.as_deref(), prefer) {
+            (Some("upstream"), _) => EngineChoice::RequireUpstream,
+            (Some("external_bridge"), _) | (_, Some(true)) => EngineChoice::TryUpstream,
+            (Some("preview"), _) | (_, Some(false)) => EngineChoice::Preview,
+            _ if default_upstream => EngineChoice::TryUpstream,
+            _ => EngineChoice::Preview,
+        }
+    }
+
+    /// For handlers whose request carries only a `prefer_upstream` flag.
+    pub fn wants_upstream(backend: BackendExecutionMode, prefer_upstream: bool) -> bool {
+        choose_engine(false, backend, &json!({ "prefer_upstream": prefer_upstream })) != EngineChoice::Preview
+    }
+
+    /// `choose_engine` with the default from [`ENGINE_POLICY`].
+    pub fn choose_engine_for(slug: &str, backend: BackendExecutionMode, request: &Value) -> EngineChoice {
+        choose_engine(policy_for(slug).is_some_and(|p| p.2), backend, request)
+    }
+
+    /// Engine name `Run` reports for this choice when the upstream module does (not) import.
+    /// `unavailable` is the Run that insists on upstream and gets an error instead of an answer.
+    pub fn engine_for(choice: EngineChoice, importable: bool) -> &'static str {
+        match (choice, importable) {
+            (EngineChoice::Preview, _) | (EngineChoice::TryUpstream, false) => "builtin_rust",
+            (_, true) => "upstream",
+            (EngineChoice::RequireUpstream, false) => "unavailable",
+        }
+    }
+
+    /// The request part of the decision (`engine_mode`, `prefer_upstream`) from a status URL's query,
+    /// so a status call can be asked "what would a Run with this body use".
+    pub fn request_from_query(query: Option<&str>) -> Value {
+        let mut m = Map::new();
+        for pair in query.unwrap_or("").split('&') {
+            match pair.split_once('=') {
+                Some(("engine_mode", v)) => {
+                    m.insert("engine_mode".into(), json!(v));
+                }
+                Some(("prefer_upstream", v)) if v == "true" || v == "false" => {
+                    m.insert("prefer_upstream".into(), json!(v == "true"));
+                }
+                _ => {}
+            }
+        }
+        Value::Object(m)
+    }
+
     /// Engine a default `Run` (empty body) uses, given the backend mode and whether the module imports.
     pub fn default_engine(mode: BackendExecutionMode, default_upstream: bool, importable: bool) -> &'static str {
-        let wants = match mode {
-            BackendExecutionMode::Preview => false,
-            BackendExecutionMode::Upstream => true,
-            BackendExecutionMode::Auto => default_upstream,
-        };
-        if wants && importable {
-            "upstream"
+        engine_for(choose_engine(default_upstream, mode, &Value::Null), importable)
+    }
+
+    /// Worker time limit: `CGS_UPSTREAM_WORKER_TIMEOUT_SECS` when set (tests), else `default_secs`.
+    pub fn worker_timeout(default_secs: u64) -> Duration {
+        let secs = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(default_secs);
+        Duration::from_secs(secs)
+    }
+
+    /// Start of the `fallback_reason` of a Run that fell back because the worker timed out.
+    pub const STILL_STARTING: &str = "Preview: the upstream package was still starting, run again";
+
+    /// `fallback_reason` for a failed upstream attempt. A worker timeout (a cold import) says so and
+    /// the answer is marked `retryable` by [`retryable_marker_middleware`].
+    pub fn fallback_reason(package: &str, status: StatusCode, msg: &str) -> String {
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            format!("{STILL_STARTING} ({package}: {msg}).")
         } else {
-            "builtin_rust"
+            format!("Upstream {package} unavailable ({msg}); ran Analytical Preview (Built-in Rust).")
         }
     }
 
@@ -1104,24 +1210,12 @@ pub mod toolkit_guard {
     }
 
     /// The engine block for one toolkit, from a probe of the env its `Run` uses.
-    pub async fn engine_view(state: &AppState, slug: &str) -> Option<Value> {
+    pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
         let (slug, module, default_upstream) = policy_for(slug)?;
         let probe = probe_managed_packages(state, slug, &[module]).await;
         let version = probe.packages.get(module).cloned().flatten();
         let importable = version.is_some();
-        // Handlers fall back to these ids when the toolkit's own mode is Auto.
-        let aliases: &[&str] = match slug {
-            "galfit" => &["statmorph"],
-            "arepo-sublink" => &["illustris_python"],
-            "emcee-dynesty" => &["emcee", "dynesty"],
-            "enzo-grackle" => &["pygrackle", "yt"],
-            _ => &[],
-        };
-        let mode = std::iter::once(slug)
-            .chain(aliases.iter().copied())
-            .map(|id| state.backends.mode_for(id))
-            .find(|m| *m != BackendExecutionMode::Auto)
-            .unwrap_or(BackendExecutionMode::Auto);
+        let mode = backend_mode(state, slug);
         Some(json!({
             "slug": slug,
             "module": module,
@@ -1131,16 +1225,22 @@ pub mod toolkit_guard {
             "upstream_version": version,
             "backend_mode": mode_name(mode),
             "default_run_tries_upstream": default_upstream,
-            "default_engine": default_engine(mode, default_upstream, importable),
+            "default_engine": engine_for(choose_engine(default_upstream, mode, request), importable),
             "upstream_on_request": if importable { "upstream" } else { "unavailable" },
         }))
     }
 
     /// `GET /api/toolkit-engines`: the engine block of all 46 toolkits.
-    pub async fn engines_handler(State(state): State<AppState>) -> Response {
+    pub async fn engines_handler(State(state): State<AppState>, req: Request) -> Response {
+        let request = request_from_query(req.uri().query());
+        // `?slug=radex` answers one toolkit (one probe instead of 46).
+        let only = req.uri().query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("slug=")).map(str::to_owned);
         let mut rows = Vec::with_capacity(ENGINE_POLICY.len());
         for (slug, _, _) in ENGINE_POLICY {
-            if let Some(v) = engine_view(&state, slug).await {
+            if only.as_deref().is_some_and(|o| o != *slug) {
+                continue;
+            }
+            if let Some(v) = engine_view(&state, slug, &request).await {
                 rows.push(v);
             }
         }
@@ -1162,15 +1262,21 @@ pub mod toolkit_guard {
         req: Request,
         next: Next,
     ) -> Response {
+        let request = request_from_query(req.uri().query());
+        let mut req = req;
         let slug = (req.method() == Method::GET)
             .then(|| toolkit_slug(req.uri().path(), "/status").map(str::to_owned))
             .flatten();
+        if slug.is_some() {
+            // Outside the status cache and changing the body: a cached ETag no longer describes it.
+            req.headers_mut().remove(header::IF_NONE_MATCH);
+        }
         let resp = next.run(req).await;
         let Some(slug) = slug else { return resp };
         if !resp.status().is_success() {
             return resp;
         }
-        let Some(view) = engine_view(&state, &slug).await else {
+        let Some(view) = engine_view(&state, &slug, &request).await else {
             return resp;
         };
         let (mut parts, body) = resp.into_parts();
@@ -1181,21 +1287,22 @@ pub mod toolkit_guard {
             Ok(Value::Object(mut map)) => {
                 map.insert("engine".into(), view);
                 parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::ETAG);
                 Response::from_parts(parts, axum::body::Body::from(Value::Object(map).to_string()))
             }
             _ => Response::from_parts(parts, axum::body::Body::from(bytes)),
         }
     }
 
-    /// A number the handler changed far beyond rounding: another sign, or more than 10x off.
-    fn grossly_changed(sent: f64, kept: f64) -> bool {
+    /// A number the handler changed far beyond rounding: another sign, or more than `factor` times off.
+    fn grossly_changed(sent: f64, kept: f64, factor: f64) -> bool {
         if !sent.is_finite() || !kept.is_finite() {
             return true;
         }
         if (sent < 0.0 && kept >= 0.0) || (sent > 0.0 && kept <= 0.0) {
             return true;
         }
-        sent != 0.0 && (kept.abs() > 10.0 * sent.abs() || sent.abs() > 10.0 * kept.abs())
+        sent != 0.0 && (kept.abs() > factor * sent.abs() || sent.abs() > factor * kept.abs())
     }
 
     /// First request number that the response's echoed config shows was silently clamped by far.
@@ -1205,7 +1312,8 @@ pub mod toolkit_guard {
             .filter_map(|k| resp.get(*k).and_then(Value::as_object))
             .chain(resp.as_object())
             .collect();
-        // A toolkit that says in `warnings` that it changed a number (e.g. a coarsened dt) is honest, not silent.
+        // A toolkit that says in `warnings` that it changed a number (e.g. a coarsened dt) is honest, not
+        // silent, but only for a change of up to 10^4 (a dt coarsened to fit the step budget): a number further off, or of the wrong sign, is a 400 either way.
         let warned = |k: &str| {
             resp.get("warnings")
                 .and_then(Value::as_array)
@@ -1213,16 +1321,14 @@ pub mod toolkit_guard {
         };
         for (k, v) in sent {
             let Some(s) = v.as_f64() else { continue };
-            if warned(k) {
-                continue;
-            }
+            let factor = if warned(k) { 1.0e4 } else { 10.0 };
             for e in &echoes {
                 if let Some(kept) = e.get(k).and_then(Value::as_f64) {
                     // An angle within two turns that was normalised into [0, 360) (PHOEBE omega_deg -10 -> 350) is the same value.
                     if k.ends_with("_deg") && s.abs() <= 720.0 && (s - kept).rem_euclid(360.0).min((kept - s).rem_euclid(360.0)) < 1e-6 {
                         break;
                     }
-                    if grossly_changed(s, kept) {
+                    if grossly_changed(s, kept, factor) {
                         return Some((k.clone(), s, kept));
                     }
                     break;
@@ -1316,6 +1422,38 @@ pub mod toolkit_guard {
         Response::from_parts(rparts, axum::body::Body::from(rbytes))
     }
 
+    /// Adds `"retryable": true` to a `POST /api/toolkits/<slug>/run` answer that fell back to the
+    /// built-in engine because the upstream worker timed out (see [`fallback_reason`]): the package
+    /// was still starting, and asking again will usually reach it.
+    pub async fn retryable_marker_middleware(req: Request, next: Next) -> Response {
+        let is_run = req.method() == Method::POST && toolkit_slug(req.uri().path(), "/run").is_some();
+        let resp = next.run(req).await;
+        if !is_run || !resp.status().is_success() {
+            return resp;
+        }
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "toolkit response too large" }))).into_response();
+        };
+        let marked = bytes
+            .windows(STILL_STARTING.len())
+            .any(|w| w == STILL_STARTING.as_bytes())
+            .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+            .flatten()
+            .and_then(|mut v| {
+                let hit = v.get("fallback_reason").and_then(Value::as_str).is_some_and(|r| r.starts_with(STILL_STARTING));
+                v.as_object_mut().filter(|_| hit)?.insert("retryable".into(), json!(true));
+                Some(v.to_string())
+            });
+        match marked {
+            Some(text) => {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                Response::from_parts(parts, axum::body::Body::from(text))
+            }
+            None => Response::from_parts(parts, axum::body::Body::from(bytes)),
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1336,7 +1474,25 @@ pub mod toolkit_guard {
             assert_eq!(default_engine(Auto, true, false), "builtin_rust");
             assert_eq!(default_engine(Auto, false, true), "builtin_rust");
             assert_eq!(default_engine(Upstream, false, true), "upstream");
+            assert_eq!(default_engine(Upstream, false, false), "unavailable");
             assert_eq!(default_engine(Preview, true, true), "builtin_rust");
+        }
+
+        #[test]
+        fn choose_engine_precedence() {
+            use BackendExecutionMode::{Auto, Preview as BPreview, Upstream};
+            use EngineChoice::{Preview, RequireUpstream, TryUpstream};
+            let c = |d, m, r: Value| choose_engine(d, m, &r);
+            assert_eq!(c(true, Auto, json!({})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({})), Preview);
+            assert_eq!(c(true, BPreview, json!({"engine_mode": "upstream"})), Preview);
+            assert_eq!(c(false, Upstream, json!({"engine_mode": "preview"})), RequireUpstream);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "preview"})), Preview);
+            assert_eq!(c(true, Auto, json!({"prefer_upstream": false})), Preview);
+            assert_eq!(c(false, Auto, json!({"prefer_upstream": true})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({"engine_mode": " Upstream "})), RequireUpstream);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "auto"})), TryUpstream);
+            assert_eq!(request_from_query(Some("engine_mode=preview&prefer_upstream=true")), json!({"engine_mode": "preview", "prefer_upstream": true}));
         }
 
         #[test]
@@ -1349,6 +1505,11 @@ pub mod toolkit_guard {
             assert!(clamped_field(&sent(json!({"n": 12.4})), &r).is_none());
             assert!(clamped_field(&sent(json!({"snr": 100.0})), &r).is_none());
             assert!(clamped_field(&sent(json!({"absent": -1})), &r).is_none());
+            // A warned change passes only when modest: 1e30 clamped to 5000 with a warning is still a 400.
+            let w = json!({"config": {"t_end": 5000.0, "dt": 0.01}, "warnings": ["Requested t_end=1e30 was clamped to 5000.", "Requested dt=0.001 was clamped to 0.01"]});
+            assert_eq!(clamped_field(&sent(json!({"t_end": 1e30})), &w).map(|c| c.0).as_deref(), Some("t_end"));
+            assert!(clamped_field(&sent(json!({"dt": 0.001})), &w).is_none());
+            assert!(clamped_field(&sent(json!({"dt": -1})), &w).is_some());
             let ang = json!({"config": {"omega_deg": 350.0}});
             assert!(clamped_field(&sent(json!({"omega_deg": -10})), &ang).is_none());
             assert!(clamped_field(&sent(json!({"omega_deg": -9000})), &ang).is_some());
