@@ -471,6 +471,8 @@ mod tests {
             }
         });
 
+        let mut body_json = body_json;
+        body_json["prefer_upstream"] = serde_json::json!(false);
         let req = Request::builder()
             .method("POST")
             .uri("/api/toolkits/trident-yt/run")
@@ -665,12 +667,12 @@ echo '{"python":"/custom/bin/fake_cgm_python","yt":"4.4.0","trident":"1.4.2","sa
         let state = AppState::new(tmp.clone(), tmp.join("ui"));
         let app = build_router(state);
 
-        // 1. Default run reports explicit Analytical Preview provenance
+        // 1. Preview run (the default body now tries upstream first) reports explicit Analytical Preview provenance
         let run_req = Request::builder()
             .method("POST")
             .uri("/api/toolkits/trident-yt/run")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from("{}"))
+            .body(Body::from(r#"{"prefer_upstream":false}"#))
             .unwrap();
         let run_resp = app.clone().oneshot(run_req).await.unwrap();
         assert_eq!(run_resp.status(), StatusCode::OK);

@@ -125,8 +125,11 @@ def _install_fake_colossus(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     ein_mod.EinastoProfile = lambda **kwargs: FakeProfile(0.2)  # type: ignore[attr-defined]
     dk14_mod.getDK14ProfileWithOuterTerms = lambda **kwargs: FakeProfile(3.5)  # type: ignore[attr-defined]
 
-    def fake_splashback_model(qty: str, Gamma: float = 2.0, z: float = 0.0, model: str = "diemer20", statistic: str = "median") -> tuple[float, np.ndarray]:
-        calls["splashbackModel"].append({"qty": qty, "Gamma": Gamma, "z": z, "model": model, "statistic": statistic})
+    def fake_splashback_model(qty: str, Gamma: float = 2.0, nu200m: Any = None, z: float = 0.0, model: str = "diemer20", statistic: str = "median", rspdef: Any = None) -> tuple[float, np.ndarray]:
+        # real colossus >= 1.3 raises without an Rsp/Msp definition and needs nu200m for diemer20
+        if model in ("diemer17", "diemer20") and (rspdef is None or nu200m is None):
+            raise Exception("Need Rsp/Msp definition such as sp-apr-mn or sp-apr-p75, none given.")
+        calls["splashbackModel"].append({"qty": qty, "Gamma": Gamma, "z": z, "model": model, "statistic": statistic, "rspdef": rspdef, "nu200m": nu200m})
         return 0.54 * (1.0 + 0.53 * 0.3153) * (1.0 + 1.36 * math.exp(-Gamma / 3.04)), np.array([True])
 
     def fail_splashback_radius(*args: Any, **kwargs: Any) -> Any:
@@ -207,6 +210,9 @@ def test_run_colossus_uses_splashback_model_and_returns_full_curves(
     assert calls["splashbackModel"][0]["qty"] == "RspR200m"
     assert calls["splashbackModel"][0]["model"] == "diemer20"
     assert calls["splashbackModel"][0]["statistic"] == "median"
+    assert calls["splashbackModel"][0]["rspdef"] == "sp-apr-mn"
+    assert calls["splashbackModel"][0]["nu200m"] > 0
+    assert res["summary"]["rsp_definition"] == "sp-apr-mn"
 
     assert len(res["power_spectrum"]) == 48
     assert len(res["hmf_curve"]) == 48
