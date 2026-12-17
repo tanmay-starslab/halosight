@@ -177,7 +177,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
     steps: [
       {
         id: 'universal-importer',
-        title: 'Universal Multi-Code Importer',
+        title: 'Import Simulation from Other Codes',
         shortLabel: 'Sim Importer',
         actionId: 'universalImporter',
         labBadge: 'Schema Mapper',

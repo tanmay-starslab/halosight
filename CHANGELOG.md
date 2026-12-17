@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Plain menu and palette names: File menu entries for the importer, VOTable and SAMP, and project bundle; one Documentation entry in Help (the duplicate guide entries are removed); the Spectra absorber strip reads Absorbers instead of SPICE with a tooltip; Settings accent text no longer cites WCAG. The Help catalog page shows a star icon instead of a text glyph. Four studio.css source-grep tests now check computed styles in happy-dom, and `ui/scripts/qa_contrast_targets.mjs` measures 4.5:1 text contrast and 24 px targets in a headless browser (refs #2940, #2941, #2876).
 - Browse in the left rail draws only the rows near the scroll view (windowed list): opening it takes about 40 ms instead of about 590 ms in headless Chrome with 507 objects; keyboard, search, counts and roles are unchanged.
 - First run shows a small Get started card over the 3D View (Open a galaxy, Load a file, Try an example), remembered once dismissed and never shown when Recent already has objects. The 2D Maps empty state offers Try an example.
 - The desktop window opens maximised on first launch, then restores its last size and position (written to `window-state.json` in the app config folder); a saved rectangle that is off every monitor falls back to maximised.

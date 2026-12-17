@@ -56,7 +56,7 @@ describe('Wave 83C: Searchable Documentation Portal UI & Static Site Integration
       document.body.appendChild(rail.el);
       const btn = rail.el.querySelector<HTMLButtonElement>('[data-rail-util="open-docs"]')!;
       assert.ok(btn, 'ScaleRail renders an open-docs button');
-      assert.equal(btn.getAttribute('data-tooltip'), 'Open Searchable Documentation (/docs)');
+      assert.equal(btn.getAttribute('data-tooltip'), 'Open Documentation');
       assert.equal(btn.hasAttribute('title'), false, 'no native title tooltip');
       assert.equal(btn.hasAttribute('data-tip'), false, 'no legacy data-tip tooltip');
       btn.click();
