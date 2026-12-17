@@ -30,7 +30,7 @@ Default is what Run does with an empty body. Requested is a body with `prefer_up
 | enzo-grackle | pygrackle | cgm | no | builtin_rust | builtin_rust | builtin_rust |  |
 | galapy | galapy | sed | installed | builtin_rust | cgs-core native Rust analytical panchromatic SED preview | upstream_galapy (0.6.3) |  |
 | galax | galax | jax | 0.1.0 | builtin_rust | builtin_rust | upstream_galax (0.1.0) |  |
-| galfit | galfit | sed | no | builtin_rust | Analytical Preview (cgs-core::galfit_toolkit) | upstream_statmorph (0.7.3) |  |
+| galfit | statmorph | sed | 0.7.3 | builtin_rust | Analytical Preview (cgs-core::galfit_toolkit) | upstream_statmorph (0.7.3) |  |
 | galpy-gala | galpy | dyn | 1.12.2 | builtin_rust | builtin_rust | upstream_galpy (1.12.2) |  |
 | gizmo-fire | gizmo_analysis | cgm | 1.1 | builtin_rust | builtin_rust | builtin_rust |  |
 | grizli | grizli | host python | no | builtin_rust | builtin_rust | HTTP 422 |  |

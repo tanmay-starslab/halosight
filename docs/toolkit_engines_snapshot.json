@@ -174,12 +174,12 @@
    "default_engine": "builtin_rust",
    "default_run_tries_upstream": false,
    "env_group": "sed",
-   "module": "galfit",
+   "module": "statmorph",
    "python_available": true,
    "slug": "galfit",
-   "upstream_importable": false,
-   "upstream_on_request": "unavailable",
-   "upstream_version": null
+   "upstream_importable": true,
+   "upstream_on_request": "upstream",
+   "upstream_version": "0.7.3"
   },
   {
    "backend_mode": "auto",

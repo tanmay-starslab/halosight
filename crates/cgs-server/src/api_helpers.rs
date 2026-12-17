@@ -1040,7 +1040,7 @@ pub mod toolkit_guard {
         ("enzo-grackle", "pygrackle", false),
         ("galapy", "galapy", false),
         ("galax", "galax", false),
-        ("galfit", "galfit", false),
+        ("galfit", "statmorph", false),
         ("galpy-gala", "galpy", false),
         ("gizmo-fire", "gizmo_analysis", false),
         ("grizli", "grizli", false),
@@ -1109,7 +1109,19 @@ pub mod toolkit_guard {
         let probe = probe_managed_packages(state, slug, &[module]).await;
         let version = probe.packages.get(module).cloned().flatten();
         let importable = version.is_some();
-        let mode = state.backends.mode_for(slug);
+        // Handlers fall back to these ids when the toolkit's own mode is Auto.
+        let aliases: &[&str] = match slug {
+            "galfit" => &["statmorph"],
+            "arepo-sublink" => &["illustris_python"],
+            "emcee-dynesty" => &["emcee", "dynesty"],
+            "enzo-grackle" => &["pygrackle", "yt"],
+            _ => &[],
+        };
+        let mode = std::iter::once(slug)
+            .chain(aliases.iter().copied())
+            .map(|id| state.backends.mode_for(id))
+            .find(|m| *m != BackendExecutionMode::Auto)
+            .unwrap_or(BackendExecutionMode::Auto);
         Some(json!({
             "slug": slug,
             "module": module,
@@ -1206,6 +1218,10 @@ pub mod toolkit_guard {
             }
             for e in &echoes {
                 if let Some(kept) = e.get(k).and_then(Value::as_f64) {
+                    // An angle within two turns that was normalised into [0, 360) (PHOEBE omega_deg -10 -> 350) is the same value.
+                    if k.ends_with("_deg") && s.abs() <= 720.0 && (s - kept).rem_euclid(360.0).min((kept - s).rem_euclid(360.0)) < 1e-6 {
+                        break;
+                    }
                     if grossly_changed(s, kept) {
                         return Some((k.clone(), s, kept));
                     }
@@ -1333,6 +1349,9 @@ pub mod toolkit_guard {
             assert!(clamped_field(&sent(json!({"n": 12.4})), &r).is_none());
             assert!(clamped_field(&sent(json!({"snr": 100.0})), &r).is_none());
             assert!(clamped_field(&sent(json!({"absent": -1})), &r).is_none());
+            let ang = json!({"config": {"omega_deg": 350.0}});
+            assert!(clamped_field(&sent(json!({"omega_deg": -10})), &ang).is_none());
+            assert!(clamped_field(&sent(json!({"omega_deg": -9000})), &ang).is_some());
             let s = sent(json!({"a": 1, "b": "x"}));
             assert_eq!(name_the_field("invalid value", &s).as_deref(), Some("a"));
             assert!(name_the_field("bad 'a' value", &s).is_none());
