@@ -253,6 +253,7 @@ pub async fn maps_limits_handler(State(state): State<AppState>) -> Json<serde_js
             "size_estimate": true,
             "hosted_cells": true,
             "hosted_preflight": true,
+            "hosted_cells_bricked": true,
         },
         "hosted_cells": crate::maps_hosted::limits_json(&state),
         "async_jobs": {
@@ -465,7 +466,9 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
     // Where the cells come from. A planned job does not download: it asks the host for the size.
     let mut bundle: Option<crate::maps_hosted::Bundle> = None;
     let mut hosted_plan: Option<HostedPlan> = None;
-    let loaded = match &sel {
+    // a bricked pack stands in for a bundle that is too large (or that has no single file)
+    let mut bricked: Option<crate::maps_hosted::bricked::PackRef> = None;
+    let mut loaded = match &sel {
         None => pick_snapshot(state, req.demo_scale.as_deref(), req.scale.as_deref()),
         Some(sel) => {
             use crate::maps_hosted as mh;
@@ -479,26 +482,35 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                     Some(b)
                 }
                 (_, Some(b)) => Some(b),
-                (RenderMode::Job(cancel, stages), None) => {
-                    Some(mh::get_bundle(state, sel, stages.as_ref(), Some(cancel)).await.map_err(hosted_err)?)
-                }
-                (RenderMode::Plan, None) => {
-                    let pf = mh::preflight_info(state, sel).await.map_err(hosted_err)?;
-                    if pf.bytes > mh::max_inmem_bytes() {
-                        return Err(hosted_err(mh::too_large_err(&sel.object_id, pf.bytes)));
+                (RenderMode::Job(cancel, stages), None) => match mh::get_bundle(state, sel, stages.as_ref(), Some(cancel)).await {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        bricked = Some(mh::bricked::fallback(state, sel, e).await.map_err(hosted_err)?);
+                        None
                     }
-                    hosted_plan = Some(HostedPlan { download_bytes: if pf.cached { 0 } else { pf.bytes }, n_cells: pf.n_cells });
-                    None
-                }
-                (RenderMode::Run, None) => {
-                    let pf = mh::preflight_info(state, sel).await.map_err(hosted_err)?;
-                    if pf.bytes > mh::max_inmem_bytes() {
-                        return Err(hosted_err(mh::too_large_err(&sel.object_id, pf.bytes)));
+                },
+                (m @ (RenderMode::Plan | RenderMode::Run), None) => {
+                    let pf = match mh::preflight_info(state, sel).await {
+                        Ok(pf) if pf.bytes > mh::max_inmem_bytes() => Err(mh::too_large_err(&sel.object_id, pf.bytes)),
+                        other => other,
+                    };
+                    match pf {
+                        Ok(pf) => {
+                            if matches!(m, RenderMode::Plan) {
+                                hosted_plan = Some(HostedPlan { download_bytes: if pf.cached { 0 } else { pf.bytes }, n_cells: pf.n_cells });
+                                None
+                            } else {
+                                if !pf.cached && pf.bytes > mh::SYNC_MAX_DOWNLOAD_BYTES {
+                                    return Err(hosted_err(mh::use_jobs_err(&sel.object_id, pf.bytes)));
+                                }
+                                Some(mh::get_bundle(state, sel, None, None).await.map_err(hosted_err)?)
+                            }
+                        }
+                        Err(e) => {
+                            bricked = Some(mh::bricked::fallback(state, sel, e).await.map_err(hosted_err)?);
+                            None
+                        }
                     }
-                    if !pf.cached && pf.bytes > mh::SYNC_MAX_DOWNLOAD_BYTES {
-                        return Err(hosted_err(mh::use_jobs_err(&sel.object_id, pf.bytes)));
-                    }
-                    Some(mh::get_bundle(state, sel, None, None).await.map_err(hosted_err)?)
                 }
             };
             match ready {
@@ -508,12 +520,15 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                     bundle = Some(b);
                     l
                 }
-                // planned, bundle not on this server yet: the demo halo only stands in for validation
-                None => pick_snapshot(state, None, None),
+                None => match &bricked {
+                    Some(pr) => pr.placeholder().map_err(hosted_err)?,
+                    // planned, bundle not on this server yet: the demo halo only stands in for validation
+                    None => pick_snapshot(state, None, None),
+                },
             }
         }
     };
-    let unloaded = sel.is_some() && bundle.is_none();
+    let unloaded = sel.is_some() && bundle.is_none() && bricked.is_none();
     let invalid_fov = |m: String| -> Box<Response> {
         crate::maps_hosted::HostedErr::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_fov", m.clone(), serde_json::json!({ "reason": m })).into_response()
     };
@@ -664,6 +679,33 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             outside_bundle = partly;
         }
     }
+    let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
+    // the camera frame; the pack's metadata frames a bricked object exactly as its cells would
+    let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
+    // which bricks the view needs, before any download
+    let mut brick_plan: Option<(Vec<usize>, u64)> = None;
+    if let (Some(pr), Some(sel)) = (&bricked, &sel) {
+        let fp = cgs_core::bricked_map::MapFootprint {
+            center_kpc: [0.0; 3],
+            shift_kpc: shift,
+            right: camera.right,
+            up: camera.up,
+            los: camera.los,
+            half_x_kpc: half,
+            half_y_kpc: half * n_pix_y as f64 / n_pix as f64,
+            half_depth_kpc,
+            pix_kpc: 2.0 * half / gx as f64,
+            hsml_fac,
+            sky: projection.is_sky(),
+            voronoi_slice: matches!(method, MapMethod::VoronoiSlice),
+        };
+        let plan = crate::maps_hosted::bricked::plan(pr, &sel.object_id, &fp).map_err(hosted_err)?;
+        if matches!(mode, RenderMode::Run) && plan.1 > crate::maps_hosted::SYNC_MAX_DOWNLOAD_BYTES {
+            return Err(hosted_err(crate::maps_hosted::use_jobs_err(&sel.object_id, plan.1)));
+        }
+        hosted_plan = Some(HostedPlan { download_bytes: plan.1, n_cells: pr.pack.meta.n_cells });
+        brick_plan = Some(plan);
+    }
     if matches!(mode, RenderMode::Plan) {
         return Ok(Outcome::Planned { est_bytes: est, mpix: (gx as f64) * (gy as f64) / 1e6, hosted: hosted_plan });
     }
@@ -686,14 +728,24 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             }
         }
     };
-    let (view, right, up, los) = (req.view.clone(), req.right, req.up, req.los);
     let hosted = sel.is_some();
+    // bricked cells: range-read the bricks of the view (the stages show it as the download)
+    let mut bricked_block: Option<serde_json::Value> = None;
+    if let (Some(pr), Some(sel), Some((ids, bytes))) = (&bricked, &sel, &brick_plan) {
+        let (stages, cancel) = match &mode {
+            RenderMode::Job(c, st) => (st.as_ref(), Some(&**c)),
+            _ => (None, None),
+        };
+        let (b, stats) = crate::maps_hosted::bricked::load(pr, sel, ids, *bytes, stages, cancel).await.map_err(hosted_err)?;
+        loaded = b.loaded.clone();
+        bricked_block = Some(crate::maps_hosted::bricked::provenance_block(&stats, *bytes));
+        bundle = Some(b);
+    }
     if let RenderMode::Job(_, Some(st)) = &mode {
         st.begin(2);
     }
 
     let res = tokio::task::spawn_blocking(move || {
-        let camera = tilt_camera(resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los), incl, azim);
         // star maps deposit the star particles in the gas snapshot's frame and centre
         let star_view = match particle {
             ParticleType::Star => Some(star_cells(&loaded.snapshot).map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, serde_json::json!({ "error": e })))?),
@@ -776,6 +828,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                         deposition: &map.deposition,
                         total_ms: t_req.elapsed().as_millis() as u64,
                         render_ms,
+                        bricked: bricked_block,
                     }))
                 }
                 _ if req.source.is_some() => Some(serde_json::json!({ "source": "server_snapshot" })),

@@ -2221,6 +2221,12 @@ def run_prospector_upstream(
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             sps = CSPSpecBasis(zcontinuous=1)
     except Exception as exc:
+        sps_home = os.environ.get("SPS_HOME", "")
+        if not os.path.exists(os.path.join(sps_home, "data", "emlines_info.dat")):
+            raise UpstreamEngineUnavailableError(
+                "Prospector needs the FSPS data files (about 2.5 GB, not bundled). "
+                "Run: git clone --depth 1 https://github.com/cconroy20/fsps ~/fsps and set SPS_HOME=~/fsps, then restart HaloSight."
+            ) from exc
         raise UpstreamEngineUnavailableError(
             f"FSPS stellar library unavailable (check SPS_HOME data directory): {exc}"
         ) from exc

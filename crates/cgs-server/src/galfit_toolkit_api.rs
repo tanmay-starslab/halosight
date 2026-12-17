@@ -653,7 +653,7 @@ mod tests {
                     .uri("/api/toolkits/galfit/run")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::json!({ "preset": "exp_disk_n1" }).to_string(),
+                        serde_json::json!({ "preset": "exp_disk_n1", "prefer_upstream": false }).to_string(),
                     ))
                     .unwrap(),
             )
