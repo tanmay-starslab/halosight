@@ -1193,8 +1193,17 @@ pub mod toolkit_guard {
             .filter_map(|k| resp.get(*k).and_then(Value::as_object))
             .chain(resp.as_object())
             .collect();
+        // A toolkit that says in `warnings` that it changed a number (e.g. a coarsened dt) is honest, not silent.
+        let warned = |k: &str| {
+            resp.get("warnings")
+                .and_then(Value::as_array)
+                .is_some_and(|w| w.iter().filter_map(Value::as_str).any(|t| t.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == k)))
+        };
         for (k, v) in sent {
             let Some(s) = v.as_f64() else { continue };
+            if warned(k) {
+                continue;
+            }
             for e in &echoes {
                 if let Some(kept) = e.get(k).and_then(Value::as_f64) {
                     if grossly_changed(s, kept) {

@@ -779,6 +779,7 @@ mod tests {
         let script = format!(
             r#"#!/usr/bin/env sh
 if [ "$1" = "-I" ]; then
+  case "$3" in *fire_studio*) ;; *) printf '{{"python_version":"3.12.9","packages":{{}}}}\n'; exit 0;; esac
   echo 1 >> "{counter}"
   n=$(wc -l < "{counter}")
   printf '{{"python_version":"3.12.9","gizmo_analysis":"1.1","halo_analysis":"1.1","fire_studio":"2.1.%s","h5py":"3.16.0"}}\n' "$n"
