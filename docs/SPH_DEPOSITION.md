@@ -128,21 +128,23 @@ face-on `128 x 128` `nH` column map, pixel scale `2.34 kpc`):
 
 ## Cost and work budget
 
-`exact` is opt-in and the default stays `fast`. Release-build (`--release`) timings on the
-446,595-cell FIRE-2 `m11i_res7100` cutout (`half_extent = 150 kpc`):
+`exact` is opt-in and the default stays `fast`. 2D `exact` integrates the projected kernel over each
+pixel with a tabulated cumulative kernel `F(x, y)` (512 cells per support radius, 4-point Lagrange
+interpolation, built once per kernel in about 0.3 s): a pixel's mass fraction is a four-corner
+difference of `F`, so a cell costs a few table lookups per pixel and a cell wholly inside the map
+deposits exactly its mass. Against 800^2 midpoint integration of the closed-form projected kernel
+the table is good to `4e-7` absolute per pixel, `1.4e-6` relative at `H` up to 1024 pixels, and
+`4e-8` relative at `H` up to 4096 pixels. The earlier adaptive Gauss-Legendre version is kept as
+`pixel_fractions_rect_adaptive` and is about 100 times slower.
 
-| target | evals | `fast` | `exact_cubic` | `exact_wendland` |
-|---|---:|---:|---:|---:|
-| 2D `128 x 128` map | 12.4M | 0.041 s | 11.6 s | 4.51 s |
-| 2D `256 x 256` map | 42.4M | 0.062 s | rejected (budget) | rejected (budget) |
-| 3D `64^3` cube | 17.2M | 0.108 s | 95.6 s | 72.6 s |
-| 3D `128^3` cube | 94.5M | 0.114 s | rejected (budget) | rejected (budget) |
+The 2D work check is a time budget: pixel-cell evaluations times a once-per-process calibrated cost
+per evaluation, divided by the rayon thread count, must not exceed `CGS_MAP_EXACT_BUDGET` seconds
+(default 30). The error text is unchanged in form ("Exact 2D deposition work budget exceeded: ...").
+The 3D cube budget is still `DEFAULT_EXACT_3D_EVAL_BUDGET = 6_000_000` voxel-cell evaluations.
+`DEFAULT_EXACT_2D_EVAL_BUDGET = 40_000_000` is the legacy fixed cap and is no longer enforced.
 
-Work per cell grows as `(2H/pixel)^2` or `(2H/voxel)^3`. To prevent zoomed-in or high-resolution
-requests from running for minutes, exact endpoints enforce a pre-flight evaluation budget
-(`DEFAULT_EXACT_2D_EVAL_BUDGET = 40_000_000` pixel-cell evaluations, `DEFAULT_EXACT_3D_EVAL_BUDGET = 6_000_000`
-voxel-cell evaluations, checked in `< 5 ms`) and return HTTP `400 Bad Request` with an actionable
-message when exceeded.
+Release-build timings on the 2,028,706-cell `488530` CGM bundle are in the PR that introduced the
+table (`docs/` carries only the method).
 
 ## References
 

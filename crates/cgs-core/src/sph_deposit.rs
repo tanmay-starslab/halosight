@@ -190,9 +190,9 @@ pub fn projected_cubic_spline_weight(q: f64) -> f64 {
     lut[i] + t * (lut[i + 1] - lut[i])
 }
 
-/// Default cap on exact 2D `(cell, pixel)` quadrature evaluations per map request.
-/// Chosen from release-build FIRE-2 benchmarks so interactive requests complete within seconds
-/// and zoomed-in runaway requests fail fast with a clear HTTP 400 error.
+/// Legacy fixed cap on exact 2D `(cell, pixel)` evaluations, from the quadrature-per-pixel
+/// implementation (about 1e5 evaluations/s per core). No longer enforced: 2D maps now use the time
+/// budget ([`check_exact_2d_time_budget`], [`exact_2d_eval_budget`]). Kept so callers still compile.
 pub const DEFAULT_EXACT_2D_EVAL_BUDGET: u64 = 40_000_000;
 
 /// Default cap on exact 3D `(cell, voxel)` quadrature evaluations per cube request.
@@ -268,6 +268,202 @@ pub fn check_exact_3d_budget(evals: u64, budget: u64) -> Result<(), String> {
         return Err(format!(
             "Exact 3D deposition work budget exceeded: {evals} voxel-cell evaluations (limit {budget}). \
              Reduce grid resolution, widen the box, or use deposition='fast'."
+        ));
+    }
+    Ok(())
+}
+
+/// Table resolution: cells per unit support radius.
+const FT_N: usize = 512;
+/// Padded row length (one extra node below zero and two above one).
+const FT_W: usize = FT_N + 3;
+
+/// Cumulative projected kernel `F(x, y) = int_0^x int_0^y Sigma(sqrt(s^2 + t^2)) ds dt` in units of
+/// the support radius, normalised so `4 F(1, 1) = 1`. `Sigma` is even, so `F` is odd in each
+/// argument and constant outside the unit square; the table holds the first quadrant padded by
+/// one node below zero (odd extension) and two above one (flat), interpolated by 4-point Lagrange.
+/// A pixel's mass fraction is the four-corner difference of `F`.
+struct FTable(Vec<f64>);
+
+/// One axis position prepared for [`FTable::eval`].
+struct FAxis {
+    base: usize,
+    w: [f64; 4],
+    sign: f64,
+}
+
+impl FAxis {
+    #[inline]
+    fn new(t: f64) -> Self {
+        let a = t.abs().min(1.0) * FT_N as f64;
+        let idx = (a.floor() as usize).min(FT_N - 1);
+        let s = a - idx as f64;
+        let (a1, b, c, d) = (s + 1.0, s, s - 1.0, s - 2.0);
+        FAxis {
+            base: idx,
+            w: [-b * c * d / 6.0, a1 * c * d / 2.0, -a1 * b * d / 2.0, a1 * b * c / 6.0],
+            sign: if t < 0.0 { -1.0 } else { 1.0 },
+        }
+    }
+}
+
+impl FTable {
+    #[inline]
+    fn eval(&self, x: &FAxis, y: &FAxis) -> f64 {
+        let mut acc = 0.0;
+        for (a, wy) in y.w.iter().enumerate() {
+            let row = &self.0[(y.base + a) * FT_W + x.base..][..4];
+            acc += wy * (x.w[0] * row[0] + x.w[1] * row[1] + x.w[2] * row[2] + x.w[3] * row[3]);
+        }
+        x.sign * y.sign * acc
+    }
+
+    fn build(kernel: SphKernel) -> (Self, f64) {
+        // serial on purpose: this runs inside a OnceLock that rayon workers may be waiting on, so
+        // it must not need a worker itself (a parallel build here can deadlock the pool)
+        let (gx, gw) = gauss_legendre(4);
+        let d = 1.0 / FT_N as f64;
+        // integral of Sigma over each table cell; Sigma(x, y) = Sigma(y, x) so fill i <= j only
+        let rows: Vec<Vec<f64>> = (0..FT_N)
+            .map(|j| {
+                (0..FT_N)
+                    .map(|i| {
+                        if i > j {
+                            return 0.0;
+                        }
+                        let (mut acc, c0) = (0.0, (i as f64 + 0.5) * d);
+                        let c1 = (j as f64 + 0.5) * d;
+                        for (ty, wy) in gx.iter().zip(&gw) {
+                            let y = c1 + 0.5 * d * ty;
+                            for (tx, wx) in gx.iter().zip(&gw) {
+                                let x = c0 + 0.5 * d * tx;
+                                acc += wx * wy * projected_kernel(kernel, (x * x + y * y).sqrt());
+                            }
+                        }
+                        acc * 0.25 * d * d
+                    })
+                    .collect()
+            })
+            .collect();
+        let cell = |i: usize, j: usize| if i <= j { rows[j][i] } else { rows[i][j] };
+        // F at nodes 0..=N by 2D prefix sum
+        let mut f = vec![0.0; (FT_N + 1) * (FT_N + 1)];
+        for j in 1..=FT_N {
+            let mut run = 0.0;
+            for i in 1..=FT_N {
+                run += cell(i - 1, j - 1);
+                f[j * (FT_N + 1) + i] = f[(j - 1) * (FT_N + 1) + i] + run;
+            }
+        }
+        let total = 4.0 * f[(FT_N + 1) * (FT_N + 1) - 1];
+        let node = |i: i64, j: i64| {
+            let s = (i.signum() * j.signum()) as f64;
+            let (ia, ja) = ((i.unsigned_abs() as usize).min(FT_N), (j.unsigned_abs() as usize).min(FT_N));
+            s * f[ja * (FT_N + 1) + ia] / total
+        };
+        let mut t = vec![0.0; FT_W * FT_W];
+        for pj in 0..FT_W {
+            for pi in 0..FT_W {
+                t[pj * FT_W + pi] = node(pi as i64 - 1, pj as i64 - 1);
+            }
+        }
+        (FTable(t), total)
+    }
+}
+
+/// Table for `kernel`, built on first use (serial, then cached).
+fn ftable(kernel: SphKernel) -> &'static FTable {
+    static CUBIC: std::sync::OnceLock<FTable> = std::sync::OnceLock::new();
+    static WENDLAND: std::sync::OnceLock<FTable> = std::sync::OnceLock::new();
+    match kernel {
+        SphKernel::CubicSpline => CUBIC.get_or_init(|| FTable::build(kernel).0),
+        SphKernel::WendlandC2 => WENDLAND.get_or_init(|| FTable::build(kernel).0),
+    }
+}
+
+/// Environment variable holding the exact 2D time budget in seconds.
+pub const EXACT_BUDGET_ENV: &str = "CGS_MAP_EXACT_BUDGET";
+/// Default exact 2D time budget in seconds when [`EXACT_BUDGET_ENV`] is unset or invalid.
+pub const DEFAULT_EXACT_2D_TIME_BUDGET_S: f64 = 30.0;
+/// Assumed parallel efficiency of the per-cell fold when more than one thread is available.
+const PAR_EFFICIENCY: f64 = 0.8;
+
+/// Measured cost of one `(cell, pixel)` evaluation on one thread, in nanoseconds (calibrated once
+/// per process on a typical 49 x 49 pixel footprint; the minimum of three runs).
+pub fn exact_2d_ns_per_eval() -> f64 {
+    static NS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        let mut out = Vec::new();
+        let mut best = f64::INFINITY;
+        pixel_fractions_rect(SphKernel::CubicSpline, 40.3, 40.7, 24.0, 81, 81, &mut out); // builds the table
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let mut evals = 0u64;
+            for k in 0..40 {
+                let off = k as f64 * 0.013;
+                evals += exact_2d_pixel_evals(40.3 + off, 40.7 - off, 24.0, 81);
+                pixel_fractions_rect(SphKernel::CubicSpline, 40.3 + off, 40.7 - off, 24.0, 81, 81, &mut out);
+            }
+            best = best.min(t.elapsed().as_secs_f64() * 1e9 / evals as f64);
+        }
+        best.max(0.5)
+    })
+}
+
+/// Time budget in seconds: [`EXACT_BUDGET_ENV`] if it parses to a positive number, else the default.
+pub fn exact_2d_time_budget_s() -> f64 {
+    #[cfg(test)]
+    if let Some(s) = TEST_BUDGET.with(|b| b.get()) {
+        return s;
+    }
+    parse_budget(std::env::var(EXACT_BUDGET_ENV).ok().as_deref())
+}
+
+fn parse_budget(v: Option<&str>) -> f64 {
+    v.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or(DEFAULT_EXACT_2D_TIME_BUDGET_S)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BUDGET: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with the exact 2D time budget forced to `secs` on this thread (tests only).
+#[cfg(test)]
+pub fn with_exact_budget_s<R>(secs: f64, f: impl FnOnce() -> R) -> R {
+    TEST_BUDGET.with(|b| b.set(Some(secs)));
+    let r = f();
+    TEST_BUDGET.with(|b| b.set(None));
+    r
+}
+
+/// Estimated wall seconds for `evals` `(cell, pixel)` evaluations on the current rayon pool.
+pub fn estimate_exact_2d_seconds(evals: u64) -> f64 {
+    let threads = rayon::current_num_threads().max(1) as f64;
+    let eff = if threads > 1.0 { PAR_EFFICIENCY } else { 1.0 };
+    evals as f64 * exact_2d_ns_per_eval() * 1e-9 / (threads * eff)
+}
+
+/// The time budget expressed as an evaluation count on the current pool (what the server reports).
+pub fn exact_2d_eval_budget() -> u64 {
+    let threads = rayon::current_num_threads().max(1) as f64;
+    let eff = if threads > 1.0 { PAR_EFFICIENCY } else { 1.0 };
+    (exact_2d_time_budget_s() * 1e9 * threads * eff / exact_2d_ns_per_eval()).min(u64::MAX as f64) as u64
+}
+
+/// Check an exact 2D map's `(cell, pixel)` evaluation count against the time budget
+/// ([`exact_2d_time_budget_s`]) using the calibrated cost per evaluation.
+pub fn check_exact_2d_time_budget(evals: u64) -> Result<(), String> {
+    let budget = exact_2d_time_budget_s();
+    let est = estimate_exact_2d_seconds(evals);
+    if est > budget {
+        return Err(format!(
+            "Exact 2D deposition work budget exceeded: {evals} pixel-cell evaluations \
+             (estimated {est:.1} s on {} threads, limit {budget:.1} s; set {EXACT_BUDGET_ENV} to change). \
+             Reduce n_pix, widen the field of view, or use deposition='fast'.",
+            rayon::current_num_threads()
         ));
     }
     Ok(())
@@ -425,7 +621,88 @@ pub fn pixel_fractions(
 }
 
 /// [`pixel_fractions`] on an `gx x gy` grid (row-major `iy * gx + ix`).
+///
+/// Uses the tabulated cumulative projected kernel ([`FTable`]): every pixel integral is a
+/// four-corner difference, so a cell costs one table lookup per pixel corner. A cell wholly inside
+/// the grid deposits its mass exactly (the corner differences telescope).
 pub fn pixel_fractions_rect(
+    kernel: SphKernel,
+    px: f64,
+    py: f64,
+    h: f64,
+    gx: usize,
+    gy: usize,
+    out: &mut Vec<(usize, f64)>,
+) {
+    out.clear();
+    let (lx, ly) = (gx as i64 - 1, gy as i64 - 1);
+    if !(px.is_finite() && py.is_finite()) {
+        return;
+    }
+    if !(h.is_finite() && h > 1e-9) {
+        let (ix, iy) = (px.floor() as i64, py.floor() as i64);
+        if (0..=lx).contains(&ix) && (0..=ly).contains(&iy) {
+            out.push((iy as usize * gx + ix as usize, 1.0));
+        }
+        return;
+    }
+    let (x0, x1) = cell_span(px, h);
+    let (y0, y1) = cell_span(py, h);
+    let inside = x0 >= 0 && y0 >= 0 && x1 <= lx && y1 <= ly;
+    let (xa, xb, ya, yb) = (x0.max(0), x1.min(lx), y0.max(0), y1.min(ly));
+    if xa > xb || ya > yb {
+        return;
+    }
+    let tab = ftable(kernel);
+    let inv_h = 1.0 / h;
+    let axis = |lo: i64, hi: i64, c: f64| -> Vec<FAxis> {
+        (lo..=hi + 1).map(|i| FAxis::new((i as f64 - c) * inv_h)).collect()
+    };
+    let (ax, ay) = (axis(xa, xb, px), axis(ya, yb, py));
+    let nx = ax.len();
+    // distance from the cell centre to the nearest point of each pixel column / row: a pixel whose
+    // nearest point is outside the support holds exactly nothing (also keeps masks symmetric)
+    let near = |lo: i64, n: usize, c: f64| -> Vec<f64> {
+        (0..n - 1).map(|k| (c.clamp((lo + k as i64) as f64, (lo + k as i64 + 1) as f64) - c).abs()).collect()
+    };
+    let (nxs, nys) = (near(xa, nx, px), near(ya, ay.len(), py));
+    let h2 = h * h;
+    let (mut prev, mut cur) = (vec![0.0; nx], vec![0.0; nx]);
+    for (r, wy) in ay.iter().enumerate() {
+        for (c, wx) in ax.iter().enumerate() {
+            cur[c] = tab.eval(wx, wy);
+        }
+        if r > 0 {
+            let iy = (ya + r as i64 - 1) as usize;
+            let dy2 = nys[r - 1] * nys[r - 1];
+            for c in 0..nx - 1 {
+                if nxs[c] * nxs[c] + dy2 >= h2 {
+                    continue;
+                }
+                // below ~1e-15 the table's rounding noise is all that is left of a pixel
+                let f = cur[c + 1] - cur[c] - prev[c + 1] + prev[c];
+                if f > 1e-15 {
+                    out.push((iy * gx + (xa as usize + c), f));
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    if inside {
+        let sum: f64 = out.iter().map(|e| e.1).sum();
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for e in out.iter_mut() {
+                e.1 *= inv;
+            }
+        }
+    }
+}
+
+/// Reference implementation of [`pixel_fractions_rect`]: adaptive Gauss-Legendre quadrature of the
+/// closed-form projected kernel over every pixel. Slow (`O(footprint)` closed-form evaluations
+/// with adaptive refinement); kept as the oracle the table version is validated against.
+pub fn pixel_fractions_rect_adaptive(
     kernel: SphKernel,
     px: f64,
     py: f64,
@@ -995,5 +1272,272 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Midpoint integral of the projected kernel over one pixel (`m x m` samples), in mass fraction.
+    fn brute_pixel_clipped(k: SphKernel, px: f64, py: f64, h: f64, ix: i64, iy: i64, m: usize) -> f64 {
+        let r = [
+            (ix as f64).max(px - h),
+            ((ix + 1) as f64).min(px + h),
+            (iy as f64).max(py - h),
+            ((iy + 1) as f64).min(py + h),
+        ];
+        if r[1] <= r[0] || r[3] <= r[2] {
+            return 0.0;
+        }
+        let (dx, dy) = ((r[1] - r[0]) / m as f64, (r[3] - r[2]) / m as f64);
+        let mut s = 0.0;
+        for a in 0..m {
+            let y = r[2] + (a as f64 + 0.5) * dy - py;
+            for c in 0..m {
+                let x = r[0] + (c as f64 + 0.5) * dx - px;
+                s += projected_kernel(k, (x * x + y * y).sqrt() / h);
+            }
+        }
+        s * dx * dy / (h * h)
+    }
+
+    #[test]
+    fn table_total_is_unity_before_normalisation() {
+        for k in KERNELS {
+            let (_, total) = FTable::build(k);
+            assert!((total - 1.0).abs() < 1e-8, "{k:?}: projected kernel integrates to {total}");
+        }
+    }
+
+    #[test]
+    fn projected_kernel_equals_line_of_sight_integral_of_3d_kernel() {
+        // analytic check of the projection itself: Gauss-Legendre over z of kernel_3d
+        let (gx, gw) = gauss_legendre(8);
+        for k in KERNELS {
+            for &r in &[0.0_f64, 0.1, 0.37, 0.5, 0.63, 0.9, 0.999] {
+                let zmax = (1.0 - r * r).sqrt();
+                let mut s = 0.0;
+                // split at the cubic-spline break R^2 + z^2 = 1/4 so each piece is smooth
+                let mut cuts = vec![0.0, zmax];
+                if r < 0.5 {
+                    cuts.insert(1, (0.25 - r * r).sqrt());
+                }
+                for w in cuts.windows(2) {
+                    let (c, hw) = (0.5 * (w[0] + w[1]), 0.5 * (w[1] - w[0]));
+                    for (t, wt) in gx.iter().zip(&gw) {
+                        let z = c + hw * t;
+                        s += wt * hw * kernel_3d(k, (r * r + z * z).sqrt());
+                    }
+                }
+                let want = 2.0 * s;
+                let got = projected_kernel(k, r);
+                assert!((got - want).abs() < 1e-8 * want.max(1e-3), "{k:?} R={r}: {got} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn table_matches_adaptive_quadrature_and_direct_integration() {
+        let mut fast = Vec::new();
+        let mut slow = Vec::new();
+        let mut worst = 0.0_f64;
+        for k in KERNELS {
+            for &h in &[0.05_f64, 0.3, 0.9, 1.6, 3.0, 11.0] {
+                let n = (2.0 * h).ceil() as usize + 6;
+                let (px, py) = (0.5 * n as f64 + 0.13, 0.5 * n as f64 + 0.71);
+                pixel_fractions_rect(k, px, py, h, n, n, &mut fast);
+                pixel_fractions_rect_adaptive(k, px, py, h, n, n, &mut slow);
+                let peak = slow.iter().map(|e| e.1).fold(0.0, f64::max);
+                let get = |v: &[(usize, f64)], p: usize| v.iter().find(|e| e.0 == p).map_or(0.0, |e| e.1);
+                for p in 0..n * n {
+                    let (a, b) = (get(&fast, p), get(&slow, p));
+                    if b > 1e-3 * peak {
+                        let rel = (a / b - 1.0).abs();
+                        worst = worst.max(rel);
+                        assert!(rel < 1e-4, "{k:?} h={h} p={p}: {a} vs {b} (rel {rel:.2e})");
+                    }
+                    // the adaptive reference is itself off by up to ~4e-6 per pixel (checked against an 800^2
+                    // midpoint integral: the table is the closer of the two)
+                    assert!((a - b).abs() < 2e-5 * peak.max(1e-3), "{k:?} h={h} p={p}: {a} vs {b}");
+                }
+            }
+        }
+        println!("table vs adaptive: worst relative error {worst:.3e}");
+    }
+
+    #[test]
+    fn huge_footprints_match_direct_integration_at_sampled_pixels() {
+        // support up to 1024 pixels: pixel / support = 1/1024 and finer
+        let mut out = Vec::new();
+        let mut worst = 0.0_f64;
+        for k in KERNELS {
+            for &h in &[40.0_f64, 200.0, 1024.0] {
+                let n = (2.0 * h).ceil() as usize + 4;
+                let (px, py) = (0.5 * n as f64 + 0.37, 0.5 * n as f64 - 0.21);
+                pixel_fractions_rect(k, px, py, h, n, n, &mut out);
+                let peak = out.iter().map(|e| e.1).fold(0.0, f64::max);
+                for &(dx, dy) in &[(0.0, 0.0), (3.0, -2.0), (0.3 * h, 0.1 * h), (-0.5 * h, 0.2 * h), (0.8 * h, -0.4 * h)] {
+                    let (ix, iy) = ((px + dx).floor() as i64, (py + dy).floor() as i64);
+                    let want = brute_pixel_clipped(k, px, py, h, ix, iy, 24);
+                    let got = out.iter().find(|e| e.0 == iy as usize * n + ix as usize).map_or(0.0, |e| e.1);
+                    if want > 1e-2 * peak {
+                        let rel = (got / want - 1.0).abs();
+                        worst = worst.max(rel);
+                        assert!(rel < 1e-4, "{k:?} h={h} ({dx},{dy}): {got} vs {want} (rel {rel:.2e})");
+                    }
+                }
+            }
+        }
+        println!("table vs direct integration, h up to 1024 px: worst relative error {worst:.3e}");
+    }
+
+    #[test]
+    fn every_inside_cell_conserves_mass_to_rounding() {
+        // random positions and sizes from sub-pixel to 300 pixels, wholly inside the grid
+        let mut state = 0x9e3779b97f4a7c15_u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut out = Vec::new();
+        for k in KERNELS {
+            for _ in 0..200 {
+                let h = 10f64.powf(-2.0 + 4.5 * rnd());
+                let n = (2.0 * h).ceil() as usize + 8;
+                let (px, py) = (h + 2.0 + rnd() * (n as f64 - 2.0 * h - 4.0).max(0.0), h + 2.0 + rnd() * (n as f64 - 2.0 * h - 4.0).max(0.0));
+                pixel_fractions_rect(k, px, py, h, n, n, &mut out);
+                let sum: f64 = out.iter().map(|e| e.1).sum();
+                assert!((sum - 1.0).abs() < 1e-10, "{k:?} h={h}: sum {sum} (summation of up to 1e6 terms)");
+                assert!(out.iter().all(|e| e.1 > 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn edge_cells_deposit_their_in_grid_fraction() {
+        // a cell straddling the grid edge keeps the true in-grid mass (no renormalisation)
+        let k = SphKernel::CubicSpline;
+        let (mut cut, mut full) = (Vec::new(), Vec::new());
+        let (n, h) = (20usize, 6.0);
+        // same cell on a big grid: reference total, and the part that falls in x < 20
+        pixel_fractions_rect(k, 17.3, 30.2, h, 80, 80, &mut full);
+        pixel_fractions_rect(k, 17.3, 30.2, h, n, 80, &mut cut);
+        let in_grid: f64 = full.iter().filter(|e| e.0 % 80 < n).map(|e| e.1).sum();
+        let got: f64 = cut.iter().map(|e| e.1).sum();
+        assert!(got < 1.0 - 1e-3 && (got - in_grid).abs() < 1e-12, "{got} vs {in_grid}");
+    }
+
+    #[test]
+    fn single_cell_column_density_is_the_analytic_projection() {
+        // pixel fraction / pixel area == int rho dz = M * Sigma(R/H) / H^2 for pixels small against H
+        let (h, n) = (50.0_f64, 140usize);
+        let (px, py) = (70.0, 70.0);
+        let mut out = Vec::new();
+        for k in KERNELS {
+            pixel_fractions_rect(k, px, py, h, n, n, &mut out);
+            let mut checked = 0;
+            for &(p, f) in &out {
+                let (cx, cy) = ((p % n) as f64 + 0.5 - px, (p / n) as f64 + 0.5 - py);
+                let r = (cx * cx + cy * cy).sqrt() / h;
+                let analytic = projected_kernel(k, r) / (h * h);
+                if analytic > 0.2 * projected_kernel(k, 0.0) / (h * h) {
+                    // midpoint of a pixel vs its integral differs at O(pixel^2) curvature
+                    assert!((f / analytic - 1.0).abs() < 5e-4, "{k:?} R/H={r}: {f} vs {analytic}");
+                    checked += 1;
+                }
+            }
+            assert!(checked > 1000);
+        }
+    }
+
+    #[test]
+    fn budget_is_time_based_and_configurable() {
+        assert_eq!(parse_budget(None), DEFAULT_EXACT_2D_TIME_BUDGET_S);
+        assert_eq!(parse_budget(Some(" 7.5 ")), 7.5);
+        for bad in ["0", "-3", "abc", "nan", "inf", ""] {
+            assert_eq!(parse_budget(Some(bad)), DEFAULT_EXACT_2D_TIME_BUDGET_S, "{bad}");
+        }
+        assert!(exact_2d_ns_per_eval() > 0.5);
+        // the old refusal (2.5e8 evaluations at 512^2) now passes a 30 s budget, huge work still fails
+        assert!(with_exact_budget_s(30.0, || check_exact_2d_time_budget(250_000_000)).is_ok());
+        let err = with_exact_budget_s(30.0, || check_exact_2d_time_budget(u64::MAX / 4)).unwrap_err();
+        assert!(err.contains("work budget exceeded") && err.contains(EXACT_BUDGET_ENV), "{err}");
+        assert!(with_exact_budget_s(1e-9, || check_exact_2d_time_budget(1_000_000)).is_err());
+        // the count form agrees with the time form to rounding
+        let b = with_exact_budget_s(30.0, exact_2d_eval_budget);
+        assert!(with_exact_budget_s(30.0, || check_exact_2d_time_budget(b - b / 100)).is_ok());
+        assert!(with_exact_budget_s(30.0, || check_exact_2d_time_budget(b + b / 100)).is_err());
+    }
+
+    #[test]
+    fn no_pixel_outside_the_support_circle_gets_mass() {
+        // corner pixels of the support box lie outside the circle: they must stay empty so that
+        // masks are symmetric under rotation and `cells_used` / coverage are not polluted by noise
+        let mut out = Vec::new();
+        for k in KERNELS {
+            for &h in &[2.5_f64, 7.3, 40.0] {
+                let n = (2.0 * h).ceil() as usize + 6;
+                let (px, py) = (0.5 * n as f64 + 0.21, 0.5 * n as f64 + 0.43);
+                pixel_fractions_rect(k, px, py, h, n, n, &mut out);
+                let mut corners = 0;
+                for iy in 0..n {
+                    for ix in 0..n {
+                        let nx = px.clamp(ix as f64, ix as f64 + 1.0) - px;
+                        let ny = py.clamp(iy as f64, iy as f64 + 1.0) - py;
+                        if nx * nx + ny * ny >= h * h {
+                            corners += 1;
+                            assert!(out.iter().all(|e| e.0 != iy * n + ix), "{k:?} h={h} ({ix},{iy}) outside support got mass");
+                        }
+                    }
+                }
+                assert!(corners > 4);
+            }
+        }
+    }
+
+    #[test]
+    fn eval_count_is_the_support_box_clipped_to_the_grid() {
+        // x span 7..=12 (6 columns), y span 8..=13 (6 rows)
+        assert_eq!(exact_2d_pixel_evals(10.3, 10.6, 2.5, 40), 36);
+        // clipped by the left edge: columns 0..=2 only (3), rows unchanged
+        assert_eq!(exact_2d_pixel_evals_rect(0.4, 10.6, 2.5, 40, 40), 3 * 6);
+        // wholly outside the grid
+        assert_eq!(exact_2d_pixel_evals(-9.0, 10.0, 2.5, 40), 0);
+        // never fewer evaluations than pixels that receive mass
+        let mut out = Vec::new();
+        pixel_fractions_rect(SphKernel::CubicSpline, 10.3, 10.6, 2.5, 40, 40, &mut out);
+        assert!(out.len() as u64 <= 36);
+    }
+
+    #[test]
+    fn table_build_needs_no_rayon_worker() {
+        // Every worker of the global pool is parked; the build must still finish. A parallel build
+        // deadlocks here (and in the server, where workers wait on the table's OnceLock).
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let n = rayon::current_num_threads();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let (parked_tx, parked_rx) = mpsc::channel::<()>();
+        for _ in 0..n {
+            let (rx, p) = (release_rx.clone(), parked_tx.clone());
+            rayon::spawn(move || {
+                p.send(()).unwrap();
+                // one worker at a time waits for the release signal, the rest wait on the lock
+                let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
+            });
+        }
+        for _ in 0..n {
+            parked_rx.recv_timeout(Duration::from_secs(30)).expect("workers parked");
+        }
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (_, total) = FTable::build(SphKernel::CubicSpline);
+            let _ = done_tx.send(total);
+        });
+        let got = done_rx.recv_timeout(Duration::from_secs(30));
+        for _ in 0..n {
+            let _ = release_tx.send(());
+        }
+        let total = got.expect("FTable::build waited for a rayon worker");
+        assert!((total - 1.0).abs() < 1e-8);
     }
 }

@@ -265,6 +265,10 @@ def run_upstream_bagpipes(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# The modal sends "continuity_leja19"; before this it fell through to the parametric template unnoticed.
+CONTINUITY_SFH_NAMES = ("continuity_leja19", "continuity_nonparametric", "continuity", "nonparametric")
+
+
 def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute real upstream astro-prospector (`prospect.models.SpecModel` + `sedpy` + optional FSPS)."""
     quiet = io.StringIO()
@@ -285,12 +289,18 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
 
     ver = _dist_version("astro-prospector", prospect)
 
+    # SpecModel reads $SPS_HOME/data/emlines_info.dat and only tolerates a missing file, not an unset
+    # variable (TypeError). Without FSPS data point it at an empty dir so the model builds; the
+    # CSPSpecBasis step below then reports honestly that FSPS spectra were skipped.
+    if not os.environ.get("SPS_HOME"):
+        os.environ["SPS_HOME"] = tempfile.mkdtemp(prefix="halosight-no-fsps-")
+
     redshift = _clamp(payload.get("redshift", 0.7), 0.005, 14.0, 0.7)
     t_univ = _planck18_age_gyr(redshift)
     log_mass = _clamp(payload.get("log_mass", 10.5), 6.0, 13.0, 10.5)
     logzsol = _clamp(payload.get("logzsol", -0.2), -2.0, 0.3, -0.2)
     sfh_raw = str(payload.get("sfh_model", "continuity_nonparametric")).strip().lower()
-    is_continuity = sfh_raw in ("continuity_nonparametric", "continuity", "nonparametric")
+    is_continuity = sfh_raw in CONTINUITY_SFH_NAMES
     tage_gyr = _clamp(payload.get("tage_gyr", 5.0), 0.05, t_univ, min(5.0, t_univ * 0.6))
     tau_gyr = _clamp(payload.get("tau_gyr", 1.5), 0.05, 20.0, 1.5)
     dust2 = _clamp(payload.get("dust2", 0.4), 0.0, 4.0, 0.4)
@@ -308,7 +318,7 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
             template_key = "continuity_sfh" if is_continuity else "parametric_sfh"
             model_params = TemplateLibrary[template_key]
-            if add_neb and "nebular" in TemplateLibrary:
+            if add_neb:  # TemplateLibrary has no __contains__: `in` falls back to __getitem__(0) and raises KeyError(0)
                 model_params.update(TemplateLibrary["nebular"])
                 if "gas_logu" in model_params:
                     model_params["gas_logu"]["init"] = gas_logu
@@ -424,6 +434,11 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         fsps_sps_executed = False
         fsps_note = str(exc).splitlines()[-1][:200] if str(exc) else "FSPS SPS_HOME data unavailable"
+        if not os.path.exists(os.path.join(os.environ.get("SPS_HOME", ""), "data", "emlines_info.dat")):
+            fsps_note = (
+                "FSPS data not installed; set SPS_HOME to a checkout of github.com/cconroy20/fsps "
+                "to compute spectra and photometry"
+            )
 
     if fsps_sps_executed:
         provenance_note = (

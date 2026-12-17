@@ -2,6 +2,7 @@ import { normalizeDeepLinkLabId } from '../lib/deepLinks';
 import { normalizeToolkitId } from '../lib/toolkitIds';
 import type { CosmicObject, LayoutMode, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { isValidScale, isValidTheme } from './store';
+import { openPopoutWindow } from '../lib/popoutWindow';
 
 export type WorkspaceId = 'cgm' | 'fits' | 'spectra' | 'studio';
 
@@ -765,7 +766,7 @@ export class WorkspaceRouter {
       return { url, opened: false };
     }
     try {
-      const win = window.open(url, '_blank');
+      const win = openPopoutWindow(url, true);
       if (win) {
         try {
           win.opener = null;
@@ -792,7 +793,7 @@ export class WorkspaceRouter {
       return { url, opened: false };
     }
     try {
-      const win = window.open(url, '_blank');
+      const win = openPopoutWindow(url, true);
       if (win) {
         try {
           win.opener = null;

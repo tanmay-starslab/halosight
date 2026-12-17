@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod window_state;
+
 use cgs_core::GasSnapshot;
 use cgs_server::ai_workspace::{
     start_openrouter_oauth_loopback, OpenRouterLoopbackCallback, OpenRouterLoopbackCancel,
@@ -1195,6 +1197,109 @@ fn should_allow_popout_navigation(url: &tauri::Url, server_port: Option<u16>, de
     url.as_str() == "about:blank" || is_desktop_or_server_origin(url, server_port, dev)
 }
 
+/// Logical size and position for a pop-out opened without an explicit size, from the main window's monitor.
+fn default_popout_rect(app: &tauri::AppHandle<tauri::Wry>) -> Option<(f64, f64, f64, f64)> {
+    let main = app.get_webview_window("main")?;
+    let monitor = main.current_monitor().ok().flatten()?;
+    let sf = monitor.scale_factor();
+    let wa = monitor.work_area();
+    let work = (
+        wa.position.x as f64 / sf,
+        wa.position.y as f64 / sf,
+        wa.size.width as f64 / sf,
+        wa.size.height as f64 / sf,
+    );
+    let parent = match (main.outer_position(), main.outer_size()) {
+        (Ok(p), Ok(sz)) => Some((
+            p.x as f64 / sf,
+            p.y as f64 / sf,
+            sz.width as f64 / sf,
+            sz.height as f64 / sf,
+        )),
+        _ => None,
+    };
+    Some(window_state::popout_rect(work, parent))
+}
+
+/// Last non-maximised rectangle of the main window, kept in memory and written on close.
+static MAIN_RESTORED: Mutex<Option<window_state::Rect>> = Mutex::new(None);
+
+fn window_state_path(app: &tauri::AppHandle<tauri::Wry>) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("window-state.json"))
+}
+
+fn outer_rect(w: &tauri::Window<tauri::Wry>) -> Option<window_state::Rect> {
+    let (p, s) = (w.outer_position().ok()?, w.outer_size().ok()?);
+    Some(window_state::Rect { x: p.x, y: p.y, w: s.width, h: s.height })
+}
+
+fn track_main_window(window: &tauri::Window<tauri::Wry>, event: &tauri::WindowEvent) {
+    if window.label() != "main" {
+        return;
+    }
+    match event {
+        tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+            let normal = !window.is_maximized().unwrap_or(false)
+                && !window.is_minimized().unwrap_or(false)
+                && !window.is_fullscreen().unwrap_or(false);
+            if let (true, Some(r)) = (normal, outer_rect(window)) {
+                if let Ok(mut g) = MAIN_RESTORED.lock() {
+                    *g = Some(r);
+                }
+            }
+        }
+        tauri::WindowEvent::CloseRequested { .. } => {
+            let rect = MAIN_RESTORED.lock().ok().and_then(|g| *g).or_else(|| outer_rect(window));
+            let (Some(rect), Some(path)) = (rect, window_state_path(window.app_handle())) else {
+                return;
+            };
+            let state = window_state::SavedWindow {
+                rect,
+                maximized: window.is_maximized().unwrap_or(false),
+            };
+            if let (Some(dir), Ok(json)) = (path.parent(), serde_json::to_string(&state)) {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::write(&path, json);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Maximised on first launch; afterwards the last restored rectangle when it is still on a monitor.
+fn apply_main_window_state(app: &tauri::AppHandle<tauri::Wry>, win: &tauri::WebviewWindow<tauri::Wry>) {
+    let saved = window_state_path(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|j| serde_json::from_str::<window_state::SavedWindow>(&j).ok());
+    let monitors: Vec<window_state::Rect> = app
+        .available_monitors()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| window_state::Rect {
+            x: m.position().x,
+            y: m.position().y,
+            w: m.size().width,
+            h: m.size().height,
+        })
+        .collect();
+    match window_state::plan_main_window(saved, &monitors) {
+        window_state::MainPlan::Restore(r) => {
+            let _ = win.unmaximize();
+            let _ = win.set_size(tauri::PhysicalSize::new(r.w, r.h));
+            let _ = win.set_position(tauri::PhysicalPosition::new(r.x, r.y));
+            if let Ok(mut g) = MAIN_RESTORED.lock() {
+                *g = Some(r);
+            }
+        }
+        window_state::MainPlan::Maximized => {
+            let _ = win.maximize();
+            if let Ok(mut g) = MAIN_RESTORED.lock() {
+                *g = saved.map(|s| s.rect);
+            }
+        }
+    }
+}
+
 type DesktopNewWindowHandler = Box<
     dyn Fn(
             tauri::Url,
@@ -1226,13 +1331,20 @@ fn build_new_window_handler(
         let initial_url =
             tauri::WebviewUrl::External("about:blank".parse().expect("about:blank is a valid URL"));
         let nested_handler = build_new_window_handler(app_handle.clone(), Arc::clone(&counter));
-        let builder = tauri::WebviewWindowBuilder::new(&app_handle, label, initial_url)
+        let sized = features.size().is_some();
+        let mut builder = tauri::WebviewWindowBuilder::new(&app_handle, label, initial_url)
             .window_features(features)
             .on_document_title_changed(|window, title| {
                 let _ = window.set_title(&title);
             })
             .on_new_window(nested_handler)
             .title(url.as_str());
+        if !sized {
+            // No size in the window.open features: use a share of the monitor instead of the tiny default.
+            if let Some((w, h, x, y)) = default_popout_rect(&app_handle) {
+                builder = builder.inner_size(w, h).position(x, y);
+            }
+        }
         match builder.build() {
             Ok(window) => tauri::webview::NewWindowResponse::Create { window },
             Err(err) => {
@@ -1369,6 +1481,7 @@ fn main() {
     });
 
     let app = app
+        .on_window_event(track_main_window)
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
             take_pending_open_files,
@@ -1386,7 +1499,8 @@ fn main() {
                         app.handle().clone(),
                         Arc::clone(&new_window_counter),
                     ))
-                    .build()?;
+                    .build()
+                    .map(|w| apply_main_window_state(app.handle(), &w))?;
             }
 
             let menu = build_native_menu(app)?;

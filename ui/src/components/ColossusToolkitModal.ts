@@ -23,6 +23,7 @@ import {
   type EngineProvenanceMode,
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
+import { openPopoutWindow } from '../lib/popoutWindow';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
@@ -988,7 +989,7 @@ export class ColossusToolkitModal {
     url.searchParams.delete('step');
     url.searchParams.delete('lab');
     url.searchParams.set('popout', '1');
-    const win = window.open(url.toString(), '_blank', 'noopener');
+    const win = openPopoutWindow(url.toString());
     if (win) win.opener = null;
   }
 
@@ -1233,7 +1234,7 @@ export class ColossusToolkitModal {
         this.renderBridgeBadge();
         this.opts.onNotify?.(
           `Upstream colossus v${data.version ?? ''}`,
-          `c=${formatColossusNumber(data.summary?.concentration, 2)}, R_sp/R_200m=${formatColossusNumber(data.summary?.r_sp_over_r200m, 3)}`,
+          `c=${formatColossusNumber(data.summary?.concentration, 2)}, R_sp/R_200m=${formatColossusNumber(data.summary?.r_sp_over_r200m, 3)} (${(data.summary as { rsp_definition?: string } | undefined)?.rsp_definition ?? 'sp-apr-mn'})`,
         );
       } else {
         this.activeEngineMode = 'analytical_preview';

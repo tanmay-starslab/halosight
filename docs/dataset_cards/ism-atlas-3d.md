@@ -1,0 +1,31 @@
+---
+license: other
+license_name: upstream-simulation-terms
+license_link: https://github.com/tanmay-starslab/halosight/blob/main/USEOFDATA.md#7-data-use-terms-by-source
+pretty_name: Multiphase ISM 3D and sightline atlas
+---
+
+# Multiphase ISM 3D and sightline atlas (`tanmay-starslab/ism-atlas-3d`)
+
+Six ISM and sub-ISM volumes (50 pc to 1 kpc boxes) named after RTML-Athena++, Gronke-Oh / Cholla cloud crushing, STARFORGE / SILCC, TIGRESS superbubble, McCourt-Gronke mist and TIGRESS-ISM, each with 3D cubes (L0 to L4, S0 to S4) and 120 sightlines (720 in total).
+
+## Data terms
+
+These are derived visualisation and sightline products. HaloSight's MIT licence covers its code only. The data keep the terms of the simulations they come from; this card records what each publisher's own page says and does not add a licence. Full record with sources and dates: https://github.com/tanmay-starslab/halosight/blob/main/USEOFDATA.md#7-data-use-terms-by-source
+
+- Terms and provenance not found: this repository does not document whether each volume is real released simulation output or an analogue, and none of the TIGRESS, SILCC, STARFORGE, Cholla, Athena++ or mist pages read (2026-12-16) states data terms. Ask the owners before a licence is set.
+
+## Please cite
+
+- Kim & Ostriker (2017), ApJ 846, 133 (TIGRESS)
+- Walch et al. (2015), MNRAS 454, 238 (SILCC)
+- Grudic et al. (2021), MNRAS 506, 2199 (STARFORGE)
+- Gronke & Oh (2018), MNRAS 480, L111
+- McCourt et al. (2018), MNRAS 473, 5407
+
+## Code
+
+https://github.com/tanmay-starslab/halosight (MIT, code only).
+
+
+Note for the owner: the live card says `license: mit`. That cannot grant more than the upstream terms allow, so this card says `other`.

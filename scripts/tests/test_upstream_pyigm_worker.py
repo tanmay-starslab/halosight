@@ -198,3 +198,44 @@ def test_run_pyigm_rejects_invalid_bounds_and_handles_string_bool_rows(monkeypat
     assert res["ok"] is True
     assert res["summary"]["uploaded_evaluated"] == 1
     assert abs(res["uploaded_results"][0]["log_nhi"] - 17.8) < 1e-9
+
+
+def test_imp_shim_gives_pyigm_its_find_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pyigm does `import imp; imp.find_module('pyigm')[1]` at import time; Python 3.12 has no imp."""
+    worker = _load_worker()
+    monkeypatch.delitem(sys.modules, "imp", raising=False)
+    try:
+        worker._install_imp_shim()
+        import imp  # type: ignore[import-not-found]  # noqa: PLC0415
+
+        path = imp.find_module("numpy")[1]
+        assert Path(path).is_dir() and (Path(path) / "__init__.py").is_file()
+        with pytest.raises(ImportError):
+            imp.find_module("definitely_not_a_module_xyz")
+    finally:
+        if getattr(sys.modules.get("imp"), "__file__", None) is None:
+            sys.modules.pop("imp", None)
+
+
+def test_run_pyigm_holds_edge_value_outside_fit_range_instead_of_stopping_in_pdb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real FNModel (P14 spline) is valid for 0.5 <= z <= 3 and calls pdb.set_trace() outside it."""
+    _install_fake_pyigm(monkeypatch)
+    fn_cls = sys.modules["pyigm.fN.fnmodel"].FNModel
+    inner_eval = fn_cls.evaluate
+
+    def strict_evaluate(self: Any, logN: Any, z: float) -> Any:
+        if not 0.5 <= z <= 3.0:
+            raise ValueError("fN.model.eval: z not within self.zmnx")
+        return np.asarray(inner_eval(self, logN, z)).reshape(-1, 1)  # real pyigm returns (N, 1)
+
+    monkeypatch.setattr(fn_cls, "evaluate", strict_evaluate)
+    monkeypatch.setattr(fn_cls, "zmnx", (0.5, 3.0), raising=False)
+    worker = _load_worker()
+
+    res = worker.run_pyigm({"z_min": 0.0, "z_max": 5.5, "redshift": 2.4})
+
+    assert res["ok"] is True
+    assert res["summary"]["fn_valid_z_range"] == [0.5, 3.0]
+    assert res["summary"]["z_clamped_to_fn_range"] is True
