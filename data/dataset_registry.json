@@ -212,7 +212,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "IllustrisTNG",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
     "star gzip upload: workflow wf_e7948785-d12 (scripts/make_star_gz.py)"
@@ -245,7 +245,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "FIRE-2",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -271,7 +271,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "SIMBA",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -401,7 +401,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "CAMELS",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -505,7 +505,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "Auriga",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -531,7 +531,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "IllustrisTNG",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -557,7 +557,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "IllustrisTNG",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]
@@ -583,7 +583,7 @@
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "Illustris-1",
-   "atlas_parity": "fixture:atlas_parity",
+   "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
    ]

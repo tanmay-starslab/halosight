@@ -11,6 +11,7 @@ Find the right guide by what you want to do.
 | Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), reverse proxy, or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
 | Cite simulations, verify CLOUDY `c17.03` (FG11) / `c23.01` (FG20) LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
 | See which 46 Dual-Engine Toolkits execute upstream packages vs. native Rust | **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** |
+| See, per toolkit, the engine a default Run and a requested upstream Run used, from the server's own engine route | **[docs/TOOLKIT_ENGINE_STATUS.md](TOOLKIT_ENGINE_STATUS.md)** |
 | Inspect measured live latency, gzip compression, and hosted raycast verification on `sc021` | **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** |
 | Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
 | Check or override the 3D quality tier (Mac "Apple GPU", low/mid/high, context loss) | **[docs/GPU_TIER.md](GPU_TIER.md)** |

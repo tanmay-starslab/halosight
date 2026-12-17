@@ -179,7 +179,7 @@ async fn invoke_lenstronomy_worker(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let wait_res = tokio::time::timeout(
-        Duration::from_secs(UPSTREAM_LENSTRONOMY_TIMEOUT_SECS),
+        crate::toolkit_guard::worker_timeout(UPSTREAM_LENSTRONOMY_TIMEOUT_SECS),
         async {
             let write_fut = async {
                 if let Some(mut stdin) = stdin_pipe {
@@ -233,7 +233,7 @@ async fn invoke_lenstronomy_worker(
             pg_guard.disarm();
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                "upstream lenstronomy worker timed out".to_string(),
+                format!("upstream lenstronomy worker timed out after {}s", crate::toolkit_guard::worker_timeout(UPSTREAM_LENSTRONOMY_TIMEOUT_SECS).as_secs()),
             ));
         }
     };
@@ -419,27 +419,14 @@ pub async fn lenstronomy_toolkit_run_handler(
         Err(err) => return bad_request(err),
     };
 
-    let requested_mode = validated_req
-        .engine_mode
-        .as_deref()
-        .unwrap_or("auto")
-        .trim()
-        .to_ascii_lowercase();
-    let effective_mode = if requested_mode == "auto" {
-        match state.backends.mode_for("lenstronomy") {
-            crate::backends_api::BackendExecutionMode::Upstream => "upstream".to_string(),
-            crate::backends_api::BackendExecutionMode::Preview => "preview".to_string(),
-            crate::backends_api::BackendExecutionMode::Auto => "auto".to_string(),
-        }
-    } else {
-        requested_mode
-    };
-
-    if effective_mode != "preview" {
+    // The same decision the status route reports: saved backend mode, then the request, then the default.
+    let choice = crate::toolkit_guard::choose_engine_for("lenstronomy", crate::toolkit_guard::backend_mode(&state, "lenstronomy"), &payload);
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
+    if choice != crate::toolkit_guard::EngineChoice::Preview {
         match run_upstream_lenstronomy_worker(&state, resolved_preset, &validated_req).await {
             Ok(resp) => return Json(resp).into_response(),
             Err((code, msg)) => {
-                if effective_mode == "upstream" {
+                if strict_upstream {
                     return (
                         if code == StatusCode::BAD_GATEWAY {
                             StatusCode::SERVICE_UNAVAILABLE
@@ -451,7 +438,7 @@ pub async fn lenstronomy_toolkit_run_handler(
                         .into_response();
                 }
                 // Honest fallback to Analytical Preview when managed dyn env / lenstronomy is absent
-                let fallback_reason = msg;
+                let fallback_reason = crate::toolkit_guard::fallback_reason("lenstronomy", code, &msg);
                 return match tokio::task::spawn_blocking(move || {
                     run_lenstronomy_toolkit(&validated_req)
                 })

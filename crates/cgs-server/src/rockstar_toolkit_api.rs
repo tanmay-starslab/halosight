@@ -482,10 +482,7 @@ async fn run_upstream_rockstar_worker(state: &AppState, stdin_payload: &Value) -
 }
 
 fn effective_rockstar_mode(state: &AppState) -> BackendExecutionMode {
-    match state.backends.mode_for("rockstar") {
-        BackendExecutionMode::Auto => state.backends.mode_for("ytree"),
-        other => other,
-    }
+    crate::toolkit_guard::backend_mode(state, "rockstar")
 }
 
 /// `POST /api/toolkits/rockstar/run` — execute 6D ROCKSTAR FOF + Consistent-Trees MAH

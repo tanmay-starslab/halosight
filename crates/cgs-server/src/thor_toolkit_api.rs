@@ -19,7 +19,7 @@ use cgs_core::thor_toolkit::{
 };
 use serde::Deserialize;
 
-use crate::{backends_api::BackendExecutionMode, AppState};
+use crate::AppState;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ThorStatusQuery {
@@ -64,8 +64,7 @@ pub async fn thor_run_handler(
                 .into_response();
         }
     };
-    let allow_upstream = req.prefer_upstream
-        || matches!(state.backends.mode_for("thor"), BackendExecutionMode::Upstream);
+    let allow_upstream = crate::toolkit_guard::wants_upstream(crate::toolkit_guard::backend_mode(&state, "thor"), req.prefer_upstream);
     let res = tokio::task::spawn_blocking(move || -> Result<ThorToolkitResult, String> {
         run_thor_toolkit_with_mode(&req, allow_upstream)
     })

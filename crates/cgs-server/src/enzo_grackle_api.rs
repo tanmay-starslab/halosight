@@ -428,13 +428,7 @@ pub async fn enzo_grackle_run_handler(
         .map(|(k, _)| k.clone())
         .collect();
 
-    let mode = match state.backends.mode_for("enzo-grackle") {
-        BackendExecutionMode::Auto => match state.backends.mode_for("pygrackle") {
-            BackendExecutionMode::Auto => state.backends.mode_for("yt"),
-            other => other,
-        },
-        other => other,
-    };
+    let mode = crate::toolkit_guard::backend_mode(&state, "enzo-grackle");
     let explicit_upstream = prefer_upstream_from_request(mode, &body);
 
     let req = match parse_enzo_grackle_request(body) {

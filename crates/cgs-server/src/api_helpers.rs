@@ -204,8 +204,7 @@ pub mod cosmo_igm_upstream {
     use tokio::io::AsyncWriteExt;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-    // Cold import of yt, statmorph or jax from a network filesystem takes over 60 s on first use.
-    const WORKER_TIMEOUT: Duration = Duration::from_secs(180);
+    const WORKER_TIMEOUT: Duration = Duration::from_secs(180); // cold import from a network filesystem takes over 60 s
     const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
     #[derive(Debug, Clone)]
@@ -529,21 +528,10 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         backend_pref: crate::backends_api::BackendExecutionMode,
         raw: &Value,
     ) -> bool {
-        use crate::backends_api::BackendExecutionMode;
-        match backend_pref {
-            BackendExecutionMode::Preview => false,
-            BackendExecutionMode::Upstream => true,
-            BackendExecutionMode::Auto => {
-                raw.get("prefer_upstream")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    || raw.get("engine_mode").and_then(|v| v.as_str()).is_some_and(|s| {
-                        let m = s.trim();
-                        m.eq_ignore_ascii_case("upstream")
-                            || m.eq_ignore_ascii_case("external_bridge")
-                    })
-            }
-        }
+        // Handlers that call this default to the built-in engine; the three labs that default to
+        // upstream (radex, lenstronomy, phoebe) call `toolkit_guard::choose_engine_for` directly.
+        super::toolkit_guard::choose_engine(false, backend_pref, raw)
+            != super::toolkit_guard::EngineChoice::Preview
     }
 
     /// Execute any allowlisted HaloSight Python upstream worker script in the toolkit's
@@ -1013,6 +1001,542 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             assert!(!cleaned.contains("/var/tmp/cgs"));
             assert!(cleaned.contains("ValueError: Either R or M must be passed"));
             assert!(cleaned.contains("cache.hdf5"));
+        }
+    }
+}
+
+/// One source of truth for which engine a toolkit uses, plus input guarding for toolkit runs.
+///
+/// - [`ENGINE_POLICY`] lists, for each of the 46 canonical toolkits, the Python module its upstream
+///   package is imported as and whether a default `Run` (empty body) already tries upstream.
+/// - [`engine_view`] turns the policy, the toolkit's backend mode and one managed-env probe into the
+///   answer. `GET /api/toolkit-engines`, the `engine` block added to every
+///   `GET /api/toolkits/<slug>/status` and the generated `docs/TOOLKIT_ENGINE_STATUS.md` all use it,
+///   so they cannot disagree.
+/// - [`toolkit_input_guard_middleware`] turns a silent clamp of an out-of-range number into a
+///   `400 {"error", "field"}`, the same shape as the typed validation errors.
+pub mod toolkit_guard {
+
+    use super::cosmo_igm_upstream::probe_managed_packages;
+    use crate::backends_api::BackendExecutionMode;
+    use crate::AppState;
+    use axum::{
+        extract::{Request, State},
+        http::{header, Method, StatusCode},
+        middleware::Next,
+        response::{IntoResponse, Response},
+        Json,
+    };
+    use serde_json::{json, Map, Value};
+    use std::time::Duration;
+
+    /// `(slug, python import name, default Run tries upstream)`.
+    /// `default_upstream` rows are the labs that try upstream on a default Run, and the `/run` middleware reads the same rows to inject `prefer_upstream`; the flag is re-measured through the server API; the guard test in
+    /// `scripts/tests/test_toolkit_matrix.py` compares it with `docs/toolkit_engines_measured.json`.
+    pub const ENGINE_POLICY: &[(&str, &str, bool)] = &[
+        ("agama", "agama", false),
+        ("arepo-sublink", "illustris_python", false),
+        ("athena", "athena_read", false),
+        ("bagpipes", "bagpipes", true),
+        ("camb-class", "camb", true),
+        ("cigale", "pcigale", false),
+        ("cloudy", "cloudy", false),
+        ("colossus", "colossus", false),
+        ("dsps", "dsps", true),
+        ("eazy-sextractor", "eazy", true),
+        ("emcee-dynesty", "emcee", false),
+        ("enzo-grackle", "pygrackle", false),
+        ("galapy", "galapy", false),
+        ("galax", "galax", true),
+        ("galfit", "statmorph", true),
+        ("galpy-gala", "galpy", true),
+        ("gizmo-fire", "gizmo_analysis", false),
+        ("grizli", "grizli", false),
+        ("halotools", "halotools", false),
+        ("halox", "halox", true),
+        ("lenstronomy", "lenstronomy", true),
+        ("linetools", "linetools", true),
+        ("mesa", "mesa_reader", false),
+        ("msaexp", "msaexp", false),
+        ("phoebe", "phoebe", true),
+        ("pianistpy", "pianistpy", false),
+        ("powderday", "powderday", false),
+        ("ppxf", "ppxf", false),
+        ("prospector", "prospect", false),
+        ("pyigm", "pyigm", false),
+        ("pynbody-tangos", "pynbody", true),
+        ("pyneb", "pyneb", false),
+        ("radex", "pythonradex", true),
+        ("ramses", "osyris", false),
+        ("rascas", "rascas", false),
+        ("rbcodes", "rbcodes", false),
+        ("rebound", "rebound", true),
+        ("rockstar", "ytree", true),
+        ("skirt", "pts", false),
+        ("smart", "smart", false),
+        ("swift", "swiftsimio", false),
+        ("thor", "thor", false),
+        ("trident-yt", "trident", true),
+        ("voigtfit", "VoigtFit", true),
+        ("vpfit", "vpfit", false),
+        ("xspec", "xspec", false),
+    ];
+
+    pub fn policy_for(slug: &str) -> Option<(&'static str, &'static str, bool)> {
+        ENGINE_POLICY
+            .iter()
+            .find(|(s, _, _)| *s == slug)
+            .map(|(s, m, d)| (*s, *m, *d))
+    }
+
+    /// Other backend ids a toolkit's saved mode may be stored under (its upstream package names); used
+    /// when the toolkit's own mode is `auto`.
+    pub const MODE_ALIASES: &[(&str, &[&str])] = &[
+        ("arepo-sublink", &["illustris_python"]),
+        ("cigale", &["pcigale"]),
+        ("eazy-sextractor", &["sep"]),
+        ("emcee-dynesty", &["emcee", "dynesty"]),
+        ("enzo-grackle", &["pygrackle", "yt"]),
+        ("galfit", &["statmorph"]),
+        ("galpy-gala", &["galpy", "gala"]),
+        ("gizmo-fire", &["gizmo_analysis"]),
+        ("halotools", &["halomod"]),
+        ("pynbody-tangos", &["pynbody", "tangos"]),
+        ("ramses", &["osyris"]),
+        ("rockstar", &["ytree"]),
+        ("swift", &["swiftsimio"]),
+        ("trident-yt", &["trident", "yt"]),
+    ];
+
+    /// The saved backend mode of a toolkit: its own unless `auto`, then the first non-`auto` alias.
+    /// Every Run handler and the status routes read the mode through this function.
+    pub fn backend_mode(state: &AppState, slug: &str) -> BackendExecutionMode {
+        let aliases = MODE_ALIASES.iter().find(|(s, _)| *s == slug).map_or(&[][..], |(_, a)| *a);
+        std::iter::once(slug)
+            .chain(aliases.iter().copied())
+            .map(|id| state.backends.mode_for(id))
+            .find(|m| *m != BackendExecutionMode::Auto)
+            .unwrap_or(BackendExecutionMode::Auto)
+    }
+
+    /// What a toolkit's `Run` does about the upstream package.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EngineChoice {
+        /// Built-in engine only.
+        Preview,
+        /// Try the upstream package, fall back to the built-in engine with a reason.
+        TryUpstream,
+        /// Upstream or an error (the caller or the backend setting insisted).
+        RequireUpstream,
+    }
+
+    /// THE decision, used by every toolkit's `Run` handler and by the status routes, so they cannot
+    /// disagree: the saved backend mode wins when it is not `auto`; under `auto` the request decides
+    /// (`engine_mode`, `prefer_upstream`); with neither, the toolkit's default applies.
+    pub fn choose_engine(default_upstream: bool, backend: BackendExecutionMode, request: &Value) -> EngineChoice {
+        match backend {
+            BackendExecutionMode::Preview => return EngineChoice::Preview,
+            BackendExecutionMode::Upstream => return EngineChoice::RequireUpstream,
+            BackendExecutionMode::Auto => {}
+        }
+        let mode = request
+            .get("engine_mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        let prefer = request.get("prefer_upstream").and_then(Value::as_bool);
+        match (mode.as_deref(), prefer) {
+            (Some("upstream"), _) => EngineChoice::RequireUpstream,
+            (Some("external_bridge"), _) | (_, Some(true)) => EngineChoice::TryUpstream,
+            (Some("preview"), _) | (_, Some(false)) => EngineChoice::Preview,
+            _ if default_upstream => EngineChoice::TryUpstream,
+            _ => EngineChoice::Preview,
+        }
+    }
+
+    /// For handlers whose request carries only a `prefer_upstream` flag.
+    pub fn wants_upstream(backend: BackendExecutionMode, prefer_upstream: bool) -> bool {
+        choose_engine(false, backend, &json!({ "prefer_upstream": prefer_upstream })) != EngineChoice::Preview
+    }
+
+    /// `choose_engine` with the default from [`ENGINE_POLICY`].
+    pub fn choose_engine_for(slug: &str, backend: BackendExecutionMode, request: &Value) -> EngineChoice {
+        choose_engine(policy_for(slug).is_some_and(|p| p.2), backend, request)
+    }
+
+    /// Engine name `Run` reports for this choice when the upstream module does (not) import.
+    /// `unavailable` is the Run that insists on upstream and gets an error instead of an answer.
+    pub fn engine_for(choice: EngineChoice, importable: bool) -> &'static str {
+        match (choice, importable) {
+            (EngineChoice::Preview, _) | (EngineChoice::TryUpstream, false) => "builtin_rust",
+            (_, true) => "upstream",
+            (EngineChoice::RequireUpstream, false) => "unavailable",
+        }
+    }
+
+    /// The request part of the decision (`engine_mode`, `prefer_upstream`) from a status URL's query,
+    /// so a status call can be asked "what would a Run with this body use".
+    pub fn request_from_query(query: Option<&str>) -> Value {
+        let mut m = Map::new();
+        for pair in query.unwrap_or("").split('&') {
+            match pair.split_once('=') {
+                Some(("engine_mode", v)) => {
+                    m.insert("engine_mode".into(), json!(v));
+                }
+                Some(("prefer_upstream", v)) if v == "true" || v == "false" => {
+                    m.insert("prefer_upstream".into(), json!(v == "true"));
+                }
+                _ => {}
+            }
+        }
+        Value::Object(m)
+    }
+
+    /// Engine a default `Run` (empty body) uses, given the backend mode and whether the module imports.
+    pub fn default_engine(mode: BackendExecutionMode, default_upstream: bool, importable: bool) -> &'static str {
+        engine_for(choose_engine(default_upstream, mode, &Value::Null), importable)
+    }
+
+    /// Worker time limit: `CGS_UPSTREAM_WORKER_TIMEOUT_SECS` when set (tests), else `default_secs`.
+    pub fn worker_timeout(default_secs: u64) -> Duration {
+        let secs = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(default_secs);
+        Duration::from_secs(secs)
+    }
+
+    /// Start of the `fallback_reason` of a Run that fell back because the worker timed out.
+    pub const STILL_STARTING: &str = "Preview: the upstream package was still starting, run again";
+
+    /// `fallback_reason` for a failed upstream attempt. A worker timeout (a cold import) says so and
+    /// the answer is marked `retryable` by [`retryable_marker_middleware`].
+    pub fn fallback_reason(package: &str, status: StatusCode, msg: &str) -> String {
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            format!("{STILL_STARTING} ({package}: {msg}).")
+        } else {
+            format!("Upstream {package} unavailable ({msg}); ran Analytical Preview (Built-in Rust).")
+        }
+    }
+
+    fn mode_name(mode: BackendExecutionMode) -> &'static str {
+        match mode {
+            BackendExecutionMode::Auto => "auto",
+            BackendExecutionMode::Upstream => "upstream",
+            BackendExecutionMode::Preview => "preview",
+        }
+    }
+
+    /// The engine block for one toolkit, from a probe of the env its `Run` uses.
+    pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
+        let (slug, module, default_upstream) = policy_for(slug)?;
+        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), so yt counts as importable.
+        let modules: &[&str] = if slug == "trident-yt" { &[module, "yt"] } else { &[module] };
+        let probe = probe_managed_packages(state, slug, modules).await;
+        let version = modules.iter().find_map(|m| probe.packages.get(*m).cloned().flatten());
+        let importable = version.is_some();
+        let mode = backend_mode(state, slug);
+        Some(json!({
+            "slug": slug,
+            "module": module,
+            "env_group": probe.env_group,
+            "python_available": probe.python_available,
+            "upstream_importable": importable,
+            "upstream_version": version,
+            "backend_mode": mode_name(mode),
+            "default_run_tries_upstream": default_upstream,
+            "default_engine": engine_for(choose_engine(default_upstream, mode, request), importable),
+            "upstream_on_request": if importable { "upstream" } else { "unavailable" },
+        }))
+    }
+
+    /// `GET /api/toolkit-engines`: the engine block of all 46 toolkits.
+    pub async fn engines_handler(State(state): State<AppState>, req: Request) -> Response {
+        let request = request_from_query(req.uri().query());
+        // `?slug=radex` answers one toolkit (one probe instead of 46).
+        let only = req.uri().query().unwrap_or("").split('&').find_map(|p| p.strip_prefix("slug=")).map(str::to_owned);
+        let mut rows = Vec::with_capacity(ENGINE_POLICY.len());
+        for (slug, _, _) in ENGINE_POLICY {
+            if only.as_deref().is_some_and(|o| o != *slug) {
+                continue;
+            }
+            if let Some(v) = engine_view(&state, slug, &request).await {
+                rows.push(v);
+            }
+        }
+        Json(json!({ "count": rows.len(), "toolkits": rows })).into_response()
+    }
+
+    const MAX_GUARDED_BODY: usize = 4 * 1024 * 1024;
+
+    fn toolkit_slug<'a>(path: &'a str, suffix: &str) -> Option<&'a str> {
+        path.strip_prefix("/api/")?
+            .strip_prefix("toolkits/")?
+            .strip_suffix(suffix)
+            .filter(|s| !s.is_empty() && !s.contains('/'))
+    }
+
+    /// Adds `engine` to the JSON of `GET /api/toolkits/<slug>/status`.
+    pub async fn toolkit_status_engine_middleware(
+        State(state): State<AppState>,
+        req: Request,
+        next: Next,
+    ) -> Response {
+        let request = request_from_query(req.uri().query());
+        let mut req = req;
+        let slug = (req.method() == Method::GET)
+            .then(|| toolkit_slug(req.uri().path(), "/status").map(str::to_owned))
+            .flatten();
+        if slug.is_some() {
+            // Outside the status cache and changing the body: a cached ETag no longer describes it.
+            req.headers_mut().remove(header::IF_NONE_MATCH);
+        }
+        let resp = next.run(req).await;
+        let Some(slug) = slug else { return resp };
+        if !resp.status().is_success() {
+            return resp;
+        }
+        let Some(view) = engine_view(&state, &slug, &request).await else {
+            return resp;
+        };
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_GUARDED_BODY).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "status body too large").into_response();
+        };
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(mut map)) => {
+                map.insert("engine".into(), view);
+                parts.headers.remove(header::CONTENT_LENGTH);
+                parts.headers.remove(header::ETAG);
+                Response::from_parts(parts, axum::body::Body::from(Value::Object(map).to_string()))
+            }
+            _ => Response::from_parts(parts, axum::body::Body::from(bytes)),
+        }
+    }
+
+    /// A number the handler changed far beyond rounding: another sign, or more than `factor` times off.
+    fn grossly_changed(sent: f64, kept: f64, factor: f64) -> bool {
+        if !sent.is_finite() || !kept.is_finite() {
+            return true;
+        }
+        if (sent < 0.0 && kept >= 0.0) || (sent > 0.0 && kept <= 0.0) {
+            return true;
+        }
+        sent != 0.0 && (kept.abs() > factor * sent.abs() || sent.abs() > factor * kept.abs())
+    }
+
+    /// First request number that the response's echoed config shows was silently clamped by far.
+    pub fn clamped_field(sent: &Map<String, Value>, resp: &Value) -> Option<(String, f64, f64)> {
+        let echoes: Vec<&Map<String, Value>> = ["config", "request", "params", "inputs"]
+            .iter()
+            .filter_map(|k| resp.get(*k).and_then(Value::as_object))
+            .chain(resp.as_object())
+            .collect();
+        // A toolkit that says in `warnings` that it changed a number (e.g. a coarsened dt) is honest, not
+        // silent, but only for a change of up to 10^4 (a dt coarsened to fit the step budget): a number further off, or of the wrong sign, is a 400 either way.
+        let warned = |k: &str| {
+            resp.get("warnings")
+                .and_then(Value::as_array)
+                .is_some_and(|w| w.iter().filter_map(Value::as_str).any(|t| t.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|x| x == k)))
+        };
+        for (k, v) in sent {
+            let Some(s) = v.as_f64() else { continue };
+            let factor = if warned(k) { 1.0e4 } else { 10.0 };
+            for e in &echoes {
+                if let Some(kept) = e.get(k).and_then(Value::as_f64) {
+                    // An angle within two turns that was normalised into [0, 360) (PHOEBE omega_deg -10 -> 350) is the same value.
+                    if k.ends_with("_deg") && s.abs() <= 720.0 && (s - kept).rem_euclid(360.0).min((kept - s).rem_euclid(360.0)) < 1e-6 {
+                        break;
+                    }
+                    if grossly_changed(s, kept, factor) {
+                        return Some((k.clone(), s, kept));
+                    }
+                    break;
+                }
+            }
+        }
+        None
+    }
+
+    /// Make a 4xx name the one numeric field the request sent when the handler's message does not.
+    fn name_the_field(err: &str, sent: &Map<String, Value>) -> Option<String> {
+        let words: Vec<&str> = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+        if sent.keys().any(|k| words.contains(&k.as_str())) {
+            return None;
+        }
+        let mut nums = sent.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k);
+        match (nums.next(), nums.next()) {
+            (Some(k), None) => Some(k.clone()),
+            _ => None,
+        }
+    }
+
+    fn field_error(status: StatusCode, field: &str, msg: &str) -> Response {
+        (status, Json(json!({ "error": format!("Parameter '{field}': {msg}"), "field": field }))).into_response()
+    }
+
+    /// Guards `POST /api/toolkits/<slug>/run`: a number the toolkit clamped by far is a 400 naming the
+    /// field, a 4xx without a field name gets one when the request sent a single number, and a body that
+    /// is not valid JSON (for example 1e999) never reaches a 200.
+    pub async fn toolkit_input_guard_middleware(req: Request, next: Next) -> Response {
+        if !(req.method() == Method::POST && toolkit_slug(req.uri().path(), "/run").is_some()) {
+            return next.run(req).await;
+        }
+        let (parts, body) = req.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_GUARDED_BODY).await else {
+            return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "request body too large" }))).into_response();
+        };
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        let sent = parsed.as_ref().and_then(|v| v.as_object().cloned());
+        let valid_json = parsed.is_some() || bytes.iter().all(u8::is_ascii_whitespace);
+        let resp = next
+            .run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+            .await;
+        if resp.status().is_success() && !valid_json {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Request body is not valid JSON; numbers must be finite" })),
+            )
+                .into_response();
+        }
+        let Some(sent) = sent else { return resp };
+        if !sent.values().any(Value::is_number) {
+            return resp;
+        }
+        let status = resp.status();
+        if !(status == StatusCode::OK || status.is_client_error()) {
+            return resp;
+        }
+        let (rparts, rbody) = resp.into_parts();
+        let Ok(rbytes) = axum::body::to_bytes(rbody, 16 * 1024 * 1024).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "toolkit response too large" }))).into_response();
+        };
+        let rjson = serde_json::from_slice::<Value>(&rbytes).ok();
+        if status == StatusCode::OK {
+            if let Some((field, got, kept)) = rjson.as_ref().and_then(|v| clamped_field(&sent, v)) {
+                return field_error(
+                    StatusCode::BAD_REQUEST,
+                    &field,
+                    &format!("{got} is outside the supported range (the toolkit used {kept})"),
+                );
+            }
+        } else {
+            // A handler's {"error"} or an extractor's plain text (which names Rust types, so the
+            // message here is rewritten plainly).
+            let text = String::from_utf8_lossy(&rbytes).into_owned();
+            let err = rjson
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or(&text);
+            let words: Vec<&str> = err.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+            if let Some(k) = sent.keys().find(|k| words.contains(&k.as_str())) {
+                if rjson.is_none() {
+                    return field_error(status, k, "the value is not valid for this field");
+                }
+            } else if let Some(field) = name_the_field(err, &sent) {
+                let msg = if rjson.is_none() { "the value is not valid for this field" } else { err };
+                return field_error(status, &field, msg);
+            }
+        }
+        Response::from_parts(rparts, axum::body::Body::from(rbytes))
+    }
+
+    /// Adds `"retryable": true` to a `POST /api/toolkits/<slug>/run` answer that fell back to the
+    /// built-in engine because the upstream worker timed out (see [`fallback_reason`]): the package
+    /// was still starting, and asking again will usually reach it.
+    pub async fn retryable_marker_middleware(req: Request, next: Next) -> Response {
+        let is_run = req.method() == Method::POST && toolkit_slug(req.uri().path(), "/run").is_some();
+        let resp = next.run(req).await;
+        if !is_run || !resp.status().is_success() {
+            return resp;
+        }
+        let (mut parts, body) = resp.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "toolkit response too large" }))).into_response();
+        };
+        let marked = bytes
+            .windows(STILL_STARTING.len())
+            .any(|w| w == STILL_STARTING.as_bytes())
+            .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+            .flatten()
+            .and_then(|mut v| {
+                let hit = v.get("fallback_reason").and_then(Value::as_str).is_some_and(|r| r.starts_with(STILL_STARTING));
+                v.as_object_mut().filter(|_| hit)?.insert("retryable".into(), json!(true));
+                Some(v.to_string())
+            });
+        match marked {
+            Some(text) => {
+                parts.headers.remove(header::CONTENT_LENGTH);
+                Response::from_parts(parts, axum::body::Body::from(text))
+            }
+            None => Response::from_parts(parts, axum::body::Body::from(bytes)),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn policy_has_46_unique_slugs() {
+            let mut s: Vec<_> = ENGINE_POLICY.iter().map(|p| p.0).collect();
+            s.sort();
+            s.dedup();
+            assert_eq!(s.len(), 46);
+        }
+
+        #[test]
+        fn default_engine_follows_mode_and_import() {
+            use BackendExecutionMode::*;
+            assert_eq!(default_engine(Auto, true, true), "upstream");
+            assert_eq!(default_engine(Auto, true, false), "builtin_rust");
+            assert_eq!(default_engine(Auto, false, true), "builtin_rust");
+            assert_eq!(default_engine(Upstream, false, true), "upstream");
+            assert_eq!(default_engine(Upstream, false, false), "unavailable");
+            assert_eq!(default_engine(Preview, true, true), "builtin_rust");
+        }
+
+        #[test]
+        fn choose_engine_precedence() {
+            use BackendExecutionMode::{Auto, Preview as BPreview, Upstream};
+            use EngineChoice::{Preview, RequireUpstream, TryUpstream};
+            let c = |d, m, r: Value| choose_engine(d, m, &r);
+            assert_eq!(c(true, Auto, json!({})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({})), Preview);
+            assert_eq!(c(true, BPreview, json!({"engine_mode": "upstream"})), Preview);
+            assert_eq!(c(false, Upstream, json!({"engine_mode": "preview"})), RequireUpstream);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "preview"})), Preview);
+            assert_eq!(c(true, Auto, json!({"prefer_upstream": false})), Preview);
+            assert_eq!(c(false, Auto, json!({"prefer_upstream": true})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({"engine_mode": " Upstream "})), RequireUpstream);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "auto"})), TryUpstream);
+            assert_eq!(request_from_query(Some("engine_mode=preview&prefer_upstream=true")), json!({"engine_mode": "preview", "prefer_upstream": true}));
+        }
+
+        #[test]
+        fn clamp_detection_ignores_rounding_and_catches_gross_changes() {
+            let sent = |v: Value| v.as_object().unwrap().clone();
+            let r = json!({"config": {"h0": 45.0, "n": 12, "snr": 100.2}});
+            assert!(clamped_field(&sent(json!({"h0": -5})), &r).is_some());
+            assert!(clamped_field(&sent(json!({"h0": 1e9})), &r).is_some());
+            assert!(clamped_field(&sent(json!({"h0": 44.0})), &r).is_none());
+            assert!(clamped_field(&sent(json!({"n": 12.4})), &r).is_none());
+            assert!(clamped_field(&sent(json!({"snr": 100.0})), &r).is_none());
+            assert!(clamped_field(&sent(json!({"absent": -1})), &r).is_none());
+            // A warned change passes only when modest: 1e30 clamped to 5000 with a warning is still a 400.
+            let w = json!({"config": {"t_end": 5000.0, "dt": 0.01}, "warnings": ["Requested t_end=1e30 was clamped to 5000.", "Requested dt=0.001 was clamped to 0.01"]});
+            assert_eq!(clamped_field(&sent(json!({"t_end": 1e30})), &w).map(|c| c.0).as_deref(), Some("t_end"));
+            assert!(clamped_field(&sent(json!({"dt": 0.001})), &w).is_none());
+            assert!(clamped_field(&sent(json!({"dt": -1})), &w).is_some());
+            let ang = json!({"config": {"omega_deg": 350.0}});
+            assert!(clamped_field(&sent(json!({"omega_deg": -10})), &ang).is_none());
+            assert!(clamped_field(&sent(json!({"omega_deg": -9000})), &ang).is_some());
+            let s = sent(json!({"a": 1, "b": "x"}));
+            assert_eq!(name_the_field("invalid value", &s).as_deref(), Some("a"));
+            assert!(name_the_field("bad 'a' value", &s).is_none());
+            assert!(name_the_field("invalid", &sent(json!({"a": 1, "b": 2}))).is_none());
         }
     }
 }

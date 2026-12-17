@@ -125,10 +125,7 @@ pub async fn halotools_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let backend_pref = match state.backends.mode_for("halotools") {
-        BackendExecutionMode::Auto => state.backends.mode_for("halomod"),
-        other => other,
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "halotools");
     let prefer_upstream = match backend_pref {
         BackendExecutionMode::Preview => false,
         BackendExecutionMode::Upstream => true,
