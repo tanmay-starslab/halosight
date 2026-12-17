@@ -21,6 +21,19 @@ class AtlasParityLive(unittest.TestCase):
         man = {"stars": {"S0": {"gz": {"path": "a.gz"}}, "S1": {"gz": {"path": "b.gz"}}}, "gas": [{"gz": {"path": "c.gz"}}]}
         self.assertEqual(sorted(c["gz"] for c in m.walk_cubes(man)), ["a.gz", "b.gz", "c.gz"])
 
+    def test_star_gz_gaps_walk_the_real_manifest_shape(self):
+        man = json.loads((m.ROOT / "portals" / "cgm" / "data" / "viz" / "manifest_v2.json").read_text())
+        self.assertGreaterEqual(len(list(m.walk_cubes(man["stars"], "/stars"))), 5)
+        heads = []
+        with tempfile.TemporaryDirectory() as d:
+            url = m.HF_PREFIX + "x/resolve/main/manifest_v2.json"
+            f = Path(d) / m.hashlib.sha1(url.encode()).hexdigest()
+            f.write_text(json.dumps(man))
+            f.with_suffix(".ct").write_text("application/json")
+            m.hf_head = lambda u: heads.append(u)
+            self.assertEqual(m.star_gz_gaps([url], Path(d)), [])
+        self.assertGreaterEqual(len(heads), 5)
+
     def test_compare_is_zero_for_equal_and_over_tolerance_for_a_ring(self):
         import numpy as np
         from PIL import Image

@@ -240,10 +240,9 @@ def star_gz_gaps(manifest_urls: list[str], cache: Path) -> list[str]:
             m = json.loads(hf_fetch(murl, cache)[0].read_bytes())
         except Exception:
             continue
-        cubes = m.get("cubes") or m.get("fields") or {}
         base = murl.rsplit("/", 1)[0] + "/"
-        for c in walk_cubes(cubes):
-            if c["name"] and "star" in c["name"].lower() and c["gz"]:
+        for c in walk_cubes(m.get("stars") or {}, "/stars"):  # tng50-viz/2 keeps star cubes under stars.cubes
+            if c["gz"]:
                 try:
                     hf_head(urllib.parse.urljoin(base, c["gz"]))
                 except urllib.error.HTTPError as e:
@@ -361,6 +360,8 @@ def main() -> int:
                 fails += [f"{nm} page error: {e}" for e in r["errors"][:2]]
                 fails += [f"{nm} view {k} did not settle" for k, s in r["settle"].items() if s != "settled"]
             fails += [f"HaloSight {m}" for m in dict.fromkeys(rh["inexact"])]
+            if not (rh["manifests"] or ra["manifests"]):
+                fails.append("no manifest request seen, so no star cube was checked for a gzip copy")
             gaps = star_gz_gaps(rh["manifests"] + ra["manifests"], cache)
             fails += [f"no gzip copy hosted for star cube {g_}" for g_ in gaps[:3]] + ([f"{len(gaps)} star cubes without gzip in all"] if len(gaps) > 3 else [])
             for k, fa in ra["frames"].items():
