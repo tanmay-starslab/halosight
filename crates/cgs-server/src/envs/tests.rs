@@ -2089,3 +2089,14 @@ async fn envs_status_route_etag_304_and_generation_invalidation() {
         .unwrap();
     assert_eq!(resp_after_bump_304.status(), StatusCode::NOT_MODIFIED);
 }
+
+#[test]
+fn only_the_cigale_lock_needs_git_lfs() {
+    let cigale = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolkits/envs/cigale/uv.lock"),
+    )
+    .expect("cigale lock");
+    assert!(GroupSpec::new("cigale", "", &cigale).needs_git_lfs());
+    assert!(!GroupSpec::new("mini", "", MINI_LOCK).needs_git_lfs());
+    assert!(GIT_LFS_MISSING_MSG.contains("git lfs install"));
+}

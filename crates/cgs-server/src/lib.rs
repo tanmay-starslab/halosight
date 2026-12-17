@@ -7245,7 +7245,15 @@ pub mod ppxf_toolkit_api {
         let mut fallback_reason: Option<String> = None;
         if want_upstream {
             match run_upstream_ppxf_worker(&state, &prepared).await {
-                Ok(result) => return (StatusCode::OK, Json(result)).into_response(),
+                Ok(result) => {
+                    // The default `engine_used` middleware would stamp "builtin_rust" on a real pPXF run.
+                    let ver = result.upstream_version.clone().unwrap_or_default();
+                    let mut body = serde_json::to_value(&result).unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("engine_used".to_string(), serde_json::json!(format!("upstream_ppxf ({ver})")));
+                    }
+                    return (StatusCode::OK, Json(body)).into_response();
+                }
                 Err((code, msg)) => {
                     if effective_mode == "upstream" {
                         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
