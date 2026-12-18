@@ -1456,8 +1456,12 @@ mod tests {
             assert_eq!(parse_budget(Some(bad)), DEFAULT_EXACT_2D_TIME_BUDGET_S, "{bad}");
         }
         assert!(exact_2d_ns_per_eval() > 0.5);
-        // the old refusal (2.5e8 evaluations at 512^2) now passes a 30 s budget, huge work still fails
-        assert!(with_exact_budget_s(30.0, || check_exact_2d_time_budget(250_000_000)).is_ok());
+        // The old refusal (2.5e8 evaluations at 512^2) passes once the budget covers the measured cost
+        // (the check is time based, so the test must not assume how fast this machine is: a slow shared CI
+        // runner calibrates more ns per evaluation and failed the earlier fixed 30 s assertion); huge work still fails.
+        let need_s = 250_000_000.0 * exact_2d_ns_per_eval() * 1e-9;
+        assert!(with_exact_budget_s(need_s * 2.0 + 1.0, || check_exact_2d_time_budget(250_000_000)).is_ok());
+        assert!(with_exact_budget_s(need_s * 0.5, || check_exact_2d_time_budget(250_000_000)).is_err());
         let err = with_exact_budget_s(30.0, || check_exact_2d_time_budget(u64::MAX / 4)).unwrap_err();
         assert!(err.contains("work budget exceeded") && err.contains(EXACT_BUDGET_ENV), "{err}");
         assert!(with_exact_budget_s(1e-9, || check_exact_2d_time_budget(1_000_000)).is_err());
