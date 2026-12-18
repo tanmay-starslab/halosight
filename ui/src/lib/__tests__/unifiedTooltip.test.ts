@@ -1322,7 +1322,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     const nonShortcuts = [
       'Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)',
       'Rolling frame time (ms)',
-      'Open Searchable Documentation (/docs)',
+      'Open Documentation',
       'Snapshot number (0-99)',
       'Download FITS-compatible spectral product bundle (JSON)',
       'Scale Radius (kpc)',

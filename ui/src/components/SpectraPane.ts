@@ -8284,7 +8284,7 @@ export class SpectraPane {
       return;
     }
     this.absorberStripEl.innerHTML =
-      `<span class="spectra-mm-badge">SPICE${shown.length < inWindow.length ? ` ${shown.length}/${inWindow.length}` : ''}</span>` +
+      `<span class="spectra-mm-badge" data-tooltip="Absorbers found along the sightline with SALSA SPICE">Absorbers${shown.length < inWindow.length ? ` ${shown.length} of ${inWindow.length}` : ''}</span>` +
       `<div class="spectra-mm-items">${chips.join('')}</div>`;
     this.absorberStripEl.hidden = false;
   }

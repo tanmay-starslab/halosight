@@ -761,8 +761,11 @@ describe('Shell DOM behavior (happy-dom)', () => {
         (document.activeElement as HTMLElement).dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
         );
-        const lastId = options[options.length - 1].dataset.objectId!;
-        assert.equal(store.get().activeObject.id, lastId);
+        // The list is windowed: the last of 507 rows is created on demand, so check it by position, not by the stale snapshot.
+        const lastRow = listbox.querySelector<HTMLElement>('[role="option"][aria-selected="true"]')!;
+        assert.equal(lastRow.getAttribute('aria-posinset'), lastRow.getAttribute('aria-setsize'));
+        assert.equal(store.get().activeObject.id, lastRow.dataset.objectId);
+        assert.equal(document.activeElement, lastRow, 'End moves focus to the last row even though it was not rendered');
 
         (document.activeElement as HTMLElement).dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,

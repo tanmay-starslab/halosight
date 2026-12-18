@@ -959,7 +959,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Virtual Observatory: IVOA VOTable 1.4 & SAMP Hub Bridge',
+      'Send to Other Astronomy Tools (VOTable, SAMP)',
       'Export VOTable 1.4 XML (UCD1+/VOUnits) and 1-click SAMP broadcast to TOPCAT, Aladin & DS9',
       'virtual observatory vo ivoa votable 1.4 xml samp hub topcat aladin ds9 saoimageds9 broadcast fits table ucd vounit',
       31,
@@ -1229,7 +1229,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Universal Multi-Code Simulation Importer & Schema Mapper',
+      'Import Simulation from Other Codes',
       'Auto-detect & load SWIFT, Gadget-4, AREPO, RAMSES, Enzo, ChaNGa/Tipsy, Astropy ECSV & CSV/TSV',
       'universal importer simulation schema mapper unit converter swift eagle gadget4 arepo gizmo ramses info enzo amr tipsy changa gasoline ecsv astropy csv tsv ipac',
       32,
@@ -1789,7 +1789,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Project Bundler (.cgsproj.json), Deep Links & Reproducibility',
+      'Save Project Bundle',
       'Save/restore verified .cgsproj.json sessions, copy shareable deep-link URLs, load 5 starter templates & export JOSS BibTeX',
       'project bundler cgsproj json save load restore share deep link url template reproducibility joss apj bibtex sha256 fingerprint',
       34,
