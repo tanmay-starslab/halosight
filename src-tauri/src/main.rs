@@ -757,6 +757,13 @@ fn updater_pubkey_configured(plugins: &tauri::utils::config::PluginConfig) -> bo
 
 struct UpdateInstallState {
     in_flight: Arc<AtomicBool>,
+    /// Verified download waiting for "Restart to update"; held in memory only.
+    staged: std::sync::Mutex<Option<StagedUpdate>>,
+}
+
+struct StagedUpdate {
+    update: tauri_plugin_updater::Update,
+    bytes: Vec<u8>,
 }
 
 struct UpdateInstallInFlight(Arc<AtomicBool>);
@@ -867,17 +874,11 @@ fn verify_expected_update_version(expected: Option<&str>, actual: &str) -> Resul
     Ok(())
 }
 
-/// Downloads the update, verifies its minisign signature against the embedded public key,
-/// emits progress events, shuts down background services, installs it and restarts the app.
-#[tauri::command]
-async fn desktop_update_install(
-    app: tauri::AppHandle,
-    expected_version: Option<String>,
-) -> Result<(), String> {
-    let _guard = install_update_preflight(
-        &app.config().plugins,
-        &app.state::<UpdateInstallState>().in_flight,
-    )?;
+/// Re-checks the manifest and returns the update, refusing a version other than `expected`.
+async fn fetch_expected_update(
+    app: &tauri::AppHandle,
+    expected_version: Option<&str>,
+) -> Result<tauri_plugin_updater::Update, String> {
     let updater = app
         .updater_builder()
         .timeout(DESKTOP_UPDATE_CHECK_TIMEOUT)
@@ -890,9 +891,16 @@ async fn desktop_update_install(
     )
     .await?
     .ok_or_else(|| "no update available".to_string())?;
-    verify_expected_update_version(expected_version.as_deref(), &update.version)?;
+    verify_expected_update_version(expected_version, &update.version)?;
     update.timeout = Some(DESKTOP_UPDATE_INSTALL_TIMEOUT);
+    Ok(update)
+}
 
+/// Downloads and signature-verifies the package, emitting `cgs-update-progress` events.
+async fn download_update_bytes(
+    app: &tauri::AppHandle,
+    update: &tauri_plugin_updater::Update,
+) -> Result<Vec<u8>, String> {
     let app_for_chunk = app.clone();
     let app_for_finish = app.clone();
     let downloaded = Arc::new(AtomicU64::new(0));
@@ -902,8 +910,8 @@ async fn desktop_update_install(
 
     run_with_timeout(
         DESKTOP_UPDATE_INSTALL_TIMEOUT,
-        "update download and install",
-        update.download_and_install(
+        "update download",
+        update.download(
             move |chunk_len, content_length| {
                 let total_dl = downloaded_for_chunk
                     .fetch_add(chunk_len as u64, Ordering::Relaxed)
@@ -915,8 +923,7 @@ async fn desktop_update_install(
                     (Some(p), Some(prev)) => p != prev,
                     (Some(_), None) => true,
                     (None, _) => {
-                        total_dl == chunk_len as u64
-                            || total_dl % (64 * 1024) < chunk_len as u64
+                        total_dl == chunk_len as u64 || total_dl % (64 * 1024) < chunk_len as u64
                     }
                 };
                 if should_emit {
@@ -935,7 +942,7 @@ async fn desktop_update_install(
                 let _ = app_for_finish.emit(
                     "cgs-update-progress",
                     DesktopUpdateProgress {
-                        stage: "installing",
+                        stage: "downloaded",
                         downloaded_bytes: downloaded_for_finish.load(Ordering::Relaxed),
                         total_bytes: None,
                     },
@@ -943,13 +950,61 @@ async fn desktop_update_install(
             },
         ),
     )
-    .await?;
+    .await
+}
 
+/// Background step: downloads and verifies the update, then keeps it in memory. Nothing is
+/// installed and the app keeps running until `desktop_update_install` is called.
+#[tauri::command]
+async fn desktop_update_download(
+    app: tauri::AppHandle,
+    expected_version: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<UpdateInstallState>();
+    let _guard = install_update_preflight(&app.config().plugins, &state.in_flight)?;
+    let update = fetch_expected_update(&app, expected_version.as_deref()).await?;
+    let bytes = download_update_bytes(&app, &update).await?;
+    *state.staged.lock().map_err(|e| e.to_string())? = Some(StagedUpdate { update, bytes });
+    Ok(())
+}
+
+/// Installs the staged download (or downloads first when none is staged), shuts down
+/// background services and restarts. The signature is verified again by the plugin's `install`.
+#[tauri::command]
+async fn desktop_update_install(
+    app: tauri::AppHandle,
+    expected_version: Option<String>,
+) -> Result<(), String> {
+    let state = app.state::<UpdateInstallState>();
+    let _guard = install_update_preflight(&app.config().plugins, &state.in_flight)?;
+    let staged = state.staged.lock().map_err(|e| e.to_string())?.take();
+    let (update, bytes) = match staged {
+        Some(s)
+            if verify_expected_update_version(expected_version.as_deref(), &s.update.version)
+                .is_ok() =>
+        {
+            (s.update, s.bytes)
+        }
+        _ => {
+            let update = fetch_expected_update(&app, expected_version.as_deref()).await?;
+            let bytes = download_update_bytes(&app, &update).await?;
+            (update, bytes)
+        }
+    };
+    let _ = app.emit(
+        "cgs-update-progress",
+        DesktopUpdateProgress {
+            stage: "installing",
+            downloaded_bytes: bytes.len() as u64,
+            total_bytes: None,
+        },
+    );
+    update.install(&bytes).map_err(|e| e.to_string())?;
     let _ = app.emit(
         "cgs-update-progress",
         DesktopUpdateProgress {
             stage: "restarting",
-            downloaded_bytes: downloaded.load(Ordering::Relaxed),
+            downloaded_bytes: bytes.len() as u64,
             total_bytes: None,
         },
     );
@@ -1437,6 +1492,7 @@ fn main() {
         .manage(runtime_cleanup)
         .manage(UpdateInstallState {
             in_flight: Arc::new(AtomicBool::new(false)),
+            staged: std::sync::Mutex::new(None),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
@@ -1489,6 +1545,7 @@ fn main() {
             await_openrouter_oauth_callback,
             cancel_openrouter_oauth_listener,
             desktop_update_check,
+            desktop_update_download,
             desktop_update_install
         ])
         .setup(move |app| {
@@ -1993,6 +2050,7 @@ mod tests {
                 "allow-get-embedded-server-config",
                 "allow-take-pending-open-files",
                 "allow-desktop-update-check",
+                "allow-desktop-update-download",
                 "allow-desktop-update-install",
                 "allow-start-openrouter-oauth-listener",
                 "allow-await-openrouter-oauth-callback",
@@ -2025,6 +2083,14 @@ mod tests {
         assert!(authority
             .resolve_access(
                 "desktop_update_install",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_download",
                 "main",
                 "main",
                 &tauri::ipc::Origin::Local
@@ -2076,6 +2142,14 @@ mod tests {
         assert!(authority
             .resolve_access(
                 "desktop_update_install",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_download",
                 "main-created-1",
                 "main-created-1",
                 &tauri::ipc::Origin::Local
@@ -2147,6 +2221,9 @@ mod tests {
             .is_none());
         assert!(authority
             .resolve_access("desktop_update_install", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("desktop_update_download", "main", "main", &remote)
             .is_none());
         assert!(authority
             .resolve_access("get_embedded_server_config", "main", "main", &remote)

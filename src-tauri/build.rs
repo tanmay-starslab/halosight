@@ -5,6 +5,7 @@ fn main() {
                 "get_embedded_server_config",
                 "take_pending_open_files",
                 "desktop_update_check",
+                "desktop_update_download",
                 "desktop_update_install",
                 "start_openrouter_oauth_listener",
                 "await_openrouter_oauth_callback",
