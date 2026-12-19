@@ -733,7 +733,7 @@ export class HelpModal {
           <h3>901-Object Multi-Scale Catalog &amp; Favorites</h3>
           <p>All <strong>901 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, <strong>Favorites bookmarking</strong>, and sorting (Default, Mass ↓, Name):</p>
           <ul>
-            <li><strong>Favorites (<code>★</code>) &amp; Saved Filter:</strong> Hover or focus any object row in the Left Rail and click the star button to bookmark it. Favorites persist across sessions in <code>localStorage</code> (<code>cgs_favorites_v1</code>) and can be isolated with the <strong>Saved</strong> filter pill.</li>
+            <li><strong>Favorites (<span class="help-inline-icon" role="img" aria-label="star">${iconSvg('star', 12)}</span>) &amp; Saved Filter:</strong> Hover or focus any object row in the Left Rail and click the star button to bookmark it. Favorites persist across sessions in <code>localStorage</code> (<code>cgs_favorites_v1</code>) and can be isolated with the <strong>Saved</strong> filter pill.</li>
             <li><strong>Shareable Deep-Link URLs:</strong> Every selected object updates the URL hash (e.g. <code>#scale=ICM&amp;obj=icm-tngc_h14258311&amp;layout=split&amp;theme=dark</code>) so bookmarks, page reloads, and shared links open the exact galaxy or cluster automatically.</li>
           </ul>
           <table class="help-table">

@@ -1,4 +1,4 @@
-// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (45 tests; three already compute style in happy-dom); the rest regex-match rule text and were not converted to computed-style checks (see calmGraphiteModalsFloatingComputed.test.ts for the pattern); no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (41 tests; three compute style in happy-dom; the theme alias, light token contrast and three modal contrast tests moved to studioCssAuditComputed.test.ts); the rest are stylesheet text checks: lazy-split import and non-duplication wiring (bundle structure, no DOM output), focus-visible and media-query cascade rules (happy-dom does not match :focus-visible or evaluate @media), z-index order and rule-location audits; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -167,44 +167,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   const darkThemeBlock = extractRuleBody(studioCss, ":root,\n[data-theme='dark']");
   const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
 
-  it('defines theme variable aliases in both dark and light themes', () => {
-    const requiredAliases: Array<[string, string]> = [
-      ['--bg-panel', 'var(--bg-surface-solid)'],
-      ['--bg-surface-1', 'var(--bg-surface)'],
-      ['--surface-2', 'var(--bg-surface-2)'],
-      ['--border-subtle', 'var(--border-hairline)'],
-      ['--shadow-lg', 'var(--shadow-modal)'],
-      ['--ease-out', 'var(--ease-flow)'],
-    ];
-
-    for (const [alias, target] of requiredAliases) {
-      assert.equal(getVarValue(darkThemeBlock, alias), target);
-      assert.equal(getVarValue(lightThemeBlock, alias), target);
-    }
-  });
-
-  it('uses theme-aware surfaces and WCAG AA Light Mode active tab contrast for emcee/dynesty Studio', () => {
-    const overlay = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-overlay');
-    const dialog = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-dialog');
-    const kpiCard = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-main .kpi-card');
-    const codePreview = extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-panels .code-preview');
-    const lightActiveTab = extractRuleBody(
-      emceeDynestyToolkitModalCss,
-      '[data-theme=\'light\'] .emcee-dynesty-main .tablist-bar button[role="tab"].active',
-    );
-
-    assert.match(overlay, /background:\s*var\(--modal-scrim\);/);
-    assert.match(dialog, /background:\s*var\(--bg-surface-solid\);/);
-    assert.match(kpiCard, /background:\s*var\(--bg-surface-2\);/);
-    assert.match(codePreview, /background:\s*var\(--bg-canvas\);/);
-
-    const colorMatch = lightActiveTab.match(/color:\s*(#[0-9a-fA-F]{6});/);
-    assert.ok(colorMatch, 'Expected hex color on Light Mode emcee/dynesty active tab');
-    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
-    const ratio = contrastRatio(parseHexRgb(colorMatch[1]), lightSolid);
-    assert.ok(ratio >= 4.5, `Expected >= 4.5:1 contrast for Light Mode active tab, got ${ratio.toFixed(2)}:1`);
-  });
-
   it('enforces a monotonic z-index scale across drawers, menus, modals, palette, DnD overlay, and toast', () => {
     const zDrawer = Number(getVarValue(darkThemeBlock, '--z-drawer'));
     const zMenu = Number(getVarValue(darkThemeBlock, '--z-menu'));
@@ -267,44 +229,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(extractRuleBody(allModalCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
 
-  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode --gold and --emerald tokens', () => {
-    const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
-    const solid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
-    const surface2Match = getVarValue(lightThemeBlock, '--bg-surface-2').match(
-      /rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\)/,
-    );
-    assert.ok(surface2Match, 'Expected rgba() for Light Mode --bg-surface-2');
-    const surface2 = blendRgbaOver(
-      [
-        Number(surface2Match[1]),
-        Number(surface2Match[2]),
-        Number(surface2Match[3]),
-        Number(surface2Match[4]),
-      ],
-      canvas,
-    );
-
-    const gold = parseHexRgb(getVarValue(lightThemeBlock, '--gold'));
-    const emerald = parseHexRgb(getVarValue(lightThemeBlock, '--emerald'));
-
-    for (const [label, fg] of [
-      ['--gold', gold],
-      ['--emerald', emerald],
-    ] as const) {
-      for (const [bgName, bg] of [
-        ['--bg-canvas', canvas],
-        ['--bg-surface-2', surface2],
-        ['--bg-surface-solid', solid],
-      ] as const) {
-        const ratio = contrastRatio(fg, bg);
-        assert.ok(
-          ratio >= 4.5,
-          `Expected Light Mode ${label} on ${bgName} >= 4.5:1, got ${ratio.toFixed(2)}:1`,
-        );
-      }
-    }
-  });
-
   it('prevents 1fr grid overflow clipping in .radex-body and .emcee-dynesty-body', () => {
     assert.match(
       extractRuleBody(radexToolkitModalCss, '.radex-body'),
@@ -346,23 +270,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     const itemFocusCombined = itemFocusMatches.join('\n');
     assert.doesNotMatch(itemFocusCombined, /outline:\s*none;/);
     assert.match(itemFocusCombined, /outline:\s*2px solid var\(--focus-ring\);/);
-  });
-
-  it('meets WCAG 2.2 AA contrast for Light Mode .athena-status-bar.is-error and .ms-header-icon', () => {
-    const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
-    const surface2 = blendRgbaOver([233, 233, 226, 0.94], canvas);
-
-    const athenaErr = extractRuleBody(athenaToolkitModalCss, "[data-theme='light'] .athena-status-bar.is-error");
-    const athenaColor = athenaErr.match(/color:\s*(#[0-9a-fA-F]{6});/);
-    assert.ok(athenaColor, 'Expected Light Mode color override on .athena-status-bar.is-error');
-    const athenaRatio = contrastRatio(parseHexRgb(athenaColor[1]), surface2);
-    assert.ok(athenaRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .athena-status-bar.is-error, got ${athenaRatio.toFixed(2)}:1`);
-
-    const msIcon = extractRuleBody(multiSimCompareModalCss, "[data-theme='light'] .ms-header-icon");
-    const msColor = msIcon.match(/color:\s*(#[0-9a-fA-F]{6});/);
-    assert.ok(msColor, 'Expected Light Mode color override on .ms-header-icon');
-    const msRatio = contrastRatio(parseHexRgb(msColor[1]), surface2);
-    assert.ok(msRatio >= 4.5, `Expected >= 4.5:1 for Light Mode .ms-header-icon, got ${msRatio.toFixed(2)}:1`);
   });
 
   it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in modal-backdrop-shell.css', () => {

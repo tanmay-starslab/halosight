@@ -277,7 +277,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           return { ok: true, lab, opened: 'Remote SSH & HPC Cluster Compute' };
         case 'universal_importer':
           host.openUniversalImporter();
-          return { ok: true, lab, opened: 'Universal Multi-Code Simulation Importer' };
+          return { ok: true, lab, opened: 'Import Simulation from Other Codes' };
         case 'vo_interop': {
           const validVoTabs: ReadonlySet<VoInteropTabId> = new Set([
             'votable',
