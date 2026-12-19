@@ -1,5 +1,6 @@
 import { bindDisplayPrefs, RESET_DISPLAY_EVENT } from './state/displayPrefs';
 import { installRailResize } from './lib/railResize';
+import { requestUpdateCheck } from './lib/updateBus';
 import { installPopoutSizeMemory } from './lib/popoutWindow';
 import { installProvenanceLineHook } from './lib/engineProvenanceLine';
 import './styles/fonts.css';
@@ -1184,11 +1185,7 @@ function bootstrap(): () => void {
     'help',
     () => import('./components/HelpModal'),
     (m) => {
-      const inst = new m.HelpModal();
-      if (!inst.updateEl.isConnected) {
-        root.appendChild(inst.updateEl);
-      }
-      return inst;
+      return new m.HelpModal();
     },
     {
       ...lazyModalBase,
@@ -3572,18 +3569,6 @@ function bootstrap(): () => void {
     close: () => spectra.closeIonZoom(),
   });
   modalManager.register({
-    id: 'update',
-    get el() {
-      return helpModal.getInstance()?.updateEl;
-    },
-    isOpen: () => store.get().updateModalOpen,
-    close: (opts) => {
-      if (!store.get().updateModalOpen) return;
-      if (!opts?.silent) uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
-    },
-  });
-  modalManager.register({
     id: 'bgActivity',
     get el() {
       return bgActivityController.getDrawerEl();
@@ -5257,7 +5242,9 @@ function bootstrap(): () => void {
     exportBtn.addEventListener('click', () => {
       openExportStudio('figure');
     });
-    const themeBtn = headerRight.querySelector('[data-action="toggle-theme"]');
+    // The update pill stays the right-most header item.
+    const themeBtn =
+      headerRight.querySelector('[data-action="toggle-theme"]') ?? headerRight.querySelector('[data-slot="update-pill"]');
     if (themeBtn) {
       headerRight.insertBefore(exportBtn, themeBtn);
     } else {
@@ -6078,8 +6065,7 @@ function bootstrap(): () => void {
     const storeModalChanged =
       changed.has('paletteOpen') ||
       changed.has('hdf5ModalOpen') ||
-      changed.has('helpModalOpen') ||
-      changed.has('updateModalOpen');
+      changed.has('helpModalOpen');
 
     if (changed.has('hdf5ModalOpen') && state.hdf5ModalOpen) {
       void hdf5Modal.ensureLoaded().catch((err) => {
@@ -6090,14 +6076,11 @@ function bootstrap(): () => void {
         }
       });
     }
-    if (
-      (changed.has('helpModalOpen') && state.helpModalOpen) ||
-      (changed.has('updateModalOpen') && state.updateModalOpen)
-    ) {
+    if (changed.has('helpModalOpen') && state.helpModalOpen) {
       void helpModal.ensureLoaded().catch((err) => {
-        store.patch({ helpModalOpen: false, updateModalOpen: false });
+        store.patch({ helpModalOpen: false });
         const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load Help / Updater modal', msg);
+        showToast('Failed to load Help modal', msg);
       });
     }
     if (storeModalChanged) {
@@ -6108,9 +6091,7 @@ function bootstrap(): () => void {
             ? 'hdf5'
             : changed.has('helpModalOpen') && state.helpModalOpen
               ? 'help'
-              : changed.has('updateModalOpen') && state.updateModalOpen
-                ? 'update'
-                : null;
+              : null;
       if (activeStoreModalId) {
         modalManager.noteOpened(activeStoreModalId, { closeOthers: true });
       }
@@ -6191,7 +6172,7 @@ function bootstrap(): () => void {
         case 'menu:updater':
           exportModal.close({ silent: true });
           uisfx.play('popover-open');
-          modalManager.open('update', () => store.openUpdateModal());
+          requestUpdateCheck();
           break;
       }
     };
@@ -6967,11 +6948,9 @@ function bootstrap(): () => void {
 
   requestAnimationFrame(handleResize);
   const idleWarmup = scheduleIdleWarmup();
-  if (isTauriRuntime()) {
-    void Promise.all([import('./lib/autoUpdate'), import('./styles/cgs-update-card.css')])
-      .then(([m]) => disposers.push(m.startAutoUpdate()))
-      .catch(() => {});
-  }
+  void Promise.all([import('./lib/autoUpdate'), import('./styles/cgs-update.css')])
+    .then(([m]) => disposers.push(m.startAutoUpdate()))
+    .catch(() => {});
   void checkBackendHealth().then((health) => {
     if (health) {
       store.updateTelemetry({

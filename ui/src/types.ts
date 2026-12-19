@@ -443,7 +443,6 @@ export interface StudioState {
   hdf5ModalOpen: boolean;
   helpModalOpen: boolean;
   helpTab: HelpTabId;
-  updateModalOpen: boolean;
   searchQuery: string;
   suiteFilter: string;
   sortBy: CatalogSortId;

@@ -6,9 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
-import { store } from '../../state/store';
 import { Hdf5Modal } from '../Hdf5Modal';
-import { HelpModal } from '../HelpModal';
 import { NotebookConsoleDrawer } from '../NotebookConsoleDrawer';
 import { ObsOverlayPicker } from '../ObsOverlayPicker';
 import { RemoteComputeModal } from '../RemoteComputeModal';
@@ -132,29 +130,6 @@ describe('Accessibility behaviour, mounted', () => {
           assert.equal(live.getAttribute('role'), 'status');
           assert.equal(live.getAttribute('aria-live'), 'polite');
           m.destroy();
-        },
-      );
-    });
-  });
-
-  it('HelpModal update status declares aria-live after a release check', async () => {
-    await withDom(async ({ document }) => {
-      await stubFetch(
-        (url) =>
-          url.includes('/api/check-update')
-            ? json({ current_version: '1.0.0', latest_version: '1.0.0', update_available: false, status: 'up_to_date' })
-            : null,
-        async () => {
-          const help = new HelpModal();
-          document.body.appendChild(help.el);
-          store.patch({ updateModalOpen: true });
-          await tick(300);
-          const box = help.updateEl.querySelector('.update-status-box');
-          assert.ok(box, 'update status box must render');
-          assert.equal(box.getAttribute('role'), 'status');
-          assert.equal(box.getAttribute('aria-live'), 'polite');
-          store.patch({ updateModalOpen: false });
-          help.destroy?.();
         },
       );
     });

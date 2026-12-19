@@ -1,11 +1,15 @@
 /**
- * Launch-time and periodic update check for the desktop app.
- * Signed in-app install when the shell has an updater key; otherwise a card that links the installer.
- * Every failure is silent (debug log only). Skipped version and last-check time live in localStorage.
+ * The one update UI: a header pill (states below) with a small popover.
+ * Scheduled checks are silent. Signed builds download in the background and offer Restart to update;
+ * unsigned builds can only link the installer, and the UI never claims otherwise.
+ * Skipped version and last-check time live in localStorage.
  */
+import { APP_VERSION } from '../data/catalog';
+import { setManualUpdateCheck } from './updateBus';
 import {
   checkForUpdates,
   desktopUpdateCheckDetailed,
+  desktopUpdateDownload,
   desktopUpdateInstall,
   isTauriRuntime,
   pickInstallerAsset,
@@ -59,24 +63,40 @@ function httpsOr(href: string | undefined, fallback: string): string {
   return href && /^https:\/\//i.test(href) ? href : fallback;
 }
 
-/** Signed install when the shell can do it, else the GitHub release lookup. Null means nothing to show. */
-export async function resolveOffer(): Promise<UpdateOffer | null> {
+export interface ReleaseCheck {
+  offer: UpdateOffer | null;
+  /** False when the answer is "nothing found" because the lookup failed, not because we are current. */
+  verified: boolean;
+}
+
+/** Signed install when the shell can do it, else the GitHub release lookup. */
+export async function checkRelease(): Promise<ReleaseCheck> {
   const desk = await desktopUpdateCheckDetailed();
   const st = desk.status;
   if (st?.enabled) {
-    if (!st.available || !st.version) return null;
-    return { version: st.version, notes: st.notes ?? '', kind: 'install', href: '', label: 'Install and restart' };
+    if (!st.available || !st.version) return { offer: null, verified: true };
+    return { offer: { version: st.version, notes: st.notes ?? '', kind: 'install', href: '', label: 'Restart to update' }, verified: true };
   }
   const res = await checkForUpdates();
-  if (!res.update_available) return null;
-  const asset = pickInstallerAsset(res.assets, res.platform, res.arch);
+  if (!res.update_available) {
+    return { offer: null, verified: !desk.error && res.status !== 'offline' && res.status !== 'releases_page' };
+  }
+  const asset = isTauriRuntime() ? pickInstallerAsset(res.assets, res.platform, res.arch) : undefined;
   return {
-    version: res.latest_version,
-    notes: res.notes,
-    kind: 'download',
-    href: httpsOr(asset?.url, httpsOr(res.release_url, RELEASES_URL)),
-    label: asset ? 'Download' : 'Open Releases',
+    offer: {
+      version: res.latest_version,
+      notes: res.notes,
+      kind: 'download',
+      href: httpsOr(asset?.url, httpsOr(res.release_url, RELEASES_URL)),
+      label: asset ? 'Download' : 'Open Releases',
+    },
+    verified: true,
   };
+}
+
+/** Null means nothing to show (current, or the lookup failed). */
+export async function resolveOffer(): Promise<UpdateOffer | null> {
+  return (await checkRelease()).offer;
 }
 
 export interface SchedulerOptions {
@@ -123,14 +143,21 @@ export function createUpdateScheduler(o: SchedulerOptions): { start(): void; sto
 }
 
 /** Release notes as DOM nodes built from text only: headings, bullets, plain lines. */
-export function renderNotes(notes: string): HTMLElement {
+export function renderNotes(notes: string, maxLines = Infinity): HTMLElement {
   const box = document.createElement('div');
   box.className = 'cgs-update-notes';
   const clean = (s: string) =>
     s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
+  let rows = 0;
+  let cut = notes.length > NOTES_MAX_CHARS;
   for (const raw of notes.slice(0, NOTES_MAX_CHARS).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
+    if (rows >= maxLines) {
+      cut = true;
+      break;
+    }
+    rows++;
     const row = document.createElement('div');
     const head = /^#{1,6}\s+(.*)$/.exec(line);
     const item = /^[-*+]\s+(.*)$/.exec(line);
@@ -145,7 +172,7 @@ export function renderNotes(notes: string): HTMLElement {
     }
     box.append(row);
   }
-  if (notes.length > NOTES_MAX_CHARS) {
+  if (cut) {
     const more = document.createElement('div');
     more.className = 'cgs-update-notes-more';
     more.textContent = '…';
@@ -154,156 +181,324 @@ export function renderNotes(notes: string): HTMLElement {
   return box;
 }
 
-export function progressLabel(p: DesktopUpdateProgress): string {
-  if (p.stage === 'restarting') return 'Restarting…';
-  if (p.stage === 'installing') return 'Installing…';
-  if (p.total_bytes && p.total_bytes > 0) {
-    return `Downloading… ${Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))}%`;
+/** Percent 0..100 while the size is known, else null. */
+export function progressPercent(p: DesktopUpdateProgress): number | null {
+  if (p.stage === 'downloaded') return 100;
+  return p.total_bytes && p.total_bytes > 0
+    ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
+    : null;
+}
+
+export type UpdateView =
+  | { s: 'idle' }
+  | { s: 'checking' }
+  | { s: 'current'; verified: boolean }
+  | { s: 'available'; offer: UpdateOffer; error?: string }
+  | { s: 'downloading'; offer: UpdateOffer; pct: number | null }
+  | { s: 'ready'; offer: UpdateOffer; restarting?: boolean; error?: string };
+
+export interface UpdateDeps {
+  check(): Promise<ReleaseCheck>;
+  download(version: string, onProgress: (p: DesktopUpdateProgress) => void): Promise<void>;
+  install(version: string): Promise<void>;
+  isSkipped(version: string): boolean;
+  skip(version: string): void;
+  currentVersion: string;
+}
+
+export function pillLabel(v: UpdateView): string {
+  switch (v.s) {
+    case 'checking':
+      return 'Checking';
+    case 'current':
+      return v.verified ? 'Up to date' : 'Could not check';
+    case 'available':
+      return 'Update available';
+    case 'downloading':
+      return v.pct === null ? 'Downloading' : `Downloading ${v.pct}%`;
+    case 'ready':
+      return v.restarting ? 'Restarting' : 'Restart to update';
+    default:
+      return '';
   }
-  return p.downloaded_bytes > 0 ? `Downloading… ${(p.downloaded_bytes / 1048576).toFixed(1)} MB` : 'Downloading…';
 }
 
-export interface CardHandlers {
-  onLater(): void;
-  onSkip(version: string): void;
-  install?: (version: string, onProgress: (p: DesktopUpdateProgress) => void) => Promise<void>;
-  onInstallState?: (running: boolean) => void;
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export interface UpdateController {
+  check(manual: boolean): Promise<void>;
+  /** True while a check, download or restart is under way, or a finished download waits. */
+  busy(): boolean;
+  view(): UpdateView;
+  dispose(): void;
 }
 
-/** Corner card, not a modal: nothing is focused on mount, Escape means Later. */
-export function mountUpdateCard(host: HTMLElement, offer: UpdateOffer, h: CardHandlers): () => void {
-  const card = document.createElement('section');
-  card.className = 'cgs-update-card';
-  card.setAttribute('role', 'region');
-  card.setAttribute('aria-label', 'Update available');
-  card.setAttribute('aria-live', 'polite');
+/** Drives the header pill and its popover. The pill is hidden unless there is something to say. */
+export function createUpdateController(
+  pill: HTMLElement,
+  deps: UpdateDeps,
+  host: HTMLElement = document.body,
+): UpdateController {
+  const label = pill.querySelector<HTMLElement>('[data-slot="update-label"]') ?? pill;
+  let view: UpdateView = { s: 'idle' };
+  let pop: HTMLElement | null = null;
+  let manualShown = false;
+  let disposed = false;
 
-  const title = document.createElement('div');
-  title.className = 'cgs-update-title';
-  title.textContent = `HaloSight ${offer.version} is available`;
-  card.append(title);
-  if (offer.notes.trim()) card.append(renderNotes(offer.notes));
+  const set = (v: UpdateView) => {
+    if (disposed) return;
+    view = v;
+    renderPill();
+    if (pop) renderPop();
+  };
+  const offerOf = () => ('offer' in view ? view.offer : null);
 
-  const note = document.createElement('div');
-  note.className = 'cgs-update-line';
-  if (offer.kind === 'download') note.textContent = 'Automatic install is off for this build.';
-  card.append(note);
+  function renderPill() {
+    // closePop() drops a manual "up to date" answer, so the pill is visible exactly when there is something to say.
+    pill.hidden = view.s === 'idle';
+    pill.dataset.state = view.s;
+    label.textContent = pillLabel(view);
+    pill.setAttribute('aria-expanded', String(Boolean(pop)));
+    const o = offerOf();
+    pill.setAttribute('data-tooltip', o ? `${pillLabel(view)}, HaloSight ${o.version}` : pillLabel(view) || 'Software update');
+    pill.setAttribute('aria-label', pillLabel(view) || 'Software update');
+  }
 
-  const row = document.createElement('div');
-  row.className = 'cgs-update-actions';
-  const mkBtn = (text: string, tip: string, cls: string) => {
+  function place() {
+    if (!pop) return;
+    const r = pill.getBoundingClientRect();
+    pop.style.top = `${Math.round(r.bottom + 6)}px`;
+    pop.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+  }
+
+  function button(text: string, cls: string, tip: string, on: () => void, disabled = false) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = cls;
     b.textContent = text;
+    b.disabled = disabled;
     b.setAttribute('data-tooltip', tip);
+    b.addEventListener('click', on);
     return b;
-  };
-  const skip = mkBtn('Skip this version', `Stay quiet until a version after ${offer.version}`, 'mini-pill-btn');
-  const later = mkBtn('Later', 'Ask again in a few hours', 'mini-pill-btn');
-  let primary: HTMLElement;
-  if (offer.kind === 'install') {
-    primary = mkBtn(offer.label, 'Download, verify and restart', 'primary-btn');
-  } else {
-    const a = document.createElement('a');
-    a.className = 'primary-btn';
-    a.textContent = offer.label;
-    a.href = offer.href;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    a.setAttribute('data-tooltip', 'Opens the installer download in your browser');
-    primary = a;
   }
-  row.append(skip, later, primary);
-  card.append(row);
 
-  let installing = false;
-  const close = () => {
-    window.removeEventListener('keydown', onKey);
-    card.remove();
-  };
-  const onKey = (e: KeyboardEvent) => {
-    const t = e.target as Node | null;
-    const free = !t || t === document.body || t === document.documentElement || card.contains(t);
-    if (e.key === 'Escape' && !e.defaultPrevented && !installing && free) {
-      h.onLater();
-      close();
+  function renderPop() {
+    if (!pop) return;
+    const hadFocus = pop.contains(document.activeElement);
+    pop.replaceChildren();
+    const o = offerOf();
+    const title = document.createElement('div');
+    title.className = 'cgs-update-title';
+    title.textContent =
+      view.s === 'checking'
+        ? 'Checking for updates'
+        : view.s === 'current'
+          ? view.verified
+            ? `HaloSight ${deps.currentVersion} is up to date`
+            : 'Could not check for updates'
+          : `HaloSight ${o?.version ?? ''}`;
+    pop.append(title);
+    if (o?.notes.trim()) pop.append(renderNotes(o.notes, 5));
+
+    const line = document.createElement('div');
+    line.className = 'cgs-update-line';
+    line.setAttribute('data-slot', 'update-line');
+    if (view.s === 'available' && view.error) line.textContent = view.error;
+    else if (view.s === 'available' && view.offer.kind === 'download') line.textContent = 'Automatic install is off for this build';
+    else if (view.s === 'downloading') line.textContent = pillLabel(view);
+    else if (view.s === 'ready' && view.error) line.textContent = view.error;
+    else if (view.s === 'ready' && view.restarting) line.textContent = 'Restarting';
+    pop.append(line);
+
+    const row = document.createElement('div');
+    row.className = 'cgs-update-actions';
+    const close = () => closePop(true);
+    const recheck = () => void api.check(true);
+    if (view.s === 'available') {
+      const { offer } = view;
+      row.append(button('Skip this version', 'mini-pill-btn', `Do not offer ${offer.version} again`, () => { deps.skip(offer.version); set({ s: 'idle' }); closePop(false); }));
+      if (offer.kind === 'install') {
+        row.append(button('Retry', 'primary-btn', 'Download the update again', () => void startDownload(offer)));
+      } else {
+        const a = document.createElement('a');
+        a.className = 'primary-btn';
+        a.textContent = offer.label;
+        a.href = offer.href;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.setAttribute('data-tooltip', 'Opens the installer download in your browser');
+        row.append(a);
+      }
+    } else if (view.s === 'ready') {
+      row.append(button('Later', 'mini-pill-btn', 'Keep working, restart whenever you like', close, Boolean(view.restarting)));
+      const offer = view.offer;
+      row.append(button('Restart to update', 'primary-btn', 'Quit and reopen on the new version', () => void restart(offer), Boolean(view.restarting)));
+    } else if (view.s === 'current') {
+      row.append(button('Check again', 'mini-pill-btn', 'Look for updates again', recheck));
+      row.append(button('Close', 'primary-btn', 'Close', close));
     }
-  };
-  // window, registered after the app's own Escape handler: whatever it consumes (menu, modal, hands-free) never reaches the card.
-  window.addEventListener('keydown', onKey);
-  skip.addEventListener('click', () => {
-    if (installing) return;
-    h.onSkip(offer.version);
-    close();
-  });
-  later.addEventListener('click', () => {
-    if (installing) return;
-    h.onLater();
-    close();
-  });
-  if (offer.kind === 'install' && h.install) {
-    const btn = primary as HTMLButtonElement;
-    btn.addEventListener('click', () => {
-      if (installing) return;
-      installing = true;
-      h.onInstallState?.(true);
-      for (const b of [skip, later, btn]) b.disabled = true;
-      btn.textContent = 'Downloading…';
-      note.textContent = '';
-      h.install!(offer.version, (p) => {
-        if (btn.isConnected) btn.textContent = progressLabel(p);
-      }).catch((err: unknown) => {
-        installing = false;
-        h.onInstallState?.(false);
-        for (const b of [skip, later, btn]) b.disabled = false;
-        btn.textContent = offer.label;
-        note.textContent = `Install failed: ${err instanceof Error ? err.message : String(err)}`;
-      });
-    });
+    pop.append(row);
+    if (hadFocus) pop.querySelector<HTMLElement>('.primary-btn')?.focus();
+    place();
   }
-  host.append(card);
-  return close;
+
+  function onKey(e: KeyboardEvent) {
+    const t = e.target as Node | null;
+    const el = t instanceof HTMLElement ? t : null;
+    // Typing Escape in a field belongs to that field; anywhere else it dismisses the popover.
+    const free = !el || !(el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) || Boolean(pop?.contains(el));
+    const locked = view.s === 'ready' && view.restarting;
+    if (e.key === 'Escape' && !e.defaultPrevented && free && !locked) closePop(true);
+  }
+  function onPointer(e: Event) {
+    const t = e.target as Node | null;
+    if (t && !pop?.contains(t) && !pill.contains(t)) closePop(false);
+  }
+
+  function openPop(focus: boolean) {
+    if (pop) return;
+    pop = document.createElement('div');
+    pop.className = 'cgs-update-pop';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Software update');
+    host.append(pop);
+    // Same rule as the app's other transient surfaces: window-level, registered after the app's own Escape handler.
+    window.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointer, true);
+    window.addEventListener('resize', place);
+    renderPill();
+    renderPop();
+    if (focus) pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
+  }
+
+  function closePop(restoreFocus: boolean) {
+    if (!pop) return;
+    const inside = pop.contains(document.activeElement);
+    pop.remove();
+    pop = null;
+    window.removeEventListener('keydown', onKey);
+    document.removeEventListener('pointerdown', onPointer, true);
+    window.removeEventListener('resize', place);
+    if (manualShown && (view.s === 'current' || view.s === 'checking')) {
+      manualShown = false;
+      if (view.s === 'current') view = { s: 'idle' };
+    }
+    renderPill();
+    if (restoreFocus && inside && !pill.hidden) pill.focus();
+  }
+
+  async function startDownload(offer: UpdateOffer) {
+    set({ s: 'downloading', offer, pct: null });
+    try {
+      await deps.download(offer.version, (p) => {
+        if (view.s === 'downloading') set({ s: 'downloading', offer, pct: progressPercent(p) });
+      });
+      set({ s: 'ready', offer });
+    } catch (err) {
+      set({ s: 'available', offer, error: `Download failed: ${errText(err)}` });
+    }
+  }
+
+  async function restart(offer: UpdateOffer) {
+    set({ s: 'ready', offer, restarting: true });
+    try {
+      await deps.install(offer.version);
+    } catch (err) {
+      set({ s: 'ready', offer, error: `Restart failed: ${errText(err)}` });
+    }
+  }
+
+  const api: UpdateController = {
+    busy: () => view.s === 'checking' || view.s === 'downloading' || view.s === 'ready',
+    view: () => view,
+    async check(manual) {
+      if (disposed) return;
+      if (api.busy() && view.s !== 'checking') {
+        if (manual) openPop(true);
+        return;
+      }
+      if (view.s === 'checking') return;
+      if (manual) {
+        manualShown = true;
+        set({ s: 'checking' });
+        openPop(false);
+      }
+      let res: ReleaseCheck;
+      try {
+        res = await deps.check();
+      } catch (err) {
+        console.debug('update check failed', err);
+        res = { offer: null, verified: false };
+      }
+      if (disposed) return;
+      if (!res.offer) {
+        if (manual) {
+          set({ s: 'current', verified: res.verified });
+          if (pop && (!document.activeElement || document.activeElement === document.body)) {
+            pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
+          }
+        }
+        else if (res.verified) set({ s: 'idle' });
+        return;
+      }
+      // Manual checks ignore Skip; scheduled ones respect it.
+      if (!manual && deps.isSkipped(res.offer.version)) {
+        set({ s: 'idle' });
+        return;
+      }
+      set({ s: 'available', offer: res.offer });
+      if (res.offer.kind === 'install') void startDownload(res.offer);
+      // A manual check opened the popover with no focus yet: hand it over unless the user is typing elsewhere.
+      if (manual && pop && (!document.activeElement || document.activeElement === document.body)) {
+        pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
+      }
+    },
+    dispose() {
+      closePop(false);
+      disposed = true;
+    },
+  };
+
+  pill.addEventListener('click', () => (pop ? closePop(true) : openPop(true)));
+  renderPill();
+  return api;
 }
 
-/** Desktop only. Returns a disposer. */
-export function startAutoUpdate(host: HTMLElement = document.body): () => void {
-  if (!isTauriRuntime()) return () => {};
-  let open: (() => void) | null = null;
-  let installing = false;
+export function realDeps(): UpdateDeps {
+  return {
+    check: checkRelease,
+    download: desktopUpdateDownload,
+    install: (v) => desktopUpdateInstall(v),
+    isSkipped: (v) => isSkipped(v),
+    skip: (v) => setSkipped(v),
+    currentVersion: APP_VERSION,
+  };
+}
+
+/** Mounts the pill controller. Scheduled checks run in the desktop main window only. Returns a disposer. */
+export function startAutoUpdate(
+  pill: HTMLElement | null = document.querySelector<HTMLElement>('[data-slot="update-pill"]'),
+  deps: UpdateDeps = realDeps(),
+): () => void {
+  if (!pill) return () => {};
+  const ctl = createUpdateController(pill, deps);
+  setManualUpdateCheck(() => void ctl.check(true));
+  const scheduled = isTauriRuntime() && document.documentElement.dataset.popout !== 'true';
   const sched = createUpdateScheduler({
-    busy: () => open !== null || installing,
+    busy: () => ctl.busy(),
     run: async () => {
-      const offer = await resolveOffer();
+      await ctl.check(false);
       try {
         localStorage.setItem(LAST_CHECK_KEY, String(Date.now()));
       } catch {
         // ignore
       }
-      if (!offer || isSkipped(offer.version) || open) return;
-      const done = () => {
-        open = null;
-      };
-      const close = mountUpdateCard(host, offer, {
-        onLater: done,
-        onSkip: (v) => {
-          setSkipped(v);
-          done();
-        },
-        install: (v, onProgress) => desktopUpdateInstall(v, onProgress),
-        onInstallState: (r) => {
-          installing = r;
-        },
-      });
-      open = () => {
-        close();
-        done();
-      };
     },
   });
-  sched.start();
+  if (scheduled) sched.start();
   return () => {
     sched.stop();
-    open?.();
+    setManualUpdateCheck(null);
+    ctl.dispose();
   };
 }

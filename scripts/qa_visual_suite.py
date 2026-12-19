@@ -2026,11 +2026,10 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _step_updater() -> dict[str, Any]:
                         open_header_menu_cmd("help", "check-updates")
                         dialog = page.locator(
-                            "[role='dialog'][aria-label='Check for Updates'], "
-                            "[role='dialog'][aria-labelledby='cgs-update-title']"
+                            "[role='dialog'][aria-label='Software update']"
                         ).first
                         dialog.wait_for(state="visible")
-                        box = dialog.locator(".update-status-box")
+                        box = dialog.locator(".cgs-update-title")
                         box.wait_for(state="visible", timeout=15000)
                         status_txt = box.inner_text().strip()
                         page.wait_for_timeout(200)
@@ -2042,7 +2041,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         screenshot_name="09_updater_modal.png",
                         page_ref=page,
                     )
-                    page.locator("[data-action='close-update']").click()
+                    page.keyboard.press("Escape")
                     page.wait_for_timeout(200)
 
                     # Step 10b: Click-to-Inspect Ion Subplot -> Linked 3D Parcel Highlight (before leaving CGM)

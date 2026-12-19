@@ -522,7 +522,7 @@ export async function desktopUpdateCheck(): Promise<DesktopUpdateStatus | null> 
 }
 
 export interface DesktopUpdateProgress {
-  stage: 'downloading' | 'installing' | 'restarting';
+  stage: 'downloading' | 'downloaded' | 'installing' | 'restarting';
   downloaded_bytes: number;
   total_bytes: number | null;
 }
@@ -532,8 +532,9 @@ type TauriEventListen = <T>(
   handler: (ev: { payload?: T }) => void,
 ) => Promise<() => void>;
 
-/** Download, verify, install and restart. Rejects with the host's error message on failure. */
-export async function desktopUpdateInstall(
+/** Runs one shell update command while forwarding `cgs-update-progress` events. */
+async function runUpdateCommand(
+  command: 'desktop_update_download' | 'desktop_update_install',
   expectedVersion?: string,
   onProgress?: (progress: DesktopUpdateProgress) => void,
 ): Promise<void> {
@@ -557,15 +558,12 @@ export async function desktopUpdateInstall(
           unlisten = stop;
         }
       } catch {
-        // Ignore progress listener setup failures so the install itself can proceed
+        // Ignore progress listener setup failures so the command itself can proceed
       }
     }
   }
   try {
-    await invoke<void>(
-      'desktop_update_install',
-      expectedVersion ? { expectedVersion } : undefined,
-    );
+    await invoke<void>(command, expectedVersion ? { expectedVersion } : undefined);
   } finally {
     cleanedUp = true;
     if (unlisten) {
@@ -576,6 +574,22 @@ export async function desktopUpdateInstall(
       }
     }
   }
+}
+
+/** Background step: download and verify, keep the package in the shell. Nothing is installed. */
+export function desktopUpdateDownload(
+  expectedVersion?: string,
+  onProgress?: (progress: DesktopUpdateProgress) => void,
+): Promise<void> {
+  return runUpdateCommand('desktop_update_download', expectedVersion, onProgress);
+}
+
+/** Install the downloaded package (downloading first when none is kept) and restart. */
+export function desktopUpdateInstall(
+  expectedVersion?: string,
+  onProgress?: (progress: DesktopUpdateProgress) => void,
+): Promise<void> {
+  return runUpdateCommand('desktop_update_install', expectedVersion, onProgress);
 }
 
 export function hasTauriBridge(): boolean {

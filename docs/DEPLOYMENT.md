@@ -162,10 +162,11 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
 ## 4. Desktop In-App Updates (Tauri Updater)
 
 The desktop app checks `latest.json` on the latest GitHub release and, when a newer signed build
-is listed, offers **Install and restart** in Help > Check for Updates. The download is verified
-against the public key built into the app before it is installed. Builds without a key (local
-builds, or releases made before the key was set) show a download link to the installer for your
-OS and CPU instead.
+is listed, downloads it in the background (header pill, Downloading) and then shows **Restart to
+update**. The download is verified against the public key built into the app, and nothing is
+installed until you restart. Builds without a key (local builds, or releases made before the key
+was set) show the pill Update available with a download link to the installer for your OS and CPU
+instead. Help > Check for Updates opens the same popover. See `docs/RELEASE_SIGNING.md`.
 
 The release workflow (`.github/workflows/release.yml`) **requires** signed updater artifacts by
 default and **fails closed** when `TAURI_SIGNING_PRIVATE_KEY` or `TAURI_UPDATER_PUBKEY` is
