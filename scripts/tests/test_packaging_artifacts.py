@@ -33,6 +33,7 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         self.assertIn("npm run build", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
+        self.assertIn("ui/src/data/catalog_901.json", text)
         self.assertIn("Cargo.lock", text)
         self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("/app/ui/dist", text)
@@ -77,6 +78,7 @@ class TestPackagingArtifacts(unittest.TestCase):
         self.assertIn("Cargo.lock /build/Cargo.lock", text)
         self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
+        self.assertIn("ui/src/data/catalog_901.json /build/ui/src/data/catalog_901.json", text)
         self.assertIn("/opt/halosight/scripts", text)
         self.assertRegex(text, r"pip install --no-cache-dir numpy==\S+ h5py==\S+ scipy==\S+ yt==\S+")
         self.assertIn("CGS_SCRIPTS_DIR", text)

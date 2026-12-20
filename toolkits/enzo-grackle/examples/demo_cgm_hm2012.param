@@ -1,0 +1,18 @@
+# Enzo / Grackle CGM test parameter deck (HM2012 UV background + Cloudy metals)
+ProblemType                            = 30
+TopGridRank                            = 3
+TopGridDimensions                      = 64 64 64
+ComovingCoordinates                    = 1
+CosmologyOmegaMatterNow                = 0.3089
+CosmologyOmegaBaryonNow                = 0.0486
+CosmologyOmegaLambdaNow                = 0.6911
+CosmologyHubbleConstantNow             = 0.6774
+CosmologyFinalRedshift                 = 2.000
+use_grackle                            = 1
+with_radiative_cooling                 = 1
+primordial_chemistry                   = 2
+metal_cooling                          = 1
+UVbackground                           = 1
+grackle_data_file                      = CloudyData_UVB=HM2012.h5
+LWbackground_intensity                 = 0.000
+H2_self_shielding                      = 3

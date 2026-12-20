@@ -28,6 +28,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo/ ./.cargo/
 COPY crates/ ./crates/
 COPY scripts/cgs_backends_probe.py ./scripts/cgs_backends_probe.py
+COPY ui/src/data/catalog_901.json ./ui/src/data/catalog_901.json
 
 RUN cargo build --locked --release --bin cgs-server --bin cgs
 

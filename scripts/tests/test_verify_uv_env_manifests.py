@@ -476,6 +476,60 @@ def test_detects_lab_manifest_env_and_package_mismatch(tmp_path: Path) -> None:
     assert "UNKNOWN_LAB_ENV_GROUP" in _violation_codes(report2)
 
 
+def test_lab_manifest_allows_platform_wheel_caveat_registered_in_labs_api(tmp_path: Path) -> None:
+    repo = _build_minimal_repo(tmp_path)
+    labs_api = repo / "crates" / "cgs-server" / "src" / "labs_api.rs"
+    labs_api.write_text(
+        'pub const LAB_PREFLIGHT_CAVEATS: &[LabPreflightCaveat] = &[LabPreflightCaveat {\n'
+        '    toolkit: "enzo-grackle",\n'
+        '    package: "gracklepy",\n'
+        '    pinned_version: "1.2",\n'
+        '    python_abi: "cp312",\n'
+        '    wheel_platforms: &["linux-x86_64"],\n'
+        '    no_wheel_platforms: &["windows", "linux-aarch64"],\n'
+        '    caveat: "test",\n'
+        '}];\n',
+        encoding="utf-8",
+    )
+    eg_manifest = repo / "toolkits" / "enzo-grackle" / "toolkit.toml"
+    eg_manifest.parent.mkdir(parents=True, exist_ok=True)
+    eg_manifest.write_text(
+        'id = "enzo-grackle"\n'
+        'env = "alpha"\n'
+        "[upstream]\n"
+        'package = "gracklepy"\n',
+        encoding="utf-8",
+    )
+    report = mod.audit_repository(repo)
+    assert report.ok, [v.to_dict() for v in report.all_violations]
+
+    # Unregistered missing package in the same repo must still fail.
+    other = repo / "toolkits" / "other_lab" / "toolkit.toml"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text('id = "other_lab"\nenv = "alpha"\n[upstream]\npackage = "missing_pkg"\n', encoding="utf-8")
+    report2 = mod.audit_repository(repo)
+    assert not report2.ok
+    assert "LAB_UPSTREAM_PKG_MISSING_FROM_LOCK" in _violation_codes(report2)
+
+    # Empty or comment-only no_wheel_platforms must not exempt a missing package.
+    labs_api.write_text(
+        'pub const LAB_PREFLIGHT_CAVEATS: &[LabPreflightCaveat] = &[LabPreflightCaveat {\n'
+        '    toolkit: "enzo-grackle",\n'
+        '    package: "gracklepy",\n'
+        '    pinned_version: "1.2",\n'
+        '    python_abi: "cp312",\n'
+        '    wheel_platforms: &["linux-x86_64"],\n'
+        '    no_wheel_platforms: &[ /* none */ ],\n'
+        '    caveat: "test",\n'
+        '}];\n',
+        encoding="utf-8",
+    )
+    other.unlink()
+    report3 = mod.audit_repository(repo)
+    assert not report3.ok
+    assert "LAB_UPSTREAM_PKG_MISSING_FROM_LOCK" in _violation_codes(report3)
+
+
 def test_fallback_toml_parser_rejects_duplicate_keys() -> None:
     with pytest.raises(mod.TomlParseError, match="Duplicate TOML key"):
         mod._parse_toml_fallback('[project]\nversion = "0"\nversion = "1"\n')

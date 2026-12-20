@@ -384,6 +384,8 @@ export function ensureLocalDataBrowserStyles(): void {
     }
     .ldb-root-pill,
     .ldb-filter-pill {
+      min-width: 24px;
+      min-height: 24px;
       padding: 5px 10px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
@@ -431,6 +433,8 @@ export function ensureLocalDataBrowserStyles(): void {
       font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
     }
     .ldb-btn {
+      min-width: 24px;
+      min-height: 24px;
       padding: 7px 12px;
       border-radius: 8px;
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.26));
