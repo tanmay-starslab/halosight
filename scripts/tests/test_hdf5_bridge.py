@@ -765,3 +765,94 @@ def test_hdf5_bridge_rejects_invalid_bbox_center_and_negative_boxsize(tmp_path: 
     with pytest.raises(ValueError, match="BoxSize"):
         bridge.load_parttype0_multifile(str(p_neg_box))
 
+    # Bool radius_kpc rejected
+    with pytest.raises(ValueError, match="radius_kpc"):
+        bridge._validate_radius_kpc(True)
+
+
+@pytest.mark.parametrize(
+    "bad_span",
+    [
+        (1.0, float("nan"), 1.0),
+        (1.0, 1.0, float("nan")),
+        (float("nan"), 1.0, 1.0),
+        (1.0, -5.0, 1.0),
+        (1.0, 1.0, -5.0),
+        (1.0, float("inf"), 1.0),
+        (1.0, 1.0, float("-inf")),
+        (0.0, 0.0, 0.0),
+        (1.0, 2.0),
+    ],
+)
+def test_validate_bbox_extent_kpc_rejects_nonfinite_or_negative_on_any_axis(bad_span) -> None:
+    bridge = _load_bridge()
+    with pytest.raises(ValueError, match="Invalid bbox"):
+        bridge._validate_bbox_extent_kpc(bad_span)
+
+
+def test_periodic_bbox_overflow_nan_span_is_rejected(tmp_path: Path) -> None:
+    bridge = _load_bridge()
+    p = tmp_path / "ism_60pc.hdf5"
+    _write_subkpc_ism_hdf5(p, box_kpc=0.06)
+    with pytest.raises(ValueError, match="Invalid bbox"):
+        bridge.load_parttype0_multifile(
+            str(p), bbox=(0.01, 1e308, 0.01, 0.04, -1e308, 0.04)
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_box",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        -1.0,
+        np.array([0.06, float("nan"), 0.06]),
+        np.array([0.06, -1.0, 0.06]),
+    ],
+)
+def test_hdf5_bridge_rejects_nonfinite_or_negative_boxsize(tmp_path: Path, bad_box) -> None:
+    bridge = _load_bridge()
+    p = tmp_path / "bad_box.hdf5"
+    _write_subkpc_ism_hdf5(p, box_kpc=bad_box)
+    with pytest.raises(ValueError, match="BoxSize"):
+        bridge.load_parttype0_multifile(str(p))
+
+
+@pytest.mark.parametrize("bad_boxlen", [float("nan"), float("inf"), float("-inf"), -1.0])
+def test_hdf5_bridge_rejects_nonfinite_or_negative_hydro_boxlen(tmp_path: Path, bad_boxlen: float) -> None:
+    h5py = pytest.importorskip("h5py")
+    bridge = _load_bridge()
+    p = tmp_path / "bad_ramses_boxlen.hdf5"
+    with h5py.File(p, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 1.0
+        hdr.attrs["ComovingIntegrationOn"] = 0
+        hydro = f.create_group("hydro")
+        hydro.attrs["unit_l"] = bridge.UNIT_LENGTH_CM
+        hydro.attrs["unit_d"] = 1e-24
+        hydro.attrs["unit_t"] = 1e14
+        hydro.attrs["boxlen"] = bad_boxlen
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=np.zeros((4, 3), dtype=np.float32))
+        pt0.create_dataset("Velocities", data=np.zeros((4, 3), dtype=np.float32))
+        pt0.create_dataset("Density", data=np.full(4, 1e-24, dtype=np.float32))
+        pt0.create_dataset("InternalEnergy", data=np.full(4, 100.0, dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(4, 1e-8, dtype=np.float32))
+    with pytest.raises(ValueError, match="boxlen"):
+        bridge.load_parttype0_multifile(str(p))
+
+
+def test_zero_boxsize_disables_periodic_with_zero_warning(tmp_path: Path) -> None:
+    bridge = _load_bridge()
+    p = tmp_path / "zero_box.hdf5"
+    _write_subkpc_ism_hdf5(p, box_kpc=0.0)
+    meta, _arr, _stars, stats = bridge.load_parttype0_multifile(str(p))
+    assert 0.0 < meta["box_size_kpc"] < 0.2
+    assert any("BoxSize is 0" in w for w in stats["unit_warnings"])
+    with pytest.raises(ValueError, match="non-periodic bbox"):
+        bridge.load_parttype0_multifile(str(p), bbox=(0.04, 0.01, 0.01, 0.01, 0.04, 0.04))
+
+

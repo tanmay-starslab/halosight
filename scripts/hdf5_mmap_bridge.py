@@ -1002,6 +1002,32 @@ def _flat_cosmology_tuple(
     return (100.0 * h, om, 1.0 - om)
 
 
+def _validate_non_negative_box_attr(raw_val: Any, name: str) -> float:
+    """Validate a raw BoxSize / boxlen HDF5 attribute as finite and non-negative."""
+    if hasattr(raw_val, "ravel") and callable(raw_val.ravel):
+        vals = raw_val.ravel().tolist()
+    elif hasattr(raw_val, "__len__") and not isinstance(raw_val, (str, bytes, bytearray)):
+        vals = list(raw_val)
+    else:
+        vals = [raw_val]
+    if not vals:
+        raise ValueError(f"{name} must be finite and non-negative, got {raw_val!r}")
+    parsed: list[float] = []
+    for item in vals:
+        if isinstance(item, bool):
+            raise ValueError(f"{name} must be finite and non-negative, got {raw_val!r}")
+        try:
+            f = float(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"{name} must be finite and non-negative, got {raw_val!r}"
+            ) from exc
+        if not math.isfinite(f) or f < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative, got {raw_val!r}")
+        parsed.append(f)
+    return parsed[0]
+
+
 def _extract_cosmology_and_box(
     f,
     sim_code: str,
@@ -1043,9 +1069,9 @@ def _extract_cosmology_and_box(
     omega_lambda = _first_finite(*ol_cands)
 
     if "BoxSize" in header:
-        box_raw = _attr_float(header["BoxSize"], 1000.0)
+        box_raw = _validate_non_negative_box_attr(header["BoxSize"], "Header BoxSize")
     elif units.get("units_from_hydro") and "boxlen" in hydro_attrs:
-        box_raw = _attr_float(hydro_attrs["boxlen"], 1.0)
+        box_raw = _validate_non_negative_box_attr(hydro_attrs["boxlen"], "hydro boxlen")
     else:
         box_raw = 1000.0
     unit_len_cm = units["unit_len_cm"]
@@ -2187,6 +2213,8 @@ def _validate_radius_kpc(radius_kpc: Optional[float]) -> Optional[float]:
     """Validate optional spherical crop radius [kpc]; reject <= 0 or non-finite values."""
     if radius_kpc is None:
         return None
+    if isinstance(radius_kpc, bool):
+        raise ValueError(f"radius_kpc must be a finite positive number, got {radius_kpc!r}")
     r = float(radius_kpc)
     if not math.isfinite(r) or r <= 0.0:
         raise ValueError(f"radius_kpc must be a finite positive number, got {radius_kpc!r}")
@@ -2194,13 +2222,15 @@ def _validate_radius_kpc(radius_kpc: Optional[float]) -> Optional[float]:
 
 
 def _validate_bbox_extent_kpc(bbox_span) -> float:
-    """Return max axis span [kpc] for a bbox; reject zero/negative or non-finite extents."""
-    eff_extent = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]))
-    if not math.isfinite(eff_extent) or eff_extent <= 0.0:
+    """Return max axis span [kpc] for a bbox; reject negative, non-finite, or all-zero extents."""
+    if len(bbox_span) != 3:
+        raise ValueError(f"Invalid bbox: expected 3 axis spans, got {len(bbox_span)}")
+    spans = [float(v) for v in bbox_span]
+    if any(not math.isfinite(s) or s < 0.0 for s in spans) or max(spans) <= 0.0:
         raise ValueError(
-            f"Invalid bbox: extent must be finite and positive, got {[float(v) for v in bbox_span]}"
+            f"Invalid bbox: extent must be finite and positive, got {spans}"
         )
-    return eff_extent
+    return max(spans)
 
 
 def _resolve_view_extent_kpc(box_size_kpc: float, crop_radius_kpc: Optional[float]) -> float:
@@ -3354,18 +3384,17 @@ def load_parttype0_multifile(
             hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
         # SWIFT stores h; the deposit kernels take the support radius H = kernel_gamma * h.
         hsml_to_support = _swift_kernel_gamma(f0, units_info["warnings"].append) if sim_code == "SWIFT" else 1.0
-        if primary_box_raw is not None and primary_box_raw < 0.0:
-            raise ValueError(
-                f"Header BoxSize must be non-negative, got {primary_box_raw!r}"
-            )
+        has_box_attr = ("BoxSize" in header0) or (
+            bool(units_info.get("units_from_hydro"))
+            and "hydro" in f0
+            and "boxlen" in f0["hydro"].attrs
+        )
         has_box_size = (
-            ("BoxSize" in header0)
-            or (
-                bool(units_info.get("units_from_hydro"))
-                and "hydro" in f0
-                and "boxlen" in f0["hydro"].attrs
-            )
-        ) and header_box_kpc is not None and math.isfinite(header_box_kpc) and header_box_kpc > 0.0
+            has_box_attr
+            and header_box_kpc is not None
+            and math.isfinite(header_box_kpc)
+            and header_box_kpc > 0.0
+        )
 
     # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
     load_warnings = units_info["warnings"]
@@ -3383,7 +3412,11 @@ def load_parttype0_multifile(
         )
 
     if not has_box_size:
-        _warn_once("Header BoxSize not found; periodic wrapping is off")
+        _warn_once(
+            "Header BoxSize is 0; periodic wrapping is off"
+            if has_box_attr
+            else "Header BoxSize not found; periodic wrapping is off"
+        )
     periodic_box = header_box_kpc if (has_box_size and header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
     bbox_center_pre = bbox_span_pre = None
     if bbox is not None:
