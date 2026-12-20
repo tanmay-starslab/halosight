@@ -1109,3 +1109,37 @@ async fn bricked_sync_render_of_a_big_view_asks_for_a_job() {
     assert!(ok.provenance.unwrap()["bricked"]["bytes_in_view"].as_u64().unwrap() <= SYNC_MAX_DOWNLOAD_BYTES);
     assert!(mock.ranges.reqs.load(SeqCst) > 0);
 }
+
+#[tokio::test]
+async fn tng300_icm_objects_route_to_live_tng_illustris_bundles_for_maps() {
+    let mock = Mock::start().await;
+    let raw_id = "tng300_sub1338052";
+    let object_id = "icm-tng300_sub1338052";
+    let bytes = bundle_bytes(4000, 1338052);
+    let path = format!("/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1");
+    mock.files.lock().unwrap().insert(path, Arc::new(bytes.clone()));
+
+    let state = mock.state("maps-tng300-icm-routing");
+    let urls = candidate_urls(&state, object_id, raw_id).unwrap();
+    assert_eq!(
+        urls.first(),
+        Some(&format!("{}tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1", mock.prefix))
+    );
+    assert!(!urls.iter().any(|u| u.contains("icm-cells-0")));
+
+    let sel = Selection { object_id: object_id.into(), raw_id: raw_id.into(), requested: "hosted_cells" };
+    let pf = preflight_info(&state, &sel).await.unwrap();
+    assert_eq!(pf.bytes, bytes.len() as u64);
+
+    let got = run(
+        &state,
+        json!({ "source": "hosted_cells", "object_id": object_id, "field": "nH", "method": "column", "view": "face", "half_extent_kpc": 120.0, "n_pix": 64 }),
+    )
+    .await
+    .unwrap();
+    let want = direct_map(&bytes, "nH", "column", "face", 120.0, 64, [0.0; 3], 0.0);
+    assert!(same_bits(&got.map.values, &want));
+
+    let tngc_urls = candidate_urls(&state, "icm-tngc_h14258311", "tngc_h14258311").unwrap();
+    assert!(!tngc_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")));
+}

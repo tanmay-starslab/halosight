@@ -219,6 +219,38 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
     }
 }
 
+/// The 20 TNG300-1 halos whose 400 kpc `gas.cgs1` bundles are already live in
+/// `tanmay-starslab/tng-illustris-z0-web-0` (shared across CGM and ICM catalog entries;
+/// `icm-atlas-web-0` holds ICM sightlines and metadata only).
+const TNG300_ICM_LIVE_CELLS_RAW_IDS: [&str; 20] = [
+    "tng300_sub1338052",
+    "tng300_sub1350644",
+    "tng300_sub1355775",
+    "tng300_sub1367418",
+    "tng300_sub1370133",
+    "tng300_sub1373756",
+    "tng300_sub1374416",
+    "tng300_sub1378965",
+    "tng300_sub1379575",
+    "tng300_sub1383502",
+    "tng300_sub1383532",
+    "tng300_sub1387471",
+    "tng300_sub1390930",
+    "tng300_sub1396739",
+    "tng300_sub1400458",
+    "tng300_sub1404688",
+    "tng300_sub1404742",
+    "tng300_sub1409345",
+    "tng300_sub1443129",
+    "tng300_sub1451907",
+];
+
+/// Returns `true` when `raw_id` is one of the 20 TNG300-1 objects with a live `gas.cgs1` bundle
+/// in `tanmay-starslab/tng-illustris-z0-web-0`.
+pub(crate) fn is_tng300_icm_live_cells_raw_id(raw_id: &str) -> bool {
+    TNG300_ICM_LIVE_CELLS_RAW_IDS.contains(&raw_id)
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -253,15 +285,33 @@ pub(crate) fn resolve_option_b_candidate_urls(
         return Ok(out);
     }
 
+    let atlas_scale = parse_scale(scale, object_id);
+    let is_tng300_live_cells = is_tng300_icm_live_cells_raw_id(raw_id);
+    let tng300_cells_url =
+        format!("{prefix}tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1");
+
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
         if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
             let trimmed_base = raw_base.trim_end_matches('/');
+            // ICM catalog entries set baseUrl to icm-atlas-web-0 (sightlines/metadata only);
+            // prefer the live gas.cgs1 in tng-illustris-z0-web-0 before falling back to
+            // icm-atlas-web-0 so warm and cold paths avoid 404 round-trips, while still
+            // letting any explicit non-icm-atlas-web-0 override win first.
+            if is_tng300_live_cells
+                && atlas_scale == AtlasScale::Icm
+                && trimmed_base.starts_with(&format!("{prefix}icm-atlas-web-0/"))
+            {
+                let _ = push_confined(&tng300_cells_url);
+            }
             let _ = push_confined(&format!("{trimmed_base}/gas.cgs1"));
             let _ = push_confined(&format!("{trimmed_base}/cells.cgs1"));
         }
     }
 
-    let atlas_scale = parse_scale(scale, object_id);
+    if is_tng300_live_cells {
+        let _ = push_confined(&tng300_cells_url);
+    }
+
     if let Some(entry) = state.registry.get(atlas_scale) {
         let trimmed_hf = entry.hf_base_url.trim_end_matches('/');
         if trimmed_hf.starts_with(prefix) {
@@ -1742,5 +1792,79 @@ mod tests {
         }
         assert_eq!(n, 507, "CGM catalog size changed; update this audit");
         assert!(suites.len() >= 14, "suites in catalog: {suites:?}");
+    }
+
+    /// All 20 TNG300-1 ICM catalog objects must resolve first to their live `gas.cgs1` bundle in
+    /// `tng-illustris-z0-web-0` (both with `catalog_901.json` `baseUrl` and without `base_url`),
+    /// while non-TNG300 ICM suites must not route to `tng-illustris-z0-web-0` or `icm-cells-0`.
+    #[test]
+    fn every_catalog_tng300_icm_object_resolves_to_tng_illustris_bundle() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/src/data/catalog_901.json"
+        );
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-tng300-icm-resolve");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+        let mut n = 0;
+        for o in catalog
+            .iter()
+            .filter(|o| o["scale"] == "ICM" && o["suite"] == "TNG300-1")
+        {
+            let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
+            let base = o["baseUrl"].as_str().unwrap();
+            let want = format!("{prefix}tng-illustris-z0-web-0/resolve/main/{raw}/gas.cgs1");
+
+            let with_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), Some(base), None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(with_base.first(), Some(&want), "{id} with baseUrl: {with_base:?}");
+            assert!(
+                !with_base.iter().any(|u| u.contains("icm-cells-0")),
+                "{id} must not reference icm-cells-0: {with_base:?}"
+            );
+
+            let without_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(
+                without_base.first(),
+                Some(&want),
+                "{id} without baseUrl: {without_base:?}"
+            );
+            n += 1;
+        }
+        assert_eq!(n, 20, "expected 20 TNG300-1 ICM catalog entries");
+
+        // Explicit custom base_url override (e.g. local mock server) still takes priority.
+        let custom_base = format!("{prefix}custom-override/resolve/main/tng300_sub1338052/");
+        let custom_urls = resolve_option_b_candidate_urls(
+            &state,
+            "icm-tng300_sub1338052",
+            "tng300_sub1338052",
+            Some("ICM"),
+            Some(&custom_base),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_urls.first(),
+            Some(&format!("{prefix}custom-override/resolve/main/tng300_sub1338052/gas.cgs1"))
+        );
+
+        // Other ICM suites stay on icm-atlas-web-0 only.
+        for (id, raw) in [
+            ("icm-tngc_h14258311", "tngc_h14258311"),
+            ("icm-simba100_c01_h0", "simba100_c01_h0"),
+        ] {
+            let urls = resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
+                .unwrap();
+            assert!(
+                !urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")),
+                "{id}: unexpected bundle candidate {urls:?}"
+            );
+        }
     }
 }
