@@ -158,6 +158,7 @@ def _run_job(lab_id: str, py: Path, tmp_path: Path, inputs: dict, options: dict,
     )
     proc = subprocess.run(
         [str(py), "-I", str(RUNTIME), "--job-dir", str(job)],
+        cwd=str(job),
         capture_output=True,
         text=True,
         env=env,
@@ -298,6 +299,15 @@ Path(outbase).mkdir(parents=True, exist_ok=True)
     p_exp = subprocess.run([sys.executable, "-I", "run.py"], cwd=job2, env=ok_env, capture_output=True, text=True, timeout=60)
     assert p_exp.returncode == 0, p_exp.stderr
     assert json.loads((job2 / "run_py_results.json").read_text(encoding="utf-8")) == res
+    # ROCKSTAR mvir (M_sun/h) is divided by h0 (0.6774) to emit M_sun
+    assert res["halos"][0]["m_vir_msun"] == pytest.approx(1.2e12 / 0.6774, rel=1e-4)
+
+    # Binary mode rejects an uploaded catalog instead of silently running on a hardcoded ring
+    with pytest.raises(ValueError, match="cannot consume an uploaded 'catalog'"):
+        _load_adapter("rockstar").compute(
+            {"catalog": str(LAB_SPECS["rockstar"]["demo"])},
+            _defaults("rockstar", mode="rockstar_binary", figure=False),
+        )
 
 
 def test_galfit_binary_preflight_honest_failure_and_stub_execution(tmp_path: Path) -> None:
@@ -334,17 +344,19 @@ print("GALFIT stub converged: n=1.02 r_e=8.45")
     assert p_exp.returncode == 0, p_exp.stderr
     assert json.loads((job2 / "run_py_results.json").read_text(encoding="utf-8")) == res
 
+    # Binary mode rejects an uploaded image instead of silently generating A) none
+    with pytest.raises(ValueError, match="cannot fit an uploaded 'image'"):
+        _load_adapter("galfit").compute(
+            {"image": str(LAB_SPECS["galfit"]["demo"])},
+            _defaults("galfit", mode="galfit_binary", figure=False),
+        )
+
 
 def test_cigale_git_lfs_and_template_db_preflight_honesty(monkeypatch, tmp_path: Path) -> None:
     mod = _load_adapter("cigale")
 
     # 1. Missing pcigale + missing git-lfs emits explicit git-lfs + template DB message
     monkeypatch.setitem(sys.modules, "pcigale", None)
-    monkeypatch.setattr(
-        mod.inspect,
-        "getsource",
-        mod.inspect.getsource,
-    )
     orig_run = subprocess.run
 
     def _no_lfs_run(cmd, *args, **kwargs):
@@ -360,11 +372,13 @@ def test_cigale_git_lfs_and_template_db_preflight_honesty(monkeypatch, tmp_path:
     assert status["git_lfs_available"] is False
     assert "template database" in status["reason"].lower()
 
-    # 2. Installed pcigale whose data/ holds an unfetched git-lfs pointer fails preflight
-    pkg_dir = tmp_path / "pcigale"
-    (pkg_dir / "data").mkdir(parents=True)
+    # 2. Installed pcigale whose data/ holds an unfetched git-lfs pointer (even past 32 files) fails preflight
+    pkg_dir = tmp_path / "pcigale_lfs"
+    (pkg_dir / "data" / "bc03").mkdir(parents=True)
     (pkg_dir / "__init__.py").write_text("__version__ = '2025.1'\n", encoding="utf-8")
-    (pkg_dir / "data" / "bc03.dat").write_text(
+    for idx in range(40):
+        (pkg_dir / "data" / "bc03" / f"a_{idx:03d}.dat").write_text("ok", encoding="utf-8")
+    (pkg_dir / "data" / "bc03" / "z_lfs_ptr.dat").write_text(
         "version https://git-lfs.github.com/spec/v1\noid sha256:0123456789abcdef\nsize 12345\n",
         encoding="utf-8",
     )
@@ -376,7 +390,32 @@ def test_cigale_git_lfs_and_template_db_preflight_honesty(monkeypatch, tmp_path:
     with pytest.raises(RuntimeError, match="git-lfs pointer"):
         mod.preflight_cigale(require_ready=True)
 
-    # 3. Missing CIGALE_DB_PATH fails cleanly
+    # 3. Real pcigale 2025.1 SimpleDatabase layout with data/<module>/parameters.pickle passes
+    pkg_ok = tmp_path / "pcigale_ok"
+    (pkg_ok / "data" / "bc03").mkdir(parents=True)
+    (pkg_ok / "__init__.py").write_text("__version__ = '2025.1'\n", encoding="utf-8")
+    (pkg_ok / "data" / "bc03" / "parameters.pickle").write_bytes(b"\x80\x04\x95\x02\x00\x00")
+    fake_pc_ok = types.ModuleType("pcigale")
+    fake_pc_ok.__version__ = "2025.1"
+    fake_pc_ok.__file__ = str(pkg_ok / "__init__.py")
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pc_ok)
+    st_ok = mod.preflight_cigale(require_ready=True)
+    assert st_ok["ok"] is True
+    assert st_ok["template_db_ok"] is True
+    assert st_ok["template_db_path"] == "data/bc03/parameters.pickle"
+
+    # 4. Empty or missing data/ directory fails cleanly
+    pkg_empty = tmp_path / "pcigale_empty"
+    (pkg_empty / "data").mkdir(parents=True)
+    (pkg_empty / "__init__.py").write_text("__version__ = '2025.1'\n", encoding="utf-8")
+    fake_pc_empty = types.ModuleType("pcigale")
+    fake_pc_empty.__version__ = "2025.1"
+    fake_pc_empty.__file__ = str(pkg_empty / "__init__.py")
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pc_empty)
+    with pytest.raises(RuntimeError, match="template database is missing"):
+        mod.preflight_cigale(require_ready=True)
+
+    # 5. Missing CIGALE_DB_PATH fails cleanly
     monkeypatch.setenv("CIGALE_DB_PATH", str(tmp_path / "missing_database.sqlite"))
     with pytest.raises(RuntimeError, match="CIGALE_DB_PATH"):
         mod.preflight_cigale(require_ready=True)
@@ -420,8 +459,9 @@ def _install_stub_pynbody_tangos(monkeypatch):
             for k in ("pos", "vel", "mass"):
                 parts = []
                 for fam, n in self._sizes.items():
-                    if n > 0 and k in self.get(f"_{fam}", {}):
-                        parts.append(self[f"_{fam}"][k])
+                    fam_key = f"_{fam}"
+                    if n > 0 and fam_key in self and k in dict.__getitem__(self, fam_key):
+                        parts.append(dict.__getitem__(self, fam_key)[k])
                 if parts:
                     self[k] = _Arr(np.concatenate(parts, axis=0))
 
@@ -500,13 +540,21 @@ def _install_stub_pynbody_tangos(monkeypatch):
         def __getitem__(self, k):
             return self._d[k]
 
+    angmom_calls = []
+
+    def _faceon(s, disk_size=None):
+        angmom_calls.append(("faceon", disk_size))
+
+    def _sideon(s, disk_size=None):
+        angmom_calls.append(("sideon", disk_size))
+
     pb.new = _new
     pb.filt = types.SimpleNamespace(Sphere=_Sphere)
     pb.analysis = types.SimpleNamespace(
         halo=types.SimpleNamespace(center=_center),
         angmom=types.SimpleNamespace(
-            faceon=lambda s, cen_size=None: None,
-            sideon=lambda s, cen_size=None: None,
+            faceon=_faceon,
+            sideon=_sideon,
             spin_parameter=lambda s: 0.037,
         ),
         profile=types.SimpleNamespace(Profile=_Profile),
@@ -516,15 +564,20 @@ def _install_stub_pynbody_tangos(monkeypatch):
     tg = types.ModuleType("tangos")
     tg.__version__ = "1.13.0-stub"
     tg_core = types.ModuleType("tangos.core")
-    state = {"halos": {}}
+    state = {"halos": {}, "fail_m200": False, "sim_halo_num": 1, "angmom_calls": angmom_calls}
 
     class _HaloObj:
         def __init__(self, ts, hid):
             self.ts = ts
             self.halo_number = hid
+            self.NDM = 500
+            self.NStar = 200
+            self.NGas = 100
             self.props = {}
 
         def calculate_for_progenitors(self, *_cols):
+            if state["fail_m200"]:
+                raise RuntimeError("M200 missing in uploaded DB")
             zs = [h.ts.redshift for h in state["chain"]]
             m2 = [h.props.get("M200", 1e12) for h in state["chain"]]
             ms = [h.props.get("Mstar", 1e10) for h in state["chain"]]
@@ -542,8 +595,14 @@ def _install_stub_pynbody_tangos(monkeypatch):
         state["chain"] = []
         state["session"] = _Session()
 
+    def _all_simulations():
+        h_up = _HaloObj(types.SimpleNamespace(redshift=0.25), state["sim_halo_num"])
+        ts_up = types.SimpleNamespace(extension="step_0", redshift=0.25, halos=[h_up])
+        return [types.SimpleNamespace(basename="uploaded_sim", timesteps=[ts_up])]
+
     tg.init_db = _init_db
     tg.get_halo = lambda _path: state["chain"][-1]
+    tg.all_simulations = _all_simulations
     tg_core.get_default_session = lambda: state["session"]
     tg_core.Simulation = lambda name: types.SimpleNamespace(basename=name)
     tg_core.TimeStep = lambda sim, ext: types.SimpleNamespace(sim=sim, extension=ext, redshift=0.0, time_gyr=13.8)
@@ -556,6 +615,7 @@ def _install_stub_pynbody_tangos(monkeypatch):
     monkeypatch.setitem(sys.modules, "pynbody", pb)
     monkeypatch.setitem(sys.modules, "tangos", tg)
     monkeypatch.setitem(sys.modules, "tangos.core", tg_core)
+    return state
 
 
 def _install_stub_dsps(monkeypatch):
@@ -566,8 +626,14 @@ def _install_stub_dsps(monkeypatch):
     flat_wcdm.age_at_z = lambda z, om0, w0, wa, h: np.array([13.79 * (0.6766 / float(h)) / ((1.0 + float(z)) ** 1.15)])
     dust_pkg = types.ModuleType("dsps.dust")
     att_curves = types.ModuleType("dsps.dust.att_curves")
+    sbl18_calls = []
     att_curves.calzetti00_k_lambda = lambda w: 2.659 * (-1.857 + 1.040 / np.maximum(np.asarray(w, dtype=float), 0.05)) + 4.05
-    att_curves.sbl18_k_lambda = lambda w, delta, bump: att_curves.calzetti00_k_lambda(w) * np.power(np.asarray(w, dtype=float) / 0.55, float(delta)) + float(bump) * 0.2
+
+    def _sbl18(w, uv_bump_ampl, plaw_slope):
+        sbl18_calls.append((float(uv_bump_ampl), float(plaw_slope)))
+        return att_curves.calzetti00_k_lambda(w) * np.power(np.asarray(w, dtype=float) / 0.55, float(plaw_slope)) + float(uv_bump_ampl) * 0.2
+
+    att_curves.sbl18_k_lambda = _sbl18
     const_mod = types.ModuleType("dsps.constants")
     const_mod.L_SUN_CGS = 3.828e33
 
@@ -600,6 +666,7 @@ def _install_stub_dsps(monkeypatch):
     monkeypatch.setitem(sys.modules, "dsps.constants", const_mod)
     monkeypatch.setitem(sys.modules, "jax", jax_mod)
     monkeypatch.setitem(sys.modules, "jax.numpy", jnp_mod)
+    return sbl18_calls
 
 
 def _install_stub_ytree(monkeypatch):
@@ -614,8 +681,7 @@ def _install_stub_ytree(monkeypatch):
             return self
 
     class _Node(dict):
-        def __dir__(self):
-            return ["prog"]
+        pass
 
     class _Arbor(list):
         pass
@@ -649,8 +715,15 @@ def _install_stub_ytree(monkeypatch):
 def _install_stub_statmorph(monkeypatch):
     sm = types.ModuleType("statmorph")
     sm.__version__ = "0.7.3-stub"
+    seen_psfs = []
 
-    def _source_morphology(img_sub, segmap, **_kwargs):
+    def _source_morphology(img_sub, segmap, **kwargs):
+        psf = kwargs.get("psf")
+        if psf is not None:
+            if not isinstance(psf, np.ndarray):
+                raise TypeError("psf must be a numpy ndarray so psf / np.sum(psf) succeeds")
+            _ = psf / np.sum(psf)
+        seen_psfs.append(psf)
         gy, gx = np.gradient(np.asarray(img_sub, dtype=float))
         grad = float(np.mean(np.hypot(gy, gx)))
         return [
@@ -671,10 +744,11 @@ def _install_stub_statmorph(monkeypatch):
 
     sm.source_morphology = _source_morphology
     monkeypatch.setitem(sys.modules, "statmorph", sm)
+    return seen_psfs
 
 
 def test_pynbody_validation_confinement_and_offline(monkeypatch, tmp_path: Path) -> None:
-    _install_stub_pynbody_tangos(monkeypatch)
+    state = _install_stub_pynbody_tangos(monkeypatch)
     mod = _load_adapter("pynbody-tangos")
 
     with pytest.raises(ValueError, match="log10_m200"):
@@ -685,17 +759,35 @@ def test_pynbody_validation_confinement_and_offline(monkeypatch, tmp_path: Path)
     bad_ext = tmp_path / "bad.json"
     bad_ext.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="extension"):
-        mod.compute({"snapshot": str(bad_ext)}, _defaults("pynbody-tangos", figure=False))
+        mod.compute(
+            {"snapshot": str(bad_ext)},
+            _defaults("pynbody-tangos", allowed_roots=[str(tmp_path)], figure=False),
+        )
 
     outside = tmp_path / "outside" / "part.csv"
     outside.parent.mkdir()
     outside.write_text(LAB_SPECS["pynbody-tangos"]["demo"].read_text(encoding="utf-8"), encoding="utf-8")
     allowed = tmp_path / "allowed"
     allowed.mkdir()
+    # Absolute path outside cwd is rejected even when neither allowed_roots nor CGS_LAB_INPUT_ROOT is set
+    monkeypatch.chdir(allowed)
+    with pytest.raises(ValueError, match="escapes working directory"):
+        mod.compute({"snapshot": str(outside)}, _defaults("pynbody-tangos", figure=False))
+    # CGS_LAB_INPUT_ROOT takes precedence over opt['allowed_roots']
+    monkeypatch.setenv("CGS_LAB_INPUT_ROOT", str(allowed))
     with pytest.raises(ValueError, match="outside allowed input roots"):
-        mod.compute({"snapshot": str(outside)}, _defaults("pynbody-tangos", allowed_roots=[str(allowed)], figure=False))
+        mod.compute(
+            {"snapshot": str(outside)},
+            _defaults("pynbody-tangos", allowed_roots=[str(outside.parent)], figure=False),
+        )
+    monkeypatch.delenv("CGS_LAB_INPUT_ROOT", raising=False)
+    # Leaf symlink rejected by O_NOFOLLOW
+    sym_csv = allowed / "link.csv"
+    sym_csv.symlink_to(outside)
+    with pytest.raises(ValueError, match="could not be opened"):
+        mod.compute({"snapshot": str(sym_csv)}, _defaults("pynbody-tangos", figure=False))
 
-    # Run via runtime with demo CSV
+    # Run via runtime with demo CSV (cwd=job, matching labs_api.rs)
     rt = _load_runtime()
     job = tmp_path / "pb_job"
     job.mkdir()
@@ -712,6 +804,7 @@ def test_pynbody_validation_confinement_and_offline(monkeypatch, tmp_path: Path)
         ),
         encoding="utf-8",
     )
+    monkeypatch.chdir(job)
     assert rt.run_job(job) == 0
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res["engine"] == "pynbody+tangos"
@@ -720,9 +813,29 @@ def test_pynbody_validation_confinement_and_offline(monkeypatch, tmp_path: Path)
     assert (job / "artifacts" / "profile.png").is_file()
     assert (job / "run.py").is_file()
 
+    # Check disk_size is passed to angmom.faceon (not cen_size)
+    state["angmom_calls"].clear()
+    mod.compute({}, _defaults("pynbody-tangos", align_radius_kpc=15.0, figure=False))
+    assert state["angmom_calls"] == [("faceon", "15.0 kpc")]
+
+    # Uploaded Tangos DB with missing halo_id and failing M200 query must warn & avoid particle-count fabrication
+    fake_db = allowed / "broken.db"
+    fake_db.write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
+    state["fail_m200"] = True
+    state["sim_halo_num"] = 7
+    res_fail_db = mod.compute(
+        {"tangos_db": str(fake_db)},
+        _defaults("pynbody-tangos", halo_id=99, allowed_roots=[str(allowed)], figure=False),
+    )
+    assert res_fail_db["tangos_executed"] is False
+    assert res_fail_db["tangos_track"] == []
+    assert res_fail_db["halo_id"] == 7
+    assert any("halo_id=99" in w for w in res_fail_db["warnings"])
+    assert any("M200" in w for w in res_fail_db["warnings"])
+
 
 def test_dsps_validation_ssp_preflight_and_offline(monkeypatch, tmp_path: Path) -> None:
-    _install_stub_dsps(monkeypatch)
+    sbl18_calls = _install_stub_dsps(monkeypatch)
     mod = _load_adapter("dsps")
 
     monkeypatch.delenv("CGS_DSPS_SSP_FILE", raising=False)
@@ -734,13 +847,16 @@ def test_dsps_validation_ssp_preflight_and_offline(monkeypatch, tmp_path: Path) 
     with pytest.raises(ValueError, match="redshift"):
         mod.compute({}, _defaults("dsps", redshift=-1.0, figure=False))
 
-    # Valid cosmology_dust + SFH run without SSP file
-    res = mod.compute({"sfh_table": str(LAB_SPECS["dsps"]["demo"])}, _defaults("dsps", mode="auto", figure=False))
-    assert res["upstream_scope"] == "cosmology_dust"
-    assert res["t_obs_gyr"] > 0.0
-    assert len(res["attenuation_curve"]) == 11
+    # Valid cosmology_dust + SFH run without SSP file; mstar_formed_msun truncates at t_obs_gyr
+    monkeypatch.chdir(ROOT)
+    res_lo = mod.compute({"sfh_table": str(LAB_SPECS["dsps"]["demo"])}, _defaults("dsps", mode="auto", redshift=0.5, figure=False))
+    res_hi = mod.compute({"sfh_table": str(LAB_SPECS["dsps"]["demo"])}, _defaults("dsps", mode="auto", redshift=1.5, figure=False))
+    assert res_lo["upstream_scope"] == "cosmology_dust"
+    assert res_lo["t_obs_gyr"] > 0.0
+    assert len(res_lo["attenuation_curve"]) == 11
+    assert res_hi["mstar_formed_msun"] < res_lo["mstar_formed_msun"]
 
-    # With valid HDF5 magic bytes SSP file, runs full SPS
+    # With valid HDF5 magic bytes SSP file, runs full SPS with sbl18 in upstream (uv_bump, dust_delta) order
     ssp_h5 = tmp_path / "ssp_data_fsps_v3.2_lgmet_age.h5"
     ssp_h5.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 64)
     rt = _load_runtime()
@@ -757,12 +873,15 @@ def test_dsps_validation_ssp_preflight_and_offline(monkeypatch, tmp_path: Path) 
                     "sfh_table": str(LAB_SPECS["dsps"]["demo"]),
                     "ssp_templates": str(ssp_h5),
                 },
-                "options": _defaults("dsps", mode="sps", dust_law="sbl18", figure=True),
+                "options": _defaults("dsps", mode="sps", dust_law="sbl18", uv_bump=2.5, dust_delta=-0.3, figure=True),
             }
         ),
         encoding="utf-8",
     )
+    monkeypatch.chdir(job)
+    sbl18_calls.clear()
     assert rt.run_job(job) == 0
+    assert sbl18_calls == [(2.5, -0.3), (2.5, -0.3)]
     res2 = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res2["upstream_scope"] == "sps"
     assert len(res2["sed_samples"]) == 120
@@ -773,23 +892,25 @@ def test_rockstar_ytree_validation_and_offline(monkeypatch, tmp_path: Path) -> N
     _install_stub_ytree(monkeypatch)
     mod = _load_adapter("rockstar")
     monkeypatch.delenv("ROCKSTAR_EXE", raising=False)
-    monkeypatch.setattr(mod.inspect, "getsource", mod.inspect.getsource)
 
     with pytest.raises(ValueError, match="fof_linking_length"):
         mod.compute({}, _defaults("rockstar", mode="ytree_reader", fof_linking_length=0.99, figure=False))
 
-    # CSV halo catalog parsing
+    # CSV halo catalog parsing (subhalo catalog computes shmf_alpha)
     csv_cat = tmp_path / "subhalos.csv"
     csv_cat.write_text(
         "id,m_vir_msun,r_vir_kpc,spin_bullock\n1,9.0e10,45.0,0.042\n2,3.0e10,31.0,0.031\n3,1.2e10,22.0,0.028\n",
         encoding="utf-8",
     )
-    res_csv = mod.compute({"catalog": str(csv_cat)}, _defaults("rockstar", mode="ytree_reader", figure=False))
+    res_csv = mod.compute(
+        {"catalog": str(csv_cat)},
+        _defaults("rockstar", mode="ytree_reader", allowed_roots=[str(tmp_path)], figure=False),
+    )
     assert res_csv["engine"] == "ytree"
     assert res_csv["n_halos"] == 3
     assert res_csv["shmf_alpha"] is not None
 
-    # Runtime execution with demo Consistent-Trees .dat file
+    # Runtime execution with demo Consistent-Trees .dat file: progenitor track has n_halos == 4 and shmf_alpha is None
     rt = _load_runtime()
     job = tmp_path / "rs_job"
     job.mkdir()
@@ -806,17 +927,39 @@ def test_rockstar_ytree_validation_and_offline(monkeypatch, tmp_path: Path) -> N
         ),
         encoding="utf-8",
     )
+    monkeypatch.chdir(job)
     assert rt.run_job(job) == 0
     res_tree = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res_tree["n_halos"] == 4
+    assert res_tree["shmf_alpha"] is None
     assert res_tree["rockstar_binary_executed"] is False
     assert (job / "artifacts" / "shmf.png").is_file()
 
 
 def test_galfit_statmorph_validation_and_offline(monkeypatch, tmp_path: Path) -> None:
-    _install_stub_statmorph(monkeypatch)
+    seen_psfs = _install_stub_statmorph(monkeypatch)
     mod = _load_adapter("galfit")
     monkeypatch.delenv("GALFIT_EXE", raising=False)
+
+    # Stub astropy.convolution.Gaussian2DKernel that rejects direct division (matching real Astropy)
+    astropy_mod = types.ModuleType("astropy")
+    astropy_conv = types.ModuleType("astropy.convolution")
+
+    class _FakeKernel:
+        def __init__(self, x_stddev=1.0):
+            self.array = np.ones((5, 5), dtype=float) / 25.0
+
+        def normalize(self):
+            self.array = self.array / np.sum(self.array)
+
+        def __truediv__(self, _other):
+            raise TypeError("unsupported operand type(s) for /: 'Gaussian2DKernel' and 'float'")
+
+    astropy_conv.Gaussian2DKernel = _FakeKernel
+    astropy_conv.convolve = lambda img, _k, boundary="extend": img
+    astropy_mod.convolution = astropy_conv
+    monkeypatch.setitem(sys.modules, "astropy", astropy_mod)
+    monkeypatch.setitem(sys.modules, "astropy.convolution", astropy_conv)
 
     with pytest.raises(ValueError, match="snr"):
         mod.compute({}, _defaults("galfit", mode="statmorph", snr=1.0, figure=False))
@@ -825,7 +968,10 @@ def test_galfit_statmorph_validation_and_offline(monkeypatch, tmp_path: Path) ->
     bad_grid = tmp_path / "bad_grid.csv"
     bad_grid.write_text("1,2,3,4,5,6,7,8\n" * 7 + "1,2,3\n", encoding="utf-8")
     with pytest.raises(ValueError, match="expected rectangular"):
-        mod.compute({"image": str(bad_grid)}, _defaults("galfit", mode="statmorph", figure=False))
+        mod.compute(
+            {"image": str(bad_grid)},
+            _defaults("galfit", mode="statmorph", allowed_roots=[str(tmp_path)], figure=False),
+        )
 
     rt = _load_runtime()
     job = tmp_path / "gf_job"
@@ -843,12 +989,18 @@ def test_galfit_statmorph_validation_and_offline(monkeypatch, tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
+    monkeypatch.chdir(job)
     assert rt.run_job(job) == 0
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res["engine"] == "statmorph"
     assert res["compiled_galfit_binary_used"] is False
     assert res["shape"] == [24, 24]
     assert (job / "artifacts" / "morphology.png").is_file()
+
+    # Direct compute with psf_fwhm_px > 0 passes ndarray psf_kernel.array to statmorph
+    seen_psfs.clear()
+    mod.compute({}, _defaults("galfit", mode="statmorph", psf_fwhm_px=2.2, figure=False))
+    assert len(seen_psfs) == 1 and isinstance(seen_psfs[0], np.ndarray)
 
 
 def test_cigale_validation_and_offline_stub(monkeypatch, tmp_path: Path) -> None:
@@ -858,9 +1010,58 @@ def test_cigale_validation_and_offline_stub(monkeypatch, tmp_path: Path) -> None
     monkeypatch.setitem(sys.modules, "pcigale", fake_pc)
     monkeypatch.delenv("CIGALE_DB_PATH", raising=False)
 
+    # Newline in bands is rejected to prevent ConfigObj injection outside HTTP
+    with pytest.raises(ValueError, match="single-line"):
+        mod.compute({}, _defaults("cigale", bands="sdss.gp\n[evil]", figure=False))
+
     # pdf_analysis without observations must fail honestly
     with pytest.raises(ValueError, match="requires an uploaded observations"):
         mod.compute({}, _defaults("cigale", analysis_method="pdf_analysis", figure=False))
+
+    # Stub astropy.table.Table for savefluxes models-block-0.fits + 0_model.fits parsing
+    astropy_mod = types.ModuleType("astropy")
+    astropy_tbl = types.ModuleType("astropy.table")
+
+    class _FakeTable(dict):
+        def __init__(self, cols):
+            super().__init__(cols)
+            self.colnames = list(cols.keys())
+            self._len = len(next(iter(cols.values()))) if cols else 0
+
+        def __len__(self):
+            return self._len
+
+        def __getitem__(self, key):
+            if isinstance(key, int):
+                return {c: self[c][key] for c in self.colnames}
+            return super().__getitem__(key)
+
+        @classmethod
+        def read(cls, path):
+            p = Path(path)
+            if p.name.startswith("models-block-"):
+                return cls({
+                    "id": [0],
+                    "sfh.sfr": [2.45],
+                    "stellar.m_star": [1.5e10],
+                    "sfhdelayed.tau_main": [2000.0],
+                    "sdss.gp": [0.85],
+                    "sdss.rp": [1.42],
+                })
+            if p.name.endswith("_model.fits"):
+                return cls({
+                    "wavelength": [400.0, 600.0, 800.0],
+                    "Fnu": [0.75, 1.35, 1.80],
+                    "L_lambda_total": [1e35, 1.2e35, 9e34],
+                })
+            raise AssertionError(f"Unexpected FITS path: {p}")
+
+    astropy_tbl.Table = _FakeTable
+    astropy_mod.table = astropy_tbl
+    monkeypatch.setitem(sys.modules, "astropy", astropy_mod)
+    monkeypatch.setitem(sys.modules, "astropy.table", astropy_tbl)
+
+    captured_inis = []
 
     # Mock subprocess.run for git lfs + pcigale check + pcigale run
     def _fake_subproc(cmd, *args, **kwargs):
@@ -868,15 +1069,21 @@ def test_cigale_validation_and_offline_stub(monkeypatch, tmp_path: Path) -> None
             return subprocess.CompletedProcess(cmd, 0, stdout="git-lfs/3.5.1\n", stderr="")
         if list(cmd[-2:]) == ["pcigale", "check"]:
             cwd = Path(kwargs["cwd"])
-            assert (cwd / "pcigale.ini").is_file()
+            ini_txt = (cwd / "pcigale.ini").read_text(encoding="utf-8")
+            captured_inis.append(ini_txt)
             return subprocess.CompletedProcess(cmd, 0, stdout="check ok", stderr="")
         if list(cmd[-2:]) == ["pcigale", "run"]:
             cwd = Path(kwargs["cwd"])
-            (cwd / "out").mkdir(exist_ok=True)
+            out = cwd / "out"
+            out.mkdir(exist_ok=True)
+            if "analysis_method = savefluxes" in (cwd / "pcigale.ini").read_text(encoding="utf-8"):
+                (out / "models-block-0.fits").write_bytes(b"FAKEFITS")
+                (out / "0_model.fits").write_bytes(b"FAKEFITS")
             return subprocess.CompletedProcess(cmd, 0, stdout="run ok", stderr="")
         raise AssertionError(f"Unexpected subprocess command: {cmd}")
 
     monkeypatch.setattr(subprocess, "run", _fake_subproc)
+    monkeypatch.chdir(ROOT)
     res = mod.compute(
         {"observations": str(LAB_SPECS["cigale"]["demo"])},
         _defaults("cigale", figure=False),
@@ -884,6 +1091,26 @@ def test_cigale_validation_and_offline_stub(monkeypatch, tmp_path: Path) -> None
     assert res["analysis_method"] == "pdf_analysis"
     assert res["observation_count"] == 10
     assert res["git_lfs_available"] is True
+
+    # savefluxes parses models-block-*.fits + *_model.fits and preserves uploaded pcigale.ini redshift
+    custom_ini = tmp_path / "custom_pcigale.ini"
+    custom_ini.write_text(
+        (ROOT / "toolkits" / "cigale" / "examples" / "demo_pcigale.ini")
+        .read_text(encoding="utf-8")
+        .replace("redshift = 0.15", "redshift = 0.72"),
+        encoding="utf-8",
+    )
+    captured_inis.clear()
+    res_sf = mod.compute(
+        {"pcigale_ini": str(custom_ini)},
+        _defaults("cigale", analysis_method="savefluxes", allowed_roots=[str(tmp_path)], figure=False),
+    )
+    assert res_sf["analysis_method"] == "savefluxes"
+    assert res_sf["redshift"] == pytest.approx(0.72)
+    assert "redshift = 0.72" in captured_inis[-1]
+    assert res_sf["metrics"]["sfh.sfr"] == pytest.approx(2.45)
+    assert [b["band"] for b in res_sf["photometry"]] == ["sdss.gp", "sdss.rp"]
+    assert res_sf["sed_point_count"] == 3
 
     # Database error from pcigale check surfaces actionable template DB + git-lfs hint
     def _db_fail_subproc(cmd, *args, **kwargs):
@@ -922,7 +1149,7 @@ def test_real_upstream_dsps_and_run_py_parity(tmp_path: Path) -> None:
     py = _upstream_python("jax", "dsps")
     if py is None:
         pytest.skip("dsps not installed and managed jax env unavailable")
-    opts = _defaults("dsps", mode="cosmology_dust", figure=True)
+    opts = _defaults("dsps", mode="cosmology_dust", dust_law="sbl18", figure=True)
     proc, job, ev = _run_job(
         "dsps", py, tmp_path / "run", {"sfh_table": str(LAB_SPECS["dsps"]["demo"])}, opts
     )
@@ -930,6 +1157,7 @@ def test_real_upstream_dsps_and_run_py_parity(tmp_path: Path) -> None:
     assert ev[-1]["ok"] is True
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res["t_obs_gyr"] > 0.0
+    assert res["dust_law"] == "sbl18"
 
     p_exp = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=180)
     assert p_exp.returncode == 0, p_exp.stderr
@@ -948,7 +1176,8 @@ def test_real_upstream_rockstar_ytree_and_run_py_parity(tmp_path: Path) -> None:
     assert ev[-1]["ok"] is True
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res["engine"] == "ytree"
-    assert res["n_halos"] >= 1
+    assert res["n_halos"] == 4
+    assert res["shmf_alpha"] is None
 
     p_exp = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=180)
     assert p_exp.returncode == 0, p_exp.stderr

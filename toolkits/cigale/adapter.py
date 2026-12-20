@@ -131,24 +131,42 @@ def preflight_cigale(require_ready=True, require_git_lfs=False):
                     else:
                         template_db_path = str(found_db.relative_to(pkg_dir))
             else:
-                # Check if pcigale/database or pcigale/data exists on disk without a built sqlite DB
-                has_db_dir = (pkg_dir / "database").is_dir() or (pkg_dir / "data").is_dir()
-                if has_db_dir:
-                    # Check for unfetched LFS pointer files inside data/
+                # Inspect pcigale/data and pcigale/database (CIGALE >= v2022 uses SimpleDatabase .pickle files).
+                data_dir = pkg_dir / "data"
+                db_dir = pkg_dir / "database"
+                scan_dirs = [d for d in (data_dir, db_dir) if d.is_dir()]
+                if not scan_dirs:
+                    template_db_ok = False
+                    db_reason = db_missing_msg
+                else:
                     lfs_ptr = False
-                    data_dir = pkg_dir / "data"
-                    if data_dir.is_dir():
-                        for cand in sorted(data_dir.rglob("*"))[:32]:
-                            if cand.is_file() and cand.stat().st_size < 512:
+                    found_pickle = None
+                    for sdir in scan_dirs:
+                        for cand in sorted(sdir.rglob("*")):
+                            if not cand.is_file():
+                                continue
+                            try:
+                                st_size = cand.stat().st_size
+                            except OSError:
+                                continue
+                            if st_size < 512:
                                 try:
                                     if cand.read_bytes().startswith(b"version https://git-lfs.github.com/spec/v1"):
                                         lfs_ptr = True
                                         break
                                 except OSError:
                                     pass
+                            if st_size > 0 and cand.suffix.lower() == ".pickle":
+                                if cand.name == "parameters.pickle" or found_pickle is None:
+                                    found_pickle = cand
+                        if lfs_ptr:
+                            break
                     if lfs_ptr:
                         template_db_ok = False
                         db_reason = f"CIGALE data files are unfetched git-lfs pointers. {git_lfs_msg}"
+                    elif found_pickle is not None:
+                        template_db_ok = True
+                        template_db_path = str(found_pickle.relative_to(pkg_dir))
                     else:
                         template_db_ok = False
                         db_reason = db_missing_msg
@@ -209,45 +227,48 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
         p = Path(raw_str)
-        allowed_roots_opt = opt.get("allowed_roots")
+        if p.name in ("", ".", ".."):
+            raise ValueError(f"{label} path {raw_str!r} must name a regular file")
         env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
         roots = []
-        if isinstance(allowed_roots_opt, (list, tuple)):
-            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
-        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
-            roots.append(Path(allowed_roots_opt.strip()).resolve())
         if env_root:
-            roots.append(Path(env_root).resolve())
-
-        if not p.is_absolute() and not roots:
-            cwd_res = Path.cwd().resolve()
-            try:
-                resolved = (cwd_res / p).resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
-            if not resolved.is_relative_to(cwd_res):
-                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            for part in env_root.split(os.pathsep):
+                if part.strip():
+                    roots.append(Path(part.strip()).resolve())
         else:
-            try:
-                resolved = p.resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
+            allowed_roots_opt = opt.get("allowed_roots")
+            if isinstance(allowed_roots_opt, (list, tuple)):
+                roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+            elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+                roots.append(Path(allowed_roots_opt.strip()).resolve())
 
-        if roots and not any(resolved.is_relative_to(r) for r in roots):
-            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        cwd_res = Path.cwd().resolve()
+        candidate = p if p.is_absolute() else (cwd_res / p)
+        try:
+            parent_res = candidate.parent.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
 
-        if resolved.suffix.lower() not in allowed_exts:
+        open_target = parent_res / candidate.name
+        effective_roots = roots if roots else [cwd_res]
+        if not any(open_target.is_relative_to(r) for r in effective_roots):
+            msg = (
+                f"{label} path {p.name!r} is outside allowed input roots"
+                if roots
+                else f"{label} path {raw_str!r} escapes working directory"
+            )
+            raise ValueError(msg)
+
+        if open_target.suffix.lower() not in allowed_exts:
             raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {open_target.suffix!r})"
             )
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = os.open(open_target, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
         except OSError as exc:
             raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
         try:
@@ -269,7 +290,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError(f"{label} {p.name!r} is empty")
         if len(raw_bytes) > max_bytes:
             raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
-        return resolved.name, raw_bytes
+        return open_target.name, raw_bytes
 
     method_opt = str(opt.get("analysis_method", "auto")).strip().lower()
     if method_opt not in ("auto", "pdf_analysis", "savefluxes"):
@@ -319,8 +340,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
         raise ValueError("umin must be in [0.1, 50.0]")
     if not (0.0 <= frac_agn <= 0.99):
         raise ValueError("frac_agn must be in [0.0, 0.99]")
-    if not bands_str:
-        raise ValueError("bands must be a non-empty comma-separated filter list")
+    if not bands_str or any(ord(c) < 32 or ord(c) == 127 for c in bands_str):
+        raise ValueError("bands must be a non-empty single-line comma-separated filter list")
 
     pre = preflight_cigale(require_ready=True, require_git_lfs=False)
 
@@ -511,6 +532,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     out_lines = []
     has_analysis_params = False
+    configured_bands = set()
+    reported_redshift = redshift
     for line in base_ini.splitlines():
         stripped = line.strip()
         key = stripped.split("=", 1)[0].strip().lower() if "=" in stripped else ""
@@ -522,10 +545,23 @@ def compute(inputs, opt, log=print, _plot_data=None):
             out_lines.append(f"analysis_method = {effective_method}")
         elif key == "cores":
             out_lines.append("cores = 1")
-        elif key == "bands" and effective_method == "pdf_analysis" and obs_bands:
-            out_lines.append("bands = " + ", ".join(obs_bands))
-        elif key == "redshift":
-            out_lines.append(f"    redshift = {redshift:.6f}")
+        elif key == "bands":
+            if effective_method == "pdf_analysis" and obs_bands:
+                bands_val = ", ".join(obs_bands)
+                out_lines.append("bands = " + bands_val)
+            else:
+                bands_val = stripped.split("=", 1)[1].strip() if "=" in stripped else ""
+                out_lines.append(line)
+            for btok in bands_val.split(","):
+                bclean = btok.strip()
+                if bclean:
+                    configured_bands.add(bclean)
+        elif key == "redshift" and ini_source.startswith("uploaded:"):
+            raw_z = stripped.split("=", 1)[1].strip() if "=" in stripped else ""
+            fz = fin(raw_z)
+            if fz is not None and fz >= 0.0:
+                reported_redshift = fz
+            out_lines.append(line)
         else:
             if stripped == "[analysis_params]":
                 has_analysis_params = True
@@ -603,9 +639,11 @@ def compute(inputs, opt, log=print, _plot_data=None):
         out_dir = tmp / "out"
         if out_dir.is_dir():
             results_fits = out_dir / "results.fits"
-            if results_fits.is_file():
+            block_files = sorted(out_dir.glob("models-block-*.fits"))
+            table_fits = results_fits if results_fits.is_file() else (block_files[0] if block_files else None)
+            if table_fits is not None:
                 from astropy.table import Table
-                tbl = Table.read(str(results_fits))
+                tbl = Table.read(str(table_fits))
                 if len(tbl) > 0:
                     row = tbl[0]
                     for col in tbl.colnames:
@@ -617,10 +655,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
                             continue
                         if col.startswith(metric_prefixes):
                             metrics[col] = round(fv, 6)
-                        elif "." in col and not col.endswith("_err"):
+                        elif col in configured_bands or (
+                            not configured_bands and "." in col and not col.endswith("_err")
+                        ):
                             photometry.append({"band": col, "f_nu_mjy": round(fv, 6)})
 
             sed_files = sorted(f for f in out_dir.iterdir() if f.name.endswith("_best_model.fits"))
+            if not sed_files:
+                sed_files = sorted(f for f in out_dir.iterdir() if f.name.endswith("_model.fits"))
             if sed_files:
                 from astropy.table import Table
                 sed_tbl = Table.read(str(sed_files[0]))
@@ -653,7 +695,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "template_db_ok": pre["template_db_ok"],
         "template_db_path": pre["template_db_path"],
         "analysis_method": effective_method,
-        "redshift": round(redshift, 5),
+        "redshift": round(reported_redshift, 5),
         "ini_source": ini_source,
         "observations_source": obs_source,
         "observation_count": obs_count,

@@ -106,45 +106,48 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
         p = Path(raw_str)
-        allowed_roots_opt = opt.get("allowed_roots")
+        if p.name in ("", ".", ".."):
+            raise ValueError(f"{label} path {raw_str!r} must name a regular file")
         env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
         roots = []
-        if isinstance(allowed_roots_opt, (list, tuple)):
-            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
-        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
-            roots.append(Path(allowed_roots_opt.strip()).resolve())
         if env_root:
-            roots.append(Path(env_root).resolve())
-
-        if not p.is_absolute() and not roots:
-            cwd_res = Path.cwd().resolve()
-            try:
-                resolved = (cwd_res / p).resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
-            if not resolved.is_relative_to(cwd_res):
-                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            for part in env_root.split(os.pathsep):
+                if part.strip():
+                    roots.append(Path(part.strip()).resolve())
         else:
-            try:
-                resolved = p.resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
+            allowed_roots_opt = opt.get("allowed_roots")
+            if isinstance(allowed_roots_opt, (list, tuple)):
+                roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+            elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+                roots.append(Path(allowed_roots_opt.strip()).resolve())
 
-        if roots and not any(resolved.is_relative_to(r) for r in roots):
-            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        cwd_res = Path.cwd().resolve()
+        candidate = p if p.is_absolute() else (cwd_res / p)
+        try:
+            parent_res = candidate.parent.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
 
-        if resolved.suffix.lower() not in allowed_exts:
+        open_target = parent_res / candidate.name
+        effective_roots = roots if roots else [cwd_res]
+        if not any(open_target.is_relative_to(r) for r in effective_roots):
+            msg = (
+                f"{label} path {p.name!r} is outside allowed input roots"
+                if roots
+                else f"{label} path {raw_str!r} escapes working directory"
+            )
+            raise ValueError(msg)
+
+        if open_target.suffix.lower() not in allowed_exts:
             raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {open_target.suffix!r})"
             )
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = os.open(open_target, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
         except OSError as exc:
             raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
         raw_data = None
@@ -168,7 +171,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if fd >= 0:
                 os.close(fd)
 
-        return resolved, raw_data
+        return open_target, raw_data
 
     mode = str(opt.get("mode", "auto")).strip().lower()
     if mode not in ("auto", "cosmology_dust", "sps"):
@@ -325,7 +328,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         k_jnp = att_curves.calzetti00_k_lambda(wave_jnp)
         dust_law_name = "calzetti00"
     else:
-        k_jnp = att_curves.sbl18_k_lambda(wave_jnp, dust_delta, uv_bump)
+        k_jnp = att_curves.sbl18_k_lambda(wave_jnp, uv_bump, dust_delta)
         dust_law_name = "sbl18"
 
     k_vals = [float(x) for x in np.asarray(jax.device_get(k_jnp), dtype=float).ravel()]
@@ -357,12 +360,24 @@ def compute(inputs, opt, log=print, _plot_data=None):
         sfr_sfh = [round(float(x * scale), 6) for x in raw_sfr]
         sfh_source = "delayed_tau_model"
 
-    mstar_formed_msun = float(
-        np.trapezoid(np.asarray(sfr_sfh, dtype=float) * 1e9, np.asarray(t_sfh, dtype=float))
-        if hasattr(np, "trapezoid")
-        else np.trapz(np.asarray(sfr_sfh, dtype=float) * 1e9, np.asarray(t_sfh, dtype=float))
-    )
-    sfr_obs_msun_yr = float(np.interp(t_obs_gyr, t_sfh, sfr_sfh))
+    t_arr_f = np.asarray(t_sfh, dtype=float)
+    sfr_arr_f = np.asarray(sfr_sfh, dtype=float)
+    sfr_obs_msun_yr = float(np.interp(t_obs_gyr, t_arr_f, sfr_arr_f))
+    if t_obs_gyr <= float(t_arr_f[0]):
+        mstar_formed_msun = 0.0
+    else:
+        if t_obs_gyr < float(t_arr_f[-1]):
+            mask = t_arr_f < t_obs_gyr
+            t_int = np.append(t_arr_f[mask], t_obs_gyr)
+            sfr_int = np.append(sfr_arr_f[mask], sfr_obs_msun_yr)
+        else:
+            t_int = t_arr_f
+            sfr_int = sfr_arr_f
+        mstar_formed_msun = float(
+            np.trapezoid(sfr_int * 1e9, t_int)
+            if hasattr(np, "trapezoid")
+            else np.trapz(sfr_int * 1e9, t_int)
+        )
 
     ssp_raw = inputs_map.get("ssp_templates")
     ssp_confined_path = None
@@ -406,7 +421,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             )
         else:
             k_sed = np.asarray(
-                jax.device_get(att_curves.sbl18_k_lambda(jnp.asarray(wave_a / 1.0e4, dtype=jnp.float32), dust_delta, uv_bump)),
+                jax.device_get(att_curves.sbl18_k_lambda(jnp.asarray(wave_a / 1.0e4, dtype=jnp.float32), uv_bump, dust_delta)),
                 dtype=float,
             )
         atten_sed = np.maximum(a_v * k_sed / rv, 0.0)

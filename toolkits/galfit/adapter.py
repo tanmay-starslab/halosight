@@ -97,45 +97,48 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
         p = Path(raw_str)
-        allowed_roots_opt = opt.get("allowed_roots")
+        if p.name in ("", ".", ".."):
+            raise ValueError(f"{label} path {raw_str!r} must name a regular file")
         env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
         roots = []
-        if isinstance(allowed_roots_opt, (list, tuple)):
-            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
-        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
-            roots.append(Path(allowed_roots_opt.strip()).resolve())
         if env_root:
-            roots.append(Path(env_root).resolve())
-
-        if not p.is_absolute() and not roots:
-            cwd_res = Path.cwd().resolve()
-            try:
-                resolved = (cwd_res / p).resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
-            if not resolved.is_relative_to(cwd_res):
-                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            for part in env_root.split(os.pathsep):
+                if part.strip():
+                    roots.append(Path(part.strip()).resolve())
         else:
-            try:
-                resolved = p.resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
+            allowed_roots_opt = opt.get("allowed_roots")
+            if isinstance(allowed_roots_opt, (list, tuple)):
+                roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+            elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+                roots.append(Path(allowed_roots_opt.strip()).resolve())
 
-        if roots and not any(resolved.is_relative_to(r) for r in roots):
-            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        cwd_res = Path.cwd().resolve()
+        candidate = p if p.is_absolute() else (cwd_res / p)
+        try:
+            parent_res = candidate.parent.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
 
-        if resolved.suffix.lower() not in allowed_exts:
+        open_target = parent_res / candidate.name
+        effective_roots = roots if roots else [cwd_res]
+        if not any(open_target.is_relative_to(r) for r in effective_roots):
+            msg = (
+                f"{label} path {p.name!r} is outside allowed input roots"
+                if roots
+                else f"{label} path {raw_str!r} escapes working directory"
+            )
+            raise ValueError(msg)
+
+        if open_target.suffix.lower() not in allowed_exts:
             raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {open_target.suffix!r})"
             )
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = os.open(open_target, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
         except OSError as exc:
             raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
         raw_data = None
@@ -159,7 +162,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if fd >= 0:
                 os.close(fd)
 
-        return resolved, raw_data
+        return open_target, raw_data
 
     presets_cfg = {
         "exp_disk_n1": (1.0, 8.5, 0.72, 32.0, 120.0),
@@ -194,6 +197,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
         raise ValueError("gain must be in [1.0, 100000.0]")
     if not (5.0 <= snr <= 500.0):
         raise ValueError("snr must be in [5.0, 500.0]")
+
+    warnings = []
+    img_raw_bin = inputs_map.get("image")
+    if mode == "galfit_binary" and img_raw_bin is not None and str(img_raw_bin).strip():
+        raise ValueError(
+            "mode='galfit_binary' runs model generation or an uploaded galfit_feedme file and cannot fit "
+            "an uploaded 'image' directly; use mode='statmorph' or 'auto' to fit uploaded images."
+        )
 
     bin_preflight = preflight_galfit(require_binary=(mode == "galfit_binary"))
 
@@ -256,7 +267,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "returncode": int(proc.returncode),
                 "output_lines": len(out_lines),
                 "stdout_tail": "\n".join(out_lines[-10:]),
+                "warnings": warnings,
             }
+
+    feedme_ignored = inputs_map.get("galfit_feedme")
+    if feedme_ignored is not None and str(feedme_ignored).strip():
+        warnings.append("Uploaded galfit_feedme is only executed in mode='galfit_binary'; ignored in statmorph mode")
 
     quiet = io.StringIO()
     try:
@@ -375,8 +391,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 from astropy.convolution import Gaussian2DKernel, convolve
                 kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
                 img = convolve(img, kernel, boundary="extend")
-            except Exception:
-                pass
+            except Exception as exc:
+                warnings.append(f"PSF convolution skipped ({exc}); using unconvolved synthetic cutout")
         peak = float(np.max(img))
         noise_sigma = max(1e-6, peak / snr)
         rng = np.random.default_rng(seed)
@@ -397,7 +413,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
         seg = detect_sources(img_sub, threshold=threshold, npixels=5)
         if seg is not None and seg.nlabels > 0:
             labels = np.asarray(seg.data, dtype=np.int32)
-    except Exception:
+    except Exception as exc:
+        warnings.append(f"photutils segmentation unavailable ({exc}); falling back to scipy.ndimage")
         labels = None
     if labels is None:
         try:
@@ -405,7 +422,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
             labeled, nfeat = ndimage.label(img_sub > threshold)
             if nfeat > 0:
                 labels = np.asarray(labeled, dtype=np.int32)
-        except Exception:
+        except Exception as exc:
+            warnings.append(f"scipy.ndimage segmentation unavailable ({exc}); falling back to circular aperture")
             labels = None
     segmap = None
     if labels is not None:
@@ -424,18 +442,20 @@ def compute(inputs, opt, log=print, _plot_data=None):
         r2 = (yy - ny / 2.0) ** 2 + (xx - nx / 2.0) ** 2
         segmap = (r2 <= max(9.0, (min(ny, nx) * 0.25) ** 2)).astype(np.int32)
 
-    psf_kernel = None
+    psf_array = None
     if psf_fwhm_px > 0.0:
         try:
             from astropy.convolution import Gaussian2DKernel
             psf_kernel = Gaussian2DKernel(x_stddev=psf_fwhm_px / 2.354820045)
             psf_kernel.normalize()
-        except Exception:
-            psf_kernel = None
+            psf_array = np.asarray(psf_kernel.array, dtype=np.float64)
+        except Exception as exc:
+            warnings.append(f"PSF kernel construction skipped ({exc}); running statmorph without PSF")
+            psf_array = None
 
     kwargs = {"gain": gain}
-    if psf_kernel is not None:
-        kwargs["psf"] = psf_kernel
+    if psf_array is not None:
+        kwargs["psf"] = psf_array
 
     morphs = statmorph.source_morphology(img_sub, segmap, **kwargs)
     if not morphs:
@@ -491,6 +511,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "s_g_m20": round(s_g_m20, 4) if s_g_m20 is not None else None,
         "is_merger": is_merger,
         "morph_class": morph_class,
+        "warnings": warnings,
     }
 
 

@@ -98,45 +98,48 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
         p = Path(raw_str)
-        allowed_roots_opt = opt.get("allowed_roots")
+        if p.name in ("", ".", ".."):
+            raise ValueError(f"{label} path {raw_str!r} must name a regular file")
         env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
         roots = []
-        if isinstance(allowed_roots_opt, (list, tuple)):
-            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
-        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
-            roots.append(Path(allowed_roots_opt.strip()).resolve())
         if env_root:
-            roots.append(Path(env_root).resolve())
-
-        if not p.is_absolute() and not roots:
-            cwd_res = Path.cwd().resolve()
-            try:
-                resolved = (cwd_res / p).resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
-            if not resolved.is_relative_to(cwd_res):
-                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            for part in env_root.split(os.pathsep):
+                if part.strip():
+                    roots.append(Path(part.strip()).resolve())
         else:
-            try:
-                resolved = p.resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
+            allowed_roots_opt = opt.get("allowed_roots")
+            if isinstance(allowed_roots_opt, (list, tuple)):
+                roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+            elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+                roots.append(Path(allowed_roots_opt.strip()).resolve())
 
-        if roots and not any(resolved.is_relative_to(r) for r in roots):
-            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        cwd_res = Path.cwd().resolve()
+        candidate = p if p.is_absolute() else (cwd_res / p)
+        try:
+            parent_res = candidate.parent.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
 
-        if resolved.suffix.lower() not in allowed_exts:
+        open_target = parent_res / candidate.name
+        effective_roots = roots if roots else [cwd_res]
+        if not any(open_target.is_relative_to(r) for r in effective_roots):
+            msg = (
+                f"{label} path {p.name!r} is outside allowed input roots"
+                if roots
+                else f"{label} path {raw_str!r} escapes working directory"
+            )
+            raise ValueError(msg)
+
+        if open_target.suffix.lower() not in allowed_exts:
             raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {open_target.suffix!r})"
             )
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = os.open(open_target, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
         except OSError as exc:
             raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
         raw_data = None
@@ -160,7 +163,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if fd >= 0:
                 os.close(fd)
 
-        return resolved, raw_data
+        return open_target, raw_data
 
     mode = str(opt.get("mode", "auto")).strip().lower()
     if mode not in ("auto", "ytree_reader", "rockstar_binary"):
@@ -207,9 +210,17 @@ def compute(inputs, opt, log=print, _plot_data=None):
     if not (8 <= min_p <= 200):
         raise ValueError("min_halo_particles must be in [8, 200]")
 
-    bin_preflight = preflight_rockstar(require_binary=(mode == "rockstar_binary"))
+    warnings = []
     cat_raw = inputs_map.get("catalog")
     has_catalog = cat_raw is not None and str(cat_raw).strip() != ""
+
+    if mode == "rockstar_binary" and has_catalog:
+        raise ValueError(
+            "mode='rockstar_binary' runs the ROCKSTAR halo finder on a synthetic particle ring and cannot "
+            "consume an uploaded 'catalog'; use mode='ytree_reader' or 'auto' to read an uploaded catalog."
+        )
+
+    bin_preflight = preflight_rockstar(require_binary=(mode == "rockstar_binary"))
 
     if mode == "rockstar_binary":
         exe_path = bin_preflight["executable"]
@@ -278,7 +289,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     continue
                 cols = s.split()
                 hid = int(cols[0]) if cols else len(halos)
-                mvir = fin(cols[2]) if len(cols) > 2 else None
+                mvir_msun_h = fin(cols[2]) if len(cols) > 2 else None
+                mvir = round(mvir_msun_h / h0, 3) if mvir_msun_h is not None else None
                 halos.append({"id": hid, "scale_factor": round(1.0 / (1.0 + redshift), 5), "m_vir_msun": mvir})
             if _plot_data is not None:
                 _plot_data["halos"] = halos
@@ -295,6 +307,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "n_halos": len(halos),
                 "halos": halos,
                 "shmf_alpha": None,
+                "warnings": warnings,
             }
 
     quiet = io.StringIO()
@@ -416,7 +429,13 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError("ytree arbor contains zero trees")
         root = arbor[0]
         halo_rows = []
-        prog_iter = list(root["prog"]) if "prog" in dir(root) else [root]
+        try:
+            prog_iter = list(root["prog"])
+        except Exception as exc:
+            warnings.append(f"ytree root['prog'] query failed ({exc}); using root node only")
+            prog_iter = [root]
+        if not prog_iter:
+            prog_iter = [root]
         for idx, node in enumerate(prog_iter[:64]):
             try:
                 m_val = fin(node["mass"].to("Msun").value)
@@ -454,6 +473,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
     halo_rows = []
     input_source = "synthetic_consistent_trees_demo"
 
+    is_subhalo_catalog = False
     if has_catalog:
         cat_ext = Path(str(cat_raw).strip()).suffix.lower()
         is_csv = cat_ext in {".csv", ".tsv", ".txt"}
@@ -469,6 +489,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             halo_rows = _parse_halo_table(cat_bytes.decode("utf-8"))
             n_root_halos = len(halo_rows)
             arbor_type = "HaloTable"
+            is_subhalo_catalog = True
         else:
             if cat_path.suffix.lower() in (".h5", ".hdf5"):
                 with cat_path.open("rb") as fh:
@@ -510,7 +531,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             arbor = ytree.load(str(demo_tree))
             arbor_type, n_root_halos, halo_rows = _extract_ytree_arbor(arbor)
 
-    shmf_alpha = _compute_shmf_alpha(halo_rows, host_mass_msun)
+    shmf_alpha = _compute_shmf_alpha(halo_rows, host_mass_msun) if is_subhalo_catalog else None
     root_mass = halo_rows[0]["m_vir_msun"] if halo_rows else None
     if _plot_data is not None:
         _plot_data["halos"] = halo_rows
@@ -530,6 +551,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "root_mass_msun": round(root_mass, 3) if root_mass is not None else None,
         "shmf_alpha": shmf_alpha,
         "halos": halo_rows,
+        "warnings": warnings,
     }
 
 

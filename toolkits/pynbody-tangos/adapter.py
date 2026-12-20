@@ -56,45 +56,48 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
         p = Path(raw_str)
-        allowed_roots_opt = opt.get("allowed_roots")
+        if p.name in ("", ".", ".."):
+            raise ValueError(f"{label} path {raw_str!r} must name a regular file")
         env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
         roots = []
-        if isinstance(allowed_roots_opt, (list, tuple)):
-            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
-        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
-            roots.append(Path(allowed_roots_opt.strip()).resolve())
         if env_root:
-            roots.append(Path(env_root).resolve())
-
-        if not p.is_absolute() and not roots:
-            cwd_res = Path.cwd().resolve()
-            try:
-                resolved = (cwd_res / p).resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
-            if not resolved.is_relative_to(cwd_res):
-                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            for part in env_root.split(os.pathsep):
+                if part.strip():
+                    roots.append(Path(part.strip()).resolve())
         else:
-            try:
-                resolved = p.resolve(strict=True)
-            except OSError as exc:
-                raise FileNotFoundError(f"{label} not found: {p}") from exc
+            allowed_roots_opt = opt.get("allowed_roots")
+            if isinstance(allowed_roots_opt, (list, tuple)):
+                roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+            elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+                roots.append(Path(allowed_roots_opt.strip()).resolve())
 
-        if roots and not any(resolved.is_relative_to(r) for r in roots):
-            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        cwd_res = Path.cwd().resolve()
+        candidate = p if p.is_absolute() else (cwd_res / p)
+        try:
+            parent_res = candidate.parent.resolve(strict=True)
+        except OSError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
 
-        if resolved.suffix.lower() not in allowed_exts:
+        open_target = parent_res / candidate.name
+        effective_roots = roots if roots else [cwd_res]
+        if not any(open_target.is_relative_to(r) for r in effective_roots):
+            msg = (
+                f"{label} path {p.name!r} is outside allowed input roots"
+                if roots
+                else f"{label} path {raw_str!r} escapes working directory"
+            )
+            raise ValueError(msg)
+
+        if open_target.suffix.lower() not in allowed_exts:
             raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {open_target.suffix!r})"
             )
 
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
-            fd = os.open(resolved, flags)
+            fd = os.open(open_target, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
         except OSError as exc:
             raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
         raw_data = None
@@ -118,7 +121,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if fd >= 0:
                 os.close(fd)
 
-        return resolved, raw_data
+        return open_target, raw_data
 
     preset_cfgs = {
         "nihao_mw": {
@@ -478,7 +481,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     centering_method = "pynbody.analysis.halo.center(ssc)"
     try:
         pynbody.analysis.halo.center(target, mode="ssc")
-    except Exception:
+    except Exception as exc:
+        warnings.append(f"pynbody.analysis.halo.center(ssc) fell back to mass-weighted COM: {exc}")
         centering_method = "mass_weighted_com"
         target["pos"] = pos_before - com_before
         target["pos"].units = "kpc"
@@ -493,7 +497,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
     elif align_mode == "edge_on":
         if has_velocities:
             try:
-                pynbody.analysis.angmom.sideon(target, cen_size=f"{align_radius_kpc} kpc")
+                pynbody.analysis.angmom.sideon(target, disk_size=f"{align_radius_kpc} kpc")
                 alignment_method = "pynbody.analysis.angmom.sideon"
             except Exception as exc:
                 warnings.append(f"angmom.sideon fell back to principal-axes: {exc}")
@@ -508,7 +512,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
     else:
         if has_velocities:
             try:
-                pynbody.analysis.angmom.faceon(target, cen_size=f"{align_radius_kpc} kpc")
+                pynbody.analysis.angmom.faceon(target, disk_size=f"{align_radius_kpc} kpc")
                 alignment_method = "pynbody.analysis.angmom.faceon"
             except Exception as exc:
                 warnings.append(f"angmom.faceon fell back to principal-axes: {exc}")
@@ -538,7 +542,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     mass_raw = [fin(x) for x in prof["mass_enc"].in_units("Msol")]
     try:
         v_raw = [fin(x) for x in prof["v_circ"].in_units("km s**-1")]
-    except Exception:
+    except Exception as exc:
+        warnings.append(f"pynbody profile v_circ fell back to Keplerian sqrt(GM/r): {exc}")
         v_raw = [
             fin(math.sqrt(max(0.0, 4.3009e-6 * m / max(r, 1e-4)))) if (r is not None and m is not None) else None
             for r, m in zip(r_bins, mass_raw)
@@ -619,23 +624,34 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 halos_list = list(last_ts.halos)
                 if not halos_list:
                     raise ValueError(f"Tangos timestep {last_ts.extension!r} contains zero halos")
-                target_h = next((h for h in halos_list if int(h.halo_number) == halo_id), halos_list[0])
+                matched_h = next((h for h in halos_list if int(h.halo_number) == halo_id), None)
+                if matched_h is None:
+                    target_h = halos_list[0]
+                    actual_hid = int(getattr(target_h, "halo_number", halo_id))
+                    warnings.append(
+                        f"Tangos halo_id={halo_id} not found in {last_ts.extension!r}; "
+                        f"falling back to halo_id={actual_hid}"
+                    )
+                    if halo_selected is None:
+                        halo_selected = actual_hid
+                else:
+                    target_h = matched_h
+                tangos_source = f"uploaded_db:{db_path.name}"
                 try:
                     z_arr, m2_arr = target_h.calculate_for_progenitors("z()", "M200")
-                except Exception:
-                    z_arr = [float(getattr(last_ts, "redshift", 0.0) or 0.0)]
-                    m2_arr = [float(target_h.NDM + target_h.NStar + target_h.NGas)]
+                except Exception as exc:
+                    warnings.append(f"Tangos progenitor M200 query failed ({exc}); mass unavailable")
+                    z_arr, m2_arr = [], []
                 for zi, m2 in zip(z_arr, m2_arr):
                     fz = fin(zi)
                     fm = fin(m2)
-                    if fz is not None and fm is not None and fm > 0:
+                    if fz is not None:
                         tangos_track.append({
                             "redshift": round(fz, 4),
-                            "log_m200_msun": round(math.log10(fm), 4),
+                            "log_m200_msun": round(math.log10(fm), 4) if (fm is not None and fm > 0) else None,
                             "log_mstar_msun": None,
                         })
-                tangos_executed = len(tangos_track) > 0
-                tangos_source = f"uploaded_db:{db_path.name}"
+                tangos_executed = any(row["log_m200_msun"] is not None for row in tangos_track)
         else:
             with tempfile.TemporaryDirectory(prefix="cgs-tangos-") as tmpdir:
                 db_file = Path(tmpdir) / "cgs_tangos_lab.db"
@@ -722,12 +738,13 @@ def _figure(res, png_path, plot_data=None):
 
     rows = res.get("profile_bins") or []
     track = res.get("tangos_track") or []
+    plot_track = [t for t in track if t.get("redshift") is not None and t.get("log_m200_msun") is not None]
     try:
         import matplotlib
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        n_panels = 2 if track else 1
+        n_panels = 2 if plot_track else 1
         fig, axes = plt.subplots(1, n_panels, figsize=(4.6 * n_panels, 3.6), dpi=160)
         ax0 = axes[0] if n_panels == 2 else axes
         if rows:
@@ -740,10 +757,10 @@ def _figure(res, png_path, plot_data=None):
         ax0.set_title(f"pynbody {res['alignment']} profile")
         ax0.legend(frameon=False, fontsize=8)
 
-        if track and n_panels == 2:
+        if plot_track and n_panels == 2:
             ax1 = axes[1]
-            zs = [t["redshift"] for t in track]
-            m200s = [t["log_m200_msun"] for t in track]
+            zs = [t["redshift"] for t in plot_track]
+            m200s = [t["log_m200_msun"] for t in plot_track]
             ax1.plot(zs, m200s, "-s", color="#1b9e77", lw=1.6, ms=4, label=r"$\log_{10} M_{200}$")
             ax1.invert_xaxis()
             ax1.set_xlabel("Redshift z")
