@@ -284,4 +284,79 @@ describe('2D maps controls: mounted workspace', () => {
     assert.ok(block.length > 100);
     assert.doesNotMatch(block, /\btitle=/);
   });
+
+  it('collapses status box, actions, and job bar when idle so Color scale sits at the top, and reveals status text when active', async () => {
+    await mount(2048, async (fw, _calls, doc) => {
+      await tick(60);
+      const win = doc.defaultView!;
+      const aside = q<HTMLElement>(fw, '[data-slot="maps-settings"]');
+      const statusBox = q<HTMLElement>(fw, '[data-slot="status-box"]');
+      const actions = q<HTMLElement>(fw, '[data-slot="status-actions"]');
+      const cancelBtn = q<HTMLButtonElement>(fw, '[data-slot="cancel-btn"]');
+      const hostedAct = q<HTMLButtonElement>(fw, '[data-slot="hosted-act"]');
+      const jobBar = q<HTMLElement>(fw, '[data-slot="job-bar"]');
+      const statusNote = q<HTMLElement>(fw, '[data-slot="status-note"]');
+
+      assert.equal(statusNote.textContent, '');
+      assert.equal(statusNote.getAttribute('role'), 'status');
+      assert.equal(statusNote.getAttribute('aria-live'), 'polite');
+      assert.equal(statusNote.hidden, false);
+      assert.equal(statusNote.closest('[hidden], [aria-hidden="true"]'), null);
+      for (let node: HTMLElement | null = statusNote; node && node !== fw.el.parentElement; node = node.parentElement) {
+        const cs = win.getComputedStyle(node);
+        assert.notEqual(cs.display, 'none', `${node.tagName} ancestor must stay in AX tree`);
+        assert.notEqual(cs.visibility, 'hidden', `${node.tagName} ancestor must not be visibility:hidden`);
+      }
+
+      assert.equal(statusBox.classList.contains('is-on'), false);
+      assert.equal(statusBox.hidden, false);
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(statusBox).position, 'absolute');
+      assert.equal(win.getComputedStyle(statusBox).width, '1px');
+      assert.equal(win.getComputedStyle(statusBox).height, '1px');
+      assert.equal(win.getComputedStyle(statusBox).pointerEvents, 'none');
+
+      for (const el of [actions, cancelBtn, hostedAct, jobBar]) {
+        assert.equal(el.hidden, true);
+        assert.equal(el.getAttribute('aria-hidden'), 'true');
+        assert.equal(el.classList.contains('is-on'), false);
+        assert.equal(win.getComputedStyle(el).display, 'none');
+      }
+      assert.equal(cancelBtn.disabled, true);
+      assert.equal(cancelBtn.tabIndex, -1);
+      assert.equal(hostedAct.disabled, true);
+      assert.equal(hostedAct.tabIndex, -1);
+
+      const firstVisible = Array.from(aside.children).find((child) => {
+        const el = child as HTMLElement;
+        const cs = win.getComputedStyle(el);
+        return !el.hidden && cs.display !== 'none' && cs.position !== 'absolute';
+      });
+      assert.match(firstVisible?.querySelector('summary')?.textContent ?? '', /^Color scale$/);
+    });
+
+    await mount(null, async (fw, _calls, doc) => {
+      await tick(60);
+      const win = doc.defaultView!;
+      const statusBox = q<HTMLElement>(fw, '[data-slot="status-box"]');
+      const actions = q<HTMLElement>(fw, '[data-slot="status-actions"]');
+      const jobBar = q<HTMLElement>(fw, '[data-slot="job-bar"]');
+      const statusNote = q<HTMLElement>(fw, '[data-slot="status-note"]');
+
+      assert.match(statusNote.textContent ?? '', /Older server/);
+      assert.equal(statusBox.hidden, false);
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
+      assert.equal(statusBox.classList.contains('is-on'), true);
+      assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(win.getComputedStyle(statusBox).position, 'static');
+
+      assert.equal(actions.hidden, true);
+      assert.equal(actions.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(actions).display, 'none');
+
+      assert.equal(jobBar.hidden, true);
+      assert.equal(jobBar.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(jobBar).display, 'none');
+    });
+  });
 });
