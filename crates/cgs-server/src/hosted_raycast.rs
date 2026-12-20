@@ -238,11 +238,13 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
 }
 
 /// Live public CC-BY-4.0 3D ISM cell bundles converted from The Well
-/// (`polymathic-ai/supernova_explosion_64`, uniform 64^3 grid, `hsml=dx`, `solar_scaled_Z`)
+/// (`polymathic-ai/supernova_explosion_64` and `polymathic-ai/turbulence_gravity_cooling`,
+/// uniform 64^3 grid, `hsml=dx`, `solar_scaled_Z`)
 /// hosted in `tanmay-starslab/ism-the-well-web-0`.
-const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 2] = [
+const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 3] = [
     "supernova_explosion_64_t29",
     "supernova_explosion_64_t58",
+    "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
 ];
 
 /// Returns `true` when `raw_id` is one of the live `CC-BY-4.0` 3D ISM `gas.cgs1` bundles in
@@ -2548,16 +2550,21 @@ mod tests {
         );
     }
 
-    /// Both live CC-BY-4.0 3D ISM bundles (`supernova_explosion_64_t29` and
-    /// `supernova_explosion_64_t58`) from `tanmay-starslab/ism-the-well-web-0` must resolve
-    /// cleanly (prefixed `ism-`, unprefixed, and with `scale: "ISM"`), while keeping existing
-    /// `ism-atlas-3d` objects on `ism-atlas-3d` and respecting explicit custom `base_url` overrides.
+    /// All live CC-BY-4.0 3D ISM bundles (`supernova_explosion_64_t29`,
+    /// `supernova_explosion_64_t58`, and `turbulence_gravity_cooling_rho4p45_Z1_T100_t49`) from
+    /// `tanmay-starslab/ism-the-well-web-0` must resolve cleanly (prefixed `ism-`, unprefixed,
+    /// and with `scale: "ISM"`), while keeping existing `ism-atlas-3d` objects on `ism-atlas-3d`
+    /// and respecting explicit custom `base_url` overrides.
     #[test]
     fn every_ism_the_well_bundle_resolves_to_ism_the_well_web_0() {
         let tmp = crate::test_temp::unique_test_dir("cgs-hosted-ism-the-well-resolve");
         let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
         let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
-        for raw in ["supernova_explosion_64_t29", "supernova_explosion_64_t58"] {
+        for raw in [
+            "supernova_explosion_64_t29",
+            "supernova_explosion_64_t58",
+            "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+        ] {
             let want = format!("{prefix}ism-the-well-web-0/resolve/main/{raw}/gas.cgs1");
             let prefixed_id = format!("ism-{raw}");
 

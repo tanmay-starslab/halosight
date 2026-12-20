@@ -147,9 +147,12 @@ class TestMutations(Staged):
         bundle_dir.mkdir()
         shutil.copy2(self.d / "cells" / "gas.cgs1", bundle_dir / "gas.cgs1")
         dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
+        dc.require_conformance(bundle_dir, "ism-the-well-turbulence-gravity-cooling", skip=False)
         (bundle_dir / "gas.cgs1").unlink()
         with self.assertRaises(SystemExit):
             dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
+        with self.assertRaises(SystemExit):
+            dc.require_conformance(bundle_dir, "ism-the-well-turbulence-gravity-cooling", skip=False)
 
     def test_require_registered_repo_accepts_standalone_and_rejects_unknown(self):
         dc.require_registered_repo("tanmay-starslab/ism-the-well-web-0", skip=False)
@@ -233,9 +236,13 @@ class TestRegistry(unittest.TestCase):
 
     def test_standalone_record_validation_and_live_object_builder(self):
         reg = copy.deepcopy(REG)
+        self.assertEqual(len(reg["standalone_datasets"]), 2)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
         self.assertEqual(len(st["bundles"]), 2)
+        st_tgc = reg["standalone_datasets"][1]
+        self.assertEqual(st_tgc["id"], "ism-the-well-turbulence-gravity-cooling")
+        self.assertEqual(len(st_tgc["bundles"]), 1)
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
@@ -262,6 +269,12 @@ class TestRegistry(unittest.TestCase):
         self.assertIsNone(obj_t58.viz)
         self.assertEqual(obj_t58.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t58/")
         self.assertEqual(obj_t58.bundle_bytes, 12583160)
+
+        obj_tgc = dc.standalone_object(REG["standalone_datasets"][1], REG["standalone_datasets"][1]["bundles"][0])
+        self.assertIsNone(obj_tgc.viz)
+        self.assertEqual(obj_tgc.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho4p45_Z1_T100_t49/")
+        self.assertEqual(obj_tgc.bundle_bytes, 12583160)
+        self.assertEqual(obj_tgc.bundle_sha256, "ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8")
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")
