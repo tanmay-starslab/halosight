@@ -35,9 +35,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
     suite = str(opt.get("snapshot_suite", "fire2")).strip().lower()
     if suite not in ("fire2", "illustris_tng", "gizmo_simba", "custom"):
         raise ValueError(f"Unsupported snapshot_suite {suite!r}")
-    dust_law = str(opt.get("dust_law", "draine_mw")).strip().lower()
-    if dust_law not in ("draine_mw", "calzetti", "smc"):
-        raise ValueError(f"Unsupported dust_law {dust_law!r}")
+    dust_file_map = {
+        "draine_mw_rv31": "d03_3.1_6.0_A.hdf5",
+        "draine_mw_rv40": "d03_4.0_4.0_A.hdf5",
+        "draine_mw_rv55": "d03_5.5_3.0_A.hdf5",
+    }
+    dust_law = str(opt.get("dust_law", "draine_mw_rv31")).strip().lower()
+    if dust_law not in dust_file_map:
+        raise ValueError(
+            f"Unsupported dust_law {dust_law!r}; expected one of {tuple(dust_file_map)}"
+        )
 
     dtm = float(opt.get("dust_to_metals_ratio", 0.4))
     incl = float(opt.get("inclination_deg", 45.0))
@@ -245,11 +252,6 @@ def compute(inputs, opt, log=print, _plot_data=None):
         )
         model_source = "generated"
 
-    dust_file_map = {
-        "draine_mw": "d03_3.1_6.0_A.hdf5",
-        "calzetti": "d03_4.0_4.0_A.hdf5",
-        "smc": "d03_5.5_3.0_A.hdf5",
-    }
     dust_dir_env = os.environ.get("POWDERDAY_DUST_DIR", "").strip()
     dust_dir_str = f"{dust_dir_env.rstrip('/')}/" if dust_dir_env else ""
     dust_file_str = dust_file_map[dust_law]
@@ -289,7 +291,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "imf3 = 2.3\n"
         "pagb = 1\n"
         "add_agb_dust_model = False\n"
-        "alpha_enhacement = False\n"
+        "alpha_enhance = False\n"
         "add_neb_emission = False\n"
         "use_cloudy_tables = True\n"
         "CF_on = False\n"

@@ -305,11 +305,13 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> Path | None:
             "sys.path.insert(0, pardir)\n"
             "par = __import__(parfile)\n"
             "model = __import__(modelfile)\n"
-            "for req in ('add_neb_emission', 'dustdir', 'dustfile', 'dusttometals_ratio', 'SED', 'IMAGING', 'MANUAL_ORIENTATION', 'THETA', 'PHI'):\n"
+            "for req in ('add_neb_emission', 'alpha_enhance', 'dustdir', 'dustfile', 'dusttometals_ratio', 'SED', 'IMAGING', 'MANUAL_ORIENTATION', 'THETA', 'PHI'):\n"
             "    assert hasattr(par, req), f'missing par.{req}'\n"
+            "assert not hasattr(par, 'alpha_enhacement'), 'typo alpha_enhacement must not be present'\n"
             "for req in ('hydro_dir', 'snapshot_name', 'PD_output_dir', 'inputfile', 'outputfile', 'THETA', 'PHI'):\n"
             "    assert hasattr(model, req), f'missing model.{req}'\n"
             "assert str(model.hydro_dir).endswith('/')\n"
+            "(pathlib.Path(pardir) / 'captured_par.txt').write_text(f'{par.dustfile}|{par.alpha_enhance}', encoding='utf-8')\n"
             "pathlib.Path(model.outputfile + '.sed').write_text('stub hyperion hdf5', encoding='utf-8')\n",
             encoding="utf-8",
         )
@@ -319,9 +321,18 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> Path | None:
         (stub_dir / "SMART.py").write_text(
             "from pathlib import Path\n"
             "__version__ = '1.0.0-stub'\n"
-            "def SMART(flag_select, data_file='objects', host_geometry='sph', AGN_model='CYGNUS', walkers=16, run_name='S', num_of_runs=1, **kwargs):\n"
+            "def SMART(flag_select, data_file='objects', host_geometry='sph', AGN_model='CYGNUS', walkers=128, run_name='S', num_of_runs=1, **kwargs):\n"
+            "    if not isinstance(flag_select, str):\n"
+            "        raise TypeError(f'flag_select must be str, got {type(flag_select).__name__}')\n"
+            "    if walkers < 32 or walkers % 32 != 0:\n"
+            "        raise ValueError(f'walkers must be >= 32 and a multiple of 32, got {walkers}')\n"
+            "    if AGN_model not in ('CYGNUS', 'Fritz', 'SKIRTOR', 'Siebenmorgen'):\n"
+            "        raise ValueError(f'unexpected AGN_model {AGN_model!r}')\n"
             "    lst = Path(f'./{data_file}_list.txt').read_text(encoding='utf-8')\n"
-            "    assert str(flag_select) in lst\n"
+            "    rows = [ln.split() for ln in lst.splitlines() if ln.strip()]\n"
+            "    assert rows[0] == ['name', 'redshift', 'flag', 'AGN_type']\n"
+            "    assert rows[1][2] == flag_select\n"
+            "    assert rows[1][3] in ('1', '2'), f'AGN_type must be 1 or 2, got {rows[1][3]!r}'\n"
             "    obj = Path(f'./{data_file}/target.txt').read_text(encoding='utf-8')\n"
             "    assert 'micron' in obj\n"
             "    res_dir = Path(f'./{data_file}_results')\n"
@@ -723,3 +734,155 @@ def test_runtime_option_bounds_match_manifest(tmp_path: Path) -> None:
         )
         assert proc.returncode != 0
         assert "ValueError" in proc.stderr
+
+
+def test_smart_agn_type_torus_model_walkers_and_str_flag(tmp_path: Path) -> None:
+    manifest = _load_manifest("smart")
+    opts_by_id = {o["id"]: o for o in manifest["options"]}
+    assert opts_by_id["n_walkers"]["default"] == 128
+    assert opts_by_id["n_walkers"]["min"] == 32
+    assert opts_by_id["agn_type"]["default"] == 1
+    assert opts_by_id["agn_type"]["min"] == 1
+    assert opts_by_id["agn_type"]["max"] == 2
+
+    stub_dir = tmp_path / "stub_smart_strict"
+    stub_dir.mkdir()
+    _write_fake_upstream_pkg(stub_dir, "smart")
+    capture_file = tmp_path / "smart_captured.txt"
+    (stub_dir / "SMART.py").write_text(
+        "from pathlib import Path\n"
+        "__version__ = '1.0.0-stub'\n"
+        "def SMART(flag_select, data_file='objects', host_geometry='sph', AGN_model='CYGNUS', walkers=128, run_name='S', num_of_runs=1, **kwargs):\n"
+        "    if not isinstance(flag_select, str):\n"
+        "        raise TypeError(f'flag_select must be str, got {type(flag_select).__name__}')\n"
+        "    if walkers < 32 or walkers % 32 != 0:\n"
+        "        raise ValueError(f'walkers invalid: {walkers}')\n"
+        "    lst = Path(f'./{data_file}_list.txt').read_text(encoding='utf-8')\n"
+        "    rows = [ln.split() for ln in lst.splitlines() if ln.strip()]\n"
+        "    assert rows[0] == ['name', 'redshift', 'flag', 'AGN_type']\n"
+        "    assert rows[1][2] == flag_select == '1001'\n"
+        "    assert rows[1][3] in ('1', '2')\n"
+        f"    Path({str(capture_file)!r}).write_text(\n"
+        "        f'{flag_select}|{type(flag_select).__name__}|{AGN_model}|{rows[1][3]}|{walkers}', encoding='utf-8'\n"
+        "    )\n"
+        "    res_dir = Path(f'./{data_file}_results')\n"
+        "    res_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (res_dir / f'target_{run_name}1_pars.txt').write_text(\n"
+        "        'fsph : 0.42 0.05 0.06\\nMin_chi_squared : 12.0\\n', encoding='utf-8'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+
+    # Confirm the tightened stub itself rejects an integer flag
+    int_flag_check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import sys; sys.path.insert(0, {str(stub_dir)!r}); import SMART; SMART.SMART(1001)",
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_env(stub_dir),
+        timeout=30,
+    )
+    assert int_flag_check.returncode != 0
+    assert "TypeError: flag_select must be str" in int_flag_check.stderr
+
+    phot = _sample_input_for_stub(tmp_path, "smart")
+    # Default run uses n_walkers=128 and agn_type=1
+    res_default = _extract_direct_result(
+        _run_direct_compute(
+            "smart",
+            phot,
+            _defaults(manifest, allowed_roots=[str(tmp_path)]),
+            _clean_env(stub_dir),
+            extra_sys_path=stub_dir,
+        )
+    )
+    assert res_default["n_walkers"] == 128
+    assert res_default["agn_type"] == 1
+    assert res_default["agn_model"] == "CYGNUS"
+    assert capture_file.read_text(encoding="utf-8") == "1001|str|CYGNUS|1|128"
+
+    # Explicit torus library + Type 2 AGN + 64 walkers
+    res_t2 = _extract_direct_result(
+        _run_direct_compute(
+            "smart",
+            phot,
+            _defaults(manifest, agn_model="SKIRTOR", agn_type=2, n_walkers=64, allowed_roots=[str(tmp_path)]),
+            _clean_env(stub_dir),
+            extra_sys_path=stub_dir,
+        )
+    )
+    assert res_t2["agn_model"] == "SKIRTOR"
+    assert res_t2["agn_type"] == 2
+    assert res_t2["n_walkers"] == 64
+    assert capture_file.read_text(encoding="utf-8") == "1001|str|SKIRTOR|2|64"
+
+    # Invalid agn_type and invalid n_walkers (below min 32 or non-multiple of 32)
+    for bad in ({"agn_type": 0}, {"agn_type": 3}, {"n_walkers": 16}, {"n_walkers": 48}, {"n_walkers": 1024}):
+        p_bad = _run_direct_compute(
+            "smart",
+            phot,
+            _defaults(manifest, allowed_roots=[str(tmp_path)], **bad),
+            _clean_env(stub_dir),
+            extra_sys_path=stub_dir,
+        )
+        assert p_bad.returncode != 0, bad
+        assert "ValueError" in p_bad.stderr, bad
+
+
+def test_powderday_honest_hyperion_dust_models_and_alpha_enhance(tmp_path: Path) -> None:
+    manifest = _load_manifest("powderday")
+    dust_opt = next(o for o in manifest["options"] if o["id"] == "dust_law")
+    assert dust_opt["choices"] == ["draine_mw_rv31", "draine_mw_rv40", "draine_mw_rv55"]
+    assert dust_opt["default"] == "draine_mw_rv31"
+
+    stub_dir = tmp_path / "stub_pd_dust"
+    stub_dir.mkdir()
+    _write_fake_upstream_pkg(stub_dir, "powderday")
+    pd_cli = stub_dir / "pd_front_end.py"
+    capture_file = tmp_path / "pd_captured.txt"
+    pd_cli.write_text(
+        "import pathlib, sys\n"
+        "pardir, parfile, modelfile = sys.argv[1:4]\n"
+        "sys.path.insert(0, pardir)\n"
+        "par = __import__(parfile)\n"
+        "model = __import__(modelfile)\n"
+        "assert hasattr(par, 'alpha_enhance') and par.alpha_enhance is False\n"
+        "assert not hasattr(par, 'alpha_enhacement')\n"
+        f"pathlib.Path({str(capture_file)!r}).write_text(f'{{par.dustfile}}|{{par.alpha_enhance}}', encoding='utf-8')\n"
+        "pathlib.Path(model.outputfile + '.sed').write_text('stub hyperion hdf5', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    pd_cli.chmod(0o755)
+
+    snap = _sample_input_for_stub(tmp_path, "powderday")
+    for bad_law in ("calzetti", "smc", "draine_mw"):
+        p_bad = _run_direct_compute(
+            "powderday",
+            snap,
+            _defaults(manifest, dust_law=bad_law, allowed_roots=[str(tmp_path)]),
+            _clean_env(stub_dir, pd_exe=pd_cli),
+            extra_sys_path=stub_dir,
+        )
+        assert p_bad.returncode != 0, bad_law
+        assert "ValueError" in p_bad.stderr, bad_law
+
+    expected_files = {
+        "draine_mw_rv31": "d03_3.1_6.0_A.hdf5",
+        "draine_mw_rv40": "d03_4.0_4.0_A.hdf5",
+        "draine_mw_rv55": "d03_5.5_3.0_A.hdf5",
+    }
+    for law, expected_hdf5 in expected_files.items():
+        proc = _run_direct_compute(
+            "powderday",
+            snap,
+            _defaults(manifest, dust_law=law, figure=False, allowed_roots=[str(tmp_path)]),
+            _clean_env(stub_dir, pd_exe=pd_cli),
+            extra_sys_path=stub_dir,
+        )
+        assert proc.returncode == 0, proc.stderr
+        res = _extract_direct_result(proc)
+        assert res["dust_law"] == law
+        assert capture_file.read_text(encoding="utf-8") == f"{expected_hdf5}|False"

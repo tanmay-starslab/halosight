@@ -33,7 +33,21 @@ def compute(inputs, opt, log=print, _plot_data=None):
     redshift = float(opt.get("redshift", 2.4))
     host_geometry = str(opt.get("host_geometry", "sph")).strip().lower()
     agn_model = str(opt.get("agn_model", "CYGNUS")).strip()
-    n_walkers = int(opt.get("n_walkers", 16))
+    raw_agn_type = opt.get("agn_type", 1)
+    if isinstance(raw_agn_type, bool) or (
+        isinstance(raw_agn_type, float) and not raw_agn_type.is_integer()
+    ):
+        raise ValueError("agn_type must be 1 (Type 1 AGN) or 2 (Type 2 AGN)")
+    try:
+        agn_type = int(raw_agn_type)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("agn_type must be 1 (Type 1 AGN) or 2 (Type 2 AGN)") from exc
+    raw_walkers = opt.get("n_walkers", 128)
+    if isinstance(raw_walkers, bool) or (
+        isinstance(raw_walkers, float) and not raw_walkers.is_integer()
+    ):
+        raise ValueError("n_walkers must be >= 32, <= 512, and a multiple of 32")
+    n_walkers = int(raw_walkers)
     seed = int(opt.get("seed", 42))
     delim_opt = str(opt.get("delimiter", "auto")).strip().lower()
 
@@ -41,11 +55,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
         raise ValueError("redshift must be finite and in [0, 15]")
     if host_geometry not in ("sph", "disc"):
         raise ValueError(f"Unsupported host_geometry {host_geometry!r}; expected 'sph' or 'disc'")
-    agn_type_map = {"CYGNUS": 1, "Fritz": 2, "SKIRTOR": 3, "Siebenmorgen": 4}
-    if agn_model not in agn_type_map:
+    if agn_model not in ("CYGNUS", "Fritz", "SKIRTOR", "Siebenmorgen"):
         raise ValueError(f"Unsupported agn_model {agn_model!r}")
-    if not (8 <= n_walkers <= 128):
-        raise ValueError("n_walkers must be in [8, 128]")
+    if agn_type not in (1, 2):
+        raise ValueError(f"Unsupported agn_type {agn_type!r}; expected 1 (Type 1) or 2 (Type 2)")
+    if n_walkers < 32 or n_walkers > 512 or n_walkers % 32 != 0:
+        raise ValueError("n_walkers must be >= 32, <= 512, and a multiple of 32")
     if not (0 <= seed <= 2_147_483_647):
         raise ValueError("seed must be in [0, 2147483647]")
     if delim_opt not in ("auto", "whitespace", "comma", "tab"):
@@ -242,7 +257,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         (tmp_dir / "objects_list.txt").write_text(
             "name                redshift        flag    AGN_type\n"
-            f"target              {redshift:.8f}      1001    {agn_type_map[agn_model]}\n",
+            f"target              {redshift:.8f}      1001    {agn_type}\n",
             encoding="utf-8",
         )
         obj_dir = tmp_dir / "objects"
@@ -255,12 +270,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
             )
         (obj_dir / "target.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        log(f"Running SMART.SMART ({smart_version}) at z={redshift:.3f}, host={host_geometry}, AGN={agn_model}")
+        log(
+            f"Running SMART.SMART ({smart_version}) at z={redshift:.3f}, "
+            f"host={host_geometry}, AGN={agn_model} (type {agn_type})"
+        )
         prev_cwd = os.getcwd()
         try:
             os.chdir(tmp_dir)
             smart_fn(
-                1001,
+                "1001",
                 data_file="objects",
                 host_geometry=host_geometry,
                 AGN_model=agn_model,
@@ -318,6 +336,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "redshift": redshift,
         "host_geometry": host_geometry,
         "agn_model": agn_model,
+        "agn_type": agn_type,
         "n_walkers": n_walkers,
         "min_chi_squared": min_chi2,
         "best_fit": best_fit,
@@ -346,6 +365,7 @@ def run_smart(ctx, inputs, options):
         ["Redshift z", res["redshift"]],
         ["Host geometry", res["host_geometry"]],
         ["AGN model", res["agn_model"]],
+        ["AGN type", res["agn_type"]],
         ["MCMC walkers", res["n_walkers"]],
         ["Min chi-squared", res["min_chi_squared"]],
     ]

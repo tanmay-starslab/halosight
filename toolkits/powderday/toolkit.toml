@@ -43,9 +43,10 @@ default = "fire2"
 [[options]]
 id = "dust_law"
 type = "enum"
-label = "Dust opacity law"
-choices = ["draine_mw", "calzetti", "smc"]
-default = "draine_mw"
+label = "Draine (2003) MW dust model (hyperion-dust)"
+choices = ["draine_mw_rv31", "draine_mw_rv40", "draine_mw_rv55"]
+default = "draine_mw_rv31"
+help = "hyperion-rt/hyperion-dust Milky Way grain models: draine_mw_rv31 -> d03_3.1_6.0_A.hdf5 (MW R_V=3.1), draine_mw_rv40 -> d03_4.0_4.0_A.hdf5 (MW R_V=4.0), draine_mw_rv55 -> d03_5.5_3.0_A.hdf5 (MW R_V=5.5)."
 
 [[options]]
 id = "dust_to_metals_ratio"
