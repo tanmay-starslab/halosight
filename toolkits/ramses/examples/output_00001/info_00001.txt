@@ -1,0 +1,21 @@
+ncpu        =            1
+ndim        =            3
+levelmin    =            3
+levelmax    =            3
+ngridmax    =          64
+nstep_coarse=            1
+
+boxlen      =  1.000000000000000E+00
+time        =  0.000000000000000E+00
+aexp        =  5.000000000000000E-01
+H0          =  6.773999999999999E+01
+omega_m     =  3.089000000000000E-01
+omega_l     =  6.911000000000000E-01
+omega_k     =  0.000000000000000E+00
+omega_b     =  4.860000000000000E-02
+unit_l      =  2.468542065193093E+23
+unit_d      =  1.000000000000000E-26
+unit_t      =  2.468542065193094E+18
+ordering type = hilbert
+   DOMAIN   ind_min                 ind_max
+      1   0.000000000000000E+00   1.000000000000000E+00
