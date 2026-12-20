@@ -11,7 +11,7 @@ Ready-to-upload `README.md` cards for Hugging Face datasets, one file per datase
 - [icm-cells-0](icm-cells-0.md) ICM 400 kpc bricked gas-cell packs, icm-cells-0
 - [igm-atlas-data](igm-atlas-data.md) IGM cosmic-web atlas
 - [ism-atlas-3d](ism-atlas-3d.md) Multiphase ISM 3D and sightline atlas
-- [ism-the-well-web-0](ism-the-well-web-0.md) HaloSight ISM real 3D simulation bundles (The Well `supernova_explosion_64` `t=29`/`t=58`, `turbulence_gravity_cooling` `t=49` `rho0=4.45`/`44.5`/`0.445`, & Wibking-Krumholz 2023 GIZMO MHD `wibking_mhd570_solar_circle`, CC-BY-4.0)
+- [ism-the-well-web-0](ism-the-well-web-0.md) HaloSight ISM real 3D simulation bundles (The Well `supernova_explosion_64` `t=29`/`t=58`, `turbulence_gravity_cooling` `t=49` `rho0=4.45`/`44.5`/`0.445`, Wibking-Krumholz 2023 GIZMO `wibking_mhd570_solar_circle` & `wibking_hydro1000_solar_circle`, & CosmicGrain II GADGET-4 `cosmicgrain_cg10_z0`, CC-BY-4.0)
 - [public-sims-web-0](public-sims-web-0.md) AGORA and CAMELS CGM explorer web pack
 - [tng50-mwm31-cutouts](tng50-mwm31-cutouts.md) TNG50-1 MW and M31 analogue slim cutouts
 - [tng50-sub488530-cgm](tng50-sub488530-cgm.md) TNG50-1 subhalo 488530 CGM cutout

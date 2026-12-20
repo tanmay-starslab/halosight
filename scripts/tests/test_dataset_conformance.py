@@ -236,7 +236,7 @@ class TestRegistry(unittest.TestCase):
 
     def test_standalone_record_validation_and_live_object_builder(self):
         reg = copy.deepcopy(REG)
-        self.assertEqual(len(reg["standalone_datasets"]), 3)
+        self.assertEqual(len(reg["standalone_datasets"]), 5)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
         self.assertEqual(len(st["bundles"]), 2)
@@ -246,6 +246,12 @@ class TestRegistry(unittest.TestCase):
         st_wib = reg["standalone_datasets"][2]
         self.assertEqual(st_wib["id"], "ism-wibking-krumholz-2023-mw-mhd")
         self.assertEqual(len(st_wib["bundles"]), 1)
+        st_wib_h = reg["standalone_datasets"][3]
+        self.assertEqual(st_wib_h["id"], "ism-wibking-krumholz-2023-mw-hydro")
+        self.assertEqual(len(st_wib_h["bundles"]), 1)
+        st_cg = reg["standalone_datasets"][4]
+        self.assertEqual(st_cg["id"], "ism-cosmicgrain-ii-cg10")
+        self.assertEqual(len(st_cg["bundles"]), 1)
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
@@ -296,6 +302,18 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(obj_wib.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_mhd570_solar_circle/")
         self.assertEqual(obj_wib.bundle_bytes, 13943608)
         self.assertEqual(obj_wib.bundle_sha256, "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d")
+
+        obj_wib_h = dc.standalone_object(REG["standalone_datasets"][3], REG["standalone_datasets"][3]["bundles"][0])
+        self.assertIsNone(obj_wib_h.viz)
+        self.assertEqual(obj_wib_h.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_hydro1000_solar_circle/")
+        self.assertEqual(obj_wib_h.bundle_bytes, 7743724)
+        self.assertEqual(obj_wib_h.bundle_sha256, "b06d62124ce9b46c2d4f1e569b93a7a7d3c8f0621fcab33bb44a41bfb4b31333")
+
+        obj_cg = dc.standalone_object(REG["standalone_datasets"][4], REG["standalone_datasets"][4]["bundles"][0])
+        self.assertIsNone(obj_cg.viz)
+        self.assertEqual(obj_cg.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/cosmicgrain_cg10_z0/")
+        self.assertEqual(obj_cg.bundle_bytes, 223712)
+        self.assertEqual(obj_cg.bundle_sha256, "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f")
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")

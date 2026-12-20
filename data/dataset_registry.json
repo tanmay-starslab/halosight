@@ -2347,6 +2347,141 @@
      ]
     }
    ]
+  },
+  {
+   "id": "ism-wibking-krumholz-2023-mw-hydro",
+   "scale": "ISM",
+   "suite": "WibkingKrumholz2023-GIZMO-HYDRO",
+   "hf_repos": [
+    "tanmay-starslab/ism-the-well-web-0"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundle only; no 3D viz cubes or manifest_v2.json built yet",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 solar-circle cutout without deposited star cubes",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes or dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: 148,913 native GIZMO MFM cells (7,743,724 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "no: not wired into ui/src/data/catalog_901.json yet",
+    "sightlines_hosted_raycast": "no: not wired into ui/src/data/catalog_901.json yet; direct POST /api/hosted/raycast verified locally against cgs-server (HTTP 200, rust-loaded / simulation_cells / snapshot_x_HI)",
+    "star_dm_particles": "no: CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "Wibking & Krumholz (2023)",
+   "license": "CC-BY-4.0",
+   "atlas_parity": "none: standalone gas.cgs1 cell bundle without deposited viz cubes or catalog_901.json entry",
+   "decisions": [
+    "#2961: registered unmagnetized HYDRO control counterpart paired with wibking_mhd570_solar_circle (tanmay-starslab/ism-the-well-web-0: wibking_hydro1000_solar_circle from Zenodo 10.5281/zenodo.4744917 hydro_snapshot_1000.hdf5 at t = 1000 Myr, 148,913 native GIZMO MFM cells in 4.0 kpc solar-circle cube at (8, 0, 0) kpc, NO B-field block flags=3074 + 6-species Grackle chemistry, HF commit a87c476ac85f18dff901ef4bfb35e144358db3bf) under standalone_datasets"
+   ],
+   "bundles": [
+    {
+     "object_id": "wibking_hydro1000_solar_circle",
+     "snapshot_index": 1000,
+     "time_myr": 1000.0,
+     "m_gas_msun": 134809217.87,
+     "num_cells": 148913,
+     "box_size_pc": 4000.0,
+     "box_size_kpc": 4.0,
+     "rvir_kpc": 2.0,
+     "hsml_kpc_median": 0.04523645,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "wibking_hydro1000_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 7743724,
+     "gas_cgs1_sha256": "b06d62124ce9b46c2d4f1e569b93a7a7d3c8f0621fcab33bb44a41bfb4b31333",
+     "manifest_path": "wibking_hydro1000_solar_circle/manifest.json",
+     "manifest_bytes": 6880,
+     "manifest_sha256": "841ee8c421a2b00a33bba19d709a67d3820aec2b8101cc3936b68385f3ce4e6d",
+     "upstream_zenodo_record": "4744917",
+     "upstream_doi": "10.5281/zenodo.4744917",
+     "upstream_file": "hydro_snapshot_1000.hdf5",
+     "upstream_bytes": 2230686832,
+     "upstream_md5": "6a9a800642e647a36f98fb8e58d5031c",
+     "upstream_sha256": "83f6fd2b350c4a68231c3f92623f04363b839bb5f4a887672f422786923f932b",
+     "citations": [
+      "Wibking, B. D., & Krumholz, M. R. (2023), MNRAS 521(4), 5972-5990, doi:10.1093/mnras/stac2648 (arXiv:2105.04136)",
+      "Zenodo record 4744917, doi:10.5281/zenodo.4744917"
+     ],
+     "caveats": [
+      "matching unmagnetized HYDRO control to wibking_mhd570_solar_circle: hydro_snapshot_1000.hdf5 retains zero-filled MHD schema columns (MagneticField, DivergenceOfMagneticField, DivBcleaningFunctionPhi, DivBcleaningFunctionGradPhi absmax=0.0 across 6,554,413 cells), so CGS1_FLAG_BFIELD is omitted (flags=3074 = NE|VSYS|FILE_BASIS, NO B-field block) under code_id=2 (GizmoFire, sf_gas_model=None, is_cartesian_grid=false)",
+      "non-periodic 4.0 kpc solar-circle cube ([-2.0, +2.0]^3 kpc, rvir_kpc=2.0, periodic=false) centered at galactocentric (8.0, 0.0, 0.0) kpc with 148,913 native GIZMO MFM cells (from 6,554,413 total gas cells); mass-weighted bulk rotation v_bulk=[-2.5802, 220.6388, -2.3029] km/s subtracted (vsys_kms=[0,0,0]) while preserving differential galactic shear across R in [6, 10] kpc",
+      "6-species Grackle non-equilibrium chemistry (GrackleHI, GrackleHII, GrackleHM, GrackleHeI, GrackleHeII, GrackleHeIII) used to derive nh_cm3, x_hi (hi_source='snapshot_x_HI'), ne_cm3, and cell-wise mu_grackle instead of Gadget placeholder ElectronAbundance=1.0 and NeutralHydrogenAbundance=GrackleHI (rho_HI/rho)",
+      "metallicity scaled by Z_SOLAR_WIERSMA09=0.0127 so the simulation disc floor Z=0.02 maps to 1.5748 Zsun (median 2.041 Zsun, mean 2.172 Zsun); element_abundances omitted (abundance_source='solar_scaled_Z')"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ism-cosmicgrain-ii-cg10",
+   "scale": "ISM",
+   "suite": "CosmicGrainII-GADGET4-CG10",
+   "hf_repos": [
+    "tanmay-starslab/ism-the-well-web-0"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundle only; no 3D viz cubes or manifest_v2.json built yet",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 galactic cutout without deposited star cubes",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes exist and live PartType6 dust superparticles are omitted from PartType0 gas.cgs1",
+    "cell_bundles": "yes",
+    "bricked": "n/a: 2,660 native GADGET-4 SPH cells (223,712 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "no: not wired into ui/src/data/catalog_901.json yet",
+    "sightlines_hosted_raycast": "no: not wired into ui/src/data/catalog_901.json yet; direct POST /api/hosted/raycast verified locally against cgs-server (HTTP 200, rust-loaded / simulation_cells / cloudy_table / tracked_element_fractions)",
+    "star_dm_particles": "no: CGS1 v4 bundle omits star and dark-matter particle tables (PartType4 lacks broadband photometry, num_stars=0)"
+   },
+   "licence_key": "Huscher, Saydjari & Finlator (2026)",
+   "license": "CC-BY-4.0",
+   "atlas_parity": "none: standalone gas.cgs1 cell bundle without deposited viz cubes or catalog_901.json entry",
+   "decisions": [
+    "#2961: registered HaloSight's 4th distinct live public CC-BY-4.0 3D ISM family (tanmay-starslab/ism-the-well-web-0: cosmicgrain_cg10_z0 from Zenodo 10.5281/zenodo.24602201 CG10_output_029.tar at z=0, 2,660 native GADGET-4 SPH cells in 40.0 kpc face-on cube centered on CG10 halo 441, tracked 7-element gas fractions flags=3654 + SH03 eEOS + PartType6 live-dust caveats, HF commit a87c476ac85f18dff901ef4bfb35e144358db3bf) under standalone_datasets"
+   ],
+   "bundles": [
+    {
+     "object_id": "cosmicgrain_cg10_z0",
+     "snapshot_index": 29,
+     "redshift": 0.0,
+     "m_gas_msun": 7536177696.37,
+     "num_cells": 2660,
+     "box_size_pc": 40000.0,
+     "box_size_kpc": 40.0,
+     "rvir_kpc": 20.0,
+     "halo_r200c_kpc": 214.79568,
+     "hsml_kpc_median": 1.77226549,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 1,
+     "flags": 3654,
+     "gas_cgs1_path": "cosmicgrain_cg10_z0/gas.cgs1",
+     "gas_cgs1_bytes": 223712,
+     "gas_cgs1_sha256": "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f",
+     "manifest_path": "cosmicgrain_cg10_z0/manifest.json",
+     "manifest_bytes": 12614,
+     "manifest_sha256": "88b0678ac1e902d690860ce86537a8d3e176e68f745a03cbda0cd452c79100bf",
+     "upstream_zenodo_record": "24602201",
+     "upstream_doi": "10.5281/zenodo.24602201",
+     "upstream_concept_doi": "10.5281/zenodo.24602200",
+     "upstream_code_doi": "10.5281/zenodo.24600005",
+     "upstream_file": "CG10_output_029.tar",
+     "upstream_bytes": 340029440,
+     "upstream_md5": "59d5ead7d49b58b0811c5f493e806555",
+     "upstream_sha256": "bab72fc6c83f68477757bef357abee661a703748f3d28bc7e72b267e33a5040e",
+     "citations": [
+      "Huscher, E., Saydjari, A., & Finlator, K. (2026), CosmicGrain II: simulation data for CG10, a Milky Way analog with live dust (halo 441, 1024^3), Zenodo doi:10.5281/zenodo.24602201",
+      "Zenodo concept doi:10.5281/zenodo.24602200; CosmicGrain v1.2.0 code doi:10.5281/zenodo.24600005"
+     ],
+     "caveats": [
+      "PartType6 live dust modeled as discrete superparticles (43,258 superparticles / 9.2610e+06 Msun in 40.0 kpc patch, 87.2% of dust within R200c=214.8 kpc: SNII/HN 72.49%, AGB 27.51%, LRN 0.003%), not a PartType0 gas-cell field, so CGS1_FLAG_DUST is omitted; refractory gas-phase depletion onto live grains is imprinted on PartType0/Gas<Element>MassFraction (Si=0.0 in 150 cells, Fe=0.0 in 391 cells)",
+      "SimFormat::Gadget4 (code_id=1) applies Springel & Hernquist (2003) two-phase SH03 eEOS cold-phase reconstruction (T_cold=1000 K for SF/dense gas) at load time in cgs-core",
+      "NeutralHydrogenAbundance is absent in CosmicGrain II PartType0, so x_hi=0.0 delegates HI ionization to cloudy_table (hi_source='cloudy_table'), while ElectronAbundance (86,895 unique values, n_e), StarFormationRate (818 SF cells, 2.885 Msun/yr), and 7-element gas fractions (C,N,O,Ne,Mg,Si,Fe -> abundance_source='tracked_element_fractions') are genuine under flags=3654 (NE|SFR|ELEMENT_ABUNDANCES|COSMOLOGY|VSYS|FILE_BASIS)",
+      "non-periodic 40.0 kpc face-on cube ([-20.0,+20.0]^3 kpc, rvir_kpc=20.0, periodic=false) centered on CG10 PartType4 stellar CoM (halo 441, FoF 1 / Subhalo 15), rotated via orthonormal FILE_BASIS matrix R (det=+1) with stellar bulk velocity vgal=[277.9114, -119.9594, 84.3596] km/s subtracted (vsys_kms=[0,0,0]); unmagnetized, PartType4 stars lack photometry (num_stars=0), primordial X_H=0.76"
+     ]
+    }
+   ]
   }
  ]
 }
