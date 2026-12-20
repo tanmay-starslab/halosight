@@ -32,7 +32,7 @@ export interface HostedProvenance {
   cellSupport: { p10: number; p50: number; p90: number } | null;
   pixelKpc: number;
   finerThanCells: boolean;
-  /** Cells the server still cut at 24 pixels (max, min and sigma maps); 0 or absent for column and weighted maps. */
+  /** Cells the server still cut at 24 pixels (Fast velocity-dispersion maps); 0 or absent for column, weighted, maxip, and minip maps. */
   supportCappedCells: number;
   outsideBundle: boolean;
 }

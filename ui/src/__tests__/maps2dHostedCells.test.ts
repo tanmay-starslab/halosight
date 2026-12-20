@@ -363,4 +363,125 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       assert.ok(q(fw, 'hosted-act').getAttribute('data-tooltip'));
     });
   });
+
+  it('switching away and back to 2D Maps preserves hosted mapError and hostedAsk without re-fetching', async () => {
+    await mount({ noBundle: true }, async ({ fw, mock }) => {
+      await until(() => text(fw, 'status-note') === 'No real cells hosted for this object');
+      const callsBefore = mock.calls.length;
+      fw.setActive(false);
+      fw.setActive(true);
+      await tick(60);
+      assert.equal(text(fw, 'status-note'), 'No real cells hosted for this object');
+      assert.equal(mock.calls.length, callsBefore, 'tab switch must not wipe mapError or re-fetch');
+    });
+
+    await mount({ bytes: 240e6 }, async ({ fw, mock }) => {
+      await until(() => text(fw, 'status-note') === 'Download 240 MB of real cells, once');
+      const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      assert.equal(act.textContent, 'Start');
+      const callsBefore = mock.calls.length;
+      fw.setActive(false);
+      fw.setActive(true);
+      await tick(60);
+      assert.equal(text(fw, 'status-note'), 'Download 240 MB of real cells, once');
+      assert.equal(act.textContent, 'Start');
+      assert.equal(mock.calls.length, callsBefore, 'tab switch must not wipe hostedAsk or re-fetch');
+    });
+  });
+
+  it('Load real-cell map from showNoMap keeps honest empty state on MapHttpError and guards post-await limits resolve', async () => {
+    await withDom(async ({ document }) => {
+      localStorage.clear();
+      localStorage.setItem('cgs.maps2d.v1', JSON.stringify({ particle: 'star', serverDemo: false }));
+      const mock = createMockCells({ noBundle: true });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('manifest_v2.json')) return new Response('{}', { status: 404 });
+        if (u.includes('/api/maps/limits')) {
+          const base = await (await mock.handle(input, init))!.json() as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              ...base,
+              particle_types: [
+                { id: 'gas', label: 'Gas', available: true, count: 100, fields: [] },
+                { id: 'star', label: 'Stars', available: true, count: 100, fields: ['mass'] },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/api/maps/render') && init?.method === 'POST') {
+          const body = typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          if (body.source !== 'hosted_cells') {
+            return new Response(
+              JSON.stringify({ width: 2, height: 2, values: [1, 2, 3, 4], unit: 'M_sun/kpc^2', half_extent_kpc: 200, projection: 'ortho', snapshot_name: 'demo-cgm' }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+        }
+        return (await mock.handle(input, init)) ?? new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const prev = store.get().activeObject;
+      store.selectObject(hostedObj(prev));
+      const fw = new FitsWorkspace();
+      document.body.append(fw.el);
+      fw.setActive(true);
+      try {
+        const emptyState = q<HTMLElement>(fw, 'fits-empty-state');
+        const hostedBtn = fw.el.querySelector<HTMLButtonElement>('[data-action="empty-hosted-cells"]')!;
+        await until(() => !emptyState.hidden && !hostedBtn.hidden);
+
+        hostedBtn.click();
+        await until(() => text(fw, 'status-note') === 'No real cells hosted for this object');
+        assert.equal(emptyState.hidden, false, 'MapHttpError from empty state must not leave a procedural stand-in map');
+
+        const callsBefore = mock.calls.length;
+        fw.setActive(false);
+        fw.setActive(true);
+        await tick(60);
+        assert.equal(emptyState.hidden, false);
+        assert.equal(text(fw, 'status-note'), 'No real cells hosted for this object');
+        assert.equal(mock.calls.length, callsBefore, 'tab switch while empty-state error is shown must not re-fetch');
+      } finally {
+        fw.destroy();
+        store.selectObject(prev);
+      }
+    });
+
+    await withDom(async ({ document }) => {
+      localStorage.clear();
+      let resolveLimits!: (r: Response) => void;
+      const limitsPromise = new Promise<Response>((res) => { resolveLimits = res; });
+      const fetchedUrls: string[] = [];
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const u = String(input);
+        fetchedUrls.push(u);
+        if (u.includes('/api/maps/limits')) return limitsPromise;
+        return Promise.resolve(new Response('{}', { status: 404 }));
+      }) as typeof fetch;
+
+      const prev = store.get().activeObject;
+      const target = hostedObj(prev);
+      store.selectObject(target);
+      const fw = new FitsWorkspace();
+      document.body.append(fw.el);
+      try {
+        fw.setActive(true);
+        (fw as unknown as { showNoMap: (o: CosmicObject, l: string) => void }).showNoMap(target, 'Gas Surface Density');
+        fw.el.querySelector<HTMLButtonElement>('[data-action="empty-hosted-cells"]')!.click();
+        fw.setActive(false);
+        resolveLimits(new Response(JSON.stringify({ max_pix: 2048, min_pix: 64, capabilities: { hosted_cells: true }, hosted_cells: { max_pix: 4096 } }), { status: 200 }));
+        await tick(60);
+        assert.equal(
+          fetchedUrls.some((u) => u.includes('/api/maps/hosted/preflight') || u.includes('/api/maps/render')),
+          false,
+          'post-await requestMapLimits callback must abort when workspace became inactive',
+        );
+      } finally {
+        fw.destroy();
+        store.selectObject(prev);
+      }
+    });
+  });
 });

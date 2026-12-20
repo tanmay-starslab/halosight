@@ -1,4 +1,4 @@
-// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (41 tests; three compute style in happy-dom; the theme alias, light token contrast and three modal contrast tests moved to studioCssAuditComputed.test.ts); the rest are stylesheet text checks: lazy-split import and non-duplication wiring (bundle structure, no DOM output), focus-visible and media-query cascade rules (happy-dom does not match :focus-visible or evaluate @media), z-index order and rule-location audits; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (35 tests; happy-dom load-order check in-file, plus 14 computed-style tests in studioCssAuditComputed.test.ts covering theme aliases, token/CVD/badge/pill/status contrast, monotonic z-index tiers, grid/flex overflow guards, and drawer positioning); what remains here are stylesheet text checks that happy-dom cannot compute: lazy-split import and non-duplication wiring (bundle structure, no DOM output), :focus-visible / :hover pseudo-states and @media/@container cascade rules, rule-location audits, and cross-file selector deduplication; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -167,54 +167,9 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   const darkThemeBlock = extractRuleBody(studioCss, ":root,\n[data-theme='dark']");
   const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
 
-  it('enforces a monotonic z-index scale across drawers, menus, modals, palette, DnD overlay, and toast', () => {
-    const zDrawer = Number(getVarValue(darkThemeBlock, '--z-drawer'));
-    const zMenu = Number(getVarValue(darkThemeBlock, '--z-menu'));
-    const zModal = Number(getVarValue(darkThemeBlock, '--z-modal'));
-    const zModalTop = Number(getVarValue(darkThemeBlock, '--z-modal-top'));
-    const zPalette = Number(getVarValue(darkThemeBlock, '--z-palette'));
-    const zDnd = Number(getVarValue(darkThemeBlock, '--z-dnd'));
-    const zToast = Number(getVarValue(darkThemeBlock, '--z-toast'));
-    const zTooltip = Number(getVarValue(darkThemeBlock, '--z-tooltip'));
-
-    assert.ok(zDrawer < zMenu, 'drawers must stack below menus');
-    assert.ok(zMenu < zModal, 'menus must stack below modals');
-    assert.ok(zModal < zModalTop, 'standard modals must stack below top/nested modals');
-    assert.ok(zModalTop < zPalette, 'modals must stack below Command Palette');
-    assert.ok(zPalette < zDnd, 'Command Palette must stack below DnD overlay');
-    assert.ok(zDnd < zToast, 'DnD overlay must stack below global toast');
-    assert.ok(zToast < zTooltip, 'global toast must stack below unified tooltip');
-
-    for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
-      assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-drawer\);/);
-    }
-    assert.match(extractRuleBody(allModalCss, '.local-survey-menu'), /z-index:\s*var\(--z-menu\);/);
-
-    const modalSelectors = [
-      '.modal-backdrop',
-      '.ms-backdrop',
-      '.rcm-backdrop',
-      '.mhd-backdrop',
-      '.sfg-backdrop',
-      '.mlps-backdrop',
-      '.wf-backdrop',
-      '.xrb-backdrop',
-      '.grb-backdrop',
-      '.blz-backdrop',
-      '.pdr-backdrop',
-      '.hab-backdrop',
-      '.labs-hub-backdrop',
-      '.agent-ws-backdrop',
-      '.arepo-modal-backdrop',
-      '.emcee-dynesty-overlay',
-      '.enzo-backdrop',
-    ];
-    for (const sel of modalSelectors) {
-      assert.match(extractRuleBody(allModalCss, sel), /z-index:\s*var\(--z-modal\);/);
-    }
-
-    assert.match(extractRuleBody(allModalCss, '.ion-zoom-backdrop'), /z-index:\s*var\(--z-modal-top\);/);
-    assert.match(extractRuleBody(allModalCss, '.palette-backdrop'), /z-index:\s*var\(--z-palette\);/);
+  it('wires CommandPalette root backdrop class so computed --z-palette applies (computed z-index tiers live in studioCssAuditComputed.test.ts)', () => {
+    // Source-level on purpose: CommandPalette constructor is guarded here without mounting full app state;
+    // the full monotonic z-index scale and mounted backdrop/drawer z-index checks run in studioCssAuditComputed.test.ts.
     const commandPaletteTs = readFileSync(
       resolve(process.cwd(), 'src/components/CommandPalette.ts'),
       'utf8',
@@ -224,24 +179,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /this\.el\.className\s*=\s*['"][^'"]*\bpalette-backdrop\b[^'"]*['"]/,
       'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
     );
-    assert.match(extractRuleBody(allModalCss, '.cgs-dnd-overlay'), /z-index:\s*var\(--z-dnd\);/);
-    assert.match(extractRuleBody(allModalCss, '.cgs-toast'), /z-index:\s*var\(--z-toast\);/);
-    assert.match(extractRuleBody(allModalCss, '.cgs-tooltip-card'), /z-index:\s*var\(--z-tooltip\);/);
   });
 
-  it('prevents 1fr grid overflow clipping in .radex-body and .emcee-dynesty-body', () => {
-    assert.match(
-      extractRuleBody(radexToolkitModalCss, '.radex-body'),
-      /grid-template-columns:\s*270px\s+minmax\(0,\s*1fr\);/,
-    );
-    assert.match(extractRuleBody(radexToolkitModalCss, '.radex-main'), /min-width:\s*0;/);
-
-    assert.match(
-      extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-body'),
-      /grid-template-columns:\s*280px\s+minmax\(0,\s*1fr\);/,
-    );
-    assert.match(extractRuleBody(emceeDynestyToolkitModalCss, '.emcee-dynesty-main'), /min-width:\s*0;/);
-  });
+  // Note: .radex-body/.emcee-dynesty-body 1fr grid overflow & .modal-card/.modal-header theme rules
+  // moved to happy-dom computed-style checks in studioCssAuditComputed.test.ts.
 
   it('applies visible 2px focus rings to inputs, textareas, summaries, and TNG SALSA filter/items', () => {
     assert.match(
@@ -272,20 +213,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(itemFocusCombined, /outline:\s*2px solid var\(--focus-ring\);/);
   });
 
-  it('defines base theme-aware .modal-card and .modal-card > .modal-header rules in modal-backdrop-shell.css', () => {
-    const modalCard = extractRuleBody(modalBackdropShellCss, '.modal-card');
-    assert.match(modalCard, /background:\s*var\(--bg-surface-solid\);/);
-    assert.match(modalCard, /color:\s*var\(--text-primary\);/);
-    assert.match(modalCard, /border:\s*1px solid var\(--border-strong\);/);
-    assert.match(modalCard, /border-radius:\s*14px;/);
-    assert.match(modalCard, /box-shadow:\s*var\(--shadow-modal\);/);
-    assert.match(modalCard, /overflow:\s*hidden;/);
-
-    const modalHeader = extractRuleBody(modalBackdropShellCss, '.modal-card > .modal-header');
-    assert.match(modalHeader, /background:\s*var\(--bg-chrome\);/);
-    assert.match(modalHeader, /padding:\s*12px 16px;/);
-    assert.match(modalHeader, /border-bottom:\s*1px solid var\(--border-hairline\);/);
-  });
+  // Note: .modal-card/.modal-header base rules moved to studioCssAuditComputed.test.ts.
 
   it('gives FitsWorkspace PV diagram panel and canvas wrapper non-zero visible heights', () => {
     const fitsSrc = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
@@ -333,28 +261,10 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     );
   });
 
-  it('defines --accent-primary, --bg-elevated, and --bg-input in both Dark and Light themes with WCAG AA button contrast', () => {
-    assert.equal(getVarValue(darkThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
-    assert.equal(getVarValue(lightThemeBlock, '--bg-elevated'), 'var(--bg-surface-2)');
-    assert.equal(getVarValue(darkThemeBlock, '--bg-input'), 'var(--bg-surface-2)');
-    assert.equal(getVarValue(lightThemeBlock, '--bg-input'), '#ffffff');
-
+  it('keeps EazySextractor tab foreground contrast and bans direct --accent-primary foreground/outline usage', () => {
+    // Source-level on purpose: token resolution and CVD WCAG AA contrast moved to studioCssAuditComputed.test.ts;
+    // remaining checks cover component-inline <style> templates and repo-wide static CSS token lints.
     const darkAccent = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary'));
-    const lightAccent = parseHexRgb(getVarValue(lightThemeBlock, '--accent-primary'));
-    const white: [number, number, number] = [255, 255, 255];
-
-    const darkBtnRatio = contrastRatio(white, darkAccent);
-    assert.ok(
-      darkBtnRatio >= 4.5,
-      `Expected Dark Mode --accent-primary button text contrast >= 4.5:1, got ${darkBtnRatio.toFixed(2)}:1`,
-    );
-
-    const lightBtnRatio = contrastRatio(white, lightAccent);
-    assert.ok(
-      lightBtnRatio >= 4.5,
-      `Expected Light Mode --accent-primary button text contrast >= 4.5:1, got ${lightBtnRatio.toFixed(2)}:1`,
-    );
-
     const ezsModalTs = readFileSync(
       resolve(process.cwd(), 'src/components/EazySextractorToolkitModal.ts'),
       'utf8',
@@ -367,37 +277,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       ezsRatio >= 4.5,
       `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1 against --accent-primary, got ${ezsRatio.toFixed(2)}:1`,
     );
-
-    // Foreground --accent-primary-text must achieve >= 4.5:1 on all Dark & Light surfaces
-    const calmGraphiteCss = readFileSync(resolve(process.cwd(), 'src/styles/home-calm-graphite.css'), 'utf8');
-    const calmDarkBlock = extractRuleBody(calmGraphiteCss, ":root,\n[data-theme='dark']");
-    const darkAccentText = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary-text'));
-    const lightAccentText = parseHexRgb(getVarValue(lightThemeBlock, '--accent-primary-text'));
-
-    for (const [label, bgHex] of [
-      ['--bg-card', getVarValue(darkThemeBlock, '--bg-card')],
-      ['--bg-surface', getVarValue(darkThemeBlock, '--bg-surface')],
-      ['--bg-rail', getVarValue(darkThemeBlock, '--bg-rail')],
-      ['--calm-surface', getVarValue(calmDarkBlock, '--calm-surface')],
-    ] as const) {
-      const ratio = contrastRatio(darkAccentText, parseHexRgb(bgHex));
-      assert.ok(
-        ratio >= 4.5,
-        `Expected Dark Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
-      );
-    }
-
-    for (const [label, bgHex] of [
-      ['--bg-card', getVarValue(lightThemeBlock, '--bg-card')],
-      ['--bg-surface', getVarValue(lightThemeBlock, '--bg-surface')],
-      ['--bg-rail', getVarValue(lightThemeBlock, '--bg-rail')],
-    ] as const) {
-      const ratio = contrastRatio(lightAccentText, parseHexRgb(bgHex));
-      assert.ok(
-        ratio >= 4.5,
-        `Expected Light Mode --accent-primary-text contrast >= 4.5:1 on ${label} (${bgHex}), got ${ratio.toFixed(2)}:1`,
-      );
-    }
 
     // Ensure no foreground color: or outline: uses --accent-primary directly across styles/components
     const cssSources = [
@@ -419,36 +298,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       /outline:\s*[^;]*var\(--accent-primary(?:,|\))/,
       'Focus outline: must use --accent-primary-text or --focus-ring (not --accent-primary)',
     );
-
-    // Complete [data-cvd='true'] Okabe-Ito overrides in both Dark and Light modes
-    const darkCvdBlock = extractRuleBody(studioCss, "[data-cvd='true']");
-    const lightCvdBlock = extractRuleBody(studioCss, "[data-theme='light'][data-cvd='true']");
-    for (const [label, block] of [
-      ['dark CVD', darkCvdBlock],
-      ['light CVD', lightCvdBlock],
-    ] as const) {
-      for (const token of [
-        '--gold',
-        '--accent',
-        '--accent-primary',
-        '--accent-primary-text',
-        '--accent-text',
-        '--accent-border',
-        '--accent-soft',
-        '--emerald',
-        '--focus-ring',
-        '--focus-ring-soft',
-      ]) {
-        assert.ok(block.includes(`${token}:`), `Expected ${token} in ${label} block`);
-      }
-      const cvdBtnRatio = contrastRatio(white, parseHexRgb(getVarValue(block, '--accent-primary')));
-      assert.ok(cvdBtnRatio >= 4.5, `Expected ${label} --accent-primary white text >= 4.5:1, got ${cvdBtnRatio.toFixed(2)}:1`);
-    }
-    const darkCvdFgRatio = contrastRatio(
-      parseHexRgb(getVarValue(darkCvdBlock, '--accent-primary-text')),
-      parseHexRgb(getVarValue(darkThemeBlock, '--bg-card')),
-    );
-    assert.ok(darkCvdFgRatio >= 4.5, `Expected dark CVD --accent-primary-text >= 4.5:1 on --bg-card, got ${darkCvdFgRatio.toFixed(2)}:1`);
   });
 
   it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
@@ -483,61 +332,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     }
   });
 
-  it('prevents horizontal clipping in .labs-hub-controls and .labs-hub-search-wrap on narrow viewports', () => {
-    const controls = extractRuleBody(labsHubModalCss, '.labs-hub-controls');
-    assert.match(controls, /flex-wrap:\s*wrap;/);
-    assert.match(controls, /min-width:\s*0;/);
-
-    const searchWrap = extractRuleBody(labsHubModalCss, '.labs-hub-search-wrap');
-    assert.match(searchWrap, /flex:\s*1\s+1\s+180px;/);
-    assert.match(searchWrap, /min-width:\s*0;/);
-    assert.match(searchWrap, /max-width:\s*340px;/);
-  });
-
-  it('prevents 1fr grid clipping and uses theme-aware code preview surface in Enzo/Grackle modal', () => {
-    assert.match(
-      extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-body'),
-      /grid-template-columns:\s*290px\s+minmax\(0,\s*1fr\);/,
-    );
-    assert.match(
-      extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-amr-grid'),
-      /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(0,\s*1fr\);/,
-    );
-    const amrWraps = extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-amr-table-wrap,\n.enzo-export-wrap');
-    assert.match(amrWraps, /min-width:\s*0;/);
-
-    const codePre = extractRuleBody(enzoGrackleToolkitModalCss, '.enzo-code-pre');
-    assert.match(codePre, /background:\s*var\(--bg-canvas\);/);
-    assert.match(codePre, /border:\s*1px solid var\(--border-hairline\);/);
-  });
-
-  it('positions .terminal-drawer above .status-bar without overlap', () => {
-    const terminalDrawerCss = readFileSync(
-      resolve(process.cwd(), 'src/styles/terminal-drawer.css'),
-      'utf8',
-    );
-    const drawer = extractRuleBody(terminalDrawerCss, '.terminal-drawer');
-    const bottomMatch = drawer.match(/bottom:\s*(\d+)px;/);
-    assert.ok(bottomMatch, 'Expected pixel bottom offset on .terminal-drawer');
-    assert.ok(
-      Number(bottomMatch[1]) >= 32,
-      `Expected .terminal-drawer bottom >= 32px to clear .status-bar, got ${bottomMatch[1]}px`,
-    );
-  });
-
-  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode .arepo-badge-major and .arepo-badge-minor', () => {
-    for (const sel of [
-      "[data-theme='light'] .arepo-badge-major",
-      "[data-theme='light'] .arepo-badge-minor",
-    ]) {
-      const rule = extractRuleBody(arepoSublinkToolkitModalCss, sel);
-      const bgMatch = rule.match(/background:\s*(#[0-9a-fA-F]{6});/);
-      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
-      assert.ok(bgMatch && fgMatch, `Expected hex background and color on ${sel}`);
-      const ratio = contrastRatio(parseHexRgb(fgMatch[1]), parseHexRgb(bgMatch[1]));
-      assert.ok(ratio >= 4.5, `Expected >= 4.5:1 contrast for ${sel}, got ${ratio.toFixed(2)}:1`);
-    }
-  });
+  // Note: .labs-hub-controls/.labs-hub-search-wrap, Enzo/Grackle grid & .enzo-code-pre,
+  // .terminal-drawer bottom offset, and Light Mode .arepo-badge-* contrast moved to studioCssAuditComputed.test.ts.
 
   it('defines Light theme overrides with WCAG 2.2 AA contrast in RockstarToolkitModal and PynbodyToolkitModal', () => {
     const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
@@ -668,107 +464,9 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     assert.match(vpfitSrc, /\.vpfit-right\s*\{[^}]*min-width:\s*0;/);
   });
 
-  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for all Science Lab pills on standard and active/highlighted rows in Dark and Light themes', () => {
-    const parseCssColorBg = (
-      ruleBody: string,
-      rowBg: [number, number, number],
-      selector: string,
-    ): [number, number, number] => {
-      const hexMatch = ruleBody.match(/background:\s*(#[0-9a-fA-F]{6});/);
-      if (hexMatch) return parseHexRgb(hexMatch[1]);
-      const rgbaMatch = ruleBody.match(
-        /background:\s*rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\);/,
-      );
-      assert.ok(rgbaMatch, `Expected hex or rgba() background on ${selector}`);
-      return blendRgbaOver(
-        [
-          Number(rgbaMatch[1]),
-          Number(rgbaMatch[2]),
-          Number(rgbaMatch[3]),
-          Number(rgbaMatch[4]),
-        ],
-        rowBg,
-      );
-    };
-
-    const parseRgbaString = (val: string): [number, number, number, number] => {
-      const m = val.match(/rgba\(\s*(\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\s*\)/);
-      assert.ok(m, `Expected rgba() value, got "${val}"`);
-      return [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-    };
-
-    const darkStandardBg: [number, number, number] = [26, 28, 36];
-    const lightStandardBg: [number, number, number] = [255, 255, 255];
-
-    const darkRowSurfaces: Array<[string, [number, number, number]]> = [
-      ['dark-standard', darkStandardBg],
-      ['dark-default-active', blendRgbaOver(parseRgbaString(getVarValue(darkThemeBlock, '--accent-soft')), darkStandardBg)],
-      ['dark-sapphire-active', blendRgbaOver([59, 130, 246, 0.16], darkStandardBg)],
-      ['dark-solar-active', blendRgbaOver([217, 164, 65, 0.15], darkStandardBg)],
-      ['dark-emerald-active', blendRgbaOver([16, 185, 129, 0.16], darkStandardBg)],
-      ['dark-amethyst-active', blendRgbaOver([139, 92, 246, 0.18], darkStandardBg)],
-      ['dark-graphite-active', blendRgbaOver([212, 212, 216, 0.14], darkStandardBg)],
-    ];
-
-    const lightRowSurfaces: Array<[string, [number, number, number]]> = [
-      ['light-standard', lightStandardBg],
-      ['light-default-active', blendRgbaOver(parseRgbaString(getVarValue(lightThemeBlock, '--accent-soft')), lightStandardBg)],
-      ['light-sapphire-active', blendRgbaOver([29, 78, 216, 0.12], lightStandardBg)],
-      ['light-solar-active', blendRgbaOver([154, 101, 8, 0.14], lightStandardBg)],
-      ['light-emerald-active', blendRgbaOver([4, 120, 87, 0.13], lightStandardBg)],
-      ['light-amethyst-active', blendRgbaOver([109, 40, 217, 0.12], lightStandardBg)],
-      ['light-graphite-active', blendRgbaOver([39, 39, 42, 0.10], lightStandardBg)],
-    ];
-
-    const darkPillSelectors = [
-      '.blz-pill-high',
-      '.blz-pill-low',
-      '.ns-pass',
-      '.ns-fail',
-      '.xrb-pill-soft',
-      '.xrb-pill-hard',
-      '.hab-pill-good',
-      '.hab-pill-warn',
-      '.hab-pill-cold',
-      '.grb-pill-long',
-      '.grb-pill-short',
-      '.pdr-pill-pdr',
-      '.pdr-pill-xdr',
-      '.swind-pill-good',
-      '.swind-pill-warn',
-    ];
-
-    for (const sel of darkPillSelectors) {
-      const rule = extractRuleBody(allModalCss, sel);
-      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
-      assert.ok(fgMatch, `Expected hex color on ${sel}`);
-      const fg = parseHexRgb(fgMatch[1]);
-      for (const [surfaceName, rowBg] of darkRowSurfaces) {
-        const effectiveBg = parseCssColorBg(rule, rowBg, sel);
-        const ratio = contrastRatio(fg, effectiveBg);
-        assert.ok(
-          ratio >= 4.5,
-          `Expected >= 4.5:1 contrast for ${sel} on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
-        );
-      }
-    }
-
-    const lightPillSelectors = darkPillSelectors.map((sel) => `[data-theme='light'] ${sel}`);
-    for (const sel of lightPillSelectors) {
-      const rule = extractRuleBody(allModalCss, sel);
-      const fgMatch = rule.match(/color:\s*(#[0-9a-fA-F]{6});/);
-      assert.ok(fgMatch, `Expected hex color on ${sel}`);
-      const fg = parseHexRgb(fgMatch[1]);
-      for (const [surfaceName, rowBg] of lightRowSurfaces) {
-        const effectiveBg = parseCssColorBg(rule, rowBg, sel);
-        const ratio = contrastRatio(fg, effectiveBg);
-        assert.ok(
-          ratio >= 4.5,
-          `Expected >= 4.5:1 contrast for ${sel} on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
-        );
-      }
-    }
-
+  it('imports canonical getPlotTheme in light-theme science modals (pill & plotTheme contrast computed in studioCssAuditComputed.test.ts)', () => {
+    // Source-level on purpose: static module-wiring check verifying these modals import canonical getPlotTheme
+    // instead of duplicating local theme tables; pill and LIGHT_PLOT_THEME contrast run in studioCssAuditComputed.test.ts.
     const lightThemeModalFiles = [
       'src/components/CosmoEvolutionModal.ts',
       'src/components/ReionizationModal.ts',
@@ -781,24 +479,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         /from\s+['"]\.\.\/utils\/plotTheme['"]/,
         `Expected ${relPath} to import canonical getPlotTheme from ../utils/plotTheme`,
       );
-    }
-
-    const plotThemeSrc = readFileSync(resolve(process.cwd(), 'src/utils/plotTheme.ts'), 'utf8');
-    const lightBlockMatch = plotThemeSrc.match(/const\s+LIGHT_PLOT_THEME\s*:\s*PlotTheme\s*=\s*\{([\s\S]*?)\};/);
-    assert.ok(lightBlockMatch, 'Expected LIGHT_PLOT_THEME block in src/utils/plotTheme.ts');
-    const lightBlock = lightBlockMatch[1];
-
-    for (const token of ['emerald', 'amber'] as const) {
-      const tokenMatch = lightBlock.match(new RegExp(`${token}:\\s*'(#[0-9a-fA-F]{6})'`));
-      assert.ok(tokenMatch, `Expected hex token "${token}" in LIGHT_PLOT_THEME of src/utils/plotTheme.ts`);
-      const fg = parseHexRgb(tokenMatch[1]);
-      for (const [surfaceName, rowBg] of lightRowSurfaces) {
-        const ratio = contrastRatio(fg, rowBg);
-        assert.ok(
-          ratio >= 4.5,
-          `Expected >= 4.5:1 contrast for plotTheme.ts light.${token} (${tokenMatch[1]}) on ${surfaceName}, got ${ratio.toFixed(2)}:1`,
-        );
-      }
     }
   });
 
@@ -1982,19 +1662,18 @@ describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, casc
     assert.deepEqual(dupViolations, [], `Unintended cross-file CSS duplicates:\n${dupViolations.join('\n')}`);
   });
 
-  it('meets WCAG 2.2 AA (>= 4.5:1) Light Mode contrast on status/error/hover tokens across modal and drawer stylesheets', () => {
+  it('meets WCAG 2.2 AA (>= 4.5:1) Light Mode contrast on :hover tokens across modal and drawer stylesheets', () => {
+    // Source-level on purpose: happy-dom does not trigger :hover pseudo-class states;
+    // non-:hover status/error checks (.ba-status-pill.is-err, .enzo-icon, .help-cache-feedback.is-error,
+    // .radex-status-line.is-warning) run as computed-style checks in studioCssAuditComputed.test.ts.
     const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
     const canvas = parseHexRgb(getVarValue(lightThemeBlock, '--bg-canvas'));
     const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
     const surface2 = blendRgbaOver([233, 233, 226, 0.94], canvas);
 
     const checks: Array<{ file: string; selector: string }> = [
-      { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-status-pill.is-err" },
       { file: 'bayesian-absorber-modal.css', selector: "[data-theme='light'] .ba-del-btn:hover" },
-      { file: 'enzo-grackle-toolkit-modal.css', selector: "[data-theme='light'] .enzo-icon" },
-      { file: 'help-modal.css', selector: "[data-theme='light'] .help-cache-feedback.is-error" },
       { file: 'notebook-console-drawer.css', selector: "[data-theme='light'] .nb-btn-danger:hover:not(:disabled)" },
-      { file: 'radex-toolkit-modal.css', selector: "[data-theme='light'] .radex-status-line.is-warning" },
       { file: 'voigt-lab-modal.css', selector: "[data-theme='light'] .vl-del-btn:hover" },
     ];
 

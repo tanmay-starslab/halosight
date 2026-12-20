@@ -58,6 +58,8 @@ export type FieldId =
   | 'OVII'
   | 'OVIII';
 
+export type Hdf5ModalTabId = 'local' | 'tng' | 'catalogs' | 'dreams';
+
 export type HelpTabId =
   | 'quickstart'
   | 'catalog'
@@ -442,6 +444,7 @@ export interface StudioState {
   telemetry: TelemetryState;
   paletteOpen: boolean;
   hdf5ModalOpen: boolean;
+  hdf5ModalTab: Hdf5ModalTabId;
   helpModalOpen: boolean;
   helpTab: HelpTabId;
   searchQuery: string;

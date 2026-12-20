@@ -405,17 +405,16 @@ fn looks_non_gas(field_name: &str) -> bool {
 fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Value> {
     let rest = msg.strip_prefix("Exact 2D deposition work budget exceeded: ")?;
     let evals: u64 = rest.split_whitespace().next()?.parse().ok()?;
-    let budget = cgs_core::sph_deposit::exact_2d_eval_budget(); // the time limit as a count on this pool
-    // the core's sentence carries the time estimate and limit; the old fixed count stays for old clients
-    let secs = |key: &str| -> Option<f64> {
-        let tail = msg.split(key).nth(1)?;
-        tail.split_whitespace().next()?.parse().ok()
-    };
+    let budget_s = cgs_core::sph_deposit::exact_2d_time_budget_s();
+    let estimated_s = cgs_core::sph_deposit::estimate_exact_2d_seconds(evals);
+    // `budget` is the time budget expressed as an evaluation count on this pool (deprecated alias for older clients).
+    let budget = cgs_core::sph_deposit::exact_2d_eval_budget();
     Some(serde_json::json!({
         "error": msg,
         "code": "exact_budget_exceeded",
         "detail": {
-            "pixel_cell_evals": evals, "budget": budget, "estimated_s": secs("estimated"), "budget_s": secs("limit"),
+            "pixel_cell_evals": evals, "budget": budget, "estimated_s": estimated_s, "budget_s": budget_s,
+            "threads": rayon::current_num_threads(),
             "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast",
         },
     }))
@@ -824,6 +823,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                         n_in_view,
                         support,
                         pixel_kpc,
+                        support_capped_cells: map.support_capped_cells,
                         outside_bundle,
                         deposition: &map.deposition,
                         total_ms: t_req.elapsed().as_millis() as u64,
@@ -1829,5 +1829,24 @@ mod reservation_tests {
         assert!(reserve_bytes(&C, 10, 100).is_some());
         drop(a);
         assert!(reserve_bytes(&C, 100, 100).is_some());
+    }
+
+    #[test]
+    fn exact_budget_body_uses_unrounded_calibrated_api_values() {
+        let evals = 987_654_321_012u64;
+        // Deliberately pass mismatched .1-rounded strings to verify we read exact_2d_time_budget_s()
+        // and estimate_exact_2d_seconds(evals) directly instead of parsing the sentence.
+        let msg = format!(
+            "Exact 2D deposition work budget exceeded: {evals} pixel-cell evaluations \
+             (estimated 999.9 s on 1 threads, limit 999.9 s; set CGS_MAP_EXACT_BUDGET to change)."
+        );
+        let body = exact_budget_body(&msg, 256, 128).expect("valid budget message");
+        assert_eq!(body["code"], "exact_budget_exceeded");
+        assert_eq!(body["detail"]["pixel_cell_evals"], evals);
+        assert_eq!(body["detail"]["budget_s"], cgs_core::sph_deposit::exact_2d_time_budget_s());
+        assert_eq!(body["detail"]["estimated_s"], cgs_core::sph_deposit::estimate_exact_2d_seconds(evals));
+        assert_eq!(body["detail"]["budget"], cgs_core::sph_deposit::exact_2d_eval_budget());
+        assert_eq!(body["detail"]["n_pix_x"], 256);
+        assert_eq!(body["detail"]["n_pix_y"], 128);
     }
 }

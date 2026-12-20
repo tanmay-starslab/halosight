@@ -220,6 +220,7 @@ export interface CommandPaletteActions {
   onCopyCitationsBibtex?: () => void;
   onOpenShortcuts?: () => void;
   onOpenDocs?: () => void;
+  onOpenDreams?: () => void;
   onFeedback?: (cmd: FeedbackCommand) => void;
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
@@ -1897,6 +1898,21 @@ export class CommandPalette {
       'open simulation hdf5 h5 fits fit npz npy snapdir multi-file cutout local native snapshot file load inspect',
       30,
       () => store.patch({ hdf5ModalOpen: true }),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Open DREAMS Project',
+      'Private Globus suites (CDM, WDM, ETHOS, Atomic DM) & local DREAMS folders',
+      'dreams project globus suite cdm wdm h-peak k-peak ethos atomic dm mass varied zoom mw dwarf cosmobox ramses arepo hdf5 snap cgs1',
+      30,
+      () => {
+        if (this.extraActions.onOpenDreams) {
+          this.extraActions.onOpenDreams();
+        } else {
+          store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'dreams' });
+        }
+      },
     );
     if (store.get().engineMode === 'rust-local') {
       this.pushItem(

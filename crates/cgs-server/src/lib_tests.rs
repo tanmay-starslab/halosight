@@ -3692,6 +3692,98 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_fs_list_recognizes_ramses_output_dirs_and_info_files() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-ramses-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let out_dir = tmp_root.join("output_00080");
+        let plain_dir = tmp_root.join("plain_folder");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+
+        std::fs::write(out_dir.join("info_00080.txt"), b"ncpu = 1\n").unwrap();
+        std::fs::write(out_dir.join("amr_00080.out00001"), vec![0u8; 256]).unwrap();
+        std::fs::write(out_dir.join("hydro_00080.out00001"), vec![0u8; 512]).unwrap();
+        std::fs::write(out_dir.join("info_notes.txt"), b"not a ramses header").unwrap();
+        std::fs::write(plain_dir.join("info_rt_00001.txt"), b"skip").unwrap();
+        std::fs::write(tmp_root.join("gas_only.cgs1"), vec![0u8; 64]).unwrap();
+
+        let canon_root = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&tmp_root).unwrap(),
+        );
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-ramses"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_root.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        let ramses_dir = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "output_00080")
+            .expect("output_00080 must be listed");
+        assert!(ramses_dir.is_dir);
+        assert!(ramses_dir.is_snapshot_dir);
+        assert!(ramses_dir.is_simulation);
+        assert!(!ramses_dir.is_hdf5);
+        assert_eq!(ramses_dir.format.as_deref(), Some("ramses"));
+        assert!(ramses_dir.size_bytes >= 768);
+
+        let plain = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "plain_folder")
+            .expect("plain_folder must be listed");
+        assert!(plain.is_dir);
+        assert!(!plain.is_snapshot_dir);
+        assert!(!plain.is_simulation);
+        assert_eq!(plain.format, None);
+
+        let cgs1 = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "gas_only.cgs1")
+            .expect("gas_only.cgs1 must be listed");
+        assert_eq!(cgs1.format.as_deref(), Some("cgs1"));
+
+        // Browsing inside output_00080 surfaces info_00080.txt as a RAMSES entry and ignores info_notes.txt.
+        let canon_out = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&out_dir).unwrap(),
+        );
+        let resp_inner = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_out.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_inner.status(), StatusCode::OK);
+        let inner_body = resp_inner.into_body().collect().await.unwrap().to_bytes();
+        let inner_parsed: FsListResponse = serde_json::from_slice(&inner_body).unwrap();
+        assert_eq!(inner_parsed.entries.len(), 1);
+        assert_eq!(inner_parsed.entries[0].name, "info_00080.txt");
+        assert!(inner_parsed.entries[0].is_simulation);
+        assert!(!inner_parsed.entries[0].is_hdf5);
+        assert_eq!(inner_parsed.entries[0].format.as_deref(), Some("ramses"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
     async fn test_simulation_inspect_synthetic_fits_cube() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "cgs-server-test-sim-inspect-fits-{}",

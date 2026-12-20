@@ -151,6 +151,21 @@ describe('HelpModal behavior (happy-dom)', () => {
         await flushAsync();
         await flushAsync();
 
+        // 0. Quick Start star cue uses aria-hidden SVG icon (no raw U+2605 ★ glyph) and all buttons have accessible names (#2941)
+        const quickContentEl = modal.el.querySelector('[data-slot="tab-content"]')!;
+        assert.equal(
+          (quickContentEl.textContent ?? '').includes('\u2605'),
+          false,
+          'Quick Start copy must not render raw U+2605 star glyph',
+        );
+        const quickStarIcon = quickContentEl.querySelector('.help-inline-icon');
+        assert.ok(quickStarIcon, 'Quick Start must render inline SVG star icon');
+        assert.equal(quickStarIcon.getAttribute('aria-hidden'), 'true');
+        for (const btn of modal.el.querySelectorAll('button')) {
+          const name = (btn.getAttribute('aria-label') ?? btn.textContent ?? '').trim();
+          assert.ok(name.length > 0, `HelpModal button missing accessible name: ${btn.outerHTML}`);
+        }
+
         // 1. Cache stats populated with scale breakdown pills
         const summaryText = modal.el.querySelector('[data-cache-summary]')?.textContent ?? '';
         assert.match(summaryText, /12 cached assets/);

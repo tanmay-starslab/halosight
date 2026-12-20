@@ -76,6 +76,7 @@ export interface TopHeaderActions {
   onToggleAsk?: () => void;
   onOpenSettings?: () => void;
   onOpenDocs?: () => void;
+  onOpenDreams?: () => void;
   onOpenExplainer?: () => void;
   onOpenFigureComposer?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -444,6 +445,14 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
+              </button>
+              <button
+                class="menu-option"
+                role="menuitem"
+                data-cmd="open-dreams"
+                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
+              >
+                <span>DREAMS Project</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
                 <span>Import Simulation from Other Codes…</span>
@@ -1208,6 +1217,14 @@ export class TopHeader {
       case 'open-hdf5':
         uisfx.play('popover-open');
         store.patch({ hdf5ModalOpen: true });
+        break;
+      case 'open-dreams':
+        uisfx.play('popover-open');
+        if (this.actions.onOpenDreams) {
+          this.actions.onOpenDreams();
+        } else {
+          store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'dreams' });
+        }
         break;
       case 'export-csv':
         uisfx.play('click');

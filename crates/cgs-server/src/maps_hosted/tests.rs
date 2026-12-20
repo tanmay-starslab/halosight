@@ -57,6 +57,10 @@ enum Mode {
     Huge,
     /// Wait this many ms before sending the body.
     Slow(u64),
+    /// Stream in `chunks` equal slices, sleeping `gap_ms` before each chunk.
+    Trickle { chunks: usize, gap_ms: u64 },
+    /// Send `cut_num / cut_den` of the bytes immediately, sleep `stall_ms`, then send the rest.
+    StallAfter { cut_num: usize, cut_den: usize, stall_ms: u64 },
 }
 
 type Files = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
@@ -70,10 +74,13 @@ struct RangeLog {
     ignore: std::sync::atomic::AtomicBool,
 }
 
+type PathModes = Arc<Mutex<HashMap<String, Mode>>>;
+
 struct Mock {
     prefix: String,
     gets: Arc<AtomicUsize>,
     mode: Arc<Mutex<Mode>>,
+    path_modes: PathModes,
     files: Files,
     ranges: Arc<RangeLog>,
 }
@@ -82,17 +89,18 @@ impl Mock {
     async fn start() -> Mock {
         let gets = Arc::new(AtomicUsize::new(0));
         let mode = Arc::new(Mutex::new(Mode::Ok));
+        let path_modes: PathModes = Arc::default();
         let files: Files = Arc::default();
         let ranges: Arc<RangeLog> = Arc::default();
         #[derive(Clone)]
-        struct S(Arc<AtomicUsize>, Arc<Mutex<Mode>>, Files, Arc<RangeLog>);
+        struct S(Arc<AtomicUsize>, Arc<Mutex<Mode>>, PathModes, Files, Arc<RangeLog>);
         async fn serve(AxState(s): AxState<S>, method: Method, uri: Uri, headers: axum::http::HeaderMap) -> axum::response::Response {
             use axum::response::IntoResponse;
             let path = uri.path().to_string();
-            let Some(bytes) = s.2.lock().unwrap().get(&path).cloned() else {
+            let Some(bytes) = s.3.lock().unwrap().get(&path).cloned() else {
                 return StatusCode::NOT_FOUND.into_response();
             };
-            let mode = *s.1.lock().unwrap();
+            let mode = s.2.lock().unwrap().get(&path).copied().unwrap_or_else(|| *s.1.lock().unwrap());
             if let Mode::Status(c) = mode {
                 return StatusCode::from_u16(c).unwrap().into_response();
             }
@@ -111,11 +119,12 @@ impl Mock {
             }
             s.0.fetch_add(1, SeqCst);
             if let Some(r) = headers.get("range").and_then(|v| v.to_str().ok()) {
-                if !s.3.ignore.load(SeqCst) {
+                if !s.4.ignore.load(SeqCst) {
                     let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
-                    let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
-                    s.3.bytes.fetch_add(e + 1 - a, SeqCst);
-                    s.3.reqs.fetch_add(1, SeqCst);
+                    let a: usize = a.parse().unwrap();
+                    let e: usize = if e.is_empty() { bytes.len() - 1 } else { e.parse().unwrap() };
+                    s.4.bytes.fetch_add(e + 1 - a, SeqCst);
+                    s.4.reqs.fetch_add(1, SeqCst);
                     return (StatusCode::PARTIAL_CONTENT, [("content-range", format!("bytes {a}-{e}/{}", bytes.len()))], bytes[a..=e].to_vec()).into_response();
                 }
             }
@@ -133,22 +142,65 @@ impl Mock {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     (*bytes).clone().into_response()
                 }
+                Mode::Trickle { chunks, gap_ms } => {
+                    let len = bytes.len();
+                    let step = len.div_ceil(chunks.max(1)).max(1);
+                    let total_chunks = len.div_ceil(step);
+                    let stream = futures_util::stream::unfold((0usize, bytes.clone()), move |(idx, data)| async move {
+                        if idx >= total_chunks {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+                        let start = idx * step;
+                        let end = ((idx + 1) * step).min(data.len());
+                        Some((Ok::<_, std::io::Error>(data[start..end].to_vec()), (idx + 1, data)))
+                    });
+                    let mut r = Body::from_stream(stream).into_response();
+                    r.headers_mut().insert("content-length", len.to_string().parse().unwrap());
+                    r
+                }
+                Mode::StallAfter { cut_num, cut_den, stall_ms } => {
+                    let len = bytes.len();
+                    let cut = (len * cut_num / cut_den.max(1)).clamp(1, len);
+                    let etag = format!("\"{}\"", cgs_core::derived_cache::sha256_hex(&bytes));
+                    let stream = futures_util::stream::unfold((0u8, bytes.clone()), move |(step, data)| async move {
+                        match step {
+                            0 => Some((Ok::<_, std::io::Error>(data[..cut].to_vec()), (1, data))),
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                                Some((Ok::<_, std::io::Error>(data[cut..].to_vec()), (2, data)))
+                            }
+                            _ => None,
+                        }
+                    });
+                    let mut r = Body::from_stream(stream).into_response();
+                    r.headers_mut().insert("content-length", len.to_string().parse().unwrap());
+                    r.headers_mut().insert("etag", etag.parse().unwrap());
+                    r
+                }
                 _ => (*bytes).clone().into_response(),
             }
         }
-        let app = Router::new().fallback(any(serve)).with_state(S(gets.clone(), mode.clone(), files.clone(), ranges.clone()));
+        let app = Router::new().fallback(any(serve)).with_state(S(gets.clone(), mode.clone(), path_modes.clone(), files.clone(), ranges.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, files, ranges }
+        Mock { prefix: format!("http://{addr}/datasets/tanmay-starslab/"), gets, mode, path_modes, files, ranges }
     }
     fn put(&self, raw_id: &str, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        self.put_shard(SHARD, raw_id, bytes)
+    }
+    fn put_shard(&self, shard: &str, raw_id: &str, bytes: Vec<u8>) -> Arc<Vec<u8>> {
         let b = Arc::new(bytes);
-        let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/{raw_id}/gas.cgs1");
+        let path = format!("/datasets/tanmay-starslab/{shard}/resolve/main/{raw_id}/gas.cgs1");
         self.files.lock().unwrap().insert(path, b.clone());
         b
+    }
+    fn set_shard_mode(&self, shard: &str, raw_id: &str, mode: Mode) {
+        let path = format!("/datasets/tanmay-starslab/{shard}/resolve/main/{raw_id}/gas.cgs1");
+        self.path_modes.lock().unwrap().insert(path, mode);
     }
     /// Host the three files of a bricked pack for `raw_id` (no `gas.cgs1`).
     fn put_pack(&self, raw_id: &str, snap: &GasSnapshot, brick_cells: usize) -> u64 {
@@ -164,6 +216,7 @@ impl Mock {
         let tmp = crate::test_temp::unique_test_dir(tag);
         let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&self.prefix);
         state.hosted_http_client = reqwest::Client::new();
+        state.hosted_maps_http_client = reqwest::Client::new();
         let mut reg = (*state.registry).clone();
         for a in &mut reg.atlases {
             if a.scale == cgs_core::atlas::AtlasScale::Cgm {
@@ -450,6 +503,164 @@ async fn a_slow_download_times_out_but_keeps_going_for_the_next_request() {
     assert_eq!(mock.gets.load(SeqCst), 1);
 }
 
+#[tokio::test]
+async fn slow_trickle_making_steady_progress_exceeding_idle_timeout_succeeds() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910020", bundle_bytes(3000, 910020));
+    // 12 chunks * 150 ms = ~1800 ms total (> 800 ms idle timeout), while each chunk gap (150 ms) leaves ample margin under parallel load.
+    *mock.mode.lock().unwrap() = Mode::Trickle { chunks: 12, gap_ms: 150 };
+    let state = mock.state("maps-hosted-trickle");
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910020" }))).unwrap().unwrap();
+    let stages = Stages::new(0.2, 0.2);
+    let b = get_bundle_within(&state, &sel, Some(&stages), None, Duration::from_millis(800))
+        .await
+        .expect("steady progress > idle timeout must succeed");
+    assert_eq!(b.info.n_cells, 3000);
+    assert_eq!(b.info.bytes, bytes.len() as u64);
+    assert_eq!(mock.gets.load(SeqCst), 1);
+    let (_, list, _) = stages.view();
+    assert_eq!(list[0]["state"], "done");
+    assert_eq!(list[0]["bytes_done"], bytes.len() as u64);
+}
+
+#[tokio::test]
+async fn stalled_download_after_partial_progress_times_out_and_keeps_going() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910021", bundle_bytes(3000, 910021));
+    // Delivers half immediately, then stalls for 2200 ms (> 800 ms idle timeout).
+    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 2200 };
+    let state = mock.state("maps-hosted-stall-after");
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910021" }))).unwrap().unwrap();
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(800)).await.err().unwrap();
+    assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"));
+    let done = e.detail["bytes_done"].as_u64().unwrap();
+    assert!(done > 0 && done < bytes.len() as u64, "expected partial progress in detail, got {}", e.detail);
+    assert_eq!(e.detail["bytes_total"].as_u64(), Some(bytes.len() as u64));
+    assert_eq!(e.retry_after_s, Some(5));
+    // Background transfer completes once the stall clears; next caller gets the bundle without a second GET.
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(b.info.n_cells, 3000);
+    assert_eq!(mock.gets.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn stalled_transfer_with_client_read_timeout_resumes_from_part_file() {
+    let mock = Mock::start().await;
+    let bytes = mock.put("910022", bundle_bytes(3000, 910022));
+    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 2000 };
+    let mut state = mock.state("maps-hosted-resume-part");
+    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_millis(600));
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910022" }))).unwrap().unwrap();
+
+    // First attempt hits per-chunk read_timeout after receiving the first half; .part stays on disk.
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.err().unwrap();
+    assert_eq!((e.status, e.code), (StatusCode::BAD_GATEWAY, "bundle_download_failed"), "{e:?}");
+    let url = &candidate_urls(&state, &sel.object_id, &sel.raw_id).unwrap()[0];
+    let cache_path = cache_path_for(&state, url).unwrap();
+    let (part_path, part_meta_path) = part_paths_for_dest(&cache_path);
+    let expected_cut = bytes.len() / 2;
+    assert_eq!(std::fs::metadata(&part_path).unwrap().len() as usize, expected_cut);
+    assert!(part_meta_path.exists());
+
+    // Once the host recovers, the retry resumes from the .part offset via Range/206.
+    *mock.mode.lock().unwrap() = Mode::Ok;
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(b.info.n_cells, 3000);
+    assert_eq!(mock.ranges.reqs.load(SeqCst), 1);
+    assert_eq!(mock.ranges.bytes.load(SeqCst), bytes.len() - expected_cut);
+    assert!(!part_path.exists());
+    assert!(!part_meta_path.exists());
+}
+
+#[tokio::test]
+async fn client_read_timeout_exceeds_download_timeout_so_stalls_return_504_and_continue() {
+    // Production config keeps hosted_maps_http_client read_timeout strictly above download_timeout_s().
+    assert!(client_read_timeout() > Duration::from_secs(download_timeout_s()));
+    assert!(client_read_timeout() >= crate::routes_hosted::HOSTED_HTTP_READ_TIMEOUT);
+
+    let mock = Mock::start().await;
+    let bytes = mock.put("910024", bundle_bytes(3000, 910024));
+    // Client read_timeout (2200 ms) exceeds idle_timeout (500 ms), so a 1300 ms stall answers 504
+    // while keeping the transfer alive to finish in the background.
+    *mock.mode.lock().unwrap() = Mode::StallAfter { cut_num: 1, cut_den: 2, stall_ms: 1300 };
+    let mut state = mock.state("maps-hosted-504-continues");
+    state.hosted_maps_http_client = crate::routes_hosted::build_hosted_http_client_with_read_timeout(Duration::from_millis(2200));
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910024" }))).unwrap().unwrap();
+
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(500)).await.err().unwrap();
+    assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"), "{e:?}");
+    let done = e.detail["bytes_done"].as_u64().unwrap();
+    assert!(done > 0 && done < bytes.len() as u64, "expected partial progress in detail, got {}", e.detail);
+
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(b.info.n_cells, 3000);
+    assert_eq!(mock.gets.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn candidate_url_failover_resets_phase_and_keeps_idle_timeout_active() {
+    let mock = Mock::start().await;
+    let corrupt_shard = "bad-shard";
+    mock.put_shard(corrupt_shard, "910025", b"not a valid cgs1 bundle".to_vec());
+    mock.set_shard_mode(corrupt_shard, "910025", Mode::Ok);
+    mock.put_shard(SHARD, "910025", bundle_bytes(3000, 910025));
+    mock.set_shard_mode(SHARD, "910025", Mode::Slow(1800));
+
+    let mut state = mock.state("maps-hosted-failover");
+    let mut reg = (*state.registry).clone();
+    for a in &mut reg.atlases {
+        if a.scale == cgs_core::atlas::AtlasScale::Cgm {
+            a.hf_shard_repos = vec![format!("tanmay-starslab/{corrupt_shard}"), format!("tanmay-starslab/{SHARD}")];
+        }
+    }
+    state.registry = Arc::new(reg);
+    let sel = select(&req(json!({ "source": "hosted_cells", "object_id": "910025" }))).unwrap().unwrap();
+
+    // Candidate 1 reaches PH_PARSE and fails corrupt_bundle; candidate 2 must reset to PH_DOWNLOAD
+    // so the 500 ms idle timeout still triggers 504 on candidate 2's 1800 ms stall.
+    let e = get_bundle_within(&state, &sel, None, None, Duration::from_millis(500)).await.err().unwrap();
+    assert_eq!((e.status, e.code), (StatusCode::GATEWAY_TIMEOUT, "bundle_download_timeout"), "{e:?}");
+
+    let b = get_bundle_within(&state, &sel, None, None, Duration::from_secs(10)).await.unwrap();
+    assert_eq!(b.info.n_cells, 3000);
+}
+
+#[test]
+fn prog_poller_generation_ignores_stale_reads_and_zero_regressions() {
+    let prog = Prog::new();
+    let g1 = prog.start_download(1000);
+    prog.set_bytes_done_for(g1, 0);
+    // 0 bytes when bytes_done == 0 does not count as progress.
+    let (phase, done, _, seq0, _) = prog.snapshot();
+    assert_eq!((phase, done), (PH_DOWNLOAD, 0));
+
+    prog.set_bytes_done_for(g1, 400);
+    let (_, done1, _, seq1, _) = prog.snapshot();
+    assert_eq!(done1, 400);
+    assert!(seq1 > seq0);
+
+    // Regression or duplicate read on the same generation is ignored.
+    prog.set_bytes_done_for(g1, 200);
+    assert_eq!(prog.snapshot().1, 400);
+    assert_eq!(prog.snapshot().3, seq1);
+
+    // Once polling stops or phase changes, stale reads from g1 cannot mutate prog.
+    prog.stop_polling(g1);
+    prog.set_bytes_done_for(g1, 800);
+    assert_eq!(prog.snapshot().1, 400);
+
+    prog.set_phase(PH_PARSE);
+    assert_eq!(prog.snapshot().0, PH_PARSE);
+    prog.set_bytes_done_for(g1, 900);
+    assert_eq!(prog.snapshot().1, 400);
+
+    // Failover resets phase back to PH_DOWNLOAD and starts a new generation.
+    prog.reset_for_attempt();
+    assert_eq!((prog.snapshot().0, prog.snapshot().1), (PH_DOWNLOAD, 0));
+    prog.set_bytes_done_for(g1, 999);
+    assert_eq!(prog.snapshot().1, 0);
+}
+
 // (e) provenance against brute force, and the region flags
 #[tokio::test]
 async fn provenance_counts_and_support_match_brute_force() {
@@ -525,6 +736,9 @@ fn footprint_against_the_cutout() {
     assert_eq!(footprint_vs_cutout([0.0; 3], 250.0, 250.0, 250.0, 400.0), (false, true));
 }
 
+/// Large (4096 px) tests share the process-wide `IN_FLIGHT_MAP_BYTES` reservation.
+static LARGE_MAP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn request_errors_use_contract_codes() {
     let mock = Mock::start().await;
@@ -541,11 +755,29 @@ async fn request_errors_use_contract_codes() {
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "a/b" })).await), (400, "invalid_object_id".into()));
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "n_pix": 5000 })).await), (413, "map_too_large".into()));
     assert_eq!(code(run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "fov_width": 3.0, "fov_unit": "arcsec" })).await), (422, "invalid_fov".into()));
-    // exact deposition over the work budget
-    let (s, e) = run(&state, json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 4096, "half_extent_kpc": 25.0 })).await.err().unwrap();
+    // exact deposition over the work budget (retry brief 503 if parallel tests hold >64 MiB of the shared 2 GiB map budget)
+    let _large_guard = LARGE_MAP_LOCK.lock().await;
+    let exact_req = json!({ "source": "hosted_cells", "object_id": "910012", "deposition": "exact_cubic", "n_pix": 4096, "half_extent_kpc": 25.0 });
+    let (s, e) = {
+        let mut tries = 0usize;
+        loop {
+            let res = run(&state, exact_req.clone()).await.err().unwrap();
+            if res.0 != StatusCode::SERVICE_UNAVAILABLE || tries >= 200 {
+                break res;
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    drop(_large_guard);
     assert_eq!((s.as_u16(), e["code"].as_str()), (413, Some("exact_budget_exceeded")), "{e}");
     assert_eq!(e["detail"]["suggestion"], "fast");
+    assert_eq!(e["detail"]["budget"].as_u64(), Some(cgs_core::sph_deposit::exact_2d_eval_budget()));
+    assert_eq!(e["detail"]["budget_s"].as_f64(), Some(cgs_core::sph_deposit::exact_2d_time_budget_s()));
+    assert_eq!(e["detail"]["threads"].as_u64(), Some(rayon::current_num_threads() as u64));
+    assert!(e["detail"]["pixel_cell_evals"].as_u64().unwrap() > e["detail"]["budget"].as_u64().unwrap(), "{e}");
     assert!(e["detail"]["estimated_s"].as_f64().unwrap() > e["detail"]["budget_s"].as_f64().unwrap(), "{e}");
+    assert!(e["error"].as_str().unwrap().contains("CGS_MAP_EXACT_BUDGET"), "{e}");
     // without `source` nothing changes: the demo halo, and no provenance
     let plain = run(&state, json!({ "n_pix": 32, "object_id": "910012" })).await.unwrap();
     assert!(plain.provenance.is_none());
@@ -593,10 +825,10 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
     assert_eq!(h["exact_budget_s"].as_f64(), Some(cgs_core::sph_deposit::exact_2d_time_budget_s()));
     assert_eq!(h["exact_budget_pixel_cells"].as_u64(), Some(cgs_core::sph_deposit::exact_2d_eval_budget()));
     assert_ne!(h["exact_budget_pixel_cells"], 40_000_000u64, "the legacy fixed cap is no longer reported");
-    assert!(h["exact_ns_per_eval"].as_f64().unwrap() > 0.0 && h["exact_threads"].as_u64().unwrap() >= 1);
+    assert!(h["exact_ns_per_eval"].as_f64().unwrap() > 0.0 && h["exact_threads"].as_u64().unwrap() == rayon::current_num_threads() as u64);
     assert_eq!((h["max_pix"].clone(), h["max_pix_default"].clone(), h["sync_max_download_bytes"].clone()), (json!(4096), json!(4096), json!(16_777_216u64)));
     assert_eq!((h["sources"].clone(), h["particle_types"].clone(), h["region"].clone()), (json!(["cube", "hosted_cells", "auto"]), json!(["gas"]), json!("cutout_400kpc")));
-    assert!(h["download_timeout_s"].as_u64().is_some());
+    assert_eq!(h["download_timeout_s"].as_u64(), Some(download_timeout_s()));
     assert_eq!(lim["async_jobs"]["hosted_always_async"], true);
     assert_eq!(lim["async_jobs"]["threshold_mpix"], 4.0);
 
@@ -658,6 +890,7 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
     assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("bundle_not_found")));
 
     // a job that fails while running carries error_code and error_detail
+    let _large_guard = LARGE_MAP_LOCK.lock().await;
     let (_, created3) = call_json(
         &app,
         "POST",
@@ -667,8 +900,63 @@ async fn preflight_limits_and_job_stages_follow_the_contract() {
     .await;
     let id3 = created3["id"].as_str().unwrap().to_string();
     let failed = wait_state(&app, &id3, "failed").await;
+    drop(_large_guard);
     assert_eq!((failed["error_status"].clone(), failed["error_code"].clone()), (json!(413), json!("exact_budget_exceeded")));
     assert_eq!(failed["error_detail"]["suggestion"], "fast");
+    assert_eq!(failed["error_detail"]["budget"], h["exact_budget_pixel_cells"]);
+    assert_eq!(failed["error_detail"]["budget_s"], h["exact_budget_s"]);
+    assert_eq!(failed["error_detail"]["threads"], h["exact_threads"]);
+}
+
+#[tokio::test]
+async fn exact_budget_allows_requests_above_legacy_cap_when_under_time_budget() {
+    let mut snap = GasSnapshot::generate_synthetic_cgm(4000, 910023);
+    snap.meta.format = SimFormat::ArepoTng;
+    snap.meta.box_size_kpc = 800.0;
+    snap.meta.periodic = false;
+    // Place all 4000 cells at the origin with hsml = 20 kpc; at n_pix = 256, half_extent_kpc = 50
+    // (inv_pix = 2.56), h_pix = 51.2 -> 104 x 104 = 10,816 pixel-cell evals per cell, or 43,264,000
+    // total (exceeding the legacy 4e7 cap) while staying well under the calibrated 30 s budget.
+    for i in 0..snap.len() {
+        snap.x_kpc[i] = 0.0;
+        snap.y_kpc[i] = 0.0;
+        snap.z_kpc[i] = 0.0;
+        snap.hsml_kpc[i] = 20.0;
+        snap.nh_cm3[i] = 1.0;
+        snap.mass_msun[i] = 1e5;
+    }
+    let per_cell_evals = cgs_core::sph_deposit::exact_2d_pixel_evals(128.0, 128.0, 51.2, 256);
+    let evals = snap.len() as u64 * per_cell_evals;
+    assert_eq!(evals, 43_264_000);
+    assert!(
+        evals > cgs_core::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+        "test workload ({evals}) must exceed legacy 4e7 cap"
+    );
+    let mock = Mock::start().await;
+    mock.put("910023", snap.to_cgs1_bytes().unwrap());
+    let app = crate::build_router(mock.state("maps-hosted-above-legacy"));
+    let (s, lim) = call_json(&app, "GET", "/api/maps/limits", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    let eval_budget = lim["hosted_cells"]["exact_budget_pixel_cells"].as_u64().unwrap();
+
+    let (s, resp) = call_json(
+        &app,
+        "POST",
+        "/api/maps/render",
+        json!({ "source": "hosted_cells", "object_id": "910023", "deposition": "exact_cubic", "n_pix": 256, "half_extent_kpc": 50.0 }),
+    )
+    .await;
+    if evals <= eval_budget {
+        assert_eq!(s, StatusCode::OK, "expected 200 above legacy 4e7 cap ({evals}) and under time budget ({eval_budget}): {resp}");
+        assert_eq!(resp["provenance"]["deposition"], "exact_cubic");
+    } else {
+        // On a very slow / single-threaded runner where 30 s is below 43.264M evals, verify the
+        // exact-budget contract rather than hard-assuming hardware speed.
+        assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE, "{resp}");
+        assert_eq!(resp["code"], "exact_budget_exceeded");
+        assert_eq!(resp["detail"]["pixel_cell_evals"], evals);
+        assert_eq!(resp["detail"]["budget"], eval_budget);
+    }
 }
 
 #[tokio::test]
@@ -1142,4 +1430,56 @@ async fn tng300_icm_objects_route_to_live_tng_illustris_bundles_for_maps() {
 
     let tngc_urls = candidate_urls(&state, "icm-tngc_h14258311", "tngc_h14258311").unwrap();
     assert!(!tngc_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")));
+}
+
+#[tokio::test]
+async fn provenance_propagates_support_capped_cells_and_maxmin_wide_coverage() {
+    let mock = Mock::start().await;
+    mock.put("910020", wide_kernel_bundle(910020));
+    let app = crate::build_router(mock.state("maps-hosted-capped-prov"));
+
+    // 1. Velocity-dispersion map still caps wide cells at 24 px; provenance must emit the real count.
+    let sigma_body = json!({
+        "source": "hosted_cells",
+        "object_id": "910020",
+        "field": "velsigma_los",
+        "method": "weighted",
+        "half_extent_kpc": 20.0,
+        "n_pix": 64
+    });
+    let (s, j) = call_json(&app, "POST", "/api/maps/render", sigma_body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let capped = j["support_capped_cells"].as_u64().unwrap();
+    assert!(capped > 0, "expected capped cells for wide-kernel velsigma_los: {j}");
+    assert_eq!(j["provenance"]["support_capped_cells"].as_u64(), Some(capped));
+
+    // Export settings header carries the same provenance.support_capped_cells count.
+    let mut export_body = sigma_body;
+    export_body["format"] = "npy".into();
+    let (s, h, _) = call(&app, "POST", "/api/maps/export", export_body).await;
+    assert_eq!(s, StatusCode::OK);
+    let settings: Value = serde_json::from_str(h.get("x-cgs-map-settings").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(settings["provenance"]["support_capped_cells"].as_u64(), Some(capped));
+
+    // 2. Hosted Fast maxip/minip on wide cells at fine pixels use coarse levels (0% blank, 0 capped).
+    // Keep n_pix=128 (pixel ~0.078 kpc, cell >=50 kpc => >640 px) so MAP_BYTES_IN_FLIGHT stays tiny
+    // alongside parallel 4096-px budget tests.
+    for method in ["maxip", "minip"] {
+        let body = json!({
+            "source": "hosted_cells",
+            "object_id": "910020",
+            "field": "nH",
+            "method": method,
+            "half_extent_kpc": 5.0,
+            "n_pix": 128
+        });
+        let (s, j) = call_json(&app, "POST", "/api/maps/render", body).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {j}");
+        assert_eq!(j["support_capped_cells"].as_u64(), Some(0), "{method}");
+        assert_eq!(j["provenance"]["support_capped_cells"].as_u64(), Some(0), "{method}");
+        assert!(j["coarse_cells"].as_u64().unwrap() > 0, "{method} should take coarse levels");
+        let vals = j["values"].as_array().unwrap();
+        let blank = vals.iter().filter(|v| v.is_null()).count();
+        assert_eq!(blank, 0, "{method} left {blank}/{} blank pixels", vals.len());
+    }
 }

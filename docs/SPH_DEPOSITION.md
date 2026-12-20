@@ -135,17 +135,21 @@ left holes (issue 2928). Now:
 - A cell whose support is at most `DIRECT_SUPPORT_PIX` (48) pixels is sampled at pixel centres on the
   output grid, as before, with no cap.
 - A wider cell is sampled on a coarse grid of `2^k x 2^k` pixel blocks, with `k` the smallest value that
-  brings its support to 24-48 coarse pixels. The coarse masses are upsampled bilinearly onto the output
-  grid (partition of unity, so a cell's mass is unchanged) when the accumulators are merged. Work per cell
-  is bounded by about 7000 evaluations and the grid pass is one sweep per level.
+  brings its support to 24-48 coarse pixels. For `column`, `weighted`, and `slice` maps, coarse masses and
+  weights are upsampled bilinearly onto the output grid (`upsample_add_slots`, partition of unity, so a
+  cell's mass is unchanged) when the accumulators are merged. For `maxip` and `minip` maps, coarse extrema
+  are propagated across each `2^k x 2^k` block (`upsample_extremum_grid`), which quantizes isolated disk
+  boundaries to `s = 2^k` pixel squares (~2-3% of radius since coarse support is 24-48 coarse pixels). Work
+  per cell is bounded by about 7000 evaluations and the grid pass is one sweep per level. Both single-map
+  renders (`render_field_map_opts`) and fused multi-panel renders (`render_panel_grid`) use this path.
 - Cost against the old cap, 8 cores, 488530 (2.03 M cells): 1.2x at 512 px, 1.7x at 2048 px, 1.4x at 4096 px
   for a 400 kpc view.
 - Accuracy: the upsampling error is at most about 0.4 percent of a cell's peak (bilinear, 24-48 coarse pixels
   of support; measured 0.41 percent for a 100 pixel cell against a pixel-centre reference); against `exact_cubic` the map differs by a median of 0.0001 dex once pixels are finer than the cells.
   Block-averaging a 4096 px map to 512 px reproduces the 512 px map to a median 0.0006 dex (20 kpc view).
 - `FieldMap.coarse_cells` counts the cells that took the coarse path; `FieldMap.support_capped_cells` counts
-  cells still cut at 24 pixels. That is nonzero only for `maxip`, `minip` and velocity-dispersion maps, which
-  cannot be upsampled; those keep the cap and say so.
+  cells still cut at 24 pixels. That is nonzero only for Fast `velsigma_los` maps (`weighted` or `slice`),
+  which cannot be upsampled; those keep the cap and say so.
 - Pixels finer than a cell's support show the smoothing kernel of that cell, not extra information.
 
 ## Cost and work budget

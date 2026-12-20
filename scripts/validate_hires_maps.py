@@ -1198,7 +1198,7 @@ def cmd_cubes(a):
 
 
 def cmd_holes(a):
-    """Empty-pixel share of Fast vs Exact nH column maps (Exact has no support cap, so its empty pixels are the real voids)."""
+    """Empty-pixel share of Fast vs Exact nH column, maxip, and minip maps (Exact has no support cap, so its empty pixels are the real voids)."""
     S = Srv(a.server)
     oid = a.object
     res = dict(object_id=oid, rows=[])
@@ -1206,16 +1206,42 @@ def cmd_holes(a):
     for fov, n in ((400.0, 512), (100.0, 512), (20.0, 512), (100.0, 2048), (20.0, 2048)):
         f = S.map(body(oid, "face", "nH", "column", n, fov))
         e = S.map(body(oid, "face", "nH", "column", n, fov, deposition="exact_cubic"))
-        row = dict(fov=fov, n=n, fast_status=f["status"], exact_status=e["status"], exact_code=e.get("code"))
+        mx = S.map(body(oid, "face", "nH", "maxip", n, fov))
+        mn = S.map(body(oid, "face", "nH", "minip", n, fov))
+        row = dict(
+            fov=fov,
+            n=n,
+            fast_status=f["status"],
+            exact_status=e["status"],
+            exact_code=e.get("code"),
+            maxip_status=mx["status"],
+            minip_status=mn["status"],
+        )
         if f["status"] == 200:
             row["fast_nan"] = float(np.isnan(f["vals"]).mean())
         if e["status"] == 200:
             row["exact_nan"] = float(np.isnan(e["vals"]).mean())
+        for tag, m in (("maxip", mx), ("minip", mn)):
+            if m["status"] == 200:
+                row[f"{tag}_nan"] = float(np.isnan(m["vals"]).mean())
+                prov = m.get("prov") or {}
+                row[f"{tag}_support_capped_cells"] = prov.get("support_capped_cells", m["map"].get("support_capped_cells"))
+                row[f"{tag}_coarse_cells"] = m["map"].get("coarse_cells")
         res["rows"].append(row)
     json.dump(res, open(os.path.join(a.out, f"{oid}.holes.json"), "w"), indent=1, default=str)
     print(
         oid,
-        [(r["fov"], r["n"], round(r.get("fast_nan", -1), 3), round(r.get("exact_nan", -1), 3)) for r in res["rows"]],
+        [
+            (
+                r["fov"],
+                r["n"],
+                round(r.get("fast_nan", -1), 3),
+                round(r.get("exact_nan", -1), 3),
+                round(r.get("maxip_nan", -1), 3),
+                round(r.get("minip_nan", -1), 3),
+            )
+            for r in res["rows"]
+        ],
     )
 
 

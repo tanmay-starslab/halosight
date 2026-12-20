@@ -108,10 +108,10 @@ The bundle (`gas.cgs1`, median 54 MB, 84 bytes per cell, 400 kpc cutout) is fetc
 
 - Pixels: 16 up to `hosted_cells.max_pix` (4096 unless `CGS_MAX_MAP_PIX` is set, which wins). Above it: 413 `map_too_large` with `requested` and `max`.
 - Depth: the whole bundle along the line of sight unless `depth_kpc` is given.
-- `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` are limited by estimated time, not a fixed count: the number of pixel-cell evaluations times a per-process calibrated cost, divided by the threads, must not exceed `CGS_MAP_EXACT_BUDGET` seconds (default 30). Above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `estimated_s`, `budget_s`, `budget` (the same limit as a count on this server's pool), `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
+- `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` are limited by estimated time, not a fixed count: the number of pixel-cell evaluations times a per-process calibrated cost, divided by the threads, must not exceed `CGS_MAP_EXACT_BUDGET` seconds (default 30). Above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `estimated_s`, `budget_s`, `budget` (the same limit as a count on this server's pool), `threads`, `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
 - Region: the cells reach 400 kpc from the halo centre. A view wholly outside answers 422 `out_of_region`; a view partly outside renders, leaves the empty pixels NaN and sets `provenance.region.outside_bundle`. Sky projections need the observer inside the cutout.
 - A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`, unless a bricked pack of the object exists (next section).
-- `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A wait of more than `download_timeout_s` (120) for a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; the transfer carries on and the next request joins it.
+- `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A stall of more than `download_timeout_s` (120 s with no new bytes) while downloading a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; steady progress resets the idle timer, and on a timeout the transfer (and any `.part` file) continues so the next request joins or resumes it.
 - A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and against the ETag kept with the cached file. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
 
 ### Bricked real cells (objects over 512 MiB, ICM, IGM)
@@ -136,6 +136,7 @@ Present in the map answer, in a finished job's `result` and `settings`, and in e
 | `n_cells_in_view` | cells whose kernel support meets the view box (width, height and depth window) |
 | `cell_support_kpc` | `p10`, `p50`, `p90` of the kernel support radius of those cells, times `hsml_fac` (the size the kernels use); `null` when none |
 | `pixel_kpc`, `finer_than_cells` | pixel size; true when it is below `p50`, meaning most of the extra pixels are interpolation |
+| `support_capped_cells` | number of cells whose support was cut at 24 pixels (Fast `velsigma_los` with `weighted` or `slice`; 0 for all other fields, methods, or `exact_*` depositions) |
 | `region` | `{kind: "cutout_400kpc", outside_bundle}` |
 | `particle_types`, `deposition` | `["gas"]`; the deposition actually used |
 | `elapsed_ms` | `total`, `download`, `parse`, `render`, `encode` |
@@ -159,7 +160,7 @@ No render and no full download (a HEAD request, or the file already on disk): `{
 | Variable | Default | Meaning |
 |---|---|---|
 | `CGS_HOSTED_CELLS_MAX_MB` | 512 | largest bundle file held in memory for maps |
-| `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S` | 120 | how long one request waits for a bundle |
+| `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S` | 120 | download idle timeout in seconds (no new bytes) before a request returns 504 |
 
 ### Contract errors
 
@@ -186,6 +187,6 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 The `fast` deposition no longer cuts a cell's kernel at 24 pixels. Cells wider than 48 pixels are
 deposited on a coarse grid and upsampled, so mass and shape are kept at any pixel count. A map response
 reports `coarse_cells` (cells that took this path) and `support_capped_cells` (cells still cut at 24
-pixels: `maxip`, `minip` and velocity-dispersion maps only). When pixels are finer than the cell support,
+pixels: Fast `velsigma_los` maps with `weighted` or `slice` only). When pixels are finer than the cell support,
 the extra pixels show the smoothing kernel of the cells; they carry no new information. Details and
 accuracy in `docs/SPH_DEPOSITION.md`.
