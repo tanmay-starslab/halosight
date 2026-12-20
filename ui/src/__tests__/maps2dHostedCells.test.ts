@@ -223,6 +223,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       assert.equal(statusBox.hidden, false);
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(win.getComputedStyle(statusBox).position, 'static');
       assert.equal(actions.hidden, false);
       assert.equal(win.getComputedStyle(actions).display, 'grid');
       assert.equal(cancel.hidden, true);
@@ -230,7 +231,14 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
       act.click();
       await until(() => /^Real gas cells/.test(cellNote(fw)), 8000);
       assert.equal(mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length, 1);
-      for (const el of [statusBox, actions, act, cancel, bar]) {
+      assert.equal(statusBox.classList.contains('is-on'), false);
+      assert.equal(statusBox.hidden, false);
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(statusBox).position, 'absolute');
+      assert.equal(win.getComputedStyle(statusBox).width, '1px');
+      assert.equal(win.getComputedStyle(statusBox).height, '1px');
+      assert.equal(q(fw, 'status-note').closest('[hidden], [aria-hidden="true"]'), null);
+      for (const el of [actions, act, cancel, bar]) {
         assert.equal(el.hidden, true);
         assert.equal(el.getAttribute('aria-hidden'), 'true');
         assert.equal(win.getComputedStyle(el).display, 'none');
@@ -260,6 +268,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
     await mount({ bytes: 54e6, jobFail: [502, 'bundle_download_failed', { object_id: MOCK_OBJECT_ID, http_status: 503, retry_after_s: 5 }] }, async ({ fw, mock }) => {
       await until(() => text(fw, 'status-note') === 'The download of real cells failed, try again', 8000);
       assert.equal(q(fw, 'status-note').getAttribute('role'), 'alert');
+      assert.equal(q(fw, 'status-note').getAttribute('aria-live'), 'assertive');
       assert.match(cellNote(fw), /^Preview from 8 cube/);
       const act = q<HTMLButtonElement>(fw, 'hosted-act');
       assert.equal(act.textContent, 'Retry');

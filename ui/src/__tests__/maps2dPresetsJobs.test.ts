@@ -262,8 +262,9 @@ describe('2D maps presets and jobs: mounted workspace', () => {
       assert.equal(win.getComputedStyle(bar).display, 'block');
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(statusBox.hidden, false);
-      assert.equal(statusBox.getAttribute('aria-hidden'), 'false');
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(win.getComputedStyle(statusBox).position, 'static');
       assert.equal(actions.classList.contains('is-on'), true);
       assert.equal(actions.hidden, false);
       assert.equal(win.getComputedStyle(actions).display, 'grid');
@@ -279,7 +280,14 @@ describe('2D maps presets and jobs: mounted workspace', () => {
       assert.ok(polls >= 2);
       assert.ok(Number(bar.getAttribute('aria-valuenow')) >= 0);
       assert.equal(bar.classList.contains('is-on'), false, 'bar goes away when the map is in');
-      for (const el of [bar, statusBox, actions, cancel, act]) {
+      assert.equal(statusBox.classList.contains('is-on'), false);
+      assert.equal(statusBox.hidden, false);
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(statusBox).position, 'absolute');
+      assert.equal(win.getComputedStyle(statusBox).width, '1px');
+      assert.equal(win.getComputedStyle(statusBox).height, '1px');
+      assert.equal(q<HTMLElement>(fw, 'status-note').closest('[hidden], [aria-hidden="true"]'), null);
+      for (const el of [bar, actions, cancel, act]) {
         assert.equal(el.hidden, true);
         assert.equal(el.getAttribute('aria-hidden'), 'true');
         assert.equal(win.getComputedStyle(el).display, 'none');

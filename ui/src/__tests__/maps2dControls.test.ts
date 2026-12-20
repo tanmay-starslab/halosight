@@ -298,7 +298,25 @@ describe('2D maps controls: mounted workspace', () => {
       const statusNote = q<HTMLElement>(fw, '[data-slot="status-note"]');
 
       assert.equal(statusNote.textContent, '');
-      for (const el of [statusBox, actions, cancelBtn, hostedAct, jobBar]) {
+      assert.equal(statusNote.getAttribute('role'), 'status');
+      assert.equal(statusNote.getAttribute('aria-live'), 'polite');
+      assert.equal(statusNote.hidden, false);
+      assert.equal(statusNote.closest('[hidden], [aria-hidden="true"]'), null);
+      for (let node: HTMLElement | null = statusNote; node && node !== fw.el.parentElement; node = node.parentElement) {
+        const cs = win.getComputedStyle(node);
+        assert.notEqual(cs.display, 'none', `${node.tagName} ancestor must stay in AX tree`);
+        assert.notEqual(cs.visibility, 'hidden', `${node.tagName} ancestor must not be visibility:hidden`);
+      }
+
+      assert.equal(statusBox.classList.contains('is-on'), false);
+      assert.equal(statusBox.hidden, false);
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(statusBox).position, 'absolute');
+      assert.equal(win.getComputedStyle(statusBox).width, '1px');
+      assert.equal(win.getComputedStyle(statusBox).height, '1px');
+      assert.equal(win.getComputedStyle(statusBox).pointerEvents, 'none');
+
+      for (const el of [actions, cancelBtn, hostedAct, jobBar]) {
         assert.equal(el.hidden, true);
         assert.equal(el.getAttribute('aria-hidden'), 'true');
         assert.equal(el.classList.contains('is-on'), false);
@@ -309,9 +327,11 @@ describe('2D maps controls: mounted workspace', () => {
       assert.equal(hostedAct.disabled, true);
       assert.equal(hostedAct.tabIndex, -1);
 
-      const firstVisible = Array.from(aside.children).find(
-        (child) => !(child as HTMLElement).hidden && win.getComputedStyle(child as HTMLElement).display !== 'none',
-      );
+      const firstVisible = Array.from(aside.children).find((child) => {
+        const el = child as HTMLElement;
+        const cs = win.getComputedStyle(el);
+        return !el.hidden && cs.display !== 'none' && cs.position !== 'absolute';
+      });
       assert.match(firstVisible?.querySelector('summary')?.textContent ?? '', /^Color scale$/);
     });
 
@@ -325,9 +345,10 @@ describe('2D maps controls: mounted workspace', () => {
 
       assert.match(statusNote.textContent ?? '', /Older server/);
       assert.equal(statusBox.hidden, false);
-      assert.equal(statusBox.getAttribute('aria-hidden'), 'false');
+      assert.notEqual(statusBox.getAttribute('aria-hidden'), 'true');
       assert.equal(statusBox.classList.contains('is-on'), true);
       assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(win.getComputedStyle(statusBox).position, 'static');
 
       assert.equal(actions.hidden, true);
       assert.equal(actions.getAttribute('aria-hidden'), 'true');

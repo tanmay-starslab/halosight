@@ -820,6 +820,7 @@ export function ensureFitsWorkspaceStyles(): void {
       position: relative;
     }
     .cgs-fits-settings {
+      position: relative;
       flex: 0 0 auto;
       display: flex;
       flex-wrap: wrap;
@@ -854,11 +855,24 @@ export function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 10.5px; color: var(--text-muted, inherit); }
     .cgs-fits-field[hidden] { display: flex; visibility: hidden; }
     .cgs-fits-field > .cgs-fits-num { width: 100%; box-sizing: border-box; }
-    .cgs-fits-status { display: none; align-items: flex-start; justify-content: space-between; gap: 6px; }
-    .cgs-fits-status.is-on { display: flex; }
-    .cgs-fits-status[hidden] { display: none; }
+    .cgs-fits-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .cgs-fits-status.is-on { position: static; }
+    .cgs-fits-status:not(.is-on) {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: 0;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+      pointer-events: none;
+    }
     .cgs-fits-status .cgs-fits-set-note { min-height: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
-    .cgs-fits-status .cgs-fits-set-note:empty { display: none; }
     .cgs-fits-bar { display: none; height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; width: 100%; box-sizing: border-box; flex-shrink: 0; }
     .cgs-fits-bar.is-on { display: block; }
     .cgs-fits-bar[hidden] { display: none; }
@@ -1883,7 +1897,7 @@ export class FitsWorkspace {
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <aside class="cgs-fits-settings" data-slot="maps-settings" aria-label="Map settings">
-          <div class="cgs-fits-status" data-slot="status-box" hidden aria-hidden="true">
+          <div class="cgs-fits-status" data-slot="status-box">
             <p class="cgs-fits-set-note" data-slot="status-note" role="status" aria-live="polite"></p>
             <div class="cgs-fits-status-actions" data-slot="status-actions" hidden aria-hidden="true">
               <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" hidden aria-hidden="true" tabindex="-1" disabled data-tooltip="Stop this request">Cancel</button>
@@ -5889,6 +5903,7 @@ export class FitsWorkspace {
     if (st) {
       st.textContent = status;
       st.setAttribute('role', this.mapError ? 'alert' : 'status');
+      st.setAttribute('aria-live', this.mapError ? 'assertive' : 'polite');
       st.classList.toggle('is-error', Boolean(this.mapError));
     }
     const cancelOn = this.renderStartedAt > 0;
@@ -5918,9 +5933,8 @@ export class FitsWorkspace {
     const statusOn = status.trim().length > 0 || actionsOn;
     const statusBox = q<HTMLElement>('status-box') ?? this.settingsEl.querySelector<HTMLElement>('.cgs-fits-status');
     if (statusBox) {
+      // Collapse out of flex flow when idle without hidden/aria-hidden so status-note remains exposed in the accessibility tree.
       statusBox.classList.toggle('is-on', statusOn);
-      statusBox.hidden = !statusOn;
-      statusBox.setAttribute('aria-hidden', String(!statusOn));
     }
     // The line under the map: what it is drawn from. Its space is kept whenever real cells are on offer, so nothing moves.
     this.canvasStageEl.classList.toggle('has-cell-note', hostedOn);
