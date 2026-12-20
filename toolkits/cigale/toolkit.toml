@@ -1,0 +1,150 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "cigale"
+name = "CIGALE"
+summary = "UV-to-Radio energy-balance galaxy SED modeling & fitting via pcigale (requires git-lfs at env install and CIGALE stellar/dust template database)"
+env = "cigale"                     # managed environment group (toolkits/envs/cigale)
+native_fallback = "cigale"         # built-in kernel: /api/toolkits/cigale/run
+
+[upstream]
+package = "pcigale"
+import = "pcigale"
+tested_version = "2025.1"
+licence = "CeCILL-2.0"
+redistributable = true
+homepage = "https://cigale.lam.fr"
+citation = "Boquien et al. 2019, A&A 622, A103; Yang et al. 2022, ApJ 927, 192"
+bibcode = "2019A&A...622A.103B"
+backend_id = "cigale"              # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "sed_table"
+label = "Observed photometry table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 32_000_000
+help = "Optional photometry table: long format (band, f_nu_mjy, [f_nu_err_mjy]) or wide CIGALE table (id, redshift, band, band_err). Leave empty for savefluxes forward SED modeling."
+example = "examples/demo_cigale_photometry.csv"
+
+[[inputs]]
+id = "pcigale_ini"
+kind = "cigale_ini"
+label = "Custom pcigale.ini configuration (optional)"
+required = false
+extensions = [".ini", ".txt", ".cfg"]
+max_bytes = 4_000_000
+help = "Optional pcigale.ini deck. Leave empty to generate a single-core pcigale.ini from the options below."
+example = "examples/demo_pcigale.ini"
+
+[[options]]
+id = "analysis_method"
+type = "enum"
+label = "Analysis method"
+choices = ["auto", "pdf_analysis", "savefluxes"]
+default = "auto"
+help = "auto uses pdf_analysis when observations are uploaded, or savefluxes for forward SED synthesis"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.15
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "tau_main_myr"
+type = "float"
+label = "Main stellar e-folding tau_main (Myr)"
+default = 2000.0
+min = 10.0
+max = 20000.0
+
+[[options]]
+id = "age_main_myr"
+type = "float"
+label = "Stellar age_main (Myr)"
+default = 4500.0
+min = 10.0
+max = 13700.0
+
+[[options]]
+id = "f_burst"
+type = "float"
+label = "Recent burst mass fraction f_burst"
+default = 0.05
+min = 0.0
+max = 0.9
+
+[[options]]
+id = "metallicity"
+type = "enum"
+label = "Stellar metallicity Z"
+choices = ["0.0001", "0.0004", "0.004", "0.008", "0.02", "0.05"]
+default = "0.02"
+
+[[options]]
+id = "ebv_lines"
+type = "float"
+label = "Nebular attenuation E(B-V)_lines (mag)"
+default = 0.25
+min = 0.0
+max = 3.0
+
+[[options]]
+id = "qpah"
+type = "enum"
+label = "Draine & Li PAH mass fraction q_PAH"
+choices = ["0.47", "1.12", "1.77", "2.50", "3.19", "3.90", "4.58", "5.26", "5.95", "6.63", "7.32"]
+default = "2.50"
+advanced = true
+
+[[options]]
+id = "umin"
+type = "float"
+label = "Minimum dust radiation field U_min"
+default = 5.0
+min = 0.1
+max = 50.0
+advanced = true
+
+[[options]]
+id = "frac_agn"
+type = "float"
+label = "AGN IR luminosity fraction fracAGN"
+default = 0.05
+min = 0.0
+max = 0.99
+advanced = true
+
+[[options]]
+id = "bands"
+type = "string"
+label = "Filter bands (savefluxes)"
+default = "galex.FUV, galex.NUV, sdss.up, sdss.gp, sdss.rp, sdss.ip, sdss.zp, 2mass.J, 2mass.H, 2mass.Ks"
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Best-model SED & photometry plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run CIGALE (pcigale)"
+entry = "adapter.py:run_cigale"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:photometry", "figure:sed", "json:results"]
+
+[cluster]
+supported = false

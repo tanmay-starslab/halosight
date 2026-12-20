@@ -1,0 +1,130 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "rockstar"
+name = "ROCKSTAR / ytree"
+summary = "Read ROCKSTAR & Consistent-Trees merger trees and halo catalogs via ytree (running halo finding requires the external compiled rockstar binary)"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "rockstar"       # built-in kernel: /api/toolkits/rockstar/run
+
+[upstream]
+package = "ytree"
+import = "ytree"
+tested_version = "3.3.1"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://ytree.readthedocs.io"
+citation = "Behroozi, Wechsler & Wu 2013, ApJ 762, 109 (ROCKSTAR); Smith & Lang 2019, JOSS 4, 1881 (ytree)"
+bibcode = "2013ApJ...762..109B"
+backend_id = "rockstar"            # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "catalog"
+kind = "halo_catalog"
+label = "Consistent-Trees / ROCKSTAR tree or halo catalog (optional)"
+required = false
+extensions = [".dat", ".list", ".h5", ".hdf5", ".csv", ".tsv", ".txt"]
+max_bytes = 256_000_000
+help = "Optional Consistent-Trees merger tree (tree_0_0_0.dat, hlist_*.list, .h5) loaded via ytree.load(), or ASCII halo table (m_vir_msun, spin_bullock, r_vir_kpc)."
+example = "examples/demo_rockstar_tree.dat"
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "ytree_reader", "rockstar_binary"]
+default = "auto"
+help = "auto reads merger trees via ytree (and runs ROCKSTAR if ROCKSTAR_EXE/rockstar is installed); rockstar_binary requires the external compiled rockstar executable"
+
+[[options]]
+id = "log_host_mass"
+type = "float"
+label = "Host halo log10(M_vir / M_sun)"
+default = 12.08
+min = 8.0
+max = 15.5
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Target redshift z"
+default = 0.0
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "h0"
+type = "float"
+label = "Dimensionless Hubble parameter h"
+default = 0.6774
+min = 0.5
+max = 0.9
+advanced = true
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Cosmological Omega_m"
+default = 0.3089
+min = 0.05
+max = 0.95
+advanced = true
+
+[[options]]
+id = "omega_l"
+type = "float"
+label = "Cosmological Omega_Lambda"
+default = 0.6911
+min = 0.0
+max = 0.95
+advanced = true
+
+[[options]]
+id = "fof_linking_length"
+type = "float"
+label = "FOF linking length b (ROCKSTAR)"
+default = 0.28
+min = 0.12
+max = 0.5
+advanced = true
+
+[[options]]
+id = "fof_fraction"
+type = "float"
+label = "FOF refinement fraction (ROCKSTAR)"
+default = 0.70
+min = 0.25
+max = 0.92
+advanced = true
+
+[[options]]
+id = "min_halo_particles"
+type = "int"
+label = "Minimum particles per halo"
+default = 16
+min = 8
+max = 200
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Merger-tree & subhalo mass plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run ytree / ROCKSTAR"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:halos", "figure:shmf", "json:results"]
+
+[cluster]
+supported = false
