@@ -1,0 +1,123 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "radex"
+name = "RADEX"
+summary = "Non-LTE molecular line radiative transfer (LVG, expanding sphere, slab) and SLED modeling via pythonradex"
+env = "radex"                      # managed environment group (toolkits/envs/radex)
+native_fallback = "radex"          # built-in kernel: /api/toolkits/radex/run
+
+[upstream]
+package = "pythonradex"
+import = "pythonradex"
+tested_version = "3.0.2"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/gica3618/pythonradex"
+citation = "van der Tak et al. 2007, A&A 468, 627 (RADEX); pythonradex"
+bibcode = "2007A&A...468..627V"
+backend_id = "radex"               # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "sled_table"
+label = "Observed SLED table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 8_000_000
+help = "Optional table with j_upper (or transition like CO(1-0)), integrated_intensity_k_kms / t_r_k / flux_cgs, and optional uncertainty"
+example = "examples/demo_co_sled.csv"
+
+[[inputs]]
+id = "lamda_datafile"
+kind = "lamda_dat"
+label = "Custom LAMDA datafile (.dat, optional)"
+required = false
+extensions = [".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional LAMDA molecular datafile (.dat) passed directly to pythonradex.radiative_transfer.Source"
+
+[[options]]
+id = "molecule"
+type = "enum"
+label = "Molecular species"
+choices = ["co", "hcn", "hco_plus", "cs"]
+default = "co"
+
+[[options]]
+id = "geometry"
+type = "enum"
+label = "Escape-probability geometry"
+choices = ["lvg", "uniform_sphere", "plane_parallel_slab"]
+default = "lvg"
+
+[[options]]
+id = "t_kin_k"
+type = "float"
+label = "Kinetic temperature T_kin (K)"
+default = 35.0
+min = 5.0
+max = 2000.0
+
+[[options]]
+id = "log_n_h2"
+type = "float"
+label = "log10(n_H2 / cm^-3)"
+default = 3.5
+min = 1.0
+max = 9.0
+
+[[options]]
+id = "log_col_density"
+type = "float"
+label = "log10(N_mol / cm^-2)"
+default = 17.5
+min = 10.0
+max = 22.0
+
+[[options]]
+id = "line_width_kms"
+type = "float"
+label = "Line FWHM dv (km/s)"
+default = 5.0
+min = 0.1
+max = 200.0
+
+[[options]]
+id = "t_bg_k"
+type = "float"
+label = "Background T_bg (K)"
+default = 2.7255
+min = 2.725
+max = 100.0
+help = "CMB or continuum radiation temperature, e.g. 2.7255 * (1 + z)"
+
+[[options]]
+id = "use_ng_acceleration"
+type = "bool"
+label = "Ng acceleration"
+default = true
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "SLED & excitation plot"
+default = true
+
+[[actions]]
+id = "solve"
+label = "Run RADEX"
+entry = "adapter.py:solve"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:transitions", "figure:sled", "json:results"]
+
+[cluster]
+supported = false
