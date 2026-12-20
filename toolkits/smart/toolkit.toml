@@ -1,0 +1,92 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for SMART.
+id = "smart"
+name = "SMART"
+summary = "Panchromatic AGN/starburst/cirrus radiative-transfer SED fitting via ch-var/SMART (not distributed on PyPI; install from GitHub)"
+native_fallback = "smart"        # built-in kernel: /api/toolkits/smart/run
+
+[upstream]
+package = "smart"
+import = "smart"
+tested_version = "1.0"
+licence = "MIT"
+redistributable = false
+homepage = "https://github.com/ch-var/SMART"
+citation = "Varnava & Efstathiou 2024, MNRAS 531, 2304 (SMART); Efstathiou et al. 2022, MNRAS 512, 5183"
+bibcode = "2024MNRAS.531.2304V"
+backend_id = "smart"
+
+[[inputs]]
+id = "photometry"
+kind = "sed_table"
+label = "Broadband photometry table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional photometry table with columns (band, flux_ujy, err_ujy) for SMART radiative-transfer MCMC fitting."
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Galaxy redshift z"
+default = 2.4
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "n_walkers"
+type = "int"
+label = "MCMC walkers"
+default = 16
+min = 8
+max = 32
+
+[[options]]
+id = "n_steps"
+type = "int"
+label = "MCMC steps"
+default = 320
+min = 100
+max = 1200
+
+[[options]]
+id = "burn_in_frac"
+type = "float"
+label = "Burn-in fraction"
+default = 0.35
+min = 0.1
+max = 0.75
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Best-fit RT SED plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run SMART"
+entry = "adapter.py:run_smart"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:sed", "figure:smart", "json:results"]
+
+[cluster]
+supported = false

@@ -1,0 +1,98 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for Powderday.
+id = "powderday"
+name = "Powderday"
+summary = "3D dust radiative transfer for hydrodynamic galaxy simulations via powderday / Hyperion + FSPS (installed from git repository, not PyPI)"
+native_fallback = "powderday"    # built-in kernel: /api/toolkits/powderday/run
+
+[upstream]
+package = "powderday"
+import = "powderday"
+tested_version = "0.2.0"
+licence = "MIT"
+redistributable = false
+homepage = "https://powderday.readthedocs.io/"
+citation = "Narayanan et al. 2021, ApJS 252, 12 (POWDERDAY); Robitaille 2011, A&A 536, A79 (Hyperion)"
+bibcode = "2021ApJS..252...12N"
+backend_id = "powderday"
+
+[[inputs]]
+id = "parameters_model"
+kind = "powderday_config"
+label = "Powderday parameters_model.py (optional)"
+required = false
+extensions = [".py", ".txt"]
+max_bytes = 4_000_000
+help = "Optional Powderday parameters_model.py file; leave empty to generate parameters_model.py and parameters_master.py from options."
+
+[[inputs]]
+id = "snapshot"
+kind = "hdf5"
+label = "Hydrodynamic snapshot HDF5 (optional)"
+required = false
+extensions = [".hdf5", ".h5"]
+max_bytes = 256_000_000
+help = "Optional GIZMO/AREPO/Gadget HDF5 snapshot used by Powderday"
+
+[[options]]
+id = "snapshot_suite"
+type = "enum"
+label = "Hydro snapshot suite"
+choices = ["fire2", "illustris_tng", "gizmo_simba", "custom"]
+default = "fire2"
+
+[[options]]
+id = "dust_law"
+type = "enum"
+label = "Dust opacity law"
+choices = ["draine_mw", "calzetti", "smc"]
+default = "draine_mw"
+
+[[options]]
+id = "dust_to_metals_ratio"
+type = "float"
+label = "Dust-to-metals ratio"
+default = 0.4
+min = 0.05
+max = 0.7
+
+[[options]]
+id = "inclination_deg"
+type = "float"
+label = "Viewing inclination (deg)"
+default = 45.0
+min = 0.0
+max = 90.0
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.0
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "n_photons"
+type = "int"
+label = "Monte Carlo photon packets"
+default = 10000
+min = 1000
+max = 10000000
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Emergent SED plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run Powderday"
+entry = "adapter.py:run_powderday"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:sed", "figure:powderday", "json:results"]
+
+[cluster]
+supported = false

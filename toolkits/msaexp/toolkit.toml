@@ -1,0 +1,100 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for msaexp.
+id = "msaexp"
+name = "msaexp"
+summary = "JWST NIRSpec MSA 1D spectrum extraction & redshift template fitting via gbrammer/msaexp"
+native_fallback = "msaexp"       # built-in kernel: /api/toolkits/msaexp/run
+
+[upstream]
+package = "msaexp"
+import = "msaexp"
+tested_version = "0.9"
+licence = "MIT"
+redistributable = false
+homepage = "https://msaexp.readthedocs.io/"
+citation = "Brammer 2023, Zenodo 7299500 (msaexp: JWST NIRSpec MSA data reduction and analysis)"
+bibcode = "2023zndo...7299500B"
+backend_id = "msaexp"
+
+[[inputs]]
+id = "spectrum"
+kind = "spectrum_table"
+label = "JWST NIRSpec 1D spectrum (*.spec.fits or wave/flux/err table)"
+required = false
+extensions = [".fits", ".gz", ".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 64_000_000
+help = "JWST NIRSpec SPEC1D FITS file (*.spec.fits) or ASCII table (wave_um, flux_ujy, err_ujy) passed to msaexp.spectrum.fit_redshift."
+
+[[options]]
+id = "grating"
+type = "enum"
+label = "NIRSpec disperser"
+choices = ["auto", "prism", "g140m", "g235m", "g395m"]
+default = "auto"
+
+[[options]]
+id = "z_min"
+type = "float"
+label = "Redshift grid minimum z_min"
+default = 0.5
+min = 0.0
+max = 14.9
+
+[[options]]
+id = "z_max"
+type = "float"
+label = "Redshift grid maximum z_max"
+default = 12.0
+min = 0.1
+max = 15.0
+
+[[options]]
+id = "n_spline"
+type = "int"
+label = "Continuum B-spline knots"
+default = 41
+min = 3
+max = 100
+advanced = true
+
+[[options]]
+id = "lsf_scale"
+type = "float"
+label = "MSA shutter LSF scale factor"
+default = 1.3
+min = 0.5
+max = 2.5
+advanced = true
+
+[[options]]
+id = "velocity_disp_kms"
+type = "float"
+label = "Emission-line velocity width (km/s)"
+default = 100.0
+min = 10.0
+max = 600.0
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Best-fit spectrum & p(z) plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run msaexp"
+entry = "adapter.py:run_msaexp"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:msaexp", "json:results"]
+
+[cluster]
+supported = false

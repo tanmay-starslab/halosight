@@ -1,0 +1,150 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for AGAMA.
+id = "agama"
+name = "AGAMA"
+summary = "Action-angle galactic dynamics, axisymmetric potentials, and distribution functions via Python agama (requires C++ compiler and GSL >= 2.0 to build)"
+native_fallback = "agama"        # built-in kernel: /api/toolkits/agama/run
+
+[upstream]
+package = "agama"
+import = "agama"
+tested_version = "1.0"
+licence = "GPL-2.0-or-later"
+redistributable = false
+homepage = "https://github.com/GalacticDynamics-Oxford/Agama"
+citation = "Vasiliev 2019, MNRAS 482, 1525 (AGAMA); Binney 2012, MNRAS 426, 1324"
+bibcode = "2019MNRAS.482.1525V"
+backend_id = "agama"
+
+[[inputs]]
+id = "potential_ini"
+kind = "agama_ini"
+label = "Agama INI potential config (optional)"
+required = false
+extensions = [".ini", ".cfg", ".txt"]
+max_bytes = 4_000_000
+help = "Optional Agama INI potential file loaded via agama.Potential(file=...). Leave empty to build a Milky-Way-like Hernquist + Miyamoto-Nagai + NFW potential from the options."
+
+[[options]]
+id = "df_kind"
+type = "enum"
+label = "Distribution function"
+choices = ["quasi_isothermal", "double_power_law"]
+default = "quasi_isothermal"
+
+[[options]]
+id = "bulge_mass_msun"
+type = "float"
+label = "Hernquist bulge mass (M_sun)"
+default = 9000000000.0
+min = 0.0
+max = 10000000000000.0
+
+[[options]]
+id = "bulge_scale_kpc"
+type = "float"
+label = "Hernquist bulge scale radius (kpc)"
+default = 0.7
+min = 0.05
+max = 50.0
+
+[[options]]
+id = "disk_mass_msun"
+type = "float"
+label = "Miyamoto-Nagai disk mass (M_sun)"
+default = 55000000000.0
+min = 0.0
+max = 10000000000000.0
+
+[[options]]
+id = "disk_scale_r_kpc"
+type = "float"
+label = "Disk radial scale length (kpc)"
+default = 3.0
+min = 0.2
+max = 40.0
+
+[[options]]
+id = "disk_scale_z_kpc"
+type = "float"
+label = "Disk vertical scale height (kpc)"
+default = 0.35
+min = 0.02
+max = 10.0
+
+[[options]]
+id = "halo_mass_msun"
+type = "float"
+label = "NFW halo mass scale (M_sun)"
+default = 1100000000000.0
+min = 10000000.0
+max = 1000000000000000.0
+
+[[options]]
+id = "halo_scale_kpc"
+type = "float"
+label = "NFW halo scale radius (kpc)"
+default = 18.0
+min = 0.5
+max = 500.0
+
+[[options]]
+id = "r_min_kpc"
+type = "float"
+label = "Minimum radius R_min (kpc)"
+default = 0.5
+min = 0.1
+max = 10.0
+advanced = true
+
+[[options]]
+id = "r_max_kpc"
+type = "float"
+label = "Maximum radius R_max (kpc)"
+default = 30.0
+min = 2.0
+max = 200.0
+advanced = true
+
+[[options]]
+id = "n_radial"
+type = "int"
+label = "Radial profile grid points"
+default = 48
+min = 16
+max = 160
+advanced = true
+
+[[options]]
+id = "n_particles"
+type = "int"
+label = "Sampled mock stars"
+default = 256
+min = 32
+max = 4000
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Rotation curve & action-space plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run AGAMA"
+entry = "adapter.py:run_agama"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:radial_profile", "figure:agama", "json:results"]
+
+[cluster]
+supported = false
