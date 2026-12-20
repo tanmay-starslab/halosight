@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -234,11 +235,18 @@ class TestRegistry(unittest.TestCase):
             self.assertEqual(rec["capabilities"][cap], "yes")
         objs = dc.catalog_groups()[("ICM", "TNG300-1")]
         self.assertEqual(len(objs), 20)
-        for o in objs:
-            mapped = dc.catalog_object(rec, o)
-            want = f"https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/{o['rawId']}/"
-            self.assertEqual(mapped.cells_base_url, want)
-            self.assertNotIn("icm-cells-0", mapped.cells_base_url)
+        with (
+            mock.patch.object(dc.Src, "get", return_value=None) as mock_get,
+            mock.patch.object(dc, "_http_get", side_effect=AssertionError("unexpected live HTTP GET")),
+        ):
+            for o in objs:
+                mapped = dc.catalog_object(rec, o)
+                want = f"https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/{o['rawId']}/"
+                self.assertEqual(mapped.cells_base_url, want)
+                self.assertEqual(mapped.cells.base, want)
+                self.assertNotIn("icm-cells-0", mapped.cells_base_url)
+                self.assertEqual(mapped.viz.base, o["vizUrl"].replace("{id}", o["rawId"]))
+            self.assertEqual(mock_get.call_count, 20)
 
 
 if __name__ == "__main__":

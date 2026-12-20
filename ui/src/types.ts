@@ -404,7 +404,8 @@ export type SightlineAnomalyKind =
   | 'HighVelocityCloud'
   | 'VoigtPoorFit'
   | 'LutBoundaryClamped'
-  | 'NonFiniteIonDensity';
+  | 'NonFiniteIonDensity'
+  | 'PartialCutoutCoverage';
 
 export interface SightlineAnomalyFlag {
   kind: SightlineAnomalyKind;
