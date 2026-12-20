@@ -1903,14 +1903,14 @@ export class CommandPalette {
       items,
       'Actions',
       'Open DREAMS Project',
-      'Private Globus suites (CDM, WDM, ETHOS, Atomic DM) & local Option B folders',
-      'dreams project globus suite cdm wdm h-peak k-peak ethos atomic dm mass varied zoom mw dwarf cosmobox ramses arepo cgspack cgssplt option b',
+      'Private Globus suites (CDM, WDM, ETHOS, Atomic DM) & local DREAMS folders',
+      'dreams project globus suite cdm wdm h-peak k-peak ethos atomic dm mass varied zoom mw dwarf cosmobox ramses arepo hdf5 snap cgs1',
       30,
       () => {
         if (this.extraActions.onOpenDreams) {
           this.extraActions.onOpenDreams();
         } else {
-          store.patch({ hdf5ModalOpen: true });
+          store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'dreams' });
         }
       },
     );

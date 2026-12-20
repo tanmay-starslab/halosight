@@ -145,11 +145,11 @@ export class DreamsProjectTab {
         <div class="dreams-local-row">
           <button
             type="button"
-            class="primary-btn dreams-open-local-folder-btn"
+            class="mini-pill-btn dreams-open-local-folder-btn"
             data-action="dreams-open-local-folder"
-            data-tooltip="Switch to Local Files to open downloaded DREAMS Option B bundles (volume.cgspack, splats.cgssplt, spectra_bundle.tar.zst, galaxy.json) or HDF5/RAMSES snapshots"
+            data-tooltip="Switch to Local Files to open downloaded DREAMS HDF5 snapshots (snap_*.hdf5, .cgs1) or RAMSES outputs (output_*/info_*.txt)"
           >${iconSvg('folder', 13)} <span>Open Local DREAMS Folder</span></button>
-          <span class="dreams-local-hint mono">Option B: volume.cgspack, splats.cgssplt, spectra_bundle.tar.zst, galaxy.json</span>
+          <span class="dreams-local-hint mono">Local Files: snap_*.hdf5, .cgs1, RAMSES output_*/info_*.txt</span>
         </div>
       </div>
 

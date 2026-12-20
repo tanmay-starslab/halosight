@@ -450,7 +450,7 @@ export class TopHeader {
                 class="menu-option"
                 role="menuitem"
                 data-cmd="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local Option B files"
+                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
               >
                 <span>DREAMS Project</span>
               </button>
@@ -1223,7 +1223,7 @@ export class TopHeader {
         if (this.actions.onOpenDreams) {
           this.actions.onOpenDreams();
         } else {
-          store.patch({ hdf5ModalOpen: true });
+          store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'dreams' });
         }
         break;
       case 'export-csv':

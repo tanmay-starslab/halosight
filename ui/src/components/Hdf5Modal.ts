@@ -18,7 +18,7 @@ import {
 } from '../api/client';
 import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { store } from '../state/store';
-import type { CosmicObject, ScaleId } from '../types';
+import type { CosmicObject, Hdf5ModalTabId, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
@@ -40,6 +40,7 @@ interface FsEntry {
   kind?: string;
   format?: string;
   is_simulation?: boolean;
+  is_snapshot_dir?: boolean;
   is_snapdir?: boolean;
   is_multifile?: boolean;
   is_fits?: boolean;
@@ -64,7 +65,7 @@ interface FsListResponse {
   shortcuts?: FsShortcut[];
 }
 
-type FsEntryKind = 'dir' | 'snapdir' | 'hdf5' | 'fits' | 'npz';
+type FsEntryKind = 'dir' | 'snapdir' | 'hdf5' | 'fits' | 'npz' | 'ramses';
 
 interface NormalizedInspection {
   name: string;
@@ -90,7 +91,7 @@ interface NormalizedInspection {
   raw: Record<string, unknown>;
 }
 
-const SUPPORTED_EXT_RE = /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap)$/i;
+const SUPPORTED_EXT_RE = /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap|cgs1)$/i;
 
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -141,15 +142,27 @@ function classifyFsEntry(entry: FsEntry): {
   const displayBytes = Number(entry.total_bytes ?? entry.total_size_bytes ?? entry.size_bytes ?? 0);
 
   if (entry.is_dir) {
+    const isRamsesDir = rawKind === 'ramses' || rawKind === 'amr-yt';
     const looksSnapdir =
+      Boolean(entry.is_snapshot_dir) ||
       Boolean(entry.is_snapdir) ||
       Boolean(entry.is_multifile) ||
+      isRamsesDir ||
       rawKind === 'snapdir' ||
       rawKind === 'multifile' ||
       rawKind === 'multifile_hdf5' ||
       shardCount > 0 ||
       /^snapdir[_-]/i.test(entry.name) ||
       /^snapshot[_-]\d+$/i.test(entry.name);
+    if (isRamsesDir) {
+      return {
+        kind: 'snapdir',
+        isLoadable: true,
+        badgeText: 'RAMSES',
+        shardCount: 0,
+        displayBytes,
+      };
+    }
     if (looksSnapdir) {
       return {
         kind: 'snapdir',
@@ -165,6 +178,16 @@ function classifyFsEntry(entry: FsEntry): {
       badgeText: '',
       shardCount: 0,
       displayBytes: 0,
+    };
+  }
+
+  if (rawKind === 'ramses' || /^info_\d+\.txt$/i.test(lower)) {
+    return {
+      kind: 'ramses',
+      isLoadable: true,
+      badgeText: 'RAMSES',
+      shardCount: Math.max(1, shardCount),
+      displayBytes,
     };
   }
 
@@ -188,9 +211,14 @@ function classifyFsEntry(entry: FsEntry): {
     };
   }
 
-  if (entry.is_hdf5 || rawKind === 'hdf5' || /\.(hdf5|h5|cgs-snap)$/.test(lower)) {
+  if (
+    entry.is_hdf5 ||
+    rawKind === 'hdf5' ||
+    rawKind === 'cgs1' ||
+    /\.(hdf5|h5|cgs-snap|cgs1)$/.test(lower)
+  ) {
     const isChunk = /\.\d+\.(hdf5|h5)$/.test(lower);
-    const isCgs1 = lower.endsWith('.cgs-snap');
+    const isCgs1 = rawKind === 'cgs1' || lower.endsWith('.cgs-snap') || lower.endsWith('.cgs1');
     return {
       kind: 'hdf5',
       isLoadable: true,
@@ -489,6 +517,10 @@ function inferFormatLabel(path: string): string {
   const lower = path.toLowerCase();
   if (/\.(fits|fit|fts)$/.test(lower)) return 'FITS 3D Cube';
   if (/\.(npz|npy)$/.test(lower)) return 'NPZ Volume';
+  if (/\.(cgs-snap|cgs1)$/.test(lower)) return 'CGS1';
+  if (/(?:^|[\\/])info_\d+\.txt$/i.test(lower) || /(?:^|[\\/])output_\d+(?:[\\/]|$)/i.test(lower)) {
+    return 'RAMSES';
+  }
   if (/snapdir[_-]/i.test(lower)) return 'Multi-File HDF5';
   return 'Local HDF5';
 }
@@ -962,7 +994,7 @@ export class Hdf5Modal {
   private localPanelEl!: HTMLElement;
   private tngTab!: TngApiTab;
   private dreamsTab!: DreamsProjectTab;
-  private activeTab: 'local' | 'tng' | 'catalogs' | 'dreams' = 'local';
+  private activeTab: Hdf5ModalTabId = 'local';
 
   // Wave 29A Supplementary Catalog tab elements
   private catalogsPaneEl!: HTMLElement;
@@ -1009,6 +1041,7 @@ export class Hdf5Modal {
       this.el.classList.toggle('open', open);
       this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
+        this.applyActiveTabDom(this.activeTab);
         this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         this.restoreFocusOnClose = true;
         (this._focusTrap ??= new ModalFocusTrap(this.el, {
@@ -1020,15 +1053,7 @@ export class Hdf5Modal {
         void this.refreshAttachedCatalogs();
         void this.tngTab.refreshMetadata();
         requestAnimationFrame(() => {
-          if (this.activeTab === 'catalogs') {
-            this.catPathInput.focus();
-          } else if (this.activeTab === 'tng') {
-            this.tngTab.focusPrimaryInput();
-          } else if (this.activeTab === 'dreams') {
-            this.dreamsTab.focusPrimaryInput();
-          } else {
-            this.pathInput.focus();
-          }
+          this.focusActiveTabInput();
         });
       } else {
         this._focusTrap?.deactivate({ restoreFocus: false });
@@ -1047,23 +1072,38 @@ export class Hdf5Modal {
     };
 
     this._unsubStore = store.subscribe((state, changed) => {
+      if (changed.has('hdf5ModalTab') && state.hdf5ModalTab !== this.activeTab) {
+        this.activeTab = state.hdf5ModalTab;
+        if (state.hdf5ModalOpen && !changed.has('hdf5ModalOpen')) {
+          this.setActiveTab(state.hdf5ModalTab);
+        } else {
+          this.applyActiveTabDom(state.hdf5ModalTab);
+        }
+      }
       if (changed.has('hdf5ModalOpen')) {
         syncOpenState(state.hdf5ModalOpen);
       }
     });
 
     if (store.get().hdf5ModalOpen) {
+      this.activeTab = store.get().hdf5ModalTab;
       syncOpenState(true);
     }
   }
 
-  open(tab?: 'local' | 'tng' | 'catalogs' | 'dreams'): void {
+  open(tab?: Hdf5ModalTabId): void {
+    const wasOpen = store.get().hdf5ModalOpen;
     if (tab) {
       this.activeTab = tab;
+      this.applyActiveTabDom(tab);
     }
-    store.patch({ hdf5ModalOpen: true });
-    if (tab) {
-      this.setActiveTab(tab);
+    if (!wasOpen) {
+      store.patch({
+        hdf5ModalOpen: true,
+        ...(tab ? { hdf5ModalTab: tab } : {}),
+      });
+    } else {
+      this.setActiveTab(tab ?? this.activeTab);
     }
   }
 
@@ -1079,7 +1119,7 @@ export class Hdf5Modal {
     return store.get().hdf5ModalOpen;
   }
 
-  setActiveTab(tab: 'local' | 'tng' | 'catalogs' | 'dreams'): void {
+  private applyActiveTabDom(tab: Hdf5ModalTabId): void {
     this.activeTab = tab;
     this.localPanelEl.hidden = tab !== 'local';
     this.tngTab.el.hidden = tab !== 'tng';
@@ -1087,19 +1127,33 @@ export class Hdf5Modal {
     this.dreamsTab.el.hidden = tab !== 'dreams';
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]')), (btn) => btn.dataset.simTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
-      btn.classList.toggle('is-active', ((btn) => btn.dataset.simTab === tab)(btn));
+      btn.classList.toggle('is-active', btn.dataset.simTab === tab);
     });
+  }
+
+  private focusActiveTabInput(): void {
+    if (this.activeTab === 'catalogs') {
+      this.catPathInput.focus();
+    } else if (this.activeTab === 'tng') {
+      this.tngTab.focusPrimaryInput();
+    } else if (this.activeTab === 'dreams') {
+      this.dreamsTab.focusPrimaryInput();
+    } else {
+      this.pathInput.focus();
+    }
+  }
+
+  setActiveTab(tab: Hdf5ModalTabId): void {
+    this.applyActiveTabDom(tab);
+    if (store.get().hdf5ModalTab !== tab) {
+      store.patch({ hdf5ModalTab: tab });
+    }
     if (tab === 'catalogs') {
       void this.refreshAttachedCatalogs();
-      requestAnimationFrame(() => this.catPathInput.focus());
     } else if (tab === 'tng') {
       void this.tngTab.refreshMetadata();
-      requestAnimationFrame(() => this.tngTab.focusPrimaryInput());
-    } else if (tab === 'dreams') {
-      requestAnimationFrame(() => this.dreamsTab.focusPrimaryInput());
-    } else {
-      requestAnimationFrame(() => this.pathInput.focus());
     }
+    requestAnimationFrame(() => this.focusActiveTabInput());
   }
 
   private syncWindowDropOverlayCopy(): void {
@@ -1404,9 +1458,7 @@ export class Hdf5Modal {
         void this.browseDir(localPath);
       },
       onBrowseLocalFiles: (localPath) => {
-        if (localPath) {
-          this.pathInput.value = localPath;
-        }
+        this.pathInput.value = localPath ?? '';
         this.setActiveTab('local');
         void this.browseDir(localPath || this.currentDir || undefined);
       },
@@ -1632,7 +1684,9 @@ export class Hdf5Modal {
           : file.name;
       uisfx.play('select');
       this.pathInput.value = target;
-      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/') && !target.includes('\\')) {
+      const isSupportedTarget =
+        SUPPORTED_EXT_RE.test(target) || /^info_\d+\.txt$/i.test(basenameOf(target));
+      if (!isSupportedTarget && !target.includes('/') && !target.includes('\\')) {
         this.feedbackEl.classList.add('is-error');
         this.feedbackEl.textContent = 'Unsupported format. Drop .hdf5, .h5, .fits, .fit, or .npz.';
         return;
@@ -1747,7 +1801,8 @@ export class Hdf5Modal {
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'hdf5-fs-empty';
-      empty.textContent = 'No subdirectories, snapdirs, .hdf5, .fits, or .npz files in this folder.';
+      empty.textContent =
+        'No subdirectories, snapdirs, RAMSES outputs, .hdf5, .fits, or .npz files in this folder.';
       this.fsEntriesEl.appendChild(empty);
       return;
     }
@@ -1817,13 +1872,21 @@ export class Hdf5Modal {
           metaRight.appendChild(sizeBadge);
         }
 
+        const isRamsesDir =
+          (entry.format ?? entry.kind ?? '').toLowerCase() === 'ramses' ||
+          (entry.format ?? entry.kind ?? '').toLowerCase() === 'amr-yt';
         const browseBtn = document.createElement('button');
         browseBtn.type = 'button';
         browseBtn.className = 'hdf5-fs-inline-btn';
         browseBtn.dataset.action = 'browse-snapdir';
-        browseBtn.dataset.tooltip = 'Open folder to view individual shards';
-        browseBtn.setAttribute('aria-label', `Browse shards in ${entry.name}`);
-        browseBtn.textContent = 'Shards ›';
+        browseBtn.dataset.tooltip = isRamsesDir
+          ? 'Open folder to view RAMSES files'
+          : 'Open folder to view individual shards';
+        browseBtn.setAttribute(
+          'aria-label',
+          isRamsesDir ? `Browse files in ${entry.name}` : `Browse shards in ${entry.name}`,
+        );
+        browseBtn.textContent = isRamsesDir ? 'Files ›' : 'Shards ›';
         browseBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           uisfx.play('click');

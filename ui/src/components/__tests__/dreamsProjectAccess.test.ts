@@ -188,11 +188,24 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(openLocalFolderBtn, 'Open Local DREAMS Folder button must render');
       assert.equal(openLocalFolderBtn.disabled, false, 'Open Local DREAMS Folder is enabled immediately');
       assert.equal(openLocalFolderBtn.textContent?.trim(), 'Open Local DREAMS Folder');
-      for (const artifact of ['volume.cgspack', 'splats.cgssplt', 'spectra_bundle.tar.zst', 'galaxy.json']) {
+      assert.equal(
+        openLocalFolderBtn.classList.contains('primary-btn'),
+        false,
+        'Open Local DREAMS Folder must not compete as a second primary CTA',
+      );
+      assert.equal(
+        tab.el.querySelectorAll('.primary-btn').length,
+        1,
+        'DreamsProjectTab must have only one primary CTA (Check)',
+      );
+      for (const supported of ['snap_*.hdf5', '.cgs1', 'RAMSES']) {
         assert.ok(
-          (tab.el.textContent ?? '').includes(artifact),
-          `DREAMS tab mentions Option B bundle file ${artifact}`,
+          (tab.el.textContent ?? '').includes(supported),
+          `DREAMS tab mentions supported local format ${supported}`,
         );
+      }
+      for (const bad of ['Option B', 'volume.cgspack', 'splats.cgssplt', 'spectra_bundle.tar.zst', 'galaxy.json']) {
+        assert.ok(!(tab.el.textContent ?? '').includes(bad), `DREAMS tab must not advertise ${bad}`);
       }
       openLocalFolderBtn.click();
       assert.deepEqual(browsedPaths, [undefined], 'clicking Open Local DREAMS Folder triggers local file browsing');
@@ -207,6 +220,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       const libSrc = readRepoFile('ui/src/lib/dreamsProject.ts');
       assert.ok(!tabSrc.includes('Copied sanitized'), 'no stale copy text');
       assert.ok(!/copy-ready/i.test(tabSrc + libSrc), 'no copy-ready claim in source');
+      assert.ok(!/option\s*b/i.test(tabSrc + libSrc), 'no internal Option B jargon in DREAMS source');
       assert.ok(!/\btitle=/.test(tabSrc), 'no raw title= in DreamsProjectTab.ts');
       assert.ok(!/\bdata-tip=/.test(tabSrc), 'DreamsProjectTab.ts uses data-tooltip only');
       for (const s of [tabSrc, libSrc]) assert.ok(!s.includes('\u00b7') && !s.includes('\u2022'), 'no separators in DREAMS source');
@@ -267,6 +281,10 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
         assert.equal(localPanel.hidden, true);
         assert.equal(tabBtn.getAttribute('aria-selected'), 'true');
 
+        // Stale pathInput.value must be cleared when browsing without a destination path.
+        const pathInput = modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!;
+        pathInput.value = '/stale/previous/cutout.hdf5';
+
         const openLocalFolderBtn = panel.querySelector<HTMLButtonElement>(
           '[data-action="dreams-open-local-folder"]',
         )!;
@@ -274,6 +292,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
         assert.equal(panel.hidden, true, 'Open Local DREAMS Folder leaves the DREAMS panel');
         assert.equal(localPanel.hidden, false, 'Open Local DREAMS Folder opens Local Files immediately');
         assert.equal(localTabBtn.getAttribute('aria-selected'), 'true');
+        assert.equal(pathInput.value, '', 'onBrowseLocalFiles(undefined) clears stale pathInput.value');
       } finally {
         modal.close({ silent: true });
         store.patch({ hdf5ModalOpen: false });
@@ -322,7 +341,7 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
         assert.ok(railBtn, 'ScaleRail renders DREAMS Project entry');
         assert.equal(
           railBtn.dataset.tooltip,
-          'Browse DREAMS suites (private Globus access) or open local Option B files',
+          'Browse DREAMS suites (private Globus access) or open local DREAMS snapshots',
         );
         assert.equal(railBtn.hasAttribute('title'), false, 'ScaleRail DREAMS entry has no native title=');
         assert.equal(railBtn.hasAttribute('data-tip'), false, 'ScaleRail DREAMS entry uses data-tooltip only');
@@ -380,6 +399,151 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       3,
       'main.ts must wire ScaleRail, TopHeader, and CommandPalette onOpenDreams to hdf5Modal.open("dreams")',
     );
+  });
+
+  it('ScaleRail, TopHeader, and CommandPalette fall back directly to the dreams tab when onOpenDreams is unset', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+      const modal = new Hdf5Modal();
+      const rail = new ScaleRail();
+      const header = new TopHeader({
+        onRecenter: () => {},
+        onExportCsv: () => {},
+        onSavePng: () => {},
+        onToggleHandsFree: () => {},
+      });
+      const palette = new CommandPalette(() => {});
+      document.body.append(modal.el, rail.el, header.el, palette.el);
+
+      const assertDreamsOpen = () => {
+        assert.equal(modal.isOpen(), true);
+        assert.equal(store.get().hdf5ModalTab, 'dreams');
+        assert.equal(modal.el.querySelector<HTMLElement>('[data-sim-pane="dreams"]')?.hidden, false);
+        assert.equal(modal.el.querySelector<HTMLElement>('[data-sim-panel="local"]')?.hidden, true);
+      };
+
+      try {
+        store.patch({ hdf5ModalOpen: false, hdf5ModalTab: 'local' });
+        rail.el.querySelector<HTMLButtonElement>('[data-action="open-dreams"]')!.click();
+        assertDreamsOpen();
+        modal.close({ silent: true });
+        store.patch({ hdf5ModalTab: 'local' });
+
+        header.el.querySelector<HTMLButtonElement>('[data-cmd="open-dreams"]')!.click();
+        assertDreamsOpen();
+        modal.close({ silent: true });
+        store.patch({ hdf5ModalTab: 'local' });
+
+        store.patch({ paletteOpen: true });
+        await new Promise((r) => setTimeout(r, 25));
+        const input = palette.el.querySelector<HTMLInputElement>('.palette-input')!;
+        input.value = 'Open DREAMS Project';
+        input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const row = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row')).find((r) =>
+          (r.querySelector('.palette-row-title')?.textContent ?? '') === 'Open DREAMS Project',
+        )!;
+        assert.ok(row);
+        row.click();
+        assertDreamsOpen();
+      } finally {
+        store.patch({ paletteOpen: false, hdf5ModalOpen: false, hdf5ModalTab: 'local' });
+        modal.close({ silent: true });
+        await new Promise((r) => setTimeout(r, 100));
+        rail.destroy();
+        header.destroy();
+        palette.dispose();
+        modal.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('Hdf5Modal.open("dreams") queues only one focus rAF and Local Files recognizes RAMSES outputs and .cgs1 files', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origRaf = globalThis.requestAnimationFrame;
+      let rafCount = 0;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCount += 1;
+        return origRaf(cb);
+      }) as typeof requestAnimationFrame;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('/api/fs/list')) {
+          return new Response(
+            JSON.stringify({
+              current_dir: '/scratch/dreams',
+              parent_dir: '/scratch',
+              entries: [
+                {
+                  name: 'output_00080',
+                  path: '/scratch/dreams/output_00080',
+                  is_dir: true,
+                  size_bytes: 2048,
+                  is_hdf5: false,
+                  is_simulation: true,
+                  is_snapshot_dir: true,
+                  shard_count: 0,
+                  format: 'ramses',
+                },
+                {
+                  name: 'info_00080.txt',
+                  path: '/scratch/dreams/output_00080/info_00080.txt',
+                  is_dir: false,
+                  size_bytes: 512,
+                  is_hdf5: false,
+                  is_simulation: true,
+                  is_snapshot_dir: false,
+                  shard_count: 1,
+                  format: 'ramses',
+                },
+                {
+                  name: 'halo.cgs1',
+                  path: '/scratch/dreams/halo.cgs1',
+                  is_dir: false,
+                  size_bytes: 4096,
+                  is_hdf5: false,
+                  is_simulation: true,
+                  is_snapshot_dir: false,
+                  shard_count: 1,
+                  format: 'cgs1',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+      try {
+        rafCount = 0;
+        modal.open('dreams');
+        assert.equal(rafCount, 1, 'open("dreams") must queue only a single focus rAF');
+
+        await new Promise((r) => setTimeout(r, 30));
+        const ramsesDirRow = modal.el.querySelector<HTMLElement>('[data-fs-path="/scratch/dreams/output_00080"]')!;
+        const ramsesInfoRow = modal.el.querySelector<HTMLElement>('[data-fs-path="/scratch/dreams/output_00080/info_00080.txt"]')!;
+        const cgs1Row = modal.el.querySelector<HTMLElement>('[data-fs-path="/scratch/dreams/halo.cgs1"]')!;
+        assert.equal(ramsesDirRow.dataset.simLoadable, 'true');
+        assert.equal(ramsesDirRow.querySelector('.hdf5-fs-kind-badge')?.textContent, 'RAMSES');
+        assert.equal(ramsesDirRow.querySelector('[data-action="browse-snapdir"]')?.textContent, 'Files ›');
+        assert.equal(ramsesInfoRow.dataset.simLoadable, 'true');
+        assert.equal(ramsesInfoRow.querySelector('.hdf5-fs-kind-badge')?.textContent, 'RAMSES');
+        assert.equal(cgs1Row.dataset.simLoadable, 'true');
+        assert.equal(cgs1Row.querySelector('.hdf5-fs-kind-badge')?.textContent, 'CGS1');
+      } finally {
+        modal.close({ silent: true });
+        store.patch({ hdf5ModalOpen: false, hdf5ModalTab: 'local' });
+        await new Promise((r) => setTimeout(r, 100));
+        modal.destroy();
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 
   it('docs-site documents DREAMS and Globus access, offline (mounted docs page)', () => {

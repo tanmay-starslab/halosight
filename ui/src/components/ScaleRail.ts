@@ -591,7 +591,7 @@ export class ScaleRail {
                 type="button"
                 class="rail-dreams-btn"
                 data-action="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local Option B files"
+                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
                 data-tip-placement="right"
               >${renderShellGlassIcon('status-orbit', 15)}<span>DREAMS Project</span></button>
             </div>
@@ -735,7 +735,7 @@ export class ScaleRail {
       if (this.opts.onOpenDreams) {
         this.opts.onOpenDreams();
       } else {
-        store.patch({ hdf5ModalOpen: true });
+        store.patch({ hdf5ModalOpen: true, hdf5ModalTab: 'dreams' });
       }
     });
 
