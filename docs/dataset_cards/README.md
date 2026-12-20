@@ -14,3 +14,12 @@ Ready-to-upload `README.md` cards for Hugging Face datasets, one file per datase
 - [tng50-mwm31-cutouts](tng50-mwm31-cutouts.md) TNG50-1 MW and M31 analogue slim cutouts
 - [tng50-sub488530-cgm](tng50-sub488530-cgm.md) TNG50-1 subhalo 488530 CGM cutout
 - [tng50-sub488530-native](tng50-sub488530-native.md) TNG50-1 subhalo 488530 native gas pack
+
+## Owner upload checklist (live Hugging Face diffs)
+
+- `auriga-z0-web-0`: live card currently has copy-pasted IllustrisTNG terms (`license_name: illustristng-data-terms`, `license_link: https://www.tng-project.org/data/docs/background/#citation`) and stale size `69.52 GB`; drafted card replaces them with Auriga terms (`license_name: upstream-simulation-terms`) and `125.06 GB`.
+- `icm-atlas-derived-0`: live card says `license: mit`. That cannot grant more than the upstream terms allow, so the drafted card sets `license: other`.
+- `igm-atlas-data`: live card says `license: cc-by-4.0`. That cannot grant more than the upstream terms allow, so the drafted card sets `license: other`.
+- `ism-atlas-3d`: live card says `license: mit`. That cannot grant more than the upstream terms allow, so the drafted card sets `license: other`.
+- `tng50-sub488530-cgm`, `tng50-sub488530-native`: no live `README.md` on Hugging Face yet (404).
+- All 9 existing live cards (`tng50-mwm31-cutouts`, `public-sims-web-0`, `icm-atlas-web-0`, `icm-atlas-3d-0`, `igm-atlas-data`, `icm-atlas-web-1`, `icm-atlas-3d-1`, `ism-atlas-3d`, `icm-atlas-derived-0`): drafted cards add arXiv/DOI citations missing from the live cards.

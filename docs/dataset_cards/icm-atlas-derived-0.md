@@ -25,6 +25,3 @@ These are derived visualisation and sightline products. HaloSight's MIT licence 
 ## Code
 
 https://github.com/tanmay-starslab/halosight (MIT, code only).
-
-
-Note for the owner: the live card says `license: mit`. That cannot grant more than the upstream terms allow, so this card says `other`.
