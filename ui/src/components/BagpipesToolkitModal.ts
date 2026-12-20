@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
@@ -29,7 +30,7 @@ import {
   type SedPhotometryInputPoint,
   type UpstreamSedExecutionResult,
 } from '../lib/sedSpectraRealTools';
-export type BagpipesTabId = 'joint' | 'sfh' | 'script';
+export type BagpipesTabId = 'joint' | 'sfh' | 'script' | 'lab';
 export type BagpipesPresetId =
   | 'quiescent_z1'
   | 'star_forming_z2'
@@ -305,6 +306,7 @@ export class BagpipesToolkitModal {
   private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: BagpipesTabId = 'joint';
+  private labView: LabView | null = null;
 
   private preset: BagpipesPresetId = 'quiescent_z1';
   private params: PresetDefaults = { ...BAGPIPES_PRESET_DEFAULTS.quiescent_z1 };
@@ -392,12 +394,16 @@ export class BagpipesToolkitModal {
     } else {
       requestAnimationFrame(() => this.redrawActiveTab());
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.ensureLabViewMounted();
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq++;
@@ -425,6 +431,7 @@ export class BagpipesToolkitModal {
   destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
@@ -447,6 +454,9 @@ export class BagpipesToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-bagpipes-responsive-styles';
       style.textContent = `
+        .sps-body.sps-body-lab { grid-template-columns: 1fr; }
+        .sps-body.sps-body-lab .sps-sidebar,
+        .sps-body.sps-body-lab .sps-kpi-strip { display: none; }
         @media (max-width: 1024px) {
           .sps-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .sps-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -497,6 +507,9 @@ export class BagpipesToolkitModal {
           </button>
           <button type="button" id="bagpipes-tab-script" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-script" data-tab="script" data-cursor="pointer">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
+          </button>
+          <button type="button" id="bagpipes-tab-lab" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="bagpipes-panel-lab" data-tab="lab" data-cursor="pointer" data-tooltip="Runs bagpipes itself on your photometry or 1D spectrum">
+            Your data
           </button>
         </nav>
 
@@ -734,6 +747,8 @@ export class BagpipesToolkitModal {
                 <pre class="mono" data-slot="script-code" style="margin:0;padding:12px;overflow:auto;font-size:11.5px;line-height:1.45;color:var(--text-primary);max-height:460px;"></pre>
               </div>
             </section>
+
+            <section id="bagpipes-panel-lab" class="sps-panel" data-panel="lab" role="tabpanel" aria-labelledby="bagpipes-tab-lab"></section>
           </main>
         </div>
       </div>
@@ -938,9 +953,39 @@ export class BagpipesToolkitModal {
 
   private syncTabButtons(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    const isLab = this.activeTab === 'lab';
+    this.el.querySelector('.sps-body')?.classList.toggle('sps-body-lab', isLab);
+    if (this.engineBadgeEl) this.engineBadgeEl.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+    }
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#bagpipes-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('bagpipes', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'joint';
+          this.syncTabButtons();
+          requestAnimationFrame(() => this.redrawActiveTab());
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private scheduleRun(): void {
@@ -1391,7 +1436,7 @@ export class BagpipesToolkitModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (!this.data || this.activeTab === 'lab') return;
     if (this.activeTab === 'joint') {
       this.drawSpectrumPlot(this.data.spectrum);
       this.drawPhotometryPlot(this.data.photometry);

@@ -107,7 +107,7 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
     assert.match(src, /window\.removeEventListener\('resize', this\.boundResize\)/);
     assert.match(
       src,
-      /if \(this\.isOpenState && this\.lastResponse\) \{\s*this\.renderCmbCanvas\(\);\s*this\.renderPkCanvas\(\);\s*\}/,
+      /if \(this\.isOpenState && this\.lastResponse(?: && this\.activeTab !== 'lab')?\) \{\s*this\.renderCmbCanvas\(\);\s*this\.renderPkCanvas\(\);\s*\}/,
     );
   });
 

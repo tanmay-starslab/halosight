@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
@@ -22,7 +23,7 @@ export type EnzoGracklePresetId =
   | 'cgm_milky_way_amr'
   | 'cluster_cool_core';
 
-export type EnzoGrackleTabId = 'cooling' | 'collapse' | 'amr';
+export type EnzoGrackleTabId = 'cooling' | 'collapse' | 'amr' | 'lab';
 
 export interface PrimordialSpeciesFractions {
   x_e: number;
@@ -393,6 +394,7 @@ export class EnzoGrackleToolkitModal {
   private openFlag = false;
   private activeTab: EnzoGrackleTabId = 'cooling';
   private activeExportKind: 'enzo' | 'grackle' = 'enzo';
+  private labView: LabView | null = null;
   private params: EnzoGrackleParams = { ...ENZO_PRESET_DEFAULTS.pop3_minihalo };
   private data: EnzoGrackleResponse | null = null;
   private lastUpload: UploadedDatasetInspection | null = null;
@@ -475,9 +477,13 @@ export class EnzoGrackleToolkitModal {
         this.drawActiveCanvas();
       });
     }
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     if (this.focusTrap) {
       this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     } else if (
@@ -502,6 +508,7 @@ export class EnzoGrackleToolkitModal {
 
   destroy(): void {
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close({ silent: true });
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -510,6 +517,26 @@ export class EnzoGrackleToolkitModal {
     this.realToolsBar?.dispose();
     this.realToolsBar = null;
     this.el.remove();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#enzo-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('enzo-grackle', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('cooling'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private clearPendingTimersAndRequests(): void {
@@ -543,6 +570,14 @@ export class EnzoGrackleToolkitModal {
         .enzo-card select {
           min-height: 24px;
           min-width: 24px;
+        }
+        .enzo-body.enzo-body-lab {
+          grid-template-columns: 1fr;
+        }
+        .enzo-body.enzo-body-lab .enzo-controls,
+        .enzo-body.enzo-body-lab .enzo-kpi-strip,
+        .enzo-body.enzo-body-lab .enzo-footer {
+          display: none;
         }
         [data-theme="light"] .enzo-kpi,
         [data-theme="light"] .enzo-code-pre {
@@ -737,6 +772,9 @@ export class EnzoGrackleToolkitModal {
               <button type="button" role="tab" id="enzo-tab-amr" aria-controls="enzo-panel-amr" aria-selected="false" tabindex="-1" class="enzo-tab" data-cursor="pointer" data-tab="amr">
                 Block-AMR &amp; Export
               </button>
+              <button type="button" role="tab" id="enzo-tab-lab" aria-controls="enzo-panel-lab" aria-selected="false" tabindex="-1" class="enzo-tab" data-cursor="pointer" data-tab="lab" data-tooltip="Runs gracklepy itself on your cooling table or Enzo parameter file">
+                Your data
+              </button>
             </div>
 
             <div class="enzo-panel-wrap">
@@ -797,6 +835,8 @@ export class EnzoGrackleToolkitModal {
                   </div>
                 </div>
               </div>
+
+              <div id="enzo-panel-lab" role="tabpanel" aria-labelledby="enzo-tab-lab" class="enzo-subpanel" data-panel="lab" hidden></div>
             </div>
 
             <footer class="enzo-footer">
@@ -1162,12 +1202,21 @@ export class EnzoGrackleToolkitModal {
   private setActiveTab(tab: EnzoGrackleTabId): void {
     this.activeTab = tab;
     syncRovingTablistState(this.tabButtons, (btn) => btn.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.enzo-body')?.classList.toggle('enzo-body-lab', isLab);
+    if (this.provenancePillEl) this.provenancePillEl.hidden = isLab;
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-enzo-realtools-slot]');
+    if (rtSlot) rtSlot.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
     const canvasWrap = this.el.querySelector<HTMLElement>('[data-role="canvas-wrap"]');
     if (canvasWrap) {
-      canvasWrap.hidden = tab === 'amr';
+      canvasWrap.hidden = tab === 'amr' || isLab;
+    }
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
     }
     if (tab !== 'amr') {
       requestAnimationFrame(() => this.drawActiveCanvas());
@@ -1534,7 +1583,7 @@ export class EnzoGrackleToolkitModal {
   }
 
   private drawActiveCanvas(): void {
-    if (!this.data || this.activeTab === 'amr') return;
+    if (!this.data || this.activeTab === 'amr' || this.activeTab === 'lab') return;
     if (this.activeTab === 'cooling') {
       this.drawCoolingPlot();
     } else {

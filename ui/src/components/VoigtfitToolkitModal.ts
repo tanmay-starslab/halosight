@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   formatEngineProvenance,
@@ -551,6 +552,7 @@ export function fmtFinite(val: number | undefined | null, digits = 2): string {
 }
 
 type ExportTab = 'latex' | 'csv' | 'python' | 'bibtex';
+type MainTab = 'fit' | 'lab';
 
 const COMP_COLORS_DARK = ['#38bdf8', '#f59e0b', '#a78bfa', '#34d399', '#fb7185', '#facc15'];
 const COMP_COLORS_LIGHT = ['#0369a1', '#b45309', '#6d28d9', '#047857', '#be123c', '#a16207'];
@@ -831,6 +833,12 @@ function ensureStyles(): void {
   font-size: 0.76rem;
   font-weight: 700;
 }
+.vf-tk-body.vf-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.vf-tk-body.vf-tk-body-lab .vf-tk-sidebar {
+  display: none;
+}
 .vf-tk-main {
   padding: 14px 16px;
   overflow-y: auto;
@@ -1102,6 +1110,8 @@ export class VoigtfitToolkitModal {
   private installBusy = false;
   private selectedLineIdx = 0;
   private exportTab: ExportTab = 'latex';
+  private activeMainTab: MainTab = 'fit';
+  private labView: LabView | null = null;
   private runController: AbortController | null = null;
   private statusController: AbortController | null = null;
   private runRequestGen = 0;
@@ -1134,7 +1144,10 @@ export class VoigtfitToolkitModal {
     void this.fetchBridgeStatus();
     void this.runFit();
     this.q<HTMLButtonElement>('#vf-tk-close')?.focus();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeMainTab === 'lab') {
+      this.setMainTab('lab');
+    }
   }
 
   public isModalOpen(): boolean {
@@ -1144,6 +1157,7 @@ export class VoigtfitToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     this.abortPendingRequests();
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
@@ -1161,6 +1175,7 @@ export class VoigtfitToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.abortPendingRequests();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -1172,6 +1187,47 @@ export class VoigtfitToolkitModal {
     }
     this.el.remove();
     this.isOpen = false;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.q<HTMLElement>('#vf-main-pane-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('voigtfit', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setMainTab('fit'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setMainTab(tab: MainTab): void {
+    this.activeMainTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vf-main-tab]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.vfMainTab === tab);
+    const isLab = tab === 'lab';
+    this.q('.vf-tk-body')?.classList.toggle('vf-tk-body-lab', isLab);
+    const badge = this.q<HTMLElement>('#vf-tk-bridge-badge');
+    if (badge) badge.hidden = isLab;
+    const fitPane = this.q<HTMLElement>('#vf-main-pane-fit');
+    const labPane = this.q<HTMLElement>('#vf-main-pane-lab');
+    if (fitPane) fitPane.style.display = isLab ? 'none' : 'flex';
+    if (labPane) labPane.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.lastResult) {
+      this.renderCanvas();
+    }
   }
 
   private abortPendingRequests(): void {
@@ -1279,6 +1335,11 @@ export class VoigtfitToolkitModal {
           </aside>
           <main class="vf-tk-main">
             <div id="vf-error" class="vf-tk-error" style="display:none;" role="alert"></div>
+            <div class="vf-tk-tablist" role="tablist" aria-label="VoigtFit views">
+              <button type="button" id="vf-main-tab-fit" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="vf-main-pane-fit" data-cursor="pointer" data-vf-main-tab="fit">Fit &amp; Profiles</button>
+              <button type="button" id="vf-main-tab-lab" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="vf-main-pane-lab" data-cursor="pointer" data-vf-main-tab="lab" data-tooltip="Runs VoigtFit itself on your 1D absorption spectrum">Your data</button>
+            </div>
+            <div id="vf-main-pane-fit" role="tabpanel" aria-labelledby="vf-main-tab-fit" style="display:flex;flex-direction:column;gap:12px;">
             <section class="vf-tk-kpis" aria-label="Fit summary metrics">
               <div class="vf-tk-kpi">
                 <div class="vf-tk-kpi-label">Reduced &chi;<sup>2</sup><sub>&nu;</sub></div>
@@ -1369,6 +1430,8 @@ export class VoigtfitToolkitModal {
               </div>
               <pre id="vf-export-code" class="vf-tk-code" role="tabpanel" aria-labelledby="vf-tab-latex"></pre>
             </section>
+            </div>
+            <div id="vf-main-pane-lab" role="tabpanel" aria-labelledby="vf-main-tab-lab" hidden></div>
           </main>
         </div>
       </div>
@@ -1454,10 +1517,20 @@ export class VoigtfitToolkitModal {
       void this.runFit();
     });
 
+    backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-main-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.vfMainTab as MainTab | undefined;
+        if (tab) this.setMainTab(tab);
+      });
+    });
+
     backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.vfTab as ExportTab;
         if (!tab) return;
+        if (this.activeMainTab !== 'fit') {
+          this.setMainTab('fit');
+        }
         this.exportTab = tab;
         syncRovingTablistState(Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-tab]')), (b) => b.dataset.vfTab === tab);
         backdrop.querySelector<HTMLElement>('#vf-export-code')?.setAttribute('aria-labelledby', `vf-tab-${tab}`);
@@ -1482,7 +1555,7 @@ export class VoigtfitToolkitModal {
     const wrap = backdrop.querySelector<HTMLDivElement>('#vf-canvas-wrap');
     if (wrap) {
       this.resizeObserver = observeElementResize(wrap, () => {
-        if (this.isOpen && this.lastResult) {
+        if (this.isOpen && this.lastResult && this.activeMainTab !== 'lab') {
           this.renderCanvas();
         }
       });
@@ -2125,7 +2198,7 @@ export class VoigtfitToolkitModal {
   private renderCanvas(): void {
     const canvas = this.q<HTMLCanvasElement>('#vf-canvas');
     const res = this.lastResult;
-    if (!canvas || !res || res.lines.length === 0) return;
+    if (!canvas || !res || res.lines.length === 0 || this.activeMainTab === 'lab') return;
 
     const line = res.lines[this.selectedLineIdx] ?? res.lines[0];
     const setup = prepareHiDpiCanvas(canvas, { minSize: 40 });

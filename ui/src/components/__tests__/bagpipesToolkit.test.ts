@@ -57,8 +57,8 @@ describe('BagpipesToolkitModal presets, formatting, and WCAG/registration invari
     assert.ok(formatBagpipesParamLabelHtml('unknown', '<img onerror=1>').includes('&lt;img'));
   });
 
-  it('opens as an accessible dialog with three selectable tabs, a live region, no dot separators and no native title tooltips', async () => {
-    await assertModalShell({ name: 'BagpipesToolkitModal', create: () => new BagpipesToolkitModal(), tabs: 3, panels: 3, liveRegion: true, canvases: true });
+  it('opens as an accessible dialog with four selectable tabs, a live region, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'BagpipesToolkitModal', create: () => new BagpipesToolkitModal(), tabs: 4, panels: 4, liveRegion: true, canvases: true });
   });
 
   // Residual source check: canvas draw calls cannot be observed under the stub 2D context.

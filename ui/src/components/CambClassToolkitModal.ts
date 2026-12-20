@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -31,7 +32,7 @@ export type CambClassPresetId =
 
 export type BoltzmannCodeTarget = 'camb' | 'class';
 export type NonlinearModelId = 'linear' | 'halofit_takahashi' | 'hmcode2020';
-type TabId = 'cmb' | 'pk' | 'derived' | 'export';
+type TabId = 'cmb' | 'pk' | 'derived' | 'export' | 'lab';
 type CmbChannelId = 'tt' | 'te' | 'ee' | 'bb' | 'phiphi';
 
 interface CmbSpectrumSample {
@@ -367,6 +368,13 @@ function ensureStyles(): void {
   min-height: 540px;
   overflow: hidden;
 }
+.camb-modal-body.camb-body-lab {
+  grid-template-columns: 1fr;
+}
+.camb-modal-body.camb-body-lab .camb-sidebar,
+.camb-modal-body.camb-body-lab .camb-kpi-row {
+  display: none;
+}
 @media (max-width: 900px) {
   .camb-modal-body { grid-template-columns: 1fr; overflow-y: auto; }
 }
@@ -558,6 +566,8 @@ export class CambClassToolkitModal {
   private params: CambClassParams = { ...CAMB_CLASS_PRESETS.planck18_lcdm };
   private activeCmbChannel: CmbChannelId = 'tt';
   private activeExportKind: 'python' | 'ini' | 'bibtex' = 'python';
+  private activeTab: TabId = 'cmb';
+  private labView: LabView | null = null;
   private lastResponse: CambClassResponse | null = null;
   private engineStatus: CambClassEngineStatus | null = null;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
@@ -599,7 +609,7 @@ export class CambClassToolkitModal {
       this.resizeObserver = observeElementResize(
         this.root.querySelector('.camb-modal-body') ?? this.root,
         () => {
-          if (this.isOpenState && this.lastResponse) {
+          if (this.isOpenState && this.lastResponse && this.activeTab !== 'lab') {
             this.renderCmbCanvas();
             this.renderPkCanvas();
           }
@@ -636,10 +646,14 @@ export class CambClassToolkitModal {
 
     void this.fetchStatus();
     void this.runModel();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.cancelPendingWork();
@@ -653,6 +667,7 @@ export class CambClassToolkitModal {
 
   public destroy(): void {
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.cancelPendingWork();
     this.detachGlobalListeners();
     this.resizeObserver?.disconnect();
@@ -664,6 +679,26 @@ export class CambClassToolkitModal {
     this.root?.remove();
     this.root = null;
     this.isOpenState = false;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.root?.querySelector<HTMLElement>('#camb-pane-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('camb-class', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('cmb'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private cancelPendingWork(): void {
@@ -686,7 +721,7 @@ export class CambClassToolkitModal {
   private attachGlobalListeners(): void {
     if (!this.boundResize) {
       this.boundResize = () => {
-        if (this.isOpenState && this.lastResponse) {
+        if (this.isOpenState && this.lastResponse && this.activeTab !== 'lab') {
           this.renderCmbCanvas();
           this.renderPkCanvas();
         }
@@ -798,6 +833,7 @@ export class CambClassToolkitModal {
               <button type="button" id="camb-tab-pk" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-pk" tabindex="-1" data-tab="pk">Matter P(k, z)</button>
               <button type="button" id="camb-tab-derived" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-derived" tabindex="-1" data-tab="derived">Derived Parameters</button>
               <button type="button" id="camb-tab-export" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-export" tabindex="-1" data-tab="export">Export Scripts</button>
+              <button type="button" id="camb-tab-lab" class="camb-tab-btn" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="camb-pane-lab" tabindex="-1" data-tab="lab" data-tooltip="Runs CAMB or CLASS itself on your cosmology spectrum">Your data</button>
             </div>
 
             <div id="camb-pane-cmb" role="tabpanel" aria-labelledby="camb-tab-cmb">
@@ -842,6 +878,8 @@ export class CambClassToolkitModal {
               </div>
               <pre id="camb-export-pre" class="camb-code-pre"></pre>
             </div>
+
+            <div id="camb-pane-lab" role="tabpanel" aria-labelledby="camb-tab-lab" style="display:none;"></div>
           </section>
         </div>
       </div>
@@ -1076,21 +1114,31 @@ export class CambClassToolkitModal {
   }
 
   private setActiveTab(tab: TabId): void {
+    this.activeTab = tab;
     if (!this.root) return;
     const tabs = Array.from(this.root.querySelectorAll<HTMLButtonElement>('#camb-tablist .camb-tab-btn'));
     syncRovingTablistState(tabs, (t) => t.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.root.querySelector('.camb-modal-body')?.classList.toggle('camb-body-lab', isLab);
+    const pill = this.root.querySelector<HTMLElement>('#camb-status-pill');
+    if (pill) pill.hidden = isLab;
 
     const panes: Record<TabId, string> = {
       cmb: '#camb-pane-cmb',
       pk: '#camb-pane-pk',
       derived: '#camb-pane-derived',
       export: '#camb-pane-export',
+      lab: '#camb-pane-lab',
     };
     (Object.keys(panes) as TabId[]).forEach((k) => {
       const el = this.root?.querySelector<HTMLElement>(panes[k]);
       if (el) el.style.display = k === tab ? 'block' : 'none';
     });
 
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (tab === 'cmb') this.renderCmbCanvas();
     if (tab === 'pk') this.renderPkCanvas();
     if (tab === 'derived') this.renderDerivedTable();
