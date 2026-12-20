@@ -1,0 +1,6 @@
+# Resonant 4-body exoplanet system (host star + 3 planets) in orbital elements (G=1, M_unit=Msun, L_unit=AU, T_unit=yr/2pi)
+name,mass,a,e,inc_deg,omega_deg,big_omega_deg,f_deg
+Host Star,1.0,0.0,0.0,0.0,0.0,0.0,0.0
+Inner Super-Earth,0.00003,0.45,0.04,1.2,25.0,0.0,0.0
+Resonant Giant b,0.00095,1.00,0.05,0.5,60.0,0.0,120.0
+Resonant Giant c,0.00045,1.59,0.06,1.8,190.0,0.0,240.0

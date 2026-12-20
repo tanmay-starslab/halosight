@@ -1,0 +1,127 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "rebound"
+name = "REBOUND"
+summary = "Symplectic N-body orbital integration (WHFast, IAS15, Leapfrog), osculating elements, Kozai-Lidov oscillations, and MEGNO chaos diagnostics via rebound"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "rebound"        # built-in kernel: /api/toolkits/rebound/run
+
+[upstream]
+package = "rebound"
+import = "rebound"
+tested_version = "5.2.3"
+licence = "GPL-3.0-or-later"
+redistributable = true
+homepage = "https://rebound.readthedocs.io"
+citation = "Rein & Liu 2012, A&A 537, A128; Rein & Tamayo 2015, MNRAS 452, 376"
+bibcode = "2012A&A...537A.128R"
+backend_id = "rebound"             # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "initial_conditions"
+kind = "nbody_ic_table"
+label = "Initial bodies table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with Cartesian (name, mass, x, y, z, vx, vy, vz) or orbital elements (name, mass, a, e, inc_deg, omega_deg, big_omega_deg, f_deg). Leave empty for preset architectures."
+example = "examples/demo_exoplanet_resonant.csv"
+
+[[options]]
+id = "preset"
+type = "enum"
+label = "Astrophysical N-body preset"
+choices = ["exoplanet_resonant", "kozai_lidov_triple", "binary_smbh_disk", "solar_system_giants"]
+default = "exoplanet_resonant"
+help = "Used when no initial_conditions table is uploaded"
+
+[[options]]
+id = "integrator"
+type = "enum"
+label = "Symplectic / high-order integrator"
+choices = ["whfast", "ias15", "leapfrog"]
+default = "whfast"
+
+[[options]]
+id = "t_end_orbits"
+type = "float"
+label = "Integration span (yr or code time)"
+default = 25.0
+min = 0.5
+max = 500.0
+
+[[options]]
+id = "dt_years"
+type = "float"
+label = "Timestep dt (yr or code time)"
+default = 0.02
+min = 0.0005
+max = 0.5
+help = "Fixed symplectic step for WHFast and Leapfrog (IAS15 adapts automatically)"
+
+[[options]]
+id = "mass_scale"
+type = "float"
+label = "Companion mass multiplier"
+default = 1.0
+min = 0.1
+max = 10.0
+advanced = true
+help = "Scales non-primary masses to explore resonant coupling and chaos transitions"
+
+[[options]]
+id = "enable_megno"
+type = "bool"
+label = "Compute MEGNO chaos indicator Y(t)"
+default = true
+
+[[options]]
+id = "softening"
+type = "float"
+label = "Gravitational softening (AU / code length)"
+default = 0.0
+min = 0.0
+max = 0.5
+advanced = true
+
+[[options]]
+id = "n_samples"
+type = "int"
+label = "Output time samples"
+default = 180
+min = 20
+max = 400
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed (MEGNO variational vector)"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Orbits, energy error & MEGNO plot"
+default = true
+
+[[actions]]
+id = "integrate"
+label = "Run REBOUND"
+entry = "adapter.py:integrate"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:bodies", "figure:orbits", "json:results"]
+
+[cluster]
+supported = false

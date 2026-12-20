@@ -1,0 +1,187 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "eazy-sextractor"
+name = "EAZY / SExtractor (SEP)"
+summary = "Photometric redshift p(z) estimation with Inoue+14/Asada+24 IGM attenuation (EAZY) and 2D source extraction & Kron photometry (SEP)"
+env = "sed"                        # managed environment group (toolkits/envs/sed)
+native_fallback = "eazy-sextractor" # built-in kernel: /api/toolkits/eazy-sextractor/run
+
+[upstream]
+package = "eazy"
+import = "eazy"
+tested_version = "0.8.7"
+licence = "MIT"
+redistributable = true
+homepage = "https://eazy-py.readthedocs.io"
+citation = "Brammer, van Dokkum & Coppi 2008, ApJ 686, 1503 (EAZY); Barbary 2016, JOSS 1, 58 (SEP)"
+bibcode = "2008ApJ...686.1503B"
+backend_id = "eazy-sextractor"     # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "photometry"
+kind = "sed_table"
+label = "Broadband photometry table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with (band, lambda_um, flux_ujy, flux_err_ujy) for EAZY p(z). Leave empty for built-in high-z / Balmer-break presets."
+example = "examples/demo_jwst_photometry.csv"
+
+[[inputs]]
+id = "image"
+kind = "image2d_fits"
+label = "2D astronomical image (FITS/CSV, optional)"
+required = false
+extensions = [".fits", ".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 32_000_000
+help = "Optional 2D FITS or ASCII pixel-grid cutout for SEP background subtraction, source extraction, and Kron photometry."
+
+[[options]]
+id = "workflow"
+type = "enum"
+label = "Analysis workflow"
+choices = ["both", "photoz", "extract"]
+default = "both"
+help = "Run EAZY photometric redshift, SEP 2D source extraction, or both"
+
+[[options]]
+id = "preset"
+type = "enum"
+label = "EAZY photometry preset"
+choices = ["jwst_highz_dropout", "cosmos_lbg_z3", "quiescent_balmer_z1_8", "dusty_starburst_z2_4", "local_starforming_z0_4"]
+default = "jwst_highz_dropout"
+help = "Used when no photometry table is uploaded"
+
+[[options]]
+id = "igm_model"
+type = "enum"
+label = "IGM attenuation model"
+choices = ["inoue14", "asada24", "none"]
+default = "inoue14"
+
+[[options]]
+id = "z_min"
+type = "float"
+label = "Minimum redshift z_min"
+default = 0.0
+min = 0.0
+max = 14.5
+
+[[options]]
+id = "z_max"
+type = "float"
+label = "Maximum redshift z_max"
+default = 15.0
+min = 0.5
+max = 18.0
+
+[[options]]
+id = "z_step"
+type = "float"
+label = "Redshift grid step dz"
+default = 0.05
+min = 0.01
+max = 0.25
+advanced = true
+
+[[options]]
+id = "sys_err"
+type = "float"
+label = "Systematic template error fraction"
+default = 0.03
+min = 0.0
+max = 0.25
+advanced = true
+
+[[options]]
+id = "odds_dz"
+type = "float"
+label = "ODDS half-width dz / (1+z)"
+default = 0.2
+min = 0.02
+max = 1.0
+advanced = true
+
+[[options]]
+id = "detect_thresh_sigma"
+type = "float"
+label = "SEP detection threshold (sigma)"
+default = 2.5
+min = 1.0
+max = 20.0
+
+[[options]]
+id = "detect_minarea_px"
+type = "int"
+label = "SEP minimum area (px)"
+default = 5
+min = 3
+max = 100
+
+[[options]]
+id = "aperture_radius_px"
+type = "float"
+label = "SEP circular aperture radius (px)"
+default = 4.0
+min = 1.5
+max = 25.0
+
+[[options]]
+id = "mag_zeropoint"
+type = "float"
+label = "Photometric zeropoint (AB mag)"
+default = 25.0
+min = 15.0
+max = 35.0
+advanced = true
+
+[[options]]
+id = "image_size_px"
+type = "int"
+label = "Synthetic image size (px)"
+default = 96
+min = 32
+max = 256
+advanced = true
+
+[[options]]
+id = "n_synthetic_sources"
+type = "int"
+label = "Synthetic image sources"
+default = 6
+min = 1
+max = 32
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "EAZY p(z) & SEP detection plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run EAZY / SEP"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:pz", "table:sources", "figure:eazy_sep", "json:results"]
+
+[cluster]
+supported = false

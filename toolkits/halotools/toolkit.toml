@@ -1,0 +1,191 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "halotools"
+name = "halotools / halomod"
+summary = "Zheng+07 Halo Occupation Distribution (HOD), 1h+2h galaxy power spectrum P_gg(k), and projected clustering w_p(r_p) via halotools & halomod"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "halotools"      # built-in kernel: /api/toolkits/halotools/run
+
+[upstream]
+package = "halotools"
+import = "halotools"
+tested_version = "0.9.5"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://halotools.readthedocs.io"
+citation = "Hearin et al. 2017, AJ 154, 190 (halotools); Murray et al. 2021, A&C 36, 100487 (halomod)"
+bibcode = "2017AJ....154..190H"
+backend_id = "halotools"           # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "clustering_table"
+label = "Observed w_p(r_p) or P(k) table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with (rp_mpc_h, wp_mpc_h, [err]) or (k_h_mpc, p_gg, [err]) to evaluate residuals and reduced chi2 against the HOD halo model"
+example = "examples/demo_sdss_wp.csv"
+
+[[options]]
+id = "survey_preset"
+type = "enum"
+label = "Survey HOD preset"
+choices = ["custom", "sdss_mr21", "sdss_mr20", "boss_cmass", "desi_lrg", "desi_elg"]
+default = "custom"
+help = "Choose 'custom' to use the HOD sliders below, or select a literature survey preset"
+
+[[options]]
+id = "halo_solver"
+type = "enum"
+label = "Halo-model backend"
+choices = ["auto", "halomod", "halotools"]
+default = "auto"
+
+[[options]]
+id = "halo_model"
+type = "enum"
+label = "HMF & halo bias model"
+choices = ["tinker10", "sheth_tormen"]
+default = "tinker10"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.1
+min = 0.0
+max = 5.0
+
+[[options]]
+id = "log_m_min"
+type = "float"
+label = "log10(M_min / [Msun/h])"
+default = 12.78
+min = 10.0
+max = 15.0
+
+[[options]]
+id = "sigma_log_m"
+type = "float"
+label = "Central scatter sigma_logM"
+default = 0.68
+min = 0.02
+max = 2.0
+
+[[options]]
+id = "log_m0"
+type = "float"
+label = "log10(M_0 / [Msun/h])"
+default = 12.71
+min = 9.0
+max = 15.5
+
+[[options]]
+id = "log_m1"
+type = "float"
+label = "log10(M_1 / [Msun/h])"
+default = 13.76
+min = 10.5
+max = 16.0
+
+[[options]]
+id = "alpha"
+type = "float"
+label = "Satellite slope alpha"
+default = 1.15
+min = 0.1
+max = 2.5
+
+[[options]]
+id = "modulate_with_cen"
+type = "bool"
+label = "Modulate satellites with <N_cen>"
+default = true
+
+[[options]]
+id = "pi_max_mpc_h"
+type = "float"
+label = "Line-of-sight projection pi_max (Mpc/h)"
+default = 60.0
+min = 5.0
+max = 200.0
+advanced = true
+
+[[options]]
+id = "sat_conc_ratio"
+type = "float"
+label = "Satellite concentration ratio c_sat / c_dm"
+default = 1.0
+min = 0.2
+max = 4.0
+advanced = true
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Matter density Omega_m,0"
+default = 0.3111
+min = 0.1
+max = 0.6
+advanced = true
+
+[[options]]
+id = "omega_b"
+type = "float"
+label = "Baryon density Omega_b,0"
+default = 0.0493
+min = 0.01
+max = 0.12
+advanced = true
+
+[[options]]
+id = "h"
+type = "float"
+label = "Hubble parameter h = H0 / 100"
+default = 0.6766
+min = 0.5
+max = 0.9
+advanced = true
+
+[[options]]
+id = "sigma_8"
+type = "float"
+label = "sigma_8"
+default = 0.8102
+min = 0.5
+max = 1.2
+advanced = true
+
+[[options]]
+id = "n_s"
+type = "float"
+label = "Spectral index n_s"
+default = 0.9665
+min = 0.8
+max = 1.1
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "HOD, P_gg(k) & w_p(r_p) plot"
+default = true
+
+[[actions]]
+id = "model"
+label = "Run halotools / halomod"
+entry = "adapter.py:model"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:hod", "table:clustering", "figure:clustering", "json:results"]
+
+[cluster]
+supported = false
