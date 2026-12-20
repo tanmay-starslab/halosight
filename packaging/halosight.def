@@ -30,6 +30,7 @@ Stage: rust-builder
     .cargo /build/.cargo
     crates /build/crates
     scripts/cgs_backends_probe.py /build/scripts/cgs_backends_probe.py
+    ui/src/data/catalog_901.json /build/ui/src/data/catalog_901.json
 
 %post
     cd /build

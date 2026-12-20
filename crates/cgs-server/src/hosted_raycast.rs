@@ -387,6 +387,70 @@ pub(crate) fn is_icm_cells_live_raw_id(raw_id: &str) -> bool {
     ICM_CELLS_LIVE_RAW_IDS.binary_search(&raw_id).is_ok()
 }
 
+/// Embedded catalog HF path lookup (relative to `HF_ALLOWED_PREFIX`) for fallback when
+/// `base_url` is omitted from `POST /api/hosted/raycast`.
+#[derive(Debug, Clone)]
+struct CatalogHfEntry {
+    base_url: Option<String>,
+    cells_url: Option<String>,
+}
+
+fn catalog_hf_entries(
+) -> &'static std::collections::HashMap<(AtlasScale, String), CatalogHfEntry> {
+    static MAP: std::sync::OnceLock<
+        std::collections::HashMap<(AtlasScale, String), CatalogHfEntry>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        #[derive(Deserialize)]
+        struct Row {
+            #[serde(default)]
+            scale: String,
+            #[serde(rename = "rawId", default)]
+            raw_id: String,
+            #[serde(rename = "baseUrl", default)]
+            base_url: Option<String>,
+            #[serde(rename = "cellsUrl", default)]
+            cells_url: Option<String>,
+        }
+        let clean_hf = |u: Option<String>| -> Option<String> {
+            let s = u?.trim().trim_end_matches('/').to_string();
+            let suffix = s.strip_prefix(HF_ALLOWED_PREFIX)?;
+            if suffix.is_empty()
+                || suffix.contains(['?', '#', '%', '\0', '\r', '\n'])
+                || suffix.contains("..")
+            {
+                return None;
+            }
+            Some(suffix.to_string())
+        };
+        let rows: Vec<Row> =
+            serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
+                .expect("embedded catalog_901.json must be valid JSON");
+        let mut map = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let Some(scale) = AtlasScale::from_slug(&row.scale) else {
+                continue;
+            };
+            let raw_id = row.raw_id.trim();
+            if raw_id.is_empty() {
+                continue;
+            }
+            let base_url = clean_hf(row.base_url);
+            let cells_url = clean_hf(row.cells_url);
+            if base_url.is_some() || cells_url.is_some() {
+                map.insert(
+                    (scale, raw_id.to_string()),
+                    CatalogHfEntry {
+                        base_url,
+                        cells_url,
+                    },
+                );
+            }
+        }
+        map
+    })
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -474,6 +538,15 @@ pub(crate) fn resolve_option_b_candidate_urls(
         let _ = push_confined(url);
     }
 
+    // Fall back to the embedded catalog entry (allowlisted HF paths only) when `base_url` is omitted.
+    let catalog_entry = catalog_hf_entries().get(&(atlas_scale, raw_id.to_string()));
+    if let Some(entry) = catalog_entry {
+        for suffix in entry.cells_url.iter().chain(entry.base_url.iter()) {
+            let _ = push_confined(&format!("{prefix}{suffix}/gas.cgs1"));
+            let _ = push_confined(&format!("{prefix}{suffix}/cells.cgs1"));
+        }
+    }
+
     if let Some(entry) = state.registry.get(atlas_scale) {
         let trimmed_hf = entry.hf_base_url.trim_end_matches('/');
         if trimmed_hf.starts_with(prefix) {
@@ -482,6 +555,12 @@ pub(crate) fn resolve_option_b_candidate_urls(
             }
             let _ = push_confined(&format!("{trimmed_hf}/{raw_id}/gas.cgs1"));
             let _ = push_confined(&format!("{trimmed_hf}/{raw_id}/cells.cgs1"));
+        }
+        if atlas_scale == AtlasScale::Cgm && catalog_entry.is_none() {
+            for repo in &entry.hf_shard_repos {
+                let name = repo.rsplit('/').next().unwrap_or(repo);
+                let _ = push_confined(&format!("{prefix}{name}/resolve/main/{raw_id}/gas.cgs1"));
+            }
         }
     }
 
@@ -2546,6 +2625,172 @@ mod tests {
             "anomalies={}",
             body_ok["anomalies"]
         );
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_omitted_base_url_resolves_cgm_shards_icm_and_rejects_unknown_cleanly() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-omit-base-url");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+
+        // (a) cgm-m12w (and every catalog CGM shard object) resolves cleanly when base_url is omitted
+        let m12w_urls =
+            resolve_option_b_candidate_urls(&state, "cgm-m12w", "m12w", None, None, None).unwrap();
+        assert_eq!(
+            m12w_urls.first(),
+            Some(&format!("{prefix}fire2-core-web-0/resolve/main/m12w/gas.cgs1")),
+            "{m12w_urls:?}"
+        );
+        let m12w_unprefixed =
+            resolve_option_b_candidate_urls(&state, "m12w", "m12w", None, None, None).unwrap();
+        assert_eq!(m12w_unprefixed, m12w_urls);
+
+        // Verify all 507 catalog CGM objects resolve to their expected HF bundle without base_url
+        let catalog: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../ui/src/data/catalog_901.json"
+        ))
+        .unwrap();
+        let mut cgm_checked = 0usize;
+        for o in catalog.iter().filter(|o| o["scale"] == "CGM") {
+            cgm_checked += 1;
+            let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
+            let urls =
+                resolve_option_b_candidate_urls(&state, id, raw, None, None, None).unwrap();
+            if raw == "488530" {
+                assert_eq!(
+                    urls.first(),
+                    Some(&format!("{prefix}tng50-sub488530-viz/resolve/main/gas.cgs1")),
+                    "{id}: {urls:?}"
+                );
+            } else {
+                let base = o["baseUrl"].as_str().unwrap();
+                assert_eq!(urls.first(), Some(&format!("{base}gas.cgs1")), "{id}: {urls:?}");
+            }
+        }
+        assert_eq!(cgm_checked, 507);
+
+        // (b) icm-tngc_h0 & icm-tng300_sub1338052 still resolve cleanly with omitted base_url
+        let tngc_urls =
+            resolve_option_b_candidate_urls(&state, "icm-tngc_h0", "tngc_h0", None, None, None)
+                .unwrap();
+        assert_eq!(
+            tngc_urls.first(),
+            Some(&format!("{prefix}icm-cells-0/resolve/main/tngc_h0/gas.cgs1")),
+            "{tngc_urls:?}"
+        );
+        assert!(
+            !tngc_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0")),
+            "{tngc_urls:?}"
+        );
+
+        let tng300_urls = resolve_option_b_candidate_urls(
+            &state,
+            "icm-tng300_sub1338052",
+            "tng300_sub1338052",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            tng300_urls.first(),
+            Some(&format!(
+                "{prefix}tng-illustris-z0-web-0/resolve/main/tng300_sub1338052/gas.cgs1"
+            )),
+            "{tng300_urls:?}"
+        );
+        assert!(
+            !tng300_urls.iter().any(|u| u.contains("icm-cells-0")),
+            "{tng300_urls:?}"
+        );
+
+        // Live HTTP POST /api/hosted/raycast for cgm-m12w with base_url omitted succeeds via mock HF
+        let cgs_bytes = Arc::new(make_real_arepo_cgs1_bytes());
+        let bytes_route = Arc::clone(&cgs_bytes);
+        let mock_hf = Router::new().route(
+            "/datasets/tanmay-starslab/fire2-core-web-0/resolve/main/m12w/gas.cgs1",
+            get(move || {
+                let b = Arc::clone(&bytes_route);
+                async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                        (*b).clone(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        let mock_prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let mut mock_state =
+            AppState::new(tmp.join("ui2"), tmp.join("cache2")).with_hosted_raycast_prefix(&mock_prefix);
+        mock_state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(mock_state);
+
+        let (st_m12w, body_m12w) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-m12w",
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0],
+                "ions": ["HI"]
+            }),
+        )
+        .await;
+        assert_eq!(st_m12w, StatusCode::OK, "body={body_m12w}");
+        assert_eq!(body_m12w["available"], true);
+        assert_eq!(
+            body_m12w["bundle_url"],
+            format!("{mock_prefix}fire2-core-web-0/resolve/main/m12w/gas.cgs1")
+        );
+
+        // (c) Unknown object ID still returns a clean structured 404 error (and invalid ID returns 400)
+        let (st_unknown, body_unknown) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-unknown_nonexistent_halo",
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0]
+            }),
+        )
+        .await;
+        assert_eq!(st_unknown, StatusCode::NOT_FOUND, "body={body_unknown}");
+        assert_eq!(body_unknown["available"], false);
+        assert_eq!(body_unknown["source"], "hosted_option_b_unavailable");
+        assert!(
+            body_unknown["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "body={body_unknown}"
+        );
+        let checked = body_unknown["checked_urls"].as_array().unwrap();
+        assert!(!checked.is_empty());
+        assert!(
+            checked
+                .iter()
+                .all(|u| u.as_str().unwrap_or("").starts_with(&mock_prefix)),
+            "checked_urls must stay under allowlisted prefix: {checked:?}"
+        );
+
+        let (st_bad, body_bad) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "../evil",
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0]
+            }),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST, "body={body_bad}");
+        assert!(body_bad["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+        srv.abort();
     }
 
     /// Both live CC-BY-4.0 3D ISM bundles (`supernova_explosion_64_t29` and
