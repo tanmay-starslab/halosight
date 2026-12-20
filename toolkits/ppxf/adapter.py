@@ -51,7 +51,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         except Exception:
             return None
 
-    def _confine_input_path(raw_path, allowed_exts, max_bytes, label):
+    def _read_confined_bytes(raw_path, allowed_exts, max_bytes, label):
         raw_str = str(raw_path).strip()
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
@@ -87,7 +87,13 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if not resolved.is_relative_to(parent_res):
                 raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
 
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        suffix = resolved.suffix.lower()
+        if suffix not in allowed_exts:
+            raise ValueError(
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(resolved, flags)
         except OSError as exc:
@@ -100,14 +106,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 raise ValueError(f"{label} {p.name!r} is empty")
             if st.st_size > max_bytes:
                 raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
 
-        if resolved.suffix.lower() not in allowed_exts:
-            raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
-            )
-        return resolved
+        if not raw_bytes:
+            raise ValueError(f"{label} {p.name!r} is empty")
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+        return resolved.name, suffix, raw_bytes
 
     velscale_kms = float(opt["velscale_kms"])
     moments = int(opt["moments"])
@@ -181,14 +191,23 @@ def compute(inputs, opt, log=print, _plot_data=None):
             t_old = t_old * (1.0 - d_o * prof)
         return np.column_stack([t_young, t_inter, t_old])
 
-    def _parse_spectrum(path_obj):
-        if path_obj.suffix.lower() == ".fits":
+    def _default_flux_err(f_arr):
+        fin_f = f_arr[np.isfinite(f_arr)]
+        pos_f = fin_f[fin_f > 0.0]
+        scale = float(np.median(pos_f)) if pos_f.size > 0 else (
+            float(np.median(np.abs(fin_f))) if fin_f.size > 0 else 0.0
+        )
+        floor = max(1.0e-3 * scale, np.finfo(float).tiny) if scale > 0.0 else 1.0e-3
+        return np.maximum(0.03 * np.abs(f_arr), floor)
+
+    def _parse_spectrum(raw_bytes, spec_name, spec_suffix):
+        if spec_suffix == ".fits":
             from astropy.io import fits
 
-            with fits.open(path_obj, memmap=False) as hdul:
+            with fits.open(io.BytesIO(raw_bytes), memmap=False) as hdul:
                 hdu = next((h for h in hdul if h.data is not None), None)
                 if hdu is None:
-                    raise ValueError(f"FITS file {path_obj.name!r} contains no data")
+                    raise ValueError(f"FITS file {spec_name!r} contains no data")
                 data = hdu.data
                 if getattr(data, "names", None):
                     cols = {n.lower(): n for n in data.names}
@@ -201,18 +220,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     if w_col.lower() == "loglam":
                         w = 10.0 ** w
                     f = np.asarray(data[f_col], dtype=float)
-                    e = np.asarray(data[e_col], dtype=float) if e_col else np.maximum(0.03 * np.abs(f), 1.0e-3)
+                    e = np.asarray(data[e_col], dtype=float) if e_col else _default_flux_err(f)
                 else:
                     arr = np.asarray(data, dtype=float)
                     if arr.ndim == 2 and arr.shape[1] >= 2:
                         w = arr[:, 0]
                         f = arr[:, 1]
-                        e = arr[:, 2] if arr.shape[1] >= 3 else np.maximum(0.03 * np.abs(f), 1.0e-3)
+                        e = arr[:, 2] if arr.shape[1] >= 3 else _default_flux_err(f)
                     else:
                         raise ValueError("FITS spectrum must be a 2D array or table with wavelength and flux columns")
                 return w, f, e
 
-        raw_lines = path_obj.read_text(encoding="utf-8").splitlines()
+        raw_lines = raw_bytes.decode("utf-8").splitlines()
         sep_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
         sep = sep_map[delim_opt]
         header = None
@@ -252,31 +271,41 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 try:
                     wv = float(rmap[w_key])
                     fv = float(rmap[f_key])
-                    ev = float(rmap[e_key]) if e_key is not None else max(0.03 * abs(fv), 1.0e-3)
+                    ev = float(rmap[e_key]) if e_key is not None else None
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric value on row {line_no}: {line!r}") from exc
             else:
                 try:
                     wv = float(parts[0])
                     fv = float(parts[1])
-                    ev = float(parts[2]) if len(parts) >= 3 else max(0.03 * abs(fv), 1.0e-3)
+                    ev = float(parts[2]) if len(parts) >= 3 else None
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric value on row {line_no}: {line!r}") from exc
             waves.append(wv)
             fluxes.append(fv)
             errs.append(ev)
-        return np.asarray(waves, dtype=float), np.asarray(fluxes, dtype=float), np.asarray(errs, dtype=float)
+        w_arr = np.asarray(waves, dtype=float)
+        f_arr = np.asarray(fluxes, dtype=float)
+        if any(ev is None for ev in errs):
+            fallback_e = _default_flux_err(f_arr)
+            e_arr = np.array(
+                [fallback_e[i] if ev is None else ev for i, ev in enumerate(errs)],
+                dtype=float,
+            )
+        else:
+            e_arr = np.asarray(errs, dtype=float)
+        return w_arr, f_arr, e_arr
 
     spec_raw = inputs_map.get("spectrum")
     if spec_raw is not None and str(spec_raw).strip():
-        spec_path = _confine_input_path(
+        spec_name, spec_suffix, spec_bytes = _read_confined_bytes(
             spec_raw,
             {".csv", ".tsv", ".dat", ".txt", ".fits"},
             32_000_000,
             "1D spectrum",
         )
-        wave_in, flux_in, err_in = _parse_spectrum(spec_path)
-        input_source = spec_path.name
+        wave_in, flux_in, err_in = _parse_spectrum(spec_bytes, spec_name, spec_suffix)
+        input_source = spec_name
     else:
         rng = np.random.default_rng(seed)
         wave_in = np.linspace(3700.0, 6800.0, 1200)
@@ -492,22 +521,25 @@ def compute(inputs, opt, log=print, _plot_data=None):
             lam0 = fin(line_waves[idx]) if idx < len(line_waves) else 5000.0
             integ_norm = fin(gas_flux_arr[idx]) if idx < len(gas_flux_arr) else 0.0
             integ_err_norm = fin(gas_err_arr[idx]) if idx < len(gas_err_arr) else 0.0
-            nearest_idx = int(np.argmin(np.abs(wave - lam0)))
+            lam_obs = lam0 * math.exp(gv_fit / c_kms)
+            nearest_idx = int(np.argmin(np.abs(wave - lam_obs)))
+            dlam = float(wave[nearest_idx]) * velscale / c_kms
             local_cont = max(abs(fin(stellar_norm[nearest_idx]) or 1.0), 1.0e-6)
-            integ_phys = (integ_norm or 0.0) * flux_scale
-            integ_err_phys = (integ_err_norm or 0.0) * flux_scale
+            integ_phys = (integ_norm or 0.0) * flux_scale * dlam
+            integ_err_phys = (integ_err_norm or 0.0) * flux_scale * dlam
             snr_line = (
-                integ_phys / integ_err_phys
+                round(integ_phys / integ_err_phys, 3)
                 if integ_err_phys > np.finfo(float).tiny
-                else (999.0 if integ_phys > 0.0 else 0.0)
+                else None
             )
+            ew_a = ((integ_norm or 0.0) * dlam) / local_cont
             emission_lines.append({
                 "name": name,
                 "rest_wavelength_a": round(lam0, 3),
-                "integrated_flux": round(integ_phys, 6),
-                "flux_err": round(integ_err_phys, 6),
-                "snr": round(snr_line, 3),
-                "equivalent_width_a": round((integ_norm or 0.0) / local_cont, 4),
+                "integrated_flux": fin(integ_phys),
+                "flux_err": fin(integ_err_phys),
+                "snr": snr_line,
+                "equivalent_width_a": round(ew_a, 4),
             })
 
     star_w_raw = np.asarray(pp.weights[:n_stars], dtype=float)
@@ -524,10 +556,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
     spectrum_table = [
         {
             "wavelength_a": round(float(wave[i]), 4),
-            "data_flux": round(float(galaxy_phys[i]), 6),
-            "best_fit": round(float(bestfit_phys[i]), 6),
-            "gas_component": round(float(gas_phys[i]), 6),
-            "residual": round(float(resid_phys[i]), 6),
+            "data_flux": fin(galaxy_phys[i]),
+            "best_fit": fin(bestfit_phys[i]),
+            "gas_component": fin(gas_phys[i]),
+            "residual": fin(resid_phys[i]),
         }
         for i in range(0, n_pix, max(1, n_pix // 240))
     ]
@@ -565,7 +597,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "chi2": round(total_chi2, 4),
         "dof": dof,
         "reduced_chi2": round(reduced_chi2, 5),
-        "rms_residual": round(rms_residual, 6),
+        "rms_residual": fin(rms_residual),
         "emission_lines": emission_lines,
         "template_weights": template_weights,
         "spectrum_sample": spectrum_table,

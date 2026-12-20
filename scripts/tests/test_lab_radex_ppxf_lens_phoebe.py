@@ -247,19 +247,29 @@ def _install_stub_radex(monkeypatch):
             self.low = _Level(j_up - 1, j_up - 1)
 
     class _CollTrans:
-        def __init__(self, u):
+        def __init__(self, u, k12=1.1e-17, k21=3.3e-17):
             self.up = _Level(u, u)
+            self._k12 = k12
+            self._k21 = k21
 
         def coeffs(self, _tk):
-            return 3.3e-17
+            return [self._k12, self._k21]
 
     class _Source:
         def __init__(self, datafilepath, geometry, line_profile_type, width_v, **_kwargs):
             calls["geometries"].append((geometry, line_profile_type))
             self._n = 12
+            txt = Path(datafilepath).read_text(encoding="utf-8")
+            if "p-H2" in txt and "o-H2" in txt:
+                coll = {
+                    "p-H2": [_CollTrans(j, k12=5.0e-18, k21=2.0e-17) for j in range(1, self._n + 1)],
+                    "o-H2": [_CollTrans(j, k12=1.0e-17, k21=4.0e-17) for j in range(1, self._n + 1)],
+                }
+            else:
+                coll = {"H2": [_CollTrans(j) for j in range(1, self._n + 1)]}
             self.emitting_molecule = types.SimpleNamespace(
                 rad_transitions=[_Trans(j) for j in range(1, self._n + 1)],
-                coll_transitions={"H2": [_CollTrans(j) for j in range(1, self._n + 1)]},
+                coll_transitions=coll,
             )
 
         def update_parameters(self, **kwargs):
@@ -553,6 +563,28 @@ def test_radex_validation_confinement_and_offline(monkeypatch, tmp_path: Path) -
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res["observed_comparison"]["matched_lines"] == 5
 
+    # Custom LAMDA upload with multi-partner p-H2/o-H2 verifies K21 (not K12) and weighted n_crit_cm3,
+    # plus non-zero flux_cgs residual preservation and LVG rectangular profile / escape prob.
+    lamda_file = tmp_path / "custom_co.dat"
+    lamda_file.write_text("!MOLECULE\nCO-CUSTOM\n!NUMBER OF ENERGY LEVELS\n2\np-H2\no-H2\n", encoding="utf-8")
+    flux_obs = tmp_path / "flux_obs.csv"
+    flux_obs.write_text("j_upper,flux_cgs,uncertainty\n1,4.2e-7,5.0e-8\n", encoding="utf-8")
+    res_lamda = mod.compute(
+        {"lamda_datafile": str(lamda_file), "observations": str(flux_obs)},
+        _defaults("radex", geometry="lvg", figure=False),
+    )
+    assert res_lamda["data_source"] == "uploaded_lamda"
+    assert res_lamda["molecule"] == "CO-CUSTOM"
+    # Weighted k_down = (0.25*2e-17 + 0.75*4e-17)*1e6 = 3.5e-11 cm^3/s; A21=7.2e-8 -> n_crit = 2057.143
+    assert res_lamda["transitions"][0]["n_crit_cm3"] == pytest.approx(2057.143, rel=1e-4)
+    # LVG uses rectangular profile (factor=1.0) and LVG sphere RADEX beta(tau=0.6) = (1-exp(-1.17*0.6))/(1.17*0.6)
+    tr0 = res_lamda["transitions"][0]
+    assert tr0["integrated_intensity_k_kms"] == pytest.approx(tr0["t_r_k"] * 5.0, rel=1e-4)
+    expected_beta = (1.0 - np.exp(-1.17 * 0.6)) / (1.17 * 0.6)
+    assert tr0["escape_prob"] == pytest.approx(expected_beta, rel=1e-4)
+    assert res_lamda["observed_comparison"]["rms_residual"] > 0.0
+    assert abs(res_lamda["observed_comparison"]["residuals"][0]["residual"]) > 0.0
+
 
 def test_ppxf_validation_confinement_and_offline(monkeypatch, tmp_path: Path) -> None:
     calls = _install_stub_ppxf(monkeypatch)
@@ -596,6 +628,34 @@ def test_ppxf_validation_confinement_and_offline(monkeypatch, tmp_path: Path) ->
     assert res_syn["input_source"] == "synthetic_galaxy"
     assert res_syn["gas_tied_to_stars"] is True
 
+    # Physical cgs (~1e-17) 2-column (errorless) spectrum: scale invariance, non-zero serialized fluxes, dlam EW scaling
+    demo_lines = LAB_SPECS["ppxf"]["demo"].read_text(encoding="utf-8").splitlines()[1:]
+    cgs_scale = 1.0e-17
+    cgs_2col = tmp_path / "cgs_2col.csv"
+    rows_2col = ["wavelength_a,flux"]
+    for ln in demo_lines:
+        w_s, f_s, _ = ln.split(",")
+        rows_2col.append(f"{w_s},{float(f_s) * cgs_scale:.8e}")
+    cgs_2col.write_text("\n".join(rows_2col) + "\n", encoding="utf-8")
+    res_unit = mod.compute({"spectrum": str(LAB_SPECS["ppxf"]["demo"])}, _defaults("ppxf", figure=False))
+    res_cgs = mod.compute({"spectrum": str(cgs_2col)}, _defaults("ppxf", figure=False))
+    assert res_cgs["rms_residual"] > 0.0
+    assert res_cgs["reduced_chi2"] < 20.0
+    assert any(row["data_flux"] > 0.0 for row in res_cgs["spectrum_sample"])
+    assert any(abs(row["residual"]) > 0.0 for row in res_cgs["spectrum_sample"])
+    em_u = res_unit["emission_lines"][0]
+    em_c = res_cgs["emission_lines"][0]
+    assert em_c["integrated_flux"] > 0.0 and em_c["flux_err"] > 0.0
+    assert em_c["integrated_flux"] == pytest.approx(em_u["integrated_flux"] * cgs_scale, rel=1e-4)
+    # Verify dlam factor doubles EW and integrated_flux when velscale doubles
+    res_2v = mod.compute({"spectrum": str(cgs_2col)}, _defaults("ppxf", velscale_kms=130.0, figure=False))
+    assert res_2v["emission_lines"][0]["equivalent_width_a"] == pytest.approx(
+        2.0 * em_c["equivalent_width_a"], rel=5e-2
+    )
+    assert res_2v["emission_lines"][0]["integrated_flux"] == pytest.approx(
+        2.0 * em_c["integrated_flux"], rel=2e-3
+    )
+
 
 def test_lenstronomy_validation_confinement_and_offline(monkeypatch, tmp_path: Path) -> None:
     _install_stub_lenstronomy(monkeypatch)
@@ -606,8 +666,30 @@ def test_lenstronomy_validation_confinement_and_offline(monkeypatch, tmp_path: P
         mod.compute({}, _defaults("lenstronomy", z_lens=0.8, z_source=0.5, figure=False))
     with pytest.raises(ValueError, match="grid_size"):
         mod.compute({}, _defaults("lenstronomy", grid_size=4, figure=False))
+    with pytest.raises(ValueError, match="subhalo_log10_m200"):
+        mod.compute({}, _defaults("lenstronomy", subhalo_enabled=True, subhalo_log10_m200=20.0, figure=False))
+    with pytest.raises(ValueError, match="subhalo_c200"):
+        mod.compute({}, _defaults("lenstronomy", subhalo_c200=120.0, figure=False))
+    with pytest.raises(ValueError, match="Sersic"):
+        mod.compute({}, _defaults("lenstronomy", source_r_eff_arcsec=25.0, figure=False))
     with pytest.raises(ValueError, match="non-empty"):
         mod.compute({"observations": "bad\x00.csv"}, _defaults("lenstronomy", figure=False))
+
+    bad_fr = tmp_path / "bad_fr.csv"
+    bad_fr.write_text("label,x_arcsec,y_arcsec,flux_ratio\nA,1.7,-0.05,nan\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="flux_ratio"):
+        mod.compute({"observations": str(bad_fr)}, _defaults("lenstronomy", figure=False))
+
+    # 1-to-1 matching prevents two observed points near image A from matching the same predicted image
+    dup_obs = tmp_path / "dup_obs.csv"
+    dup_obs.write_text(
+        "label,x_arcsec,y_arcsec,flux_ratio\nA1,1.72,-0.05,1.0\nA2,1.62,-0.05,1.0\n",
+        encoding="utf-8",
+    )
+    res_dup = mod.compute({"observations": str(dup_obs)}, _defaults("lenstronomy", figure=False))
+    assert res_dup["observed_comparison"]["matched_images"] == 2
+    assert res_dup["observed_comparison"]["astrometric_rms_arcsec"] > 1.0
+    assert res_dup["observed_comparison"]["flux_ratio_rms"] is not None
 
     job = tmp_path / "lens_job"
     job.mkdir()
@@ -639,6 +721,19 @@ def test_phoebe_validation_confinement_and_offline(monkeypatch, tmp_path: Path) 
         mod.compute({}, _defaults("phoebe", r1_rsun=6.0, r2_rsun=6.0, sma_rsun=10.0, figure=False))
     with pytest.raises(ValueError, match="circular orbits"):
         mod.compute({}, _defaults("phoebe", morphology="contact", eccentricity=0.2, figure=False))
+    with pytest.raises(ValueError, match="Roche lobe"):
+        mod.compute({}, _defaults("phoebe", morphology="semi_detached", r1_rsun=100.0, sma_rsun=10.5, figure=False))
+    with pytest.raises(ValueError, match="gamma_kms"):
+        mod.compute({}, _defaults("phoebe", gamma_kms=5000.0, figure=False))
+    with pytest.raises(ValueError, match="limb darkening"):
+        mod.compute({}, _defaults("phoebe", ld1_u1=1.5, figure=False))
+
+    # High-eccentricity window check (ecc=0.85, omega=0 previously gave depth_win < 0 and 0.0 depth)
+    res_ecc = mod.compute(
+        {},
+        _defaults("phoebe", eccentricity=0.85, omega_deg=0.0, sma_rsun=30.0, figure=False),
+    )
+    assert res_ecc["primary_eclipse_depth"] > 0.2
 
     job = tmp_path / "phoebe_job"
     job.mkdir()
@@ -651,7 +746,7 @@ def test_phoebe_validation_confinement_and_offline(monkeypatch, tmp_path: Path) 
         )
     finally:
         ctx.close()
-    assert calls["morphologies"] == ["detached"]
+    assert calls["morphologies"] == ["detached", "detached"]
     assert summary["primary_eclipse_depth"] > 0.2
     assert (job / "artifacts" / "summary.json").is_file()
     assert (job / "artifacts" / "curves.json").is_file()
@@ -690,6 +785,40 @@ def test_real_upstream_radex_and_run_py_parity(tmp_path: Path) -> None:
     assert res2["peak_sled_j_upper"] >= res1["peak_sled_j_upper"]
     assert res2["transitions"][3]["t_ex_k"] > res1["transitions"][3]["t_ex_k"]
 
+    # Real custom LAMDA upload with multi-partner colliders (p-H2 + o-H2) and flux_cgs residual check
+    lamda_dat = tmp_path / "co_two_partner.dat"
+    lamda_dat.write_text(
+        "!MOLECULE\nCO-TEST\n!MOLECULAR WEIGHT\n28.0\n!NUMBER OF ENERGY LEVELS\n3\n"
+        "!LEVEL + ENERGIES(cm^-1) + WEIGHT + J\n"
+        "1 0.0 1.0 0\n2 3.845033 3.0 1\n3 11.534920 5.0 2\n"
+        "!NUMBER OF RADIATIVE TRANSITIONS\n2\n"
+        "!TRANS + UP + LOW + EINSTEINA(s^-1) + FREQ(GHz) + E_u(K)\n"
+        "1 2 1 7.203e-08 115.271202 5.532\n"
+        "2 3 2 6.910e-07 230.538000 16.596\n"
+        "!NUMBER OF COLL PARTNERS\n2\n"
+        "!COLLISIONS BETWEEN\n1 CO-pH2\n!NUMBER OF COLL TRANS\n3\n!NUMBER OF COLL TEMPS\n2\n!COLL TEMPS\n10.0 100.0\n"
+        "!TRANS + UP + LOW + COLLRATES(cm^3 s^-1)\n"
+        "1 2 1 3.3e-11 3.5e-11\n2 3 1 1.5e-11 2.0e-11\n3 3 2 3.0e-11 3.5e-11\n"
+        "!COLLISIONS BETWEEN\n2 CO-oH2\n!NUMBER OF COLL TRANS\n3\n!NUMBER OF COLL TEMPS\n2\n!COLL TEMPS\n10.0 100.0\n"
+        "!TRANS + UP + LOW + COLLRATES(cm^3 s^-1)\n"
+        "1 2 1 3.3e-11 3.5e-11\n2 3 1 1.5e-11 2.0e-11\n3 3 2 3.0e-11 3.5e-11\n",
+        encoding="utf-8",
+    )
+    obs_flux = tmp_path / "obs_flux.csv"
+    obs_flux.write_text("j_upper,flux_cgs,uncertainty\n1,4.0e-7,5.0e-8\n", encoding="utf-8")
+    proc3, job3, _ = _run_job(
+        "radex",
+        py,
+        tmp_path / "r3",
+        {"lamda_datafile": str(lamda_dat), "observations": str(obs_flux)},
+        _defaults("radex", t_kin_k=35.0, log_n_h2=3.5, figure=False),
+    )
+    assert proc3.returncode == 0, proc3.stderr
+    res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res3["data_source"] == "uploaded_lamda"
+    assert res3["transitions"][0]["n_crit_cm3"] == pytest.approx(7.203e-8 / 3.3555556e-11, rel=0.05)
+    assert res3["observed_comparison"]["rms_residual"] > 0.0
+
 
 def test_real_upstream_ppxf_and_run_py_parity(tmp_path: Path) -> None:
     py = _upstream_python("ppxf", "ppxf")
@@ -718,6 +847,25 @@ def test_real_upstream_ppxf_and_run_py_parity(tmp_path: Path) -> None:
     assert res2["input_source"] == "synthetic_galaxy"
     assert res2["fit_gas"] is False
 
+    # Physical cgs (~1e-17) 2-column (errorless) spectrum in real ppxf
+    cgs_2col = tmp_path / "real_cgs_2col.csv"
+    demo_rows = LAB_SPECS["ppxf"]["demo"].read_text(encoding="utf-8").splitlines()[1:]
+    cgs_2col.write_text(
+        "wavelength_a,flux\n"
+        + "\n".join(f"{ln.split(',')[0]},{float(ln.split(',')[1]) * 1e-17:.8e}" for ln in demo_rows)
+        + "\n",
+        encoding="utf-8",
+    )
+    proc3, job3, _ = _run_job("ppxf", py, tmp_path / "p3", {"spectrum": str(cgs_2col)}, _defaults("ppxf", figure=False))
+    assert proc3.returncode == 0, proc3.stderr
+    res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res3["rms_residual"] > 0.0
+    assert res3["reduced_chi2"] < 5.0
+    assert res3["emission_lines"][0]["integrated_flux"] > 0.0
+    assert res3["emission_lines"][0]["integrated_flux"] == pytest.approx(
+        res1["emission_lines"][0]["integrated_flux"] * 1e-17, rel=0.05
+    )
+
 
 def test_real_upstream_lenstronomy_and_run_py_parity(tmp_path: Path) -> None:
     py = _upstream_python("dyn", "lenstronomy")
@@ -743,6 +891,12 @@ def test_real_upstream_lenstronomy_and_run_py_parity(tmp_path: Path) -> None:
     assert proc2.returncode == 0, proc2.stderr
     res2 = json.loads((job2 / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res2["num_images"] == 2
+
+    # NFW subhalo enabled in real upstream
+    proc3, job3, _ = _run_job("lenstronomy", py, tmp_path / "l3", {}, _defaults("lenstronomy", subhalo_enabled=True, figure=False))
+    assert proc3.returncode == 0, proc3.stderr
+    res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res3["num_images"] >= 2
 
 
 def test_real_upstream_phoebe_and_run_py_parity(tmp_path: Path) -> None:
@@ -770,3 +924,41 @@ def test_real_upstream_phoebe_and_run_py_parity(tmp_path: Path) -> None:
     assert proc2.returncode == 0, proc2.stderr
     res2 = json.loads((job2 / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res2["primary_eclipse_depth"] < res1["primary_eclipse_depth"]
+
+    # High-eccentricity binary (ecc=0.85, omega=0) recovers non-zero primary & secondary eclipse depths
+    proc3, job3, _ = _run_job(
+        "phoebe",
+        py,
+        tmp_path / "b3",
+        {},
+        _defaults("phoebe", eccentricity=0.85, omega_deg=0.0, sma_rsun=30.0, inclination_deg=88.0, n_phases=201, ntriangles=200, figure=False),
+    )
+    assert proc3.returncode == 0, proc3.stderr
+    res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res3["primary_eclipse_depth"] > 0.2
+    assert res3["secondary_eclipse_depth"] > 0.2
+
+    # semi_detached and contact morphologies run cleanly end-to-end
+    proc4, job4, _ = _run_job(
+        "phoebe",
+        py,
+        tmp_path / "b4",
+        {},
+        _defaults("phoebe", morphology="semi_detached", n_phases=41, ntriangles=250, figure=False),
+    )
+    assert proc4.returncode == 0, proc4.stderr
+    res4 = json.loads((job4 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res4["morphology"] == "semi_detached"
+    assert res4["primary_eclipse_depth"] > 0.1
+
+    proc5, job5, _ = _run_job(
+        "phoebe",
+        py,
+        tmp_path / "b5",
+        {},
+        _defaults("phoebe", morphology="contact", period_days=0.4, sma_rsun=3.0, n_phases=41, ntriangles=250, figure=False),
+    )
+    assert proc5.returncode == 0, proc5.stderr
+    res5 = json.loads((job5 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res5["morphology"] == "contact"
+    assert res5["primary_eclipse_depth"] > 0.1

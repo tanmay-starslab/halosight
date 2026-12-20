@@ -52,7 +52,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         except Exception:
             return None
 
-    def _confine_input_path(raw_path, allowed_exts, max_bytes, label):
+    def _read_confined_bytes(raw_path, allowed_exts, max_bytes, label):
         raw_str = str(raw_path).strip()
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
@@ -88,7 +88,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if not resolved.is_relative_to(parent_res):
                 raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
 
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        if resolved.suffix.lower() not in allowed_exts:
+            raise ValueError(
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(resolved, flags)
         except OSError as exc:
@@ -101,14 +106,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 raise ValueError(f"{label} {p.name!r} is empty")
             if st.st_size > max_bytes:
                 raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
 
-        if resolved.suffix.lower() not in allowed_exts:
-            raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
-            )
-        return resolved
+        if not raw_bytes:
+            raise ValueError(f"{label} {p.name!r} is empty")
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+        return resolved.name, raw_bytes
 
     mol_specs = {
         "co": {
@@ -155,7 +164,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     geom_map = {
         "lvg": ("LVG sphere RADEX", "rectangular", "LVG (Expanding Velocity Gradient)"),
-        "uniform_sphere": ("static sphere RADEX", "Gaussian", "Uniform Expanding Sphere"),
+        "uniform_sphere": ("static sphere RADEX", "Gaussian", "Uniform Static Sphere"),
         "plane_parallel_slab": ("static slab", "Gaussian", "Plane-Parallel Slab"),
     }
 
@@ -277,8 +286,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
             lines.append(f"{idx:5d} {u + 1:5d} {low + 1:5d} {rates}")
         return "\n".join(lines) + "\n"
 
-    def _parse_observed_sled(path_obj):
-        raw_lines = path_obj.read_text(encoding="utf-8").splitlines()
+    def _parse_observed_sled(raw_text):
+        raw_lines = raw_text.splitlines()
         sep_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
         sep = sep_map[delim_opt]
         header = None
@@ -372,26 +381,27 @@ def compute(inputs, opt, log=print, _plot_data=None):
     custom_lamda_text = None
     custom_lamda_name = None
     if lamda_raw is not None and str(lamda_raw).strip():
-        lamda_path = _confine_input_path(lamda_raw, {".dat", ".txt"}, 16_000_000, "LAMDA datafile")
-        custom_lamda_text = lamda_path.read_text(encoding="utf-8")
+        lamda_name, lamda_bytes = _read_confined_bytes(lamda_raw, {".dat", ".txt"}, 16_000_000, "LAMDA datafile")
+        custom_lamda_text = lamda_bytes.decode("utf-8")
         if "!MOLECULE" not in custom_lamda_text.upper() or "!NUMBER OF ENERGY LEVELS" not in custom_lamda_text.upper():
-            raise ValueError(f"Uploaded file {lamda_path.name!r} is not a valid LAMDA molecular datafile")
-        custom_lamda_name = lamda_path.name
+            raise ValueError(f"Uploaded file {lamda_name!r} is not a valid LAMDA molecular datafile")
+        custom_lamda_name = lamda_name
 
     obs_raw = inputs_map.get("observations")
     obs_rows = None
     if obs_raw is not None and str(obs_raw).strip():
-        obs_path = _confine_input_path(obs_raw, {".csv", ".tsv", ".dat", ".txt"}, 8_000_000, "Observed SLED table")
-        obs_rows = _parse_observed_sled(obs_path)
+        _, obs_bytes = _read_confined_bytes(obs_raw, {".csv", ".tsv", ".dat", ".txt"}, 8_000_000, "Observed SLED table")
+        obs_rows = _parse_observed_sled(obs_bytes.decode("utf-8"))
 
     pr_geom, pr_profile, geom_label = geom_map[geom_key]
     n_h2_cm3 = 10.0 ** log_n_h2
     n_mol_cm2 = 10.0 ** log_col_density
     dv_cms = line_width_kms * km_s_to_cm_s
-    w_pref = gauss_fac * line_width_kms
-    flux_pref = (2.0 * math.pi * k_boltz / (c_light ** 3)) * gauss_fac * dv_cms
+    prof_fac = 1.0 if pr_profile == "rectangular" else gauss_fac
+    w_pref = prof_fac * line_width_kms
+    flux_pref = (2.0 * math.pi * k_boltz / (c_light ** 3)) * prof_fac * dv_cms
     c3_over_8pi = (c_light ** 3) / (8.0 * math.pi)
-    n_mol_over_dv = n_mol_cm2 / (gauss_fac * dv_cms)
+    n_mol_over_dv = n_mol_cm2 / (prof_fac * dv_cms)
 
     def _escape_prob(tau_raw):
         if not math.isfinite(tau_raw):
@@ -409,9 +419,17 @@ def compute(inputs, opt, log=print, _plot_data=None):
             inv_t2 = inv_t * inv_t
             e = math.exp(-tau)
             return max(1.0e-12, 1.5 * inv_t * (1.0 - 2.0 * inv_t2 + (2.0 * inv_t + 2.0 * inv_t2) * e))
-        if abs(tau) < 1.0e-4:
-            return 1.0 - 0.5 * tau + (tau * tau) / 6.0 - (tau * tau * tau) / 24.0
-        return (1.0 - math.exp(-tau)) / tau
+        # Match pythonradex beta_LVG_sphere_RADEX (de Jong et al. 1980 / RADEX matrix.f)
+        tau_eff = abs(tau) if tau < -1.0 else tau
+        if abs(tau_eff) < 1.0e-3:
+            return 1.0
+        tau_r = 0.5 * tau_eff
+        if tau_eff >= 7.0:
+            denom = tau_r * 4.0 * math.sqrt(max(math.log(tau_r / math.sqrt(math.pi)), 1.0e-12))
+            beta_val = 2.0 / denom
+        else:
+            beta_val = 2.0 * (1.0 - math.exp(-2.34 * tau_r)) / (4.68 * tau_r)
+        return min(max(beta_val, 0.0), 1.0)
 
     def _planck_j_nu_k(nu_hz, temp_k):
         t_nu = h_over_k * nu_hz
@@ -540,14 +558,20 @@ def compute(inputs, opt, log=print, _plot_data=None):
             u_j = idx + 1
             k_down_sum = sum(_downward_rate(u_j, l_j, t_kin_k) for l_j in range(u_j))
         else:
+            total_coll_si = sum(v for v in colliders_si.values() if v > 0.0)
             for p_key, c_list in source.emitting_molecule.coll_transitions.items():
-                if p_key not in colliders_si:
+                if p_key not in colliders_si or total_coll_si <= 0.0:
                     continue
+                p_weight = colliders_si[p_key] / total_coll_si
                 for ct in c_list:
                     if int(ct.up.index) == up_idx:
                         c_val = ct.coeffs(t_kin_k)
-                        k21 = float(c_val[0]) if isinstance(c_val, (list, tuple)) else float(c_val)
-                        k_down_sum += (fin(k21) or 0.0) * 1.0e6
+                        # pythonradex CollisionalTransition.coeffs returns (K12, K21) in m^3/s
+                        if hasattr(c_val, "__len__") and len(c_val) >= 2:
+                            k21 = float(c_val[1])
+                        else:
+                            k21 = float(c_val)
+                        k_down_sum += p_weight * (fin(k21) or 0.0) * 1.0e6
         n_crit_cm3 = (fin(a21 / k_down_sum) if k_down_sum > 0.0 else None)
 
         j_up_disp = idx + 1
@@ -603,14 +627,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "label": tr["label"],
                 "observed": row["value"],
                 "model": mod_val,
-                "residual": round(diff, 6),
+                "residual": fin(diff),
                 "uncertainty": unc,
             })
         if residuals:
             obs_comparison = {
                 "matched_lines": len(residuals),
                 "quantity": obs_rows[0]["kind"],
-                "rms_residual": round(math.sqrt(sq_sum / len(residuals)), 6),
+                "rms_residual": fin(math.sqrt(sq_sum / len(residuals))),
                 "reduced_chi2": round(chi2_sum / chi2_n, 6) if chi2_n > 0 else None,
                 "residuals": residuals,
             }

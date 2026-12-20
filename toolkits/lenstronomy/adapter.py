@@ -55,7 +55,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         except Exception:
             return None
 
-    def _confine_input_path(raw_path, allowed_exts, max_bytes, label):
+    def _read_confined_bytes(raw_path, allowed_exts, max_bytes, label):
         raw_str = str(raw_path).strip()
         if not raw_str or "\x00" in raw_str:
             raise ValueError(f"{label} path must be a non-empty valid file path")
@@ -91,7 +91,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if not resolved.is_relative_to(parent_res):
                 raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
 
-        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        if resolved.suffix.lower() not in allowed_exts:
+            raise ValueError(
+                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(resolved, flags)
         except OSError as exc:
@@ -104,14 +109,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 raise ValueError(f"{label} {p.name!r} is empty")
             if st.st_size > max_bytes:
                 raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
         finally:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
 
-        if resolved.suffix.lower() not in allowed_exts:
-            raise ValueError(
-                f"{label} {p.name!r} must have extension in {sorted(allowed_exts)} (got {resolved.suffix!r})"
-            )
-        return resolved
+        if not raw_bytes:
+            raise ValueError(f"{label} {p.name!r} is empty")
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+        return resolved.name, raw_bytes
 
     z_lens = float(opt["z_lens"])
     z_source = float(opt["z_source"])
@@ -176,10 +185,19 @@ def compute(inputs, opt, log=print, _plot_data=None):
         raise ValueError(f"axis_ratio_q ({q}) must be within [0.2, 1.0]")
     if gamma_ext < 0.0 or gamma_ext > 0.6:
         raise ValueError(f"gamma_ext ({gamma_ext}) must be within [0.0, 0.6]")
-    if subhalo_c200 <= 0.0:
-        raise ValueError("subhalo_c200 must be > 0")
-    if source_r_eff <= 0.0 or source_sersic_n <= 0.0 or source_q < 0.2 or source_q > 1.0:
-        raise ValueError("Source Sersic parameters must be positive with axis ratio in [0.2, 1.0]")
+    if subhalo_log10_m200 < 6.0 or subhalo_log10_m200 > 12.5:
+        raise ValueError(f"subhalo_log10_m200 ({subhalo_log10_m200}) must be within [6.0, 12.5]")
+    if subhalo_c200 < 3.0 or subhalo_c200 > 50.0:
+        raise ValueError(f"subhalo_c200 ({subhalo_c200}) must be within [3.0, 50.0]")
+    if (
+        source_r_eff <= 0.0
+        or source_r_eff > 5.0
+        or source_sersic_n < 0.2
+        or source_sersic_n > 10.0
+        or source_q < 0.2
+        or source_q > 1.0
+    ):
+        raise ValueError("Source Sersic parameters must be within R_eff in (0, 5.0], n in [0.2, 10.0], axis ratio in [0.2, 1.0]")
     if fov <= 0.1 or fov > 30.0:
         raise ValueError(f"fov_half_arcsec ({fov}) must be within (0.1, 30.0]")
     if grid_size < 16 or grid_size > 256:
@@ -187,8 +205,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     if delim_opt not in ("auto", "whitespace", "comma", "tab"):
         raise ValueError(f"Unsupported delimiter {delim_opt!r}")
 
-    def _parse_obs_images(path_obj):
-        raw_lines = path_obj.read_text(encoding="utf-8").splitlines()
+    def _parse_obs_images(raw_text):
+        raw_lines = raw_text.splitlines()
         sep_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
         sep = sep_map[delim_opt]
         header = None
@@ -261,6 +279,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 raise ValueError(f"Image table row {line_no} contains non-finite coordinates")
             if dtv is not None and not math.isfinite(dtv):
                 raise ValueError(f"Image table row {line_no} contains non-finite time delay")
+            if frv is not None and (not math.isfinite(frv) or frv <= 0.0):
+                raise ValueError(f"Image table row {line_no} contains invalid flux_ratio")
             rows.append({"label": str(lbl), "x_arcsec": xv, "y_arcsec": yv, "time_delay_days": dtv, "flux_ratio": frv})
         if not rows:
             raise ValueError("Observed multiple-image table contains zero valid rows")
@@ -269,8 +289,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     obs_raw = inputs_map.get("observations")
     obs_images = None
     if obs_raw is not None and str(obs_raw).strip():
-        obs_path = _confine_input_path(obs_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Observed image table")
-        obs_images = _parse_obs_images(obs_path)
+        _, obs_bytes = _read_confined_bytes(obs_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Observed image table")
+        obs_images = _parse_obs_images(obs_bytes.decode("utf-8"))
 
     c_ms = 299_792_458.0
     arcsec_rad = math.pi / (180.0 * 3600.0)
@@ -302,7 +322,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             {"gamma1": float(g1), "gamma2": float(g2), "ra_0": 0.0, "dec_0": 0.0},
         ]
         if subhalo_enabled:
-            m200 = 10.0 ** max(-30.0, min(30.0, subhalo_log10_m200))
+            m200 = 10.0 ** subhalo_log10_m200
             sh_rs, sh_alpha = lens_cosmo.nfw_physical2angle(M=m200, c=subhalo_c200)
             lens_model_list.append("NFW")
             kwargs_lens.append({
@@ -446,18 +466,72 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     obs_comparison = None
     if obs_images and images:
+        import itertools
+
+        n_obs = len(obs_images)
+        n_img = len(images)
+        n_match = min(n_obs, n_img)
+        if max(n_obs, n_img) <= 7:
+            best_cost = float("inf")
+            best_pairs = []
+            if n_obs <= n_img:
+                for perm in itertools.permutations(range(n_img), n_obs):
+                    cost = sum(
+                        (images[j]["x_arcsec"] - obs_images[i]["x_arcsec"]) ** 2
+                        + (images[j]["y_arcsec"] - obs_images[i]["y_arcsec"]) ** 2
+                        for i, j in enumerate(perm)
+                    )
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_pairs = list(enumerate(perm))
+            else:
+                for perm in itertools.permutations(range(n_obs), n_img):
+                    cost = sum(
+                        (images[j]["x_arcsec"] - obs_images[i]["x_arcsec"]) ** 2
+                        + (images[j]["y_arcsec"] - obs_images[i]["y_arcsec"]) ** 2
+                        for j, i in enumerate(perm)
+                    )
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_pairs = [(i, j) for j, i in enumerate(perm)]
+        else:
+            candidates = sorted(
+                (
+                    (images[j]["x_arcsec"] - obs_images[i]["x_arcsec"]) ** 2
+                    + (images[j]["y_arcsec"] - obs_images[i]["y_arcsec"]) ** 2,
+                    i,
+                    j,
+                )
+                for i in range(n_obs)
+                for j in range(n_img)
+            )
+            used_obs, used_img = set(), set()
+            best_pairs = []
+            for _, i, j in candidates:
+                if i not in used_obs and j not in used_img:
+                    used_obs.add(i)
+                    used_img.add(j)
+                    best_pairs.append((i, j))
+                    if len(best_pairs) == n_match:
+                        break
+
         pos_sq = []
         dt_sq = []
-        for obs in obs_images:
-            ox, oy = obs["x_arcsec"], obs["y_arcsec"]
-            nearest = min(images, key=lambda im: (im["x_arcsec"] - ox) ** 2 + (im["y_arcsec"] - oy) ** 2)
-            pos_sq.append((nearest["x_arcsec"] - ox) ** 2 + (nearest["y_arcsec"] - oy) ** 2)
+        fr_sq = []
+        for i, j in best_pairs:
+            obs = obs_images[i]
+            matched = images[j]
+            pos_sq.append((matched["x_arcsec"] - obs["x_arcsec"]) ** 2 + (matched["y_arcsec"] - obs["y_arcsec"]) ** 2)
             if obs["time_delay_days"] is not None:
-                dt_sq.append((nearest["time_delay_days"] - obs["time_delay_days"]) ** 2)
+                dt_sq.append((matched["time_delay_days"] - obs["time_delay_days"]) ** 2)
+            if obs["flux_ratio"] is not None:
+                fr_sq.append((matched["flux_ratio_vs_first"] - obs["flux_ratio"]) ** 2)
         obs_comparison = {
-            "n_observed": len(obs_images),
+            "n_observed": n_obs,
+            "matched_images": len(best_pairs),
             "astrometric_rms_arcsec": round(math.sqrt(sum(pos_sq) / len(pos_sq)), 5),
             "time_delay_rms_days": round(math.sqrt(sum(dt_sq) / len(dt_sq)), 4) if dt_sq else None,
+            "flux_ratio_rms": round(math.sqrt(sum(fr_sq) / len(fr_sq)), 4) if fr_sq else None,
         }
 
     if _plot_data is not None:
