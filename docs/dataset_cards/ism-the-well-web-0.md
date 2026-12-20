@@ -23,7 +23,7 @@ Live Hugging Face repository: <https://huggingface.co/datasets/tanmay-starslab/i
 | Path | Description | Size (bytes) | SHA-256 |
 | --- | --- | ---: | --- |
 | `README.md` | Live HF dataset card, attribution, and field caveats | `—` | `—` |
-| `.gitattributes` | Git LFS tracking rules | `2648` | `fbb8ec2a3b597dab10224feb0d88ecdfbdf162911c6093eb7b179750533e9ed3` |
+| `.gitattributes` | Git LFS tracking rules | `2740` | `e03b1b8c0b1bf6e37c20b0455f8f090f7e67386b199ae0266253a0aa3cc4311e` |
 | `supernova_explosion_64_t29/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=29`, $0.1000\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $60\,\mathrm{pc}$ box) | `12583160` | `aa71a990e8724b12c951d30a06a3f3cfc16d5cee399ddaf42381c760eef2779a` |
 | `supernova_explosion_64_t29/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=29`) | `5079` | `a481290261bdd494e8d51f80898d44c478b1d36e71841ed0d828942fd9e42d80` |
 | `supernova_explosion_64_t58/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=58`, $0.2000\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $60\,\mathrm{pc}$ box) | `12583160` | `ee11ac07447ee0d8dcca89e292967224995d33c8b82b8f390ba65d8d46d95fe5` |
