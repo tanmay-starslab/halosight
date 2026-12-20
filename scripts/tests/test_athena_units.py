@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -15,19 +17,22 @@ np = pytest.importorskip("numpy")
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
-if str(HERE) not in sys.path:
-    sys.path.insert(0, str(HERE))
+ROOT = SCRIPTS.parent
+for _p in (str(SCRIPTS), str(HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import athena_units as au  # noqa: E402
-import hdf5_mmap_bridge as bridge  # noqa: E402
+au = importlib.import_module("athena_units")
+bridge = importlib.import_module("hdf5_mmap_bridge")
 
 try:
-    import h5py  # noqa: F401
-    import yt
-    from athdf_fixture import write_athdf
-    from unyt.physical_constants import kb as yt_kb, mh as yt_mh
+    if importlib.util.find_spec("h5py") is None:
+        raise ImportError("h5py not installed")
+    yt = importlib.import_module("yt")
+    write_athdf = importlib.import_module("athdf_fixture").write_athdf
+    _unyt_consts = importlib.import_module("unyt.physical_constants")
+    yt_kb = _unyt_consts.kb
+    yt_mh = _unyt_consts.mh
 except ImportError:  # pragma: no cover - optional yt test coverage
     yt = None
     write_athdf = None
@@ -106,11 +111,12 @@ def test_calibration_accuracy_for_cited_presets() -> None:
     wim = au.load_athena_preset("draine_warm_ionized_ism")
     assert wim["cgs_scales"]["length_unit_cm"] == pytest.approx(100.0 * au.PC_CM, rel=1e-12)
     assert wim["cgs_scales"]["nh_unit_cm3"] == pytest.approx(1.0, rel=1e-12)
+    assert wim["cgs_scales"]["mu"] == pytest.approx(1.0 / 1.62, rel=1e-12)
 
     gmc = au.load_athena_preset("molecular_cloud_gmc")
     assert gmc["cgs_scales"]["L_box_pc"] == pytest.approx(20.0, rel=1e-12)
     assert gmc["cgs_scales"]["nh_unit_cm3"] == pytest.approx(100.0, rel=1e-12)
-    assert gmc["cgs_scales"]["mu"] == pytest.approx(2.33, rel=1e-12)
+    assert gmc["cgs_scales"]["mu"] == pytest.approx(1.0 / 0.42125, rel=1e-12)
 
     trml = au.load_athena_preset("cats_trml_fielding2020_ism")
     cal = au.calibrate_code_arrays(
@@ -121,7 +127,7 @@ def test_calibration_accuracy_for_cited_presets() -> None:
         b_code=np.array([1.0, 0.5]),
     )
     np.testing.assert_allclose(cal["nh_cm3"], [1.0e-3, 0.1], rtol=1e-12)
-    expected_t_hot = 0.61 * au.PROTON_MASS_G * (1.0e7 ** 2) / au.BOLTZMANN_K_ERG
+    expected_t_hot = trml["cgs_scales"]["mu"] * au.PROTON_MASS_G * (1.0e7 ** 2) / au.BOLTZMANN_K_ERG
     np.testing.assert_allclose(cal["temp_k"], [expected_t_hot, expected_t_hot / 100.0], rtol=1e-12)
     np.testing.assert_allclose(cal["vel_kms"], [[30.0, 0.0, -40.0], [0.0, 0.0, 0.0]], rtol=1e-12)
     expected_b_ug = math.sqrt(4.0 * math.pi * trml["cgs_scales"]["press_unit_cgs"]) * 1.0e6
@@ -146,6 +152,11 @@ def test_calibration_accuracy_for_cited_presets() -> None:
         {"periodicity": [True, False]},
         {"unknown_field": 1.0},
         {"length_unit_cm": 1.0},  # inconsistent with L_box_pc / code_box_length
+        {"L_box_pc": 1.0, "length_unit": [1.0, "cm"]},
+        {"L_box_pc": 1e295, "code_box_length": 1e-5},
+        {"L_box_pc": 1e100},
+        {"citations": [123]},
+        {"citations": "not-a-list"},
     ],
 )
 def test_calibrate_cgs_preset_rejects_invalid_units(bad_patch: dict) -> None:
@@ -226,6 +237,15 @@ def test_path_confinement_rejects_traversal_and_escaping_symlinks(tmp_path: Path
     os.symlink(outside, link_dir)
     with pytest.raises(PermissionError, match="escaping allowed directory"):
         au.load_athena_units_file(link_dir / "secret.json", allowed_root=allowed)
+    with pytest.raises(PermissionError, match="escaping snapshot directory"):
+        au.load_athena_units_file(link_dir / "secret.json")
+
+    sub_dir = allowed / "sub"
+    sub_dir.mkdir()
+    sub_link_dir = sub_dir / "link_dir"
+    os.symlink(outside, sub_link_dir)
+    with pytest.raises(PermissionError, match="escaping snapshot directory"):
+        au.ensure_no_escaping_symlink(sub_link_dir / "out.json")
 
     # Empty / NUL path rejected
     with pytest.raises(ValueError):
@@ -317,7 +337,10 @@ def test_bridge_loads_athdf_with_preset_flag_and_cgs_sidecar(tmp_path: Path) -> 
     np.testing.assert_allclose(arr["nh_cm3"], preset["cgs_scales"]["nh_unit_cm3"], rtol=1e-5)
     # yt computes T using unyt's atomic hydrogen mass m_H (differs from m_p by ~0.067%).
     expected_yt_t_wim = float(
-        preset["cgs_scales"]["mu"] * float(yt_mh.to("g").v) * (preset["cgs_scales"]["vel_unit"] ** 2) / float(yt_kb.to("erg/K").v)
+        preset["cgs_scales"]["mu"]
+        * float(yt_mh.to("g").v)
+        * (preset["cgs_scales"]["vel_unit"] ** 2)
+        / float(yt_kb.to("erg/K").v)
     )
     np.testing.assert_allclose(arr["temp_k"], expected_yt_t_wim, rtol=1e-4)
     np.testing.assert_allclose(arr["temp_k"], preset["cgs_scales"]["temp_unit_k"], rtol=1e-3)
@@ -337,7 +360,10 @@ def test_bridge_loads_athdf_with_preset_flag_and_cgs_sidecar(tmp_path: Path) -> 
     gmc = au.load_athena_preset("molecular_cloud_gmc")
     np.testing.assert_allclose(arr2["nh_cm3"], gmc["cgs_scales"]["nh_unit_cm3"], rtol=1e-5)
     expected_yt_t_gmc = float(
-        gmc["cgs_scales"]["mu"] * float(yt_mh.to("g").v) * (gmc["cgs_scales"]["vel_unit"] ** 2) / float(yt_kb.to("erg/K").v)
+        gmc["cgs_scales"]["mu"]
+        * float(yt_mh.to("g").v)
+        * (gmc["cgs_scales"]["vel_unit"] ** 2)
+        / float(yt_kb.to("erg/K").v)
     )
     np.testing.assert_allclose(arr2["temp_k"], expected_yt_t_gmc, rtol=1e-4)
     np.testing.assert_allclose(arr2["temp_k"], gmc["cgs_scales"]["temp_unit_k"], rtol=1e-3)
@@ -369,3 +395,87 @@ def test_bridge_loads_athdf_with_preset_flag_and_cgs_sidecar(tmp_path: Path) -> 
     os.symlink(secret, bad_flag)
     with pytest.raises(PermissionError, match="escaping snapshot directory"):
         bridge._athena_options(str(dump), units_file=str(bad_flag))
+
+
+def test_preset_reference_composition_overrides_recompute_cgs_scales(tmp_path: Path) -> None:
+    ref_file = tmp_path / "athena_units.json"
+    ref_file.write_text(
+        json.dumps({"preset": "molecular_cloud_gmc", "X_H": 0.5, "mu": 2.4, "gamma": 1.4}),
+        encoding="utf-8",
+    )
+    loaded = au.load_athena_units_file(ref_file, allowed_root=tmp_path)
+    base = au.load_athena_preset("molecular_cloud_gmc")
+
+    assert loaded["X_H"] == pytest.approx(0.5)
+    assert loaded["cgs_scales"]["X_H"] == pytest.approx(0.5)
+    assert loaded["cgs_scales"]["nh_unit_cm3"] == pytest.approx(
+        base["cgs_scales"]["rho_unit"] * 0.5 / au.PROTON_MASS_G, rel=1e-12
+    )
+    assert loaded["parameters"]["mu"] == pytest.approx(2.4)
+    assert loaded["cgs_scales"]["mu"] == pytest.approx(2.4)
+    assert loaded["cgs_scales"]["temp_unit_k"] == pytest.approx(
+        2.4 * au.PROTON_MASS_G * (base["cgs_scales"]["vel_unit"] ** 2) / au.BOLTZMANN_K_ERG,
+        rel=1e-12,
+    )
+    assert loaded["parameters"]["gamma"] == pytest.approx(1.4)
+
+    cal = au.calibrate_code_arrays(loaded, rho_code=np.array([1.0]), press_code=np.array([1.0]))
+    np.testing.assert_allclose(cal["nh_cm3"], [loaded["cgs_scales"]["nh_unit_cm3"]], rtol=1e-12)
+    np.testing.assert_allclose(cal["temp_k"], [loaded["cgs_scales"]["temp_unit_k"]], rtol=1e-12)
+
+    emitted = au.preset_to_sidecar_dict(loaded)
+    assert emitted["X_H"] == pytest.approx(0.5)
+    assert emitted["mu"] == pytest.approx(2.4)
+    reloaded_path = tmp_path / "emitted.json"
+    reloaded_path.write_text(json.dumps(emitted), encoding="utf-8")
+    reloaded = au.load_athena_units_file(reloaded_path, allowed_root=tmp_path)
+    assert reloaded["cgs_scales"]["nh_unit_cm3"] == pytest.approx(loaded["cgs_scales"]["nh_unit_cm3"])
+
+
+def test_traditional_sidecar_validation_and_unit_pair_consistency(tmp_path: Path) -> None:
+    base_trad = {
+        "length_unit": [1.0, "kpc"],
+        "mass_unit": [1.0e6, "Msun"],
+        "time_unit": [1.0, "Myr"],
+    }
+
+    # Extraneous / invalid CGS keys alongside traditional keys must fail
+    for bad_extra in (
+        {"rho_unit": -5.0, "L_box_pc": -100.0, "vel_unit": "garbage"},
+        {"citations": "not-a-list"},
+        {"citations": [123]},
+        {"preset": "nonexistent_preset"},
+    ):
+        p = tmp_path / "bad.json"
+        p.write_text(json.dumps({**base_trad, **bad_extra}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            au.load_athena_units_file(p, allowed_root=tmp_path)
+
+    # Traditional sidecar cannot silently ignore preset=... argument
+    trad_path = tmp_path / "trad.json"
+    trad_path.write_text(json.dumps({**base_trad, "calibration_origin": "intrinsic to dump"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot combine preset"):
+        au.load_athena_units_file(trad_path, preset="nonexistent_preset", allowed_root=tmp_path)
+
+    loaded_trad = au.load_athena_units_file(trad_path, allowed_root=tmp_path)
+    assert "not intrinsic" in loaded_trad["calibration_origin"].lower()
+
+    # Consistent unit-pair in CGS preset succeeds; inconsistent fails
+    consistent = au.calibrate_cgs_preset(
+        {
+            "L_box_pc": 1.0,
+            "rho_unit": 2.389459890985714e-24,
+            "vel_unit": 1.0e5,
+            "mu": 1.0,
+            "X_H": 0.7,
+            "length_unit": [1.0, "pc"],
+        }
+    )
+    assert consistent["units_override"]["length_unit"] == (1.0, "pc")
+
+
+def test_runtime_images_package_athena_units_catalog() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    apptainer = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+    assert "data/athena_units.json /app/data/athena_units.json" in dockerfile
+    assert "data/athena_units.json /opt/halosight/data/athena_units.json" in apptainer

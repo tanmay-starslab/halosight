@@ -4597,7 +4597,10 @@ def _athena_options(
 
     if has_sidecar:
         if _athena_units_mod is not None:
-            loaded = _athena_units_mod.load_athena_units_file(side, preset=preset)
+            side_allowed_root = real_folder if units_file is None else None
+            loaded = _athena_units_mod.load_athena_units_file(
+                side, preset=preset, allowed_root=side_allowed_root
+            )
             units_override = dict(loaded["units_override"])
             for k, v in units_override.items():
                 opts[k], src[k] = v, loaded["source"]
@@ -5567,12 +5570,14 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                     emit_stats = bool(req.get("emit_stats", True))
                     defer_star_hsml = req.get("defer_star_hsml")
                     athena_units = req.get("athena_units")
+                    athena_preset = req.get("athena_preset")
 
                     amr_target = _find_yt_output(target)
                     if amr_target:
                         meta, arrays, stars, stats = load_amr_via_yt(
                             amr_target,
                             athena_units=athena_units,
+                            athena_preset=athena_preset,
                             max_cells=max_cells,
                             bbox=bbox,
                             center_kpc=center_kpc,
