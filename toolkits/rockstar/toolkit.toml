@@ -14,7 +14,7 @@ redistributable = true
 homepage = "https://ytree.readthedocs.io"
 citation = "Behroozi, Wechsler & Wu 2013, ApJ 762, 109 (ROCKSTAR); Smith & Lang 2019, JOSS 4, 1881 (ytree)"
 bibcode = "2013ApJ...762..109B"
-backend_id = "rockstar"            # BACKEND_CATALOG id used by the Install button
+backend_id = "ytree"               # BACKEND_CATALOG id used by the Install button
 
 [[inputs]]
 id = "catalog"

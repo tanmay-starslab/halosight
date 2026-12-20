@@ -43,23 +43,40 @@ def test_every_manifest_backend_id_exists_in_backend_catalog() -> None:
     catalog_by_id = {spec.id: spec for spec in probe.BACKEND_CATALOG}
     missing: list[str] = []
     mismatched_toolkit: list[str] = []
+    mismatched_import: list[str] = []
+    mismatched_kind: list[str] = []
 
     for path, manifest in _load_manifests():
         tid = manifest["id"]
         assert tid == path.parent.name, f"{path}: manifest id {tid!r} != directory {path.parent.name!r}"
-        backend_id = manifest.get("upstream", {}).get("backend_id")
+        upstream = manifest.get("upstream", {})
+        backend_id = upstream.get("backend_id")
         if not backend_id:
+            missing.append(f"{tid}: missing upstream.backend_id")
             continue
         spec = catalog_by_id.get(backend_id)
         if spec is None:
             missing.append(f"{tid}: upstream.backend_id={backend_id!r} missing from BACKEND_CATALOG")
-        elif spec.toolkit_id != tid:
+            continue
+        if spec.toolkit_id != tid:
             mismatched_toolkit.append(
                 f"{tid}: BACKEND_CATALOG[{backend_id!r}].toolkit_id={spec.toolkit_id!r} != {tid!r}"
+            )
+        upstream_import = upstream.get("import")
+        if spec.import_name != upstream_import:
+            mismatched_import.append(
+                f"{tid}: BACKEND_CATALOG[{backend_id!r}].import_name={spec.import_name!r} != upstream.import={upstream_import!r}"
+            )
+        env = manifest.get("env") or "none"
+        if env != "none" and spec.kind != "python":
+            mismatched_kind.append(
+                f"{tid}: env={env!r} requires BACKEND_CATALOG[{backend_id!r}].kind=='python', got {spec.kind!r}"
             )
 
     assert not missing, "\n".join(missing)
     assert not mismatched_toolkit, "\n".join(mismatched_toolkit)
+    assert not mismatched_import, "\n".join(mismatched_import)
+    assert not mismatched_kind, "\n".join(mismatched_kind)
 
 
 def test_every_manifest_upstream_import_matches_engine_policy() -> None:

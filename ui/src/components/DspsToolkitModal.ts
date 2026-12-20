@@ -639,6 +639,7 @@ function ensureStyles(): void {
 }
 
 export interface DspsToolkitModalOptions {
+  onNotify?: (msg: string, sub?: string) => void;
   onPopOut?: () => void;
   onRunUpstream?: (handoff: {
     redshift: number;
@@ -1429,6 +1430,7 @@ export class DspsToolkitModal {
     if (!host) return;
     if (!this.labView) {
       this.labView = new LabView('dsps', {
+        onNotify: this.options.onNotify,
         onOpenBuiltin: () => this.switchTab('sfh'),
       });
       void this.labView.load();

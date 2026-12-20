@@ -13,6 +13,8 @@ import { getToolkitGlassIcon, TOOLKIT_GLASS_ICONS } from '../../icons/toolkitGla
 import { normalizeToolkitId } from '../../lib/toolkitIds';
 import { getToolkitById } from '../../lib/toolkitRegistry';
 import { parseDeepLinkParams } from '../../lib/deepLinks';
+import { labApi, type LabManifest } from '../../lib/labClient';
+import { withDom } from '../../test/domHarness';
 import { assertModalShell } from '../../test/modalShell';
 import { DspsToolkitModal } from '../DspsToolkitModal';
 
@@ -128,5 +130,87 @@ describe('Dual-Engine DSPS / Diffstar Toolkit (UI, Icon, Registry, DeepLinks, CS
     assert.ok(csv.includes('dlog10Lnu_dlgm_crit,dlog10Lnu_dt_quench,dlog10Lnu_dAv'));
     assert.ok(csv.includes('5500.00,5775.00,'));
     assert.equal(Object.keys(DSPS_PRESET_MAP).length, 4);
+  });
+
+  it('forwards LabView notifications through DspsToolkitModal onNotify and wires onNotify in main.ts (happy-dom)', async () => {
+    const mainSrc = readSrc('main.ts');
+    const block =
+      mainSrc.match(/new m\.DspsToolkitModal\(\{[\s\S]*?\}\),\s*lazyModalBase/)?.[0] ?? '';
+    assert.match(
+      block,
+      /onNotify:\s*\(msg,\s*sub\)\s*=>\s*showToast\(msg,\s*sub\)/,
+      'main.ts must wire onNotify into DspsToolkitModal',
+    );
+
+    const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+      const origRun = labApi.run;
+      const notices: Array<{ msg: string; sub?: string }> = [];
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({}), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      const manifest: LabManifest = {
+        id: 'dsps',
+        name: 'DSPS / Diffstar',
+        summary: 'Upstream dsps lab',
+        upstream: {
+          package: 'dsps',
+          import: 'dsps',
+          citation: 'Hearin et al. 2023',
+          backend_id: 'dsps',
+        },
+        inputs: [],
+        options: [{ id: 'figure', type: 'bool', label: 'Plot', default: true }],
+        actions: [
+          {
+            id: 'synthesize',
+            label: 'Run dsps',
+            entry: 'adapter.py:synthesize',
+            timeout_s: 60,
+            outputs: ['table:summary'],
+          },
+        ],
+      };
+
+      labApi.getLab = async () => ({
+        manifest,
+        engine: { available: true, package: 'dsps', version: '0.4.8', python: 'python3' },
+      });
+      labApi.getSession = async () => null;
+      labApi.sessions = async () => [];
+      labApi.run = async () => {
+        throw new Error('dsps lab boom');
+      };
+
+      const modal = new DspsToolkitModal({
+        onNotify: (msg, sub) => notices.push({ msg, sub }),
+      });
+      try {
+        modal.open();
+        await tick();
+        document.body.querySelector<HTMLButtonElement>('#dsps-tab-lab')?.click();
+        await tick();
+        document.body
+          .querySelector<HTMLButtonElement>('[data-lab-toolkit="dsps"] [data-lab-run="synthesize"]')
+          ?.click();
+        await tick();
+        assert.deepEqual(notices, [{ msg: 'Run failed', sub: 'dsps lab boom' }]);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+        labApi.run = origRun;
+      }
+    });
   });
 });
