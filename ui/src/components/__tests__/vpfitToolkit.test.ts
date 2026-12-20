@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { assertModalShell } from '../../test/modalShell';
+import { mounted } from '../../test/toolkitModalProUx';
 import { VpfitToolkitModal } from '../VpfitToolkitModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -52,8 +53,31 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
     assert.ok(modalSrc.includes('aria-pressed='), 'missing aria-pressed on Fix toggle buttons');
   });
 
-  it('opens as a labelled dialog with three selectable tabs, live regions, no dot separators and no native title tooltips', async () => {
-    await assertModalShell({ name: 'VpfitToolkitModal', create: () => new VpfitToolkitModal(), tabs: 3, panels: 1, liveRegion: true, canvases: true });
+  it('opens as a labelled dialog with view and export tablists, selectable tabs, live regions, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'VpfitToolkitModal', create: () => new VpfitToolkitModal(), tabs: 0, panels: 3, liveRegion: true, canvases: true });
+    await mounted(
+      { name: 'VpfitToolkitModal', create: () => new VpfitToolkitModal(), runPath: '/api/__shell__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'pending',
+      async (body) => {
+        await new Promise((r) => setTimeout(r, 20));
+        const tablists = Array.from(body.querySelectorAll<HTMLElement>('[role="tablist"]'));
+        assert.equal(tablists.length, 2, 'VpfitToolkitModal: expected view and export tablists');
+        assert.equal(body.querySelectorAll('[role="tab"]').length, 5, 'VpfitToolkitModal: 2 view tabs + 3 export tabs');
+        assert.equal(body.querySelectorAll('[role="tabpanel"]').length, 3, 'VpfitToolkitModal: 3 tabpanels');
+
+        const expectedCounts = [2, 3];
+        for (const [idx, tablist] of tablists.entries()) {
+          const listTabs = Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]'));
+          assert.equal(listTabs.length, expectedCounts[idx]);
+          assert.equal(listTabs.filter((t) => t.getAttribute('aria-selected') === 'true').length, 1);
+          for (const tab of listTabs) {
+            tab.click();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(tab.getAttribute('aria-selected'), 'true', `clicking "${tab.textContent?.trim()}" selects it`);
+          }
+        }
+      },
+    );
   });
 
   // Residual source check: canvas draw calls cannot be observed under the stub 2D context.

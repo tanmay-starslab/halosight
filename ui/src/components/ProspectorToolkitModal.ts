@@ -1746,6 +1746,7 @@ export class ProspectorToolkitModal {
   }
 
   public dispose(): void {
+    this.disposeLabView();
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;

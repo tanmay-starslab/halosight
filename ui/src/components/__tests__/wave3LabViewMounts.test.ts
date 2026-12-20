@@ -159,18 +159,12 @@ describe('Wave-3 real-upstream LabView integration in existing modals (happy-dom
         const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
 
         const requestedLabIds: string[] = [];
-        const createdUrls: string[] = [];
-        const revokedUrls: string[] = [];
         let jobPolls = 0;
 
-        (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = () => {
-          const url = `blob:${c.labId}-${createdUrls.length + 1}`;
-          createdUrls.push(url);
-          return url;
-        };
-        (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = (u: string) => {
-          revokedUrls.push(u);
-        };
+        let urlSeq = 0;
+        (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = () =>
+          `blob:${c.labId}-${++urlSeq}`;
+        (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = () => {};
 
         globalThis.fetch = (async () =>
           new Response(JSON.stringify({}), {

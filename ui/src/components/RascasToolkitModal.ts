@@ -757,13 +757,15 @@ export class RascasToolkitModal {
     window.addEventListener('keydown', this.onKeyDown);
     this._syncTablistState();
     this._bindRovingTablists();
-    // Focus the first control, not Close: focus shows Close's tooltip over the bridge summary.
-    this.backdrop?.querySelector<HTMLElement>('#rascas-preset')?.focus();
-    void this.fetchStatus();
-    void this.runSimulation();
     if (this.activeTab === 'lab') {
       this.setTab('lab');
+      this.backdrop?.querySelector<HTMLElement>('#rascas-tab-lab')?.focus();
+    } else {
+      // Focus the first control, not Close: focus shows Close's tooltip over the bridge summary.
+      this.backdrop?.querySelector<HTMLElement>('#rascas-preset')?.focus();
     }
+    void this.fetchStatus();
+    void this.runSimulation();
   }
 
   public close(opts?: { silent?: boolean }): void {

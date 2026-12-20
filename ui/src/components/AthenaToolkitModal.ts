@@ -1080,7 +1080,7 @@ export class AthenaToolkitModal {
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
-      btn.classList.toggle('is-active', ((btn) => btn.dataset.tab === tab)(btn));
+      btn.classList.toggle('is-active', btn.dataset.tab === tab);
     });
     const isLab = tab === 'lab';
     this.el.querySelector('.athena-layout')?.classList.toggle('athena-layout-lab', isLab);
