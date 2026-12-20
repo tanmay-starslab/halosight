@@ -636,10 +636,15 @@ impl Level {
 }
 
 /// Propagate the coarse-grid extremum (`Max` / `Min`) onto each `s x s` block of fine pixels.
-fn upsample_extremum(dst_a: &mut [f64], dst_b: &mut [f64], gx: usize, lv: &Level, acc: Acc) {
-    let s = lv.s;
-    let w = lv.w;
-    let src = &lv.a;
+fn upsample_extremum_grid(
+    dst_a: &mut [f64],
+    dst_b: &mut [f64],
+    gx: usize,
+    s: usize,
+    w: usize,
+    src: &[f64],
+    acc: Acc,
+) {
     dst_a
         .par_chunks_mut(gx)
         .zip(dst_b.par_chunks_mut(gx))
@@ -660,11 +665,19 @@ fn upsample_extremum(dst_a: &mut [f64], dst_b: &mut [f64], gx: usize, lv: &Level
         });
 }
 
-/// Add the bilinear upsample of coarse grid `src` (mass per coarse pixel) to the fine grid `dst`.
-/// Fine pixel `i` sits at coarse coordinate `(i - (s-1)/2) / s`; the weights sum to `s^2` over each
-/// coarse pixel's footprint, so total mass is kept.
-fn upsample_add(dst: &mut [f64], gx: usize, gy: usize, lv: &Level, src: &[f64]) {
-    let sf = lv.s as f64;
+/// Add the bilinear upsample of coarse grid `src` (`n_slots` interleaved values per coarse pixel)
+/// to the fine grid `dst`. Fine pixel `i` sits at coarse coordinate `(i - (s-1)/2) / s`; the weights
+/// sum to `s^2` over each coarse pixel's footprint, so total mass is kept.
+fn upsample_add_slots(
+    dst: &mut [f64],
+    gx: usize,
+    gy: usize,
+    s: usize,
+    w: usize,
+    src: &[f64],
+    n_slots: usize,
+) {
+    let sf = s as f64;
     let inv_s2 = 1.0 / (sf * sf);
     let axis = |n: usize| -> Vec<(usize, f64)> {
         (0..n)
@@ -676,15 +689,23 @@ fn upsample_add(dst: &mut [f64], gx: usize, gy: usize, lv: &Level, src: &[f64]) 
             .collect()
     };
     let (tx, ty) = (axis(gx), axis(gy));
-    let w = lv.w;
-    dst.par_chunks_mut(gx).zip(ty).for_each(|(row, (j0, fy))| {
-        let (r0, r1) = (j0 * w, (j0 + 1) * w);
-        for (v, &(i0, fx)) in row.iter_mut().zip(&tx) {
-            let lo = (1.0 - fx) * src[r0 + i0] + fx * src[r0 + i0 + 1];
-            let hi = (1.0 - fx) * src[r1 + i0] + fx * src[r1 + i0 + 1];
-            *v += inv_s2 * ((1.0 - fy) * lo + fy * hi);
-        }
-    });
+    dst.par_chunks_mut(gx * n_slots)
+        .zip(ty)
+        .for_each(|(row, (j0, fy))| {
+            let (r0, r1) = (j0 * w, (j0 + 1) * w);
+            for (x, &(i0, fx)) in tx.iter().enumerate() {
+                let o00 = (r0 + i0) * n_slots;
+                let o01 = (r0 + i0 + 1) * n_slots;
+                let o10 = (r1 + i0) * n_slots;
+                let o11 = (r1 + i0 + 1) * n_slots;
+                let d = &mut row[x * n_slots..(x + 1) * n_slots];
+                for k in 0..n_slots {
+                    let lo = (1.0 - fx) * src[o00 + k] + fx * src[o01 + k];
+                    let hi = (1.0 - fx) * src[o10 + k] + fx * src[o11 + k];
+                    d[k] += inv_s2 * ((1.0 - fy) * lo + fy * hi);
+                }
+            }
+        });
 }
 
 /// [`render_field_map`] with optional kernel-support scaling, post-smoothing and a memory bound.
@@ -1026,10 +1047,14 @@ fn render_field_map_opts_impl(
             let coarse_ok = !old_cap && exact.is_none() && !nearest && !sky && !sigma;
             let level_k = if coarse_ok { coarse_level(r_floor * inv_pix) } else { 0 };
             let capped_kpc = MAX_KERNEL_RADIUS_PIX as f64 * pix;
+            let is_capped = !coarse_ok && !nearest && !sky && exact.is_none() && r_floor > capped_kpc;
             let r_max = if coarse_ok { r_floor } else { r_floor.min(capped_kpc) };
             let r_cull = match exact {
                 _ if nearest => 0.0,
                 Some(_) => h_kpc,
+                // Keep wide capped cells whose uncapped support meets the view so
+                // `support_capped_cells` counts boundary cells cut past the view edge.
+                None if is_capped => r_floor,
                 None => r_max,
             };
             if sky {
@@ -1063,6 +1088,12 @@ fn render_field_map_opts_impl(
                 0.0
             };
             if !val.is_finite() || (weighted && !(w.is_finite() && w > 0.0)) {
+                return g;
+            }
+            if is_capped
+                && (u + r_max < -half || u - r_max > half || v + r_max < -half_y || v - r_max > half_y)
+            {
+                g.capped_cells += 1;
                 return g;
             }
 
@@ -1325,12 +1356,12 @@ fn render_field_map_opts_impl(
     for lv in std::mem::take(&mut g.levels).into_iter().flatten() {
         match acc {
             Acc::Sum => {
-                upsample_add(&mut g.a, gx, gy, &lv, &lv.a);
+                upsample_add_slots(&mut g.a, gx, gy, lv.s, lv.w, &lv.a, 1);
                 if !g.b.is_empty() {
-                    upsample_add(&mut g.b, gx, gy, &lv, &lv.b);
+                    upsample_add_slots(&mut g.b, gx, gy, lv.s, lv.w, &lv.b, 1);
                 }
             }
-            Acc::Max | Acc::Min => upsample_extremum(&mut g.a, &mut g.b, gx, &lv, acc),
+            Acc::Max | Acc::Min => upsample_extremum_grid(&mut g.a, &mut g.b, gx, lv.s, lv.w, &lv.a, acc),
         }
     }
     if opts.smooth_fwhm_kpc > 0.0 {
@@ -2252,6 +2283,131 @@ fn finalize_stellar_composite(
     }
 }
 
+struct DepositGrid {
+    lg: usize,
+    lpix: f64,
+    inv_lp: f64,
+    px: f64,
+    py: f64,
+}
+
+impl DepositGrid {
+    fn new(n: usize, level_k: usize, u: f64, v: f64, half: f64, pix: f64, inv_pix: f64) -> Self {
+        let sf = (1usize << level_k) as f64;
+        let pad = if level_k > 0 { 1.0 } else { 0.0 };
+        let lg = if level_k > 0 {
+            n.div_ceil(1 << level_k) + 2
+        } else {
+            n
+        };
+        let inv_lp = inv_pix / sf;
+        let lpix = pix * sf;
+        let px = (u + half) * inv_lp - 0.5 + pad;
+        let py = (v + half) * inv_lp - 0.5 + pad;
+        Self { lg, lpix, inv_lp, px, py }
+    }
+}
+
+fn build_m4_stencil(
+    grid: &DepositGrid,
+    r_max: f64,
+    stencil: &mut Vec<(usize, f64)>,
+) -> f64 {
+    stencil.clear();
+    let r_max_pix = r_max * grid.inv_lp;
+    let r_pix = r_max_pix.ceil() as i32;
+    let (cx, cy) = (grid.px.round() as i32, grid.py.round() as i32);
+    let inv_r = grid.lpix / r_max;
+    let inv_r2 = inv_r * inv_r;
+    let last = grid.lg as i32 - 1;
+    let mut w_sum = 0.0_f64;
+    for oy in -r_pix..=r_pix {
+        let iy = cy + oy;
+        let ddy = iy as f64 - grid.py;
+        let ddy2 = (ddy * ddy) * inv_r2;
+        if ddy2 >= 1.0 {
+            continue;
+        }
+        let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+        let ix0 = ((grid.px - x_half).floor() as i32).max(cx - r_pix);
+        let ix1 = ((grid.px + x_half).ceil() as i32).min(cx + r_pix);
+        let in_y = iy >= 0 && iy <= last;
+        let row_off = if in_y { iy as usize * grid.lg } else { 0 };
+        for ix in ix0..=ix1 {
+            let ddx = ix as f64 - grid.px;
+            let q2 = ddy2 + (ddx * ddx) * inv_r2;
+            if q2 < 1.0 {
+                let k = m4_kernel_weight(q2.sqrt());
+                if k > 0.0 {
+                    w_sum += k;
+                    if in_y && ix >= 0 && ix <= last {
+                        stencil.push((row_off + ix as usize, k));
+                    }
+                }
+            }
+        }
+    }
+    w_sum
+}
+
+fn deposit_ext_direct(
+    grid: &DepositGrid,
+    r_max: f64,
+    ext_vals: &[(usize, Acc, f64)],
+    ext_a: &mut [f64],
+    mut ext_b: Option<&mut [f64]>,
+) -> bool {
+    let r_max_pix = r_max * grid.inv_lp;
+    let r_pix = r_max_pix.ceil() as i32;
+    let (cx, cy) = (grid.px.round() as i32, grid.py.round() as i32);
+    let inv_r = grid.lpix / r_max;
+    let inv_r2 = inv_r * inv_r;
+    let dcx = cx as f64 - grid.px;
+    let dcy = cy as f64 - grid.py;
+    if (dcx * dcx + dcy * dcy) * inv_r2 >= 1.0 {
+        return false;
+    }
+    let last = grid.lg as i32 - 1;
+    let y0 = (cy - r_pix).max(0);
+    let y1 = (cy + r_pix).min(last);
+    let x_min = (cx - r_pix).max(0);
+    let x_max = (cx + r_pix).min(last);
+    let n_pix_l = grid.lg * grid.lg;
+    for iy in y0..=y1 {
+        let ddy = iy as f64 - grid.py;
+        let ddy2 = (ddy * ddy) * inv_r2;
+        if ddy2 >= 1.0 {
+            continue;
+        }
+        let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+        let ix0 = ((grid.px - x_half).floor() as i32).max(x_min);
+        let ix1 = ((grid.px + x_half).ceil() as i32).min(x_max);
+        if ix0 > ix1 {
+            continue;
+        }
+        let row_off = iy as usize * grid.lg;
+        for ix in ix0..=ix1 {
+            let ddx = ix as f64 - grid.px;
+            if ddy2 + (ddx * ddx) * inv_r2 >= 1.0 {
+                continue;
+            }
+            let p = row_off + ix as usize;
+            for &(eidx, ek, val) in ext_vals {
+                let idx = eidx * n_pix_l + p;
+                if ek == Acc::Max {
+                    ext_a[idx] = ext_a[idx].max(val);
+                } else {
+                    ext_a[idx] = ext_a[idx].min(val);
+                }
+                if let Some(b) = ext_b.as_deref_mut() {
+                    b[idx] = 1.0;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Render up to 6 synchronized panels in a single fused Rayon pass sharing identical camera,
 /// halo-centric `box_rvir`/`half_extent_kpc`, depth, and resolution.
 ///
@@ -2444,6 +2600,18 @@ pub fn render_panel_grid(
     }
 
     // Pass A: single fused Rayon pass over gas cells for all Field panels + optional dust screen.
+    struct SumLevel {
+        s: usize,
+        w: usize,
+        sum_grids: Vec<f64>,
+    }
+
+    struct ExtLevel {
+        s: usize,
+        w: usize,
+        ext_a: Vec<f64>,
+    }
+
     struct FusedGasAcc {
         sum_grids: Vec<f64>,
         sigma_w: Vec<f64>,
@@ -2451,13 +2619,30 @@ pub fn render_panel_grid(
         sigma_m2: Vec<f64>,
         ext_a: Vec<f64>,
         ext_b: Vec<f64>,
+        levels_sum: Vec<Option<SumLevel>>,
+        levels_ext: Vec<Option<ExtLevel>>,
         cells_used: [usize; MAX_PANEL_GRID_PANELS],
+        coarse_cells: [usize; MAX_PANEL_GRID_PANELS],
+        capped_cells: [usize; MAX_PANEL_GRID_PANELS],
         lut_acc: [crate::diagnostics::LutOutOfRangeAcc; MAX_PANEL_GRID_PANELS],
         stencil: Vec<(usize, f64)>,
     }
 
     let n_ext = ext_kinds.len();
-    let gas_acc = if !field_plans.is_empty() || dust_slot.is_some() {
+    let init_ext_vec = |n_pix_l: usize| {
+        let mut v = Vec::with_capacity(n_ext * n_pix_l);
+        for &ek in &ext_kinds {
+            let init = if ek == Acc::Max {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            v.resize(v.len() + n_pix_l, init);
+        }
+        v
+    };
+
+    let mut gas_acc = if !field_plans.is_empty() || dust_slot.is_some() {
         let mut max_half_depth = if dust_slot.is_some() {
             default_half_depth
         } else {
@@ -2468,29 +2653,23 @@ pub fn render_panel_grid(
         }
 
         let make_gas_acc = || {
-            let mut ext_a = Vec::with_capacity(n_ext * n_pix);
-            for &ek in &ext_kinds {
-                let init = if ek == Acc::Max {
-                    f64::NEG_INFINITY
-                } else {
-                    f64::INFINITY
-                };
-                ext_a.resize(ext_a.len() + n_pix, init);
-            }
             FusedGasAcc {
                 sum_grids: vec![0.0_f64; n_pix * n_sum_slots],
                 sigma_w: vec![0.0_f64; n_sigma * n_pix],
                 sigma_m: vec![0.0_f64; n_sigma * n_pix],
                 sigma_m2: vec![0.0_f64; n_sigma * n_pix],
-                ext_a,
+                ext_a: init_ext_vec(n_pix),
                 ext_b: vec![0.0_f64; n_ext * n_pix],
+                levels_sum: Vec::new(),
+                levels_ext: Vec::new(),
                 cells_used: [0; MAX_PANEL_GRID_PANELS],
+                coarse_cells: [0; MAX_PANEL_GRID_PANELS],
+                capped_cells: [0; MAX_PANEL_GRID_PANELS],
                 lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
                 stencil: Vec::with_capacity(256),
             }
         };
 
-        let last = n as i32 - 1;
         let min_len = (snap.len() / (2 * rayon::current_num_threads().max(1))).max(4096);
         let exact = match req.deposition {
             Deposition::Exact(k) if n_sum_slots > 0 || n_sigma > 0 => Some(k),
@@ -2563,18 +2742,12 @@ pub fn render_panel_grid(
                 }
                 let u = dx * right[0] + dy * right[1] + dz * right[2];
                 let v = dx * up[0] + dy * up[1] + dz * up[2];
-                let cap_pix = if n_sigma > 0 {
-                    MAX_KERNEL_RADIUS_PIX as f64
+                let r_floor = h_kpc.max(1.35 * pix);
+                let capped_kpc = MAX_KERNEL_RADIUS_PIX as f64 * pix;
+                let r_cull = if exact.is_some() && n_ext == 0 {
+                    h_kpc
                 } else {
-                    DIRECT_SUPPORT_PIX
-                };
-                let r_max = h_kpc
-                    .max(1.35 * pix)
-                    .min(cap_pix * pix);
-                let r_cull = match exact {
-                    Some(_) if n_ext > 0 => h_kpc.max(r_max),
-                    Some(_) => h_kpc,
-                    None => r_max,
+                    r_floor
                 };
                 if u + r_cull < -half
                     || u - r_cull > half
@@ -2673,32 +2846,79 @@ pub fn render_panel_grid(
                     return g;
                 }
 
-                // Single-pass M4 kernel + sqrt stencil over exact circular chord bounds.
-                let px = (u + half) * inv_pix - 0.5;
-                let py = (v + half) * inv_pix - 0.5;
-                let r_max_pix = r_max * inv_pix;
-                let r_pix = r_max_pix.ceil() as i32;
-                let (cx, cy) = (px.round() as i32, py.round() as i32);
-                let inv_r = pix / r_max;
-                let inv_r2 = inv_r * inv_r;
+                let record_used = |g: &mut FusedGasAcc, include_sigma: bool, include_non_sigma: bool, coarse: bool, capped: bool| {
+                    for (f_idx, fp) in field_plans.iter().enumerate() {
+                        if (active_field_mask & (1u8 << f_idx)) == 0 {
+                            continue;
+                        }
+                        let match_kind = if fp.sigma { include_sigma } else { include_non_sigma };
+                        if !match_kind {
+                            continue;
+                        }
+                        g.cells_used[f_idx] += 1;
+                        if coarse && !fp.sigma {
+                            g.coarse_cells[f_idx] += 1;
+                        }
+                        if capped && fp.sigma {
+                            g.capped_cells[f_idx] += 1;
+                        }
+                        if panel_uses_cloudy_lut[f_idx] {
+                            g.lut_acc[f_idx].push(
+                                h_kpc,
+                                z,
+                                snap.nh_cm3[i] as f64,
+                                snap.temp_k[i] as f64,
+                                snap.metallicity_zsun[i] as f64,
+                            );
+                        }
+                    }
+                };
 
-                g.stencil.clear();
+                let record_ext_used = |g: &mut FusedGasAcc, coarse: bool| {
+                    for (f_idx, fp) in field_plans.iter().enumerate() {
+                        if fp.ext_idx.is_some() && (active_field_mask & (1u8 << f_idx)) != 0 {
+                            g.cells_used[f_idx] += 1;
+                            if coarse {
+                                g.coarse_cells[f_idx] += 1;
+                            }
+                            if panel_uses_cloudy_lut[f_idx] {
+                                g.lut_acc[f_idx].push(
+                                    h_kpc,
+                                    z,
+                                    snap.nh_cm3[i] as f64,
+                                    snap.temp_k[i] as f64,
+                                    snap.metallicity_zsun[i] as f64,
+                                );
+                            }
+                        }
+                    }
+                };
+
                 if let Some(kernel) = exact {
                     // Additive/sigma panels use exact pixel_fractions over h_kpc;
-                    // MaxIp/MinIp panels always use Fast circular-chord support over r_max,
-                    // matching render_field_map.
-                    if any_sum_active || n_sigma_active > 0 {
+                    // MaxIp/MinIp panels always use Fast circular-chord support over r_floor
+                    // (with coarse levels above DIRECT_SUPPORT_PIX), matching render_field_map.
+                    if (any_sum_active || n_sigma_active > 0)
+                        && u + h_kpc >= -half
+                        && u - h_kpc <= half
+                        && v + h_kpc >= -half
+                        && v - h_kpc <= half
+                    {
                         let (qx, qy) = ((u + half) * inv_pix, (v + half) * inv_pix);
                         crate::sph_deposit::pixel_fractions(kernel, qx, qy, h_kpc * inv_pix, n, &mut g.stencil);
                         if !g.stencil.is_empty() {
-                            for (f_idx, (count, fp)) in g
-                                .cells_used
-                                .iter_mut()
-                                .zip(field_plans.iter())
-                                .enumerate()
-                            {
+                            for (f_idx, fp) in field_plans.iter().enumerate() {
                                 if fp.ext_idx.is_none() && (active_field_mask & (1u8 << f_idx)) != 0 {
-                                    *count += 1;
+                                    g.cells_used[f_idx] += 1;
+                                    if panel_uses_cloudy_lut[f_idx] {
+                                        g.lut_acc[f_idx].push(
+                                            h_kpc,
+                                            z,
+                                            snap.nh_cm3[i] as f64,
+                                            snap.temp_k[i] as f64,
+                                            snap.metallicity_zsun[i] as f64,
+                                        );
+                                    }
                                 }
                             }
                             if any_sum_active {
@@ -2728,184 +2948,249 @@ pub fn render_panel_grid(
                         }
                     }
 
-                    if n_ext_active > 0
-                        && u + r_max >= -half
-                        && u - r_max <= half
-                        && v + r_max >= -half
-                        && v - r_max <= half
-                    {
-                        let dcx = cx as f64 - px;
-                        let dcy = cy as f64 - py;
-                        if (dcx * dcx + dcy * dcy) * inv_r2 < 1.0 {
-                            for (f_idx, (count, fp)) in g
-                                .cells_used
-                                .iter_mut()
-                                .zip(field_plans.iter())
-                                .enumerate()
-                            {
-                                if fp.ext_idx.is_some() && (active_field_mask & (1u8 << f_idx)) != 0 {
-                                    *count += 1;
-                                }
+                    if n_ext_active > 0 {
+                        let level_k = coarse_level(r_floor * inv_pix);
+                        let grid = DepositGrid::new(n, level_k, u, v, half, pix, inv_pix);
+                        let deposited = if level_k == 0 {
+                            deposit_ext_direct(
+                                &grid,
+                                r_floor,
+                                &ext_vals[..n_ext_active],
+                                &mut g.ext_a,
+                                Some(&mut g.ext_b),
+                            )
+                        } else {
+                            if g.levels_ext.len() <= level_k {
+                                g.levels_ext.resize_with(level_k + 1, || None);
                             }
-                            let y0 = (cy - r_pix).max(0);
-                            let y1 = (cy + r_pix).min(last);
-                            let x_min = (cx - r_pix).max(0);
-                            let x_max = (cx + r_pix).min(last);
-                            for iy in y0..=y1 {
-                                let ddy = iy as f64 - py;
-                                let ddy2 = (ddy * ddy) * inv_r2;
-                                if ddy2 >= 1.0 {
-                                    continue;
-                                }
-                                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                                let ix0 = ((px - x_half).floor() as i32).max(x_min);
-                                let ix1 = ((px + x_half).ceil() as i32).min(x_max);
-                                if ix0 > ix1 {
-                                    continue;
-                                }
-                                let row_off = iy as usize * n;
-                                for ix in ix0..=ix1 {
-                                    let ddx = ix as f64 - px;
-                                    if ddy2 + (ddx * ddx) * inv_r2 >= 1.0 {
-                                        continue;
-                                    }
-                                    let p = row_off + ix as usize;
-                                    for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
-                                        let idx = eidx * n_pix + p;
-                                        if ek == Acc::Max {
-                                            g.ext_a[idx] = g.ext_a[idx].max(val);
-                                        } else {
-                                            g.ext_a[idx] = g.ext_a[idx].min(val);
-                                        }
-                                        g.ext_b[idx] = 1.0;
-                                    }
-                                }
-                            }
+                            let lv = g.levels_ext[level_k].get_or_insert_with(|| ExtLevel {
+                                s: 1 << level_k,
+                                w: grid.lg,
+                                ext_a: init_ext_vec(grid.lg * grid.lg),
+                            });
+                            deposit_ext_direct(
+                                &grid,
+                                r_floor,
+                                &ext_vals[..n_ext_active],
+                                &mut lv.ext_a,
+                                None,
+                            )
+                        };
+                        if deposited {
+                            record_ext_used(&mut g, level_k > 0);
                         }
                     }
 
                     return g;
                 }
 
-                let inv_w_sum = if any_sum_active || n_sigma_active > 0 {
-                    let mut w_sum = 0.0_f64;
-                    for oy in -r_pix..=r_pix {
-                        let iy = cy + oy;
-                        let ddy = iy as f64 - py;
-                        let ddy2 = (ddy * ddy) * inv_r2;
-                        if ddy2 >= 1.0 {
-                            continue;
+                // Fast path: non-sigma panels never truncate (coarse levels above DIRECT_SUPPORT_PIX);
+                // velocity-dispersion panels keep the level-0 24-px cap independently.
+                let level_k = coarse_level(r_floor * inv_pix);
+                let sigma_capped = n_sigma_active > 0 && r_floor > capped_kpc;
+                let need_full_pass = any_sum_active || n_ext_active > 0;
+
+                if need_full_pass && level_k == 0 && !sigma_capped {
+                    let grid = DepositGrid::new(n, 0, u, v, half, pix, inv_pix);
+                    if any_sum_active || n_sigma_active > 0 {
+                        let w_sum = build_m4_stencil(&grid, r_floor, &mut g.stencil);
+                        if w_sum <= 1e-18 {
+                            return g;
                         }
-                        let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                        let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
-                        let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
-                        let in_y = iy >= 0 && iy <= last;
-                        let row_off = if in_y { iy as usize * n } else { 0 };
-                        for ix in ix0..=ix1 {
-                            let ddx = ix as f64 - px;
-                            let q2 = ddy2 + (ddx * ddx) * inv_r2;
-                            if q2 < 1.0 {
-                                let k = m4_kernel_weight(q2.sqrt());
-                                if k > 0.0 {
-                                    w_sum += k;
-                                    if in_y && ix >= 0 && ix <= last {
-                                        g.stencil.push((row_off + ix as usize, k));
-                                    }
+                        record_used(&mut g, true, true, false, false);
+                        if g.stencil.is_empty() {
+                            return g;
+                        }
+                        let inv_w_sum = 1.0 / w_sum;
+                        if any_sum_active {
+                            let mut sum_scaled = [0.0_f64; MAX_PANEL_SUM_SLOTS];
+                            for s in 0..n_sum_slots {
+                                sum_scaled[s] = sum_raw[s] * inv_w_sum;
+                            }
+                            let vals = &sum_scaled[..n_sum_slots];
+                            for &(p, k) in &g.stencil {
+                                let dst = &mut g.sum_grids[p * n_sum_slots..(p + 1) * n_sum_slots];
+                                for (d, &v) in dst.iter_mut().zip(vals) {
+                                    *d += v * k;
                                 }
                             }
                         }
-                    }
-                    if w_sum <= 1e-18 {
-                        return g;
-                    }
-                    1.0 / w_sum
-                } else {
-                    let mut has_support = false;
-                    for oy in -r_pix..=r_pix {
-                        let iy = cy + oy;
-                        let ddy = iy as f64 - py;
-                        let ddy2 = (ddy * ddy) * inv_r2;
-                        if ddy2 >= 1.0 {
-                            continue;
+                        for &(sidx, w, val) in &sigma_vals[..n_sigma_active] {
+                            let w_scaled = w * inv_w_sum;
+                            let base = sidx * n_pix;
+                            let sw = &mut g.sigma_w[base..base + n_pix];
+                            let sm = &mut g.sigma_m[base..base + n_pix];
+                            let sm2 = &mut g.sigma_m2[base..base + n_pix];
+                            for &(p, k) in &g.stencil {
+                                weighted_welford_push(&mut sw[p], &mut sm[p], &mut sm2[p], w_scaled * k, val);
+                            }
                         }
-                        let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                        let ix0 = ((px - x_half).floor() as i32).max(cx - r_pix);
-                        let ix1 = ((px + x_half).ceil() as i32).min(cx + r_pix);
-                        let in_y = iy >= 0 && iy <= last;
-                        let row_off = if in_y { iy as usize * n } else { 0 };
-                        for ix in ix0..=ix1 {
-                            let ddx = ix as f64 - px;
-                            if ddy2 + (ddx * ddx) * inv_r2 < 1.0 {
-                                has_support = true;
-                                if in_y && ix >= 0 && ix <= last {
-                                    g.stencil.push((row_off + ix as usize, 1.0));
+                        for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
+                            let base = eidx * n_pix;
+                            let a_slice = &mut g.ext_a[base..base + n_pix];
+                            let b_slice = &mut g.ext_b[base..base + n_pix];
+                            if ek == Acc::Max {
+                                for &(p, _) in &g.stencil {
+                                    a_slice[p] = a_slice[p].max(val);
+                                    b_slice[p] = 1.0;
+                                }
+                            } else {
+                                for &(p, _) in &g.stencil {
+                                    a_slice[p] = a_slice[p].min(val);
+                                    b_slice[p] = 1.0;
                                 }
                             }
                         }
+                    } else if deposit_ext_direct(
+                        &grid,
+                        r_floor,
+                        &ext_vals[..n_ext_active],
+                        &mut g.ext_a,
+                        Some(&mut g.ext_b),
+                    ) {
+                        record_ext_used(&mut g, false);
                     }
-                    if !has_support {
-                        return g;
-                    }
-                    0.0
-                };
-
-                for (f_idx, count) in g.cells_used.iter_mut().enumerate().take(field_plans.len()) {
-                    if (active_field_mask & (1u8 << f_idx)) != 0 {
-                        *count += 1;
-                        if panel_uses_cloudy_lut[f_idx] {
-                            g.lut_acc[f_idx].push(
-                                h_kpc,
-                                z,
-                                snap.nh_cm3[i] as f64,
-                                snap.temp_k[i] as f64,
-                                snap.metallicity_zsun[i] as f64,
-                            );
-                        }
-                    }
-                }
-
-                if g.stencil.is_empty() {
                     return g;
                 }
 
-                if any_sum_active {
-                    let mut sum_scaled = [0.0_f64; MAX_PANEL_SUM_SLOTS];
-                    for s in 0..n_sum_slots {
-                        sum_scaled[s] = sum_raw[s] * inv_w_sum;
-                    }
-                    let vals = &sum_scaled[..n_sum_slots];
-                    for &(p, k) in &g.stencil {
-                        let dst = &mut g.sum_grids[p * n_sum_slots..(p + 1) * n_sum_slots];
-                        for (d, &v) in dst.iter_mut().zip(vals) {
-                            *d += v * k;
-                        }
-                    }
-                }
-
-                for &(sidx, w, val) in &sigma_vals[..n_sigma_active] {
-                    let w_scaled = w * inv_w_sum;
-                    let base = sidx * n_pix;
-                    let sw = &mut g.sigma_w[base..base + n_pix];
-                    let sm = &mut g.sigma_m[base..base + n_pix];
-                    let sm2 = &mut g.sigma_m2[base..base + n_pix];
-                    for &(p, k) in &g.stencil {
-                        weighted_welford_push(&mut sw[p], &mut sm[p], &mut sm2[p], w_scaled * k, val);
-                    }
-                }
-
-                for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
-                    let base = eidx * n_pix;
-                    let a_slice = &mut g.ext_a[base..base + n_pix];
-                    let b_slice = &mut g.ext_b[base..base + n_pix];
-                    if ek == Acc::Max {
-                        for &(p, _) in &g.stencil {
-                            a_slice[p] = a_slice[p].max(val);
-                            b_slice[p] = 1.0;
+                // Sigma panels on level 0 with optional 24-px cap.
+                if n_sigma_active > 0 {
+                    let r_sig = r_floor.min(capped_kpc);
+                    if u + r_sig < -half || u - r_sig > half || v + r_sig < -half || v - r_sig > half {
+                        for (f_idx, fp) in field_plans.iter().enumerate() {
+                            if fp.sigma && (active_field_mask & (1u8 << f_idx)) != 0 {
+                                g.capped_cells[f_idx] += 1;
+                            }
                         }
                     } else {
-                        for &(p, _) in &g.stencil {
-                            a_slice[p] = a_slice[p].min(val);
-                            b_slice[p] = 1.0;
+                        let grid0 = DepositGrid::new(n, 0, u, v, half, pix, inv_pix);
+                        let w_sum = build_m4_stencil(&grid0, r_sig, &mut g.stencil);
+                        if w_sum > 1e-18 {
+                            record_used(&mut g, true, false, false, r_floor > capped_kpc);
+                            if !g.stencil.is_empty() {
+                                let inv_w_sum = 1.0 / w_sum;
+                                for &(sidx, w, val) in &sigma_vals[..n_sigma_active] {
+                                    let w_scaled = w * inv_w_sum;
+                                    let base = sidx * n_pix;
+                                    let sw = &mut g.sigma_w[base..base + n_pix];
+                                    let sm = &mut g.sigma_m[base..base + n_pix];
+                                    let sm2 = &mut g.sigma_m2[base..base + n_pix];
+                                    for &(p, k) in &g.stencil {
+                                        weighted_welford_push(&mut sw[p], &mut sm[p], &mut sm2[p], w_scaled * k, val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Non-sigma panels (Sum + Ext) using full r_floor on level_k (coarse if > DIRECT_SUPPORT_PIX).
+                if need_full_pass {
+                    let grid = DepositGrid::new(n, level_k, u, v, half, pix, inv_pix);
+                    if any_sum_active {
+                        let w_sum = build_m4_stencil(&grid, r_floor, &mut g.stencil);
+                        if w_sum > 1e-18 {
+                            record_used(&mut g, false, true, level_k > 0, false);
+                            if !g.stencil.is_empty() {
+                                let inv_w_sum = 1.0 / w_sum;
+                                let mut sum_scaled = [0.0_f64; MAX_PANEL_SUM_SLOTS];
+                                for s in 0..n_sum_slots {
+                                    sum_scaled[s] = sum_raw[s] * inv_w_sum;
+                                }
+                                let vals = &sum_scaled[..n_sum_slots];
+                                let n_pix_l = grid.lg * grid.lg;
+                                if level_k == 0 {
+                                    for &(p, k) in &g.stencil {
+                                        let dst = &mut g.sum_grids[p * n_sum_slots..(p + 1) * n_sum_slots];
+                                        for (d, &v) in dst.iter_mut().zip(vals) {
+                                            *d += v * k;
+                                        }
+                                    }
+                                    for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
+                                        let base = eidx * n_pix;
+                                        let a_slice = &mut g.ext_a[base..base + n_pix];
+                                        let b_slice = &mut g.ext_b[base..base + n_pix];
+                                        if ek == Acc::Max {
+                                            for &(p, _) in &g.stencil {
+                                                a_slice[p] = a_slice[p].max(val);
+                                                b_slice[p] = 1.0;
+                                            }
+                                        } else {
+                                            for &(p, _) in &g.stencil {
+                                                a_slice[p] = a_slice[p].min(val);
+                                                b_slice[p] = 1.0;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if g.levels_sum.len() <= level_k {
+                                        g.levels_sum.resize_with(level_k + 1, || None);
+                                    }
+                                    let lv = g.levels_sum[level_k].get_or_insert_with(|| SumLevel {
+                                        s: 1 << level_k,
+                                        w: grid.lg,
+                                        sum_grids: vec![0.0_f64; n_pix_l * n_sum_slots],
+                                    });
+                                    for &(p, k) in &g.stencil {
+                                        let dst = &mut lv.sum_grids[p * n_sum_slots..(p + 1) * n_sum_slots];
+                                        for (d, &v) in dst.iter_mut().zip(vals) {
+                                            *d += v * k;
+                                        }
+                                    }
+                                    if n_ext_active > 0 {
+                                        if g.levels_ext.len() <= level_k {
+                                            g.levels_ext.resize_with(level_k + 1, || None);
+                                        }
+                                        let lv_ext = g.levels_ext[level_k].get_or_insert_with(|| ExtLevel {
+                                            s: 1 << level_k,
+                                            w: grid.lg,
+                                            ext_a: init_ext_vec(n_pix_l),
+                                        });
+                                        for &(eidx, ek, val) in &ext_vals[..n_ext_active] {
+                                            let base = eidx * n_pix_l;
+                                            let a_slice = &mut lv_ext.ext_a[base..base + n_pix_l];
+                                            if ek == Acc::Max {
+                                                for &(p, _) in &g.stencil {
+                                                    a_slice[p] = a_slice[p].max(val);
+                                                }
+                                            } else {
+                                                for &(p, _) in &g.stencil {
+                                                    a_slice[p] = a_slice[p].min(val);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if n_ext_active > 0 {
+                        let deposited = if level_k == 0 {
+                            deposit_ext_direct(
+                                &grid,
+                                r_floor,
+                                &ext_vals[..n_ext_active],
+                                &mut g.ext_a,
+                                Some(&mut g.ext_b),
+                            )
+                        } else {
+                            if g.levels_ext.len() <= level_k {
+                                g.levels_ext.resize_with(level_k + 1, || None);
+                            }
+                            let lv_ext = g.levels_ext[level_k].get_or_insert_with(|| ExtLevel {
+                                s: 1 << level_k,
+                                w: grid.lg,
+                                ext_a: init_ext_vec(grid.lg * grid.lg),
+                            });
+                            deposit_ext_direct(
+                                &grid,
+                                r_floor,
+                                &ext_vals[..n_ext_active],
+                                &mut lv_ext.ext_a,
+                                None,
+                            )
+                        };
+                        if deposited {
+                            record_ext_used(&mut g, level_k > 0);
                         }
                     }
                 }
@@ -2949,8 +3234,51 @@ pub fn render_panel_grid(
                         *a += b;
                     }
                 }
+                if x.levels_sum.len() < y.levels_sum.len() {
+                    x.levels_sum.resize_with(y.levels_sum.len(), || None);
+                }
+                for (xl, yl) in x.levels_sum.iter_mut().zip(y.levels_sum) {
+                    match (xl.as_mut(), yl) {
+                        (Some(xl), Some(yl)) => {
+                            xl.sum_grids
+                                .iter_mut()
+                                .zip(&yl.sum_grids)
+                                .for_each(|(a, &b)| *a += b);
+                        }
+                        (None, Some(yl)) => *xl = Some(yl),
+                        _ => {}
+                    }
+                }
+                if x.levels_ext.len() < y.levels_ext.len() {
+                    x.levels_ext.resize_with(y.levels_ext.len(), || None);
+                }
+                for (xl, yl) in x.levels_ext.iter_mut().zip(y.levels_ext) {
+                    match (xl.as_mut(), yl) {
+                        (Some(xl), Some(yl)) => {
+                            let n_l = xl.w * xl.w;
+                            for (eidx, &ek) in ext_kinds.iter().enumerate() {
+                                let base = eidx * n_l;
+                                let xa = &mut xl.ext_a[base..base + n_l];
+                                let ya = &yl.ext_a[base..base + n_l];
+                                if ek == Acc::Max {
+                                    for (a, &b) in xa.iter_mut().zip(ya) {
+                                        *a = a.max(b);
+                                    }
+                                } else {
+                                    for (a, &b) in xa.iter_mut().zip(ya) {
+                                        *a = a.min(b);
+                                    }
+                                }
+                            }
+                        }
+                        (None, Some(yl)) => *xl = Some(yl),
+                        _ => {}
+                    }
+                }
                 for k in 0..field_plans.len() {
                     x.cells_used[k] += y.cells_used[k];
+                    x.coarse_cells[k] += y.coarse_cells[k];
+                    x.capped_cells[k] += y.capped_cells[k];
                     if panel_uses_cloudy_lut[k] {
                         x.lut_acc[k].merge(y.lut_acc[k]);
                     }
@@ -2966,11 +3294,35 @@ pub fn render_panel_grid(
             sigma_m2: Vec::new(),
             ext_a: Vec::new(),
             ext_b: Vec::new(),
+            levels_sum: Vec::new(),
+            levels_ext: Vec::new(),
             cells_used: [0; MAX_PANEL_GRID_PANELS],
+            coarse_cells: [0; MAX_PANEL_GRID_PANELS],
+            capped_cells: [0; MAX_PANEL_GRID_PANELS],
             lut_acc: [crate::diagnostics::LutOutOfRangeAcc::new(); MAX_PANEL_GRID_PANELS],
             stencil: Vec::new(),
         }
     };
+
+    for lv in std::mem::take(&mut gas_acc.levels_sum).into_iter().flatten() {
+        upsample_add_slots(&mut gas_acc.sum_grids, n, n, lv.s, lv.w, &lv.sum_grids, n_sum_slots);
+    }
+    for lv in std::mem::take(&mut gas_acc.levels_ext).into_iter().flatten() {
+        let n_l = lv.w * lv.w;
+        for (eidx, &ek) in ext_kinds.iter().enumerate() {
+            let base = eidx * n_pix;
+            let src_base = eidx * n_l;
+            upsample_extremum_grid(
+                &mut gas_acc.ext_a[base..base + n_pix],
+                &mut gas_acc.ext_b[base..base + n_pix],
+                n,
+                lv.s,
+                lv.w,
+                &lv.ext_a[src_base..src_base + n_l],
+                ek,
+            );
+        }
+    }
 
     // Extract optional shared dust-screen column from the fused gas accumulator.
     let shared_nz_col: Option<Vec<f64>> = dust_slot.map(|ds| {
@@ -3201,8 +3553,8 @@ pub fn render_panel_grid(
                     redshift: z,
                     rvir_kpc: snap.meta.rvir_kpc,
                     cells_used: gas_acc.cells_used[f_idx],
-                    coarse_cells: 0,
-                    support_capped_cells: 0,
+                    coarse_cells: gas_acc.coarse_cells[f_idx],
+                    support_capped_cells: gas_acc.capped_cells[f_idx],
                     min,
                     max,
                     p5,
@@ -6175,5 +6527,233 @@ mod wide_cells {
         // VelSigmaLos still uses the 24 px cap and reports support_capped_cells > 0
         let sig = render_method(&s, "velsigma_los", MapMethod::Weighted, 10.0, 512);
         assert!(sig.support_capped_cells > 0 && sig.coarse_cells == 0, "VelSigmaLos must count capped cells");
+    }
+
+    #[test]
+    fn panel_grid_wide_cells_match_single_renders_and_decouple_sigma() {
+        let _g = serial();
+        use crate::sph_deposit::{Deposition, SphKernel};
+
+        // pix = 1.0 kpc at n = 256, half = 128.0. Include supports across:
+        //   <= 24 px (10 px), (24, 48] px (36 px), and > 48 px (100 px centered, 140 px).
+        let mut s = field(4, &[10.0, 36.0, 140.0], 1.0);
+        for (i, (t, vz)) in s.temp_k.iter_mut().zip(&mut s.vz_kms).enumerate() {
+            *t = 1.0e5 * (1.0 + (i % 5) as f32);
+            *vz = if i % 2 == 0 { 40.0 } else { -40.0 };
+        }
+        // Centered 100-px cell so radius 75 px MUST be filled by MaxIp/MinIp and Column/Weighted.
+        s.x_kpc.push(0.0);
+        s.y_kpc.push(0.0);
+        s.z_kpc.push(0.0);
+        s.vx_kms.push(0.0);
+        s.vy_kms.push(0.0);
+        s.vz_kms.push(80.0);
+        s.nh_cm3.push(1.0e-3);
+        s.temp_k.push(9.0e5);
+        s.metallicity_zsun.push(0.5);
+        s.hsml_kpc.push(100.0);
+        s.mass_msun.push(s.mass_msun[0]);
+        s.x_hi.push(s.x_hi[0]);
+        s.bx_ug.push(0.0);
+        s.by_ug.push(0.0);
+        s.bz_ug.push(0.0);
+        s.ne_cm3.push(s.ne_cm3[0]);
+        s.sfr_msun_yr.push(0.0);
+        s.meta.num_cells = s.x_kpc.len();
+
+        let n = 256usize;
+        let half = 128.0_f64;
+        let cam = ProjectionCamera::from_view_name(&s, "face");
+        let panels = vec![
+            PanelKind::Field {
+                field: MapField::Cell(VolumeField::NH),
+                weight: MapWeight::Mass,
+                method: MapMethod::Column,
+            },
+            PanelKind::Field {
+                field: MapField::from_name("T").unwrap(),
+                weight: MapWeight::Mass,
+                method: MapMethod::Weighted,
+            },
+            PanelKind::Field {
+                field: MapField::from_name("T").unwrap(),
+                weight: MapWeight::Mass,
+                method: MapMethod::MaxIp,
+            },
+            PanelKind::Field {
+                field: MapField::from_name("T").unwrap(),
+                weight: MapWeight::Mass,
+                method: MapMethod::MinIp,
+            },
+            PanelKind::Field {
+                field: MapField::VelSigmaLos,
+                weight: MapWeight::Mass,
+                method: MapMethod::Weighted,
+            },
+            PanelKind::Field {
+                field: MapField::VelSigmaLos,
+                weight: MapWeight::Mass,
+                method: MapMethod::Slice { thickness_kpc: 50.0 },
+            },
+        ];
+
+        for dep in [Deposition::Fast, Deposition::Exact(SphKernel::CubicSpline)] {
+            let grid = render_panel_grid(
+                &s,
+                &PanelGridRequest {
+                    panels: panels.clone(),
+                    camera: cam,
+                    half_extent_kpc: half,
+                    box_rvir: None,
+                    depth_kpc: None,
+                    resolution: n,
+                    deposition: dep,
+                    model: Default::default(),
+                },
+            )
+            .unwrap();
+
+            for (idx, (spec, got)) in panels.iter().zip(&grid.panels).enumerate() {
+                let (
+                    PanelKind::Field { field, weight, method },
+                    PanelGridItem::Field(gm),
+                ) = (spec, got)
+                else {
+                    panic!("expected field panel");
+                };
+                let single = render_field_map(
+                    &s,
+                    &MapRequest {
+                        field: *field,
+                        weight: *weight,
+                        method: *method,
+                        camera: cam,
+                        half_extent_kpc: half,
+                        box_rvir: None,
+                        depth_kpc: None,
+                        n_pix: n,
+                        deposition: dep,
+                        model: Default::default(),
+                    },
+                )
+                .unwrap();
+
+                assert_eq!(gm.cells_used, single.cells_used, "{dep:?} panel {idx} cells_used");
+                assert_eq!(gm.coarse_cells, single.coarse_cells, "{dep:?} panel {idx} coarse_cells");
+                assert_eq!(
+                    gm.support_capped_cells, single.support_capped_cells,
+                    "{dep:?} panel {idx} support_capped_cells"
+                );
+                assert_eq!(gm.values.len(), single.values.len());
+                for (p, (&a, &b)) in gm.values.iter().zip(&single.values).enumerate() {
+                    if b.is_nan() {
+                        assert!(a.is_nan(), "{dep:?} panel {idx} pixel {p}: expected NaN, got {a}");
+                    } else {
+                        let tol = 1e-12 * (b as f64).abs().max(1.0);
+                        assert!(
+                            ((a as f64) - (b as f64)).abs() <= tol,
+                            "{dep:?} panel {idx} pixel {p}: {a} vs {b}"
+                        );
+                    }
+                }
+            }
+
+            // MaxIp/MinIp preserve full 100-px support (radius 75 px is covered, coarse_cells > 0, capped == 0).
+            for ext_idx in [2usize, 3] {
+                let PanelGridItem::Field(gm) = &grid.panels[ext_idx] else {
+                    unreachable!();
+                };
+                assert!(gm.coarse_cells > 0, "{dep:?} ext panel {ext_idx} must use coarse levels");
+                assert_eq!(gm.support_capped_cells, 0);
+                // Pixel at (cx + 75, cy) = (203, 128) is 75 px from center, inside 100-px cell.
+                assert!(
+                    gm.values[128 * n + 203].is_finite(),
+                    "{dep:?} ext panel {ext_idx} left radius 75 px blank"
+                );
+            }
+            if matches!(dep, Deposition::Fast) {
+                for sum_idx in [0usize, 1] {
+                    let PanelGridItem::Field(gm) = &grid.panels[sum_idx] else {
+                        unreachable!();
+                    };
+                    assert!(gm.coarse_cells > 0, "Fast sum panel {sum_idx} must use coarse levels");
+                    assert_eq!(gm.support_capped_cells, 0);
+                }
+                for sig_idx in [4usize, 5] {
+                    let PanelGridItem::Field(gm) = &grid.panels[sig_idx] else {
+                        unreachable!();
+                    };
+                    assert!(gm.support_capped_cells > 0, "Fast sigma panel {sig_idx} must report capped cells");
+                    assert_eq!(gm.coarse_cells, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn velsigma_los_counts_wide_boundary_cells_cut_past_view_edge() {
+        let _g = serial();
+        // View half = 32.0, n = 64 => pix = 1.0, 24-px cap = 24.0.
+        // Two symmetric cells at u = +-62.0 with h_kpc = 60.0 (centroid = 0):
+        // uncapped support reaches u = +-2.0 (inside view), while 24-px cap stops at +-38.0
+        // (outside view). Both weighted and slice must report support_capped_cells == 2.
+        let mut s = field(1, &[60.0], 1.0);
+        s.x_kpc[0] = -62.0;
+        s.y_kpc[0] = 0.0;
+        s.z_kpc[0] = 0.0;
+        s.vz_kms[0] = -50.0;
+        s.x_kpc.push(62.0);
+        s.y_kpc.push(0.0);
+        s.z_kpc.push(0.0);
+        s.vx_kms.push(0.0);
+        s.vy_kms.push(0.0);
+        s.vz_kms.push(50.0);
+        s.nh_cm3.push(s.nh_cm3[0]);
+        s.temp_k.push(s.temp_k[0]);
+        s.metallicity_zsun.push(s.metallicity_zsun[0]);
+        s.hsml_kpc.push(60.0);
+        s.mass_msun.push(s.mass_msun[0]);
+        s.x_hi.push(s.x_hi[0]);
+        s.bx_ug.push(0.0);
+        s.by_ug.push(0.0);
+        s.bz_ug.push(0.0);
+        s.ne_cm3.push(s.ne_cm3[0]);
+        s.sfr_msun_yr.push(0.0);
+        s.meta.num_cells = 2;
+        let cam = ProjectionCamera::from_view_name(&s, "face");
+
+        for method in [MapMethod::Weighted, MapMethod::Slice { thickness_kpc: 100.0 }] {
+            let mut r = req(&s, "velsigma_los", method);
+            r.camera = cam;
+            r.half_extent_kpc = 32.0;
+            r.n_pix = 64;
+            let single = render_field_map(&s, &r).unwrap();
+            assert_eq!(single.cells_used, 0, "{method:?} capped cells miss view");
+            assert_eq!(single.support_capped_cells, 2, "{method:?} must count boundary-culled capped cells");
+
+            let grid = render_panel_grid(
+                &s,
+                &PanelGridRequest {
+                    panels: vec![PanelKind::Field {
+                        field: MapField::VelSigmaLos,
+                        weight: MapWeight::Mass,
+                        method,
+                    }],
+                    camera: cam,
+                    half_extent_kpc: 32.0,
+                    box_rvir: None,
+                    depth_kpc: None,
+                    resolution: 64,
+                    deposition: crate::sph_deposit::Deposition::Fast,
+                    model: Default::default(),
+                },
+            )
+            .unwrap();
+            let PanelGridItem::Field(gm) = &grid.panels[0] else {
+                unreachable!();
+            };
+            assert_eq!(gm.cells_used, single.cells_used);
+            assert_eq!(gm.support_capped_cells, single.support_capped_cells);
+        }
     }
 }
