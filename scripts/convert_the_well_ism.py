@@ -19,21 +19,27 @@ Citations & License (`CC-BY-4.0`):
 
 Units & Physical Calibration:
   - Spatial domain: L_box = 60.0 pc = 0.060 kpc (half_kpc = 0.030 kpc), uniform cubic Cartesian
-    grid (64^3 in `supernova_explosion_64`). HDF5 `dimensions/{x,y,z}` span [-1.0, +1.0], scaled
-    by half_kpc = 0.030 kpc -> [-0.030, +0.030] kpc. Uniform voxel width dx = L_box / N.
+    grid (64^3 in `supernova_explosion_64`). HDF5 `dimensions/{x,y,z}` are endpoint-inclusive
+    samples in [-1.0, +1.0], mapped to N uniform voxel centers `-half_kpc + (i + 0.5) * dx_kpc`
+    (`dx_kpc = 0.060 / N`) so cubes tile `[-0.030, +0.030]^3` kpc without gaps or overhang.
   - ASURA-FDPS code units: M_u = 1e6 Msun, L_u = 60 pc, G = 1:
       rho_u = M_u / L_u^3 = 4.62963 Msun/pc^3 = 3.13329e-22 g/cm^3 (187.33 m_H/cm^3)
       v_u   = sqrt(G * M_u / L_u) = 8.46652 km/s
       (Independently verified against HDF5 P/(rho*T) ~ 1.868e-4 for mu ~ 0.616.)
 
 Honest Field Provenance & Derived Caveats:
-  - `x_kpc`, `y_kpc`, `z_kpc`: native `dimensions/{x,y,z}` scaled by `half_kpc = 0.030 kpc`.
+  - `x_kpc`, `y_kpc`, `z_kpc`: uniform voxel centers `-0.030 + (i + 0.5) * dx_kpc` derived from
+    validated uniform `dimensions/{x,y,z}` axes.
   - `vx_kms`, `vy_kms`, `vz_kms`: native `t1_fields/velocity` multiplied by `v_u = 8.46652 km/s`.
   - `temp_k`: native `t0_fields/temperature` directly in Kelvin [K] (floored at 1.0 K).
   - `nh_cm3`: DERIVED from `t0_fields/density * rho_u * X_H / m_H` assuming constant primordial/
-    solar hydrogen mass fraction `X_H = 0.76` (per-cell species fractions are absent in HDF5).
+    solar hydrogen mass fraction `X_H = 0.76` (per-cell species fractions are absent in HDF5;
+    negative densities are rejected and zero density is floored at `1e-30`).
   - `mass_msun`: DERIVED per uniform voxel as `t0_fields/density * (M_u / N^3)`.
   - `hsml_kpc`: DERIVED constant uniform voxel width `dx_kpc = 0.060 / N` (`0.0009375 kpc` at 64^3).
+    For `N >= 60` (`dx_kpc <= 1.001e-3`), `crates/cgs-core/src/volume.rs` uses the exact
+    `mass_msun / nh_cm3` = `dx^3` fallback; for low-`N` (`N < 60`), `volume.rs` treats
+    `hsml > 1.001e-3` as sphere-equivalent diameter `(6/pi)^(1/3) * dx` (`(pi/6) * dx^3`).
   - `z_zsun`: UNIFORM scalar broadcast of `scalars/Z` (typically `1.0 Zsun`); no spatially resolved
     metallicity or supernova ejecta enrichment is stored in The Well HDF5.
   - `x_hi`: MISSING in HDF5; written as `0.0` so HaloSight `cgs-core` resolves H I via CLOUDY
@@ -117,6 +123,31 @@ def _require_finite(name: str, arr: np.ndarray) -> np.ndarray:
     return arr
 
 
+def _axis_to_cell_centers_kpc(name: str, axis: np.ndarray) -> np.ndarray:
+    """Map a normalized uniform 1D axis in `[-1, 1]` or `[-1+1/N, 1-1/N]` to cell centers in kpc."""
+    if axis.ndim != 1 or len(axis) == 0:
+        raise ValueError(f"Expected non-empty 1D axis for {name!r}, got shape {axis.shape}")
+    n = len(axis)
+    if n == 1:
+        if abs(float(axis[0])) > 1.0 + 1.0e-5:
+            raise ValueError(f"Single-cell axis {name!r} center {axis[0]} outside [-1, 1]")
+        return np.array([0.0], dtype=np.float64)
+
+    diffs = np.diff(axis)
+    if not np.all(diffs > 0.0) or not np.allclose(diffs, diffs[0], rtol=1.0e-4, atol=1.0e-6):
+        raise ValueError(f"Expected uniformly spaced increasing axis {name!r}")
+
+    dx_kpc = BOX_SIZE_KPC / float(n)
+    half_step = 1.0 / float(n)
+    if np.isclose(axis[0], -1.0, atol=1.0e-5) and np.isclose(axis[-1], 1.0, atol=1.0e-5):
+        return -HALF_KPC + (np.arange(n, dtype=np.float64) + 0.5) * dx_kpc
+    if np.isclose(axis[0], -1.0 + half_step, atol=1.0e-5) and np.isclose(axis[-1], 1.0 - half_step, atol=1.0e-5):
+        return axis * HALF_KPC
+    raise ValueError(
+        f"Axis {name!r} spans [{axis[0]}, {axis[-1]}]; expected [-1, 1] or cell-centered [-1+1/N, 1-1/N]"
+    )
+
+
 def convert_snapshot(
     input_hdf5: Path,
     out_dir: Path,
@@ -184,8 +215,14 @@ def convert_snapshot(
         scalar_rho0 = _read_scalar_float(f, "scalars/rho0", "rho0", 44.5)
         scalar_t0 = _read_scalar_float(f, "scalars/T0", "T0", 100.0)
 
-    # Build 3D cell coordinate grids in physical kpc centered at (0, 0, 0)
-    xg, yg, zg = np.meshgrid(x_axis * HALF_KPC, y_axis * HALF_KPC, z_axis * HALF_KPC, indexing="ij")
+    if (rho_sim < 0.0).any():
+        raise ValueError("Input field 't0_fields/density' contains negative values")
+
+    # Build 3D cell-centered coordinate grids tiling [-HALF_KPC, +HALF_KPC]^3 in physical kpc
+    x_centers_kpc = _axis_to_cell_centers_kpc("dimensions/x", x_axis)
+    y_centers_kpc = _axis_to_cell_centers_kpc("dimensions/y", y_axis)
+    z_centers_kpc = _axis_to_cell_centers_kpc("dimensions/z", z_axis)
+    xg, yg, zg = np.meshgrid(x_centers_kpc, y_centers_kpc, z_centers_kpc, indexing="ij")
     num_cells = nx * ny * nz
     dx_kpc = BOX_SIZE_KPC / float(nx)
     cell_mass_scale_msun = M_UNIT_MSUN / float(num_cells)
@@ -259,11 +296,17 @@ def convert_snapshot(
         "dataset": "polymathic-ai/supernova_explosion_64",
         "source_collection": "The Well (Polymathic AI, Ohana et al. 2024, arXiv:2412.00568)",
         "license": "CC-BY-4.0",
+        "changes_made": (
+            f"Extracted traj={traj}, timestep={timestep}; mapped normalized [-1, 1] grid axes to "
+            f"cell-centered [-0.030 + dx/2, +0.030 - dx/2] kpc coordinates (dx={dx_kpc:.7f} kpc); "
+            f"converted ASURA-FDPS code units to physical CGS1 v4 (X_H={XH_DEFAULT}, "
+            "hsml_kpc=dx_kpc, x_hi=0.0 for CLOUDY ionization equilibrium); omitted optional MHD/particle blocks."
+        ),
         "source_repo_url": "https://huggingface.co/datasets/polymathic-ai/supernova_explosion_64",
         "source_file_url": (
             f"https://huggingface.co/datasets/polymathic-ai/supernova_explosion_64/resolve/main/{source_rel}"
         ),
-        "source_file": str(input_hdf5),
+        "source_file": input_hdf5.name,
         "source_bytes": source_bytes,
         "source_sha256": source_sha256,
         "papers": [
@@ -342,16 +385,23 @@ def convert_snapshot(
         },
         "field_provenance": {
             "x_kpc, y_kpc, z_kpc": (
-                "native_grid_scaled: HDF5 dimensions/{x,y,z} in [-1, 1] scaled by half_kpc = 0.030 kpc (60 pc box)"
+                "cell_centered_from_native_grid: uniform HDF5 dimensions/{x,y,z} in [-1, 1] mapped to "
+                "voxel centers -0.030 + (i + 0.5) * dx_kpc so voxels tile [-0.030, +0.030]^3 kpc (60 pc box)"
             ),
             "vx_kms, vy_kms, vz_kms": (
                 f"native_hdf5_unit_converted: t1_fields/velocity * v_u ({V_UNIT_KMS:.5f} km/s "
                 "from G=1, M_u=1e6 Msun, L_u=60 pc)"
             ),
-            "temp_k": "native_hdf5: t0_fields/temperature directly in Kelvin [K]",
-            "nh_cm3": f"derived_from_native_density: t0_fields/density * rho_u * X_H / m_H with assumed X_H = {XH_DEFAULT}",
-            "mass_msun": f"derived_from_native_density: t0_fields/density * (1e6 Msun / {num_cells})",
-            "hsml_kpc": f"derived_uniform_grid_voxel_width: dx = 0.060 / {nx} = {dx_kpc:.7f} kpc ({BOX_SIZE_PC / nx:.4f} pc)",
+            "temp_k": "native_hdf5: t0_fields/temperature directly in Kelvin [K] (floored at 1.0 K)",
+            "nh_cm3": (
+                f"derived_from_native_density: max(t0_fields/density, 1e-30) * rho_u * X_H / m_H "
+                f"with assumed X_H = {XH_DEFAULT}"
+            ),
+            "mass_msun": f"derived_from_native_density: max(t0_fields/density, 1e-30) * (1e6 Msun / {num_cells})",
+            "hsml_kpc": (
+                f"derived_uniform_grid_voxel_width: dx = 0.060 / {nx} = {dx_kpc:.7f} kpc ({BOX_SIZE_PC / nx:.4f} pc); "
+                "N>=60 uses volume.rs dx^3 fallback while N<60 uses (pi/6)*hsml^3 branch"
+            ),
             "z_zsun": f"uniform_scalar_broadcast: HDF5 scalars/Z = {scalar_z} Zsun (no per-cell chemical tracking)",
             "x_hi": "missing_in_hdf5: written as 0.0 so cgs-core computes HI via CLOUDY equilibrium (hi_source='cloudy_table')",
             "element_abundances": (

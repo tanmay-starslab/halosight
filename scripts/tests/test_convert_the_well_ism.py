@@ -132,11 +132,16 @@ def test_convert_snapshot_writes_valid_cgs1_and_manifest(tmp_path: Path) -> None
     cols = np.frombuffer(data, dtype="<f4", count=12 * num_cells, offset=CGS1_HEADER.size).reshape(12, num_cells)
     assert np.isfinite(cols).all()
 
-    # Coordinates span [-0.030, +0.030] kpc
-    assert cols[0].min() == pytest.approx(-0.030)
-    assert cols[0].max() == pytest.approx(0.030)
-    assert cols[2].min() == pytest.approx(-0.030)
-    assert cols[2].max() == pytest.approx(0.030)
+    # Voxel centers tile [-0.030, +0.030]^3 kpc with spacing dx_kpc and outer faces at +-0.030 kpc
+    dx_kpc = 0.060 / 4.0
+    expected_centers = -0.030 + (np.arange(4) + 0.5) * dx_kpc
+    for axis_col in cols[:3]:
+        centers = np.unique(axis_col)
+        assert len(centers) == 4
+        np.testing.assert_allclose(np.diff(centers), dx_kpc, rtol=1e-6)
+        assert centers[0] - 0.5 * dx_kpc == pytest.approx(-0.030)
+        assert centers[-1] + 0.5 * dx_kpc == pytest.approx(0.030)
+        np.testing.assert_allclose(centers, expected_centers, rtol=1e-6)
 
     # Velocities, density -> n_H, temperature (with 1 K floor), Z, hsml, mass, x_hi
     vel_expected = (raw["velocity"][1, 1] * conv.V_UNIT_KMS).reshape(-1, 3).T
@@ -168,6 +173,8 @@ def test_convert_snapshot_writes_valid_cgs1_and_manifest(tmp_path: Path) -> None
     assert sha_path.read_text(encoding="utf-8").strip() == f"{digest}  gas.cgs1"
     loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert loaded_manifest["license"] == "CC-BY-4.0"
+    assert isinstance(loaded_manifest["changes_made"], str) and loaded_manifest["changes_made"]
+    assert loaded_manifest["source_file"] == hdf5_path.name
     assert loaded_manifest["selection"]["trajectory_index"] == 1
     assert loaded_manifest["selection"]["timestep_index"] == 1
     assert loaded_manifest["selection"]["time_myr"] == pytest.approx(float(raw["times"][1]))
@@ -197,6 +204,39 @@ def test_convert_snapshot_rejects_bad_indices_grid_and_nans(tmp_path: Path) -> N
     _write_synthetic_well_hdf5(nan_file, n=4, n_traj=1, n_steps=2, inject_nan=True)
     with pytest.raises(ValueError, match="non-finite"):
         conv.convert_snapshot(nan_file, tmp_path / "out4", traj=0, timestep=1)
+
+    neg_rho_file = tmp_path / "neg_rho.hdf5"
+    _write_synthetic_well_hdf5(neg_rho_file, n=4, n_traj=1, n_steps=2)
+    with h5py.File(neg_rho_file, "r+") as f:
+        f["t0_fields/density"][0, 0, 0, 0, 0] = -0.1
+    with pytest.raises(ValueError, match="negative"):
+        conv.convert_snapshot(neg_rho_file, tmp_path / "out5", traj=0, timestep=0)
+
+    non_uniform_file = tmp_path / "non_uniform.hdf5"
+    _write_synthetic_well_hdf5(non_uniform_file, n=4, n_traj=1, n_steps=2)
+    with h5py.File(non_uniform_file, "r+") as f:
+        f["dimensions/x"][...] = np.array([-1.0, -0.5, 0.2, 1.0], dtype=np.float32)
+    with pytest.raises(ValueError, match="uniformly spaced"):
+        conv.convert_snapshot(non_uniform_file, tmp_path / "out6", traj=0, timestep=0)
+
+
+def test_convert_snapshot_accepts_already_cell_centered_axes(tmp_path: Path) -> None:
+    conv = _load_converter()
+    hdf5_path = tmp_path / "cell_centered.hdf5"
+    _write_synthetic_well_hdf5(hdf5_path, n=4, n_traj=1, n_steps=2)
+    centered_axis = (-1.0 + (np.arange(4, dtype=np.float64) + 0.5) * (2.0 / 4.0)).astype(np.float32)
+    with h5py.File(hdf5_path, "r+") as f:
+        for ax in ("x", "y", "z"):
+            f[f"dimensions/{ax}"][...] = centered_axis
+
+    out_dir = tmp_path / "out_centered"
+    conv.convert_snapshot(hdf5_path, out_dir, traj=0, timestep=0)
+    data = (out_dir / "gas.cgs1").read_bytes()
+    cols = np.frombuffer(data, dtype="<f4", count=12 * 64, offset=CGS1_HEADER.size).reshape(12, 64)
+    dx_kpc = 0.060 / 4.0
+    expected_centers = -0.030 + (np.arange(4) + 0.5) * dx_kpc
+    for axis_col in cols[:3]:
+        np.testing.assert_allclose(np.unique(axis_col), expected_centers, rtol=1e-6)
 
 
 def test_cli_entrypoint_smoke(tmp_path: Path) -> None:
