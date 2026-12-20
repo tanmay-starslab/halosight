@@ -11,6 +11,8 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap, getModalFocusableElements } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -542,6 +544,9 @@ export class CigaleToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
+  private activeTab: 'sed' | 'lab' = 'sed';
+  private labView: LabView | null = null;
+  private rovingTablistCleanups: Array<() => void> = [];
   private engineChecked = false;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.openFlag && e.key === 'Escape') {
@@ -561,7 +566,7 @@ export class CigaleToolkitModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (this.openFlag && this.activeTab !== 'lab' && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.drawSed();
       }
     });
@@ -594,9 +599,15 @@ export class CigaleToolkitModal {
     } else {
       requestAnimationFrame(() => this.drawSed());
     }
+    this.bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setTab('lab');
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -625,6 +636,8 @@ export class CigaleToolkitModal {
   }
 
   destroy(): void {
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -817,6 +830,12 @@ export class CigaleToolkitModal {
           <main class="cigale-stage">
             <div class="cigale-kpi-strip" data-role="kpi"></div>
 
+            <div class="cigale-tabs" role="tablist" aria-label="CIGALE views">
+              <button type="button" id="cigale-tab-sed" class="cigale-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="cigale-panel-sed" data-cigale-tab="sed" data-cursor="pointer">Energy-Balance SED</button>
+              <button type="button" id="cigale-tab-lab" class="cigale-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="cigale-panel-lab" data-cigale-tab="lab" data-cursor="pointer" data-tooltip="Runs pcigale on your photometry table or parameters">Your data</button>
+            </div>
+
+            <div id="cigale-panel-sed" class="cigale-panel-wrap" role="tabpanel" aria-labelledby="cigale-tab-sed">
             <div class="cigale-plot-wrap">
               <canvas role="img" class="cigale-canvas" data-cursor="crosshair" aria-label="Decomposed UV-to-Radio SED"></canvas>
             </div>
@@ -848,6 +867,9 @@ export class CigaleToolkitModal {
                 <pre class="cigale-ini-pre" data-role="ini-preview"></pre>
               </section>
             </div>
+            </div>
+
+            <div id="cigale-panel-lab" class="cigale-lab-pane" role="tabpanel" aria-labelledby="cigale-tab-lab" hidden></div>
           </main>
         </div>
 
@@ -868,14 +890,80 @@ export class CigaleToolkitModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag && this.data) {
+        if (this.openFlag && this.activeTab !== 'lab' && this.data) {
           this.drawSed();
         }
       });
     }
   }
 
+  private bindRovingTablists(): void {
+    this.unbindRovingTablists();
+    this.rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-cigale-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.cigaleTab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
+  }
+
+  private unbindRovingTablists(): void {
+    for (const fn of this.rovingTablistCleanups) fn();
+    this.rovingTablistCleanups = [];
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#cigale-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('cigale', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setTab('sed'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setTab(tab: 'sed' | 'lab'): void {
+    this.activeTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-cigale-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.cigaleTab === tab));
+    syncRovingTablistState(tabs, (b) => b.dataset.cigaleTab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.cigale-card')?.classList.toggle('cigale-mode-lab', isLab);
+    this.el.querySelector('.cigale-body')?.classList.toggle('cigale-body-lab', isLab);
+    const pill = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) pill.hidden = isLab;
+    const sedPanel = this.el.querySelector<HTMLElement>('#cigale-panel-sed');
+    const labPanel = this.el.querySelector<HTMLElement>('#cigale-panel-lab');
+    if (sedPanel) sedPanel.hidden = isLab;
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.data) {
+      requestAnimationFrame(() => this.drawSed());
+    }
+  }
+
   private bindEvents(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-cigale-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.cigaleTab as 'sed' | 'lab' | undefined;
+        if (tab) this.setTab(tab);
+      });
+    });
+
     this.el.addEventListener('click', (ev) => {
       if (ev.target === this.el) {
         this.close();
@@ -1441,6 +1529,7 @@ export class CigaleToolkitModal {
   }
 
   private drawSed(): void {
+    if (this.activeTab === 'lab') return;
     if (!this.data || !this.canvas) return;
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(320, Math.floor(rect.width || 640));

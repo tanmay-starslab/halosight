@@ -10,6 +10,7 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -385,7 +386,7 @@ export interface RockstarToolkitModalOptions {
   onClose?: () => void;
 }
 
-type RockstarTab = 'phase' | 'shmf' | 'mah' | 'catalog';
+type RockstarTab = 'phase' | 'shmf' | 'mah' | 'catalog' | 'lab';
 type ExportKind = 'cfg' | 'sh' | 'py' | 'bib';
 
 const HALO_PALETTE = [
@@ -532,6 +533,15 @@ export function injectRockstarToolkitStyles(): void {
       flex: 1;
       overflow: hidden;
     }
+    .rockstar-tk-body.rockstar-tk-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .rockstar-tk-body.rockstar-tk-body-lab .rockstar-tk-sidebar,
+    .rockstar-tk-body.rockstar-tk-body-lab .rockstar-tk-kpis,
+    .rockstar-tk-body.rockstar-tk-body-lab .rockstar-tk-upstream-panel,
+    .rockstar-tk-body.rockstar-tk-body-lab .rockstar-tk-status-line {
+      display: none;
+    }
     @media (max-width: 900px) {
       .rockstar-tk-body { grid-template-columns: 1fr; overflow-y: auto; }
     }
@@ -619,6 +629,7 @@ export function injectRockstarToolkitStyles(): void {
     .rockstar-tk-tab {
       appearance: none;
       min-height: 28px;
+      min-width: 24px;
       background: transparent;
       border: 1px solid transparent;
       color: #94a3b8;
@@ -635,6 +646,7 @@ export function injectRockstarToolkitStyles(): void {
     }
     .rockstar-tk-panel { display: none; flex-direction: column; gap: 10px; }
     .rockstar-tk-panel.is-active { display: flex; }
+    .rockstar-tk-panel[hidden] { display: none; }
     .rockstar-tk-canvas-wrap {
       position: relative;
       background: #070d17;
@@ -872,6 +884,7 @@ export class RockstarToolkitModal {
   private uploadedRawBase64: string | null = null;
   private installBusy = false;
   private activeTab: RockstarTab = 'phase';
+  private labView: LabView | null = null;
   private activeExport: ExportKind = 'cfg';
   private abortCtrl: AbortController | null = null;
   private statusAbortCtrl: AbortController | null = null;
@@ -914,6 +927,9 @@ export class RockstarToolkitModal {
       document.addEventListener('keydown', this.keydownHandler);
     }
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
     const dialog = this.backdrop.querySelector<HTMLElement>('.rockstar-tk-modal') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     const firstFocusable = dialog.querySelector<HTMLElement>(
@@ -942,6 +958,7 @@ export class RockstarToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -964,6 +981,7 @@ export class RockstarToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close();
     this.resizeObserver?.disconnect();
@@ -1148,6 +1166,7 @@ export class RockstarToolkitModal {
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf" data-cursor="pointer">Subhalo Mass Function</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah" data-cursor="pointer">Consistent-Trees MAH</button>
               <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog" data-cursor="pointer">Catalog &amp; Exporters</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-lab" aria-controls="rockstar-panel-lab" aria-selected="false" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs Rockstar or consistent-trees analysis on your halo catalog">Your data</button>
             </div>
 
             <section id="rockstar-panel-phase" class="rockstar-tk-panel is-active" role="tabpanel" aria-labelledby="rockstar-tab-phase" data-panel="phase">
@@ -1204,6 +1223,8 @@ export class RockstarToolkitModal {
               </div>
               <pre class="rockstar-tk-code" data-slot="export-preview"></pre>
             </section>
+
+            <section id="rockstar-panel-lab" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-lab" data-panel="lab" hidden></section>
 
             <footer class="rockstar-tk-status-line" data-slot="status-line">
               <span>Ready</span>
@@ -1373,14 +1394,44 @@ export class RockstarToolkitModal {
     if (mergerChk) mergerChk.checked = this.params.include_major_merger;
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#rockstar-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('rockstar', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('phase'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private switchTab(tab: RockstarTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
     const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]'));
     syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.backdrop.querySelector('.rockstar-tk-body')?.classList.toggle('rockstar-tk-body-lab', isLab);
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (badge) badge.hidden = isLab;
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('is-active', panel.dataset.panel === tab);
+      const active = panel.dataset.panel === tab;
+      panel.classList.toggle('is-active', active);
+      panel.hidden = !active;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.renderActiveVisual();
   }
 
@@ -1959,7 +2010,7 @@ export class RockstarToolkitModal {
   }
 
   private renderActiveVisual(): void {
-    if (!this.result) return;
+    if (!this.result || this.activeTab === 'lab') return;
     if (this.activeTab === 'phase') {
       this.drawPhaseSpaceCanvas();
     } else if (this.activeTab === 'shmf') {

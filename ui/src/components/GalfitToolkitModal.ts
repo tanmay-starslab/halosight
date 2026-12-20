@@ -14,6 +14,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
@@ -323,6 +324,27 @@ function ensureGalfitStyles(): void {
       padding: 12px 14px;
       overflow: auto;
     }
+    .gf-body.gf-body-lab {
+      display: none;
+    }
+    .gf-main-tabs {
+      display: flex;
+      gap: 6px;
+      padding: 8px 14px 6px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    [data-theme='light'] .gf-main-tabs {
+      border-bottom-color: rgba(17, 19, 24, 0.1);
+    }
+    .gf-lab-pane {
+      flex: 1 1 auto;
+      min-height: 0;
+      padding: 12px 14px;
+      overflow: auto;
+    }
+    .gf-lab-pane[hidden] {
+      display: none;
+    }
     @media (max-width: 960px) {
       .gf-body {
         grid-template-columns: 1fr;
@@ -437,6 +459,7 @@ function ensureGalfitStyles(): void {
     }
     .gf-tab {
       min-height: 28px;
+      min-width: 24px;
       background: transparent;
       border: 1px solid rgba(255, 255, 255, 0.14);
       color: inherit;
@@ -697,7 +720,16 @@ export class GalfitToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      if (tl.hasAttribute('data-gf-main-tablist')) {
+        const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-gf-main-tab]'));
+        syncRovingTablistState(tabs, (b) => b.dataset.gfMainTab === this.mainTab);
+      } else {
+        const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-gf-tab]'));
+        syncRovingTablistState(tabs, (b) => b.dataset.gfTab === this.exportTab);
+      }
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -720,6 +752,8 @@ export class GalfitToolkitModal {
   private psfFwhmPx = 2.2;
   private snr = 80;
   private stretch: StretchMode = 'asinh';
+  private mainTab: 'fit' | 'lab' = 'fit';
+  private labView: LabView | null = null;
   private exportTab: ExportTab = 'feedme';
   private lastResult: GalfitToolkitResponse | null = null;
   private uploadedDataset: UploadedDatasetInspection | null = null;
@@ -747,7 +781,7 @@ export class GalfitToolkitModal {
     this.resizeObserver = observeElementResize(
       this.el.querySelector('.gf-body') ?? this.el.querySelector('.gf-card') ?? this.el,
       () => {
-        if (this.isOpenFlag && (this.lastResult || this.upstreamStatmorph)) {
+        if (this.isOpenFlag && this.mainTab !== 'lab' && (this.lastResult || this.upstreamStatmorph)) {
           this.renderTriptych();
           this.renderGiniM20();
         }
@@ -802,10 +836,14 @@ export class GalfitToolkitModal {
       this.renderAll();
     }
       this._bindRovingTablists();
+    if (this.mainTab === 'lab') {
+      this.setMainTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
@@ -830,6 +868,7 @@ export class GalfitToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close({ silent: true });
     window.removeEventListener('keydown', this.handleKeyDown);
@@ -900,7 +939,11 @@ export class GalfitToolkitModal {
           </div>
         </div>
         <div data-gf-realtools-slot></div>
-        <div class="gf-body">
+        <div class="gf-main-tabs" role="tablist" aria-label="GALFIT views" data-gf-main-tablist>
+          <button type="button" class="gf-tab active" id="gf-main-tab-fit" role="tab" aria-selected="true" aria-controls="gf-main-pane-fit" tabindex="0" data-gf-main-tab="fit" data-cursor="pointer">2D Fit &amp; Morphology</button>
+          <button type="button" class="gf-tab" id="gf-main-tab-lab" role="tab" aria-selected="false" aria-controls="gf-main-pane-lab" tabindex="-1" data-gf-main-tab="lab" data-cursor="pointer" data-tooltip="Runs galfit or statmorph on your 2D image or parameters">Your data</button>
+        </div>
+        <div class="gf-body" id="gf-main-pane-fit" role="tabpanel" aria-labelledby="gf-main-tab-fit">
           <div class="gf-col">
             <div class="gf-panel">
               <div class="gf-panel-head">
@@ -947,6 +990,7 @@ export class GalfitToolkitModal {
             </div>
           </div>
         </div>
+        <div id="gf-main-pane-lab" class="gf-lab-pane" role="tabpanel" aria-labelledby="gf-main-tab-lab" hidden></div>
       </div>
     `;
 
@@ -1114,6 +1158,13 @@ export class GalfitToolkitModal {
 
     root.querySelector<HTMLButtonElement>('[data-gf-close]')?.addEventListener('click', () => {
       this.close();
+    });
+
+    root.querySelectorAll<HTMLButtonElement>('[data-gf-main-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.gfMainTab as 'fit' | 'lab' | undefined;
+        if (tab) this.setMainTab(tab);
+      });
     });
 
     const exportTabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[data-gf-tab]'));
@@ -1526,7 +1577,55 @@ export class GalfitToolkitModal {
       .join('');
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#gf-main-pane-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('galfit', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setMainTab('fit'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setMainTab(tab: 'fit' | 'lab'): void {
+    this.mainTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-gf-main-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.gfMainTab === tab));
+    syncRovingTablistState(tabs, (b) => b.dataset.gfMainTab === tab);
+    const isLab = tab === 'lab';
+    const body = this.el.querySelector<HTMLElement>('#gf-main-pane-fit');
+    const labPane = this.el.querySelector<HTMLElement>('#gf-main-pane-lab');
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-gf-realtools-slot]');
+    const enginePill = this.el.querySelector<HTMLElement>('[data-gf-engine]');
+    if (body) {
+      body.classList.toggle('gf-body-lab', isLab);
+      body.hidden = isLab;
+    }
+    if (labPane) labPane.hidden = !isLab;
+    if (rtSlot) rtSlot.hidden = isLab;
+    if (enginePill) enginePill.hidden = isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.lastResult || this.upstreamStatmorph) {
+      this.renderTriptych();
+      this.renderGiniM20();
+    }
+  }
+
   private renderTriptych(): void {
+    if (this.mainTab === 'lab') return;
     const r = this.lastResult;
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-triptych]');
     if (!r || !canvas) return;
@@ -1632,6 +1731,7 @@ export class GalfitToolkitModal {
   }
 
   private renderGiniM20(): void {
+    if (this.mainTab === 'lab') return;
     const r = this.lastResult;
     const ur = this.upstreamStatmorph;
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-gf-gm20]');

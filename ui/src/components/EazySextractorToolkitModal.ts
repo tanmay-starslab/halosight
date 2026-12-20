@@ -11,6 +11,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   McmcSimRealToolsBar,
@@ -18,7 +19,7 @@ import {
   type UploadedDatasetInspection,
   type UpstreamRunResponse,
 } from '../lib/mcmcSimRealTools';
-export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
+export type EazySepTabId = 'eazy' | 'sextractor' | 'exports' | 'lab';
 export type EazyPresetId =
   | 'jwst_highz_dropout'
   | 'cosmos_lbg_z3'
@@ -442,6 +443,7 @@ function ensureStyles(): void {
   font-weight: 500;
   padding: 6px 12px;
   min-height: 28px;
+  min-width: 24px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -478,6 +480,7 @@ function ensureStyles(): void {
   flex-direction: column;
   gap: 14px;
 }
+.ezs-body[hidden] { display: none; }
 .ezs-controls {
   display: flex;
   flex-wrap: wrap;
@@ -688,6 +691,7 @@ export class EazySextractorToolkitModal {
   private focusTrap: ModalFocusTrap | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private activeTab: EazySepTabId = 'eazy';
+  private labView: LabView | null = null;
   private activeExportDoc: ExportDocId = 'zphot_param';
   private sepViewMode: SepViewMode = 'sub';
 
@@ -727,7 +731,7 @@ export class EazySextractorToolkitModal {
   private realToolsBar: McmcSimRealToolsBar | null = null;
   private unsubStore: (() => void) | null = null;
   private readonly onWindowResize = (): void => {
-    this.redrawCanvases();
+    if (this.activeTab !== 'lab') this.redrawCanvases();
   };
   private previouslyFocused: HTMLElement | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
@@ -765,6 +769,7 @@ export class EazySextractorToolkitModal {
             <button type="button" id="ezs-tab-eazy" class="ezs-tab active" data-tab="eazy" data-cursor="pointer" role="tab" aria-selected="true" aria-controls="ezs-tabpanel" tabindex="0">EAZY Photo-z</button>
             <button type="button" id="ezs-tab-sextractor" class="ezs-tab" data-tab="sextractor" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">SExtractor / SEP</button>
             <button type="button" id="ezs-tab-exports" class="ezs-tab" data-tab="exports" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-tabpanel" tabindex="-1">Exports</button>
+            <button type="button" id="ezs-tab-lab" class="ezs-tab" data-tab="lab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="ezs-panel-lab" tabindex="-1" data-tooltip="Runs eazy and sep on your photometry or 2D FITS image">Your data</button>
           </div>
           <button type="button" class="ezs-close" data-cursor="pointer" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
         </div>
@@ -772,6 +777,7 @@ export class EazySextractorToolkitModal {
       <div class="ezs-engine-notice" data-ezs-fallback-banner role="status" hidden></div>
       <div data-ezs-realtools-slot></div>
       <div class="ezs-body" id="ezs-tabpanel" role="tabpanel" aria-labelledby="ezs-tab-eazy"></div>
+      <div class="ezs-body" id="ezs-panel-lab" role="tabpanel" aria-labelledby="ezs-tab-lab" hidden></div>
     `;
     this.el.appendChild(dialog);
     this.bodyEl = dialog.querySelector('.ezs-body') as HTMLDivElement;
@@ -918,11 +924,11 @@ export class EazySextractorToolkitModal {
     window.addEventListener('resize', this.onWindowResize);
     window.addEventListener('keydown', this.onKeyDown);
     this.unsubStore = store.subscribe(() => {
-      if (this.isOpen()) this.redrawCanvases();
+      if (this.isOpen() && this.activeTab !== 'lab') this.redrawCanvases();
     });
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.isOpen()) this.redrawCanvases();
+        if (this.isOpen() && this.activeTab !== 'lab') this.redrawCanvases();
       });
       this.resizeObserver.observe(dialog);
     }
@@ -949,11 +955,14 @@ export class EazySextractorToolkitModal {
     (firstFocusable ?? dialog).focus();
     if (!this.data && !this.loading) {
       void this.runPipeline();
-    } else {
+    } else if (this.activeTab !== 'lab') {
       requestAnimationFrame(() => this.redrawCanvases());
     }
     void this.realToolsBar?.refreshEnvStatus();
       this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setTab('lab');
+    }
   }
 
   private abortPendingRun(): void {
@@ -967,6 +976,7 @@ export class EazySextractorToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this.abortPendingRun();
+    this.disposeLabView();
     this.realToolsBar?.cancelEnvRefresh();
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -980,6 +990,7 @@ export class EazySextractorToolkitModal {
 
   destroy(): void {
     this.abortPendingRun();
+    this.disposeLabView();
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
     window.removeEventListener('resize', this.onWindowResize);
@@ -997,17 +1008,58 @@ export class EazySextractorToolkitModal {
     this.el.remove();
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#ezs-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('eazy-sextractor', {
+        onNotify: this.onNotify,
+        onOpenBuiltin: () => this.setTab('eazy'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private setTab(tab: EazySepTabId): void {
     this.activeTab = tab;
     this.syncTabButtons();
+    if (tab === 'lab') {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.render();
     requestAnimationFrame(() => this.redrawCanvases());
   }
 
+  private syncPanelVisibility(): void {
+    const isLab = this.activeTab === 'lab';
+    if (this.bodyEl) this.bodyEl.hidden = isLab;
+    const labPanel = this.el.querySelector<HTMLElement>('#ezs-panel-lab');
+    if (labPanel) labPanel.hidden = !isLab;
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-ezs-realtools-slot]');
+    if (rtSlot) rtSlot.hidden = isLab;
+    const badge = this.el.querySelector<HTMLElement>('[data-ezs-engine-badge]');
+    if (badge) badge.hidden = isLab;
+    const banner = this.el.querySelector<HTMLElement>('[data-ezs-fallback-banner]');
+    if (banner && isLab) banner.hidden = true;
+  }
+
   private syncTabButtons(): void {
     const tabs = Array.from(this.tabBtns.values());
+    tabs.forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === this.activeTab));
     syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
-    this.bodyEl?.setAttribute('aria-labelledby', `ezs-tab-${this.activeTab}`);
+    if (this.activeTab !== 'lab') {
+      this.bodyEl?.setAttribute('aria-labelledby', `ezs-tab-${this.activeTab}`);
+    }
+    this.syncPanelVisibility();
   }
 
   private handleUploadChanged(upload: UploadedDatasetInspection | null): void {
@@ -1023,8 +1075,7 @@ export class EazySextractorToolkitModal {
     const parsedBands = parseUploadedPhotometryBands(upload);
     if (parsedBands.length >= 2) {
       this.uploadedBands = parsedBands;
-      this.activeTab = 'eazy';
-      this.syncTabButtons();
+      this.setTab('eazy');
       void this.runPipeline();
     } else {
       this.uploadedBands = [];
@@ -1109,10 +1160,7 @@ export class EazySextractorToolkitModal {
           };
         }
         this.selectedSourceId = null;
-        this.activeTab = 'sextractor';
-        this.syncTabButtons();
-        this.render();
-        requestAnimationFrame(() => this.redrawCanvases());
+        this.setTab('sextractor');
         return;
       }
 
@@ -1163,10 +1211,7 @@ export class EazySextractorToolkitModal {
               : undefined,
           };
         }
-        this.activeTab = 'eazy';
-        this.syncTabButtons();
-        this.render();
-        requestAnimationFrame(() => this.redrawCanvases());
+        this.setTab('eazy');
         return;
       }
     }
@@ -1179,8 +1224,7 @@ export class EazySextractorToolkitModal {
         flux_ujy: Number(b.flux_ujy ?? 0),
         flux_err_ujy: Math.max(Number(b.flux_err_ujy ?? 0.1), 1e-6),
       }));
-      this.activeTab = 'eazy';
-      this.syncTabButtons();
+      this.setTab('eazy');
       void this.runPipeline();
       return;
     }
@@ -1317,7 +1361,7 @@ export class EazySextractorToolkitModal {
       const reason = engine?.fallback_reason?.trim();
       if (reason) {
         banner.textContent = `Engine fallback notice: ${reason}`;
-        banner.hidden = false;
+        banner.hidden = this.activeTab === 'lab';
       } else {
         banner.textContent = '';
         banner.hidden = true;
@@ -1326,6 +1370,10 @@ export class EazySextractorToolkitModal {
   }
 
   private render(): void {
+    if (this.activeTab === 'lab') {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.pzCanvas = null;
     this.sedCanvas = null;
     this.fieldCanvas = null;
@@ -1797,6 +1845,7 @@ export class EazySextractorToolkitModal {
   }
 
   private redrawCanvases(): void {
+    if (this.activeTab === 'lab') return;
     if (this.activeTab === 'eazy') {
       this.drawPzCanvas();
       this.drawSedCanvas();

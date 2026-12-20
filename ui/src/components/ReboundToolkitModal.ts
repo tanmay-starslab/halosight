@@ -21,6 +21,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { openPopoutWindow } from '../lib/popoutWindow';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
@@ -527,6 +528,14 @@ function ensureStyles(): void {
   min-height: 0;
   overflow: hidden;
 }
+.rebound-tk-body.rebound-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.rebound-tk-body.rebound-tk-body-lab .rebound-tk-sidebar,
+.rebound-tk-body.rebound-tk-body-lab .rebound-tk-kpi-grid,
+.rebound-tk-body.rebound-tk-body-lab .rebound-tk-banner {
+  display: none;
+}
 @media (max-width: 900px) {
   .rebound-tk-body {
     grid-template-columns: 1fr;
@@ -642,6 +651,9 @@ function ensureStyles(): void {
 }
 .rebound-tk-panel.active {
   display: flex;
+}
+.rebound-tk-panel[hidden] {
+  display: none;
 }
 .rebound-tk-plots {
   display: grid;
@@ -803,7 +815,7 @@ function downloadText(filename: string, content: string): void {
   downloadTextFile(content, filename);
 }
 
-type ActiveTab = 'orbits' | 'conservation' | 'export';
+type ActiveTab = 'orbits' | 'conservation' | 'export' | 'lab';
 
 export class ReboundToolkitModal {
   readonly el: HTMLElement;
@@ -816,6 +828,7 @@ export class ReboundToolkitModal {
   private bridgeStatus: ReboundExternalBridgeStatus | null = null;
   private customSourceName: string | null = null;
   private activeTab: ActiveTab = 'orbits';
+  private labView: LabView | null = null;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
@@ -860,7 +873,7 @@ export class ReboundToolkitModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
+      if (this.openFlag && this.activeTab !== 'lab' && changed.has('theme')) {
         this.drawAllPlots();
       }
     });
@@ -892,12 +905,17 @@ export class ReboundToolkitModal {
     if (options?.presetId) {
       this.applyPresetById(options.presetId);
     }
-    this.el.querySelector<HTMLElement>('#rebound-preset-select')?.focus();
     void this.fetchBridgeStatus();
     void this.runSimulation();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab', true);
+    } else {
+      this.el.querySelector<HTMLElement>('#rebound-preset-select')?.focus();
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -1056,6 +1074,7 @@ export class ReboundToolkitModal {
               <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-orbits" aria-selected="true" tabindex="0" aria-controls="rebound-panel-orbits" data-tab="orbits">Orbits &amp; Elements</button>
               <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-conservation" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-conservation" data-tab="conservation">Conservation &amp; MEGNO</button>
               <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-export" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-export" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" class="rebound-tk-tab" data-cursor="pointer" role="tab" id="rebound-tab-lab" aria-selected="false" tabindex="-1" aria-controls="rebound-panel-lab" data-tab="lab" data-tooltip="Runs rebound N-body integration on your initial conditions or parameters">Your data</button>
             </div>
 
             <div id="rebound-panel-orbits" class="rebound-tk-panel active" role="tabpanel" aria-labelledby="rebound-tab-orbits">
@@ -1101,6 +1120,7 @@ export class ReboundToolkitModal {
               <pre class="rebound-tk-pre" data-slot="py-preview"></pre>
               <pre class="rebound-tk-pre" data-slot="bib-preview"></pre>
             </div>
+            <div id="rebound-panel-lab" class="rebound-tk-panel" role="tabpanel" aria-labelledby="rebound-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -1331,6 +1351,26 @@ export class ReboundToolkitModal {
     });
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#rebound-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('rebound', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('orbits'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private setActiveTab(tab: ActiveTab, focusTab = false): void {
     this.activeTab = tab;
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
@@ -1341,14 +1381,27 @@ export class ReboundToolkitModal {
         btn.focus();
       }
     });
+    const isLab = tab === 'lab';
+    this.el.querySelector('.rebound-tk-body')?.classList.toggle('rebound-tk-body-lab', isLab);
+    if (this.engineBadgeEl) this.engineBadgeEl.hidden = isLab;
     const panels: Record<ActiveTab, string> = {
       orbits: '#rebound-panel-orbits',
       conservation: '#rebound-panel-conservation',
       export: '#rebound-panel-export',
+      lab: '#rebound-panel-lab',
     };
     (Object.keys(panels) as ActiveTab[]).forEach((k) => {
-      this.el.querySelector(panels[k])?.classList.toggle('active', k === tab);
+      const panel = this.el.querySelector<HTMLElement>(panels[k]);
+      if (panel) {
+        const active = k === tab;
+        panel.classList.toggle('active', active);
+        panel.hidden = !active;
+      }
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.drawAllPlots();
   }
 
@@ -1672,12 +1725,14 @@ export class ReboundToolkitModal {
   private attachResizeObserver(): void {
     if (typeof ResizeObserver === 'undefined') return;
     this.resizeObserver?.disconnect();
-    this.resizeObserver = new ResizeObserver(() => this.drawAllPlots());
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.activeTab !== 'lab') this.drawAllPlots();
+    });
     this.resizeObserver.observe(this.el);
   }
 
   private drawAllPlots(): void {
-    if (!this.data) return;
+    if (!this.data || this.activeTab === 'lab') return;
     if (this.activeTab === 'orbits') {
       this.drawOrbitPlot(this.data);
       this.drawElementsPlot(this.data);
@@ -1932,6 +1987,7 @@ export class ReboundToolkitModal {
   }
 
   destroy(): void {
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close({ silent: true });
     if (this.fetchTimer !== null) {
