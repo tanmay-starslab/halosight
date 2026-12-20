@@ -236,13 +236,16 @@ class TestRegistry(unittest.TestCase):
 
     def test_standalone_record_validation_and_live_object_builder(self):
         reg = copy.deepcopy(REG)
-        self.assertEqual(len(reg["standalone_datasets"]), 2)
+        self.assertEqual(len(reg["standalone_datasets"]), 3)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
         self.assertEqual(len(st["bundles"]), 2)
         st_tgc = reg["standalone_datasets"][1]
         self.assertEqual(st_tgc["id"], "ism-the-well-turbulence-gravity-cooling")
         self.assertEqual(len(st_tgc["bundles"]), 3)
+        st_wib = reg["standalone_datasets"][2]
+        self.assertEqual(st_wib["id"], "ism-wibking-krumholz-2023-mw-mhd")
+        self.assertEqual(len(st_wib["bundles"]), 1)
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
@@ -287,6 +290,12 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(obj_tgc_warm.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho0p445_Z1_T1000_t49/")
         self.assertEqual(obj_tgc_warm.bundle_bytes, 12583160)
         self.assertEqual(obj_tgc_warm.bundle_sha256, "c4171260765ff0d4a0c2d5fa2ca6561ac1cc21541b7c4baa7d1227f0a50a0268")
+
+        obj_wib = dc.standalone_object(REG["standalone_datasets"][2], REG["standalone_datasets"][2]["bundles"][0])
+        self.assertIsNone(obj_wib.viz)
+        self.assertEqual(obj_wib.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_mhd570_solar_circle/")
+        self.assertEqual(obj_wib.bundle_bytes, 13943608)
+        self.assertEqual(obj_wib.bundle_sha256, "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d")
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")

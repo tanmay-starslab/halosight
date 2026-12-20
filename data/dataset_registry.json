@@ -2281,6 +2281,72 @@
      ]
     }
    ]
+  },
+  {
+   "id": "ism-wibking-krumholz-2023-mw-mhd",
+   "scale": "ISM",
+   "suite": "WibkingKrumholz2023-GIZMO-MHD",
+   "hf_repos": [
+    "tanmay-starslab/ism-the-well-web-0"
+   ],
+   "object_count": 1,
+   "capabilities": {
+    "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundle only; no 3D viz cubes or manifest_v2.json built yet",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 solar-circle cutout without deposited star cubes",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes or dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: 217,865 native GIZMO MFM cells (13,943,608 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "no: not wired into ui/src/data/catalog_901.json yet",
+    "sightlines_hosted_raycast": "no: not wired into ui/src/data/catalog_901.json yet; direct POST /api/hosted/raycast verified locally against cgs-server (HTTP 200, rust-loaded / simulation_cells / snapshot_x_HI)",
+    "star_dm_particles": "no: CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "Wibking & Krumholz (2023)",
+   "license": "CC-BY-4.0",
+   "atlas_parity": "none: standalone gas.cgs1 cell bundle without deposited viz cubes or catalog_901.json entry",
+   "decisions": [
+    "#2961: registered HaloSight's 3rd distinct live public CC-BY-4.0 3D ISM+MHD family (tanmay-starslab/ism-the-well-web-0: wibking_mhd570_solar_circle from Zenodo 10.5281/zenodo.4744917 mhd_snapshot_570.hdf5 at t = 570 Myr, 217,865 native GIZMO MFM cells in 4.0 kpc solar-circle cube at (8, 0, 0) kpc, B-field flags=3075 + 6-species Grackle chemistry, HF commit 2ea2f86b9ece844d638e1465f55da6e9fe153b4e) under standalone_datasets"
+   ],
+   "bundles": [
+    {
+     "object_id": "wibking_mhd570_solar_circle",
+     "snapshot_index": 570,
+     "time_myr": 570.0,
+     "m_gas_msun": 192961926.36,
+     "num_cells": 217865,
+     "box_size_pc": 4000.0,
+     "box_size_kpc": 4.0,
+     "rvir_kpc": 2.0,
+     "hsml_kpc_median": 0.04139551,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "wibking_mhd570_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 13943608,
+     "gas_cgs1_sha256": "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d",
+     "manifest_path": "wibking_mhd570_solar_circle/manifest.json",
+     "manifest_bytes": 6983,
+     "manifest_sha256": "9c0a810ce3dd5acb1f6ea8bf9a3e215b3d1c47e103c5e9024b924e0b9950cda3",
+     "upstream_zenodo_record": "4744917",
+     "upstream_doi": "10.5281/zenodo.4744917",
+     "upstream_file": "mhd_snapshot_570.hdf5",
+     "upstream_bytes": 2294016192,
+     "upstream_md5": "3d1c763b99924fdffac7d4977dfb5c41",
+     "upstream_sha256": "c44b712638abfd510bdd5be4068d54783896dd85f7e764d8b22a301baedfb5b2",
+     "citations": [
+      "Wibking, B. D., & Krumholz, M. R. (2023), MNRAS 521(4), 5972-5990, doi:10.1093/mnras/stac2648 (arXiv:2105.04136)",
+      "Zenodo record 4744917, doi:10.5281/zenodo.4744917"
+     ],
+     "caveats": [
+      "non-periodic 4.0 kpc solar-circle cube ([-2.0, +2.0]^3 kpc, rvir_kpc=2.0, periodic=false) centered at galactocentric (8.0, 0.0, 0.0) kpc with 217,865 native GIZMO MFM cells (from 7,351,427 total gas cells); mass-weighted bulk rotation v_bulk=[8.6435, 232.5177, 1.5693] km/s subtracted (vsys_kms=[0,0,0]) while preserving differential galactic shear across R in [6, 10] kpc",
+      "6-species Grackle non-equilibrium chemistry (GrackleHI, GrackleHII, GrackleHM, GrackleHeI, GrackleHeII, GrackleHeIII) used to derive nh_cm3, x_hi (hi_source='snapshot_x_HI'), ne_cm3, and cell-wise mu_grackle instead of Gadget placeholder ElectronAbundance=1.0 and NeutralHydrogenAbundance=GrackleHI (rho_HI/rho)",
+      "B-field block (bx_ug, by_ug, bz_ug = PartType0/MagneticField * 1e6 Gauss->uG) written under flags=3075 (BFIELD|NE|VSYS|FILE_BASIS) and code_id=2 (GizmoFire, sf_gas_model=None, is_cartesian_grid=false) and parsed directly by cgs-core::GasSnapshot::read_cgs1",
+      "metallicity scaled by Z_SOLAR_WIERSMA09=0.0127 so the simulation disc floor Z=0.02 maps to 1.5748 Zsun (median 1.815 Zsun, mean 1.924 Zsun); element_abundances omitted (abundance_source='solar_scaled_Z')"
+     ]
+    }
+   ]
   }
  ]
 }

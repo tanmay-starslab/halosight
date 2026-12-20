@@ -104,7 +104,8 @@
     "dataset_id": "ism-the-well-web-0",
     "dataset_ids": [
       "ism-the-well-supernova-64",
-      "ism-the-well-turbulence-gravity-cooling"
+      "ism-the-well-turbulence-gravity-cooling",
+      "ism-wibking-krumholz-2023-mw-mhd"
     ],
     "hf_repo": "tanmay-starslab/ism-the-well-web-0",
     "repo_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
@@ -113,20 +114,20 @@
       "polymathic-ai/supernova_explosion_64",
       "polymathic-ai/turbulence_gravity_cooling"
     ],
+    "upstream_zenodo_records": [
+      "10.5281/zenodo.4744917"
+    ],
     "license": "CC-BY-4.0",
     "attribution": [
       "Hirashima et al. (2023), MNRAS 526(3):4054-4066, doi:10.1093/mnras/stad2864 (arXiv:2302.00026)",
       "Hirashima et al. (2023), arXiv:2311.08460",
-      "Ohana et al. (2024), NeurIPS 37, doi:10.52202/079017-1430 (arXiv:2412.00568)"
+      "Ohana et al. (2024), NeurIPS 37, doi:10.52202/079017-1430 (arXiv:2412.00568)",
+      "Wibking, B. D., & Krumholz, M. R. (2023), MNRAS 521(4), 5972-5990, doi:10.1093/mnras/stac2648 (arXiv:2105.04136); Zenodo doi:10.5281/zenodo.4744917"
     ],
-    "provenance_note": "Standalone CGS1 v4 real 3D hydro cell bundles (hosted_raycast only; no 3D viz cubes or precomputed sightline libraries yet). Separate from the six synthetic regime volumes in ism-atlas-3d.",
+    "provenance_note": "Standalone CGS1 v4 real 3D ISM/MHD cell bundles across 3 simulation families (hosted_raycast only; 5 resampled 64^3 Well hydro grids + 1 native 217,865-cell GIZMO MFM + Grackle MHD solar-circle patch; no 3D viz cubes or precomputed sightline libraries yet). Separate from the six synthetic regime volumes in ism-atlas-3d.",
     "caveats": [
-      "hsml=dx (0.0009375 kpc / 0.9375 pc in 60.0 pc supernova_explosion_64 and rho0=44.5 turbulence_gravity_cooling; 0.00201978 kpc / 2.0198 pc in 129.27 pc rho0=4.45 turbulence_gravity_cooling; 0.00435149 kpc / 4.3515 pc in 278.50 pc rho0=0.445 turbulence_gravity_cooling)",
-      "resampled uniform 64^3 Cartesian grid (262,144 cells)",
-      "solar_scaled_Z (scalar Z=1.0 or 0.1 Zsun broadcast uniformly; element_abundances, ne_cm3, B, dust, and stars omitted)",
-      "nh_cm3 derived from density assuming constant X_H=0.76",
-      "mass_msun derived as density * (1e6 Msun / 64^3)",
-      "x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')"
+      "The Well (5 bundles): hsml=dx (0.0009375 kpc / 0.9375 pc in 60.0 pc supernova_explosion_64 and rho0=44.5 turbulence_gravity_cooling; 0.00201978 kpc / 2.0198 pc in 129.27 pc rho0=4.45 turbulence_gravity_cooling; 0.00435149 kpc / 4.3515 pc in 278.50 pc rho0=0.445 turbulence_gravity_cooling), resampled uniform 64^3 Cartesian grid (262,144 cells), solar_scaled_Z (scalar Z=1.0 or 0.1 Zsun; element_abundances, ne_cm3, B, dust, and stars omitted), nh_cm3 derived with X_H=0.76, mass_msun derived as density * (1e6 Msun / 64^3), x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')",
+      "Wibking & Krumholz 2023 (wibking_mhd570_solar_circle): non-periodic 4.0 kpc solar-circle cube at (8, 0, 0) kpc with 217,865 native GIZMO MFM cells and bulk rotation v_bulk=[8.6435, 232.5177, 1.5693] km/s subtracted (differential galactic shear preserved); 6-species Grackle chemistry (GrackleHI..HeIII) derives nh_cm3, x_hi (snapshot_x_HI), ne_cm3, and cell-wise mu_grackle instead of Gadget placeholder ElectronAbundance=1.0 and NeutralHydrogenAbundance=GrackleHI; B-field block (flags=3075, code_id=2 GizmoFire) stores native uG fields; Z/0.0127 (Z_SOLAR_WIERSMA09) maps Z=0.02 disc floor to 1.5748 Zsun (solar_scaled_Z)"
     ],
     "list": [
       {
@@ -308,6 +309,37 @@
         "manifest_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho0p445_Z1_T1000_t49/manifest.json",
         "manifest_bytes": 5646,
         "manifest_sha256": "049940a254d1b8a33b00897aaa56fbd4f7ce1f88f8f4ba6ca4353dcd7c8835b9",
+        "license": "CC-BY-4.0",
+        "viz": false,
+        "src": "cgs1"
+      },
+      {
+        "id": "wibking_mhd570_solar_circle",
+        "dataset_id": "ism-wibking-krumholz-2023-mw-mhd",
+        "upstream_zenodo_record": "4744917",
+        "upstream_doi": "10.5281/zenodo.4744917",
+        "sim": "WibkingKrumholz2023-GIZMO-MHD",
+        "simKey": "wibking_mhd",
+        "label": "4.0 kpc MW Solar-Circle MHD Patch (GIZMO MFM + Grackle) t=570 Myr",
+        "snapshot_index": 570,
+        "time_myr": 570.0,
+        "m_gas_msun": 192961926.36,
+        "box_size_pc": 4000.0,
+        "box_size_kpc": 4.0,
+        "hsml_kpc_median": 0.04139551,
+        "R200c": 2.0,
+        "grid_shape": null,
+        "geometry": "native_gizmo_mfm_cells",
+        "num_cells": 217865,
+        "cgs1_version": 4,
+        "code_id": 2,
+        "flags": 3075,
+        "gas_cgs1_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_mhd570_solar_circle/gas.cgs1",
+        "gas_cgs1_bytes": 13943608,
+        "gas_cgs1_sha256": "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d",
+        "manifest_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_mhd570_solar_circle/manifest.json",
+        "manifest_bytes": 6983,
+        "manifest_sha256": "9c0a810ce3dd5acb1f6ea8bf9a3e215b3d1c47e103c5e9024b924e0b9950cda3",
         "license": "CC-BY-4.0",
         "viz": false,
         "src": "cgs1"
