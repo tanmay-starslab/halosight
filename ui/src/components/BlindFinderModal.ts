@@ -279,7 +279,7 @@ function getCanvasPalette(): CanvasPalette {
   };
 }
 
-function ensureStyles(): void {
+export function ensureBlindFinderStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
@@ -711,6 +711,11 @@ function ensureStyles(): void {
     }
     .bf-chip {
       appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       padding: 3px 9px;
       border-radius: 999px;
       border: 1px solid var(--border-strong);
@@ -727,6 +732,10 @@ function ensureStyles(): void {
     }
     .bf-row-select-btn {
       appearance: none;
+      display: inline-flex;
+      align-items: center;
+      min-width: 24px;
+      min-height: 24px;
       background: transparent;
       border: none;
       padding: 2px 4px;
@@ -797,7 +806,7 @@ export class BlindFinderModal {
   private presetSelect!: HTMLSelectElement;
 
   constructor(private options: BlindFinderModalOptions = {}) {
-    ensureStyles();
+    ensureBlindFinderStyles();
     this.el = document.createElement('div');
     this.el.setAttribute('aria-hidden', 'true');
     this.el.className = 'modal-backdrop bf-backdrop';

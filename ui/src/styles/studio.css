@@ -1639,6 +1639,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   font-weight: 500;
   color: var(--text-secondary);
   padding: 2px 7px;
+  min-width: 24px;
   min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
   border-radius: 5px;
   transition: background-color 150ms var(--ease-flow), color 140ms ease;

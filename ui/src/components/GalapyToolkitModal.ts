@@ -355,7 +355,7 @@ export function cosmicAgeGyr(z: number): number {
 
 const STYLE_ID = 'galapy-toolkit-modal-styles';
 
-function ensureStyles(): void {
+export function ensureGalapyToolkitStyles(): void {
   if (document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
@@ -708,6 +708,11 @@ function ensureStyles(): void {
       display: none;
     }
     .gp-tk-error-dismiss {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       background: transparent;
       border: 1px solid rgba(248, 113, 113, 0.45);
       border-radius: 6px;
@@ -730,12 +735,17 @@ function ensureStyles(): void {
       font-weight: 600;
     }
     .gp-tk-hint-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       background: rgba(248, 113, 113, 0.18);
       border: 1px solid rgba(248, 113, 113, 0.45);
       border-radius: 5px;
       color: inherit;
       font-size: 10px;
-      padding: 1px 6px;
+      padding: 2px 8px;
       cursor: pointer;
     }
     .gp-tk-field-muted {
@@ -920,7 +930,7 @@ export class GalapyToolkitModal {
 
   constructor(options: GalapyToolkitModalOptions = {}) {
     this.options = options;
-    ensureStyles();
+    ensureGalapyToolkitStyles();
     this.backdrop = document.createElement('div');
     this.el = this.backdrop;
     this.backdrop.className = 'gp-tk-backdrop';

@@ -108,7 +108,7 @@ function drawFivePointStar(
 }
 
 let stylesInjected = false;
-function ensureMorphEnvStyles(): void {
+export function ensureMorphEnvStyles(): void {
   if (stylesInjected || typeof document === 'undefined') return;
   stylesInjected = true;
   if (document.getElementById('cgs-morph-env-styles')) return;
@@ -206,6 +206,11 @@ function ensureMorphEnvStyles(): void {
       background: #ffffff;
     }
     .me-seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       font-size: 11px;
       font-weight: 500;
       padding: 3px 7px;
