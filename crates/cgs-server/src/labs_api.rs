@@ -41,6 +41,8 @@ use crate::{security, AppState};
 
 /// Hard cap on any uploaded input, whatever the manifest says.
 pub const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of filesystem entries traversed in a single directory input.
+const MAX_DIR_ENTRIES: usize = 65_536;
 /// Largest session document accepted by `PUT /api/labs/sessions/{sid}`.
 const MAX_SESSION_BYTES: usize = 256 * 1024;
 /// Largest `events.ndjson` read back for a status request.
@@ -52,11 +54,13 @@ const MAX_LISTED: usize = 50;
 const OPTION_TYPES: &[&str] = &["float", "int", "bool", "enum", "string"];
 
 /// Platform/wheel preflight caveats for lab toolkits whose upstream PyPI distributions lack
-/// prebuilt wheels on one or more supported OS targets.
+/// prebuilt wheels on one or more supported OS/arch targets.
 ///
-/// Specifically, `enzo-grackle` relies on `gracklepy==1.2`, which publishes `cp312` binary wheels
-/// for Linux and macOS only and has no Windows wheel on PyPI (building from sdist on Windows
-/// requires a C/C++ compiler, HDF5, and Grackle headers).
+/// Specifically, `enzo-grackle` relies on `gracklepy==1.2`, which publishes `cp310`-`cp313`
+/// binary wheels on PyPI (including `cp312` for the `cgm` env) for `linux-x86_64` and macOS
+/// (`x86_64`, `arm64`) only — no Windows or Linux `aarch64` wheel is published (building from
+/// sdist requires a C/C++ compiler, HDF5, and Grackle headers), and `gracklepy` is not yet
+/// declared in `toolkits/envs/cgm/pyproject.toml` or `toolkits/envs/uv-pins.txt`.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LabPreflightCaveat {
     pub toolkit: &'static str,
@@ -74,9 +78,9 @@ pub const LAB_PREFLIGHT_CAVEATS: &[LabPreflightCaveat] = &[LabPreflightCaveat {
     package: "gracklepy",
     pinned_version: "1.2",
     python_abi: "cp312",
-    wheel_platforms: &["linux", "macos"],
-    no_wheel_platforms: &["windows"],
-    caveat: "gracklepy==1.2 provides cp312 prebuilt wheels for Linux and macOS only; no Windows wheel is published (Windows sdist builds require C/C++ toolchain, HDF5, and Grackle headers, so Windows hosts fall back to the built-in Rust model or yt HDF5 inspection).",
+    wheel_platforms: &["linux-x86_64", "macos-x86_64", "macos-arm64"],
+    no_wheel_platforms: &["windows", "linux-aarch64"],
+    caveat: "gracklepy==1.2 publishes cp310-cp313 (including cp312 for the cgm env) prebuilt wheels for linux-x86_64 and macOS (x86_64, arm64) only; no Windows or Linux aarch64 wheel is published (sdist builds require a C/C++ toolchain, HDF5, and Grackle headers, so unsupported hosts fall back to the built-in Rust model or yt HDF5 inspection). Note: gracklepy is not yet declared in toolkits/envs/cgm/pyproject.toml or toolkits/envs/uv-pins.txt.",
 }];
 
 /// Look up preflight wheel/platform caveats for a lab toolkit id, if any.
@@ -231,11 +235,25 @@ pub fn validate_manifest(m: &LabManifest) -> Result<(), String> {
         }
     }
     validate_input_kind(&m.id, m.input_kind.as_deref())?;
+    if m.input_kind.as_deref() == Some("file") && m.accepts_directory {
+        return Err(format!(
+            "{}: input_kind 'file' contradicts accepts_directory = true",
+            m.id
+        ));
+    }
     for i in &m.inputs {
         if !is_slug(&i.id, 48) || i.extensions.iter().any(|e| !e.starts_with('.')) {
             return Err(format!("{}: bad input '{}'", m.id, i.id));
         }
         validate_input_kind(&format!("{}:{}", m.id, i.id), i.input_kind.as_deref())?;
+        if i.input_kind.as_deref() == Some("file")
+            && (i.accepts_directory || i.kind == "directory")
+        {
+            return Err(format!(
+                "{}:{}: input_kind 'file' contradicts directory acceptance",
+                m.id, i.id
+            ));
+        }
     }
     for o in &m.options {
         if !is_slug(&o.id, 48) || !OPTION_TYPES.contains(&o.kind.as_str()) {
@@ -307,11 +325,15 @@ fn input_accepts_directory(m: &LabManifest, spec: &LabInput) -> bool {
     if spec.input_kind.as_deref() == Some("file") {
         return false;
     }
-    spec.accepts_directory
+    if spec.accepts_directory
         || spec.input_kind.as_deref() == Some("directory")
         || spec.kind == "directory"
-        || m.accepts_directory
-        || m.input_kind.as_deref() == Some("directory")
+    {
+        return true;
+    }
+    (m.accepts_directory || m.input_kind.as_deref() == Some("directory"))
+        && m.inputs.len() == 1
+        && spec.extensions.is_empty()
 }
 
 /// Unknown keys are rejected, missing keys take the manifest default.
@@ -792,7 +814,6 @@ fn validate_confined_input_dir(
     label: &str,
     max_bytes: u64,
 ) -> Result<(), String> {
-    const MAX_DIR_ENTRIES: usize = 65_536;
     if !canon_dir.is_dir() {
         return Err(format!("{label} is not a directory"));
     }
@@ -857,6 +878,12 @@ fn validate_confined_input_dir(
                 ));
             }
             let is_symlink = sym_meta.file_type().is_symlink();
+            if is_symlink && canon_entry.is_dir() {
+                return Err(format!(
+                    "{label} contains unsupported directory symlink '{}'",
+                    security::sanitized_path_label(&ep)
+                ));
+            }
             if !is_symlink && canon_entry.is_dir() {
                 stack.push(canon_entry);
             } else if canon_entry.is_file() {
@@ -868,7 +895,7 @@ fn validate_confined_input_dir(
                 if total_bytes > max_bytes {
                     return Err(format!("{label} is limited to {max_bytes} bytes"));
                 }
-            } else if !canon_entry.is_dir() {
+            } else {
                 return Err(format!(
                     "{label} contains unsupported non-file entry '{}'",
                     security::sanitized_path_label(&ep)
@@ -1007,11 +1034,20 @@ pub(crate) async fn lab_run_handler(
         return err(StatusCode::BAD_REQUEST, format!("unknown input '{k}'"));
     }
     let mut inputs = Map::new();
+    let mut input_limits = Map::new();
     for spec in &m.inputs {
         match req.inputs.get(&spec.id) {
             Some(raw) => match resolve_input_ref(&state, &toolkits, &m, spec, raw) {
                 Ok(p) => {
                     inputs.insert(spec.id.clone(), json!(p.to_string_lossy()));
+                    input_limits.insert(
+                        spec.id.clone(),
+                        json!({
+                            "allow_dir": input_accepts_directory(&m, spec),
+                            "max_bytes": spec.max_bytes.min(MAX_UPLOAD_BYTES),
+                            "max_entries": MAX_DIR_ENTRIES,
+                        }),
+                    );
                 }
                 Err(e) => return err(StatusCode::BAD_REQUEST, e),
             },
@@ -1050,7 +1086,7 @@ pub(crate) async fn lab_run_handler(
     let request = json!({
         "toolkit": m.id, "action": action.id, "entry": action.entry,
         "toolkit_dir": toolkits.join(&m.id).to_string_lossy(),
-        "inputs": inputs, "options": options,
+        "inputs": inputs, "input_limits": input_limits, "options": options,
     });
     let _ = std::fs::write(job_dir.join("request.json"), request.to_string());
     let (python, env_group) = state.labs.python_for(&state.envs, &m);
@@ -2644,11 +2680,19 @@ def run_script(action, inputs, options):
         assert_eq!(caveat.package, "gracklepy");
         assert_eq!(caveat.pinned_version, "1.2");
         assert_eq!(caveat.python_abi, "cp312");
-        assert_eq!(caveat.wheel_platforms, &["linux", "macos"]);
-        assert_eq!(caveat.no_wheel_platforms, &["windows"]);
+        assert_eq!(
+            caveat.wheel_platforms,
+            &["linux-x86_64", "macos-x86_64", "macos-arm64"]
+        );
+        assert_eq!(
+            caveat.no_wheel_platforms,
+            &["windows", "linux-aarch64"]
+        );
         assert!(caveat.caveat.contains("gracklepy==1.2"));
         assert!(caveat.caveat.contains("cp312"));
+        assert!(caveat.caveat.contains("linux-x86_64"));
         assert!(caveat.caveat.contains("Windows"));
+        assert!(caveat.caveat.contains("aarch64"));
 
         let root = tmp_dir("preflight-meta");
         let tk = demo_toolkits(&root);
@@ -2695,9 +2739,281 @@ entry = "adapter.py:cool"
         assert_eq!(get_v["engine"]["preflight"]["pinned_version"], "1.2");
         assert_eq!(get_v["engine"]["preflight"]["python_abi"], "cp312");
         assert_eq!(
-            get_v["engine"]["preflight"]["no_wheel_platforms"],
-            json!(["windows"])
+            get_v["engine"]["preflight"]["wheel_platforms"],
+            json!(["linux-x86_64", "macos-x86_64", "macos-arm64"])
         );
+        assert_eq!(
+            get_v["engine"]["preflight"]["no_wheel_platforms"],
+            json!(["windows", "linux-aarch64"])
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_validation_rejects_contradictory_directory_flags_and_scopes_top_level_opt_in() {
+        let root = tmp_dir("manifest-dir-flags");
+        let tk = demo_toolkits(&root);
+
+        // 1. Contradictory input_kind = "file" + accepts_directory = true on [[inputs]]
+        write_ramses_dir_toolkit(
+            &tk,
+            "contra_slot",
+            "",
+            "input_kind = \"file\"\naccepts_directory = true",
+        );
+        let e1 = load_manifest(&tk, "contra_slot").unwrap_err();
+        assert!(e1.contains("contradicts"), "{e1}");
+
+        // 2. Contradictory input_kind = "file" + kind = "directory" on [[inputs]]
+        std::fs::create_dir_all(tk.join("contra_kind")).unwrap();
+        std::fs::write(
+            tk.join("contra_kind/toolkit.toml"),
+            r#"id = "contra_kind"
+name = "Contra Kind"
+[upstream]
+package = "demo"
+import = "demo"
+[[inputs]]
+id = "snap"
+kind = "directory"
+label = "Snap"
+input_kind = "file"
+[[actions]]
+id = "a"
+label = "A"
+entry = "adapter.py:a"
+"#,
+        )
+        .unwrap();
+        let e2 = load_manifest(&tk, "contra_kind").unwrap_err();
+        assert!(e2.contains("contradicts"), "{e2}");
+
+        // 3. Contradictory top-level input_kind = "file" + accepts_directory = true
+        write_ramses_dir_toolkit(
+            &tk,
+            "contra_top",
+            "input_kind = \"file\"\naccepts_directory = true",
+            "",
+        );
+        let e3 = load_manifest(&tk, "contra_top").unwrap_err();
+        assert!(e3.contains("contradicts"), "{e3}");
+
+        // 4. Multi-slot manifest with top-level accepts_directory = true does NOT implicitly
+        //    grant directory acceptance to slots that didn't opt in at the slot level.
+        std::fs::create_dir_all(tk.join("multi_top")).unwrap();
+        std::fs::write(
+            tk.join("multi_top/toolkit.toml"),
+            r#"id = "multi_top"
+name = "Multi Top"
+accepts_directory = true
+[upstream]
+package = "demo"
+import = "demo"
+[[inputs]]
+id = "snapshot"
+kind = "ramses_output"
+label = "Snapshot"
+accepts_directory = true
+[[inputs]]
+id = "params"
+kind = "config"
+label = "Params"
+extensions = [".dat"]
+[[actions]]
+id = "a"
+label = "A"
+entry = "adapter.py:a"
+"#,
+        )
+        .unwrap();
+        let m_multi = load_manifest(&tk, "multi_top").unwrap();
+        assert!(input_accepts_directory(&m_multi, &m_multi.inputs[0]));
+        assert!(!input_accepts_directory(&m_multi, &m_multi.inputs[1]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn directory_input_confinement_covers_max_bytes_fifo_session_example_and_internal_symlinks()
+    {
+        let root = tmp_dir("dir-extra");
+        let tk = demo_toolkits(&root);
+        write_ramses_dir_toolkit(&tk, "ramses", "", "input_kind = \"directory\"");
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        state
+            .labs
+            .set_overrides(Some("python3".into()), Some(tk.clone()));
+        let app = crate::build_router(state.clone());
+        let m = load_manifest(&tk, "ramses").unwrap();
+
+        // 1. Multi-file directory max_bytes overflow is rejected
+        let big_dir = root.join("data/output_big");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        // Each file is below 65536, combined total exceeds 65536
+        std::fs::write(big_dir.join("part1.bin"), vec![b'a'; 40_000]).unwrap();
+        std::fs::write(big_dir.join("part2.bin"), vec![b'b'; 30_000]).unwrap();
+        let err = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("path:{}", big_dir.display()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("limited to 65536 bytes"),
+            "cumulative directory overflow must be rejected: {err}"
+        );
+
+        // 2. session: and example directory confinement
+        let sid = "s-dir-confinement-1";
+        let sess_dir = root.join("cache/labs/sessions").join(sid).join("inputs/snapshot__output_00001");
+        create_sample_ramses_output(&sess_dir);
+        let sess_ref = format!("session:{sid}/snapshot__output_00001");
+        let sess_resolved = resolve_input_ref(&state, &tk, &m, &m.inputs[0], &sess_ref)
+            .expect("valid session directory must resolve");
+        assert_eq!(sess_resolved, std::fs::canonicalize(&sess_dir).unwrap());
+        let sess_escape = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("session:{sid}/../output_00001"),
+        )
+        .unwrap_err();
+        assert!(sess_escape.contains("bad file name"), "{sess_escape}");
+
+        // Example directory inside toolkit folder
+        let ex_dir = tk.join("ramses/examples/output_ex");
+        create_sample_ramses_output(&ex_dir);
+        write_ramses_dir_toolkit(
+            &tk,
+            "ramses_ex",
+            "",
+            "input_kind = \"directory\"\nexample = \"examples/output_ex\"",
+        );
+        std::fs::create_dir_all(tk.join("ramses_ex/examples/output_ex")).unwrap();
+        create_sample_ramses_output(&tk.join("ramses_ex/examples/output_ex"));
+        let m_ex = load_manifest(&tk, "ramses_ex").unwrap();
+        let ex_resolved = resolve_input_ref(&state, &tk, &m_ex, &m_ex.inputs[0], "example")
+            .expect("confined example directory must resolve");
+        assert_eq!(
+            ex_resolved,
+            std::fs::canonicalize(tk.join("ramses_ex/examples/output_ex")).unwrap()
+        );
+
+        // Escaping example directory is rejected
+        write_ramses_dir_toolkit(
+            &tk,
+            "ramses_ex_esc",
+            "",
+            "input_kind = \"directory\"\nexample = \"../ramses/examples/output_ex\"",
+        );
+        let m_ex_esc = load_manifest(&tk, "ramses_ex_esc").unwrap();
+        let ex_esc_err = resolve_input_ref(&state, &tk, &m_ex_esc, &m_ex_esc.inputs[0], "example")
+            .unwrap_err();
+        assert!(
+            ex_esc_err.contains("escapes the toolkit folder"),
+            "{ex_esc_err}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::symlink;
+
+            // 3. Non-file entry (FIFO) inside directory is rejected
+            let fifo_dir = root.join("data/output_fifo");
+            create_sample_ramses_output(&fifo_dir);
+            let fifo_path = fifo_dir.join("pipe.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            let fifo_err = resolve_input_ref(
+                &state,
+                &tk,
+                &m,
+                &m.inputs[0],
+                &format!("path:{}", fifo_dir.display()),
+            )
+            .unwrap_err();
+            assert!(
+                fifo_err.contains("unsupported non-file entry"),
+                "FIFO must be rejected: {fifo_err}"
+            );
+
+            // 4. Confined internal directory symlink MUST be explicitly rejected (not silently dropped)
+            let internal_dir_sym = root.join("data/output_dir_symlink");
+            create_sample_ramses_output(&internal_dir_sym);
+            symlink(
+                internal_dir_sym.join("meta"),
+                internal_dir_sym.join("meta_alias"),
+            )
+            .unwrap();
+            let dir_sym_err = resolve_input_ref(
+                &state,
+                &tk,
+                &m,
+                &m.inputs[0],
+                &format!("path:{}", internal_dir_sym.display()),
+            )
+            .unwrap_err();
+            assert!(
+                dir_sym_err.contains("unsupported directory symlink"),
+                "confined directory symlink must be explicitly rejected: {dir_sym_err}"
+            );
+
+            // 5. Confined internal regular-file symlink is accepted, materialized into job copy,
+            //    included in provenance & export zip, while raw symlinks in job dir are skipped by zip
+            let internal_file_sym = root.join("data/output_file_symlink");
+            create_sample_ramses_output(&internal_file_sym);
+            symlink(
+                internal_file_sym.join("info_00001.txt"),
+                internal_file_sym.join("info_alias.txt"),
+            )
+            .unwrap();
+            let (code, v) = call(
+                &app,
+                "POST",
+                "/api/labs/run",
+                Body::from(
+                    json!({
+                        "toolkit": "ramses",
+                        "action": "inspect",
+                        "inputs": { "snapshot": format!("path:{}", internal_file_sym.display()) },
+                        "options": {}
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+            let job_id = v["job_id"].as_str().unwrap().to_string();
+            let job_dir = root.join("cache/labs/jobs").join(&job_id);
+            let req_json = read_json(&job_dir.join("request.json")).unwrap();
+            assert_eq!(req_json["input_limits"]["snapshot"]["allow_dir"], true);
+            assert_eq!(req_json["input_limits"]["snapshot"]["max_bytes"], 65536);
+
+            let done = wait_terminal(&app, &job_id).await;
+            assert_eq!(done["job"]["status"], "succeeded", "{done}");
+            assert_eq!(done["summary"]["count"], 5, "{done}");
+
+            // Plant an extra symlink inside artifacts/ to verify build_export_zip skips symlinks
+            symlink(Path::new("/etc/passwd"), job_dir.join("artifacts/sneaky_link")).unwrap();
+            let zip_bytes = build_export_zip(&job_dir, None, None).unwrap();
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+            assert!(
+                zip.by_name("inputs/snapshot__output_file_symlink/info_alias.txt")
+                    .is_ok(),
+                "materialized confined file symlink must be in export zip"
+            );
+            assert!(
+                zip.by_name("artifacts/sneaky_link").is_err(),
+                "symlinks inside job directory must be skipped by export zip"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
