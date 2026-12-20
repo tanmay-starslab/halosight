@@ -397,8 +397,9 @@ describe('GalpyToolkitModal configuration, registration, and UI invariants', () 
         const modal = new GalpyToolkitModal();
         // Verify initial ARIA wiring before open
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].id, 'galpy-tab-orbit');
+        assert.equal(tabs[4].id, 'galpy-tab-lab');
         assert.equal(tabs[0].getAttribute('aria-controls'), 'galpy-stage');
         const stage = modal.el.querySelector<HTMLElement>('#galpy-stage');
         assert.ok(stage);

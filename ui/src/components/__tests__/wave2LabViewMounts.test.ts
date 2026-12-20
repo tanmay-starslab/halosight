@@ -272,4 +272,71 @@ describe('Wave-2 real-upstream LabView integration in existing modals (happy-dom
       });
     });
   }
+
+  it('galpy-gala: detaches LabView when switching back to built-in tabs while simulation is failed or pending', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+
+      let getLabCalls = 0;
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ error: 'solver offline' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+      labApi.getLab = async (id: string) => {
+        getLabCalls += 1;
+        return {
+          manifest: makeManifest(id, 'galpy'),
+          engine: { available: true, package: 'galpy', version: '1.10.2', python: 'python3' },
+        };
+      };
+      labApi.getSession = async () => null;
+      labApi.sessions = async () => [];
+
+      const modal = new GalpyToolkitModal();
+      try {
+        modal.open();
+        await tick();
+
+        const labTab = document.body.querySelector<HTMLButtonElement>('#galpy-tab-lab')!;
+        labTab.click();
+        await tick();
+
+        const stage = document.body.querySelector<HTMLElement>('#galpy-stage')!;
+        assert.ok(stage.querySelector('.lab-view[data-lab-toolkit="galpy-gala"]'));
+
+        // Clicking LabView's Built-in (HaloSight) button detaches LabView even when this.result is null
+        stage.querySelector<HTMLButtonElement>('[data-lab-builtin]')?.click();
+        await tick();
+        assert.equal(stage.querySelector('.lab-view'), null);
+        assert.equal(document.body.querySelector('.galpy-tk-body.galpy-tk-body-lab'), null);
+        assert.match(stage.textContent ?? '', /solver offline/);
+
+        // Switching back to Your data preserves the existing LabView without reloading
+        labTab.click();
+        await tick();
+        assert.ok(stage.querySelector('.lab-view[data-lab-toolkit="galpy-gala"]'));
+        assert.equal(getLabCalls, 1);
+
+        // Switching to rotcurve / conservation / export also detaches LabView when this.result is null
+        for (const tabId of ['#galpy-tab-rotcurve', '#galpy-tab-conservation', '#galpy-tab-export']) {
+          labTab.click();
+          await tick(5);
+          assert.ok(stage.querySelector('.lab-view[data-lab-toolkit="galpy-gala"]'));
+          document.body.querySelector<HTMLButtonElement>(tabId)?.click();
+          await tick(5);
+          assert.equal(stage.querySelector('.lab-view'), null, `${tabId} must detach LabView`);
+        }
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+      }
+    });
+  });
 });

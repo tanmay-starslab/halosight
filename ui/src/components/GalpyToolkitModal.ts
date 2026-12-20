@@ -708,6 +708,7 @@ export class GalpyToolkitModal {
   private bridgeStatus: GalpyBridgeStatus | null = null;
   private activeTab: GalpyTabId = 'orbit';
   private errorMessage: string | null = null;
+  private isRunning = false;
 
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
@@ -833,12 +834,31 @@ export class GalpyToolkitModal {
     }
   }
 
+  private detachLabView(host: HTMLElement): void {
+    if (this.labView && this.labView.el.parentElement === host) {
+      this.labView.el.remove();
+    }
+  }
+
+  private renderBuiltInPendingOrUnavailable(stage: HTMLElement, title: string): void {
+    if (this.isRunning) {
+      stage.innerHTML = renderSkeletonCardStack({
+        label: `Loading ${title} diagnostics`,
+        cards: [{ titleWidth: 42, lineWidths: [88, 72] }],
+      });
+      return;
+    }
+    const detail = this.errorMessage ?? 'Click Run Simulation to compute built-in diagnostics for this view.';
+    stage.innerHTML = `<div class="galpy-tk-canvas-card"><div class="galpy-tk-canvas-title"><span>${escapeHtml(title)}</span><span>Built-in preview</span></div><div class="galpy-tk-status-line" style="padding:0;">${escapeHtml(detail)}</div></div>`;
+  }
+
   private disposeLabView(): void {
     this.labView?.destroy();
     this.labView = null;
   }
 
   private abortPendingRequests(): void {
+    this.isRunning = false;
     if (this.runAbort) {
       this.runAbort.abort();
       this.runAbort = null;
@@ -1368,6 +1388,7 @@ export class GalpyToolkitModal {
     const gen = ++this.runRequestGen;
 
     this.errorMessage = null;
+    this.isRunning = true;
     const runBtn = this.q<HTMLButtonElement>('#galpy-run-btn');
     if (runBtn) runBtn.disabled = true;
     this.updateStatusLine('Integrating 3D orbit and Staeckel actions...');
@@ -1409,6 +1430,7 @@ export class GalpyToolkitModal {
       this.updateStatusLine('Request failed');
     } finally {
       if (gen === this.runRequestGen) {
+        this.isRunning = false;
         const runBtn = this.q<HTMLButtonElement>('#galpy-run-btn');
         if (runBtn) runBtn.disabled = false;
       }
@@ -1513,9 +1535,22 @@ export class GalpyToolkitModal {
       this.ensureLabViewMounted(stage);
       return;
     }
+    this.detachLabView(stage);
     const hasUpstream =
       this.upstreamResult?.engine_mode === 'upstream' && Boolean(this.upstreamResult.result);
-    if (!this.result && !hasUpstream) return;
+    if (!this.result && !hasUpstream) {
+      if (this.isRunning) {
+        this.setColdLoading(true);
+      } else {
+        this.setColdLoading(false);
+        if (this.errorMessage) {
+          this.renderBuiltInPendingOrUnavailable(stage, 'Orbit Integration Unavailable');
+        } else {
+          stage.replaceChildren();
+        }
+      }
+      return;
+    }
 
     if (this.activeTab === 'orbit') {
       stage.innerHTML = `
@@ -1533,7 +1568,10 @@ export class GalpyToolkitModal {
       this.drawOrbitXY();
       this.drawOrbitRZ();
     } else if (this.activeTab === 'rotcurve') {
-      if (!this.result) return;
+      if (!this.result) {
+        this.renderBuiltInPendingOrUnavailable(stage, 'Circular Velocity Decomposition v_c(R)');
+        return;
+      }
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Circular Velocity Decomposition v_c(R)</span><span>km s⁻¹ vs kpc</span></div>
@@ -1542,7 +1580,10 @@ export class GalpyToolkitModal {
       `;
       this.drawRotationCurve();
     } else if (this.activeTab === 'conservation') {
-      if (!this.result) return;
+      if (!this.result) {
+        this.renderBuiltInPendingOrUnavailable(stage, 'Jacobi Integral Conservation');
+        return;
+      }
       const a = this.result.actions;
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
@@ -1560,7 +1601,10 @@ export class GalpyToolkitModal {
       `;
       this.drawConservation();
     } else {
-      if (!this.result) return;
+      if (!this.result) {
+        this.renderBuiltInPendingOrUnavailable(stage, 'Python & BibTeX Export');
+        return;
+      }
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>run_galpy_gala.py (Reproducible External Script)</span><span>gala + galpy</span></div>
