@@ -9,7 +9,7 @@ from __future__ import annotations
 import inspect
 
 
-def compute(spec_path, opt, log=print):
+def compute(spec_path, opt, log=print, _plot_data=None):
     """Read a 1D spectrum, build XSpectrum1D, query LineList, and run AbsLine.measure_restew/measure_aodm."""
     import importlib.metadata as meta
     import math
@@ -19,7 +19,7 @@ def compute(spec_path, opt, log=print):
     import numpy as np
 
     try:
-        import linetools  # noqa: F401
+        import linetools
         from astropy import units as u
         from linetools.lists.linelist import LineList
         from linetools.spectra.xspectrum1d import XSpectrum1D
@@ -33,11 +33,11 @@ def compute(spec_path, opt, log=print):
     try:
         lt_version = meta.version("linetools")
     except Exception:
-        lt_version = "installed"
+        lt_version = str(getattr(linetools, "__version__", "installed"))
 
     v_min = float(opt["v_min_kms"])
     v_max = float(opt["v_max_kms"])
-    if v_min >= v_max:
+    if not (math.isfinite(v_min) and math.isfinite(v_max)) or v_min >= v_max:
         raise ValueError(f"v_min_kms ({v_min}) must be strictly less than v_max_kms ({v_max})")
 
     z_abs = float(opt["z_abs"])
@@ -45,10 +45,57 @@ def compute(spec_path, opt, log=print):
         raise ValueError("z_abs must be finite")
 
     linelist_name = str(opt["linelist"])
+    supported_lists = ("Strong", "ISM", "HI", "EUV")
+    if linelist_name not in supported_lists:
+        raise ValueError(f"Unsupported linetools LineList {linelist_name!r}; expected one of {supported_lists}")
+
     snr_threshold = float(opt["snr_threshold"])
+    if not math.isfinite(snr_threshold) or snr_threshold <= 0.0:
+        raise ValueError(f"snr_threshold ({snr_threshold}) must be finite and > 0")
+
     max_lines = int(opt["max_lines"])
+    if max_lines < 1:
+        raise ValueError(f"max_lines ({max_lines}) must be >= 1")
+
     normalized = bool(opt["normalized"])
     poly_order = int(opt["poly_order"])
+    if not normalized and poly_order < 0:
+        raise ValueError("poly_order must be >= 0 when normalized is false")
+
+    def _unit_to_aa_scale(unit_str):
+        u_clean = str(unit_str or "").strip()
+        if not u_clean:
+            return 1.0
+        low = u_clean.lower().replace(" ", "")
+        if low in ("a", "aa", "ang", "angstrom", "angstroms"):
+            return 1.0
+        if low in ("nm", "nanometer", "nanometers"):
+            return 10.0
+        if low in ("um", "micron", "microns", "micrometer", "micrometers"):
+            return 1.0e4
+        if low in ("m", "meter", "meters"):
+            return 1.0e10
+        if low in ("cm", "centimeter", "centimeters"):
+            return 1.0e8
+        raise ValueError(f"Unsupported FITS wavelength unit {u_clean!r}; expected Angstrom/nm/um/m")
+
+    def _is_air_frame(hdr, primary_hdr=None):
+        for h in (hdr, primary_hdr):
+            if h is None:
+                continue
+            ctype = str(h.get("CTYPE1", "")).upper()
+            if "AWAV" in ctype or "AIR" in ctype:
+                return True
+            if h.get("AIR") is True or h.get("VACUUM") is False:
+                return True
+            if str(h.get("VACUUM", "")).strip().upper() in ("F", "FALSE", "0", "NO"):
+                return True
+        return False
+
+    def _air_to_vac(lam_air):
+        s2 = (1.0e4 / np.maximum(lam_air, 2000.0)) ** 2
+        n_air = 1.0 + 0.0000834254 + 0.02406147 / (130.0 - s2) + 0.00015998 / (38.9 - s2)
+        return np.where(lam_air > 2000.0, lam_air * n_air, lam_air)
 
     p = Path(spec_path)
     cont_in = None
@@ -58,28 +105,82 @@ def compute(spec_path, opt, log=print):
         except ImportError as exc:
             raise ImportError("astropy is required to read FITS spectra in the 'cgm' environment") from exc
         with fits.open(p) as hdul:
+            primary_hdr = hdul[0].header if len(hdul) > 0 else None
             hdu = next((h for h in hdul if h.data is not None), None)
             if hdu is None:
                 raise ValueError("FITS file has no data HDU")
             data = hdu.data
-            cols = {c.lower(): c for c in getattr(data, "names", []) or []}
-            w_key = next((cols[k] for k in ("wave", "wavelength", "lambda", "loglam") if k in cols), None)
-            f_key = next((cols[k] for k in ("flux", "flx") if k in cols), None)
-            e_key = next((cols[k] for k in ("error", "err", "flux_err", "ivar") if k in cols), None)
-            c_key = next((cols[k] for k in ("cont", "continuum", "co") if k in cols), None)
-            if not (w_key and f_key):
-                raise ValueError("FITS table must contain WAVE/WAVELENGTH and FLUX columns")
-            wave = np.asarray(data[w_key], dtype=float)
-            if w_key.lower() == "loglam":
-                wave = 10.0 ** wave
-            flux = np.asarray(data[f_key], dtype=float)
-            if e_key:
-                err_raw = np.asarray(data[e_key], dtype=float)
-                error = np.where(err_raw > 0, 1.0 / np.sqrt(err_raw), 0.0) if e_key.lower() == "ivar" else err_raw
+            names = getattr(data, "names", None)
+            if names:
+                cols = {c.lower(): c for c in names}
+                w_key = next((cols[k] for k in ("wave", "wavelength", "lambda", "loglam") if k in cols), None)
+                f_key = next((cols[k] for k in ("flux", "flx") if k in cols), None)
+                e_key = next((cols[k] for k in ("error", "err", "flux_err", "ivar") if k in cols), None)
+                c_key = next((cols[k] for k in ("cont", "continuum", "co") if k in cols), None)
+                if not (w_key and f_key):
+                    raise ValueError("FITS table must contain WAVE/WAVELENGTH and FLUX columns")
+                wave = np.asarray(data[w_key], dtype=float)
+                if w_key.lower() == "loglam":
+                    wave = 10.0 ** wave
+                w_idx = list(names).index(w_key) + 1
+                wave = wave * _unit_to_aa_scale(hdu.header.get(f"TUNIT{w_idx}", ""))
+                if _is_air_frame(hdu.header, primary_hdr):
+                    wave = _air_to_vac(wave)
+                flux = np.asarray(data[f_key], dtype=float)
+                if c_key:
+                    cont_in = np.asarray(data[c_key], dtype=float)
+                if e_key:
+                    err_raw = np.asarray(data[e_key], dtype=float)
+                    if e_key.lower() == "ivar":
+                        error = np.zeros_like(err_raw, dtype=float)
+                        good_ivar = np.isfinite(err_raw) & (err_raw > 0.0)
+                        error[good_ivar] = 1.0 / np.sqrt(err_raw[good_ivar])
+                        keep = good_ivar & np.isfinite(wave) & np.isfinite(flux)
+                        wave, flux, error = wave[keep], flux[keep], error[keep]
+                        if cont_in is not None:
+                            cont_in = cont_in[keep]
+                    else:
+                        error = err_raw
+                else:
+                    error = np.full_like(flux, max(1e-3, 0.05 * float(np.nanmedian(np.abs(flux)))))
             else:
-                error = np.full_like(flux, max(1e-3, 0.05 * float(np.nanmedian(np.abs(flux)))))
-            if c_key:
-                cont_in = np.asarray(data[c_key], dtype=float)
+                flux = np.asarray(data, dtype=float).squeeze()
+                if flux.ndim != 1:
+                    raise ValueError("FITS image HDU must be a 1D spectrum or a FITS table")
+                hdr = hdu.header
+                crval = hdr.get("CRVAL1")
+                cdelt = hdr.get("CDELT1", hdr.get("CD1_1"))
+                if crval is None or cdelt is None:
+                    raise ValueError("FITS 1D image HDU must define CRVAL1 and CDELT1/CD1_1")
+                crpix = float(hdr.get("CRPIX1", 1.0))
+                wave = float(crval) + (np.arange(flux.size, dtype=float) + 1.0 - crpix) * float(cdelt)
+                ctype1 = str(hdr.get("CTYPE1", "")).upper()
+                if "LOG" in ctype1 or int(hdr.get("DC-FLAG", 0)) == 1:
+                    wave = 10.0 ** wave
+                wave = wave * _unit_to_aa_scale(hdr.get("CUNIT1", ""))
+                if _is_air_frame(hdr, primary_hdr):
+                    wave = _air_to_vac(wave)
+                err_hdu = next(
+                    (
+                        h for h in hdul
+                        if h is not hdu and h.data is not None and getattr(h.data, "names", None) is None
+                        and np.asarray(h.data).squeeze().shape == flux.shape
+                    ),
+                    None,
+                )
+                if err_hdu is not None:
+                    err_raw = np.asarray(err_hdu.data, dtype=float).squeeze()
+                    ext_name = str(err_hdu.header.get("EXTNAME", "")).upper()
+                    if "IVAR" in ext_name:
+                        error = np.zeros_like(err_raw, dtype=float)
+                        good_ivar = np.isfinite(err_raw) & (err_raw > 0.0)
+                        error[good_ivar] = 1.0 / np.sqrt(err_raw[good_ivar])
+                        keep = good_ivar & np.isfinite(wave) & np.isfinite(flux)
+                        wave, flux, error = wave[keep], flux[keep], error[keep]
+                    else:
+                        error = err_raw
+                else:
+                    error = np.full_like(flux, max(1e-3, 0.05 * float(np.nanmedian(np.abs(flux)))))
     else:
         delim_opt = opt.get("delimiter", "auto")
         delim_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
@@ -91,7 +192,7 @@ def compute(spec_path, opt, log=print):
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
                     continue
-                if sep is None and "," in line and len(line.split(",")) >= 2:
+                if delim_opt == "auto" and "," in line and len(line.split(",")) >= 2:
                     parts = [c.strip() for c in line.split(",") if c.strip()]
                 else:
                     parts = line.split(sep)
@@ -213,8 +314,7 @@ def compute(spec_path, opt, log=print):
         obs_w = wrest * (1.0 + z_abs)
         if obs_w < wave[0] or obs_w > wave[-1]:
             continue
-        r_w = wave / obs_w
-        vel = c_kms * (r_w * r_w - 1.0) / (r_w * r_w + 1.0)
+        vel = c_kms * (wave / obs_w - 1.0)
         in_win = (vel >= v_min) & (vel <= v_max)
         if int(np.sum(in_win)) < 3:
             continue
@@ -224,16 +324,31 @@ def compute(spec_path, opt, log=print):
         al.limits.set([v_min, v_max] * u.km / u.s)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            al.measure_restew()
-            al.measure_aodm()
+            al.measure_restew(nsig=snr_threshold)
+            al.measure_aodm(nsig=snr_threshold)
 
         ew_q = al.attrib.get("EW")
         sig_ew_q = al.attrib.get("sig_EW")
-        ew_ma = fin(ew_q.to_value(u.AA) * 1000.0) if ew_q is not None else None
-        ew_err_ma = fin(sig_ew_q.to_value(u.AA) * 1000.0) if sig_ew_q is not None else None
-        log_n = fin(al.attrib.get("logN"))
-        log_n_err = fin(al.attrib.get("sig_logN"))
+        if hasattr(ew_q, "to_value") and hasattr(sig_ew_q, "to_value"):
+            ew_ma = fin(ew_q.to_value(u.AA) * 1000.0)
+            ew_err_ma = fin(sig_ew_q.to_value(u.AA) * 1000.0)
+        else:
+            ew_ma = None
+            ew_err_ma = None
+
         flag_n = int(al.attrib.get("flag_N", 0))
+        n_col = al.attrib.get("N")
+        n_lin = fin(_scalar(n_col)) if n_col is not None else None
+        if (
+            flag_n == 0
+            or (n_col is not None and (n_lin is None or n_lin <= 0.0))
+            or (flag_n == 3 and (ew_ma is None or ew_ma <= 0.0))
+        ):
+            log_n = None
+            log_n_err = None
+        else:
+            log_n = fin(al.attrib.get("logN"))
+            log_n_err = fin(al.attrib.get("sig_logN"))
 
         nf_w = norm_flux[in_win]
         ne_w = np.maximum(norm_err[in_win], 1e-6)
@@ -279,17 +394,29 @@ def compute(spec_path, opt, log=print):
     for ion, rows in by_ion.items():
         det_rows = [r for r in rows if r["detected"] and r["log_n_aodm"] is not None]
         good = [r for r in det_rows if r["flag_n"] == 1 and r["log_n_aodm_err"] is not None and r["log_n_aodm_err"] > 0.0]
+        sat_rows = [r for r in det_rows if r["flag_n"] == 2]
+        limit_rows = [r for r in det_rows if r["flag_n"] == 3]
         if good:
             weights = np.array([1.0 / (r["log_n_aodm_err"] ** 2) for r in good], dtype=float)
             vals = np.array([r["log_n_aodm"] for r in good], dtype=float)
             log_n_rec = float(np.sum(weights * vals) / np.sum(weights))
             log_n_err_rec = float(1.0 / np.sqrt(np.sum(weights)))
             status = "detected"
+        elif sat_rows:
+            best = max(sat_rows, key=lambda r: (r["log_n_aodm"], r["snr_peak"] or 0.0))
+            log_n_rec = best["log_n_aodm"]
+            log_n_err_rec = best["log_n_aodm_err"]
+            status = "saturated_lower_limit"
+        elif limit_rows:
+            best = max(limit_rows, key=lambda r: r["snr_peak"] or 0.0)
+            log_n_rec = best["log_n_aodm"]
+            log_n_err_rec = best["log_n_aodm_err"]
+            status = "upper_limit"
         elif det_rows:
             best = max(det_rows, key=lambda r: r["snr_peak"] or 0.0)
             log_n_rec = best["log_n_aodm"]
             log_n_err_rec = best["log_n_aodm_err"]
-            status = "saturated_or_limit"
+            status = "limit"
         else:
             log_n_rec = None
             log_n_err_rec = None
@@ -302,6 +429,11 @@ def compute(spec_path, opt, log=print):
             "log_n_reconciled_err": round(log_n_err_rec, 4) if log_n_err_rec is not None else None,
             "status": status,
         })
+
+    if _plot_data is not None:
+        _plot_data["wave"] = wave
+        _plot_data["norm_flux"] = norm_flux
+        _plot_data["norm_err"] = norm_err
 
     return {
         "linetools_version": lt_version,
@@ -319,50 +451,21 @@ def compute(spec_path, opt, log=print):
     }
 
 
-def _figure(spec_path, opt, res, png_path):
-    """Plot velocity profiles for up to 4 top measured transitions."""
+def _figure(spec_path, opt, res, png_path, plot_data=None):
+    """Plot velocity profiles for up to 4 top measured transitions using the same continuum as compute."""
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     import numpy as np
 
-    waves, fluxes, errs, conts = [], [], [], []
-    has_cont = True
-    with open(spec_path, encoding="utf-8") as fh:
-        for raw_line in fh:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [c.strip() for c in line.split(",")] if "," in line else line.split()
-            if len(parts) < 2:
-                continue
-            try:
-                w = float(parts[0])
-                f = float(parts[1])
-                e = float(parts[2]) if len(parts) >= 3 else 0.05 * max(abs(f), 1.0)
-                c_val = float(parts[3]) if len(parts) >= 4 else None
-            except ValueError:
-                continue
-            waves.append(w)
-            fluxes.append(f)
-            errs.append(e)
-            if c_val is None:
-                has_cont = False
-            else:
-                conts.append(c_val)
-    wave = np.asarray(waves, dtype=float)
-    flux = np.asarray(fluxes, dtype=float)
-    error = np.asarray(errs, dtype=float)
-    if has_cont and len(conts) == len(waves):
-        cont = np.asarray(conts, dtype=float)
-    elif bool(opt["normalized"]):
-        cont = np.ones_like(flux)
-    else:
-        med = float(np.median(flux))
-        cont = np.full_like(flux, med if med > 0.0 else 1.0)
-    fnorm = flux / cont
-    enorm = error / cont
+    if plot_data is None:
+        plot_data = {}
+        compute(spec_path, opt, log=lambda _: None, _plot_data=plot_data)
+
+    wave = plot_data["wave"]
+    fnorm = plot_data["norm_flux"]
+    enorm = plot_data["norm_err"]
 
     plot_lines = res["lines"][:4]
     n_panels = max(len(plot_lines), 1)
@@ -376,7 +479,7 @@ def _figure(spec_path, opt, res, png_path):
     for idx, row in enumerate(plot_lines):
         ax = axes[idx, 0]
         obs_w = float(row["wrest_a"]) * (1.0 + z_abs)
-        vel = c_kms * ((wave / obs_w) ** 2 - 1.0) / ((wave / obs_w) ** 2 + 1.0)
+        vel = c_kms * (wave / obs_w - 1.0)
         sel = np.abs(vel) <= half_span
         ax.step(vel[sel], fnorm[sel], where="mid", color="#1f4e78", lw=1.1, label="Normalized flux")
         ax.fill_between(vel[sel], fnorm[sel] - enorm[sel], fnorm[sel] + enorm[sel], step="mid", color="#1f4e78", alpha=0.18)
@@ -400,7 +503,8 @@ def _table(columns, rows):
 
 def analyze(ctx, inputs, options):
     ctx.progress(None, "identifying transitions and measuring EW/AODM with linetools")
-    res = compute(inputs["spectrum"], options, log=ctx.log)
+    plot_data = {} if options["figure"] else None
+    res = compute(inputs["spectrum"], options, log=ctx.log, _plot_data=plot_data)
     ctx.engine("LineList, XSpectrum1D, AbsLine", "linetools", res["linetools_version"], module="linetools")
     ctx.progress(0.7, "writing results")
 
@@ -438,10 +542,10 @@ def analyze(ctx, inputs, options):
     rel = ctx.write_json("results.json", res)
     ctx.artifact("json", rel, "results.json")
 
-    if options["figure"] and not str(inputs["spectrum"]).lower().endswith(".fits"):
+    if options["figure"]:
         ctx.progress(0.85, "plotting absorption velocity profiles")
         try:
-            _figure(inputs["spectrum"], options, res, ctx.out_dir / "lines.png")
+            _figure(inputs["spectrum"], options, res, ctx.out_dir / "lines.png", plot_data=plot_data)
             ctx.artifact("figure", "artifacts/lines.png", "linetools absorption velocity profiles")
         except Exception as exc:
             ctx.log(f"figure skipped: {exc}")

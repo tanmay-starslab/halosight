@@ -150,7 +150,7 @@ def _install_stub_voigtfit(monkeypatch):
             popt = types.SimpleNamespace(redchi=1.05, nfree=100, ndata=106, nvarys=6)
             return popt, 105.0
 
-        def sum_components(self, ions, rejection=False):
+        def sum_components(self, ions, components=None, rejection=False):
             tot = {ion: 14.15 for ion in ions}
             err = {ion: 0.03 for ion in ions}
             return tot, err
@@ -168,6 +168,9 @@ def test_manifest_hygiene_and_missing_env_preflight(tmp_path):
     assert MANIFEST["env"] == "cgm"
     assert MANIFEST["upstream"]["package"] == "VoigtFit"
     assert MANIFEST["upstream"]["backend_id"] == "voigtfit"
+    cheb_opt = next(o for o in MANIFEST["options"] if o["id"] == "cheb_order")
+    assert cheb_opt["min"] == 0
+    assert "-1 = disabled" not in cheb_opt.get("help", "")
     assert DEMO.is_file()
 
     # Static-import hygiene: adapter.py must not use dynamic importlib.import_module or __import__
@@ -207,10 +210,24 @@ def test_offline_validation_and_stub_fit(tmp_path, monkeypatch):
     # Option and input validation checks
     with pytest.raises(ValueError, match="cheb_order"):
         mod.compute(str(DEMO), _defaults(normalized=False, cheb_order=-1))
+    with pytest.raises(ValueError, match="res_kms"):
+        mod.compute(str(DEMO), _defaults(res_kms=float("nan")))
+    with pytest.raises(ValueError, match="velspan_kms"):
+        mod.compute(str(DEMO), _defaults(velspan_kms=float("nan")))
     with pytest.raises(ValueError, match="line_tags"):
         mod.compute(str(DEMO), _defaults(line_tags="   "))
+    with pytest.raises(ValueError, match="Duplicate"):
+        mod.compute(str(DEMO), _defaults(line_tags="OVI_1031, OVI_1031"))
     with pytest.raises(ValueError, match="Unknown VoigtFit line tag"):
         mod.compute(str(DEMO), _defaults(line_tags="BAD_9999"))
+
+    comma_file = tmp_path / "comma.csv"
+    comma_file.write_text(
+        "\n".join(f"{1261.0 + i * 0.5:.3f},1.0,0.05" for i in range(30)) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="at least 16 pixels"):
+        mod.compute(str(comma_file), _defaults(delimiter="whitespace"))
 
     short = tmp_path / "short.dat"
     short.write_text("1265.0 1.0 0.05\n1265.1 0.9 0.05\n", encoding="utf-8")
@@ -226,6 +243,19 @@ def test_offline_validation_and_stub_fit(tmp_path, monkeypatch):
     neg_err.write_text("\n".join(f"{1261.0 + i * 0.5:.3f} 1.0 0.0" for i in range(30)) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="strictly positive"):
         mod.compute(str(neg_err), _defaults())
+
+    # sum_components guard when a component has stderr=None
+    orig_fit = sys.modules["VoigtFit"].DataSet.fit
+
+    def _fit_none_stderr(self, verbose=True):
+        popt, chi2 = orig_fit(self, verbose=verbose)
+        self.best_fit["logN1_OVI"].stderr = None
+        return popt, chi2
+
+    monkeypatch.setattr(sys.modules["VoigtFit"].DataSet, "fit", _fit_none_stderr)
+    res_none = mod.compute(str(DEMO), _defaults(figure=False))
+    assert res_none["totals"][0]["log_n_total"] is not None
+    monkeypatch.setattr(sys.modules["VoigtFit"].DataSet, "fit", orig_fit)
 
     # Full stubbed compute + action path via LabContext
     rt_spec = importlib.util.spec_from_file_location("halosight_lab_run_vf", RUNTIME)
@@ -260,6 +290,7 @@ def test_invalid_spectrum_inputs_fail_loudly_upstream(tmp_path):
         (bad_short, _defaults(figure=False), "at least 16 pixels"),
         (bad_unsorted, _defaults(figure=False), "strictly increasing"),
         (bad_oob, _defaults(figure=False), "outside spectrum coverage"),
+        (DEMO, _defaults(figure=False, line_tags="OVI_1031, OVI_1031"), "Duplicate VoigtFit line tag"),
         (DEMO, _defaults(figure=False, line_tags="NOPE_9999"), "Unknown VoigtFit line tag"),
     ]:
         sub = tmp_path / f"{bad_file.stem}_{expected_msg.replace(' ', '_')[:12]}"
@@ -289,18 +320,69 @@ def test_real_upstream_execution_and_run_py_parity(tmp_path):
     assert 13.8 < res["totals"][0]["log_n_total"] < 14.5
     assert (job / "artifacts" / "fit.png").is_file()
 
-    # Spy check: confirm VoigtFit.DataSet.fit is what executes in the upstream python
+    # Spy check: confirm VoigtFit.DataSet.fit runs ONCE even when figure=True
     spy_code = (
-        "import importlib.util, VoigtFit; "
-        f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
-        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-        "calls = []; orig = VoigtFit.DataSet.fit; "
-        "VoigtFit.DataSet.fit = lambda self, *a, **k: (calls.append(list(self.lines.keys())), orig(self, *a, **k))[1]; "
-        f"m.compute({str(DEMO)!r}, {_defaults(figure=False)!r}, log=lambda _: None); "
-        "assert calls == [['OVI_1031', 'OVI_1037']], calls"
+        "import importlib.util, tempfile, VoigtFit\n"
+        "from pathlib import Path\n"
+        f"rt_s = importlib.util.spec_from_file_location('rt', {str(RUNTIME)!r})\n"
+        "rt_m = importlib.util.module_from_spec(rt_s); rt_s.loader.exec_module(rt_m)\n"
+        f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r})\n"
+        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+        "calls = []; orig = VoigtFit.DataSet.fit\n"
+        "VoigtFit.DataSet.fit = lambda self, *a, **k: (calls.append(list(self.lines.keys())), orig(self, *a, **k))[1]\n"
+        "with tempfile.TemporaryDirectory() as d:\n"
+        "    ctx = rt_m.LabContext(Path(d))\n"
+        f"    m.fit(ctx, {{'spectrum': {str(DEMO)!r}}}, {_defaults(figure=True)!r})\n"
+        "    ctx.close()\n"
+        "assert calls == [['OVI_1031', 'OVI_1037']], calls\n"
     )
     spy_proc = subprocess.run([str(py), "-I", "-c", spy_code], capture_output=True, text=True, timeout=120)
     assert spy_proc.returncode == 0, spy_proc.stderr
+
+    # Scaled 10x unnormalized spectrum: plotted data must NOT be double-normalized (median ~ 1.0, not ~ 0.1)
+    scaled = tmp_path / "scaled_10x.dat"
+    raw_lines = DEMO.read_text(encoding="utf-8").splitlines()
+    scaled_lines = [raw_lines[0]]
+    for ln in raw_lines[1:]:
+        w, f, e = ln.split()
+        scaled_lines.append(f"{w} {float(f) * 10.0:.6f} {float(e) * 10.0:.6f}")
+    scaled.write_text("\n".join(scaled_lines) + "\n", encoding="utf-8")
+    scale_code = (
+        "import importlib.util, numpy as np, matplotlib.axes; "
+        f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
+        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+        "plotted_y = []; orig_step = matplotlib.axes.Axes.step\n"
+        "def spy_step(self, x, y, *a, **k):\n"
+        "    plotted_y.append(np.asarray(y, dtype=float))\n"
+        "    return orig_step(self, x, y, *a, **k)\n"
+        "matplotlib.axes.Axes.step = spy_step\n"
+        "pd = {}; "
+        f"m.compute({str(scaled)!r}, {_defaults(normalized=False, cheb_order=1)!r}, log=lambda _: None, _plot_data=pd); "
+        f"m._figure({str(scaled)!r}, {_defaults(normalized=False, cheb_order=1)!r}, {str(tmp_path / 'scaled.png')!r}, plot_data=pd); "
+        "assert len(plotted_y) == 2 and all(0.85 < float(np.median(y)) < 1.15 for y in plotted_y), [float(np.median(y)) for y in plotted_y]"
+    )
+    scale_proc = subprocess.run([str(py), "-I", "-c", scale_code], capture_output=True, text=True, timeout=120)
+    assert scale_proc.returncode == 0, scale_proc.stderr
+    assert (tmp_path / "scaled.png").is_file()
+
+    # FITS table input with ivar (including a masked 0.0 pixel) and figure=True
+    fits_path = tmp_path / "demo_ivar.fits"
+    fits_code = (
+        "import numpy as np; from astropy.io import fits; "
+        f"d = np.loadtxt({str(DEMO)!r}, skiprows=1); "
+        "ivar = 1.0 / (d[:, 2] ** 2); ivar[0] = 0.0; "
+        "cols = fits.ColDefs([fits.Column(name='WAVE', format='D', array=d[:, 0]), "
+        "fits.Column(name='FLUX', format='D', array=d[:, 1]), "
+        "fits.Column(name='IVAR', format='D', array=ivar)]); "
+        f"fits.BinTableHDU.from_columns(cols).writeto({str(fits_path)!r}, overwrite=True)"
+    )
+    assert subprocess.run([str(py), "-I", "-c", fits_code], capture_output=True, text=True, timeout=60).returncode == 0
+    fits_job_parent = tmp_path / "fits_run"
+    fits_job_parent.mkdir()
+    f_proc, f_job, _ = _run_job(py, fits_job_parent, {"spectrum": str(fits_path)}, _defaults(figure=True))
+    assert f_proc.returncode == 0, f_proc.stdout + f_proc.stderr
+    assert "RuntimeWarning" not in f_proc.stderr
+    assert (f_job / "artifacts" / "fit.png").is_file()
 
     # Standalone run.py must reproduce artifacts/results.json bit-for-bit
     out = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=120)

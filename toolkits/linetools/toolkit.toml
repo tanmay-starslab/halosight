@@ -29,9 +29,9 @@ example = "examples/demo_cos_ovi_doublet.dat"
 id = "linelist"
 type = "enum"
 label = "linetools LineList"
-choices = ["Strong", "ISM", "HI", "EUV", "Galaxy", "CO", "H2"]
+choices = ["Strong", "ISM", "HI", "EUV"]
 default = "Strong"
-help = "Atomic/molecular transition catalog from linetools.lists.linelist.LineList"
+help = "Atomic/ionic transition catalog from linetools.lists.linelist.LineList (Strong, ISM, HI, EUV)"
 
 [[options]]
 id = "z_abs"

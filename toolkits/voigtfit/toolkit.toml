@@ -76,11 +76,11 @@ id = "cheb_order"
 type = "int"
 label = "Chebyshev continuum order"
 default = 1
-min = -1
+min = 0
 max = 5
 when = "normalized == false"
 advanced = true
-help = "Maximum Chebyshev polynomial order per fitting region (0 = constant, 1 = linear, -1 = disabled)"
+help = "Maximum Chebyshev polynomial order per fitting region (0 = constant, 1 = linear)"
 
 [[options]]
 id = "initial_b_kms"
