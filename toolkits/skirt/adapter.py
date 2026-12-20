@@ -13,22 +13,53 @@ def compute(inputs, opt, log=print):
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
 
     skirt_install_msg = (
         "needs skirt, not installed (also checked radmc3d). Official install: "
-        "`mamba install -c conda-forge skirt` or build SKIRT 9 from source (https://skirt.ugent.be/), "
-        "or install RADMC-3D (`mamba install -c conda-forge radmc3d`, "
-        "https://www.ita.uni-heidelberg.de/~dullemond/software/radmc-3d/) and set SKIRT_EXE or RADMC3D_EXE. "
-        "Docs: https://skirt.ugent.be/"
+        "build SKIRT 9 from source (https://skirt.ugent.be/ or https://github.com/SKIRT/SKIRT9) "
+        "or build RADMC-3D from source (https://www.ita.uni-heidelberg.de/~dullemond/software/radmc-3d/) "
+        "and set SKIRT_EXE or RADMC3D_EXE (or add `skirt` / `radmc3d` to PATH). Docs: https://skirt.ugent.be/"
     )
     radmc_install_msg = (
         "needs radmc3d, not installed. Official install: "
-        "`mamba install -c conda-forge radmc3d` or build RADMC-3D from source and set RADMC3D_EXE or add `radmc3d` to PATH. "
+        "build RADMC-3D from source (https://www.ita.uni-heidelberg.de/~dullemond/software/radmc-3d/) "
+        "and set RADMC3D_EXE or add `radmc3d` to PATH. "
         "Docs: https://www.ita.uni-heidelberg.de/~dullemond/software/radmc-3d/"
     )
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _resolve_exe(env_vars, candidates):
         for var in env_vars:
@@ -75,8 +106,12 @@ def compute(inputs, opt, log=print):
     n_photons = int(opt.get("n_photons", 100000))
     if not math.isfinite(inc_deg) or not math.isfinite(log_mdust):
         raise ValueError("inclination_deg and log10_mdust_msun must be finite")
-    if n_photons < 1:
-        raise ValueError("n_photons must be >= 1")
+    if not (0.0 <= inc_deg <= 90.0):
+        raise ValueError("inclination_deg must be in [0, 90]")
+    if not (3.0 <= log_mdust <= 11.0):
+        raise ValueError("log10_mdust_msun must be in [3, 11]")
+    if not (1000 <= n_photons <= 10_000_000):
+        raise ValueError("n_photons must be in [1000, 10000000]")
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"config": str(inputs)}
@@ -89,59 +124,97 @@ def compute(inputs, opt, log=print):
     cfg_text = None
     input_source = "generated"
     if cfg_raw is not None and str(cfg_raw).strip():
-        cp = Path(str(cfg_raw))
-        if not cp.is_file():
-            raise FileNotFoundError(f"Config file not found: {cp}")
-        cfg_text = cp.read_text(encoding="utf-8")
-        if not cfg_text.strip():
-            raise ValueError(f"Config file is empty: {cp.name}")
-        input_source = cp.name
+        input_source, cfg_text = _read_bounded_text(cfg_raw, 16_000_000, "Config file")
 
     selected = "skirt" if skirt_exe is not None else "radmc3d"
     exe = skirt_exe if selected == "skirt" else radmc_exe
+    if selected == "skirt" and cfg_text is None:
+        raise ValueError(
+            "SKIRT execution requires an uploaded .ski parameter file "
+            "(leave engine='radmc3d' or upload a valid SKIRT 9 .ski configuration)"
+        )
+
     log(f"Running {selected} executable: {exe.name}")
 
     with tempfile.TemporaryDirectory(prefix="cgs-skirt-lab-") as tmp:
+        tmp_dir = Path(tmp)
         if selected == "skirt":
-            ski_path = Path(tmp) / "halosight.ski"
-            if cfg_text is None:
-                cfg_text = (
-                    '<?xml version="1.0" encoding="UTF-8"?>\n'
-                    '<skirt-simulation-hierarchy type="MonteCarloSimulation" format="9">\n'
-                    f"  <!-- inclination_deg={inc_deg:.2f} log10_mdust_msun={log_mdust:.3f} n_photons={n_photons} -->\n"
-                    "</skirt-simulation-hierarchy>\n"
-                )
+            ski_path = tmp_dir / "halosight.ski"
             ski_path.write_text(cfg_text, encoding="utf-8")
-            cmd = [str(exe), "halosight.ski"]
+            cmds = [[str(exe), "halosight.ski"]]
         else:
-            inp_path = Path(tmp) / "radmc3d.inp"
-            if cfg_text is None:
-                cfg_text = f"nphot = {n_photons}\nincl = {inc_deg:.2f}\n"
-            inp_path.write_text(cfg_text, encoding="utf-8")
-            cmd = [str(exe), "sed"]
+            if cfg_text is not None:
+                (tmp_dir / "radmc3d.inp").write_text(cfg_text, encoding="utf-8")
+                cmds = [[str(exe), "sed", "incl", f"{inc_deg:.2f}"]]
+            else:
+                box_half_cm = 1.495978707e15  # 100 AU
+                vol_cm3 = (2.0 * box_half_cm) ** 3
+                rho_cgs = ((10.0 ** log_mdust) * 1.98847e33) / vol_cm3
+                (tmp_dir / "radmc3d.inp").write_text(
+                    f"nphot = {n_photons}\nincl_dust = 1\nistar_sphere = 0\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "amr_grid.inp").write_text(
+                    "1\n0\n0\n0\n1 1 1\n1 1 1\n"
+                    f"{-box_half_cm:.9e} {box_half_cm:.9e}\n"
+                    f"{-box_half_cm:.9e} {box_half_cm:.9e}\n"
+                    f"{-box_half_cm:.9e} {box_half_cm:.9e}\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "wavelength_micron.inp").write_text(
+                    "5\n0.1\n1.0\n10.0\n100.0\n1000.0\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "stars.inp").write_text(
+                    "2\n1 5\n6.96e10 1.989e33 0.0 0.0 0.0\n"
+                    "0.1\n1.0\n10.0\n100.0\n1000.0\n-5800.0\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "dustopac.inp").write_text(
+                    "2\n1\n"
+                    "===============================================================================\n"
+                    "1\n0\nsilicate\n"
+                    "-------------------------------------------------------------------------------\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "dustkappa_silicate.inp").write_text(
+                    "1\n5\n0.1 10000.0 2000.0\n1.0 1000.0 200.0\n"
+                    "10.0 300.0 20.0\n100.0 20.0 1.0\n1000.0 1.0 0.01\n",
+                    encoding="utf-8",
+                )
+                (tmp_dir / "dust_density.inp").write_text(
+                    f"1\n1\n1\n{rho_cgs:.6e}\n",
+                    encoding="utf-8",
+                )
+                cmds = [[str(exe), "mctherm"], [str(exe), "sed", "incl", f"{inc_deg:.2f}"]]
 
-        proc = subprocess.run(
-            cmd,
-            cwd=tmp,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-            raise RuntimeError(
-                f"{selected} exited with code {proc.returncode}: {' | '.join(detail)}"
+        all_stdout_lines = []
+        last_rc = 0
+        for cmd in cmds:
+            proc = subprocess.run(
+                cmd,
+                cwd=tmp,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=600,
             )
+            last_rc = int(proc.returncode)
+            all_stdout_lines.extend(proc.stdout.splitlines())
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                raise RuntimeError(
+                    f"{selected} exited with code {proc.returncode}: {' | '.join(detail)}"
+                )
         return {
             "toolkit": "skirt",
             "engine": selected,
             "executable": exe.name,
             "input_source": input_source,
-            "returncode": int(proc.returncode),
-            "output_lines": len(proc.stdout.splitlines()),
-            "stdout_tail": "\n".join(proc.stdout.splitlines()[-20:]),
+            "returncode": last_rc,
+            "output_lines": len(all_stdout_lines),
+            "stdout_tail": "\n".join(all_stdout_lines[-20:]),
         }
 
 

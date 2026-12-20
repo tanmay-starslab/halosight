@@ -1,17 +1,17 @@
-# Lab manifest: external THOR binary / package preflight & execution.
+# Lab manifest: external THOR binary preflight & execution.
 id = "thor"
 name = "THOR"
-summary = "Voronoi Monte Carlo resonant-line radiative transfer via external THOR binary or package (requires THOR_EXE or thor)"
+summary = "Voronoi Monte Carlo resonant-line radiative transfer via external THOR binary (requires THOR_EXE or thor on PATH)"
 native_fallback = "thor"         # built-in kernel: /api/toolkits/thor/run
 
 [upstream]
 package = "thor"
-import = "thor"
+import = "thor_rt"
 tested_version = "1.0"
 licence = "MIT"
 redistributable = false
 homepage = "https://github.com/cbyrohl/thor"
-citation = "Byrohl & Nelson 2026, A&A (doi:10.1051/0004-6361/202556517)"
+citation = "Byrohl & Nelson 2025, arXiv:2507.11603 (doi:10.48550/arXiv.2507.11603)"
 backend_id = "thor"
 
 [[inputs]]

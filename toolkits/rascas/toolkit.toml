@@ -18,11 +18,11 @@ backend_id = "rascas"
 [[inputs]]
 id = "config"
 kind = "rascas_config"
-label = "RASCAS params_RASCAS.cfg or COLT config (optional)"
+label = "RASCAS params_RASCAS.cfg or COLT YAML config"
 required = false
-extensions = [".cfg", ".nml", ".ini", ".txt"]
+extensions = [".cfg", ".nml", ".ini", ".yaml", ".yml", ".txt"]
 max_bytes = 8_000_000
-help = "Optional RASCAS params_RASCAS.cfg namelist or COLT config file; leave empty to run from options"
+help = "RASCAS params_RASCAS.cfg section-based config or COLT config.yaml (required when executing external RASCAS/COLT binary)"
 
 [[options]]
 id = "engine"

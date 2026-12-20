@@ -15,6 +15,7 @@ def compute(inputs, opt, log=print):
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
@@ -24,6 +25,47 @@ def compute(inputs, opt, log=print):
         "install NASA HEASoft (which provides both `xspec` and `pyxspec`), source `$HEADAS/headas-init.sh`, "
         "or set XSPEC_EXE / add `xspec` to PATH. Docs: https://heasarc.gsfc.nasa.gov/xanadu/xspec/"
     )
+
+    def _validate_input_file(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size <= 0:
+                raise ValueError(f"{label} is empty: {p.name}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        finally:
+            os.close(fd)
+        return p.resolve(strict=True)
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = _validate_input_file(raw_path, max_bytes, label)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(p, flags)
+        try:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _valid_exe(path_obj):
         return path_obj.is_file() and os.access(path_obj, os.X_OK)
@@ -61,7 +103,7 @@ def compute(inputs, opt, log=print):
     pyxspec_mod = None
     if iface == "pyxspec" or (iface == "auto" and exe is None):
         try:
-            import xspec as pyxspec_mod  # noqa: PLC0415
+            import xspec as pyxspec_mod
         except ImportError:
             pyxspec_mod = None
 
@@ -81,8 +123,12 @@ def compute(inputs, opt, log=print):
     for name, val in (("nh_1e22", nh), ("photon_index", gamma), ("kt_kev", kt_kev)):
         if not math.isfinite(val):
             raise ValueError(f"{name} must be finite")
-    if nh < 0.0 or kt_kev <= 0.0:
-        raise ValueError("nh_1e22 must be >= 0 and kt_kev must be > 0")
+    if not (0.0 <= nh <= 100.0):
+        raise ValueError("nh_1e22 must be in [0, 100]")
+    if not (-1.0 <= gamma <= 6.0):
+        raise ValueError("photon_index must be in [-1, 6]")
+    if not (0.05 <= kt_kev <= 50.0):
+        raise ValueError("kt_kev must be in [0.05, 50]")
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"script": str(inputs)}
@@ -94,21 +140,26 @@ def compute(inputs, opt, log=print):
     script_raw = inputs_map.get("script")
     xcm_lines = []
     input_source = "generated"
+    is_spectrum = False
+    is_script = False
+    sp_resolved = None
     if script_raw is not None and str(script_raw).strip():
-        sp = Path(str(script_raw))
-        if not sp.is_file():
-            raise FileNotFoundError(f"XSPEC input file not found: {sp}")
-        if sp.suffix.lower() in (".pha", ".fits"):
-            xcm_lines.append(f"data 1 {sp.resolve()}")
+        sp_in = Path(str(script_raw))
+        if sp_in.suffix.lower() in (".pha", ".fits"):
+            sp_resolved = _validate_input_file(script_raw, 32_000_000, "XSPEC spectrum file")
+            resolved_str = str(sp_resolved)
+            if any(c in resolved_str for c in '[]{}$;"\\\r\n\x00') or any(ord(c) < 32 for c in resolved_str):
+                raise ValueError(f"XSPEC spectrum path contains unsupported characters: {sp_resolved.name}")
+            xcm_lines.append(f"data 1 {{{resolved_str}}}")
+            input_source = sp_resolved.name
+            is_spectrum = True
         else:
-            text = sp.read_text(encoding="utf-8")
-            if not text.strip():
-                raise ValueError(f"XSPEC script is empty: {sp.name}")
+            input_source, text = _read_bounded_text(script_raw, 32_000_000, "XSPEC script")
             xcm_lines.extend(text.splitlines())
-        input_source = sp.name
+            is_script = True
 
     if not xcm_lines or xcm_lines[-1].strip().lower() not in ("exit", "quit"):
-        if input_source == "generated" or (script_raw and Path(str(script_raw)).suffix.lower() in (".pha", ".fits")):
+        if input_source == "generated" or is_spectrum:
             if model_name == "tbabs*powerlaw":
                 xcm_lines.append(f"model tbabs*powerlaw & {nh:.6g} & {gamma:.6g} & 1.0")
             elif model_name == "tbabs*apec":
@@ -117,6 +168,8 @@ def compute(inputs, opt, log=print):
                 xcm_lines.append(f"model tbabs*diskbb & {nh:.6g} & {kt_kev:.6g} & 1.0")
             xcm_lines.extend(["show parameters", "flux 0.5 10.0"])
         xcm_lines.append("exit")
+
+    model_label = "from_script" if is_script else model_name
 
     if exe is not None:
         log(f"Running HEASoft XSPEC binary: {exe.name}")
@@ -141,7 +194,7 @@ def compute(inputs, opt, log=print):
                 "toolkit": "xspec",
                 "backend": "xspec_cli",
                 "executable": exe.name,
-                "model": model_name,
+                "model": model_label,
                 "input_source": input_source,
                 "returncode": int(proc.returncode),
                 "output_lines": len(proc.stdout.splitlines()),
@@ -149,24 +202,77 @@ def compute(inputs, opt, log=print):
             }
 
     log("Running HEASoft pyxspec (import xspec)")
-    try:
-        pkg_ver = meta.version("pyxspec")
-    except Exception:
-        pkg_ver = str(getattr(pyxspec_mod, "__version__", "installed"))
-    pyxspec_mod.AllModels.clear()
-    if model_name == "tbabs*powerlaw":
-        m_obj = pyxspec_mod.Model("tbabs*powerlaw", setPars={1: nh, 2: gamma, 3: 1.0})
-    elif model_name == "tbabs*apec":
-        m_obj = pyxspec_mod.Model("tbabs*apec", setPars={1: nh, 2: kt_kev, 3: 1.0, 4: 0.0, 5: 1.0})
+    pkg_ver = getattr(pyxspec_mod, "__version__", None)
+    if not pkg_ver:
+        xset_ver = getattr(getattr(pyxspec_mod, "Xset", None), "version", None)
+        if isinstance(xset_ver, (list, tuple)) and xset_ver:
+            pkg_ver = str(xset_ver[0])
+        elif xset_ver:
+            pkg_ver = str(xset_ver)
+    if not pkg_ver:
+        for dist_name in ("xspec", "pyxspec"):
+            try:
+                pkg_ver = meta.version(dist_name)
+                break
+            except Exception:
+                pkg_ver = None
+    if not pkg_ver:
+        pkg_ver = "installed"
+
+    flux_info = None
+    if is_script:
+        xset_obj = getattr(pyxspec_mod, "Xset", None)
+        restore_fn = getattr(xset_obj, "restore", None)
+        if not callable(restore_fn):
+            raise RuntimeError("pyxspec Xset.restore is unavailable to execute uploaded .xcm scripts")
+        pyxspec_mod.AllData.clear()
+        pyxspec_mod.AllModels.clear()
+        script_body = [
+            ln for ln in xcm_lines if ln.strip().lower() not in ("exit", "quit")
+        ]
+        with tempfile.TemporaryDirectory(prefix="cgs-pyxspec-lab-") as tmp:
+            tmp_xcm = Path(tmp) / "halosight_restore.xcm"
+            tmp_xcm.write_text("\n".join(script_body) + "\n", encoding="utf-8")
+            restore_fn(str(tmp_xcm))
+        n_spec = int(getattr(pyxspec_mod.AllData, "nSpectra", 0) or 0)
+        n_mod = int(getattr(pyxspec_mod.AllModels, "nModels", 0) or 0)
+        if n_mod > 0:
+            if n_spec == 0 and hasattr(pyxspec_mod.AllData, "dummyrsp"):
+                pyxspec_mod.AllData.dummyrsp(0.1, 20.0, 1000)
+            pyxspec_mod.AllModels.calcFlux("0.5 10.0")
+            if n_spec > 0:
+                flux_info = getattr(pyxspec_mod.AllData(1), "flux", None)
+            else:
+                flux_info = getattr(pyxspec_mod.AllModels(1), "flux", None)
     else:
-        m_obj = pyxspec_mod.Model("tbabs*diskbb", setPars={1: nh, 2: kt_kev, 3: 1.0})
-    pyxspec_mod.AllModels.calcFlux("0.5 10.0")
-    flux_info = getattr(m_obj, "flux", None)
+        pyxspec_mod.AllData.clear()
+        pyxspec_mod.AllModels.clear()
+        spec_obj = pyxspec_mod.Spectrum(str(sp_resolved)) if is_spectrum else None
+        if model_name == "tbabs*powerlaw":
+            m_obj = pyxspec_mod.Model("tbabs*powerlaw", setPars={1: nh, 2: gamma, 3: 1.0})
+        elif model_name == "tbabs*apec":
+            m_obj = pyxspec_mod.Model("tbabs*apec", setPars={1: nh, 2: kt_kev, 3: 1.0, 4: 0.0, 5: 1.0})
+        else:
+            m_obj = pyxspec_mod.Model("tbabs*diskbb", setPars={1: nh, 2: kt_kev, 3: 1.0})
+        if is_spectrum:
+            try:
+                has_resp = getattr(spec_obj, "response", None) is not None
+            except Exception:
+                has_resp = False
+            if not has_resp and hasattr(pyxspec_mod.AllData, "dummyrsp"):
+                pyxspec_mod.AllData.dummyrsp(0.1, 20.0, 1000)
+        elif hasattr(pyxspec_mod.AllData, "dummyrsp"):
+            pyxspec_mod.AllData.dummyrsp(0.1, 20.0, 1000)
+        pyxspec_mod.AllModels.calcFlux("0.5 10.0")
+        flux_info = getattr(spec_obj, "flux", None) if is_spectrum else getattr(m_obj, "flux", None)
+        if flux_info is None and is_spectrum:
+            flux_info = getattr(m_obj, "flux", None)
+
     return {
         "toolkit": "xspec",
         "backend": "pyxspec",
         "executable": f"pyxspec {pkg_ver}",
-        "model": model_name,
+        "model": model_label,
         "input_source": input_source,
         "returncode": 0,
         "flux_0p5_10_kev": float(flux_info[0]) if isinstance(flux_info, (list, tuple)) and flux_info else None,

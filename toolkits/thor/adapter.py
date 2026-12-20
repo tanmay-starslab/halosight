@@ -1,7 +1,6 @@
-"""THOR lab adapter: strict external-binary / package preflight and execution.
+"""THOR lab adapter: strict external-binary preflight and execution via THOR_EXE / thor.
 
-`compute` uses only Python stdlib (plus static `import thor` when installed)
-and embeds verbatim into exported `run.py` scripts.
+`compute` uses only Python stdlib and embeds verbatim into exported `run.py` scripts.
 """
 
 from __future__ import annotations
@@ -10,11 +9,11 @@ import inspect
 
 
 def compute(inputs, opt, log=print):
-    """Execute external THOR binary or package, or fail honestly when not installed."""
-    import importlib.metadata as meta
+    """Execute external THOR binary, or fail honestly when not installed."""
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
@@ -24,6 +23,36 @@ def compute(inputs, opt, log=print):
         "build THOR from source (`git clone https://github.com/cbyrohl/thor`) "
         "and set THOR_EXE or add `thor` to PATH. Docs: https://github.com/cbyrohl/thor"
     )
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _resolve_exe(env_vars, candidates):
         for var in env_vars:
@@ -52,14 +81,7 @@ def compute(inputs, opt, log=print):
         return None
 
     exe = _resolve_exe(["THOR_EXE"], ["thor", "THOR", "thor.exe", "THOR.exe"])
-    thor_mod = None
     if exe is None:
-        try:
-            import thor as thor_mod  # noqa: PLC0415
-        except ImportError:
-            thor_mod = None
-
-    if exe is None and thor_mod is None:
         raise RuntimeError(install_msg)
 
     line = str(opt.get("line", "lya")).strip().lower()
@@ -70,8 +92,12 @@ def compute(inputs, opt, log=print):
     n_photons = int(opt.get("n_photons", 1000))
     if not math.isfinite(log_n) or not math.isfinite(v_exp):
         raise ValueError("log10_column_density_cm2 and v_exp_kms must be finite")
-    if n_photons < 1:
-        raise ValueError("n_photons must be >= 1")
+    if not (12.0 <= log_n <= 23.0):
+        raise ValueError("log10_column_density_cm2 must be in [12, 23]")
+    if not (-1500.0 <= v_exp <= 1500.0):
+        raise ValueError("v_exp_kms must be in [-1500, 1500]")
+    if not (100 <= n_photons <= 10_000_000):
+        raise ValueError("n_photons must be in [100, 10000000]")
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"config": str(inputs)}
@@ -82,13 +108,7 @@ def compute(inputs, opt, log=print):
 
     cfg_raw = inputs_map.get("config")
     if cfg_raw is not None and str(cfg_raw).strip():
-        cp = Path(str(cfg_raw))
-        if not cp.is_file():
-            raise FileNotFoundError(f"THOR config file not found: {cp}")
-        cfg_text = cp.read_text(encoding="utf-8")
-        if not cfg_text.strip():
-            raise ValueError(f"THOR config file is empty: {cp.name}")
-        input_source = cp.name
+        input_source, cfg_text = _read_bounded_text(cfg_raw, 8_000_000, "THOR config file")
     else:
         cfg_text = (
             "[THOR]\n"
@@ -99,54 +119,33 @@ def compute(inputs, opt, log=print):
         )
         input_source = "generated"
 
-    if exe is not None:
-        log(f"Running THOR executable: {exe.name}")
-        with tempfile.TemporaryDirectory(prefix="cgs-thor-lab-") as tmp:
-            ini_path = Path(tmp) / "thor_params.ini"
-            ini_path.write_text(cfg_text, encoding="utf-8")
-            proc = subprocess.run(
-                [str(exe), "thor_params.ini"],
-                cwd=tmp,
-                shell=False,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-                raise RuntimeError(
-                    f"THOR exited with code {proc.returncode}: {' | '.join(detail)}"
-                )
-            return {
-                "toolkit": "thor",
-                "backend": "thor_cli",
-                "executable": exe.name,
-                "input_source": input_source,
-                "returncode": int(proc.returncode),
-                "output_lines": len(proc.stdout.splitlines()),
-                "stdout_tail": "\n".join(proc.stdout.splitlines()[-20:]),
-            }
-
-    try:
-        thor_ver = meta.version("thor")
-    except Exception:
-        thor_ver = str(getattr(thor_mod, "__version__", "installed"))
-    if not hasattr(thor_mod, "run"):
-        raise RuntimeError(
-            "Found Python package `thor` without a runnable `thor.run` entrypoint; " + install_msg
+    log(f"Running THOR executable: {exe.name}")
+    with tempfile.TemporaryDirectory(prefix="cgs-thor-lab-") as tmp:
+        ini_path = Path(tmp) / "thor_params.ini"
+        ini_path.write_text(cfg_text, encoding="utf-8")
+        proc = subprocess.run(
+            [str(exe), "thor_params.ini"],
+            cwd=tmp,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=600,
         )
-    log(f"Running THOR Python module ({thor_ver})")
-    out = thor_mod.run(line=line, log10_column_density_cm2=log_n, v_exp_kms=v_exp, n_photons=n_photons)
-    return {
-        "toolkit": "thor",
-        "backend": "thor_python",
-        "executable": f"thor {thor_ver}",
-        "input_source": input_source,
-        "returncode": 0,
-        "output_lines": 1,
-        "result": out if isinstance(out, (dict, list, str, int, float, bool)) or out is None else str(out),
-    }
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            raise RuntimeError(
+                f"THOR exited with code {proc.returncode}: {' | '.join(detail)}"
+            )
+        return {
+            "toolkit": "thor",
+            "backend": "thor_cli",
+            "executable": exe.name,
+            "input_source": input_source,
+            "returncode": int(proc.returncode),
+            "output_lines": len(proc.stdout.splitlines()),
+            "stdout_tail": "\n".join(proc.stdout.splitlines()[-20:]),
+        }
 
 
 def _table(columns, rows):

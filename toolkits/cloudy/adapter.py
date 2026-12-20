@@ -13,16 +13,47 @@ def compute(inputs, opt, log=print):
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
 
     install_msg = (
         "needs cloudy, not installed. Official install: "
-        "`mamba install -c conda-forge cloudy` or build Cloudy c23.01 from source "
-        "(https://gitlab.nublado.org/cloudy/cloudy) and set CLOUDY_EXE or add `cloudy` to PATH. "
+        "download and build Cloudy c23.01 from source (https://gitlab.nublado.org/cloudy/cloudy), "
+        "set CLOUDY_EXE (and CLOUDY_DATA_PATH to the Cloudy `data/` directory) or add `cloudy` to PATH. "
         "Docs: https://www.nublado.org/"
     )
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _resolve_exe(env_vars, candidates):
         for var in env_vars:
@@ -63,13 +94,7 @@ def compute(inputs, opt, log=print):
 
     deck_raw = inputs_map.get("input_deck")
     if deck_raw is not None and str(deck_raw).strip():
-        deck_path = Path(str(deck_raw))
-        if not deck_path.is_file():
-            raise FileNotFoundError(f"Cloudy input deck not found: {deck_path}")
-        deck_text = deck_path.read_text(encoding="utf-8")
-        if not deck_text.strip():
-            raise ValueError(f"Cloudy input deck is empty: {deck_path.name}")
-        deck_source = deck_path.name
+        deck_source, deck_text = _read_bounded_text(deck_raw, 8_000_000, "Cloudy input deck")
     else:
         t_k = float(opt.get("temperature_k", 40000.0))
         log_u = float(opt.get("log_u", -2.0))
@@ -85,8 +110,16 @@ def compute(inputs, opt, log=print):
         ):
             if not math.isfinite(val):
                 raise ValueError(f"{name} must be finite")
-        if t_k <= 0.0 or z_sun <= 0.0:
-            raise ValueError("temperature_k and metallicity_zsun must be > 0")
+        if not (1000.0 <= t_k <= 1e8):
+            raise ValueError("temperature_k must be in [1000, 1e8]")
+        if not (-6.0 <= log_u <= 2.0):
+            raise ValueError("log_u must be in [-6, 2]")
+        if not (-6.0 <= log_nh <= 12.0):
+            raise ValueError("log_nh_cm3 must be in [-6, 12]")
+        if not (0.001 <= z_sun <= 20.0):
+            raise ValueError("metallicity_zsun must be in [0.001, 20]")
+        if not (15.0 <= stop_nh <= 25.0):
+            raise ValueError("stop_column_log_nh must be in [15, 25]")
         deck_text = (
             f"blackbody {t_k:.6g} K\n"
             f"ionization parameter {log_u:.4f}\n"

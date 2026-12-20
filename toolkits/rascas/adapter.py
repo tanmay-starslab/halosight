@@ -13,21 +13,52 @@ def compute(inputs, opt, log=print):
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
 
     rascas_install_msg = (
         "needs rascas, not installed (also checked colt). Official install: "
-        "build RASCAS from source (`git clone https://github.com/rascas-team/rascas`) "
-        "or COLT (`git clone https://github.com/adsmithtx/colt`) and set RASCAS_EXE or COLT_EXE. "
-        "Docs: https://rascas.readthedocs.io/"
+        "build RASCAS from source (`git clone https://git-cral.univ-lyon1.fr/rascas/rascas`) "
+        "or COLT (`git clone https://bitbucket.org/aaron_smith/colt`) and set RASCAS_EXE or COLT_EXE. "
+        "Docs: https://rascas.readthedocs.io/ and https://colt.readthedocs.io/"
     )
     colt_install_msg = (
         "needs colt, not installed. Official install: "
-        "build COLT from source (`git clone https://github.com/adsmithtx/colt`) and set COLT_EXE or add `colt` to PATH. "
-        "Docs: https://github.com/adsmithtx/colt"
+        "build COLT from source (`git clone https://bitbucket.org/aaron_smith/colt`) and set COLT_EXE or add `colt` to PATH. "
+        "Docs: https://colt.readthedocs.io/"
     )
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _resolve_exe(env_vars, candidates):
         for var in env_vars:
@@ -74,10 +105,10 @@ def compute(inputs, opt, log=print):
         raise ValueError(f"Unsupported line {line!r}; expected lya, mgii, or civ")
     redshift = float(opt.get("redshift", 2.35))
     n_photons = int(opt.get("n_photons", 2000))
-    if not math.isfinite(redshift) or redshift < 0.0:
-        raise ValueError("redshift must be finite and >= 0")
-    if n_photons < 1:
-        raise ValueError("n_photons must be >= 1")
+    if not math.isfinite(redshift) or not (0.0 <= redshift <= 15.0):
+        raise ValueError("redshift must be finite and in [0, 15]")
+    if not (100 <= n_photons <= 10_000_000):
+        raise ValueError("n_photons must be in [100, 10000000]")
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"config": str(inputs)}
@@ -86,30 +117,21 @@ def compute(inputs, opt, log=print):
     else:
         inputs_map = dict(inputs)
 
-    cfg_raw = inputs_map.get("config")
-    cfg_text = None
-    input_source = "generated"
-    if cfg_raw is not None and str(cfg_raw).strip():
-        cp = Path(str(cfg_raw))
-        if not cp.is_file():
-            raise FileNotFoundError(f"Config file not found: {cp}")
-        cfg_text = cp.read_text(encoding="utf-8")
-        if not cfg_text.strip():
-            raise ValueError(f"Config file is empty: {cp.name}")
-        input_source = cp.name
-
     selected = "rascas" if rascas_exe is not None else "colt"
     exe = rascas_exe if selected == "rascas" else colt_exe
+
+    cfg_raw = inputs_map.get("config")
+    if cfg_raw is None or not str(cfg_raw).strip():
+        raise ValueError(
+            f"{selected.upper()} execution requires an uploaded configuration file "
+            "(params_RASCAS.cfg for RASCAS or YAML config for COLT referencing simulation IC/mesh paths)"
+        )
+    input_source, cfg_text = _read_bounded_text(cfg_raw, 8_000_000, "Config file")
+
     log(f"Running {selected} executable: {exe.name}")
 
     with tempfile.TemporaryDirectory(prefix="cgs-rascas-lab-") as tmp:
         cfg_name = "params_RASCAS.cfg" if selected == "rascas" else "colt_config.yaml"
-        if cfg_text is None:
-            cfg_text = (
-                f"[RASCAS]\nline = {line}\nredshift = {redshift:.4f}\nn_photons = {n_photons}\n"
-                if selected == "rascas"
-                else f"line: {line}\nredshift: {redshift:.4f}\nn_photons: {n_photons}\n"
-            )
         (Path(tmp) / cfg_name).write_text(cfg_text, encoding="utf-8")
         proc = subprocess.run(
             [str(exe), cfg_name],

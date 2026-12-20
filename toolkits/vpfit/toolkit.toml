@@ -22,7 +22,7 @@ label = "VPFIT command / f26 input file (optional)"
 required = false
 extensions = [".f26", ".dat", ".txt", ".in"]
 max_bytes = 8_000_000
-help = "Optional VPFIT f26 or command script; leave empty to check binary readiness or run a generated f26 deck"
+help = "VPFIT command script or f26 file (required when executing external VPFIT binary alongside a full VPFIT setup directory with vp_setup.dat, atom.dat, and spectrum files)"
 
 [[options]]
 id = "ion"

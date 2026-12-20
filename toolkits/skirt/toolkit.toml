@@ -6,7 +6,7 @@ native_fallback = "skirt"        # built-in kernel: /api/toolkits/skirt/run
 
 [upstream]
 package = "skirt"
-import = "pts"
+import = "skirt"
 tested_version = "9.0"
 licence = "MIT"
 redistributable = false
@@ -18,11 +18,11 @@ backend_id = "skirt"
 [[inputs]]
 id = "config"
 kind = "skirt_input"
-label = "SKIRT .ski XML or RADMC-3D .inp file (optional)"
+label = "SKIRT .ski XML or RADMC-3D .inp file (required for SKIRT)"
 required = false
 extensions = [".ski", ".xml", ".inp", ".txt"]
 max_bytes = 16_000_000
-help = "Optional SKIRT .ski parameter file or RADMC-3D radmc3d.inp; leave empty to run from options"
+help = "SKIRT .ski parameter file (required when running SKIRT) or optional RADMC-3D radmc3d.inp"
 
 [[options]]
 id = "engine"

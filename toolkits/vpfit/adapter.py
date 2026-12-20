@@ -13,6 +13,7 @@ def compute(inputs, opt, log=print):
     import math
     import os
     import shutil
+    import stat
     import subprocess
     import tempfile
     from pathlib import Path
@@ -23,6 +24,36 @@ def compute(inputs, opt, log=print):
         "https://people.ast.cam.ac.uk/~rfc/vpfit.html and set VPFIT_EXE or add `vpfit` to PATH. "
         "Docs: https://people.ast.cam.ac.uk/~rfc/vpfit.html"
     )
+
+    def _read_bounded_text(raw_path, max_bytes, label):
+        p = Path(str(raw_path))
+        if p.is_symlink():
+            raise ValueError(f"{label} must not be a symlink: {p}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(p, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found: {p}") from exc
+        except OSError as exc:
+            raise ValueError(f"{label} could not be opened safely: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} is not a regular file: {p}")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw_bytes = fh.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(raw_bytes) > max_bytes:
+            raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            raise ValueError(f"{label} is empty: {p.name}")
+        return p.name, text
 
     def _resolve_exe(env_vars, candidates):
         for var in env_vars:
@@ -61,39 +92,44 @@ def compute(inputs, opt, log=print):
     else:
         inputs_map = dict(inputs)
 
+    ion = str(opt.get("ion", "HI")).strip()
+    if ion not in ("HI", "CIV", "SiIV", "MgII", "OVI"):
+        raise ValueError(f"Unsupported ion {ion!r}")
+    z_abs = float(opt.get("z_abs", 2.5))
+    b_kms = float(opt.get("b_kms", 20.0))
+    log_n = float(opt.get("log_nhi_cm2", 14.5))
+    for name, val in (("z_abs", z_abs), ("b_kms", b_kms), ("log_nhi_cm2", log_n)):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite")
+    if not (0.0 <= z_abs <= 15.0):
+        raise ValueError("z_abs must be in [0, 15]")
+    if not (0.5 <= b_kms <= 500.0):
+        raise ValueError("b_kms must be in [0.5, 500]")
+    if not (10.0 <= log_n <= 23.0):
+        raise ValueError("log_nhi_cm2 must be in [10, 23]")
+
     script_raw = inputs_map.get("script")
-    if script_raw is not None and str(script_raw).strip():
-        script_path = Path(str(script_raw))
-        if not script_path.is_file():
-            raise FileNotFoundError(f"VPFIT input file not found: {script_path}")
-        script_text = script_path.read_text(encoding="utf-8")
-        if not script_text.strip():
-            raise ValueError(f"VPFIT input file is empty: {script_path.name}")
-        input_source = script_path.name
-    else:
-        ion = str(opt.get("ion", "HI")).strip()
-        if ion not in ("HI", "CIV", "SiIV", "MgII", "OVI"):
-            raise ValueError(f"Unsupported ion {ion!r}")
-        z_abs = float(opt.get("z_abs", 2.5))
-        b_kms = float(opt.get("b_kms", 20.0))
-        log_n = float(opt.get("log_nhi_cm2", 14.5))
-        for name, val in (("z_abs", z_abs), ("b_kms", b_kms), ("log_nhi_cm2", log_n)):
-            if not math.isfinite(val):
-                raise ValueError(f"{name} must be finite")
-        if b_kms <= 0.0:
-            raise ValueError("b_kms must be > 0")
-        script_text = f"f\n\n{ion:<5s} {log_n:8.4f} {z_abs:10.6f} {b_kms:8.3f}\n"
-        input_source = "generated"
+    if script_raw is None or not str(script_raw).strip():
+        raise ValueError(
+            "VPFIT execution requires an uploaded VPFIT command / f26 script "
+            "(and a full VPFIT working setup with vp_setup.dat, atom.dat, and spectrum files)"
+        )
+    input_source, script_text = _read_bounded_text(script_raw, 8_000_000, "VPFIT input file")
 
     log(f"Running VPFIT executable: {exe.name}")
     with tempfile.TemporaryDirectory(prefix="cgs-vpfit-lab-") as tmp:
-        f26_path = Path(tmp) / "vpfit.f26"
-        f26_path.write_text(script_text, encoding="utf-8")
+        sp = Path(str(script_raw))
+        if sp.suffix.lower() == ".f26":
+            (Path(tmp) / "vpfit.f26").write_text(script_text, encoding="utf-8")
+            stdin_text = "f\n"
+        else:
+            (Path(tmp) / "vpfit_commands.txt").write_text(script_text, encoding="utf-8")
+            stdin_text = script_text
         proc = subprocess.run(
             [str(exe)],
             cwd=tmp,
             shell=False,
-            input=script_text,
+            input=stdin_text,
             capture_output=True,
             text=True,
             timeout=300,

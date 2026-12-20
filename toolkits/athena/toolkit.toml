@@ -5,7 +5,7 @@ summary = "Grid MHD simulation and .athdf inspection via external Athena++ binar
 native_fallback = "athena"       # built-in kernel: /api/toolkits/athena/run
 
 [upstream]
-package = "athena-read"
+package = "athena"
 import = "athena_read"
 tested_version = "24.0"
 licence = "BSD-3-Clause"
@@ -22,7 +22,7 @@ label = "Athena++ athinput parameter file or .athdf snapshot (optional)"
 required = false
 extensions = [".athinput", ".athdf", ".hdf5", ".h5", ".txt", ".in"]
 max_bytes = 256_000_000
-help = "Optional .athdf/.hdf5 snapshot (parsed via athena_read) or athinput text file (run via Athena++ binary)"
+help = "Optional .athdf/.hdf5 snapshot (parsed via athena_read) or athinput text file; generated defaults assume the Athena++ binary was compiled with the matching --prob=..."
 
 [[options]]
 id = "engine"
