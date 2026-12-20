@@ -79,6 +79,20 @@ const assertMinWidthZero = (el: HTMLElement, label: string) => {
   assert.ok(mv === '0' || mv === '0px', `${label} min-width must be 0, got "${mv}"`);
 };
 
+const assertMinTargetSize = (el: HTMLElement, label: string, minW = 24, minH = 24): void => {
+  const cs = getComputedStyle(el);
+  const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
+  const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
+  assert.ok(w >= minW, `${label} computed width/minWidth must be >= ${minW}px, got ${w}px`);
+  assert.ok(h >= minH, `${label} computed height/minHeight must be >= ${minH}px, got ${h}px`);
+  if (cs.maxWidth && cs.maxWidth !== 'none') {
+    assert.ok(parseFloat(cs.maxWidth) >= minW, `${label} maxWidth (${cs.maxWidth}) must not clamp below ${minW}px`);
+  }
+  if (cs.maxHeight && cs.maxHeight !== 'none') {
+    assert.ok(parseFloat(cs.maxHeight) >= minH, `${label} maxHeight (${cs.maxHeight}) must not clamp below ${minH}px`);
+  }
+};
+
 /** Nest elements: nest(document, '.a', '#id.b.c') returns the innermost element of <.a><.b id=id class=c/></.a>. */
 function nest(document: Document, ...compounds: string[]): HTMLElement {
   let parent: HTMLElement = document.body;
@@ -855,17 +869,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       for (const { path, minW, minH, minParentH } of targets) {
         const el = nest(document, ...path);
         const sel = path.join(' > ');
-        const cs = getComputedStyle(el);
-        const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
-        const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
-        assert.ok(w >= minW, `${sel} computed width/minWidth must be >= ${minW}px, got ${w}px`);
-        assert.ok(h >= minH, `${sel} computed height/minHeight must be >= ${minH}px, got ${h}px`);
-        if (cs.maxWidth && cs.maxWidth !== 'none') {
-          assert.ok(parseFloat(cs.maxWidth) >= minW, `${sel} maxWidth (${cs.maxWidth}) must not clamp below ${minW}px`);
-        }
-        if (cs.maxHeight && cs.maxHeight !== 'none') {
-          assert.ok(parseFloat(cs.maxHeight) >= minH, `${sel} maxHeight (${cs.maxHeight}) must not clamp below ${minH}px`);
-        }
+        assertMinTargetSize(el, sel, minW, minH);
         if (minParentH !== undefined) {
           const parentCs = getComputedStyle(el.parentElement!);
           const parentH = Math.max(parseFloat(parentCs.minHeight) || 0, parseFloat(parentCs.height) || 0);
@@ -890,15 +894,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         ({ document }) => {
           loadSheets(document, ['studio.css', 'radio-observatory-modal.css']);
           for (const sel of ['button.ro-seg-btn', 'button.status-link-btn']) {
-            const cs = getComputedStyle(nest(document, sel));
-            assert.ok(Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0) >= 24, `width=${width} ${sel} minWidth >= 24`);
-            assert.ok(Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0) >= 24, `width=${width} ${sel} minHeight >= 24`);
-            if (cs.maxWidth && cs.maxWidth !== 'none') {
-              assert.ok(parseFloat(cs.maxWidth) >= 24, `width=${width} ${sel} maxWidth (${cs.maxWidth}) must not clamp below 24px`);
-            }
-            if (cs.maxHeight && cs.maxHeight !== 'none') {
-              assert.ok(parseFloat(cs.maxHeight) >= 24, `width=${width} ${sel} maxHeight (${cs.maxHeight}) must not clamp below 24px`);
-            }
+            assertMinTargetSize(nest(document, sel), `width=${width} ${sel}`);
           }
         },
         { width, height: 800 },
@@ -968,11 +964,12 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
   });
 
   it('preserves CommandPalette z-index and top alignment across stylesheet load orders and keeps eager modal backdrops functional before modal-backdrop-shell.css loads', async () => {
-    // 1. Eager fallback when modal-backdrop-shell.css has not resolved yet
+    // 1. Eager fallback when modal-backdrop-shell.css has not resolved yet, plus non-duplication & activation
     await withDom(({ document }) => {
       loadSheets(document, ['studio.css']);
       const closedBackdrop = nest(document, '.modal-backdrop');
-      const openBackdrop = nest(document, '.modal-backdrop.open');
+      const modalCard = nest(document, '.modal-backdrop.open', '.modal-card');
+      const openBackdrop = modalCard.parentElement!;
       const closedOverlay = nest(document, '.modal-overlay');
       const openOverlay = nest(document, '.modal-overlay.open');
       const hiddenOverlay = nest(document, '.modal-overlay.open[hidden]');
@@ -983,6 +980,16 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       assert.equal(getComputedStyle(closedOverlay).display, 'none');
       assert.equal(getComputedStyle(openOverlay).display, 'flex');
       assert.equal(getComputedStyle(hiddenOverlay).display, 'none');
+
+      // studio.css alone must not duplicate modal-backdrop-shell.css-only properties
+      assert.notEqual(getComputedStyle(openBackdrop).backdropFilter, 'blur(10px) saturate(140%)');
+      assert.ok(!getComputedStyle(openBackdrop).animation.includes('modal-scrim-in'));
+      assert.notEqual(getComputedStyle(modalCard).borderRadius, '14px');
+
+      loadSheets(document, ['modal-backdrop-shell.css']);
+      assert.equal(getComputedStyle(openBackdrop).backdropFilter, 'blur(10px) saturate(140%)');
+      assert.ok(getComputedStyle(openBackdrop).animation.includes('modal-scrim-in'));
+      assert.equal(getComputedStyle(modalCard).borderRadius, '14px');
     });
 
     // 2. CommandPalette loaded BEFORE vs AFTER modal-backdrop-shell.css + lab-modal-scrollability.css
@@ -1191,13 +1198,11 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
 
       const hiddenBanner = nest(document, '.spectra-salsa-banner[hidden]');
       assert.equal(getComputedStyle(hiddenBanner).display, 'none');
-      const hiddenPopover = nest(document, '.tng-info-popover[hidden]');
-      assert.equal(getComputedStyle(hiddenPopover).display, 'none');
+      const popover = nest(document, '.tng-info-popover');
+      assert.equal(getComputedStyle(popover).position, 'absolute');
 
       const infoBtn = nest(document, '.tng-info-wrap', 'button.tng-info-btn');
-      const btnCs = getComputedStyle(infoBtn);
-      assert.ok(Math.max(parseFloat(btnCs.minWidth) || 0, parseFloat(btnCs.width) || 0) >= 24, '.tng-info-btn >= 24px wide');
-      assert.ok(Math.max(parseFloat(btnCs.minHeight) || 0, parseFloat(btnCs.height) || 0) >= 24, '.tng-info-btn >= 24px tall');
+      assertMinTargetSize(infoBtn, '.tng-info-btn');
 
       const root = document.documentElement;
       for (const theme of ['dark', 'light'] as const) {
@@ -1214,6 +1219,17 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         const r = ratio(tagFg, tagBg);
         assert.ok(r >= 4.5, `${theme} .spectra-salsa-tag contrast is ${r.toFixed(2)}:1`);
       }
+    });
+
+    // Non-vacuous .tng-info-popover[hidden] !important override check without studio.css global [hidden]
+    await withDom(({ document }) => {
+      loadSheets(document, ['tng-salsa-banner.css']);
+      const hiddenPopover = nest(document, '.tng-info-popover[hidden]');
+      hiddenPopover.style.display = 'block';
+      const plainHidden = nest(document, 'div[hidden]');
+      plainHidden.style.display = 'block';
+      assert.equal(getComputedStyle(plainHidden).display, 'block', 'plain [hidden] is overridden by inline display:block without studio.css');
+      assert.equal(getComputedStyle(hiddenPopover).display, 'none', '.tng-info-popover[hidden] !important must override inline display:block');
     });
   });
 
@@ -1318,6 +1334,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       { sheet: 'modal-table-scroll-margins.css', chain: ['.tng-table-wrap'], prop: 'scrollPaddingTop', want: '36px' },
       { sheet: 'ion-zoom-export-glass.css', chain: ['[data-zoom-copy-latex]'], prop: 'whiteSpace', want: 'nowrap' },
       { sheet: 'spectra-dock-popover-controls.css', chain: ['.field-chip'], prop: 'display', want: 'inline-flex' },
+      { sheet: 'modal-backdrop-shell.css', chain: ['.modal-backdrop'], prop: 'backdropFilter', want: 'blur(10px) saturate(140%)' },
     ];
 
     for (const spec of specs) {
@@ -1368,9 +1385,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         'voigt-lab-modal.css',
       ]);
       for (const sel of ['button.ba-del-btn', 'button.vl-del-btn']) {
-        const cs = getComputedStyle(nest(document, sel));
-        assert.ok(parseFloat(cs.width) >= 24, `${sel} width >= 24px`);
-        assert.ok(parseFloat(cs.height) >= 24, `${sel} height >= 24px`);
+        assertMinTargetSize(nest(document, sel), sel);
       }
 
       const root = document.documentElement;
@@ -1378,11 +1393,18 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         root.setAttribute('data-theme', theme);
         const rs = getComputedStyle(root);
         const canvas = over(rs.getPropertyValue('--bg-canvas'), theme === 'dark' ? [0, 0, 0] : [255, 255, 255]);
-        const surface = over(rs.getPropertyValue(theme === 'dark' ? '--bg-surface-solid' : '--bg-surface-solid'), canvas);
+        const surface = over(rs.getPropertyValue('--bg-surface'), canvas);
         document.body.replaceChildren();
-        const btn = nest(document, 'button.nb-btn.nb-btn-danger');
+        const btn = nest(document, '.nb-drawer', '.nb-editor-section', '.nb-editor-bar', '.nb-editor-right', 'button.nb-btn.nb-btn-danger');
+        const drawer = btn.closest('.nb-drawer') as HTMLElement;
+        const drawerRaw = getComputedStyle(drawer).backgroundColor;
+        if (theme === 'light') {
+          assert.notEqual(drawerRaw, '', 'light .nb-drawer backgroundColor must resolve');
+        }
+        // happy-dom leaves dark color-mix(in srgb, var(--bg-surface) 96%, transparent) empty; fall back to --bg-surface over canvas
+        const drawerBg = drawerRaw ? over(drawerRaw, canvas) : surface;
         const cs = getComputedStyle(btn);
-        const bg = over(cs.backgroundColor, surface);
+        const bg = over(cs.backgroundColor, drawerBg);
         const fg = over(cs.color, bg);
         const r = ratio(fg, bg);
         assert.ok(r >= 4.5, `${theme} .nb-btn-danger rest-state contrast is ${r.toFixed(2)}:1`);
@@ -1397,11 +1419,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       const root = document.documentElement;
 
       for (const sel of ['button.ldb-root-pill', 'button.ldb-filter-pill', 'button.ldb-btn', 'button.ldb-crumb-btn', 'button.ldb-close']) {
-        const cs = getComputedStyle(nest(document, sel));
-        const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
-        const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
-        assert.ok(w >= 24, `${sel} width/minWidth >= 24px, got ${w}`);
-        assert.ok(h >= 24, `${sel} height/minHeight >= 24px, got ${h}`);
+        assertMinTargetSize(nest(document, sel), sel);
       }
 
       for (const theme of ['dark', 'light'] as const) {
@@ -1409,6 +1427,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         const rs = getComputedStyle(root);
         const wantAccentText = rs.getPropertyValue('--accent-primary-text').trim();
         const wantFocusRing = rs.getPropertyValue('--focus-ring').trim();
+        assert.notEqual(wantAccentText, wantFocusRing, `${theme} --accent-primary-text and --focus-ring must differ`);
         document.body.replaceChildren();
 
         const btn = nest(document, 'button.ldb-btn');
@@ -1420,13 +1439,17 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         // Dark mode uses LocalDataBrowserModal's --accent-primary-text; Light mode [data-theme='light'] button:focus-visible (0,2,1) resolves --focus-ring
         assert.equal(btnCs.outlineColor, theme === 'dark' ? wantAccentText : wantFocusRing);
 
-        const icon = nest(document, '.ldb-card', '.ldb-entry-row.selected', '.ldb-entry-icon');
+        const icon = nest(document, '.ldb-dialog', '.ldb-body', '.ldb-list', 'button.ldb-entry-row.selected', '.ldb-entry-icon');
         const row = icon.parentElement!;
-        const card = row.parentElement!;
+        const list = row.parentElement!;
+        const body = list.parentElement!;
+        const dialog = body.parentElement!;
         assert.equal(getComputedStyle(icon).color, wantAccentText);
         const baseBg = theme === 'dark' ? [0, 0, 0] as Rgb : [255, 255, 255] as Rgb;
-        const cardBg = over(getComputedStyle(card).backgroundColor, baseBg);
-        const rowBg = over(getComputedStyle(row).backgroundColor, cardBg);
+        const dialogBg = over(getComputedStyle(dialog).backgroundColor, baseBg);
+        const bodyBg = over(getComputedStyle(body).backgroundColor, dialogBg);
+        const listBg = over(getComputedStyle(list).backgroundColor, bodyBg);
+        const rowBg = over(getComputedStyle(row).backgroundColor, listBg);
         const iconFg = over(getComputedStyle(icon).color, rowBg);
         const r = ratio(iconFg, rowBg);
         assert.ok(r >= 4.5, `${theme} .ldb-entry-row.selected .ldb-entry-icon contrast is ${r.toFixed(2)}:1`);
@@ -1448,11 +1471,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
           const bodyCs = getComputedStyle(nest(document, m.body));
           assert.equal(bodyCs.gridTemplateColumns, m.colsWide, `${m.sheet} wide gridTemplateColumns`);
           for (const btnSel of m.buttons) {
-            const cs = getComputedStyle(nest(document, btnSel));
-            const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
-            const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
-            assert.ok(w >= 24, `${btnSel} width/minWidth >= 24px, got ${w}`);
-            assert.ok(h >= 24, `${btnSel} height/minHeight >= 24px, got ${h}`);
+            assertMinTargetSize(nest(document, btnSel), btnSel);
           }
         },
         { width: 1440, height: 900 },
