@@ -1161,7 +1161,21 @@ pub struct FsListResponse {
     pub shortcuts: Vec<FsShortcut>,
 }
 
+fn is_ramses_info_file_name(name: &str) -> bool {
+    // info_00080.txt only; info_rt_00080.txt or info_notes.txt are not RAMSES headers.
+    name.strip_prefix("info_")
+        .and_then(|r| r.strip_suffix(".txt"))
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_ramses_info_file_name)
+    {
+        return Some("ramses");
+    }
     let ext = path.extension().and_then(|e| e.to_str())?;
     if ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5") {
         Some("hdf5")
@@ -1203,9 +1217,15 @@ fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> 
     Some((prefix.to_string(), idx, ext))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotDirKind {
+    Hdf5Multifile { shard_count: usize, total_bytes: u64 },
+    Ramses { total_bytes: u64 },
+}
+
 /// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
-/// without opening any HDF5 files, aligned with `resolve_directory_shards` in `cgs-core`.
-fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
+/// or RAMSES `output_*` (`info_<digits>.txt`) directories without opening HDF5 files.
+fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<SnapshotDirKind> {
     if matches!(
         dir_name,
         "node_modules" | "target" | ".git" | "proc" | "sys" | "dev" | "__pycache__"
@@ -1215,6 +1235,8 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
     let dir_canonical = std::fs::canonicalize(dir_path).ok();
     let rd = std::fs::read_dir(dir_path).ok()?;
     let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
+    let mut has_ramses_info = false;
+    let mut total_dir_bytes = 0u64;
 
     for item in rd {
         let Ok(ent) = item else { continue };
@@ -1227,7 +1249,7 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
         let Ok(sym_meta) = std::fs::symlink_metadata(&ep) else {
             continue;
         };
-        if sym_meta.file_type().is_symlink() {
+        let file_bytes = if sym_meta.file_type().is_symlink() {
             let Some(root) = dir_canonical.as_deref() else {
                 continue;
             };
@@ -1237,8 +1259,15 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
             if !resolved.starts_with(root) || !resolved.is_file() {
                 continue;
             }
-        } else if !sym_meta.is_file() {
+            std::fs::metadata(&resolved).map(|m| m.len()).unwrap_or(0)
+        } else if sym_meta.is_file() {
+            sym_meta.len()
+        } else {
             continue;
+        };
+        total_dir_bytes = total_dir_bytes.saturating_add(file_bytes);
+        if is_ramses_info_file_name(&fname) {
+            has_ramses_info = true;
         }
         if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&fname) {
             groups.entry(prefix).or_default().push((idx, ep));
@@ -1253,21 +1282,33 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
         }
         best = Some(entries);
     }
-    let best = best?;
-    let count = best.len();
-    let total_bytes = if count <= 32 {
-        best.iter()
-            .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-            .sum()
-    } else {
-        let first_len = best
-            .iter()
-            .min_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)))
-            .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-            .unwrap_or(0);
-        first_len.saturating_mul(count as u64)
-    };
-    Some((count, total_bytes))
+    if let Some(best) = best {
+        let count = best.len();
+        let total_bytes = if count <= 32 {
+            best.iter()
+                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum()
+        } else {
+            let first_len = best
+                .iter()
+                .min_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)))
+                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            first_len.saturating_mul(count as u64)
+        };
+        return Some(SnapshotDirKind::Hdf5Multifile {
+            shard_count: count,
+            total_bytes,
+        });
+    }
+
+    if has_ramses_info {
+        return Some(SnapshotDirKind::Ramses {
+            total_bytes: total_dir_bytes,
+        });
+    }
+
+    None
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -1415,30 +1456,51 @@ pub(crate) fn list_local_fs_dir_with_roots(
         };
 
         if is_dir {
-            if let Some((shard_count, snap_bytes)) = peek_snapshot_dir(&resolved_path, &name) {
-                entries.push(FsEntry {
-                    name,
-                    path: resolved_path.to_string_lossy().into_owned(),
-                    is_dir: true,
-                    size_bytes: snap_bytes,
-                    is_hdf5: true,
-                    is_simulation: true,
-                    is_snapshot_dir: true,
+            match peek_snapshot_dir(&resolved_path, &name) {
+                Some(SnapshotDirKind::Hdf5Multifile {
                     shard_count,
-                    format: Some("hdf5-multifile".to_string()),
-                });
-            } else {
-                entries.push(FsEntry {
-                    name,
-                    path: resolved_path.to_string_lossy().into_owned(),
-                    is_dir: true,
-                    size_bytes: 0,
-                    is_hdf5: false,
-                    is_simulation: false,
-                    is_snapshot_dir: false,
-                    shard_count: 0,
-                    format: None,
-                });
+                    total_bytes: snap_bytes,
+                }) => {
+                    entries.push(FsEntry {
+                        name,
+                        path: resolved_path.to_string_lossy().into_owned(),
+                        is_dir: true,
+                        size_bytes: snap_bytes,
+                        is_hdf5: true,
+                        is_simulation: true,
+                        is_snapshot_dir: true,
+                        shard_count,
+                        format: Some("hdf5-multifile".to_string()),
+                    });
+                }
+                Some(SnapshotDirKind::Ramses {
+                    total_bytes: snap_bytes,
+                }) => {
+                    entries.push(FsEntry {
+                        name,
+                        path: resolved_path.to_string_lossy().into_owned(),
+                        is_dir: true,
+                        size_bytes: snap_bytes,
+                        is_hdf5: false,
+                        is_simulation: true,
+                        is_snapshot_dir: true,
+                        shard_count: 0,
+                        format: Some("ramses".to_string()),
+                    });
+                }
+                None => {
+                    entries.push(FsEntry {
+                        name,
+                        path: resolved_path.to_string_lossy().into_owned(),
+                        is_dir: true,
+                        size_bytes: 0,
+                        is_hdf5: false,
+                        is_simulation: false,
+                        is_snapshot_dir: false,
+                        shard_count: 0,
+                        format: None,
+                    });
+                }
             }
             continue;
         }
@@ -2170,7 +2232,13 @@ mod bounded_http_tests {
 
         let peeked = peek_snapshot_dir(&tie_dir, "snapdir_tie")
             .expect("should detect multi-file snapshot dir");
-        assert_eq!(peeked, (2, 200));
+        assert_eq!(
+            peeked,
+            SnapshotDirKind::Hdf5Multifile {
+                shard_count: 2,
+                total_bytes: 200
+            }
+        );
 
         // A 1-file snapdir_* must NOT be tagged as hdf5-multifile.
         std::fs::write(single_dir.join("snap_001.0.hdf5"), vec![0u8; 128]).unwrap();
@@ -2179,6 +2247,21 @@ mod bounded_http_tests {
             None,
             "1-file snapdir_* must not be classified as hdf5-multifile"
         );
+
+        // Escaping symlinked info_00080.txt must NOT mark a directory as RAMSES.
+        #[cfg(unix)]
+        {
+            let ramses_escape = base.join("output_escape");
+            std::fs::create_dir_all(&ramses_escape).unwrap();
+            let ext_info = outside_dir.join("info_00080.txt");
+            std::fs::write(&ext_info, b"ncpu = 1\n").unwrap();
+            std::os::unix::fs::symlink(&ext_info, ramses_escape.join("info_00080.txt")).unwrap();
+            assert_eq!(
+                peek_snapshot_dir(&ramses_escape, "output_escape"),
+                None,
+                "escaping symlinked info_00080.txt must be ignored"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

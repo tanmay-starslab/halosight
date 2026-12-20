@@ -817,6 +817,9 @@ function bootstrap(): () => void {
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
+    onOpenDreams: () => {
+      void hdf5Modal.open('dreams');
+    },
     onSelectWorkspace: (ws) => activateWorkspace(ws),
     onFocusLayers: () => {
       const nextSightline = !store.get().layers.sightline;
@@ -881,6 +884,9 @@ function bootstrap(): () => void {
     onToggleAsk: () => toggleAskDrawer(),
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
+    onOpenDreams: () => {
+      void hdf5Modal.open('dreams');
+    },
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenFigureComposer: () => openFigureComposer(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -4843,6 +4849,9 @@ function bootstrap(): () => void {
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenDocs: () => openDocsPortal(),
+      onOpenDreams: () => {
+        void hdf5Modal.open('dreams');
+      },
       onFeedback: (cmd) => {
         void runFeedbackCommand(cmd, (msg, sub) => showToast(msg, sub), copyTextReliable);
       },

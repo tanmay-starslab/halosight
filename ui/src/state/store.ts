@@ -608,6 +608,7 @@ export class StudioStore {
       },
       paletteOpen: false,
       hdf5ModalOpen: false,
+      hdf5ModalTab: 'local',
       helpModalOpen: false,
       helpTab: 'quickstart',
       searchQuery: '',
