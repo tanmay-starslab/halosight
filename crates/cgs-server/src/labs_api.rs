@@ -2844,7 +2844,6 @@ entry = "adapter.py:a"
         state
             .labs
             .set_overrides(Some("python3".into()), Some(tk.clone()));
-        let app = crate::build_router(state.clone());
         let m = load_manifest(&tk, "ramses").unwrap();
 
         // 1. Multi-file directory max_bytes overflow is rejected
@@ -2967,6 +2966,7 @@ entry = "adapter.py:a"
 
             // 5. Confined internal regular-file symlink is accepted, materialized into job copy,
             //    included in provenance & export zip, while raw symlinks in job dir are skipped by zip
+            let app = crate::build_router(state.clone());
             let internal_file_sym = root.join("data/output_file_symlink");
             create_sample_ramses_output(&internal_file_sym);
             symlink(
