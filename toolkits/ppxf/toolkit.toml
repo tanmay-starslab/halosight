@@ -1,0 +1,154 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "ppxf"
+name = "pPXF"
+summary = "Penalized Pixel-Fitting full-spectrum stellar kinematics (V, sigma, h3, h4) and nebular emission via ppxf"
+env = "ppxf"                       # managed environment group (toolkits/envs/ppxf)
+native_fallback = "ppxf"           # built-in kernel: /api/toolkits/ppxf/run
+
+[upstream]
+package = "ppxf"
+import = "ppxf"
+tested_version = "9.6.2"
+licence = "Non-Commercial Research"
+redistributable = false
+homepage = "https://pypi.org/project/ppxf/"
+citation = "Cappellari 2017, MNRAS 466, 798; Cappellari 2023, MNRAS 526, 3273"
+bibcode = "2023MNRAS.526.3273C"
+backend_id = "ppxf"                # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "spectrum"
+kind = "spectrum_table"
+label = "1D optical galaxy spectrum (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt", ".fits"]
+max_bytes = 32_000_000
+help = "Optional 1D spectrum (wavelength_a, flux, [flux_err]) or FITS. Leave empty to fit a synthetic SSP + emission galaxy spectrum."
+example = "examples/demo_galaxy_spectrum.csv"
+
+[[options]]
+id = "velscale_kms"
+type = "float"
+label = "Velocity scale (km/s/pixel)"
+default = 65.0
+min = 10.0
+max = 300.0
+
+[[options]]
+id = "moments"
+type = "int"
+label = "LOSVD moments"
+default = 4
+min = 2
+max = 4
+help = "2 fits (V, sigma); 4 fits (V, sigma, h3, h4)"
+
+[[options]]
+id = "degree"
+type = "int"
+label = "Additive polynomial degree"
+default = 4
+min = -1
+max = 12
+help = "Legendre additive continuum polynomial degree (-1 disables)"
+
+[[options]]
+id = "mdegree"
+type = "int"
+label = "Multiplicative polynomial degree"
+default = 0
+min = 0
+max = 12
+
+[[options]]
+id = "fit_gas"
+type = "bool"
+label = "Fit nebular emission lines"
+default = true
+
+[[options]]
+id = "tie_gas_kinematics"
+type = "bool"
+label = "Tie gas kinematics to stars"
+default = false
+when = "fit_gas == true"
+
+[[options]]
+id = "start_v_kms"
+type = "float"
+label = "Initial stellar V (km/s)"
+default = 0.0
+min = -2500.0
+max = 2500.0
+
+[[options]]
+id = "start_sigma_kms"
+type = "float"
+label = "Initial stellar sigma (km/s)"
+default = 160.0
+min = 20.0
+max = 800.0
+
+[[options]]
+id = "start_gas_v_kms"
+type = "float"
+label = "Initial gas V (km/s)"
+default = 0.0
+min = -2500.0
+max = 2500.0
+when = "fit_gas == true"
+advanced = true
+
+[[options]]
+id = "start_gas_sigma_kms"
+type = "float"
+label = "Initial gas sigma (km/s)"
+default = 100.0
+min = 10.0
+max = 600.0
+when = "fit_gas == true"
+advanced = true
+
+[[options]]
+id = "snr_synthetic"
+type = "float"
+label = "Synthetic spectrum S/N"
+default = 45.0
+min = 5.0
+max = 500.0
+advanced = true
+help = "Used only when no spectrum file is uploaded"
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Full-spectrum fit & LOSVD plot"
+default = true
+
+[[actions]]
+id = "fit"
+label = "Run pPXF"
+entry = "adapter.py:fit"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:kinematics", "table:emission_lines", "figure:fit", "json:results"]
+
+[cluster]
+supported = false

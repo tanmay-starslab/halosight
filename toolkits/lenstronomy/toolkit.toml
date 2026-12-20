@@ -1,0 +1,243 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "lenstronomy"
+name = "lenstronomy"
+summary = "Strong gravitational lensing ray-tracing, SIE+SHEAR+NFW mass modeling, critical curves & time delays via lenstronomy"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "lenstronomy"    # built-in kernel: /api/toolkits/lenstronomy/run
+
+[upstream]
+package = "lenstronomy"
+import = "lenstronomy"
+tested_version = "1.14.3"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://lenstronomy.readthedocs.io"
+citation = "Birrer & Amara 2018, Phys. Dark Univ. 22, 189; Birrer et al. 2021, JOSS 6, 3283"
+bibcode = "2018PDU....22..189B"
+backend_id = "lenstronomy"         # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "lens_astrometry_table"
+label = "Observed multiple-image table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with (x_arcsec, y_arcsec, [flux_ratio, time_delay_days]) to evaluate astrometric and time-delay residuals"
+example = "examples/demo_lens_images.csv"
+
+[[options]]
+id = "z_lens"
+type = "float"
+label = "Lens redshift z_l"
+default = 0.295
+min = 0.01
+max = 3.0
+
+[[options]]
+id = "z_source"
+type = "float"
+label = "Source redshift z_s"
+default = 0.654
+min = 0.02
+max = 10.0
+
+[[options]]
+id = "h0_kms_mpc"
+type = "float"
+label = "Hubble constant H_0 (km/s/Mpc)"
+default = 73.0
+min = 40.0
+max = 110.0
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Matter density Omega_m"
+default = 0.3
+min = 0.08
+max = 0.95
+advanced = true
+
+[[options]]
+id = "theta_e_arcsec"
+type = "float"
+label = "Einstein radius theta_E (arcsec)"
+default = 1.63
+min = 0.1
+max = 10.0
+
+[[options]]
+id = "axis_ratio_q"
+type = "float"
+label = "Lens axis ratio q = b/a"
+default = 0.78
+min = 0.25
+max = 1.0
+
+[[options]]
+id = "lens_pa_deg"
+type = "float"
+label = "Lens position angle (deg)"
+default = 22.0
+min = -180.0
+max = 180.0
+advanced = true
+
+[[options]]
+id = "gamma_ext"
+type = "float"
+label = "External shear gamma_ext"
+default = 0.085
+min = 0.0
+max = 0.4
+
+[[options]]
+id = "gamma_ext_pa_deg"
+type = "float"
+label = "Shear position angle (deg)"
+default = -35.0
+min = -180.0
+max = 180.0
+advanced = true
+
+[[options]]
+id = "subhalo_enabled"
+type = "bool"
+label = "Include NFW dark-matter subhalo"
+default = false
+
+[[options]]
+id = "subhalo_log10_m200"
+type = "float"
+label = "Subhalo log10(M_200 / M_sun)"
+default = 9.2
+min = 6.0
+max = 12.5
+when = "subhalo_enabled == true"
+advanced = true
+
+[[options]]
+id = "subhalo_c200"
+type = "float"
+label = "Subhalo concentration c_200"
+default = 18.0
+min = 3.0
+max = 50.0
+when = "subhalo_enabled == true"
+advanced = true
+
+[[options]]
+id = "subhalo_x_arcsec"
+type = "float"
+label = "Subhalo x (arcsec)"
+default = 1.15
+min = -5.0
+max = 5.0
+when = "subhalo_enabled == true"
+advanced = true
+
+[[options]]
+id = "subhalo_y_arcsec"
+type = "float"
+label = "Subhalo y (arcsec)"
+default = 0.75
+min = -5.0
+max = 5.0
+when = "subhalo_enabled == true"
+advanced = true
+
+[[options]]
+id = "source_x_arcsec"
+type = "float"
+label = "Source beta_x (arcsec)"
+default = 0.12
+min = -3.0
+max = 3.0
+
+[[options]]
+id = "source_y_arcsec"
+type = "float"
+label = "Source beta_y (arcsec)"
+default = 0.07
+min = -3.0
+max = 3.0
+
+[[options]]
+id = "source_r_eff_arcsec"
+type = "float"
+label = "Source Sersic R_eff (arcsec)"
+default = 0.22
+min = 0.02
+max = 2.0
+advanced = true
+
+[[options]]
+id = "source_sersic_n"
+type = "float"
+label = "Source Sersic index n"
+default = 1.5
+min = 0.5
+max = 6.0
+advanced = true
+
+[[options]]
+id = "source_axis_ratio"
+type = "float"
+label = "Source axis ratio q_s"
+default = 0.75
+min = 0.25
+max = 1.0
+advanced = true
+
+[[options]]
+id = "source_pa_deg"
+type = "float"
+label = "Source position angle (deg)"
+default = 40.0
+min = -180.0
+max = 180.0
+advanced = true
+
+[[options]]
+id = "fov_half_arcsec"
+type = "float"
+label = "FOV half-width (arcsec)"
+default = 3.6
+min = 0.5
+max = 15.0
+advanced = true
+
+[[options]]
+id = "grid_size"
+type = "int"
+label = "Grid resolution N x N"
+default = 64
+min = 32
+max = 128
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Lensed image & caustics plot"
+default = true
+
+[[actions]]
+id = "model"
+label = "Run lenstronomy"
+entry = "adapter.py:model"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:images", "figure:lensing", "json:results"]
+
+[cluster]
+supported = false
