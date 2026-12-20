@@ -1,0 +1,205 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "bagpipes"
+name = "BAGPIPES"
+summary = "Bayesian galaxy SED fitting and BC03 + Cloudy stellar population modeling via bagpipes"
+env = "sed"                        # managed environment group (toolkits/envs/sed)
+native_fallback = "bagpipes"       # built-in kernel: /api/toolkits/bagpipes/run
+
+[upstream]
+package = "bagpipes"
+import = "bagpipes"
+tested_version = "1.4.1"
+licence = "GPL-3.0"
+redistributable = true
+homepage = "https://github.com/ACCarnall/bagpipes"
+citation = "Carnall et al. 2018, MNRAS 480, 4379; Carnall et al. 2019, MNRAS 490, 417"
+bibcode = "2018MNRAS.480.4379C"
+backend_id = "bagpipes"            # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "sed_table"
+label = "Photometry or 1D spectrum table"
+required = false
+extensions = [".csv", ".dat", ".txt", ".tsv"]
+max_bytes = 32_000_000
+help = "Optional table: photometry (band, wave_um, [fwhm_um,] flux_ujy, err_ujy) or 1D spectrum (wave_a, flux_ujy, err_ujy). Leave empty for forward BC03 + Cloudy SPS."
+example = "examples/demo_gal_photometry.csv"
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "fit", "forward_model"]
+default = "auto"
+help = "auto runs Nautilus Bayesian fitting when observations are provided and forward model_galaxy SPS otherwise"
+
+[[options]]
+id = "data_kind"
+type = "enum"
+label = "Uploaded data type"
+choices = ["auto", "photometry", "spectrum"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 1.15
+min = 0.001
+max = 9.9
+help = "Galaxy redshift (fit mode samples [z - redshift_window, z + redshift_window])"
+
+[[options]]
+id = "redshift_window"
+type = "float"
+label = "Redshift prior half-width"
+default = 0.35
+min = 0.0
+max = 3.0
+advanced = true
+help = "Half-width of uniform redshift prior for fit mode (0 fixes redshift)"
+
+[[options]]
+id = "sfh_model"
+type = "enum"
+label = "Star formation history"
+choices = ["dblplaw", "delayed", "exponential"]
+default = "dblplaw"
+
+[[options]]
+id = "log10_mass_formed"
+type = "float"
+label = "log10(M_formed / M_sun)"
+default = 10.8
+min = 6.0
+max = 13.0
+
+[[options]]
+id = "metallicity_zsun"
+type = "float"
+label = "Metallicity (Z / Z_sun)"
+default = 1.0
+min = 0.02
+max = 2.5
+
+[[options]]
+id = "tau_gyr"
+type = "float"
+label = "SFH timescale tau (Gyr)"
+default = 2.1
+min = 0.05
+max = 12.0
+help = "Peak time (dblplaw) or e-folding timescale (delayed / exponential)"
+
+[[options]]
+id = "age_gyr"
+type = "float"
+label = "SFH age (Gyr)"
+default = 3.0
+min = 0.05
+max = 13.5
+advanced = true
+help = "Time since onset of star formation (delayed / exponential SFH)"
+
+[[options]]
+id = "alpha"
+type = "float"
+label = "Falling slope alpha (dblplaw)"
+default = 10.0
+min = 0.1
+max = 100.0
+advanced = true
+
+[[options]]
+id = "beta"
+type = "float"
+label = "Rising slope beta (dblplaw)"
+default = 5.0
+min = 0.1
+max = 100.0
+advanced = true
+
+[[options]]
+id = "dust_law"
+type = "enum"
+label = "Dust attenuation law"
+choices = ["Calzetti", "Salim", "Cardelli", "SMC", "CF00"]
+default = "Calzetti"
+
+[[options]]
+id = "av_mag"
+type = "float"
+label = "V-band attenuation A_V (mag)"
+default = 0.35
+min = 0.0
+max = 6.0
+
+[[options]]
+id = "dust_eta"
+type = "float"
+label = "Birth-cloud dust factor eta"
+default = 2.0
+min = 1.0
+max = 5.0
+advanced = true
+
+[[options]]
+id = "include_nebular"
+type = "bool"
+label = "Cloudy nebular emission"
+default = true
+
+[[options]]
+id = "log_u"
+type = "float"
+label = "Ionization parameter log10(U)"
+default = -3.0
+min = -4.0
+max = -1.0
+when = "include_nebular == true"
+advanced = true
+
+[[options]]
+id = "n_live"
+type = "int"
+label = "Nautilus live points"
+default = 80
+min = 20
+max = 1000
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "SED & SFH diagnostic plot"
+default = true
+
+[[actions]]
+id = "fit"
+label = "Run BAGPIPES"
+entry = "adapter.py:run_bagpipes"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:photometry", "figure:sed", "json:results"]
+
+[cluster]
+supported = false
