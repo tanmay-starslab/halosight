@@ -1436,13 +1436,15 @@ mod tests {
             }),
         )
         .await;
-        assert_ne!(status_evil, StatusCode::OK, "escaping inner symlink must not succeed");
+        assert_eq!(
+            status_evil,
+            StatusCode::NOT_FOUND,
+            "load_or_fetch_hosted_bundle wraps inner 403 into 404; body={body_evil}"
+        );
+        let err_msg = body_evil["error"].as_str().unwrap_or("");
         assert!(
-            body_evil["error"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Unsafe HF cache path"),
-            "expected Unsafe HF cache path rejection, got: {body_evil}"
+            err_msg.contains("HTTP 403") && err_msg.contains("Unsafe HF cache path"),
+            "expected HTTP 403 Unsafe HF cache path rejection, got: {body_evil}"
         );
 
         srv.abort();
