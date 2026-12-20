@@ -43,6 +43,7 @@ pub(crate) fn max_inmem_bytes() -> u64 {
     env_u64("CGS_HOSTED_CELLS_MAX_MB", 512) * MIB
 }
 
+/// Per-chunk read-idle timeout in seconds before a request answers 504 (`CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S`, default 120).
 pub(crate) fn download_timeout_s() -> u64 {
     env_u64("CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S", 120)
 }
@@ -351,7 +352,45 @@ struct Prog {
     phase: AtomicU8,
     bytes_done: AtomicU64,
     bytes_total: AtomicU64,
+    /// Bumped whenever `bytes_done` or `phase` changes so waiters reset their idle timer on any real progress.
+    progress_seq: AtomicU64,
     download_skipped: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Prog {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            phase: AtomicU8::new(PH_DOWNLOAD),
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            progress_seq: AtomicU64::new(0),
+            download_skipped: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn set_bytes_done(&self, n: u64) {
+        let prev = self.bytes_done.swap(n, SeqCst);
+        if n != prev {
+            self.progress_seq.fetch_add(1, SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, SeqCst);
+        self.progress_seq.fetch_add(1, SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What is known about a bundle once it has been read.
@@ -477,7 +516,7 @@ async fn disk_len(path: &std::path::Path) -> Option<u64> {
 
 /// Read, check and parse the bundle at `url`; fills the caches. `Ok(None)` means this url has no
 /// bundle (try the next one).
-async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Prog) -> Result<Option<Bundle>, HostedErr> {
+async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>) -> Result<Option<Bundle>, HostedErr> {
     let max = max_inmem_bytes();
     let Some(cache_path) = cache_path_for(state, url) else { return Ok(None) };
     if let Some(loaded) = mem_get(state, url) {
@@ -508,36 +547,26 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Prog) -> 
     }
     prog.bytes_total.store(total, SeqCst);
     // bytes of a running download: the size of its partial file
-    let poll = {
+    let poller = {
         let part = part_paths_for_dest(&cache_path).0;
-        let (done, stop) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
-        let (d2, s2) = (done.clone(), stop.clone());
+        let prog_poll = Arc::clone(prog);
         let h = tokio::spawn(async move {
-            while !s2.load(SeqCst) {
+            let mut last = None;
+            loop {
                 if let Some(n) = disk_len(&part).await {
-                    d2.store(n, SeqCst);
+                    if last != Some(n) {
+                        last = Some(n);
+                        prog_poll.set_bytes_done(n);
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         });
-        (done, stop, h)
+        AbortOnDrop(h.abort_handle())
     };
     let t_dl = Instant::now();
-    let fetched = {
-        // mirror the poller into the shared progress while the transfer runs
-        let fut = fetch_and_cache_to_disk_capped(state, url, &cache_path, None, false, true, max as usize);
-        tokio::pin!(fut);
-        loop {
-            tokio::select! {
-                r = &mut fut => break r,
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    prog.bytes_done.store(poll.0.load(SeqCst), SeqCst);
-                }
-            }
-        }
-    };
-    poll.1.store(true, SeqCst);
-    poll.2.abort();
+    let fetched = fetch_and_cache_to_disk_capped(state, url, &cache_path, None, false, true, max as usize).await;
+    drop(poller);
     let cache_header = match fetched {
         Ok((_file, hdr)) => hdr,
         Err((StatusCode::NOT_FOUND, _)) => return Ok(None),
@@ -551,12 +580,12 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Prog) -> 
         prog.download_skipped.store(true, SeqCst);
     }
     let bytes = disk_len(&cache_path).await.unwrap_or(0);
-    prog.bytes_done.store(bytes, SeqCst);
+    prog.set_bytes_done(bytes);
     prog.bytes_total.store(bytes, SeqCst);
     if bytes > max {
         return Err(HostedErr::too_large(object_id, bytes));
     }
-    prog.phase.store(PH_PARSE, SeqCst);
+    prog.set_phase(PH_PARSE);
     let t_parse = Instant::now();
     let discard = |reason: &str, msg: String| {
         let root = state.cache.root().to_path_buf();
@@ -661,8 +690,9 @@ pub(crate) async fn peek_cached(state: &AppState, selection: &Selection) -> Opti
 }
 
 /// The bundle of `selection`: from memory, or loaded once however many callers ask at the same
-/// time. Gives up with 504 after `download_timeout_s` (the load carries on and the next request
-/// joins it) and with 409 `cancelled` when `cancel` is set. `stages` follows the load.
+/// time. Gives up with 504 `bundle_download_timeout` if the download makes no progress for
+/// `download_timeout_s` (the load carries on and the next request joins it), and with 409
+/// `cancelled` when `cancel` is set. `stages` follows the load.
 pub(crate) async fn get_bundle(
     state: &AppState,
     selection: &Selection,
@@ -677,7 +707,7 @@ async fn get_bundle_within(
     selection: &Selection,
     stages: Option<&Arc<Stages>>,
     cancel: Option<&AtomicBool>,
-    timeout: Duration,
+    idle_timeout: Duration,
 ) -> Result<Bundle, HostedErr> {
     if let Some(b) = peek_cached(state, selection).await {
         if let Some(s) = stages {
@@ -692,18 +722,13 @@ async fn get_bundle_within(
             Some(f) => f.clone(),
             None => {
                 let (tx, _rx) = tokio::sync::watch::channel(None);
-                let prog = Arc::new(Prog {
-                    phase: AtomicU8::new(PH_DOWNLOAD),
-                    bytes_done: AtomicU64::new(0),
-                    bytes_total: AtomicU64::new(0),
-                    download_skipped: AtomicBool::new(false),
-                });
+                let prog = Prog::new();
                 let f = Arc::new(Flight { tx, prog: prog.clone() });
                 map.insert(selection.raw_id.clone(), f.clone());
                 let (st, sel, fl) = (state.clone(), selection.clone(), f.clone());
                 tokio::spawn(async move {
                     let res = run_load(st, sel.clone(), prog.clone()).await;
-                    prog.phase.store(PH_DONE, SeqCst);
+                    prog.set_phase(PH_DONE);
                     let _ = fl.tx.send_replace(Some(res));
                     lock(flights()).remove(&sel.raw_id);
                 });
@@ -712,7 +737,8 @@ async fn get_bundle_within(
         }
     };
     let mut rx = flight.tx.subscribe();
-    let deadline = Instant::now() + timeout;
+    let mut last_seq = flight.prog.progress_seq.load(SeqCst);
+    let mut idle_deadline = Instant::now() + idle_timeout;
     loop {
         if let Some(s) = stages {
             s.mirror(&flight.prog);
@@ -732,24 +758,46 @@ async fn get_bundle_within(
         if cancel.is_some_and(|c| c.load(SeqCst)) {
             return Err(HostedErr::new(StatusCode::CONFLICT, "cancelled", "cancelled", json!({})));
         }
-        if Instant::now() >= deadline {
+        // Register notification before reading progress_seq so no wakeup is missed between the check and select.
+        let notified = flight.prog.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let seq = flight.prog.progress_seq.load(SeqCst);
+        if seq != last_seq {
+            last_seq = seq;
+            idle_deadline = Instant::now() + idle_timeout;
+        }
+        let phase = flight.prog.phase.load(SeqCst);
+        let now = Instant::now();
+        if phase == PH_DOWNLOAD && now >= idle_deadline {
             let mut e = HostedErr::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "bundle_download_timeout",
-                format!("The real cells of {} did not arrive in {} s; the transfer continues, retry shortly", selection.object_id, timeout.as_secs_f64().round()),
+                format!(
+                    "The real cells of {} made no download progress for {} s; the transfer continues, retry shortly",
+                    selection.object_id,
+                    idle_timeout.as_secs_f64().round()
+                ),
                 json!({
                     "object_id": selection.object_id,
                     "bytes_done": flight.prog.bytes_done.load(SeqCst),
                     "bytes_total": flight.prog.bytes_total.load(SeqCst),
-                    "download_timeout_s": timeout.as_secs_f64().round() as u64,
+                    "download_timeout_s": idle_timeout.as_secs_f64().round() as u64,
                 }),
             );
             e.retry_after_s = Some(5);
             return Err(e);
         }
+        let wait_for = if phase == PH_DOWNLOAD {
+            idle_deadline.saturating_duration_since(now).min(Duration::from_millis(100))
+        } else {
+            Duration::from_millis(100)
+        };
         tokio::select! {
             _ = rx.changed() => {}
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(wait_for) => {}
         }
     }
 }

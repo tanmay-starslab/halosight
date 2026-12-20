@@ -416,6 +416,7 @@ fn exact_budget_body(msg: &str, nx: usize, ny: usize) -> Option<serde_json::Valu
         "code": "exact_budget_exceeded",
         "detail": {
             "pixel_cell_evals": evals, "budget": budget, "estimated_s": secs("estimated"), "budget_s": secs("limit"),
+            "threads": rayon::current_num_threads(),
             "n_pix_x": nx, "n_pix_y": ny, "suggestion": "fast",
         },
     }))
