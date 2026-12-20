@@ -193,6 +193,6 @@ describe('RadexToolkitModal (Dual-Engine RADEX / DESPOTIC Non-LTE Studio)', () =
     assert.ok(!cssSrc.includes('!important'), 'stylesheet must not use !important overrides');
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
-    await assertModalShell({ name: 'RadexToolkitModal', create: () => new RadexToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
+    await assertModalShell({ name: 'RadexToolkitModal', create: () => new RadexToolkitModal(), tabs: 4, liveRegion: true, tooltips: false });
   });
 });

@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { openPopoutWindow } from '../lib/popoutWindow';
@@ -20,7 +21,7 @@ export type RadexPresetId =
   | 'starburst_ulirg'
   | 'dense_core_hcn'
   | 'highz_smg_z4';
-export type RadexTabId = 'sled' | 'diagnostics' | 'scripts';
+export type RadexTabId = 'sled' | 'diagnostics' | 'scripts' | 'lab';
 
 export type RadexEngineMode = 'auto' | 'upstream' | 'preview';
 
@@ -400,6 +401,7 @@ export class RadexToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: RadexTabId = 'sled';
+  private labView: LabView | null = null;
   private activePreset: RadexPresetId | null = 'gmc_milky_way';
   private errorMsg: string | null = null;
   private result: RadexRunResponse | null = null;
@@ -489,10 +491,14 @@ export class RadexToolkitModal {
     }
     void this.runSolver();
       this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -512,6 +518,7 @@ export class RadexToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     if (typeof document !== 'undefined') {
       document.removeEventListener('keydown', this.handleKeyDown);
@@ -735,6 +742,7 @@ export class RadexToolkitModal {
               <button type="button" role="tab" tabindex="0" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled" data-cursor="pointer">Molecular SLED & Table</button>
               <button type="button" role="tab" tabindex="-1" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics" data-cursor="pointer">T_ex & Optical Depth</button>
               <button type="button" role="tab" tabindex="-1" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts" data-cursor="pointer">radex.inp / DESPOTIC / BibTeX</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-lab" aria-selected="false" aria-controls="radex-panel-lab" class="radex-tab-btn" data-radex-tab="lab" data-cursor="pointer" data-tooltip="Runs pythonradex on your LAMDA datafile, observed SLED, or parameters">Your data</button>
             </div>
 
             <div id="radex-panel-sled" role="tabpanel" aria-labelledby="radex-tab-sled" class="radex-panel" data-radex-panel="sled">
@@ -790,6 +798,8 @@ export class RadexToolkitModal {
                 <pre class="radex-code" data-radex-bibtex-pre></pre>
               </div>
             </div>
+
+            <div id="radex-panel-lab" role="tabpanel" aria-labelledby="radex-tab-lab" class="radex-panel" data-radex-panel="lab" hidden></div>
           </section>
         </div>
       </div>
@@ -951,14 +961,14 @@ export class RadexToolkitModal {
     });
 
     this.unsubTheme = store.subscribe(() => {
-      if (this.openState && this.result) {
+      if (this.openState && this.result && this.activeTab !== 'lab') {
         this.renderCanvases();
       }
     });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState && this.result) {
+        if (this.openState && this.result && this.activeTab !== 'lab') {
           this.renderCanvases();
         }
       });
@@ -967,8 +977,34 @@ export class RadexToolkitModal {
     }
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#radex-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('radex', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('sled'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private setActiveTab(tab: RadexTabId): void {
     this.activeTab = tab;
+    const isLab = tab === 'lab';
+    this.el.querySelector('.radex-body')?.classList.toggle('radex-body-lab', isLab);
+    const presetBar = this.el.querySelector<HTMLElement>('.radex-preset-bar');
+    if (presetBar) presetBar.hidden = isLab;
+    const bridgeBadge = this.el.querySelector<HTMLElement>('[data-radex-bridge]');
+    if (bridgeBadge) bridgeBadge.hidden = isLab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]')), (btn) => btn.dataset.radexTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]').forEach((btn) => {
       btn.classList.toggle('is-active', ((btn) => btn.dataset.radexTab === tab)(btn));
@@ -976,6 +1012,10 @@ export class RadexToolkitModal {
     this.el.querySelectorAll<HTMLElement>('[data-radex-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.radexPanel !== tab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.result) {
       this.renderCanvases();
     }
@@ -1313,7 +1353,7 @@ export class RadexToolkitModal {
   }
 
   private renderCanvases(): void {
-    if (!this.result) return;
+    if (!this.result || this.activeTab === 'lab') return;
     if (this.activeTab === 'sled') {
       this.drawSledCanvas(this.result);
     } else if (this.activeTab === 'diagnostics') {

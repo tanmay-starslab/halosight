@@ -7,6 +7,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { openPopoutWindow } from '../lib/popoutWindow';
@@ -18,7 +19,7 @@ export type PhoebePresetId =
   | 'semi_detached_algol'
   | 'contact_wuma'
   | 'eccentric_eb';
-export type PhoebeTabId = 'lc_rv' | 'roche' | 'script' | 'bibtex';
+export type PhoebeTabId = 'lc_rv' | 'roche' | 'script' | 'bibtex' | 'lab';
 
 export interface ObservedLcPoint {
   phase: number;
@@ -543,6 +544,7 @@ export class PhoebeToolkitModal {
   private overlay: HTMLDivElement | null = null;
   private activePreset: PhoebePresetId = 'detached_kepler';
   private activeTab: PhoebeTabId = 'lc_rv';
+  private labView: LabView | null = null;
   private config: PhoebeRunConfig = { ...PHOEBE_PRESETS.detached_kepler.config };
   private lastResult: PhoebeRunResponse | null = null;
   private lastError: string | null = null;
@@ -594,7 +596,7 @@ export class PhoebeToolkitModal {
       this.resizeObserver = observeElementResize(
         this.overlay.querySelector('.phoebe-main') ?? this.overlay,
         () => {
-          if (!this.isOpen || !this.lastResult) return;
+          if (!this.isOpen || !this.lastResult || this.activeTab === 'lab') return;
           if (this.activeTab === 'lc_rv') {
             this.drawLightCurveAndRv(this.lastResult);
           } else if (this.activeTab === 'roche') {
@@ -628,6 +630,9 @@ export class PhoebeToolkitModal {
     void this.fetchBridgeStatus();
     void this.runModel();
       this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.selectTab('lab');
+    }
   }
 
   public isModalOpen(): boolean {
@@ -636,6 +641,7 @@ export class PhoebeToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -654,6 +660,7 @@ export class PhoebeToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close();
     this.resizeObserver?.disconnect();
@@ -721,6 +728,12 @@ export class PhoebeToolkitModal {
           padding: 14px 18px;
           overflow: auto;
           flex: 1;
+        }
+        .phoebe-body.phoebe-body-lab {
+          grid-template-columns: 1fr;
+        }
+        .phoebe-body.phoebe-body-lab .phoebe-controls {
+          display: none;
         }
         @media (max-width: 960px) {
           .phoebe-body {
@@ -885,8 +898,9 @@ export class PhoebeToolkitModal {
                 <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
                 <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
                 <button type="button" role="tab" tabindex="-1" id="phoebe-tab-bibtex" data-tab="bibtex" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-lab" data-tab="lab" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-lab" data-tooltip="Runs PHOEBE 2 on your light curve, radial velocities, or binary parameters">Your data</button>
               </div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <div data-phoebe-exports style="display:flex;gap:6px;flex-wrap:wrap;">
                 <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
                 <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
                 <button type="button" id="phoebe-export-json" class="btn-secondary" data-cursor="pointer" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export JSON</button>
@@ -917,6 +931,8 @@ export class PhoebeToolkitModal {
               </div>
               <pre id="phoebe-bibtex-pre" style="margin:0;padding:12px;max-height:380px;overflow:auto;background:var(--bg-elevated, var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:8px;font-size:0.78rem;line-height:1.45;"></pre>
             </div>
+
+            <div id="phoebe-panel-lab" role="tabpanel" aria-labelledby="phoebe-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -1144,10 +1160,31 @@ export class PhoebeToolkitModal {
     });
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.overlay?.querySelector<HTMLElement>('#phoebe-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('phoebe', {
+        onNotify: this.callbacks.onNotify,
+        onOpenBuiltin: () => this.selectTab('lc_rv'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private selectTab(tab: PhoebeTabId): void {
     this.activeTab = tab;
     if (!this.overlay) return;
-    const tabs: PhoebeTabId[] = ['lc_rv', 'roche', 'script', 'bibtex'];
+    const isLab = tab === 'lab';
+    const tabs: PhoebeTabId[] = ['lc_rv', 'roche', 'script', 'bibtex', 'lab'];
     const tabBtns: HTMLButtonElement[] = [];
     for (const t of tabs) {
       const btn = this.overlay.querySelector<HTMLButtonElement>(`#phoebe-tab-${t}`);
@@ -1156,6 +1193,31 @@ export class PhoebeToolkitModal {
       if (panel) panel.hidden = t !== tab;
     }
     syncRovingTablistState(tabBtns, (b) => b.id === `phoebe-tab-${tab}`);
+    this.overlay.querySelector('.phoebe-body')?.classList.toggle('phoebe-body-lab', isLab);
+    const presetBar = this.overlay.querySelector<HTMLElement>('.phoebe-preset-bar');
+    if (presetBar) {
+      presetBar.hidden = isLab;
+      presetBar.style.display = isLab ? 'none' : 'flex';
+    }
+    const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
+    if (kpiGrid) {
+      kpiGrid.hidden = isLab;
+      kpiGrid.style.display = isLab ? 'none' : 'grid';
+    }
+    const exportsWrap = this.overlay.querySelector<HTMLElement>('[data-phoebe-exports]');
+    if (exportsWrap) {
+      exportsWrap.hidden = isLab;
+      exportsWrap.style.display = isLab ? 'none' : 'flex';
+    }
+    const statusLine = this.overlay.querySelector<HTMLElement>('#phoebe-status-line');
+    if (statusLine) statusLine.hidden = isLab;
+    const badge = this.overlay.querySelector<HTMLElement>('#phoebe-bridge-badge');
+    if (badge) badge.hidden = isLab;
+
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.lastResult) {
       if (tab === 'lc_rv') this.drawLightCurveAndRv(this.lastResult);
       if (tab === 'roche') this.drawRocheGeometry(this.lastResult);

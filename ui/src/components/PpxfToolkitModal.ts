@@ -15,6 +15,7 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   exportToolkitCsv,
@@ -22,7 +23,7 @@ import {
   triggerToolkitEnvInstall,
 } from '../lib/toolkitRealTools';
 import { openPopoutWindow } from '../lib/popoutWindow';
-export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
+export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export' | 'lab';
 export type PpxfEngineMode = 'auto' | 'upstream' | 'preview';
 export type PpxfPresetId =
   | 'early_type_elliptical'
@@ -324,6 +325,7 @@ export class PpxfToolkitModal {
   private openState = false;
   private fullWindowMode = false;
   private activeTab: PpxfTabId = 'spectrum';
+  private labView: LabView | null = null;
   private loading = false;
   private errorMsg: string | null = null;
   private result: PpxfFitResult | null = null;
@@ -395,7 +397,7 @@ export class PpxfToolkitModal {
       const nextTheme = store.get().theme;
       if (nextTheme !== lastTheme) {
         lastTheme = nextTheme;
-        if (this.openState) {
+        if (this.openState && this.activeTab !== 'lab') {
           this.drawActiveCanvas();
         }
       }
@@ -450,6 +452,9 @@ export class PpxfToolkitModal {
       (b) => b.dataset.ppxfTab === this.activeTab,
     );
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setTab('lab');
+    }
   }
 
   private cancelInFlightFit(): void {
@@ -467,6 +472,7 @@ export class PpxfToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.cancelInFlightFit();
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -485,6 +491,7 @@ export class PpxfToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.cancelInFlightFit();
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -737,6 +744,16 @@ export class PpxfToolkitModal {
         overflow: auto;
         padding: 12px 16px 16px;
       }
+      .ppxf-body[hidden] {
+        display: none;
+      }
+      .ppxf-dialog.ppxf-dialog-lab .ppxf-controls,
+      .ppxf-dialog.ppxf-dialog-lab .ppxf-kpis,
+      .ppxf-dialog.ppxf-dialog-lab .ppxf-engine-badge,
+      .ppxf-dialog.ppxf-dialog-lab .ppxf-layer-toggles,
+      .ppxf-dialog.ppxf-dialog-lab [data-ppxf-body] {
+        display: none;
+      }
       .ppxf-canvas-wrap {
         width: 100%;
         height: 410px;
@@ -961,6 +978,7 @@ export class PpxfToolkitModal {
             <button type="button" id="ppxf-tab-spectrum" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="true">Spectrum &amp; Residuals</button>
             <button type="button" id="ppxf-tab-losvd-gas" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="false">LOSVD &amp; Gas Lines</button>
             <button type="button" id="ppxf-tab-export" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" data-cursor="pointer" aria-controls="ppxf-tabpanel" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
+            <button type="button" id="ppxf-tab-lab" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="lab" data-cursor="pointer" aria-controls="ppxf-tabpanel-lab" aria-selected="false" data-tooltip="Runs pPXF on your 1D galaxy spectrum or kinematics parameters">Your data</button>
           </div>
           <div class="ppxf-layer-toggles" data-ppxf-layers>
             <label class="ppxf-check" data-cursor="pointer"><input type="checkbox" checked data-layer="data" data-cursor="pointer" /><span>Data</span></label>
@@ -970,6 +988,7 @@ export class PpxfToolkitModal {
         </div>
 
         <div id="ppxf-tabpanel" class="ppxf-body" data-ppxf-body role="tabpanel" aria-labelledby="ppxf-tab-spectrum"></div>
+        <div id="ppxf-tabpanel-lab" class="ppxf-body" data-ppxf-lab-body role="tabpanel" aria-labelledby="ppxf-tab-lab" hidden></div>
       </div>
     `;
 
@@ -1118,12 +1137,7 @@ export class PpxfToolkitModal {
       btn.addEventListener('click', () => {
         const next = btn.dataset.ppxfTab as PpxfTabId;
         if (!next || next === this.activeTab) return;
-        this.activeTab = next;
-        syncRovingTablistState(tabButtons, (b) => b.dataset.ppxfTab === next);
-        this.el.querySelector<HTMLElement>('#ppxf-tabpanel')?.setAttribute('aria-labelledby', `ppxf-tab-${next}`);
-        const layers = this.el.querySelector<HTMLElement>('[data-ppxf-layers]');
-        if (layers) layers.hidden = next !== 'spectrum';
-        this.renderTabBody();
+        this.setTab(next);
       });
     });
 
@@ -1413,7 +1427,52 @@ export class PpxfToolkitModal {
     `;
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#ppxf-tabpanel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('ppxf', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setTab('spectrum'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setTab(next: PpxfTabId): void {
+    this.activeTab = next;
+    const isLab = next === 'lab';
+    const tabButtons = Array.from(
+      this.el.querySelectorAll<HTMLButtonElement>('[data-ppxf-tab]'),
+    );
+    syncRovingTablistState(tabButtons, (b) => b.dataset.ppxfTab === next);
+    this.el.querySelector('.ppxf-dialog')?.classList.toggle('ppxf-dialog-lab', isLab);
+    const layers = this.el.querySelector<HTMLElement>('[data-ppxf-layers]');
+    if (layers) layers.hidden = next !== 'spectrum';
+    const mainBody = this.el.querySelector<HTMLElement>('#ppxf-tabpanel');
+    const labBody = this.el.querySelector<HTMLElement>('#ppxf-tabpanel-lab');
+    if (mainBody) {
+      mainBody.hidden = isLab;
+      if (!isLab) mainBody.setAttribute('aria-labelledby', `ppxf-tab-${next}`);
+    }
+    if (labBody) labBody.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderTabBody();
+  }
+
   private renderTabBody(): void {
+    if (this.activeTab === 'lab') return;
     const body = this.el.querySelector<HTMLElement>('[data-ppxf-body]');
     if (!body) return;
 
@@ -1644,6 +1703,7 @@ export class PpxfToolkitModal {
   }
 
   private drawActiveCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const specCanvas = this.el.querySelector<HTMLCanvasElement>('[data-ppxf-spec-canvas]');
     if (specCanvas) {
       this.drawSpectrumCanvas(specCanvas);

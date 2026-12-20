@@ -53,6 +53,8 @@
 .radex-close-btn,
 .radex-preset-btn,
 .radex-tab-btn {
+  min-height: 24px;
+  min-width: 24px;
   padding: 5px 10px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
@@ -82,6 +84,22 @@
   min-height: 0;
   flex: 1;
   overflow: hidden;
+}
+
+.radex-body.radex-body-lab {
+  grid-template-columns: 1fr;
+  overflow-y: auto;
+}
+
+.radex-body.radex-body-lab .radex-controls,
+.radex-body.radex-body-lab .radex-provenance-note,
+.radex-body.radex-body-lab .radex-kpi-strip {
+  display: none;
+}
+
+.radex-preset-bar[hidden],
+.radex-bridge-badge[hidden] {
+  display: none;
 }
 
 @media (max-width: 1024px) {

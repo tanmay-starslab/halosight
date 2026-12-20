@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
@@ -18,7 +19,7 @@ export type LenstronomyPresetId =
   | 'wfi2033_subhalo'
   | 'b1608_double';
 
-export type LenstronomyTabId = 'image' | 'maps' | 'cosmography' | 'export';
+export type LenstronomyTabId = 'image' | 'maps' | 'cosmography' | 'export' | 'lab';
 
 interface LensingCosmologySummary {
   z_lens: number;
@@ -501,7 +502,7 @@ export function fmtMassSci(val: number): string {
 }
 
 
-const TAB_ORDER: readonly LenstronomyTabId[] = ['image', 'maps', 'cosmography', 'export'];
+const TAB_ORDER: readonly LenstronomyTabId[] = ['image', 'maps', 'cosmography', 'export', 'lab'];
 
 function infernoColor(t: number): [number, number, number] {
   const v = Math.max(0, Math.min(1, t));
@@ -542,6 +543,7 @@ export class LenstronomyToolkitModal {
   private focusTrap: ModalFocusTrap | null = null;
   private openFlag = false;
   private activeTab: LenstronomyTabId = 'image';
+  private labView: LabView | null = null;
   private params: LenstronomyParams = { ...LENSTRONOMY_PRESETS.rxj1131_quad };
   private data: LenstronomyResponse | null = null;
   private fetchTimer: number | null = null;
@@ -580,7 +582,7 @@ export class LenstronomyToolkitModal {
 
     this.onKeyDownBound = (e: KeyboardEvent) => this.handleKeyDown(e);
     this.onResizeBound = () => {
-      if (this.openFlag) this.renderActiveCanvas();
+      if (this.openFlag && this.activeTab !== 'lab') this.renderActiveCanvas();
     };
 
     this.buildDom();
@@ -856,6 +858,7 @@ export class LenstronomyToolkitModal {
               <button type="button" role="tab" id="lens-tab-maps" aria-selected="false" aria-controls="lens-panel-maps" tabindex="-1" data-cursor="pointer" data-tab="maps">Convergence &amp; Magnification</button>
               <button type="button" role="tab" id="lens-tab-cosmography" aria-selected="false" aria-controls="lens-panel-cosmography" tabindex="-1" data-cursor="pointer" data-tab="cosmography">Fermat &amp; H0 Cosmography</button>
               <button type="button" role="tab" id="lens-tab-export" aria-selected="false" aria-controls="lens-panel-export" tabindex="-1" data-cursor="pointer" data-tab="export">Python &amp; BibTeX</button>
+              <button type="button" role="tab" id="lens-tab-lab" aria-selected="false" aria-controls="lens-panel-lab" tabindex="-1" data-cursor="pointer" data-tab="lab" data-tooltip="Runs lenstronomy on your multiple-image astrometry or lens parameters">Your data</button>
             </div>
 
             <div class="lenstronomy-canvas-wrap" data-role="canvas-wrap">
@@ -908,6 +911,8 @@ export class LenstronomyToolkitModal {
               <pre class="lenstronomy-code" data-role="script"></pre>
               <pre class="lenstronomy-code lenstronomy-bib" data-role="bibtex"></pre>
             </section>
+
+            <section id="lens-panel-lab" role="tabpanel" aria-labelledby="lens-tab-lab" data-panel="lab" class="lenstronomy-panel" hidden></section>
           </main>
         </div>
       </div>
@@ -1201,8 +1206,32 @@ export class LenstronomyToolkitModal {
     this.selectTab(TAB_ORDER[nextIdx], true);
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#lens-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('lenstronomy', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.selectTab('image', false),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private selectTab(tab: LenstronomyTabId, moveFocus: boolean): void {
     this.activeTab = tab;
+    const isLab = tab === 'lab';
+    this.el.querySelector('.lenstronomy-body')?.classList.toggle('lenstronomy-body-lab', isLab);
+    const enginePill = this.el.querySelector<HTMLElement>('[data-role="engine"]');
+    if (enginePill) enginePill.hidden = isLab;
     for (const btn of this.tabButtons) {
       const isSelected = btn.dataset.tab === tab;
       btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
@@ -1216,7 +1245,11 @@ export class LenstronomyToolkitModal {
     }
     const canvasWrap = this.el.querySelector<HTMLElement>('[data-role="canvas-wrap"]');
     if (canvasWrap) {
-      canvasWrap.hidden = tab === 'export';
+      canvasWrap.hidden = tab === 'export' || isLab;
+    }
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
     }
     if (tab !== 'export') {
       this.renderActiveCanvas();
@@ -1344,6 +1377,7 @@ export class LenstronomyToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
@@ -1362,6 +1396,7 @@ export class LenstronomyToolkitModal {
   }
 
   destroy(): void {
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close();
     this.el.remove();
@@ -1539,7 +1574,7 @@ export class LenstronomyToolkitModal {
   }
 
   private renderActiveCanvas(): void {
-    if (!this.data || this.activeTab === 'export') return;
+    if (!this.data || this.activeTab === 'export' || this.activeTab === 'lab') return;
     const rect = this.canvas.getBoundingClientRect();
     const cssW = Math.max(320, Math.floor(rect.width || 680));
     const cssH = Math.max(260, Math.floor(rect.height || 340));
