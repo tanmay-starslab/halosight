@@ -474,10 +474,10 @@ const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };
 const mb = b => (b / 1e6).toFixed(b > 1e7 ? 0 : 1) + " MB";
 
-function stub(msg, frame) {
+function stub(msg, frame, reason = "no-webgl") {
   const no = () => {}, made = [];
   const note = (host, text, cls) => { const p = document.createElement("p"); p.className = cls; p.textContent = text; host.appendChild(p); made.push(p); return p; };
-  const v = {webgl2: false, message: msg, frame, hooks: {}, setSpecies: async () => false, setPreset: () => false, setTransfer: no, setLines: no, select: no,
+  const v = {webgl2: false, reason, message: msg, frame, hooks: {}, setSpecies: async () => false, setPreset: () => false, setTransfer: no, setLines: no, select: no,
     refreshLines: no, resize: no, render: no, setMode: () => false, setStars: no, setGuides: no, toggleFullscreen: async () => false, dock: () => false, docked: null,
     setDepthBounds: () => [0, 1], setProjectionMode: () => "persp", setFov: () => FOV, setColorbarAutoRange: () => ({}),
     depthBounds: [0, 1], projectionMode: "persp", fov: FOV, hVis: () => 100,
@@ -485,7 +485,7 @@ function stub(msg, frame) {
     getSceneSnapshot: () => ({}), applySceneSnapshot: async () => false,
     exportPNG: async () => null, exportSVG: async () => null, exportPDF: async () => null, exportHTML: async () => null, exportJSON: async () => null,
     _attachFull(root) { const p = note(root, msg, "msg bad v3d-fallback"); p.style.padding = "18px 14px"; },
-    _attachThumb(host) { const p = note(host, "3D needs WebGL2", "v3d-fallback"); p.style.cssText = "margin:0;padding:10px;font:11px var(--mono,monospace);opacity:.7";
+    _attachThumb(host) { const p = note(host, reason === "dependency-error" ? "3D failed to load" : "3D needs WebGL2", "v3d-fallback"); p.style.cssText = "margin:0;padding:10px;font:11px var(--mono,monospace);opacity:.7";
       return {viewer: v, host, active: false, setSpin: no, dispose: () => p.remove()}; },
     _start: async () => false,
     dispose() { made.forEach(p => p.remove()); ENGINE = null; }};
@@ -509,10 +509,10 @@ async function create(app, opts = {}) {
   const viz = opts.viz === undefined ? (cfg.viz ?? null) : opts.viz;
   const frame = {Lhat: F0.Lhat || G.Lhat, xhat: F0.xhat || G.xhat, yhat: F0.yhat || G.yhat, R200c: F0.R200c_kpc || G.R200c_kpc || 246.35};
   if (!(opts.webgl2 ?? webgl2Available()))
-    return stub("3D view needs WebGL2, which this browser does not provide. The Spectra tab and the numeric ray form still work.", frame);
+    return stub("3D view needs WebGL2, which this browser does not provide. The Spectra tab and the numeric ray form still work.", frame, "no-webgl");
   let T, OrbitControls;
   try { T = await import("three"); ({OrbitControls} = await import("three/addons/controls/OrbitControls.js")); }
-  catch (x) { return stub(`Could not load three.js ${cfg.three || ""} from cdn.jsdelivr.net (${x.message}). The Spectra tab and the numeric ray form still work.`, frame); }
+  catch (x) { return stub(`Could not load three.js ${cfg.three || ""} from cdn.jsdelivr.net (${x.message}). The Spectra tab and the numeric ray form still work.`, frame, "dependency-error"); }
   /* final: the manifest fetch has a timeout (vizload fetchText); a ?viz= override host that times out or refuses is reported
      as unreachable at once, instead of falling through to the committed manifest and then stalling on every cube */
   let manifest = opts.manifest || null, manErr = null, hostDown = null;

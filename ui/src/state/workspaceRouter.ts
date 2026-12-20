@@ -35,7 +35,7 @@ export const WORKSPACES: readonly WorkspaceMeta[] = [
   {
     id: 'studio',
     label: 'Studio',
-    description: 'Labs Hub, Dual-Engine Toolkits, and Agent Workspace',
+    description: 'Workflows, agent runs, Python, HPC, and built-in labs',
     shortcutHint: 'Alt+Shift+4',
   },
 ] as const;

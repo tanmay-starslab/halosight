@@ -209,8 +209,8 @@ describe('HelpModal behavior (happy-dom)', () => {
         modal.el.querySelector<HTMLButtonElement>('[data-help-tab="hdf5"]')?.click();
         const hdf5Text = modal.el.querySelector('[data-slot="tab-content"]')?.textContent ?? '';
         const topHeaderSrc = readFileSync(resolve(process.cwd(), 'src', 'components', 'TopHeader.ts'), 'utf8');
-        assert.match(topHeaderSrc, /Open Simulation \/ Snapshot…/);
-        assert.match(hdf5Text, /File → Open Simulation \/ Snapshot…/);
+        assert.match(topHeaderSrc, /Open Snapshot…/);
+        assert.match(hdf5Text, /File → Open Snapshot…/);
         assert.doesNotMatch(hdf5Text, /left-rail HDF5 button/i);
 
         // 3. Two-click Clear SSD Cache confirmation
