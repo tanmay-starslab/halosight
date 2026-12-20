@@ -30,4 +30,10 @@ def test_used_named_namespace_and_default_imports_count():
 
 def test_mount_markers_count():
     assert runs(READ + "withDom(() => {});\n")
-    assert runs("import { Window } from 'happy-dom';\n")
+    assert runs(READ + "import { Window } from 'happy-dom';\nconst w = new Window();\n")
+
+
+def test_unused_happy_dom_and_comment_markers_do_not_count():
+    assert not runs(READ + "import { Window } from 'happy-dom';\nreadFileSync('x');\n")
+    assert not runs(READ + "// withDom(() => {});\n/* from 'node:vm' */\nreadFileSync('x');\n")
+    assert not runs(READ + 'import { Foo } from "../Foo";\n')

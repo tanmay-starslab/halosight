@@ -273,7 +273,7 @@ export function labelForAllowedRoot(rootPath: string): string {
 
 const STYLE_ID = 'halosight-local-data-browser-styles';
 
-function ensureStyles(): void {
+export function ensureLocalDataBrowserStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
@@ -476,6 +476,11 @@ function ensureStyles(): void {
       user-select: none;
     }
     .ldb-crumb-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       padding: 2px 6px;
       border-radius: 6px;
       border: none;
@@ -728,7 +733,7 @@ export class LocalDataBrowserModal {
   }
 
   public open(openOpts?: LocalDataOpenOptions): void {
-    ensureStyles();
+    ensureLocalDataBrowserStyles();
     if (!this.domBuilt) {
       this.buildDom();
       this.domBuilt = true;
