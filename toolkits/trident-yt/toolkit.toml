@@ -1,0 +1,138 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "trident-yt"
+name = "Trident / yt"
+summary = "Synthetic CGM/IGM absorption spectra and sightline light rays on simulation HDF5 datasets or 3D CGM grids via yt and Trident"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "trident-yt"     # built-in kernel: /api/toolkits/trident-yt/run
+
+[upstream]
+package = "trident"
+import = "trident"
+tested_version = "1.4.2"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://trident-project.org"
+citation = "Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident); Turk et al. 2011, ApJS 192, 9 (yt)"
+bibcode = "2017ApJ...847...59H"
+backend_id = "trident-yt"          # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "dataset"
+kind = "hdf5"
+label = "Simulation HDF5 dataset (optional)"
+required = false
+extensions = [".hdf5", ".h5"]
+max_bytes = 256_000_000
+help = "Optional yt-loadable HDF5 snapshot (e.g., AREPO/IllustrisTNG, GIZMO/FIRE, Enzo). Leave empty to synthesize a 3D CGM halo with yt.load_uniform_grid."
+example = "examples/demo_cgm_halo.hdf5"
+
+[[inputs]]
+id = "ion_table"
+kind = "hdf5"
+label = "Trident Cloudy ionization table (optional)"
+required = false
+extensions = [".h5", ".hdf5"]
+max_bytes = 256_000_000
+help = "Optional Trident Cloudy HDF5 ion table (e.g., hm2012_ss_hr.h5). Also checks TRIDENT_ION_TABLE or ~/.trident/config.tri."
+
+[[options]]
+id = "ions"
+type = "string"
+label = "Trident ion transitions"
+default = "O VI, H I"
+help = "Comma-separated CGM/IGM ions (supported: H I, O VI, C IV, Mg II, Si III, Si IV, N V, Ne VIII)"
+
+[[options]]
+id = "instrument"
+type = "enum"
+label = "Instrument LSF"
+choices = ["COS-G130M", "COS-G160M", "HIRES", "UVES", "MUSE", "X-IFU"]
+default = "COS-G130M"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Sightline redshift z"
+default = 0.2
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "snr"
+type = "float"
+label = "Signal-to-noise ratio (S/N)"
+default = 20.0
+min = 1.0
+max = 500.0
+
+[[options]]
+id = "impact_kpc"
+type = "float"
+label = "Impact parameter b (kpc)"
+default = 45.0
+min = 0.0
+max = 2000.0
+help = "Perpendicular sightline offset from the halo center"
+
+[[options]]
+id = "box_kpc"
+type = "float"
+label = "CGM halo box width (kpc)"
+default = 300.0
+min = 10.0
+max = 50000.0
+advanced = true
+help = "Box width used when synthesizing a 3D CGM uniform-grid halo"
+
+[[options]]
+id = "log_nh_cm3"
+type = "float"
+label = "Characteristic log10(n_H / cm^-3)"
+default = -3.5
+min = -7.0
+max = 2.0
+advanced = true
+
+[[options]]
+id = "log_t_k"
+type = "float"
+label = "Characteristic log10(T / K)"
+default = 5.5
+min = 2.0
+max = 8.5
+advanced = true
+
+[[options]]
+id = "metallicity_zsun"
+type = "float"
+label = "CGM metallicity (Z / Z_sun)"
+default = 0.3
+min = 0.001
+max = 5.0
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Sightline & absorption spectrum plot"
+default = true
+
+[[actions]]
+id = "synthesize"
+label = "Run Trident / yt"
+entry = "adapter.py:synthesize"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:lines", "figure:spectrum", "json:results"]
+
+[cluster]
+supported = false
