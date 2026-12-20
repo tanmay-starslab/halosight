@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CATALOG_OBJECTS } from '../../data/catalog';
 import { dismissWelcome, EXAMPLE_IDS, pickExample, startFirstRun, WELCOME_KEY } from '../../lib/firstRun';
+import { MAPS2D_PREFS_KEY } from '../../lib/maps2dControls';
 import { withDom } from '../../test/domHarness';
 import { RAIL_RECENT_KEY } from '../../state/railSections';
 import { store } from '../../state/store';
@@ -103,7 +104,15 @@ describe('first-run welcome', () => {
   it('the 2D Maps empty state for hosted 488530 offers and triggers a hosted real-cell map instead of asking for local HDF5/FITS (#2939)', async () => {
     await withDom(async ({ document }) => {
       const origFetch = globalThis.fetch;
+      const prevObject = store.get().activeObject;
       const seenBodies: Array<Record<string, unknown>> = [];
+      const until = async (cond: () => boolean, ms = 4000): Promise<void> => {
+        const t0 = Date.now();
+        while (!cond() && Date.now() - t0 < ms) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.ok(cond(), 'timed out waiting for hosted 2D map state');
+      };
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('/api/maps/limits')) {
@@ -113,6 +122,10 @@ describe('first-run welcome', () => {
               min_pix: 64,
               capabilities: { hosted_cells: true },
               hosted_cells: { max_pix: 4096, sync_max_download_bytes: 16e6, exact_budget_pixel_cells: 4e7 },
+              particle_types: [
+                { id: 'gas', label: 'Gas', available: true, count: 100, fields: [] },
+                { id: 'star', label: 'Stars', available: true, count: 100, fields: ['mass'] },
+              ],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
@@ -134,14 +147,29 @@ describe('first-run welcome', () => {
           );
         }
         if (url.includes('/api/maps/render')) {
-          if (typeof init?.body === 'string') {
-            seenBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          const body = typeof init?.body === 'string'
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {};
+          seenBodies.push(body);
+          if (body.source !== 'hosted_cells') {
+            return new Response(
+              JSON.stringify({
+                width: 4,
+                height: 4,
+                values: Array.from({ length: 16 }, () => 1),
+                unit: 'M_sun/kpc^2',
+                half_extent_kpc: 246.4,
+                projection: 'ortho',
+                snapshot_name: 'demo-cgm',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
           }
           return new Response(
             JSON.stringify({
               width: 4,
               height: 4,
-              values: new Array(16).fill(1),
+              values: Array.from({ length: 16 }, () => 1),
               unit: 'log10(cm^-2)',
               half_extent_kpc: 246.4,
               projection: 'ortho',
@@ -160,33 +188,31 @@ describe('first-run welcome', () => {
         return new Response('{}', { status: 404 });
       }) as typeof fetch;
 
+      localStorage.setItem(MAPS2D_PREFS_KEY, JSON.stringify({ particle: 'star', serverDemo: false }));
       const obj488530 = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
       store.selectObject(obj488530);
       const fw = new FitsWorkspace({ onTryExample: noop });
       document.body.appendChild(fw.el);
       try {
-        (fw as unknown as { showNoMap: (obj: typeof obj488530, label: string) => void }).showNoMap(
-          obj488530,
-          'Gas Surface Density',
-        );
+        fw.setActive(true);
         const emptyState = fw.el.querySelector<HTMLElement>('[data-slot="fits-empty-state"]')!;
         const desc = fw.el.querySelector<HTMLElement>('[data-slot="fits-empty-desc"]')!;
         const hostedBtn = fw.el.querySelector<HTMLButtonElement>('[data-action="empty-hosted-cells"]')!;
-        assert.equal(emptyState.hidden, false);
-        assert.equal(hostedBtn.hidden, false, '488530 empty state must expose Load real-cell map action');
+        await until(() => !emptyState.hidden && !hostedBtn.hidden);
         assert.equal(hostedBtn.classList.contains('is-primary'), true);
         assert.doesNotMatch(desc.textContent ?? '', /needs a local HDF5 snapshot/i);
         assert.match(desc.textContent ?? '', /hosted real-cell/i);
 
         hostedBtn.click();
-        await new Promise((r) => setTimeout(r, 40));
-        assert.ok(
-          seenBodies.some((b) => b.source === 'hosted_cells' && b.object_id === 'cgm-488530'),
-          'clicking Load real-cell map must dispatch hosted_cells render for cgm-488530',
+        await until(
+          () =>
+            seenBodies.some((b) => b.source === 'hosted_cells' && b.object_id === 'cgm-488530') &&
+            Boolean(emptyState.hidden),
         );
         assert.equal(emptyState.hidden, true, 'loaded hosted real-cell map must clear the empty state');
       } finally {
         fw.destroy();
+        store.selectObject(prevObject);
         globalThis.fetch = origFetch;
       }
     });

@@ -253,12 +253,17 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         assert.equal(csCard.borderRadius, '14px');
         assert.equal(csCard.overflow, 'hidden');
         assert.equal(csCard.borderTopWidth, '1px');
+        assert.equal(csCard.borderTopStyle, 'solid', `${theme} .modal-card borderTopStyle`);
+        assert.equal(csCard.borderTopColor, rs.getPropertyValue('--border-strong').trim(), `${theme} .modal-card borderTopColor`);
+        assert.equal(csCard.boxShadow, rs.getPropertyValue('--shadow-modal').trim(), `${theme} .modal-card boxShadow`);
         assert.equal(csHeader.backgroundColor, rs.getPropertyValue('--bg-chrome').trim(), `${theme} .modal-header bg`);
         assert.equal(csHeader.paddingTop, '12px');
         assert.equal(csHeader.paddingRight, '16px');
         assert.equal(csHeader.paddingBottom, '12px');
         assert.equal(csHeader.paddingLeft, '16px');
         assert.equal(csHeader.borderBottomWidth, '1px');
+        assert.equal(csHeader.borderBottomStyle, 'solid', `${theme} .modal-header borderBottomStyle`);
+        assert.equal(csHeader.borderBottomColor, rs.getPropertyValue('--border-hairline').trim(), `${theme} .modal-header borderBottomColor`);
       }
     });
   });
@@ -295,23 +300,35 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         assert.ok(r >= 4.5, `light --accent-primary-text on ${bgVar} is ${r.toFixed(2)}:1`);
       }
 
+      const cvdTokens = [
+        '--gold',
+        '--accent',
+        '--accent-primary',
+        '--accent-primary-text',
+        '--accent-text',
+        '--accent-border',
+        '--accent-soft',
+        '--emerald',
+        '--focus-ring',
+        '--focus-ring-soft',
+      ] as const;
+      const nonCvdBaseline: Record<'dark' | 'light', Record<string, string>> = {
+        dark: Object.fromEntries(cvdTokens.map((t) => [t, ds.getPropertyValue(t).trim()])),
+        light: Object.fromEntries(cvdTokens.map((t) => [t, ls.getPropertyValue(t).trim()])),
+      };
+
       root.setAttribute('data-cvd', 'true');
-      for (const theme of ['dark', 'light']) {
+      for (const theme of ['dark', 'light'] as const) {
         root.setAttribute('data-theme', theme);
         const cs = getComputedStyle(root);
-        for (const token of [
-          '--gold',
-          '--accent',
-          '--accent-primary',
-          '--accent-primary-text',
-          '--accent-text',
-          '--accent-border',
-          '--accent-soft',
-          '--emerald',
-          '--focus-ring',
-          '--focus-ring-soft',
-        ]) {
-          assert.ok(cs.getPropertyValue(token).trim() !== '', `CVD ${theme} ${token} must resolve`);
+        for (const token of cvdTokens) {
+          const cvdVal = cs.getPropertyValue(token).trim();
+          assert.ok(cvdVal !== '', `CVD ${theme} ${token} must resolve`);
+          assert.notEqual(
+            cvdVal,
+            nonCvdBaseline[theme][token],
+            `CVD ${theme} ${token} must override non-CVD baseline (${nonCvdBaseline[theme][token]})`,
+          );
         }
         const cvdBtn = over(cs.getPropertyValue('--accent-primary'), theme === 'dark' ? [0, 0, 0] : [255, 255, 255]);
         assert.ok(ratio(white, cvdBtn) >= 4.5, `${theme} CVD --accent-primary contrast ${ratio(white, cvdBtn).toFixed(2)}:1`);
@@ -357,6 +374,8 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         const cs = getComputedStyle(codePre);
         assert.equal(cs.backgroundColor, rs.getPropertyValue('--bg-canvas').trim(), `${theme} .enzo-code-pre bg`);
         assert.equal(cs.borderTopWidth, '1px');
+        assert.equal(cs.borderTopStyle, 'solid', `${theme} .enzo-code-pre borderTopStyle`);
+        assert.equal(cs.borderTopColor, rs.getPropertyValue('--border-hairline').trim(), `${theme} .enzo-code-pre borderTopColor`);
       }
     });
   });
@@ -417,16 +436,22 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         '.swind-pill-good',
         '.swind-pill-warn',
       ];
-      const accents = [null, 'solar', 'emerald', 'amethyst', 'graphite'] as const;
+      const accents = [null, 'sapphire', 'crimson', 'solar', 'emerald', 'amethyst', 'graphite'] as const;
 
       for (const theme of ['dark', 'light'] as const) {
         const baseRowBg: Rgb = theme === 'dark' ? [26, 28, 36] : [255, 255, 255];
         const rowSurfaces: Array<[string, Rgb]> = [[`${theme}-standard`, baseRowBg]];
+        let defaultAccentSoft = '';
         for (const accent of accents) {
           root.setAttribute('data-theme', theme);
           if (accent) root.setAttribute('data-accent-theme', accent);
           else root.removeAttribute('data-accent-theme');
           const accentSoft = getComputedStyle(root).getPropertyValue('--accent-soft').trim();
+          if (accent === null) {
+            defaultAccentSoft = accentSoft;
+          } else {
+            assert.notEqual(accentSoft, defaultAccentSoft, `${theme} accent '${accent}' must override --accent-soft`);
+          }
           rowSurfaces.push([`${theme}-${accent ?? 'default'}-active`, over(accentSoft, baseRowBg)]);
         }
 

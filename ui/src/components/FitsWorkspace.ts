@@ -2530,12 +2530,17 @@ export class FitsWorkspace {
     this.el.classList.toggle('active', next);
     if (next) {
       // The first request waits for the server's limits, so it already carries every option.
-      const wantsRefresh = (): boolean =>
-        (this.syncCtrl.isLiveSynced() &&
-          (this.needsRefresh ||
-            !this.currentMap ||
-            (this.hostedCellsOn() && this.cellMap?.objId !== store.get().activeObject.id))) ||
-        (!this.currentMap && !this.loadedFits);
+      const wantsRefresh = (): boolean => {
+        const objId = store.get().activeObject.id;
+        const hasHostedHold = Boolean(this.mapError) || this.hostedAsk?.objId === objId;
+        return (
+          (this.syncCtrl.isLiveSynced() &&
+            (this.needsRefresh ||
+              (!this.currentMap && !hasHostedHold) ||
+              (this.hostedCellsOn() && this.cellMap?.objId !== objId && !hasHostedHold))) ||
+          (!this.currentMap && !this.loadedFits && !hasHostedHold)
+        );
+      };
       if (this.limitsLoaded) {
         if (wantsRefresh()) this.refreshFromActiveObject();
       } else {
@@ -4051,7 +4056,8 @@ export class FitsWorkspace {
     }
 
     // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
-    if (!this.currentMap) {
+    // (but keep an honest empty state intact until a cube preview or real map replaces it).
+    if (!this.currentMap && this.noMapText === null) {
       this.syncCtrl.setDataSource('procedural-fallback');
       this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
       this.syncToolbarUi();
@@ -4075,9 +4081,11 @@ export class FitsWorkspace {
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
     const hostedOn = this.hostedCellsOn();
+    const hadMapError = Boolean(this.mapError);
+    this.mapError = '';
     this.hostedAsk = null;
     this.hostedAct = null;
-    if (hostedOn) this.syncSettingsColumn();
+    if (hostedOn || hadMapError) this.syncSettingsColumn();
 
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
       const reqBody = hostedBody ?? applyMapOptions(
@@ -4412,7 +4420,8 @@ export class FitsWorkspace {
   private loadHostedCellsFromEmptyState(): void {
     uisfx.play('select');
     const obj = store.get().activeObject;
-    if (obj?.id) this.hostedApproved.add(obj.id);
+    const targetObjId = obj?.id ?? null;
+    if (targetObjId) this.hostedApproved.add(targetObjId);
     if (this.prefs.particle !== 'gas' || this.prefs.serverDemo) {
       this.prefs = { ...this.prefs, particle: 'gas', serverDemo: false };
       saveMaps2DPrefs(this.prefs);
@@ -4420,12 +4429,20 @@ export class FitsWorkspace {
     }
     if (!this.limitsLoaded) {
       void this.requestMapLimits().then(() => {
-        if (this.destroyed) return;
+        if (
+          this.destroyed ||
+          !this.active ||
+          this.loadedFits ||
+          store.get().activeObject.id !== targetObjId
+        ) {
+          return;
+        }
         this.syncSettingsColumn();
         this.refreshFromActiveObject();
       });
       return;
     }
+    if (!this.active || this.loadedFits) return;
     this.refreshFromActiveObject();
   }
 
