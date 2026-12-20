@@ -729,6 +729,12 @@ export class PhoebeToolkitModal {
           overflow: auto;
           flex: 1;
         }
+        .phoebe-controls {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          padding-right: 6px;
+        }
         .phoebe-body.phoebe-body-lab {
           grid-template-columns: 1fr;
         }
@@ -786,7 +792,7 @@ export class PhoebeToolkitModal {
         </div>
 
         <div class="phoebe-body">
-          <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
+          <aside class="phoebe-controls" aria-label="Binary parameters">
             <div class="phoebe-field">
               <label for="phoebe-engine-mode">Execution Engine</label>
               <select id="phoebe-engine-mode" data-cursor="pointer" style="width:100%;">
@@ -893,7 +899,7 @@ export class PhoebeToolkitModal {
             <div id="phoebe-kpi-grid" aria-live="polite" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;"></div>
 
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
-              <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;">
+              <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;flex-wrap:wrap;gap:6px;">
                 <button type="button" role="tab" tabindex="0" id="phoebe-tab-lc_rv" data-tab="lc_rv" data-cursor="pointer" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
                 <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
                 <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" data-cursor="pointer" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
@@ -1194,6 +1200,8 @@ export class PhoebeToolkitModal {
     }
     syncRovingTablistState(tabBtns, (b) => b.id === `phoebe-tab-${tab}`);
     this.overlay.querySelector('.phoebe-body')?.classList.toggle('phoebe-body-lab', isLab);
+    const controls = this.overlay.querySelector<HTMLElement>('.phoebe-controls');
+    if (controls) controls.hidden = isLab;
     const presetBar = this.overlay.querySelector<HTMLElement>('.phoebe-preset-bar');
     if (presetBar) {
       presetBar.hidden = isLab;

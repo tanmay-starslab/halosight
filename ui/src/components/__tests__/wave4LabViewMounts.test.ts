@@ -13,6 +13,8 @@ interface Wave4LabCase {
   tabSelector: string;
   builtinTabSelector: string;
   bodyLabSelector: string;
+  controlsSelector: string;
+  assertComputedHidden?: boolean;
   create: () => {
     el?: HTMLElement;
     open: () => void | Promise<void>;
@@ -29,6 +31,7 @@ const WAVE4_CASES: readonly Wave4LabCase[] = [
     tabSelector: '#radex-tab-lab',
     builtinTabSelector: '#radex-tab-sled',
     bodyLabSelector: '.radex-body.radex-body-lab',
+    controlsSelector: '.radex-controls',
     create: () => new RadexToolkitModal(),
   },
   {
@@ -37,6 +40,8 @@ const WAVE4_CASES: readonly Wave4LabCase[] = [
     tabSelector: '#ppxf-tab-lab',
     builtinTabSelector: '#ppxf-tab-spectrum',
     bodyLabSelector: '.ppxf-dialog.ppxf-dialog-lab',
+    controlsSelector: '.ppxf-controls',
+    assertComputedHidden: true,
     create: () => new PpxfToolkitModal(),
   },
   {
@@ -45,6 +50,7 @@ const WAVE4_CASES: readonly Wave4LabCase[] = [
     tabSelector: '#lens-tab-lab',
     builtinTabSelector: '#lens-tab-image',
     bodyLabSelector: '.lenstronomy-body.lenstronomy-body-lab',
+    controlsSelector: '.lenstronomy-controls',
     create: () => new LenstronomyToolkitModal(),
   },
   {
@@ -53,6 +59,8 @@ const WAVE4_CASES: readonly Wave4LabCase[] = [
     tabSelector: '#phoebe-tab-lab',
     builtinTabSelector: '#phoebe-tab-lc_rv',
     bodyLabSelector: '.phoebe-body.phoebe-body-lab',
+    controlsSelector: '.phoebe-controls',
+    assertComputedHidden: true,
     create: () => new PhoebeToolkitModal(),
   },
 ];
@@ -174,6 +182,18 @@ describe('Wave-4 real-upstream LabView integration in existing modals (happy-dom
           assert.deepEqual(requestedLabIds, [c.labId]);
           assert.ok(document.body.querySelector(c.bodyLabSelector), `${c.labId}: missing ${c.bodyLabSelector}`);
 
+          const controlsEl = document.body.querySelector<HTMLElement>(c.controlsSelector);
+          assert.ok(controlsEl, `${c.labId}: missing ${c.controlsSelector}`);
+          assert.equal(controlsEl.style.display, '', `${c.labId}: controls must not carry inline display override`);
+          if (c.assertComputedHidden) {
+            const win = document.defaultView;
+            assert.ok(win, `${c.labId}: missing document.defaultView`);
+            assert.equal(win.getComputedStyle(controlsEl).display, 'none', `${c.labId}: controls must be hidden on lab tab`);
+          }
+          if (c.labId === 'phoebe') {
+            assert.equal(controlsEl.hidden, true, 'phoebe: .phoebe-controls must be hidden on lab tab');
+          }
+
           const labViewEl = document.body.querySelector<HTMLElement>(`.lab-view[data-lab-toolkit="${c.labId}"]`);
           assert.ok(labViewEl, `${c.labId}: LabView element not mounted with data-lab-toolkit="${c.labId}"`);
           assert.ok(labViewEl.querySelector(`[data-lab-run="run"]`), `${c.labId}: LabView action button not rendered`);
@@ -190,6 +210,14 @@ describe('Wave-4 real-upstream LabView integration in existing modals (happy-dom
           await tick(10);
           assert.equal(builtinTab.getAttribute('aria-selected'), 'true');
           assert.equal(document.body.querySelector(c.bodyLabSelector), null);
+          if (c.assertComputedHidden) {
+            const win = document.defaultView;
+            assert.ok(win);
+            assert.notEqual(win.getComputedStyle(controlsEl).display, 'none', `${c.labId}: controls must restore on built-in tab`);
+          }
+          if (c.labId === 'phoebe') {
+            assert.equal(controlsEl.hidden, false, 'phoebe: .phoebe-controls must restore on built-in tab');
+          }
 
           labTab.click();
           await tick(10);

@@ -712,6 +712,7 @@ export class PpxfToolkitModal {
       }
       .ppxf-tablist {
         display: flex;
+        flex-wrap: wrap;
         gap: 4px;
       }
       .ppxf-tab {
