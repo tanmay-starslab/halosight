@@ -575,12 +575,13 @@ async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<By
     Ok(Bytes::from(buf))
 }
 
-/// Validate that `path` lies strictly beneath `cache_root` with zero symlink components in
-/// `cache_root`, any parent directory, or `path` itself.
+/// Validate that `path` lies strictly beneath `cache_root` with zero symlink components inside
+/// `cache_root` (any child directory or `path` itself). `cache_root` itself may be a symlink
+/// as long as it resolves to a real directory.
 ///
-/// When `create_parents` is `true`, missing directories (including `cache_root`) are created
-/// one component at a time and re-verified against symlinks. When `create_parents` is `false`,
-/// missing directories return `ErrorKind::NotFound` while symlink/escape attempts return
+/// When `create_parents` is `true`, missing directories (including `cache_root` if absent) are
+/// created one component at a time and re-verified against symlinks. When `create_parents` is
+/// `false`, missing directories return `ErrorKind::NotFound` while symlink/escape attempts return
 /// `ErrorKind::PermissionDenied`.
 fn validate_cache_path_no_symlink(
     cache_root: &Path,
@@ -590,17 +591,54 @@ fn validate_cache_path_no_symlink(
     use std::io::{Error, ErrorKind};
     use std::path::Component;
 
-    if create_parents && !cache_root.exists() {
-        std::fs::create_dir_all(cache_root)?;
+    // Normalize away any trailing slash/dot so symlink_metadata does not follow a
+    // trailing-slash symlink on Unix (which would turn a broken symlink into NotFound/EEXIST).
+    let cache_root_norm: PathBuf = cache_root.components().collect();
+    let check_root = if cache_root_norm.as_os_str().is_empty() {
+        cache_root
+    } else {
+        cache_root_norm.as_path()
+    };
+
+    if create_parents
+        && matches!(
+            std::fs::symlink_metadata(check_root),
+            Err(ref e) if e.kind() == ErrorKind::NotFound
+        )
+    {
+        std::fs::create_dir_all(check_root)?;
     }
-    let root_meta = std::fs::symlink_metadata(cache_root)?;
+    let canonical_root = std::fs::canonicalize(check_root).map_err(|e| {
+        #[cfg(unix)]
+        let is_loop = e.raw_os_error() == Some(libc::ELOOP);
+        #[cfg(not(unix))]
+        let is_loop = false;
+
+        if e.kind() == ErrorKind::NotFound
+            && std::fs::symlink_metadata(check_root)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "HF cache root symlink target does not exist",
+            )
+        } else if is_loop {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                "HF cache root contains a symlink loop",
+            )
+        } else {
+            e
+        }
+    })?;
+    let root_meta = std::fs::symlink_metadata(&canonical_root)?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(Error::new(
             ErrorKind::PermissionDenied,
-            "HF cache root is a symlink or not a directory",
+            "HF cache root is not a directory",
         ));
     }
-    let canonical_root = std::fs::canonicalize(cache_root)?;
 
     let rel = path
         .strip_prefix(cache_root)
@@ -5819,6 +5857,122 @@ mod tests {
 
         let outside = canonical_root.parent().unwrap().join("escape.json");
         assert!(validate_cache_path_no_symlink(&cache_root, &outside, false).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_cache_path_allows_symlink_root_dir_but_rejects_inside_symlinks_and_bad_roots() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::symlink;
+
+        let uniq = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hf-symlink-root-{}-{uniq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let real_cache = root.join("scratch/huggingface");
+        let link_cache = root.join("home/.cache/huggingface");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&real_cache).unwrap();
+        std::fs::create_dir_all(link_cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        symlink(&real_cache, &link_cache).unwrap();
+
+        let outside_file = outside_dir.join("secret.bin");
+        std::fs::write(&outside_file, b"TOP-SECRET").unwrap();
+
+        // (a) Symlinked cache root directory works for creating, writing, and opening confined files
+        //     (via both symlink-root-prefixed and canonical-root-prefixed paths)
+        let canonical_real_cache = std::fs::canonicalize(&real_cache).unwrap();
+        let valid_target = link_cache.join("hf/cgm-atlas/resolve/main/bundle.cgs1");
+        let confined = validate_cache_path_no_symlink(&link_cache, &valid_target, true)
+            .expect("symlinked HF cache root resolving to a real directory must succeed");
+        assert!(confined.starts_with(&canonical_real_cache));
+        std::fs::write(&confined, b"REAL-BUNDLE").unwrap();
+        let opened = open_confined_cache_file_nofollow(&link_cache, &valid_target)
+            .expect("open_confined_cache_file_nofollow must succeed under symlinked root");
+        drop(opened);
+
+        let canonical_target = canonical_real_cache.join("hf/cgm-atlas/resolve/main/bundle.cgs1");
+        let confined_via_canon = validate_cache_path_no_symlink(&link_cache, &canonical_target, false)
+            .expect("canonical-root-prefixed path under symlinked root must succeed");
+        assert_eq!(confined_via_canon, confined);
+
+        // (b) Escaping symlinks and `..` traversal INSIDE the symlinked cache root are STILL rejected
+        let inner_file_link = real_cache.join("hf/cgm-atlas/resolve/main/escape.bin");
+        symlink(&outside_file, &inner_file_link).unwrap();
+        let err_file =
+            validate_cache_path_no_symlink(&link_cache, &link_cache.join("hf/cgm-atlas/resolve/main/escape.bin"), false)
+                .expect_err("file symlink inside symlinked cache root must be rejected");
+        assert_eq!(err_file.kind(), ErrorKind::PermissionDenied);
+
+        let inner_dir_link = real_cache.join("hf/evil-repo");
+        symlink(&outside_dir, &inner_dir_link).unwrap();
+        let err_dir =
+            validate_cache_path_no_symlink(&link_cache, &link_cache.join("hf/evil-repo/secret.bin"), false)
+                .expect_err("dir symlink inside symlinked cache root must be rejected");
+        assert_eq!(err_dir.kind(), ErrorKind::PermissionDenied);
+
+        let err_parent_escape =
+            validate_cache_path_no_symlink(&link_cache, &link_cache.join("hf/../../outside/secret.bin"), false)
+                .expect_err(".. traversal inside symlinked cache root must be rejected");
+        assert_eq!(err_parent_escape.kind(), ErrorKind::PermissionDenied);
+
+        // (c) Non-directory, symlink-to-file, broken symlink (incl. trailing slash / create_parents),
+        //     symlink loop, and missing root fail cleanly
+        let regular_file = root.join("not_a_dir");
+        std::fs::write(&regular_file, b"plain-file").unwrap();
+        let err_reg =
+            validate_cache_path_no_symlink(&regular_file, &regular_file.join("hf/a.bin"), false)
+                .expect_err("regular-file cache root must fail");
+        assert_eq!(err_reg.kind(), ErrorKind::PermissionDenied);
+
+        let link_to_file = root.join("link_to_file");
+        symlink(&regular_file, &link_to_file).unwrap();
+        let err_link_file =
+            validate_cache_path_no_symlink(&link_to_file, &link_to_file.join("hf/a.bin"), false)
+                .expect_err("symlink-to-file cache root must fail");
+        assert_eq!(err_link_file.kind(), ErrorKind::PermissionDenied);
+
+        let broken_link = root.join("broken_link");
+        symlink(root.join("does_not_exist_target"), &broken_link).unwrap();
+        let err_broken =
+            validate_cache_path_no_symlink(&broken_link, &broken_link.join("hf/a.bin"), false)
+                .expect_err("broken symlink cache root must fail");
+        assert_eq!(err_broken.kind(), ErrorKind::PermissionDenied);
+
+        let err_broken_create =
+            validate_cache_path_no_symlink(&broken_link, &broken_link.join("hf/a.bin"), true)
+                .expect_err("broken symlink cache root with create_parents=true must fail");
+        assert_eq!(err_broken_create.kind(), ErrorKind::PermissionDenied);
+
+        let broken_link_slash = PathBuf::from(format!("{}/", broken_link.display()));
+        let err_broken_slash =
+            validate_cache_path_no_symlink(&broken_link_slash, &broken_link_slash.join("hf/a.bin"), true)
+                .expect_err("trailing-slash broken symlink cache root must fail");
+        assert_eq!(err_broken_slash.kind(), ErrorKind::PermissionDenied);
+
+        let loop_a = root.join("loop_a");
+        let loop_b = root.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let err_loop =
+            validate_cache_path_no_symlink(&loop_a, &loop_a.join("hf/a.bin"), false)
+                .expect_err("symlink loop cache root must fail with PermissionDenied");
+        assert_eq!(err_loop.kind(), ErrorKind::PermissionDenied);
+
+        let missing_root = root.join("missing_cache_root");
+        let err_missing =
+            validate_cache_path_no_symlink(&missing_root, &missing_root.join("hf/a.bin"), false)
+                .expect_err("missing cache root with create_parents=false must fail cleanly");
+        assert_eq!(err_missing.kind(), ErrorKind::NotFound);
 
         let _ = std::fs::remove_dir_all(&root);
     }
