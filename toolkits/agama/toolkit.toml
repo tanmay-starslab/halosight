@@ -8,7 +8,7 @@ native_fallback = "agama"        # built-in kernel: /api/toolkits/agama/run
 package = "agama"
 import = "agama"
 tested_version = "1.0"
-licence = "GPL-2.0-or-later"
+licence = "GPL"
 redistributable = false
 homepage = "https://github.com/GalacticDynamics-Oxford/Agama"
 citation = "Vasiliev 2019, MNRAS 482, 1525 (AGAMA); Binney 2012, MNRAS 426, 1324"
@@ -126,9 +126,9 @@ advanced = true
 [[options]]
 id = "seed"
 type = "int"
-label = "Random seed"
+label = "Random seed (>= 1; AGAMA treats 0 as non-deterministic)"
 default = 42
-min = 0
+min = 1
 max = 2147483647
 advanced = true
 

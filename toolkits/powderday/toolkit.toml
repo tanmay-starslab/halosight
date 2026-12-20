@@ -1,14 +1,14 @@
 # Lab manifest: unbundled Python toolkit preflight & execution for Powderday.
 id = "powderday"
 name = "Powderday"
-summary = "3D dust radiative transfer for hydrodynamic galaxy simulations via powderday / Hyperion + FSPS (installed from git repository, not PyPI)"
+summary = "3D dust radiative transfer for hydrodynamic galaxy simulations via powderday / Hyperion + FSPS (requires Hyperion + FSPS + pd_front_end.py)"
 native_fallback = "powderday"    # built-in kernel: /api/toolkits/powderday/run
 
 [upstream]
 package = "powderday"
 import = "powderday"
-tested_version = "0.2.0"
-licence = "MIT"
+tested_version = "0.1.0"
+licence = "BSD-3-Clause"
 redistributable = false
 homepage = "https://powderday.readthedocs.io/"
 citation = "Narayanan et al. 2021, ApJS 252, 12 (POWDERDAY); Robitaille 2011, A&A 536, A79 (Hyperion)"

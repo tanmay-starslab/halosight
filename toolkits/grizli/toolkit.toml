@@ -20,7 +20,7 @@ id = "beams_fits"
 kind = "grizli_beams"
 label = "Grizli *.beams.fits file (required for upstream run)"
 required = false
-extensions = [".fits", ".gz"]
+extensions = [".beams.fits", ".beams.fits.gz"]
 max_bytes = 256_000_000
 help = "Multi-PA slitless grism *.beams.fits file (for example object_00001.beams.fits) fitted with grizli.multifit.MultiBeam. Upstream grizli does not run without a *.beams.fits file."
 

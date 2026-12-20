@@ -20,7 +20,7 @@ id = "spectrum"
 kind = "spectrum_table"
 label = "JWST NIRSpec 1D spectrum (*.spec.fits or wave/flux/err table)"
 required = false
-extensions = [".fits", ".gz", ".csv", ".tsv", ".dat", ".txt"]
+extensions = [".fits", ".fits.gz", ".csv", ".tsv", ".dat", ".txt"]
 max_bytes = 64_000_000
 help = "JWST NIRSpec SPEC1D FITS file (*.spec.fits) or ASCII table (wave_um, flux_ujy, err_ujy) passed to msaexp.spectrum.fit_redshift."
 

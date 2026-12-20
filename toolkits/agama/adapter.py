@@ -81,8 +81,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
         raise ValueError("n_radial must be in [16, 160]")
     if not (32 <= n_particles <= 4000):
         raise ValueError("n_particles must be in [32, 4000]")
-    if not (0 <= seed <= 2_147_483_647):
-        raise ValueError("seed must be in [0, 2147483647]")
+    if not (1 <= seed <= 2_147_483_647):
+        raise ValueError(
+            "seed must be in [1, 2147483647] (AGAMA treats setRandomSeed(0) as non-deterministic time seeding)"
+        )
+    if df_kind == "quasi_isothermal" and disk_mass <= 0.0:
+        raise ValueError("quasi_isothermal distribution function requires disk_mass_msun > 0")
 
     quiet = io.StringIO()
     try:
@@ -188,7 +192,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     af = agama.ActionFinder(pot)
     if df_kind == "quasi_isothermal":
-        sigma0 = max(disk_mass / (2.0 * math.pi * disk_scale_r * disk_scale_r), 1.0)
+        sigma0 = disk_mass / (2.0 * math.pi * disk_scale_r * disk_scale_r)
         df = agama.DistributionFunction(
             type="QuasiIsothermal",
             potential=pot,
@@ -209,7 +213,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         )
 
     gm = agama.GalaxyModel(pot, df, af)
-    np.random.seed(seed)
+    agama.setRandomSeed(seed)
     posvel, _masses = gm.sample(n_particles)
     posvel_arr = np.asarray(posvel, dtype=float)
     actions = np.asarray(af(posvel_arr), dtype=float)

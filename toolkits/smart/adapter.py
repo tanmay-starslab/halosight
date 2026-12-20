@@ -16,34 +16,36 @@ def compute(inputs, opt, log=print, _plot_data=None):
     import io
     import math
     import os
+    import shutil
     import stat
+    import tempfile
     from pathlib import Path
 
     install_msg = (
-        "needs smart, not installed. Official install: no PyPI package — install SMART from "
-        "https://github.com/ch-var/SMART (not distributed on PyPI; clone "
-        "`https://github.com/ch-var/SMART` and install with `emcee` and `astropy`). "
+        "needs smart, not installed. Official install: no PyPI package or setup.py — "
+        "download and extract `SMART_v1.0.7z` (Linux/Windows) or `SMART_v1.0_mac.7z` (macOS) "
+        "from https://github.com/ch-var/SMART (developed in Python 3.10 / Anaconda with "
+        "`emcee`, `astropy`, and `getdist`, plus precomputed model `.npz` libraries and "
+        "`assets/SMART_User_Manual.pdf`), and add the extracted `SMART_v1.0` folder to `PYTHONPATH`. "
         "Docs: https://github.com/ch-var/SMART"
     )
 
     redshift = float(opt.get("redshift", 2.4))
+    host_geometry = str(opt.get("host_geometry", "sph")).strip().lower()
+    agn_model = str(opt.get("agn_model", "CYGNUS")).strip()
     n_walkers = int(opt.get("n_walkers", 16))
-    n_steps = int(opt.get("n_steps", 320))
-    burn_in = float(opt.get("burn_in_frac", 0.35))
     seed = int(opt.get("seed", 42))
     delim_opt = str(opt.get("delimiter", "auto")).strip().lower()
 
-    for pname, val in (("redshift", redshift), ("burn_in_frac", burn_in)):
-        if not math.isfinite(val):
-            raise ValueError(f"smart parameter {pname!r} must be finite")
-    if not (0.0 <= redshift <= 15.0):
-        raise ValueError("redshift must be in [0, 15]")
-    if not (8 <= n_walkers <= 32):
-        raise ValueError("n_walkers must be in [8, 32]")
-    if not (100 <= n_steps <= 1200):
-        raise ValueError("n_steps must be in [100, 1200]")
-    if not (0.1 <= burn_in <= 0.75):
-        raise ValueError("burn_in_frac must be in [0.1, 0.75]")
+    if not math.isfinite(redshift) or not (0.0 <= redshift <= 15.0):
+        raise ValueError("redshift must be finite and in [0, 15]")
+    if host_geometry not in ("sph", "disc"):
+        raise ValueError(f"Unsupported host_geometry {host_geometry!r}; expected 'sph' or 'disc'")
+    agn_type_map = {"CYGNUS": 1, "Fritz": 2, "SKIRTOR": 3, "Siebenmorgen": 4}
+    if agn_model not in agn_type_map:
+        raise ValueError(f"Unsupported agn_model {agn_model!r}")
+    if not (8 <= n_walkers <= 128):
+        raise ValueError("n_walkers must be in [8, 128]")
     if not (0 <= seed <= 2_147_483_647):
         raise ValueError("seed must be in [0, 2147483647]")
     if delim_opt not in ("auto", "whitespace", "comma", "tab"):
@@ -68,7 +70,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         except Exception:
             pass
     if not smart_version:
-        smart_version = str(getattr(smart_mod, "__version__", "installed"))
+        smart_version = str(getattr(smart_mod, "__version__", "1.0"))
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"photometry": str(inputs)}
@@ -146,105 +148,180 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
         return open_target.name, raw_bytes.decode("utf-8")
 
-    phot_rows = []
-    phot_source = "none"
     phot_raw = inputs_map.get("photometry")
-    if phot_raw is not None and str(phot_raw).strip():
-        phot_source, phot_text = _confine_and_read(
-            phot_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "SMART photometry table"
-        )
-        sep = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}[delim_opt]
-        for raw_line in phot_text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = [c.strip() for c in line.split(",")] if (delim_opt == "auto" and "," in line) else line.split(sep)
-            if len(parts) < 3:
-                continue
-            try:
-                flx = float(parts[1])
-                err = float(parts[2])
-            except ValueError:
-                continue
-            if math.isfinite(flx) and math.isfinite(err) and err > 0.0:
-                phot_rows.append({"band": parts[0], "flux_ujy": flx, "err_ujy": err})
-        if not phot_rows:
-            raise ValueError(f"Photometry table {phot_source!r} yielded zero valid (band, flux_ujy, err_ujy) rows")
-
-    cfg = {
-        "redshift": redshift,
-        "photometry": phot_rows,
-        "n_walkers": n_walkers,
-        "n_steps": n_steps,
-        "burn_in_frac": burn_in,
-        "seed": seed,
-    }
-
-    raw_out = None
-    for fn_name in ("run_sed_fit", "run_fit", "fit_sed", "fit", "run"):
-        fn = getattr(smart_mod, fn_name, None)
-        if callable(fn):
-            log(f"Running SMART.{fn_name} ({smart_version}) at z={redshift:.3f}")
-            raw_out = fn(cfg)
-            break
-
-    if not isinstance(raw_out, dict):
-        raise RuntimeError(
-            "SMART is installed, but no supported fit callable (run_sed_fit/run_fit/fit_sed/fit/run) "
-            "returned a result dictionary. Docs: https://github.com/ch-var/SMART"
+    if phot_raw is None or not str(phot_raw).strip():
+        raise ValueError(
+            "SMART requires an uploaded broadband photometry table "
+            "(columns: wave_um, flux_ujy, err_ujy; or native SMART format: micron, Jy, Jy, quality, source)"
         )
 
-    raw_spec = raw_out.get("sed_curve") or raw_out.get("emergent_spectrum") or raw_out.get("spectrum") or []
-    sed_rows = []
-    for pt in raw_spec[:512]:
-        if not isinstance(pt, dict):
+    phot_source, phot_text = _confine_and_read(
+        phot_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "SMART photometry table"
+    )
+    sep = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}[delim_opt]
+    phot_rows = []
+    for raw_line in phot_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
             continue
-        wav = fin(pt.get("wavelength_obs_um", pt.get("wavelength_um", pt.get("coord"))))
-        flx = fin(pt.get("total_ujy", pt.get("flux_emergent", pt.get("flux_ujy"))))
-        if wav is not None and flx is not None:
-            sed_rows.append({"wavelength_um": wav, "flux_ujy": flx})
-
-    if not sed_rows:
-        raise RuntimeError(
-            "SMART fit returned no finite SED curve points; verify SMART radiative-transfer "
-            "templates and photometry inputs. Docs: https://github.com/ch-var/SMART"
+        parts = [c.strip() for c in line.split(",")] if (delim_opt == "auto" and "," in line) else line.split(sep)
+        if len(parts) < 3:
+            continue
+        try:
+            wave_um = float(parts[0])
+            flx = float(parts[1])
+            err = float(parts[2])
+        except ValueError:
+            continue
+        if not (math.isfinite(wave_um) and wave_um > 0.0 and math.isfinite(flx) and math.isfinite(err) and err > 0.0):
+            continue
+        if len(parts) >= 5:
+            # Native SMART object table: (micron, Jy, Jy, quality, source)
+            try:
+                qual = int(parts[3])
+            except ValueError:
+                qual = 0
+            src_tag = parts[4] or "OBS"
+            flux_jy, err_jy = flx, err
+        else:
+            # Standard 3-column HaloSight table: (wave_um, flux_ujy, err_ujy)
+            qual = 0
+            src_tag = "OBS"
+            flux_jy, err_jy = flx * 1.0e-6, err * 1.0e-6
+        phot_rows.append(
+            {
+                "wave_um": wave_um,
+                "flux_jy": flux_jy,
+                "err_jy": err_jy,
+                "quality": qual,
+                "source": src_tag,
+            }
+        )
+    if not phot_rows:
+        raise ValueError(
+            f"Photometry table {phot_source!r} yielded zero valid "
+            "(wave_um, flux_ujy, err_ujy) rows"
         )
 
-    if _plot_data is not None:
-        _plot_data["wav"] = [r["wavelength_um"] for r in sed_rows]
-        _plot_data["flux"] = [r["flux_ujy"] for r in sed_rows]
+    smart_fn = getattr(smart_mod, "SMART", None)
+    if not callable(smart_fn):
+        raise RuntimeError(
+            "SMART module is installed, but `SMART.SMART(flag_select, ...)` entrypoint was not found. "
+            "Docs: https://github.com/ch-var/SMART"
+        )
 
-    best_fit = raw_out.get("best_fit") if isinstance(raw_out.get("best_fit"), dict) else {}
+    import numpy as np
+
+    np.random.seed(seed)
+    smart_home = Path(getattr(smart_mod, "__file__", ".")).resolve().parent
+
+    best_fit = {}
+    min_chi2 = None
+    plot_png_bytes = None
+    with tempfile.TemporaryDirectory(prefix="cgs-smart-lab-") as tmp:
+        tmp_dir = Path(tmp)
+        for asset in (
+            "SMART_code",
+            "AGN_models",
+            "disc_models_1",
+            "spheroid_models_5",
+            "starburst_models0",
+            "polar_dust_lib1.npz",
+            "bc2003_lr_m42_salp_ssp.4color",
+        ):
+            src_asset = smart_home / asset
+            dst_asset = tmp_dir / asset
+            if src_asset.exists() and not dst_asset.exists():
+                try:
+                    os.symlink(src_asset, dst_asset)
+                except OSError:
+                    if src_asset.is_dir():
+                        shutil.copytree(src_asset, dst_asset)
+                    else:
+                        shutil.copy2(src_asset, dst_asset)
+
+        (tmp_dir / "objects_list.txt").write_text(
+            "name                redshift        flag    AGN_type\n"
+            f"target              {redshift:.8f}      1001    {agn_type_map[agn_model]}\n",
+            encoding="utf-8",
+        )
+        obj_dir = tmp_dir / "objects"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        lines = ["      micron     Jy          Jy          quality source"]
+        for row in phot_rows:
+            lines.append(
+                f"  {row['wave_um']:12.6g} {row['flux_jy']:12.6g} {row['err_jy']:12.6g} "
+                f"{row['quality']:4d} {row['source']}"
+            )
+        (obj_dir / "target.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        log(f"Running SMART.SMART ({smart_version}) at z={redshift:.3f}, host={host_geometry}, AGN={agn_model}")
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(tmp_dir)
+            smart_fn(
+                1001,
+                data_file="objects",
+                host_geometry=host_geometry,
+                AGN_model=agn_model,
+                walkers=n_walkers,
+                run_name="S",
+                num_of_runs=1,
+                samples_plot="no",
+                rel_residual_plot="no",
+            )
+        finally:
+            os.chdir(prev_cwd)
+
+        pars_path = tmp_dir / "objects_results" / "target_S1_pars.txt"
+        if not pars_path.is_file():
+            raise RuntimeError(
+                "SMART.SMART completed, but did not produce `objects_results/target_S1_pars.txt` "
+                "(verify SMART model libraries `AGN_models`, `disc_models_1`, `spheroid_models_5`, "
+                "and `starburst_models0`). Docs: https://github.com/ch-var/SMART"
+            )
+        for line in pars_path.read_text(encoding="utf-8").splitlines():
+            if ":" not in line:
+                continue
+            key_raw, val_raw = line.split(":", 1)
+            key = key_raw.strip()
+            vals = val_raw.strip().split()
+            if not key or not vals:
+                continue
+            if key == "Min_chi_squared":
+                min_chi2 = fin(vals[0])
+                continue
+            med = fin(vals[0])
+            if med is not None:
+                best_fit[key] = {
+                    "median": med,
+                    "err_minus": fin(vals[1]) if len(vals) > 1 else None,
+                    "err_plus": fin(vals[2]) if len(vals) > 2 else None,
+                }
+
+        if not best_fit:
+            raise RuntimeError(
+                f"SMART output {pars_path.name!r} contained no fitted parameters"
+            )
+        sed_png = tmp_dir / "objects_results" / "target_S1.png"
+        if sed_png.is_file():
+            plot_png_bytes = sed_png.read_bytes()
+
+    if _plot_data is not None and plot_png_bytes is not None:
+        _plot_data["png_bytes"] = plot_png_bytes
+
     return {
         "toolkit": "smart",
         "smart_version": smart_version,
         "photometry_source": phot_source,
         "n_photometry_bands": len(phot_rows),
         "redshift": redshift,
-        "n_sed_points": len(sed_rows),
+        "host_geometry": host_geometry,
+        "agn_model": agn_model,
+        "n_walkers": n_walkers,
+        "min_chi_squared": min_chi2,
         "best_fit": best_fit,
-        "sed": sed_rows[:256],
     }
-
-
-def _figure(res, png_path, plot_data=None):
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    src = plot_data if plot_data is not None else {}
-    fig, ax = plt.subplots(figsize=(7.0, 3.8), dpi=120)
-    wav = src.get("wav", [])
-    flux = src.get("flux", [])
-    if wav and flux:
-        ax.loglog(wav, flux, color="#9333ea", lw=1.8)
-    ax.set_xlabel("Observed wavelength (um)")
-    ax.set_ylabel("Flux density (uJy)")
-    ax.set_title(f"SMART RT SED (z={res['redshift']:.2f})")
-    fig.tight_layout()
-    fig.savefig(png_path)
-    plt.close(fig)
 
 
 def _table(columns, rows):
@@ -255,7 +332,7 @@ def run_smart(ctx, inputs, options):
     ctx.progress(None, "checking and running SMART radiative-transfer SED fitter")
     plot_data = {} if options.get("figure", True) else None
     res = compute(inputs, options, log=ctx.log, _plot_data=plot_data)
-    ctx.engine("radiative-transfer SED fitting", "smart", res["smart_version"], module="smart")
+    ctx.engine("radiative-transfer SED fitting", "smart", res["smart_version"], module="SMART")
     ctx.progress(0.75, "writing results")
 
     cols = [
@@ -267,34 +344,41 @@ def run_smart(ctx, inputs, options):
         ["Photometry source", res["photometry_source"]],
         ["Photometry bands", res["n_photometry_bands"]],
         ["Redshift z", res["redshift"]],
-        ["SED points", res["n_sed_points"]],
+        ["Host geometry", res["host_geometry"]],
+        ["AGN model", res["agn_model"]],
+        ["MCMC walkers", res["n_walkers"]],
+        ["Min chi-squared", res["min_chi_squared"]],
     ]
     rel = ctx.write_json("summary.json", _table(cols, rows))
     ctx.artifact("table", rel, "SMART execution summary")
 
-    scols = [
-        {"id": "wavelength_um", "label": "Wavelength", "unit": "um"},
-        {"id": "flux_ujy", "label": "Flux", "unit": "uJy"},
+    pcols = [
+        {"id": "parameter", "label": "Parameter"},
+        {"id": "median", "label": "Median"},
+        {"id": "err_minus", "label": "-1 sigma"},
+        {"id": "err_plus", "label": "+1 sigma"},
     ]
-    rel = ctx.write_json("sed.json", _table(scols, [[r["wavelength_um"], r["flux_ujy"]] for r in res["sed"]]))
-    ctx.artifact("table", rel, "SMART best-fit RT SED")
+    prows = [
+        [k, v["median"], v["err_minus"], v["err_plus"]]
+        for k, v in res["best_fit"].items()
+    ]
+    rel = ctx.write_json("params.json", _table(pcols, prows))
+    ctx.artifact("table", rel, "SMART MCMC parameter posteriors")
 
     rel = ctx.write_json("results.json", res)
     ctx.artifact("json", rel, "results.json")
 
-    if options.get("figure", True):
-        ctx.progress(0.9, "plotting SMART RT SED")
-        try:
-            _figure(res, ctx.out_dir / "smart.png", plot_data=plot_data)
-            ctx.artifact("figure", "artifacts/smart.png", "SMART best-fit RT SED")
-        except Exception as exc:
-            ctx.log(f"figure skipped: {exc}")
+    if options.get("figure", True) and plot_data and plot_data.get("png_bytes"):
+        ctx.progress(0.9, "saving SMART SED figure")
+        (ctx.out_dir / "smart.png").write_bytes(plot_data["png_bytes"])
+        ctx.artifact("figure", "artifacts/smart.png", "SMART best-fit RT SED")
 
     ctx.progress(1.0, "done")
     return {
         "smart_version": res["smart_version"],
         "redshift": res["redshift"],
-        "n_sed_points": res["n_sed_points"],
+        "n_params": len(res["best_fit"]),
+        "min_chi_squared": res["min_chi_squared"],
     }
 
 
@@ -313,5 +397,5 @@ def run_script(action, inputs, options):
         "    res = compute(INPUTS, OPTIONS)\n"
         '    with open("run_py_results.json", "w") as fh:\n'
         "        json.dump(res, fh, indent=1, allow_nan=False)\n"
-        "    print('smart ok:', res['n_sed_points'])\n"
+        "    print('smart ok:', len(res['best_fit']), 'params')\n"
     )

@@ -118,7 +118,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not any(open_target.is_relative_to(r) for r in effective_roots):
             raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
 
-        if open_target.suffix.lower() not in allowed_exts:
+        low_name = open_target.name.lower()
+        if not any(low_name.endswith(ext) for ext in allowed_exts):
             raise ValueError(
                 f"{label} {p.name!r} must have extension in {sorted(allowed_exts)}"
             )
@@ -156,10 +157,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
             "msaexp requires an uploaded JWST NIRSpec 1D spectrum (*.spec.fits or ASCII wave/flux/err table)"
         )
 
-    is_fits = Path(str(spec_raw)).name.lower().endswith((".fits", ".fits.gz", ".gz"))
+    is_fits = Path(str(spec_raw)).name.lower().endswith((".fits", ".fits.gz"))
     spec_path, raw_bytes = _confine_and_stat(
         spec_raw,
-        {".fits", ".gz", ".csv", ".tsv", ".dat", ".txt"},
+        {".fits", ".fits.gz", ".csv", ".tsv", ".dat", ".txt"},
         64_000_000,
         "NIRSpec 1D spectrum",
         read_bytes=not is_fits,
@@ -172,17 +173,27 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "g395m": ("G395M", "F290LP"),
     }
 
+    def _infer_ascii_grating(wave_list):
+        ws = sorted(wave_list)
+        ratios = [ws[i] / (ws[i + 1] - ws[i]) for i in range(len(ws) - 1) if ws[i + 1] > ws[i]]
+        ratios.sort()
+        if not ratios or ratios[len(ratios) // 2] < 1000.0:
+            return "prism"
+        cover = {"g140m": (0.97, 1.89), "g235m": (1.66, 3.17), "g395m": (2.87, 5.27)}
+        return max(cover, key=lambda g: sum(1 for x in ws if cover[g][0] <= x <= cover[g][1]))
+
     if is_fits:
-        eff_grating = "prism" if grating in ("auto", "prism") else grating
         log(f"Running msaexp {msaexp_version} fit_redshift on FITS {spec_path.name}")
-        _fig, _sp, data = msaexp.spectrum.fit_redshift(
+        _fig, sp_obj, data = msaexp.spectrum.fit_redshift(
             str(spec_path),
             z0=[z_min, z_max],
             nspline=n_spline,
             scale_disp=lsf_scale,
             vel_width=vel_disp,
-            is_prism=(eff_grating == "prism"),
+            is_prism=(grating == "prism"),
         )
+        detected = getattr(sp_obj, "grating", None) if sp_obj is not None else None
+        eff_grating = str(detected).strip().lower() if detected else grating
     else:
         from astropy.io import fits
         from astropy.table import Table
@@ -191,6 +202,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         text = raw_bytes.decode("utf-8")
         sep = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}[delim_opt]
         waves, fluxes, errs = [], [], []
+        saw_two_col_numeric = False
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#"):
@@ -201,16 +213,27 @@ def compute(inputs, opt, log=print, _plot_data=None):
             try:
                 w = float(parts[0])
                 f = float(parts[1])
-                e = float(parts[2]) if len(parts) >= 3 else max(abs(f) * 0.05, 1e-4)
+            except ValueError:
+                continue
+            if len(parts) < 3:
+                saw_two_col_numeric = True
+                continue
+            try:
+                e = float(parts[2])
             except ValueError:
                 continue
             if math.isfinite(w) and w > 0.0 and math.isfinite(f) and math.isfinite(e) and e > 0.0:
                 waves.append(w)
                 fluxes.append(f)
                 errs.append(e)
+        if not waves and saw_two_col_numeric:
+            raise ValueError(
+                f"Spectrum table {spec_path.name!r} must include 3 columns (wave_um, flux_ujy, err_ujy); "
+                "missing 1-sigma uncertainty column"
+            )
         if len(waves) < 16:
-            raise ValueError(f"Spectrum table {spec_path.name!r} needs at least 16 valid (wave, flux) rows")
-        eff_grating = "prism" if grating == "auto" else grating
+            raise ValueError(f"Spectrum table {spec_path.name!r} needs at least 16 valid (wave, flux, err) rows")
+        eff_grating = _infer_ascii_grating(waves) if grating == "auto" else grating
         grating_hdr, filter_hdr = grating_map[eff_grating]
         with tempfile.TemporaryDirectory(prefix="cgs-msaexp-lab-") as tmp:
             tmp_fits = Path(tmp) / "halosight.spec.fits"

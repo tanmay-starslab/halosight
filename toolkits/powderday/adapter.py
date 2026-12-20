@@ -11,6 +11,7 @@ import inspect
 
 def compute(inputs, opt, log=print, _plot_data=None):
     """Execute upstream Powderday / Hyperion 3D dust RT, or fail honestly when missing."""
+    import ast
     import contextlib
     import importlib.metadata as meta
     import io
@@ -24,10 +25,11 @@ def compute(inputs, opt, log=print, _plot_data=None):
     from pathlib import Path
 
     install_msg = (
-        "needs powderday, not installed. Official install: "
-        "`pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion` "
-        "(powderday is installed from the git repository rather than PyPI, and requires "
-        "FSPS with `SPS_HOME` and Hyperion). Docs: https://powderday.readthedocs.io/"
+        "needs powderday, not installed. Official install: install Hyperion first "
+        "(`conda install -c conda-forge hyperion hyperion-dust python-fsps` with Fortran/MPI/HDF5 "
+        "and `SPS_HOME`), then `pip install git+https://github.com/dnarayanan/powderday.git` "
+        "(upstream setup.py raises an error unless `hyperion` is already installed). "
+        "Docs: https://powderday.readthedocs.io/"
     )
 
     suite = str(opt.get("snapshot_suite", "fire2")).strip().lower()
@@ -162,7 +164,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
             val = raw_env.strip()
             if val and "\x00" not in val and not any(ord(c) < 32 for c in val):
                 cand = Path(val)
-                if cand.is_file() and os.access(cand, os.X_OK):
+                try:
+                    lst = cand.lstat()
+                except OSError:
+                    lst = None
+                if (
+                    lst is not None
+                    and stat.S_ISREG(lst.st_mode)
+                    and not stat.S_ISLNK(lst.st_mode)
+                    and os.access(cand, os.X_OK)
+                ):
                     return cand.resolve()
         found = shutil.which("pd_front_end.py")
         if found:
@@ -170,6 +181,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if cand.is_file() and os.access(cand, os.X_OK):
                 return cand.resolve()
         return None
+
+    pd_cli = _resolve_pd_cli()
+    if pd_cli is None:
+        raise RuntimeError(
+            "powderday is installed, but the `pd_front_end.py` CLI executable was not found "
+            "(add `pd_front_end.py` to PATH or set `POWDERDAY_EXE`). "
+            "Docs: https://powderday.readthedocs.io/"
+        )
 
     model_raw = inputs_map.get("parameters_model")
     snap_raw = inputs_map.get("snapshot")
@@ -183,6 +202,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
             require_hdf5=True,
         )
 
+    if snap_path is None and (model_raw is None or not str(model_raw).strip()):
+        raise ValueError(
+            "powderday requires an uploaded HDF5 snapshot or parameters_model.py "
+            "(no synthetic radiative-transfer fallback)"
+        )
+
     if model_raw is not None and str(model_raw).strip():
         model_path, model_bytes = _confine_and_stat(
             model_raw,
@@ -192,27 +217,122 @@ def compute(inputs, opt, log=print, _plot_data=None):
             read_bytes=True,
         )
         model_text = model_bytes.decode("utf-8")
+        try:
+            ast.parse(model_text, filename=model_path.name)
+        except SyntaxError as exc:
+            raise ValueError(f"Powderday parameters_model.py has invalid Python syntax: {exc}") from exc
         model_source = model_path.name
     else:
-        snap_dir_str = str(snap_path.parent) if snap_path is not None else "."
-        snap_name_str = snap_path.name if snap_path is not None else "snapshot.hdf5"
+        assert snap_path is not None
+        hydro_dir_str = f"{str(snap_path.parent).rstrip('/')}/"
+        snap_name_str = snap_path.name
         model_text = (
-            f"snapshot_dir = {snap_dir_str!r}\n"
+            "snapshot_num = 0\n"
+            "snapnum_str = '000'\n"
+            f"hydro_dir = {hydro_dir_str!r}\n"
             f"snapshot_name = {snap_name_str!r}\n"
-            f"output_dir = '.'\n"
-            f"output_num = 0\n"
-            f"theta = [{incl:.2f}]\n"
-            f"phi = [0.0]\n"
+            "PD_output_dir = '.'\n"
+            "Auto_TF_file = 'snap000.logical'\n"
+            "Auto_dustdens_file = 'snap000.dustdens'\n"
+            "inputfile = './example.000.rtin'\n"
+            "outputfile = './example.000.rtout'\n"
+            "x_cent = 0.0\n"
+            "y_cent = 0.0\n"
+            "z_cent = 0.0\n"
+            f"TCMB = {2.73 * (1.0 + redshift):.4f}\n"
+            f"THETA = [{incl:.2f}]\n"
+            "PHI = [0.0]\n"
         )
         model_source = "generated"
 
+    dust_file_map = {
+        "draine_mw": "d03_3.1_6.0_A.hdf5",
+        "calzetti": "d03_4.0_4.0_A.hdf5",
+        "smc": "d03_5.5_3.0_A.hdf5",
+    }
+    dust_dir_env = os.environ.get("POWDERDAY_DUST_DIR", "").strip()
+    dust_dir_str = f"{dust_dir_env.rstrip('/')}/" if dust_dir_env else ""
+    dust_file_str = dust_file_map[dust_law]
+    pd_source_dir_str = f"{str(Path(getattr(powderday, '__file__', '.')).resolve().parent).rstrip('/')}/"
+
     master_text = (
-        f"dust_grid_type = 'dtm'\n"
-        f"dust_to_metals_ratio = {dtm:.4f}\n"
-        f"dust_type = {dust_law!r}\n"
+        f"pd_source_dir = {pd_source_dir_str!r}\n"
+        "oref = 0\n"
+        "n_ref = 32\n"
+        "zoom_box_len = 50\n"
+        "bbox_lim = 1.e5\n"
+        "n_processes = 1\n"
+        "n_MPI_processes = 1\n"
         f"n_photons_initial = {n_photons}\n"
         f"n_photons_imaging = {n_photons}\n"
-        f"redshift = {redshift:.4f}\n"
+        f"n_photons_raytracing_sources = {n_photons}\n"
+        f"n_photons_raytracing_dust = {n_photons}\n"
+        f"n_photons_DIG = {n_photons}\n"
+        "FORCE_RANDOM_SEED = False\n"
+        "seed = -12345\n"
+        f"dustdir = {dust_dir_str!r}\n"
+        f"dustfile = {dust_file_str!r}\n"
+        "PAH = True\n"
+        "dust_grid_type = 'dtm'\n"
+        f"dusttometals_ratio = {dtm:.4f}\n"
+        "enforce_energy_range = False\n"
+        "SUBLIMATION = False\n"
+        "SUBLIMATION_TEMPERATURE = 1600.0\n"
+        "otf_extinction = False\n"
+        "draine21_pah_model = False\n"
+        "separate_into_dust_species = False\n"
+        "FORCE_BINNED = True\n"
+        "max_age_direct = 1.e-2\n"
+        "imf_type = 2\n"
+        "imf1 = 1.3\n"
+        "imf2 = 2.3\n"
+        "imf3 = 2.3\n"
+        "pagb = 1\n"
+        "add_agb_dust_model = False\n"
+        "alpha_enhacement = False\n"
+        "add_neb_emission = False\n"
+        "use_cloudy_tables = True\n"
+        "CF_on = False\n"
+        "birth_cloud_clearing_age = 0.01\n"
+        "Z_init = 0\n"
+        "disk_stars_age = 8\n"
+        "bulge_stars_age = 8\n"
+        "disk_stars_metals = 19\n"
+        "bulge_stars_metals = 19\n"
+        "N_STELLAR_AGE_BINS = 100\n"
+        "BH_SED = False\n"
+        "BH_model = 'Nenkova'\n"
+        "BH_modelfile = ''\n"
+        "BH_var = False\n"
+        "NTHETA = 1\n"
+        "NPHI = 1\n"
+        "SED = True\n"
+        "SED_MONOCHROMATIC = False\n"
+        "FIX_SED_MONOCHROMATIC_WAVELENGTHS = False\n"
+        "IMAGING = False\n"
+        "IMAGING_TRANSMISSION_FILTER = False\n"
+        "SKIP_RT = False\n"
+        "MANUAL_ORIENTATION = True\n"
+        f"THETA = [{incl:.2f}]\n"
+        "PHI = [0.0]\n"
+        "filterdir = ''\n"
+        "filterfiles = ['pdfilters.dat']\n"
+        "PAH_frac = {'usg': 0.0586, 'vsg': 0.1351, 'big': 0.8063}\n"
+        "SOURCES_RANDOM_POSITIONS = False\n"
+        "SOURCES_IN_CENTER = False\n"
+        "STELLAR_SED_WRITE = False\n"
+        "SKIRT_DATA_DUMP = False\n"
+        "REMOVE_INPUT_SEDS = False\n"
+        "SUPER_SIMPLE_SED = False\n"
+        "SKIP_GRID_READIN = False\n"
+        "CONSTANT_DUST_GRID = False\n"
+        "N_MASS_BINS = 1\n"
+        "FORCE_STELLAR_AGES = False\n"
+        "FORCE_STELLAR_AGES_VALUE = 0.05\n"
+        "FORCE_STELLAR_METALLICITIES = False\n"
+        "FORCE_STELLAR_METALLICITIES_VALUE = 0.013\n"
+        "NEB_DEBUG = False\n"
+        "OTF_EXTINCTION_MRN_FORCE = False\n"
     )
 
     sed_rows = []
@@ -222,69 +342,49 @@ def compute(inputs, opt, log=print, _plot_data=None):
         (tmp_dir / "parameters_master.py").write_text(master_text, encoding="utf-8")
         (tmp_dir / "parameters_model.py").write_text(model_text, encoding="utf-8")
 
-        run_fn = getattr(powderday, "run_sed", None)
-        if callable(run_fn):
-            log(f"Running powderday.run_sed ({pd_version})")
-            res = run_fn(
-                str(tmp_dir),
-                master_file="parameters_master",
-                model_file="parameters_model",
-                params={
-                    "snapshot_suite": suite,
-                    "dust_law": dust_law,
-                    "dust_to_metals_ratio": dtm,
-                    "inclination_deg": incl,
-                    "redshift": redshift,
-                    "n_photons": n_photons,
-                },
+        log(f"Running {pd_cli.name} ({pd_version}) with Hyperion")
+        proc = subprocess.run(
+            [sys.executable, str(pd_cli), ".", "parameters_master", "parameters_model"],
+            cwd=str(tmp_dir),
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            raise RuntimeError(
+                f"Powderday CLI exited with code {proc.returncode}: {' | '.join(detail)}"
             )
-            if isinstance(res, dict) and "wavelength_um" in res and "flux" in res:
-                for wav, flx in zip(res["wavelength_um"], res["flux"]):
-                    wf, ff = fin(wav), fin(flx)
-                    if wf is not None and ff is not None:
-                        sed_rows.append({"wavelength_um": wf, "flux": ff})
-                backend_used = "powderday.run_sed"
-
-        if not sed_rows:
-            pd_cli = _resolve_pd_cli()
-            if pd_cli is not None:
-                log(f"Running {pd_cli.name} with Hyperion")
-                proc = subprocess.run(
-                    [sys.executable, str(pd_cli), ".", "parameters_master", "parameters_model"],
-                    cwd=str(tmp_dir),
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=600,
-                )
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
-                    raise RuntimeError(
-                        f"Powderday CLI exited with code {proc.returncode}: {' | '.join(detail)}"
-                    )
-                sed_files = sorted(tmp_dir.glob("*.sed")) + sorted(tmp_dir.glob("rtout*.rtout"))
-                if sed_files:
-                    try:
-                        import hyperion.model as hyp_model
-                    except ImportError as exc:
-                        raise RuntimeError(
-                            "Powderday produced output but `hyperion` is not installed to read SEDs. "
-                            "Official install: `pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion`"
-                        ) from exc
-                    mo = hyp_model.ModelOutput(str(sed_files[0]))
-                    sed_obj = mo.get_sed(inclination=0, aperture=-1)
-                    for wav, flx in zip(getattr(sed_obj, "wav", []), getattr(sed_obj, "val", [])):
-                        wf, ff = fin(wav), fin(flx)
-                        if wf is not None and ff is not None:
-                            sed_rows.append({"wavelength_um": wf, "flux": ff})
-                    backend_used = "pd_front_end.py"
+        sed_files = sorted(tmp_dir.glob("*.sed")) + sorted(tmp_dir.glob("rtout*.rtout"))
+        if sed_files:
+            try:
+                import hyperion.model as hyp_model
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Powderday produced output but `hyperion` is not installed to read SEDs. "
+                    f"{install_msg}"
+                ) from exc
+            mo = hyp_model.ModelOutput(str(sed_files[0]))
+            sed_obj = mo.get_sed(inclination=0, aperture=-1)
+            if hasattr(sed_obj, "wav") and hasattr(sed_obj, "val"):
+                wav_seq, val_seq = sed_obj.wav, sed_obj.val
+            elif isinstance(sed_obj, (tuple, list)) and len(sed_obj) >= 2:
+                wav_seq, val_seq = sed_obj[0], sed_obj[1]
+            else:
+                raise RuntimeError("hyperion ModelOutput.get_sed() returned an unexpected object")
+            for wav, flx in zip(wav_seq, val_seq):
+                wf, ff = fin(wav), fin(flx)
+                if wf is not None and ff is not None:
+                    sed_rows.append({"wavelength_um": wf, "flux": ff})
+            backend_used = "pd_front_end.py"
 
     if not sed_rows:
         raise RuntimeError(
-            "powderday is installed, but neither `powderday.run_sed` nor `pd_front_end.py` "
-            "produced a radiative-transfer SED (supply a hydro snapshot + parameters_model.py "
-            "with FSPS SPS_HOME and Hyperion configured). Docs: https://powderday.readthedocs.io/"
+            "powderday CLI completed, but no radiative-transfer SED file (*.sed / rtout*.rtout) "
+            "was produced (verify `dustdir`/`dustfile`, snapshot path, and FSPS `SPS_HOME`). "
+            "Docs: https://powderday.readthedocs.io/"
         )
 
     if _plot_data is not None:

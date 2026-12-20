@@ -1,4 +1,4 @@
-"""Manifest schema, static-import hygiene, missing-package preflight, and stub execution tests
+"""Manifest schema, static-import hygiene, missing-package preflight, and honest stub tests
 for the 5 unbundled Python toolkits: agama, grizli, msaexp, powderday, and smart.
 """
 
@@ -40,13 +40,13 @@ UNBUNDLED_LABS = [
     (
         "powderday",
         "needs powderday, not installed",
-        ("git repository", "git+https://github.com/dnarayanan/powderday.git", "powderday.readthedocs.io"),
+        ("conda install -c conda-forge hyperion", "git+https://github.com/dnarayanan/powderday.git", "powderday.readthedocs.io"),
         "powderday.readthedocs.io",
     ),
     (
         "smart",
         "needs smart, not installed",
-        ("no PyPI package", "not distributed on PyPI", "github.com/ch-var/SMART"),
+        ("SMART_v1.0.7z", "PYTHONPATH", "github.com/ch-var/SMART"),
         "github.com/ch-var/SMART",
     ),
 ]
@@ -71,13 +71,19 @@ def _defaults(manifest: dict, **overrides) -> dict:
     return opts
 
 
-def _clean_env(extra_pythonpath: Path | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("POWDERDAY_EXE", "CGS_LAB_INPUT_ROOT")}
+def _clean_env(extra_pythonpath: Path | None = None, pd_exe: Path | None = None) -> dict[str, str]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("POWDERDAY_EXE", "POWDERDAY_DUST_DIR", "CGS_LAB_INPUT_ROOT")
+    }
     env["PATH"] = ""
     if extra_pythonpath is not None:
         env["PYTHONPATH"] = str(extra_pythonpath)
     else:
         env.pop("PYTHONPATH", None)
+    if pd_exe is not None:
+        env["POWDERDAY_EXE"] = str(pd_exe)
     return env
 
 
@@ -160,7 +166,12 @@ def _run_job_isolated(tmp_path: Path, lab_id: str, inputs: dict, options: dict, 
 
 
 def _run_job_with_stub_path(
-    tmp_path: Path, lab_id: str, inputs: dict, options: dict, stub_dir: Path
+    tmp_path: Path,
+    lab_id: str,
+    inputs: dict,
+    options: dict,
+    stub_dir: Path,
+    pd_exe: Path | None = None,
 ):
     job = _write_job_request(tmp_path, lab_id, inputs, options)
     code = (
@@ -174,7 +185,7 @@ def _run_job_with_stub_path(
         cwd=str(job),
         capture_output=True,
         text=True,
-        env=_clean_env(stub_dir),
+        env=_clean_env(stub_dir, pd_exe=pd_exe),
         timeout=60,
     )
     events = [
@@ -185,13 +196,19 @@ def _run_job_with_stub_path(
     return proc, job, events
 
 
-def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> None:
+def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> Path | None:
     if lab_id == "agama":
         (stub_dir / "agama.py").write_text(
             "import numpy as np\n"
             "__version__ = '1.0.0-stub'\n"
+            "_SEED = 1\n"
             "def setUnits(**kwargs):\n"
             "    pass\n"
+            "def setRandomSeed(seed):\n"
+            "    global _SEED\n"
+            "    if not isinstance(seed, int) or seed < 0:\n"
+            "        raise TypeError('seed must be >= 0')\n"
+            "    _SEED = seed\n"
             "class Potential:\n"
             "    def __init__(self, *args, **kwargs):\n"
             "        self.args = args\n"
@@ -204,8 +221,8 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> None:
             "    def __init__(self, pot):\n"
             "        self.pot = pot\n"
             "    def __call__(self, posvel):\n"
-            "        n = len(posvel)\n"
-            "        return np.column_stack([np.full(n, 25.0), np.full(n, 10.0), np.full(n, 1800.0)])\n"
+            "        arr = np.asarray(posvel, dtype=float)\n"
+            "        return np.column_stack([20.0 + arr[:, 0], np.full(len(arr), 10.0), np.full(len(arr), 1800.0)])\n"
             "class DistributionFunction:\n"
             "    def __init__(self, **kwargs):\n"
             "        self.kwargs = kwargs\n"
@@ -213,10 +230,13 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> None:
             "    def __init__(self, pot, df, af):\n"
             "        self.pot = pot\n"
             "    def sample(self, n):\n"
-            "        return np.ones((n, 6), dtype=float), np.ones(n, dtype=float)\n",
+            "        rng = np.random.default_rng(_SEED)\n"
+            "        pts = rng.normal(loc=float(_SEED % 17), scale=1.0, size=(n, 6))\n"
+            "        return pts, np.ones(n, dtype=float)\n",
             encoding="utf-8",
         )
-    elif lab_id == "grizli":
+        return None
+    if lab_id == "grizli":
         pkg = stub_dir / "grizli"
         pkg.mkdir(parents=True, exist_ok=True)
         (pkg / "__init__.py").write_text("__version__ = '1.14.3-stub'\n", encoding="utf-8")
@@ -226,23 +246,31 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> None:
             "        self.beams_file = beams_file\n"
             "        self.N = 2\n"
             "    def fit_redshift(self, zr, dz, prior=None, fitter='nnls', templates=None, make_figure=False):\n"
-            "        return {'zgrid': [1.0, 1.5, 2.0], 'chi2': [12.0, 3.5, 9.0], 'zbest': 1.5, 'z_risk': 1.51}, None\n"
+            "        return {'zgrid': [1.0, 1.5, 2.0], 'chi2': [12.0, 3.5, 9.0], 'zbest': 1.5}, None\n"
             "    def template_at_z(self, z, templates=None, fitter='nnls'):\n"
             "        return {'cfit': {'line Ha': (4.2e-17, 0.4e-17), 'line OIII': (6.1e-17, 0.5e-17)}}\n",
             encoding="utf-8",
         )
         (pkg / "utils.py").write_text(
             "def load_templates(**kwargs):\n"
-            "    return {'stub': True}\n",
+            "    return {'stub': True, 'kwargs': kwargs}\n",
             encoding="utf-8",
         )
-    elif lab_id == "msaexp":
+        return None
+    if lab_id == "msaexp":
         pkg = stub_dir / "msaexp"
         pkg.mkdir(parents=True, exist_ok=True)
         (pkg / "__init__.py").write_text("__version__ = '0.9.0-stub'\n", encoding="utf-8")
         (pkg / "spectrum.py").write_text(
+            "LAST_CALL = None\n"
+            "class _StubSpec:\n"
+            "    def __init__(self, grating):\n"
+            "        self.grating = grating\n"
             "def fit_redshift(spec_path, z0, nspline=41, scale_disp=1.3, vel_width=100.0, is_prism=True):\n"
-            "    return None, None, {\n"
+            "    global LAST_CALL\n"
+            "    LAST_CALL = {'spec_path': spec_path, 'z0': z0, 'nspline': nspline, 'is_prism': is_prism}\n"
+            "    sp = _StubSpec('prism' if is_prism else 'g235m')\n"
+            "    return None, sp, {\n"
             "        'z': 3.1415,\n"
             "        'fullchi2': 24.5,\n"
             "        'dof': 100,\n"
@@ -252,27 +280,63 @@ def _write_fake_upstream_pkg(stub_dir: Path, lab_id: str) -> None:
             "    }\n",
             encoding="utf-8",
         )
-    elif lab_id == "powderday":
-        (stub_dir / "powderday.py").write_text(
-            "__version__ = '0.2.0-stub'\n"
-            "def run_sed(workdir, master_file, model_file, params):\n"
-            "    return {'wavelength_um': [0.15, 0.62, 100.0], 'flux': [1.2, 4.5, 18.0]}\n",
+        return None
+    if lab_id == "powderday":
+        (stub_dir / "powderday.py").write_text("__version__ = '0.1.0-stub'\n", encoding="utf-8")
+        hyp_pkg = stub_dir / "hyperion"
+        hyp_pkg.mkdir(parents=True, exist_ok=True)
+        (hyp_pkg / "__init__.py").write_text("", encoding="utf-8")
+        (hyp_pkg / "model.py").write_text(
+            "class _SED:\n"
+            "    def __init__(self, wav, val):\n"
+            "        self.wav = wav\n"
+            "        self.val = val\n"
+            "class ModelOutput:\n"
+            "    def __init__(self, path):\n"
+            "        self.path = path\n"
+            "    def get_sed(self, inclination=0, aperture=-1):\n"
+            "        return _SED([0.15, 0.62, 100.0], [1.2, 4.5, 18.0])\n",
             encoding="utf-8",
         )
-    elif lab_id == "smart":
+        pd_cli = stub_dir / "pd_front_end.py"
+        pd_cli.write_text(
+            "import pathlib, sys\n"
+            "pardir, parfile, modelfile = sys.argv[1:4]\n"
+            "sys.path.insert(0, pardir)\n"
+            "par = __import__(parfile)\n"
+            "model = __import__(modelfile)\n"
+            "for req in ('add_neb_emission', 'dustdir', 'dustfile', 'dusttometals_ratio', 'SED', 'IMAGING', 'MANUAL_ORIENTATION', 'THETA', 'PHI'):\n"
+            "    assert hasattr(par, req), f'missing par.{req}'\n"
+            "for req in ('hydro_dir', 'snapshot_name', 'PD_output_dir', 'inputfile', 'outputfile', 'THETA', 'PHI'):\n"
+            "    assert hasattr(model, req), f'missing model.{req}'\n"
+            "assert str(model.hydro_dir).endswith('/')\n"
+            "pathlib.Path(model.outputfile + '.sed').write_text('stub hyperion hdf5', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        pd_cli.chmod(0o755)
+        return pd_cli
+    if lab_id == "smart":
         (stub_dir / "SMART.py").write_text(
+            "from pathlib import Path\n"
             "__version__ = '1.0.0-stub'\n"
-            "def run_sed_fit(cfg):\n"
-            "    return {\n"
-            "        'best_fit': {'log10_m_star': 10.4, 'f_agn': 0.25},\n"
-            "        'sed_curve': [\n"
-            "            {'wavelength_obs_um': 1.0, 'total_ujy': 12.5},\n"
-            "            {'wavelength_obs_um': 10.0, 'total_ujy': 240.0},\n"
-            "            {'wavelength_obs_um': 100.0, 'total_ujy': 3100.0},\n"
-            "        ],\n"
-            "    }\n",
+            "def SMART(flag_select, data_file='objects', host_geometry='sph', AGN_model='CYGNUS', walkers=16, run_name='S', num_of_runs=1, **kwargs):\n"
+            "    lst = Path(f'./{data_file}_list.txt').read_text(encoding='utf-8')\n"
+            "    assert str(flag_select) in lst\n"
+            "    obj = Path(f'./{data_file}/target.txt').read_text(encoding='utf-8')\n"
+            "    assert 'micron' in obj\n"
+            "    res_dir = Path(f'./{data_file}_results')\n"
+            "    res_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    (res_dir / f'target_{run_name}1_pars.txt').write_text(\n"
+            "        'target\\n\\n'\n"
+            "        'fsph  :  0.420 0.050 0.060\\n'\n"
+            "        'fagn  :  0.250 0.030 0.040\\n'\n"
+            "        'Min_chi_squared :  14.25\\n',\n"
+            "        encoding='utf-8',\n"
+            "    )\n",
             encoding="utf-8",
         )
+        return None
+    raise AssertionError(f"unknown lab_id {lab_id}")
 
 
 def _sample_input_for_stub(tmp_path: Path, lab_id: str) -> dict:
@@ -284,9 +348,13 @@ def _sample_input_for_stub(tmp_path: Path, lab_id: str) -> dict:
         spec = tmp_path / "nirspec_001.spec.fits"
         spec.write_bytes(b"SIMPLE  =                    T\n")
         return {"spectrum": str(spec)}
+    if lab_id == "powderday":
+        snap = tmp_path / "snap_000.hdf5"
+        snap.write_bytes(b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00")
+        return {"snapshot": str(snap)}
     if lab_id == "smart":
         phot = tmp_path / "photometry.csv"
-        phot.write_text("band,flux_ujy,err_ujy\nF150W,10.5,1.0\nF444W,25.2,2.1\n", encoding="utf-8")
+        phot.write_text("wave_um,flux_ujy,err_ujy\n1.50,10.5,1.0\n4.44,25.2,2.1\n", encoding="utf-8")
         return {"photometry": str(phot)}
     return {}
 
@@ -372,7 +440,6 @@ def test_missing_package_fails_honestly_with_no_fake_outputs(
     manifest = _load_manifest(lab_id)
     opts = _defaults(manifest)
 
-    # 1. Direct compute() check with blocked packages
     direct = _run_direct_compute(lab_id, {}, opts, _clean_env(blocker_dir), extra_sys_path=blocker_dir)
     assert direct.returncode != 0
     assert expected_phrase in direct.stderr
@@ -380,7 +447,6 @@ def test_missing_package_fails_honestly_with_no_fake_outputs(
     for note in expected_notes:
         assert note in direct.stderr, f"{lab_id} missing expected preflight note {note!r}"
 
-    # 2. Isolated runtime (-I) check: zero fake artifacts, honest error event
     proc, job, events = _run_job_isolated(tmp_path, lab_id, {}, opts, _clean_env())
     assert proc.returncode == 1
     assert events[-1]["t"] == "done" and events[-1]["ok"] is False
@@ -392,13 +458,17 @@ def test_missing_package_fails_honestly_with_no_fake_outputs(
     assert not (job / "run.py").exists()
 
 
-def test_grizli_and_msaexp_require_uploaded_inputs_with_zero_fake_fallbacks(tmp_path: Path) -> None:
+def test_grizli_msaexp_powderday_and_smart_require_uploaded_inputs_with_zero_fake_fallbacks(
+    tmp_path: Path,
+) -> None:
     stub_dir = tmp_path / "stubs"
     stub_dir.mkdir()
-    for lab_id in ("grizli", "msaexp"):
-        _write_fake_upstream_pkg(stub_dir, lab_id)
+    for lab_id in ("grizli", "msaexp", "powderday", "smart"):
+        pd_cli = _write_fake_upstream_pkg(stub_dir, lab_id)
         opts = _defaults(_load_manifest(lab_id))
-        proc = _run_direct_compute(lab_id, {}, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
+        proc = _run_direct_compute(
+            lab_id, {}, opts, _clean_env(stub_dir, pd_exe=pd_cli), extra_sys_path=stub_dir
+        )
         assert proc.returncode != 0
         assert "requires an uploaded" in proc.stderr
 
@@ -406,14 +476,52 @@ def test_grizli_and_msaexp_require_uploaded_inputs_with_zero_fake_fallbacks(tmp_
 def test_powderday_and_smart_reject_empty_upstream_output_with_no_fake_fallback(tmp_path: Path) -> None:
     stub_dir = tmp_path / "empty_stubs"
     stub_dir.mkdir()
-    (stub_dir / "powderday.py").write_text("__version__ = '0.2.0-empty'\n", encoding="utf-8")
-    (stub_dir / "smart.py").write_text("__version__ = '1.0.0-empty'\n", encoding="utf-8")
+    (stub_dir / "powderday.py").write_text("__version__ = '0.1.0-empty'\n", encoding="utf-8")
+    noop_pd = stub_dir / "pd_front_end.py"
+    noop_pd.write_text("# does not write .sed output\n", encoding="utf-8")
+    noop_pd.chmod(0o755)
+    (stub_dir / "SMART.py").write_text(
+        "__version__ = '1.0.0-empty'\ndef SMART(*args, **kwargs):\n    return None\n",
+        encoding="utf-8",
+    )
 
-    for lab_id in ("powderday", "smart"):
-        opts = _defaults(_load_manifest(lab_id))
-        proc = _run_direct_compute(lab_id, {}, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
-        assert proc.returncode != 0
-        assert "RuntimeError" in proc.stderr
+    pd_snap = _sample_input_for_stub(tmp_path, "powderday")
+    pd_opts = _defaults(_load_manifest("powderday"), allowed_roots=[str(tmp_path)])
+    proc_pd = _run_direct_compute(
+        "powderday", pd_snap, pd_opts, _clean_env(stub_dir, pd_exe=noop_pd), extra_sys_path=stub_dir
+    )
+    assert proc_pd.returncode != 0
+    assert "RuntimeError" in proc_pd.stderr
+
+    sm_phot = _sample_input_for_stub(tmp_path, "smart")
+    sm_opts = _defaults(_load_manifest("smart"), allowed_roots=[str(tmp_path)])
+    proc_sm = _run_direct_compute(
+        "smart", sm_phot, sm_opts, _clean_env(stub_dir), extra_sys_path=stub_dir
+    )
+    assert proc_sm.returncode != 0
+    assert "RuntimeError" in proc_sm.stderr
+
+
+def test_powderday_handles_hyperion_two_tuple_get_sed(tmp_path: Path) -> None:
+    stub_dir = tmp_path / "stub_pd_tuple"
+    stub_dir.mkdir()
+    pd_cli = _write_fake_upstream_pkg(stub_dir, "powderday")
+    (stub_dir / "hyperion" / "model.py").write_text(
+        "class ModelOutput:\n"
+        "    def __init__(self, path):\n"
+        "        self.path = path\n"
+        "    def get_sed(self, inclination=0, aperture=-1):\n"
+        "        return [0.2, 2.0, 20.0], [1.1, 3.3, 9.9]\n",
+        encoding="utf-8",
+    )
+    snap = _sample_input_for_stub(tmp_path, "powderday")
+    opts = _defaults(_load_manifest("powderday"), figure=False, allowed_roots=[str(tmp_path)])
+    proc = _run_direct_compute(
+        "powderday", snap, opts, _clean_env(stub_dir, pd_exe=pd_cli), extra_sys_path=stub_dir
+    )
+    assert proc.returncode == 0, proc.stderr
+    res = _extract_direct_result(proc)
+    assert res["n_sed_points"] == 3
 
 
 @pytest.mark.parametrize("lab_id,_p,_n,_d", UNBUNDLED_LABS)
@@ -422,13 +530,13 @@ def test_stub_upstream_execution_and_run_py_parity(
 ) -> None:
     stub_dir = tmp_path / f"stub_{lab_id}"
     stub_dir.mkdir()
-    _write_fake_upstream_pkg(stub_dir, lab_id)
+    pd_cli = _write_fake_upstream_pkg(stub_dir, lab_id)
 
     manifest = _load_manifest(lab_id)
     opts = _defaults(manifest, figure=False)
     inputs = _sample_input_for_stub(tmp_path, lab_id)
 
-    proc, job, events = _run_job_with_stub_path(tmp_path, lab_id, inputs, opts, stub_dir)
+    proc, job, events = _run_job_with_stub_path(tmp_path, lab_id, inputs, opts, stub_dir, pd_exe=pd_cli)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert events[-1]["t"] == "done" and events[-1]["ok"] is True
 
@@ -444,7 +552,7 @@ def test_stub_upstream_execution_and_run_py_parity(
     out = subprocess.run(
         [sys.executable, "run.py"],
         cwd=job,
-        env=_clean_env(stub_dir),
+        env=_clean_env(stub_dir, pd_exe=pd_cli),
         capture_output=True,
         text=True,
         timeout=60,
@@ -453,52 +561,146 @@ def test_stub_upstream_execution_and_run_py_parity(
     assert json.loads((job / "run_py_results.json").read_text(encoding="utf-8")) == res
 
 
-def test_input_confinement_and_extension_guards(tmp_path: Path) -> None:
-    stub_dir = tmp_path / "stubs_guard"
+def test_agama_uses_internal_rng_and_rejects_zero_seed_or_zero_disk_quasi_isothermal(
+    tmp_path: Path,
+) -> None:
+    stub_dir = tmp_path / "stub_agama_rng"
     stub_dir.mkdir()
-    _write_fake_upstream_pkg(stub_dir, "grizli")
-    _write_fake_upstream_pkg(stub_dir, "powderday")
+    _write_fake_upstream_pkg(stub_dir, "agama")
 
-    # Path outside cwd / allowed_roots is rejected by confinement
-    outside_beams = tmp_path / "outside.beams.fits"
-    outside_beams.write_bytes(b"SIMPLE  =                    T\n")
-    g_opts_confined = _defaults(_load_manifest("grizli"))
-    p_escape = _run_direct_compute(
-        "grizli",
-        {"beams_fits": str(outside_beams)},
-        g_opts_confined,
+    res1 = _extract_direct_result(
+        _run_direct_compute(
+            "agama", {}, _defaults(_load_manifest("agama"), seed=1), _clean_env(stub_dir), extra_sys_path=stub_dir
+        )
+    )
+    res2 = _extract_direct_result(
+        _run_direct_compute(
+            "agama", {}, _defaults(_load_manifest("agama"), seed=2), _clean_env(stub_dir), extra_sys_path=stub_dir
+        )
+    )
+    assert res1["median_jr_kpc_kms"] != res2["median_jr_kpc_kms"]
+
+    p_zero_seed = _run_direct_compute(
+        "agama", {}, _defaults(_load_manifest("agama"), seed=0), _clean_env(stub_dir), extra_sys_path=stub_dir
+    )
+    assert p_zero_seed.returncode != 0
+    assert "setRandomSeed(0)" in p_zero_seed.stderr
+
+    p_zero_disk = _run_direct_compute(
+        "agama",
+        {},
+        _defaults(_load_manifest("agama"), df_kind="quasi_isothermal", disk_mass_msun=0.0),
         _clean_env(stub_dir),
         extra_sys_path=stub_dir,
     )
-    assert p_escape.returncode != 0
-    assert "outside allowed input roots" in p_escape.stderr
+    assert p_zero_disk.returncode != 0
+    assert "disk_mass_msun > 0" in p_zero_disk.stderr
 
-    # grizli rejects plain .fits (requires *.beams.fits)
-    plain_fits = tmp_path / "not_beams.fits"
-    plain_fits.write_bytes(b"SIMPLE  =                    T\n")
-    g_opts = _defaults(_load_manifest("grizli"), allowed_roots=[str(tmp_path)])
-    p_bad_ext = _run_direct_compute(
-        "grizli", {"beams_fits": str(plain_fits)}, g_opts, _clean_env(stub_dir), extra_sys_path=stub_dir
+
+def test_grizli_honest_missing_fields_and_default_templates(tmp_path: Path) -> None:
+    stub_dir = tmp_path / "stub_grizli_honest"
+    stub_dir.mkdir()
+    _write_fake_upstream_pkg(stub_dir, "grizli")
+    beams = _sample_input_for_stub(tmp_path, "grizli")
+    opts = _defaults(_load_manifest("grizli"), allowed_roots=[str(tmp_path)])
+
+    proc = _run_direct_compute("grizli", beams, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
+    assert proc.returncode == 0, proc.stderr
+    res = _extract_direct_result(proc)
+    assert res["z_risk"] is None
+    by_line = {row["line_id"]: row for row in res["line_fluxes"]}
+    assert by_line["Halpha"]["in_bandpass"] is True
+    assert by_line["Halpha"]["flux_1e17"] == pytest.approx(4.2)
+    assert by_line["OII_3727"]["in_bandpass"] is False
+    assert by_line["OII_3727"]["flux_1e17"] is None
+    assert by_line["OII_3727"]["snr"] is None
+
+    # Verify alf_template=False and empty chi2 raises RuntimeError
+    (stub_dir / "grizli" / "multifit.py").write_text(
+        "class MultiBeam:\n"
+        "    def __init__(self, *a, **kw):\n"
+        "        self.N = 1\n"
+        "    def fit_redshift(self, zr, dz, prior=None, fitter='nnls', templates=None, make_figure=False):\n"
+        "        assert templates['kwargs'].get('alf_template') is False\n"
+        "        return {'zgrid': [], 'chi2': [], 'zbest': None}, None\n",
+        encoding="utf-8",
     )
-    assert p_bad_ext.returncode != 0
-    assert "*.beams.fits" in p_bad_ext.stderr
+    p_empty = _run_direct_compute("grizli", beams, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
+    assert p_empty.returncode != 0
+    assert "RuntimeError" in p_empty.stderr
 
-    # grizli rejects symlinks
-    real_beams = tmp_path / "real.beams.fits"
-    real_beams.write_bytes(b"SIMPLE  =                    T\n")
-    sym_beams = tmp_path / "link.beams.fits"
-    sym_beams.symlink_to(real_beams)
-    p_sym = _run_direct_compute(
-        "grizli", {"beams_fits": str(sym_beams)}, g_opts, _clean_env(stub_dir), extra_sys_path=stub_dir
+
+def test_msaexp_auto_grating_and_ascii_three_column_requirement(tmp_path: Path) -> None:
+    stub_dir = tmp_path / "stub_msaexp_contract"
+    stub_dir.mkdir()
+    _write_fake_upstream_pkg(stub_dir, "msaexp")
+    spec = _sample_input_for_stub(tmp_path, "msaexp")
+    opts = _defaults(_load_manifest("msaexp"), grating="auto", allowed_roots=[str(tmp_path)])
+    res = _extract_direct_result(
+        _run_direct_compute("msaexp", spec, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
     )
-    assert p_sym.returncode != 0
+    # Stub returns grating='g235m' when is_prism=False (auto mode does not force is_prism=True)
+    assert res["grating"] == "g235m"
 
-    # powderday rejects non-HDF5 snapshot magic
+    two_col = tmp_path / "two_col.dat"
+    two_col.write_text("\n".join(f"{1.0 + 0.05 * i:.3f} 1.0" for i in range(20)), encoding="utf-8")
+    p_two = _run_direct_compute(
+        "msaexp", {"spectrum": str(two_col)}, opts, _clean_env(stub_dir), extra_sys_path=stub_dir
+    )
+    assert p_two.returncode != 0
+    assert "3 columns" in p_two.stderr
+
+
+def test_input_confinement_and_extension_guards(tmp_path: Path) -> None:
+    stub_dir = tmp_path / "stubs_guard"
+    stub_dir.mkdir()
+    pd_cli = None
+    for lab_id in ("agama", "grizli", "msaexp", "powderday", "smart"):
+        cli = _write_fake_upstream_pkg(stub_dir, lab_id)
+        if cli is not None:
+            pd_cli = cli
+
+    cases = [
+        ("agama", "potential_ini", "outside.ini", "bad.fits", b"[Potential]\ntype=NFW\n"),
+        ("grizli", "beams_fits", "outside.beams.fits", "not_beams.fits", b"SIMPLE  =                    T\n"),
+        ("msaexp", "spectrum", "outside.spec.fits", "bad.gz", b"SIMPLE  =                    T\n"),
+        ("powderday", "snapshot", "outside.hdf5", "bad.txt", b"\x89HDF\r\n\x1a\n\x00"),
+        ("smart", "photometry", "outside.csv", "bad.fits", b"1.5,10.0,1.0\n"),
+    ]
+    for lab_id, slot, good_name, bad_ext_name, payload in cases:
+        env = _clean_env(stub_dir, pd_exe=pd_cli)
+        outside = tmp_path / good_name
+        outside.write_bytes(payload)
+        p_escape = _run_direct_compute(
+            lab_id, {slot: str(outside)}, _defaults(_load_manifest(lab_id)), env, extra_sys_path=stub_dir
+        )
+        assert p_escape.returncode != 0, lab_id
+        assert "outside allowed input roots" in p_escape.stderr, lab_id
+
+        allowed_opts = _defaults(_load_manifest(lab_id), allowed_roots=[str(tmp_path)])
+        bad_ext = tmp_path / bad_ext_name
+        bad_ext.write_bytes(payload)
+        p_bad_ext = _run_direct_compute(
+            lab_id, {slot: str(bad_ext)}, allowed_opts, env, extra_sys_path=stub_dir
+        )
+        assert p_bad_ext.returncode != 0, lab_id
+
+        sym_target = tmp_path / f"link_{good_name}"
+        sym_target.symlink_to(outside)
+        p_sym = _run_direct_compute(
+            lab_id, {slot: str(sym_target)}, allowed_opts, env, extra_sys_path=stub_dir
+        )
+        assert p_sym.returncode != 0, lab_id
+
     bad_h5 = tmp_path / "fake.hdf5"
     bad_h5.write_text("not hdf5", encoding="utf-8")
     pd_opts = _defaults(_load_manifest("powderday"), allowed_roots=[str(tmp_path)])
     p_bad_h5 = _run_direct_compute(
-        "powderday", {"snapshot": str(bad_h5)}, pd_opts, _clean_env(stub_dir), extra_sys_path=stub_dir
+        "powderday",
+        {"snapshot": str(bad_h5)},
+        pd_opts,
+        _clean_env(stub_dir, pd_exe=pd_cli),
+        extra_sys_path=stub_dir,
     )
     assert p_bad_h5.returncode != 0
     assert "HDF5" in p_bad_h5.stderr
@@ -514,8 +716,10 @@ def test_runtime_option_bounds_match_manifest(tmp_path: Path) -> None:
         ("powderday", {"n_photons": 10}),
         ("smart", {"n_walkers": 2}),
     ):
-        _write_fake_upstream_pkg(stub_dir, lab_id)
+        pd_cli = _write_fake_upstream_pkg(stub_dir, lab_id)
         opts = _defaults(_load_manifest(lab_id), **bad_opts)
-        proc = _run_direct_compute(lab_id, {}, opts, _clean_env(stub_dir), extra_sys_path=stub_dir)
+        proc = _run_direct_compute(
+            lab_id, {}, opts, _clean_env(stub_dir, pd_exe=pd_cli), extra_sys_path=stub_dir
+        )
         assert proc.returncode != 0
         assert "ValueError" in proc.stderr

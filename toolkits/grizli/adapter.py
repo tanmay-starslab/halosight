@@ -144,8 +144,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     log(f"Running grizli {grizli_version} MultiBeam on {beams_path.name}")
     mb = multifit.MultiBeam(str(beams_path), fcontam=fcontam, psf=True, min_sens=min_sens)
-    t0 = utils.load_templates(fwhm=1200, line_complexes=True, stars=False, full_line_list=None, alf_template=True)
-    t1 = utils.load_templates(fwhm=1200, line_complexes=False, stars=False, full_line_list=None, alf_template=True)
+    t0 = utils.load_templates(fwhm=1200, line_complexes=True, stars=False, full_line_list=None, alf_template=False)
+    t1 = utils.load_templates(fwhm=1200, line_complexes=False, stars=False, full_line_list=None, alf_template=False)
     fit, _fig = mb.fit_redshift(
         zr=[z_min, z_max],
         dz=[0.004, 0.0005],
@@ -158,13 +158,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
     zgrid = [fin(z) for z in fit.get("zgrid", [])]
     chi2 = [fin(c) for c in fit.get("chi2", [])]
     valid_chi2 = [c for c in chi2 if c is not None]
-    chi2_min = min(valid_chi2) if valid_chi2 else 0.0
+    if not valid_chi2:
+        raise RuntimeError("grizli fit_redshift returned an empty or non-finite chi2 grid")
+    chi2_min = min(valid_chi2)
     zbest = fin(fit.get("zbest"))
-    if zbest is None and zgrid and valid_chi2:
-        idx = next((i for i, c in enumerate(chi2) if c == chi2_min), 0)
-        zbest = zgrid[idx]
+    if zbest is None and len(zgrid) == len(chi2):
+        idx = next((i for i, c in enumerate(chi2) if c == chi2_min), None)
+        if idx is not None:
+            zbest = zgrid[idx]
     if zbest is None:
-        zbest = z_min
+        raise RuntimeError("grizli fit_redshift did not return a finite zbest")
 
     tfit = mb.template_at_z(z=zbest, templates=t1, fitter=fitter)
     cfit = tfit.get("cfit", {}) if isinstance(tfit, dict) else {}
@@ -174,23 +177,38 @@ def compute(inputs, opt, log=print, _plot_data=None):
         ("OIII_5007", ("line OIII", "OIII", "line OIII-5007")),
         ("OII_3727", ("line OII", "OII", "line OII-3727")),
     ):
-        flux_val, err_val = 0.0, 0.0
+        found = False
+        flux_val = None
+        err_val = None
         for key in keys:
             if key in cfit:
                 raw_v = cfit[key]
                 if isinstance(raw_v, (list, tuple)) and len(raw_v) >= 2:
-                    flux_val = fin(raw_v[0]) or 0.0
-                    err_val = abs(fin(raw_v[1]) or 0.0)
+                    flux_val = fin(raw_v[0])
+                    err_raw = fin(raw_v[1])
+                    err_val = abs(err_raw) if err_raw is not None else None
                 else:
-                    flux_val = fin(raw_v) or 0.0
+                    flux_val = fin(raw_v)
+                found = True
                 break
-        scale = 1.0e17 if (0.0 < abs(flux_val) < 1.0e-10) or (0.0 < err_val < 1.0e-10) else 1.0
-        f_scaled = fin(flux_val * scale)
-        e_scaled = fin(err_val * scale)
-        snr = fin(f_scaled / e_scaled) if (f_scaled is not None and e_scaled and e_scaled > 0.0) else 0.0
+        if not found or flux_val is None:
+            line_fluxes.append(
+                {
+                    "line_id": line_id,
+                    "in_bandpass": False,
+                    "flux_1e17": None,
+                    "flux_err_1e17": None,
+                    "snr": None,
+                }
+            )
+            continue
+        f_scaled = fin(flux_val * 1.0e17)
+        e_scaled = fin(err_val * 1.0e17) if err_val is not None else None
+        snr = fin(f_scaled / e_scaled) if (f_scaled is not None and e_scaled is not None and e_scaled > 0.0) else None
         line_fluxes.append(
             {
                 "line_id": line_id,
+                "in_bandpass": True,
                 "flux_1e17": f_scaled,
                 "flux_err_1e17": e_scaled,
                 "snr": snr,
@@ -207,7 +225,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "beams_file": beams_path.name,
         "n_beams": int(getattr(mb, "N", len(getattr(mb, "beams", [])))),
         "zbest": fin(round(zbest, 5)),
-        "z_risk": fin(fit.get("z_risk", zbest)),
+        "z_risk": fin(fit.get("z_risk")),
         "chi2_min": fin(round(chi2_min, 4)),
         "line_fluxes": line_fluxes,
     }
@@ -253,9 +271,10 @@ def run_grizli(ctx, inputs, options):
         ["Beams file", res["beams_file"]],
         ["Beams count", res["n_beams"]],
         ["zbest", res["zbest"]],
-        ["z_risk", res["z_risk"]],
         ["chi2_min", res["chi2_min"]],
     ]
+    if res["z_risk"] is not None:
+        rows.insert(4, ["z_risk", res["z_risk"]])
     rel = ctx.write_json("summary.json", _table(cols, rows))
     ctx.artifact("table", rel, "grizli redshift fit summary")
 

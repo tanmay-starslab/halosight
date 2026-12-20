@@ -1,14 +1,14 @@
 # Lab manifest: unbundled Python toolkit preflight & execution for SMART.
 id = "smart"
 name = "SMART"
-summary = "Panchromatic AGN/starburst/cirrus radiative-transfer SED fitting via ch-var/SMART (not distributed on PyPI; install from GitHub)"
+summary = "Panchromatic AGN/starburst/cirrus radiative-transfer SED fitting via ch-var/SMART (distributed as SMART_v1.0.7z / SMART_v1.0_mac.7z; not on PyPI)"
 native_fallback = "smart"        # built-in kernel: /api/toolkits/smart/run
 
 [upstream]
 package = "smart"
 import = "smart"
 tested_version = "1.0"
-licence = "MIT"
+licence = "GPL-3.0"
 redistributable = false
 homepage = "https://github.com/ch-var/SMART"
 citation = "Varnava & Efstathiou 2024, MNRAS 531, 2304 (SMART); Efstathiou et al. 2022, MNRAS 512, 5183"
@@ -18,11 +18,11 @@ backend_id = "smart"
 [[inputs]]
 id = "photometry"
 kind = "sed_table"
-label = "Broadband photometry table (optional)"
+label = "Broadband photometry table (required for upstream run)"
 required = false
 extensions = [".csv", ".tsv", ".dat", ".txt"]
 max_bytes = 16_000_000
-help = "Optional photometry table with columns (band, flux_ujy, err_ujy) for SMART radiative-transfer MCMC fitting."
+help = "Photometry table with columns (wave_um, flux_ujy, err_ujy) or native SMART format (micron, flux_jy, err_jy, quality, source) for ch-var/SMART MCMC fitting."
 
 [[options]]
 id = "redshift"
@@ -33,29 +33,26 @@ min = 0.0
 max = 15.0
 
 [[options]]
+id = "host_geometry"
+type = "enum"
+label = "Host galaxy geometry"
+choices = ["sph", "disc"]
+default = "sph"
+
+[[options]]
+id = "agn_model"
+type = "enum"
+label = "AGN torus model"
+choices = ["CYGNUS", "Fritz", "SKIRTOR", "Siebenmorgen"]
+default = "CYGNUS"
+
+[[options]]
 id = "n_walkers"
 type = "int"
 label = "MCMC walkers"
 default = 16
 min = 8
-max = 32
-
-[[options]]
-id = "n_steps"
-type = "int"
-label = "MCMC steps"
-default = 320
-min = 100
-max = 1200
-
-[[options]]
-id = "burn_in_frac"
-type = "float"
-label = "Burn-in fraction"
-default = 0.35
-min = 0.1
-max = 0.75
-advanced = true
+max = 128
 
 [[options]]
 id = "seed"
@@ -86,7 +83,7 @@ label = "Run SMART"
 entry = "adapter.py:run_smart"
 timeout_s = 900
 max_timeout_s = 86400
-outputs = ["table:summary", "table:sed", "figure:smart", "json:results"]
+outputs = ["table:summary", "table:params", "json:results"]
 
 [cluster]
 supported = false
