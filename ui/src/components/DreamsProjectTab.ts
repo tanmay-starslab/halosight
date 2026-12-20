@@ -27,6 +27,7 @@ import { iconSvg } from './IconSprite';
 
 export interface DreamsProjectTabOptions {
   onOpenLocalDestination?: (localPath: string) => void;
+  onBrowseLocalFiles?: (localPath?: string) => void;
   fetchImpl?: typeof fetch;
 }
 
@@ -48,6 +49,7 @@ export class DreamsProjectTab {
   private sourcePathInput!: HTMLInputElement;
   private localEpInput!: HTMLInputElement;
   private openBtn!: HTMLButtonElement;
+  private openLocalFolderBtn!: HTMLButtonElement;
   private infoBtn!: HTMLButtonElement;
   private infoPopoverEl!: HTMLElement;
   private commandOutputEl!: HTMLElement;
@@ -133,9 +135,21 @@ export class DreamsProjectTab {
             </div>
           </div>
           <div class="dreams-links-row">
-            <a class="mini-pill-btn dreams-ext-link" href="${escapeHtml(DREAMS_DATA_ACCESS_URL)}" target="_blank" rel="noopener noreferrer" data-slot="dreams-docs-link" data-tip="DREAMS data access documentation">Data access</a>
-            <a class="mini-pill-btn dreams-ext-link" href="${escapeHtml(DREAMS_MASS_VARIED_ARXIV_URL)}" target="_blank" rel="noopener noreferrer" data-slot="dreams-arxiv-link" data-tip="Garcia, Torrey et al. 2026, Mass-Varied Suite">arXiv:2612.02576</a>
+            <a class="mini-pill-btn dreams-ext-link" href="${escapeHtml(DREAMS_DATA_ACCESS_URL)}" target="_blank" rel="noopener noreferrer" data-slot="dreams-docs-link" data-tooltip="DREAMS data access documentation">Data access</a>
+            <a class="mini-pill-btn dreams-ext-link" href="${escapeHtml(DREAMS_MASS_VARIED_ARXIV_URL)}" target="_blank" rel="noopener noreferrer" data-slot="dreams-arxiv-link" data-tooltip="Garcia, Torrey et al. 2026, Mass-Varied Suite">arXiv:2612.02576</a>
           </div>
+        </div>
+        <div class="dreams-access-notice" data-slot="dreams-access-notice">
+          Private datasets (per-user Globus access). HaloSight hosts no public DREAMS data.
+        </div>
+        <div class="dreams-local-row">
+          <button
+            type="button"
+            class="primary-btn dreams-open-local-folder-btn"
+            data-action="dreams-open-local-folder"
+            data-tooltip="Switch to Local Files to open downloaded DREAMS Option B bundles (volume.cgspack, splats.cgssplt, spectra_bundle.tar.zst, galaxy.json) or HDF5/RAMSES snapshots"
+          >${iconSvg('folder', 13)} <span>Open Local DREAMS Folder</span></button>
+          <span class="dreams-local-hint mono">Option B: volume.cgspack, splats.cgssplt, spectra_bundle.tar.zst, galaxy.json</span>
         </div>
       </div>
 
@@ -162,7 +176,7 @@ export class DreamsProjectTab {
 
         <div class="dreams-dest-row">
           ${field('Local folder', 'dreams-dest-input', '/scratch/you/dreams', true)}
-          <button type="button" class="primary-btn dreams-generate-btn" data-action="dreams-generate-plan" data-tip="Validate the folder with the HaloSight server">Check</button>
+          <button type="button" class="primary-btn dreams-generate-btn" data-action="dreams-generate-plan" data-tooltip="Validate the folder with the HaloSight server">Check</button>
         </div>
 
         <div class="dreams-warnings" data-slot="dreams-warnings" role="status" aria-live="polite" hidden></div>
@@ -170,8 +184,8 @@ export class DreamsProjectTab {
         <div class="dreams-cmd-box">
           <pre class="mono dreams-cmd-pre" data-slot="dreams-cmd-output"></pre>
           <div class="dreams-cmd-actions">
-            <button type="button" class="mini-pill-btn" data-action="dreams-copy-cmd" data-tip="Copy command" disabled>${iconSvg('file', 12)} <span>Copy</span></button>
-            <button type="button" class="mini-pill-btn" data-action="dreams-open-local" data-tip="Browse this folder in Local Files" disabled>${iconSvg('folder', 12)} <span>Open folder</span></button>
+            <button type="button" class="mini-pill-btn" data-action="dreams-copy-cmd" data-tooltip="Copy command" disabled>${iconSvg('file', 12)} <span>Copy</span></button>
+            <button type="button" class="mini-pill-btn" data-action="dreams-open-local" data-tooltip="Browse this folder in Local Files" disabled>${iconSvg('folder', 12)} <span>Open folder</span></button>
           </div>
         </div>
       </div>
@@ -192,6 +206,7 @@ export class DreamsProjectTab {
     this.warningsEl = q('dreams-warnings');
     this.copyBtn = this.el.querySelector('[data-action="dreams-copy-cmd"]')!;
     this.openBtn = this.el.querySelector('[data-action="dreams-open-local"]')!;
+    this.openLocalFolderBtn = this.el.querySelector('[data-action="dreams-open-local-folder"]')!;
     this.feedbackEl = q('dreams-feedback');
     this.infoBtn = this.el.querySelector('[data-action="dreams-info"]')!;
     this.infoPopoverEl = q('dreams-info-popover');
@@ -248,6 +263,16 @@ export class DreamsProjectTab {
     this.openBtn.addEventListener('click', () => {
       uisfx.play('click');
       if (this.lastPlan.local_destination) this.opts.onOpenLocalDestination?.(this.lastPlan.local_destination);
+    });
+
+    this.openLocalFolderBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      const localPath = this.lastPlan.local_destination || undefined;
+      if (this.opts.onBrowseLocalFiles) {
+        this.opts.onBrowseLocalFiles(localPath);
+      } else {
+        this.opts.onOpenLocalDestination?.(localPath ?? '');
+      }
     });
   }
 

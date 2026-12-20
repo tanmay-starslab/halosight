@@ -1058,8 +1058,13 @@ export class Hdf5Modal {
   }
 
   open(tab?: 'local' | 'tng' | 'catalogs' | 'dreams'): void {
-    if (tab) this.setActiveTab(tab);
+    if (tab) {
+      this.activeTab = tab;
+    }
     store.patch({ hdf5ModalOpen: true });
+    if (tab) {
+      this.setActiveTab(tab);
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -1397,6 +1402,13 @@ export class Hdf5Modal {
         this.pathInput.value = localPath;
         this.setActiveTab('local');
         void this.browseDir(localPath);
+      },
+      onBrowseLocalFiles: (localPath) => {
+        if (localPath) {
+          this.pathInput.value = localPath;
+        }
+        this.setActiveTab('local');
+        void this.browseDir(localPath || this.currentDir || undefined);
       },
     });
     this.dreamsTab.el.id = 'sim-panel-dreams';

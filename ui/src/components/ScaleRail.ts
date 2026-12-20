@@ -120,6 +120,7 @@ export interface ScaleRailActions {
   onOpenRemoteCompute?: () => void;
   onOpenSettings?: () => void;
   onOpenDocs?: () => void;
+  onOpenDreams?: () => void;
   onSelectWorkspace?: (ws: WorkspaceId) => void;
   onFocusLayers?: () => void;
 }
@@ -584,6 +585,16 @@ export class ScaleRail {
             ></div>
 
             <div class="rail-active-card" data-slot="active-card" aria-label="Active object summary"></div>
+
+            <div class="rail-data-sources" data-slot="data-sources">
+              <button
+                type="button"
+                class="rail-dreams-btn"
+                data-action="open-dreams"
+                data-tooltip="Browse DREAMS suites (private Globus access) or open local Option B files"
+                data-tip-placement="right"
+              >${renderShellGlassIcon('status-orbit', 15)}<span>DREAMS Project</span></button>
+            </div>
           </section>
 
           <section class="rail-quick-shortcuts" data-slot="shortcuts-section" aria-label="Quick Shortcuts">
@@ -717,6 +728,15 @@ export class ScaleRail {
     this.el.querySelector('[data-rail-util="open-settings"]')?.addEventListener('click', () => {
       tactileSound.playClick();
       this.opts.onOpenSettings?.();
+    });
+
+    this.el.querySelector('[data-action="open-dreams"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
+      if (this.opts.onOpenDreams) {
+        this.opts.onOpenDreams();
+      } else {
+        store.patch({ hdf5ModalOpen: true });
+      }
     });
 
     const hydrateCatalog = () => {

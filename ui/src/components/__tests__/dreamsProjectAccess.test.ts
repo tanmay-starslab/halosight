@@ -2,10 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { store } from '../../state/store';
 import { withDom } from '../../test/domHarness';
 import { mountDocsSite } from '../../test/docsSite';
+import { CommandPalette } from '../CommandPalette';
 import { DreamsProjectTab } from '../DreamsProjectTab';
 import { Hdf5Modal } from '../Hdf5Modal';
+import { ScaleRail } from '../ScaleRail';
+import { TopHeader } from '../TopHeader';
 import {
   DREAMS_DATA_ACCESS_URL,
   DREAMS_DM_MODELS,
@@ -155,9 +159,12 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     assert.ok(wrongShape.notice);
   });
 
-  it('mounted DREAMS tab: official links, importer notes, tooltips, copy failure reported, no title= or separators', async () => {
+  it('mounted DREAMS tab: official links, private access notice, Open Local DREAMS Folder, tooltips, copy failure reported, no title= or separators', async () => {
     await withDom(async () => {
-      const tab = new DreamsProjectTab();
+      const browsedPaths: Array<string | undefined> = [];
+      const tab = new DreamsProjectTab({
+        onBrowseLocalFiles: (localPath) => browsedPaths.push(localPath),
+      });
       document.body.appendChild(tab.el);
       const docs = tab.el.querySelector<HTMLAnchorElement>('[data-slot="dreams-docs-link"]')!;
       const arxiv = tab.el.querySelector<HTMLAnchorElement>('[data-slot="dreams-arxiv-link"]')!;
@@ -165,8 +172,31 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.equal(arxiv.getAttribute('href'), DREAMS_MASS_VARIED_ARXIV_URL);
       for (const a of [docs, arxiv]) {
         assert.equal(a.getAttribute('rel'), 'noopener noreferrer');
-        assert.ok(a.dataset.tip, 'external link carries a tooltip hint');
+        assert.ok(a.dataset.tooltip, 'external link carries a data-tooltip hint');
+        assert.equal(a.hasAttribute('data-tip'), false, 'external link avoids legacy data-tip');
       }
+      const accessNotice = tab.el.querySelector<HTMLElement>('[data-slot="dreams-access-notice"]')!;
+      assert.ok(accessNotice, 'visible private access notice must render');
+      assert.equal(
+        accessNotice.textContent?.trim(),
+        'Private datasets (per-user Globus access). HaloSight hosts no public DREAMS data.',
+      );
+
+      const openLocalFolderBtn = tab.el.querySelector<HTMLButtonElement>(
+        '[data-action="dreams-open-local-folder"]',
+      )!;
+      assert.ok(openLocalFolderBtn, 'Open Local DREAMS Folder button must render');
+      assert.equal(openLocalFolderBtn.disabled, false, 'Open Local DREAMS Folder is enabled immediately');
+      assert.equal(openLocalFolderBtn.textContent?.trim(), 'Open Local DREAMS Folder');
+      for (const artifact of ['volume.cgspack', 'splats.cgssplt', 'spectra_bundle.tar.zst', 'galaxy.json']) {
+        assert.ok(
+          (tab.el.textContent ?? '').includes(artifact),
+          `DREAMS tab mentions Option B bundle file ${artifact}`,
+        );
+      }
+      openLocalFolderBtn.click();
+      assert.deepEqual(browsedPaths, [undefined], 'clicking Open Local DREAMS Folder triggers local file browsing');
+
       const note = tab.el.querySelector('[data-slot="dreams-info-popover"]')!.textContent ?? '';
       for (const s of ['snap_*.hdf5', 'fof_subhalo_tab_*.hdf5', 'RAMSES', 'hosts no DREAMS data']) {
         assert.ok(note.includes(s), `importer note mentions ${s}`);
@@ -178,11 +208,14 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       assert.ok(!tabSrc.includes('Copied sanitized'), 'no stale copy text');
       assert.ok(!/copy-ready/i.test(tabSrc + libSrc), 'no copy-ready claim in source');
       assert.ok(!/\btitle=/.test(tabSrc), 'no raw title= in DreamsProjectTab.ts');
+      assert.ok(!/\bdata-tip=/.test(tabSrc), 'DreamsProjectTab.ts uses data-tooltip only');
       for (const s of [tabSrc, libSrc]) assert.ok(!s.includes('\u00b7') && !s.includes('\u2022'), 'no separators in DREAMS source');
       assert.equal(tab.el.querySelectorAll('[title]').length, 0, 'no native title tooltips');
       assert.ok(!/[\u00b7\u2022]/.test(tab.el.textContent ?? ''), 'no dot separators');
       for (const b of tab.el.querySelectorAll<HTMLElement>('button')) {
-        if (b.dataset.action !== 'dreams-info') assert.ok(b.dataset.tip, `button ${b.dataset.action} has a tooltip`);
+        if (b.dataset.action !== 'dreams-info') {
+          assert.ok(b.dataset.tooltip, `button ${b.dataset.action} has a data-tooltip`);
+        }
       }
 
       // Fill all ids so a command exists, then make the clipboard fail: the failure is shown.
@@ -195,6 +228,9 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       set('dreams-src-path', '/from/the/docs/');
       set('dreams-dst-ep', 'cccccccc-1111-2222-3333-dddddddddddd');
       set('dreams-dest-input', '/scratch/me/dreams');
+      openLocalFolderBtn.click();
+      assert.deepEqual(browsedPaths, [undefined, '/scratch/me/dreams/']);
+
       const copy = tab.el.querySelector<HTMLButtonElement>('[data-action="dreams-copy-cmd"]')!;
       assert.equal(copy.disabled, false, 'copy enabled once a command exists');
       Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
@@ -206,27 +242,144 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     });
   });
 
-  it('mounted Hdf5Modal exposes the DREAMS tab and panel', async () => {
+  it('mounted Hdf5Modal exposes the DREAMS tab and switches straight to Local Files via Open Local DREAMS Folder', async () => {
     await withDom(async () => {
+      const origFetch = globalThis.fetch;
       globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
       const modal = new Hdf5Modal();
       document.body.appendChild(modal.el);
-      const tabBtn = modal.el.querySelector<HTMLElement>('[data-sim-tab="dreams"]')!;
-      assert.ok(tabBtn, 'DREAMS tab button');
-      assert.equal(tabBtn.textContent?.trim(), 'DREAMS');
-      assert.equal(tabBtn.getAttribute('role'), 'tab');
-      assert.equal(modal.el.querySelector('[data-slot="dreams-tab-host"]'), null, 'host replaced by the tab');
-      const panel = modal.el.querySelector<HTMLElement>('[data-sim-pane="dreams"]')!;
-      assert.equal(panel.getAttribute('role'), 'tabpanel');
-      assert.equal(panel.getAttribute('aria-labelledby'), tabBtn.id);
-      assert.equal(panel.hidden, true, 'hidden until selected');
-      modal.open();
-      tabBtn.click();
-      assert.equal(panel.hidden, false, 'selecting DREAMS shows the panel');
-      assert.equal(tabBtn.getAttribute('aria-selected'), 'true');
-      modal.close({ silent: true });
-      await new Promise((r) => setTimeout(r, 100));
+      try {
+        const tabBtn = modal.el.querySelector<HTMLElement>('[data-sim-tab="dreams"]')!;
+        const localTabBtn = modal.el.querySelector<HTMLElement>('[data-sim-tab="local"]')!;
+        assert.ok(tabBtn, 'DREAMS tab button');
+        assert.equal(tabBtn.textContent?.trim(), 'DREAMS');
+        assert.equal(tabBtn.getAttribute('role'), 'tab');
+        assert.equal(modal.el.querySelector('[data-slot="dreams-tab-host"]'), null, 'host replaced by the tab');
+        const panel = modal.el.querySelector<HTMLElement>('[data-sim-pane="dreams"]')!;
+        const localPanel = modal.el.querySelector<HTMLElement>('[data-sim-panel="local"]')!;
+        assert.equal(panel.getAttribute('role'), 'tabpanel');
+        assert.equal(panel.getAttribute('aria-labelledby'), tabBtn.id);
+        assert.equal(panel.hidden, true, 'hidden until selected');
+
+        modal.open('dreams');
+        assert.equal(modal.isOpen(), true);
+        assert.equal(panel.hidden, false, 'open("dreams") shows the DREAMS panel directly');
+        assert.equal(localPanel.hidden, true);
+        assert.equal(tabBtn.getAttribute('aria-selected'), 'true');
+
+        const openLocalFolderBtn = panel.querySelector<HTMLButtonElement>(
+          '[data-action="dreams-open-local-folder"]',
+        )!;
+        openLocalFolderBtn.click();
+        assert.equal(panel.hidden, true, 'Open Local DREAMS Folder leaves the DREAMS panel');
+        assert.equal(localPanel.hidden, false, 'Open Local DREAMS Folder opens Local Files immediately');
+        assert.equal(localTabBtn.getAttribute('aria-selected'), 'true');
+      } finally {
+        modal.close({ silent: true });
+        store.patch({ hdf5ModalOpen: false });
+        await new Promise((r) => setTimeout(r, 100));
+        modal.destroy();
+        globalThis.fetch = origFetch;
+      }
     });
+  });
+
+  it('ScaleRail, TopHeader File menu, and CommandPalette open Hdf5Modal directly on the dreams tab', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+
+      const openCalls: Array<string | undefined> = [];
+      const openDreams = () => {
+        openCalls.push('dreams');
+        modal.open('dreams');
+      };
+
+      const rail = new ScaleRail({ onOpenDreams: openDreams });
+      const header = new TopHeader({
+        onRecenter: () => {},
+        onExportCsv: () => {},
+        onSavePng: () => {},
+        onToggleHandsFree: () => {},
+        onOpenDreams: openDreams,
+      });
+      const palette = new CommandPalette(() => {}, { onOpenDreams: openDreams });
+      document.body.append(rail.el, header.el, palette.el);
+
+      const assertModalOnDreams = () => {
+        const dreamsTab = modal.el.querySelector<HTMLElement>('[data-sim-tab="dreams"]')!;
+        const dreamsPane = modal.el.querySelector<HTMLElement>('[data-sim-pane="dreams"]')!;
+        assert.equal(modal.isOpen(), true, 'Hdf5Modal must be open');
+        assert.equal(dreamsTab.getAttribute('aria-selected'), 'true', 'dreams tab must be selected');
+        assert.equal(dreamsPane.hidden, false, 'dreams pane must be visible');
+      };
+
+      try {
+        // 1. ScaleRail entry point
+        const railBtn = rail.el.querySelector<HTMLButtonElement>('[data-action="open-dreams"]')!;
+        assert.ok(railBtn, 'ScaleRail renders DREAMS Project entry');
+        assert.equal(
+          railBtn.dataset.tooltip,
+          'Browse DREAMS suites (private Globus access) or open local Option B files',
+        );
+        assert.equal(railBtn.hasAttribute('title'), false, 'ScaleRail DREAMS entry has no native title=');
+        assert.equal(railBtn.hasAttribute('data-tip'), false, 'ScaleRail DREAMS entry uses data-tooltip only');
+        assert.equal(railBtn.textContent?.trim(), 'DREAMS Project');
+        railBtn.click();
+        assert.equal(openCalls.length, 1);
+        assertModalOnDreams();
+        modal.close({ silent: true });
+
+        // 2. TopHeader File menu entry point right near Open Simulation
+        const fileItems = Array.from(
+          header.el.querySelectorAll<HTMLButtonElement>('.menu-dropdown[data-dropdown="file"] .menu-option'),
+        );
+        const openSimIdx = fileItems.findIndex((b) => b.dataset.cmd === 'open-hdf5');
+        const dreamsMenuIdx = fileItems.findIndex((b) => b.dataset.cmd === 'open-dreams');
+        assert.ok(openSimIdx >= 0 && dreamsMenuIdx === openSimIdx + 1, 'DREAMS Project sits right next to Open Simulation in File menu');
+        const dreamsMenuBtn = fileItems[dreamsMenuIdx];
+        assert.equal(dreamsMenuBtn.textContent?.trim(), 'DREAMS Project');
+        assert.ok(dreamsMenuBtn.dataset.tooltip, 'TopHeader DREAMS Project menu item carries data-tooltip');
+        assert.equal(dreamsMenuBtn.hasAttribute('title'), false, 'TopHeader DREAMS entry has no native title=');
+        dreamsMenuBtn.click();
+        assert.equal(openCalls.length, 2);
+        assertModalOnDreams();
+        modal.close({ silent: true });
+
+        // 3. CommandPalette entry point
+        store.patch({ paletteOpen: true });
+        await new Promise((r) => setTimeout(r, 25));
+        const input = palette.el.querySelector<HTMLInputElement>('.palette-input')!;
+        input.value = 'Open DREAMS Project';
+        input.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const row = Array.from(palette.el.querySelectorAll<HTMLButtonElement>('.palette-row')).find((r) =>
+          (r.querySelector('.palette-row-title')?.textContent ?? '') === 'Open DREAMS Project',
+        );
+        assert.ok(row, 'CommandPalette lists "Open DREAMS Project"');
+        row.click();
+        assert.equal(openCalls.length, 3);
+        assertModalOnDreams();
+      } finally {
+        store.patch({ paletteOpen: false, hdf5ModalOpen: false });
+        modal.close({ silent: true });
+        await new Promise((r) => setTimeout(r, 100));
+        rail.destroy();
+        header.destroy();
+        palette.dispose();
+        modal.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    // Residual source check: main.ts wires all three entry points to hdf5Modal.open('dreams').
+    const mainSrc = readRepoFile('ui/src/main.ts');
+    assert.equal(
+      (mainSrc.match(/onOpenDreams:\s*\(\)\s*=>\s*\{\s*void hdf5Modal\.open\('dreams'\);\s*\}/g) ?? []).length,
+      3,
+      'main.ts must wire ScaleRail, TopHeader, and CommandPalette onOpenDreams to hdf5Modal.open("dreams")',
+    );
   });
 
   it('docs-site documents DREAMS and Globus access, offline (mounted docs page)', () => {
