@@ -230,9 +230,25 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
         AtlasScale::Ism
     } else if !lower.starts_with("cgm-") && is_icm_cells_live_raw_id(trimmed) {
         AtlasScale::Icm
+    } else if !lower.starts_with("cgm-") && is_ism_the_well_live_raw_id(trimmed) {
+        AtlasScale::Ism
     } else {
         AtlasScale::Cgm
     }
+}
+
+/// Live public CC-BY-4.0 3D ISM cell bundles converted from The Well
+/// (`polymathic-ai/supernova_explosion_64`, uniform 64^3 grid, `hsml=dx`, `solar_scaled_Z`)
+/// hosted in `tanmay-starslab/ism-the-well-web-0`.
+const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 2] = [
+    "supernova_explosion_64_t29",
+    "supernova_explosion_64_t58",
+];
+
+/// Returns `true` when `raw_id` is one of the live `CC-BY-4.0` 3D ISM `gas.cgs1` bundles in
+/// `tanmay-starslab/ism-the-well-web-0`.
+pub(crate) fn is_ism_the_well_live_raw_id(raw_id: &str) -> bool {
+    ISM_THE_WELL_LIVE_RAW_IDS.contains(&raw_id)
 }
 
 /// The 20 TNG300-1 halos whose 400 kpc `gas.cgs1` bundles are already live in
@@ -422,6 +438,10 @@ pub(crate) fn resolve_option_b_candidate_urls(
         })
         .flatten();
 
+    let ism_the_well_live_url = (atlas_scale == AtlasScale::Ism
+        && is_ism_the_well_live_raw_id(raw_id))
+    .then(|| format!("{prefix}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1"));
+
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
         if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
             let trimmed_base = raw_base.trim_end_matches('/');
@@ -437,12 +457,20 @@ pub(crate) fn resolve_option_b_candidate_urls(
                     let _ = push_confined(url);
                 }
             }
+            if let Some(ref url) = ism_the_well_live_url {
+                if trimmed_base.starts_with(&format!("{prefix}ism-atlas-3d/")) {
+                    let _ = push_confined(url);
+                }
+            }
             let _ = push_confined(&format!("{trimmed_base}/gas.cgs1"));
             let _ = push_confined(&format!("{trimmed_base}/cells.cgs1"));
         }
     }
 
     if let Some(ref url) = icm_live_cells_url {
+        let _ = push_confined(url);
+    }
+    if let Some(ref url) = ism_the_well_live_url {
         let _ = push_confined(url);
     }
 
@@ -2518,5 +2546,79 @@ mod tests {
             "anomalies={}",
             body_ok["anomalies"]
         );
+    }
+
+    /// Both live CC-BY-4.0 3D ISM bundles (`supernova_explosion_64_t29` and
+    /// `supernova_explosion_64_t58`) from `tanmay-starslab/ism-the-well-web-0` must resolve
+    /// cleanly (prefixed `ism-`, unprefixed, and with `scale: "ISM"`), while keeping existing
+    /// `ism-atlas-3d` objects on `ism-atlas-3d` and respecting explicit custom `base_url` overrides.
+    #[test]
+    fn every_ism_the_well_bundle_resolves_to_ism_the_well_web_0() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-ism-the-well-resolve");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+        for raw in ["supernova_explosion_64_t29", "supernova_explosion_64_t58"] {
+            let want = format!("{prefix}ism-the-well-web-0/resolve/main/{raw}/gas.cgs1");
+            let prefixed_id = format!("ism-{raw}");
+
+            for (obj_id, scale) in [
+                (prefixed_id.as_str(), Some("ISM")),
+                (prefixed_id.as_str(), None),
+                (raw, Some("ISM")),
+                (raw, None),
+            ] {
+                let urls = resolve_option_b_candidate_urls(&state, obj_id, raw, scale, None, None)
+                    .unwrap_or_else(|e| panic!("{obj_id}: {e}"));
+                assert_eq!(urls.first(), Some(&want), "{obj_id} ({scale:?}): {urls:?}");
+            }
+
+            let custom_base = format!("{prefix}custom-override/resolve/main/{raw}/");
+            let custom_urls = resolve_option_b_candidate_urls(
+                &state,
+                &prefixed_id,
+                raw,
+                Some("ISM"),
+                Some(&custom_base),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                custom_urls.first(),
+                Some(&format!("{prefix}custom-override/resolve/main/{raw}/gas.cgs1"))
+            );
+            assert!(custom_urls.contains(&want));
+        }
+
+        // Existing synthetic ism-atlas-3d objects remain on ism-atlas-3d.
+        let rtml_urls = resolve_option_b_candidate_urls(
+            &state,
+            "ism-RTML_50pc",
+            "RTML_50pc",
+            Some("ISM"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rtml_urls.contains(&format!(
+            "{prefix}ism-atlas-3d/resolve/main/RTML_50pc/gas.cgs1"
+        )));
+        assert!(!rtml_urls.iter().any(|u| u.contains("ism-the-well-web-0")));
+
+        let cc_urls = resolve_option_b_candidate_urls(
+            &state,
+            "ism-CloudCrush_200pc",
+            "CloudCrush_200pc",
+            Some("ISM"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            cc_urls.first(),
+            Some(&format!(
+                "{prefix}ism-atlas-3d/resolve/main/CloudCrush_200pc/gas.cgs1"
+            ))
+        );
+        assert!(!cc_urls.iter().any(|u| u.contains("ism-the-well-web-0")));
     }
 }
