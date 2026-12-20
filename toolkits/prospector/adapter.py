@@ -17,9 +17,10 @@ def preflight_fsps(require_fsps=False, sps_home=None):
     raw = os.environ.get("SPS_HOME") if sps_home is None else sps_home
     if raw is None or not str(raw).strip():
         msg = (
-            "SPS_HOME is not set. Prospector FSPS stellar population synthesis "
-            "(CSPSpecBasis / FastStepBasis) requires FSPS data files: set SPS_HOME to an "
-            "FSPS data checkout (github.com/cconroy20/fsps) containing data/emlines_info.dat."
+            "SPS_HOME is not set (needs FSPS data files (SPS_HOME), not installed). "
+            "Prospector FSPS stellar population synthesis (CSPSpecBasis / FastStepBasis) requires "
+            "FSPS data files (data/emlines_info.dat, SPECTRA/, ISOCHRONES/): "
+            "git clone https://github.com/cconroy20/fsps.git && export SPS_HOME=/path/to/fsps."
         )
         if require_fsps:
             raise FileNotFoundError(msg)
@@ -67,11 +68,13 @@ def preflight_fsps(require_fsps=False, sps_home=None):
 def compute(inputs, opt, log=print, _plot_data=None):
     """Build a Prospector SpecModel, evaluate SFH & sedpy filters, and optionally run FSPS/dynesty."""
     import contextlib
+    import functools
     import importlib.metadata as meta
     import io
     import math
     import os
     from pathlib import Path
+    import stat
     import tempfile
     import numpy as np
 
@@ -86,7 +89,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     except ImportError as exc:
         raise ImportError(
             "Missing upstream package 'astro-prospector' ('prospect') or 'astro-sedpy' ('sedpy'). "
-            "Install the 'sed' managed environment (or run: pip install astro-prospector astro-sedpy)."
+            "Install the 'sed' managed environment (or run: "
+            "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy)."
         ) from exc
 
     try:
@@ -136,7 +140,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     dust2 = float(opt["dust2"])
     add_neb = bool(opt.get("add_neb_emission", True))
     gas_logu = float(opt.get("gas_logu", -2.5))
-    gas_logz = float(opt.get("gas_logz", logzsol))
+    raw_gas_logz = opt.get("gas_logz")
+    gas_logz = float(logzsol if raw_gas_logz is None else raw_gas_logz)
     nlive_init = int(opt.get("nlive_init", 60))
     seed = int(opt.get("seed", 42))
 
@@ -180,14 +185,77 @@ def compute(inputs, opt, log=print, _plot_data=None):
             f"tage_gyr ({tage_gyr:.3f} Gyr) exceeds cosmic age {t_univ_gyr:.3f} Gyr at z={redshift}"
         )
 
+    def _confine_table_path(raw_path, label="observations", max_bytes=32_000_000):
+        raw_str = str(raw_path).strip()
+        if not raw_str or "\x00" in raw_str:
+            raise ValueError(f"{label} path must be a non-empty valid file path")
+
+        p = Path(raw_str)
+        allowed_roots_opt = opt.get("allowed_roots")
+        env_root = os.environ.get("CGS_LAB_INPUT_ROOT", "").strip()
+        roots = []
+        if isinstance(allowed_roots_opt, (list, tuple)):
+            roots.extend(Path(str(r)).resolve() for r in allowed_roots_opt if str(r).strip())
+        elif isinstance(allowed_roots_opt, str) and allowed_roots_opt.strip():
+            roots.append(Path(allowed_roots_opt.strip()).resolve())
+        if env_root:
+            roots.append(Path(env_root).resolve())
+
+        if not p.is_absolute() and not roots:
+            cwd_res = Path.cwd().resolve()
+            try:
+                rel_res = (cwd_res / p).resolve(strict=True)
+            except OSError as exc:
+                raise FileNotFoundError(f"{label} file not found or unreadable: {p}") from exc
+            if not rel_res.is_relative_to(cwd_res):
+                raise ValueError(f"{label} path {raw_str!r} escapes working directory")
+            resolved = rel_res
+        else:
+            try:
+                resolved = p.resolve(strict=True)
+            except OSError as exc:
+                raise FileNotFoundError(f"{label} file not found or unreadable: {p}") from exc
+
+        if roots and not any(resolved.is_relative_to(r) for r in roots):
+            raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
+
+        if p.is_symlink() and not roots:
+            parent_res = p.parent.resolve()
+            if not resolved.is_relative_to(parent_res):
+                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(resolved, open_flags)
+        except OSError as exc:
+            raise ValueError(f"{label} {p.name!r} could not be opened: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"{label} {p.name!r} must be a regular file, not a directory or special file")
+            if st.st_size <= 0:
+                raise ValueError(f"{label} {p.name!r} is empty (0 bytes)")
+            if st.st_size > max_bytes:
+                raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
+        finally:
+            os.close(fd)
+
+        allowed_exts = (".csv", ".dat", ".txt", ".tsv")
+        if resolved.suffix.lower() not in allowed_exts:
+            raise ValueError(
+                f"{label} {p.name!r} must have one of {allowed_exts} extensions (got {resolved.suffix!r})"
+            )
+
+        try:
+            return resolved.read_text(encoding="utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{label} {p.name!r} must be UTF-8 text: {exc}") from exc
+
     # Parse optional photometry table
     obs_raw = inputs_map.get("observations")
     obs_points = []
     if obs_raw is not None and str(obs_raw).strip():
-        obs_path = Path(str(obs_raw))
-        if not obs_path.is_file():
-            raise FileNotFoundError(f"Observations table not found: {obs_path}")
-        raw_lines = obs_path.read_text(encoding="utf-8").splitlines()
+        raw_lines = _confine_table_path(obs_raw, label="observations").splitlines()
         delim_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
         sep = delim_map[delim_opt]
 
@@ -396,55 +464,92 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 else:
                     os.environ["SPS_HOME"] = old_sps
 
+    warnings = []
+
+    def _warn_if_outside_priors(ln_p, m_params, model_obj):
+        if ln_p is not None:
+            return
+        bad = []
+        for pname in getattr(model_obj, "free_params", []):
+            p_cfg = m_params.get(pname) or {}
+            prior_obj = p_cfg.get("prior")
+            if prior_obj is None or pname not in model_obj.params:
+                continue
+            try:
+                lp_val = np.asarray(prior_obj(model_obj.params[pname]), dtype=float)
+                if not np.all(np.isfinite(lp_val)):
+                    bad.append(str(pname))
+            except Exception:
+                continue
+        detail = f" ({', '.join(bad)})" if bad else ""
+        warnings.append(
+            f"Model parameters{detail} fall outside TemplateLibrary prior bounds; ln_prior is -inf/None."
+        )
+
+    def _param_scalar(model_obj, name, default_val):
+        if name not in getattr(model_obj, "params", {}):
+            return default_val
+        try:
+            arr = np.asarray(model_obj.params[name], dtype=float).ravel()
+            if arr.size > 0 and math.isfinite(float(arr[0])):
+                return float(arr[0])
+        except Exception:
+            pass
+        return default_val
+
+    def _compute_sfh_rows(model_obj, log_m_val, tage_val, tau_val):
+        rows = []
+        if sfh_model == "continuity_leja19":
+            agebins_arr = np.asarray(model_obj.params["agebins"], dtype=float)
+            ratios_arr = np.asarray(model_obj.params["logsfr_ratios"], dtype=float)
+            masses_arr = np.asarray(
+                ptransforms.logsfr_ratios_to_masses(
+                    logmass=log_m_val,
+                    logsfr_ratios=ratios_arr,
+                    agebins=agebins_arr,
+                ),
+                dtype=float,
+            ).ravel()
+            for b_idx, ((lo_log, hi_log), m_bin) in enumerate(zip(agebins_arr, masses_arr), start=1):
+                dt_yr = max(1.0, (10.0 ** float(hi_log)) - (10.0 ** float(lo_log)))
+                rows.append({
+                    "bin": b_idx,
+                    "log_age_min_yr": round(float(lo_log), 4),
+                    "log_age_max_yr": round(float(hi_log), 4),
+                    "mass_msun": fin(round(float(m_bin), 2)),
+                    "sfr_msun_yr": fin(round(float(m_bin) / dt_yr, 5)),
+                })
+        else:
+            n_b = 5
+            edges_gyr = np.linspace(0.0, tage_val, n_b + 1)
+            m_tot = 10.0 ** log_m_val
+            # Delayed-tau SFR(t) ~ t_lookforward * exp(-t_lookforward / tau) normalized to m_tot
+            t_grid = np.linspace(0.0, tage_val, 200)
+            sfr_raw = (tage_val - t_grid) * np.exp(-(tage_val - t_grid) / max(tau_val, 1e-4))
+            trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+            norm = max(float(trapz_fn(sfr_raw, t_grid * 1.0e9)), 1.0e-12)
+            for b_idx in range(n_b):
+                t0, t1 = float(edges_gyr[b_idx]), float(edges_gyr[b_idx + 1])
+                sub = np.linspace(t0, t1, 40)
+                s_sub = (tage_val - sub) * np.exp(-(tage_val - sub) / max(tau_val, 1e-4))
+                m_bin = m_tot * float(trapz_fn(s_sub, sub * 1.0e9)) / norm
+                dt_yr = max(1.0, (t1 - t0) * 1.0e9)
+                rows.append({
+                    "bin": b_idx + 1,
+                    "log_age_min_yr": round(math.log10(max(t0 * 1.0e9, 1.0)), 4),
+                    "log_age_max_yr": round(math.log10(max(t1 * 1.0e9, 10.0)), 4),
+                    "mass_msun": fin(round(m_bin, 2)),
+                    "sfr_msun_yr": fin(round(m_bin / dt_yr, 5)),
+                })
+        return rows
+
     model.set_parameters(model.theta)
     free_params = [str(p) for p in model.free_params]
     theta_vec = [fin(x) for x in np.asarray(model.theta, dtype=float).ravel()]
     ln_prior = fin(float(np.sum(np.asarray(model.prior_product(model.theta), dtype=float))))
+    _warn_if_outside_priors(ln_prior, model_params, model)
 
-    # Compute SFH bin table via prospect.models.transforms
-    sfh_rows = []
-    if sfh_model == "continuity_leja19":
-        agebins_arr = np.asarray(model.params["agebins"], dtype=float)
-        ratios_arr = np.asarray(model.params["logsfr_ratios"], dtype=float)
-        masses_arr = np.asarray(
-            ptransforms.logsfr_ratios_to_masses(
-                logmass=log_mass,
-                logsfr_ratios=ratios_arr,
-                agebins=agebins_arr,
-            ),
-            dtype=float,
-        ).ravel()
-        for b_idx, ((lo_log, hi_log), m_bin) in enumerate(zip(agebins_arr, masses_arr), start=1):
-            dt_yr = max(1.0, (10.0 ** float(hi_log)) - (10.0 ** float(lo_log)))
-            sfh_rows.append({
-                "bin": b_idx,
-                "log_age_min_yr": round(float(lo_log), 4),
-                "log_age_max_yr": round(float(hi_log), 4),
-                "mass_msun": fin(round(float(m_bin), 2)),
-                "sfr_msun_yr": fin(round(float(m_bin) / dt_yr, 5)),
-            })
-    else:
-        n_b = 5
-        edges_gyr = np.linspace(0.0, tage_gyr, n_b + 1)
-        m_tot = 10.0 ** log_mass
-        # Delayed-tau SFR(t) ~ t_lookforward * exp(-t_lookforward / tau) normalized to m_tot
-        t_grid = np.linspace(0.0, tage_gyr, 200)
-        sfr_raw = (tage_gyr - t_grid) * np.exp(-(tage_gyr - t_grid) / max(tau_gyr, 1e-4))
-        trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-        norm = max(float(trapz_fn(sfr_raw, t_grid * 1.0e9)), 1.0e-12)
-        for b_idx in range(n_b):
-            t0, t1 = float(edges_gyr[b_idx]), float(edges_gyr[b_idx + 1])
-            sub = np.linspace(t0, t1, 40)
-            s_sub = (tage_gyr - sub) * np.exp(-(tage_gyr - sub) / max(tau_gyr, 1e-4))
-            m_bin = m_tot * float(trapz_fn(s_sub, sub * 1.0e9)) / norm
-            dt_yr = max(1.0, (t1 - t0) * 1.0e9)
-            sfh_rows.append({
-                "bin": b_idx + 1,
-                "log_age_min_yr": round(math.log10(max(t0 * 1.0e9, 1.0)), 4),
-                "log_age_max_yr": round(math.log10(max(t1 * 1.0e9, 10.0)), 4),
-                "mass_msun": fin(round(m_bin, 2)),
-                "sfr_msun_yr": fin(round(m_bin / dt_yr, 5)),
-            })
+    sfh_rows = _compute_sfh_rows(model, log_mass, tage_gyr, tau_gyr)
 
     # Load real sedpy filters
     default_bands = [
@@ -471,8 +576,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
         except Exception:
             lam_a = fs["wave_a"]
             half_w = 0.5 * fs["fwhm_um"] * 1.0e4
-            w_grid = np.linspace(max(100.0, lam_a - half_w), lam_a + half_w, 32)
-            flt = sedpy_obs.Filter(data=(w_grid, np.ones_like(w_grid)), nick=fs["band"])
+            w_lo = max(100.0, lam_a - half_w)
+            w_hi = max(w_lo + 10.0, lam_a + half_w)
+            pad = max(1.0, 0.01 * (w_hi - w_lo))
+            w_inner = np.linspace(w_lo, w_hi, 30)
+            w_grid = np.concatenate([[max(10.0, w_lo - pad)], w_inner, [w_hi + pad]])
+            t_grid = np.concatenate([[0.0], np.ones_like(w_inner), [0.0]])
+            flt = sedpy_obs.Filter(data=(w_grid, t_grid), nick=fs["band"])
+            warnings.append(
+                f"Filter {fs['band']!r} not found in sedpy; using synthetic top-hat approximation around {fs['wave_um']:.4g} um"
+            )
         sedpy_filters.append(flt)
 
     # Run FSPS (+ optional dynesty fit) when SPS_HOME is ready and mode != 'model_only'
@@ -486,9 +599,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
     ln_z = None
     phot_rows = []
     spec_rows = []
-    warnings = []
     maggies_to_ujy = 3.631e9
-    c_ang_s = 2.99792458e18
 
     if fsps_pf["ok"] and mode_req != "model_only":
         try:
@@ -496,7 +607,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 import fsps as fsps_mod
                 from prospect.sources import CSPSpecBasis, FastStepBasis
 
-                fsps_version = meta.version("fsps")
+                try:
+                    fsps_version = meta.version("fsps")
+                except Exception:
+                    fsps_version = str(getattr(fsps_mod, "__version__", "installed"))
                 sps = (
                     FastStepBasis(zcontinuous=1)
                     if sfh_model == "continuity_leja19"
@@ -533,40 +647,99 @@ def compute(inputs, opt, log=print, _plot_data=None):
             run_fit = mode_req == "fit" or (mode_req == "auto" and bool(obs_points))
             active_theta = np.asarray(model.theta, dtype=float).copy()
             if run_fit:
-                from prospect.fitting import fit_model
+                try:
+                    import dynesty as dynesty_mod
+                except ImportError:
+                    dynesty_mod = None
+                dyn_ver = str(getattr(dynesty_mod, "__version__", "0")) if dynesty_mod is not None else "0"
+                try:
+                    dyn_major = int(dyn_ver.split(".", 1)[0])
+                except ValueError:
+                    dyn_major = 0
 
                 log(
                     f"prospector {prosp_version} (fsps {fsps_version}): running dynesty fit "
                     f"(sfh={sfh_model}, n_obs={len(obs_points)}, nlive_init={nlive_init})"
                 )
-                with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-                    output = fit_model(
-                        obs_dict,
-                        model,
-                        sps,
-                        optimize=False,
-                        emcee=False,
-                        dynesty=True,
-                        nested_nlive_init=nlive_init,
-                        nested_nlive_batch=max(20, nlive_init // 2),
-                        nested_dlogz_init=0.2,
-                        nested_maxcall=max(2000, nlive_init * 40),
-                        verbose=False,
-                        print_progress=False,
-                    )
-                sampling = output.get("sampling", (None, None))
-                dyn_res = sampling[0] if isinstance(sampling, (tuple, list)) and len(sampling) > 0 else None
+                if dynesty_mod is not None and dyn_major >= 3:
+                    # astro-prospector 1.4.1 run_dynesty_sampler crashes on dynesty >= 3 (delta_logz=None);
+                    # drive dynesty.DynamicNestedSampler directly with Prospector's lnprobfn.
+                    from prospect.fitting import lnprobfn
+                    from prospect.utils.obsutils import fix_obs
+
+                    obs_fixed = fix_obs(dict(obs_dict))
+                    lnp_fn = functools.partial(lnprobfn, obs=obs_fixed, model=model, sps=sps, nested=True)
+                    rstate = np.random.default_rng(seed)
+                    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                        dsampler = dynesty_mod.DynamicNestedSampler(
+                            lnp_fn,
+                            model.prior_transform,
+                            model.ndim,
+                            bound="multi",
+                            sample="rwalk",
+                            rstate=rstate,
+                        )
+                        dsampler.run_nested(
+                            nlive_init=nlive_init,
+                            nlive_batch=max(20, nlive_init // 2),
+                            dlogz_init=0.2,
+                            maxcall=max(2000, nlive_init * 40),
+                            print_progress=False,
+                        )
+                        dyn_res = dsampler.results
+                else:
+                    from prospect.fitting import fit_model
+
+                    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                        output = fit_model(
+                            obs_dict,
+                            model,
+                            sps,
+                            optimize=False,
+                            emcee=False,
+                            dynesty=True,
+                            nested_sample="rwalk",
+                            nested_nlive_init=nlive_init,
+                            nested_nlive_batch=max(20, nlive_init // 2),
+                            nested_dlogz_init=0.2,
+                            nested_maxcall=max(2000, nlive_init * 40),
+                            verbose=False,
+                            print_progress=False,
+                        )
+                    sampling = output.get("sampling", (None, None))
+                    dyn_res = sampling[0] if isinstance(sampling, (tuple, list)) and len(sampling) > 0 else None
+
                 if dyn_res is not None:
-                    logz_arr = dyn_res.get("logz")
+                    def _res_field(obj, key, default=None):
+                        return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+                    logz_arr = _res_field(dyn_res, "logz")
                     if logz_arr is not None and len(logz_arr) > 0:
                         ln_z = fin(float(logz_arr[-1]))
-                    samples = np.asarray(dyn_res.get("samples", []), dtype=float)
-                    logwt = np.asarray(dyn_res.get("logwt", []), dtype=float)
+                    raw_samples = _res_field(dyn_res, "samples")
+                    raw_logwt = _res_field(dyn_res, "logwt")
+                    samples = np.asarray(raw_samples if raw_samples is not None else [], dtype=float)
+                    logwt = np.asarray(raw_logwt if raw_logwt is not None else [], dtype=float)
                     if samples.ndim == 2 and samples.shape[0] > 0 and logwt.size == samples.shape[0]:
                         wts = np.exp(logwt - np.max(logwt))
-                        wts /= np.sum(wts)
-                        active_theta = np.sum(samples * wts[:, None], axis=0)
-                        theta_vec = [fin(x) for x in active_theta]
+                        wt_sum = float(np.sum(wts))
+                        if math.isfinite(wt_sum) and wt_sum > 0.0:
+                            wts /= wt_sum
+                            active_theta = np.sum(samples * wts[:, None], axis=0)
+                            model.set_parameters(active_theta)
+                            theta_vec = [fin(x) for x in active_theta]
+                            ln_prior = fin(float(np.sum(np.asarray(model.prior_product(active_theta), dtype=float))))
+                            _warn_if_outside_priors(ln_prior, model_params, model)
+                            if sfh_model == "continuity_leja19":
+                                log_mass = _param_scalar(model, "logmass", log_mass)
+                            else:
+                                m_lin = _param_scalar(model, "mass", 10.0 ** log_mass)
+                                log_mass = math.log10(max(m_lin, 1.0))
+                                tage_gyr = _param_scalar(model, "tage", tage_gyr)
+                                tau_gyr = _param_scalar(model, "tau", tau_gyr)
+                            logzsol = _param_scalar(model, "logzsol", logzsol)
+                            dust2 = _param_scalar(model, "dust2", dust2)
+                            sfh_rows = _compute_sfh_rows(model, log_mass, tage_gyr, tau_gyr)
                 execution_mode = "fit"
             else:
                 log(
@@ -614,7 +787,6 @@ def compute(inputs, opt, log=print, _plot_data=None):
                         "flux_model_ujy": round(f_ujy, 6),
                     })
             _ = fsps_mod
-            _ = c_ang_s
 
     if not fsps_sps_executed:
         if fsps_note:

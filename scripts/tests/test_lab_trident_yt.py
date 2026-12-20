@@ -40,7 +40,7 @@ def _load_adapter():
 def _upstream_python() -> Path | None:
     if (
         subprocess.run(
-            [sys.executable, "-I", "-c", "import yt, h5py"],
+            [sys.executable, "-I", "-c", "import yt, trident, h5py"],
             capture_output=True,
         ).returncode
         == 0
@@ -94,7 +94,16 @@ def _run_job(py: Path, tmp_path: Path, inputs: dict, options: dict, env: dict | 
     return proc, job, events
 
 
-def _install_stub_yt_trident(monkeypatch, *, fail_yt_load: Exception | None = None, has_gas_density: bool = True):
+def _install_stub_yt_trident(
+    monkeypatch,
+    *,
+    fail_yt_load: Exception | None = None,
+    has_gas_density: bool = True,
+    has_temp: bool = True,
+    has_vel: bool = True,
+    ds_redshift: float = 0.2,
+    non_detection: bool = False,
+):
     """Install minimal offline yt + trident stubs in sys.modules for unit tests."""
     calls = {"load": [], "load_uniform_grid": [], "make_simple_ray": [], "make_spectrum": []}
 
@@ -141,13 +150,17 @@ def _install_stub_yt_trident(monkeypatch, *, fail_yt_load: Exception | None = No
             self.domain_left_edge = _FakeArr([-150.0, -150.0, -150.0], "kpc")
             self.domain_right_edge = _FakeArr([150.0, 150.0, 150.0], "kpc")
             self.domain_width = _FakeArr([300.0, 300.0, 300.0], "kpc")
-            self.current_redshift = 0.2
+            self.current_redshift = ds_redshift
             self.field_list = [("gas", "density")] if has_gas_density else [("other", "blob")]
-            self.derived_field_list = (
-                [("gas", "density"), ("gas", "temperature"), ("gas", "dl"), ("gas", "velocity_x"), ("gas", "velocity_y"), ("gas", "velocity_z")]
-                if has_gas_density
-                else [("other", "blob")]
-            )
+            if has_gas_density:
+                derived = [("gas", "density"), ("gas", "dl")]
+                if has_temp:
+                    derived.append(("gas", "temperature"))
+                if has_vel:
+                    derived.extend([("gas", "velocity_x"), ("gas", "velocity_y"), ("gas", "velocity_z")])
+                self.derived_field_list = derived
+            else:
+                self.derived_field_list = [("other", "blob")]
             if is_uniform and has_gas_density:
                 self.derived_field_list.extend([("gas", "O_p5_number_density"), ("gas", "H_p0_number_density")])
 
@@ -202,12 +215,18 @@ def _install_stub_yt_trident(monkeypatch, *, fail_yt_load: Exception | None = No
 
         def make_spectrum(self, ray, lines=None, ly_continuum=False):
             calls["make_spectrum"].append(list(lines or []))
-            mid = len(self.lambda_field) // 2
-            self.tau_field[mid - 4 : mid + 5] = 0.8
+            if non_detection:
+                self.tau_field[:] = 0.0
+            else:
+                mid = len(self.lambda_field) // 2
+                self.tau_field[mid - 4 : mid + 5] = 0.8
             self.flux_field = np.exp(-self.tau_field)
 
         def apply_lsf(self, function="gaussian", width=1):
-            pass
+            w = max(1, int(width))
+            k = np.exp(-0.5 * (np.arange(-3 * w, 3 * w + 1) / w) ** 2)
+            k /= np.sum(k)
+            self.flux_field = np.convolve(self.flux_field, k, mode="same")
 
         def add_gaussian_noise(self, snr):
             self.flux_field = self.flux_field + 0.01
@@ -362,6 +381,21 @@ def test_offline_stub_execution_and_lab_context(tmp_path, monkeypatch):
     assert res_no_tbl["trident_executed"] is False
     assert any("ionization table" in w for w in res_no_tbl["warnings"])
 
+    # 3. Missing temperature/velocity & redshift override emit explicit warnings; non-detection LSF yields EW=0
+    _install_stub_yt_trident(monkeypatch, has_temp=False, has_vel=False, ds_redshift=0.45, non_detection=True)
+    res_warn = mod.compute({"dataset": str(DEMO), "ion_table": str(DEMO)}, _defaults(instrument="MUSE", redshift=0.2, figure=False))
+    assert any("temperature" in w for w in res_warn["warnings"])
+    assert any("zero-velocity" in w for w in res_warn["warnings"])
+    assert any("overrides requested redshift" in w for w in res_warn["warnings"])
+    assert any("dlambda" in w for w in res_warn["warnings"])
+    assert res_warn["spectrum"]["max_tau"] == 0.0
+    assert res_warn["spectrum"]["ew_rest_ma"] == 0.0
+
+    # 4. X-IFU on UV line warns
+    _install_stub_yt_trident(monkeypatch)
+    res_xifu = mod.compute({}, _defaults(instrument="X-IFU", figure=False))
+    assert any("X-IFU" in w for w in res_xifu["warnings"])
+
 
 def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     py = _upstream_python()
@@ -389,6 +423,7 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert res1["yt_version"].startswith("4.4")
     assert res1["trident_version"].startswith("1.4")
     assert res1["ray_n_cells"] > 0
+    assert res1["spectrum"]["max_tau"] > 0.0
     assert res1["spectrum"]["ew_rest_ma"] > 0.0
     assert (job1 / "artifacts" / "spectrum.png").is_file()
 
@@ -397,7 +432,37 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert out_py.returncode == 0, out_py.stderr
     assert json.loads((job1 / "run_py_results.json").read_text(encoding="utf-8")) == res1
 
-    # 2. Input variation changes outputs
+    # 2. Non-detection ion (Mg II at log_t_k=5.5) must yield max_tau=0.0 and ew_rest_ma=0.0 (no LSF boundary artifact)
+    job_nd = tmp_path / "synth_nondetect"
+    job_nd.mkdir()
+    proc_nd, job_nd_out, _ = _run_job(
+        py,
+        job_nd,
+        {},
+        _defaults(ions="Mg II", instrument="MUSE", log_t_k=5.5, redshift=0.2, figure=False),
+        env=clean_env,
+    )
+    assert proc_nd.returncode == 0, proc_nd.stdout + proc_nd.stderr
+    res_nd = json.loads((job_nd_out / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_nd["spectrum"]["max_tau"] == 0.0
+    assert res_nd["spectrum"]["ew_rest_ma"] == 0.0
+    assert any("dlambda" in w for w in res_nd["warnings"])
+
+    # 3. Broad LSF (MUSE) must conserve EW of O VI without +25% boundary inflation
+    job_muse = tmp_path / "synth_muse"
+    job_muse.mkdir()
+    proc_m, job_m_out, _ = _run_job(
+        py,
+        job_muse,
+        {},
+        _defaults(ions="O VI", instrument="MUSE", redshift=0.2, figure=False),
+        env=clean_env,
+    )
+    assert proc_m.returncode == 0, proc_m.stdout + proc_m.stderr
+    res_m = json.loads((job_m_out / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_m["spectrum"]["ew_rest_ma"] == pytest.approx(res1["spectrum"]["ew_rest_ma"], rel=0.05)
+
+    # 4. Input variation changes outputs
     job2_dir = tmp_path / "synth_civ"
     job2_dir.mkdir()
     opts2 = _defaults(ions="C IV", instrument="HIRES", log_nh_cm3=-2.5, redshift=0.5, figure=False)
@@ -407,18 +472,19 @@ def test_real_upstream_trident_yt_and_run_py_parity(tmp_path):
     assert res2["spectrum"]["trident_line"] == "C IV 1548"
     assert res2["log10_h_col_dens_cm2"] > res1["log10_h_col_dens_cm2"] + 0.5
 
-    # 3. Real HDF5 dataset (demo_cgm_halo.hdf5) via yt.load without ion table runs yt cleanly & honestly
+    # 5. Real HDF5 dataset (demo_cgm_halo.hdf5) via yt.load without ion table runs yt cleanly & honestly
     job3_dir = tmp_path / "hdf5_demo"
     job3_dir.mkdir()
-    proc3, job3, _ = _run_job(py, job3_dir, {"dataset": str(DEMO)}, _defaults(figure=True), env=clean_env)
+    proc3, job3, _ = _run_job(py, job3_dir, {"dataset": str(DEMO)}, _defaults(redshift=0.5, figure=True), env=clean_env)
     assert proc3.returncode == 0, proc3.stdout + proc3.stderr
     res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res3["input_source"] == "uploaded_hdf5_dataset"
     assert res3["dataset_type"] == "ArepoHDF5Dataset"
     assert res3["ray_n_cells"] > 0
+    assert any("overrides requested redshift" in w for w in res3["warnings"])
     assert (job3 / "artifacts" / "spectrum.png").is_file()
 
-    # 4. Incompatible HDF5 (demo_swift_snap.hdf5 fails yt.load) fails loudly with honest error
+    # 6. Incompatible HDF5 (demo_swift_snap.hdf5 fails yt.load) fails loudly with honest error
     if SWIFT_DEMO.is_file():
         job4_dir = tmp_path / "bad_swift"
         job4_dir.mkdir()

@@ -321,7 +321,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
         dataset_name = ds_path.name
         ds_type = type(ds).__name__
         z_ds = fin(getattr(ds, "current_redshift", None))
-        active_z = z_ds if (z_ds is not None and z_ds >= 0.0) else redshift
+        if z_ds is not None and z_ds >= 0.0:
+            active_z = z_ds
+            if abs(z_ds - redshift) > 1.0e-4:
+                warnings.append(
+                    f"Dataset current_redshift={z_ds:.4f} overrides requested redshift={redshift:.4f}"
+                )
+        else:
+            active_z = redshift
 
         # Center ray through the gas centroid (if non-uniform particle distribution) + impact offset
         center_kpc = 0.5 * (d_left + d_right)
@@ -428,6 +435,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
         ray_temp = np.asarray(ray[("gas", "temperature")].to("K").value, dtype=float)
     else:
         ray_temp = np.full_like(ray_dens, 10.0 ** log_t)
+        warnings.append(
+            f"Dataset {dataset_name!r} lacks ('gas', 'temperature'); substituted uniform fallback T=10^{log_t:.2f} K"
+        )
 
     mh_g = 1.67262192369e-24
     ray_nh = np.maximum(ray_dens / mh_g, 1.0e-20)
@@ -459,9 +469,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
         def _zero_vel(field, data):
             return data.ds.arr(np.zeros_like(data[("gas", "density")].value), "cm/s")
 
+        missing_vel = []
         for v_comp in ("velocity_x", "velocity_y", "velocity_z"):
             if ("gas", v_comp) not in ds.derived_field_list and ("gas", v_comp) not in ds.field_list:
                 ds.add_field(("gas", v_comp), function=_zero_vel, sampling_type="local", units="cm/s")
+                missing_vel.append(v_comp)
+        if missing_vel:
+            warnings.append(
+                f"Dataset {dataset_name!r} lacks {missing_vel}; injected zero-velocity fields (no peculiar-velocity line broadening)"
+            )
 
     # Add Trident ion fields from ion_table if needed
     missing_ions = [
@@ -500,6 +516,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
         w_hi = obs_wave * (1.0 + 450.0 / c_kms)
         span_a = max(1.0e-4, w_hi - w_lo)
         eff_dlambda = max(min(dlambda_a, span_a / 80.0), span_a / 500.0)
+        if abs(eff_dlambda - dlambda_a) / max(dlambda_a, 1.0e-9) > 0.05:
+            warnings.append(
+                f"Instrument {instrument} nominal pixel width dlambda={dlambda_a:.4g} A adjusted to {eff_dlambda:.4g} A to span the +/-450 km/s window"
+            )
+        if instrument == "X-IFU" and rest_wave > 100.0:
+            warnings.append(
+                f"Instrument X-IFU is an X-ray microcalorimeter; applying its 120 km/s LSF to UV/optical transition {primary_meta['line']} ({rest_wave:.1f} A) is illustrative only"
+            )
         if w_hi <= w_lo + 4.0 * eff_dlambda:
             w_hi = w_lo + 20.0 * eff_dlambda
 
@@ -528,7 +552,17 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     )
                     sg.make_spectrum(tray, lines=[primary_meta["line"]], ly_continuum=False)
                     sigma_pix = max(1, int(round((obs_wave * lsf_fwhm_kms / c_kms) / (2.354820045 * eff_dlambda))))
+                    # Pad continuum with 1.0 before apply_lsf so astropy.convolution.convolve's
+                    # default zero-fill boundary does not depress edges or create spurious EW.
+                    pad_pix = max(32, 6 * sigma_pix)
+                    sg.flux_field = np.pad(
+                        np.asarray(sg.flux_field, dtype=float),
+                        pad_pix,
+                        mode="constant",
+                        constant_values=1.0,
+                    )
                     sg.apply_lsf(function="gaussian", width=sigma_pix)
+                    sg.flux_field = np.asarray(sg.flux_field, dtype=float)[pad_pix:-pad_pix]
                     flux_conv = np.asarray(sg.flux_field, dtype=float).copy()
                     try:
                         sg.add_gaussian_noise(snr, seed=seed)
@@ -557,10 +591,14 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
                     if ion_name == primary_ion:
                         vel_arr = c_kms * (wave_arr - obs_wave) / obs_wave
-                        f_clean = np.where(np.isfinite(flux_conv), flux_conv, 1.0)
+                        f_clean = np.where(np.isfinite(flux_conv), np.clip(flux_conv, 0.0, 1.0), 1.0)
                         trapz_fn = getattr(np, "trapezoid", None) or getattr(np, "trapz")
-                        ew_rest_ma = fin(float(trapz_fn(np.maximum(0.0, 1.0 - f_clean), wave_arr)) / (1.0 + active_z) * 1000.0)
                         max_tau = fin(float(np.max(tau_arr[np.isfinite(tau_arr)]))) if np.any(np.isfinite(tau_arr)) else 0.0
+                        if max_tau is not None and max_tau <= 0.0:
+                            ew_rest_ma = 0.0
+                        else:
+                            ew_raw = float(trapz_fn(np.maximum(0.0, 1.0 - f_clean), wave_arr)) / (1.0 + active_z) * 1000.0
+                            ew_rest_ma = fin(0.0 if ew_raw < 1.0e-10 else ew_raw)
                         spectrum_data = {
                             "ion": primary_ion,
                             "trident_line": primary_meta["line"],

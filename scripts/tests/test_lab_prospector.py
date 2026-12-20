@@ -96,7 +96,9 @@ def _run_job(py: Path, tmp_path: Path, inputs: dict, options: dict, env: dict | 
 def _make_fake_sps_home(root: Path, *, with_spectra: bool = True) -> Path:
     sps_dir = root / "fsps_data"
     (sps_dir / "data").mkdir(parents=True)
-    (sps_dir / "data" / "emlines_info.dat").write_text("6562.8, H alpha\n", encoding="utf-8")
+    (sps_dir / "data" / "emlines_info.dat").write_text(
+        "6562.8, H alpha\n4861.3, H beta\n", encoding="utf-8"
+    )
     if with_spectra:
         (sps_dir / "SPECTRA").mkdir()
         (sps_dir / "ISOCHRONES").mkdir()
@@ -142,13 +144,38 @@ def _install_stub_prospector(monkeypatch):
             self._raw = params
             self.params = {k: copy.deepcopy(v.get("init")) for k, v in params.items()}
             self.free_params = [k for k, v in params.items() if v.get("isfree")]
-            self.theta = np.zeros(len(self.free_params), dtype=float)
+            self.theta_index = {}
+            init_theta = []
+            idx = 0
+            for k in self.free_params:
+                val = np.asarray(self.params[k], dtype=float).ravel()
+                self.theta_index[k] = slice(idx, idx + val.size)
+                init_theta.extend(val.tolist())
+                idx += val.size
+            self.theta = np.asarray(init_theta, dtype=float)
+            self.ndim = int(self.theta.size)
 
         def set_parameters(self, theta):
             self.theta = np.asarray(theta, dtype=float)
+            for k in self.free_params:
+                sl = self.theta_index[k]
+                vals = self.theta[sl]
+                if np.ndim(self._raw[k].get("init")) == 0:
+                    self.params[k] = float(vals[0])
+                else:
+                    self.params[k] = vals.copy()
 
-        def prior_product(self, _theta):
-            return -2.5
+        def prior_product(self, theta):
+            self.set_parameters(theta)
+            lz = float(np.asarray(self.params.get("logzsol", -0.2)).ravel()[0])
+            d2 = float(np.asarray(self.params.get("dust2", 0.4)).ravel()[0])
+            lm = float(np.asarray(self.params.get("logmass", 10.5)).ravel()[0])
+            if lz > 0.19 or d2 > 2.0 or lm < 7.0 or lm > 12.0:
+                return -np.inf
+            return -1.25 if lm > 10.8 else -2.5
+
+        def prior_transform(self, u):
+            return np.asarray(u, dtype=float)
 
         def predict(self, theta, obs=None, sps=None):
             calls["predict"].append((len(theta), type(sps).__name__))
@@ -160,7 +187,12 @@ def _install_stub_prospector(monkeypatch):
 
     def _logsfr_ratios_to_masses(logmass=10.0, logsfr_ratios=None, agebins=None):
         n_bins = len(agebins)
-        return np.full(n_bins, (10.0 ** logmass) / n_bins, dtype=float)
+        ratios = np.asarray(logsfr_ratios if logsfr_ratios is not None else np.zeros(n_bins - 1), dtype=float).ravel()
+        weights = np.ones(n_bins, dtype=float)
+        for i, r in enumerate(ratios[: n_bins - 1]):
+            weights[i + 1] = weights[i] / (10.0 ** float(r))
+        weights /= np.sum(weights)
+        return (10.0 ** float(logmass)) * weights
 
     prospect_mod = types.ModuleType("prospect")
     prospect_mod.__version__ = "1.4.1-stub"
@@ -195,12 +227,22 @@ def _install_stub_prospector(monkeypatch):
 
     def fake_fit_model(obs, model, sps, **_kwargs):
         calls["fit_model"].append(len(obs.get("filters") or []))
-        n = len(model.theta)
+        post = model.theta.copy()
+        if "logmass" in model.theta_index:
+            post[model.theta_index["logmass"]] = 11.2
+        if "logzsol" in model.theta_index:
+            post[model.theta_index["logzsol"]] = 0.05
+        if "dust2" in model.theta_index:
+            post[model.theta_index["dust2"]] = 0.15
+        if "logsfr_ratios" in model.theta_index:
+            sl = model.theta_index["logsfr_ratios"]
+            post[sl] = np.linspace(0.4, -0.3, post[sl].size)
+        samples = np.tile(post, (10, 1))
         return {
             "sampling": (
                 {
                     "logz": np.array([-15.0, -12.4]),
-                    "samples": np.zeros((10, n), dtype=float),
+                    "samples": samples,
                     "logwt": np.zeros(10, dtype=float),
                 },
                 0.5,
@@ -325,6 +367,57 @@ def test_sps_home_preflight_and_never_cryptic_specmodel_zero(tmp_path, monkeypat
     assert "SPS_HOME" not in os.environ
 
 
+def test_path_confinement_and_observations_validation(tmp_path, monkeypatch):
+    _install_stub_prospector(monkeypatch)
+    monkeypatch.delenv("SPS_HOME", raising=False)
+    mod = _load_adapter()
+
+    # 1. NUL byte / directory / missing / bad extension / empty file
+    with pytest.raises(ValueError, match="valid file path"):
+        mod.compute({"observations": "bad\x00.csv"}, _defaults())
+
+    d = tmp_path / "subdir.csv"
+    d.mkdir()
+    with pytest.raises(ValueError, match="regular file"):
+        mod.compute({"observations": str(d)}, _defaults())
+
+    bad_ext = tmp_path / "phot.fits"
+    bad_ext.write_text("band,wave_um,flux_ujy,err_ujy\nu,0.35,1.0,0.1\ng,0.48,2.0,0.1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\.csv"):
+        mod.compute({"observations": str(bad_ext)}, _defaults())
+
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        mod.compute({"observations": str(empty_csv)}, _defaults())
+
+    # 2. Path confinement via allowed_roots / CGS_LAB_INPUT_ROOT and escaping symlinks
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    outside_csv = tmp_path / "outside.csv"
+    outside_csv.write_text("band,wave_um,flux_ujy,err_ujy\nu,0.35,1.0,0.1\ng,0.48,2.0,0.1\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="outside allowed input roots"):
+        mod.compute({"observations": str(outside_csv)}, _defaults(allowed_roots=[str(allowed_dir)]))
+
+    monkeypatch.setenv("CGS_LAB_INPUT_ROOT", str(allowed_dir))
+    with pytest.raises(ValueError, match="outside allowed input roots"):
+        mod.compute({"observations": str(outside_csv)}, _defaults())
+    monkeypatch.delenv("CGS_LAB_INPUT_ROOT", raising=False)
+
+    if hasattr(os, "symlink"):
+        escape_link = allowed_dir / "escape.csv"
+        escape_link.symlink_to(outside_csv)
+        with pytest.raises(ValueError, match="outside allowed input roots"):
+            mod.compute({"observations": str(escape_link)}, _defaults(allowed_roots=[str(allowed_dir)]))
+        with pytest.raises(ValueError, match="escapes its parent directory"):
+            mod.compute({"observations": str(escape_link)}, _defaults())
+
+    monkeypatch.chdir(allowed_dir)
+    with pytest.raises(ValueError, match="escapes working directory"):
+        mod.compute({"observations": "../outside.csv"}, _defaults())
+
+
 def test_offline_validation_and_stub_execution(tmp_path, monkeypatch):
     calls = _install_stub_prospector(monkeypatch)
     monkeypatch.delenv("SPS_HOME", raising=False)
@@ -344,6 +437,11 @@ def test_offline_validation_and_stub_execution(tmp_path, monkeypatch):
     one_band.write_text("band,wave_um,flux_ujy,err_ujy\nu,0.35,1.0,0.1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="at least 2 bands"):
         mod.compute({"observations": str(one_band)}, _defaults())
+
+    # Out-of-prior parameters emit explicit warning rather than silently returning ln_prior=None
+    res_oob = mod.compute({}, _defaults(mode="model_only", logzsol=0.25, figure=False))
+    assert res_oob["ln_prior"] is None
+    assert any("prior bounds" in w for w in res_oob["warnings"])
 
     # Full stubbed FSPS + dynesty fit via LabContext when SPS_HOME is ready
     valid_sps = _make_fake_sps_home(tmp_path / "valid", with_spectra=True)
@@ -365,6 +463,13 @@ def test_offline_validation_and_stub_execution(tmp_path, monkeypatch):
     assert calls["basis"][0][0] == "FastStepBasis"
     assert len(calls["fit_model"]) == 1
     assert len(calls["predict"]) == 1
+    res_fit = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    # Posterior active_theta must update summary fields, ln_prior, and SFH bins
+    assert res_fit["log_mass"] == pytest.approx(11.2, abs=1e-4)
+    assert res_fit["logzsol"] == pytest.approx(0.05, abs=1e-4)
+    assert res_fit["dust2"] == pytest.approx(0.15, abs=1e-4)
+    assert res_fit["ln_prior"] == pytest.approx(-1.25, abs=1e-4)
+    assert sum(b["mass_msun"] for b in res_fit["sfh_bins"]) == pytest.approx(10.0 ** 11.2, rel=1e-3)
     assert (job / "artifacts" / "summary.json").is_file()
     assert (job / "artifacts" / "sfh.json").is_file()
     assert (job / "artifacts" / "photometry.json").is_file()
@@ -402,7 +507,52 @@ def test_real_upstream_prospector_and_run_py_parity(tmp_path):
     assert out_py.returncode == 0, out_py.stderr
     assert json.loads((job1 / "run_py_results.json").read_text(encoding="utf-8")) == res1
 
-    # 2. Varying SFH/mass changes outputs
+    # 2. Custom/unrecognized filter names must NOT crash sedpy.observate.Filter and must emit a warning
+    custom_csv = tmp_path / "custom_bands.csv"
+    custom_csv.write_text(
+        "band,wave_um,flux_ujy,err_ujy\nmadeup_band_1,0.55,2.5,0.2\nmadeup_band_2,1.25,6.0,0.4\n",
+        encoding="utf-8",
+    )
+    job_cust = tmp_path / "custom_filt_job"
+    job_cust.mkdir()
+    proc_c, job_c, _ = _run_job(py, job_cust, {"observations": str(custom_csv)}, _defaults(mode="model_only", figure=False), env=clean_env)
+    assert proc_c.returncode == 0, proc_c.stdout + proc_c.stderr
+    res_c = json.loads((job_c / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_c["sedpy_filters_loaded"] == 2
+    assert any("top-hat approximation" in w for w in res_c["warnings"])
+
+    # 3. Real dynesty >= 3 fit integration in sed env (with lightweight mock fsps/FastStepBasis + fake SPS_HOME)
+    fake_sps = _make_fake_sps_home(tmp_path / "real_fit_sps", with_spectra=True)
+    fit_probe = (
+        "import json, sys, types, numpy as np\n"
+        "fsps_mod = types.ModuleType('fsps'); fsps_mod.__version__ = '0.5.0-probe'\n"
+        "sys.modules['fsps'] = fsps_mod\n"
+        "import prospect.sources as ps\n"
+        "class _MockBasis:\n"
+        "    def __init__(self, zcontinuous=1): pass\n"
+        "    def get_galaxy_spectrum(self, **params):\n"
+        "        w = np.geomspace(1000.0, 50000.0, 200)\n"
+        "        lm = float(np.asarray(params.get('logmass', [10.0])).ravel()[0])\n"
+        "        return w, np.full_like(w, 1e-19) * (10.0 ** (lm - 10.0)), 0.72\n"
+        "    def get_galaxy_elines(self):\n"
+        "        return np.array([6562.8, 4861.3]), np.array([0.0, 0.0])\n"
+        "ps.FastStepBasis = _MockBasis\n"
+        "import importlib.util\n"
+        f"spec = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r})\n"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        f"res = mod.compute({{'observations': {str(DEMO)!r}}}, {_defaults(mode='fit', nlive_init=20, figure=False)!r})\n"
+        "print(json.dumps({'mode': res['execution_mode'], 'fsps': res['fsps_sps_executed'], 'ln_z': res['ln_z'], 'chi2': res['chi2'], 'log_mass': res['log_mass']}))\n"
+    )
+    fit_env = dict(clean_env)
+    fit_env["SPS_HOME"] = str(fake_sps)
+    proc_fit = subprocess.run([str(py), "-I", "-c", fit_probe], capture_output=True, text=True, timeout=180, env=fit_env)
+    assert proc_fit.returncode == 0, proc_fit.stdout + proc_fit.stderr
+    fit_out = json.loads(proc_fit.stdout.strip().splitlines()[-1])
+    assert fit_out["mode"] == "fit"
+    assert fit_out["fsps"] is True
+    assert fit_out["ln_z"] is not None
+
+    # 4. Varying SFH/mass changes outputs
     job2_dir = tmp_path / "parametric_run"
     job2_dir.mkdir()
     opts2 = _defaults(mode="auto", sfh_model="parametric_sfh", log_mass=11.2, tage_gyr=3.0, figure=False)
@@ -412,7 +562,7 @@ def test_real_upstream_prospector_and_run_py_parity(tmp_path):
     assert res2["template"] == "parametric_sfh"
     assert sum(b["mass_msun"] for b in res2["sfh_bins"]) > sum(b["mass_msun"] for b in res1["sfh_bins"]) * 2.0
 
-    # 3. mode='sps_predict' without SPS_HOME fails loudly with clear SPS_HOME preflight error (not "0")
+    # 5. mode='sps_predict' without SPS_HOME fails loudly with clear SPS_HOME preflight error (not "0")
     job3_dir = tmp_path / "sps_required_fail"
     job3_dir.mkdir()
     proc3, _, ev3 = _run_job(py, job3_dir, {}, _defaults(mode="sps_predict", figure=False), env=clean_env)
