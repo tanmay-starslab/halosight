@@ -1406,6 +1406,7 @@ function bootstrap(): () => void {
     () => import('./components/DspsToolkitModal'),
     (m) =>
       new m.DspsToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('dsps'),
         onRunUpstream: ({ redshift, points }) => {
           const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));

@@ -14,7 +14,7 @@ redistributable = true
 homepage = "https://statmorph.readthedocs.io"
 citation = "Peng et al. 2002, AJ 124, 266 (GALFIT); Rodriguez-Gomez et al. 2019, MNRAS 483, 4140 (statmorph)"
 bibcode = "2019MNRAS.483.4140R"
-backend_id = "galfit"              # BACKEND_CATALOG id used by the Install button
+backend_id = "statmorph"           # BACKEND_CATALOG id used by the Install button
 
 [[inputs]]
 id = "image"

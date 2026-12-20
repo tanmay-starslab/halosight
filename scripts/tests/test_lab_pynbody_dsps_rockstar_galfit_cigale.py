@@ -49,6 +49,7 @@ LAB_SPECS = {
         "env": "cgm",
         "package": "ytree",
         "import": "ytree",
+        "backend_id": "ytree",
         "tested_version": "3.3.1",
         "licence": "BSD-3-Clause",
         "redistributable": True,
@@ -60,6 +61,7 @@ LAB_SPECS = {
         "env": "sed",
         "package": "statmorph",
         "import": "statmorph",
+        "backend_id": "statmorph",
         "tested_version": "0.7.3",
         "licence": "BSD-3-Clause",
         "redistributable": True,
@@ -191,7 +193,7 @@ def test_manifest_schema_static_imports_and_missing_env(lab_id: str, tmp_path: P
     assert manifest["upstream"]["tested_version"] == spec["tested_version"]
     assert manifest["upstream"]["licence"] == spec["licence"]
     assert manifest["upstream"]["redistributable"] is spec["redistributable"]
-    assert manifest["upstream"]["backend_id"] == lab_id
+    assert manifest["upstream"]["backend_id"] == spec.get("backend_id", lab_id)
     assert manifest["actions"][0]["id"] == spec["action"]
     assert manifest["actions"][0]["entry"] == f"adapter.py:{manifest['actions'][0]['entry'].split(':', 1)[1]}"
     assert manifest["cluster"] == {"supported": False}
