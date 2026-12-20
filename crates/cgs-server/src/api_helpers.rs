@@ -1146,8 +1146,12 @@ pub mod toolkit_guard {
         let prefer = request.get("prefer_upstream").and_then(Value::as_bool);
         match (mode.as_deref(), prefer) {
             (Some("upstream"), _) => EngineChoice::RequireUpstream,
-            (Some("external_bridge"), _) | (_, Some(true)) => EngineChoice::TryUpstream,
-            (Some("preview"), _) | (_, Some(false)) => EngineChoice::Preview,
+            (Some("external_bridge" | "external_pyneb" | "python_rbcodes_bridge"), _) => {
+                EngineChoice::TryUpstream
+            }
+            (Some("preview" | "native_rust" | "native_rust_rbcodes"), _) => EngineChoice::Preview,
+            (_, Some(true)) => EngineChoice::TryUpstream,
+            (_, Some(false)) => EngineChoice::Preview,
             _ if default_upstream => EngineChoice::TryUpstream,
             _ => EngineChoice::Preview,
         }
@@ -1508,8 +1512,15 @@ pub mod toolkit_guard {
             assert_eq!(c(true, BPreview, json!({"engine_mode": "upstream"})), Preview);
             assert_eq!(c(false, Upstream, json!({"engine_mode": "preview"})), RequireUpstream);
             assert_eq!(c(true, Auto, json!({"engine_mode": "preview"})), Preview);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "preview", "prefer_upstream": true})), Preview);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "native_rust", "prefer_upstream": true})), Preview);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "native_rust_rbcodes", "prefer_upstream": true})), Preview);
+            assert_eq!(c(false, Auto, json!({"engine_mode": "python_rbcodes_bridge"})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({"engine_mode": "external_pyneb"})), TryUpstream);
             assert_eq!(c(true, Auto, json!({"prefer_upstream": false})), Preview);
             assert_eq!(c(false, Auto, json!({"prefer_upstream": true})), TryUpstream);
+            assert_eq!(c(false, Auto, json!({"engine_mode": "auto", "prefer_upstream": true})), TryUpstream);
+            assert_eq!(c(true, Auto, json!({"engine_mode": "auto", "prefer_upstream": false})), Preview);
             assert_eq!(c(false, Auto, json!({"engine_mode": " Upstream "})), RequireUpstream);
             assert_eq!(c(true, Auto, json!({"engine_mode": "auto"})), TryUpstream);
             assert_eq!(request_from_query(Some("engine_mode=preview&prefer_upstream=true")), json!({"engine_mode": "preview", "prefer_upstream": true}));

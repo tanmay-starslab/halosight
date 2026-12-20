@@ -11,6 +11,7 @@ ui/dist/
 .cgs-cache/
 *.hdf5
 *.h5
+!toolkits/*/examples/*.hdf5
 *.npz
 *.cgs-snap
 

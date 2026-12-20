@@ -1,0 +1,100 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "rbcodes"
+name = "rbcodes"
+summary = "CGM/IGM absorption-line continuum fitting, equivalent width, AODM column density, and v90 kinematics"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "rbcodes"        # built-in kernel: /api/toolkits/rbcodes/run
+
+[upstream]
+package = "rbcodes"
+import = "rbcodes"
+tested_version = "3.1.0"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/rongmon/rbcodes"
+citation = "Bordoloi, Clark & Tejos 2022, rbcodes: CGM/IGM absorption-line spectroscopy toolkit"
+backend_id = "rbcodes"             # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "spectrum"
+kind = "spectrum_table"
+label = "1D absorption spectrum"
+required = true
+extensions = [".dat", ".txt", ".csv", ".tsv", ".fits"]
+max_bytes = 32_000_000
+help = "1D spectrum table with wavelength (Angstrom), flux, and 1-sigma error columns (or FITS)"
+example = "examples/demo_cos_ovi_1032.dat"
+
+[[options]]
+id = "rest_wavelength_a"
+type = "float"
+label = "Rest wavelength (Angstrom)"
+default = 1031.9261
+min = 900.0
+max = 30000.0
+help = "Rest-frame wavelength of the transition (e.g., 1031.9261 for O VI, 2796.3543 for Mg II)"
+
+[[options]]
+id = "z_abs"
+type = "float"
+label = "Absorber redshift z_abs"
+default = 0.226
+min = -0.01
+max = 15.0
+
+[[options]]
+id = "v_min_kms"
+type = "float"
+label = "Velocity window min (km/s)"
+default = -120.0
+min = -5000.0
+max = 5000.0
+
+[[options]]
+id = "v_max_kms"
+type = "float"
+label = "Velocity window max (km/s)"
+default = 120.0
+min = -5000.0
+max = 5000.0
+
+[[options]]
+id = "slice_half_width_kms"
+type = "float"
+label = "Slice half-width (km/s)"
+default = 600.0
+min = 50.0
+max = 10000.0
+advanced = true
+
+[[options]]
+id = "poly_order"
+type = "int"
+label = "Legendre continuum order"
+default = 2
+min = 0
+max = 6
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Absorption spectrum plot"
+default = true
+
+[[actions]]
+id = "measure"
+label = "Run rbcodes"
+entry = "adapter.py:measure"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:measurements", "figure:spectrum", "json:results"]
+
+[cluster]
+supported = false

@@ -292,9 +292,27 @@ impl<'de> Deserialize<'de> for RbcodesToolkitRequest {
             components: Option<Vec<AbsorberComponent>>,
             custom_spectrum: Option<CustomSpectrumInput>,
             prefer_python_bridge: Option<bool>,
+            prefer_upstream: Option<bool>,
+            engine_mode: Option<String>,
         }
 
         let raw = RawRbcodesToolkitRequest::deserialize(deserializer)?;
+        let mode_wants = match raw.engine_mode.as_deref() {
+            Some(mode) => {
+                let norm = mode.trim().to_ascii_lowercase();
+                match norm.as_str() {
+                    "upstream" | "external_bridge" | "python_rbcodes_bridge" => Some(true),
+                    "preview" | "native_rust" | "native_rust_rbcodes" => Some(false),
+                    "auto" => None,
+                    _ => {
+                        return Err(serde::de::Error::custom(format!(
+                            "unknown engine_mode '{mode}'; expected 'auto', 'upstream', or 'preview'"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
         let mut req = match raw.preset_id.as_deref() {
             Some(id) => {
                 let mut base = Self::from_preset(id);
@@ -357,7 +375,11 @@ impl<'de> Deserialize<'de> for RbcodesToolkitRequest {
         if let Some(v) = raw.custom_spectrum {
             req.custom_spectrum = Some(v);
         }
-        if let Some(v) = raw.prefer_python_bridge {
+        if let Some(wants) = mode_wants {
+            req.prefer_python_bridge = wants;
+        } else if let Some(prefer) = raw.prefer_upstream {
+            req.prefer_python_bridge = prefer;
+        } else if let Some(v) = raw.prefer_python_bridge {
             req.prefer_python_bridge = v;
         }
         Ok(req)
@@ -3113,5 +3135,42 @@ class rb_spec:
         assert!((res.measurements.v_90_kms - 132.0).abs() < 1e-9);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rbcodes_request_accepts_prefer_upstream_and_engine_mode() {
+        let up: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"prefer_upstream": true}"#).unwrap();
+        assert!(up.prefer_python_bridge);
+
+        let mode_up: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "upstream"}"#).unwrap();
+        assert!(mode_up.prefer_python_bridge);
+
+        let mode_prev: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "preview", "prefer_upstream": true}"#).unwrap();
+        assert!(!mode_prev.prefer_python_bridge);
+
+        let auto_prefer: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "auto", "prefer_upstream": true}"#).unwrap();
+        assert!(auto_prefer.prefer_python_bridge);
+
+        let mode_prev_py: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "preview", "prefer_python_bridge": true}"#)
+                .unwrap();
+        assert!(!mode_prev_py.prefer_python_bridge);
+
+        let auto_py: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "auto", "prefer_python_bridge": true}"#)
+                .unwrap();
+        assert!(auto_py.prefer_python_bridge);
+
+        let bridge_mode: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "python_rbcodes_bridge"}"#).unwrap();
+        assert!(bridge_mode.prefer_python_bridge);
+
+        assert!(
+            serde_json::from_str::<RbcodesToolkitRequest>(r#"{"engine_mode": "bogus"}"#).is_err()
+        );
     }
 }

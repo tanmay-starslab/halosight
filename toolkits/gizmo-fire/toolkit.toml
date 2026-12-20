@@ -1,0 +1,53 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "gizmo-fire"
+name = "GIZMO / FIRE-2"
+summary = "GIZMO & FIRE-2 HDF5 snapshot inspection, SFR, and 0.25 R_vir outflow loading via gizmo_analysis"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "gizmo-fire"     # built-in kernel: /api/toolkits/gizmo-fire/run
+
+[upstream]
+package = "gizmo-analysis"
+import = "gizmo_analysis"
+tested_version = "1.1"
+licence = "MIT"
+redistributable = true
+homepage = "https://bitbucket.org/awetzel/gizmo_analysis"
+citation = "Wetzel et al. 2023, ApJS 265, 44 (FIRE-2 Public Data Release)"
+bibcode = "2023ApJS..265...44W"
+backend_id = "gizmo-fire"
+
+[[inputs]]
+id = "snapshot"
+kind = "gizmo_hdf5"
+label = "GIZMO / FIRE-2 HDF5 snapshot"
+required = true
+extensions = [".hdf5", ".h5"]
+max_bytes = 256_000_000
+help = "GIZMO/FIRE-2 HDF5 snapshot with /Header and /PartType0 or /PartType4"
+example = "examples/demo_fire2_snap.hdf5"
+
+[[options]]
+id = "r_vir_kpc"
+type = "float"
+label = "Virial radius R_vir (kpc)"
+default = 200.0
+min = 10.0
+max = 1000.0
+help = "Halo virial radius used for the 0.20-0.30 R_vir CGM outflow shell"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Radial outflow velocity plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run gizmo_analysis"
+entry = "adapter.py:analyze_fire"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:outflow", "json:results"]
+
+[cluster]
+supported = false

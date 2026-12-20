@@ -1,0 +1,53 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "swift"
+name = "SWIFT (swiftsimio)"
+summary = "SWIFT SPH HDF5 snapshot inspection, unit conversion, and gas phase diagnostics via swiftsimio"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "swift"          # built-in kernel: /api/toolkits/swift/run
+
+[upstream]
+package = "swiftsimio"
+import = "swiftsimio"
+tested_version = "12.4.0"
+licence = "LGPL-3.0"
+redistributable = true
+homepage = "https://github.com/SWIFTSIM/swiftsimio"
+citation = "Borrow & Borrisov 2020, JOSS 5, 2430; Schaller et al. 2024, MNRAS 530, 2378"
+bibcode = "2020JOSS....5.2430B"
+backend_id = "swift"
+
+[[inputs]]
+id = "snapshot"
+kind = "swift_hdf5"
+label = "SWIFT HDF5 snapshot"
+required = true
+extensions = [".hdf5", ".h5"]
+max_bytes = 256_000_000
+help = "SWIFT simulation snapshot HDF5 with /Header and /Units (or /Cosmology)"
+example = "examples/demo_swift_snap.hdf5"
+
+[[options]]
+id = "t_hot_k"
+type = "float"
+label = "Hot gas threshold T (K)"
+default = 100000.0
+min = 1000.0
+max = 1.0e9
+help = "Temperature boundary separating cool and hot gas mass fractions"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Gas phase-space plot"
+default = true
+
+[[actions]]
+id = "inspect"
+label = "Run swiftsimio"
+entry = "adapter.py:inspect_swift"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:phase", "json:results"]
+
+[cluster]
+supported = false

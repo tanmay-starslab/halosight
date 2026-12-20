@@ -1024,6 +1024,7 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
             .unwrap();
         assert_eq!(set_upstream.status(), StatusCode::OK);
         let resp_upstream = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1042,5 +1043,44 @@ sys.stdout.write(json.dumps({"te_k": 14320.5, "ne_cm3": 42500.0}) + "\n")
             parsed_upstream.external_engine_note.is_some(),
             "Upstream mode must either execute local PyNeb or report explicit fallback note"
         );
+
+        // 4. Reset to auto and verify prefer_upstream: true and engine_mode: "upstream" are accepted (never 422)
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id": "pyneb", "mode": "auto"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        for body in [
+            r#"{"preset": "orion", "prefer_upstream": true}"#,
+            r#"{"preset": "orion", "prefer_upstream": true, "engine_mode": "upstream"}"#,
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/pyneb/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "expected 200 for {body}");
+            let bytes = r.into_body().collect().await.unwrap().to_bytes();
+            let parsed: cgs_core::pyneb_toolkit::PynebToolkitResponse =
+                serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                parsed.external_engine_note.is_some(),
+                "prefer_upstream request {body} must attempt PyNeb or explain fallback"
+            );
+        }
     }
 }
