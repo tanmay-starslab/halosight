@@ -1,0 +1,183 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "pynbody-tangos"
+name = "pynbody / tangos"
+summary = "N-body & SPH snapshot centering, angular-momentum alignment, radial profiles, and tangos SQLite merger-tree queries via pynbody and tangos"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "pynbody-tangos" # built-in kernel: /api/toolkits/pynbody-tangos/run
+
+[upstream]
+package = "pynbody"
+import = "pynbody"
+tested_version = "2.8.0"
+licence = "GPL-3.0-or-later"
+redistributable = true
+homepage = "https://pynbody.github.io"
+citation = "Pontzen et al. 2013, ASCL ascl:1305.002 (pynbody); Pontzen & Tremmel 2018, ApJS 237, 23 (tangos)"
+bibcode = "2018ApJS..237...23P"
+backend_id = "pynbody-tangos"      # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "snapshot"
+kind = "nbody_snapshot"
+label = "Simulation snapshot or particle table (optional)"
+required = false
+extensions = [".hdf5", ".h5", ".std", ".tipsy", ".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 256_000_000
+help = "Optional Tipsy/Gadget/HDF5 snapshot for pynbody.load() or ASCII particle table (x, y, z, [mass, vx, vy, vz]). Leave empty to synthesize a DM + stellar disk + gas halo via pynbody.new()."
+example = "examples/demo_particles.csv"
+
+[[inputs]]
+id = "tangos_db"
+kind = "sqlite_db"
+label = "Tangos SQLite merger-tree database (optional)"
+required = false
+extensions = [".db", ".sqlite", ".sqlite3"]
+max_bytes = 128_000_000
+help = "Optional existing tangos SQLite database (.db/.sqlite). Leave empty to initialize a tangos SQLite progenitor chain and query M200(z) and Mstar(z)."
+
+[[options]]
+id = "preset"
+type = "enum"
+label = "Synthetic halo preset"
+choices = ["nihao_mw", "eagle_group", "fire_dwarf", "illustris_massive"]
+default = "nihao_mw"
+
+[[options]]
+id = "alignment"
+type = "enum"
+label = "Coordinate alignment"
+choices = ["face_on", "edge_on", "principal_axes"]
+default = "face_on"
+
+[[options]]
+id = "halo_id"
+type = "int"
+label = "Target halo ID"
+default = 1
+min = 0
+max = 10000000
+
+[[options]]
+id = "log10_m200"
+type = "float"
+label = "log10(M200 / M_sun)"
+default = 12.08
+min = 8.5
+max = 15.5
+
+[[options]]
+id = "log10_mstar"
+type = "float"
+label = "log10(M_* / M_sun)"
+default = 10.65
+min = 7.0
+max = 12.5
+
+[[options]]
+id = "concentration"
+type = "float"
+label = "NFW concentration c200"
+default = 10.5
+min = 2.0
+max = 25.0
+
+[[options]]
+id = "r200_kpc"
+type = "float"
+label = "Virial radius R200 (kpc)"
+default = 210.0
+min = 10.0
+max = 1000.0
+
+[[options]]
+id = "r_max_kpc"
+type = "float"
+label = "Profile outer radius (kpc)"
+default = 80.0
+min = 2.0
+max = 400.0
+
+[[options]]
+id = "align_radius_kpc"
+type = "float"
+label = "Alignment sphere radius (kpc)"
+default = 15.0
+min = 0.5
+max = 50.0
+advanced = true
+
+[[options]]
+id = "n_bins"
+type = "int"
+label = "Radial profile bins"
+default = 24
+min = 6
+max = 80
+advanced = true
+
+[[options]]
+id = "n_particles"
+type = "int"
+label = "Synthetic particle count"
+default = 2400
+min = 128
+max = 20000
+advanced = true
+
+[[options]]
+id = "n_tree_steps"
+type = "int"
+label = "Tangos progenitor steps"
+default = 8
+min = 3
+max = 32
+advanced = true
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Target redshift z"
+default = 0.0
+min = 0.0
+max = 6.0
+advanced = true
+
+[[options]]
+id = "run_tangos"
+type = "bool"
+label = "Run tangos progenitor query"
+default = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Radial profile & tangos track plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run pynbody / tangos"
+entry = "adapter.py:analyze"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:profile", "table:tangos_track", "figure:profile", "json:results"]
+
+[cluster]
+supported = false

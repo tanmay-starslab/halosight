@@ -1,0 +1,11 @@
+band,f_nu_mjy,f_nu_err_mjy
+galex.FUV,0.042,0.005
+galex.NUV,0.088,0.009
+sdss.up,0.210,0.021
+sdss.gp,0.850,0.045
+sdss.rp,1.620,0.080
+sdss.ip,2.310,0.115
+sdss.zp,2.850,0.140
+2mass.J,3.450,0.180
+2mass.H,3.920,0.210
+2mass.Ks,3.610,0.200

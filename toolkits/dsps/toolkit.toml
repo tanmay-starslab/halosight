@@ -1,0 +1,172 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "dsps"
+name = "DSPS (JAX)"
+summary = "Differentiable Stellar Population Synthesis (JAX flat_wcdm cosmology, Calzetti/Salim dust attenuation, and FSPS SSP rest-frame SED) via dsps and jax"
+env = "jax"                        # managed environment group (toolkits/envs/jax)
+native_fallback = "dsps"           # built-in kernel: /api/toolkits/dsps/run
+
+[upstream]
+package = "dsps"
+import = "dsps"
+tested_version = "0.4.8"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://github.com/ArgonneCPAC/dsps"
+citation = "Hearin et al. 2023, MNRAS 521, 1741 (DSPS)"
+bibcode = "2023MNRAS.521.1741H"
+backend_id = "dsps"                # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "sfh_table"
+kind = "sfh_table"
+label = "Star-formation history table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional SFH table with columns t_gyr (or cosmic_time_gyr, age_gyr) and sfr_msun_yr (or sfr). Used for SFH mass integration and SSP SED synthesis when SSP templates are supplied."
+example = "examples/demo_sfh.csv"
+
+[[inputs]]
+id = "ssp_templates"
+kind = "hdf5"
+label = "DSPS SSP templates HDF5 (optional)"
+required = false
+extensions = [".h5", ".hdf5"]
+max_bytes = 256_000_000
+help = "Optional DSPS FSPS SSP template HDF5 (ssp_data_fsps_v3.2_lgmet_age.h5). Also checks CGS_DSPS_SSP_FILE and DSPS_DRN. When absent, runs JAX cosmology + dust attenuation + SFH diagnostics without fabricating SSP fluxes."
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "cosmology_dust", "sps"]
+default = "auto"
+help = "auto runs JAX cosmology + dust attenuation (+ SSP SED if ssp_templates or CGS_DSPS_SSP_FILE/DSPS_DRN is available); sps requires SSP HDF5 templates"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Observation redshift z"
+default = 0.5
+min = 0.0
+max = 20.0
+
+[[options]]
+id = "a_v"
+type = "float"
+label = "V-band dust attenuation A_V (mag)"
+default = 0.3
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "dust_law"
+type = "enum"
+label = "Dust attenuation curve"
+choices = ["calzetti00", "sbl18"]
+default = "calzetti00"
+
+[[options]]
+id = "dust_delta"
+type = "float"
+label = "Salim+18 UV slope delta"
+default = -0.2
+min = -1.2
+max = 0.6
+when = "dust_law == sbl18"
+advanced = true
+
+[[options]]
+id = "uv_bump"
+type = "float"
+label = "Salim+18 2175A UV bump amplitude"
+default = 2.0
+min = 0.0
+max = 6.0
+when = "dust_law == sbl18"
+advanced = true
+
+[[options]]
+id = "lg_z_solar"
+type = "float"
+label = "Stellar metallicity log10(Z / Z_sun)"
+default = 0.0
+min = -2.5
+max = 0.6
+
+[[options]]
+id = "tau_sfh_gyr"
+type = "float"
+label = "Delayed-tau SFH timescale (Gyr)"
+default = 2.0
+min = 0.05
+max = 15.0
+
+[[options]]
+id = "log_mstar_formed"
+type = "float"
+label = "Target formed stellar mass log10(M / M_sun)"
+default = 10.5
+min = 6.0
+max = 12.5
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Cosmological Omega_m"
+default = 0.3111
+min = 0.05
+max = 0.95
+advanced = true
+
+[[options]]
+id = "w0"
+type = "float"
+label = "Dark energy EOS w0"
+default = -1.0
+min = -2.5
+max = -0.2
+advanced = true
+
+[[options]]
+id = "wa"
+type = "float"
+label = "Dark energy EOS wa"
+default = 0.0
+min = -2.0
+max = 2.0
+advanced = true
+
+[[options]]
+id = "h"
+type = "float"
+label = "Dimensionless Hubble parameter h"
+default = 0.6766
+min = 0.4
+max = 1.0
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Dust attenuation & SFH/SED plot"
+default = true
+
+[[actions]]
+id = "synthesize"
+label = "Run DSPS (JAX)"
+entry = "adapter.py:synthesize"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:attenuation", "table:sed", "figure:dsps", "json:results"]
+
+[cluster]
+supported = false

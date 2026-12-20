@@ -1,0 +1,115 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "galfit"
+name = "GALFIT / statmorph"
+summary = "2D galaxy morphology (CAS, Gini-M20, Sersic fit) via statmorph Python companion (running GALFIT itself requires the external compiled galfit binary)"
+env = "sed"                        # managed environment group (toolkits/envs/sed)
+native_fallback = "galfit"         # built-in kernel: /api/toolkits/galfit/run
+
+[upstream]
+package = "statmorph"
+import = "statmorph"
+tested_version = "0.7.3"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://statmorph.readthedocs.io"
+citation = "Peng et al. 2002, AJ 124, 266 (GALFIT); Rodriguez-Gomez et al. 2019, MNRAS 483, 4140 (statmorph)"
+bibcode = "2019MNRAS.483.4140R"
+backend_id = "galfit"              # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "image"
+kind = "image2d"
+label = "2D galaxy cutout (FITS or numeric grid, optional)"
+required = false
+extensions = [".fits", ".fit", ".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 64_000_000
+help = "Optional 2D galaxy image (.fits/.fit or >=8x8 rectangular numeric grid). Leave empty to synthesize a Sersic cutout from the preset options."
+example = "examples/demo_sersic_image.csv"
+
+[[inputs]]
+id = "galfit_feedme"
+kind = "galfit_feedme"
+label = "GALFIT .feedme configuration (optional, external binary)"
+required = false
+extensions = [".feedme", ".txt", ".in"]
+max_bytes = 4_000_000
+help = "Optional GALFIT parameter file (.feedme) executed by the external galfit binary when mode=galfit_binary (requires GALFIT_EXE or galfit on PATH)."
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "statmorph", "galfit_binary"]
+default = "auto"
+help = "auto runs the statmorph Python companion (and notes whether the external galfit binary is installed); galfit_binary requires GALFIT_EXE or galfit on PATH"
+
+[[options]]
+id = "preset"
+type = "enum"
+label = "Synthetic galaxy preset"
+choices = ["exp_disk_n1", "devaucouleurs_n4", "bulge_disk_spiral", "compact_red_nugget", "merger_asymmetric"]
+default = "exp_disk_n1"
+
+[[options]]
+id = "psf_fwhm_px"
+type = "float"
+label = "PSF FWHM (pixels)"
+default = 2.2
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "gain"
+type = "float"
+label = "Detector gain (e-/ADU)"
+default = 100.0
+min = 1.0
+max = 100000.0
+
+[[options]]
+id = "snr"
+type = "float"
+label = "Peak signal-to-noise ratio"
+default = 80.0
+min = 5.0
+max = 500.0
+
+[[options]]
+id = "include_exp_disk"
+type = "bool"
+label = "Add outer exponential disk"
+default = false
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Galaxy cutout & segmentation plot"
+default = true
+
+[[actions]]
+id = "fit"
+label = "Run statmorph / GALFIT"
+entry = "adapter.py:fit"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:morphology", "json:results"]
+
+[cluster]
+supported = false
