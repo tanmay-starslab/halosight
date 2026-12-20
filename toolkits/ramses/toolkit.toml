@@ -1,0 +1,70 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "ramses"
+name = "RAMSES (osyris / yt)"
+summary = "RAMSES adaptive mesh refinement (AMR) output_XXXXX directory inspection and gas phase diagnostics via osyris & yt (running RAMSES itself requires $RAMSES_EXE)"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "ramses"         # built-in kernel: /api/toolkits/ramses/run
+
+[upstream]
+package = "osyris"
+import = "osyris"
+tested_version = "3.2.1"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://osyris.readthedocs.io"
+citation = "Teyssier 2002, A&A 385, 337; Peray et al. (osyris); Turk et al. 2011, ApJS 192, 9 (yt)"
+bibcode = "2002A&A...385..337T"
+backend_id = "ramses"
+
+[[inputs]]
+id = "snapshot"
+kind = "ramses_output"
+label = "RAMSES output_XXXXX directory"
+required = true
+input_kind = "directory"
+accepts_directory = true
+max_bytes = 256_000_000
+help = "Confined RAMSES output_XXXXX directory containing info_XXXXX.txt, amr_XXXXX.out*, and hydro_XXXXX.out*"
+example = "examples/output_00001"
+
+[[options]]
+id = "reader"
+type = "enum"
+label = "Reader backend"
+choices = ["auto", "osyris", "yt"]
+default = "auto"
+help = "auto tries osyris first and falls back to yt if osyris is missing or cannot parse the hydro descriptor"
+
+[[options]]
+id = "t_hot_k"
+type = "float"
+label = "Hot gas threshold T (K)"
+default = 100000.0
+min = 1000.0
+max = 1.0e9
+help = "Temperature boundary separating cool and hot AMR gas mass fractions"
+
+[[options]]
+id = "projection_axis"
+type = "enum"
+label = "Projection axis"
+choices = ["z", "y", "x"]
+default = "z"
+help = "Axis along which to bin the 2D AMR gas surface density map"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "AMR gas diagnostic plot"
+default = true
+
+[[actions]]
+id = "inspect"
+label = "Run osyris / yt"
+entry = "adapter.py:inspect_ramses"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:amr_overview", "json:results"]
+
+[cluster]
+supported = false
