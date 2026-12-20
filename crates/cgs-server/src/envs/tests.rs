@@ -2343,3 +2343,198 @@ fn preflight_os_install_hints_cover_macos_linux_and_windows() {
         );
     }
 }
+
+#[test]
+fn selftest_py_works_without_tomllib_for_python_3_10() {
+    let py = ["python3", "python"]
+        .into_iter()
+        .find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        });
+    let Some(py) = py else {
+        return;
+    };
+    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-selftest-py310"));
+    std::fs::create_dir_all(&*dir).unwrap();
+    let pyproject = dir.join("pyproject.toml");
+    let out_json = dir.join("selftest.json");
+    std::fs::write(
+        &pyproject,
+        "[project]\nname = \"halosight-env-py310\"\nrequires-python = \"==3.10.*\"\n\n\
+         [tool.halosight]\npython-version = \"3.10\"\n\
+         selftest-imports = [\n  \"json\", # core\n  \"math\",\n]\n",
+    )
+    .unwrap();
+    // Block tomllib/tomli in sys.modules so we exercise the Python 3.10 pure-stdlib fallback.
+    let runner = format!(
+        "import sys; sys.modules['tomllib'] = None; sys.modules['tomli'] = None; sys.argv = ['selftest', sys.argv[1], sys.argv[2]]\n{SELFTEST_PY}"
+    );
+    let out = std::process::Command::new(py)
+        .args(["-I", "-c", &runner])
+        .arg(&pyproject)
+        .arg(&out_json)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "selftest fallback failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&std::fs::read(&out_json).unwrap()).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["imports"]["json"], "ok");
+    assert_eq!(parsed["imports"]["math"], "ok");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn group_status_detects_python_version_change_with_unchanged_lock() {
+    let (dir, uv) = fake_uv::setup("envs-py-ver-update");
+    let py312_pyproject = "[project]\nname = \"halosight-env-mini\"\nversion = \"0\"\ndescription = \"Test group\"\nrequires-python = \">=3.10\"\ndependencies = [\n    \"numpy\",\n    \"pyigm @ git+https://github.com/pyigm/pyigm@fef47716146bdafbf073c43603a5e24511ff3e38\",\n]\n\n[tool.halosight]\npython-version = \"3.12\"\nselftest-imports = [\"numpy\"]\n";
+    let py313_pyproject = py312_pyproject.replace("python-version = \"3.12\"", "python-version = \"3.13\"");
+
+    let spec312 = GroupSpec::new("mini", py312_pyproject, MINI_LOCK);
+    let m1 = fake_uv::manager(&dir, &uv, spec312);
+    let op = m1.start("mini", "install").await.unwrap();
+    assert_eq!(fake_uv::wait_done(&m1, &op).await["ok"], true);
+    assert_eq!(fake_uv::state(&m1), "ready");
+    let first_dir = m1.current_dir("mini").unwrap();
+
+    // Same universal uv.lock, only [tool.halosight].python-version changed 3.12 -> 3.13.
+    let spec313 = GroupSpec::new("mini", &py313_pyproject, MINI_LOCK);
+    let m2 = fake_uv::manager(&dir, &uv, spec313);
+    let g = m2.status(false)["groups"][0].clone();
+    assert_eq!(g["state"], "update-available");
+    assert_eq!(g["python_version"], "3.13");
+    assert_eq!(g["installed_python_version"], "3.12");
+    assert_eq!(
+        g["changes"][0],
+        json!({ "name": "python", "from": "3.12", "to": "3.13" })
+    );
+
+    let op2 = m2.start("mini", "update").await.unwrap();
+    assert_eq!(fake_uv::wait_done(&m2, &op2).await["ok"], true);
+    let g_after = m2.status(false)["groups"][0].clone();
+    assert_eq!(g_after["state"], "ready");
+    assert_eq!(g_after["installed_python_version"], "3.13");
+    assert_ne!(m2.current_dir("mini").unwrap(), first_dir);
+}
+
+#[test]
+fn cached_managed_python_checks_exact_minor_version() {
+    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-py-cache-check"));
+    let py_root = dir.join("python");
+    std::fs::create_dir_all(py_root.join("bin")).unwrap();
+    std::fs::create_dir_all(py_root.join("cpython-3.12.8-linux-x86_64-gnu")).unwrap();
+
+    assert!(has_cached_managed_python(&dir, "3.12"));
+    assert!(!has_cached_managed_python(&dir, "3.13"));
+    assert!(!has_cached_managed_python(&dir, "3.10"));
+    assert!(!has_cached_managed_python(&dir, "3.1"));
+}
+
+#[test]
+fn etag_ignores_low_disk_blocking_reason_fluctuations() {
+    let big_lock = MINI_LOCK.replace("size = 11", "size = 20971520");
+    let big_spec = GroupSpec::new("mini", MINI_PYPROJECT, &big_lock);
+    let make_low_disk = |free_mb: u64| {
+        let free_bytes = free_mb << 20;
+        let report = preflight_group_install_with_probe(
+            &big_spec,
+            &PreflightProbe {
+                os: HostOs::Linux,
+                uv_found: true,
+                uv_bootstrap_version: None,
+                git_available: true,
+                git_lfs_available: true,
+                free_bytes: Some(free_bytes),
+            },
+        );
+        assert!(!report.ok);
+        assert!(!report.disk_ok);
+        assert!(
+            report
+                .blocking_reason
+                .as_deref()
+                .is_some_and(|r| r.contains(&format!("{free_mb} MB free"))),
+            "{:?}",
+            report.blocking_reason
+        );
+        json!({
+            "root": "/tmp/envs",
+            "shared": false,
+            "python": PYTHON_VERSION,
+            "free_bytes": free_bytes,
+            "groups": [{ "id": "mini", "state": "absent", "preflight": report }],
+        })
+    };
+
+    let etag_10mb = compute_envs_status_etag(0, false, &make_low_disk(10));
+    let etag_11mb = compute_envs_status_etag(0, false, &make_low_disk(11));
+    assert_eq!(
+        etag_10mb, etag_11mb,
+        "1 MB low-disk fluctuation must not bust ETag"
+    );
+
+    // Flipping disk_ok to true must bust the ETag.
+    let ok_report = preflight_group_install_with_probe(
+        &big_spec,
+        &PreflightProbe {
+            os: HostOs::Linux,
+            uv_found: true,
+            uv_bootstrap_version: None,
+            git_available: true,
+            git_lfs_available: true,
+            free_bytes: Some(100u64 << 30),
+        },
+    );
+    let ok_payload = json!({
+        "root": "/tmp/envs",
+        "shared": false,
+        "python": PYTHON_VERSION,
+        "free_bytes": 100u64 << 30,
+        "groups": [{ "id": "mini", "state": "absent", "preflight": ok_report }],
+    });
+    assert_ne!(etag_10mb, compute_envs_status_etag(0, false, &ok_payload));
+}
+
+#[test]
+fn group_python_resolution_and_validation_edges() {
+    // requires-python outside [project] must be ignored.
+    let outside_project = "[tool.other]\nrequires-python = \"==3.10.*\"\n\n[project]\nname = \"halosight-env-mini\"\n";
+    assert_eq!(resolve_group_python_version(outside_project), "3.12");
+
+    // < 3.10 or malformed values must error in strict parser and reject in try_with_python_version.
+    assert!(try_resolve_group_python_version(
+        "[project]\nrequires-python = \"==3.9.*\"\n"
+    )
+    .is_err());
+    assert!(try_resolve_group_python_version(
+        "[tool.halosight]\npython-version = \"3.9\"\n"
+    )
+    .is_err());
+    assert!(try_resolve_group_python_version(
+        "[tool.halosight]\npython-version = \"not-a-ver\"\n"
+    )
+    .is_err());
+
+    assert!(mini().try_with_python_version("3.9").is_err());
+    assert!(mini().try_with_python_version("bogus").is_err());
+    assert_eq!(mini().with_python_version("3.9").python_version(), "3.12");
+    assert_eq!(mini().with_python_version("bogus").python_version(), "3.12");
+    assert_eq!(mini().with_python_version("3.10").python_version(), "3.10");
+
+    // Explicit CGS_PYTHON diagnostic does not mislabel itself as a fallback.
+    let explicit_err = validate_host_python_version_for_source(
+        "/opt/py39/bin/python",
+        "3.9.18",
+        HostPythonSource::ExplicitCgsPython,
+    )
+    .unwrap_err();
+    assert!(explicit_err.contains("CGS_PYTHON"), "{explicit_err}");
+    assert!(!explicit_err.contains("fallback"), "{explicit_err}");
+}

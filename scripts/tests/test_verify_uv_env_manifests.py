@@ -516,3 +516,46 @@ def test_cli_returns_nonzero_on_corrupted_repo(
     out = capsys.readouterr().out
     assert "FAIL" in out
     assert "MISSING_LOCKFILE" in out
+
+
+def test_allows_per_group_python_versions_and_tool_overrides(tmp_path: Path) -> None:
+    repo = _build_minimal_repo(tmp_path)
+    py_path = repo / "toolkits" / "envs" / "alpha" / "pyproject.toml"
+    lock_path = repo / "toolkits" / "envs" / "alpha" / "uv.lock"
+
+    # 1. Group pins Python 3.11 via requires-python = "==3.11.*" in both pyproject and uv.lock.
+    py_path.write_text(
+        py_path.read_text(encoding="utf-8").replace('requires-python = "==3.12.*"', 'requires-python = "==3.11.*"'),
+        encoding="utf-8",
+    )
+    lock_path.write_text(
+        lock_path.read_text(encoding="utf-8").replace('requires-python = "==3.12.*"', 'requires-python = "==3.11.*"'),
+        encoding="utf-8",
+    )
+    report_311 = mod.audit_repository(repo)
+    assert report_311.ok, [v.to_dict() for v in report_311.all_violations]
+    assert report_311.groups[0].python_version == "3.11"
+
+    # 2. Universal requires-python >=3.10 with [tool.halosight].python-version = "3.13".
+    py_path.write_text(
+        py_path.read_text(encoding="utf-8")
+        .replace('requires-python = "==3.11.*"', 'requires-python = ">=3.10"')
+        .replace("[tool.halosight]\n", '[tool.halosight]\npython-version = "3.13"\n'),
+        encoding="utf-8",
+    )
+    lock_path.write_text(
+        lock_path.read_text(encoding="utf-8").replace('requires-python = "==3.11.*"', 'requires-python = ">=3.10"'),
+        encoding="utf-8",
+    )
+    report_313 = mod.audit_repository(repo)
+    assert report_313.ok, [v.to_dict() for v in report_313.all_violations]
+    assert report_313.groups[0].python_version == "3.13"
+
+    # 3. Rejects < 3.10 override or requires-python.
+    py_path.write_text(
+        py_path.read_text(encoding="utf-8").replace('python-version = "3.13"', 'python-version = "3.9"'),
+        encoding="utf-8",
+    )
+    report_bad = mod.audit_repository(repo)
+    assert not report_bad.ok
+    assert "INVALID_GROUP_PYTHON_VERSION" in _violation_codes(report_bad)

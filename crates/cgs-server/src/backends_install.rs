@@ -224,6 +224,12 @@ pub async fn backends_install_handler(
             ),
         );
     }
+    if let Some(warn) = status.probe_warning.as_deref() {
+        return json_error(
+            StatusCode::CONFLICT,
+            format!("Cannot install into this Python environment: {warn}"),
+        );
+    }
     let requirements = match pip_requirements(&pkg.install_cmd) {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
@@ -401,5 +407,66 @@ mod tests {
         let open = state().with_terminal_enabled(false);
         let resp = crate::build_router(open).oneshot(post()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn host_python_warning_does_not_block_managed_env_redirect_but_blocks_host_pip() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-install-probe-warning");
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.join("ui-nonexistent"), tmp.join("cache"))
+            .with_terminal_enabled(true);
+
+        // Populate cached probe status with a host Python < 3.10 warning (no probe_error),
+        // one managed-env package (`linetools` in `cgm`), and one unmanaged package (`agama`).
+        let mut status = crate::backends_api::fallback_status_for_test("python3", None);
+        status.probe_warning = Some(
+            "Host Python fallback (python3) is 3.9.6, which is below HaloSight's minimum supported Python 3.10+."
+                .to_string(),
+        );
+        if let Some(pkg) = status.packages.iter_mut().find(|p| p.id == "linetools") {
+            pkg.env_group = Some("cgm".to_string());
+        }
+        {
+            let mut guard = state.backends.probe_cache.write().unwrap();
+            guard.entry = Some(crate::backends_api::BackendsProbeCacheEntry {
+                captured_at: std::time::Instant::now(),
+                env_gen: state.envs.generation(),
+                envs_snapshot: state.envs.installed_envs(),
+                response: status,
+            });
+        }
+
+        let app = crate::build_router(state);
+        let call_install = |id: &str| {
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/backends/install")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(format!(r#"{{"id":"{id}"}}"#)))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let code = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (code, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        // Managed-env package gets the managed-env redirect, not a probe failure error.
+        let (code, body) = call_install("linetools").await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("managed cgm environment"), "{body}");
+        assert!(!body.contains("probe failed"), "{body}");
+
+        // Non-managed pip package still refuses host Python < 3.10.
+        let (code, body) = call_install("agama").await;
+        assert_eq!(code, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("3.9.6"), "{body}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
