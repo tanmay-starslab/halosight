@@ -330,3 +330,47 @@ def test_every_offered_layout_and_delimiter_gives_the_same_answer(tmp_path, layo
     by = {o["name"]: o for o in res["objects"]}
     assert by["DEMO_A"]["Te"] == pytest.approx(10000, rel=0.01)
     assert by["DEMO_B"]["ne"] == pytest.approx(1000, rel=0.05)
+
+
+def test_pyneb_adapter_validates_malformed_uploads_clearly(tmp_path, monkeypatch):
+    import types
+
+    fake_pn = types.ModuleType("pyneb")
+    fake_pn.__version__ = "0.0.0-test"
+    fake_pn.LINE_LABEL_LIST = {"O3": ["5007A"], "H1r": ["4861A", "6563A"]}
+    fake_pn.BLEND_LIST = []
+
+    class _FakeObs:
+        def readData(self, *args, **kwargs):
+            raise RuntimeError("raw internal parser failure")
+
+    fake_pn.Observation = _FakeObs
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pn)
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+
+    mod = load_adapter()
+
+    bad_bin = tmp_path / "binary.dat"
+    bad_bin.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError, match="UTF-8"):
+        mod.compute(str(bad_bin), defaults(figure=False), log=lambda m: None)
+
+    comments_only = tmp_path / "comments.dat"
+    comments_only.write_text("# comment only\n\n")
+    with pytest.raises(ValueError, match="empty"):
+        mod.compute(str(comments_only), defaults(figure=False), log=lambda m: None)
+
+    single_row = tmp_path / "one_row.dat"
+    single_row.write_text("LINE OBJ1\n")
+    with pytest.raises(ValueError, match="header row and at least one data row"):
+        mod.compute(str(single_row), defaults(figure=False), log=lambda m: None)
+
+    comma_mismatch = tmp_path / "comma_mismatch.dat"
+    comma_mismatch.write_text("LINE,OBJ1\nO3_5007A,424.7\n")
+    with pytest.raises(ValueError, match="Delimiter"):
+        mod.compute(str(comma_mismatch), defaults(figure=False, delimiter="whitespace"), log=lambda m: None)
+
+    unparseable = tmp_path / "unparseable.dat"
+    unparseable.write_text("LINE OBJ1\nO3_5007A bad_float\n")
+    with pytest.raises(ValueError, match="could not parse the line file"):
+        mod.compute(str(unparseable), defaults(figure=False), log=lambda m: None)

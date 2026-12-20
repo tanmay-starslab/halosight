@@ -798,6 +798,31 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
 }
 
 /// `POST /api/upstream-sed/run`
+/// Translate cryptic Prospector `SpecModel` / FSPS failures (such as `"SpecModel failed: 0"`
+/// from a missing `SPS_HOME` or `TemplateLibrary` lookup) into an actionable user-facing error.
+pub(crate) fn translate_prospector_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_specmodel_zero = lower.contains("specmodel failed: 0")
+        || lower.contains("specmodel failed: keyerror(0)")
+        || (lower.contains("specmodel failed")
+            && (lower.ends_with(": 0")
+                || lower.contains("sps_home")
+                || lower.contains("emlines_info.dat")
+                || lower.contains("nonetype")));
+    if is_specmodel_zero {
+        return "Prospector SpecModel failed to initialize: FSPS data files (SPS_HOME) are missing or the requested template/model parameters are invalid. Set SPS_HOME to a valid FSPS data checkout or check the SFH/nebular parameters.".to_string();
+    }
+    if (lower.contains("sps_home") || lower.contains("emlines_info.dat") || lower.contains("fsps"))
+        && !lower.contains("set sps_home")
+    {
+        return format!(
+            "{trimmed} (check that SPS_HOME points to FSPS stellar population data files and that model parameters are valid)"
+        );
+    }
+    trimmed.to_string()
+}
+
 pub async fn upstream_sed_run_handler(
     State(state): State<AppState>,
     Json(req): Json<UpstreamSedRunRequest>,
@@ -897,7 +922,14 @@ pub async fn upstream_sed_run_handler(
             )
                 .into_response(),
         },
-        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((code, msg)) => {
+            let clean_msg = if matches!(engine_lc.as_str(), "prospector" | "prospect") {
+                translate_prospector_error(&msg)
+            } else {
+                msg
+            };
+            (code, Json(serde_json::json!({ "error": clean_msg }))).into_response()
+        }
     }
 }
 
@@ -1271,5 +1303,22 @@ echo '{"python_version":"3.12.0","packages":[{"name":"bagpipes","display_name":"
         assert_eq!(val["samplers_available"], serde_json::json!(["nautilus"]));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn translate_prospector_error_turns_specmodel_zero_into_actionable_message() {
+        let translated = translate_prospector_error("Upstream prospect.models.SpecModel failed: 0");
+        assert!(translated.contains("SPS_HOME"), "{translated}");
+        assert!(translated.contains("FSPS"), "{translated}");
+        assert!(
+            translated.contains("invalid") || translated.contains("parameters"),
+            "{translated}"
+        );
+
+        let short = translate_prospector_error("SpecModel failed: 0");
+        assert!(short.contains("SPS_HOME"), "{short}");
+
+        let unrelated = translate_prospector_error("Unsupported SFH model 'bogus'");
+        assert_eq!(unrelated, "Unsupported SFH model 'bogus'");
     }
 }

@@ -857,8 +857,72 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
     /// `POST /api/toolkits/camb-class/upstream`
     pub async fn camb_class_upstream_handler(
         axum::extract::State(state): axum::extract::State<AppState>,
-        Json(payload): Json<Value>,
+        Json(mut payload): Json<Value>,
     ) -> Response {
+        if let Some(obj) = payload.as_object_mut() {
+            let mut err_msg: Option<String> = None;
+            let check_pos = |obj: &serde_json::Map<String, Value>, key: &str, strict_pos: bool| -> Result<Option<f64>, String> {
+                match obj.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::Number(n)) => {
+                        let v = n
+                            .as_f64()
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(|| format!("Parameter '{key}' must be a finite number"))?;
+                        if strict_pos && v <= 0.0 {
+                            return Err(format!("Parameter '{key}' must be positive (> 0), got {v}"));
+                        }
+                        if !strict_pos && v < 0.0 {
+                            return Err(format!("Parameter '{key}' must be non-negative (>= 0), got {v}"));
+                        }
+                        Ok(Some(v))
+                    }
+                    Some(_) => Err(format!("Parameter '{key}' must be a number")),
+                }
+            };
+
+            let h0_l = check_pos(obj, "h0", true);
+            let h0_u = check_pos(obj, "H0", true);
+            let h_dim = check_pos(obj, "h", true);
+            match (h0_l, h0_u, h_dim) {
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => err_msg = Some(e),
+                (Ok(Some(a)), Ok(Some(b)), _) if (a - b).abs() > 1.0e-9 => {
+                    err_msg = Some("Conflicting values supplied for 'h0' and 'H0'".to_string());
+                }
+                (Ok(None), Ok(Some(h0_val)), _) => {
+                    obj.insert("h0".to_string(), json!(h0_val));
+                }
+                _ => {}
+            }
+            if err_msg.is_none() {
+                for (key, strict_pos) in [
+                    ("omega_b_h2", true),
+                    ("omega_c_h2", false),
+                    ("tau_reio", false),
+                    ("sum_mnu_ev", false),
+                    ("n_eff", true),
+                    ("r_tensor", false),
+                    ("redshift_pk", false),
+                ] {
+                    if let Err(e) = check_pos(obj, key, strict_pos) {
+                        err_msg = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = err_msg {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "toolkit": "camb-class",
+                        "engine_mode": "analytical_preview",
+                        "error": msg,
+                    })),
+                )
+                    .into_response();
+            }
+        }
         run_upstream_cosmo_igm_worker(&state, "camb-class", payload).await
     }
 
@@ -927,6 +991,31 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             let ht_val: serde_json::Value = serde_json::from_slice(&ht_bytes).unwrap();
             assert_eq!(ht_val["ok"], false);
             assert_eq!(ht_val["engine_mode"], "analytical_preview");
+
+            // Non-physical camb-class upstream inputs (e.g. H0 = -5, h0 = 0) return 400 with clear error
+            for bad_camb in [
+                serde_json::json!({ "H0": -5 }),
+                serde_json::json!({ "h0": 0 }),
+                serde_json::json!({ "h": -0.5 }),
+            ] {
+                let camb_req = Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_camb.to_string()))
+                    .unwrap();
+                let camb_resp = app.clone().oneshot(camb_req).await.unwrap();
+                assert_eq!(camb_resp.status(), StatusCode::BAD_REQUEST, "bad_camb={bad_camb}");
+                let camb_bytes = camb_resp.into_body().collect().await.unwrap().to_bytes();
+                let camb_val: serde_json::Value = serde_json::from_slice(&camb_bytes).unwrap();
+                assert_eq!(camb_val["ok"], false);
+                assert!(
+                    camb_val["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("must be positive")),
+                    "bad_camb={bad_camb}: {camb_val}"
+                );
+            }
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

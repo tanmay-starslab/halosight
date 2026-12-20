@@ -18,31 +18,63 @@ def compute(obs_path, opt, log=print):
     fmt = opt["file_format"]
 
     # Labels the file declares, so a line PyNeb fails to parse is an error, not a silent drop.
-    with open(obs_path, encoding="utf-8") as fh:
-        rows = [r for r in fh.read().splitlines() if r.strip()]
+    try:
+        with open(obs_path, encoding="utf-8") as fh:
+            raw_lines = fh.read().splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            "the line file must be UTF-8 text (binary or unsupported encoding detected)"
+        ) from exc
+    rows = [r for r in raw_lines if r.strip() and not r.lstrip().startswith("#")]
     if not rows:
         raise ValueError("the line file is empty")
+    if len(rows) < 2:
+        raise ValueError(
+            "the line file must include a header row and at least one data row "
+            "(for example: 'LINE OBJ1' followed by 'O3_5007A 424.7')"
+        )
+    if opt["delimiter"] == "whitespace" and len(rows[0].split(None)) < 2 and ("," in rows[0] or "\t" in rows[0]):
+        raise ValueError(
+            "could not split columns using whitespace delimiter; the file looks comma- or tab-delimited "
+            "(update the Delimiter option)"
+        )
+    header_cols = [c.strip() for c in rows[0].split(delimiter) if c.strip()] if delimiter is None else [c.strip() for c in rows[0].split(delimiter)]
+    if len(header_cols) < 2:
+        raise ValueError(
+            f"the header row must contain at least 2 columns separated by {opt['delimiter']} delimiter"
+        )
     if fmt == "lines_in_cols":
-        declared = [c.strip() for c in rows[0].split(delimiter)]
+        declared = [c.strip() for c in rows[0].split(delimiter) if c.strip()]
     else:
-        declared = [r.split(delimiter)[0].strip() for r in rows[1:]]
+        declared = [r.split(delimiter)[0].strip() for r in rows[1:] if r.split(delimiter)[0].strip()]
     # As PyNeb does: a label ending in "e" is an error entry, NAME/cHbeta/E(B-V) are metadata.
     declared = [d for d in declared if d not in ("NAME", "cHbeta", "E(B-V)") and not d.endswith("e")]
+    if not declared:
+        raise ValueError(
+            "no emission-line labels found (labels must look like O3_5007A, N2_6584A, H1r_4861A)"
+        )
 
     def known(label):
         atom, _, wave = label.partition("_")
         return wave in pn.LINE_LABEL_LIST.get(atom, []) or label in pn.BLEND_LIST
 
     obs = pn.Observation()
-    obs.readData(
-        obs_path,
-        fileFormat=fmt,
-        delimiter=delimiter,
-        err_default=opt["err_default"],
-        corrected=opt["corrected"],
-        errIsRelative=opt["err_is_relative"],
-    )
+    try:
+        obs.readData(
+            obs_path,
+            fileFormat=fmt,
+            delimiter=delimiter,
+            err_default=opt["err_default"],
+            corrected=opt["corrected"],
+            errIsRelative=opt["err_is_relative"],
+        )
+    except Exception as exc:
+        raise ValueError(
+            f"could not parse the line file as {fmt} with {opt['delimiter']} delimiter: {exc}"
+        ) from exc
     got = [str(x) for x in obs.lineLabels]
+    if getattr(obs, "n_obs", 0) <= 0 or not got:
+        raise ValueError("PyNeb found no valid objects or emission lines in the uploaded file")
     # PyNeb only warns on an unknown label (and may keep it), so check both ways.
     missing = [d for d in declared if d not in got or not known(d)]
     if missing:
@@ -60,7 +92,10 @@ def compute(obs_path, opt, log=print):
         log(f"added {opt['mc_samples']} Monte Carlo realisations per object (seed {opt['seed']})")
 
     if opt["corrected"]:
-        obs.correctData(normWave=4861.0)
+        try:
+            obs.correctData(normWave=4861.0)
+        except Exception as exc:
+            raise ValueError(f"PyNeb line normalisation failed: {exc}") from exc
         ebv = [0.0] * n_orig
     else:
         for need in ("H1r_6563A", "H1r_4861A"):
@@ -69,9 +104,18 @@ def compute(obs_path, opt, log=print):
                     f"{need} is needed for the Balmer-decrement extinction correction; "
                     "add it or mark the intensities as already corrected"
                 )
-        obs.extinction.law = opt["extinction_law"]
-        obs.def_EBV(label1="H1r_6563A", label2="H1r_4861A", r_theo=opt["balmer_ratio"])
-        obs.correctData(normWave=4861.0)
+            line_obj = obs.getLine(label=need)
+            vals = np.atleast_1d(np.asarray(line_obj.obsIntens, dtype=float))
+            if not np.all(np.isfinite(vals)) or np.any(vals <= 0.0):
+                raise ValueError(
+                    f"{need} must have finite positive (> 0) intensities for extinction correction"
+                )
+        try:
+            obs.extinction.law = opt["extinction_law"]
+            obs.def_EBV(label1="H1r_6563A", label2="H1r_4861A", r_theo=opt["balmer_ratio"])
+            obs.correctData(normWave=4861.0)
+        except Exception as exc:
+            raise ValueError(f"Balmer-decrement extinction correction failed: {exc}") from exc
         ebv = [float(x) for x in np.atleast_1d(obs.extinction.E_BV)[::stride]]
 
     diags = pn.Diagnostics()
@@ -79,7 +123,12 @@ def compute(obs_path, opt, log=print):
     for diag in (opt["temp_diag"], opt["den_diag"]):
         if diag not in diags.diags:
             raise ValueError(f"the file lacks the lines for {diag} ({pn.diags_dict[diag][1]})")
-    te, ne = diags.getCrossTemDen(opt["temp_diag"], opt["den_diag"], obs=obs)
+    try:
+        te, ne = diags.getCrossTemDen(opt["temp_diag"], opt["den_diag"], obs=obs)
+    except Exception as exc:
+        raise ValueError(
+            f"diagnostic cross-solve failed for {opt['temp_diag']} vs {opt['den_diag']}: {exc}"
+        ) from exc
     te = np.atleast_1d(np.asarray(te, dtype=float))
     ne = np.atleast_1d(np.asarray(ne, dtype=float))
 

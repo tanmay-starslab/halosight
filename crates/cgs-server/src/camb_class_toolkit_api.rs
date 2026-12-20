@@ -106,7 +106,14 @@ fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> 
         }
     }
 
-    if let Some(v) = parse_opt_f64(obj, "h0")? {
+    let h0_lower = parse_opt_f64(obj, "h0")?;
+    let h0_upper = parse_opt_f64(obj, "H0")?;
+    if let (Some(a), Some(b)) = (h0_lower, h0_upper) {
+        if (a - b).abs() > 1.0e-9 {
+            return Err("Conflicting values supplied for 'h0' and 'H0'".to_string());
+        }
+    }
+    if let Some(v) = h0_lower.or(h0_upper) {
         req.h0 = v;
     }
     if let Some(v) = parse_opt_f64(obj, "omega_b_h2")? {
@@ -156,7 +163,73 @@ fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> 
         }
     }
 
+    validate_camb_class_physical_inputs(&req)?;
+
     Ok(req)
+}
+
+fn validate_camb_class_physical_inputs(req: &CambClassRequest) -> Result<(), String> {
+    if !req.h0.is_finite() || req.h0 <= 0.0 {
+        return Err(format!(
+            "Parameter 'h0' (Hubble constant H0) must be positive (> 0 km/s/Mpc), got {}",
+            req.h0
+        ));
+    }
+    if !(45.0..=95.0).contains(&req.h0) {
+        return Err(format!(
+            "Parameter 'h0' (Hubble constant H0) must be between 45 and 95 km/s/Mpc, got {}",
+            req.h0
+        ));
+    }
+    if !req.omega_b_h2.is_finite() || req.omega_b_h2 <= 0.0 {
+        return Err(format!(
+            "Parameter 'omega_b_h2' must be positive (> 0), got {}",
+            req.omega_b_h2
+        ));
+    }
+    if !req.omega_c_h2.is_finite() || req.omega_c_h2 < 0.0 {
+        return Err(format!(
+            "Parameter 'omega_c_h2' must be non-negative (>= 0), got {}",
+            req.omega_c_h2
+        ));
+    }
+    if !req.tau_reio.is_finite() || req.tau_reio < 0.0 {
+        return Err(format!(
+            "Parameter 'tau_reio' must be non-negative (>= 0), got {}",
+            req.tau_reio
+        ));
+    }
+    if !req.sum_mnu_ev.is_finite() || req.sum_mnu_ev < 0.0 {
+        return Err(format!(
+            "Parameter 'sum_mnu_ev' must be non-negative (>= 0 eV), got {}",
+            req.sum_mnu_ev
+        ));
+    }
+    if !req.n_eff.is_finite() || req.n_eff <= 0.0 {
+        return Err(format!(
+            "Parameter 'n_eff' must be positive (> 0), got {}",
+            req.n_eff
+        ));
+    }
+    if !req.r_tensor.is_finite() || req.r_tensor < 0.0 {
+        return Err(format!(
+            "Parameter 'r_tensor' must be non-negative (>= 0), got {}",
+            req.r_tensor
+        ));
+    }
+    if !req.redshift_pk.is_finite() || req.redshift_pk < 0.0 {
+        return Err(format!(
+            "Parameter 'redshift_pk' must be non-negative (>= 0), got {}",
+            req.redshift_pk
+        ));
+    }
+    if req.l_max == 0 {
+        return Err("Parameter 'l_max' must be positive (> 0)".to_string());
+    }
+    if req.num_k == 0 {
+        return Err("Parameter 'num_k' must be positive (> 0)".to_string());
+    }
+    Ok(())
 }
 
 /// `POST /api/toolkits/camb-class/run`
@@ -653,5 +726,65 @@ mod tests {
         let label_json: Value = serde_json::from_slice(&label_body).unwrap();
         assert!(!label_json["run_camb_class_py"].as_str().unwrap().contains("rm -rf"));
         assert!(!label_json["params_ini"].as_str().unwrap().contains("rm -rf"));
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_rejects_non_physical_h0_and_supports_h0_alias() {
+        let app = test_router();
+
+        for bad_payload in [
+            serde_json::json!({ "H0": -5 }),
+            serde_json::json!({ "h0": -5 }),
+            serde_json::json!({ "H0": 0 }),
+            serde_json::json!({ "h0": 0 }),
+            serde_json::json!({ "h0": 5.0 }),
+            serde_json::json!({ "h0": 250.0 }),
+            serde_json::json!({ "h0": 67.4, "H0": 70.0 }),
+            serde_json::json!({ "omega_b_h2": 0.0 }),
+            serde_json::json!({ "omega_c_h2": -0.1 }),
+            serde_json::json!({ "n_eff": 0.0 }),
+            serde_json::json!({ "redshift_pk": -0.5 }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/camb-class/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "payload {bad_payload} must be rejected with 400"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            let err = v["error"].as_str().unwrap_or("");
+            assert!(!err.is_empty(), "payload {bad_payload} missing error message");
+        }
+
+        // Valid uppercase H0 alias is honored
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": null, "H0": 71.5 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!((v["params"]["h0"].as_f64().unwrap() - 71.5).abs() < 1e-6);
     }
 }
