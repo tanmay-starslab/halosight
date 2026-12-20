@@ -1,0 +1,239 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "phoebe"
+name = "PHOEBE"
+summary = "Eclipsing binary Roche geometry, multi-band light curve & radial velocity synthesis via PHOEBE 2"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "phoebe"         # built-in kernel: /api/toolkits/phoebe/run
+
+[upstream]
+package = "phoebe"
+import = "phoebe"
+tested_version = "2.5.4"
+licence = "GPL-3.0-or-later"
+redistributable = true
+homepage = "https://phoebe-project.org"
+citation = "Prsa et al. 2016, ApJS 227, 29; Conroy et al. 2020, ApJS 250, 34"
+bibcode = "2020ApJS..250...34C"
+backend_id = "phoebe"              # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "eb_lc_rv_table"
+label = "Observed light curve / RV table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with phase, flux, [err] and/or rv1_kms, rv2_kms, [err_kms] to evaluate residuals and reduced chi2"
+example = "examples/demo_eb_lc_rv.csv"
+
+[[options]]
+id = "morphology"
+type = "enum"
+label = "Binary morphology"
+choices = ["detached", "semi_detached", "contact"]
+default = "detached"
+
+[[options]]
+id = "passband"
+type = "enum"
+label = "Photometric passband"
+choices = ["Johnson:V", "Kepler:mean", "Bolometric:900-40000"]
+default = "Johnson:V"
+help = "Installed offline PHOEBE 2 passbands"
+
+[[options]]
+id = "period_days"
+type = "float"
+label = "Orbital period (days)"
+default = 2.5
+min = 0.05
+max = 1000.0
+
+[[options]]
+id = "mass_ratio_q"
+type = "float"
+label = "Mass ratio q = M2 / M1"
+default = 0.8
+min = 0.05
+max = 1.0
+
+[[options]]
+id = "sma_rsun"
+type = "float"
+label = "Semi-major axis a (R_sun)"
+default = 10.5
+min = 1.0
+max = 500.0
+
+[[options]]
+id = "r1_rsun"
+type = "float"
+label = "Primary radius R1 (R_sun)"
+default = 1.5
+min = 0.05
+max = 100.0
+
+[[options]]
+id = "r2_rsun"
+type = "float"
+label = "Secondary radius R2 (R_sun)"
+default = 1.2
+min = 0.05
+max = 100.0
+when = "morphology == detached"
+
+[[options]]
+id = "fillout_factor"
+type = "float"
+label = "Contact fillout factor"
+default = 0.25
+min = 0.05
+max = 0.95
+when = "morphology == contact"
+advanced = true
+
+[[options]]
+id = "teff1_k"
+type = "float"
+label = "Primary T_eff (K)"
+default = 6200.0
+min = 2500.0
+max = 50000.0
+
+[[options]]
+id = "teff2_k"
+type = "float"
+label = "Secondary T_eff (K)"
+default = 5400.0
+min = 2500.0
+max = 50000.0
+
+[[options]]
+id = "inclination_deg"
+type = "float"
+label = "Inclination i (deg)"
+default = 85.0
+min = 5.0
+max = 90.0
+
+[[options]]
+id = "eccentricity"
+type = "float"
+label = "Eccentricity e"
+default = 0.0
+min = 0.0
+max = 0.85
+advanced = true
+
+[[options]]
+id = "omega_deg"
+type = "float"
+label = "Argument of periastron omega (deg)"
+default = 90.0
+min = 0.0
+max = 360.0
+advanced = true
+
+[[options]]
+id = "gamma_kms"
+type = "float"
+label = "Systemic velocity gamma (km/s)"
+default = 0.0
+min = -1000.0
+max = 1000.0
+advanced = true
+
+[[options]]
+id = "ld1_u1"
+type = "float"
+label = "Primary limb darkening u1"
+default = 0.36
+min = 0.0
+max = 1.0
+advanced = true
+
+[[options]]
+id = "ld1_u2"
+type = "float"
+label = "Primary limb darkening u2"
+default = 0.26
+min = -0.5
+max = 1.0
+advanced = true
+
+[[options]]
+id = "ld2_u1"
+type = "float"
+label = "Secondary limb darkening u1"
+default = 0.42
+min = 0.0
+max = 1.0
+advanced = true
+
+[[options]]
+id = "ld2_u2"
+type = "float"
+label = "Secondary limb darkening u2"
+default = 0.24
+min = -0.5
+max = 1.0
+advanced = true
+
+[[options]]
+id = "third_light"
+type = "float"
+label = "Third light fraction l3"
+default = 0.0
+min = 0.0
+max = 0.9
+advanced = true
+
+[[options]]
+id = "include_reflection"
+type = "bool"
+label = "Include irradiation / reflection"
+default = true
+advanced = true
+
+[[options]]
+id = "n_phases"
+type = "int"
+label = "Orbital phase points"
+default = 101
+min = 25
+max = 401
+advanced = true
+
+[[options]]
+id = "ntriangles"
+type = "int"
+label = "Mesh triangles per star"
+default = 400
+min = 100
+max = 2000
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Light curve & RV plot"
+default = true
+
+[[actions]]
+id = "synthesize"
+label = "Run PHOEBE"
+entry = "adapter.py:synthesize"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:curves", "figure:light_curve", "json:results"]
+
+[cluster]
+supported = false

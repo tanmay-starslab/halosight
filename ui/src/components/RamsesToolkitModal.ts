@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -31,7 +32,7 @@ export type RamsesPresetId =
   | 'highz_rt_reionization'
   | 'cluster_icm_mhd';
 
-export type RamsesPlotTab = 'octree' | 'jeans' | 'mach';
+export type RamsesPlotTab = 'octree' | 'jeans' | 'mach' | 'lab';
 export type RamsesExportTab = 'nml' | 'pymses' | 'bibtex';
 
 export interface RamsesOctreeLevel {
@@ -470,6 +471,11 @@ function ensureStyles(): void {
       border-color: rgba(56, 189, 248, 0.4);
       color: #e0f2fe;
     }
+    .ramses-body.ramses-body-lab { grid-template-columns: 1fr; }
+    .ramses-body.ramses-body-lab .ramses-controls,
+    .ramses-body.ramses-body-lab .ramses-kpi-strip,
+    .ramses-body.ramses-body-lab .ramses-plot-wrap,
+    .ramses-body.ramses-body-lab .ramses-lower { display: none; }
     .ramses-tab:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
     .ramses-plot-wrap {
       background: var(--canvas-bg, #0a101b);
@@ -623,6 +629,7 @@ export class RamsesToolkitModal {
   private params: RamsesParams = { ...RAMSES_PRESET_DEFAULTS.cosmo_zoom_cgm };
   private activePlotTab: RamsesPlotTab = 'octree';
   private activeExportTab: RamsesExportTab = 'nml';
+  private labView: LabView | null = null;
   private lastResponse: RamsesToolkitResponse | null = null;
   private bridgeStatus: RamsesBridgeStatus | null = null;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
@@ -683,10 +690,14 @@ export class RamsesToolkitModal {
 
     void this.fetchStatus();
     void this.runSimulation();
+    if (this.activePlotTab === 'lab') {
+      this.setPlotTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this.focusTrap?.deactivate({ restoreFocus: false });
+    this.disposeLabView();
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.clearTimersAndRequests();
@@ -705,6 +716,7 @@ export class RamsesToolkitModal {
 
   public destroy(): void {
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.clearTimersAndRequests();
     this.unbindGlobalListeners();
     this.unbindPlotTabs?.();
@@ -714,6 +726,52 @@ export class RamsesToolkitModal {
     this.root?.remove();
     this.root = null;
     this.isOpenFlag = false;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.root?.querySelector<HTMLElement>('[data-role="lab-panel"]');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('ramses', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setPlotTab('octree'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setPlotTab(next: RamsesPlotTab): void {
+    this.activePlotTab = next;
+    const plotTabs = Array.from(
+      this.root?.querySelectorAll<HTMLButtonElement>('[data-tablist="plot"] [data-plot-tab]') ?? [],
+    );
+    syncRovingTablistState(plotTabs, (t) => t.dataset.plotTab === next);
+    const isLab = next === 'lab';
+    this.root?.querySelector('.ramses-body')?.classList.toggle('ramses-body-lab', isLab);
+    const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
+    if (pill) pill.hidden = isLab;
+    const plotPanel = this.root?.querySelector<HTMLElement>('#ramses-plot-panel');
+    const labPanel = this.root?.querySelector<HTMLElement>('#ramses-lab-panel');
+    if (plotPanel) {
+      plotPanel.hidden = isLab;
+      if (!isLab) {
+        plotPanel.setAttribute('aria-labelledby', `ramses-plot-tab-${next}`);
+      }
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.drawPlot();
   }
 
   private clearTimersAndRequests(): void {
@@ -747,7 +805,7 @@ export class RamsesToolkitModal {
       }
     };
     this.resizeHandler = () => {
-      if (this.isOpenFlag && this.lastResponse) {
+      if (this.isOpenFlag && this.lastResponse && this.activePlotTab !== 'lab') {
         this.drawPlot();
       }
     };
@@ -973,12 +1031,15 @@ export class RamsesToolkitModal {
               <button type="button" id="ramses-plot-tab-octree" class="ramses-tab active" role="tab" aria-selected="true" aria-controls="ramses-plot-panel" tabindex="0" data-plot-tab="octree" data-cursor="pointer">Octree Hierarchy</button>
               <button type="button" id="ramses-plot-tab-jeans" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="jeans" data-cursor="pointer">Truelove Jeans Floor</button>
               <button type="button" id="ramses-plot-tab-mach" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-plot-panel" tabindex="-1" data-plot-tab="mach" data-cursor="pointer">Turbulent Mach PDF</button>
+              <button type="button" id="ramses-plot-tab-lab" class="ramses-tab" role="tab" aria-selected="false" aria-controls="ramses-lab-panel" tabindex="-1" data-plot-tab="lab" data-cursor="pointer" data-tooltip="Runs osyris or yt itself on your RAMSES output directory">Your data</button>
             </div>
 
             <div class="ramses-plot-wrap" id="ramses-plot-panel" role="tabpanel" aria-labelledby="ramses-plot-tab-octree">
               <div class="ramses-plot-skeleton" data-role="plot-skeleton" hidden></div>
               <canvas role="img" class="ramses-canvas" data-cursor="crosshair" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
             </div>
+
+            <section class="ramses-lab-panel" id="ramses-lab-panel" role="tabpanel" aria-labelledby="ramses-plot-tab-lab" data-role="lab-panel" hidden></section>
 
             <div class="ramses-lower">
               <section class="ramses-panel">
@@ -1133,17 +1194,11 @@ export class RamsesToolkitModal {
     if (plotTablist) {
       this.unbindPlotTabs = bindRovingTablist(plotTablist);
       const plotTabs = Array.from(plotTablist.querySelectorAll<HTMLButtonElement>('[data-plot-tab]'));
-      const plotPanel = backdrop.querySelector<HTMLElement>('#ramses-plot-panel');
       for (const tab of plotTabs) {
         tab.addEventListener('click', () => {
           const next = tab.dataset.plotTab as RamsesPlotTab;
           if (!next) return;
-          this.activePlotTab = next;
-          syncRovingTablistState(plotTabs, (t) => t.dataset.plotTab === next);
-          if (plotPanel && tab.id) {
-            plotPanel.setAttribute('aria-labelledby', tab.id);
-          }
-          this.drawPlot();
+          this.setPlotTab(next);
         });
       }
     }
@@ -1961,7 +2016,7 @@ export class RamsesToolkitModal {
   }
 
   private drawPlot(): void {
-    if (!this.root || !this.lastResponse) return;
+    if (!this.root || !this.lastResponse || this.activePlotTab === 'lab') return;
     const canvas = this.root.querySelector<HTMLCanvasElement>('.ramses-canvas');
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();

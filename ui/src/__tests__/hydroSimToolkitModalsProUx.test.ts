@@ -33,7 +33,7 @@ describe('Hydro-Simulation Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading Enzo parameter file and Grackle script preview',
     ],
     canvases: 1,
-    tabs: 3,
+    tabs: 4,
     pointerSelectors: ['.enzo-btn-primary', '.enzo-close', '#enzo-preset', 'input[type="range"]'],
     lightSelector: '.enzo-code-pre',
     errorTexts: ['Enzo / Grackle export preview unavailable.'],

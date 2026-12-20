@@ -14,6 +14,7 @@ import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { getToolkitGlassIcon, hasToolkitGlassIcon } from '../../icons/toolkitGlassIcons';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
 import { assertModalShell } from '../../test/modalShell';
+import { mounted } from '../../test/toolkitModalProUx';
 import { VoigtfitToolkitModal } from '../VoigtfitToolkitModal';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
@@ -120,8 +121,31 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.equal(fmtFinite(Number.POSITIVE_INFINITY, 2), '--');
   });
 
-  it('opens as an accessible dialog with four selectable tabs, data-tooltip hints, no dot separators and no native title tooltips', async () => {
-    await assertModalShell({ name: 'VoigtfitToolkitModal', create: () => new VoigtfitToolkitModal(), tabs: 4, panels: 1, tooltips: true, canvases: true });
+  it('opens as an accessible dialog with view and export tablists, selectable tabs, data-tooltip hints, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'VoigtfitToolkitModal', create: () => new VoigtfitToolkitModal(), tabs: 0, panels: 3, tooltips: true, canvases: true });
+    await mounted(
+      { name: 'VoigtfitToolkitModal', create: () => new VoigtfitToolkitModal(), runPath: '/api/__shell__/run', skeletonLabels: [], canvases: 0, tabs: 0, pointerSelectors: [] },
+      'pending',
+      async (body) => {
+        await new Promise((r) => setTimeout(r, 20));
+        const tablists = Array.from(body.querySelectorAll<HTMLElement>('[role="tablist"]'));
+        assert.equal(tablists.length, 2, 'VoigtfitToolkitModal: expected view and export tablists');
+        assert.equal(body.querySelectorAll('[role="tab"]').length, 6, 'VoigtfitToolkitModal: 2 view tabs + 4 export tabs');
+        assert.equal(body.querySelectorAll('[role="tabpanel"]').length, 3, 'VoigtfitToolkitModal: 3 tabpanels');
+
+        const expectedCounts = [2, 4];
+        for (const [idx, tablist] of tablists.entries()) {
+          const listTabs = Array.from(tablist.querySelectorAll<HTMLElement>('[role="tab"]'));
+          assert.equal(listTabs.length, expectedCounts[idx]);
+          assert.equal(listTabs.filter((t) => t.getAttribute('aria-selected') === 'true').length, 1);
+          for (const tab of listTabs) {
+            tab.click();
+            await new Promise((r) => setTimeout(r, 0));
+            assert.equal(tab.getAttribute('aria-selected'), 'true', `clicking "${tab.textContent?.trim()}" selects it`);
+          }
+        }
+      },
+    );
   });
 
   // Residual source checks: request lifecycle and engine provenance wiring need a full run payload.
