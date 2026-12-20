@@ -107,11 +107,8 @@ function drawFivePointStar(
   ctx.restore();
 }
 
-let stylesInjected = false;
 export function ensureMorphEnvStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
-  if (document.getElementById('cgs-morph-env-styles')) return;
+  if (typeof document === 'undefined' || document.getElementById('cgs-morph-env-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-morph-env-styles';
   style.textContent = `

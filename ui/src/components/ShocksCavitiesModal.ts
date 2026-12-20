@@ -190,11 +190,8 @@ function fmtSci(val: number, digits = 2): string {
   return val.toFixed(digits);
 }
 
-let stylesInjected = false;
 export function ensureShocksCavitiesStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
-  if (document.getElementById('cgs-shocks-cavities-styles')) return;
+  if (typeof document === 'undefined' || document.getElementById('cgs-shocks-cavities-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-shocks-cavities-styles';
   style.textContent = `

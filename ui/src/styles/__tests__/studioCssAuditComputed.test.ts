@@ -875,6 +875,12 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
             const cs = getComputedStyle(nest(document, sel));
             assert.ok(Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0) >= 24, `width=${width} ${sel} minWidth >= 24`);
             assert.ok(Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0) >= 24, `width=${width} ${sel} minHeight >= 24`);
+            if (cs.maxWidth && cs.maxWidth !== 'none') {
+              assert.ok(parseFloat(cs.maxWidth) >= 24, `width=${width} ${sel} maxWidth (${cs.maxWidth}) must not clamp below 24px`);
+            }
+            if (cs.maxHeight && cs.maxHeight !== 'none') {
+              assert.ok(parseFloat(cs.maxHeight) >= 24, `width=${width} ${sel} maxHeight (${cs.maxHeight}) must not clamp below 24px`);
+            }
           }
         },
         { width, height: 800 },
@@ -892,6 +898,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         assert.ok(palette.el.classList.contains('palette-backdrop'), 'CommandPalette root must include .palette-backdrop');
         assert.ok(palette.el.classList.contains('modal-backdrop'), 'CommandPalette root must include .modal-backdrop');
         const expectedZ = getComputedStyle(document.documentElement).getPropertyValue('--z-palette').trim();
+        assert.equal(expectedZ, '1600', '--z-palette must resolve to 1600');
         const cs = getComputedStyle(palette.el);
         assert.equal(cs.zIndex, expectedZ, 'Mounted CommandPalette must compute z-index === --z-palette');
         assert.equal(cs.display, 'flex');
@@ -922,6 +929,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
           assert.equal(cs.outlineWidth, '2px', `${theme} ${sel} outlineWidth`);
           assert.equal(cs.outlineStyle, 'solid', `${theme} ${sel} outlineStyle`);
           assert.equal(cs.outlineColor, wantColor, `${theme} ${sel} outlineColor`);
+          assert.equal(cs.outlineOffset, sel.includes('tng-salsa') ? '-2px' : '2px', `${theme} ${sel} outlineOffset`);
         }
 
         const divItem = document.createElement('div');
@@ -929,10 +937,12 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         divItem.tabIndex = 0;
         document.body.appendChild(divItem);
         divItem.focus();
+        assert.equal(divItem.matches(':focus-visible'), true, `${theme} div.tng-salsa-file-item must match :focus-visible when focused`);
         const csDiv = getComputedStyle(divItem);
         assert.equal(csDiv.outlineWidth, '2px', `${theme} div.tng-salsa-file-item outlineWidth`);
         assert.equal(csDiv.outlineStyle, 'solid', `${theme} div.tng-salsa-file-item outlineStyle`);
         assert.equal(csDiv.outlineColor, wantColor, `${theme} div.tng-salsa-file-item outlineColor`);
+        assert.equal(csDiv.outlineOffset, '-2px', `${theme} div.tng-salsa-file-item outlineOffset`);
       }
 
       assert.notEqual(focusRingByTheme.light, focusRingByTheme.dark, 'Light theme must override --focus-ring');
@@ -987,7 +997,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
   });
 
   it('enforces lab modal scrollability (:not(.palette-backdrop)) and shared .palette-card shell without duplication in command-palette.css', async () => {
-    // 1. Lab modal scrollability applies to standard modals but excludes .palette-backdrop
+    // 1a. Lab modal scrollability applies to standard modals
     await withDom(({ document }) => {
       loadSheets(document, ['studio.css', 'modal-backdrop-shell.css', 'lab-modal-scrollability.css', 'command-palette.css']);
       const modalBody = nest(document, '.modal-backdrop.open', '.lab-card', '.lab-body');
@@ -1013,12 +1023,30 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       assert.ok(parseFloat(getComputedStyle(paletteBackdrop).paddingTop) > 20);
     });
 
+    // 1b. Non-vacuous :not(.palette-backdrop) check: load lab-modal-scrollability.css alone
+    await withDom(({ document }) => {
+      loadSheets(document, ['lab-modal-scrollability.css']);
+      const modalBackdrop = nest(document, '.modal-backdrop');
+      const paletteBackdrop = nest(document, '.modal-backdrop.palette-backdrop');
+      assert.equal(getComputedStyle(modalBackdrop).alignItems, 'center');
+      assert.equal(getComputedStyle(modalBackdrop).paddingTop, '16px');
+      assert.notEqual(getComputedStyle(paletteBackdrop).alignItems, 'center');
+      assert.notEqual(getComputedStyle(paletteBackdrop).paddingTop, '16px');
+    });
+
     // 2. command-palette.css alone does NOT style .palette-card (no duplicate rule)
     await withDom(({ document }) => {
       loadSheets(document, ['studio.css', 'command-palette.css']);
+      const rs = getComputedStyle(document.documentElement);
       const card = nest(document, '.modal-backdrop.open', '.palette-card');
       const cs = getComputedStyle(card);
+      assert.notEqual(cs.display, 'flex', 'Expected no .palette-card display:flex without palette-card-shell.css');
+      assert.notEqual(cs.backgroundColor, rs.getPropertyValue('--bg-glass-strong').trim(), 'Expected no .palette-card background without palette-card-shell.css');
+      assert.ok(cs.backgroundColor === '' || cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)', `Expected unstyled .palette-card backgroundColor without palette-card-shell.css, got "${cs.backgroundColor}"`);
+      assert.notEqual(cs.borderTopColor, rs.getPropertyValue('--border-strong').trim(), 'Expected no .palette-card borderTopColor without palette-card-shell.css');
+      assert.ok(cs.borderTopWidth === '' || cs.borderTopWidth === '0px', `Expected no .palette-card borderTopWidth without palette-card-shell.css, got "${cs.borderTopWidth}"`);
       assert.ok(cs.borderRadius === '' || cs.borderRadius === '0px', `Expected no .palette-card borderRadius without palette-card-shell.css, got "${cs.borderRadius}"`);
+      assert.ok(cs.boxShadow === '' || cs.boxShadow === 'none', `Expected no .palette-card boxShadow without palette-card-shell.css, got "${cs.boxShadow}"`);
       assert.ok(cs.animation === '' || cs.animation.startsWith('none'), `Expected no .palette-card animation without palette-card-shell.css, got "${cs.animation}"`);
     });
 
@@ -1095,18 +1123,36 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         document.body.replaceChildren();
         const footer = nest(document, '.palette-card', '.palette-footer');
         const groupTitle = nest(document, '.palette-card', '.palette-group-title');
-        const gpHint = nest(document, '.gp-tk-hint');
-        const gpWarn = nest(document, '.gp-tk-hint.gp-tk-hint-warn');
+        const gpSidebar = nest(document, '.gp-tk-dialog', 'aside.gp-tk-sidebar');
+        const gpSection = document.createElement('div');
+        gpSection.className = 'gp-tk-section';
+        gpSidebar.appendChild(gpSection);
+        const gpHint = document.createElement('div');
+        gpHint.className = 'gp-tk-hint';
+        gpSection.appendChild(gpHint);
+        const gpWarn = document.createElement('div');
+        gpWarn.className = 'gp-tk-hint gp-tk-hint-warn';
+        gpSection.appendChild(gpWarn);
+
+        const gpDialogBg = over(getComputedStyle(gpSidebar.parentElement!).backgroundColor, canvas);
+        const gpSidebarBg = over(getComputedStyle(gpSidebar).backgroundColor, gpDialogBg);
+        const gpSectionBg = over(getComputedStyle(gpSection).backgroundColor, gpSidebarBg);
 
         const rFooter = ratio(over(getComputedStyle(footer).color, hoverBg), hoverBg);
         const rGroup = ratio(over(getComputedStyle(groupTitle).color, cardBg), cardBg);
-        const rGpHint = ratio(over(getComputedStyle(gpHint).color, canvas), canvas);
-        const rGpWarn = ratio(over(getComputedStyle(gpWarn).color, canvas), canvas);
+        const gpHintColor = getComputedStyle(gpHint).color;
+        const gpWarnColor = getComputedStyle(gpWarn).color;
+        const rGpHintSidebar = ratio(over(gpHintColor, gpSidebarBg), gpSidebarBg);
+        const rGpWarnSidebar = ratio(over(gpWarnColor, gpSidebarBg), gpSidebarBg);
+        const rGpHintSection = ratio(over(gpHintColor, gpSectionBg), gpSectionBg);
+        const rGpWarnSection = ratio(over(gpWarnColor, gpSectionBg), gpSectionBg);
 
         assert.ok(rFooter >= 4.5, `${theme} .palette-footer contrast is ${rFooter.toFixed(2)}:1`);
         assert.ok(rGroup >= 4.5, `${theme} .palette-group-title contrast is ${rGroup.toFixed(2)}:1`);
-        assert.ok(rGpHint >= 4.5, `${theme} .gp-tk-hint contrast is ${rGpHint.toFixed(2)}:1`);
-        assert.ok(rGpWarn >= 4.5, `${theme} .gp-tk-hint-warn contrast is ${rGpWarn.toFixed(2)}:1`);
+        assert.ok(rGpHintSidebar >= 4.5, `${theme} .gp-tk-hint on .gp-tk-sidebar contrast is ${rGpHintSidebar.toFixed(2)}:1`);
+        assert.ok(rGpWarnSidebar >= 4.5, `${theme} .gp-tk-hint-warn on .gp-tk-sidebar contrast is ${rGpWarnSidebar.toFixed(2)}:1`);
+        assert.ok(rGpHintSection >= 4.5, `${theme} .gp-tk-hint on .gp-tk-section contrast is ${rGpHintSection.toFixed(2)}:1`);
+        assert.ok(rGpWarnSection >= 4.5, `${theme} .gp-tk-hint-warn on .gp-tk-section contrast is ${rGpWarnSection.toFixed(2)}:1`);
       }
     });
   });
