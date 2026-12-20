@@ -36,6 +36,46 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _copy_dir_confined(src_dir: Path, dst_dir: Path) -> tuple[int, str]:
+    """Copy a directory input into the job folder while enforcing confinement."""
+    src_root = src_dir.resolve()
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256()
+    total_bytes = 0
+    copied_files: list[tuple[str, Path]] = []
+    for root, dirs, files in os.walk(src_root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+        for d in dirs:
+            dp = root_path / d
+            if dp.is_symlink():
+                resolved = dp.resolve()
+                if resolved != src_root and src_root not in resolved.parents:
+                    raise ValueError(f"input symlink {dp} escapes {src_dir}")
+                continue
+            (dst_dir / dp.relative_to(src_root)).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            fp = root_path / f
+            resolved = fp.resolve()
+            if resolved != src_root and src_root not in resolved.parents:
+                raise ValueError(f"input entry {fp} escapes {src_dir}")
+            if not resolved.is_file():
+                raise ValueError(f"input entry {fp} is not a regular file")
+            rel = fp.relative_to(src_root)
+            out = dst_dir / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(resolved, out)
+            total_bytes += out.stat().st_size
+            copied_files.append((rel.as_posix(), out))
+    for rel_posix, out in sorted(copied_files, key=lambda item: item[0]):
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_sha256(out).encode("ascii"))
+        h.update(b"\n")
+    return total_bytes, h.hexdigest()
+
+
 class LabContext:
     """What an adapter may do: report progress, log, record engines and artifacts."""
 
@@ -142,15 +182,27 @@ def run_job(job_dir: Path) -> int:
             src_path = Path(src)
             name = src_path.name if src_path.name.startswith(f"{slot}__") else f"{slot}__{src_path.name}"
             dst = in_dir / name
-            shutil.copyfile(src_path, dst)
-            inputs[slot] = str(dst)
-            rel_inputs[slot] = f"inputs/{dst.name}"
-            provenance["inputs"][slot] = {
-                "name": src_path.name,
-                "path": rel_inputs[slot],
-                "bytes": dst.stat().st_size,
-                "sha256": _sha256(dst),
-            }
+            if src_path.is_dir():
+                total_bytes, digest = _copy_dir_confined(src_path, dst)
+                inputs[slot] = str(dst)
+                rel_inputs[slot] = f"inputs/{dst.name}"
+                provenance["inputs"][slot] = {
+                    "name": src_path.name,
+                    "path": rel_inputs[slot],
+                    "kind": "directory",
+                    "bytes": total_bytes,
+                    "sha256": digest,
+                }
+            else:
+                shutil.copyfile(src_path, dst)
+                inputs[slot] = str(dst)
+                rel_inputs[slot] = f"inputs/{dst.name}"
+                provenance["inputs"][slot] = {
+                    "name": src_path.name,
+                    "path": rel_inputs[slot],
+                    "bytes": dst.stat().st_size,
+                    "sha256": _sha256(dst),
+                }
         module, func, adapter_path = _load_adapter(toolkit_dir, req["entry"])
         provenance["adapter"] = {"file": adapter_path.name, "sha256": _sha256(adapter_path)}
         summary = func(ctx, inputs, req["options"]) or {}

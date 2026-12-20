@@ -51,6 +51,41 @@ const LOG_TAIL_BYTES: u64 = 16 * 1024;
 const MAX_LISTED: usize = 50;
 const OPTION_TYPES: &[&str] = &["float", "int", "bool", "enum", "string"];
 
+/// Platform/wheel preflight caveats for lab toolkits whose upstream PyPI distributions lack
+/// prebuilt wheels on one or more supported OS targets.
+///
+/// Specifically, `enzo-grackle` relies on `gracklepy==1.2`, which publishes `cp312` binary wheels
+/// for Linux and macOS only and has no Windows wheel on PyPI (building from sdist on Windows
+/// requires a C/C++ compiler, HDF5, and Grackle headers).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LabPreflightCaveat {
+    pub toolkit: &'static str,
+    pub package: &'static str,
+    pub pinned_version: &'static str,
+    pub python_abi: &'static str,
+    pub wheel_platforms: &'static [&'static str],
+    pub no_wheel_platforms: &'static [&'static str],
+    pub caveat: &'static str,
+}
+
+/// Known upstream wheel/platform caveats surfaced in `GET /api/labs` and per-lab `engine.preflight`.
+pub const LAB_PREFLIGHT_CAVEATS: &[LabPreflightCaveat] = &[LabPreflightCaveat {
+    toolkit: "enzo-grackle",
+    package: "gracklepy",
+    pinned_version: "1.2",
+    python_abi: "cp312",
+    wheel_platforms: &["linux", "macos"],
+    no_wheel_platforms: &["windows"],
+    caveat: "gracklepy==1.2 provides cp312 prebuilt wheels for Linux and macOS only; no Windows wheel is published (Windows sdist builds require C/C++ toolchain, HDF5, and Grackle headers, so Windows hosts fall back to the built-in Rust model or yt HDF5 inspection).",
+}];
+
+/// Look up preflight wheel/platform caveats for a lab toolkit id, if any.
+pub fn lab_preflight_caveat(toolkit_id: &str) -> Option<&'static LabPreflightCaveat> {
+    LAB_PREFLIGHT_CAVEATS
+        .iter()
+        .find(|entry| entry.toolkit == toolkit_id)
+}
+
 // ---------------------------------------------------------------- manifest
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +98,10 @@ pub struct LabManifest {
     pub env: Option<String>,
     #[serde(default)]
     pub native_fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_directory: bool,
     pub upstream: LabUpstream,
     #[serde(default)]
     pub inputs: Vec<LabInput>,
@@ -105,6 +144,10 @@ pub struct LabInput {
     pub extensions: Vec<String>,
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_directory: bool,
     #[serde(default)]
     pub help: Option<String>,
     #[serde(default)]
@@ -187,10 +230,12 @@ pub fn validate_manifest(m: &LabManifest) -> Result<(), String> {
             ));
         }
     }
+    validate_input_kind(&m.id, m.input_kind.as_deref())?;
     for i in &m.inputs {
         if !is_slug(&i.id, 48) || i.extensions.iter().any(|e| !e.starts_with('.')) {
             return Err(format!("{}: bad input '{}'", m.id, i.id));
         }
+        validate_input_kind(&format!("{}:{}", m.id, i.id), i.input_kind.as_deref())?;
     }
     for o in &m.options {
         if !is_slug(&o.id, 48) || !OPTION_TYPES.contains(&o.kind.as_str()) {
@@ -245,6 +290,28 @@ fn check_option_value(o: &LabOption, v: &Value) -> Result<Value, String> {
         },
         other => Err(format!("unknown option type '{other}'")),
     }
+}
+
+fn validate_input_kind(ctx: &str, kind: Option<&str>) -> Result<(), String> {
+    if let Some(k) = kind {
+        if !matches!(k, "file" | "directory") {
+            return Err(format!(
+                "{ctx}: input_kind '{k}' must be 'file' or 'directory'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn input_accepts_directory(m: &LabManifest, spec: &LabInput) -> bool {
+    if spec.input_kind.as_deref() == Some("file") {
+        return false;
+    }
+    spec.accepts_directory
+        || spec.input_kind.as_deref() == Some("directory")
+        || spec.kind == "directory"
+        || m.accepts_directory
+        || m.input_kind.as_deref() == Some("directory")
 }
 
 /// Unknown keys are rejected, missing keys take the manifest default.
@@ -471,13 +538,17 @@ async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabMa
         Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => String::new(),
     };
-    json!({
+    let mut engine = json!({
         "available": !version.is_empty(),
         "version": (!version.is_empty()).then_some(version),
         "python": security::sanitized_path_label(Path::new(python)),
         "env_group": env_group,
         "env": m.env,
-    })
+    });
+    if let Some(caveat) = lab_preflight_caveat(&m.id) {
+        engine["preflight"] = json!(caveat);
+    }
+    engine
 }
 
 const LABS_LIST_CACHE_CONTROL: &str = "private, no-cache";
@@ -503,7 +574,11 @@ pub(crate) async fn labs_list_handler(
             Err(e) => errors.push(e),
         }
     }
-    let payload = json!({ "labs": labs, "errors": errors });
+    let payload = json!({
+        "labs": labs,
+        "errors": errors,
+        "preflight_caveats": LAB_PREFLIGHT_CAVEATS,
+    });
     crate::json_sha256_etag_response(&req_headers, &payload, LABS_LIST_CACHE_CONTROL)
 }
 
@@ -707,6 +782,103 @@ pub struct LabRunRequest {
     target: Option<String>,
 }
 
+/// Confine an already-canonicalized multi-file directory input (e.g., RAMSES `output_XXXXX`):
+/// verifies the directory itself stays inside `allowed_roots` and is non-sensitive, walks all
+/// subdirectories, rejects any broken or escaping symlinks (both escaping `canon_dir` and
+/// escaping `allowed_roots`), and caps total regular-file bytes at `max_bytes`.
+fn validate_confined_input_dir(
+    canon_dir: &Path,
+    allowed_roots: &[PathBuf],
+    label: &str,
+    max_bytes: u64,
+) -> Result<(), String> {
+    const MAX_DIR_ENTRIES: usize = 65_536;
+    if !canon_dir.is_dir() {
+        return Err(format!("{label} is not a directory"));
+    }
+    if !security::is_within_allowed_roots(canon_dir, allowed_roots)
+        || security::is_sensitive_home_path(canon_dir)
+    {
+        return Err(format!(
+            "Access denied: {label} '{}' is outside allowed input roots",
+            security::sanitized_path_label(canon_dir)
+        ));
+    }
+
+    let mut stack = vec![canon_dir.to_path_buf()];
+    let mut visited = 0usize;
+    let mut total_bytes = 0u64;
+
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "Cannot read {label} directory '{}': {e}",
+                security::sanitized_path_label(&dir)
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                format!(
+                    "Cannot inspect entry in {label} directory '{}': {e}",
+                    security::sanitized_path_label(&dir)
+                )
+            })?;
+            visited += 1;
+            if visited > MAX_DIR_ENTRIES {
+                return Err(format!(
+                    "{label} directory exceeds maximum entry limit ({MAX_DIR_ENTRIES})"
+                ));
+            }
+            let ep = entry.path();
+            let sym_meta = std::fs::symlink_metadata(&ep).map_err(|e| {
+                format!(
+                    "{label} cannot inspect entry '{}': {e}",
+                    security::sanitized_path_label(&ep)
+                )
+            })?;
+            let canon_entry = std::fs::canonicalize(&ep).map_err(|e| {
+                format!(
+                    "{label} contains unreadable or broken entry '{}': {e}",
+                    security::sanitized_path_label(&ep)
+                )
+            })?;
+            if !canon_entry.starts_with(canon_dir) {
+                return Err(format!(
+                    "{label} contains symlink or path '{}' escaping the input directory",
+                    security::sanitized_path_label(&ep)
+                ));
+            }
+            if !security::is_within_allowed_roots(&canon_entry, allowed_roots)
+                || security::is_sensitive_home_path(&canon_entry)
+            {
+                return Err(format!(
+                    "{label} contains entry '{}' outside allowed input roots",
+                    security::sanitized_path_label(&ep)
+                ));
+            }
+            let is_symlink = sym_meta.file_type().is_symlink();
+            if !is_symlink && canon_entry.is_dir() {
+                stack.push(canon_entry);
+            } else if canon_entry.is_file() {
+                let len = canon_entry
+                    .metadata()
+                    .map(|md| md.len())
+                    .unwrap_or(u64::MAX);
+                total_bytes = total_bytes.saturating_add(len);
+                if total_bytes > max_bytes {
+                    return Err(format!("{label} is limited to {max_bytes} bytes"));
+                }
+            } else if !canon_entry.is_dir() {
+                return Err(format!(
+                    "{label} contains unsupported non-file entry '{}'",
+                    security::sanitized_path_label(&ep)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `session:<sid>/<file>`, `example`, or `path:<server path>` inside the allowed data roots.
 fn resolve_input_ref(
     state: &AppState,
@@ -715,7 +887,7 @@ fn resolve_input_ref(
     spec: &LabInput,
     raw: &str,
 ) -> Result<PathBuf, String> {
-    let path = if let Some(rest) = raw.strip_prefix("session:") {
+    let (canon_path, allowed_roots) = if let Some(rest) = raw.strip_prefix("session:") {
         let (sid, file) = rest.split_once('/').ok_or("bad session reference")?;
         let clean = sanitize_file_name(file)
             .filter(|c| c == file)
@@ -723,32 +895,52 @@ fn resolve_input_ref(
         if !is_slug(sid, 64) {
             return Err("bad session id in reference".into());
         }
-        labs_root(state)
+        let session_inputs = labs_root(state)
             .join("sessions")
             .join(sid)
-            .join("inputs")
-            .join(clean)
+            .join("inputs");
+        let canon_root = std::fs::canonicalize(&session_inputs)
+            .map_err(|_| format!("input '{}' was not found", spec.id))?;
+        let canon = std::fs::canonicalize(canon_root.join(clean))
+            .map_err(|_| format!("input '{}' was not found", spec.id))?;
+        if !canon.starts_with(&canon_root) {
+            return Err(format!("input '{}' escapes session storage", spec.id));
+        }
+        (canon, vec![canon_root])
     } else if raw == "example" {
         let ex = spec
             .example
             .as_deref()
             .ok_or(format!("{} has no example for '{}'", m.id, spec.id))?;
-        let p = std::fs::canonicalize(toolkits.join(&m.id).join(ex))
+        let tk_root = std::fs::canonicalize(toolkits.join(&m.id))
+            .map_err(|_| "toolkit folder missing".to_string())?;
+        let canon = std::fs::canonicalize(tk_root.join(ex))
             .map_err(|_| "example file missing".to_string())?;
-        if !p.starts_with(toolkits.join(&m.id)) {
+        if !canon.starts_with(&tk_root) {
             return Err("example escapes the toolkit folder".into());
         }
-        p
+        (canon, vec![tk_root])
     } else if let Some(p) = raw.strip_prefix("path:") {
         let roots = allowed_upstream_data_roots(Some(state.cache.root()));
-        validate_upstream_local_path(p.trim(), &roots, false).map_err(|(_, e)| e)?
+        let canon = validate_upstream_local_path(p.trim(), &roots, false).map_err(|(_, e)| e)?;
+        (canon, roots)
     } else {
         return Err(format!("unknown input reference for '{}'", spec.id));
     };
-    if !path.is_file() {
+
+    let budget = spec.max_bytes.min(MAX_UPLOAD_BYTES);
+    if canon_path.is_dir() {
+        if !input_accepts_directory(m, spec) {
+            return Err(format!("input '{}' is not a file", spec.id));
+        }
+        validate_confined_input_dir(&canon_path, &allowed_roots, &spec.label, budget)?;
+        return Ok(canon_path);
+    }
+
+    if !canon_path.is_file() {
         return Err(format!("input '{}' is not a file", spec.id));
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = canon_path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if !has_allowed_ext(name, spec) {
         return Err(format!(
             "{} accepts {}",
@@ -756,14 +948,13 @@ fn resolve_input_ref(
             spec.extensions.join(", ")
         ));
     }
-    if path.metadata().map(|md| md.len()).unwrap_or(u64::MAX) > spec.max_bytes.min(MAX_UPLOAD_BYTES)
-    {
+    if canon_path.metadata().map(|md| md.len()).unwrap_or(u64::MAX) > budget {
         return Err(format!(
             "{} is limited to {} bytes",
             spec.label, spec.max_bytes
         ));
     }
-    Ok(path)
+    Ok(canon_path)
 }
 
 fn write_state(job_dir: &Path, state: &Value) {
@@ -1343,16 +1534,31 @@ fn build_export_zip_with_limit(
             }
         }
         for sub in ["inputs", "artifacts"] {
-            for e in std::fs::read_dir(dir.join(sub))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let p = e.path();
-                if let Some(n) = p.file_name().and_then(|n| n.to_str()) {
-                    let remaining = max_input_bytes.saturating_sub(total_bytes);
-                    if let Some(data) = read_bounded(&p, remaining)? {
-                        add(&mut total_bytes, &format!("{sub}/{n}"), &data)?;
+            let mut stack = vec![(dir.join(sub), sub.to_string())];
+            while let Some((cur_dir, prefix)) = stack.pop() {
+                for e in std::fs::read_dir(&cur_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let p = e.path();
+                    let Some(n) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let zip_name = format!("{prefix}/{n}");
+                    if meta.is_dir() {
+                        stack.push((p, zip_name));
+                    } else if meta.is_file() {
+                        let remaining = max_input_bytes.saturating_sub(total_bytes);
+                        if let Some(data) = read_bounded(&p, remaining)? {
+                            add(&mut total_bytes, &zip_name, &data)?;
+                        }
                     }
                 }
             }
@@ -2168,6 +2374,330 @@ def run_script(action, inputs, options):
         let b5 = axum::body::to_bytes(r5.into_body(), 4 << 20).await.unwrap();
         let j5: Value = serde_json::from_slice(&b5).unwrap();
         assert_eq!(j5["labs"][0]["name"], "Demo Updated");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_ramses_dir_toolkit(tk: &Path, id: &str, manifest_extra: &str, input_extra: &str) {
+        std::fs::create_dir_all(tk.join(id)).unwrap();
+        std::fs::write(
+            tk.join(id).join("toolkit.toml"),
+            format!(
+                r#"id = "{id}"
+name = "RAMSES Dir Test"
+{manifest_extra}
+[upstream]
+package = "osyris"
+import = "osyris"
+[[inputs]]
+id = "snapshot"
+kind = "ramses_output"
+label = "RAMSES Snapshot"
+required = true
+max_bytes = 65536
+{input_extra}
+[[actions]]
+id = "inspect"
+label = "Inspect"
+entry = "adapter.py:inspect"
+timeout_s = 60
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            tk.join(id).join("adapter.py"),
+            r#"from pathlib import Path
+def inspect(ctx, inputs, options):
+    snap = Path(inputs["snapshot"])
+    files = sorted(p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file())
+    ctx.engine("inspect", "osyris", "0.0")
+    rel = ctx.write_json("files.json", {"files": files})
+    ctx.artifact("json", rel, "Files")
+    ctx.progress(1.0, "done")
+    return {"count": len(files), "files": files}
+def run_script(action, inputs, options):
+    return "print('ramses')\n"
+"#,
+        )
+        .unwrap();
+    }
+
+    fn create_sample_ramses_output(dir: &Path) {
+        std::fs::create_dir_all(dir.join("meta")).unwrap();
+        std::fs::write(dir.join("info_00001.txt"), b"ncpu = 1\nndim = 3\n").unwrap();
+        std::fs::write(dir.join("amr_00001.out00001"), b"AMRDATA").unwrap();
+        std::fs::write(dir.join("hydro_00001.out00001"), b"HYDRODATA").unwrap();
+        std::fs::write(dir.join("meta/notes.txt"), b"ok\n").unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_input_ref_allows_confined_directory_only_when_manifest_declares_it() {
+        let root = tmp_dir("dir-input");
+        let tk = demo_toolkits(&root);
+        // 1. Toolkit declaring input_kind = "directory" on [[inputs]]
+        write_ramses_dir_toolkit(&tk, "ramses_kind", "", "input_kind = \"directory\"");
+        // 2. Toolkit declaring accepts_directory = true on [[inputs]]
+        write_ramses_dir_toolkit(&tk, "ramses_flag", "", "accepts_directory = true");
+        // 3. Toolkit declaring top-level accepts_directory = true on LabManifest
+        write_ramses_dir_toolkit(&tk, "ramses_top", "accepts_directory = true", "");
+
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        state
+            .labs
+            .set_overrides(Some("python3".into()), Some(tk.clone()));
+        let app = crate::build_router(state.clone());
+
+        let ramses_dir = root.join("data/output_00001");
+        create_sample_ramses_output(&ramses_dir);
+        let dir_ref = format!("path:{}", ramses_dir.display());
+
+        // Allowed directory passes for all three directory-accepting forms
+        for id in ["ramses_kind", "ramses_flag", "ramses_top"] {
+            let m = load_manifest(&tk, id).unwrap();
+            let resolved = resolve_input_ref(&state, &tk, &m, &m.inputs[0], &dir_ref)
+                .unwrap_or_else(|e| panic!("{id} should accept confined directory: {e}"));
+            assert_eq!(resolved, std::fs::canonicalize(&ramses_dir).unwrap());
+        }
+
+        // End-to-end lab run + export zip succeeds with directory input
+        let (code, v) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            Body::from(
+                json!({
+                    "toolkit": "ramses_kind",
+                    "action": "inspect",
+                    "inputs": { "snapshot": dir_ref },
+                    "options": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(code, StatusCode::ACCEPTED, "{v}");
+        let job_id = v["job_id"].as_str().unwrap().to_string();
+        let done = wait_terminal(&app, &job_id).await;
+        assert_eq!(done["job"]["status"], "succeeded", "{done}");
+        assert_eq!(done["summary"]["count"], 4, "{done}");
+
+        let zip_bytes =
+            build_export_zip(&root.join("cache/labs/jobs").join(&job_id), None, None).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+        assert!(
+            zip.by_name("inputs/snapshot__output_00001/info_00001.txt")
+                .is_ok(),
+            "directory input members must be archived in export zip"
+        );
+
+        // Non-directory-accepting toolkit STILL rejects the directory
+        let demo_m = load_manifest(&tk, "demo").unwrap();
+        let demo_err =
+            resolve_input_ref(&state, &tk, &demo_m, &demo_m.inputs[0], &dir_ref).unwrap_err();
+        assert!(
+            demo_err.contains("is not a file"),
+            "non-directory toolkit must reject directory: {demo_err}"
+        );
+        let (rej_code, rej_v) = call(
+            &app,
+            "POST",
+            "/api/labs/run",
+            Body::from(
+                json!({
+                    "toolkit": "demo",
+                    "action": "echo",
+                    "inputs": { "data": dir_ref },
+                    "options": {}
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(rej_code, StatusCode::BAD_REQUEST, "{rej_v}");
+
+        // Missing directory is rejected
+        let m_kind = load_manifest(&tk, "ramses_kind").unwrap();
+        let missing_ref = format!("path:{}", root.join("data/output_99999_missing").display());
+        let missing_err =
+            resolve_input_ref(&state, &tk, &m_kind, &m_kind.inputs[0], &missing_ref).unwrap_err();
+        assert!(
+            missing_err.contains("does not exist"),
+            "missing dir must be rejected: {missing_err}"
+        );
+
+        // Directory outside allowed roots is rejected even when manifest accepts directories
+        let outside_dir = root.join("outside_root/output_00002");
+        create_sample_ramses_output(&outside_dir);
+        let allowed_only = vec![std::fs::canonicalize(root.join("data")).unwrap()];
+        let out_err = validate_confined_input_dir(
+            &std::fs::canonicalize(&outside_dir).unwrap(),
+            &allowed_only,
+            "RAMSES Snapshot",
+            65536,
+        )
+        .unwrap_err();
+        assert!(
+            out_err.contains("outside allowed input roots"),
+            "directory outside allowed roots must be rejected: {out_err}"
+        );
+
+        // Invalid input_kind in manifest is rejected at load time
+        write_ramses_dir_toolkit(&tk, "bad_kind", "", "input_kind = \"socket\"");
+        assert!(load_manifest(&tk, "bad_kind").is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_input_ref_rejects_escaping_and_broken_symlinks_in_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = tmp_dir("dir-symlink-escape");
+        let tk = demo_toolkits(&root);
+        write_ramses_dir_toolkit(&tk, "ramses", "", "input_kind = \"directory\"");
+        let m = load_manifest(&tk, "ramses").unwrap();
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+
+        // Sibling secret inside temp_dir (so inside allowed roots, but outside output_00001!)
+        let outside_secret = root.join("secret.txt");
+        std::fs::write(&outside_secret, b"TOP_SECRET\n").unwrap();
+        let outside_subdir = root.join("outside_subdir");
+        std::fs::create_dir_all(&outside_subdir).unwrap();
+        std::fs::write(outside_subdir.join("leak.txt"), b"LEAK\n").unwrap();
+
+        // 1. Escaping file symlink inside directory must be rejected
+        let dir_file_escape = root.join("output_00001");
+        create_sample_ramses_output(&dir_file_escape);
+        symlink(&outside_secret, dir_file_escape.join("hydro_escape.out00001")).unwrap();
+        let err = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("path:{}", dir_file_escape.display()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("escaping the input directory"),
+            "escaping file symlink must be rejected: {err}"
+        );
+
+        // 2. Escaping directory symlink inside directory must be rejected
+        let dir_sub_escape = root.join("output_00002");
+        create_sample_ramses_output(&dir_sub_escape);
+        symlink(&outside_subdir, dir_sub_escape.join("sub_escape")).unwrap();
+        let err = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("path:{}", dir_sub_escape.display()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("escaping the input directory"),
+            "escaping subdir symlink must be rejected: {err}"
+        );
+
+        // 3. Broken symlink inside directory must be rejected
+        let dir_broken = root.join("output_00003");
+        create_sample_ramses_output(&dir_broken);
+        symlink(root.join("nonexistent_target"), dir_broken.join("broken_link")).unwrap();
+        let err = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("path:{}", dir_broken.display()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unreadable or broken entry"),
+            "broken symlink must be rejected: {err}"
+        );
+
+        // 4. Symlinked root pointing outside allowed roots (e.g. /etc) must be rejected
+        let root_escape = root.join("output_etc_link");
+        symlink(Path::new("/etc"), &root_escape).unwrap();
+        let err = resolve_input_ref(
+            &state,
+            &tk,
+            &m,
+            &m.inputs[0],
+            &format!("path:{}", root_escape.display()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("outside allowed"),
+            "root symlink escaping allowed roots must be rejected: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn enzo_grackle_preflight_metadata_documents_cp312_wheel_and_windows_caveat() {
+        let caveat = lab_preflight_caveat("enzo-grackle")
+            .expect("enzo-grackle preflight caveat must be registered");
+        assert_eq!(caveat.package, "gracklepy");
+        assert_eq!(caveat.pinned_version, "1.2");
+        assert_eq!(caveat.python_abi, "cp312");
+        assert_eq!(caveat.wheel_platforms, &["linux", "macos"]);
+        assert_eq!(caveat.no_wheel_platforms, &["windows"]);
+        assert!(caveat.caveat.contains("gracklepy==1.2"));
+        assert!(caveat.caveat.contains("cp312"));
+        assert!(caveat.caveat.contains("Windows"));
+
+        let root = tmp_dir("preflight-meta");
+        let tk = demo_toolkits(&root);
+        std::fs::create_dir_all(tk.join("enzo-grackle")).unwrap();
+        std::fs::write(
+            tk.join("enzo-grackle/toolkit.toml"),
+            r#"id = "enzo-grackle"
+name = "Enzo / Grackle"
+env = "cgm"
+[upstream]
+package = "gracklepy"
+import = "pygrackle"
+tested_version = "1.2"
+[[actions]]
+id = "cool"
+label = "Cooling"
+entry = "adapter.py:cool"
+"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(root.join("ui"), root.join("cache"));
+        state
+            .labs
+            .set_overrides(Some("nonexistent-python-for-preflight-test".into()), Some(tk));
+        let app = crate::build_router(state);
+
+        let (code, list_v) = call(&app, "GET", "/api/labs", Body::empty()).await;
+        assert_eq!(code, StatusCode::OK);
+        let caveats = list_v["preflight_caveats"]
+            .as_array()
+            .expect("GET /api/labs must include preflight_caveats");
+        assert!(
+            caveats.iter().any(|c| c["toolkit"] == "enzo-grackle"
+                && c["package"] == "gracklepy"
+                && c["pinned_version"] == "1.2"
+                && c["python_abi"] == "cp312"),
+            "{caveats:?}"
+        );
+
+        let (code, get_v) = call(&app, "GET", "/api/labs/enzo-grackle", Body::empty()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(get_v["engine"]["preflight"]["package"], "gracklepy");
+        assert_eq!(get_v["engine"]["preflight"]["pinned_version"], "1.2");
+        assert_eq!(get_v["engine"]["preflight"]["python_abi"], "cp312");
+        assert_eq!(
+            get_v["engine"]["preflight"]["no_wheel_platforms"],
+            json!(["windows"])
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
