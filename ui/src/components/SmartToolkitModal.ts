@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -195,7 +196,7 @@ export function fmtSci(v: number, digits = 2): string {
   return v.toExponential(digits);
 }
 
-type SmartTab = 'sed' | 'corner' | 'tables' | 'export';
+type SmartTab = 'sed' | 'corner' | 'tables' | 'export' | 'lab';
 
 const PRESET_MAP: Record<string, { name: string; req: SmartToolkitRequest }> = {
   ceers_obscured_agn: {
@@ -315,6 +316,7 @@ export class SmartToolkitModal {
   private isOpenState = false;
   private isPopout = false;
   private activeTab: SmartTab = 'sed';
+  private labView: LabView | null = null;
   private req: SmartToolkitRequest = defaultSmartRequest();
   private result: SmartToolkitResult | null = null;
   private bridgeStatus: SmartBridgeStatus | null = null;
@@ -388,14 +390,21 @@ export class SmartToolkitModal {
     void this.fetchBridgeStatus();
     if (!this.result) {
       void this.runFit();
-    } else {
-      this.renderActiveView();
     }
-    const closeBtn = this.dialog.querySelector<HTMLButtonElement>('[data-action="close"]');
-    closeBtn?.focus();
+    if (this.activeTab === 'lab') {
+      this.renderActiveView();
+      this.dialog.querySelector<HTMLButtonElement>('#sm-tk-tab-lab')?.focus();
+    } else {
+      if (this.result) {
+        this.renderActiveView();
+      }
+      const closeBtn = this.dialog.querySelector<HTMLButtonElement>('[data-action="close"]');
+      closeBtn?.focus();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this._unbindRovingTablists();
@@ -421,6 +430,7 @@ export class SmartToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.focusTrap = null;
     this.isOpenState = false;
@@ -500,6 +510,26 @@ export class SmartToolkitModal {
       .sm-tk-btn-primary:hover { background: #075985; border-color: #075985; }
       .sm-tk-body {
         flex: 1; min-height: 0; display: grid; grid-template-columns: 310px 1fr;
+      }
+      .sm-tk-body.sm-tk-body-lab {
+        grid-template-columns: 1fr;
+      }
+      .sm-tk-body.sm-tk-body-lab .sm-tk-sidebar,
+      .sm-tk-body.sm-tk-body-lab .sm-tk-kpis,
+      .sm-tk-body.sm-tk-body-lab [data-slot="error-box"],
+      .sm-tk-body.sm-tk-body-lab [data-slot="upstream-banner"] {
+        display: none;
+      }
+      .sm-tk-dialog.sm-tk-mode-lab [data-slot="bridge-badge"],
+      .sm-tk-dialog.sm-tk-mode-lab [data-action="install-env"],
+      .sm-tk-dialog.sm-tk-mode-lab [data-action="run-upstream"] {
+        display: none !important;
+      }
+      .sm-tk-lab-pane {
+        flex: 1; min-height: 0; display: flex; flex-direction: column;
+      }
+      .sm-tk-lab-pane[hidden] {
+        display: none;
       }
       .sm-tk-sidebar {
         padding: 14px; overflow-y: auto;
@@ -759,6 +789,7 @@ export class SmartToolkitModal {
             <button type="button" id="sm-tk-tab-corner" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-corner" tabindex="-1" data-tab="corner">Posterior Corner &amp; Marginals</button>
             <button type="button" id="sm-tk-tab-tables" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-tables" tabindex="-1" data-tab="tables">Credible Intervals &amp; Bands</button>
             <button type="button" id="sm-tk-tab-export" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-export" tabindex="-1" data-tab="export">Python Bridge &amp; BibTeX</button>
+            <button type="button" id="sm-tk-tab-lab" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-lab" tabindex="-1" data-tab="lab" data-tooltip="Runs SMART Bayesian SED fitter on your photometry table">Your data</button>
           </div>
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>
@@ -767,6 +798,7 @@ export class SmartToolkitModal {
             <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><div class="sm-tk-skeleton-layer" data-slot="corner-skeleton" hidden></div><canvas role="img" class="sm-tk-canvas" data-cursor="crosshair" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
             <div id="sm-tk-panel-tables" role="tabpanel" aria-labelledby="sm-tk-tab-tables" tabindex="0" data-view="tables" style="display:none"></div>
             <div id="sm-tk-panel-export" role="tabpanel" aria-labelledby="sm-tk-tab-export" tabindex="0" data-view="export" style="display:none"></div>
+            <div id="sm-tk-panel-lab" role="tabpanel" aria-labelledby="sm-tk-tab-lab" tabindex="0" class="sm-tk-lab-pane" data-view="lab" hidden style="display:none"></div>
           </div>
         </section>
       </div>
@@ -1326,14 +1358,49 @@ export class SmartToolkitModal {
     setKpi('lir', fmtFinite(diagnostics.log10_l_ir_lsun, 2));
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.dialog?.querySelector<HTMLElement>('#sm-tk-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('smart', {
+        onNotify: this.cb.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'sed';
+          this.syncTabState();
+          this.renderActiveView();
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private renderActiveView(): void {
     if (!this.dialog) return;
     this.renderErrorBox();
     this.renderUpstreamBanner();
-    (['sed', 'corner', 'tables', 'export'] as const).forEach((v) => {
+    const isLab = this.activeTab === 'lab';
+    this.dialog.querySelector('.sm-tk-body')?.classList.toggle('sm-tk-body-lab', isLab);
+    this.dialog.classList.toggle('sm-tk-mode-lab', isLab);
+    (['sed', 'corner', 'tables', 'export', 'lab'] as const).forEach((v) => {
       const el = this.dialog?.querySelector<HTMLElement>(`[data-view="${v}"]`);
-      if (el) el.style.display = this.activeTab === v ? '' : 'none';
+      if (el) {
+        const active = this.activeTab === v;
+        el.style.display = active ? '' : 'none';
+        if (v === 'lab') el.hidden = !active;
+      }
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (!this.result) return;
     if (this.activeTab === 'sed') {
       this.drawSedCanvas();
@@ -1351,6 +1418,7 @@ export class SmartToolkitModal {
   }
 
   private drawSedCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="sed"]');
     if (!canvas || !this.result) return;
     const setup = prepareHiDpiCanvas(canvas, { fallbackW: 760, fallbackH: 440 });
@@ -1581,6 +1649,7 @@ export class SmartToolkitModal {
   }
 
   private drawCornerCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.dialog?.querySelector<HTMLCanvasElement>('[data-canvas="corner"]');
     if (!canvas || !this.result) return;
     const setup = prepareHiDpiCanvas(canvas, { fallbackW: 760, fallbackH: 460 });

@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
@@ -25,7 +26,7 @@ import {
 
 export type PowderdaySnapshotSuite = 'fire2' | 'illustris_tng' | 'gizmo_simba' | 'custom';
 export type PowderdayDustLaw = 'draine_mw' | 'calzetti' | 'smc';
-export type PowderdayTabId = 'sed' | 'images' | 'dust' | 'firefly';
+export type PowderdayTabId = 'sed' | 'images' | 'dust' | 'firefly' | 'lab';
 
 export interface PowderdayToolkitRequest {
   preset_id: string;
@@ -509,6 +510,20 @@ function ensureStyles(): void {
   flex: 1;
   overflow: hidden;
 }
+.pd-body.pd-body-lab {
+  grid-template-columns: 1fr;
+}
+.pd-body.pd-body-lab .pd-sidebar,
+.pd-body.pd-body-lab .pd-kpi-grid,
+.pd-body.pd-body-lab .pd-error-banner,
+.pd-body.pd-body-lab .pd-footer {
+  display: none;
+}
+.pd-modal-card.pd-mode-lab [data-pd-bridge],
+.pd-modal-card.pd-mode-lab [data-pd-install],
+.pd-modal-card.pd-mode-lab [data-pd-run-upstream] {
+  display: none !important;
+}
 .pd-sidebar {
   padding: 14px 16px;
   border-right: 1px solid rgba(148, 163, 184, 0.18);
@@ -619,6 +634,17 @@ function ensureStyles(): void {
   border: 1px solid rgba(148, 163, 184, 0.2);
   background: #070d18;
   overflow: hidden;
+}
+.pd-canvas-wrap[hidden],
+.pd-lab-pane[hidden] {
+  display: none;
+}
+.pd-lab-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
 }
 .pd-canvas {
   display: block;
@@ -786,6 +812,7 @@ export class PowderdayToolkitModal {
   private uploadedSedOverlay: { xs: number[]; ys: number[] } | null = null;
   private installBusy = false;
   private activeTab: PowderdayTabId = 'sed';
+  private labView: LabView | null = null;
   private isOpen = false;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
@@ -897,11 +924,13 @@ export class PowderdayToolkitModal {
               <button type="button" id="pd-tab-images" class="pd-tab" data-cursor="pointer" data-pd-tab="images" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Mock Images (UV / Opt / JWST / ALMA)</button>
               <button type="button" id="pd-tab-dust" class="pd-tab" data-cursor="pointer" data-pd-tab="dust" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">3D Dust Temperature T(r)</button>
               <button type="button" id="pd-tab-firefly" class="pd-tab" data-cursor="pointer" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
+              <button type="button" id="pd-tab-lab" class="pd-tab" data-cursor="pointer" data-pd-tab="lab" role="tab" aria-selected="false" aria-controls="pd-panel-lab" tabindex="-1" data-tooltip="Runs powderday radiative transfer on your snapshot or parameters_model.py">Your data</button>
             </div>
             <div id="pd-tabpanel" class="pd-canvas-wrap" role="tabpanel" aria-labelledby="pd-tab-sed">
               <div class="pd-skeleton-layer" data-pd-canvas-skeleton hidden></div>
               <canvas role="img" class="pd-canvas" data-cursor="crosshair" data-pd-canvas aria-label="Powderday diagnostic plot"></canvas>
             </div>
+            <div id="pd-panel-lab" class="pd-lab-pane" role="tabpanel" aria-labelledby="pd-tab-lab" tabindex="0" hidden></div>
             <div class="pd-footer">
               <div class="pd-status-text" data-pd-status role="status" aria-live="polite">Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>
               <div class="pd-export-row">
@@ -1092,9 +1121,7 @@ export class PowderdayToolkitModal {
     this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.pdTab as PowderdayTabId;
-        this.activeTab = tab;
-        this.syncTabState();
-        this.renderCanvas();
+        this.switchTab(tab);
       });
     });
 
@@ -1147,9 +1174,50 @@ export class PowderdayToolkitModal {
       this.statusText.textContent = 'Copied Powderday + Firefly + FSPS BibTeX citations to clipboard.';
     });
 
+    this.bindTablist();
+    this.syncTabState();
+  }
+
+  private bindTablist(): void {
     this.unbindTablist?.();
     this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop.querySelector<HTMLElement>('#pd-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('powderday', {
+        onNotify: this.options.onNotify,
+        onOpenBuiltin: () => this.switchTab('sed'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(tab: PowderdayTabId): void {
+    this.activeTab = tab;
     this.syncTabState();
+    const isLab = tab === 'lab';
+    this.backdrop.querySelector('.pd-body')?.classList.toggle('pd-body-lab', isLab);
+    this.backdrop.querySelector('.pd-modal-card')?.classList.toggle('pd-mode-lab', isLab);
+    const builtinPanel = this.backdrop.querySelector<HTMLElement>('#pd-tabpanel');
+    const labPanel = this.backdrop.querySelector<HTMLElement>('#pd-panel-lab');
+    if (builtinPanel) builtinPanel.hidden = isLab;
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderCanvas();
   }
 
   private syncTabState(): void {
@@ -1159,7 +1227,7 @@ export class PowderdayToolkitModal {
       tab.classList.toggle('is-active', tab.dataset.pdTab === this.activeTab);
     }
     const panel = this.backdrop.querySelector<HTMLElement>('#pd-tabpanel');
-    if (panel) {
+    if (panel && this.activeTab !== 'lab') {
       panel.setAttribute('aria-labelledby', `pd-tab-${this.activeTab}`);
     }
   }
@@ -1221,6 +1289,7 @@ export class PowderdayToolkitModal {
     this.isOpen = true;
     this.backdrop.hidden = false;
     this.backdrop.setAttribute('aria-hidden', 'false');
+    this.bindTablist();
     this.syncTabState();
     this.focusTrap.activate({ focusFirst: false });
     if (!this.resizeObserver) {
@@ -1228,8 +1297,13 @@ export class PowderdayToolkitModal {
         if (this.isOpen) this.renderCanvas();
       });
     }
-    const closeBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-close]');
-    closeBtn?.focus();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.backdrop.querySelector<HTMLButtonElement>('#pd-tab-lab')?.focus();
+    } else {
+      const closeBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-close]');
+      closeBtn?.focus();
+    }
     void this.fetchBridgeStatus();
     void this.runSolver();
   }
@@ -1239,6 +1313,9 @@ export class PowderdayToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.disposeLabView();
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -1255,6 +1332,7 @@ export class PowderdayToolkitModal {
   }
 
   public destroy(): void {
+    this.disposeLabView();
     this.close();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -1634,7 +1712,7 @@ export class PowderdayToolkitModal {
   }
 
   private renderCanvas(): void {
-    if (!this.result) return;
+    if (this.activeTab === 'lab' || !this.result) return;
     const prep = prepareHiDpiCanvas(this.canvas);
     if (!prep) return;
     const { ctx, w: width, h: height } = prep;

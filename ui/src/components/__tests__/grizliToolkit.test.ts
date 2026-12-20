@@ -91,8 +91,8 @@ describe('grizli Toolkit UI & wiring', () => {
     assert.ok(csv.includes('1.250000,3.450000,0.210000,3.400000,0.420000,0.92000'));
   });
 
-  it('opens as an accessible dialog with four selectable tabs, with no dot separators, native titles, and ships light-theme and reduced-motion rules', async () => {
-    await assertModalShell({ name: 'GrizliToolkitModal', create: () => new GrizliToolkitModal(), tabs: 4, panels: 1, themeRules: true });
+  it('opens as an accessible dialog with five selectable tabs, with no dot separators, native titles, and ships light-theme and reduced-motion rules', async () => {
+    await assertModalShell({ name: 'GrizliToolkitModal', create: () => new GrizliToolkitModal(), tabs: 5, panels: 2, themeRules: true });
   });
 
   // Residual source check: font tokens, the WCAG colour and the stale-response guard are not observable without a full solver run.
