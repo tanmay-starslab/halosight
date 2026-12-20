@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { triggerToolkitEnvInstall } from '../lib/toolkitRealTools';
@@ -21,7 +22,7 @@ export type MesaPresetId =
   | 'massive_15msun'
   | 'massive_40msun_wr'
   | 'metal_poor_pop2';
-export type MesaTabId = 'hr' | 'kippenhahn' | 'core' | 'export';
+export type MesaTabId = 'hr' | 'kippenhahn' | 'core' | 'export' | 'lab';
 
 export interface MesaTrackPoint {
   model_number: number;
@@ -218,7 +219,7 @@ export function formatMesaLifetime(myr: number | null | undefined): string {
 }
 
 const MESA_WIND_SCHEMES: ReadonlySet<string> = new Set(['reimers', 'blocker', 'dutch', 'none']);
-const MESA_TABS: ReadonlySet<string> = new Set(['hr', 'kippenhahn', 'core', 'export']);
+const MESA_TABS: ReadonlySet<string> = new Set(['hr', 'kippenhahn', 'core', 'export', 'lab']);
 const DEFAULT_MESA_STEPS = 140;
 
 export const MESA_TRACK_CSV_COLUMNS = [
@@ -445,6 +446,7 @@ export class MesaToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: MesaTabId = 'hr';
+  private labView: LabView | null = null;
   private errorMsg: string | null = null;
   private result: MesaRunResponse | null = null;
   private bridgeStatus: MesaBridgeStatus | null = null;
@@ -591,6 +593,7 @@ export class MesaToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -621,6 +624,7 @@ export class MesaToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close();
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
@@ -628,6 +632,26 @@ export class MesaToolkitModal {
     this.unsubTheme?.();
     this.unsubTheme = null;
     this.el.remove();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#mesa-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('mesa', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('hr'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private async probeBridgeStatus(): Promise<void> {
@@ -1022,6 +1046,13 @@ export class MesaToolkitModal {
           min-height: 0;
           overflow: hidden;
         }
+        .mesa-body.mesa-body-lab {
+          grid-template-columns: 1fr;
+        }
+        .mesa-body.mesa-body-lab .mesa-sidebar,
+        .mesa-body.mesa-body-lab .mesa-kpi-strip {
+          display: none;
+        }
         .mesa-kpi-strip {
           display: grid;
           grid-template-columns: repeat(6, minmax(0, 1fr));
@@ -1192,6 +1223,7 @@ export class MesaToolkitModal {
               <button type="button" role="tab" tabindex="-1" id="mesa-tab-kippenhahn" aria-controls="mesa-panel-kippenhahn" aria-selected="false" data-cursor="pointer" data-mesa-tab="kippenhahn" class="btn-secondary">Kippenhahn Zones</button>
               <button type="button" role="tab" tabindex="-1" id="mesa-tab-core" aria-controls="mesa-panel-core" aria-selected="false" data-cursor="pointer" data-mesa-tab="core" class="btn-secondary">Core T<sub>c</sub> vs &rho;<sub>c</sub></button>
               <button type="button" role="tab" tabindex="-1" id="mesa-tab-export" aria-controls="mesa-panel-export" aria-selected="false" data-cursor="pointer" data-mesa-tab="export" class="btn-secondary">inlist &amp; Scripts</button>
+              <button type="button" role="tab" tabindex="-1" id="mesa-tab-lab" aria-controls="mesa-panel-lab" aria-selected="false" data-cursor="pointer" data-mesa-tab="lab" class="btn-secondary" data-tooltip="Runs mesa_reader itself on your history or profile file">Your data</button>
             </div>
 
             <div style="flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:10px;">
@@ -1247,6 +1279,8 @@ export class MesaToolkitModal {
                   <pre class="mesa-bibtex-pre" style="margin:0;padding:10px;border-radius:8px;overflow:auto;max-height:160px;font-family:${UI_MONO};font-size:0.74rem;"></pre>
                 </div>
               </section>
+
+              <section id="mesa-panel-lab" role="tabpanel" aria-labelledby="mesa-tab-lab" data-mesa-panel="lab" hidden style="display:none;flex-direction:column;gap:10px;flex:1;min-height:0;"></section>
             </div>
           </main>
         </div>
@@ -1521,11 +1555,18 @@ export class MesaToolkitModal {
   private setActiveTab(tab: MesaTabId): void {
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-mesa-tab]')), (btn) => btn.dataset.mesaTab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.mesa-body')?.classList.toggle('mesa-body-lab', isLab);
+    if (this.bridgeBadgeEl) this.bridgeBadgeEl.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('[data-mesa-panel]').forEach((panel) => {
       const visible = panel.dataset.mesaPanel === tab;
       panel.hidden = !visible;
       panel.style.display = visible ? 'flex' : 'none';
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.result) {
       this.renderCanvases();
     }
@@ -1602,7 +1643,7 @@ export class MesaToolkitModal {
   }
 
   private renderCanvases(): void {
-    if (!this.result) return;
+    if (!this.result || this.activeTab === 'lab') return;
     if (this.activeTab === 'hr') this.drawHrDiagram();
     if (this.activeTab === 'kippenhahn') this.drawKippenhahnDiagram();
     if (this.activeTab === 'core') this.drawCoreTrack();

@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { labApi, type LabJobView, type LabManifest } from '../../lib/labClient';
+import { RbcodesToolkitModal } from '../RbcodesToolkitModal';
+import { ArepoSublinkToolkitModal } from '../ArepoSublinkToolkitModal';
+import { SwiftToolkitModal } from '../SwiftToolkitModal';
+import { GizmoFireToolkitModal } from '../GizmoFireToolkitModal';
+import { MesaToolkitModal } from '../MesaToolkitModal';
+
+interface Tier1LabCase {
+  labId: string;
+  pkgName: string;
+  tabSelector: string;
+  builtinTabSelector: string;
+  bodyLabSelector: string;
+  create: () => {
+    el?: HTMLElement;
+    open: () => void;
+    close: (opts?: { silent?: boolean }) => void;
+    destroy: () => void;
+  };
+}
+
+const TIER1_CASES: readonly Tier1LabCase[] = [
+  {
+    labId: 'rbcodes',
+    pkgName: 'rbcodes',
+    tabSelector: '#rbc-tab-lab',
+    builtinTabSelector: '#rbc-tab-spectrum',
+    bodyLabSelector: '.rbc-tk-body.rbc-tk-body-lab',
+    create: () => new RbcodesToolkitModal(),
+  },
+  {
+    labId: 'arepo-sublink',
+    pkgName: 'illustris-python',
+    tabSelector: '#arepo-tab-lab',
+    builtinTabSelector: '#arepo-tab-voronoi',
+    bodyLabSelector: '.arepo-body.arepo-body-lab',
+    create: () => new ArepoSublinkToolkitModal(),
+  },
+  {
+    labId: 'swift',
+    pkgName: 'swiftsimio',
+    tabSelector: '#swt-tab-lab',
+    builtinTabSelector: '#swt-tab-baryon',
+    bodyLabSelector: '.swt-body.swt-body-lab',
+    create: () => new SwiftToolkitModal(),
+  },
+  {
+    labId: 'gizmo-fire',
+    pkgName: 'gizmo-analysis',
+    tabSelector: '#gf-tab-lab',
+    builtinTabSelector: '#gf-tab-sfh',
+    bodyLabSelector: '.gizmo-fire-body.gizmo-fire-body-lab',
+    create: () => new GizmoFireToolkitModal(),
+  },
+  {
+    labId: 'mesa',
+    pkgName: 'mesa-reader',
+    tabSelector: '#mesa-tab-lab',
+    builtinTabSelector: '#mesa-tab-hr',
+    bodyLabSelector: '.mesa-body.mesa-body-lab',
+    create: () => new MesaToolkitModal(),
+  },
+];
+
+function makeManifest(labId: string, pkgName: string): LabManifest {
+  return {
+    id: labId,
+    name: labId,
+    summary: `Upstream ${pkgName} lab`,
+    upstream: {
+      package: pkgName,
+      import: pkgName.replace(/-/g, '_'),
+      citation: 'Test citation',
+      backend_id: labId,
+    },
+    inputs: [
+      {
+        id: 'input',
+        kind: 'table',
+        label: 'Input file',
+        required: false,
+        extensions: ['.dat', '.hdf5'],
+        max_bytes: 1024,
+      },
+    ],
+    options: [
+      {
+        id: 'figure',
+        type: 'bool',
+        label: 'Plot',
+        default: true,
+      },
+    ],
+    actions: [
+      {
+        id: 'run',
+        label: `Run ${pkgName}`,
+        entry: 'adapter.py:run',
+        timeout_s: 60,
+        outputs: ['table:summary'],
+      },
+    ],
+  };
+}
+
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+describe('Tier-1 real-upstream LabView integration in existing modals (happy-dom)', () => {
+  for (const c of TIER1_CASES) {
+    it(`${c.labId}: mounts LabView with exact manifest id, switches tabs cleanly, and disposes on close()`, async () => {
+      await withDom(async ({ document }) => {
+        const origFetch = globalThis.fetch;
+        const origGetLab = labApi.getLab;
+        const origGetSession = labApi.getSession;
+        const origSessions = labApi.sessions;
+        const origJob = labApi.job;
+        const origRun = labApi.run;
+        const origCreateObjectURL = globalThis.URL.createObjectURL;
+        const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+
+        const requestedLabIds: string[] = [];
+        const createdUrls: string[] = [];
+        const revokedUrls: string[] = [];
+        let jobPolls = 0;
+
+        (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = () => {
+          const url = `blob:${c.labId}-${createdUrls.length + 1}`;
+          createdUrls.push(url);
+          return url;
+        };
+        (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = (u: string) => {
+          revokedUrls.push(u);
+        };
+
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({}), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          })) as typeof fetch;
+
+        labApi.getLab = async (id: string) => {
+          requestedLabIds.push(id);
+          return {
+            manifest: makeManifest(id, c.pkgName),
+            engine: { available: true, package: c.pkgName, version: '1.0.0', python: 'python3' },
+          };
+        };
+        labApi.getSession = async () => null;
+        labApi.sessions = async () => [];
+        labApi.run = async () => ({ job_id: `${c.labId}-job-1` });
+        labApi.job = async (jobId: string): Promise<LabJobView> => {
+          jobPolls += 1;
+          return {
+            job: { job_id: jobId, toolkit: c.labId, action: 'run', status: 'running' },
+            progress: 0.5,
+            stage: 'running',
+            engines: [{ step: 'run', package: c.pkgName, version: '1.0.0' }],
+            artifacts: [],
+            messages: [],
+            summary: null,
+            log_tail: '',
+          };
+        };
+
+        const modal = c.create();
+        try {
+          if (modal.el && !modal.el.isConnected) document.body.appendChild(modal.el);
+          modal.open();
+          await tick();
+
+          // LabView is lazy-mounted only when switching to the Your data tab
+          assert.equal(requestedLabIds.length, 0);
+          const labTab = document.body.querySelector<HTMLButtonElement>(c.tabSelector);
+          assert.ok(labTab, `${c.labId}: missing ${c.tabSelector}`);
+          assert.equal(labTab.getAttribute('role'), 'tab');
+          assert.equal(labTab.getAttribute('aria-selected'), 'false');
+          assert.equal(labTab.dataset.cursor, 'pointer');
+          assert.ok((labTab.dataset.tooltip ?? '').length > 0, `${c.labId}: lab tab needs data-tooltip`);
+
+          labTab.click();
+          await tick();
+
+          assert.equal(labTab.getAttribute('aria-selected'), 'true');
+          assert.equal(labTab.getAttribute('tabindex'), '0');
+          assert.deepEqual(requestedLabIds, [c.labId]);
+          assert.ok(document.body.querySelector(c.bodyLabSelector), `${c.labId}: missing ${c.bodyLabSelector}`);
+
+          const labViewEl = document.body.querySelector<HTMLElement>(`.lab-view[data-lab-toolkit="${c.labId}"]`);
+          assert.ok(labViewEl, `${c.labId}: LabView element not mounted with data-lab-toolkit="${c.labId}"`);
+          assert.ok(labViewEl.querySelector(`[data-lab-run="run"]`), `${c.labId}: LabView action button not rendered`);
+          assert.match(labViewEl.querySelector('[data-lab-badge]')?.textContent ?? '', new RegExp(`${c.pkgName} 1\\.0\\.0`));
+
+          // No dots/pipes or native title attributes in mounted LabView
+          assert.doesNotMatch(labViewEl.textContent ?? '', /[\u00b7\u2022]/);
+          assert.equal(labViewEl.querySelectorAll('[title]').length, 0);
+
+          // Switching to built-in tab preserves existing UI & clicking back preserves LabView
+          const builtinTab = document.body.querySelector<HTMLButtonElement>(c.builtinTabSelector);
+          assert.ok(builtinTab, `${c.labId}: missing ${c.builtinTabSelector}`);
+          builtinTab.click();
+          await tick(10);
+          assert.equal(builtinTab.getAttribute('aria-selected'), 'true');
+          assert.equal(document.body.querySelector(c.bodyLabSelector), null);
+
+          labTab.click();
+          await tick(10);
+          assert.equal(requestedLabIds.length, 1, `${c.labId}: LabView should not reload on tab switch`);
+
+          // Start a running job to verify poll timer cleanup on close()
+          labViewEl.querySelector<HTMLButtonElement>('[data-lab-run="run"]')?.click();
+          await tick(30);
+          const pollsAtClose = jobPolls;
+          assert.ok(pollsAtClose >= 1, `${c.labId}: expected at least 1 poll while running`);
+
+          // Closing modal disposes LabView cleanly and stops polling
+          modal.close({ silent: true });
+          assert.equal(
+            document.body.querySelector(`.lab-view[data-lab-toolkit="${c.labId}"]`),
+            null,
+            `${c.labId}: close() must remove LabView from DOM`,
+          );
+
+          await tick(1100);
+          assert.equal(jobPolls, pollsAtClose, `${c.labId}: poll timer must stop on close()`);
+
+          // Re-opening on the lab tab mounts a fresh LabView cleanly
+          modal.open();
+          await tick();
+          assert.equal(requestedLabIds.length, 2);
+          assert.ok(document.body.querySelector(`.lab-view[data-lab-toolkit="${c.labId}"]`));
+        } finally {
+          modal.destroy();
+          globalThis.fetch = origFetch;
+          labApi.getLab = origGetLab;
+          labApi.getSession = origGetSession;
+          labApi.sessions = origSessions;
+          labApi.job = origJob;
+          labApi.run = origRun;
+          (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = origCreateObjectURL;
+          (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = origRevokeObjectURL;
+        }
+      });
+    });
+  }
+});

@@ -6,6 +6,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getModalFocusableElements, ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
@@ -23,7 +24,7 @@ export type GizmoFirePresetId =
   | 'm10q_isolated_dwarf'
   | 'm13a1_massive_group';
 
-export type GizmoFireTabId = 'sfh' | 'cgm' | 'ks' | 'script';
+export type GizmoFireTabId = 'sfh' | 'cgm' | 'ks' | 'script' | 'lab';
 
 export interface GizmoFireConfig {
   preset: GizmoFirePresetId;
@@ -368,6 +369,13 @@ function ensureStyles(): void {
   flex: 1;
   min-height: 0;
 }
+.gizmo-fire-body.gizmo-fire-body-lab {
+  grid-template-columns: 1fr;
+}
+.gizmo-fire-body.gizmo-fire-body-lab .gizmo-fire-sidebar,
+.gizmo-fire-body.gizmo-fire-body-lab .gizmo-fire-kpi-grid {
+  display: none;
+}
 .gizmo-fire-sidebar {
   padding: 14px;
   border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.16));
@@ -601,6 +609,7 @@ export class GizmoFireToolkitModal {
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
   private realBridge: RealDataBridgeBarHandle | null = null;
+  private labView: LabView | null = null;
   private uploadedRef: string | null = null;
   private runRequestGen = 0;
   private debounceTimer: number | null = null;
@@ -681,11 +690,15 @@ export class GizmoFireToolkitModal {
     void this.fetchBridgeStatus();
     void this.runModel();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
@@ -698,6 +711,7 @@ export class GizmoFireToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.realBridge?.destroy();
     this.realBridge = null;
     this.cancelPendingWork();
@@ -710,6 +724,25 @@ export class GizmoFireToolkitModal {
       this.overlay = null;
     }
     this.isOpenFlag = false;
+  }
+
+  private ensureLabViewMounted(host: HTMLElement | null): void {
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('gizmo-fire', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('sfh'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private focusInitialElement(): void {
@@ -847,6 +880,7 @@ export class GizmoFireToolkitModal {
               <button type="button" id="gf-tab-cgm" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="cgm" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Multiphase CGM Profiles</button>
               <button type="button" id="gf-tab-ks" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="ks" aria-controls="gf-canvas-wrap" aria-selected="false" tabindex="-1">Kennicutt-Schmidt &amp; GMC</button>
               <button type="button" id="gf-tab-script" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="script" aria-controls="gf-script-pane" aria-selected="false" tabindex="-1">Python &amp; BibTeX</button>
+              <button type="button" id="gf-tab-lab" class="gizmo-fire-tab" data-cursor="pointer" role="tab" data-tab="lab" aria-controls="gf-lab-pane" aria-selected="false" tabindex="-1" data-tooltip="Runs gizmo_analysis itself on your HDF5 snapshot">Your data</button>
             </div>
 
             <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap" role="tabpanel" aria-labelledby="gf-tab-sfh">
@@ -878,6 +912,8 @@ export class GizmoFireToolkitModal {
               </div>
               <pre class="gizmo-fire-code-block" id="gf-code-bibtex"></pre>
             </div>
+
+            <div class="gizmo-fire-lab-pane" id="gf-lab-pane" role="tabpanel" aria-labelledby="gf-tab-lab" style="display:none;"></div>
           </section>
         </div>
 
@@ -1082,7 +1118,7 @@ export class GizmoFireToolkitModal {
     }
 
     this.resizeHandler = () => {
-      if (this.isOpenFlag && this.activeTab !== 'script') {
+      if (this.isOpenFlag && this.activeTab !== 'script' && this.activeTab !== 'lab') {
         this.renderCanvas();
       }
     };
@@ -1095,17 +1131,29 @@ export class GizmoFireToolkitModal {
     if (!root) return;
     const tabs = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     syncRovingTablistState(tabs, (b) => b.dataset.tab === tab);
+    const isScript = tab === 'script';
+    const isLab = tab === 'lab';
+    root.querySelector('.gizmo-fire-body')?.classList.toggle('gizmo-fire-body-lab', isLab);
+    const pill = root.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) pill.hidden = isLab;
     const canvasWrap = root.querySelector<HTMLElement>('#gf-canvas-wrap');
     const scriptPane = root.querySelector<HTMLElement>('#gf-script-pane');
+    const labPane = root.querySelector<HTMLElement>('#gf-lab-pane');
     if (canvasWrap && scriptPane) {
-      const isScript = tab === 'script';
-      canvasWrap.style.display = isScript ? 'none' : 'block';
+      canvasWrap.style.display = isScript || isLab ? 'none' : 'block';
       scriptPane.style.display = isScript ? 'flex' : 'none';
-      if (!isScript) {
+      if (!isScript && !isLab) {
         canvasWrap.setAttribute('aria-labelledby', `gf-tab-${tab}`);
       }
     }
-    if (tab !== 'script') {
+    if (labPane) {
+      labPane.style.display = isLab ? 'block' : 'none';
+    }
+    if (isLab) {
+      this.ensureLabViewMounted(labPane);
+      return;
+    }
+    if (!isScript) {
       this.renderCanvas();
     }
   }
@@ -1252,7 +1300,7 @@ export class GizmoFireToolkitModal {
       this.renderBridgeStatus();
       this.renderKpis();
       this.renderScripts();
-      if (this.activeTab !== 'script') {
+      if (this.activeTab !== 'script' && this.activeTab !== 'lab') {
         this.renderCanvas();
       }
       if (statusEl) {

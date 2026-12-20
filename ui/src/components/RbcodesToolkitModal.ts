@@ -10,6 +10,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { fetchEnvs } from '../lib/managedEnvs';
 import {
@@ -356,7 +357,7 @@ export function buildRbcodesCsv(res: RbcodesToolkitResponse): string {
   return `${lines.join('\n')}\n`;
 }
 
-type ActiveTab = 'spectrum' | 'aodm' | 'code';
+type ActiveTab = 'spectrum' | 'aodm' | 'code' | 'lab';
 
 export interface RbcodesToolkitModalOptions {
   onNotify?: (title: string, subtitle?: string) => void;
@@ -760,6 +761,9 @@ function ensureStyles(): void {
   .rbc-tk-body { grid-template-columns: 1fr; }
   .rbc-tk-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+.rbc-tk-body.rbc-tk-body-lab { grid-template-columns: 1fr; }
+.rbc-tk-body.rbc-tk-body-lab .rbc-tk-sidebar,
+.rbc-tk-body.rbc-tk-body-lab .rbc-tk-kpi-grid { display: none; }
 `;
   document.head.appendChild(style);
 }
@@ -795,6 +799,8 @@ export class RbcodesToolkitModal {
   private backdrop: HTMLDivElement | null = null;
   private isOpenFlag = false;
   private isPopout = false;
+  private activeTab: ActiveTab = 'spectrum';
+  private labView: LabView | null = null;
   private request: RbcodesToolkitRequest = defaultRbcodesRequest();
   private lastResult: RbcodesToolkitResponse | null = null;
   private bridgeStatus: RbcodesBridgeStatus | null = null;
@@ -857,12 +863,16 @@ export class RbcodesToolkitModal {
     this.q<HTMLButtonElement>('#rbc-close-btn')?.focus();
     void this.fetchBridgeStatus();
     void this.runAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.isOpenFlag) return;
     this.abortPendingRequests();
     this.isOpenFlag = false;
@@ -879,11 +889,32 @@ export class RbcodesToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close({ silent: true });
     for (const obs of this.resizeObservers) obs.disconnect();
     this.resizeObservers = [];
     this.backdrop?.remove();
     this.backdrop = null;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.q<HTMLElement>('#rbc-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('rbcodes', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('spectrum'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private abortPendingRequests(): void {
@@ -1093,6 +1124,7 @@ export class RbcodesToolkitModal {
               <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-controls="rbc-panel-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum" data-cursor="pointer">Spectrum &amp; Continuum</button>
               <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-controls="rbc-panel-aodm" aria-selected="false" tabindex="-1" data-tab="aodm" data-cursor="pointer">AODM &amp; Kinematics</button>
               <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-controls="rbc-panel-code" aria-selected="false" tabindex="-1" data-tab="code" data-cursor="pointer">Python &amp; BibTeX</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-lab" aria-controls="rbc-panel-lab" aria-selected="false" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs rbcodes itself on your spectrum">Your data</button>
             </div>
 
             <div class="rbc-tk-loading" data-rbc-loading hidden></div>
@@ -1145,6 +1177,8 @@ export class RbcodesToolkitModal {
                 <pre class="rbc-tk-code" id="rbc-bib-code"></pre>
               </div>
             </section>
+
+            <section class="rbc-tk-panel" id="rbc-panel-lab" role="tabpanel" aria-labelledby="rbc-tab-lab" data-rbc-lab-host></section>
           </main>
         </div>
       </div>
@@ -1292,7 +1326,7 @@ export class RbcodesToolkitModal {
       const canvas = this.q<HTMLCanvasElement>(canvasId);
       if (canvas?.parentElement) {
         const obs = observeElementResize(canvas.parentElement, () => {
-          if (this.lastResult) this.renderCanvases(this.lastResult);
+          if (this.lastResult && this.activeTab !== 'lab') this.renderCanvases(this.lastResult);
         });
         if (obs) this.resizeObservers.push(obs);
       }
@@ -1300,7 +1334,8 @@ export class RbcodesToolkitModal {
   }
 
   private switchTab(tab: ActiveTab): void {
-    const tabs: ActiveTab[] = ['spectrum', 'aodm', 'code'];
+    this.activeTab = tab;
+    const tabs: ActiveTab[] = ['spectrum', 'aodm', 'code', 'lab'];
     for (const t of tabs) {
       const btn = this.q<HTMLButtonElement>(`#rbc-tab-${t}`);
       if (btn) {
@@ -1308,6 +1343,14 @@ export class RbcodesToolkitModal {
         btn.setAttribute('tabindex', t === tab ? '0' : '-1');
       }
       this.q<HTMLElement>(`#rbc-panel-${t}`)?.classList.toggle('active', t === tab);
+    }
+    const isLab = tab === 'lab';
+    this.q<HTMLElement>('.rbc-tk-body')?.classList.toggle('rbc-tk-body-lab', isLab);
+    const badge = this.q<HTMLElement>('#rbc-bridge-badge');
+    if (badge) badge.hidden = isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
     }
     if (this.lastResult) {
       this.renderCanvases(this.lastResult);
@@ -1681,7 +1724,9 @@ export class RbcodesToolkitModal {
     setText('#rbc-py-code', res.run_rbcodes_py);
     setText('#rbc-bib-code', res.bibtex);
 
-    this.renderCanvases(res);
+    if (this.activeTab !== 'lab') {
+      this.renderCanvases(res);
+    }
   }
 
   private isLightTheme(): boolean {

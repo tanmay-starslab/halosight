@@ -270,6 +270,6 @@ describe('MesaToolkitModal (MESA 1D Stellar Evolution & Kippenhahn Studio)', () 
     assert.ok(code.includes('triggerToolkitEnvInstall'), 'must wire 1-click managed dyn env install');
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
-    await assertModalShell({ name: 'MesaToolkitModal', create: () => new MesaToolkitModal(), tabs: 4, liveRegion: true, tooltips: false });
+    await assertModalShell({ name: 'MesaToolkitModal', create: () => new MesaToolkitModal(), tabs: 5, liveRegion: true, tooltips: false });
   });
 });

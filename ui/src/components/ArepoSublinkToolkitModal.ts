@@ -12,6 +12,7 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { LabView } from './LabView';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -27,7 +28,7 @@ export type ArepoSublinkPresetId =
   | 'tng50_highz_starburst'
   | 'tng50_dwarf_disk';
 
-export type ArepoSublinkTabId = 'voronoi' | 'smbh' | 'merger';
+export type ArepoSublinkTabId = 'voronoi' | 'smbh' | 'merger' | 'lab';
 export type ArepoExportTabId = 'param' | 'sublink';
 
 export interface VoronoiCellBin {
@@ -289,6 +290,7 @@ export class ArepoSublinkToolkitModal {
   private params: ArepoSublinkParams = { ...PRESET_DEFAULTS.tng50_mw_analog };
   private activeTab: ArepoSublinkTabId = 'voronoi';
   private activeExportTab: ArepoExportTabId = 'param';
+  private labView: LabView | null = null;
   private lastResponse: ArepoSublinkResponse | null = null;
   private lastStatus: ArepoSublinkExternalStatus | null = null;
   private fetchTimer: number | null = null;
@@ -332,9 +334,13 @@ export class ArepoSublinkToolkitModal {
 
     void this.fetchStatus();
     void this.runModel();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     if (!this.openFlag) {
       this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
@@ -364,6 +370,7 @@ export class ArepoSublinkToolkitModal {
 
   destroy(): void {
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.realBridge?.destroy();
     this.realBridge = null;
     this.close({ silent: true });
@@ -372,6 +379,26 @@ export class ArepoSublinkToolkitModal {
     this.unbindExportTablist?.();
     this.unbindExportTablist = null;
     this.el.remove();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('[data-role="lab-panel"]');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('arepo-sublink', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('voronoi'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private handleKeydown(ev: KeyboardEvent): void {
@@ -391,6 +418,12 @@ export class ArepoSublinkToolkitModal {
       style.id = 'cgs-arepo-responsive-styles';
       style.textContent = `
         .arepo-mini-tab { min-height: 24px; }
+        .arepo-tab { min-height: 24px; min-width: 24px; }
+        .arepo-body.arepo-body-lab { grid-template-columns: 1fr; }
+        .arepo-body.arepo-body-lab .arepo-controls,
+        .arepo-body.arepo-body-lab .arepo-kpi-strip,
+        .arepo-body.arepo-body-lab .arepo-plot-wrap,
+        .arepo-body.arepo-body-lab .arepo-lower-grid { display: none; }
         @media (max-width: 1024px) {
           .arepo-body { grid-template-columns: 1fr !important; overflow-y: auto; }
           .arepo-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -596,11 +629,14 @@ export class ArepoSublinkToolkitModal {
               <button type="button" role="tab" id="arepo-tab-voronoi" aria-controls="arepo-plot-panel" aria-selected="true" tabindex="0" class="arepo-tab active" data-tab="voronoi" data-cursor="pointer">Voronoi Mesh &amp; CFL</button>
               <button type="button" role="tab" id="arepo-tab-smbh" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="smbh" data-cursor="pointer">SMBH Feedback &amp; Quenching</button>
               <button type="button" role="tab" id="arepo-tab-merger" aria-controls="arepo-plot-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="merger" data-cursor="pointer">SubLink Tree &amp; Ex-Situ</button>
+              <button type="button" role="tab" id="arepo-tab-lab" aria-controls="arepo-lab-panel" aria-selected="false" tabindex="-1" class="arepo-tab" data-tab="lab" data-cursor="pointer" data-tooltip="Runs illustris_python itself on your HDF5 snapshot">Your data</button>
             </div>
 
             <div class="arepo-plot-wrap" id="arepo-plot-panel" role="tabpanel" aria-labelledby="arepo-tab-voronoi" data-role="plot-panel">
               <canvas role="img" class="arepo-canvas" data-cursor="crosshair" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
             </div>
+
+            <section class="arepo-lab-panel" id="arepo-lab-panel" role="tabpanel" aria-labelledby="arepo-tab-lab" data-role="lab-panel" hidden></section>
 
             <div class="arepo-lower-grid">
               <section class="arepo-panel">
@@ -830,8 +866,21 @@ export class ArepoSublinkToolkitModal {
       this.el.querySelectorAll<HTMLButtonElement>('[data-role="main-tablist"] [role="tab"]'),
     );
     syncRovingTablistState(tabs, (t) => t.dataset.tab === tab);
-    const panel = this.el.querySelector<HTMLElement>('[data-role="plot-panel"]');
-    panel?.setAttribute('aria-labelledby', `arepo-tab-${tab}`);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.arepo-body')?.classList.toggle('arepo-body-lab', isLab);
+    const pill = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) pill.hidden = isLab;
+    const plotPanel = this.el.querySelector<HTMLElement>('[data-role="plot-panel"]');
+    const labPanel = this.el.querySelector<HTMLElement>('[data-role="lab-panel"]');
+    if (plotPanel) {
+      plotPanel.hidden = isLab;
+      if (!isLab) plotPanel.setAttribute('aria-labelledby', `arepo-tab-${tab}`);
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.drawActiveCanvas();
   }
 
@@ -1278,6 +1327,7 @@ export class ArepoSublinkToolkitModal {
   }
 
   private drawActiveCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.el.querySelector<HTMLCanvasElement>('.arepo-canvas');
     if (!canvas || !this.lastResponse) return;
     const rect = canvas.getBoundingClientRect();
