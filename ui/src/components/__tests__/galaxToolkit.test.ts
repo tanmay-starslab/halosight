@@ -54,12 +54,12 @@ describe('GalaxToolkitModal configuration, icon, registration, and UI invariants
     assert.equal(fmtGalaxSci(Number.NaN, 1), '--');
   });
 
-  it('opens as an accessible dialog with four selectable tabs, no dot separators, no native titles and the shipped theme and focus rules', async () => {
+  it('opens as an accessible dialog with five selectable tabs, no dot separators, no native titles and the shipped theme and focus rules', async () => {
     await assertModalShell({
       name: 'GalaxToolkitModal',
       create: () => new GalaxToolkitModal(),
-      tabs: 4,
-      panels: 4,
+      tabs: 5,
+      panels: 5,
       tooltips: true,
       themeRules: true,
       canvases: true,

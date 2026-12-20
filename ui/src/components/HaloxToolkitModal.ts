@@ -18,7 +18,9 @@ import {
 } from '../lib/toolkitRealTools';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import { LabView } from './LabView';
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
 export type HaloxHmfModel = 'tinker08' | 'tinker10';
 export type HaloxConcModel = 'diemer19' | 'dutton14';
@@ -135,6 +137,7 @@ export interface HaloxUpstreamHmfRow {
 
 export interface HaloxToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
   presetId?: string;
 }
 
@@ -383,6 +386,64 @@ function ensureHaloxStyles(): void {
       overflow-y: auto;
       min-height: 0;
     }
+    .halox-body.halox-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .halox-body.halox-body-lab .halox-controls {
+      display: none;
+    }
+    .halox-dialog.halox-mode-lab #halox-bridge-badge,
+    .halox-dialog.halox-mode-lab #halox-install-env-btn,
+    .halox-dialog.halox-mode-lab #halox-run-upstream-btn {
+      display: none !important;
+    }
+    .halox-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+      padding-bottom: 8px;
+    }
+    .halox-tab {
+      appearance: none;
+      min-width: 24px;
+      min-height: 24px;
+      padding: 5px 11px;
+      border-radius: 7px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: transparent;
+      color: #cbd5e1;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .halox-tab[aria-selected="true"] {
+      background: rgba(14, 165, 233, 0.2);
+      border-color: #38bdf8;
+      color: #f8fafc;
+    }
+    .halox-tab:focus-visible {
+      outline: 2px solid #38bdf8;
+      outline-offset: 2px;
+    }
+    [data-theme="light"] .halox-tab {
+      color: #334155;
+      border-color: #cbd5e1;
+    }
+    [data-theme="light"] .halox-tab[aria-selected="true"] {
+      background: #e0f2fe;
+      border-color: #0284c7;
+      color: #0c4a6e;
+    }
+    .halox-panel-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+    .halox-panel-wrap[hidden] {
+      display: none;
+    }
     @media (max-width: 920px) {
       .halox-body { grid-template-columns: 1fr; }
     }
@@ -529,7 +590,7 @@ function ensureHaloxStyles(): void {
       gap: 8px;
     }
     @media (prefers-reduced-motion: reduce) {
-      .halox-overlay, .halox-btn { transition: none !important; animation: none !important; }
+      .halox-overlay, .halox-btn, .halox-tab { transition: none !important; animation: none !important; }
     }
   `;
   document.head.appendChild(style);
@@ -540,6 +601,7 @@ export class HaloxToolkitModal {
   private focusTrap: ModalFocusTrap | null = null;
   private readonly root: HTMLDivElement;
   private readonly onPopOut?: () => void;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private req: HaloxToolkitRequest = { ...HALOX_DEFAULT_REQUEST };
   private result: HaloxToolkitResult | null = null;
   private bridgeStatus: HaloxBridgeStatus | null = null;
@@ -550,6 +612,9 @@ export class HaloxToolkitModal {
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private installBusy = false;
   private viewMode: 'hmf' | 'pk' = 'hmf';
+  private activeTab: 'charts' | 'lab' = 'charts';
+  private labView: LabView | null = null;
+  private rovingTablistCleanups: Array<() => void> = [];
   private isOpen = false;
   private resizeObservers: ResizeObserver[] = [];
   private activeRequestToken = 0;
@@ -557,6 +622,7 @@ export class HaloxToolkitModal {
 
   constructor(options: HaloxToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
+    this.onNotify = options.onNotify;
     if (options.presetId && HALOX_PRESET_MAP[options.presetId]) {
       this.req = { ...HALOX_PRESET_MAP[options.presetId] };
     }
@@ -693,6 +759,11 @@ export class HaloxToolkitModal {
           </div>
 
           <div class="halox-main">
+            <div class="halox-tabs" role="tablist" aria-label="halox views">
+              <button type="button" id="halox-tab-charts" class="halox-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="halox-panel-charts" data-halox-tab="charts" data-cursor="pointer">HMF &amp; Bias</button>
+              <button type="button" id="halox-tab-lab" class="halox-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="halox-panel-lab" data-halox-tab="lab" data-cursor="pointer" data-tooltip="Runs halox on your halo catalog or cosmology parameters">Your data</button>
+            </div>
+            <div id="halox-panel-charts" class="halox-panel-wrap" role="tabpanel" aria-labelledby="halox-tab-charts">
             <div id="halox-kpis-skeleton" style="display:none;"></div>
             <div class="halox-kpis" id="halox-kpis">
               <div class="halox-kpi"><div class="halox-kpi-label">S<sub>8</sub> = &sigma;<sub>8</sub>(&Omega;<sub>m</sub>/0.3)<sup>1/2</sup></div><div class="halox-kpi-val" id="halox-kpi-s8">--</div></div>
@@ -722,6 +793,8 @@ export class HaloxToolkitModal {
             </div>
 
             <div class="halox-status-bar" id="halox-status" role="status" aria-live="polite">Ready. Native Rust forward-mode autodiff engine mirrors JAX halox sensitivities.</div>
+            </div>
+            <div id="halox-panel-lab" class="halox-panel-wrap" role="tabpanel" aria-labelledby="halox-tab-lab" hidden></div>
           </div>
         </div>
       </div>
@@ -732,6 +805,13 @@ export class HaloxToolkitModal {
     this.q('#halox-close-btn')?.addEventListener('click', () => this.close());
     this.root.addEventListener('click', (e) => {
       if (e.target === this.root) this.close();
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>('[data-halox-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.haloxTab as 'charts' | 'lab' | undefined;
+        if (tab) this.switchTab(tab);
+      });
     });
 
     this.q('#halox-popout-btn')?.addEventListener('click', () => {
@@ -1014,9 +1094,69 @@ export class HaloxToolkitModal {
     this.root.setAttribute('aria-hidden', 'false');
     this.syncInputsFromRequest();
     (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
-    this.q<HTMLButtonElement>('#halox-close-btn')?.focus();
+    this.bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.q<HTMLButtonElement>('#halox-tab-lab')?.focus();
+    } else {
+      this.q<HTMLButtonElement>('#halox-close-btn')?.focus();
+    }
     void this.fetchBridgeStatus();
     await this.runSolver();
+  }
+
+  private bindRovingTablists(): void {
+    this.unbindRovingTablists();
+    this.rovingTablistCleanups = Array.from(
+      this.root.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-halox-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.haloxTab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
+  }
+
+  private unbindRovingTablists(): void {
+    for (const fn of this.rovingTablistCleanups) fn();
+    this.rovingTablistCleanups = [];
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.q<HTMLElement>('#halox-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('halox', {
+        onNotify: this.onNotify,
+        onOpenBuiltin: () => this.switchTab('charts'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(tab: 'charts' | 'lab'): void {
+    this.activeTab = tab;
+    const tabs = Array.from(this.root.querySelectorAll<HTMLButtonElement>('[data-halox-tab]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.haloxTab === tab);
+    const isLab = tab === 'lab';
+    this.q('.halox-body')?.classList.toggle('halox-body-lab', isLab);
+    this.q('.halox-dialog')?.classList.toggle('halox-mode-lab', isLab);
+    const chartsPanel = this.q<HTMLElement>('#halox-panel-charts');
+    const labPanel = this.q<HTMLElement>('#halox-panel-lab');
+    if (chartsPanel) chartsPanel.hidden = isLab;
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderPlots();
   }
 
   private destroyed = false;
@@ -1032,6 +1172,8 @@ export class HaloxToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.isOpen = false;
     this.root.classList.remove('open');
@@ -1045,6 +1187,8 @@ export class HaloxToolkitModal {
 
   public destroy(): void {
     this.destroyed = true;
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.focusTrap = null;
@@ -1407,6 +1551,7 @@ export class HaloxToolkitModal {
   }
 
   private renderPlots(): void {
+    if (this.activeTab === 'lab') return;
     const upRows = this.getActiveUpstreamHmfRows();
     if (!this.result && !upRows) return;
     this.renderHmfOrPkPlot();

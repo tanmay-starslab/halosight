@@ -9,6 +9,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
@@ -162,6 +163,7 @@ export interface GalapyToolkitResult {
 
 export interface GalapyToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
   onRunUpstream?: (handoff: {
     redshift: number;
     points: Array<{ label: string; wave_um: number; flux_ujy: number; err_ujy: number }>;
@@ -475,6 +477,22 @@ export function ensureGalapyToolkitStyles(): void {
       min-height: 0;
       overflow: hidden;
     }
+    .gp-tk-body.gp-tk-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .gp-tk-body.gp-tk-body-lab .gp-tk-sidebar,
+    .gp-tk-body.gp-tk-body-lab .gp-tk-kpis,
+    .gp-tk-body.gp-tk-body-lab .gp-tk-error-banner,
+    .gp-tk-body.gp-tk-body-lab .gp-tk-status-bar {
+      display: none;
+    }
+    .gp-tk-dialog.gp-tk-mode-lab .gp-tk-tabs .gp-tk-header-actions,
+    .gp-tk-dialog.gp-tk-mode-lab [data-slot="engine-badge"],
+    .gp-tk-dialog.gp-tk-mode-lab [data-action="install-env"],
+    .gp-tk-dialog.gp-tk-mode-lab [data-action="run-upstream"],
+    .gp-tk-dialog.gp-tk-mode-lab [data-action="run"] {
+      display: none;
+    }
     .gp-tk-sidebar {
       border-right: 1px solid rgba(148, 163, 184, 0.16);
       padding: 14px;
@@ -595,6 +613,8 @@ export function ensureGalapyToolkitStyles(): void {
     }
     .gp-tk-tab {
       appearance: none;
+      min-width: 24px;
+      min-height: 24px;
       border: 1px solid rgba(148, 163, 184, 0.24);
       background: transparent;
       color: #cbd5e1;
@@ -617,6 +637,9 @@ export function ensureGalapyToolkitStyles(): void {
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+    .gp-tk-panel-wrap[hidden] {
+      display: none;
     }
     .gp-tk-canvas-box {
       position: relative;
@@ -887,7 +910,7 @@ export function ensureGalapyToolkitStyles(): void {
   document.head.appendChild(style);
 }
 
-type ActiveTab = 'sed' | 'sfh' | 'photometry' | 'export';
+type ActiveTab = 'sed' | 'sfh' | 'photometry' | 'export' | 'lab';
 type SedDisplayMode = 'fnu_obs' | 'nu_lnu_rest';
 
 export class GalapyToolkitModal {
@@ -897,7 +920,11 @@ export class GalapyToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -911,6 +938,7 @@ export class GalapyToolkitModal {
   private readonly options: GalapyToolkitModalOptions;
   private isOpen = false;
   private activeTab: ActiveTab = 'sed';
+  private labView: LabView | null = null;
   private sedMode: SedDisplayMode = 'fnu_obs';
   private req: GalapyToolkitRequest = defaultGalapyRequest();
   private result: GalapyToolkitResult | null = null;
@@ -1123,6 +1151,7 @@ export class GalapyToolkitModal {
                 <button type="button" id="gp-tk-tab-sfh" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">SFH &amp; Energy Balance</button>
                 <button type="button" id="gp-tk-tab-photometry" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">Photometry (25 Bands)</button>
                 <button type="button" id="gp-tk-tab-export" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" data-cursor="pointer" aria-controls="gp-tk-tabpanel" aria-selected="false">Python &amp; BibTeX</button>
+                <button type="button" id="gp-tk-tab-lab" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="lab" data-cursor="pointer" aria-controls="gp-tk-panel-lab" aria-selected="false" data-tooltip="Runs galapy on your photometry table or parameters">Your data</button>
               </div>
               <div class="gp-tk-header-actions">
                 <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-cursor="pointer" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
@@ -1135,6 +1164,7 @@ export class GalapyToolkitModal {
             <div class="gp-tk-error-banner" data-slot="error-banner" role="alert" aria-live="assertive" hidden></div>
 
             <div id="gp-tk-tabpanel" class="gp-tk-panel-wrap" data-slot="panel" role="tabpanel" aria-labelledby="gp-tk-tab-sed">${this.buildPanelSkeletonHtml()}</div>
+            <div id="gp-tk-panel-lab" class="gp-tk-panel-wrap" data-slot="lab-panel" role="tabpanel" aria-labelledby="gp-tk-tab-lab" hidden></div>
 
             <footer class="gp-tk-status-bar">
               <span data-slot="status-text" role="status" aria-live="polite">Ready</span>
@@ -1228,10 +1258,7 @@ export class GalapyToolkitModal {
       btn.addEventListener('click', () => {
         const nextTab = btn.dataset.tab as ActiveTab;
         if (!nextTab || nextTab === this.activeTab) return;
-        this.activeTab = nextTab;
-        syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === nextTab);
-        this.backdrop.querySelector<HTMLElement>('#gp-tk-tabpanel')?.setAttribute('aria-labelledby', `gp-tk-tab-${nextTab}`);
-        this.renderActivePanel();
+        this.switchTab(nextTab);
       });
     });
 
@@ -1433,11 +1460,16 @@ export class GalapyToolkitModal {
     this.backdrop.querySelector<HTMLButtonElement>('[data-action="close"]')?.focus();
     void this.fetchStatus();
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.backdrop.querySelector<HTMLButtonElement>('#gp-tk-tab-lab')?.focus();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -1453,8 +1485,9 @@ export class GalapyToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
-    this.close();
+    this.close({ silent: true });
     this.backdrop.remove();
   }
 
@@ -1721,9 +1754,59 @@ export class GalapyToolkitModal {
       .join('');
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop.querySelector<HTMLElement>('#gp-tk-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('galapy', {
+        onNotify: this.options.onNotify,
+        onOpenBuiltin: () => this.switchTab('sed'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(nextTab: ActiveTab): void {
+    this.activeTab = nextTab;
+    syncRovingTablistState(
+      Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (b) => b.dataset.tab === nextTab,
+    );
+    const isLab = nextTab === 'lab';
+    this.backdrop.querySelector('.gp-tk-body')?.classList.toggle('gp-tk-body-lab', isLab);
+    this.backdrop.querySelector('.gp-tk-dialog')?.classList.toggle('gp-tk-mode-lab', isLab);
+    const panelWrap = this.backdrop.querySelector<HTMLElement>('#gp-tk-tabpanel');
+    const labPanel = this.backdrop.querySelector<HTMLElement>('#gp-tk-panel-lab');
+    if (panelWrap) {
+      panelWrap.hidden = isLab;
+      if (!isLab) {
+        panelWrap.setAttribute('aria-labelledby', `gp-tk-tab-${nextTab}`);
+      }
+    }
+    if (labPanel) {
+      labPanel.hidden = !isLab;
+    }
+    if (isLab) {
+      this.resizeObserver?.disconnect();
+      this.resizeObserver = null;
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderActivePanel();
+  }
+
   private renderActivePanel(): void {
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    if (this.activeTab === 'lab') return;
     const panel = this.backdrop.querySelector<HTMLElement>('[data-slot="panel"]');
     if (!panel || !this.result) return;
 

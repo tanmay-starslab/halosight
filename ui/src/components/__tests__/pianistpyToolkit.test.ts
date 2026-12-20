@@ -18,8 +18,8 @@ import {
 } from '../PianistpyToolkitModal';
 
 describe('Dual-Engine PIANISTpy Toolkit Modal & Wiring', () => {
-  it('opens as an accessible dialog with 4 selectable tabs, no dot separators, no native titles and the shipped theme rules', async () => {
-    await assertModalShell({ name: 'PianistpyToolkitModal', create: () => new PianistpyToolkitModal(), tabs: 4, themeRules: true, canvases: true, liveRegion: true });
+  it('opens as an accessible dialog with 5 selectable tabs, no dot separators, no native titles and the shipped theme rules', async () => {
+    await assertModalShell({ name: 'PianistpyToolkitModal', create: () => new PianistpyToolkitModal(), tabs: 5, themeRules: true, canvases: true, liveRegion: true });
   });
 
   it('asks the status endpoint on open, posts the run, and aborts the in-flight run on close', async () => {
