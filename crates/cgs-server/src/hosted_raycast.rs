@@ -220,13 +220,16 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
             return parsed;
         }
     }
-    let lower = object_id.trim().to_ascii_lowercase();
+    let trimmed = object_id.trim();
+    let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("icm-") {
         AtlasScale::Icm
     } else if lower.starts_with("igm-") {
         AtlasScale::Igm
     } else if lower.starts_with("ism-") {
         AtlasScale::Ism
+    } else if !lower.starts_with("cgm-") && is_icm_cells_live_raw_id(trimmed) {
+        AtlasScale::Icm
     } else {
         AtlasScale::Cgm
     }
@@ -264,6 +267,110 @@ pub(crate) fn is_tng300_icm_live_cells_raw_id(raw_id: &str) -> bool {
     TNG300_ICM_LIVE_CELLS_RAW_IDS.contains(&raw_id)
 }
 
+/// The 362 ICM clusters (352 TNG-Cluster + 10 SIMBA-100) whose 400 kpc `cgs-bricked/1`
+/// packs (`gas.cgsb`, `gas.cgsb-idx`, `gas.cgsb.json` with `brick_max_map_h_kpc`) are live in
+/// `tanmay-starslab/icm-cells-0` (`icm-atlas-web-{0,1}` hold sightlines and metadata only).
+/// Sorted for `binary_search`.
+const ICM_CELLS_LIVE_RAW_IDS: [&str; 362] = [
+    "simba100_c01_h0", "simba100_c02_h1", "simba100_c03_h2", "simba100_c04_h4",
+    "simba100_c05_h5", "simba100_c06_h6", "simba100_c07_h3", "simba100_c08_h9",
+    "simba100_c09_h8", "simba100_c10_h12", "tngc_h0", "tngc_h10017312",
+    "tngc_h10087222", "tngc_h10157377", "tngc_h10219640", "tngc_h10293151",
+    "tngc_h10351662", "tngc_h10422957", "tngc_h10484363", "tngc_h10545631",
+    "tngc_h10612178", "tngc_h10672584", "tngc_h1068507", "tngc_h10739656",
+    "tngc_h10809596", "tngc_h10886163", "tngc_h10943032", "tngc_h11009511",
+    "tngc_h11069985", "tngc_h11128914", "tngc_h11186149", "tngc_h11247535",
+    "tngc_h11318647", "tngc_h11375025", "tngc_h11433807", "tngc_h11484512",
+    "tngc_h11543591", "tngc_h11603245", "tngc_h11659115", "tngc_h11713845",
+    "tngc_h11767506", "tngc_h11823213", "tngc_h11876224", "tngc_h11929315",
+    "tngc_h11988351", "tngc_h12045847", "tngc_h12109947", "tngc_h12169414",
+    "tngc_h12224103", "tngc_h12274768", "tngc_h12334208", "tngc_h12381782",
+    "tngc_h12432056", "tngc_h12485362", "tngc_h12534413", "tngc_h12582631",
+    "tngc_h12632860", "tngc_h1263653", "tngc_h12698185", "tngc_h12755885",
+    "tngc_h12816749", "tngc_h12871237", "tngc_h12925049", "tngc_h12981983",
+    "tngc_h13035077", "tngc_h13083432", "tngc_h13133868", "tngc_h13176044",
+    "tngc_h13231280", "tngc_h13291544", "tngc_h13341116", "tngc_h13388143",
+    "tngc_h13432142", "tngc_h13479426", "tngc_h13532711", "tngc_h13581051",
+    "tngc_h13634459", "tngc_h13686751", "tngc_h13737849", "tngc_h13792287",
+    "tngc_h13845328", "tngc_h13886810", "tngc_h13927129", "tngc_h13988217",
+    "tngc_h14038844", "tngc_h14084296", "tngc_h14128437", "tngc_h14179019",
+    "tngc_h14219518", "tngc_h14258311", "tngc_h14300805", "tngc_h1431487",
+    "tngc_h14346919", "tngc_h14397702", "tngc_h14441698", "tngc_h14486018",
+    "tngc_h14528100", "tngc_h14579813", "tngc_h14623683", "tngc_h14664682",
+    "tngc_h14718371", "tngc_h14760358", "tngc_h14814156", "tngc_h14859514",
+    "tngc_h14900038", "tngc_h14940417", "tngc_h14985016", "tngc_h15031462",
+    "tngc_h15087132", "tngc_h15125179", "tngc_h15172951", "tngc_h15214679",
+    "tngc_h15264704", "tngc_h15304907", "tngc_h15348580", "tngc_h15386285",
+    "tngc_h15428207", "tngc_h15465516", "tngc_h15500142", "tngc_h15543062",
+    "tngc_h15586138", "tngc_h15620242", "tngc_h15668851", "tngc_h15708936",
+    "tngc_h15746111", "tngc_h15789938", "tngc_h1580995", "tngc_h15834634",
+    "tngc_h15876167", "tngc_h15916351", "tngc_h15955034", "tngc_h15989514",
+    "tngc_h16033074", "tngc_h16065958", "tngc_h16103108", "tngc_h16137289",
+    "tngc_h16171546", "tngc_h16207140", "tngc_h16242314", "tngc_h16276166",
+    "tngc_h16311240", "tngc_h16348359", "tngc_h16376258", "tngc_h16420527",
+    "tngc_h16460046", "tngc_h16493902", "tngc_h16529449", "tngc_h16561645",
+    "tngc_h16596897", "tngc_h16634007", "tngc_h16665012", "tngc_h16699050",
+    "tngc_h16731208", "tngc_h16762704", "tngc_h16796850", "tngc_h16831490",
+    "tngc_h16860243", "tngc_h16892124", "tngc_h16921354", "tngc_h16951023",
+    "tngc_h16976876", "tngc_h17008669", "tngc_h17037164", "tngc_h17068674",
+    "tngc_h17098902", "tngc_h17129688", "tngc_h17164637", "tngc_h17195160",
+    "tngc_h17222002", "tngc_h17250499", "tngc_h17283893", "tngc_h17315353",
+    "tngc_h17352215", "tngc_h17382530", "tngc_h17411815", "tngc_h17440255",
+    "tngc_h17469179", "tngc_h17503683", "tngc_h17534833", "tngc_h17560743",
+    "tngc_h17589327", "tngc_h17613539", "tngc_h1763481", "tngc_h17645096",
+    "tngc_h17672515", "tngc_h17704708", "tngc_h17735014", "tngc_h17759338",
+    "tngc_h17784892", "tngc_h17812828", "tngc_h17838922", "tngc_h17869429",
+    "tngc_h17902774", "tngc_h17927695", "tngc_h17950429", "tngc_h17983895",
+    "tngc_h18007868", "tngc_h18031884", "tngc_h18057470", "tngc_h18083780",
+    "tngc_h18115595", "tngc_h18143062", "tngc_h18168907", "tngc_h18193714",
+    "tngc_h18215742", "tngc_h18235846", "tngc_h18259461", "tngc_h18285440",
+    "tngc_h18305929", "tngc_h18326474", "tngc_h18351627", "tngc_h18373383",
+    "tngc_h18399944", "tngc_h18421126", "tngc_h18445260", "tngc_h18464818",
+    "tngc_h18491313", "tngc_h18512862", "tngc_h18539098", "tngc_h18558842",
+    "tngc_h18579555", "tngc_h18602073", "tngc_h18624090", "tngc_h18643420",
+    "tngc_h18663609", "tngc_h18685064", "tngc_h18706787", "tngc_h18727320",
+    "tngc_h18750520", "tngc_h18771334", "tngc_h18788090", "tngc_h18809506",
+    "tngc_h18827654", "tngc_h18851017", "tngc_h18867961", "tngc_h18887856",
+    "tngc_h18908963", "tngc_h18929622", "tngc_h18948062", "tngc_h18969218",
+    "tngc_h18989886", "tngc_h19007993", "tngc_h19030246", "tngc_h19048967",
+    "tngc_h19063700", "tngc_h19082221", "tngc_h19102051", "tngc_h19119113",
+    "tngc_h19136797", "tngc_h19153100", "tngc_h19170433", "tngc_h19184393",
+    "tngc_h1921024", "tngc_h19211783", "tngc_h19230547", "tngc_h19246529",
+    "tngc_h19262770", "tngc_h19277552", "tngc_h19296435", "tngc_h19313671",
+    "tngc_h19327357", "tngc_h19340302", "tngc_h19357750", "tngc_h19372389",
+    "tngc_h19389199", "tngc_h19402069", "tngc_h19416927", "tngc_h19429412",
+    "tngc_h19441351", "tngc_h2069291", "tngc_h2213486", "tngc_h2380799",
+    "tngc_h2507618", "tngc_h252455", "tngc_h2637623", "tngc_h2771226",
+    "tngc_h2892630", "tngc_h3020669", "tngc_h3135769", "tngc_h3238091",
+    "tngc_h3343359", "tngc_h3457081", "tngc_h3556542", "tngc_h3656685",
+    "tngc_h3758330", "tngc_h3863281", "tngc_h3960854", "tngc_h4054274",
+    "tngc_h4152102", "tngc_h4254230", "tngc_h4356618", "tngc_h4461296",
+    "tngc_h4561713", "tngc_h4656216", "tngc_h4753637", "tngc_h476245",
+    "tngc_h4854863", "tngc_h4959833", "tngc_h5059214", "tngc_h5160063",
+    "tngc_h5251697", "tngc_h5348819", "tngc_h5432141", "tngc_h5524229",
+    "tngc_h5608717", "tngc_h5693289", "tngc_h5787144", "tngc_h5873398",
+    "tngc_h5956970", "tngc_h6043040", "tngc_h6130348", "tngc_h6225917",
+    "tngc_h6325415", "tngc_h6412656", "tngc_h6499612", "tngc_h6574070",
+    "tngc_h6664769", "tngc_h6748564", "tngc_h6834499", "tngc_h6913365",
+    "tngc_h692426", "tngc_h6991026", "tngc_h7065334", "tngc_h7146294",
+    "tngc_h7235867", "tngc_h7325028", "tngc_h7403396", "tngc_h7474466",
+    "tngc_h7547375", "tngc_h7630798", "tngc_h7706133", "tngc_h7778424",
+    "tngc_h7860333", "tngc_h7935722", "tngc_h8012756", "tngc_h8094210",
+    "tngc_h8175593", "tngc_h8241267", "tngc_h8311356", "tngc_h8384388",
+    "tngc_h8460952", "tngc_h8560074", "tngc_h8629805", "tngc_h8714627",
+    "tngc_h8790231", "tngc_h880597", "tngc_h8874396", "tngc_h8943467",
+    "tngc_h9009954", "tngc_h9083738", "tngc_h9158821", "tngc_h9229180",
+    "tngc_h9298035", "tngc_h9363765", "tngc_h9439759", "tngc_h9513551",
+    "tngc_h9574391", "tngc_h9644244", "tngc_h9720881", "tngc_h9819553",
+    "tngc_h9890449", "tngc_h9956048",
+];
+
+/// Returns `true` when `raw_id` is one of the 362 ICM clusters (352 TNG-Cluster + 10 SIMBA-100)
+/// with a live 400 kpc `cgs-bricked/1` pack in `tanmay-starslab/icm-cells-0`.
+pub(crate) fn is_icm_cells_live_raw_id(raw_id: &str) -> bool {
+    ICM_CELLS_LIVE_RAW_IDS.binary_search(&raw_id).is_ok()
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -299,20 +406,34 @@ pub(crate) fn resolve_option_b_candidate_urls(
     }
 
     let atlas_scale = parse_scale(scale, object_id);
-    let tng300_cells_url = is_tng300_icm_live_cells_raw_id(raw_id)
-        .then(|| format!("{prefix}tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1"));
+    let icm_live_cells_url = (atlas_scale == AtlasScale::Icm)
+        .then(|| {
+            if is_tng300_icm_live_cells_raw_id(raw_id) {
+                Some(format!(
+                    "{prefix}tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1"
+                ))
+            } else if is_icm_cells_live_raw_id(raw_id) {
+                Some(format!(
+                    "{prefix}icm-cells-0/resolve/main/{raw_id}/gas.cgs1"
+                ))
+            } else {
+                None
+            }
+        })
+        .flatten();
 
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
         if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
             let trimmed_base = raw_base.trim_end_matches('/');
-            // ICM catalog entries set baseUrl to icm-atlas-web-0 (sightlines/metadata only);
-            // prefer the live gas.cgs1 in tng-illustris-z0-web-0 before falling back to
-            // icm-atlas-web-0 so warm and cold paths avoid 404 round-trips, while still
-            // letting any explicit non-icm-atlas-web-0 override win first.
-            if let Some(ref url) = tng300_cells_url {
-                if atlas_scale == AtlasScale::Icm
-                    && trimmed_base.starts_with(&format!("{prefix}icm-atlas-web-0/"))
-                {
+            // ICM catalog entries set baseUrl to icm-atlas-web-{0,1} (sightlines/metadata only);
+            // prefer the live cell repo (tng-illustris-z0-web-0 for TNG300-1 gas.cgs1,
+            // icm-cells-0 for TNG-Cluster and SIMBA-100 cgs-bricked/1 packs) before falling
+            // back to icm-atlas-web-{0,1}, while still letting any explicit non-icm-atlas-web
+            // override win first.
+            let is_icm_web_base = trimmed_base.starts_with(&format!("{prefix}icm-atlas-web-0/"))
+                || trimmed_base.starts_with(&format!("{prefix}icm-atlas-web-1/"));
+            if let Some(ref url) = icm_live_cells_url {
+                if is_icm_web_base {
                     let _ = push_confined(url);
                 }
             }
@@ -321,10 +442,8 @@ pub(crate) fn resolve_option_b_candidate_urls(
         }
     }
 
-    if atlas_scale == AtlasScale::Icm {
-        if let Some(ref url) = tng300_cells_url {
-            let _ = push_confined(url);
-        }
+    if let Some(ref url) = icm_live_cells_url {
+        let _ = push_confined(url);
     }
 
     if let Some(entry) = state.registry.get(atlas_scale) {
@@ -2035,7 +2154,7 @@ mod tests {
 
     /// All 20 TNG300-1 ICM catalog objects must resolve first to their live `gas.cgs1` bundle in
     /// `tng-illustris-z0-web-0` (both with `catalog_901.json` `baseUrl` and without `base_url`),
-    /// while non-TNG300 ICM suites must not route to `tng-illustris-z0-web-0` or `icm-cells-0`.
+    /// while TNG-Cluster and SIMBA-100 ICM clusters must resolve first to `icm-cells-0`.
     #[test]
     fn every_catalog_tng300_icm_object_resolves_to_tng_illustris_bundle() {
         let path = concat!(
@@ -2093,18 +2212,181 @@ mod tests {
             Some(&format!("{prefix}custom-override/resolve/main/tng300_sub1338052/gas.cgs1"))
         );
 
-        // Other ICM suites stay on icm-atlas-web-0 only.
-        for (id, raw) in [
-            ("icm-tngc_h14258311", "tngc_h14258311"),
-            ("icm-simba100_c01_h0", "simba100_c01_h0"),
-        ] {
-            let urls = resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
-                .unwrap();
+        // Unregistered/non-live ICM cluster IDs stay on icm-atlas-web-0 only.
+        let unknown_urls = resolve_option_b_candidate_urls(
+            &state,
+            "icm-tngc_not_live",
+            "tngc_not_live",
+            Some("ICM"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !unknown_urls
+                .iter()
+                .any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")),
+            "unexpected bundle candidate {unknown_urls:?}"
+        );
+    }
+
+    /// All 362 TNG-Cluster (352) + SIMBA-100 (10) ICM catalog objects must resolve first to
+    /// `tanmay-starslab/icm-cells-0` (both with `icm-atlas-web-{0,1}` `baseUrl`, without
+    /// `base_url`, and when addressed by unprefixed `rawId`), while custom `base_url` overrides
+    /// still win first.
+    #[test]
+    fn every_catalog_icm_cells_object_resolves_to_icm_cells_0() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/src/data/catalog_901.json"
+        );
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-icm-cells-resolve");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+        let mut n_tngc = 0usize;
+        let mut n_simba = 0usize;
+        for o in catalog.iter().filter(|o| {
+            o["scale"] == "ICM" && matches!(o["suite"].as_str(), Some("TNG-Cluster" | "SIMBA-100"))
+        }) {
+            let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
+            let base = o["baseUrl"].as_str().unwrap();
+            let cells = o["cellsUrl"].as_str().unwrap();
+            let want = format!("{prefix}icm-cells-0/resolve/main/{raw}/gas.cgs1");
+            assert_eq!(cells, format!("{prefix}icm-cells-0/resolve/main/{raw}/"), "{id}");
+
+            let with_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), Some(base), None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(with_base.first(), Some(&want), "{id} with baseUrl: {with_base:?}");
             assert!(
-                !urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")),
-                "{id}: unexpected bundle candidate {urls:?}"
+                !with_base.iter().any(|u| u.contains("tng-illustris-z0-web-0")),
+                "{id} must not reference tng-illustris-z0-web-0: {with_base:?}"
+            );
+
+            let without_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(without_base.first(), Some(&want), "{id} without baseUrl: {without_base:?}");
+
+            let unprefixed =
+                resolve_option_b_candidate_urls(&state, raw, raw, None, None, None)
+                    .unwrap_or_else(|e| panic!("{raw}: {e}"));
+            assert_eq!(unprefixed.first(), Some(&want), "{raw} unprefixed: {unprefixed:?}");
+
+            match o["suite"].as_str() {
+                Some("TNG-Cluster") => n_tngc += 1,
+                Some("SIMBA-100") => n_simba += 1,
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!((n_tngc, n_simba), (352, 10));
+
+        let custom_base = format!("{prefix}custom-override/resolve/main/tngc_h0/");
+        let custom_urls = resolve_option_b_candidate_urls(
+            &state,
+            "icm-tngc_h0",
+            "tngc_h0",
+            Some("ICM"),
+            Some(&custom_base),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_urls.first(),
+            Some(&format!("{prefix}custom-override/resolve/main/tngc_h0/gas.cgs1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn icm_cells_bricked_packs_serve_raycast_over_icm_atlas_web_0() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(30_000, 77);
+        snap.meta.format = SimFormat::ArepoTng;
+        snap.meta.name = "icm_cells_fixture".to_string();
+        let tmp = crate::test_temp::unique_test_dir("cgs-icm-cells-raycast");
+        let packdir = tmp.join("pack");
+        cgs_core::bricked::write_pack(&snap, &packdir, 512).unwrap();
+
+        let mut files: std::collections::HashMap<String, Arc<Vec<u8>>> = Default::default();
+        for raw in ["tngc_h0", "simba100_c10_h12"] {
+            for f in [
+                cgs_core::bricked::DATA_FILE,
+                cgs_core::bricked::INDEX_FILE,
+                cgs_core::bricked::META_FILE,
+            ] {
+                files.insert(
+                    format!("/datasets/tanmay-starslab/icm-cells-0/resolve/main/{raw}/{f}"),
+                    Arc::new(std::fs::read(packdir.join(f)).unwrap()),
+                );
+            }
+        }
+        let files = Arc::new(files);
+        let f2 = Arc::clone(&files);
+        let mock = Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+            let files = Arc::clone(&f2);
+            async move {
+                let Some(b) = files.get(uri.path()) else {
+                    return StatusCode::NOT_FOUND.into_response();
+                };
+                let Some(r) = h.get("range").and_then(|v| v.to_str().ok()) else {
+                    return (StatusCode::OK, (**b).clone()).into_response();
+                };
+                let (a, e) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                let (a, e): (usize, usize) = (a.parse().unwrap(), e.parse().unwrap());
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [("content-range", format!("bytes {a}-{e}/{}", b.len()))],
+                    b[a..=e].to_vec(),
+                )
+                    .into_response()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let mut state = AppState::new(tmp.join("ui"), tmp.join("cache")).with_hosted_raycast_prefix(&prefix);
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state);
+
+        for (id, raw) in [
+            ("icm-tngc_h0", "tngc_h0"),
+            ("icm-simba100_c10_h12", "simba100_c10_h12"),
+        ] {
+            let web_base = format!("{prefix}icm-atlas-web-0/resolve/main/{raw}/");
+            let (st, body) = post_json(
+                &app,
+                "/api/hosted/raycast",
+                serde_json::json!({
+                    "object_id": id,
+                    "base_url": web_base,
+                    "scale": "ICM",
+                    "p0": [20.0, -150.0, 0.0],
+                    "p1": [20.0, 150.0, 0.0],
+                    "ions": ["HI", "OVI"]
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{id}: {body}");
+            assert_eq!(body["available"], true, "{id}: {body}");
+            assert_eq!(body["source"], "hosted_option_b", "{id}: {body}");
+            assert_eq!(body["cache_status"], "BRICKED", "{id}: {body}");
+            assert_eq!(body["synthetic"], false, "{id}: {body}");
+            assert!(
+                body["bundle_url"].as_str().unwrap().contains("icm-cells-0/"),
+                "{id}: {}",
+                body["bundle_url"]
+            );
+            assert!(
+                body["bricked"]["bytes_downloaded"].as_u64().unwrap() > 0,
+                "{id}: {}",
+                body["bricked"]
             );
         }
+        srv.abort();
     }
 
     #[tokio::test]

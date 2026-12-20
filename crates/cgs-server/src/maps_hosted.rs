@@ -553,13 +553,18 @@ fn mem_get(state: &AppState, url: &str) -> Option<Arc<LoadedSnapshot>> {
     state.object_cache.write().ok().and_then(|mut g| g.get(&mem_key(url)).cloned())
 }
 
-/// Candidate bundle URLs for an object: the ones `/api/hosted/raycast` tries, then every shard
-/// repo of the CGM atlas (`<repo>/resolve/main/<id>/gas.cgs1`); the url that served it last first.
+/// Candidate bundle URLs for an object: the ones `/api/hosted/raycast` tries (including
+/// `tng-illustris-z0-web-0` for the 20 TNG300-1 ICM halos and `icm-cells-0` for the 362
+/// TNG-Cluster + SIMBA-100 bricked ICM packs), then every shard repo of the CGM atlas
+/// (`<repo>/resolve/main/<id>/gas.cgs1`); the url that served it last first.
 pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) -> Result<Vec<String>, HostedErr> {
     let mut v = hosted_raycast::resolve_option_b_candidate_urls(state, object_id, raw_id, None, None, None)
         .map_err(|m| HostedErr::new(StatusCode::BAD_REQUEST, "invalid_object_id", m, json!({ "object_id": object_id })))?;
     let prefix = hosted_raycast::allowed_hf_prefix(state).to_string();
-    let is_cgm = !object_id.starts_with("icm-") && !object_id.starts_with("igm-") && !object_id.starts_with("ism-");
+    let is_cgm = !object_id.starts_with("icm-")
+        && !object_id.starts_with("igm-")
+        && !object_id.starts_with("ism-")
+        && !hosted_raycast::is_icm_cells_live_raw_id(raw_id);
     if let (true, Some(entry)) = (is_cgm, state.registry.get(cgs_core::atlas::AtlasScale::Cgm)) {
         for repo in &entry.hf_shard_repos {
             let name = repo.rsplit('/').next().unwrap_or(repo);

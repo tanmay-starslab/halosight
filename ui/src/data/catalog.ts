@@ -304,6 +304,7 @@ interface RawCatalogEntry {
   unit?: 'AU' | 'pc' | 'kpc' | 'Mpc';
   nRays?: number;
   baseUrl?: string | null;
+  cellsUrl?: string | null;
   vizUrl?: string | null;
 }
 
@@ -313,6 +314,7 @@ function ensureTrailingSlash(u: string): string {
 
 function resolveHostedPack(raw: RawCatalogEntry): {
   baseUrl?: string;
+  cellsBaseUrl?: string;
   vizBaseUrl?: string;
   vizManifestUrl?: string;
 } {
@@ -354,12 +356,17 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   }
 
   if (raw.scale === 'ICM') {
+    const cellsBaseUrl =
+      raw.cellsUrl && raw.cellsUrl.startsWith('http')
+        ? expand(raw.cellsUrl)
+        : undefined;
     if (raw.id === 'icm-tngc_h14258311') {
       const vizBaseUrl = raw.vizUrl
         ? expand(raw.vizUrl)
         : 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/tngc_h14258311/viz/';
       return {
         baseUrl: '/portals/icm/data/',
+        cellsBaseUrl,
         vizBaseUrl,
         vizManifestUrl: '/portals/icm/data/viz/manifest_v2.json',
       };
@@ -369,7 +376,7 @@ function resolveHostedPack(raw: RawCatalogEntry): {
         ? ensureTrailingSlash(raw.baseUrl)
         : `/portals/icm/data/gal/${rawId}/`;
     const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
-    return { baseUrl, vizBaseUrl, vizManifestUrl: `${baseUrl}viz/manifest_v2.json` };
+    return { baseUrl, cellsBaseUrl, vizBaseUrl, vizManifestUrl: `${baseUrl}viz/manifest_v2.json` };
   }
 
   // IGM
@@ -503,6 +510,7 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     cells: estimateCells(scale, raw.m200c),
     isNativeBenchmark: raw.id === 'cgm-488530' || raw.id === 'icm-tngc_h14258311',
     baseUrl: hosted.baseUrl,
+    ...(hosted.cellsBaseUrl ? { cellsBaseUrl: hosted.cellsBaseUrl } : {}),
     vizBaseUrl: hosted.vizBaseUrl,
     vizManifestUrl: hosted.vizManifestUrl,
   };
@@ -628,6 +636,7 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
     unit: 'Mpc',
     nRays: 120,
     baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tngc_h14258311/',
+    cellsUrl: 'https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14258311/',
     vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/icm-atlas-3d-0/resolve/main/tngc_h14258311/viz/',
   },
   {

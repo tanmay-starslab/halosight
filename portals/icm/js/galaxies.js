@@ -75,7 +75,7 @@ export const galNoun = e => {
 export const galWord = (e, id) => `${galNoun(e || {id})} ${shortClusterId(id ?? e?.id ?? "", e)}`.trim();
 
 /* ---------------- index ---------------- */
-/* -> {default, base, vizBase, list, byId} or null when the config lists fewer than two usable galaxies */
+/* -> {default, base, vizBase, cellsBase, list, byId} or null when the config lists fewer than two usable galaxies */
 export function galaxyIndex(cfg) {
   const G = cfg && cfg.galaxies;
   if (!G || !Array.isArray(G.list)) return null;
@@ -89,7 +89,14 @@ export function galaxyIndex(cfg) {
   const def = normId(G.default);
   if (byId.size < 2 || !byId.has(def)) return null;
   const base = typeof G.base === "string" && G.base ? G.base.replace(/\/?$/, "/") : "data/gal/";
-  return {default: def, base, vizBase: typeof G.viz_base === "string" && G.viz_base.includes("{id}") ? G.viz_base : null, list, byId};
+  return {
+    default: def,
+    base,
+    vizBase: typeof G.viz_base === "string" && G.viz_base.includes("{id}") ? G.viz_base : null,
+    cellsBase: typeof G.cells_base === "string" && G.cells_base.includes("{id}") ? G.cells_base : null,
+    list,
+    byId
+  };
 }
 
 export const normSimKey = s => {
@@ -156,10 +163,20 @@ export function packBase(e) {
   return v;
 }
 
+export function packCellsBase(index, e, id) {
+  const v = e && typeof e.cells_base === "string" ? e.cells_base : "";
+  if (v && v.endsWith("/") && !v.includes("..") && (!/^[a-z][a-z0-9+.-]*:/i.test(v) || /^https:\/\//i.test(v))) return v;
+  if (index && index.cellsBase && id != null) return index.cellsBase.split("{id}").join(String(id));
+  return null;
+}
+
 export function packFor(index, id, legacy) {
   if (!index || id === index.default || !index.byId.has(id)) {
-    return {id: index ? index.default : null, legacy: true, catalog_url: legacy.catalog_url, bin_dir: legacy.bin_dir,
-      components_url: legacy.components_url, galaxy_url: null, viz: legacy.viz || null};
+    const defId = index ? index.default : null;
+    const defEntry = defId != null && index ? index.byId.get(defId) : null;
+    const cells_base = packCellsBase(index, defEntry, defId) || legacy.cells_base || null;
+    return {id: defId, legacy: true, catalog_url: legacy.catalog_url, bin_dir: legacy.bin_dir,
+      components_url: legacy.components_url, galaxy_url: null, viz: legacy.viz || null, cells_base};
   }
   // per-galaxy base (hosting index: packs sharded over several HF datasets) wins over the shared <base><id>/
   const e = index.byId.get(id), b = packBase(e) || index.base + id + "/";
@@ -168,8 +185,9 @@ export function packFor(index, id, legacy) {
     : (index.vizBase ? index.vizBase.split("{id}").join(String(id)) : b + "viz/");
   const viz = e.viz ? {manifest_url: b + "viz/manifest_v2.json", base: vb,
     fallback_base: vb !== b + "viz/" ? b + "viz/" : null, dataset: null} : null;
+  const cells_base = packCellsBase(index, e, id);
   return {id, legacy: false, catalog_url: b + "catalog.json", bin_dir: b + "s/", components_url: b + "components.json",
-    galaxy_url: b + "galaxy.json", viz};
+    galaxy_url: b + "galaxy.json", viz, cells_base};
 }
 
 /* ---------------- formatting ---------------- */

@@ -204,10 +204,13 @@ impl Mock {
     }
     /// Host the three files of a bricked pack for `raw_id` (no `gas.cgs1`).
     fn put_pack(&self, raw_id: &str, snap: &GasSnapshot, brick_cells: usize) -> u64 {
-        let dir = crate::test_temp::unique_test_dir(&format!("maps-pack-{raw_id}"));
+        self.put_pack_shard(SHARD, raw_id, snap, brick_cells)
+    }
+    fn put_pack_shard(&self, shard: &str, raw_id: &str, snap: &GasSnapshot, brick_cells: usize) -> u64 {
+        let dir = crate::test_temp::unique_test_dir(&format!("maps-pack-{shard}-{raw_id}"));
         cgs_core::bricked::write_pack(snap, &dir, brick_cells).unwrap();
         for f in [cgs_core::bricked::DATA_FILE, cgs_core::bricked::INDEX_FILE, cgs_core::bricked::META_FILE] {
-            let path = format!("/datasets/tanmay-starslab/{SHARD}/resolve/main/{raw_id}/{f}");
+            let path = format!("/datasets/tanmay-starslab/{shard}/resolve/main/{raw_id}/{f}");
             self.files.lock().unwrap().insert(path, Arc::new(std::fs::read(dir.join(f)).unwrap()));
         }
         std::fs::metadata(dir.join(cgs_core::bricked::DATA_FILE)).unwrap().len()
@@ -1429,7 +1432,78 @@ async fn tng300_icm_objects_route_to_live_tng_illustris_bundles_for_maps() {
     assert!(same_bits(&got.map.values, &want));
 
     let tngc_urls = candidate_urls(&state, "icm-tngc_h14258311", "tngc_h14258311").unwrap();
-    assert!(!tngc_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")));
+    assert_eq!(
+        tngc_urls.first(),
+        Some(&format!("{}icm-cells-0/resolve/main/tngc_h14258311/gas.cgs1", mock.prefix))
+    );
+    assert!(!tngc_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0")));
+
+    let simba_urls = candidate_urls(&state, "icm-simba100_c10_h12", "simba100_c10_h12").unwrap();
+    assert_eq!(
+        simba_urls.first(),
+        Some(&format!("{}icm-cells-0/resolve/main/simba100_c10_h12/gas.cgs1", mock.prefix))
+    );
+    assert!(!simba_urls.iter().any(|u| u.contains("tng-illustris-z0-web-0")));
+}
+
+#[tokio::test]
+async fn icm_cells_bricked_packs_preflight_and_render_maps() {
+    let _g = BRICKED_LOCK.lock().await;
+    let mock = Mock::start().await;
+    let snap = pack_world(20_000, 920099);
+    let bundle = snap.to_cgs1_bytes().unwrap();
+    let want = direct_map_depth(&bundle, "nH", "column", "face", 25.0, 64, [0.0; 3], 0.0, Some(50.0));
+
+    for raw in ["tngc_h0", "simba100_c10_h12"] {
+        mock.put_pack_shard("icm-cells-0", raw, &snap, 256);
+    }
+    // Even if icm-atlas-web-0 has an old pack without brick_max_map_h_kpc, icm-cells-0 wins first.
+    let old_dir = crate::test_temp::unique_test_dir("maps-pack-old-web0-tngc_h0");
+    cgs_core::bricked::write_pack(&snap, &old_dir, 256).unwrap();
+    let mut old_meta: Value = serde_json::from_slice(&std::fs::read(old_dir.join(cgs_core::bricked::META_FILE)).unwrap()).unwrap();
+    old_meta["brick_max_map_h_kpc"] = json!([]);
+    mock.files.lock().unwrap().insert(
+        "/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tngc_h0/gas.cgsb.json".into(),
+        Arc::new(serde_json::to_vec(&old_meta).unwrap()),
+    );
+    mock.files.lock().unwrap().insert(
+        "/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tngc_h0/gas.cgsb-idx".into(),
+        Arc::new(std::fs::read(old_dir.join(cgs_core::bricked::INDEX_FILE)).unwrap()),
+    );
+
+    let state = mock.state("maps-icm-cells-bricked");
+    let app = crate::build_router(state.clone());
+    for object_id in ["icm-tngc_h0", "icm-simba100_c10_h12"] {
+        let (s, pf) = call_json(&app, "GET", &format!("/api/maps/hosted/preflight?object_id={object_id}"), Value::Null).await;
+        assert_eq!(s, StatusCode::OK, "{object_id}: {pf}");
+        assert_eq!(
+            (pf["available"].clone(), pf["route"].clone(), pf["servable"].clone()),
+            (json!(true), json!("bricked"), json!(true)),
+            "{object_id}: {pf}"
+        );
+        assert!(pf["bricked"]["bricks_total"].as_u64().unwrap() > 0, "{object_id}: {pf}");
+
+        let got = run(
+            &state,
+            json!({
+                "source": "hosted_cells",
+                "object_id": object_id,
+                "field": "nH",
+                "method": "column",
+                "view": "face",
+                "half_extent_kpc": 25.0,
+                "depth_kpc": 50.0,
+                "n_pix": 64
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{object_id}: {e:?}"));
+        let p = got.provenance.unwrap();
+        assert_eq!(p["route"], "bricked", "{object_id}: {p}");
+        assert!(p["bricked"]["bricks_used"].as_u64().unwrap() > 0, "{object_id}: {p}");
+        assert!(got.map.values.iter().any(|v| v.is_finite()), "{object_id}");
+        assert!(close_maps(&got.map.values, &want), "{object_id}: differs from bundle map");
+    }
 }
 
 #[tokio::test]

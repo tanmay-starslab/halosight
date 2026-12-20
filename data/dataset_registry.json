@@ -599,7 +599,8 @@
     "tanmay-starslab/icm-atlas-3d-0",
     "tanmay-starslab/icm-atlas-3d-1",
     "tanmay-starslab/icm-atlas-web-0",
-    "tanmay-starslab/icm-atlas-web-1"
+    "tanmay-starslab/icm-atlas-web-1",
+    "tanmay-starslab/icm-cells-0"
    ],
    "object_count": 352,
    "capabilities": {
@@ -608,18 +609,1077 @@
     "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
     "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
     "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
-    "bricked": "no: no hosted gas.cgsb pack found for any sampled object; see docs/bricked-cells.md",
+    "bricked": "yes",
     "native_pack": "no: no native pack built for this dataset",
-    "maps_hosted_cells": "no: no hosted cells to draw a map from",
-    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "TNG-Cluster",
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200",
+    "TNG-Cluster bricked cells (#2916, #2915): all 352 objects have 400 kpc cgs-bricked/1 packs (gas.cgsb, gas.cgsb-idx, gas.cgsb.json with brick_max_map_h_kpc) live on tanmay-starslab/icm-cells-0; object_overrides.<id>.cells_base and cgs-server hosted_raycast/maps_hosted route icm-tngc_* there while icm-atlas-web-{0,1} keep the ICM sightlines"
+   ],
+   "object_overrides": {
+    "icm-tngc_h14258311": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14258311/"
+    },
+    "icm-tngc_h252455": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h252455/"
+    },
+    "icm-tngc_h692426": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h692426/"
+    },
+    "icm-tngc_h1580995": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1580995/"
+    },
+    "icm-tngc_h2380799": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2380799/"
+    },
+    "icm-tngc_h1263653": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1263653/"
+    },
+    "icm-tngc_h2507618": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2507618/"
+    },
+    "icm-tngc_h1431487": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1431487/"
+    },
+    "icm-tngc_h0": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h0/"
+    },
+    "icm-tngc_h2213486": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2213486/"
+    },
+    "icm-tngc_h2892630": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2892630/"
+    },
+    "icm-tngc_h3343359": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3343359/"
+    },
+    "icm-tngc_h3556542": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3556542/"
+    },
+    "icm-tngc_h3020669": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3020669/"
+    },
+    "icm-tngc_h3863281": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3863281/"
+    },
+    "icm-tngc_h3457081": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3457081/"
+    },
+    "icm-tngc_h1921024": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1921024/"
+    },
+    "icm-tngc_h4054274": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4054274/"
+    },
+    "icm-tngc_h4254230": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4254230/"
+    },
+    "icm-tngc_h4356618": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4356618/"
+    },
+    "icm-tngc_h3758330": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3758330/"
+    },
+    "icm-tngc_h1763481": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1763481/"
+    },
+    "icm-tngc_h2637623": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2637623/"
+    },
+    "icm-tngc_h4152102": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4152102/"
+    },
+    "icm-tngc_h3135769": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3135769/"
+    },
+    "icm-tngc_h2771226": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2771226/"
+    },
+    "icm-tngc_h4656216": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4656216/"
+    },
+    "icm-tngc_h5693289": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5693289/"
+    },
+    "icm-tngc_h6225917": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6225917/"
+    },
+    "icm-tngc_h6043040": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6043040/"
+    },
+    "icm-tngc_h1068507": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h1068507/"
+    },
+    "icm-tngc_h5873398": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5873398/"
+    },
+    "icm-tngc_h6664769": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6664769/"
+    },
+    "icm-tngc_h4959833": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4959833/"
+    },
+    "icm-tngc_h476245": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h476245/"
+    },
+    "icm-tngc_h2069291": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h2069291/"
+    },
+    "icm-tngc_h5956970": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5956970/"
+    },
+    "icm-tngc_h5160063": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5160063/"
+    },
+    "icm-tngc_h7325028": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7325028/"
+    },
+    "icm-tngc_h7935722": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7935722/"
+    },
+    "icm-tngc_h6748564": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6748564/"
+    },
+    "icm-tngc_h6325415": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6325415/"
+    },
+    "icm-tngc_h7403396": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7403396/"
+    },
+    "icm-tngc_h3656685": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3656685/"
+    },
+    "icm-tngc_h4854863": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4854863/"
+    },
+    "icm-tngc_h7706133": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7706133/"
+    },
+    "icm-tngc_h5524229": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5524229/"
+    },
+    "icm-tngc_h4561713": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4561713/"
+    },
+    "icm-tngc_h5608717": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5608717/"
+    },
+    "icm-tngc_h7065334": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7065334/"
+    },
+    "icm-tngc_h5432141": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5432141/"
+    },
+    "icm-tngc_h6412656": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6412656/"
+    },
+    "icm-tngc_h3960854": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3960854/"
+    },
+    "icm-tngc_h5059214": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5059214/"
+    },
+    "icm-tngc_h6574070": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6574070/"
+    },
+    "icm-tngc_h3238091": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h3238091/"
+    },
+    "icm-tngc_h9644244": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9644244/"
+    },
+    "icm-tngc_h8874396": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8874396/"
+    },
+    "icm-tngc_h10484363": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10484363/"
+    },
+    "icm-tngc_h9819553": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9819553/"
+    },
+    "icm-tngc_h4461296": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4461296/"
+    },
+    "icm-tngc_h8460952": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8460952/"
+    },
+    "icm-tngc_h6991026": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6991026/"
+    },
+    "icm-tngc_h9009954": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9009954/"
+    },
+    "icm-tngc_h9298035": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9298035/"
+    },
+    "icm-tngc_h9956048": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9956048/"
+    },
+    "icm-tngc_h9890449": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9890449/"
+    },
+    "icm-tngc_h9574391": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9574391/"
+    },
+    "icm-tngc_h6834499": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6834499/"
+    },
+    "icm-tngc_h10293151": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10293151/"
+    },
+    "icm-tngc_h6913365": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6913365/"
+    },
+    "icm-tngc_h8311356": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8311356/"
+    },
+    "icm-tngc_h8560074": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8560074/"
+    },
+    "icm-tngc_h9513551": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9513551/"
+    },
+    "icm-tngc_h9158821": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9158821/"
+    },
+    "icm-tngc_h9229180": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9229180/"
+    },
+    "icm-tngc_h6499612": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6499612/"
+    },
+    "icm-tngc_h10422957": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10422957/"
+    },
+    "icm-tngc_h11128914": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11128914/"
+    },
+    "icm-tngc_h11009511": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11009511/"
+    },
+    "icm-tngc_h9083738": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9083738/"
+    },
+    "icm-tngc_h9363765": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9363765/"
+    },
+    "icm-tngc_h8714627": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8714627/"
+    },
+    "icm-tngc_h7860333": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7860333/"
+    },
+    "icm-tngc_h8241267": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8241267/"
+    },
+    "icm-tngc_h12381782": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12381782/"
+    },
+    "icm-tngc_h10612178": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10612178/"
+    },
+    "icm-tngc_h11659115": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11659115/"
+    },
+    "icm-tngc_h8629805": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8629805/"
+    },
+    "icm-tngc_h5348819": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5348819/"
+    },
+    "icm-tngc_h7146294": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7146294/"
+    },
+    "icm-tngc_h10672584": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10672584/"
+    },
+    "icm-tngc_h12224103": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12224103/"
+    },
+    "icm-tngc_h8175593": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8175593/"
+    },
+    "icm-tngc_h11433807": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11433807/"
+    },
+    "icm-tngc_h9439759": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9439759/"
+    },
+    "icm-tngc_h10886163": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10886163/"
+    },
+    "icm-tngc_h7235867": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7235867/"
+    },
+    "icm-tngc_h12334208": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12334208/"
+    },
+    "icm-tngc_h10351662": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10351662/"
+    },
+    "icm-tngc_h8094210": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8094210/"
+    },
+    "icm-tngc_h8790231": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8790231/"
+    },
+    "icm-tngc_h11318647": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11318647/"
+    },
+    "icm-tngc_h12485362": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12485362/"
+    },
+    "icm-tngc_h10219640": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10219640/"
+    },
+    "icm-tngc_h13133868": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13133868/"
+    },
+    "icm-tngc_h8943467": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8943467/"
+    },
+    "icm-tngc_h10157377": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10157377/"
+    },
+    "icm-tngc_h12274768": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12274768/"
+    },
+    "icm-tngc_h9720881": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h9720881/"
+    },
+    "icm-tngc_h13035077": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13035077/"
+    },
+    "icm-tngc_h7630798": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7630798/"
+    },
+    "icm-tngc_h11247535": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11247535/"
+    },
+    "icm-tngc_h11186149": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11186149/"
+    },
+    "icm-tngc_h12109947": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12109947/"
+    },
+    "icm-tngc_h11823213": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11823213/"
+    },
+    "icm-tngc_h12698185": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12698185/"
+    },
+    "icm-tngc_h11603245": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11603245/"
+    },
+    "icm-tngc_h10943032": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10943032/"
+    },
+    "icm-tngc_h14219518": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14219518/"
+    },
+    "icm-tngc_h880597": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h880597/"
+    },
+    "icm-tngc_h10017312": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10017312/"
+    },
+    "icm-tngc_h11375025": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11375025/"
+    },
+    "icm-tngc_h11069985": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11069985/"
+    },
+    "icm-tngc_h10739656": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10739656/"
+    },
+    "icm-tngc_h8384388": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8384388/"
+    },
+    "icm-tngc_h11988351": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11988351/"
+    },
+    "icm-tngc_h11713845": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11713845/"
+    },
+    "icm-tngc_h11876224": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11876224/"
+    },
+    "icm-tngc_h12432056": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12432056/"
+    },
+    "icm-tngc_h7778424": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7778424/"
+    },
+    "icm-tngc_h14397702": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14397702/"
+    },
+    "icm-tngc_h10809596": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10809596/"
+    },
+    "icm-tngc_h13886810": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13886810/"
+    },
+    "icm-tngc_h11767506": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11767506/"
+    },
+    "icm-tngc_h10545631": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10545631/"
+    },
+    "icm-tngc_h7474466": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7474466/"
+    },
+    "icm-tngc_h8012756": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h8012756/"
+    },
+    "icm-tngc_h12632860": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12632860/"
+    },
+    "icm-tngc_h14038844": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14038844/"
+    },
+    "icm-tngc_h14528100": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14528100/"
+    },
+    "icm-tngc_h12925049": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12925049/"
+    },
+    "icm-tngc_h10087222": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h10087222/"
+    },
+    "icm-tngc_h13432142": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13432142/"
+    },
+    "icm-tngc_h13388143": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13388143/"
+    },
+    "icm-tngc_h12871237": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12871237/"
+    },
+    "icm-tngc_h14179019": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14179019/"
+    },
+    "icm-tngc_h14760358": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14760358/"
+    },
+    "icm-tngc_h13231280": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13231280/"
+    },
+    "icm-tngc_h16033074": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16033074/"
+    },
+    "icm-tngc_h7547375": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h7547375/"
+    },
+    "icm-tngc_h13341116": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13341116/"
+    },
+    "icm-tngc_h13581051": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13581051/"
+    },
+    "icm-tngc_h11484512": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11484512/"
+    },
+    "icm-tngc_h13792287": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13792287/"
+    },
+    "icm-tngc_h15746111": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15746111/"
+    },
+    "icm-tngc_h14579813": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14579813/"
+    },
+    "icm-tngc_h5251697": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5251697/"
+    },
+    "icm-tngc_h14128437": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14128437/"
+    },
+    "icm-tngc_h15465516": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15465516/"
+    },
+    "icm-tngc_h11543591": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11543591/"
+    },
+    "icm-tngc_h13845328": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13845328/"
+    },
+    "icm-tngc_h12755885": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12755885/"
+    },
+    "icm-tngc_h14664682": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14664682/"
+    },
+    "icm-tngc_h15543062": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15543062/"
+    },
+    "icm-tngc_h15214679": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15214679/"
+    },
+    "icm-tngc_h13634459": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13634459/"
+    },
+    "icm-tngc_h14900038": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14900038/"
+    },
+    "icm-tngc_h13291544": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13291544/"
+    },
+    "icm-tngc_h14859514": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14859514/"
+    },
+    "icm-tngc_h14718371": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14718371/"
+    },
+    "icm-tngc_h14300805": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14300805/"
+    },
+    "icm-tngc_h15620242": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15620242/"
+    },
+    "icm-tngc_h16171546": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16171546/"
+    },
+    "icm-tngc_h4753637": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h4753637/"
+    },
+    "icm-tngc_h12169414": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12169414/"
+    },
+    "icm-tngc_h15125179": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15125179/"
+    },
+    "icm-tngc_h6130348": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h6130348/"
+    },
+    "icm-tngc_h15348580": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15348580/"
+    },
+    "icm-tngc_h14486018": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14486018/"
+    },
+    "icm-tngc_h14346919": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14346919/"
+    },
+    "icm-tngc_h14441698": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14441698/"
+    },
+    "icm-tngc_h15500142": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15500142/"
+    },
+    "icm-tngc_h15264704": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15264704/"
+    },
+    "icm-tngc_h14084296": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14084296/"
+    },
+    "icm-tngc_h15708936": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15708936/"
+    },
+    "icm-tngc_h15428207": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15428207/"
+    },
+    "icm-tngc_h15087132": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15087132/"
+    },
+    "icm-tngc_h13083432": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13083432/"
+    },
+    "icm-tngc_h16561645": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16561645/"
+    },
+    "icm-tngc_h15172951": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15172951/"
+    },
+    "icm-tngc_h12534413": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12534413/"
+    },
+    "icm-tngc_h15955034": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15955034/"
+    },
+    "icm-tngc_h12582631": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12582631/"
+    },
+    "icm-tngc_h15586138": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15586138/"
+    },
+    "icm-tngc_h16699050": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16699050/"
+    },
+    "icm-tngc_h16634007": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16634007/"
+    },
+    "icm-tngc_h15834634": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15834634/"
+    },
+    "icm-tngc_h12816749": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12816749/"
+    },
+    "icm-tngc_h13532711": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13532711/"
+    },
+    "icm-tngc_h15668851": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15668851/"
+    },
+    "icm-tngc_h11929315": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h11929315/"
+    },
+    "icm-tngc_h16348359": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16348359/"
+    },
+    "icm-tngc_h15031462": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15031462/"
+    },
+    "icm-tngc_h16860243": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16860243/"
+    },
+    "icm-tngc_h12045847": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12045847/"
+    },
+    "icm-tngc_h14940417": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14940417/"
+    },
+    "icm-tngc_h14985016": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14985016/"
+    },
+    "icm-tngc_h16137289": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16137289/"
+    },
+    "icm-tngc_h14623683": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14623683/"
+    },
+    "icm-tngc_h15789938": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15789938/"
+    },
+    "icm-tngc_h13927129": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13927129/"
+    },
+    "icm-tngc_h14814156": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h14814156/"
+    },
+    "icm-tngc_h16420527": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16420527/"
+    },
+    "icm-tngc_h16207140": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16207140/"
+    },
+    "icm-tngc_h15386285": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15386285/"
+    },
+    "icm-tngc_h16311240": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16311240/"
+    },
+    "icm-tngc_h16103108": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16103108/"
+    },
+    "icm-tngc_h16731208": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16731208/"
+    },
+    "icm-tngc_h13988217": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13988217/"
+    },
+    "icm-tngc_h13686751": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13686751/"
+    },
+    "icm-tngc_h16376258": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16376258/"
+    },
+    "icm-tngc_h17037164": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17037164/"
+    },
+    "icm-tngc_h17195160": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17195160/"
+    },
+    "icm-tngc_h13479426": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13479426/"
+    },
+    "icm-tngc_h16665012": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16665012/"
+    },
+    "icm-tngc_h15989514": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15989514/"
+    },
+    "icm-tngc_h13737849": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13737849/"
+    },
+    "icm-tngc_h15876167": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15876167/"
+    },
+    "icm-tngc_h16460046": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16460046/"
+    },
+    "icm-tngc_h17469179": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17469179/"
+    },
+    "icm-tngc_h16065958": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16065958/"
+    },
+    "icm-tngc_h15916351": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15916351/"
+    },
+    "icm-tngc_h16493902": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16493902/"
+    },
+    "icm-tngc_h17164637": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17164637/"
+    },
+    "icm-tngc_h16796850": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16796850/"
+    },
+    "icm-tngc_h16892124": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16892124/"
+    },
+    "icm-tngc_h5787144": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h5787144/"
+    },
+    "icm-tngc_h17068674": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17068674/"
+    },
+    "icm-tngc_h16831490": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16831490/"
+    },
+    "icm-tngc_h17902774": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17902774/"
+    },
+    "icm-tngc_h17008669": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17008669/"
+    },
+    "icm-tngc_h17352215": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17352215/"
+    },
+    "icm-tngc_h17382530": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17382530/"
+    },
+    "icm-tngc_h17098902": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17098902/"
+    },
+    "icm-tngc_h16921354": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16921354/"
+    },
+    "icm-tngc_h17645096": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17645096/"
+    },
+    "icm-tngc_h17560743": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17560743/"
+    },
+    "icm-tngc_h17283893": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17283893/"
+    },
+    "icm-tngc_h17869429": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17869429/"
+    },
+    "icm-tngc_h13176044": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h13176044/"
+    },
+    "icm-tngc_h17222002": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17222002/"
+    },
+    "icm-tngc_h17704708": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17704708/"
+    },
+    "icm-tngc_h16276166": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16276166/"
+    },
+    "icm-tngc_h17534833": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17534833/"
+    },
+    "icm-tngc_h16596897": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16596897/"
+    },
+    "icm-tngc_h17503683": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17503683/"
+    },
+    "icm-tngc_h17983895": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17983895/"
+    },
+    "icm-tngc_h18143062": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18143062/"
+    },
+    "icm-tngc_h16762704": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16762704/"
+    },
+    "icm-tngc_h17927695": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17927695/"
+    },
+    "icm-tngc_h17315353": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17315353/"
+    },
+    "icm-tngc_h16529449": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16529449/"
+    },
+    "icm-tngc_h18115595": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18115595/"
+    },
+    "icm-tngc_h18031884": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18031884/"
+    },
+    "icm-tngc_h17838922": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17838922/"
+    },
+    "icm-tngc_h18057470": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18057470/"
+    },
+    "icm-tngc_h18305929": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18305929/"
+    },
+    "icm-tngc_h18168907": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18168907/"
+    },
+    "icm-tngc_h18399944": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18399944/"
+    },
+    "icm-tngc_h18706787": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18706787/"
+    },
+    "icm-tngc_h17613539": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17613539/"
+    },
+    "icm-tngc_h18445260": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18445260/"
+    },
+    "icm-tngc_h17759338": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17759338/"
+    },
+    "icm-tngc_h17672515": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17672515/"
+    },
+    "icm-tngc_h18351627": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18351627/"
+    },
+    "icm-tngc_h12981983": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h12981983/"
+    },
+    "icm-tngc_h18083780": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18083780/"
+    },
+    "icm-tngc_h17440255": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17440255/"
+    },
+    "icm-tngc_h18007868": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18007868/"
+    },
+    "icm-tngc_h18579555": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18579555/"
+    },
+    "icm-tngc_h16242314": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16242314/"
+    },
+    "icm-tngc_h18193714": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18193714/"
+    },
+    "icm-tngc_h18421126": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18421126/"
+    },
+    "icm-tngc_h16951023": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16951023/"
+    },
+    "icm-tngc_h17735014": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17735014/"
+    },
+    "icm-tngc_h15304907": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h15304907/"
+    },
+    "icm-tngc_h18771334": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18771334/"
+    },
+    "icm-tngc_h18215742": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18215742/"
+    },
+    "icm-tngc_h17784892": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17784892/"
+    },
+    "icm-tngc_h18602073": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18602073/"
+    },
+    "icm-tngc_h18491313": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18491313/"
+    },
+    "icm-tngc_h18558842": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18558842/"
+    },
+    "icm-tngc_h18326474": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18326474/"
+    },
+    "icm-tngc_h18259461": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18259461/"
+    },
+    "icm-tngc_h18643420": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18643420/"
+    },
+    "icm-tngc_h18285440": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18285440/"
+    },
+    "icm-tngc_h18750520": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18750520/"
+    },
+    "icm-tngc_h18851017": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18851017/"
+    },
+    "icm-tngc_h18235846": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18235846/"
+    },
+    "icm-tngc_h16976876": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h16976876/"
+    },
+    "icm-tngc_h19170433": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19170433/"
+    },
+    "icm-tngc_h18727320": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18727320/"
+    },
+    "icm-tngc_h18464818": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18464818/"
+    },
+    "icm-tngc_h18887856": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18887856/"
+    },
+    "icm-tngc_h18539098": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18539098/"
+    },
+    "icm-tngc_h18373383": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18373383/"
+    },
+    "icm-tngc_h17589327": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17589327/"
+    },
+    "icm-tngc_h19007993": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19007993/"
+    },
+    "icm-tngc_h17812828": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17812828/"
+    },
+    "icm-tngc_h18809506": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18809506/"
+    },
+    "icm-tngc_h18929622": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18929622/"
+    },
+    "icm-tngc_h18948062": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18948062/"
+    },
+    "icm-tngc_h18989886": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18989886/"
+    },
+    "icm-tngc_h18788090": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18788090/"
+    },
+    "icm-tngc_h19063700": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19063700/"
+    },
+    "icm-tngc_h18685064": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18685064/"
+    },
+    "icm-tngc_h18624090": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18624090/"
+    },
+    "icm-tngc_h18663609": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18663609/"
+    },
+    "icm-tngc_h18969218": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18969218/"
+    },
+    "icm-tngc_h18867961": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18867961/"
+    },
+    "icm-tngc_h19262770": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19262770/"
+    },
+    "icm-tngc_h19048967": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19048967/"
+    },
+    "icm-tngc_h17411815": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17411815/"
+    },
+    "icm-tngc_h18512862": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18512862/"
+    },
+    "icm-tngc_h18908963": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18908963/"
+    },
+    "icm-tngc_h19030246": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19030246/"
+    },
+    "icm-tngc_h19082221": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19082221/"
+    },
+    "icm-tngc_h19119113": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19119113/"
+    },
+    "icm-tngc_h19246529": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19246529/"
+    },
+    "icm-tngc_h17250499": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17250499/"
+    },
+    "icm-tngc_h19211783": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19211783/"
+    },
+    "icm-tngc_h19230547": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19230547/"
+    },
+    "icm-tngc_h19313671": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19313671/"
+    },
+    "icm-tngc_h19153100": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19153100/"
+    },
+    "icm-tngc_h19102051": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19102051/"
+    },
+    "icm-tngc_h17129688": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17129688/"
+    },
+    "icm-tngc_h19184393": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19184393/"
+    },
+    "icm-tngc_h19296435": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19296435/"
+    },
+    "icm-tngc_h19416927": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19416927/"
+    },
+    "icm-tngc_h19327357": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19327357/"
+    },
+    "icm-tngc_h19357750": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19357750/"
+    },
+    "icm-tngc_h19277552": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19277552/"
+    },
+    "icm-tngc_h18827654": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h18827654/"
+    },
+    "icm-tngc_h19340302": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19340302/"
+    },
+    "icm-tngc_h19372389": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19372389/"
+    },
+    "icm-tngc_h19441351": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19441351/"
+    },
+    "icm-tngc_h19402069": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19402069/"
+    },
+    "icm-tngc_h19389199": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19389199/"
+    },
+    "icm-tngc_h19136797": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19136797/"
+    },
+    "icm-tngc_h17950429": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h17950429/"
+    },
+    "icm-tngc_h19429412": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/tngc_h19429412/"
+    }
+   }
   },
   {
    "id": "icm-simba-100",
@@ -627,7 +1687,8 @@
    "suite": "SIMBA-100",
    "hf_repos": [
     "tanmay-starslab/icm-atlas-3d-0",
-    "tanmay-starslab/icm-atlas-web-0"
+    "tanmay-starslab/icm-atlas-web-0",
+    "tanmay-starslab/icm-cells-0"
    ],
    "object_count": 10,
    "capabilities": {
@@ -636,18 +1697,51 @@
     "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
     "dust_alpha": "no: live check of the sampled object found star alpha only 0 or 255 (no deposited dust); not yet known whether this dataset was built without dust or the deposit is missing",
     "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
-    "bricked": "no: partial, 1 of 5 sampled objects has a pack; build the rest with cgs-core brick_pack, see docs/bricked-cells.md",
+    "bricked": "yes",
     "native_pack": "no: no native pack built for this dataset",
-    "maps_hosted_cells": "no: no hosted cells to draw a map from",
-    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "SIMBA",
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200",
+    "SIMBA-100 bricked cells (#2916, #2915): all 10 objects have 400 kpc cgs-bricked/1 packs (gas.cgsb, gas.cgsb-idx, gas.cgsb.json with brick_max_map_h_kpc) live on tanmay-starslab/icm-cells-0; object_overrides.<id>.cells_base and cgs-server hosted_raycast/maps_hosted route icm-simba100_c* there while icm-atlas-web-0 keeps the ICM sightlines"
+   ],
+   "object_overrides": {
+    "icm-simba100_c01_h0": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c01_h0/"
+    },
+    "icm-simba100_c02_h1": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c02_h1/"
+    },
+    "icm-simba100_c03_h2": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c03_h2/"
+    },
+    "icm-simba100_c04_h4": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c04_h4/"
+    },
+    "icm-simba100_c05_h5": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c05_h5/"
+    },
+    "icm-simba100_c06_h6": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c06_h6/"
+    },
+    "icm-simba100_c07_h3": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c07_h3/"
+    },
+    "icm-simba100_c08_h9": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c08_h9/"
+    },
+    "icm-simba100_c09_h8": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c09_h8/"
+    },
+    "icm-simba100_c10_h12": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/simba100_c10_h12/"
+    }
+   }
   },
   {
    "id": "icm-tng300-1",
