@@ -174,9 +174,11 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             self.assertIn(needle, caveats_text)
 
         # Credits modal in portals/ism/index.html must also carry CC-BY-4.0 attribution and caveats.
-        m = re.search(r'<p id="lic-real-cells">.*?</p>', self.portal_html, re.S)
+        m = re.search(r'<section id="lic-real-cells">.*?</section>', self.portal_html, re.S)
         self.assertIsNotNone(m, "missing #lic-real-cells in portals/ism/index.html")
         lic_p = m.group(0)
+        self.assertIn('<p id="lic-real-cells-the-well">', lic_p)
+        self.assertIn('<p id="lic-real-cells-wibking">', lic_p)
         for needle in (
             "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
             "CC-BY-4.0",

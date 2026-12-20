@@ -319,7 +319,7 @@
         "upstream_zenodo_record": "4744917",
         "upstream_doi": "10.5281/zenodo.4744917",
         "sim": "WibkingKrumholz2023-GIZMO-MHD",
-        "simKey": "wibking_mhd570",
+        "simKey": "wibking_mhd",
         "label": "4.0 kpc MW Solar-Circle MHD Patch (GIZMO MFM + Grackle) t=570 Myr",
         "snapshot_index": 570,
         "time_myr": 570.0,

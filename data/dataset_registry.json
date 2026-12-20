@@ -2342,7 +2342,7 @@
      "caveats": [
       "non-periodic 4.0 kpc solar-circle cube ([-2.0, +2.0]^3 kpc, rvir_kpc=2.0, periodic=false) centered at galactocentric (8.0, 0.0, 0.0) kpc with 217,865 native GIZMO MFM cells (from 7,351,427 total gas cells); mass-weighted bulk rotation v_bulk=[8.6435, 232.5177, 1.5693] km/s subtracted (vsys_kms=[0,0,0]) while preserving differential galactic shear across R in [6, 10] kpc",
       "6-species Grackle non-equilibrium chemistry (GrackleHI, GrackleHII, GrackleHM, GrackleHeI, GrackleHeII, GrackleHeIII) used to derive nh_cm3, x_hi (hi_source='snapshot_x_HI'), ne_cm3, and cell-wise mu_grackle instead of Gadget placeholder ElectronAbundance=1.0 and NeutralHydrogenAbundance=GrackleHI (rho_HI/rho)",
-      "B-field block (bx_ug, by_ug, bz_ug = PartType0/MagneticField * 1e6 Gauss->uG) written under flags=3075 (BFIELD|NE|VSYS|FILE_BASIS) and code_id=2 (GizmoFire, sf_gas_model=None, is_cartesian_grid=false); cgs-core::GasSnapshot::read_cgs1 parses B directly while lightweight Python helper cgs1.py seeks past the B block",
+      "B-field block (bx_ug, by_ug, bz_ug = PartType0/MagneticField * 1e6 Gauss->uG) written under flags=3075 (BFIELD|NE|VSYS|FILE_BASIS) and code_id=2 (GizmoFire, sf_gas_model=None, is_cartesian_grid=false) and parsed directly by cgs-core::GasSnapshot::read_cgs1",
       "metallicity scaled by Z_SOLAR_WIERSMA09=0.0127 so the simulation disc floor Z=0.02 maps to 1.5748 Zsun (median 1.815 Zsun, mean 1.924 Zsun); element_abundances omitted (abundance_source='solar_scaled_Z')"
      ]
     }
