@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import os
 import subprocess
 import sys
 import tomllib
@@ -38,7 +39,15 @@ def load_runtime():
     return mod
 
 
-def run_job(tmp_path: Path, toolkit_dir: Path, entry: str, inputs: dict, options: dict, input_limits: dict | None = None):
+def run_job(
+    tmp_path: Path,
+    toolkit_dir: Path,
+    entry: str,
+    inputs: dict,
+    options: dict,
+    input_limits: dict | None = None,
+    py: Path | None = None,
+):
     job = tmp_path / "job"
     job.mkdir()
     payload = {
@@ -48,7 +57,7 @@ def run_job(tmp_path: Path, toolkit_dir: Path, entry: str, inputs: dict, options
     if input_limits is not None:
         payload["input_limits"] = input_limits
     (job / "request.json").write_text(json.dumps(payload))
-    proc = subprocess.run([sys.executable, "-I", str(RUNTIME), "--job-dir", str(job)],
+    proc = subprocess.run([str(py or sys.executable), "-I", str(RUNTIME), "--job-dir", str(job)],
                           capture_output=True, text=True, timeout=600)
     events = [json.loads(line) for line in (job / "events.ndjson").read_text().splitlines()]
     return proc, job, events
@@ -214,11 +223,60 @@ def test_runtime_enforces_allow_dir_and_input_limits_on_run(tmp_path):
 
 # ---------------------------------------------------------------- PyNeb (real package)
 
-try:
-    import pyneb as pn
-except ImportError:  # CI pins PyNeb; elsewhere only the runtime tests run
-    pn = None
-needs_pyneb = pytest.mark.skipif(pn is None, reason="PyNeb not installed")
+
+def _upstream_python() -> Path | None:
+    if (
+        subprocess.run(
+            [sys.executable, "-I", "-c", "import pyneb"],
+            capture_output=True,
+        ).returncode
+        == 0
+    ):
+        return Path(sys.executable)
+    rel_py = (
+        Path("venv") / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else Path("venv") / "bin" / "python"
+    )
+    candidates = []
+    for var in ("CGS_TEST_ENVS_ROOT", "CGS_ENVS_DIR"):
+        root = os.environ.get(var)
+        if root:
+            candidates.append(Path(root))
+    candidates.append(Path.home() / ".local" / "share" / "halosight")
+    for base in candidates:
+        cur = base / "envs" / "cgm" / "current"
+        if cur.is_file():
+            py = cur.parent / cur.read_text(encoding="utf-8").strip() / rel_py
+            if py.is_file():
+                return py
+    return None
+
+
+def _require_upstream_python() -> Path:
+    py = _upstream_python()
+    if py is None:
+        pytest.skip("PyNeb not installed and CGS_TEST_ENVS_ROOT/CGS_ENVS_DIR cgm env unavailable")
+    return py
+
+
+def _run_upstream_code(py: Path, code: str) -> str:
+    proc = subprocess.run([str(py), "-I", "-c", code], capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout
+
+
+def _run_upstream_adapter(py: Path, body: str) -> str:
+    return _run_upstream_code(
+        py,
+        (
+            "import importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('pyneb_lab_adapter', {str(PYNEB_DIR / 'adapter.py')!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            f"{body}"
+        ),
+    )
 
 
 def load_adapter():
@@ -228,23 +286,32 @@ def load_adapter():
     return mod
 
 
-@needs_pyneb
 def test_manifest_choices_exist_in_installed_pyneb():
+    py = _require_upstream_python()
     opts = {o["id"]: o for o in MANIFEST["options"]}
-    for diag in opts["temp_diag"]["choices"] + opts["den_diag"]["choices"]:
-        assert diag in pn.diags_dict, diag
-    laws = pn.RedCorr().getLaws()
-    for law in opts["extinction_law"]["choices"]:
-        assert law in laws, law
+    temp_den_choices = opts["temp_diag"]["choices"] + opts["den_diag"]["choices"]
+    ext_choices = opts["extinction_law"]["choices"]
+    _run_upstream_code(
+        py,
+        (
+            "import pyneb as pn\n"
+            f"for diag in {temp_den_choices!r}:\n"
+            "    assert diag in pn.diags_dict, diag\n"
+            "laws = pn.RedCorr().getLaws()\n"
+            f"for law in {ext_choices!r}:\n"
+            "    assert law in laws, law\n"
+        ),
+    )
 
 
-@needs_pyneb
 def test_lab_recovers_demo_values_and_run_py_reproduces_them(tmp_path):
+    py = _require_upstream_python()
     opts = defaults(figure=False, mc_samples=20, seed=7)
-    proc, job, ev = run_job(tmp_path, PYNEB_DIR, "adapter.py:diagnose", {"lines": str(DEMO)}, opts)
+    proc, job, ev = run_job(tmp_path, PYNEB_DIR, "adapter.py:diagnose", {"lines": str(DEMO)}, opts, py=py)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+    pyneb_version = _run_upstream_code(py, "import pyneb as pn; print(pn.__version__)").strip().splitlines()[-1]
     engine = [e for e in ev if e["t"] == "engine"]
-    assert engine and engine[0]["package"] == "PyNeb" and engine[0]["version"] == pn.__version__
+    assert engine and engine[0]["package"] == "PyNeb" and engine[0]["version"] == pyneb_version
 
     res = json.loads((job / "artifacts" / "results.json").read_text())
     by = {o["name"]: o for o in res["objects"]}
@@ -258,42 +325,56 @@ def test_lab_recovers_demo_values_and_run_py_reproduces_them(tmp_path):
     o3 = [a for a in res["abundances"] if a["name"] == "DEMO_A" and a["line"] == "O3_5007A"][0]
     assert o3["log12"] == pytest.approx(12 + math.log10(1.5e-4), abs=0.01)
 
-    out = subprocess.run([sys.executable, "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=600)
+    out = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr
     assert "halosight" not in (job / "run.py").read_text().lower().split('"""', 2)[-1]
     assert json.loads((job / "run_py_results.json").read_text()) == res  # bit for bit
 
 
-@needs_pyneb
-def test_upstream_entry_point_is_what_computes(monkeypatch):
-    calls = []
-    real = pn.Diagnostics.getCrossTemDen
+def test_upstream_entry_point_is_what_computes():
+    py = _require_upstream_python()
+    _run_upstream_adapter(
+        py,
+        (
+            "import pyneb as pn\n"
+            "calls = []\n"
+            "real = pn.Diagnostics.getCrossTemDen\n"
+            "def spy(self, *a, **k):\n"
+            "    calls.append(a[:2])\n"
+            "    return real(self, *a, **k)\n"
+            "pn.Diagnostics.getCrossTemDen = spy\n"
+            f"res = mod.compute({str(DEMO)!r}, {defaults(figure=False)!r}, log=lambda m: None)\n"
+            "assert calls == [('[NII] 5755/6584', '[SII] 6731/6716')], calls\n"
+            "assert res['pyneb_version'] == pn.__version__, res\n"
+        ),
+    )
 
-    def spy(self, *a, **k):
-        calls.append(a[:2])
-        return real(self, *a, **k)
 
-    monkeypatch.setattr(pn.Diagnostics, "getCrossTemDen", spy)
-    res = load_adapter().compute(str(DEMO), defaults(figure=False), log=lambda m: None)
-    assert calls == [("[NII] 5755/6584", "[SII] 6731/6716")]
-    assert res["pyneb_version"] == pn.__version__
-
-
-@needs_pyneb
 def test_unreadable_labels_and_missing_balmer_lines_fail_loudly(tmp_path):
-    mod = load_adapter()
+    py = _require_upstream_python()
     bad = tmp_path / "bad.dat"
     bad.write_text(DEMO.read_text().replace("O3_5007A ", "O3_5007X ", 1))
-    with pytest.raises(Exception, match="O3_5007X"):
-        mod.compute(str(bad), defaults(figure=False), log=lambda m: None)
-
     no_balmer = tmp_path / "nobalmer.dat"
     no_balmer.write_text("\n".join(l for l in DEMO.read_text().splitlines() if not l.startswith("H1r_6563A")) + "\n")
-    with pytest.raises(ValueError, match="H1r_6563A"):
-        mod.compute(str(no_balmer), defaults(figure=False), log=lambda m: None)
-    # already dereddened intensities need no Balmer pair
-    res = mod.compute(str(no_balmer), defaults(figure=False, corrected=True), log=lambda m: None)
-    assert res["extinction_law"] == "No correction"
+    _run_upstream_adapter(
+        py,
+        (
+            "try:\n"
+            f"    mod.compute({str(bad)!r}, {defaults(figure=False)!r}, log=lambda m: None)\n"
+            "except Exception as exc:\n"
+            "    assert 'O3_5007X' in str(exc), exc\n"
+            "else:\n"
+            "    raise AssertionError('expected unreadable label to fail')\n"
+            "try:\n"
+            f"    mod.compute({str(no_balmer)!r}, {defaults(figure=False)!r}, log=lambda m: None)\n"
+            "except ValueError as exc:\n"
+            "    assert 'H1r_6563A' in str(exc), exc\n"
+            "else:\n"
+            "    raise AssertionError('expected missing H1r_6563A to fail')\n"
+            f"res = mod.compute({str(no_balmer)!r}, {defaults(figure=False, corrected=True)!r}, log=lambda m: None)\n"
+            "assert res['extinction_law'] == 'No correction', res\n"
+        ),
+    )
 
 
 def _demo_table():
@@ -320,13 +401,24 @@ def _write_layout(path: Path, layout: str, sep: str):
     path.write_text("\n".join(out) + "\n")
 
 
-@needs_pyneb
 @pytest.mark.parametrize("layout", ["lines_in_rows", "lines_in_cols", "lines_in_rows_err_cols"])
 @pytest.mark.parametrize("delim", ["whitespace", "comma", "tab"])
 def test_every_offered_layout_and_delimiter_gives_the_same_answer(tmp_path, layout, delim):
+    py = _require_upstream_python()
     f = tmp_path / "lines.dat"
+    res_file = tmp_path / "res.json"
     _write_layout(f, layout, {"whitespace": " ", "comma": ",", "tab": "\t"}[delim])
-    res = load_adapter().compute(str(f), defaults(figure=False, file_format=layout, delimiter=delim), log=lambda m: None)
+    opts = defaults(figure=False, file_format=layout, delimiter=delim)
+    _run_upstream_adapter(
+        py,
+        (
+            "import json\n"
+            "from pathlib import Path\n"
+            f"res = mod.compute({str(f)!r}, {opts!r}, log=lambda m: None)\n"
+            f"Path({str(res_file)!r}).write_text(json.dumps(res))\n"
+        ),
+    )
+    res = json.loads(res_file.read_text())
     by = {o["name"]: o for o in res["objects"]}
     assert by["DEMO_A"]["Te"] == pytest.approx(10000, rel=0.01)
     assert by["DEMO_B"]["ne"] == pytest.approx(1000, rel=0.05)
