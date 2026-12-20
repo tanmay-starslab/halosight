@@ -1,0 +1,129 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+# Wheel caveat: gracklepy==1.2 publishes cp310-cp313 wheels for linux-x86_64 and macOS (x86_64, arm64)
+# only; no Windows or linux-aarch64 wheel is published, and Cloudy .h5 cooling tables are not bundled.
+id = "enzo-grackle"
+name = "Enzo / Grackle"
+summary = "Primordial chemistry & radiative cooling via gracklepy (pygrackle) with Cloudy .h5 tables; PyPI wheels on linux-x86_64 & macOS x86_64/arm64 only (no Windows or linux-aarch64 wheel)"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm; gracklepy not locked cross-platform)
+native_fallback = "enzo-grackle"   # built-in kernel: /api/toolkits/enzo-grackle/run
+
+[upstream]
+package = "gracklepy"
+import = "gracklepy"
+tested_version = "1.2"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://github.com/grackle-project/grackle"
+citation = "Smith et al. 2017, MNRAS 466, 2217; Bryan et al. 2014, ApJS 211, 19"
+bibcode = "2017MNRAS.466.2217S"
+backend_id = "enzo-grackle"
+
+[[inputs]]
+id = "cooling_table"
+kind = "hdf5"
+label = "Grackle Cloudy cooling table (.h5)"
+required = false
+extensions = [".h5", ".hdf5"]
+max_bytes = 256_000_000
+help = "Grackle Cloudy HDF5 cooling/UVB table (e.g. CloudyData_UVB=HM2012.h5; not bundled in PyPI wheels). Also checks GRACKLE_DATA_FILE / GRACKLE_INPUT_DATA_DIR."
+
+[[inputs]]
+id = "param_file"
+kind = "enzo_param"
+label = "Enzo parameter file (.param)"
+required = false
+extensions = [".param", ".txt", ".in"]
+max_bytes = 4_000_000
+help = "Optional Enzo .param deck (CosmologyFinalRedshift, primordial_chemistry, metal_cooling, UVbackground, LWbackground_intensity, grackle_data_file)"
+example = "examples/demo_cgm_hm2012.param"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 2.0
+min = 0.0
+max = 30.0
+help = "Cosmological redshift setting a_value = 1 / (1 + z) and UV background epoch"
+
+[[options]]
+id = "primordial_chemistry"
+type = "int"
+label = "Primordial chemistry mode"
+default = 2
+min = 0
+max = 3
+help = "Grackle network: 0=tabulated, 1=6-species (H/He), 2=9-species (+H2), 3=12-species (+D/HD)"
+
+[[options]]
+id = "metal_cooling"
+type = "bool"
+label = "Cloudy metal cooling"
+default = true
+help = "Requires a Cloudy .h5 cooling table"
+
+[[options]]
+id = "uv_background"
+type = "bool"
+label = "Haardt & Madau UV background"
+default = true
+help = "Requires a Cloudy .h5 cooling table"
+
+[[options]]
+id = "log10_nh_cm3"
+type = "float"
+label = "Hydrogen density log10(n_H / cm^-3)"
+default = -3.0
+min = -6.0
+max = 8.0
+
+[[options]]
+id = "log10_z_solar"
+type = "float"
+label = "Metallicity log10(Z / Z_sun)"
+default = -1.0
+min = -6.0
+max = 0.5
+when = "metal_cooling == true"
+
+[[options]]
+id = "j21_lw"
+type = "float"
+label = "Lyman-Werner J_21"
+default = 0.0
+min = 0.0
+max = 1.0e5
+advanced = true
+
+[[options]]
+id = "n_temp"
+type = "int"
+label = "Temperature grid points"
+default = 48
+min = 8
+max = 256
+advanced = true
+
+[[options]]
+id = "use_param_cards"
+type = "bool"
+label = "Apply Enzo .param chemistry cards"
+default = true
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Cooling time & mu plot"
+default = true
+
+[[actions]]
+id = "cool"
+label = "Run gracklepy"
+entry = "adapter.py:run_cooling"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:cooling", "json:results"]
+
+[cluster]
+supported = false

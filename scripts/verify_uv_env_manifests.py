@@ -64,6 +64,7 @@ except ImportError:  # pragma: no cover - Python 3.9/3.10 fallback
 # ---------------------------------------------------------------------------
 
 ENVS_RS_RELPATH = "crates/cgs-server/src/envs.rs"
+LABS_API_RS_RELPATH = "crates/cgs-server/src/labs_api.rs"
 TOOLKITS_ENVS_RELPATH = "toolkits/envs"
 UV_PINS_RELPATH = "toolkits/envs/uv-pins.txt"
 TOOLKITS_DIR_RELPATH = "toolkits"
@@ -1411,6 +1412,29 @@ def audit_env_group(
 # ---------------------------------------------------------------------------
 
 
+def _parse_lab_preflight_caveat_packages(labs_api_path: Path) -> Set[Tuple[str, str]]:
+    """Return ``(toolkit_id, normalized_package)`` pairs with wheel caveats in ``labs_api.rs``."""
+    if not labs_api_path.is_file():
+        return set()
+    text = labs_api_path.read_text(encoding="utf-8")
+    block_match = re.search(
+        r"const\s+LAB_PREFLIGHT_CAVEATS\b[^=]*=\s*&\[(?P<body>.*?)\]\s*;",
+        text,
+        re.DOTALL,
+    )
+    if not block_match:
+        return set()
+    out: Set[Tuple[str, str]] = set()
+    for entry in re.finditer(r"LabPreflightCaveat\s*\{(?P<fields>.*?)\}", block_match.group("body"), re.DOTALL):
+        fields = entry.group("fields")
+        tk_m = re.search(r'\btoolkit:\s*"([^"]+)"', fields)
+        pkg_m = re.search(r'\bpackage:\s*"([^"]+)"', fields)
+        no_whl_m = re.search(r"\bno_wheel_platforms:\s*&\[([^\]]*)\]", fields)
+        if tk_m and pkg_m and no_whl_m and re.search(r'"[^"]+"', no_whl_m.group(1)):
+            out.add((tk_m.group(1).strip(), normalize_pkg_name(pkg_m.group(1).strip())))
+    return out
+
+
 def audit_lab_manifests(
     repo_root: Path,
     declared_group_set: Set[str],
@@ -1421,6 +1445,8 @@ def audit_lab_manifests(
     toolkits_dir = repo_root / TOOLKITS_DIR_RELPATH
     if not toolkits_dir.is_dir():
         return 0, violations
+
+    caveat_exempt = _parse_lab_preflight_caveat_packages(repo_root / LABS_API_RS_RELPATH)
 
     checked = 0
     for manifest_path in sorted(toolkits_dir.glob("*/toolkit.toml")):
@@ -1455,7 +1481,12 @@ def audit_lab_manifests(
                 pkg = upstream.get("package")
                 if isinstance(pkg, str) and pkg.strip():
                     norm_pkg = normalize_pkg_name(pkg)
-                    if env_group in locked_by_group and norm_pkg not in locked_by_group[env_group]:
+                    toolkit_id = str(data.get("id") or manifest_path.parent.name)
+                    if (
+                        env_group in locked_by_group
+                        and norm_pkg not in locked_by_group[env_group]
+                        and (toolkit_id, norm_pkg) not in caveat_exempt
+                    ):
                         violations.append(
                             AuditViolation(
                                 source=rel,
