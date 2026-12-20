@@ -708,6 +708,8 @@ def test_subkpc_ism_box_preserves_view_extent_and_rvir_without_1kpc_floor(tmp_pa
     _write_subkpc_ism_hdf5(p_boxless, box_kpc=None, coords_kpc=coords)
 
     meta_boxless, *_ = bridge.load_parttype0_multifile(str(p_boxless))
+    assert meta_boxless["center_kpc"] == pytest.approx((0.0, 0.0, 0.0), abs=1e-6)
+    assert meta_boxless["box_size_kpc"] == pytest.approx(2.0 * np.sqrt(3.0) * 0.05, rel=1e-5)
     assert 0.05 < meta_boxless["box_size_kpc"] < 0.25
     assert meta_boxless["view_extent_kpc"] == pytest.approx(meta_boxless["box_size_kpc"])
     assert 0.0 < meta_boxless["rvir_kpc"] < 0.25

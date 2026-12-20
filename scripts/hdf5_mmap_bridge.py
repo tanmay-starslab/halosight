@@ -2683,6 +2683,8 @@ def _estimate_dense_center(
                     thresh = float(np.min(cand_rho))
     if cand_rho.size == 0:
         return np.zeros(3, dtype=np.float64)
+    if float(np.max(cand_rho)) <= float(np.min(cand_rho)):
+        return _periodic_median_center(cand_c, cand_m, periodic_box)
     peak = cand_c[int(np.argmax(cand_rho))]
     return _shrinking_sphere_center(cand_c, cand_m, peak, periodic_box)
 
@@ -4059,12 +4061,16 @@ def load_parttype0_multifile(
         # Same rule as the radius-crop centre: shrinking sphere on the densest 0.5%, from the peak.
         finite_idx = np.flatnonzero(np.isfinite(nh_cm3))
         if finite_idx.size >= 16:
-            k_top = min(finite_idx.size, max(16, int(0.005 * n)))
             nh_fin = nh_cm3[finite_idx]
-            top_local = np.argpartition(nh_fin, -k_top)[-k_top:]
-            top_idx = finite_idx[top_local]
-            peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
-            center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
+            if float(np.max(nh_fin)) > float(np.min(nh_fin)):
+                k_top = min(finite_idx.size, max(16, int(0.005 * n)))
+                top_local = np.argpartition(nh_fin, -k_top)[-k_top:]
+                top_idx = finite_idx[top_local]
+                peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
+                center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
+            else:
+                # Uniform density has no peak; avoid arbitrary argpartition tie-breaking.
+                center = _periodic_median_center(coords[finite_idx], masses_msun[finite_idx], periodic_box)
         elif finite_idx.size > 0:
             center = np.median(coords[finite_idx], axis=0)
         else:
