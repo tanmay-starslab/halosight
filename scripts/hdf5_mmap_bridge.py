@@ -187,6 +187,21 @@ except ImportError:
                 return obj
 
 
+try:
+    import athena_units as _athena_units_mod
+except ImportError:
+    try:
+        from scripts import athena_units as _athena_units_mod
+    except ImportError:
+        _athena_script_dir = os.path.dirname(os.path.abspath(__file__))
+        if _athena_script_dir not in sys.path:
+            sys.path.insert(0, _athena_script_dir)
+        try:
+            import athena_units as _athena_units_mod
+        except ImportError:
+            _athena_units_mod = None
+
+
 def _attr_int_list(val: Any) -> list[int]:
     try:
         if hasattr(val, "__iter__") and not isinstance(val, (str, bytes)):
@@ -4554,8 +4569,10 @@ def _athena_unit(value) -> tuple[float, str]:
     return num, str(unit)
 
 
-def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
-    """Units, mu, gamma and periodicity for an Athena++ dump, with where each came from."""
+def _athena_options(
+    path: str, units_file: Optional[str] = None, preset: Optional[str] = None
+) -> dict:
+    """Units, mu, gamma, X_H and periodicity for an Athena++ dump, with where each came from."""
     folder = os.path.dirname(os.path.abspath(path))
     real_folder = os.path.realpath(folder)
     opts: dict[str, Any] = {}
@@ -4566,29 +4583,73 @@ def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
         _ensure_entry_inside_dir(real_folder, inp_path)
         for k, v in _parse_athinput(inp_path).items():
             opts[k], src[k] = v, inputs[0]
+
     side = units_file or os.path.join(folder, ATHENA_UNITS_FILE)
     if units_file is None:
         _ensure_entry_inside_dir(real_folder, side)
-    if units_file or os.path.isfile(side):
-        with open(side, encoding="utf-8") as fh:
-            user = json.load(fh)
-        unknown = set(user) - {*ATHENA_UNIT_KEYS, "mu", "gamma", "iso_sound_speed", "periodicity"}
-        if unknown:
-            raise ValueError(f"{os.path.basename(side)}: unknown keys {sorted(unknown)}")
-        for k, v in user.items():
-            opts[k], src[k] = v, os.path.basename(side)
+    else:
+        _ensure_entry_inside_dir(os.path.realpath(os.path.dirname(os.path.abspath(units_file))), units_file)
+
+    has_sidecar = bool(units_file or os.path.isfile(side))
+    calibration_origin: Optional[str] = None
+    x_h: Optional[float] = None
+    units_override: Optional[dict[str, tuple[float, str]]] = None
+
+    if has_sidecar:
+        if _athena_units_mod is not None:
+            side_allowed_root = real_folder if units_file is None else None
+            loaded = _athena_units_mod.load_athena_units_file(
+                side, preset=preset, allowed_root=side_allowed_root
+            )
+            units_override = dict(loaded["units_override"])
+            for k, v in units_override.items():
+                opts[k], src[k] = v, loaded["source"]
+            for k, v in loaded["parameters"].items():
+                opts[k], src[k] = v, loaded["source"]
+            if loaded.get("X_H") is not None:
+                x_h = float(loaded["X_H"])
+                src["X_H"] = loaded["source"]
+            calibration_origin = loaded.get("calibration_origin")
+        else:
+            if preset is not None:
+                raise RuntimeError("athena_units helper module is required for --athena-preset")
+            with open(side, encoding="utf-8") as fh:
+                user = json.load(fh)
+            unknown = set(user) - {*ATHENA_UNIT_KEYS, "mu", "gamma", "iso_sound_speed", "periodicity"}
+            if unknown:
+                raise ValueError(f"{os.path.basename(side)}: unknown keys {sorted(unknown)}")
+            for k, v in user.items():
+                opts[k], src[k] = v, os.path.basename(side)
+    elif preset is not None:
+        if _athena_units_mod is None:
+            raise RuntimeError("athena_units helper module is required for --athena-preset")
+        loaded = _athena_units_mod.load_athena_preset(preset)
+        units_override = dict(loaded["units_override"])
+        preset_src = f"preset:{preset}"
+        for k, v in units_override.items():
+            opts[k], src[k] = v, preset_src
+        for k, v in loaded["parameters"].items():
+            if k not in opts or k == "mu":
+                opts[k], src[k] = v, preset_src
+        if loaded.get("X_H") is not None:
+            x_h = float(loaded["X_H"])
+            src["X_H"] = preset_src
+        calibration_origin = loaded.get("calibration_origin")
+
     missing = [k for k in ATHENA_UNIT_KEYS if k not in opts]
     if missing:
         raise ValueError(
             f"{os.path.basename(path)} is an Athena++ dump in code units and no {', '.join(missing)} "
-            f"was given. Write {ATHENA_UNITS_FILE} next to it (or pass --athena-units FILE), e.g. "
-            '{"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], "time_unit": [1, "Myr"]} '
-            "(optional: mu, gamma, iso_sound_speed, periodicity)"
+            f"was given. Write {ATHENA_UNITS_FILE} next to it (or pass --athena-units FILE or "
+            '--athena-preset NAME), e.g. {"length_unit": [1, "kpc"], "mass_unit": [1e6, "Msun"], '
+            '"time_unit": [1, "Myr"]} (optional: mu, gamma, X_H, iso_sound_speed, periodicity)'
         )
-    out = {
-        "units_override": {k: _athena_unit(opts[k]) for k in ATHENA_UNIT_KEYS},
+    out: dict[str, Any] = {
+        "units_override": units_override or {k: _athena_unit(opts[k]) for k in ATHENA_UNIT_KEYS},
         "parameters": {},
         "sources": src,
+        "x_h": x_h,
+        "calibration_origin": calibration_origin,
     }
     per = opts.get("periodicity")
     if per is None:
@@ -4599,6 +4660,8 @@ def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
     out["parameters"]["periodicity"] = tuple(per)
     for k in ("mu", "gamma", "iso_sound_speed"):
         if k in opts:
+            if isinstance(opts[k], bool):
+                raise ValueError(f"Athena++ {k} must be positive, got {opts[k]!r}")
             val = float(opts[k])
             if not (math.isfinite(val) and val > 0.0):
                 raise ValueError(f"Athena++ {k} must be positive, got {opts[k]!r}")
@@ -4622,15 +4685,17 @@ def _latest_athena_dump(folder: str) -> Optional[str]:
     return best[1] if best else None
 
 
-def _load_athena_pp(path: str, attrs: dict, units_file: Optional[str]):
-    """Open an Athena++ dump with explicit units; return (ds, notes for unit_warnings)."""
+def _open_athena_pp(
+    path: str, attrs: dict, units_file: Optional[str], preset: Optional[str] = None
+):
+    """Open an Athena++ dump with explicit units; return (ds, notes, x_h)."""
     coords = _attr_str(attrs.get("Coordinates", b"")).lower()
     if coords not in ATHENA_CARTESIAN:
         raise ValueError(
             f"{os.path.basename(path)} uses Athena++ {coords or 'unknown'} coordinates; "
             "only cartesian and minkowski meshes are supported"
         )
-    opts = _athena_options(path, units_file)
+    opts = _athena_options(path, units_file, preset=preset)
     from yt.frontends.athena_pp.api import AthenaPPDataset
 
     # Built directly, not through yt.load, so upper-case or renamed files open too (yt only
@@ -4656,17 +4721,31 @@ def _load_athena_pp(path: str, attrs: dict, units_file: Optional[str]):
         iso_note = [f"Athena++ isothermal: c_s {iso:g} code units ({src['iso_sound_speed']}), T {float(t_iso):.4g} K"]
     units = ", ".join(f"{k.split('_')[0]} {v[0]:g} {v[1]}" for k, v in opts["units_override"].items())
     per = "".join(ax for ax, p in zip("xyz", ds.periodicity) if p) or "none"
+    x_h = opts.get("x_h")
     notes = [
         f"Athena++ code units: {units} ({src['length_unit']})",
         f"Athena++ periodic axes: {per} ({src['periodicity']})",
         f"Athena++ mu {float(ds.mu):.4g} ({src.get('mu', 'yt default')}), "
         f"gamma {float(ds.gamma):.4g} ({src.get('gamma', 'yt default')})",
     ] + iso_note
+    if x_h is not None:
+        notes.append(f"Athena++ X_H {x_h:.4g} ({src.get('X_H', 'HaloSight default')})")
+    if opts.get("calibration_origin"):
+        notes.append(f"Athena++ calibration: {opts['calibration_origin']}")
+    return ds, notes, x_h
+
+
+def _load_athena_pp(path: str, attrs: dict, units_file: Optional[str]):
+    """Open an Athena++ dump with explicit units; return (ds, notes for unit_warnings)."""
+    ds, notes, _ = _open_athena_pp(path, attrs, units_file)
     return ds, notes
 
 
 def load_amr_via_yt(
-    path: str, athena_units: Optional[str] = None, **kwargs
+    path: str,
+    athena_units: Optional[str] = None,
+    athena_preset: Optional[str] = None,
+    **kwargs,
 ) -> tuple[dict, dict, None, dict]:
     """Open any 3D Cartesian output yt reads and return its gas as CGS1.
 
@@ -4685,9 +4764,10 @@ def load_amr_via_yt(
     yt.set_log_level(40)
     athena = _athena_root_attrs(path)
     notes: list[str] = []
+    athena_x_h: Optional[float] = None
     try:
         if athena is not None:
-            ds, notes = _load_athena_pp(path, athena, athena_units)
+            ds, notes, athena_x_h = _open_athena_pp(path, athena, athena_units, preset=athena_preset)
         else:
             ds = yt.load(path)
             if str(getattr(ds, "dataset_type", "")).startswith("athena_pp"):
@@ -4720,6 +4800,8 @@ def load_amr_via_yt(
     elif ("gas", "density") not in ds.derived_field_list:
         on_disk = ", ".join(f"{t}/{n}" for t, n in ds.field_list[:12])
         raise ValueError(f"{reader} found no gas density in {path} (fields on disk: {on_disk})")
+    if athena_x_h is not None and "x_h" not in kwargs:
+        kwargs["x_h"] = athena_x_h
     meta, arrays, stars, stats = amr_cells_from_yt(
         ds, _amr_code_type_from_yt_dataset(ds), ptype=ptype, **kwargs
     )
@@ -4803,6 +4885,7 @@ def amr_cells_from_yt(
     center_kpc: Optional[tuple[float, float, float]] = None,
     radius_kpc: Optional[float] = None,
     ptype: Optional[str] = None,
+    x_h: Optional[float] = None,
 ) -> tuple[dict, dict, None, dict]:
     """Leaf cells of a yt grid dataset, or the `ptype` SPH particles of a yt particle dataset,
     in the same units and conventions as the HDF5 path."""
@@ -4954,7 +5037,8 @@ def amr_cells_from_yt(
     rho = cols["density"]
     coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
     vels = np.stack([cols[f"velocity_{ax}"] for ax in "xyz"], axis=1)
-    nh_cm3 = np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)
+    x_h_val = XH_DEFAULT if x_h is None else float(x_h)
+    nh_cm3 = np.maximum(rho * x_h_val / PROTON_MASS_G, 1e-12)
     n_tclip = int(np.count_nonzero((cols["temperature"] < 10.0) | (cols["temperature"] > 1e10)))
     temp_k = np.clip(cols["temperature"], 10.0, 1e10)
     z_zsun = np.clip(cols["metallicity"] / Z_SOLAR, 1e-6, 1e2)
@@ -5486,12 +5570,14 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                     emit_stats = bool(req.get("emit_stats", True))
                     defer_star_hsml = req.get("defer_star_hsml")
                     athena_units = req.get("athena_units")
+                    athena_preset = req.get("athena_preset")
 
                     amr_target = _find_yt_output(target)
                     if amr_target:
                         meta, arrays, stars, stats = load_amr_via_yt(
                             amr_target,
                             athena_units=athena_units,
+                            athena_preset=athena_preset,
                             max_cells=max_cells,
                             bbox=bbox,
                             center_kpc=center_kpc,
@@ -5806,8 +5892,17 @@ def main() -> int:
         "--athena-units",
         type=str,
         default=None,
-        help=f"JSON file with Athena++ length_unit, mass_unit, time_unit (and mu, gamma, periodicity); "
-        f"default: {ATHENA_UNITS_FILE} next to the dump",
+        help=f"JSON file with Athena++ length_unit, mass_unit, time_unit (or CGS preset fields "
+        f"L_box_pc, rho_unit, vel_unit, mu, X_H); default: {ATHENA_UNITS_FILE} next to the dump",
+    )
+    parser.add_argument(
+        "--athena-preset",
+        type=str,
+        default=None,
+        help=(
+            "Named literature-cited ISM/molecular-cloud calibration preset from data/athena_units.json "
+            "(user-supplied calibration preset, not intrinsic to dimensionless Athena++ dumps)"
+        ),
     )
     parser.add_argument(
         "--unix-socket",
@@ -5911,6 +6006,7 @@ def main() -> int:
             meta, arrays, stars, stats = load_amr_via_yt(
                 amr_target,
                 athena_units=args.athena_units,
+                athena_preset=args.athena_preset,
                 max_cells=args.max_cells,
                 bbox=bbox,
                 center_kpc=center_kpc,

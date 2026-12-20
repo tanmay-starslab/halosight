@@ -54,6 +54,7 @@ COPY portals/ /app/portals/
 COPY scripts/ /app/scripts/
 COPY docs-site/ /app/docs-site/
 COPY toolkits/ /app/toolkits/
+COPY data/athena_units.json /app/data/athena_units.json
 COPY LICENSE THIRD_PARTY_LICENSES.md USEOFDATA.md /app/
 
 # Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
