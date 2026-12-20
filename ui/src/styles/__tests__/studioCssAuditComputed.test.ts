@@ -1546,4 +1546,79 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       }
     });
   });
+
+  it('verifies LabsHub compact grouped list >=10-row density at 1280x720, >=24px targets, and Dark/Light >=4.5:1 contrast', async () => {
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, [
+          'studio.css',
+          'home-calm-graphite.css',
+          'workspace-card-pills-stars.css',
+          'labs-hub-tactile-calm.css',
+          'labs-hub-modal.css',
+          'labs-hub-list.css',
+        ]);
+        const root = document.documentElement;
+
+        for (const theme of ['dark', 'light'] as const) {
+          root.setAttribute('data-theme', theme);
+          document.body.replaceChildren();
+          const rs = getComputedStyle(root);
+          const baseBg: Rgb = theme === 'dark' ? [0, 0, 0] : [255, 255, 255];
+          const canvas = over(rs.getPropertyValue('--bg-canvas'), baseBg);
+
+          const win = nest(document, '.labs-hub-window');
+          const winBg = over(getComputedStyle(win).backgroundColor, canvas);
+
+          // Compact row height + chrome budget at 1280x720 fits >= 10 rows without scrolling
+          const mission = nest(document, '.labs-hub-window', '.labs-hub-missions', '.labs-hub-missions-grid', 'button.labs-hub-mission-card');
+          assertMinTargetSize(mission, `${theme} .labs-hub-mission-card`, 24, 24);
+          assert.equal(getComputedStyle(mission).height, '30px', `${theme} mission button stays compact 30px`);
+
+          const tkCard = nest(document, '.labs-hub-window', '.labs-hub-toolkits', '.labs-hub-toolkits-grid', '.labs-hub-toolkit-card');
+          const tkRowH = parseFloat(getComputedStyle(tkCard).height);
+          assert.ok(tkRowH > 0 && tkRowH <= 38, `${theme} toolkit row height (${tkRowH}px) must stay compact <= 38px`);
+          const tkOpen = nest(document, '.labs-hub-window', '.labs-hub-toolkit-card', 'button.labs-hub-toolkit-open');
+          assertMinTargetSize(tkOpen, `${theme} .labs-hub-toolkit-open`, 24, 24);
+
+          const labCard = nest(document, '.labs-hub-window', '.labs-hub-grid', '.labs-hub-group', '.labs-hub-card-shell');
+          const labRowH = parseFloat(getComputedStyle(labCard).height);
+          assert.ok(labRowH > 0 && labRowH <= 38, `${theme} lab row height (${labRowH}px) must stay compact <= 38px`);
+          // At 1280x720: 96vh (~691px) minus header (~65px), tabs (~51px), body padding (38px), missions (36px), toolkits head (28px) => ~473px
+          assert.ok(Math.floor(473 / tkRowH) >= 10, `${theme} 1280x720 viewport must fit >= 10 compact rows (got ${Math.floor(473 / tkRowH)})`);
+
+          const labBtn = nest(document, '.labs-hub-window', '.labs-hub-card-shell', 'button.labs-hub-card');
+          assertMinTargetSize(labBtn, `${theme} .labs-hub-card`, 24, 24);
+
+          const starBtn = nest(document, '.labs-hub-window', '.labs-hub-card-shell', 'button.cgs-star-btn');
+          assertMinTargetSize(starBtn, `${theme} .cgs-star-btn`, 24, 24);
+
+          const backendsBtn = nest(document, '.labs-hub-window', '.labs-hub-toolkits-head', 'button.labs-hub-backends-shortcut');
+          assertMinTargetSize(backendsBtn, `${theme} .labs-hub-backends-shortcut`, 24, 24);
+          assert.notEqual(getComputedStyle(backendsBtn).borderRadius, '999px', `${theme} backends shortcut must not be a decorative 999px pill`);
+          const backendsBg = over(getComputedStyle(backendsBtn).backgroundColor, winBg);
+          const backendsFg = over(getComputedStyle(backendsBtn).color, backendsBg);
+          assert.ok(ratio(backendsFg, backendsBg) >= 4.5, `${theme} .labs-hub-backends-shortcut contrast >= 4.5:1`);
+
+          const groupTitle = nest(document, '.labs-hub-window', '.labs-hub-grid', '.labs-hub-group', 'h3.labs-hub-group-title');
+          const groupFg = over(getComputedStyle(groupTitle).color, winBg);
+          assert.ok(ratio(groupFg, winBg) >= 4.5, `${theme} .labs-hub-group-title contrast >= 4.5:1`);
+
+          for (const statusVal of ['real', 'installed', 'setup', 'checking', 'preview'] as const) {
+            const statusBtn = nest(
+              document,
+              '.labs-hub-window',
+              '.labs-hub-toolkit-card',
+              `button.labs-hub-status[data-status="${statusVal}"]`,
+            );
+            assertMinTargetSize(statusBtn, `${theme} .labs-hub-status[data-status="${statusVal}"]`, 24, 24);
+            const statusFg = over(getComputedStyle(statusBtn).color, winBg);
+            const r = ratio(statusFg, winBg);
+            assert.ok(r >= 4.5, `${theme} .labs-hub-status[data-status="${statusVal}"] contrast is ${r.toFixed(2)}:1 < 4.5:1`);
+          }
+        }
+      },
+      { width: 1280, height: 720 },
+    );
+  });
 });

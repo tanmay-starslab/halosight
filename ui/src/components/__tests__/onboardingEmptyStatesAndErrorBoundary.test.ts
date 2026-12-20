@@ -11,6 +11,7 @@ import { FitsWorkspace } from '../FitsWorkspace';
 import { LabsHubModal } from '../LabsHubModal';
 import { StudioWorkspace } from '../StudioWorkspace';
 import { isBackendsStatusReachable, resetBackendsStatusCacheForTests } from '../../lib/backendProvenance';
+import { resetLabsListCacheForTests } from '../../lib/labClient';
 import type { LabsHubModalOptions } from '../../data/labsHubCatalog';
 
 function makeDom() {
@@ -74,6 +75,7 @@ function makeStubActions(overrides: Partial<LabsHubModalOptions> = {}): LabsHubM
 describe('w160b ErrorBoundary, empty states, and disconnected-backend recovery', () => {
   afterEach(() => {
     resetBackendsStatusCacheForTests();
+    resetLabsListCacheForTests();
   });
 
   it('sanitizeErrorMessage strips JS stack frames, Python tracebacks, Rust backtraces, and HTML 502 pages', () => {
@@ -198,18 +200,29 @@ describe('w160b ErrorBoundary, empty states, and disconnected-backend recovery',
     const dom = makeDom();
     const origFetch = globalThis.fetch;
     let backendSettingsOpened = 0;
-    let fetchCalls = 0;
+    let backendsCalls = 0;
 
-    globalThis.fetch = (async () => {
-      fetchCalls += 1;
-      if (fetchCalls === 1 || fetchCalls === 3) {
-        throw new Error('Failed to fetch');
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/labs')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ labs: [] }),
+        } as unknown as Response;
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ modes: {}, packages: [] }),
-      } as unknown as Response;
+      if (url.includes('/api/backends/status')) {
+        backendsCalls += 1;
+        if (backendsCalls === 1 || backendsCalls === 3) {
+          throw new Error('Failed to fetch');
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ modes: {}, packages: [] }),
+        } as unknown as Response;
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
     }) as typeof fetch;
 
     try {

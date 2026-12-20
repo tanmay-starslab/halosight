@@ -19,9 +19,9 @@
   align-items: center;
   gap: 8px;
   height: 30px;
-  min-height: 0;
+  min-height: 24px;
   padding: 0 10px;
-  min-width: 0;
+  min-width: 24px;
 }
 .labs-hub-window .labs-hub-mission-top {
   flex: 0 0 auto;
@@ -76,7 +76,7 @@
 
 /* Toolkit row: name, one line, status, actions */
 .labs-hub-window .labs-hub-toolkit-card {
-  grid-template-columns: minmax(150px, 230px) minmax(0, 1fr) 96px auto;
+  grid-template-columns: minmax(150px, 250px) minmax(0, 1fr) 96px auto;
 }
 .labs-hub-window .labs-hub-toolkit-top {
   display: contents;
@@ -86,7 +86,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  height: 100%;
+  min-height: 24px;
+  min-width: 24px;
   padding: 0;
   background: none;
   border: none;
@@ -146,7 +148,7 @@
   height: 100%;
   min-height: 24px;
   padding: 0;
-  min-width: 0;
+  min-width: 24px;
   background: none;
 }
 .labs-hub-window .labs-hub-card-icon {
@@ -197,8 +199,37 @@
   grid-row: 1;
 }
 
-.labs-hub-window .labs-hub-status[data-status='real'] {
+.labs-hub-window .labs-hub-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.labs-hub-window .labs-hub-group-title {
+  margin: 8px 0 2px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+}
+.labs-hub-window .labs-hub-group:first-child .labs-hub-group-title {
+  margin-top: 2px;
+}
+
+.labs-hub-window .labs-hub-status {
+  min-width: 24px;
+  justify-content: flex-start;
+}
+.labs-hub-window .labs-hub-status[data-status='real'],
+.labs-hub-window .labs-hub-status[data-status='installed'] {
   color: var(--text-primary);
+}
+.labs-hub-window .labs-hub-status[data-status='setup'] {
+  color: var(--text-secondary);
+}
+.labs-hub-window .labs-hub-status[data-status='checking'],
+.labs-hub-window .labs-hub-status[data-status='preview'] {
+  color: var(--text-muted);
 }
 
 @media (max-width: 900px) {
@@ -208,6 +239,9 @@
   .labs-hub-window .labs-hub-toolkit-summary,
   .labs-hub-window .labs-hub-card-desc {
     display: none;
+  }
+  .labs-hub-window .labs-hub-card-title {
+    flex: 1 1 auto;
   }
 }
 

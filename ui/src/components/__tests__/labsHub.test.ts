@@ -8,6 +8,8 @@ import {
   writeShowExplanationsPreference,
 } from '../../lib/scienceExplainer';
 import { resetBackendsStatusCacheForTests, setCachedBackendsStatus } from '../../lib/backendProvenance';
+import { resetLabsListCacheForTests, setCachedLabsList } from '../../lib/labClient';
+import { settingsStore } from '../../state/settings';
 import {
   LAB_FAVORITES_STORAGE_KEY,
   clearLabFavorites,
@@ -26,6 +28,7 @@ import {
   LabsHubModal,
   type LabsHubActions,
   filterLabsHubEntries,
+  labsHubStatusText,
   labsHubTabId,
   resolveFocusTrapTarget,
 } from '../LabsHubModal';
@@ -522,6 +525,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
   it('renders a calm hub: one neutral engine label per toolkit, no count badges or coloured pills', async () => {
     await withDom(async ({ window, document }) => {
       resetBackendsStatusCacheForTests();
+      resetLabsListCacheForTests();
       resetLabFavoritesCacheForTests();
       clearLabFavorites();
       let openedBackendSettings: string | undefined;
@@ -547,13 +551,13 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         for (const card of cards) {
           const labels = card.querySelectorAll<HTMLButtonElement>('.labs-hub-status');
           assert.equal(labels.length, 1, 'exactly one engine label per toolkit card');
-          assert.match(labels[0].textContent ?? '', /^(Real upstream|Preview|Needs setup)$/);
+          assert.match(labels[0].textContent ?? '', /^(Real upstream|Installed|Preview|Needs setup|Checking…)$/);
         }
         const first = cards[0].querySelector<HTMLButtonElement>('.labs-hub-status')!;
         first.click();
         assert.equal(openedBackendSettings, cards[0].dataset.toolkitId, 'engine label still opens Scientific Backends');
 
-        // Honest provenance: an installed upstream package in auto mode reads "Real upstream", a missing one "Preview".
+        // Honest provenance: an installed upstream package in auto mode reads "Real upstream", a missing one "Needs setup".
         hub.open(); // the label click above closes the hub to open Settings
         const pkg = (id: string, installed: boolean) => ({
           id, toolkit_id: id, name: id, category: 'test', kind: 'python', import_name: id, pip_package: id,
@@ -576,14 +580,17 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         search.dispatchEvent(new window.Event('input') as unknown as Event);
         assert.ok(hub.el.querySelector('[data-slot="toolkits-grid"] [data-toolkit-id="prospector"]'));
       } finally {
+        resetBackendsStatusCacheForTests();
+        resetLabsListCacheForTests();
         hub.destroy();
       }
     });
   });
 
-  it('lists labs as compact rows with three plain status words and arrow-key walking', async () => {
+  it('lists labs as compact grouped rows with honest status words, real labs first, and arrow-key walking', async () => {
     await withDom(async ({ window, document }) => {
       resetBackendsStatusCacheForTests();
+      resetLabsListCacheForTests();
       resetLabFavoritesCacheForTests();
       clearLabFavorites();
       const hub = new LabsHubModal(createStubActions());
@@ -597,9 +604,18 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         }
         const rows = win.querySelectorAll('.labs-hub-toolkit-card, .labs-hub-card-shell');
         assert.ok(rows.length > 100, 'one row per toolkit and per tool');
-        // Status text: only the three words, one per toolkit row, none on tools without a toolkit.
+
+        // Compact grouped list: category headings render in All view with zero count badges or dot/pipe separators.
+        const groups = win.querySelectorAll<HTMLElement>('[data-slot="grid"] .labs-hub-group');
+        assert.ok(groups.length >= 5, 'All view groups labs by science/compute category');
+        for (const g of groups) {
+          const title = g.querySelector('.labs-hub-group-title')?.textContent?.trim() ?? '';
+          assert.ok(title.length > 0 && !/\d|\u00b7|\u2022|\|/.test(title), `clean group title: ${title}`);
+        }
+
+        // Before probing resolves, upstream toolkits must read "Checking…" (never mislabeled "Preview").
         for (const el of win.querySelectorAll('.labs-hub-status')) {
-          assert.match(el.textContent ?? '', /^(Real upstream|Preview|Needs setup)$/);
+          assert.match(el.textContent ?? '', /^(Real upstream|Installed|Preview|Needs setup|Checking…)$/);
         }
         for (const row of win.querySelectorAll('.labs-hub-toolkit-card')) {
           assert.equal(row.querySelectorAll('.labs-hub-status').length, 1);
@@ -619,7 +635,7 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         assert.equal(text('prospector'), 'Needs setup');
         resetBackendsStatusCacheForTests();
         hub.close(); hub.open();
-        assert.equal(text('prospector'), 'Preview');
+        assert.equal(text('prospector'), 'Checking…');
 
         // Search filters instantly.
         const search = hub.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
@@ -644,6 +660,173 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         key('ArrowUp');
         assert.equal(document.activeElement, search);
       } finally {
+        resetBackendsStatusCacheForTests();
+        resetLabsListCacheForTests();
+        hub.destroy();
+      }
+    });
+  });
+
+  it('shows Preview ONLY on genuine preview labs, never mislabels manifest-backed or installed upstream toolkits, and sorts real labs first', async () => {
+    await withDom(async ({ document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabsListCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      const origModes = { ...settingsStore.get().backendModeByToolkit };
+
+      // Unit checks on labsHubStatusText
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'custom', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: false, probed: true, version: null, packageIds: [], tooltip: '' },
+          { hasUpstreamPackage: false },
+        ),
+        'Preview',
+      );
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'cloudy', kind: 'preview', label: 'Built-in Preview', mode: 'preview', installed: true, probed: true, version: '23', packageIds: ['cloudy'], tooltip: '' },
+          { hasUpstreamPackage: true },
+        ),
+        'Preview',
+      );
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'mesa', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: true, probed: true, version: '0.4.0', packageIds: ['mesa'], tooltip: '' },
+          { labEngine: { available: true, version: '0.4.0', python: 'python3.12' }, labsProbed: true, hasUpstreamPackage: true },
+        ),
+        'Real upstream',
+      );
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'athena', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: true, probed: true, version: '1.0', packageIds: ['athena'], tooltip: '' },
+          { hasUpstreamPackage: true },
+        ),
+        'Installed',
+      );
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'bagpipes', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: false, probed: false, version: null, packageIds: [], tooltip: '' },
+          { labEngine: { available: false, version: null, python: 'python3.12', env: 'sed' }, labsProbed: true, hasUpstreamPackage: true },
+        ),
+        'Needs setup',
+      );
+      // Non-manifest upstream toolkits must stay Checking… if /api/labs resolves before /api/backends/status.
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'athena', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: false, probed: false, version: null, packageIds: [], tooltip: '' },
+          { labEngine: null, labsProbed: true, hasUpstreamPackage: true },
+        ),
+        'Checking…',
+      );
+
+      const hub = new LabsHubModal(createStubActions());
+      document.body.appendChild(hub.el);
+      try {
+        hub.open();
+        setCachedBackendsStatus({
+          ok: true,
+          python_version: '3.12.0',
+          python_executable: 'python3',
+          env_type: 'venv',
+          env_name: 'test',
+          total_packages: 4,
+          installed_packages: 3,
+          modes: {},
+          packages: [
+            { id: 'pyneb', toolkit_id: 'pyneb', name: 'PyNeb', category: 'Spec', kind: 'python', import_name: 'pyneb', pip_package: 'PyNeb', installed: true, upstream_exec: true, version: '1.1.32', mode: 'auto', install_cmd: 'pip install PyNeb' },
+            { id: 'mesa', toolkit_id: 'mesa', name: 'MESA', category: 'Stars', kind: 'python', import_name: 'mesa_reader', pip_package: 'mesa_reader', installed: true, upstream_exec: false, version: '0.4.0', mode: 'auto', install_cmd: 'pip install mesa-reader' },
+            { id: 'athena', toolkit_id: 'athena', name: 'Athena', category: 'Sim', kind: 'python', import_name: 'athena_read', pip_package: 'athena', installed: true, upstream_exec: false, version: '1.0', mode: 'auto', install_cmd: 'pip install athena' },
+            { id: 'prospector', toolkit_id: 'prospector', name: 'Prospector', category: 'SED', kind: 'python', import_name: 'prospect', pip_package: 'astro-prospector', installed: false, upstream_exec: true, version: null, mode: 'auto', install_cmd: 'pip install astro-prospector' },
+          ],
+        } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
+        setCachedLabsList({
+          labs: [
+            { id: 'mesa', name: 'MESA (mesa_reader)', summary: 'MESA parser', engine: { available: true, version: '0.4.0', python: 'python3.12', env: 'dyn' } },
+            { id: 'enzo-grackle', name: 'Enzo + Grackle', summary: 'Cooling solver', engine: { available: true, version: '1.2', python: 'python3.12', env: 'cgm' } },
+            { id: 'bagpipes', name: 'Bagpipes', summary: 'SED fitter', engine: { available: false, version: null, python: 'python3.12', env: 'sed' } },
+          ],
+        });
+        settingsStore.setBackendMode('prospector', 'preview');
+
+        const tkStatus = (id: string) =>
+          hub.el.querySelector(`.labs-hub-toolkit-card[data-toolkit-id="${id}"] .labs-hub-status`)?.textContent?.trim();
+
+        // Manifest-backed mesa & enzo-grackle read Real upstream; unconfigured bagpipes reads Needs setup;
+        // installed non-manifest athena reads Installed; only explicit preview override prospector reads Preview.
+        assert.equal(tkStatus('mesa'), 'Real upstream');
+        assert.equal(tkStatus('enzo-grackle'), 'Real upstream');
+        assert.equal(tkStatus('pyneb'), 'Real upstream');
+        assert.equal(tkStatus('bagpipes'), 'Needs setup');
+        assert.equal(tkStatus('athena'), 'Installed');
+        assert.equal(tkStatus('prospector'), 'Preview');
+
+        // Real upstream toolkits sort ahead of Installed, Needs setup, and Preview.
+        const tkIds = Array.from(hub.el.querySelectorAll<HTMLElement>('.labs-hub-toolkit-card')).map(
+          (el) => el.dataset.toolkitId,
+        );
+        assert.ok(tkIds.indexOf('mesa') < tkIds.indexOf('athena'));
+        assert.ok(tkIds.indexOf('athena') < tkIds.indexOf('bagpipes'));
+        assert.ok(tkIds.indexOf('bagpipes') < tkIds.indexOf('prospector'));
+
+        // Linked catalog row also reflects manifest-backed status and sorts real labs before unconfigured/preview tools.
+        const cosmoGroup = hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-group[data-group-category="cosmology-exoplanets"]')!;
+        const cosmoIds = Array.from(cosmoGroup.querySelectorAll<HTMLElement>('.labs-hub-card-shell')).map((el) => el.dataset.labId);
+        const enzoIdx = cosmoIds.indexOf('enzo-grackle-toolkit');
+        const reboundIdx = cosmoIds.indexOf('rebound-toolkit');
+        const lssBaoIdx = cosmoIds.indexOf('lss-bao');
+        assert.ok(enzoIdx >= 0 && reboundIdx >= 0 && lssBaoIdx >= 0, 'cosmology-exoplanets group must contain enzo-grackle-toolkit, rebound-toolkit, and lss-bao');
+        assert.ok(enzoIdx < reboundIdx, 'Real upstream enzo-grackle-toolkit sorts before unconfigured rebound-toolkit');
+        assert.ok(enzoIdx < lssBaoIdx, 'Real upstream enzo-grackle-toolkit sorts before preview lss-bao');
+
+        // Also check cgm-spectroscopy group: unconfigured upstream toolkit sorts ahead of pure preview lab.
+        const cgmGroup = hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-group[data-group-category="cgm-spectroscopy"]')!;
+        const cgmIds = Array.from(cgmGroup.querySelectorAll<HTMLElement>('.labs-hub-card-shell')).map((el) => el.dataset.labId);
+        const cloudyIdx = cgmIds.indexOf('cloudy-toolkit');
+        const voigtIdx = cgmIds.indexOf('voigt-lab');
+        assert.ok(cloudyIdx >= 0 && voigtIdx >= 0, 'cgm-spectroscopy group must contain cloudy-toolkit and voigt-lab');
+        assert.ok(cloudyIdx < voigtIdx, 'cloudy-toolkit sorts before preview voigt-lab');
+
+        // Contradictory tooltip guard: if prov.installed ('Installed') or prov.kind === 'native' ('Real upstream')
+        // coincides with !labEngine.available, tooltip must match the visible label (not say "needs setup").
+        setCachedLabsList({
+          labs: [
+            { id: 'athena', name: 'Athena', summary: 'MHD', engine: { available: false, version: null, python: 'python3.12', env: 'sim' } },
+            { id: 'pyneb', name: 'PyNeb', summary: 'Nebular', engine: { available: false, version: null, python: 'python3.12', env: 'spec' } },
+          ],
+        });
+        assert.equal(tkStatus('athena'), 'Installed');
+        const athenaTip = hub.el.querySelector<HTMLElement>('.labs-hub-toolkit-card[data-toolkit-id="athena"] .labs-hub-status')?.dataset.tooltip ?? '';
+        assert.ok(!/needs setup/i.test(athenaTip), `Installed status tooltip must not claim needs setup: ${athenaTip}`);
+        assert.equal(tkStatus('pyneb'), 'Real upstream');
+        const pynebTip = hub.el.querySelector<HTMLElement>('.labs-hub-toolkit-card[data-toolkit-id="pyneb"] .labs-hub-status')?.dataset.tooltip ?? '';
+        assert.ok(!/needs setup/i.test(pynebTip), `Real upstream status tooltip must not claim needs setup: ${pynebTip}`);
+
+        // Honesty race guard: when /api/labs resolves before /api/backends/status, non-manifest toolkits stay Checking….
+        resetBackendsStatusCacheForTests();
+        setCachedLabsList({
+          labs: [
+            { id: 'mesa', name: 'MESA', summary: 'Stars', engine: { available: true, version: '0.4.0', python: 'python3.12', env: 'dyn' } },
+          ],
+        });
+        assert.equal(tkStatus('mesa'), 'Real upstream');
+        assert.equal(tkStatus('athena'), 'Checking…');
+        assert.equal(tkStatus('cloudy'), 'Checking…');
+
+        // Starred items still pin ahead of unstarred Real upstream items.
+        toggleLabFavorite(favoriteKeyForToolkit('prospector'));
+        const tkIdsAfterPin = Array.from(hub.el.querySelectorAll<HTMLElement>('.labs-hub-toolkit-card')).map(
+          (el) => el.dataset.toolkitId,
+        );
+        assert.equal(tkIdsAfterPin[0], 'prospector');
+        const starredGroup = hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-group[data-group-category="starred"]');
+        assert.ok(starredGroup?.querySelector('[data-lab-id="prospector-toolkit"]'));
+      } finally {
+        settingsStore.update({ backendModeByToolkit: origModes });
+        resetBackendsStatusCacheForTests();
+        resetLabsListCacheForTests();
+        clearLabFavorites();
+        resetLabFavoritesCacheForTests();
         hub.destroy();
       }
     });
