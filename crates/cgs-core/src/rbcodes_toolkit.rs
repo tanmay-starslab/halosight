@@ -375,12 +375,12 @@ impl<'de> Deserialize<'de> for RbcodesToolkitRequest {
         if let Some(v) = raw.custom_spectrum {
             req.custom_spectrum = Some(v);
         }
-        if let Some(v) = raw.prefer_python_bridge {
-            req.prefer_python_bridge = v;
-        } else if let Some(wants) = mode_wants {
+        if let Some(wants) = mode_wants {
             req.prefer_python_bridge = wants;
         } else if let Some(prefer) = raw.prefer_upstream {
             req.prefer_python_bridge = prefer;
+        } else if let Some(v) = raw.prefer_python_bridge {
+            req.prefer_python_bridge = v;
         }
         Ok(req)
     }
@@ -3154,6 +3154,20 @@ class rb_spec:
         let auto_prefer: RbcodesToolkitRequest =
             serde_json::from_str(r#"{"engine_mode": "auto", "prefer_upstream": true}"#).unwrap();
         assert!(auto_prefer.prefer_python_bridge);
+
+        let mode_prev_py: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "preview", "prefer_python_bridge": true}"#)
+                .unwrap();
+        assert!(!mode_prev_py.prefer_python_bridge);
+
+        let auto_py: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "auto", "prefer_python_bridge": true}"#)
+                .unwrap();
+        assert!(auto_py.prefer_python_bridge);
+
+        let bridge_mode: RbcodesToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "python_rbcodes_bridge"}"#).unwrap();
+        assert!(bridge_mode.prefer_python_bridge);
 
         assert!(
             serde_json::from_str::<RbcodesToolkitRequest>(r#"{"engine_mode": "bogus"}"#).is_err()

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -25,28 +24,24 @@ def _defaults(**over):
     return opts
 
 
-def _load_adapter():
-    spec = importlib.util.spec_from_file_location("rbcodes_lab_adapter", LAB_DIR / "adapter.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _upstream_python() -> Path | None:
     if (
         subprocess.run([sys.executable, "-I", "-c", "import rbcodes"], capture_output=True).returncode
         == 0
     ):
         return Path(sys.executable)
-    for root in (
-        os.environ.get("CGS_TEST_ENVS_ROOT"),
-        "/scratch/tsingh65/cgm_work/lbp_envs",
-    ):
+    rel_py = (
+        Path("venv") / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else Path("venv") / "bin" / "python"
+    )
+    for var in ("CGS_TEST_ENVS_ROOT", "CGS_ENVS_DIR"):
+        root = os.environ.get(var)
         if not root:
             continue
         cur = Path(root) / "envs" / "cgm" / "current"
         if cur.is_file():
-            py = cur.parent / cur.read_text(encoding="utf-8").strip() / "venv" / "bin" / "python"
+            py = cur.parent / cur.read_text(encoding="utf-8").strip() / rel_py
             if py.is_file():
                 return py
     return None
@@ -95,7 +90,7 @@ def test_manifest_and_missing_env_preflight(tmp_path):
 def test_invalid_spectrum_inputs_fail_loudly(tmp_path):
     py = _upstream_python()
     if py is None:
-        pytest.skip("rbcodes not installed and Sol cgm env unavailable")
+        pytest.skip("rbcodes not installed and CGS_TEST_ENVS_ROOT cgm env unavailable")
 
     bad_short = tmp_path / "short.dat"
     bad_short.write_text("1265.0 1.0 0.05\n1265.1 0.9 0.05\n", encoding="utf-8")
@@ -120,7 +115,7 @@ def test_invalid_spectrum_inputs_fail_loudly(tmp_path):
 def test_real_upstream_execution_and_run_py_parity(tmp_path):
     py = _upstream_python()
     if py is None:
-        pytest.skip("rbcodes not installed and Sol cgm env unavailable")
+        pytest.skip("rbcodes not installed and CGS_TEST_ENVS_ROOT cgm env unavailable")
 
     opts = _defaults(figure=True)
     proc, job, ev = _run_job(py, tmp_path, {"spectrum": str(DEMO)}, opts)
