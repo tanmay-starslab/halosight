@@ -1114,7 +1114,7 @@ pub mod toolkit_guard {
         ("phoebe", "phoebe", true),
         ("pianistpy", "pianistpy", false),
         ("powderday", "powderday", false),
-        ("ppxf", "ppxf", false),
+        ("ppxf", "ppxf", true),
         ("prospector", "prospect", false),
         ("pyigm", "pyigm", false),
         ("pynbody-tangos", "pynbody", true),

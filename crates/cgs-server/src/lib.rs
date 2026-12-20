@@ -7286,8 +7286,18 @@ pub mod ppxf_toolkit_api {
     /// Rust Analytical Preview fallback.
     pub async fn ppxf_toolkit_run_handler(
         State(state): State<AppState>,
-        Json(req): Json<PpxfFitRequest>,
+        Json(raw): Json<serde_json::Value>,
     ) -> Response {
+        let req: PpxfFitRequest = match serde_json::from_value(raw.clone()) {
+            Ok(req) => req,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid pPXF request payload: {err}") })),
+                )
+                    .into_response();
+            }
+        };
         let prepared = match prepare_ppxf_input(&req) {
             Ok(p) => p,
             Err(msg) => {
@@ -7299,32 +7309,33 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        let effective_mode = if prepared.engine_mode == "auto" {
-            match crate::toolkit_guard::backend_mode(&state, "ppxf") {
-                crate::backends_api::BackendExecutionMode::Upstream => "upstream",
-                crate::backends_api::BackendExecutionMode::Preview => "preview",
-                crate::backends_api::BackendExecutionMode::Auto => "auto",
-            }
+        let backend_mode = crate::toolkit_guard::backend_mode(&state, "ppxf");
+        let choice = crate::toolkit_guard::choose_engine_for("ppxf", backend_mode, &raw);
+        let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
+        let want_upstream = if choice == crate::toolkit_guard::EngineChoice::Preview {
+            false
         } else {
-            prepared.engine_mode.as_str()
-        };
-
-        let want_upstream = match effective_mode {
-            "upstream" => true,
-            "preview" => false,
-            _ => {
-                let managed_py = state
-                    .envs
-                    .managed_python_for_toolkit("ppxf")
-                    .map(|(_, p)| p.to_string_lossy().into_owned());
-                let isolate_managed = managed_py.is_some();
-                tokio::task::spawn_blocking(move || {
-                    detect_external_ppxf_with_python(managed_py.as_deref(), isolate_managed)
-                        .external_available
-                })
-                .await
-                .unwrap_or(false)
+            let managed_py = state
+                .envs
+                .managed_python_for_toolkit("ppxf")
+                .map(|(_, p)| p.to_string_lossy().into_owned());
+            let isolate_managed = managed_py.is_some();
+            let available = tokio::task::spawn_blocking(move || {
+                detect_external_ppxf_with_python(managed_py.as_deref(), isolate_managed)
+                    .external_available
+            })
+            .await
+            .unwrap_or(false);
+            if !available && strict_upstream {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "Upstream Python 'ppxf' is not installed in HaloSight's managed 'ppxf' environment. Install the managed 'ppxf' env or switch to Analytical Preview."
+                    })),
+                )
+                    .into_response();
             }
+            available
         };
 
         let mut fallback_reason: Option<String> = None;
@@ -7340,13 +7351,13 @@ pub mod ppxf_toolkit_api {
                     return (StatusCode::OK, Json(body)).into_response();
                 }
                 Err((code, msg)) => {
-                    if effective_mode == "upstream" {
+                    if strict_upstream {
                         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
                     tracing::warn!(
                         "upstream ppxf execution failed in auto mode, falling back to Analytical Preview: {msg}"
                     );
-                    fallback_reason = Some(msg);
+                    fallback_reason = Some(crate::toolkit_guard::fallback_reason("ppxf", code, &msg));
                 }
             }
         }

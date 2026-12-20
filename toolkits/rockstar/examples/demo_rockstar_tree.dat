@@ -1,8 +1,12 @@
-#scale(0) id(1) desc_scale(2) desc_id(3) num_prog(4) pid(5) upid(6) desc_pid(7) phantom(8) sam_mvir(9) mvir(10) rvir(11) rs(12) vrms(13) mmp?(14) scale_of_last_MM(15) vmax(16) x(17) y(18) z(19) vx(20) vy(21) vz(22) Jx(23) Jy(24) Jz(25) Spin(26)
+#scale(0) id(1) desc_scale(2) desc_id(3) num_prog(4) pid(5) upid(6) desc_pid(7) phantom(8) sam_Mvir(9) Mvir(10) Rvir(11) rs(12) vrms(13) mmp?(14) scale_of_last_MM(15) vmax(16) x(17) y(18) z(19) vx(20) vy(21) vz(22) Jx(23) Jy(24) Jz(25) Spin(26)
 #Omega_M = 0.3089; Omega_L = 0.6911; h0 = 0.6774
 #Full box size = 100.0 Mpc/h
+#Consistent Trees
+#Mvir: Virial mass (Msun/h)
+#Rvir: Virial radius (kpc/h)
+#Spin: Dimensionless spin parameter
 #Scale: 1.00000 = z 0.000
-#1
+1
 #tree 0
 1.00000 100 0.00000 -1 1 -1 -1 -1 0 8.1288e+11 8.1288e+11 190.40 18.13 172.4 1 0.35000 164.2 50.10 50.20 50.30 12.0 -8.0 4.0 1.2e12 2.4e12 4.8e12 0.0360
 0.80000 90 1.00000 100 1 -1 -1 -1 0 6.4500e+11 6.4500e+11 174.10 17.41 162.1 1 0.35000 155.8 50.08 50.21 50.29 11.5 -7.5 3.8 1.0e12 2.0e12 4.0e12 0.0352
