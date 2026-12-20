@@ -1037,3 +1037,130 @@ export function createStudioHostBridge(opts = {}) {
     disposeHandsFree,
   };
 }
+
+export function renderUnified3dEmptyState(root, reason, title, body) {
+  if (!root) return;
+  root.innerHTML = "";
+  const doc = root.ownerDocument || document;
+  const wrap = doc.createElement("div");
+  wrap.className = "v3d-empty-state";
+  wrap.setAttribute("role", "status");
+  wrap.setAttribute("aria-live", "polite");
+  wrap.dataset.emptyReason = reason;
+  const card = doc.createElement("div");
+  card.className = "v3d-empty-card";
+  const h = doc.createElement("h2");
+  h.className = "v3d-empty-title";
+  h.textContent = title;
+  const p = doc.createElement("p");
+  p.className = "v3d-empty-body";
+  p.textContent = body;
+  card.append(h, p);
+  wrap.appendChild(card);
+  root.appendChild(wrap);
+}
+
+/**
+ * Inspect a mounted viewer and render the portal empty state + parent notification
+ * when 3D cannot render (missing WebGL2, dependency load failure, or missing manifest).
+ */
+export function applyUnified3dEmptyState(viewer, opts = {}) {
+  const {
+    root = null,
+    docEl = typeof document !== "undefined" ? document.documentElement : null,
+    isEmbeddedStudio = false,
+    mode = "hosted",
+    snapshot = "local-hdf5",
+    halfKpc = 200,
+    postToParent = () => {},
+  } = opts;
+
+  const vMessage =
+    typeof viewer?.message === "string" && viewer.message.trim() ? viewer.message.trim() : "";
+
+  if (!viewer || viewer.webgl2 === false) {
+    const isDependencyFailure =
+      viewer?.reason === "dependency-error" ||
+      (/three\.js|cdn\.jsdelivr\.net|orbitcontrols/i.test(vMessage) && !/webgl2/i.test(vMessage));
+
+    if (isDependencyFailure) {
+      if (docEl) {
+        delete docEl.dataset.webglMissing;
+        docEl.dataset.viewportEmpty = "1";
+      }
+      const body =
+        vMessage ||
+        (isEmbeddedStudio
+          ? "Could not load 3D dependencies. Spectra and 2D Maps still work."
+          : "Could not load 3D dependencies.");
+      renderUnified3dEmptyState(root, "dependency-error", "3D View failed to load", body);
+      postToParent({
+        type: "cgs-unified3d-ready",
+        mode,
+        webgl2: true,
+        hasVolumeData: false,
+        voronoiCapable: false,
+        reason: "dependency-error",
+        message: body,
+        snapshot,
+        halfKpc,
+      });
+    } else {
+      if (docEl) {
+        docEl.dataset.webglMissing = "1";
+        delete docEl.dataset.viewportEmpty;
+      }
+      const body =
+        vMessage ||
+        (isEmbeddedStudio
+          ? "This browser does not provide WebGL2. Spectra and 2D Maps still work."
+          : "This browser does not provide WebGL2.");
+      renderUnified3dEmptyState(root, "no-webgl", "3D View needs WebGL2", body);
+      postToParent({
+        type: "cgs-unified3d-ready",
+        mode,
+        webgl2: false,
+        hasVolumeData: false,
+        voronoiCapable: false,
+        reason: "no-webgl",
+        message: body,
+        snapshot,
+        halfKpc,
+      });
+    }
+    return true;
+  }
+
+  if (docEl) {
+    delete docEl.dataset.webglMissing;
+  }
+  if (!viewer.manifest) {
+    if (docEl) {
+      docEl.dataset.viewportEmpty = "1";
+    }
+    const existingMsg = root?.querySelector?.(".v3d-msg")?.textContent?.trim() || "";
+    const body =
+      existingMsg ||
+      (isEmbeddedStudio
+        ? "3D volume data is unavailable for this object. Spectra and 2D Maps still work."
+        : "3D volume data is unavailable for this object.");
+    renderUnified3dEmptyState(root, "no-data", "No 3D volume data", body);
+    postToParent({
+      type: "cgs-unified3d-ready",
+      mode,
+      webgl2: true,
+      hasVolumeData: false,
+      voronoiCapable: false,
+      reason: "no-data",
+      message: body,
+      snapshot,
+      halfKpc,
+    });
+    return true;
+  }
+
+  if (docEl) {
+    delete docEl.dataset.viewportEmpty;
+  }
+  return false;
+}

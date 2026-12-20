@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, it } from 'node:test';
 import { Window } from 'happy-dom';
 
@@ -9,6 +11,7 @@ import { LabsHubModal } from '../LabsHubModal';
 import { StudioWorkspace } from '../StudioWorkspace';
 import { TopHeader } from '../TopHeader';
 import { Viewport3D } from '../Viewport3D';
+import { store } from '../../state/store';
 import { WORKSPACES, workspaceRouter } from '../../state/workspaceRouter';
 import { withDom } from '../../test/domHarness';
 
@@ -22,6 +25,16 @@ function attachTrustedIframeWin(iframe: HTMLIFrameElement): unknown {
   return trustedWin;
 }
 
+function currentLoadId(iframe: HTMLIFrameElement): number {
+  try {
+    const raw = new URL(iframe.src, 'http://localhost:5173').searchParams.get('load_id');
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : 1;
+  } catch {
+    return 1;
+  }
+}
+
 function dispatchIframeMsg(
   win: Window,
   iframe: HTMLIFrameElement,
@@ -29,8 +42,9 @@ function dispatchIframeMsg(
 ): void {
   const source = attachTrustedIframeWin(iframe);
   const origin = win.location.origin;
+  const payload = 'loadId' in data ? data : { ...data, loadId: currentLoadId(iframe) };
   const ev = new win.MessageEvent('message', {
-    data,
+    data: payload,
     origin,
     source: source as never,
   });
@@ -38,9 +52,21 @@ function dispatchIframeMsg(
 }
 
 describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio vs Labs Hub copy', () => {
-  it('Viewport3D hides inert toolbars and shows actionable WebGL-missing and no-data empty states', async () => {
-    await withDom(({ window, document }) => {
+  it('Viewport3D hides inert toolbars and shows actionable WebGL-missing, dependency-error, and no-data empty states', async () => {
+    await withDom(async ({ window, document }) => {
       const prevWs = workspaceRouter.getActive();
+      const prevState = store.get();
+      // Configure a hosted ion field so cloudyGridBadgeEl is eligible when volume data is ready
+      store.patch({
+        activeObject: {
+          ...prevState.activeObject,
+          id: 'hosted-tng50',
+          vizBaseUrl: 'https://example.test/viz/',
+          vizManifestUrl: 'https://example.test/viz/manifest_v2.json',
+        },
+        activeField: 'OVI',
+        renderMode: 'volume',
+      });
       let openedSnapshot = 0;
       const vp = new Viewport3D({
         onOpenLocalSnapshot: () => {
@@ -60,13 +86,17 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
         assert.equal(pill.hidden, false);
         assert.equal(rsRoot.hidden, false);
 
-        // 1. WebGL2 missing -> hide inert toolbars, show WebGL2 empty state with Spectra & 2D Maps actions
+        // 1. WebGL2 missing -> hide inert toolbars, preserve diagnostic, resolve readyWaiters(false)
+        const waitWebgl = vp.waitForReady(2000);
+        const webglDiag = '3D view needs WebGL2, which this browser does not provide.';
         dispatchIframeMsg(window, iframe, {
           type: 'cgs-unified3d-ready',
-          loadId: 1,
           webgl2: false,
+          reason: 'no-webgl',
+          message: webglDiag,
           hasVolumeData: false,
         });
+        assert.equal(await waitWebgl, false, 'waitForReady must resolve false when WebGL2 is missing');
 
         assert.equal(vp.getEmptyState(), 'no-webgl');
         assert.equal(pill.hidden, true, 'camera preset pill must hide when WebGL2 is missing');
@@ -82,6 +112,10 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
           '3D View needs WebGL2',
         );
         assert.equal(
+          emptyEl.querySelector('[data-slot="v3d-empty-body"]')?.textContent,
+          webglDiag,
+        );
+        assert.equal(
           emptyEl.querySelector('[data-action="empty-open-snapshot"]'),
           null,
           'WebGL-missing state must not offer Open Snapshot button when WebGL itself is absent',
@@ -92,16 +126,62 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
         emptyEl.querySelector<HTMLButtonElement>('[data-action="empty-open-2d-maps"]')?.click();
         assert.equal(workspaceRouter.getActive(), 'fits');
 
-        // 2. WebGL2 present but no volume data -> show no-data state with Open Snapshot action
+        // 2. Three.js CDN load failure -> distinguish from missing WebGL2 and preserve diagnostic
+        const waitDep = vp.waitForReady(2000);
+        const cdnDiag = 'Could not load three.js 0.169.0 from cdn.jsdelivr.net (Failed to fetch).';
         dispatchIframeMsg(window, iframe, {
           type: 'cgs-unified3d-ready',
-          loadId: 1,
+          webgl2: false,
+          message: cdnDiag,
+          hasVolumeData: false,
+        });
+        assert.equal(await waitDep, false, 'waitForReady must resolve false on dependency failure');
+        assert.equal(vp.getEmptyState(), 'dependency-error');
+        assert.equal(emptyEl.dataset.emptyReason, 'dependency-error');
+        assert.equal(
+          emptyEl.querySelector('[data-slot="v3d-empty-title"]')?.textContent,
+          '3D View failed to load',
+        );
+        assert.equal(
+          emptyEl.querySelector('[data-slot="v3d-empty-body"]')?.textContent,
+          cdnDiag,
+        );
+        assert.equal(
+          emptyEl.querySelector('[data-action="empty-open-snapshot"]'),
+          null,
+          'dependency-error state must not offer Open Snapshot button',
+        );
+
+        // 3. WebGL2 present but no volume data -> show no-data state with Open Snapshot action
+        //    and keep cloudyGridBadgeEl + lodHudEl hidden while emptyStateReason !== null
+        dispatchIframeMsg(window, iframe, {
+          type: 'cgs-unified3d-ready',
           webgl2: true,
           hasVolumeData: false,
         });
         assert.equal(vp.getEmptyState(), 'no-data');
         assert.equal(pill.hidden, true, 'camera preset pill must hide when no volume data is loaded');
         assert.equal(rsRoot.hidden, true, 'Render Studio toggle must hide when no volume data is loaded');
+
+        // Trigger syncCloudyGridBadge & updateLodHud while empty state is active
+        store.patch({ cloudyModel: 'c23-fg20' });
+        dispatchIframeMsg(window, iframe, {
+          type: 'cgs:lod-stage',
+          stage: 'streaming_128',
+          label: '128^3',
+          tooltip: 'Streaming',
+          progress: 0.5,
+          settled: false,
+        });
+        const badgeWhileEmpty = vp.el.querySelector<HTMLElement>('[data-slot="cloudy-grid-badge"]');
+        if (badgeWhileEmpty) {
+          assert.equal(badgeWhileEmpty.hidden, true, 'cloudyGridBadgeEl must stay hidden during empty state');
+        }
+        const lodWhileEmpty = vp.el.querySelector<HTMLElement>('.cgs-lod-hud:not([data-slot="cloudy-grid-badge"])');
+        if (lodWhileEmpty) {
+          assert.equal(lodWhileEmpty.hidden, true, 'lodHudEl must stay hidden during empty state');
+        }
+
         assert.equal(
           emptyEl.querySelector('[data-slot="v3d-empty-title"]')?.textContent,
           'No 3D volume data',
@@ -111,10 +191,9 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
         snapBtn.click();
         assert.equal(openedSnapshot, 1);
 
-        // 3. Valid ready state restores toolbars and hides empty state
+        // 4. Valid ready state restores toolbars, hides empty state, and re-syncs cloudyGridBadgeEl
         dispatchIframeMsg(window, iframe, {
           type: 'cgs-unified3d-ready',
-          loadId: 1,
           webgl2: true,
           hasVolumeData: true,
         });
@@ -122,14 +201,24 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
         assert.equal(emptyEl.hidden, true);
         assert.equal(pill.hidden, false);
         assert.equal(rsRoot.hidden, false);
+        const badgeAfterRecover = vp.el.querySelector<HTMLElement>('[data-slot="cloudy-grid-badge"]');
+        assert.ok(badgeAfterRecover, 'cloudyGridBadgeEl must be created/synced on recovery');
+        assert.equal(badgeAfterRecover.hidden, false, 'cloudyGridBadgeEl must unhide after empty state clears');
 
-        // 4. Explicit cgs:viewport-empty message also triggers empty state
+        // 5. Explicit cgs:viewport-empty message triggers empty state and resolves readyWaiters(false)
+        //    (waitForReady only checks readyWaiters when iframeReady is false)
+        dispatchIframeMsg(window, iframe, {
+          type: 'cgs-unified3d-ready',
+          webgl2: false,
+          hasVolumeData: false,
+        });
+        const waitEmpty = vp.waitForReady(2000);
         dispatchIframeMsg(window, iframe, {
           type: 'cgs:viewport-empty',
-          loadId: 1,
           reason: 'no-data',
           message: 'Custom no-data detail',
         });
+        assert.equal(await waitEmpty, false, 'cgs:viewport-empty must resolve readyWaiters with false');
         assert.equal(vp.getEmptyState(), 'no-data');
         assert.equal(emptyEl.hidden, false);
         assert.equal(
@@ -137,42 +226,221 @@ describe('#2939 & #2940: 3D empty states, simpler File menu labels, and Studio v
           'Custom no-data detail',
         );
       } finally {
-        workspaceRouter.setActive(prevWs);
         vp.dispose();
+        store.patch({
+          activeObject: prevState.activeObject,
+          activeField: prevState.activeField,
+          renderMode: prevState.renderMode,
+          cloudyModel: prevState.cloudyModel,
+        });
+        workspaceRouter.setActive(prevWs);
       }
     });
   });
 
-  it('portals/unified3d/index.html hides #v3d-left-rail and drawer when WebGL2 is missing or stage is empty', () => {
+  it('portals/{cgm,icm,igm,ism}/js/viewer3d.js and applyUnified3dEmptyState distinguish WebGL2 missing, Three.js CDN failure, and standalone !manifest', async () => {
+    const bridgeUrl = pathToFileURL(resolve(process.cwd(), '..', 'portals/shared/js/studioHostBridge.js')).href;
+    const { applyUnified3dEmptyState, renderUnified3dEmptyState } = (await import(bridgeUrl)) as {
+      applyUnified3dEmptyState: (v: unknown, opts: Record<string, unknown>) => boolean;
+      renderUnified3dEmptyState: (root: unknown, reason: string, title: string, body: string) => void;
+    };
+
     const html = repoFile('portals/unified3d/index.html');
+    assert.match(html, /applyUnified3dEmptyState/);
+    assert.match(html, /renderUnified3dEmptyState/);
+
     const win = new Window({ url: 'http://localhost:5173/portals/unified3d/index.html' });
     try {
       win.document.write(html.replace(/<script\b[\s\S]*?<\/script>/gi, ''));
       win.document.close();
 
       const rail = win.document.getElementById('v3d-left-rail');
+      const root = win.document.getElementById('v3d-root') ?? win.document.body;
       assert.ok(rail, '#v3d-left-rail must exist');
 
-      win.document.documentElement.dataset.webglMissing = '1';
+      // 1. Missing WebGL2
+      const posted: Array<Record<string, unknown>> = [];
+      const handledNoWebgl = applyUnified3dEmptyState(
+        {
+          webgl2: false,
+          reason: 'no-webgl',
+          message: '3D view needs WebGL2, which this browser does not provide.',
+        },
+        {
+          root,
+          docEl: win.document.documentElement,
+          isEmbeddedStudio: true,
+          mode: 'hosted',
+          snapshot: '123',
+          halfKpc: 200,
+          postToParent: (p: Record<string, unknown>) => posted.push(p),
+        },
+      );
+      assert.equal(handledNoWebgl, true);
+      assert.equal(win.document.documentElement.dataset.webglMissing, '1');
+      assert.equal(win.document.documentElement.dataset.viewportEmpty, undefined);
+      assert.equal(win.getComputedStyle(rail as never).display, 'none');
+      assert.equal(root.querySelector('.v3d-empty-title')?.textContent, '3D View needs WebGL2');
       assert.equal(
-        win.getComputedStyle(rail as never).display,
-        'none',
-        '#v3d-left-rail must hide when data-webgl-missing="1"',
+        root.querySelector('.v3d-empty-body')?.textContent,
+        '3D view needs WebGL2, which this browser does not provide.',
+      );
+      assert.equal(posted[0]?.webgl2, false);
+      assert.equal(posted[0]?.reason, 'no-webgl');
+      assert.equal(
+        posted[0]?.message,
+        '3D view needs WebGL2, which this browser does not provide.',
       );
 
-      delete win.document.documentElement.dataset.webglMissing;
-      win.document.documentElement.dataset.viewportEmpty = '1';
-      assert.equal(
-        win.getComputedStyle(rail as never).display,
-        'none',
-        '#v3d-left-rail must hide when data-viewport-empty="1"',
+      // 2. Three.js CDN failure (even without explicit reason field, detected via message)
+      posted.length = 0;
+      const cdnMsg = 'Could not load three.js 0.169.0 from cdn.jsdelivr.net (net::ERR_NAME_NOT_RESOLVED). The Spectra tab and the numeric ray form still work.';
+      const handledCdn = applyUnified3dEmptyState(
+        {
+          webgl2: false,
+          message: cdnMsg,
+        },
+        {
+          root,
+          docEl: win.document.documentElement,
+          isEmbeddedStudio: true,
+          mode: 'hosted',
+          snapshot: '123',
+          halfKpc: 200,
+          postToParent: (p: Record<string, unknown>) => posted.push(p),
+        },
       );
+      assert.equal(handledCdn, true);
+      assert.equal(win.document.documentElement.dataset.webglMissing, undefined, 'CDN failure must not set data-webgl-missing');
+      assert.equal(win.document.documentElement.dataset.viewportEmpty, '1');
+      assert.equal(win.getComputedStyle(rail as never).display, 'none');
+      assert.equal(
+        root.querySelector('.v3d-empty-state')?.getAttribute('data-empty-reason'),
+        'dependency-error',
+      );
+      assert.equal(root.querySelector('.v3d-empty-title')?.textContent, '3D View failed to load');
+      assert.equal(root.querySelector('.v3d-empty-body')?.textContent, cdnMsg);
+      assert.equal(posted[0]?.webgl2, true, 'CDN failure must not claim webgl2: false');
+      assert.equal(posted[0]?.reason, 'dependency-error');
+      assert.equal(posted[0]?.message, cdnMsg);
+
+      // 3. Standalone !v.manifest replaces top-left .v3d-msg with centered .v3d-empty-state card
+      posted.length = 0;
+      root.innerHTML = '<div class="v3d"><div class="v3d-ov v3d-msg">3D data not available (404).</div></div>';
+      const handledNoData = applyUnified3dEmptyState(
+        {
+          webgl2: true,
+          manifest: null,
+        },
+        {
+          root,
+          docEl: win.document.documentElement,
+          isEmbeddedStudio: false,
+          mode: 'hosted',
+          snapshot: '123',
+          halfKpc: 200,
+          postToParent: (p: Record<string, unknown>) => posted.push(p),
+        },
+      );
+      assert.equal(handledNoData, true);
+      assert.equal(win.document.documentElement.dataset.viewportEmpty, '1');
+      assert.equal(root.querySelector('.v3d-msg'), null, 'standalone !manifest must replace top-left .v3d-msg');
+      assert.equal(root.querySelector('.v3d-empty-title')?.textContent, 'No 3D volume data');
+      assert.equal(root.querySelector('.v3d-empty-body')?.textContent, '3D data not available (404).');
+      assert.equal(posted[0]?.hasVolumeData, false);
+      assert.equal(posted[0]?.message, '3D data not available (404).');
+
+      // 4. Shared renderUnified3dEmptyState works directly for mount catch fallback
+      renderUnified3dEmptyState(root, 'no-data', 'No 3D volume data', 'Fallback catch detail');
+      assert.equal(root.querySelector('.v3d-empty-body')?.textContent, 'Fallback catch detail');
     } finally {
       void win.close();
     }
 
-    assert.match(html, /document\.documentElement\.dataset\.webglMissing\s*=\s*"1"/);
-    assert.match(html, /webgl2:\s*false,\s*hasVolumeData:\s*false/);
+    // 5. Verify all four portal viewer3d.js files tag missing WebGL2 vs Three.js CDN failure with distinct reasons
+    const esbuildUrl = pathToFileURL(resolve(process.cwd(), 'node_modules/esbuild/lib/main.js')).href;
+    const { build: esbuild } = (await import(esbuildUrl)) as {
+      build: typeof import('esbuild').build;
+    };
+    const portalsDir = resolve(process.cwd(), '..', 'portals');
+    const sharedJsDir = join(portalsDir, 'shared/js');
+    const tmpDir = mkdtempSync(join(tmpdir(), 'cgs-v3d-stub-'));
+    try {
+      await withDom(async ({ document }) => {
+        for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+          const entry = join(portalsDir, portal, 'js/viewer3d.js');
+          const outFile = join(tmpDir, `${portal}-viewer3d.mjs`);
+          await esbuild({
+            entryPoints: [entry],
+            outfile: outFile,
+            bundle: true,
+            format: 'esm',
+            platform: 'node',
+            target: 'node20',
+            external: ['three', 'three/*'],
+            plugins: [
+              {
+                name: 'portal-shared-fallback',
+                setup(buildApi) {
+                  buildApi.onResolve({ filter: /^\.\.?\// }, (args) => {
+                    const clean = args.path.split('?')[0];
+                    const direct = resolve(args.resolveDir || dirname(args.importer), clean);
+                    if (existsSync(direct)) return { path: direct };
+                    const portalRel = resolve(portalsDir, clean.replace(/^\.\.\//, ''));
+                    if (existsSync(portalRel)) return { path: portalRel };
+                    const base = clean.split('/').pop()!;
+                    const portalJs = join(portalsDir, portal, 'js', base);
+                    if (existsSync(portalJs)) return { path: portalJs };
+                    const shared = join(sharedJsDir, base);
+                    if (existsSync(shared)) return { path: shared };
+                    return { path: args.path, external: true };
+                  });
+                },
+              },
+            ],
+            logLevel: 'silent',
+          });
+          const mod = (await import(pathToFileURL(outFile).href)) as {
+            mount: (root: Element, app: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<{
+              webgl2: boolean;
+              reason?: string;
+              message?: string;
+              dispose: () => void;
+            }>;
+          };
+          const hostA = document.createElement('div');
+          document.body.appendChild(hostA);
+          const stubNoWebgl = await mod.mount(hostA, { config: { three: '0.169.0' } }, { webgl2: false });
+          try {
+            assert.equal(stubNoWebgl.webgl2, false, `${portal}: stub webgl2 must be false`);
+            assert.equal(stubNoWebgl.reason, 'no-webgl', `${portal}: missing WebGL2 must have reason no-webgl`);
+            assert.match(stubNoWebgl.message ?? '', /WebGL2/i);
+          } finally {
+            stubNoWebgl.dispose();
+            hostA.remove();
+          }
+
+          const hostB = document.createElement('div');
+          document.body.appendChild(hostB);
+          // In Node without importmap, dynamic import("three") rejects, exercising the real CDN failure catch path
+          const stubCdnErr = await mod.mount(hostB, { config: { three: '0.169.0' } }, { webgl2: true });
+          try {
+            assert.equal(stubCdnErr.webgl2, false, `${portal}: CDN stub keeps webgl2: false for portal app.js compat`);
+            assert.equal(
+              stubCdnErr.reason,
+              'dependency-error',
+              `${portal}: failed three.js import must have reason dependency-error`,
+            );
+            assert.match(stubCdnErr.message ?? '', /Could not load three\.js 0\.169\.0 from cdn\.jsdelivr\.net/);
+          } finally {
+            stubCdnErr.dispose();
+            hostB.remove();
+          }
+        }
+      });
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('TopHeader uses simpler File menu labels while keeping every command intact', async () => {

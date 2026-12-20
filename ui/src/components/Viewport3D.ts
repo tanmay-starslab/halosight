@@ -990,7 +990,7 @@ export class Viewport3D {
   private telemetryConsumerKeys = new Set<string>();
   private paneVisible = true;
   private pendingDeferredReload = false;
-  private emptyStateReason: 'no-webgl' | 'no-data' | null = null;
+  private emptyStateReason: 'no-webgl' | 'no-data' | 'dependency-error' | null = null;
   private emptyStateEl: HTMLElement | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private readonly onOpenLocalSnapshot?: () => void;
@@ -1978,16 +1978,17 @@ export class Viewport3D {
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
-  getEmptyState(): 'no-webgl' | 'no-data' | null {
+  getEmptyState(): 'no-webgl' | 'no-data' | 'dependency-error' | null {
     return this.emptyStateReason;
   }
 
-  setEmptyState(reason: 'no-webgl' | 'no-data' | null, detail?: string): void {
+  setEmptyState(reason: 'no-webgl' | 'no-data' | 'dependency-error' | null, detail?: string): void {
     this.emptyStateReason = reason;
     if (!reason) {
       if (this.emptyStateEl) this.emptyStateEl.hidden = true;
       this.updatePresetPillVisibility();
       this.setRenderStudioHidden(store.get().uiMode === 'explorer');
+      this.syncCloudyGridBadge(store.get());
       return;
     }
 
@@ -2048,6 +2049,9 @@ export class Viewport3D {
     if (reason === 'no-webgl') {
       titleEl.textContent = '3D View needs WebGL2';
       bodyEl.textContent = detail || 'This browser does not provide WebGL2. Spectra and 2D Maps still work.';
+    } else if (reason === 'dependency-error') {
+      titleEl.textContent = '3D View failed to load';
+      bodyEl.textContent = detail || 'Could not load 3D dependencies. Spectra and 2D Maps still work.';
     } else {
       titleEl.textContent = 'No 3D volume data';
       bodyEl.textContent = detail || '3D volume data is unavailable for this object. Spectra and 2D Maps still work.';
@@ -2087,6 +2091,10 @@ export class Viewport3D {
   /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes when c23.01 FG20 is active. */
   private syncCloudyGridBadge(state: StudioState): void {
     if (this.destroyed) return;
+    if (this.emptyStateReason !== null) {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
     const obj = state.activeObject;
     const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
     const isIon = state.renderMode !== 'emission' && isIon2DField(state.activeField);
@@ -3038,24 +3046,20 @@ export class Viewport3D {
         });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
-      if (msg.webgl2 === false) {
+      const detail = typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined;
+      const isDependencyFailure =
+        msg.reason === 'dependency-error' ||
+        (msg.webgl2 === false &&
+          Boolean(detail && /three\.js|cdn\.jsdelivr\.net|orbitcontrols/i.test(detail) && !/webgl2/i.test(detail)));
+      if (msg.webgl2 === false || isDependencyFailure) {
         this.iframeReady = false;
-        for (const resolve of this.readyWaiters) {
-          resolve(false);
-        }
-        this.readyWaiters.clear();
+        this.resolveReadyWaiters(false);
         this.clearStaleLoadingState();
-        this.setEmptyState(
-          'no-webgl',
-          typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined,
-        );
+        this.setEmptyState(isDependencyFailure ? 'dependency-error' : 'no-webgl', detail);
         return;
       }
       this.iframeReady = true;
-      for (const resolve of this.readyWaiters) {
-        resolve(true);
-      }
-      this.readyWaiters.clear();
+      this.resolveReadyWaiters(true);
       this.voronoiCapable = Boolean(msg.voronoiCapable);
       if (!this.voronoiCapable) {
         this.activeRenderMode = 'clipmap';
@@ -3063,10 +3067,7 @@ export class Viewport3D {
       }
       this.clearStaleLoadingState();
       if (msg.hasVolumeData === false) {
-        this.setEmptyState(
-          'no-data',
-          typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined,
-        );
+        this.setEmptyState('no-data', detail);
       } else {
         this.setEmptyState(null);
       }
@@ -3086,8 +3087,15 @@ export class Viewport3D {
       }
       this.syncLiveStateAfterReady();
     } else if (msg.type === 'cgs:viewport-empty') {
-      const reason = msg.reason === 'no-webgl' ? 'no-webgl' : 'no-data';
+      const reason =
+        msg.reason === 'dependency-error'
+          ? 'dependency-error'
+          : msg.reason === 'no-webgl'
+            ? 'no-webgl'
+            : 'no-data';
       const detail = typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined;
+      this.iframeReady = false;
+      this.resolveReadyWaiters(false);
       this.clearStaleLoadingState();
       this.setEmptyState(reason, detail);
     } else if (msg.type === 'cgs:local-res-changed') {
@@ -3482,8 +3490,8 @@ export class Viewport3D {
     settled: boolean;
   }): void {
     if (this.destroyed) return;
-    if (info.stage === 'idle') {
-      // the viewer has no level to report (a failed first load): no HUD
+    if (info.stage === 'idle' || this.emptyStateReason !== null) {
+      // the viewer has no level to report (a failed first load) or empty state is active: no HUD
       if (this.lodHudEl) this.lodHudEl.hidden = true;
       return;
     }
@@ -4422,14 +4430,18 @@ export class Viewport3D {
     this.lodHudBarFillEl = null;
     this.hudStatusLaneEl?.remove();
     this.hudStatusLaneEl = null;
-    for (const resolve of this.readyWaiters) {
-      resolve(false);
-    }
-    this.readyWaiters.clear();
+    this.resolveReadyWaiters(false);
     this.unsubscribe();
     this.unsubSettings();
     this.iframe?.remove();
     this.iframe = null;
+  }
+
+  private resolveReadyWaiters(ok: boolean): void {
+    for (const resolve of this.readyWaiters) {
+      resolve(ok);
+    }
+    this.readyWaiters.clear();
   }
 
   waitForReady(timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
