@@ -99,4 +99,96 @@ describe('first-run welcome', () => {
       without.destroy?.();
     });
   });
+
+  it('the 2D Maps empty state for hosted 488530 offers and triggers a hosted real-cell map instead of asking for local HDF5/FITS (#2939)', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const seenBodies: Array<Record<string, unknown>> = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/maps/limits')) {
+          return new Response(
+            JSON.stringify({
+              max_pix: 2048,
+              min_pix: 64,
+              capabilities: { hosted_cells: true },
+              hosted_cells: { max_pix: 4096, sync_max_download_bytes: 16e6, exact_budget_pixel_cells: 4e7 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/maps/hosted/preflight')) {
+          return new Response(
+            JSON.stringify({
+              available: true,
+              object_id: 'cgm-488530',
+              bytes: 1024,
+              cached: true,
+              n_cells: 1000,
+              fits_in_memory: true,
+              route: 'cells',
+              est_download_s: 0.1,
+              est_render_s: 0.1,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/maps/render')) {
+          if (typeof init?.body === 'string') {
+            seenBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+          }
+          return new Response(
+            JSON.stringify({
+              width: 4,
+              height: 4,
+              values: new Array(16).fill(1),
+              unit: 'log10(cm^-2)',
+              half_extent_kpc: 246.4,
+              projection: 'ortho',
+              provenance: {
+                source: 'hosted_cells',
+                object_id: 'cgm-488530',
+                n_cells_in_view: 1000,
+                pixel_kpc: 1.0,
+                finer_than_cells: false,
+                support_capped_cells: 0,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const obj488530 = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!;
+      store.selectObject(obj488530);
+      const fw = new FitsWorkspace({ onTryExample: noop });
+      document.body.appendChild(fw.el);
+      try {
+        (fw as unknown as { showNoMap: (obj: typeof obj488530, label: string) => void }).showNoMap(
+          obj488530,
+          'Gas Surface Density',
+        );
+        const emptyState = fw.el.querySelector<HTMLElement>('[data-slot="fits-empty-state"]')!;
+        const desc = fw.el.querySelector<HTMLElement>('[data-slot="fits-empty-desc"]')!;
+        const hostedBtn = fw.el.querySelector<HTMLButtonElement>('[data-action="empty-hosted-cells"]')!;
+        assert.equal(emptyState.hidden, false);
+        assert.equal(hostedBtn.hidden, false, '488530 empty state must expose Load real-cell map action');
+        assert.equal(hostedBtn.classList.contains('is-primary'), true);
+        assert.doesNotMatch(desc.textContent ?? '', /needs a local HDF5 snapshot/i);
+        assert.match(desc.textContent ?? '', /hosted real-cell/i);
+
+        hostedBtn.click();
+        await new Promise((r) => setTimeout(r, 40));
+        assert.ok(
+          seenBodies.some((b) => b.source === 'hosted_cells' && b.object_id === 'cgm-488530'),
+          'clicking Load real-cell map must dispatch hosted_cells render for cgm-488530',
+        );
+        assert.equal(emptyState.hidden, true, 'loaded hosted real-cell map must clear the empty state');
+      } finally {
+        fw.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
