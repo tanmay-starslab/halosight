@@ -397,6 +397,42 @@ class AmrCellsFromYtTest(unittest.TestCase):
         self.assertEqual(stats_full["sampling"], "full")
         self.assertIsNone(stats_full["stride_factor"])
 
+    def test_subkpc_ism_box_and_invalid_radius_or_bbox_validation(self):
+        n = 8
+        shape = (n, n, n)
+        data = {
+            "density": (np.full(shape, 1e-24), "g/cm**3"),
+            "temperature": (np.full(shape, 100.0), "K"),
+        }
+        ds = yt.load_uniform_grid(
+            data, shape, length_unit="kpc", bbox=np.array([[0.0, 0.06]] * 3)
+        )
+        meta, *_ = bridge.amr_cells_from_yt(ds, code_type=5)
+        self.assertAlmostEqual(meta["box_size_kpc"], 0.06, places=5)
+        self.assertAlmostEqual(meta["view_extent_kpc"], 0.06, places=5)
+        self.assertGreater(meta["rvir_kpc"], 0.0)
+        self.assertLess(meta["rvir_kpc"], 0.06)
+
+        meta_r, *_ = bridge.amr_cells_from_yt(
+            ds, code_type=5, center_kpc=(0.03, 0.03, 0.03), radius_kpc=0.02
+        )
+        self.assertAlmostEqual(meta_r["view_extent_kpc"], 0.04, places=5)
+        self.assertLessEqual(meta_r["rvir_kpc"], 0.02 + 1e-9)
+
+        meta_b, *_ = bridge.amr_cells_from_yt(
+            ds, code_type=5, bbox=(0.01, 0.01, 0.01, 0.04, 0.04, 0.04)
+        )
+        self.assertAlmostEqual(meta_b["view_extent_kpc"], 0.03, places=5)
+        self.assertLessEqual(meta_b["rvir_kpc"], 0.015 + 1e-9)
+
+        for bad_r in (0.0, -0.05, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "radius_kpc"):
+                bridge.amr_cells_from_yt(ds, code_type=5, radius_kpc=bad_r)
+        with self.assertRaisesRegex(ValueError, "extent must be finite and positive"):
+            bridge.amr_cells_from_yt(ds, code_type=5, bbox=(0.02, 0.02, 0.02, 0.02, 0.02, 0.02))
+        with self.assertRaisesRegex(ValueError, "center_kpc"):
+            bridge.amr_cells_from_yt(ds, code_type=5, center_kpc=(float("nan"), 0.0, 0.0))
+
     def test_periodic_flag_and_native_ramses_mhd_via_yt(self):
         # 1. Full-box periodic yt dataset sets meta["periodic"] == True -> CGS1_FLAG_PERIODIC;
         # cropped loads clear meta["periodic"].
