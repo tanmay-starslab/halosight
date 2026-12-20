@@ -1,0 +1,173 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "colossus"
+name = "COLOSSUS"
+summary = "Cosmology, power spectrum, halo mass function, c(M,z), NFW/Einasto/DK14 profiles, and splashback radius via colossus"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "colossus"       # built-in kernel: /api/toolkits/colossus/run
+
+[upstream]
+package = "colossus"
+import = "colossus"
+tested_version = "1.4.0"
+licence = "MIT"
+redistributable = true
+homepage = "https://bdiemer.bitbucket.io/colossus/"
+citation = "Diemer 2018, ApJS 239, 35"
+bibcode = "2018ApJS..239...35D"
+backend_id = "colossus"            # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "halo_catalog"
+kind = "halo_catalog"
+label = "Halo catalog table (optional)"
+required = false
+extensions = [".csv", ".dat", ".txt", ".tsv"]
+max_bytes = 32_000_000
+help = "Optional halo catalog with columns such as log10_mass (or M_halo in Msun/h) and optional z / redshift"
+example = "examples/demo_halo_catalog.csv"
+
+[[options]]
+id = "cosmology"
+type = "enum"
+label = "Cosmology preset"
+choices = ["planck18", "planck15", "WMAP9", "bolshoi", "custom"]
+default = "planck18"
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Omega_m,0"
+default = 0.3153
+min = 0.08
+max = 0.95
+when = "cosmology == custom"
+
+[[options]]
+id = "omega_b"
+type = "float"
+label = "Omega_b,0"
+default = 0.0493
+min = 0.005
+max = 0.25
+when = "cosmology == custom"
+
+[[options]]
+id = "h"
+type = "float"
+label = "Hubble parameter h = H0 / 100"
+default = 0.6736
+min = 0.45
+max = 0.95
+when = "cosmology == custom"
+
+[[options]]
+id = "sigma8"
+type = "float"
+label = "sigma8"
+default = 0.8111
+min = 0.40
+max = 1.30
+when = "cosmology == custom"
+
+[[options]]
+id = "n_s"
+type = "float"
+label = "Spectral index n_s"
+default = 0.9649
+min = 0.80
+max = 1.15
+when = "cosmology == custom"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.0
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "log10_halo_mass"
+type = "float"
+label = "Target halo mass log10(M / [Msun/h])"
+default = 14.0
+min = 9.0
+max = 16.0
+
+[[options]]
+id = "mdef"
+type = "enum"
+label = "Mass definition"
+choices = ["200m", "200c", "vir"]
+default = "200m"
+
+[[options]]
+id = "hmf_model"
+type = "enum"
+label = "Halo mass function model"
+choices = ["tinker08", "despali16"]
+default = "tinker08"
+
+[[options]]
+id = "conc_model"
+type = "enum"
+label = "Concentration-mass model"
+choices = ["diemer19", "dutton14", "ishiyama21"]
+default = "diemer19"
+
+[[options]]
+id = "gamma_accretion"
+type = "float"
+label = "Accretion rate Gamma = d ln M / d ln a"
+default = 2.0
+min = 0.1
+max = 6.0
+
+[[options]]
+id = "rsp_definition"
+type = "enum"
+label = "Splashback definition (diemer20)"
+choices = ["sp-apr-mn", "sp-apr-p75", "sp-apr-p87", "sp-apr-p90"]
+default = "sp-apr-mn"
+advanced = true
+
+[[options]]
+id = "include_bao"
+type = "bool"
+label = "Include BAO wiggles (Eisenstein & Hu 1998)"
+default = true
+advanced = true
+
+[[options]]
+id = "grid_points"
+type = "int"
+label = "Curve sample points"
+default = 72
+min = 24
+max = 160
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII catalog)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "HMF, c(M,z) & density profile plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run COLOSSUS"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:catalog", "figure:diagnostics", "json:results"]
+
+[cluster]
+supported = false
