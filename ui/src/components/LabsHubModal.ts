@@ -8,10 +8,19 @@ import {
   fetchBackendsStatus,
   getCachedBackendsStatus,
   isBackendsStatusReachable,
+  normalizeBackendToolkitKey,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
   type BackendProvenanceSummary,
 } from '../lib/backendProvenance';
+import {
+  fetchLabsList,
+  getCachedLabsList,
+  subscribeLabsList,
+  type LabEngineStatus,
+  type LabListEntry,
+  type LabsListPayload,
+} from '../lib/labClient';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
@@ -107,25 +116,116 @@ export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate
   return null;
 }
 
-/** One plain status per lab: Real upstream, Preview (built-in engine) or Needs setup (upstream package known but not installed). */
-export function labsHubStatusText(prov: BackendProvenanceSummary): 'Real upstream' | 'Preview' | 'Needs setup' {
-  if (prov.kind === 'native') return 'Real upstream';
-  return prov.probed && !prov.installed && prov.packageIds.length > 0 ? 'Needs setup' : 'Preview';
+export type LabsHubStatusLabel = 'Real upstream' | 'Installed' | 'Needs setup' | 'Preview' | 'Checking…';
+
+export interface LabsHubStatusContext {
+  labEngine?: LabEngineStatus | null;
+  labsProbed?: boolean;
+  hasUpstreamPackage?: boolean;
+}
+
+/**
+ * One plain status per lab:
+ * - Real upstream: upstream package/manifest runs natively (not forced to preview)
+ * - Installed: upstream package detected, non-manifest / non-native bridge
+ * - Needs setup: upstream package or manifest known, not installed
+ * - Checking…: probing local environment/manifests (never mislabel unprobed upstream labs as Preview)
+ * - Preview: only genuine preview-only labs or explicit preview override in Settings
+ */
+export function labsHubStatusText(
+  prov: BackendProvenanceSummary,
+  ctx?: LabsHubStatusContext,
+): LabsHubStatusLabel {
+  if (prov.mode === 'preview') return 'Preview';
+  if (prov.kind === 'native' || ctx?.labEngine?.available) return 'Real upstream';
+  if (prov.installed) return 'Installed';
+  if (ctx?.labEngine && !ctx.labEngine.available) return 'Needs setup';
+  if (prov.probed && !prov.installed && (prov.packageIds.length > 0 || ctx?.hasUpstreamPackage)) {
+    return 'Needs setup';
+  }
+  if (!prov.probed && !ctx?.labsProbed && (ctx?.hasUpstreamPackage ?? true)) {
+    return 'Checking…';
+  }
+  return 'Preview';
+}
+
+function labsHubStatusRank(label: LabsHubStatusLabel): number {
+  switch (label) {
+    case 'Real upstream':
+      return 0;
+    case 'Installed':
+      return 1;
+    case 'Needs setup':
+      return 2;
+    case 'Checking…':
+      return 3;
+    case 'Preview':
+      return 4;
+  }
+}
+
+function sortByRankPreservingOrder<T>(items: readonly T[], getRank: (item: T) => number): T[] {
+  return items
+    .map((item, idx) => ({ item, idx, rank: getRank(item) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.item);
+}
+
+function buildLabsByIdMap(payload: LabsListPayload | null): Map<string, LabListEntry> {
+  const map = new Map<string, LabListEntry>();
+  if (!payload?.labs) return map;
+  for (const lab of payload.labs) {
+    const key = normalizeBackendToolkitKey(lab.id);
+    if (key) map.set(key, lab);
+  }
+  return map;
+}
+
+function buildStatusContext(
+  spec: { id: string; upstreamPackage?: string },
+  labsById: ReadonlyMap<string, LabListEntry>,
+  labsProbed: boolean,
+): LabsHubStatusContext {
+  const labEntry = labsById.get(normalizeBackendToolkitKey(spec.id));
+  return {
+    labEngine: labEntry?.engine ?? null,
+    labsProbed,
+    hasUpstreamPackage: Boolean(spec.upstreamPackage && spec.upstreamPackage.trim().length > 0),
+  };
 }
 
 function renderEngineLabel(
-  spec: { id: string; name: string; nativeEngineLabel: string; externalCodeName: string },
+  spec: { id: string; name: string; nativeEngineLabel: string; externalCodeName: string; upstreamPackage?: string },
   prov: BackendProvenanceSummary,
+  ctx?: LabsHubStatusContext,
 ): string {
-  const label = labsHubStatusText(prov);
-  const tip = `${prov.tooltip} Engines: ${spec.externalCodeName} (upstream), ${spec.nativeEngineLabel} (preview).`;
+  const label = labsHubStatusText(prov, ctx);
+  const dataStatus =
+    label === 'Real upstream'
+      ? 'real'
+      : label === 'Installed'
+        ? 'installed'
+        : label === 'Needs setup'
+          ? 'setup'
+          : label === 'Checking…'
+            ? 'checking'
+            : 'preview';
+  const detail =
+    ctx?.labEngine?.available && prov.mode !== 'preview'
+      ? `Real upstream ${spec.externalCodeName}${ctx.labEngine.version ? ` (v${ctx.labEngine.version})` : ''} available via /api/labs.`
+      : ctx?.labEngine && !ctx.labEngine.available && prov.mode !== 'preview'
+        ? `Real upstream lab (${spec.externalCodeName}) needs setup${ctx.labEngine.env ? ` in ${ctx.labEngine.env}` : ''}. Click to configure in Settings > Scientific Backends.`
+        : label === 'Checking…'
+          ? `Checking local Python environment and lab manifests for ${spec.externalCodeName}. Click to configure in Settings > Scientific Backends.`
+          : prov.tooltip;
+  const tip = `${detail} Engines: ${spec.externalCodeName} (upstream), ${spec.nativeEngineLabel} (preview).`;
   return `<button
     type="button"
     class="labs-hub-status"
     data-action="open-backend-settings"
     data-toolkit-id="${escapeHtml(spec.id)}"
     data-provenance="${prov.kind}"
-    data-status="${label === 'Real upstream' ? 'real' : label === 'Needs setup' ? 'setup' : 'preview'}"
+    data-status="${dataStatus}"
     aria-label="${escapeHtml(spec.name)} engine: ${label}. Open Settings Scientific Backends"
     data-tooltip="${escapeHtml(tip)}"
   >${label}</button>`;
@@ -139,6 +239,7 @@ export class LabsHubModal {
   private _unsubExplainer: (() => void) | null = null;
   private _unsubFavorites: (() => void) | null = null;
   private _unsubBackends: (() => void) | null = null;
+  private _unsubLabsList: (() => void) | null = null;
   private _unsubSettings: (() => void) | null = null;
   private toolkitCategoryMap: Map<string, LabHubScienceCategory> | null = null;
   private openRafId: number | null = null;
@@ -215,6 +316,11 @@ export class LabsHubModal {
           this.backendBannerEl.hidden = reachable;
         }
       }
+      if (this.openState) {
+        this.renderGrid();
+      }
+    });
+    this._unsubLabsList = subscribeLabsList(() => {
       if (this.openState) {
         this.renderGrid();
       }
@@ -559,6 +665,7 @@ export class LabsHubModal {
         e.stopPropagation();
         uisfx.play('select');
         void this.probeBackendsStatus(true);
+        void this.probeLabsList(true);
         return;
       }
       const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
@@ -901,7 +1008,10 @@ export class LabsHubModal {
     return this.toolkitCategoryMap;
   }
 
-  private renderToolkitsSection(): { count: number; favoriteKeys: string[] } {
+  private renderToolkitsSection(
+    labsById: ReadonlyMap<string, LabListEntry>,
+    labsProbed: boolean,
+  ): { count: number; favoriteKeys: string[] } {
     const favorites = getLabFavorites();
     const allToolkits = getToolkitRegistry();
     const catMap = this.getToolkitCategoryMap();
@@ -910,9 +1020,18 @@ export class LabsHubModal {
       !this.toolkitsOnly && !this.starredOnly && this.activeCategory !== 'all'
         ? searchMatched.filter((spec) => catMap.get(spec.id) === this.activeCategory)
         : searchMatched;
+
+    const backendsPayload = getCachedBackendsStatus();
+    const localModes = settingsStore.get().backendModeByToolkit;
+
+    const realFirst = sortByRankPreservingOrder(categoryMatched, (spec) => {
+      const prov = resolveToolkitBackendProvenance(spec.id, backendsPayload, localModes);
+      const ctx = buildStatusContext(spec, labsById, labsProbed);
+      return labsHubStatusRank(labsHubStatusText(prov, ctx));
+    });
     const visibleToolkits = this.starredOnly
-      ? categoryMatched.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
-      : sortWithFavoritesFirst(categoryMatched, (spec) => favoriteKeyForToolkit(spec.id), favorites);
+      ? realFirst.filter((spec) => favorites.has(favoriteKeyForToolkit(spec.id)))
+      : sortWithFavoritesFirst(realFirst, (spec) => favoriteKeyForToolkit(spec.id), favorites);
     const showSection = this.toolkitsOnly || visibleToolkits.length > 0;
     this.toolkitsEl.hidden = !showSection;
     if (!showSection) {
@@ -920,14 +1039,12 @@ export class LabsHubModal {
       return { count: 0, favoriteKeys: [] };
     }
 
-    const backendsPayload = getCachedBackendsStatus();
-    const localModes = settingsStore.get().backendModeByToolkit;
-
     this.toolkitsGridEl.innerHTML = visibleToolkits
       .map((spec) => {
         const favKey = favoriteKeyForToolkit(spec.id);
         const starred = favorites.has(favKey);
         const prov = resolveToolkitBackendProvenance(spec.id, backendsPayload, localModes);
+        const ctx = buildStatusContext(spec, labsById, labsProbed);
         return `
           <div class="labs-hub-toolkit-card${starred ? ' is-starred' : ''}" data-toolkit-id="${escapeHtml(spec.id)}">
             <div class="labs-hub-toolkit-top">
@@ -958,7 +1075,7 @@ export class LabsHubModal {
             </div>
             <p class="labs-hub-toolkit-summary" data-tooltip="${escapeHtml(spec.summary)}">${escapeHtml(spec.summary)}</p>
             <div class="labs-hub-toolkit-status">
-              ${renderEngineLabel(spec, prov)}
+              ${renderEngineLabel(spec, prov, ctx)}
             </div>
           </div>
         `;
@@ -1106,6 +1223,69 @@ export class LabsHubModal {
     this.searchInput.focus();
   }
 
+  private renderLabRowHtml(
+    entry: (typeof LABS_HUB_CATALOG)[number],
+    favorites: ReadonlySet<string>,
+    backendsPayload: ReturnType<typeof getCachedBackendsStatus>,
+    localModes: ReturnType<typeof settingsStore.get>['backendModeByToolkit'],
+    labsById: ReadonlyMap<string, LabListEntry>,
+    labsProbed: boolean,
+  ): string {
+    const isGlassToolkit = hasToolkitGlassIcon(entry.id);
+    const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 40, 'hub');
+    const iconMarkup = isGlassToolkit
+      ? getToolkitGlassIcon(entry.id, 40)
+      : (labGlassIcon ?? iconSvg(entry.icon, 20));
+    const iconClass = isGlassToolkit
+      ? 'labs-hub-card-icon is-glass-toolkit'
+      : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
+    const favKey = favoriteKeyForLab(entry.id);
+    const starred = favorites.has(favKey);
+    const linkedToolkit = getToolkitById(entry.id);
+    const toolkitBarHtml = linkedToolkit
+      ? (() => {
+          const prov = resolveToolkitBackendProvenance(
+            linkedToolkit.id,
+            backendsPayload,
+            localModes,
+          );
+          const ctx = buildStatusContext(linkedToolkit, labsById, labsProbed);
+          return `
+            <div class="labs-hub-card-toolkit-bar">
+              ${renderEngineLabel(linkedToolkit, prov, ctx)}
+              ${this.renderWindowModeTrigger(linkedToolkit)}
+            </div>
+          `;
+        })()
+      : '';
+    return `
+      <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}${linkedToolkit ? ' has-toolkit-bar' : ''}" data-lab-id="${escapeHtml(entry.id)}">
+        <button
+          type="button"
+          class="labs-hub-card"
+          data-lab-id="${escapeHtml(entry.id)}"
+          data-action-key="${escapeHtml(entry.actionKey)}"
+        >
+          <span class="${iconClass}" aria-hidden="true">${iconMarkup}</span>
+          <span class="labs-hub-card-text">
+            <span class="labs-hub-card-title" data-tooltip="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
+            <span class="labs-hub-card-desc" data-tooltip="${escapeHtml(entry.description)}">${escapeHtml(entry.description)}</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          class="cgs-star-btn"
+          data-action="toggle-star"
+          data-favorite-id="${escapeHtml(favKey)}"
+          aria-pressed="${starred ? 'true' : 'false'}"
+          aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
+          data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
+        >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
+        ${toolkitBarHtml}
+      </div>
+    `;
+  }
+
   private renderGrid(): void {
     const hadMenuFocus =
       !this.windowMenuEl.hidden &&
@@ -1117,7 +1297,11 @@ export class LabsHubModal {
     );
     this.closeWindowMenu({ restoreFocus: false });
     const favorites = getLabFavorites();
-    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } = this.renderToolkitsSection();
+    const labsPayload = getCachedLabsList();
+    const labsProbed = labsPayload !== null;
+    const labsById = buildLabsByIdMap(labsPayload);
+    const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } =
+      this.renderToolkitsSection(labsById, labsProbed);
     this.syncStarredFilterBtn();
     this.syncToolkitsFilterBtn();
 
@@ -1144,14 +1328,28 @@ export class LabsHubModal {
     }
 
     this.gridEl.hidden = false;
+    const backendsPayload = getCachedBackendsStatus();
+    const localModes = settingsStore.get().backendModeByToolkit;
     const baseVisible = filterLabsHubEntries(
       LABS_HUB_CATALOG,
       this.starredOnly ? 'all' : this.activeCategory,
       this.searchQuery,
     );
+    const realFirst = sortByRankPreservingOrder(baseVisible, (entry) => {
+      const linked = getToolkitById(entry.id);
+      if (linked) {
+        const prov = resolveToolkitBackendProvenance(linked.id, backendsPayload, localModes);
+        const ctx = buildStatusContext(linked, labsById, labsProbed);
+        return labsHubStatusRank(labsHubStatusText(prov, ctx));
+      }
+      const labEntry = labsById.get(normalizeBackendToolkitKey(entry.id));
+      if (labEntry) return labEntry.engine.available ? 0 : 2;
+      if (entry.id.startsWith('upstream-')) return 2;
+      return 5;
+    });
     const visible = this.starredOnly
-      ? baseVisible.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
-      : sortWithFavoritesFirst(baseVisible, (entry) => favoriteKeyForLab(entry.id), favorites);
+      ? realFirst.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
+      : sortWithFavoritesFirst(realFirst, (entry) => favoriteKeyForLab(entry.id), favorites);
     const hasSearch = this.searchQuery.trim().length > 0;
     this.missionsEl.hidden = this.starredOnly || this.activeCategory !== 'all' || hasSearch;
     if (this.starredOnly) {
@@ -1186,64 +1384,36 @@ export class LabsHubModal {
     }
 
     this.emptyEl.hidden = true;
-    const backendsPayload = getCachedBackendsStatus();
-    const localModes = settingsStore.get().backendModeByToolkit;
-    this.gridEl.innerHTML = visible
-      .map((entry) => {
-        const isGlassToolkit = hasToolkitGlassIcon(entry.id);
-        const labGlassIcon = isGlassToolkit ? null : getLabGlassIcon(entry.id, 40, 'hub');
-        const iconMarkup = isGlassToolkit
-          ? getToolkitGlassIcon(entry.id, 40)
-          : (labGlassIcon ?? iconSvg(entry.icon, 20));
-        const iconClass = isGlassToolkit
-          ? 'labs-hub-card-icon is-glass-toolkit'
-          : `labs-hub-card-icon${labGlassIcon ? ' is-glass' : ''}`;
-        const favKey = favoriteKeyForLab(entry.id);
-        const starred = favorites.has(favKey);
-        const linkedToolkit = getToolkitById(entry.id);
-        const toolkitBarHtml = linkedToolkit
-          ? (() => {
-              const prov = resolveToolkitBackendProvenance(
-                linkedToolkit.id,
-                backendsPayload,
-                localModes,
-              );
-              return `
-                <div class="labs-hub-card-toolkit-bar">
-                  ${renderEngineLabel(linkedToolkit, prov)}
-                  ${this.renderWindowModeTrigger(linkedToolkit)}
-                </div>
-              `;
-            })()
-          : '';
-        return `
-          <div class="labs-hub-card-shell${starred ? ' is-starred' : ''}${linkedToolkit ? ' has-toolkit-bar' : ''}" data-lab-id="${escapeHtml(entry.id)}">
-            <button
-              type="button"
-              class="labs-hub-card"
-              data-lab-id="${escapeHtml(entry.id)}"
-              data-action-key="${escapeHtml(entry.actionKey)}"
-            >
-              <span class="${iconClass}" aria-hidden="true">${iconMarkup}</span>
-              <span class="labs-hub-card-text">
-                <span class="labs-hub-card-title" data-tooltip="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</span>
-                <span class="labs-hub-card-desc">${escapeHtml(entry.description)}</span>
-              </span>
-            </button>
-            <button
-              type="button"
-              class="cgs-star-btn"
-              data-action="toggle-star"
-              data-favorite-id="${escapeHtml(favKey)}"
-              aria-pressed="${starred ? 'true' : 'false'}"
-              aria-label="${starred ? `Unstar ${escapeHtml(entry.title)}` : `Star ${escapeHtml(entry.title)}`}"
-              data-tooltip="${starred ? 'Remove from Starred labs' : 'Pin to Starred labs'}"
-            >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
-            ${toolkitBarHtml}
-          </div>
-        `;
-      })
-      .join('');
+    const renderRow = (entry: (typeof LABS_HUB_CATALOG)[number]) =>
+      this.renderLabRowHtml(entry, favorites, backendsPayload, localModes, labsById, labsProbed);
+
+    if (this.activeCategory === 'all' && !this.starredOnly) {
+      const starredEntries = visible.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)));
+      const unstarredEntries = visible.filter((entry) => !favorites.has(favoriteKeyForLab(entry.id)));
+      const groups: string[] = [];
+      if (starredEntries.length > 0) {
+        groups.push(
+          `<div class="labs-hub-group" data-group-category="starred">
+            <h3 class="labs-hub-group-title">Starred</h3>
+            ${starredEntries.map(renderRow).join('')}
+          </div>`,
+        );
+      }
+      for (const cat of LABS_HUB_CATEGORIES) {
+        if (cat.id === 'all') continue;
+        const catEntries = unstarredEntries.filter((entry) => entry.category === cat.id);
+        if (catEntries.length === 0) continue;
+        groups.push(
+          `<div class="labs-hub-group" data-group-category="${escapeHtml(cat.id)}">
+            <h3 class="labs-hub-group-title">${escapeHtml(cat.label)}</h3>
+            ${catEntries.map(renderRow).join('')}
+          </div>`,
+        );
+      }
+      this.gridEl.innerHTML = groups.join('');
+    } else {
+      this.gridEl.innerHTML = visible.map(renderRow).join('');
+    }
     if (hadMenuFocus) {
       this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);
     }
@@ -1280,6 +1450,14 @@ export class LabsHubModal {
     }
   }
 
+  private async probeLabsList(force: boolean): Promise<void> {
+    const payload = await fetchLabsList({ force });
+    if (this.destroyed) return;
+    if (payload && this.openState) {
+      this.renderGrid();
+    }
+  }
+
   open(): void {
     if (this.destroyed) return;
     if (this.openState) {
@@ -1298,6 +1476,7 @@ export class LabsHubModal {
     this.renderGrid();
     this.syncPhysicalIntuition(store.get().uiMode);
     void this.probeBackendsStatus(false);
+    void this.probeLabsList(false);
 
     this.openState = true;
     this.el.classList.add('open');
@@ -1377,6 +1556,8 @@ export class LabsHubModal {
     this._unsubFavorites = null;
     this._unsubBackends?.();
     this._unsubBackends = null;
+    this._unsubLabsList?.();
+    this._unsubLabsList = null;
     this._unsubSettings?.();
     this._unsubSettings = null;
     this.el.remove();

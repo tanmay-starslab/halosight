@@ -218,10 +218,11 @@
   align-items: center;
   gap: 5px;
   height: 26px;
+  min-width: 24px;
   padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--tactile-card-border);
-  background: var(--tactile-card-bg);
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
   color: var(--text-primary);
   font-family: inherit;
   font-size: 11px;
@@ -229,14 +230,12 @@
   cursor: pointer;
   transition:
     background-color 140ms ease,
-    border-color 140ms ease,
-    transform 140ms ease;
+    border-color 140ms ease;
 }
 
 .labs-hub-backends-shortcut:hover {
-  border-color: var(--tactile-card-border-hover);
-  background: var(--tactile-card-bg-hover);
-  transform: translateY(-1px);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
 }
 
 .labs-hub-backends-shortcut:focus-visible {

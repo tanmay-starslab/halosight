@@ -3,7 +3,7 @@
  * Pure helpers (defaults, `when` conditions, option checks, engine badge text) are exported
  * so the form logic is tested without a DOM.
  */
-import { API_BASE } from '../api/client';
+import { API_BASE, onStatusCacheInvalidated } from '../api/client';
 
 export type LabOptionType = 'float' | 'int' | 'bool' | 'enum' | 'string';
 export type LabValue = number | boolean | string;
@@ -57,6 +57,22 @@ export interface LabEngineStatus {
   available: boolean;
   version: string | null;
   python: string;
+  env_group?: string | null;
+  env?: string | null;
+  preflight?: string | null;
+}
+
+export interface LabListEntry {
+  id: string;
+  name: string;
+  summary: string;
+  engine: LabEngineStatus;
+}
+
+export interface LabsListPayload {
+  labs: LabListEntry[];
+  errors?: string[];
+  preflight_caveats?: Record<string, string>;
 }
 
 export interface LabArtifact {
@@ -189,7 +205,119 @@ async function json<T>(resp: Response): Promise<T> {
 
 const enc = encodeURIComponent;
 
+const LABS_CACHE_TTL_MS = 30_000;
+type LabsListListener = (payload: LabsListPayload | null) => void;
+
+let cachedLabsPayload: LabsListPayload | null = null;
+let cachedLabsAtMs = 0;
+let labsCacheGeneration = 0;
+let inflightLabsFetch: Promise<LabsListPayload | null> | null = null;
+const labsListeners = new Set<LabsListListener>();
+
+onStatusCacheInvalidated((keyOrPrefix) => {
+  if (
+    !keyOrPrefix ||
+    keyOrPrefix.includes('/api/labs') ||
+    keyOrPrefix.includes('/api/backends/status') ||
+    keyOrPrefix.includes('/api/envs')
+  ) {
+    labsCacheGeneration += 1;
+    cachedLabsAtMs = 0;
+    inflightLabsFetch = null;
+  }
+});
+
+function cloneLabsPayload(payload: LabsListPayload | null): LabsListPayload | null {
+  if (!payload) return null;
+  return {
+    ...payload,
+    labs: Array.isArray(payload.labs)
+      ? payload.labs.map((lab) => ({ ...lab, engine: { ...lab.engine } }))
+      : [],
+  };
+}
+
+function emitLabsListChange(): void {
+  for (const fn of labsListeners) {
+    try {
+      fn(cachedLabsPayload);
+    } catch {
+      // Never let one subscriber break others.
+    }
+  }
+}
+
+export function getCachedLabsList(): LabsListPayload | null {
+  return cachedLabsPayload;
+}
+
+export function setCachedLabsList(payload: LabsListPayload | null): void {
+  cachedLabsPayload = cloneLabsPayload(payload);
+  cachedLabsAtMs = cachedLabsPayload ? Date.now() : 0;
+  emitLabsListChange();
+}
+
+export function subscribeLabsList(listener: LabsListListener): () => void {
+  labsListeners.add(listener);
+  return () => {
+    labsListeners.delete(listener);
+  };
+}
+
+export async function fetchLabsList(opts: {
+  force?: boolean;
+  fetcher?: typeof fetch;
+  apiBase?: string;
+} = {}): Promise<LabsListPayload | null> {
+  const force = Boolean(opts.force);
+  const now = Date.now();
+  if (!force && cachedLabsPayload && now - cachedLabsAtMs < LABS_CACHE_TTL_MS) {
+    return cachedLabsPayload;
+  }
+  if (!force && inflightLabsFetch) {
+    return inflightLabsFetch;
+  }
+  const fetcher = opts.fetcher ?? (typeof fetch === 'function' ? fetch : undefined);
+  if (!fetcher) return cachedLabsPayload;
+
+  const base = opts.apiBase ?? API_BASE;
+  const startGen = labsCacheGeneration;
+  let req: Promise<LabsListPayload | null> | null = null;
+  req = (async (): Promise<LabsListPayload | null> => {
+    try {
+      const resp = await fetcher(`${base}/api/labs`);
+      if (!resp.ok) return cachedLabsPayload;
+      const data = (await resp.json()) as LabsListPayload;
+      if (!data || !Array.isArray(data.labs)) return cachedLabsPayload;
+      cachedLabsPayload = cloneLabsPayload(data);
+      cachedLabsAtMs = labsCacheGeneration === startGen ? Date.now() : 0;
+      emitLabsListChange();
+      return cachedLabsPayload;
+    } catch {
+      return cachedLabsPayload;
+    } finally {
+      if (inflightLabsFetch === req) {
+        inflightLabsFetch = null;
+      }
+    }
+  })();
+
+  inflightLabsFetch = req;
+  return req;
+}
+
+export function resetLabsListCacheForTests(): void {
+  labsCacheGeneration += 1;
+  cachedLabsPayload = null;
+  cachedLabsAtMs = 0;
+  inflightLabsFetch = null;
+  labsListeners.clear();
+}
+
 export const labApi = {
+  async listLabs(): Promise<LabsListPayload | null> {
+    return fetchLabsList();
+  },
   async getLab(id: string): Promise<{ manifest: LabManifest; engine: LabEngineStatus }> {
     return json(await fetch(`${API_BASE}/api/labs/${enc(id)}`));
   },
