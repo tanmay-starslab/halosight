@@ -1,0 +1,67 @@
+# Lab manifest: external compiled binary preflight & execution for VPFIT.
+id = "vpfit"
+name = "VPFIT"
+summary = "Multi-component Voigt profile absorption-line fitting via external VPFIT binary (requires VPFIT_EXE or vpfit on PATH)"
+native_fallback = "vpfit"        # built-in kernel: /api/toolkits/vpfit/run
+
+[upstream]
+package = "vpfit"
+import = "vpfit"
+tested_version = "12.4"
+licence = "Academic"
+redistributable = false
+homepage = "https://people.ast.cam.ac.uk/~rfc/vpfit.html"
+citation = "Carswell & Webb 2014, VPFIT: Voigt profile fitting program (ascl:1408.015)"
+bibcode = "2014ascl.soft08015C"
+backend_id = "vpfit"
+
+[[inputs]]
+id = "script"
+kind = "vpfit_input"
+label = "VPFIT command / f26 input file (optional)"
+required = false
+extensions = [".f26", ".dat", ".txt", ".in"]
+max_bytes = 8_000_000
+help = "Optional VPFIT f26 or command script; leave empty to check binary readiness or run a generated f26 deck"
+
+[[options]]
+id = "ion"
+type = "enum"
+label = "Ion species"
+choices = ["HI", "CIV", "SiIV", "MgII", "OVI"]
+default = "HI"
+
+[[options]]
+id = "z_abs"
+type = "float"
+label = "Absorption redshift z"
+default = 2.5
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "b_kms"
+type = "float"
+label = "Doppler parameter b (km/s)"
+default = 20.0
+min = 0.5
+max = 500.0
+
+[[options]]
+id = "log_nhi_cm2"
+type = "float"
+label = "Column density log10(N / cm^-2)"
+default = 14.5
+min = 10.0
+max = 23.0
+
+[[actions]]
+id = "fit"
+label = "Run VPFIT"
+entry = "adapter.py:run_vpfit"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false

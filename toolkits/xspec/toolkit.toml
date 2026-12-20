@@ -1,0 +1,75 @@
+# Lab manifest: external HEASoft xspec / pyxspec preflight & execution for XSPEC.
+id = "xspec"
+name = "XSPEC"
+summary = "X-ray spectral fitting via NASA HEASoft xspec or pyxspec (requires $HEADAS/bin/xspec, XSPEC_EXE, or pyxspec)"
+native_fallback = "xspec"        # built-in kernel: /api/toolkits/xspec/run
+
+[upstream]
+package = "pyxspec"
+import = "xspec"
+tested_version = "12.14"
+licence = "NASA-OSA"
+redistributable = false
+homepage = "https://heasarc.gsfc.nasa.gov/xanadu/xspec/"
+citation = "Arnaud 1996, ASPC 101, 17 (XSPEC: The First Ten Years)"
+bibcode = "1996ASPC..101...17A"
+backend_id = "xspec"
+
+[[inputs]]
+id = "script"
+kind = "xspec_script"
+label = "XSPEC .xcm command script or PHA spectrum (optional)"
+required = false
+extensions = [".xcm", ".pha", ".fits", ".txt"]
+max_bytes = 32_000_000
+help = "Optional XSPEC .xcm batch script or OGIP .pha/.fits spectrum; leave empty to run model evaluation from options"
+
+[[options]]
+id = "interface"
+type = "enum"
+label = "HEASoft interface"
+choices = ["auto", "xspec", "pyxspec"]
+default = "auto"
+
+[[options]]
+id = "model"
+type = "enum"
+label = "Spectral model"
+choices = ["tbabs*powerlaw", "tbabs*apec", "tbabs*diskbb"]
+default = "tbabs*powerlaw"
+
+[[options]]
+id = "nh_1e22"
+type = "float"
+label = "Absorption N_H (10^22 cm^-2)"
+default = 0.05
+min = 0.0
+max = 100.0
+
+[[options]]
+id = "photon_index"
+type = "float"
+label = "Power-law photon index Gamma"
+default = 1.8
+min = -1.0
+max = 6.0
+
+[[options]]
+id = "kt_kev"
+type = "float"
+label = "Plasma / disk temperature kT (keV)"
+default = 2.0
+min = 0.05
+max = 50.0
+advanced = true
+
+[[actions]]
+id = "fit"
+label = "Run XSPEC"
+entry = "adapter.py:run_xspec"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false

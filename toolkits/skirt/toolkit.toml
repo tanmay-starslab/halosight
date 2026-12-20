@@ -1,0 +1,67 @@
+# Lab manifest: external SKIRT / RADMC-3D binary preflight & execution.
+id = "skirt"
+name = "SKIRT / RADMC-3D"
+summary = "3D dust radiative transfer via external SKIRT 9 or RADMC-3D binary (requires SKIRT_EXE/skirt or RADMC3D_EXE/radmc3d)"
+native_fallback = "skirt"        # built-in kernel: /api/toolkits/skirt/run
+
+[upstream]
+package = "skirt"
+import = "pts"
+tested_version = "9.0"
+licence = "MIT"
+redistributable = false
+homepage = "https://skirt.ugent.be/"
+citation = "Camps & Baes 2020, A&C 31, 100381 (SKIRT 9); Dullemond et al. 2012 (RADMC-3D)"
+bibcode = "2020A&C....3100381C"
+backend_id = "skirt"
+
+[[inputs]]
+id = "config"
+kind = "skirt_input"
+label = "SKIRT .ski XML or RADMC-3D .inp file (optional)"
+required = false
+extensions = [".ski", ".xml", ".inp", ".txt"]
+max_bytes = 16_000_000
+help = "Optional SKIRT .ski parameter file or RADMC-3D radmc3d.inp; leave empty to run from options"
+
+[[options]]
+id = "engine"
+type = "enum"
+label = "Radiative transfer binary"
+choices = ["auto", "skirt", "radmc3d"]
+default = "auto"
+
+[[options]]
+id = "inclination_deg"
+type = "float"
+label = "Inclination (deg)"
+default = 45.0
+min = 0.0
+max = 90.0
+
+[[options]]
+id = "log10_mdust_msun"
+type = "float"
+label = "Dust mass log10(M_dust / M_sun)"
+default = 7.5
+min = 3.0
+max = 11.0
+
+[[options]]
+id = "n_photons"
+type = "int"
+label = "Photon packets"
+default = 100000
+min = 1000
+max = 10000000
+
+[[actions]]
+id = "run"
+label = "Run SKIRT / RADMC-3D"
+entry = "adapter.py:run_skirt"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false
