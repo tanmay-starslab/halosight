@@ -153,6 +153,10 @@ export interface HostedError {
   action: 'retry' | 'fast' | null;
 }
 
+/** Standing limit for hosted cell packs: gas cells only, no stars or dark matter yet. */
+export const HOSTED_GAS_ONLY_LIMIT =
+  'Hosted packs currently include gas cells only. Stellar and dark-matter maps require a local simulation file.';
+
 /** Plain words for a contract error code; null for codes this table does not know. */
 export function hostedErrorInfo(code: string, detail: unknown): HostedError | null {
   const d = isObj(detail) ? detail : {};
@@ -170,7 +174,7 @@ export function hostedErrorInfo(code: string, detail: unknown): HostedError | nu
     case 'out_of_region':
       return { text: 'This view is beyond the 400 kpc of hosted cells', action: null };
     case 'particle_type_unavailable':
-      return { text: 'Stars are not in the hosted cells', action: null };
+      return { text: HOSTED_GAS_ONLY_LIMIT, action: null };
     case 'invalid_fov':
       return { text: typeof d.reason === 'string' && d.reason ? `Field of view refused, ${d.reason}` : 'Field of view refused', action: null };
     case 'missing_object_id':
