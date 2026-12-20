@@ -1031,7 +1031,16 @@ export class EazySextractorToolkitModal {
   private setTab(tab: EazySepTabId): void {
     this.activeTab = tab;
     this.syncTabButtons();
-    const isLab = tab === 'lab';
+    if (tab === 'lab') {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.render();
+    requestAnimationFrame(() => this.redrawCanvases());
+  }
+
+  private syncPanelVisibility(): void {
+    const isLab = this.activeTab === 'lab';
     if (this.bodyEl) this.bodyEl.hidden = isLab;
     const labPanel = this.el.querySelector<HTMLElement>('#ezs-panel-lab');
     if (labPanel) labPanel.hidden = !isLab;
@@ -1041,12 +1050,6 @@ export class EazySextractorToolkitModal {
     if (badge) badge.hidden = isLab;
     const banner = this.el.querySelector<HTMLElement>('[data-ezs-fallback-banner]');
     if (banner && isLab) banner.hidden = true;
-    if (isLab) {
-      this.ensureLabViewMounted();
-      return;
-    }
-    this.render();
-    requestAnimationFrame(() => this.redrawCanvases());
   }
 
   private syncTabButtons(): void {
@@ -1056,6 +1059,7 @@ export class EazySextractorToolkitModal {
     if (this.activeTab !== 'lab') {
       this.bodyEl?.setAttribute('aria-labelledby', `ezs-tab-${this.activeTab}`);
     }
+    this.syncPanelVisibility();
   }
 
   private handleUploadChanged(upload: UploadedDatasetInspection | null): void {
@@ -1071,8 +1075,7 @@ export class EazySextractorToolkitModal {
     const parsedBands = parseUploadedPhotometryBands(upload);
     if (parsedBands.length >= 2) {
       this.uploadedBands = parsedBands;
-      this.activeTab = 'eazy';
-      this.syncTabButtons();
+      this.setTab('eazy');
       void this.runPipeline();
     } else {
       this.uploadedBands = [];
@@ -1157,10 +1160,7 @@ export class EazySextractorToolkitModal {
           };
         }
         this.selectedSourceId = null;
-        this.activeTab = 'sextractor';
-        this.syncTabButtons();
-        this.render();
-        requestAnimationFrame(() => this.redrawCanvases());
+        this.setTab('sextractor');
         return;
       }
 
@@ -1211,10 +1211,7 @@ export class EazySextractorToolkitModal {
               : undefined,
           };
         }
-        this.activeTab = 'eazy';
-        this.syncTabButtons();
-        this.render();
-        requestAnimationFrame(() => this.redrawCanvases());
+        this.setTab('eazy');
         return;
       }
     }
@@ -1227,8 +1224,7 @@ export class EazySextractorToolkitModal {
         flux_ujy: Number(b.flux_ujy ?? 0),
         flux_err_ujy: Math.max(Number(b.flux_err_ujy ?? 0.1), 1e-6),
       }));
-      this.activeTab = 'eazy';
-      this.syncTabButtons();
+      this.setTab('eazy');
       void this.runPipeline();
       return;
     }
@@ -1365,7 +1361,7 @@ export class EazySextractorToolkitModal {
       const reason = engine?.fallback_reason?.trim();
       if (reason) {
         banner.textContent = `Engine fallback notice: ${reason}`;
-        banner.hidden = false;
+        banner.hidden = this.activeTab === 'lab';
       } else {
         banner.textContent = '';
         banner.hidden = true;

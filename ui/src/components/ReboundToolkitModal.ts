@@ -905,11 +905,12 @@ export class ReboundToolkitModal {
     if (options?.presetId) {
       this.applyPresetById(options.presetId);
     }
-    this.el.querySelector<HTMLElement>('#rebound-preset-select')?.focus();
     void this.fetchBridgeStatus();
     void this.runSimulation();
     if (this.activeTab === 'lab') {
-      this.setActiveTab('lab');
+      this.setActiveTab('lab', true);
+    } else {
+      this.el.querySelector<HTMLElement>('#rebound-preset-select')?.focus();
     }
   }
 

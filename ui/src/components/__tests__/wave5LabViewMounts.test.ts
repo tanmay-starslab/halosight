@@ -277,4 +277,250 @@ describe('Wave-5 real-upstream LabView integration in existing modals (happy-dom
       });
     });
   }
+
+  it('eazy-sextractor: keeps fallback banner hidden on Your data during status refresh and syncs visibility on async upstream result', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+
+      let resolveEnv!: (res: Response) => void;
+      let resolveUpstream!: (res: Response) => void;
+
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/envs')) {
+          return new Promise<Response>((resolve) => {
+            resolveEnv = resolve;
+          });
+        }
+        if (url.includes('/api/toolkits/eazy-sextractor/run')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                engine: {
+                  requested_mode: 'auto',
+                  active_engine: 'analytical_rust',
+                  fallback_reason: 'eazy_py not installed in managed env',
+                  probe: {
+                    native_rust_ready: true,
+                    eazy_cli: { name: 'eazy', available: false, binary_or_module: 'eazy', version_hint: null },
+                    eazy_py: { name: 'eazy', available: false, binary_or_module: 'eazy', version_hint: null },
+                    sextractor_cli: { name: 'sex', available: false, binary_or_module: 'sex', version_hint: null },
+                    sep_python: { name: 'sep', available: false, binary_or_module: 'sep', version_hint: null },
+                  },
+                },
+                eazy: {
+                  preset: 'jades_z8',
+                  z_true_ref: 8.5,
+                  z_peak: 8.48,
+                  z_med: 8.47,
+                  z_16: 8.31,
+                  z_84: 8.62,
+                  odds: 0.94,
+                  chi2_min: 1.1,
+                  chi2_red: 0.55,
+                  pz_integral: 1.0,
+                  pz_curve: [{ z: 8.4, chi2: 1.2, pz: 0.8, cdf: 0.4 }],
+                  band_fits: [
+                    {
+                      band: 'F090W',
+                      lambda_um: 0.9,
+                      flux_obs_ujy: 0.01,
+                      flux_err_ujy: 0.02,
+                      flux_model_ujy: 0.0,
+                      residual_sigma: 0.5,
+                    },
+                  ],
+                  template_weights: [{ name: 't1', weight: 1, fraction: 1 }],
+                },
+                sextractor: {
+                  width: 8,
+                  height: 8,
+                  global_back: 0,
+                  global_rms: 1,
+                  mesh_nx: 1,
+                  mesh_ny: 1,
+                  mesh_back: [0],
+                  mesh_rms: [1],
+                  image: new Array(64).fill(0),
+                  background_2d: new Array(64).fill(0),
+                  sub_image: new Array(64).fill(0),
+                  segmap: new Array(64).fill(0),
+                  sources: [],
+                  n_detected: 0,
+                  n_deblended: 0,
+                },
+                exports: {
+                  zphot_param: '',
+                  default_sex: '',
+                  run_sep_py: 'fits_path: str = "science.fits"',
+                  bibtex: '',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (url.includes('/api/mcmc-sim/upstream-run')) {
+          return new Promise<Response>((resolve) => {
+            resolveUpstream = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({}), { status: 404, headers: { 'Content-Type': 'application/json' } }),
+        );
+      }) as typeof fetch;
+
+      labApi.getLab = async (id: string) => ({
+        manifest: makeManifest(id, 'eazy'),
+        engine: { available: true, package: 'eazy', version: '1.0.0', python: 'python3' },
+      });
+      labApi.getSession = async () => null;
+      labApi.sessions = async () => [];
+
+      const modal = new EazySextractorToolkitModal();
+      try {
+        document.body.appendChild(modal.el);
+        modal.open('eazy');
+        await tick(20);
+
+        const banner = modal.el.querySelector<HTMLElement>('[data-ezs-fallback-banner]')!;
+        const bodyPanel = modal.el.querySelector<HTMLElement>('#ezs-tabpanel')!;
+        const labPanel = modal.el.querySelector<HTMLElement>('#ezs-panel-lab')!;
+        const rtSlot = modal.el.querySelector<HTMLElement>('[data-ezs-realtools-slot]')!;
+        const badge = modal.el.querySelector<HTMLElement>('[data-ezs-engine-badge]')!;
+        const sepTab = modal.el.querySelector<HTMLButtonElement>('#ezs-tab-sextractor')!;
+        const labTab = modal.el.querySelector<HTMLButtonElement>('#ezs-tab-lab')!;
+
+        // Fallback banner is shown on built-in tab
+        assert.equal(banner.hidden, false);
+
+        // Start an async upstream run, then switch to Your data before it completes
+        modal.el.querySelector<HTMLButtonElement>('[data-rt-run-upstream]')!.click();
+        labTab.click();
+        await tick(10);
+        assert.equal(banner.hidden, true);
+        assert.equal(labPanel.hidden, false);
+
+        // Resolve env probe while on Your data -> onStatusChanged must keep fallback banner hidden
+        resolveEnv(
+          new Response(
+            JSON.stringify({
+              uv_available: true,
+              groups: [{ id: 'sed', state: 'ready', packages: ['eazy', 'sep'] }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+        await tick(20);
+        assert.equal(banner.hidden, true, 'fallback banner must remain hidden while on Your data');
+        assert.equal(badge.hidden, true);
+        assert.equal(rtSlot.hidden, true);
+
+        // Resolve upstream SEP result while on Your data -> must sync panels via setTab()
+        resolveUpstream(
+          new Response(
+            JSON.stringify({
+              engine_mode: 'upstream',
+              upstream_available: true,
+              env_group: 'sed',
+              packages: [{ name: 'sep', installed: true, version: '1.4.1' }],
+              warnings: [],
+              result: {
+                mode: 'sep_extract',
+                width: 8,
+                height: 8,
+                back_size: 8,
+                global_back: 0,
+                global_rms: 1,
+                n_sources: 1,
+                n_deblended: 0,
+                preview_width: 8,
+                preview_height: 8,
+                preview_sub_image: new Array(64).fill(0),
+                sources: [
+                  {
+                    id: 1,
+                    x: 4,
+                    y: 4,
+                    a_px: 1.5,
+                    b_px: 1.2,
+                    ellipticity: 0.2,
+                    kron_radius: 2.5,
+                    flux_auto: 123.4,
+                    mag_auto: 22.1,
+                    peak_snr: 25.0,
+                    flags: 0,
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+        await tick(20);
+
+        assert.equal(sepTab.getAttribute('aria-selected'), 'true');
+        assert.equal(labPanel.hidden, true, 'lab panel must hide when async result switches to built-in tab');
+        assert.equal(bodyPanel.hidden, false, 'built-in panel must unhide on async result');
+        assert.equal(rtSlot.hidden, false, 'realtools slot must unhide on async result');
+        assert.equal(badge.hidden, false, 'engine badge must unhide on async result');
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+      }
+    });
+  });
+
+  it('rebound: reopening on Your data focuses a visible tab rather than hidden sidebar control', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({}), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+      labApi.getLab = async (id: string) => ({
+        manifest: makeManifest(id, 'rebound'),
+        engine: { available: true, package: 'rebound', version: '1.0.0', python: 'python3' },
+      });
+      labApi.getSession = async () => null;
+      labApi.sessions = async () => [];
+
+      const modal = new ReboundToolkitModal();
+      try {
+        document.body.appendChild(modal.el);
+        modal.open();
+        await tick();
+
+        const labTab = modal.el.querySelector<HTMLButtonElement>('#rebound-tab-lab')!;
+        labTab.click();
+        await tick();
+
+        modal.close({ silent: true });
+        modal.open();
+        await tick();
+
+        const activeEl = document.activeElement as HTMLElement | null;
+        assert.ok(activeEl, 'expected an activeElement after reopening ReboundToolkitModal');
+        assert.equal(activeEl, labTab, 'expected focus on visible Your data tab when reopening in lab mode');
+        assert.equal(activeEl.closest('.rebound-tk-sidebar'), null, 'focus must not land inside hidden sidebar');
+      } finally {
+        modal.close({ silent: true });
+        globalThis.fetch = origFetch;
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+      }
+    });
+  });
 });
