@@ -500,7 +500,7 @@
     "star_gzip_fallback": "yes",
     "dust_alpha": "yes",
     "cell_bundles": "yes",
-    "bricked": "no: only the oversize objects need bricks; none of the sampled objects has one",
+    "bricked": "no: partial, all 7 Level-3 halos have cgs-bricked/1 packs; the 60 Level-4 halos fit one gas.cgs1 bundle",
     "native_pack": "no: no native pack built for this dataset",
     "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
     "sightlines_hosted_raycast": "yes",
