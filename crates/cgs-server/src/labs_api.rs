@@ -411,16 +411,37 @@ pub struct LabsState {
     /// Interpreter and toolkits-folder overrides used by tests.
     python_override: Arc<Mutex<Option<String>>>,
     toolkits_override: Arc<Mutex<Option<PathBuf>>>,
+    toolkits_disabled: Arc<AtomicBool>,
 }
 
 impl LabsState {
     #[cfg(test)]
     pub fn set_overrides(&self, py: Option<String>, toolkits: Option<PathBuf>) {
+        self.toolkits_disabled.store(false, Ordering::Relaxed);
         *self.python_override.lock().unwrap() = py;
         *self.toolkits_override.lock().unwrap() = toolkits;
     }
 
+    /// Override the `toolkits/` directory for integration tests (`Some(dir)` uses `dir`; `None`
+    /// simulates a missing `toolkits/` folder without mutating process-global env vars).
+    #[doc(hidden)]
+    pub fn set_toolkits_override_for_test(&self, toolkits: Option<PathBuf>) {
+        match toolkits {
+            Some(dir) => {
+                self.toolkits_disabled.store(false, Ordering::Relaxed);
+                *self.toolkits_override.lock().unwrap() = Some(dir);
+            }
+            None => {
+                *self.toolkits_override.lock().unwrap() = None;
+                self.toolkits_disabled.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn toolkits_dir(&self) -> Option<PathBuf> {
+        if self.toolkits_disabled.load(Ordering::Relaxed) {
+            return None;
+        }
         self.toolkits_override
             .lock()
             .ok()

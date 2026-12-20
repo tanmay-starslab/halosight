@@ -114,7 +114,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn build_isolated_app(label: &str) -> (Router, TempDirGuard) {
+fn build_isolated_state(label: &str) -> (AppState, TempDirGuard) {
     let guard = TempDirGuard::new(label);
     let cache_dir = guard.path().join("cache");
     let envs_dir = guard.path().join("empty_envs");
@@ -122,6 +122,11 @@ fn build_isolated_app(label: &str) -> (Router, TempDirGuard) {
     std::fs::create_dir_all(&envs_dir).expect("create temp envs dir");
     let envs = EnvsManager::new(Some(envs_dir), Vec::new());
     let state = AppState::new(guard.path().join("no-ui"), cache_dir).with_envs_manager(envs);
+    (state, guard)
+}
+
+fn build_isolated_app(label: &str) -> (Router, TempDirGuard) {
+    let (state, guard) = build_isolated_state(label);
     (build_router(state), guard)
 }
 
@@ -405,6 +410,19 @@ async fn labs_list_and_detail_cover_all_46_canonical_manifests() {
             !parsed.actions.is_empty(),
             "{route}: manifest must declare at least one action"
         );
+        for action in &parsed.actions {
+            let (entry_file, _) = action
+                .entry
+                .split_once(':')
+                .unwrap_or_else(|| panic!("{route}: bad action entry {:?}", action.entry));
+            let entry_path = toolkits_dir.join(id).join(entry_file);
+            assert!(
+                entry_path.is_file(),
+                "{route}: action {:?} references missing entry file {}",
+                action.id,
+                entry_path.display()
+            );
+        }
 
         // Consistency with GET /api/labs summary row
         let list_row = &list_by_id[id];
@@ -500,22 +518,51 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
     let sessions_dir = guard.path().join("cache/labs/sessions");
 
     // Traversal / invalid session IDs and filenames on /api/labs/sessions/{sid}/inputs/{slot}
-    let bad_uploads = [
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=../etc/passwd"),
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=..%2F..%2Fetc%2Fpasswd"),
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=/etc/passwd"),
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=%2Fetc%2Fpasswd"),
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=.."),
-        format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=///"),
-        "/api/labs/sessions/..%2Fetc%2Fpasswd/inputs/lines?toolkit=pyneb&name=lines.dat".to_string(),
-        "/api/labs/sessions/..%2F..%2Fescape/inputs/lines?toolkit=pyneb&name=lines.dat".to_string(),
-        "/api/labs/sessions/bad/inputs/lines?toolkit=pyneb&name=lines.dat".to_string(),
+    let bad_uploads: [(&str, &str); 9] = [
+        (
+            &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=../etc/passwd"),
+            "accepts",
+        ),
+        (
+            &format!(
+                "/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=..%2F..%2Fetc%2Fpasswd"
+            ),
+            "accepts",
+        ),
+        (
+            &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=/etc/passwd"),
+            "accepts",
+        ),
+        (
+            &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=%2Fetc%2Fpasswd"),
+            "accepts",
+        ),
+        (
+            &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=.."),
+            "empty after sanitising",
+        ),
+        (
+            &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=///"),
+            "empty after sanitising",
+        ),
+        (
+            "/api/labs/sessions/..%2Fetc%2Fpasswd/inputs/lines?toolkit=pyneb&name=lines.dat",
+            "session id",
+        ),
+        (
+            "/api/labs/sessions/..%2F..%2Fescape/inputs/lines?toolkit=pyneb&name=lines.dat",
+            "session id",
+        ),
+        (
+            "/api/labs/sessions/bad/inputs/lines?toolkit=pyneb&name=lines.dat",
+            "session id",
+        ),
     ];
-    for uri in bad_uploads {
+    for (uri, expected_err) in bad_uploads {
         let (status, _, body) = send_request(
             &app,
             Method::POST,
-            &uri,
+            uri,
             &[],
             Body::from("LINE OBJ1\nH1r_4861A 100\nO3_5007A 424.7\n"),
         )
@@ -528,6 +575,53 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
         let parsed: Value = serde_json::from_slice(&body)
             .unwrap_or_else(|e| panic!("4xx response from {uri} must be JSON: {e}"));
         assert_eq!(parsed["ok"], false, "{uri}: {parsed}");
+        let err_text = parsed["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{uri}: missing string error in {parsed}"));
+        assert!(
+            err_text.contains(expected_err),
+            "{uri}: expected error containing {expected_err:?}, got {err_text:?}"
+        );
+    }
+
+    // Allowed-extension traversal upload: `sanitize_file_name` must strip directory segments
+    // and write strictly inside `sessions/{sid}/inputs/` (never escaping to parent dirs).
+    for (raw_name, expected_clean) in [
+        ("..%2F..%2Fescape.dat", "escape.dat"),
+        ("..%5C..%5Cwin_escape.dat", "win_escape.dat"),
+    ] {
+        let up_uri = format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name={raw_name}");
+        let (st, _, bytes) = send_request(
+            &app,
+            Method::POST,
+            &up_uri,
+            &[],
+            Body::from("LINE ESC\nH1r_4861A 100\nO3_5007A 424.7\n"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{up_uri}: {}", String::from_utf8_lossy(&bytes));
+        let parsed: Value = serde_json::from_slice(&bytes).expect("valid JSON on stripped upload");
+        assert_eq!(parsed["ok"], true, "{up_uri}: {parsed}");
+        assert_eq!(parsed["name"], expected_clean, "{up_uri}: {parsed}");
+        assert_eq!(
+            parsed["ref"],
+            format!("session:{sid}/lines__{expected_clean}"),
+            "{up_uri}: {parsed}"
+        );
+        assert!(
+            sessions_dir
+                .join(sid)
+                .join("inputs")
+                .join(format!("lines__{expected_clean}"))
+                .is_file(),
+            "{up_uri}: confined file missing"
+        );
+        assert!(
+            !sessions_dir.join(sid).join(expected_clean).exists()
+                && !sessions_dir.join(expected_clean).exists()
+                && !guard.path().join(expected_clean).exists(),
+            "{up_uri}: upload escaped session inputs directory"
+        );
     }
 
     // Traversal on /api/toolkit-upload/inspect
@@ -537,7 +631,7 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
         "/api/toolkit-upload/inspect?toolkit=arepo-sublink&filename=/etc/passwd",
         "/api/toolkit-upload/inspect?toolkit=arepo-sublink&filename=///",
     ] {
-        let (status, _, _) = send_request(
+        let (status, _, body) = send_request(
             &app,
             Method::POST,
             uri,
@@ -548,6 +642,15 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
         assert!(
             status.is_client_error(),
             "expected 4xx for {uri}, got {status}"
+        );
+        let parsed: Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|e| panic!("4xx response from {uri} must be JSON: {e}"));
+        let err_text = parsed["error"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{uri}: expected string error in {parsed}"));
+        assert!(
+            err_text.contains("path separators") || err_text.contains("Invalid filename"),
+            "{uri}: unexpected inspect error {err_text:?}"
         );
     }
 
@@ -585,16 +688,46 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
     assert_eq!(bad_h5_status, StatusCode::BAD_REQUEST);
     let bad_h5_json: Value = serde_json::from_slice(&bad_h5_body).unwrap();
     assert_eq!(bad_h5_json["ok"], false);
+    assert!(
+        bad_h5_json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("HDF5")),
+        "unexpected HDF5 error: {bad_h5_json}"
+    );
 
-    // Traversal / outside-root input references on POST /api/labs/run -> 4xx (never 200/500)
+    let (bad_pyneb_status, _, bad_pyneb_body) = send_request(
+        &app,
+        Method::POST,
+        &format!("/api/labs/sessions/{sid}/inputs/lines?toolkit=pyneb&name=broken.dat"),
+        &[],
+        Body::from("not a valid pyneb line table\njust prose here\n"),
+    )
+    .await;
+    assert_eq!(bad_pyneb_status, StatusCode::BAD_REQUEST);
+    let bad_pyneb_json: Value = serde_json::from_slice(&bad_pyneb_body).unwrap();
+    assert_eq!(bad_pyneb_json["ok"], false);
+    assert!(
+        bad_pyneb_json["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "expected non-empty error for malformed PyNeb table: {bad_pyneb_json}"
+    );
+
+    // Traversal / malformed input references on POST /api/labs/run -> 4xx (never 200/500)
     let bad_refs = [
-        "path:/etc/passwd".to_string(),
-        "/etc/passwd".to_string(),
-        format!("session:{sid}/../../etc/passwd"),
-        "session:../etc/passwd".to_string(),
-        "path:/var/log/nonexistent_halosight_outside_root".to_string(),
+        ("path:/etc/passwd", "outside allowed user data roots"),
+        ("/etc/passwd", "unknown input reference"),
+        (
+            &format!("session:{sid}/../../etc/passwd"),
+            "bad file name in reference",
+        ),
+        ("session:../etc/passwd", "bad file name in reference"),
+        (
+            "path:/var/log/nonexistent_halosight_outside_root",
+            "does not exist",
+        ),
     ];
-    for bad_ref in bad_refs {
+    for (bad_ref, expected_err) in bad_refs {
         let (status, _, body) = send_json(
             &app,
             Method::POST,
@@ -613,21 +746,347 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
             "expected 4xx for run input ref {bad_ref:?}, got {status}: {body}"
         );
         assert_eq!(body["ok"], false, "{bad_ref}: {body}");
+        let err_text = body["error"].as_str().unwrap_or("");
+        assert!(
+            err_text.contains(expected_err),
+            "{bad_ref}: expected error containing {expected_err:?}, got {err_text:?}"
+        );
     }
 
-    // Traversal on session PUT and job GET routes -> 4xx
-    let (put_status, _, _) = send_json(
+    // Outside-root confinement with an EXISTING allowed-extension (.dat) file outside explicit
+    // CGS_DATA_ROOTS (isolated subprocess so process-global env vars never race parallel tests).
+    let allowed_dir = guard.path().join("allowed_root");
+    let outside_dir = guard.path().join("outside_root");
+    std::fs::create_dir_all(&allowed_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let sample_dat = "LINE OBJ1\nH1r_4861A 100\nO3_5007A 424.7\n";
+    let inside_file = allowed_dir.join("inside.dat");
+    let outside_file = outside_dir.join("escape.dat");
+    std::fs::write(&inside_file, sample_dat).unwrap();
+    std::fs::write(&outside_file, sample_dat).unwrap();
+
+    let exe = std::env::current_exe().expect("locate current test executable");
+    let child = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg("outside_root_confinement_with_existing_allowed_ext_child")
+        .arg("--nocapture")
+        .env("CGS_CONTRACT_OUTSIDE_CHILD", "1")
+        .env("CGS_DATA_ROOTS", &allowed_dir)
+        .env("CGS_CONTRACT_INSIDE_FILE", &inside_file)
+        .env("CGS_CONTRACT_OUTSIDE_FILE", &outside_file)
+        .output()
+        .expect("spawn isolated outside-root confinement child test");
+    assert!(
+        child.status.success(),
+        "outside-root confinement child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+        child.status,
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+
+    // Traversal on session PUT and job GET routes -> 4xx JSON with ok:false + error
+    let (put_status, _, put_body) = send_json(
         &app,
         Method::PUT,
         "/api/labs/sessions/..%2Fetc%2Fpasswd",
         Some(json!({ "toolkit": "pyneb" })),
     )
     .await;
-    assert!(put_status.is_client_error(), "got {put_status}");
+    assert!(put_status.is_client_error(), "got {put_status}: {put_body}");
+    assert_eq!(put_body["ok"], false, "{put_body}");
+    assert!(
+        put_body["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "expected non-empty error on PUT traversal: {put_body}"
+    );
 
-    let (job_status, _, _) =
+    let (job_status, _, job_body) =
         send_json(&app, Method::GET, "/api/labs/jobs/..%2Fetc", None).await;
-    assert!(job_status.is_client_error(), "got {job_status}");
+    assert!(job_status.is_client_error(), "got {job_status}: {job_body}");
+    assert_eq!(job_body["ok"], false, "{job_body}");
+    assert!(
+        job_body["error"].as_str().is_some_and(|e| !e.is_empty()),
+        "expected non-empty error on GET job traversal: {job_body}"
+    );
+}
+
+#[tokio::test]
+async fn outside_root_confinement_with_existing_allowed_ext_child() {
+    if std::env::var_os("CGS_CONTRACT_OUTSIDE_CHILD").is_none() {
+        return;
+    }
+    let inside_file = std::env::var("CGS_CONTRACT_INSIDE_FILE")
+        .expect("CGS_CONTRACT_INSIDE_FILE must be set in child");
+    let outside_file = std::env::var("CGS_CONTRACT_OUTSIDE_FILE")
+        .expect("CGS_CONTRACT_OUTSIDE_FILE must be set in child");
+
+    let (app, _guard) = build_isolated_app("outside_root_child");
+    let sid = "contract-sess-02";
+
+    // Existing .dat file outside CGS_DATA_ROOTS must be rejected specifically by confinement.
+    let (out_status, _, out_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/labs/run",
+        Some(json!({
+            "toolkit": "pyneb",
+            "action": "diagnose",
+            "session_id": sid,
+            "inputs": { "lines": format!("path:{outside_file}") },
+            "options": {}
+        })),
+    )
+    .await;
+    assert_eq!(out_status, StatusCode::BAD_REQUEST, "{out_body}");
+    assert_eq!(out_body["ok"], false, "{out_body}");
+    let out_err = out_body["error"].as_str().unwrap_or("");
+    assert!(
+        out_err.contains("outside allowed user data roots"),
+        "expected outside-root confinement error, got: {out_err:?}"
+    );
+
+    // Identical .dat file inside CGS_DATA_ROOTS passes confinement (`resolve_input_ref`) and only
+    // hits the subsequent `session_id` check without spawning a background job.
+    let (in_status, _, in_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/labs/run",
+        Some(json!({
+            "toolkit": "pyneb",
+            "action": "diagnose",
+            "session_id": "bad!",
+            "inputs": { "lines": format!("path:{inside_file}") },
+            "options": {}
+        })),
+    )
+    .await;
+    assert_eq!(in_status, StatusCode::BAD_REQUEST, "{in_body}");
+    assert_eq!(in_body["ok"], false, "{in_body}");
+    assert_eq!(
+        in_body["error"], "bad session id",
+        "inside-root .dat file should pass confinement and fail only at session_id: {in_body}"
+    );
+}
+
+#[tokio::test]
+async fn negative_manifest_and_run_validation_contracts() {
+    // 1. Missing toolkits/ directory -> 503 Service Unavailable JSON on list, detail, and run.
+    let (missing_state, _missing_guard) = build_isolated_state("missing_toolkits");
+    missing_state.labs.set_toolkits_override_for_test(None);
+    let missing_app = build_router(missing_state);
+
+    for (method, uri, payload) in [
+        (Method::GET, "/api/labs", None),
+        (Method::GET, "/api/labs/pyneb", None),
+        (
+            Method::POST,
+            "/api/labs/run",
+            Some(json!({
+                "toolkit": "pyneb",
+                "action": "diagnose",
+                "inputs": { "lines": "example" },
+                "options": {}
+            })),
+        ),
+    ] {
+        let (st, _, body) = send_json(&missing_app, method.clone(), uri, payload).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{method} {uri}: {body}");
+        assert_eq!(body["ok"], false, "{method} {uri}: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("toolkits/")),
+            "{method} {uri}: expected toolkits/ error, got {body}"
+        );
+    }
+
+    // 2. Empty toolkits/ directory -> 200 with empty labs/errors and 404 JSON on detail.
+    let (empty_state, empty_guard) = build_isolated_state("empty_toolkits");
+    let empty_tk = empty_guard.path().join("empty_toolkits");
+    std::fs::create_dir_all(empty_tk.join("_runtime")).unwrap();
+    empty_state
+        .labs
+        .set_toolkits_override_for_test(Some(empty_tk));
+    let empty_app = build_router(empty_state);
+
+    let (empty_st, _, empty_body) = send_json(&empty_app, Method::GET, "/api/labs", None).await;
+    assert_eq!(empty_st, StatusCode::OK, "{empty_body}");
+    assert_eq!(empty_body["labs"].as_array().map(Vec::len), Some(0));
+    assert_eq!(empty_body["errors"].as_array().map(Vec::len), Some(0));
+
+    let (empty_det_st, _, empty_det_body) =
+        send_json(&empty_app, Method::GET, "/api/labs/pyneb", None).await;
+    assert_eq!(empty_det_st, StatusCode::NOT_FOUND, "{empty_det_body}");
+    assert_eq!(empty_det_body["ok"], false);
+    assert!(empty_det_body["error"].is_string());
+
+    // 3. Broken toolkit.toml schemas -> reported in errors[] on GET /api/labs and 404 on detail.
+    let (broken_state, broken_guard) = build_isolated_state("broken_toolkits");
+    let broken_tk = broken_guard.path().join("broken_toolkits");
+    std::fs::create_dir_all(broken_tk.join("_runtime")).unwrap();
+    let broken_cases: [(&str, &str); 5] = [
+        ("malformed", "id = [unclosed"),
+        (
+            "no-actions",
+            r#"
+id = "no-actions"
+name = "No Actions"
+summary = "Missing actions"
+[upstream]
+package = "pkg"
+import = "pkg"
+"#,
+        ),
+        (
+            "bad-opt-type",
+            r#"
+id = "bad-opt-type"
+name = "Bad Option Type"
+summary = "Invalid option type"
+[upstream]
+package = "pkg"
+import = "pkg"
+[[options]]
+id = "weird"
+type = "complex"
+label = "Weird"
+default = 1
+[[actions]]
+id = "run"
+label = "Run"
+entry = "adapter.py:run"
+"#,
+        ),
+        (
+            "bad-opt-range",
+            r#"
+id = "bad-opt-range"
+name = "Out Of Range Default"
+summary = "Default out of bounds"
+[upstream]
+package = "pkg"
+import = "pkg"
+[[options]]
+id = "ratio"
+type = "float"
+label = "Ratio"
+default = 99.0
+min = 1.0
+max = 5.0
+[[actions]]
+id = "run"
+label = "Run"
+entry = "adapter.py:run"
+"#,
+        ),
+        (
+            "mismatch-id",
+            r#"
+id = "different-id"
+name = "Mismatch ID"
+summary = "Folder and declared id mismatch"
+[upstream]
+package = "pkg"
+import = "pkg"
+[[actions]]
+id = "run"
+label = "Run"
+entry = "adapter.py:run"
+"#,
+        ),
+    ];
+    for (dir_name, toml_text) in broken_cases {
+        let dir = broken_tk.join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("toolkit.toml"), toml_text).unwrap();
+    }
+    broken_state
+        .labs
+        .set_toolkits_override_for_test(Some(broken_tk));
+    let broken_app = build_router(broken_state);
+
+    let (brk_st, _, brk_body) = send_json(&broken_app, Method::GET, "/api/labs", None).await;
+    assert_eq!(brk_st, StatusCode::OK, "{brk_body}");
+    assert_eq!(brk_body["labs"].as_array().map(Vec::len), Some(0));
+    let errs = brk_body["errors"]
+        .as_array()
+        .expect("broken manifests must populate errors[]");
+    assert_eq!(errs.len(), broken_cases.len(), "errors: {brk_body}");
+    let err_joined = errs
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (dir_name, _) in broken_cases {
+        assert!(
+            err_joined.contains(dir_name),
+            "GET /api/labs errors[] missing broken lab {dir_name:?}: {errs:?}"
+        );
+        let (det_st, _, det_body) =
+            send_json(&broken_app, Method::GET, &format!("/api/labs/{dir_name}"), None).await;
+        assert_eq!(det_st, StatusCode::NOT_FOUND, "{dir_name}: {det_body}");
+        assert_eq!(det_body["ok"], false, "{dir_name}: {det_body}");
+        assert!(
+            det_body["error"].as_str().is_some_and(|e| !e.is_empty()),
+            "{dir_name}: {det_body}"
+        );
+    }
+
+    // 4. POST /api/labs/run rejects unknown options, out-of-range options, missing required
+    //    inputs, and unknown actions with 400 JSON.
+    let (real_app, _real_guard) = build_isolated_app("run_negative");
+    let invalid_run_cases: [(&str, Value, &str); 4] = [
+        (
+            "unknown option",
+            json!({
+                "toolkit": "pyneb",
+                "action": "diagnose",
+                "inputs": { "lines": "example" },
+                "options": { "bogus_opt": 1 }
+            }),
+            "unknown option",
+        ),
+        (
+            "out-of-range option",
+            json!({
+                "toolkit": "pyneb",
+                "action": "diagnose",
+                "inputs": { "lines": "example" },
+                "options": { "balmer_ratio": 99.0 }
+            }),
+            "outside",
+        ),
+        (
+            "missing required input",
+            json!({
+                "toolkit": "pyneb",
+                "action": "diagnose",
+                "inputs": {},
+                "options": {}
+            }),
+            "is required",
+        ),
+        (
+            "unknown action",
+            json!({
+                "toolkit": "pyneb",
+                "action": "nonexistent_action",
+                "inputs": { "lines": "example" },
+                "options": {}
+            }),
+            "has no action",
+        ),
+    ];
+    for (label, payload, expected_err) in invalid_run_cases {
+        let (st, _, body) =
+            send_json(&real_app, Method::POST, "/api/labs/run", Some(payload)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {body}");
+        assert_eq!(body["ok"], false, "{label}: {body}");
+        let err_text = body["error"].as_str().unwrap_or("");
+        assert!(
+            err_text.contains(expected_err),
+            "{label}: expected error containing {expected_err:?}, got {err_text:?}"
+        );
+    }
 }
 
 #[tokio::test]
