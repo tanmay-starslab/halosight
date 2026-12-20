@@ -17,6 +17,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/MAPS_API.md](MAPS_API.md)** — 2D map pixel limits and errors, nearest-bin method, kernel scale, smoothing
 - **[docs/hybrid-zoom.md](hybrid-zoom.md)** — Native-resolution detail on zoom (pilot, one TNG50 subhalo)
 - **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** — Registry, conformance check, upload order and rollback for any new or changed dataset
+- **[docs/ISM_PUBLIC_SIMULATIONS.md](ISM_PUBLIC_SIMULATIONS.md)** — Audited catalog, access URLs, HDF5 schema, and license status of public 3D ISM simulations
 - **[docs/dataset_cards/](dataset_cards/README.md)** — Ready-to-upload Hugging Face dataset cards with each simulation's own data terms
 - **[docs/bricked-cells.md](bricked-cells.md)** — Real cells for objects too big for one bundle (bricked packs)
 - **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** — Live SALSA almanac catalog parity &amp; IllustrisTNG Web API subhalo search fields

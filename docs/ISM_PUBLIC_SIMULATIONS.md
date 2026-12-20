@@ -1,0 +1,206 @@
+# Public 3D ISM-Scale Hydro/MHD Simulation Catalog & License Audit
+
+**Audit date:** 2026-12-19  
+**Tracking issue:** [#2961](https://github.com/tanmay-starslab/halosight/issues/2961)  
+**Scope:** Replace or supplement HaloSight's 6 hosted ISM-scale volumes in `tanmay-starslab/ism-atlas-3d` (whose real-simulation provenance is not documented in this repository; see [`USEOFDATA.md`](../USEOFDATA.md#7-data-use-terms-by-source)) with **real, publicly accessible 3D ISM-scale hydro/MHD simulations**.
+
+Every URL, DOI, Globus collection ID, file size, HDF5 dataset shape, and license quote in this document was retrieved directly from the publisher's server or DOI registry API on **2026-12-19**. Anything that could not be verified directly is explicitly marked **unverified** or **terms not found**. No external simulation data are redistributed by this PR. **DREAMS datasets remain strictly private and are excluded.**
+
+---
+
+## 1. Redistribution License Summary (Gate Before Any Public Upload)
+
+HaloSight's MIT license covers first-party code only. Before uploading derived `gas.cgs1` bundles or viz cubes of any new external simulation to a public Hugging Face repository, redistribution permission must be verified:
+
+| Dataset / Suite | Formal License Verified? | Verified Terms (Read 2026-12-19) | Ready for Public HF Redistribution? |
+| :--- | :--- | :--- | :--- |
+| **The Well** — `turbulence_gravity_cooling`, `supernova_explosion_64` (+ 2D `turbulent_radiative_layer_2D`) | **Yes — CC-BY 4.0** | Explicit `license: cc-by-4.0` in Hugging Face dataset-card YAML **and** `arXiv:2412.00568v3` Q43 (`CC-BY-4.0`). | **Yes** (with CC-BY 4.0 attribution & indication of changes) |
+| **The Well** — `turbulent_radiative_layer_3D`, `MHD_64`, `supernova_explosion_128` | **Paper Q43: CC-BY 4.0** (HF card YAML absent) | `arXiv:2412.00568v3` Q43 states `CC-BY-4.0` for The Well datasets; individual HF repos return `cardData: null` (no YAML license tag). | **Verify per-repo** (check upstream paper/owner or wait for HF card tag) |
+| **STARFORGE** (`STARFORGE_RT` v1.0–v1.4) | **No formal license found** | Flatiron `README.md` / `README_BEFORE_ACCESSING_DATA.md`: *"These data are freely available for use by the astrophysics community; please just remember to cite the suggested papers if you use these for your own work."* **Prior CC-BY 4.0 claim in `USEOFDATA.md` §4 is unconfirmed.** | **No — ask owners** before public HF redistribution |
+| **CATS** (`mhdturbulence.com`) | **No formal license found** | Home page calls contents *"open-source simulation resources"* and asks users to cite Burkhart et al. (2020) plus the suite paper(s). No CC-BY/MIT/Apache file found on HTTP dirs checked. | **No — ask owners** before public HF redistribution |
+| **TIGRESS** (`10.34770/ackh-7y71`) | **DataCite DOI metadata: CC-BY 4.0** (DataSpace HTML HTTP 401; repo has no `LICENSE`) | DataCite API (`10.34770/ackh-7y71`) returns HTTP 200 with `rightsIdentifier: cc-by-4.0` (`Creative Commons Attribution 4.0 International`). However, Princeton DataSpace HTML returned HTTP 401 ("Verification required") so the landing page could not be read directly, and `PrincetonUniversity/astro-tigress` has no `LICENSE` file (HTTP 404; README "License and Attribution" requests citations only). | **Verify landing page / ask owners** before public HF redistribution |
+| **SILCC** (DR01–DR07, DR09) | **No formal license found** | `http://silcc.mpa-garching.mpg.de/` footer states `© The SILCC collaboration 2015-2025` with no open-content license or redistribution text. `documentation/SILCC-docu.pdf` returned HTTP 404. | **No — ask owners** before public HF redistribution |
+| **TIGRESS-NCR** / **GalactISM** | **Unverified** | No public raw HDF5 snapshot repository verified on 2026-12-19. | **No** |
+
+---
+
+## 2. SOL Local Data Audit (2026-12-19)
+
+No unrelated directories were modified:
+
+- `/scratch/tsingh65/cgm_work/data/public_sims/` holds cosmological/CGM suites (`agora`, `auriga`, `camels`, `cutouts`) — no STARFORGE, TIGRESS, CATS, or SILCC snapshots.
+- `/scratch/tsingh65/cgm_work/data/cells_pilot_ism/RTML_50pc/` holds a pre-existing pilot (`gas.cgs1`, 805,306,520 B; six `map_*.f32`, 16,777,216 B each; `pack/`), untouched.
+- `/scratch/tsingh65/ism-absorber-explorer/` is a sibling repository checkout (no raw public ISM snapshots).
+- `/data/sborthak/` (`cgm_absorber_requirements/fire2`, `emission-experiments/`, `m61/`) contains FIRE-2/TNG50 CGM and M61 products — no public ISM suites.
+- New sample inspection directory created: `/scratch/tsingh65/cgm_work/data/ism_public/` (contains 1 downloaded CATS Athena++ sample + its `athinput`, see Section 4).
+
+---
+
+## 3. Detailed Public 3D ISM Simulation Catalog
+
+### 3.1 The Well (Polymathic AI) — Real 3D Astrophysical HDF5 Time Series
+
+- **Portal / Paper:** Ohana et al. (2024), *NeurIPS* 37, 44989–45037 — DOI [`10.52202/079017-1430`](https://doi.org/10.52202/079017-1430), `arXiv:2412.00568v3` (Q43 specifies `CC-BY-4.0` for datasets; GitHub code repo `PolymathicAI/the_well` is BSD-3-Clause).
+- **Direct access:** Hugging Face Hub (`https://huggingface.co/datasets/polymathic-ai/<name>`, no auth required for public metadata/downloads). No single file is `< 500 MiB`, so none was test-downloaded in this pass.
+
+| HF Dataset | Code & Physics | Grid / Domain | Fields | Size (HDF5 count, total, smallest file) | HF Card License | Primary Citation & DOI |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `polymathic-ai/turbulence_gravity_cooling` | **ASURA-FDPS** (SPH); turbulent ISM with self-gravity, radiative cooling, filament formation; open BC | $64^3 \times 50$ steps; $L$ varies by $\rho_0 \in \{0.445, 4.45, 44.5\}\,\mathrm{cm}^{-3}$, $Z$, $T_0$ | `pressure`, `density`, `temperature`, `velocity` | 81 files, 793.12 GiB, min **3,032.0 MiB** (`rho0_0.445_Z_0.1_T0_10.hdf5`) | `cc-by-4.0` | Hirashima et al. (2023), *MNRAS*, 526, 4054 — DOI [`10.1093/mnras/stad2864`](https://doi.org/10.1093/mnras/stad2864) |
+| `polymathic-ai/supernova_explosion_64` | **ASURA-FDPS** (SPH); SN blastwave in turbulent MW-like ISM ($\gamma = 5/3$, open BC) | $64^3 \times 59$ steps; $L = 60\,\mathrm{pc}$, $t = 0\text{--}0.2\,\mathrm{Myr}$ | `pressure`, `density`, `temperature`, `velocity` | 111 files, 258.42 GiB, min **736.0 MiB** (`Msun_0.1_dim64_file_00.hdf5`) | `cc-by-4.0` | Hirashima et al. (2023), *MNRAS*, 526, 4054 — DOI [`10.1093/mnras/stad2864`](https://doi.org/10.1093/mnras/stad2864); `arXiv:2311.08460` |
+| `polymathic-ai/supernova_explosion_128` | Same as above at $2\times$ resolution | $128^3 \times 59$ steps; $L = 60\,\mathrm{pc}$ | `pressure`, `density`, `temperature`, `velocity` | 39 files, 719.06 GiB, min **5,664.0 MiB** | None in HF YAML (paper Q43: CC-BY 4.0) | Same as above |
+| `polymathic-ai/turbulent_radiative_layer_3D` | **Athena++**; 3D Kelvin-Helmholtz radiative turbulent mixing layer (periodic $x,y$; open $z$) | $128\times128\times256 \times 101$ steps; $x,y\in[-0.5,0.5]$, $z\in[-1,1]$ (dimensionless) | `density`, `pressure`, `velocity_{x,y,z}` | 27 files, 710.16 GiB, min **8,080.0 MiB** (`tcool_0.03.hdf5`) | None in HF YAML (paper Q43: CC-BY 4.0) | Fielding et al. (2020), *ApJL*, 894, L24 — DOI [`10.3847/2041-8213/ab8d2c`](https://doi.org/10.3847/2041-8213/ab8d2c) |
+| `polymathic-ai/MHD_64` | Fortran+MPI; isothermal compressible MHD turbulence ($\mathcal{M}_s \in [0.5,7]$, $\mathcal{M}_A$, periodic; downsampled from `MHD_256`) | $64^3 \times 100$ steps; dimensionless | `density`, `velocity_{x,y,z}`, `magnetic_field_{x,y,z}` | 31 files, 75.78 GiB, min **700.0 MiB** (`MHD_Ma_0.7_Ms_0.5.hdf5`) | None in HF YAML (paper Q43: CC-BY 4.0) | Burkhart et al. (2020), *ApJ*, 905, 14 — DOI [`10.3847/1538-4357/abc484`](https://doi.org/10.3847/1538-4357/abc484) |
+
+Note: `polymathic-ai/turbulent_radiative_layer_2D` also carries `license: cc-by-4.0`, but is 2D only (not suited for 3D HaloSight cubes). `MHD_256` is referenced in The Well docs, but its Flatiron HTTP directory returned HTTP 403 and no `polymathic-ai/MHD_256` repo appeared in the HF listing on 2026-12-19.
+
+- **HaloSight ingestion path:** Uniform Cartesian HDF5 cubes with `density`, `pressure`/`temperature`, `velocity` (and `magnetic_field` for `MHD_64`). Convert a single chosen timestep slice `(x, y, z)` to `gas.cgs1` via a thin adapter (or NPZ/FITS bridge input) with explicit physical units and metallicity; verify physical unit definitions in each upstream paper before populating `nh_cm3`/`temp_k`/`vx_kms`.
+
+---
+
+### 3.2 STARFORGE (GIZMO R-MHD Giant Molecular Clouds & Star Clusters)
+
+- **Project / Data Docs:** <https://starforge.space/>, <https://starforge.space/data.html>, <https://starforge-tools.readthedocs.io/en/latest/getdata.html>, simulation index spreadsheet <https://starforge.space/spreadsheet.html>.
+- **Access URLs & Globus ID (verified 2026-12-19):**
+  - **Globus collection (`STARFORGE@CCA`):** `ffefc2be-a4cf-47c5-9e62-7b7186a86958` (<https://app.globus.org/file-manager/collections/ffefc2be-a4cf-47c5-9e62-7b7186a86958>).
+  - **Direct HTTP mirror (Flatiron Rusty):** <https://users.flatironinstitute.org/~mgrudic/starforge_data/>
+    - `starforge_benchmark/snapshot_2510.hdf5` — v1.2 fiducial `M2e4_R10` (~6.2 Myr), **3,325,018,190 B (3.10 GiB)**, HTTP 200.
+    - `STARFORGE_RT/STARFORGE_v1.0/` through `STARFORGE_v1.4/` (incl. `1.3.csv`, `1.4.csv`).
+    - Small evolved v1.3 runs over HTTP:
+      - `M2e2_R1/M2e2_R1_Z1_S0_A2_B0.1_I1_Res27_n2_sol0.5_42/output/` — `2e4` gas cells, `0.01 Msun` mass res, $M=200\,M_\odot$, $R=1\,\mathrm{pc}$, 751 snapshots (~3.3–3.5 MB each).
+      - `M2e2_R1/M2e2_R1_Z1_S0_A2_B0.1_I1_Res58_n2_sol0.5_42/output/` — `2e5` gas cells, `0.001 Msun` mass res, 751 snapshots (~30–33 MB each).
+      - Larger runs present on HTTP: `M2e3_R3` (36.87 GB–1.863 TB dirs), `M1e3_R0.26` (174.9 GB–1.058 TB), `M2e4_R10` (`Res58` IC 22.65 MB; `Res271` 108 GB–1.069 TB dirs).
+  - **Sink-particle-only archive (Carnegie):** <https://data.obs.carnegiescience.edu/starforge/M2e3_R3.tar.gz> (167,770,799 B, HTTP 200 — sink particles only, Grudić et al. 2023, *not* 3D gas HDF5).
+- **Code & Physics:** GIZMO-MFM radiation-MHD with individual `PartType5` protostars, jets, winds, radiation, cooling, dust, and supernovae. Native HDF5 units from `M2e2_R1` `params.txt`: `UnitLength_in_cm = 3.09e18` (1 pc), `UnitMass_in_g = 1.99e33` (1 $M_\odot$), `UnitVelocity_in_cm_per_s = 1.00e2` (1 m/s).
+- **License status:** **No formal CC-BY 4.0 license found** (Flatiron README asks only for paper citation; `starforge_tools` GitHub repo has no `LICENSE` file, HTTP 404). Ask Mike Grudić / collaboration before public HF redistribution.
+- **Primary Citations (CrossRef verified):** Grudić et al. (2021), *MNRAS*, 506, 2199 — DOI [`10.1093/mnras/stab1347`](https://doi.org/10.1093/mnras/stab1347); Grudić et al. (2022), *MNRAS*, 512, 216 — DOI [`10.1093/mnras/stac526`](https://doi.org/10.1093/mnras/stac526); Guszejnov et al. (2021), *MNRAS*, 502, 3646 — DOI [`10.1093/mnras/stab278`](https://doi.org/10.1093/mnras/stab278); Guszejnov et al. (2022), *MNRAS*, 515, 4929 — DOI [`10.1093/mnras/stac2060`](https://doi.org/10.1093/mnras/stac2060).
+- **HaloSight ingestion path:** Native GIZMO HDF5 (`PartType0` gas + `PartType5` sink/protostars). `scripts/hdf5_mmap_bridge.py` already detects STARFORGE schemas (`ProtoStellarStage`, `ProtoStellarRadius_inSolar`, `MolecularMassFraction`). Note sub-kpc `rvir_kpc` / `view_extent_kpc` / `hsml_kpc` floor caveat in Section 5.
+
+---
+
+### 3.3 CATS (Catalogue for Astrophysical Turbulence Simulations)
+
+- **Portal:** <https://www.mhdturbulence.com/> (Rutgers / Simons Foundation Flatiron CCA).
+- **Direct HTTP mirror:** `https://users.flatironinstitute.org/~bburkhart/data/CATS/` (directory root returns HTTP 403; verified HTTP 200 subdirectories below):
+  - `athena/` — **Athena++ `.athdf` HDF5** 3D radiative turbulent mixing layers (Fielding et al. 2020, *ApJL*, 894, L24 — DOI [`10.3847/2041-8213/ab8d2c`](https://doi.org/10.3847/2041-8213/ab8d2c)): `data_mixing_layer_tshtcool10_Mach03_chi100_128/` and `data_mixing_layer_tshtcool00_Mach03_chi100_128/` (each snapshot **127.0 MiB**, SMR level 3 = $128^3$ in mixing layer; **test-downloaded snapshot `00070`**, see Section 4).
+  - `flash/multiphase/` — **FLASH 4.2 HDF5** multiphase SN-driven stratified ISM (`t = 200 Myr`, Gaussian cgs units, `dens`, `temp`, `vel{x,y,z}`, optional `mag{x,y,z}` for `bx5` runs; Hill et al. 2018, *ApJ*, 862, 55 — DOI [`10.3847/1538-4357/aacce2`](https://doi.org/10.3847/1538-4357/aacce2)). Verified sizes: 4 pc hydro `plt_cnt_0200` = **477.1 MiB** (500,229,012 B); 4 pc `bx5` magnetized = **762.1 MiB**; 2 pc = **1.407 GB**.
+  - `flash/mhd/b={.3,.5,1}/` — FLASH MHD turbulence HDF5 (`b=1/HDTurb_hdf5_plt_cnt_0020` = **449.4 MiB**).
+  - `flash/SNe/` — Stratified-box SN runs (`Strat_Box_M3e3_006pc_hdf5_plt_cnt_*`, **751.3 MB–1.797 GB**).
+  - `enzo/P54_CATS/Beta{0.2,2,20}/` — Enzo AMR self-gravitating MHD turbulence (`C12_Beta2_256_*.h5`, **896.0 MB/file**; Collins et al. 2012, *ApJ*, 750, 13 — DOI [`10.1088/0004-637x/750/1/13`](https://doi.org/10.1088/0004-637x/750/1/13); Burkhart et al. 2015, *ApJ*, 808, 48 — DOI [`10.1088/0004-637x/808/1/48`](https://doi.org/10.1088/0004-637x/808/1/48)).
+  - `enzo/SNe/` — Multi-CPU Enzo SN superbubble dumps (`DD0070/` etc., **135.3 MB/dump**).
+  - `arepo/` — AREPO moving-mesh MHD (`mhd256GB{1,10,30,100}M10/snap_*.hdf5`, ~**2.26–2.31 GB/snap**) and `UniformSnaps_arepo_turb/` ($512^3$ uniform HDF5, 1–3 GB/field).
+  - `MHD/{256,512,HI,machine_learning,3PCF}/` — Cho & Lazarian (2003), *MNRAS*, 345, 325 — DOI [`10.1046/j.1365-8711.2003.06941.x`](https://doi.org/10.1046/j.1365-8711.2003.06941.x) compressible MHD boxes (2.45–3.99 GB/run dir at $256^3$).
+- **License status:** **No formal CC-BY license verified** (citation of Burkhart et al. 2020, *ApJ*, 905, 14 — DOI [`10.3847/1538-4357/abc484`](https://doi.org/10.3847/1538-4357/abc484) plus the suite paper is requested). Ask Blakesley Burkhart / suite authors before public HF redistribution.
+- **HaloSight ingestion path:** `athena/` maps directly to `SimFormat::AthenaPP` (`--athena-units` required); `flash/*` and `enzo/*` map to `SimFormat::YtGeneric` / `SimFormat::Enzo`; `arepo/` maps to `SimFormat::ArepoTng` / Voronoi.
+
+---
+
+### 3.4 TIGRESS (Solar-Neighborhood Multiphase Galactic Disk MHD)
+
+- **DOI / Ark:** [`10.34770/ackh-7y71`](https://doi.org/10.34770/ackh-7y71) (`ark:/88435/dsp01s7526g63n`). DataCite metadata (`https://api.datacite.org/dois/10.34770/ackh-7y71`) returns HTTP 200 with `rightsIdentifier: cc-by-4.0` (`Creative Commons Attribution 4.0 International`). Note: Princeton DataSpace HTML returned HTTP 401 ("Verification required") on 2026-12-19 and could not be read directly.
+- **Repo / Docs:** <https://github.com/PrincetonUniversity/astro-tigress> (no `LICENSE` file; `https://princetonuniversity.github.io/astro-tigress/` returned a 58 B stub).
+- **Access URLs & Globus IDs:**
+  - Globus origin linked in `astro-tigress/README.md` (read 2026-12-19): `bb151d8e-ea3f-4612-b357-94d07f538f0c`, path `/10.34770/ackh-7y71/330/`.
+  - Globus origin cited in DataSpace search snippets: `dc43f461-0ca7-4203-848c-33a9fc00a464`, path `/ackh-7y71/` (**unverified directly** due to HTTP 401).
+  - **Direct HTTP tutorial mirror** (`R8_2pc`, snapshot `0300`, 2 pc resolution, solar neighborhood midplane $\pm 512\,\mathrm{pc}$ / full $\pm 3072\,\mathrm{pc}$): <https://tigress-web.princeton.edu/~munan/astro-tigress/R8_2pc/0300/>
+    - `MHD/R8_2pc.0300.vtk` — **6.0 GB** (Athena VTK).
+    - `MHD_PI/R8_2pc.0300.vtk` — **32 GB** (Athena VTK, post-processed UV photoionization).
+    - `chem/Z1/R8_2pc-Z1.0300.athdf` — **15 GB** + `.xdmf` (5.3 MB) (Athena++ HDF5 chemistry post-processing).
+    - `CO_lines/` — RADMC-3D binary cubes.
+- **License status:** **DataCite DOI metadata declares `cc-by-4.0`** (Creative Commons Attribution 4.0 International), while `PrincetonUniversity/astro-tigress` has no `LICENSE` file (README lists citation requirements only) and Princeton DataSpace HTML returned HTTP 401; confirm DataSpace landing-page terms / ask owners before public HF redistribution.
+- **Primary Citations:** Kim & Ostriker (2017), *ApJ*, 846, 133 — DOI [`10.3847/1538-4357/aa8599`](https://doi.org/10.3847/1538-4357/aa8599); Gong et al. (2018), *ApJ*, 858, 16 — DOI [`10.3847/1538-4357/aab9af`](https://doi.org/10.3847/1538-4357/aab9af); Gong et al. (2020), *ApJ*, 903, 142 — DOI [`10.3847/1538-4357/abbdab`](https://doi.org/10.3847/1538-4357/abbdab); for `MHD_PI`, `astro-tigress` README links `2020ApJ...897..143K` (OpenAlex resolves vol. 897, p. 143 to Kado-Fong et al. 2020 — DOI [`10.3847/1538-4357/ab9abd`](https://doi.org/10.3847/1538-4357/ab9abd); confirm exact ADS author list before citing).
+- **TIGRESS-NCR:** Kim et al. (2023), *ApJ*, 946, 3 — DOI [`10.3847/1538-4357/acbd3a`](https://doi.org/10.3847/1538-4357/acbd3a). No separate public raw snapshot release/DOI/license verified on 2026-12-19 (**unverified**).
+- **HaloSight ingestion path:** `chem/*/*.athdf` maps to `SimFormat::AthenaPP` (15 GB — likely needs bricked `gas.cgsb` packing, see [`bricked-cells.md`](bricked-cells.md), or downsampled viz cube); `MHD/*.vtk` requires `yt` (`SimFormat::YtGeneric`).
+
+---
+
+### 3.5 SILCC (Stratified Multiphase ISM Disk, FLASH4 AMR HDF5)
+
+- **Project page:** <https://hera.ph1.uni-koeln.de/~silcc/>
+- **Data portal (use plain `http://` — `https://` fails with TLS `TLSV1_UNRECOGNIZED_NAME`):** <http://silcc.mpa-garching.mpg.de/>
+  - Lists DR01–DR10. Verified live `md5sums.txt` + HTTP 200 FLASH4 HDF5 `SILCC_hdf5_plt_cnt_*` files on 2026-12-19:
+    - **DR01** (Walch et al. 2015 `10.1093/mnras/stv1975`; Girichidis et al. 2016 `10.1093/mnras/stv2742`): 1,337 `plt_cnt` files (e.g. `S10-highSN-mix/0000` **470.8 MB**, `S10-KS-clus-mag3/0200` **1,243.7 MB**, `S10-lowSN-rand/1030` **972.8 MB**).
+    - **DR02** (753 files, sample 468.6 MB), **DR03** (568 files, sample 512.7 MB), **DR04** (71 files, sample 845.2 MB), **DR05** (711 files, sample 2,809.0 MB, cosmic rays).
+    - **DR06** (Girichidis et al. 2018 `10.1093/mnras/sty2016`, magnetized `B0`/`B3`/`B6` 1–2 pc): 501 files (`B0-1pc-ht/0000` **59.6 MB**, `B3-2pc/0100` **175.8 MB**, `B3-2pc/0500` **464.1 MB**, `B6-2pc/6100` **341.7 MB**).
+    - **DR07** (Rathjen et al. 2021 `10.1093/mnras/stab900`): 606 files (sample 1,116–2,281 MB).
+    - **DR09** (Rathjen et al. 2023 `10.1093/mnras/stad1104`, Rathjen et al. 2025 `10.1093/mnras/staf792`): 924 files (sample 1,486–4,123 MB).
+    - **DR08** and **DR10** (Brugaletta et al. 2025 `10.1093/mnras/staf039`, `10.1093/mnras/staf1713`): `md5sums.txt` returned HTTP 404 (DR10 directory listing is HTTP 200; individual HDF5 availability **unverified**).
+- **License status:** **No formal open-content license stated** (`© The SILCC collaboration 2015-2025`); contact `philipp@girichidis.com` / PI Stefanie Walch-Gassner before public HF redistribution.
+- **HaloSight ingestion path:** FLASH4 AMR HDF5 (`SILCC_hdf5_plt_cnt_*`), supported by `scripts/hdf5_mmap_bridge.py` (`SimFormat::YtGeneric` via `yt`).
+
+---
+
+### 3.6 Other Audited Candidates & Related CC-BY 4.0 Zenodo Records
+
+| Resource | DOI / URL | License | Findings (2026-12-19) |
+| :--- | :--- | :--- | :--- |
+| **GalactISM** (Jeffreson et al. 2024, *ApJ*, 975, 113) | [`10.3847/1538-4357/ad793f`](https://doi.org/10.3847/1538-4357/ad793f) | Unverified | No public raw HDF5 snapshot release URL verified. |
+| **ELfS Cloudy 25.00 grids** (Rathjen 2026) | [`10.5281/zenodo.23219002`](https://doi.org/10.5281/zenodo.23219002) | `cc-by-4.0` | Emission-line interpolation libraries & gas-state grids (6.07 GiB `.zst`); not 3D hydro cubes, useful for emission post-processing. |
+| **Dilatation-dominated turbulence** (Alam, Federrath & Schumacher 2026) | [`10.5281/zenodo.20561768`](https://doi.org/10.5281/zenodo.20561768) | `cc-by-4.0` | Post-processed PDFs/spectra/scripts (64.4 MiB total); `.h5` files are $\le 0.13$ MiB summary tables plus one 64.00 MiB 2D slice (`div_density_slice.h5`), not 3D grids. |
+| **Delayed & Displaced CCSNe** (Wagg 2025) | [`10.5281/zenodo.15273993`](https://doi.org/10.5281/zenodo.15273993) | `cc-by-4.0` | `cogsworth` binary stellar populations & SN positions (37.92 GiB); not 3D hydro cubes. |
+| **3D Incompressible MHD snapshot** (2026) | [`10.5281/zenodo.19501098`](https://doi.org/10.5281/zenodo.19501098) | `cc-by-4.0` | Single 24.00 GiB `.h5` file; incompressible (not multiphase compressible ISM); uninspected. |
+| **Cloud-Edge Mixing benchmark** (2024) | [`10.5281/zenodo.13813360`](https://doi.org/10.5281/zenodo.13813360) | `cc-by-4.0` | 15.03 GiB `.tar` (`KainzEtAl2024JAMES.tar`); confirmed atmospheric LES / cloud-droplet microphysics (submitted manuscript to *Journal of Atmospheric Sciences*), not astrophysical ISM. |
+
+---
+
+## 4. Test-Downloaded Representative Snapshot & Verified HDF5 Schema
+
+No CC-BY 4.0 3D compressible ISM snapshot under 500 MiB was found on Hugging Face (`polymathic-ai` smallest is 700.0 MiB) or Zenodo. Per local inspection scope only (**do not upload to public HF until redistribution terms are confirmed**), one 127.0 MiB real Athena++ 3D radiative turbulent mixing layer snapshot from CATS was downloaded to `/scratch/tsingh65/cgm_work/data/ism_public/`:
+
+- **File:** `mixing_layer_tshtcool10_Mach03_chi100_128.prim.00070.athdf` (+ `athinput.mixing_layer_tshtcool10_Mach03_chi100_128.sh`, 2,181 B)
+- **Source URL:** `https://users.flatironinstitute.org/~bburkhart/data/CATS/athena/data_mixing_layer_tshtcool10_Mach03_chi100_128/mixing_layer_tshtcool10_Mach03_chi100_128.prim.00070.athdf`
+- **Size:** `133,163,848` bytes (127.0 MiB)
+- **SHA-256:** `ee56f0841a096421689f265fb14ece26c0687371116b3546d29af7ab92508b28`
+- **Note on `athinput` vs directory name:** The directory is named `tshtcool10` while `athinput` sets `problem_id = mixing_layer_tmixtcool100_Mach03_chi100_128`, `Lambda_cool = 0.0612372436`, `s_Lambda = 0.7498942093`, `density_contrast = 100.0`, `gamma = 5/3`.
+
+### 4.1 `h5py` Schema Inspection
+
+- **Root attributes:** `Coordinates = b'cartesian'`, `DatasetNames = [b'prim']`, `VariableNames = [b'rho', b'press', b'vel1', b'vel2', b'vel3']`, `RootGridSize = [16, 16, 160]`, `RootGridX1 = [-0.5, 0.5, 1.0]`, `RootGridX2 = [-0.5, 0.5, 1.0]`, `RootGridX3 = [-5.0, 5.0, 1.0]`, `MeshBlockSize = [16, 16, 32]`, `NumMeshBlocks = 810`, `MaxLevel = 3`, `NumCycles = 290086`, `Time = 350.00134`.
+- **Total leaf cells:** `810 × 16 × 16 × 32 = 6,635,520` (SMR level distribution: `{0: 2, 1: 8, 2: 32, 3: 768}`; `dx_min = 0.007812`, `dx_max = 0.0625`).
+- **Datasets:**
+  - `prim`: `(5, 810, 32, 16, 16)` `float32` — indexed `[var, meshblock, k, j, i]`, all finite:
+    - `rho`: min `0.93619`, p1 `0.97742`, p50 `0.98323`, p99 `0.99779`, max `132.97`
+    - `press`: min `0.54687`, p1 `0.96219`, p50 `0.97208`, p99 `0.99478`, max `1.3987`
+    - `vel1`: min `-0.21747`, p50 `0.20410`, max `0.30026`
+    - `vel2`: min `-0.11688`, p50 `-2.393e-5`, max `0.25053`
+    - `vel3`: min `-0.40063`, p50 `-0.15543`, max `0.044834`
+    - `press / rho` ($\propto T$ in code units): min `0.0084125`, p50 `0.98865`, max `1.0026` (**119.2× temperature contrast**).
+  - `Levels`: `(810,)` `>i4`; `LogicalLocations`: `(810, 3)` `>i8`.
+  - `x1f`, `x2f`: `(810, 17)` `float32`; `x3f`: `(810, 33)` `float32`; cell centers `x1v`, `x2v`: `(810, 16)` `float32`; `x3v`: `(810, 32)` `float32`.
+
+### 4.2 Verified `scripts/hdf5_mmap_bridge.py --inspect` Result
+
+Running HaloSight's existing bridge in inspect mode succeeded in **290 ms**:
+- `sim_code: "Athena++"`, `code_type_id: 5`, `format: "athdf"`, `gas_count: 6635520`, `coordinates: "cartesian"`.
+- Emitted expected `units_error` requesting an `athena_units.json` sidecar (or `--athena-units FILE`) specifying `length_unit`, `mass_unit`, `time_unit`, and optional `mu`, `gamma`, `iso_sound_speed`, `periodicity`.
+
+---
+
+## 5. Field Mapping to `gas.cgs1` & Next-Wave Ingestion Caveats
+
+| `gas.cgs1` Field | Athena++ `.athdf` Source (CATS TRML) | Notes / Unit Conversion |
+| :--- | :--- | :--- |
+| `x_kpc`, `y_kpc`, `z_kpc` | `x1v`, `x2v`, `x3v` (per leaf MeshBlock) | Multiply by `length_unit` converted to `kpc` (requires `athena_units.json`). |
+| `vx_kms`, `vy_kms`, `vz_kms` | `prim[2]`, `prim[3]`, `prim[4]` (`vel1`, `vel2`, `vel3`) | Multiply by `(length_unit / time_unit)` converted to `km/s`. |
+| `nh_cm3` | `prim[0]` (`rho`) | `rho_cgs * X_H / m_p` (`scripts/hdf5_mmap_bridge.py:4851` uses `np.maximum(rho * XH_DEFAULT / PROTON_MASS_G, 1e-12)` with `XH_DEFAULT = 0.76`). |
+| `temp_k` | `prim[1] / prim[0]` (`press / rho`) | `mu * m_H * (P_cgs / rho_cgs) / k_B` (independent of `gamma`; `gamma` enters only if converting internal energy to temperature). |
+| `hsml_kpc` | `x1f`, `x2f`, `x3f` cell widths | `dx = x1f[:, 1:] - x1f[:, :-1]`, etc.; scaled to `kpc` (note: bridge lines 3784, 4858, 4860 enforce a `1e-3` kpc = `1 pc` floor). |
+| `mass_msun` | `prim[0] * dx * dy * dz` | Converted to $M_\odot$. |
+| `z_zsun` | Not in file | Default scalar set in bridge (`0.3` solar fallback: `"metallicity"` defaults to `0.3 * Z_SOLAR` mass fraction at line 4779 and divides by `Z_SOLAR` at line 4854). |
+| `x_hi` | Not in file | `0.0` (triggers CLOUDY equilibrium ionization in HaloSight). |
+| `bx_ug`, `by_ug`, `bz_ug` | Not in file (hydro TRML) | Absent; omit `CGS1_FLAG_BFIELD` (present in MHD CATS/TIGRESS/SILCC/STARFORGE runs). |
+
+### Engineering Caveat for Sub-kpc Boxes
+
+In `scripts/hdf5_mmap_bridge.py` (`amr_cells_from_yt`, lines 4858, 4860, 4908, 4915; and the HDF5 path at lines 3784, 4070, 4075, 4173):
+- `view_extent_kpc` applies a `1.0 kpc` lower floor (`max(2.0 * crop_radius_kpc, 1.0)`) only when `crop_radius_kpc is not None` (line 4908; uncropped runs use `box_size_kpc`),
+- `rvir_kpc` unconditionally enforces a **`1.0 kpc` lower floor** (`max(min(r_p90, 0.5 * view_extent_kpc), 1.0)`, line 4915), and
+- `hsml_kpc` unconditionally enforces a **`1e-3 kpc` (`1 pc`) lower floor** (`np.maximum(..., 1e-3)`, lines 3784, 4858, 4860).
+
+Before ingesting real sub-kpc ISM boxes (e.g., 10–500 pc mixing layers or 1–20 pc GMCs) into `gas.cgs1` and nested viz cubes, the next wave should remove or scale those floors for non-cosmological ISM formats (`SimFormat::AthenaPP`, `SimFormat::GizmoFire` — corresponding to `SimCodeKind::GizmoStarforge` in `crates/cgs-core/src/io/schema.rs:37` — and `SimFormat::YtGeneric`, `crates/cgs-core/src/snapshot.rs:200-218`). Also note `is_periodic_full_box` (`bool(np.all(per)) and not has_radius and bbox is None`, line 4902) is `False` for the TRML domain (`periodic: [true, true, false]`) due to non-periodic $z$ (not its non-cubic `1 × 1 × 10` geometry; `is_cubic_domain` at lines 4897–4906 only gates `periodic_origin_kpc`).
+
+### Recommended Ingestion Gate
+
+Every newly ingested real public ISM suite must follow [`ADDING_A_DATASET.md`](ADDING_A_DATASET.md):
+1. Record verified redistribution license/terms in `USEOFDATA.md` Section 7 and add a card under `docs/dataset_cards/`.
+2. Add or update the suite entry in `data/dataset_registry.json`.
+3. Validate `manifest_v2.json` via `node scripts/_validate_manifest.mjs`, pass `scripts/dataset_conformance.py DATASET_ID --local STAGED`, and upload files first and manifest last.
