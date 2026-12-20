@@ -1488,4 +1488,62 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       );
     }
   });
+
+  it('verifies StudioWorkspace Browse all labs and LabsHubModal window-mode menu targets and contrast in Dark and Light themes', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, [
+        'studio.css',
+        'home-calm-graphite.css',
+        'workspace-card-pills-stars.css',
+        'studio-workspace.css',
+        'labs-hub-tactile-calm.css',
+        'labs-hub-modal.css',
+        'labs-hub-list.css',
+      ]);
+      const root = document.documentElement;
+
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        document.body.replaceChildren();
+        const rs = getComputedStyle(root);
+        const baseBg: Rgb = theme === 'dark' ? [0, 0, 0] : [255, 255, 255];
+        const canvas = over(rs.getPropertyValue('--bg-canvas'), baseBg);
+
+        // StudioWorkspace Browse all labs button: >= 24px target & >= 4.5:1 contrast
+        const browseBtn = nest(document, '.cgs-studio-workspace', '.cgs-studio-controls', '.cgs-studio-controls-right', 'button.cgs-studio-browse-btn');
+        const ws = browseBtn.closest('.cgs-studio-workspace') as HTMLElement;
+        ws.classList.add('active');
+        assertMinTargetSize(browseBtn, `${theme} .cgs-studio-browse-btn`);
+        const wsBg = over(getComputedStyle(ws).backgroundColor, canvas);
+        const browseFg = over(getComputedStyle(browseBtn).color, wsBg);
+        const browseRatio = ratio(browseFg, wsBg);
+        assert.ok(browseRatio >= 4.5, `${theme} .cgs-studio-browse-btn contrast is ${browseRatio.toFixed(2)}:1`);
+
+        // LabsHubModal window-mode menu trigger & menu items: >= 24px targets & >= 4.5:1 contrast
+        const trigger = nest(document, '.labs-hub-window', '.labs-hub-toolkit-card', '.labs-hub-toolkit-actions', 'button.labs-hub-window-menu-trigger');
+        assertMinTargetSize(trigger, `${theme} .labs-hub-window-menu-trigger`, 24, 24);
+        const win = trigger.closest('.labs-hub-window') as HTMLElement;
+        const winBg = over(getComputedStyle(win).backgroundColor, canvas);
+        const triggerFg = over(getComputedStyle(trigger).color, winBg);
+        const triggerRatio = ratio(triggerFg, winBg);
+        assert.ok(triggerRatio >= 4.5, `${theme} .labs-hub-window-menu-trigger contrast is ${triggerRatio.toFixed(2)}:1`);
+
+        const menu = nest(document, '.labs-hub-window', '.labs-hub-window-menu');
+        menu.setAttribute('hidden', '');
+        assert.equal(getComputedStyle(menu).display, 'none', `${theme} hidden window menu must not display`);
+        menu.removeAttribute('hidden');
+        assert.equal(getComputedStyle(menu).display, 'flex', `${theme} open window menu displays as flex`);
+        assert.equal(getComputedStyle(menu).position, 'fixed', `${theme} open window menu is fixed`);
+
+        const item = document.createElement('button');
+        item.className = 'labs-hub-window-menu-item';
+        menu.appendChild(item);
+        assertMinTargetSize(item, `${theme} .labs-hub-window-menu-item`);
+        const menuBg = over(getComputedStyle(menu).backgroundColor, winBg);
+        const itemFg = over(getComputedStyle(item).color, menuBg);
+        const itemRatio = ratio(itemFg, menuBg);
+        assert.ok(itemRatio >= 4.5, `${theme} .labs-hub-window-menu-item contrast is ${itemRatio.toFixed(2)}:1`);
+      }
+    });
+  });
 });

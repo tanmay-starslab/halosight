@@ -393,6 +393,43 @@
   font-weight: 600;
 }
 
+.cgs-studio-workspace .cgs-studio-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cgs-studio-workspace .cgs-studio-browse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  min-width: 24px;
+  min-height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid var(--calm-hairline-hover);
+  background: transparent;
+  color: var(--calm-text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.cgs-studio-workspace .cgs-studio-browse-btn:hover {
+  background: var(--calm-ghost-hover);
+  border-color: var(--calm-hairline-hover);
+}
+
+.cgs-studio-workspace .cgs-studio-browse-btn:focus-visible {
+  outline: 2px solid var(--accent, #38bdf8);
+  outline-offset: 2px;
+}
+
 .cgs-studio-workspace .cgs-studio-search {
   width: 260px;
   height: 32px;
@@ -490,6 +527,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .cgs-studio-workspace .cgs-studio-quick-btn,
+  .cgs-studio-workspace .cgs-studio-browse-btn,
   .cgs-studio-workspace .cgs-studio-card-shell,
   .cgs-studio-workspace .cgs-starred-filter-pill {
     transition: none !important;

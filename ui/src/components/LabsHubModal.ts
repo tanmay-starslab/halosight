@@ -15,7 +15,7 @@ import {
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
-import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { bindRovingTablist, resolveRovingTabIndex, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   SCIENCE_EXPLAINER_CARDS,
   getScienceExplainer,
@@ -163,6 +163,8 @@ export class LabsHubModal {
   private intuitionTextEl!: HTMLElement;
   private intuitionPillsEl!: HTMLElement;
   private showExplanationsBtn!: HTMLButtonElement;
+  private windowMenuEl!: HTMLElement;
+  private activeWindowMenuTrigger: HTMLButtonElement | null = null;
   private activeCategory: LabsHubCategoryId = 'all';
   private toolkitsOnly = false;
   private starredOnly = false;
@@ -172,6 +174,7 @@ export class LabsHubModal {
   private openState = false;
   private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: (e: KeyboardEvent) => void;
+  private resizeHandler: () => void;
 
   constructor(private readonly actions: LabsHubModalOptions) {
     this.el = document.createElement('div');
@@ -179,6 +182,14 @@ export class LabsHubModal {
     this.el.dataset.labsHubModal = 'true';
     this.el.setAttribute('aria-hidden', 'true');
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
+    this.resizeHandler = () => {
+      if (this.openState && !this.windowMenuEl.hidden && this.activeWindowMenuTrigger?.isConnected) {
+        this.positionWindowMenu(this.activeWindowMenuTrigger);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', this.resizeHandler);
+    }
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
     this._unsubStore = store.subscribe((state, changed) => {
@@ -446,6 +457,14 @@ export class LabsHubModal {
             <button type="button" class="labs-hub-clear-btn" data-action="clear-filter">Show all labs</button>
           </div>
         </div>
+        <div
+          id="labs-hub-window-menu"
+          class="labs-hub-window-menu"
+          data-slot="window-menu"
+          role="menu"
+          aria-label="Window mode options"
+          hidden
+        ></div>
       </div>
     `;
 
@@ -469,10 +488,25 @@ export class LabsHubModal {
     this.intuitionTextEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-text"]')!;
     this.intuitionPillsEl = this.el.querySelector<HTMLElement>('[data-slot="intuition-pills"]')!;
     this.showExplanationsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-explanations"]')!;
+    this.windowMenuEl = this.el.querySelector<HTMLElement>('[data-slot="window-menu"]')!;
 
     this.el.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        !this.windowMenuEl.hidden &&
+        !target?.closest('[data-slot="window-menu"]') &&
+        !target?.closest('[data-action="open-window-mode-menu"]')
+      ) {
+        this.closeWindowMenu({ restoreFocus: false });
+      }
       if (e.target === this.el) {
         this.close();
+      }
+    });
+
+    this.bodyEl.addEventListener('scroll', () => {
+      if (!this.windowMenuEl.hidden) {
+        this.closeWindowMenu({ restoreFocus: false });
       }
     });
 
@@ -558,33 +592,11 @@ export class LabsHubModal {
         }
         return;
       }
-      const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
-      if (floatBtn) {
+      const menuTrigger = target.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
+      if (menuTrigger) {
         e.stopPropagation();
-        const tkId = floatBtn.dataset.toolkitId;
-        if (!tkId) return;
-        uisfx.play('popover-open');
-        this.close({ silent: true, restoreFocus: false });
-        if (this.actions.onFloatToolkit) {
-          this.actions.onFloatToolkit(tkId);
-        } else {
-          openFloatingToolkitWindow(tkId, undefined, {
-            onOpenBackendSettings: this.actions.onOpenBackendSettings,
-          });
-        }
-        return;
-      }
-      const popoutBtn = target.closest<HTMLButtonElement>('[data-action="popout-toolkit"]');
-      if (popoutBtn) {
-        e.stopPropagation();
-        const tkId = popoutBtn.dataset.toolkitId;
-        if (!tkId) return;
-        uisfx.play('popover-open');
-        if (this.actions.onPopOutToolkit) {
-          this.actions.onPopOutToolkit(tkId);
-        } else {
-          workspaceRouter.popOutToolkit(tkId);
-        }
+        uisfx.play('click');
+        this.openWindowMenu(menuTrigger);
         return;
       }
       const openBtn = target.closest<HTMLElement>('[data-action="open-toolkit"]');
@@ -627,9 +639,18 @@ export class LabsHubModal {
     });
 
     // Arrow keys walk the rows (toolkits first, then tools); ArrowUp from the first row returns to search.
+    // ArrowDown / ArrowUp on a window-mode menu trigger opens its menu directly.
     this.bodyEl.addEventListener('keydown', (e) => {
+      const targetEl = e.target as HTMLElement | null;
+      const menuTrigger = targetEl?.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
+      if (menuTrigger && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.openWindowMenu(menuTrigger, e.key === 'ArrowUp' ? 'last' : 'first');
+        return;
+      }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const cur = (e.target as HTMLElement | null)?.closest<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card');
+      const cur = targetEl?.closest<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card');
       if (!cur) return;
       const rows = Array.from(this.bodyEl.querySelectorAll<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card')).filter(
         (el) => !el.closest('[hidden]'),
@@ -638,6 +659,67 @@ export class LabsHubModal {
       e.preventDefault();
       (next ?? (e.key === 'ArrowUp' ? this.searchInput : cur)).focus();
       next?.scrollIntoView({ block: 'nearest' });
+    });
+
+    this.windowMenuEl.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
+      if (floatBtn) {
+        e.stopPropagation();
+        const tkId = floatBtn.dataset.toolkitId;
+        if (!tkId) return;
+        this.closeWindowMenu({ restoreFocus: false });
+        uisfx.play('popover-open');
+        this.close({ silent: true, restoreFocus: false });
+        if (this.actions.onFloatToolkit) {
+          this.actions.onFloatToolkit(tkId);
+        } else {
+          openFloatingToolkitWindow(tkId, undefined, {
+            onOpenBackendSettings: this.actions.onOpenBackendSettings,
+          });
+        }
+        return;
+      }
+      const popoutBtn = target.closest<HTMLButtonElement>('[data-action="popout-toolkit"]');
+      if (popoutBtn) {
+        e.stopPropagation();
+        const tkId = popoutBtn.dataset.toolkitId;
+        if (!tkId) return;
+        this.closeWindowMenu({ restoreFocus: false });
+        uisfx.play('popover-open');
+        if (this.actions.onPopOutToolkit) {
+          this.actions.onPopOutToolkit(tkId);
+        } else {
+          workspaceRouter.popOutToolkit(tkId);
+        }
+      }
+    });
+
+    this.windowMenuEl.addEventListener('keydown', (e) => {
+      const items = Array.from(
+        this.windowMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+      );
+      if (items.length === 0) return;
+      switch (e.key) {
+        case 'Escape':
+          consumeEscapeEvent(e);
+          this.closeWindowMenu({ restoreFocus: true });
+          return;
+        case 'Tab':
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeWindowMenu({ restoreFocus: true });
+          return;
+        default:
+          break;
+      }
+      const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      const nextIdx = resolveRovingTabIndex(activeIdx >= 0 ? activeIdx : 0, items.length, e.key, 'vertical');
+      if (nextIdx !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        items[nextIdx].focus();
+      }
     });
 
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -666,20 +748,11 @@ export class LabsHubModal {
         this.openBackendSettings(backendBtn.dataset.toolkitId);
         return;
       }
-      const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
-      if (floatBtn) {
+      const menuTrigger = target.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
+      if (menuTrigger) {
         e.stopPropagation();
-        const tkId = floatBtn.dataset.toolkitId;
-        if (!tkId) return;
-        uisfx.play('popover-open');
-        this.close({ silent: true, restoreFocus: false });
-        if (this.actions.onFloatToolkit) {
-          this.actions.onFloatToolkit(tkId);
-        } else {
-          openFloatingToolkitWindow(tkId, undefined, {
-            onOpenBackendSettings: this.actions.onOpenBackendSettings,
-          });
-        }
+        uisfx.play('click');
+        this.openWindowMenu(menuTrigger);
         return;
       }
       const starBtn = target.closest<HTMLButtonElement>('[data-action="toggle-star"]');
@@ -880,32 +953,7 @@ export class LabsHubModal {
                   aria-label="${starred ? `Unstar ${escapeHtml(spec.name)} toolkit` : `Star ${escapeHtml(spec.name)} toolkit`}"
                   data-tooltip="${starred ? 'Remove toolkit from Starred' : 'Pin toolkit to Starred'}"
                 >${renderShellGlassIcon(starred ? 'star-filled' : 'star-pin', 14)}</button>
-                <button
-                  type="button"
-                  class="labs-hub-toolkit-float"
-                  data-action="float-toolkit"
-                  data-toolkit-id="${escapeHtml(spec.id)}"
-                  aria-label="Float ${escapeHtml(spec.name)} toolkit in floating workbench window"
-                  data-tooltip="Float ${escapeHtml(spec.name)} in draggable, tileable window"
-                >
-                  ${FLOAT_WINDOW_ICON_SVG}
-                  <span>Float Window</span>
-                </button>
-                ${
-                  spec.supportsPopout
-                    ? `<button
-                        type="button"
-                        class="labs-hub-toolkit-popout"
-                        data-action="popout-toolkit"
-                        data-toolkit-id="${escapeHtml(spec.id)}"
-                        aria-label="Pop out ${escapeHtml(spec.name)} toolkit in new window"
-                        data-tooltip="Open ${escapeHtml(spec.name)} in dedicated full-window companion tab"
-                      >
-                        ${renderShellGlassIcon('action-popout', 14)}
-                        <span>Pop Out</span>
-                      </button>`
-                    : ''
-                }
+                ${this.renderWindowModeTrigger(spec)}
               </div>
             </div>
             <p class="labs-hub-toolkit-summary" data-tooltip="${escapeHtml(spec.summary)}">${escapeHtml(spec.summary)}</p>
@@ -922,7 +970,152 @@ export class LabsHubModal {
     };
   }
 
+  private renderWindowModeTrigger(spec: {
+    id: string;
+    name: string;
+    supportsPopout: boolean;
+  }): string {
+    return `
+      <button
+        type="button"
+        class="labs-hub-window-menu-trigger"
+        data-action="open-window-mode-menu"
+        data-toolkit-id="${escapeHtml(spec.id)}"
+        data-toolkit-name="${escapeHtml(spec.name)}"
+        data-supports-popout="${spec.supportsPopout ? 'true' : 'false'}"
+        aria-label="Window options for ${escapeHtml(spec.name)}"
+        aria-haspopup="menu"
+        aria-expanded="false"
+        data-tooltip="Float window or pop out ${escapeHtml(spec.name)}"
+      >${FLOAT_WINDOW_ICON_SVG}</button>
+    `;
+  }
+
+  private positionWindowMenu(trigger: HTMLButtonElement): void {
+    const rect = trigger.getBoundingClientRect();
+    const winEl = this.el.querySelector<HTMLElement>('.labs-hub-window');
+    const winRect = winEl?.getBoundingClientRect();
+    const hasWinRect = Boolean(winRect && winRect.width > 0 && winRect.height > 0);
+    const menuW = Math.max(this.windowMenuEl.offsetWidth || 0, 156);
+    const menuH = Math.max(this.windowMenuEl.offsetHeight || 0, 72);
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
+
+    // Clamp inside both the viewport and .labs-hub-window (which sets overflow: hidden).
+    const boundsLeft = hasWinRect ? Math.max(8, winRect!.left + 8) : 8;
+    const boundsRight = hasWinRect ? Math.min(vw - 8, winRect!.right - 8) : vw - 8;
+    const boundsTop = hasWinRect ? Math.max(8, winRect!.top + 8) : 8;
+    const boundsBottom = hasWinRect ? Math.min(vh - 8, winRect!.bottom - 8) : vh - 8;
+
+    const viewportLeft = Math.max(boundsLeft, Math.min(rect.right - menuW, boundsRight - menuW));
+    const viewportTop =
+      rect.bottom + 4 + menuH <= boundsBottom
+        ? rect.bottom + 4
+        : Math.max(boundsTop, rect.top - menuH - 4);
+
+    // .labs-hub-window establishes the position:fixed containing block (contain: layout / transform).
+    // CSS fixed-position offsets inside a containing block are measured from its padding box.
+    const originLeft = hasWinRect ? winRect!.left + (winEl?.clientLeft ?? 0) : 0;
+    const originTop = hasWinRect ? winRect!.top + (winEl?.clientTop ?? 0) : 0;
+    this.windowMenuEl.style.left = `${Math.round(viewportLeft - originLeft)}px`;
+    this.windowMenuEl.style.top = `${Math.round(viewportTop - originTop)}px`;
+  }
+
+  private openWindowMenu(trigger: HTMLButtonElement, focusTarget: 'first' | 'last' = 'first'): void {
+    if (this.activeWindowMenuTrigger === trigger && !this.windowMenuEl.hidden) {
+      this.closeWindowMenu({ restoreFocus: true });
+      return;
+    }
+    this.closeWindowMenu({ restoreFocus: false });
+
+    const tkId = trigger.dataset.toolkitId ?? '';
+    if (!tkId) return;
+    const tkName = trigger.dataset.toolkitName ?? tkId;
+    const supportsPopout = trigger.dataset.supportsPopout !== 'false';
+
+    this.windowMenuEl.innerHTML = `
+      <button
+        type="button"
+        role="menuitem"
+        class="labs-hub-window-menu-item"
+        data-action="float-toolkit"
+        data-toolkit-id="${escapeHtml(tkId)}"
+        aria-label="Float ${escapeHtml(tkName)} toolkit in floating workbench window"
+      >
+        ${FLOAT_WINDOW_ICON_SVG}
+        <span>Float Window</span>
+      </button>
+      ${
+        supportsPopout
+          ? `<button
+              type="button"
+              role="menuitem"
+              class="labs-hub-window-menu-item"
+              data-action="popout-toolkit"
+              data-toolkit-id="${escapeHtml(tkId)}"
+              aria-label="Pop out ${escapeHtml(tkName)} toolkit in new window"
+            >
+              ${renderShellGlassIcon('action-popout', 14)}
+              <span>Pop Out</span>
+            </button>`
+          : ''
+      }
+    `;
+
+    this.windowMenuEl.hidden = false;
+    this.positionWindowMenu(trigger);
+
+    trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', 'labs-hub-window-menu');
+    this.activeWindowMenuTrigger = trigger;
+
+    const items = this.windowMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    const targetItem = focusTarget === 'last' ? items[items.length - 1] : items[0];
+    targetItem?.focus();
+  }
+
+  private closeWindowMenu(opts?: { restoreFocus?: boolean }): void {
+    const prevTrigger = this.activeWindowMenuTrigger;
+    if (prevTrigger) {
+      prevTrigger.setAttribute('aria-expanded', 'false');
+      prevTrigger.removeAttribute('aria-controls');
+    }
+    this.activeWindowMenuTrigger = null;
+    if (this.windowMenuEl) {
+      this.windowMenuEl.hidden = true;
+      this.windowMenuEl.innerHTML = '';
+    }
+    if (opts?.restoreFocus && prevTrigger?.isConnected) {
+      prevTrigger.focus();
+    }
+  }
+
+  private restoreFocusAfterGridRefresh(toolkitId: string | undefined, fromToolkitsSection: boolean): void {
+    if (toolkitId) {
+      const scope = fromToolkitsSection ? this.toolkitsGridEl : this.gridEl;
+      const findInScope = (root: HTMLElement) =>
+        Array.from(root.querySelectorAll<HTMLButtonElement>('[data-action="open-window-mode-menu"]')).find(
+          (btn) => btn.dataset.toolkitId === toolkitId,
+        );
+      const nextTrigger = findInScope(scope) ?? findInScope(this.el);
+      if (nextTrigger) {
+        nextTrigger.focus();
+        return;
+      }
+    }
+    this.searchInput.focus();
+  }
+
   private renderGrid(): void {
+    const hadMenuFocus =
+      !this.windowMenuEl.hidden &&
+      typeof document !== 'undefined' &&
+      this.windowMenuEl.contains(document.activeElement);
+    const activeMenuToolkitId = hadMenuFocus ? this.activeWindowMenuTrigger?.dataset.toolkitId : undefined;
+    const fromToolkitsSection = Boolean(
+      hadMenuFocus && this.activeWindowMenuTrigger?.closest('[data-slot="toolkits-grid"]'),
+    );
+    this.closeWindowMenu({ restoreFocus: false });
     const favorites = getLabFavorites();
     const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } = this.renderToolkitsSection();
     this.syncStarredFilterBtn();
@@ -943,6 +1136,9 @@ export class LabsHubModal {
         this.emptyEl.hidden = false;
       } else {
         this.emptyEl.hidden = true;
+      }
+      if (hadMenuFocus) {
+        this.restoreFocusAfterGridRefresh(activeMenuToolkitId, true);
       }
       return;
     }
@@ -983,6 +1179,9 @@ export class LabsHubModal {
             : 'No labs match your filter.';
       }
       this.emptyEl.hidden = false;
+      if (hadMenuFocus) {
+        this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);
+      }
       return;
     }
 
@@ -1012,14 +1211,7 @@ export class LabsHubModal {
               return `
                 <div class="labs-hub-card-toolkit-bar">
                   ${renderEngineLabel(linkedToolkit, prov)}
-                  <button
-                    type="button"
-                    class="labs-hub-toolkit-float is-compact"
-                    data-action="float-toolkit"
-                    data-toolkit-id="${escapeHtml(linkedToolkit.id)}"
-                    aria-label="Float ${escapeHtml(linkedToolkit.name)} in floating workbench window"
-                    data-tooltip="Float ${escapeHtml(linkedToolkit.name)} in draggable, tileable window"
-                  >${FLOAT_WINDOW_ICON_SVG}<span>Float</span></button>
+                  ${this.renderWindowModeTrigger(linkedToolkit)}
                 </div>
               `;
             })()
@@ -1052,13 +1244,26 @@ export class LabsHubModal {
         `;
       })
       .join('');
+    if (hadMenuFocus) {
+      this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);
+    }
   }
 
   private handleKeydown(e: KeyboardEvent): void {
     if (!this.openState) return;
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
+      if (!this.windowMenuEl.hidden) {
+        this.closeWindowMenu({ restoreFocus: true });
+        return;
+      }
       this.close();
+      return;
+    }
+    if (e.key === 'Tab' && !this.windowMenuEl.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeWindowMenu({ restoreFocus: true });
     }
   }
 
@@ -1097,8 +1302,9 @@ export class LabsHubModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    // Register before ModalFocusTrap so Escape/Tab on an open window menu run before focus-trap wrapping.
     document.addEventListener('keydown', this.keydownHandler, true);
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('popover-open');
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
@@ -1113,6 +1319,7 @@ export class LabsHubModal {
   }
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
+    this.closeWindowMenu({ restoreFocus: false });
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
@@ -1152,6 +1359,9 @@ export class LabsHubModal {
 
   destroy(): void {
     this.destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.resizeHandler);
+    }
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;

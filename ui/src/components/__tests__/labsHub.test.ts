@@ -334,6 +334,8 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
 
         hub.open();
         await new Promise((r) => setTimeout(r, 20));
+        const menuTrigger = hub.el.querySelector<HTMLButtonElement>('[data-action="open-window-mode-menu"]')!;
+        menuTrigger.click();
         const floatBtn = hub.el.querySelector<HTMLButtonElement>('[data-action="float-toolkit"]')!;
         floatBtn.click();
         assert.ok(floatedToolkit.length > 0);
@@ -679,18 +681,20 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
             false,
             `Dual-Engine Toolkits section must stay visible on category tab ${cat.id}`,
           );
-          const popoutBtns = toolkitsSection.querySelectorAll('[data-action="popout-toolkit"]');
-          assert.ok(popoutBtns.length > 0, `Pop Out buttons must render on category tab ${cat.id}`);
+          const menuTriggers = toolkitsSection.querySelectorAll('[data-action="open-window-mode-menu"]');
+          assert.ok(menuTriggers.length > 0, `Window mode menu triggers must render on category tab ${cat.id}`);
           const backendShortcut = toolkitsSection.querySelector<HTMLButtonElement>(
             '.labs-hub-backends-shortcut[data-action="open-backend-settings"]',
           );
           assert.ok(backendShortcut, `Scientific Backends shortcut must exist on category tab ${cat.id}`);
         }
 
-        // Click Pop Out on a toolkit in a category tab
+        // Open window mode menu and click Pop Out on a toolkit in a category tab
         const cgmTab = hub.el.querySelector<HTMLButtonElement>('[data-category="cgm-spectroscopy"]')!;
         cgmTab.click();
-        const popoutBtn = toolkitsSection.querySelector<HTMLButtonElement>('[data-action="popout-toolkit"]')!;
+        const menuTrigger = toolkitsSection.querySelector<HTMLButtonElement>('[data-action="open-window-mode-menu"]')!;
+        menuTrigger.click();
+        const popoutBtn = hub.el.querySelector<HTMLButtonElement>('[data-slot="window-menu"] [data-action="popout-toolkit"]')!;
         popoutBtn.click();
         assert.equal(poppedOutToolkits.length, 1);
 
@@ -781,6 +785,360 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         );
         probeUnsub();
       } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('deduplicates StudioWorkspace at rest to pinned/recent/quick-launch labs, searches full catalog, and opens LabsHub via Browse all labs', async () => {
+    await withDom(async ({ window, document }) => {
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      window.localStorage.removeItem('halosight.recentStudioLabs.v1');
+
+      let openedHubCount = 0;
+      const launched: string[] = [];
+      const actions = createStubActions({
+        onOpenRockstarToolkit: () => launched.push('rockstar'),
+      });
+      const studio = new StudioWorkspace({
+        actions,
+        onOpenLabsHub: () => {
+          openedHubCount += 1;
+        },
+      });
+      document.body.appendChild(studio.el);
+
+      try {
+        const restCards = studio.el.querySelectorAll('.cgs-studio-card');
+        assert.ok(
+          restCards.length > 0 && restCards.length <= 8,
+          `StudioWorkspace at rest must render a compact quick-launch subset (got ${restCards.length})`,
+        );
+        assert.ok(
+          restCards.length < LABS_HUB_CATALOG.length,
+          'StudioWorkspace at rest must not duplicate the entire LabsHub catalog',
+        );
+
+        // Browse all labs button opens LabsHubModal
+        const browseBtn = studio.el.querySelector<HTMLButtonElement>('[data-action="browse-all-labs"]');
+        assert.ok(browseBtn, 'Browse all labs button must render in StudioWorkspace');
+        assert.equal(browseBtn.textContent?.trim(), 'Browse all labs');
+        browseBtn.click();
+        assert.equal(openedHubCount, 1);
+
+        // Searching in StudioWorkspace still finds labs outside the default subset
+        const searchEl = studio.el.querySelector<HTMLInputElement>('[data-slot="studio-search"]')!;
+        searchEl.value = 'rockstar';
+        searchEl.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const rockstarCard = studio.el.querySelector<HTMLButtonElement>(
+          '.cgs-studio-card[data-lab-id="rockstar-toolkit"]',
+        );
+        assert.ok(rockstarCard, 'Studio search must still find matching labs from the full catalog');
+        rockstarCard.click();
+        assert.deepEqual(launched, ['rockstar']);
+
+        // Clearing search returns to compact quick-launch subset, now including the recently launched lab
+        searchEl.value = '';
+        searchEl.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const restoredCards = studio.el.querySelectorAll('.cgs-studio-card');
+        assert.ok(restoredCards.length <= 8, 'Clearing search restores compact quick-launch subset');
+        assert.ok(
+          studio.el.querySelector('.cgs-studio-card[data-lab-id="rockstar-toolkit"]'),
+          'Recently launched lab stays pinned in Studio quick-launch subset',
+        );
+      } finally {
+        studio.destroy();
+        window.localStorage.removeItem('halosight.recentStudioLabs.v1');
+        clearLabFavorites();
+        resetLabFavoritesCacheForTests();
+      }
+    });
+  });
+
+  it('replaces repeated Float Window / Pop Out buttons in LabsHubModal with an accessible, keyboard-operable window-mode menu', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      const floated: string[] = [];
+      const popped: string[] = [];
+      const hub = new LabsHubModal({
+        ...createStubActions(),
+        onFloatToolkit: (id) => floated.push(id),
+        onPopOutToolkit: (id) => popped.push(id),
+      });
+      document.body.appendChild(hub.el);
+
+      try {
+        hub.open();
+        await new Promise((r) => setTimeout(r, 20));
+
+        // Zero inline Float Window / Pop Out buttons rendered across the ~100 cards at rest
+        assert.equal(hub.el.querySelectorAll('[data-action="float-toolkit"]').length, 0);
+        assert.equal(hub.el.querySelectorAll('[data-action="popout-toolkit"]').length, 0);
+
+        const tkTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-action="open-window-mode-menu"]',
+        )!;
+        assert.ok(tkTrigger, 'Toolkit card must render compact window-mode menu trigger');
+        assert.equal(tkTrigger.getAttribute('aria-haspopup'), 'menu');
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'false');
+        assert.ok((tkTrigger.getAttribute('aria-label') ?? '').length > 0);
+
+        // Open menu on toolkit card via click
+        tkTrigger.click();
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'true');
+        const menu = hub.el.querySelector<HTMLElement>('[data-slot="window-menu"][role="menu"]')!;
+        assert.equal(menu.hidden, false);
+
+        const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        assert.equal(items.length, 2, 'Window-mode menu must expose Float Window and Pop Out');
+        assert.equal(items[0].dataset.action, 'float-toolkit');
+        assert.match(items[0].textContent ?? '', /Float Window/);
+        assert.equal(items[1].dataset.action, 'popout-toolkit');
+        assert.match(items[1].textContent ?? '', /Pop Out/);
+        assert.equal(document.activeElement, items[0], 'Opening menu focuses first menuitem');
+
+        // ArrowDown / ArrowUp navigates menu items
+        items[0].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[1]);
+        items[1].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[0]);
+
+        // Escape closes ONLY the menu (not LabsHubModal) and restores focus to trigger
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(menu.hidden, true);
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'false');
+        assert.equal(hub.isOpen(), true, 'Escape on open window menu must keep LabsHubModal open');
+        assert.equal(document.activeElement, tkTrigger, 'Escape must restore focus to menu trigger');
+
+        // Linked lab card also exposes window-mode menu with Pop Out and Float Window
+        const labTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="grid"] .has-toolkit-bar [data-action="open-window-mode-menu"]',
+        )!;
+        assert.ok(labTrigger, 'Linked lab card must render window-mode menu trigger');
+        labTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(menu.hidden, false);
+        const popoutItem = menu.querySelector<HTMLButtonElement>('[data-action="popout-toolkit"]')!;
+        popoutItem.click();
+        assert.equal(popped.length, 1);
+        assert.equal(menu.hidden, true);
+
+        // Float Window from menu invokes onFloatToolkit and closes modal
+        tkTrigger.click();
+        const floatItem = menu.querySelector<HTMLButtonElement>('[data-action="float-toolkit"]')!;
+        floatItem.click();
+        assert.equal(floated.length, 1);
+        assert.equal(hub.isOpen(), false);
+      } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('positions window-mode menu relative to .labs-hub-window containing block, handles Tab/Shift+Tab, Home/End, ArrowUp, click-outside/scroll, resize, supportsPopout=false, and grid refresh focus', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      const hub = new LabsHubModal(createStubActions());
+      document.body.appendChild(hub.el);
+
+      try {
+        hub.open();
+        await new Promise((r) => setTimeout(r, 20));
+
+        const winEl = hub.el.querySelector<HTMLElement>('.labs-hub-window')!;
+        const bodyEl = hub.el.querySelector<HTMLElement>('[data-slot="body"]')!;
+        const tkTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-action="open-window-mode-menu"]',
+        )!;
+        const menu = hub.el.querySelector<HTMLElement>('[data-slot="window-menu"][role="menu"]')!;
+
+        // aria-controls is absent while closed
+        assert.equal(tkTrigger.hasAttribute('aria-controls'), false);
+
+        // Non-zero dialog offset (simulating 2560x1600 viewport centering a 2000x1400 dialog)
+        Object.defineProperty(window, 'innerWidth', { value: 2560, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 1600, configurable: true });
+        winEl.getBoundingClientRect = () =>
+          ({
+            left: 280,
+            top: 100,
+            right: 2280,
+            bottom: 1500,
+            width: 2000,
+            height: 1400,
+            x: 280,
+            y: 100,
+            toJSON: () => ({}),
+          }) as DOMRect;
+        tkTrigger.getBoundingClientRect = () =>
+          ({
+            left: 2230,
+            top: 220,
+            right: 2258,
+            bottom: 248,
+            width: 28,
+            height: 28,
+            x: 2230,
+            y: 220,
+            toJSON: () => ({}),
+          }) as DOMRect;
+
+        tkTrigger.click();
+        assert.equal(tkTrigger.getAttribute('aria-controls'), 'labs-hub-window-menu');
+        // Viewport left = 2258 - 156 = 2102 -> relative to winEl (left 280) = 1822px
+        assert.equal(menu.style.left, '1822px', 'Menu left must be relative to .labs-hub-window containing block');
+        assert.equal(menu.style.top, '152px', 'Menu top must be relative to .labs-hub-window containing block');
+
+        // Window resize repositions open menu when trigger moves
+        tkTrigger.getBoundingClientRect = () =>
+          ({
+            left: 2246,
+            top: 240,
+            right: 2274,
+            bottom: 268,
+            width: 28,
+            height: 28,
+            x: 2246,
+            y: 240,
+            toJSON: () => ({}),
+          }) as DOMRect;
+        window.dispatchEvent(new window.Event('resize'));
+        // Right edge clamped inside winRect.right - 8 - menuW = 2272 - 156 = 2116 -> relative 1836px
+        assert.equal(menu.style.left, '1836px', 'Menu clamps inside .labs-hub-window right edge on resize');
+        assert.equal(menu.style.top, '172px', 'Resize updates vertical offset');
+
+        // Home / End navigation
+        let items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        assert.equal(document.activeElement, items[0]);
+        items[0].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[items.length - 1]);
+        items[items.length - 1].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[0]);
+
+        // Tab on first item (Float Window) must preventDefault, close menu, keep modal open, and focus trigger
+        const tabFirstEv = new window.KeyboardEvent('keydown', {
+          key: 'Tab',
+          bubbles: true,
+          cancelable: true,
+        });
+        items[0].dispatchEvent(tabFirstEv as unknown as Event);
+        assert.equal(tabFirstEv.defaultPrevented, true, 'Tab on first menu item must be prevented');
+        assert.equal(menu.hidden, true);
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'false');
+        assert.equal(tkTrigger.hasAttribute('aria-controls'), false);
+        assert.equal(hub.isOpen(), true);
+        assert.equal(document.activeElement, tkTrigger);
+
+        // ArrowUp on trigger opens menu with last item focused; Shift+Tab on last item closes deterministically to trigger
+        tkTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        assert.equal(menu.hidden, false);
+        assert.equal(document.activeElement, items[items.length - 1]);
+        const tabLastEv = new window.KeyboardEvent('keydown', {
+          key: 'Tab',
+          bubbles: true,
+          cancelable: true,
+        });
+        items[items.length - 1].dispatchEvent(tabLastEv as unknown as Event);
+        assert.equal(tabLastEv.defaultPrevented, true, 'Tab on last menu item must not wrap to searchInput');
+        assert.equal(menu.hidden, true);
+        assert.equal(hub.isOpen(), true);
+        assert.equal(document.activeElement, tkTrigger);
+
+        // Shift+Tab on first item also restores focus to trigger without leaving trigger
+        tkTrigger.click();
+        items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        const shiftTabEv = new window.KeyboardEvent('keydown', {
+          key: 'Tab',
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        items[0].dispatchEvent(shiftTabEv as unknown as Event);
+        assert.equal(shiftTabEv.defaultPrevented, true);
+        assert.equal(menu.hidden, true);
+        assert.equal(document.activeElement, tkTrigger);
+
+        // Click outside menu (inside modal) dismisses menu without closing modal
+        tkTrigger.click();
+        assert.equal(menu.hidden, false);
+        hub.el.querySelector<HTMLElement>('.labs-hub-title')!.click();
+        assert.equal(menu.hidden, true);
+        assert.equal(hub.isOpen(), true);
+
+        // Scroll on bodyEl dismisses menu
+        tkTrigger.click();
+        assert.equal(menu.hidden, false);
+        bodyEl.dispatchEvent(new window.Event('scroll') as unknown as Event);
+        assert.equal(menu.hidden, true);
+
+        // Async backend status update while menu is focused must not drop focus to document.body
+        tkTrigger.click();
+        assert.equal(menu.hidden, false);
+        const activeToolkitId = tkTrigger.dataset.toolkitId!;
+        setCachedBackendsStatus({
+          ok: true,
+          python_version: '3.11.9',
+          python_executable: '/usr/bin/python3',
+          env_type: 'venv',
+          env_name: 't',
+          total_packages: 1,
+          installed_packages: 1,
+          modes: {},
+          packages: [
+            {
+              id: activeToolkitId,
+              toolkit_id: activeToolkitId,
+              name: activeToolkitId,
+              category: 'test',
+              kind: 'python',
+              import_name: activeToolkitId,
+              pip_package: activeToolkitId,
+              installed: true,
+              version: '1.0',
+              mode: 'auto',
+              install_cmd: `pip install ${activeToolkitId}`,
+            },
+          ],
+        } as unknown as Parameters<typeof setCachedBackendsStatus>[0]);
+        assert.notEqual(document.activeElement, document.body, 'Grid refresh must not drop focus to document.body');
+        assert.equal(
+          (document.activeElement as HTMLElement | null)?.dataset.toolkitId,
+          activeToolkitId,
+          'Focus restores to matching rebuilt trigger',
+        );
+
+        // supportsPopout === false omits Pop Out menuitem
+        const rebuiltTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-action="open-window-mode-menu"]',
+        )!;
+        rebuiltTrigger.dataset.supportsPopout = 'false';
+        rebuiltTrigger.click();
+        items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        assert.equal(items.length, 1);
+        assert.equal(items[0].dataset.action, 'float-toolkit');
+      } finally {
+        resetBackendsStatusCacheForTests();
         hub.destroy();
       }
     });

@@ -35,6 +35,48 @@ const CATEGORY_SHORT_LABELS: Record<LabHubScienceCategory, string> = {
 
 export interface StudioWorkspaceOptions {
   actions: LabsHubActions;
+  onOpenLabsHub?: () => void;
+}
+
+const STUDIO_RECENT_LABS_KEY = 'halosight.recentStudioLabs.v1';
+const STUDIO_QUICK_LAUNCH_LIMIT = 8;
+const STUDIO_RECENT_LIMIT = 6;
+const DEFAULT_STUDIO_QUICK_LAUNCH_IDS: readonly string[] = [
+  'voigt-lab',
+  'ion-zoom',
+  'blind-finder',
+  'multisim-compare',
+  'ifu-viewer',
+  'sed-fitter',
+];
+
+function readRecentStudioLabIds(): string[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(STUDIO_RECENT_LABS_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function recordRecentStudioLabId(id: string): void {
+  const clean = id.trim();
+  if (!clean) return;
+  const next = [clean, ...readRecentStudioLabIds().filter((x) => x !== clean)].slice(
+    0,
+    STUDIO_RECENT_LIMIT,
+  );
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(STUDIO_RECENT_LABS_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // ignore storage quota/privacy failures
+  }
 }
 
 let studioWorkspaceStylesInjected = false;
@@ -152,6 +194,34 @@ function ensureStudioWorkspaceStyles(): void {
       background: #0f4c81;
       border-color: #0f4c81;
       color: #ffffff;
+    }
+    .cgs-studio-controls-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .cgs-studio-browse-btn {
+      height: 30px;
+      min-width: 24px;
+      min-height: 30px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: 1px solid var(--calm-hairline-hover, rgba(255, 255, 255, 0.16));
+      background: transparent;
+      color: var(--calm-text-primary, var(--text-primary));
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .cgs-studio-browse-btn:hover {
+      background: var(--bg-hover);
+    }
+    .cgs-studio-browse-btn:focus-visible {
+      outline: 2px solid var(--accent, #38bdf8);
+      outline-offset: 1px;
     }
     .cgs-studio-search {
       width: 240px;
@@ -301,6 +371,7 @@ function ensureStudioWorkspaceStyles(): void {
 export class StudioWorkspace {
   readonly el: HTMLElement;
   private readonly actions: LabsHubActions;
+  private readonly onOpenLabsHub?: () => void;
   private active = false;
   private category: LabsHubCategoryId = 'all';
   private starredOnly = false;
@@ -314,6 +385,7 @@ export class StudioWorkspace {
   constructor(opts: StudioWorkspaceOptions) {
     ensureStudioWorkspaceStyles();
     this.actions = opts.actions;
+    this.onOpenLabsHub = opts.onOpenLabsHub;
     this.el = document.createElement('section');
     this.el.id = 'cgs-ws-panel-studio';
     this.el.className = 'cgs-studio-workspace';
@@ -346,7 +418,7 @@ export class StudioWorkspace {
       <div class="cgs-studio-header">
         <div class="cgs-studio-heading">
           <h1 class="cgs-studio-title">Studio Workspace</h1>
-          <p class="cgs-studio-subtitle">Workflows, agent runs, and built-in labs. Open Labs in the top bar for standalone toolkits.</p>
+          <p class="cgs-studio-subtitle">Workflows, agent runs, Python, HPC, and quick-launch labs. Open Labs in the top bar for standalone toolkits.</p>
         </div>
         <div class="cgs-studio-quick-actions" role="group" aria-label="Workspace quick actions">
           <button
@@ -397,13 +469,21 @@ export class StudioWorkspace {
             ${catsHtml}
           </div>
         </div>
-        <input
-          type="search"
-          class="cgs-studio-search"
-          data-slot="studio-search"
-          placeholder="Filter labs..."
-          aria-label="Filter labs"
-        />
+        <div class="cgs-studio-controls-right">
+          <input
+            type="search"
+            class="cgs-studio-search"
+            data-slot="studio-search"
+            placeholder="Search all labs..."
+            aria-label="Filter labs"
+          />
+          <button
+            type="button"
+            class="cgs-studio-browse-btn"
+            data-action="browse-all-labs"
+            data-tooltip="Open Labs Hub to browse all labs and toolkits"
+          >Browse all labs</button>
+        </div>
       </div>
       <div class="cgs-studio-grid" data-slot="studio-grid"></div>
     `;
@@ -421,6 +501,11 @@ export class StudioWorkspace {
           this.actions[key]?.();
         }
       });
+    });
+
+    this.el.querySelector('[data-action="browse-all-labs"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
+      this.onOpenLabsHub?.();
     });
 
     this.starredBtnEl.addEventListener('click', () => {
@@ -476,6 +561,11 @@ export class StudioWorkspace {
       }
       const cardBtn = target.closest<HTMLButtonElement>('[data-lab-action]');
       if (cardBtn) {
+        const labId = cardBtn.dataset.labId;
+        if (labId) {
+          recordRecentStudioLabId(labId);
+          this.renderCards();
+        }
         const key = cardBtn.dataset.labAction as keyof LabsHubActions | undefined;
         if (key && this.actions[key]) {
           uisfx.play('popover-open');
@@ -510,16 +600,60 @@ export class StudioWorkspace {
     syncSwipePillIndicator(this.catsEl, activeBtn);
   }
 
+  private getVisibleEntries() {
+    const favorites = getLabFavorites();
+    const hasSearch = this.query.trim().length > 0;
+    if (hasSearch) {
+      const searched = filterLabsHubEntries(
+        LABS_HUB_CATALOG,
+        this.starredOnly ? 'all' : this.category,
+        this.query,
+      );
+      return this.starredOnly
+        ? searched.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
+        : sortWithFavoritesFirst(searched, (entry) => favoriteKeyForLab(entry.id), favorites);
+    }
+
+    if (this.starredOnly) {
+      return LABS_HUB_CATALOG.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)));
+    }
+
+    // Deduplicate against LabsHubModal: at rest show only pinned (starred) + recent + compact quick-launch subset.
+    const pool = filterLabsHubEntries(LABS_HUB_CATALOG, this.category, '');
+    const byId = new Map(pool.map((entry) => [entry.id, entry]));
+    const selected: typeof pool = [];
+    const seen = new Set<string>();
+    const addEntry = (entry: (typeof pool)[number] | undefined) => {
+      if (!entry || seen.has(entry.id)) return;
+      seen.add(entry.id);
+      selected.push(entry);
+    };
+
+    for (const entry of pool) {
+      if (favorites.has(favoriteKeyForLab(entry.id))) {
+        addEntry(entry);
+      }
+    }
+    for (const recentId of readRecentStudioLabIds()) {
+      if (selected.length >= STUDIO_QUICK_LAUNCH_LIMIT) break;
+      addEntry(byId.get(recentId));
+    }
+    if (this.category === 'all') {
+      for (const defaultId of DEFAULT_STUDIO_QUICK_LAUNCH_IDS) {
+        if (selected.length >= STUDIO_QUICK_LAUNCH_LIMIT) break;
+        addEntry(byId.get(defaultId));
+      }
+    }
+    for (const entry of pool) {
+      if (selected.length >= Math.min(STUDIO_QUICK_LAUNCH_LIMIT, 6)) break;
+      addEntry(entry);
+    }
+    return selected;
+  }
+
   private renderCards(): void {
     const favorites = getLabFavorites();
-    const baseEntries = filterLabsHubEntries(
-      LABS_HUB_CATALOG,
-      this.starredOnly ? 'all' : this.category,
-      this.query,
-    );
-    const filtered = this.starredOnly
-      ? baseEntries.filter((entry) => favorites.has(favoriteKeyForLab(entry.id)))
-      : sortWithFavoritesFirst(baseEntries, (entry) => favoriteKeyForLab(entry.id), favorites);
+    const filtered = this.getVisibleEntries();
 
     if (filtered.length === 0) {
       const msg = this.starredOnly
@@ -528,7 +662,7 @@ export class StudioWorkspace {
       this.gridEl.innerHTML = `
         <div class="cgs-studio-empty" data-slot="studio-empty" role="status" aria-live="polite">
           <p class="cgs-studio-empty-msg">${msg}</p>
-          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Show all labs</button>
+          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Reset filter</button>
         </div>
       `;
       return;
@@ -576,6 +710,7 @@ export class StudioWorkspace {
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
+      this.renderCards();
       requestAnimationFrame(() => this.syncCategoryPills());
     }
   }

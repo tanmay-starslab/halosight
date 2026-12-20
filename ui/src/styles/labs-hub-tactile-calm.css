@@ -116,6 +116,88 @@
   flex-shrink: 0;
 }
 
+.labs-hub-window-menu-trigger {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.labs-hub-window-menu-trigger:hover,
+.labs-hub-window-menu-trigger[aria-expanded='true'] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.labs-hub-window-menu-trigger:focus-visible {
+  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline-offset: 2px;
+}
+
+.labs-hub-window-menu {
+  position: fixed;
+  z-index: calc(var(--z-modal) + 10);
+  min-width: 156px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.labs-hub-window-menu[hidden] {
+  display: none;
+}
+
+.labs-hub-window-menu-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 24px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.labs-hub-window-menu-item:hover,
+.labs-hub-window-menu-item:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.labs-hub-window-menu-item:focus-visible {
+  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline-offset: -2px;
+}
+
 .labs-hub-toolkits-head {
   display: flex;
   align-items: center;
@@ -209,7 +291,9 @@
 
 @media (prefers-reduced-motion: reduce) {
   .labs-hub-status,
-  .labs-hub-backends-shortcut {
+  .labs-hub-backends-shortcut,
+  .labs-hub-window-menu-trigger,
+  .labs-hub-window-menu-item {
     transition: none;
   }
 }
