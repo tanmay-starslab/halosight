@@ -1,0 +1,189 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "pyigm"
+name = "pyigm"
+summary = "IGM/CGM H I column density distribution f(N_HI, X), cosmic incidence l(z) for pLLS/LLS/DLA, Omega_HI, mean free path, and CGM covering fraction via pyigm"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "pyigm"          # built-in kernel: /api/toolkits/pyigm/run
+
+[upstream]
+package = "pyigm"
+import = "pyigm"
+tested_version = "0.1.dev0"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://github.com/pyigm/pyigm"
+citation = "Prochaska et al. 2017, pyigm/pyigm; Prochaska et al. 2014, MNRAS 438, 476; Inoue et al. 2014, MNRAS 442, 1805"
+bibcode = "2017zndo.1045480P"
+backend_id = "pyigm"               # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "absorber_catalog"
+kind = "absorber_table"
+label = "H I absorber / sightline catalog (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with columns log_nhi (or logN / NHI), optional z / redshift, r_kpc / r_over_rvir, and log_f_nx"
+example = "examples/demo_igm_absorbers.csv"
+
+[[options]]
+id = "cddf_model"
+type = "enum"
+label = "CDDF model f(N_HI, X)"
+choices = ["prochaska2014", "inoue2014", "double_power_law"]
+default = "prochaska2014"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Evaluation redshift z"
+default = 2.4
+min = 0.0
+max = 12.0
+
+[[options]]
+id = "log_nhi_min"
+type = "float"
+label = "Minimum log10(N_HI / cm^-2)"
+default = 12.0
+min = 10.0
+max = 22.0
+
+[[options]]
+id = "log_nhi_max"
+type = "float"
+label = "Maximum log10(N_HI / cm^-2)"
+default = 22.0
+min = 12.0
+max = 24.0
+
+[[options]]
+id = "n_cddf_bins"
+type = "int"
+label = "CDDF grid bins"
+default = 60
+min = 16
+max = 200
+advanced = true
+
+[[options]]
+id = "gamma_z"
+type = "float"
+label = "Redshift evolution index gamma_z"
+default = 1.5
+min = -2.0
+max = 6.0
+advanced = true
+
+[[options]]
+id = "dpl_log_n_star"
+type = "float"
+label = "DPL break log10(N* / cm^-2)"
+default = 20.5
+min = 17.0
+max = 22.5
+when = "cddf_model == double_power_law"
+advanced = true
+
+[[options]]
+id = "dpl_beta_1"
+type = "float"
+label = "DPL faint-end slope beta_1"
+default = 1.25
+min = 0.2
+max = 4.0
+when = "cddf_model == double_power_law"
+advanced = true
+
+[[options]]
+id = "dpl_beta_2"
+type = "float"
+label = "DPL bright-end slope beta_2"
+default = 2.65
+min = 0.5
+max = 6.0
+when = "cddf_model == double_power_law"
+advanced = true
+
+[[options]]
+id = "z_min"
+type = "float"
+label = "Incidence curve minimum z"
+default = 0.0
+min = 0.0
+max = 10.0
+advanced = true
+
+[[options]]
+id = "z_max"
+type = "float"
+label = "Incidence curve maximum z"
+default = 5.5
+min = 0.1
+max = 12.0
+advanced = true
+
+[[options]]
+id = "n_z_bins"
+type = "int"
+label = "Incidence curve z bins"
+default = 24
+min = 8
+max = 120
+advanced = true
+
+[[options]]
+id = "r_vir_kpc"
+type = "float"
+label = "CGM host virial radius R_vir (kpc)"
+default = 160.0
+min = 10.0
+max = 1500.0
+
+[[options]]
+id = "log_mstar"
+type = "float"
+label = "Host stellar mass log10(M* / Msun)"
+default = 10.4
+min = 6.0
+max = 13.0
+
+[[options]]
+id = "log_nhi_threshold"
+type = "float"
+label = "CGM covering threshold log10(N_HI)"
+default = 14.5
+min = 11.0
+max = 22.0
+
+[[options]]
+id = "galaxy_population"
+type = "enum"
+label = "Host galaxy population"
+choices = ["star_forming", "quiescent", "all"]
+default = "star_forming"
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "CDDF & redshift evolution plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run pyigm"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:cddf", "table:incidence", "table:catalog", "figure:pyigm", "json:results"]
+
+[cluster]
+supported = false

@@ -1,0 +1,196 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "galax"
+name = "galax (JAX)"
+summary = "Differentiable galactic dynamics in JAX: composite Milky Way potentials, orbit integration, and midplane rotation curves via galax"
+env = "jax"                        # managed environment group (toolkits/envs/jax)
+native_fallback = "galax"          # built-in kernel: /api/toolkits/galax/run
+
+[upstream]
+package = "galax"
+import = "galax"
+tested_version = "0.1.0"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/GalacticDynamics/galax"
+citation = "Starkman et al. 2024, GalacticDynamics/galax; Chen et al. 2025, ApJS 276, 32"
+bibcode = "2024zndo.11553485S"
+backend_id = "galax"               # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "initial_conditions"
+kind = "phase_space_table"
+label = "Initial phase-space table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional CSV/TSV/ASCII table with Galactocentric Cartesian columns (x_kpc, y_kpc, z_kpc, vx_kms, vy_kms, vz_kms, optional label). Leave empty to integrate the default solar-circle IC."
+example = "examples/demo_orbits_ic.csv"
+
+[[options]]
+id = "workflow"
+type = "enum"
+label = "Workflow"
+choices = ["orbit", "potential_profile"]
+default = "orbit"
+help = "orbit integrates 3D trajectories and computes the potential profile; potential_profile evaluates the composite rotation curve and density profile only"
+
+[[options]]
+id = "t_total_gyr"
+type = "float"
+label = "Integration duration (Gyr)"
+default = 1.5
+min = 0.05
+max = 10.0
+
+[[options]]
+id = "n_steps"
+type = "int"
+label = "Integration steps"
+default = 200
+min = 16
+max = 2000
+
+[[options]]
+id = "x_kpc"
+type = "float"
+label = "Initial x (kpc)"
+default = 8.122
+min = -200.0
+max = 200.0
+
+[[options]]
+id = "y_kpc"
+type = "float"
+label = "Initial y (kpc)"
+default = 0.0
+min = -200.0
+max = 200.0
+
+[[options]]
+id = "z_kpc"
+type = "float"
+label = "Initial z (kpc)"
+default = 0.025
+min = -200.0
+max = 200.0
+
+[[options]]
+id = "vx_kms"
+type = "float"
+label = "Initial v_x (km/s)"
+default = 11.1
+min = -1500.0
+max = 1500.0
+
+[[options]]
+id = "vy_kms"
+type = "float"
+label = "Initial v_y (km/s)"
+default = 232.24
+min = -1500.0
+max = 1500.0
+
+[[options]]
+id = "vz_kms"
+type = "float"
+label = "Initial v_z (km/s)"
+default = 7.25
+min = -1500.0
+max = 1500.0
+
+[[options]]
+id = "bulge_mass_1e10"
+type = "float"
+label = "Hernquist bulge mass (10^10 Msun)"
+default = 0.5
+min = 0.0
+max = 50.0
+advanced = true
+
+[[options]]
+id = "bulge_a_kpc"
+type = "float"
+label = "Bulge scale radius a (kpc)"
+default = 0.6
+min = 0.02
+max = 20.0
+advanced = true
+
+[[options]]
+id = "disk_mass_1e10"
+type = "float"
+label = "Miyamoto-Nagai disk mass (10^10 Msun)"
+default = 6.8
+min = 0.0
+max = 100.0
+advanced = true
+
+[[options]]
+id = "disk_a_kpc"
+type = "float"
+label = "Disk scale length a (kpc)"
+default = 3.0
+min = 0.1
+max = 30.0
+advanced = true
+
+[[options]]
+id = "disk_b_kpc"
+type = "float"
+label = "Disk scale height b (kpc)"
+default = 0.28
+min = 0.02
+max = 10.0
+advanced = true
+
+[[options]]
+id = "halo_mvir_1e12"
+type = "float"
+label = "NFW halo mass M_vir (10^12 Msun)"
+default = 0.8
+min = 0.0
+max = 10.0
+advanced = true
+
+[[options]]
+id = "halo_rs_kpc"
+type = "float"
+label = "NFW halo scale radius r_s (kpc)"
+default = 16.0
+min = 0.5
+max = 100.0
+advanced = true
+
+[[options]]
+id = "halo_c_vir"
+type = "float"
+label = "NFW concentration c_vir"
+default = 12.0
+min = 1.5
+max = 40.0
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Orbit & rotation curve plot"
+default = true
+
+[[actions]]
+id = "integrate"
+label = "Run galax (JAX)"
+entry = "adapter.py:integrate"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:orbits", "table:rotation_curve", "figure:galax", "json:results"]
+
+[cluster]
+supported = false
