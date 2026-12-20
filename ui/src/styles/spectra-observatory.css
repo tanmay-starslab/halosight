@@ -831,8 +831,8 @@
     }
     .spectra-subset-badge {
       position: static;
-      min-height: 24px;
-      height: 24px;
+      min-height: 26px;
+      height: 26px;
       max-width: 100%;
       padding: 0 2px 0 8px;
       border-radius: 6px;

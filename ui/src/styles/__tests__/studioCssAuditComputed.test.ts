@@ -545,6 +545,8 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         ({ document }) => {
           loadSheets(document, ['studio.css', 'observatory-2d-inspector.css']);
           ensureFitsWorkspaceStyles();
+          const fitsStyleText = document.getElementById('cgs-fits-workspace-styles')?.textContent ?? '';
+          assert.match(fitsStyleText, /\.cgs-fits-body\s*>\s*\.obs2d-pv-panel\s*\{[^}]*height:\s*clamp\(/);
           const pv = nest(document, '.cgs-fits-body', '.obs2d-pv-panel');
           assert.equal(getComputedStyle(pv).minHeight, '140px');
           const pvVisible = nest(document, '.cgs-fits-body', '.obs2d-pv-panel.visible');
@@ -582,6 +584,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         const row = nest(document, '.studio-shell', '.spectra-row-primary');
         const csRow = getComputedStyle(row);
         assert.equal(csRow.overflowX, 'auto');
+        assert.equal(csRow.scrollbarWidth, 'none');
         assert.equal(csRow.flexWrap, 'wrap');
         assertMinWidthZero(row, '.spectra-row-primary');
         const scrubber = nest(document, '.spectra-scrubber-group');
@@ -622,6 +625,7 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       document.documentElement.setAttribute('data-theme', 'dark');
       const tab = nest(document, 'button.ezs-tab.active');
       const cs = getComputedStyle(tab);
+      assert.ok(parse(cs.backgroundColor)[3] > 0, `Expected non-transparent .ezs-tab.active background, got "${cs.backgroundColor}"`);
       const bg = over(cs.backgroundColor, [0, 0, 0]);
       const fg = over(cs.color, bg);
       const r = ratio(fg, bg);
@@ -635,12 +639,15 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       injectRockstarToolkitStyles();
       ensurePynbodyToolkitStyles();
       const root = document.documentElement;
-      const sample = (selectors: string[]) =>
-        selectors.map((sel) => {
+      // Clear mounted probes between theme passes: happy-dom caches computed styles across ancestor data-theme changes.
+      const sample = (selectors: string[]) => {
+        document.body.replaceChildren();
+        return selectors.map((sel) => {
           const el = nest(document, sel);
           const cs = getComputedStyle(el);
           return [sel, `${cs.backgroundColor}|${cs.color}|${cs.borderTopColor}`] as const;
         });
+      };
 
       const rockstarSels = [
         '.rockstar-tk-header',
@@ -747,11 +754,17 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         for (const theme of ['dark', 'light']) {
           root.setAttribute('data-theme', theme);
           const rs = getComputedStyle(root);
+          const wantBg = rs.getPropertyValue('--bg-surface').trim();
+          const wantBorder = rs.getPropertyValue('--border-subtle').trim();
+          const wantColor = rs.getPropertyValue('--accent-text').trim();
+          assert.ok(wantBg !== '', `${theme} --bg-surface must resolve`);
+          assert.ok(wantBorder !== '', `${theme} --border-subtle must resolve`);
+          assert.ok(wantColor !== '', `${theme} --accent-text must resolve`);
           for (const sel of ['[data-caliper-readout]', '.spectra-caliper-badge']) {
             const cs = getComputedStyle(nest(document, sel));
-            assert.equal(cs.backgroundColor, rs.getPropertyValue('--bg-surface').trim(), `${theme} ${sel} bg`);
-            assert.equal(cs.borderTopColor, rs.getPropertyValue('--border-subtle').trim(), `${theme} ${sel} border`);
-            assert.equal(cs.color, rs.getPropertyValue('--accent-text').trim(), `${theme} ${sel} color`);
+            assert.equal(cs.backgroundColor, wantBg, `${theme} ${sel} bg`);
+            assert.equal(cs.borderTopColor, wantBorder, `${theme} ${sel} border`);
+            assert.equal(cs.color, wantColor, `${theme} ${sel} color`);
           }
         }
         for (const sel of ['button.spectra-caliper-clear', 'button[data-caliper-latex]', 'button.spectra-caliper-latex']) {
@@ -772,19 +785,43 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
       ensureObsOverlayStyles();
       ensureZoomStyles();
 
-      const targets: Array<[string, number, number]> = [
-        ['button.spectra-subset-clear', 24, 24],
-        ['button.ion-zoom-lsf-clear', 24, 24],
-        ['button.ion-zoom-continuum-deg-btn', 24, 24],
-        ['button.obs-bibtex-btn', 24, 24],
-        ['button.ce-mini-action', 24, 24],
+      const targets: Array<{ path: string[]; minW: number; minH: number; minParentH?: number }> = [
+        { path: ['.spectra-subset-badge', 'button.spectra-subset-clear'], minW: 24, minH: 24, minParentH: 26 },
+        { path: ['button.ion-zoom-lsf-clear'], minW: 24, minH: 24 },
+        { path: ['button.ion-zoom-continuum-deg-btn'], minW: 24, minH: 24 },
+        { path: ['.obs-scorecard-pill', 'button.obs-bibtex-btn'], minW: 24, minH: 24, minParentH: 26 },
+        { path: ['button.ce-mini-action'], minW: 24, minH: 24 },
       ];
-      for (const [sel, minW, minH] of targets) {
-        const cs = getComputedStyle(nest(document, sel));
+      for (const { path, minW, minH, minParentH } of targets) {
+        const el = nest(document, ...path);
+        const sel = path.join(' > ');
+        const cs = getComputedStyle(el);
         const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
         const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
         assert.ok(w >= minW, `${sel} computed width/minWidth must be >= ${minW}px, got ${w}px`);
         assert.ok(h >= minH, `${sel} computed height/minHeight must be >= ${minH}px, got ${h}px`);
+        if (cs.maxWidth && cs.maxWidth !== 'none') {
+          assert.ok(parseFloat(cs.maxWidth) >= minW, `${sel} maxWidth (${cs.maxWidth}) must not clamp below ${minW}px`);
+        }
+        if (cs.maxHeight && cs.maxHeight !== 'none') {
+          assert.ok(parseFloat(cs.maxHeight) >= minH, `${sel} maxHeight (${cs.maxHeight}) must not clamp below ${minH}px`);
+        }
+        if (minParentH !== undefined) {
+          const parentCs = getComputedStyle(el.parentElement!);
+          const parentH = Math.max(parseFloat(parentCs.minHeight) || 0, parseFloat(parentCs.height) || 0);
+          const borderV = (parseFloat(parentCs.borderTopWidth) || 0) + (parseFloat(parentCs.borderBottomWidth) || 0);
+          assert.ok(parentH >= minParentH, `${path[0]} parent height/minHeight must be >= ${minParentH}px, got ${parentH}px`);
+          assert.ok(
+            parentH - borderV >= minH,
+            `${path[0]} inner content height (${parentH} - ${borderV}) must fit >= ${minH}px child`,
+          );
+          if (parentCs.maxHeight && parentCs.maxHeight !== 'none') {
+            assert.ok(
+              parseFloat(parentCs.maxHeight) >= minParentH,
+              `${path[0]} maxHeight (${parentCs.maxHeight}) must not clamp below ${minParentH}px`,
+            );
+          }
+        }
       }
     });
   });

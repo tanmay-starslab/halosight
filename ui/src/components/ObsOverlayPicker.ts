@@ -224,7 +224,8 @@ export function ensureObsOverlayStyles(): void {
       display: inline-flex;
       align-items: center;
       gap: 6px;
-      height: 23px;
+      min-height: 26px;
+      height: auto;
       padding: 0 7px;
       border-radius: 6px;
       border: 1px solid rgba(244, 63, 94, 0.42);
