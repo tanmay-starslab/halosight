@@ -31,13 +31,23 @@ def defaults(**over):
     return opts
 
 
-def run_job(tmp_path: Path, toolkit_dir: Path, entry: str, inputs: dict, options: dict):
+def load_runtime():
+    spec = importlib.util.spec_from_file_location("halosight_lab_run_mod", RUNTIME)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_job(tmp_path: Path, toolkit_dir: Path, entry: str, inputs: dict, options: dict, input_limits: dict | None = None):
     job = tmp_path / "job"
     job.mkdir()
-    (job / "request.json").write_text(json.dumps({
+    payload = {
         "toolkit": toolkit_dir.name, "action": "a", "entry": entry,
         "toolkit_dir": str(toolkit_dir), "inputs": inputs, "options": options,
-    }))
+    }
+    if input_limits is not None:
+        payload["input_limits"] = input_limits
+    (job / "request.json").write_text(json.dumps(payload))
     proc = subprocess.run([sys.executable, "-I", str(RUNTIME), "--job-dir", str(job)],
                           capture_output=True, text=True, timeout=600)
     events = [json.loads(line) for line in (job / "events.ndjson").read_text().splitlines()]
@@ -88,6 +98,118 @@ def test_runtime_refuses_adapter_outside_toolkit(tmp_path):
     (tmp_path / "evil.py").write_text("def run(ctx, i, o):\n    return {}\n")
     proc, _, ev = run_job(tmp_path, tk, "../evil.py:run", {}, {})
     assert proc.returncode == 1 and "not found" in ev[-1]["error"]
+
+
+def test_runtime_copy_dir_confined_and_caps(tmp_path):
+    import os
+
+    rt = load_runtime()
+    src = tmp_path / "output_00001"
+    (src / "sub").mkdir(parents=True)
+    (src / "info.txt").write_bytes(b"hello")
+    (src / "sub" / "data.bin").write_bytes(b"world!")
+
+    dst = tmp_path / "dst_ok"
+    total, digest = rt._copy_dir_confined(src, dst)
+    assert total == 11
+    assert len(digest) == 64
+    assert (dst / "info.txt").read_bytes() == b"hello"
+    assert (dst / "sub" / "data.bin").read_bytes() == b"world!"
+
+    # max_bytes cap enforced across files
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        rt._copy_dir_confined(src, tmp_path / "dst_small", max_bytes=10)
+
+    # max_entries cap enforced
+    with pytest.raises(ValueError, match="maximum entry limit"):
+        rt._copy_dir_confined(src, tmp_path / "dst_entries", max_entries=2)
+
+    if hasattr(os, "symlink"):
+        # Confined internal regular-file symlink is materialized safely
+        src_file_sym = tmp_path / "src_file_sym"
+        (src_file_sym / "sub").mkdir(parents=True)
+        (src_file_sym / "info.txt").write_bytes(b"abc")
+        (src_file_sym / "alias.txt").symlink_to(src_file_sym / "info.txt")
+        dst_file_sym = tmp_path / "dst_file_sym"
+        total_sym, _ = rt._copy_dir_confined(src_file_sym, dst_file_sym)
+        assert total_sym == 6
+        assert not (dst_file_sym / "alias.txt").is_symlink()
+        assert (dst_file_sym / "alias.txt").read_bytes() == b"abc"
+
+        # Confined internal directory symlink is rejected explicitly (never silently dropped)
+        src_dir_sym = tmp_path / "src_dir_sym"
+        (src_dir_sym / "actual").mkdir(parents=True)
+        (src_dir_sym / "actual" / "data.bin").write_bytes(b"123")
+        (src_dir_sym / "snapshot").symlink_to(src_dir_sym / "actual")
+        with pytest.raises(ValueError, match="directory symlink"):
+            rt._copy_dir_confined(src_dir_sym, tmp_path / "dst_dir_sym")
+
+        # Escaping file symlink is rejected
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"secret")
+        src_esc = tmp_path / "src_esc"
+        src_esc.mkdir()
+        (src_esc / "leak.txt").symlink_to(outside)
+        with pytest.raises(ValueError, match="escapes"):
+            rt._copy_dir_confined(src_esc, tmp_path / "dst_esc")
+
+        # Broken symlink is rejected
+        src_broken = tmp_path / "src_broken"
+        src_broken.mkdir()
+        (src_broken / "dangling").symlink_to(tmp_path / "does_not_exist")
+        with pytest.raises(ValueError, match="broken or unreadable"):
+            rt._copy_dir_confined(src_broken, tmp_path / "dst_broken")
+
+    if hasattr(os, "mkfifo"):
+        src_fifo = tmp_path / "src_fifo"
+        src_fifo.mkdir()
+        os.mkfifo(src_fifo / "pipe.fifo")
+        with pytest.raises(ValueError, match="not a regular file"):
+            rt._copy_dir_confined(src_fifo, tmp_path / "dst_fifo")
+
+
+def test_runtime_enforces_allow_dir_and_input_limits_on_run(tmp_path):
+    tk = tmp_path / "tk"
+    tk.mkdir()
+    (tk / "adapter.py").write_text(
+        "from pathlib import Path\n"
+        "def inspect(ctx, inputs, options):\n"
+        "    p = Path(inputs['snap'])\n"
+        "    return {'files': sorted(x.name for x in p.iterdir())}\n"
+    )
+    snap = tmp_path / "output_00001"
+    snap.mkdir()
+    (snap / "a.dat").write_bytes(b"123456")
+
+    # Without allow_dir, directory input must be rejected
+    sub1 = tmp_path / "no_allow"
+    sub1.mkdir()
+    proc, _, ev = run_job(sub1, tk, "adapter.py:inspect", {"snap": str(snap)}, {})
+    assert proc.returncode == 1
+    assert "does not accept directories" in ev[-1]["error"]
+
+    # With allow_dir=True and sufficient budget, directory input succeeds
+    sub2 = tmp_path / "allow_ok"
+    sub2.mkdir()
+    proc, job, ev = run_job(
+        sub2, tk, "adapter.py:inspect", {"snap": str(snap)}, {},
+        input_limits={"snap": {"allow_dir": True, "max_bytes": 100, "max_entries": 10}},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert ev[-1]["ok"] is True and ev[-1]["summary"] == {"files": ["a.dat"]}
+    prov = json.loads((job / "provenance.json").read_text())
+    assert prov["inputs"]["snap"]["kind"] == "directory"
+    assert prov["inputs"]["snap"]["bytes"] == 6
+
+    # If directory grows past max_bytes after queuing, runtime copy enforces budget
+    sub3 = tmp_path / "allow_over"
+    sub3.mkdir()
+    proc, _, ev = run_job(
+        sub3, tk, "adapter.py:inspect", {"snap": str(snap)}, {},
+        input_limits={"snap": {"allow_dir": True, "max_bytes": 4, "max_entries": 10}},
+    )
+    assert proc.returncode == 1
+    assert "maximum allowed size" in ev[-1]["error"]
 
 
 # ---------------------------------------------------------------- PyNeb (real package)

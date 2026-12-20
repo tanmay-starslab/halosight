@@ -107,11 +107,8 @@ function drawFivePointStar(
   ctx.restore();
 }
 
-let stylesInjected = false;
-function ensureMorphEnvStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
-  if (document.getElementById('cgs-morph-env-styles')) return;
+export function ensureMorphEnvStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById('cgs-morph-env-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-morph-env-styles';
   style.textContent = `
@@ -206,6 +203,11 @@ function ensureMorphEnvStyles(): void {
       background: #ffffff;
     }
     .me-seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       font-size: 11px;
       font-weight: 500;
       padding: 3px 7px;

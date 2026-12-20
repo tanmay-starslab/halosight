@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Targeted tests for ism-the-well-web-0 discovery metadata, attribution, and caveats in portals/ism."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import dataset_conformance as dc  # noqa: E402
+
+EXPECTED_SYNTHETIC_IDS = [
+    "RTML_50pc",
+    "CloudCrush_200pc",
+    "GMC_STARFORGE_20pc",
+    "Superbubble_500pc",
+    "ShatteringMist_10pc",
+    "ISM_1kpc",
+]
+EXPECTED_WELL_IDS = [
+    "supernova_explosion_64_t29",
+    "supernova_explosion_64_t58",
+]
+
+
+def _extract_portal_data(html: str) -> dict:
+    marker = "const DATA = "
+    start = html.index(marker) + len(marker)
+    end = html.index(";\n", start)
+    return json.loads(html[start:end])
+
+
+class TestIsmPortalTheWellWiring(unittest.TestCase):
+    def setUp(self) -> None:
+        self.galaxies_json = json.loads(
+            (ROOT / "portals" / "ism" / "data" / "galaxies.json").read_text(encoding="utf-8")
+        )
+        self.portal_html = (ROOT / "portals" / "ism" / "index.html").read_text(encoding="utf-8")
+        self.portal_data = _extract_portal_data(self.portal_html)
+        self.registry = dc.load_registry()
+        self.standalone = next(
+            r for r in self.registry["standalone_datasets"] if r["id"] == "ism-the-well-supernova-64"
+        )
+        self.card = (ROOT / "docs" / "dataset_cards" / "ism-the-well-web-0.md").read_text(
+            encoding="utf-8"
+        )
+
+    def test_existing_synthetic_ism_atlas_3d_objects_preserved(self) -> None:
+        for src_name, gx in (("galaxies.json", self.galaxies_json), ("index.html", self.portal_data["galaxies"])):
+            self.assertEqual(gx["default"], "RTML_50pc", src_name)
+            self.assertEqual(
+                gx["viz_base"],
+                "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/",
+                src_name,
+            )
+            self.assertEqual([e["id"] for e in gx["list"]], EXPECTED_SYNTHETIC_IDS, src_name)
+            for entry in gx["list"]:
+                self.assertTrue(entry["viz"], (src_name, entry["id"]))
+
+    def test_real_cell_bundles_metadata_and_urls_match_registry(self) -> None:
+        rcb_json = self.galaxies_json["real_cell_bundles"]
+        rcb_html = self.portal_data["galaxies"]["real_cell_bundles"]
+        self.assertEqual(rcb_json, rcb_html)
+
+        self.assertEqual(rcb_json["dataset_id"], "ism-the-well-supernova-64")
+        self.assertEqual(rcb_json["hf_repo"], "tanmay-starslab/ism-the-well-web-0")
+        self.assertEqual(
+            rcb_json["repo_url"],
+            "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
+        )
+        self.assertEqual(rcb_json["upstream_hf_repo"], "polymathic-ai/supernova_explosion_64")
+        self.assertEqual(rcb_json["license"], "CC-BY-4.0")
+        self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
+        self.assertIn("no 3D viz cubes", rcb_json["provenance_note"])
+
+        bundles_by_id = {b["id"]: b for b in rcb_json["list"]}
+        self.assertEqual(list(bundles_by_id), EXPECTED_WELL_IDS)
+
+        reg_by_id = {b["object_id"]: b for b in self.standalone["bundles"]}
+        self.assertEqual(set(bundles_by_id), set(reg_by_id))
+
+        for oid, b in bundles_by_id.items():
+            rb = reg_by_id[oid]
+            expected_dir = rcb_json["cells_base"].replace("{id}", oid)
+            obj = dc.standalone_object(self.standalone, rb)
+            self.assertEqual(expected_dir, obj.cells.base)
+            self.assertEqual(b["gas_cgs1_url"], f"{expected_dir}gas.cgs1")
+            self.assertEqual(b["manifest_url"], f"{expected_dir}manifest.json")
+            self.assertEqual(b["gas_cgs1_bytes"], rb["gas_cgs1_bytes"])
+            self.assertEqual(b["gas_cgs1_sha256"], rb["gas_cgs1_sha256"])
+            self.assertEqual(b["manifest_bytes"], rb["manifest_bytes"])
+            self.assertEqual(b["manifest_sha256"], rb["manifest_sha256"])
+            self.assertEqual(b["grid_shape"], [64, 64, 64])
+            self.assertEqual(b["num_cells"], 262144)
+            self.assertEqual(b["hsml_kpc"], 0.0009375)
+            self.assertEqual(b["license"], "CC-BY-4.0")
+            self.assertFalse(b["viz"])
+
+    def test_cc_by_4_attribution_and_honest_caveats_present(self) -> None:
+        rcb = self.galaxies_json["real_cell_bundles"]
+        attr_text = "\n".join(rcb["attribution"])
+        self.assertIn("Hirashima", attr_text)
+        self.assertIn("10.1093/mnras/stad2864", attr_text)
+        self.assertIn("arXiv:2311.08460", attr_text)
+        self.assertIn("Ohana", attr_text)
+        self.assertIn("10.52202/079017-1430", attr_text)
+
+        caveats_text = "\n".join(rcb["caveats"])
+        for needle in ("hsml=dx", "64^3", "solar_scaled_Z", "X_H=0.76", "cloudy_table"):
+            self.assertIn(needle, caveats_text)
+
+        # Credits modal in portals/ism/index.html must also carry CC-BY-4.0 attribution and caveats.
+        m = re.search(r'<p id="lic-real-cells">.*?</p>', self.portal_html, re.S)
+        self.assertIsNotNone(m, "missing #lic-real-cells in portals/ism/index.html")
+        lic_p = m.group(0)
+        for needle in (
+            "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
+            "CC-BY-4.0",
+            "supernova_explosion_64_t29",
+            "supernova_explosion_64_t58",
+            "Hirashima",
+            "Ohana",
+            "hsml = dx",
+            "64³",
+            "solar_scaled_Z",
+        ):
+            self.assertIn(needle, lic_p)
+
+        # Dataset card keeps CC-BY-4.0 attribution and caveats consistent.
+        for needle in ("cc-by-4.0", "hsml = dx", "64^3", "solar_scaled_Z"):
+            self.assertIn(needle, self.card)
+
+    def test_galaxies_js_galaxy_index_loads_cleanly(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not found")
+        script = (
+            "import { galaxyIndex } from './portals/ism/js/galaxies.js';"
+            "import fs from 'node:fs';"
+            "const g = JSON.parse(fs.readFileSync('./portals/ism/data/galaxies.json', 'utf8'));"
+            "const ix = galaxyIndex({ galaxies: g });"
+            "if (!ix || ix.default !== 'RTML_50pc' || ix.list.length !== 6) process.exit(1);"
+        )
+        res = subprocess.run(
+            [node, "--input-type=module", "-e", script],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

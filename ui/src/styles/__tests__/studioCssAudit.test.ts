@@ -1,9 +1,8 @@
-// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (29 tests; happy-dom load-order check in-file, plus 22 computed-style tests in studioCssAuditComputed.test.ts covering theme aliases, token/CVD/badge/pill/status/modal-tab contrast, monotonic z-index tiers, grid/flex overflow guards, FitsWorkspace PV & Spectra responsive heights/wrapping, caliper tokens/reduced-motion, 24px targets, and drawer positioning); what remains here are stylesheet text checks that happy-dom cannot compute: lazy-split import and non-duplication wiring (bundle structure, no DOM output), :focus-visible / :hover pseudo-states, rule-location audits, repo-wide hardcoded z-index / --accent-primary token lints, and cross-file selector deduplication; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (26 tests; 29 computed-style tests in studioCssAuditComputed.test.ts covering theme aliases, token/CVD/badge/pill/status/modal-tab/hint contrast, monotonic z-index tiers, CommandPalette mount & load-order, :focus-visible rings, modal scrollability & palette-card shell, lazy FOUC guards, grid/flex overflow guards, FitsWorkspace PV & Spectra responsive heights/wrapping, caliper tokens/reduced-motion, 24px targets, and drawer positioning); what remains here are stylesheet text checks that happy-dom cannot compute: lazy-split import and non-duplication wiring (bundle structure, no DOM output), :hover pseudo-states, rule-location audits, repo-wide hardcoded z-index / --accent-primary token lints, @media/@container cascade inversions, and cross-file selector deduplication; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
-import { Window } from 'happy-dom';
 
 const stylesDir = resolve(process.cwd(), 'src/styles');
 const allStyleFiles = readdirSync(stylesDir)
@@ -164,51 +163,9 @@ function getVarValue(block: string, varName: string): string {
 }
 
 describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invariants', () => {
-  it('wires CommandPalette root backdrop class so computed --z-palette applies (computed z-index tiers live in studioCssAuditComputed.test.ts)', () => {
-    // Source-level on purpose: CommandPalette constructor is guarded here without mounting full app state;
-    // the full monotonic z-index scale and mounted backdrop/drawer z-index checks run in studioCssAuditComputed.test.ts.
-    const commandPaletteTs = readFileSync(
-      resolve(process.cwd(), 'src/components/CommandPalette.ts'),
-      'utf8',
-    );
-    assert.match(
-      commandPaletteTs,
-      /this\.el\.className\s*=\s*['"][^'"]*\bpalette-backdrop\b[^'"]*['"]/,
-      'CommandPalette root backdrop must include the palette-backdrop class so --z-palette applies',
-    );
-  });
-
-  // Note: .radex-body/.emcee-dynesty-body 1fr grid overflow & .modal-card/.modal-header theme rules
+  // Note: CommandPalette .palette-backdrop + --z-palette mount check, :focus-visible 2px rings,
+  // .radex-body/.emcee-dynesty-body 1fr grid overflow, and .modal-card/.modal-header theme rules
   // moved to happy-dom computed-style checks in studioCssAuditComputed.test.ts.
-
-  it('applies visible 2px focus rings to inputs, textareas, summaries, and TNG SALSA filter/items', () => {
-    assert.match(
-      studioCss,
-      /button:focus-visible,[\s\S]*?input:focus-visible,[\s\S]*?textarea:focus-visible,[\s\S]*?summary:focus-visible,[\s\S]*?\{\s*outline:\s*2px solid var\(--focus-ring\);/,
-    );
-    assert.match(
-      studioCss,
-      /\[data-theme='light'\] button:focus-visible,[\s\S]*?\[data-theme='light'\] input:focus-visible,[\s\S]*?\[data-theme='light'\] textarea:focus-visible,[\s\S]*?\[data-theme='light'\] summary:focus-visible,[\s\S]*?\{\s*outline-color:\s*var\(--focus-ring\);/,
-    );
-
-    const filterFocus = extractRuleBody(hdf5ModalCss, '.tng-salsa-files-filter:focus-visible');
-    assert.doesNotMatch(filterFocus, /outline:\s*none;/);
-    assert.match(filterFocus, /outline:\s*2px solid var\(--focus-ring\);/);
-
-    const itemHoverFocus = extractRuleBody(
-      hdf5ModalCss,
-      '.tng-salsa-file-item:hover,\n.tng-salsa-file-item:focus-visible',
-    );
-    assert.doesNotMatch(itemHoverFocus, /outline:\s*none;/);
-
-    const itemFocusMatches = [
-      ...hdf5ModalCss.matchAll(/(?:^|\n)\.tng-salsa-file-item:focus-visible\s*\{([^}]*)\}/g),
-    ].map((m) => m[1]);
-    assert.ok(itemFocusMatches.length >= 1, 'Expected standalone .tng-salsa-file-item:focus-visible rule');
-    const itemFocusCombined = itemFocusMatches.join('\n');
-    assert.doesNotMatch(itemFocusCombined, /outline:\s*none;/);
-    assert.match(itemFocusCombined, /outline:\s*2px solid var\(--focus-ring\);/);
-  });
 
   // Note: .modal-card/.modal-header base rules moved to studioCssAuditComputed.test.ts.
   // Note: FitsWorkspace PV panel & canvas wrapper heights and Spectra primary toolbar wrapping/1360px compact rules moved to studioCssAuditComputed.test.ts.
@@ -346,25 +303,8 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Global modal scrollability rule must retain :not(.palette-backdrop) in lab-modal-scrollability.css
-    assert.ok(
-      labModalScrollabilityCss.includes('.modal-backdrop:not(.palette-backdrop)'),
-      'Expected global .modal-backdrop:not(.palette-backdrop) rule in lab-modal-scrollability.css',
-    );
-    // Shared .palette-card shell (used by Hdf5Modal, HelpModal update dialog, and CommandPalette)
-    // is extracted to palette-card-shell.css and imported directly by all three lazy modals
-    assert.ok(
-      paletteCardShellCss.includes('.palette-card {'),
-      'Expected shared .palette-card shell rule in palette-card-shell.css',
-    );
-    assert.ok(
-      paletteCardShellCss.includes('.modal-backdrop.open .palette-card'),
-      'Expected shared .modal-backdrop.open .palette-card animation rule in palette-card-shell.css',
-    );
-    assert.ok(
-      !commandPaletteCss.includes('.palette-card {'),
-      'Expected .palette-card not to be duplicated in command-palette.css',
-    );
+    // Note: lab-modal-scrollability (:not(.palette-backdrop)) and .palette-card shell /
+    // non-duplication in command-palette.css moved to computed checks in studioCssAuditComputed.test.ts.
   });
 
   it('extracts lazy-loaded modal stylesheets out of studio.css and imports them directly in their lazy modals', () => {
@@ -931,11 +871,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Closed sightline-finder popover guard must remain in studio.css so initial render has zero flash
-    assert.ok(
-      studioCss.includes('.sightline-finder-popover:not(.open)'),
-      'Expected .sightline-finder-popover:not(.open) closed-state guard to remain in studio.css',
-    );
+    // Note: .sightline-finder-popover:not(.open) FOUC guard moved to computed check in studioCssAuditComputed.test.ts.
   });
 
   it('keeps Wave-107G lazy-overlay & control stylesheets modular, dynamically imported by their modules, and non-duplicated in studio.css', () => {
@@ -1037,15 +973,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Minimal closed/hidden FOUC guards must remain in studio.css so initial render has zero flash
-    assert.ok(
-      studioCss.includes('.menu-dropdown:not(.open)'),
-      'Expected .menu-dropdown:not(.open) closed-state guard to remain in studio.css',
-    );
-    assert.ok(
-      studioCss.includes('.spectra-inspector-bar[hidden]'),
-      'Expected .spectra-inspector-bar[hidden] hidden-state guard to remain in studio.css',
-    );
+    // Note: .menu-dropdown:not(.open) and .spectra-inspector-bar[hidden] FOUC guards moved to computed checks in studioCssAuditComputed.test.ts.
   });
 
   it('keeps Wave-109F lazy modal-shell, accent-theme, table-scroll, dock-popover, and glass stylesheets modular, imported lazily, and non-duplicated in studio.css', () => {
@@ -1115,11 +1043,7 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       );
     }
 
-    // Eager display:none guard must remain in studio.css so unstyled modal backdrops never flash even if .open is added before modal-backdrop-shell.css finishes loading
-    assert.ok(
-      studioCss.includes('.modal-backdrop,\n.modal-overlay,\n.modal-overlay[hidden] {\n  display: none;\n}'),
-      'Expected eager .modal-backdrop / .modal-overlay display:none guard to remain in studio.css',
-    );
+    // Note: eager .modal-backdrop / .modal-overlay display:none FOUC guard moved to computed check in studioCssAuditComputed.test.ts.
   });
 });
 
@@ -1245,75 +1169,8 @@ describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, casc
     );
   });
 
-  it('preserves CommandPalette z-index and top alignment regardless of stylesheet load order, and keeps modal backdrops visible while modal-backdrop-shell.css is pending (happy-dom)', () => {
-    // 1. Eager fallback when modal-backdrop-shell.css has not resolved or fails
-    {
-      const win = new Window();
-      const styleEl = win.document.createElement('style');
-      styleEl.textContent = studioCss;
-      win.document.head.appendChild(styleEl);
-
-      const closedBackdrop = win.document.createElement('div');
-      closedBackdrop.className = 'modal-backdrop';
-      const openBackdrop = win.document.createElement('div');
-      openBackdrop.className = 'modal-backdrop open';
-      const openOverlay = win.document.createElement('div');
-      openOverlay.className = 'modal-overlay open';
-      const hiddenOverlay = win.document.createElement('div');
-      hiddenOverlay.className = 'modal-overlay open';
-      hiddenOverlay.setAttribute('hidden', '');
-      win.document.body.append(closedBackdrop, openBackdrop, openOverlay, hiddenOverlay);
-
-      assert.equal(win.getComputedStyle(closedBackdrop).display, 'none');
-      assert.equal(win.getComputedStyle(openBackdrop).display, 'flex');
-      assert.equal(win.getComputedStyle(openBackdrop).position, 'fixed');
-      assert.equal(win.getComputedStyle(openOverlay).display, 'flex');
-      assert.equal(win.getComputedStyle(hiddenOverlay).display, 'none');
-      void win.close();
-    }
-
-    // 2. CommandPalette loaded BEFORE modal-backdrop-shell.css and lab-modal-scrollability.css
-    for (const order of [
-      [studioCss, commandPaletteCss, modalBackdropShellCss, labModalScrollabilityCss],
-      [studioCss, modalBackdropShellCss, labModalScrollabilityCss, commandPaletteCss],
-    ]) {
-      const win = new Window();
-      for (const css of order) {
-        const s = win.document.createElement('style');
-        s.textContent = css;
-        win.document.head.appendChild(s);
-      }
-      const paletteEl = win.document.createElement('div');
-      paletteEl.className = 'modal-backdrop palette-backdrop open';
-      win.document.body.appendChild(paletteEl);
-
-      const cs = win.getComputedStyle(paletteEl);
-      assert.equal(cs.display, 'flex');
-      assert.equal(cs.zIndex, '1600', 'CommandPalette must retain --z-palette (1600) in any CSS chunk order');
-      assert.equal(cs.alignItems, 'flex-start', 'CommandPalette must retain align-items: flex-start');
-      assert.ok(parseFloat(cs.paddingTop) > 20, `Expected 9vh padding-top (>20px), got ${cs.paddingTop}`);
-      void win.close();
-    }
-
-    // 3. LabsHub custom scrim is preserved regardless of load order vs modal-backdrop-shell.css
-    for (const order of [
-      [studioCss, labsHubModalCss, modalBackdropShellCss],
-      [studioCss, modalBackdropShellCss, labsHubModalCss],
-    ]) {
-      const win = new Window();
-      for (const css of order) {
-        const s = win.document.createElement('style');
-        s.textContent = css;
-        win.document.head.appendChild(s);
-      }
-      const hubEl = win.document.createElement('div');
-      hubEl.className = 'modal-backdrop labs-hub-backdrop open';
-      win.document.body.appendChild(hubEl);
-      const cs = win.getComputedStyle(hubEl);
-      assert.equal(cs.backdropFilter, 'blur(6px)');
-      void win.close();
-    }
-  });
+  // Note: CommandPalette z-index/alignment load-order independence, eager modal-backdrop pending-sheet
+  // fallback, and LabsHub custom scrim load-order check moved to studioCssAuditComputed.test.ts.
 
   it('has zero @media/@container cascade inversions across all 105 stylesheets', () => {
     const violations: string[] = [];

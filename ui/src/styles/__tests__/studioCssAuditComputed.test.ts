@@ -8,14 +8,21 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { ensureBlindFinderStyles } from '../../components/BlindFinderModal';
 import { ensureCambClassToolkitStyles } from '../../components/CambClassToolkitModal';
+import { CommandPalette } from '../../components/CommandPalette';
 import { ensureEazySextractorStyles } from '../../components/EazySextractorToolkitModal';
 import { ensureFitsWorkspaceStyles } from '../../components/FitsWorkspace';
+import { ensureGalapyToolkitStyles } from '../../components/GalapyToolkitModal';
+import { ensureBrowserStyles as ensureHdf5BrowserStyles } from '../../components/Hdf5Modal';
 import { ensureZoomStyles } from '../../components/IonZoomModal';
+import { ensureLocalDataBrowserStyles } from '../../components/LocalDataBrowserModal';
+import { ensureMorphEnvStyles } from '../../components/MorphEnvModal';
 import { ensureObsOverlayStyles } from '../../components/ObsOverlayPicker';
 import { ensurePynbodyToolkitStyles } from '../../components/PynbodyToolkitModal';
 import { ensureRamsesToolkitStyles } from '../../components/RamsesToolkitModal';
 import { injectRockstarToolkitStyles } from '../../components/RockstarToolkitModal';
+import { ensureShocksCavitiesStyles } from '../../components/ShocksCavitiesModal';
 import { ensureVpfitStyles } from '../../components/VpfitToolkitModal';
 import { withDom } from '../../test/domHarness';
 import { getPlotTheme } from '../../utils/plotTheme';
@@ -781,9 +788,27 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
 
   it('enforces WCAG 2.2 SC 2.5.8 >= 24x24px minimum target sizes on compact clear and action buttons (#2941)', async () => {
     await withDom(({ document }) => {
-      loadSheets(document, ['studio.css', 'spectra-observatory.css', 'ion-zoom-modal.css', 'chem-evo-modal.css']);
+      loadSheets(document, [
+        'studio.css',
+        'spectra-observatory.css',
+        'ion-zoom-modal.css',
+        'chem-evo-modal.css',
+        'starforge-gmc-modal.css',
+        'explorer-hud.css',
+        'camels-suite-modal.css',
+        'radio-observatory-modal.css',
+        'multi-messenger-modal.css',
+        'multi-sim-compare-modal.css',
+        'cigale-toolkit-modal.css',
+      ]);
       ensureObsOverlayStyles();
       ensureZoomStyles();
+      ensureHdf5BrowserStyles();
+      ensureLocalDataBrowserStyles();
+      ensureGalapyToolkitStyles();
+      ensureBlindFinderStyles();
+      ensureMorphEnvStyles();
+      ensureShocksCavitiesStyles();
 
       const targets: Array<{ path: string[]; minW: number; minH: number; minParentH?: number }> = [
         { path: ['.spectra-subset-badge', 'button.spectra-subset-clear'], minW: 24, minH: 24, minParentH: 26 },
@@ -791,6 +816,23 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         { path: ['button.ion-zoom-continuum-deg-btn'], minW: 24, minH: 24 },
         { path: ['.obs-scorecard-pill', 'button.obs-bibtex-btn'], minW: 24, minH: 24, minParentH: 26 },
         { path: ['button.ce-mini-action'], minW: 24, minH: 24 },
+        { path: ['button.sfg-copy-chip'], minW: 24, minH: 24 },
+        { path: ['button.exp-tour-skip'], minW: 24, minH: 24 },
+        { path: ['button.camels-ion-btn'], minW: 24, minH: 24 },
+        { path: ['button.ro-seg-btn'], minW: 24, minH: 24 },
+        { path: ['button.mm-seg-btn'], minW: 24, minH: 24 },
+        { path: ['button.ms-seg-btn'], minW: 24, minH: 24 },
+        { path: ['button.cigale-btn.cigale-btn-sm'], minW: 24, minH: 24 },
+        { path: ['button.status-link-btn'], minW: 24, minH: 24 },
+        { path: ['button.rail-text-btn.rail-customize-btn'], minW: 24, minH: 24 },
+        { path: ['button.hdf5-fs-inline-btn'], minW: 24, minH: 24 },
+        { path: ['button.ldb-crumb-btn'], minW: 24, minH: 24 },
+        { path: ['button.gp-tk-hint-btn'], minW: 24, minH: 24 },
+        { path: ['button.gp-tk-error-dismiss'], minW: 24, minH: 24 },
+        { path: ['button.bf-chip'], minW: 24, minH: 24 },
+        { path: ['button.bf-row-select-btn'], minW: 24, minH: 24 },
+        { path: ['button.me-seg-btn'], minW: 24, minH: 24 },
+        { path: ['button.sc-seg-btn'], minW: 24, minH: 24 },
       ];
       for (const { path, minW, minH, minParentH } of targets) {
         const el = nest(document, ...path);
@@ -822,6 +864,295 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
             );
           }
         }
+      }
+    });
+
+    for (const width of [900, 720]) {
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', 'radio-observatory-modal.css']);
+          for (const sel of ['button.ro-seg-btn', 'button.status-link-btn']) {
+            const cs = getComputedStyle(nest(document, sel));
+            assert.ok(Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0) >= 24, `width=${width} ${sel} minWidth >= 24`);
+            assert.ok(Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0) >= 24, `width=${width} ${sel} minHeight >= 24`);
+            if (cs.maxWidth && cs.maxWidth !== 'none') {
+              assert.ok(parseFloat(cs.maxWidth) >= 24, `width=${width} ${sel} maxWidth (${cs.maxWidth}) must not clamp below 24px`);
+            }
+            if (cs.maxHeight && cs.maxHeight !== 'none') {
+              assert.ok(parseFloat(cs.maxHeight) >= 24, `width=${width} ${sel} maxHeight (${cs.maxHeight}) must not clamp below 24px`);
+            }
+          }
+        },
+        { width, height: 800 },
+      );
+    }
+  });
+
+  it('mounts CommandPalette with .palette-backdrop so computed --z-palette (1600) applies', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'palette-card-shell.css', 'command-palette.css']);
+      const palette = new CommandPalette(() => {});
+      try {
+        document.body.appendChild(palette.el);
+        palette.el.classList.add('open');
+        assert.ok(palette.el.classList.contains('palette-backdrop'), 'CommandPalette root must include .palette-backdrop');
+        assert.ok(palette.el.classList.contains('modal-backdrop'), 'CommandPalette root must include .modal-backdrop');
+        const expectedZ = getComputedStyle(document.documentElement).getPropertyValue('--z-palette').trim();
+        assert.equal(expectedZ, '1600', '--z-palette must resolve to 1600');
+        const cs = getComputedStyle(palette.el);
+        assert.equal(cs.zIndex, expectedZ, 'Mounted CommandPalette must compute z-index === --z-palette');
+        assert.equal(cs.display, 'flex');
+      } finally {
+        palette.dispose();
+      }
+    });
+  });
+
+  it('applies visible 2px --focus-ring outlines on :focus-visible controls and TNG SALSA filter/items in both themes', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'hdf5-modal.css']);
+      const root = document.documentElement;
+      const focusRingByTheme: Record<'dark' | 'light', string> = { dark: '', light: '' };
+
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const wantColor = getComputedStyle(root).getPropertyValue('--focus-ring').trim();
+        assert.ok(wantColor !== '', `${theme} --focus-ring must resolve`);
+        focusRingByTheme[theme] = wantColor;
+
+        document.body.replaceChildren();
+        for (const sel of ['button', 'input', 'textarea', 'summary', 'input.tng-salsa-files-filter', 'button.tng-salsa-file-item']) {
+          const el = nest(document, sel);
+          el.focus();
+          assert.equal(el.matches(':focus-visible'), true, `${theme} ${sel} must match :focus-visible when focused`);
+          const cs = getComputedStyle(el);
+          assert.equal(cs.outlineWidth, '2px', `${theme} ${sel} outlineWidth`);
+          assert.equal(cs.outlineStyle, 'solid', `${theme} ${sel} outlineStyle`);
+          assert.equal(cs.outlineColor, wantColor, `${theme} ${sel} outlineColor`);
+          assert.equal(cs.outlineOffset, sel.includes('tng-salsa') ? '-2px' : '2px', `${theme} ${sel} outlineOffset`);
+        }
+
+        const divItem = document.createElement('div');
+        divItem.className = 'tng-salsa-file-item';
+        divItem.tabIndex = 0;
+        document.body.appendChild(divItem);
+        divItem.focus();
+        assert.equal(divItem.matches(':focus-visible'), true, `${theme} div.tng-salsa-file-item must match :focus-visible when focused`);
+        const csDiv = getComputedStyle(divItem);
+        assert.equal(csDiv.outlineWidth, '2px', `${theme} div.tng-salsa-file-item outlineWidth`);
+        assert.equal(csDiv.outlineStyle, 'solid', `${theme} div.tng-salsa-file-item outlineStyle`);
+        assert.equal(csDiv.outlineColor, wantColor, `${theme} div.tng-salsa-file-item outlineColor`);
+        assert.equal(csDiv.outlineOffset, '-2px', `${theme} div.tng-salsa-file-item outlineOffset`);
+      }
+
+      assert.notEqual(focusRingByTheme.light, focusRingByTheme.dark, 'Light theme must override --focus-ring');
+    });
+  });
+
+  it('preserves CommandPalette z-index and top alignment across stylesheet load orders and keeps eager modal backdrops functional before modal-backdrop-shell.css loads', async () => {
+    // 1. Eager fallback when modal-backdrop-shell.css has not resolved yet
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css']);
+      const closedBackdrop = nest(document, '.modal-backdrop');
+      const openBackdrop = nest(document, '.modal-backdrop.open');
+      const closedOverlay = nest(document, '.modal-overlay');
+      const openOverlay = nest(document, '.modal-overlay.open');
+      const hiddenOverlay = nest(document, '.modal-overlay.open[hidden]');
+
+      assert.equal(getComputedStyle(closedBackdrop).display, 'none');
+      assert.equal(getComputedStyle(openBackdrop).display, 'flex');
+      assert.equal(getComputedStyle(openBackdrop).position, 'fixed');
+      assert.equal(getComputedStyle(closedOverlay).display, 'none');
+      assert.equal(getComputedStyle(openOverlay).display, 'flex');
+      assert.equal(getComputedStyle(hiddenOverlay).display, 'none');
+    });
+
+    // 2. CommandPalette loaded BEFORE vs AFTER modal-backdrop-shell.css + lab-modal-scrollability.css
+    for (const order of [
+      ['studio.css', 'command-palette.css', 'modal-backdrop-shell.css', 'lab-modal-scrollability.css'],
+      ['studio.css', 'modal-backdrop-shell.css', 'lab-modal-scrollability.css', 'command-palette.css'],
+    ]) {
+      await withDom(({ document }) => {
+        loadSheets(document, order);
+        const paletteEl = nest(document, '.modal-backdrop.palette-backdrop.open');
+        const cs = getComputedStyle(paletteEl);
+        assert.equal(cs.display, 'flex');
+        assert.equal(cs.zIndex, '1600', 'CommandPalette must retain --z-palette (1600) in any CSS chunk order');
+        assert.equal(cs.alignItems, 'flex-start', 'CommandPalette must retain align-items: flex-start');
+        assert.ok(parseFloat(cs.paddingTop) > 20, `Expected 9vh padding-top (>20px), got ${cs.paddingTop}`);
+      });
+    }
+
+    // 3. LabsHub custom scrim preserved regardless of load order vs modal-backdrop-shell.css
+    for (const order of [
+      ['studio.css', 'labs-hub-modal.css', 'modal-backdrop-shell.css'],
+      ['studio.css', 'modal-backdrop-shell.css', 'labs-hub-modal.css'],
+    ]) {
+      await withDom(({ document }) => {
+        loadSheets(document, order);
+        const hubEl = nest(document, '.modal-backdrop.labs-hub-backdrop.open');
+        assert.equal(getComputedStyle(hubEl).backdropFilter, 'blur(6px)');
+      });
+    }
+  });
+
+  it('enforces lab modal scrollability (:not(.palette-backdrop)) and shared .palette-card shell without duplication in command-palette.css', async () => {
+    // 1a. Lab modal scrollability applies to standard modals
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'modal-backdrop-shell.css', 'lab-modal-scrollability.css', 'command-palette.css']);
+      const modalBody = nest(document, '.modal-backdrop.open', '.lab-card', '.lab-body');
+      const modalCard = modalBody.parentElement!;
+      const modalBackdrop = modalCard.parentElement!;
+      const simCard = nest(document, '.modal-backdrop.open', '.sim-modal-card');
+      const paletteBackdrop = nest(document, '.modal-backdrop.palette-backdrop.open');
+
+      assert.equal(getComputedStyle(modalBackdrop).alignItems, 'center');
+      assert.equal(getComputedStyle(modalBackdrop).overflowY, 'auto');
+      assert.equal(getComputedStyle(modalBackdrop).paddingTop, '16px');
+      assert.equal(getComputedStyle(modalCard).display, 'flex');
+      assert.equal(getComputedStyle(modalCard).flexDirection, 'column');
+      assert.equal(getComputedStyle(modalCard).overflow, 'hidden');
+      assert.equal(getComputedStyle(simCard).overflowX, 'hidden');
+      assert.equal(getComputedStyle(simCard).overflowY, 'auto');
+      assert.equal(getComputedStyle(modalBody).flexGrow, '1');
+      const bodyMinH = getComputedStyle(modalBody).minHeight;
+      assert.ok(bodyMinH === '0' || bodyMinH === '0px', `.lab-body min-height must be 0, got "${bodyMinH}"`);
+      assert.equal(getComputedStyle(modalBody).overflowY, 'auto');
+
+      assert.equal(getComputedStyle(paletteBackdrop).alignItems, 'flex-start');
+      assert.ok(parseFloat(getComputedStyle(paletteBackdrop).paddingTop) > 20);
+    });
+
+    // 1b. Non-vacuous :not(.palette-backdrop) check: load lab-modal-scrollability.css alone
+    await withDom(({ document }) => {
+      loadSheets(document, ['lab-modal-scrollability.css']);
+      const modalBackdrop = nest(document, '.modal-backdrop');
+      const paletteBackdrop = nest(document, '.modal-backdrop.palette-backdrop');
+      assert.equal(getComputedStyle(modalBackdrop).alignItems, 'center');
+      assert.equal(getComputedStyle(modalBackdrop).paddingTop, '16px');
+      assert.notEqual(getComputedStyle(paletteBackdrop).alignItems, 'center');
+      assert.notEqual(getComputedStyle(paletteBackdrop).paddingTop, '16px');
+    });
+
+    // 2. command-palette.css alone does NOT style .palette-card (no duplicate rule)
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'command-palette.css']);
+      const rs = getComputedStyle(document.documentElement);
+      const card = nest(document, '.modal-backdrop.open', '.palette-card');
+      const cs = getComputedStyle(card);
+      assert.notEqual(cs.display, 'flex', 'Expected no .palette-card display:flex without palette-card-shell.css');
+      assert.notEqual(cs.backgroundColor, rs.getPropertyValue('--bg-glass-strong').trim(), 'Expected no .palette-card background without palette-card-shell.css');
+      assert.ok(cs.backgroundColor === '' || cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)', `Expected unstyled .palette-card backgroundColor without palette-card-shell.css, got "${cs.backgroundColor}"`);
+      assert.notEqual(cs.borderTopColor, rs.getPropertyValue('--border-strong').trim(), 'Expected no .palette-card borderTopColor without palette-card-shell.css');
+      assert.ok(cs.borderTopWidth === '' || cs.borderTopWidth === '0px', `Expected no .palette-card borderTopWidth without palette-card-shell.css, got "${cs.borderTopWidth}"`);
+      assert.ok(cs.borderRadius === '' || cs.borderRadius === '0px', `Expected no .palette-card borderRadius without palette-card-shell.css, got "${cs.borderRadius}"`);
+      assert.ok(cs.boxShadow === '' || cs.boxShadow === 'none', `Expected no .palette-card boxShadow without palette-card-shell.css, got "${cs.boxShadow}"`);
+      assert.ok(cs.animation === '' || cs.animation.startsWith('none'), `Expected no .palette-card animation without palette-card-shell.css, got "${cs.animation}"`);
+    });
+
+    // 3. palette-card-shell.css styles .palette-card and .modal-backdrop.open .palette-card animation
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'palette-card-shell.css']);
+      const rs = getComputedStyle(document.documentElement);
+      const card = nest(document, '.modal-backdrop.open', '.palette-card');
+      const cs = getComputedStyle(card);
+      assert.equal(cs.borderRadius, '14px');
+      assert.equal(cs.backgroundColor, rs.getPropertyValue('--bg-glass-strong').trim());
+      assert.equal(cs.borderTopColor, rs.getPropertyValue('--border-strong').trim());
+      assert.equal(cs.boxShadow, rs.getPropertyValue('--shadow-modal').trim());
+      assert.ok(cs.animation.includes('modal-glass-in'), `Expected modal-glass-in animation on open .palette-card, got "${cs.animation}"`);
+    });
+  });
+
+  it('keeps eager closed/hidden FOUC guards active before lazy overlay stylesheets load and shows controls once opened', async () => {
+    const guards: Array<{ closed: string; open: string; lazySheet: string }> = [
+      { closed: '.sightline-finder-popover', open: '.sightline-finder-popover.open', lazySheet: 'sightline-finder-popover.css' },
+      { closed: '.menu-dropdown', open: '.menu-dropdown.open', lazySheet: 'top-header-menu-dropdown.css' },
+      { closed: '.spectra-inspector-bar[hidden]', open: '.spectra-inspector-bar', lazySheet: 'spectra-inspector-bar.css' },
+      { closed: '.spectra-controls-popover', open: '.spectra-controls-popover.open', lazySheet: 'spectra-controls-popover.css' },
+      { closed: '.rail-shortcuts-customizer[hidden]', open: '.rail-shortcuts-customizer', lazySheet: 'rail-shortcuts-customizer.css' },
+    ];
+
+    for (const { closed, open, lazySheet } of guards) {
+      await withDom(({ document }) => {
+        loadSheets(document, ['studio.css']);
+        const hiddenEl = nest(document, closed);
+        assert.equal(getComputedStyle(hiddenEl).display, 'none', `${closed} must be display:none with only studio.css loaded`);
+
+        loadSheets(document, [lazySheet]);
+        assert.equal(getComputedStyle(hiddenEl).display, 'none', `${closed} must stay display:none after ${lazySheet} loads`);
+        const shownEl = nest(document, open);
+        assert.notEqual(getComputedStyle(shownEl).display, 'none', `${open} must become visible once ${lazySheet} loads`);
+      });
+    }
+  });
+
+  it('ensures camels-suite-modal.css overrides lss-bao-modal.css when loaded in component import order', async () => {
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, ['studio.css', 'lss-bao-modal.css', 'camels-suite-modal.css']);
+        const card = nest(document, '.lss-card.camels-card');
+        const cs = getComputedStyle(card);
+        assert.equal(cs.maxHeight, '810px', 'camels-suite-modal.css maxHeight (90vh = 810px) must override .lss-card');
+      },
+      { width: 1440, height: 900 },
+    );
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, ['studio.css', 'camels-suite-modal.css', 'lss-bao-modal.css']);
+        const card = nest(document, '.lss-card.camels-card');
+        assert.notEqual(getComputedStyle(card).maxHeight, '810px', 'Reversed import order would let .lss-card clobber .camels-card');
+      },
+      { width: 1440, height: 900 },
+    );
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast on Galapy hints and CommandPalette muted labels in Dark and Light themes (#2941)', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'palette-card-shell.css', 'command-palette.css']);
+      ensureGalapyToolkitStyles();
+      const root = document.documentElement;
+
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const canvas = over(rs.getPropertyValue('--bg-canvas'), theme === 'dark' ? [0, 0, 0] : [255, 255, 255]);
+        const hoverBg = over(rs.getPropertyValue('--bg-hover'), canvas);
+        const cardBg = over(rs.getPropertyValue('--bg-glass-strong'), canvas);
+
+        document.body.replaceChildren();
+        const footer = nest(document, '.palette-card', '.palette-footer');
+        const groupTitle = nest(document, '.palette-card', '.palette-group-title');
+        const gpSidebar = nest(document, '.gp-tk-dialog', 'aside.gp-tk-sidebar');
+        const gpSection = document.createElement('div');
+        gpSection.className = 'gp-tk-section';
+        gpSidebar.appendChild(gpSection);
+        const gpHint = document.createElement('div');
+        gpHint.className = 'gp-tk-hint';
+        gpSection.appendChild(gpHint);
+        const gpWarn = document.createElement('div');
+        gpWarn.className = 'gp-tk-hint gp-tk-hint-warn';
+        gpSection.appendChild(gpWarn);
+
+        const gpDialogBg = over(getComputedStyle(gpSidebar.parentElement!).backgroundColor, canvas);
+        const gpSidebarBg = over(getComputedStyle(gpSidebar).backgroundColor, gpDialogBg);
+        const gpSectionBg = over(getComputedStyle(gpSection).backgroundColor, gpSidebarBg);
+
+        const rFooter = ratio(over(getComputedStyle(footer).color, hoverBg), hoverBg);
+        const rGroup = ratio(over(getComputedStyle(groupTitle).color, cardBg), cardBg);
+        const gpHintColor = getComputedStyle(gpHint).color;
+        const gpWarnColor = getComputedStyle(gpWarn).color;
+        const rGpHintSidebar = ratio(over(gpHintColor, gpSidebarBg), gpSidebarBg);
+        const rGpWarnSidebar = ratio(over(gpWarnColor, gpSidebarBg), gpSidebarBg);
+        const rGpHintSection = ratio(over(gpHintColor, gpSectionBg), gpSectionBg);
+        const rGpWarnSection = ratio(over(gpWarnColor, gpSectionBg), gpSectionBg);
+
+        assert.ok(rFooter >= 4.5, `${theme} .palette-footer contrast is ${rFooter.toFixed(2)}:1`);
+        assert.ok(rGroup >= 4.5, `${theme} .palette-group-title contrast is ${rGroup.toFixed(2)}:1`);
+        assert.ok(rGpHintSidebar >= 4.5, `${theme} .gp-tk-hint on .gp-tk-sidebar contrast is ${rGpHintSidebar.toFixed(2)}:1`);
+        assert.ok(rGpWarnSidebar >= 4.5, `${theme} .gp-tk-hint-warn on .gp-tk-sidebar contrast is ${rGpWarnSidebar.toFixed(2)}:1`);
+        assert.ok(rGpHintSection >= 4.5, `${theme} .gp-tk-hint on .gp-tk-section contrast is ${rGpHintSection.toFixed(2)}:1`);
+        assert.ok(rGpWarnSection >= 4.5, `${theme} .gp-tk-hint-warn on .gp-tk-section contrast is ${rGpWarnSection.toFixed(2)}:1`);
       }
     });
   });

@@ -1,5 +1,5 @@
 {
- "date": "2026-12-17",
+ "date": "2026-12-20",
  "envs_installed": [
   "cgm",
   "radex",
@@ -9,7 +9,7 @@
   "ppxf"
  ],
  "host": "SOL public node, Python 3.12 managed envs",
- "server_version": "0.9.3",
+ "server_version": "0.9.4",
  "toolkits": {
   "agama": {
    "default": "builtin_rust",
@@ -17,6 +17,7 @@
   },
   "arepo-sublink": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/arepo-sublink/run stays builtin_rust without an uploaded HDF5 snapshot; real upstream illustris_python 1.1.1 runs via /api/labs (cgm, #2972, #2935)",
    "requested": "builtin_rust"
   },
   "athena": {
@@ -77,6 +78,7 @@
   },
   "gizmo-fire": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/gizmo-fire/run stays builtin_rust without an uploaded HDF5 snapshot; real upstream gizmo_analysis 1.1 runs via /api/labs (cgm, #2972, #2935)",
    "requested": "builtin_rust"
   },
   "grizli": {
@@ -101,6 +103,7 @@
   },
   "mesa": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/mesa/run stays builtin_rust without $MESA_DIR; real upstream mesa_reader 0.4.0 runs via /api/labs (dyn, #2972, #2935)",
    "requested": "builtin_rust"
   },
   "msaexp": {
@@ -137,7 +140,8 @@
   },
   "pyneb": {
    "default": "native_rust",
-   "requested": "HTTP 422"
+   "note": "2026-12-20: requested transitioned from HTTP 422 to external_pyneb (PyNeb 1.1.32); /api/labs (cgm) also available (#2972, #2935)",
+   "requested": "external_pyneb"
   },
   "radex": {
    "default": "upstream_pythonradex",
@@ -153,7 +157,8 @@
   },
   "rbcodes": {
    "default": "native_rust_rbcodes",
-   "requested": "native_rust_rbcodes"
+   "note": "2026-12-20: requested runs python_rbcodes_bridge (rbcodes 3.1.0, excluded from upstream/external_ summary prefix); /api/labs (cgm) also available (#2972, #2935)",
+   "requested": "python_rbcodes_bridge"
   },
   "rebound": {
    "default": "upstream_rebound",
@@ -173,6 +178,7 @@
   },
   "swift": {
    "default": "Analytical Preview (cgs-core::swift_toolkit)",
+   "note": "2026-12-20: /api/toolkits/swift/run stays Analytical Preview without an uploaded HDF5 snapshot; real upstream swiftsimio 12.4.0 runs via /api/labs (cgm, #2972, #2935)",
    "requested": "Analytical Preview (cgs-core::swift_toolkit)"
   },
   "thor": {

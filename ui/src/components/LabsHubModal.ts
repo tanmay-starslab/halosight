@@ -304,7 +304,7 @@ export class LabsHubModal {
       >
         <div class="labs-hub-header">
           <div class="labs-hub-title-group">
-            <h2 id="labs-hub-title" class="labs-hub-title">Labs &amp; Tools</h2>
+            <h2 id="labs-hub-title" class="labs-hub-title">Labs Hub</h2>
             <span class="labs-hub-count" data-slot="count" aria-live="polite" aria-atomic="true"></span>
           </div>
           <div class="labs-hub-controls">

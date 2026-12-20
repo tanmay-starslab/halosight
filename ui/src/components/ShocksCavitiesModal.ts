@@ -190,11 +190,8 @@ function fmtSci(val: number, digits = 2): string {
   return val.toFixed(digits);
 }
 
-let stylesInjected = false;
-function ensureStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
-  if (document.getElementById('cgs-shocks-cavities-styles')) return;
+export function ensureShocksCavitiesStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById('cgs-shocks-cavities-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-shocks-cavities-styles';
   style.textContent = `
@@ -295,6 +292,11 @@ function ensureStyles(): void {
       border-color: rgba(17, 19, 24, 0.13);
     }
     .sc-seg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       font-size: 11px;
       font-weight: 500;
       padding: 3px 9px;
@@ -744,7 +746,7 @@ export class ShocksCavitiesModal {
   private bodyEl!: HTMLElement;
 
   constructor(opts: ShocksCavitiesModalOptions = {}) {
-    ensureStyles();
+    ensureShocksCavitiesStyles();
     this.opts = opts;
     this.el = document.createElement('div');
     this.el.setAttribute('aria-hidden', 'true');

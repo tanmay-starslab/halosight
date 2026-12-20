@@ -99,5 +99,91 @@
       "viz": true,
       "src": "trident"
     }
-  ]
+  ],
+  "real_cell_bundles": {
+    "dataset_id": "ism-the-well-supernova-64",
+    "hf_repo": "tanmay-starslab/ism-the-well-web-0",
+    "repo_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
+    "cells_base": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/",
+    "upstream_hf_repo": "polymathic-ai/supernova_explosion_64",
+    "license": "CC-BY-4.0",
+    "attribution": [
+      "Hirashima et al. (2023), MNRAS 526:4054, doi:10.1093/mnras/stad2864 (arXiv:2302.00026)",
+      "Hirashima et al. (2023), arXiv:2311.08460",
+      "Ohana et al. (2024), NeurIPS 37, doi:10.52202/079017-1430 (arXiv:2412.00568)"
+    ],
+    "provenance_note": "Standalone CGS1 v4 real 3D hydro cell bundles (hosted_raycast only; no 3D viz cubes or precomputed sightline libraries yet). Separate from the six synthetic regime volumes in ism-atlas-3d.",
+    "caveats": [
+      "hsml=dx=0.0009375 kpc (0.9375 pc uniform voxel width)",
+      "uniform 64^3 Cartesian grid (262,144 cells) in a 60.0 pc box",
+      "solar_scaled_Z (scalar Z=1.0 Zsun broadcast uniformly; element_abundances omitted)",
+      "nh_cm3 derived from density assuming constant X_H=0.76",
+      "mass_msun derived as density * (1e6 Msun / 64^3)",
+      "x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')"
+    ],
+    "list": [
+      {
+        "id": "supernova_explosion_64_t29",
+        "sim": "TheWell-supernova_explosion_64",
+        "simKey": "the_well_sn64",
+        "label": "60 pc SN Blast t=0.10 Myr",
+        "trajectory_index": 0,
+        "timestep_index": 29,
+        "time_myr": 0.1,
+        "box_size_pc": 60.0,
+        "dx_pc": 0.9375,
+        "hsml_kpc": 0.0009375,
+        "R200c": 0.03,
+        "grid_shape": [
+          64,
+          64,
+          64
+        ],
+        "num_cells": 262144,
+        "cgs1_version": 4,
+        "code_id": 5,
+        "flags": 3072,
+        "gas_cgs1_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/gas.cgs1",
+        "gas_cgs1_bytes": 12583160,
+        "gas_cgs1_sha256": "aa71a990e8724b12c951d30a06a3f3cfc16d5cee399ddaf42381c760eef2779a",
+        "manifest_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/manifest.json",
+        "manifest_bytes": 5079,
+        "manifest_sha256": "a481290261bdd494e8d51f80898d44c478b1d36e71841ed0d828942fd9e42d80",
+        "license": "CC-BY-4.0",
+        "viz": false,
+        "src": "cgs1"
+      },
+      {
+        "id": "supernova_explosion_64_t58",
+        "sim": "TheWell-supernova_explosion_64",
+        "simKey": "the_well_sn64",
+        "label": "60 pc SN Blast t=0.20 Myr",
+        "trajectory_index": 0,
+        "timestep_index": 58,
+        "time_myr": 0.2,
+        "box_size_pc": 60.0,
+        "dx_pc": 0.9375,
+        "hsml_kpc": 0.0009375,
+        "R200c": 0.03,
+        "grid_shape": [
+          64,
+          64,
+          64
+        ],
+        "num_cells": 262144,
+        "cgs1_version": 4,
+        "code_id": 5,
+        "flags": 3072,
+        "gas_cgs1_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t58/gas.cgs1",
+        "gas_cgs1_bytes": 12583160,
+        "gas_cgs1_sha256": "ee11ac07447ee0d8dcca89e292967224995d33c8b82b8f390ba65d8d46d95fe5",
+        "manifest_url": "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t58/manifest.json",
+        "manifest_bytes": 5080,
+        "manifest_sha256": "1a7f1a212fe44468ea3185d27dc388f6e2d2e6bfa27699af02cfda3d2f9bce25",
+        "license": "CC-BY-4.0",
+        "viz": false,
+        "src": "cgs1"
+      }
+    ]
+  }
 }

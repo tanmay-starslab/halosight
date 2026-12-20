@@ -56,6 +56,11 @@ These are derived `CGS1` cell-bundle products converted from `polymathic-ai/supe
 - **Solar-scaled abundances & omitted blocks:** Per-cell `element_abundances` (`CGS1_FLAG_ELEMENT_ABUNDANCES` unset $\rightarrow$ `abundance_source = "solar_scaled_Z"`), `ne_cm3`, `bfield_ug`, `sfr_msun_yr`, `dust_msun`, stars, and black holes are absent in the upstream pure-hydro HDF5 and omitted.
 - **CGS1 header & coordinates:** `code_id = 5` (`AthenaPP` for `sf_gas_model = None`, `is_cartesian_grid = true`), `flags = 3072` (`VSYS | FILE_BASIS`). Both live HF `gas.cgs1` bundles (`aa71a990...` for `t=29` and `ee11ac07...` for `t=58`) scale `dimensions/{x,y,z}` in `[-1, 1]` by `half_kpc = 0.030 kpc` as recorded in their `manifest.json`; subsequent repo commit `70084d49` updated `scripts/convert_the_well_ism.py` to cell-centered `dx^3` voxel tiling (`-0.030 + (i + 0.5) * dx`).
 
+## Portal & Server Discovery
+
+- **ISM Portal Metadata & Credits:** Wired into [`portals/ism/data/galaxies.json`](../../portals/ism/data/galaxies.json) (`real_cell_bundles`) and [`portals/ism/index.html`](../../portals/ism/index.html) (`DATA.galaxies.real_cell_bundles` and `#lic-real-cells` inside `#pop-licence`) without removing or modifying any of the six existing `tanmay-starslab/ism-atlas-3d` volumes.
+- **Hosted Raycast Resolution:** [`crates/cgs-server/src/hosted_raycast.rs`](../../crates/cgs-server/src/hosted_raycast.rs) resolves `supernova_explosion_64_t29` and `supernova_explosion_64_t58` (both `ism-` prefixed and unprefixed) directly to `https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1`.
+
 ## Code
 
 <https://github.com/tanmay-starslab/halosight> (MIT, code only).

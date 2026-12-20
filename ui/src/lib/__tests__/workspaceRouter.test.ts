@@ -135,7 +135,7 @@ test('WORKSPACES exposes updated top-level labels and descriptions', () => {
   );
   assert.equal(
     WORKSPACES.find((w) => w.id === 'studio')?.description,
-    'Labs Hub, Dual-Engine Toolkits, and Agent Workspace',
+    'Workflows, agent runs, Python, HPC, and built-in labs',
   );
 });
 

@@ -443,7 +443,7 @@ export class TopHeader {
             >File</button>
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Simulation / Snapshot…</span>
+                <span>Open Snapshot…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
               </button>
               <button
@@ -455,10 +455,10 @@ export class TopHeader {
                 <span>DREAMS Project</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
-                <span>Import Simulation from Other Codes…</span>
+                <span>Import Simulation…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
-                <span>Remote SSH &amp; HPC Cluster…</span>
+                <span>Remote Cluster…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-csv">
                 <span>Export Spectrum (CSV)</span>
@@ -467,13 +467,13 @@ export class TopHeader {
                 <span>Save 3D Snapshot (PNG)</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-figure-composer">
-                <span>Publication Figure Composer…</span>
+                <span>Figure Composer…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
-                <span>Send to Other Astronomy Tools…</span>
+                <span>Send to Astronomy Tools…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
-                <span>Python Macro &amp; Jupyter (.ipynb)…</span>
+                <span>Python &amp; Jupyter Macro…</span>
               </button>
               <button class="menu-option" role="menuitemcheckbox" aria-checked="false" data-cmd="toggle-notebook-console">
                 <span>Python Console</span>
@@ -486,15 +486,15 @@ export class TopHeader {
                 <span>Save Project Bundle…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-figure">
-                <span>Export Publication Figure…</span>
+                <span>Export Figure…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+E')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-session">
-                <span>Save / Load Research Session…</span>
+                <span>Save / Load Session…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+S')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="copy-link">
-                <span>Copy Link (Shareable URL)</span>
+                <span>Copy Link</span>
                 <span class="menu-kbd">L</span>
               </button>
               <div class="menu-divider"></div>
@@ -609,7 +609,7 @@ export class TopHeader {
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
-                <span>Studio Settings…</span>
+                <span>Settings…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+,')}</span>
               </button>
             </div>
@@ -619,8 +619,8 @@ export class TopHeader {
             type="button"
             class="menu-trigger"
             data-cmd="open-labs-hub"
-            data-tip-title="Labs"
-            data-tip="Browse all analysis, astrophysics, and compute labs."
+            data-tip-title="Labs Hub"
+            data-tip="Browse built-in labs and standalone astrophysics toolkits."
             data-tip-shortcut="⌘⇧L"
             aria-label="Open Labs Hub"
           >Labs</button>

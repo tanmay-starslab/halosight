@@ -525,10 +525,8 @@ function inferFormatLabel(path: string): string {
   return 'Local HDF5';
 }
 
-let browserStylesInjected = false;
-function ensureBrowserStyles(): void {
-  if (browserStylesInjected || typeof document === 'undefined') return;
-  browserStylesInjected = true;
+export function ensureBrowserStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById('cgs-hdf5-browser-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-hdf5-browser-styles';
   style.textContent = `
@@ -926,6 +924,11 @@ function ensureBrowserStyles(): void {
       white-space: nowrap;
     }
     .hdf5-fs-inline-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 24px;
+      min-height: 24px;
       padding: 2px 7px;
       border-radius: 5px;
       font-size: 11.5px;
