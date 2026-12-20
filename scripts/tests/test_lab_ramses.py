@@ -317,50 +317,51 @@ def test_osyris_staging_and_auto_fallback_to_yt(tmp_path):
         assert res_o["hot_gas_fraction"] == pytest.approx(res_y["hot_gas_fraction"], rel=1e-4)
         assert res_o["cool_gas_fraction"] == pytest.approx(res_y["cool_gas_fraction"], rel=1e-4)
         assert res_o["mean_metallicity"] == pytest.approx(res_y["mean_metallicity"], rel=1e-4)
-    else:
-        # Exercise osyris staging (snapshot__output_00001 -> output_00001) and auto fallback to yt
-        stub_dir = tmp_path / "stub_osyris"
-        stub_dir.mkdir()
-        (stub_dir / "osyris.py").write_text(
-            "from pathlib import Path\n"
-            "import numpy as np\n"
-            "__version__ = '3.2.1-stub'\n"
-            "class _Arr:\n"
-            "    def __init__(self, vals): self.values = np.asarray(vals, dtype=float)\n"
-            "    def to(self, _u): return self\n"
-            "class _Ds:\n"
-            "    def __init__(self, nout, path=''):\n"
-            "        self.expected = Path(path) / f'output_{nout:05d}'\n"
-            "        assert self.expected.is_dir(), f'missing staged dir {self.expected}'\n"
-            "        assert (self.expected / 'info_00001.txt').is_file()\n"
-            "        self.meta = {'ncpu': 1, 'ndim': 3, 'levelmin': 3, 'levelmax': 3, 'aexp': 0.5, 'boxlen': 1.0, 'unit_l': 2.468542065193093e23, 'nparticles': 0}\n"
-            "    def load(self, verbose=False):\n"
-            "        return {\n"
-            "            'mesh': {\n"
-            "                'density': _Arr([1.2e-26, 1.2e-26]),\n"
-            "                'mass': _Arr([4.5e10, 4.5e10]),\n"
-            "                'pressure': _Arr([1.2e-26 * 5e4 * 1.380649e-16 / 1.67262192369e-24, 1.2e-26 * 2e5 * 1.380649e-16 / 1.67262192369e-24]),\n"
-            "                'metallicity': _Arr([0.00635, 0.00635]),\n"
-            "            }\n"
-            "        }\n"
-            "def RamsesDataset(nout, path=''): return _Ds(nout, path=path)\n",
-            encoding="utf-8",
-        )
-        prefixed_copy = tmp_path / "snapshot__output_00001"
-        shutil.copytree(DEMO, prefixed_copy)
-        code = (
-            f"import json, sys; sys.path.insert(0, {str(stub_dir)!r}); "
-            f"import importlib.util; s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
-            "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-            f"res = m.compute({str(prefixed_copy)!r}, {_defaults(reader='osyris', figure=False)!r}, log=lambda _: None); "
-            "print(json.dumps(res))"
-        )
-        proc = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60)
-        assert proc.returncode == 0, proc.stderr
-        res_stub = json.loads(proc.stdout)
-        assert res_stub["engine_package"] == "osyris"
-        assert res_stub["n_cells"] == 2
-        assert res_stub["hot_gas_fraction"] == pytest.approx(0.5)
+
+    # 1b. Exercise osyris staging (snapshot__output_00001 -> output_00001) unconditionally via stub
+    stub_dir = tmp_path / "stub_osyris"
+    stub_dir.mkdir()
+    (stub_dir / "osyris.py").write_text(
+        "from pathlib import Path\n"
+        "import numpy as np\n"
+        "__version__ = '3.2.1-stub'\n"
+        "class _Arr:\n"
+        "    def __init__(self, vals): self.values = np.asarray(vals, dtype=float)\n"
+        "    def __len__(self): return len(self.values)\n"
+        "    def to(self, _u): return self\n"
+        "class _Ds:\n"
+        "    def __init__(self, nout, path=''):\n"
+        "        self.expected = Path(path) / f'output_{nout:05d}'\n"
+        "        assert self.expected.is_dir(), f'missing staged dir {self.expected}'\n"
+        "        assert (self.expected / 'info_00001.txt').is_file()\n"
+        "        self.meta = {'ncpu': 1, 'ndim': 3, 'levelmin': 3, 'levelmax': 3, 'aexp': 0.5, 'boxlen': 1.0, 'unit_l': 2.468542065193093e23, 'nparticles': 0}\n"
+        "    def load(self, verbose=False):\n"
+        "        return {\n"
+        "            'mesh': {\n"
+        "                'density': _Arr([1.2e-26, 1.2e-26]),\n"
+        "                'mass': _Arr([4.5e10, 4.5e10]),\n"
+        "                'pressure': _Arr([1.2e-26 * 5e4 * 1.380649e-16 / 1.67262192369e-24, 1.2e-26 * 2e5 * 1.380649e-16 / 1.67262192369e-24]),\n"
+        "                'metallicity': _Arr([0.00635, 0.00635]),\n"
+        "            }\n"
+        "        }\n"
+        "def RamsesDataset(nout, path=''): return _Ds(nout, path=path)\n",
+        encoding="utf-8",
+    )
+    prefixed_copy = tmp_path / "snapshot__output_00001"
+    shutil.copytree(DEMO, prefixed_copy)
+    code = (
+        f"import json, sys; sys.path.insert(0, {str(stub_dir)!r}); "
+        f"import importlib.util; s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
+        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+        f"res = m.compute({str(prefixed_copy)!r}, {_defaults(reader='osyris', figure=False)!r}, log=lambda _: None); "
+        "print(json.dumps(res))"
+    )
+    proc = subprocess.run([str(py), "-c", code], capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    res_stub = json.loads(proc.stdout)
+    assert res_stub["engine_package"] == "osyris"
+    assert res_stub["n_cells"] == 2
+    assert res_stub["hot_gas_fraction"] == pytest.approx(0.5)
 
     # 2. Force osyris failure in reader="auto" -> must fall back cleanly to yt
     fail_stub = tmp_path / "fail_osyris"
