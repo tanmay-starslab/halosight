@@ -19,13 +19,15 @@ import json
 import math
 import os
 import platform
-import shutil
+import stat
 import sys
 import time
 import traceback
 from pathlib import Path
 
 ARTIFACT_TYPES = ("table", "figure", "series", "json", "spectrum1d", "image2d", "raw")
+MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+MAX_DIR_ENTRIES = 65_536
 
 
 def _sha256(path: Path) -> str:
@@ -34,6 +36,118 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _copy_file_bounded(src: Path, dst: Path, max_bytes: int) -> int:
+    """Copy a regular file without following a leaf symlink while enforcing max_bytes."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(src, flags)
+    except OSError as exc:
+        raise ValueError(f"input entry {src} could not be opened safely: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"input entry {src} is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError(f"input entry {src} exceeds maximum allowed size ({max_bytes} bytes)")
+    except Exception:
+        os.close(fd)
+        raise
+
+    total = 0
+    try:
+        with os.fdopen(fd, "rb") as src_fh, dst.open("wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(
+                        f"input entry {src} exceeds maximum allowed size ({max_bytes} bytes)"
+                    )
+                dst_fh.write(chunk)
+    except Exception:
+        dst.unlink(missing_ok=True)
+        raise
+    return total
+
+
+def _copy_dir_confined(
+    src_dir: Path,
+    dst_dir: Path,
+    max_bytes: int = MAX_UPLOAD_BYTES,
+    max_entries: int = MAX_DIR_ENTRIES,
+) -> tuple[int, str]:
+    """Copy a directory input into the job folder while enforcing confinement and caps."""
+    try:
+        src_root = src_dir.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"input directory {src_dir} is unreadable: {exc}") from exc
+    if not src_root.is_dir():
+        raise ValueError(f"input {src_dir} is not a directory")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    h = hashlib.sha256()
+    visited = 0
+    total_bytes = 0
+    copied_files: list[tuple[str, Path]] = []
+    for root, dirs, files in os.walk(src_root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_path = Path(root)
+        for d in dirs:
+            visited += 1
+            if visited > max_entries:
+                raise ValueError(
+                    f"input directory {src_dir} exceeds maximum entry limit ({max_entries})"
+                )
+            dp = root_path / d
+            if dp.is_symlink():
+                resolved = dp.resolve()
+                if resolved != src_root and src_root not in resolved.parents:
+                    raise ValueError(f"input symlink {dp} escapes {src_dir}")
+                raise ValueError(f"input directory symlink {dp} is not supported")
+            (dst_dir / dp.relative_to(src_root)).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            visited += 1
+            if visited > max_entries:
+                raise ValueError(
+                    f"input directory {src_dir} exceeds maximum entry limit ({max_entries})"
+                )
+            fp = root_path / f
+            if fp.is_symlink():
+                try:
+                    resolved = fp.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError(
+                        f"input symlink {fp} is broken or unreadable: {exc}"
+                    ) from exc
+                if resolved != src_root and src_root not in resolved.parents:
+                    raise ValueError(f"input symlink {fp} escapes {src_dir}")
+                if resolved.is_dir():
+                    raise ValueError(f"input directory symlink {fp} is not supported")
+            else:
+                try:
+                    resolved = fp.resolve(strict=True)
+                except OSError as exc:
+                    raise ValueError(f"input entry {fp} is unreadable: {exc}") from exc
+                if resolved != src_root and src_root not in resolved.parents:
+                    raise ValueError(f"input entry {fp} escapes {src_dir}")
+            if not resolved.is_file():
+                raise ValueError(f"input entry {fp} is not a regular file")
+            rel = fp.relative_to(src_root)
+            out = dst_dir / rel
+            out.parent.mkdir(parents=True, exist_ok=True)
+            copied = _copy_file_bounded(resolved, out, max_bytes=max_bytes - total_bytes)
+            total_bytes += copied
+            copied_files.append((rel.as_posix(), out))
+    for rel_posix, out in sorted(copied_files, key=lambda item: item[0]):
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_sha256(out).encode("ascii"))
+        h.update(b"\n")
+    return total_bytes, h.hexdigest()
 
 
 class LabContext:
@@ -138,19 +252,43 @@ def run_job(job_dir: Path) -> int:
         in_dir.mkdir(exist_ok=True)
         inputs: dict[str, str] = {}
         rel_inputs: dict[str, str] = {}
+        input_limits = req.get("input_limits") or {}
         for slot, src in req["inputs"].items():
             src_path = Path(src)
+            limits = input_limits.get(slot) or {}
+            allow_dir = bool(limits.get("allow_dir", False))
+            max_bytes = int(limits.get("max_bytes", MAX_UPLOAD_BYTES))
+            max_entries = int(limits.get("max_entries", MAX_DIR_ENTRIES))
             name = src_path.name if src_path.name.startswith(f"{slot}__") else f"{slot}__{src_path.name}"
             dst = in_dir / name
-            shutil.copyfile(src_path, dst)
-            inputs[slot] = str(dst)
-            rel_inputs[slot] = f"inputs/{dst.name}"
-            provenance["inputs"][slot] = {
-                "name": src_path.name,
-                "path": rel_inputs[slot],
-                "bytes": dst.stat().st_size,
-                "sha256": _sha256(dst),
-            }
+            if src_path.is_dir():
+                if not allow_dir:
+                    raise ValueError(f"input {slot!r} does not accept directories")
+                total_bytes, digest = _copy_dir_confined(
+                    src_path,
+                    dst,
+                    max_bytes=max_bytes,
+                    max_entries=max_entries,
+                )
+                inputs[slot] = str(dst)
+                rel_inputs[slot] = f"inputs/{dst.name}"
+                provenance["inputs"][slot] = {
+                    "name": src_path.name,
+                    "path": rel_inputs[slot],
+                    "kind": "directory",
+                    "bytes": total_bytes,
+                    "sha256": digest,
+                }
+            else:
+                copied_bytes = _copy_file_bounded(src_path, dst, max_bytes=max_bytes)
+                inputs[slot] = str(dst)
+                rel_inputs[slot] = f"inputs/{dst.name}"
+                provenance["inputs"][slot] = {
+                    "name": src_path.name,
+                    "path": rel_inputs[slot],
+                    "bytes": copied_bytes,
+                    "sha256": _sha256(dst),
+                }
         module, func, adapter_path = _load_adapter(toolkit_dir, req["entry"])
         provenance["adapter"] = {"file": adapter_path.name, "sha256": _sha256(adapter_path)}
         summary = func(ctx, inputs, req["options"]) or {}
