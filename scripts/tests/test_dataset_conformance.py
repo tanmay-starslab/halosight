@@ -235,7 +235,8 @@ class TestRegistry(unittest.TestCase):
         reg = copy.deepcopy(REG)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
-        st["object_count"] = 2
+        self.assertEqual(len(st["bundles"]), 2)
+        st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
         reg = copy.deepcopy(REG)
@@ -252,10 +253,15 @@ class TestRegistry(unittest.TestCase):
         errs = self.problems(reg)
         self.assertTrue(any("duplicate record" in e for e in errs))
 
-        obj = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][0])
-        self.assertIsNone(obj.viz)
-        self.assertEqual(obj.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/")
-        self.assertEqual(obj.bundle_bytes, 12583160)
+        obj_t29 = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][0])
+        self.assertIsNone(obj_t29.viz)
+        self.assertEqual(obj_t29.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/")
+        self.assertEqual(obj_t29.bundle_bytes, 12583160)
+
+        obj_t58 = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][1])
+        self.assertIsNone(obj_t58.viz)
+        self.assertEqual(obj_t58.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t58/")
+        self.assertEqual(obj_t58.bundle_bytes, 12583160)
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")
