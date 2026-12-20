@@ -1558,6 +1558,8 @@ export class FitsWorkspace {
   private emptyStateEl!: HTMLElement;
   private emptyTitleEl!: HTMLElement;
   private emptyDescEl!: HTMLElement;
+  private emptyHostedCellsBtn!: HTMLButtonElement;
+  private emptyExampleBtn!: HTMLButtonElement;
   private emptySwitchNhBtn!: HTMLButtonElement;
   private ytMode: Volume2DDisplayMode = 'column';
   private ytModePinnedByUser = false;
@@ -2044,6 +2046,7 @@ export class FitsWorkspace {
               <p class="cgs-fits-empty-title" data-slot="fits-empty-title">No 2D map available</p>
               <p class="cgs-fits-empty-desc" data-slot="fits-empty-desc">Load a local FITS image or HDF5 snapshot, or switch to a supported field.</p>
               <div class="cgs-fits-empty-actions">
+                <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-hosted-cells" hidden>Load real-cell map</button>
                 <button type="button" class="cgs-fits-empty-btn is-primary" data-action="empty-example">Try an example</button>
                 <button type="button" class="cgs-fits-empty-btn" data-action="empty-open-fits">Open Local FITS</button>
                 <button type="button" class="cgs-fits-empty-btn" data-action="empty-switch-nh">Switch to nH</button>
@@ -2077,11 +2080,15 @@ export class FitsWorkspace {
     this.emptyStateEl = this.el.querySelector('[data-slot="fits-empty-state"]')!;
     this.emptyTitleEl = this.el.querySelector('[data-slot="fits-empty-title"]')!;
     this.emptyDescEl = this.el.querySelector('[data-slot="fits-empty-desc"]')!;
+    this.emptyHostedCellsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-hosted-cells"]')!;
+    this.emptyExampleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-example"]')!;
     this.emptySwitchNhBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-switch-nh"]')!;
 
-    const exampleBtn = this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-example"]');
-    if (exampleBtn) exampleBtn.hidden = !this.opts.onTryExample;
-    exampleBtn?.addEventListener('click', () => {
+    if (this.emptyExampleBtn) this.emptyExampleBtn.hidden = !this.opts.onTryExample;
+    this.emptyHostedCellsBtn.addEventListener('click', () => {
+      this.loadHostedCellsFromEmptyState();
+    });
+    this.emptyExampleBtn?.addEventListener('click', () => {
       uisfx.play('select');
       this.opts.onTryExample?.();
     });
@@ -2523,9 +2530,17 @@ export class FitsWorkspace {
     this.el.classList.toggle('active', next);
     if (next) {
       // The first request waits for the server's limits, so it already carries every option.
-      const wantsRefresh = (): boolean =>
-        (this.syncCtrl.isLiveSynced() && (this.needsRefresh || !this.currentMap)) ||
-        (!this.currentMap && !this.loadedFits);
+      const wantsRefresh = (): boolean => {
+        const objId = store.get().activeObject.id;
+        const hasHostedHold = Boolean(this.mapError) || this.hostedAsk?.objId === objId;
+        return (
+          (this.syncCtrl.isLiveSynced() &&
+            (this.needsRefresh ||
+              (!this.currentMap && !hasHostedHold) ||
+              (this.hostedCellsOn() && this.cellMap?.objId !== objId && !hasHostedHold))) ||
+          (!this.currentMap && !this.loadedFits && !hasHostedHold)
+        );
+      };
       if (this.limitsLoaded) {
         if (wantsRefresh()) this.refreshFromActiveObject();
       } else {
@@ -4041,7 +4056,8 @@ export class FitsWorkspace {
     }
 
     // Seed procedural map immediately if nothing is rendered yet so canvas is never blank
-    if (!this.currentMap) {
+    // (but keep an honest empty state intact until a cube preview or real map replaces it).
+    if (!this.currentMap && this.noMapText === null) {
       this.syncCtrl.setDataSource('procedural-fallback');
       this.setActiveMap(buildHaloProjectionMap(obj, field, axis));
       this.syncToolbarUi();
@@ -4065,9 +4081,11 @@ export class FitsWorkspace {
     const volField = starMap ? null : map2DFieldToVolumeField(field);
 
     const hostedOn = this.hostedCellsOn();
+    const hadMapError = Boolean(this.mapError);
+    this.mapError = '';
     this.hostedAsk = null;
     this.hostedAct = null;
-    if (hostedOn) this.syncSettingsColumn();
+    if (hostedOn || hadMapError) this.syncSettingsColumn();
 
     const runBackendMapsRender = async (hostedBody?: MapRenderBody): Promise<void> => {
       const reqBody = hostedBody ?? applyMapOptions(
@@ -4399,6 +4417,35 @@ export class FitsWorkspace {
       });
   }
 
+  private loadHostedCellsFromEmptyState(): void {
+    uisfx.play('select');
+    const obj = store.get().activeObject;
+    const targetObjId = obj?.id ?? null;
+    if (targetObjId) this.hostedApproved.add(targetObjId);
+    if (this.prefs.particle !== 'gas' || this.prefs.serverDemo) {
+      this.prefs = { ...this.prefs, particle: 'gas', serverDemo: false };
+      saveMaps2DPrefs(this.prefs);
+      this.syncSettingsColumn();
+    }
+    if (!this.limitsLoaded) {
+      void this.requestMapLimits().then(() => {
+        if (
+          this.destroyed ||
+          !this.active ||
+          this.loadedFits ||
+          store.get().activeObject.id !== targetObjId
+        ) {
+          return;
+        }
+        this.syncSettingsColumn();
+        this.refreshFromActiveObject();
+      });
+      return;
+    }
+    if (!this.active || this.loadedFits) return;
+    this.refreshFromActiveObject();
+  }
+
   private showNoMap(obj: CosmicObject, fieldLabel: string): void {
     this.lastRenderBody = null;
     this.cellMap = null;
@@ -4414,9 +4461,23 @@ export class FitsWorkspace {
     setInlineParts(this.titleEl, [obj.name, fieldLabel]);
     this.metaEl.textContent = '';
     if (this.emptyStateEl) {
+      const hasHostedPack = Boolean(obj && typeof obj.id === 'string' && hasHostedVizPack(obj));
+      const serverCellsKnownOff =
+        Boolean(this.limitsLoaded) && (!this.limits?.hostedCells || !hasCap(this.limits, 'hosted_cells'));
+      const canOfferHostedCells = hasHostedPack && !serverCellsKnownOff;
       this.emptyTitleEl.textContent = `No ${fieldLabel} map for ${obj.name}`;
-      this.emptyDescEl.textContent =
-        'This field needs a local HDF5 snapshot or FITS image. Try a hosted example or open a file.';
+      this.emptyDescEl.textContent = canOfferHostedCells
+        ? 'Load the hosted real-cell gas map for this object, switch to another example, or open a local FITS file.'
+        : hasHostedPack
+          ? 'Hosted real-cell maps need the HaloSight server or desktop app. Try another example or open a local FITS file.'
+          : 'This field needs a local HDF5 snapshot or FITS image. Try a hosted example or open a file.';
+      if (this.emptyHostedCellsBtn) {
+        this.emptyHostedCellsBtn.hidden = !canOfferHostedCells;
+        this.emptyHostedCellsBtn.classList.toggle('is-primary', canOfferHostedCells);
+      }
+      if (this.emptyExampleBtn) {
+        this.emptyExampleBtn.classList.toggle('is-primary', !canOfferHostedCells);
+      }
       this.emptySwitchNhBtn.hidden = this.syncCtrl.getSnapshot().field === 'nH';
       this.emptyStateEl.hidden = false;
     }

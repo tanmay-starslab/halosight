@@ -1,29 +1,43 @@
 /**
  * Computed-style replacements for source-grep tests that lived in studioCssAudit.test.ts (#2876).
  * The real stylesheets are applied to a happy-dom document and cascade-resolved values are asserted:
- * theme aliases, light-theme token contrast and the light-theme contrast overrides of three modals.
+ * theme aliases, light/dark token and CVD contrast, monotonic z-index tiers, grid/flex overflow
+ * guards, drawer positioning, badge/pill/status contrast, and plotTheme light tokens.
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { getPlotTheme } from '../../utils/plotTheme';
 
 type Rgb = [number, number, number];
 
-const SHEETS = ['studio.css', 'emcee-dynesty-toolkit-modal.css', 'athena-toolkit-modal.css', 'multi-sim-compare-modal.css'];
+const STYLES_DIR = resolve(process.cwd(), 'src/styles');
 
-function withSheets(document: Document): void {
-  for (const f of SHEETS) {
+const SHEETS = [
+  'studio.css',
+  'emcee-dynesty-toolkit-modal.css',
+  'athena-toolkit-modal.css',
+  'multi-sim-compare-modal.css',
+];
+
+function loadSheets(document: Document, files: readonly string[]): void {
+  for (const f of files) {
     const style = document.createElement('style');
-    style.textContent = readFileSync(resolve(process.cwd(), 'src/styles', f), 'utf8');
+    style.textContent = readFileSync(resolve(STYLES_DIR, f), 'utf8');
     document.head.appendChild(style);
   }
 }
 
-/** Parse #rrggbb or rgb[a](); alpha is returned so callers can composite. */
+function withSheets(document: Document): void {
+  loadSheets(document, SHEETS);
+}
+
+/** Parse #rrggbb, transparent, or rgb[a](); alpha is returned so callers can composite. */
 function parse(raw: string): [number, number, number, number] {
-  const v = raw.trim();
+  const v = raw.trim().toLowerCase();
+  if (v === 'transparent' || v === '') return [0, 0, 0, 0];
   const hex = v.match(/^#([0-9a-f]{6})$/i);
   if (hex) return [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16)).concat(1) as [number, number, number, number];
   const m = v.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/);
@@ -42,7 +56,12 @@ const lum = ([r, g, b]: Rgb): number => {
 };
 const ratio = (a: Rgb, b: Rgb): number => (Math.max(lum(a), lum(b)) + 0.05) / (Math.min(lum(a), lum(b)) + 0.05);
 
-/** Nest elements: build('.a', '.b.c') returns the innermost element of <.a><.b class=c/></.a>. */
+const assertMinWidthZero = (el: HTMLElement, label: string) => {
+  const mv = getComputedStyle(el).minWidth;
+  assert.ok(mv === '0' || mv === '0px', `${label} min-width must be 0, got "${mv}"`);
+};
+
+/** Nest elements: nest(document, '.a', '.b.c') returns the innermost element of <.a><.b class=c/></.a>. */
 function nest(document: Document, ...compounds: string[]): HTMLElement {
   let parent: HTMLElement = document.body;
   for (const c of compounds) {
@@ -136,6 +155,372 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         const el = nest(document, compound);
         const r = ratio(over(getComputedStyle(el).color, surface2), surface2);
         assert.ok(r >= 4.5, `light ${compound} is ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('enforces a monotonic z-index scale across mounted drawers, menus, modals, palette, DnD overlay, toast, and tooltip', async () => {
+    await withDom(({ document }) => {
+      const allCss = readdirSync(STYLES_DIR)
+        .filter((name) => name.endsWith('.css'))
+        .sort();
+      loadSheets(document, ['studio.css', ...allCss.filter((name) => name !== 'studio.css')]);
+      const cs = getComputedStyle(document.documentElement);
+      const zDrawer = Number(cs.getPropertyValue('--z-drawer').trim());
+      const zMenu = Number(cs.getPropertyValue('--z-menu').trim());
+      const zModal = Number(cs.getPropertyValue('--z-modal').trim());
+      const zModalTop = Number(cs.getPropertyValue('--z-modal-top').trim());
+      const zPalette = Number(cs.getPropertyValue('--z-palette').trim());
+      const zDnd = Number(cs.getPropertyValue('--z-dnd').trim());
+      const zToast = Number(cs.getPropertyValue('--z-toast').trim());
+      const zTooltip = Number(cs.getPropertyValue('--z-tooltip').trim());
+
+      assert.ok(zDrawer < zMenu, 'drawers must stack below menus');
+      assert.ok(zMenu < zModal, 'menus must stack below modals');
+      assert.ok(zModal < zModalTop, 'standard modals must stack below top/nested modals');
+      assert.ok(zModalTop < zPalette, 'modals must stack below Command Palette');
+      assert.ok(zPalette < zDnd, 'Command Palette must stack below DnD overlay');
+      assert.ok(zDnd < zToast, 'DnD overlay must stack below global toast');
+      assert.ok(zToast < zTooltip, 'global toast must stack below unified tooltip');
+
+      const expectZ = (sel: string, expected: number) => {
+        const el = nest(document, sel);
+        assert.equal(Number(getComputedStyle(el).zIndex), expected, `${sel} computed z-index must equal ${expected}`);
+      };
+
+      for (const sel of ['.nb-drawer', '.terminal-drawer', '.wf-stepper']) {
+        expectZ(sel, zDrawer);
+      }
+      expectZ('.local-survey-menu', zMenu);
+      for (const sel of [
+        '.modal-backdrop',
+        '.ms-backdrop',
+        '.rcm-backdrop',
+        '.mhd-backdrop',
+        '.sfg-backdrop',
+        '.mlps-backdrop',
+        '.wf-backdrop',
+        '.xrb-backdrop',
+        '.grb-backdrop',
+        '.blz-backdrop',
+        '.pdr-backdrop',
+        '.hab-backdrop',
+        '.labs-hub-backdrop',
+        '.agent-ws-backdrop',
+        '.arepo-modal-backdrop',
+        '.emcee-dynesty-overlay',
+        '.enzo-backdrop',
+      ]) {
+        expectZ(sel, zModal);
+      }
+      expectZ('.ion-zoom-backdrop', zModalTop);
+      expectZ('.palette-backdrop', zPalette);
+      expectZ('.cgs-dnd-overlay', zDnd);
+      expectZ('.cgs-toast', zToast);
+      expectZ('.cgs-tooltip-card', zTooltip);
+    });
+  });
+
+  it('prevents 1fr grid overflow clipping in .radex-body and .emcee-dynesty-body', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'radex-toolkit-modal.css', 'emcee-dynesty-toolkit-modal.css']);
+      const radexMain = nest(document, '.radex-body', '.radex-main');
+      const radexBody = radexMain.parentElement!;
+      assert.equal(getComputedStyle(radexBody).gridTemplateColumns, '270px minmax(0, 1fr)');
+      assertMinWidthZero(radexMain, '.radex-main');
+
+      const emceeMain = nest(document, '.emcee-dynesty-body', '.emcee-dynesty-main');
+      const emceeBody = emceeMain.parentElement!;
+      assert.equal(getComputedStyle(emceeBody).gridTemplateColumns, '280px minmax(0, 1fr)');
+      assertMinWidthZero(emceeMain, '.emcee-dynesty-main');
+    });
+  });
+
+  it('resolves base theme-aware .modal-card and .modal-card > .modal-header styles in both themes', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'modal-backdrop-shell.css']);
+      const root = document.documentElement;
+      const header = nest(document, '.modal-card', '.modal-header');
+      const card = header.parentElement!;
+
+      for (const theme of ['dark', 'light']) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const csCard = getComputedStyle(card);
+        const csHeader = getComputedStyle(header);
+        assert.equal(csCard.backgroundColor, rs.getPropertyValue('--bg-surface-solid').trim(), `${theme} .modal-card bg`);
+        assert.equal(csCard.color, rs.getPropertyValue('--text-primary').trim(), `${theme} .modal-card color`);
+        assert.equal(csCard.borderRadius, '14px');
+        assert.equal(csCard.overflow, 'hidden');
+        assert.equal(csCard.borderTopWidth, '1px');
+        assert.equal(csCard.borderTopStyle, 'solid', `${theme} .modal-card borderTopStyle`);
+        assert.equal(csCard.borderTopColor, rs.getPropertyValue('--border-strong').trim(), `${theme} .modal-card borderTopColor`);
+        assert.equal(csCard.boxShadow, rs.getPropertyValue('--shadow-modal').trim(), `${theme} .modal-card boxShadow`);
+        assert.equal(csHeader.backgroundColor, rs.getPropertyValue('--bg-chrome').trim(), `${theme} .modal-header bg`);
+        assert.equal(csHeader.paddingTop, '12px');
+        assert.equal(csHeader.paddingRight, '16px');
+        assert.equal(csHeader.paddingBottom, '12px');
+        assert.equal(csHeader.paddingLeft, '16px');
+        assert.equal(csHeader.borderBottomWidth, '1px');
+        assert.equal(csHeader.borderBottomStyle, 'solid', `${theme} .modal-header borderBottomStyle`);
+        assert.equal(csHeader.borderBottomColor, rs.getPropertyValue('--border-hairline').trim(), `${theme} .modal-header borderBottomColor`);
+      }
+    });
+  });
+
+  it('resolves --accent-primary, --accent-primary-text, --bg-elevated, --bg-input, and CVD tokens with WCAG AA contrast', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'home-calm-graphite.css']);
+      const root = document.documentElement;
+      const white: Rgb = [255, 255, 255];
+
+      root.setAttribute('data-theme', 'dark');
+      const ds = getComputedStyle(root);
+      assert.equal(ds.getPropertyValue('--bg-elevated').trim(), ds.getPropertyValue('--bg-surface-2').trim());
+      assert.equal(ds.getPropertyValue('--bg-input').trim(), ds.getPropertyValue('--bg-surface-2').trim());
+      const darkAccent = over(ds.getPropertyValue('--accent-primary'), [0, 0, 0]);
+      assert.ok(ratio(white, darkAccent) >= 4.5, `dark --accent-primary contrast ${ratio(white, darkAccent).toFixed(2)}:1`);
+      const darkAccentText = over(ds.getPropertyValue('--accent-primary-text'), [0, 0, 0]);
+      for (const bgVar of ['--bg-card', '--bg-surface', '--bg-rail', '--calm-surface']) {
+        const bg = over(ds.getPropertyValue(bgVar), [0, 0, 0]);
+        const r = ratio(darkAccentText, bg);
+        assert.ok(r >= 4.5, `dark --accent-primary-text on ${bgVar} is ${r.toFixed(2)}:1`);
+      }
+
+      root.setAttribute('data-theme', 'light');
+      const ls = getComputedStyle(root);
+      assert.equal(ls.getPropertyValue('--bg-elevated').trim(), ls.getPropertyValue('--bg-surface-2').trim());
+      assert.equal(ls.getPropertyValue('--bg-input').trim(), '#ffffff');
+      const lightAccent = over(ls.getPropertyValue('--accent-primary'), [255, 255, 255]);
+      assert.ok(ratio(white, lightAccent) >= 4.5, `light --accent-primary contrast ${ratio(white, lightAccent).toFixed(2)}:1`);
+      const lightAccentText = over(ls.getPropertyValue('--accent-primary-text'), [255, 255, 255]);
+      for (const bgVar of ['--bg-card', '--bg-surface', '--bg-rail']) {
+        const bg = over(ls.getPropertyValue(bgVar), [255, 255, 255]);
+        const r = ratio(lightAccentText, bg);
+        assert.ok(r >= 4.5, `light --accent-primary-text on ${bgVar} is ${r.toFixed(2)}:1`);
+      }
+
+      const cvdTokens = [
+        '--gold',
+        '--accent',
+        '--accent-primary',
+        '--accent-primary-text',
+        '--accent-text',
+        '--accent-border',
+        '--accent-soft',
+        '--emerald',
+        '--focus-ring',
+        '--focus-ring-soft',
+      ] as const;
+      const nonCvdBaseline: Record<'dark' | 'light', Record<string, string>> = {
+        dark: Object.fromEntries(cvdTokens.map((t) => [t, ds.getPropertyValue(t).trim()])),
+        light: Object.fromEntries(cvdTokens.map((t) => [t, ls.getPropertyValue(t).trim()])),
+      };
+
+      root.setAttribute('data-cvd', 'true');
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const cs = getComputedStyle(root);
+        for (const token of cvdTokens) {
+          const cvdVal = cs.getPropertyValue(token).trim();
+          assert.ok(cvdVal !== '', `CVD ${theme} ${token} must resolve`);
+          assert.notEqual(
+            cvdVal,
+            nonCvdBaseline[theme][token],
+            `CVD ${theme} ${token} must override non-CVD baseline (${nonCvdBaseline[theme][token]})`,
+          );
+        }
+        const cvdBtn = over(cs.getPropertyValue('--accent-primary'), theme === 'dark' ? [0, 0, 0] : [255, 255, 255]);
+        assert.ok(ratio(white, cvdBtn) >= 4.5, `${theme} CVD --accent-primary contrast ${ratio(white, cvdBtn).toFixed(2)}:1`);
+      }
+      root.setAttribute('data-theme', 'dark');
+      const darkCvdCs = getComputedStyle(root);
+      const darkCvdFg = over(darkCvdCs.getPropertyValue('--accent-primary-text'), [0, 0, 0]);
+      const darkCard = over(darkCvdCs.getPropertyValue('--bg-card'), [0, 0, 0]);
+      assert.ok(ratio(darkCvdFg, darkCard) >= 4.5, `dark CVD --accent-primary-text on --bg-card is ${ratio(darkCvdFg, darkCard).toFixed(2)}:1`);
+    });
+  });
+
+  it('prevents horizontal clipping in .labs-hub-controls and .labs-hub-search-wrap', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'labs-hub-modal.css']);
+      const searchWrap = nest(document, '.labs-hub-controls', '.labs-hub-search-wrap');
+      const controls = searchWrap.parentElement!;
+      const csCtrl = getComputedStyle(controls);
+      const csWrap = getComputedStyle(searchWrap);
+      assert.equal(csCtrl.flexWrap, 'wrap');
+      assertMinWidthZero(controls, '.labs-hub-controls');
+      assert.equal(csWrap.flexGrow, '1');
+      assert.equal(csWrap.flexShrink, '1');
+      assert.equal(csWrap.flexBasis, '180px');
+      assertMinWidthZero(searchWrap, '.labs-hub-search-wrap');
+      assert.equal(csWrap.maxWidth, '340px');
+    });
+  });
+
+  it('prevents 1fr grid clipping and resolves theme-aware code preview surface in Enzo/Grackle modal', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'enzo-grackle-toolkit-modal.css']);
+      const root = document.documentElement;
+      assert.equal(getComputedStyle(nest(document, '.enzo-body')).gridTemplateColumns, '290px minmax(0, 1fr)');
+      assert.equal(getComputedStyle(nest(document, '.enzo-amr-grid')).gridTemplateColumns, 'minmax(0, 1fr) minmax(0, 1fr)');
+      assertMinWidthZero(nest(document, '.enzo-amr-table-wrap'), '.enzo-amr-table-wrap');
+      assertMinWidthZero(nest(document, '.enzo-export-wrap'), '.enzo-export-wrap');
+
+      const codePre = nest(document, '.enzo-code-pre');
+      for (const theme of ['dark', 'light']) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const cs = getComputedStyle(codePre);
+        assert.equal(cs.backgroundColor, rs.getPropertyValue('--bg-canvas').trim(), `${theme} .enzo-code-pre bg`);
+        assert.equal(cs.borderTopWidth, '1px');
+        assert.equal(cs.borderTopStyle, 'solid', `${theme} .enzo-code-pre borderTopStyle`);
+        assert.equal(cs.borderTopColor, rs.getPropertyValue('--border-hairline').trim(), `${theme} .enzo-code-pre borderTopColor`);
+      }
+    });
+  });
+
+  it('positions .terminal-drawer above .status-bar without overlap', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'terminal-drawer.css']);
+      const drawer = nest(document, '.terminal-drawer');
+      const bottomPx = parseFloat(getComputedStyle(drawer).bottom);
+      assert.ok(Number.isFinite(bottomPx) && bottomPx >= 32, `Expected .terminal-drawer bottom >= 32px, got ${bottomPx}`);
+    });
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for Light Mode .arepo-badge-major and .arepo-badge-minor', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'arepo-sublink-toolkit-modal.css']);
+      document.documentElement.setAttribute('data-theme', 'light');
+      const canvas = over(getComputedStyle(document.documentElement).getPropertyValue('--bg-canvas'), [255, 255, 255]);
+      for (const cls of ['.arepo-badge-major', '.arepo-badge-minor']) {
+        const el = nest(document, cls);
+        const cs = getComputedStyle(el);
+        const bg = over(cs.backgroundColor, canvas);
+        const fg = over(cs.color, bg);
+        const r = ratio(fg, bg);
+        assert.ok(r >= 4.5, `light ${cls} contrast is ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) contrast for all Science Lab pills on standard and active rows in Dark and Light themes', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, [
+        'studio.css',
+        'accent-themes-optional.css',
+        'blazar-neutrino-modal.css',
+        'neutron-star-modal.css',
+        'xray-binary-modal.css',
+        'habitability-ebm-modal.css',
+        'grb-afterglow-modal.css',
+        'pdr-astrochem-modal.css',
+        'stellar-wind-modal.css',
+      ]);
+      const root = document.documentElement;
+      const pillSelectors = [
+        '.blz-pill-high',
+        '.blz-pill-low',
+        '.ns-pass',
+        '.ns-fail',
+        '.xrb-pill-soft',
+        '.xrb-pill-hard',
+        '.hab-pill-good',
+        '.hab-pill-warn',
+        '.hab-pill-cold',
+        '.grb-pill-long',
+        '.grb-pill-short',
+        '.pdr-pill-pdr',
+        '.pdr-pill-xdr',
+        '.swind-pill-good',
+        '.swind-pill-warn',
+      ];
+      const accents = [null, 'sapphire', 'crimson', 'solar', 'emerald', 'amethyst', 'graphite'] as const;
+
+      for (const theme of ['dark', 'light'] as const) {
+        const baseRowBg: Rgb = theme === 'dark' ? [26, 28, 36] : [255, 255, 255];
+        const rowSurfaces: Array<[string, Rgb]> = [[`${theme}-standard`, baseRowBg]];
+        let defaultAccentSoft = '';
+        for (const accent of accents) {
+          root.setAttribute('data-theme', theme);
+          if (accent) root.setAttribute('data-accent-theme', accent);
+          else root.removeAttribute('data-accent-theme');
+          const accentSoft = getComputedStyle(root).getPropertyValue('--accent-soft').trim();
+          if (accent === null) {
+            defaultAccentSoft = accentSoft;
+          } else {
+            assert.notEqual(accentSoft, defaultAccentSoft, `${theme} accent '${accent}' must override --accent-soft`);
+          }
+          rowSurfaces.push([`${theme}-${accent ?? 'default'}-active`, over(accentSoft, baseRowBg)]);
+        }
+
+        root.setAttribute('data-theme', theme);
+        root.removeAttribute('data-accent-theme');
+        for (const sel of pillSelectors) {
+          const pill = nest(document, sel);
+          const cs = getComputedStyle(pill);
+          for (const [surfaceName, rowBg] of rowSurfaces) {
+            const effBg = over(cs.backgroundColor, rowBg);
+            const fg = over(cs.color, effBg);
+            const r = ratio(fg, effBg);
+            assert.ok(r >= 4.5, `Expected >= 4.5:1 for ${sel} on ${surfaceName}, got ${r.toFixed(2)}:1`);
+          }
+        }
+      }
+
+      // Runtime check on getPlotTheme(true) light tokens (replacing source regex over LIGHT_PLOT_THEME)
+      const lightPlot = getPlotTheme(true);
+      const lightBase: Rgb = [255, 255, 255];
+      root.setAttribute('data-theme', 'light');
+      const lightSurfaces: Array<[string, Rgb]> = [['light-standard', lightBase]];
+      for (const accent of accents) {
+        if (accent) root.setAttribute('data-accent-theme', accent);
+        else root.removeAttribute('data-accent-theme');
+        lightSurfaces.push([`light-${accent ?? 'default'}-active`, over(getComputedStyle(root).getPropertyValue('--accent-soft'), lightBase)]);
+      }
+      for (const token of ['emerald', 'amber'] as const) {
+        const fg = over(lightPlot[token], lightBase);
+        for (const [surfaceName, rowBg] of lightSurfaces) {
+          const r = ratio(fg, rowBg);
+          assert.ok(r >= 4.5, `Expected >= 4.5:1 for getPlotTheme(true).${token} on ${surfaceName}, got ${r.toFixed(2)}:1`);
+        }
+      }
+    });
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) Light Mode contrast on status/error tokens across modal stylesheets', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, [
+        'studio.css',
+        'bayesian-absorber-modal.css',
+        'enzo-grackle-toolkit-modal.css',
+        'help-modal.css',
+        'radex-toolkit-modal.css',
+      ]);
+      const root = document.documentElement;
+      root.setAttribute('data-theme', 'light');
+      const csRoot = getComputedStyle(root);
+      const canvas = over(csRoot.getPropertyValue('--bg-canvas'), [255, 255, 255]);
+      const lightSolid = over(csRoot.getPropertyValue('--bg-surface-solid'), canvas);
+      const surface2 = over('rgba(233, 233, 226, 0.94)', canvas);
+
+      for (const sel of [
+        '.ba-status-pill.is-err',
+        '.enzo-icon',
+        '.help-cache-feedback.is-error',
+        '.radex-status-line.is-warning',
+      ]) {
+        const el = nest(document, sel);
+        const cs = getComputedStyle(el);
+        const bgSolid = over(cs.backgroundColor, lightSolid);
+        const bgSurf2 = over(cs.backgroundColor, surface2);
+        const rSolid = ratio(over(cs.color, bgSolid), bgSolid);
+        const rSurf2 = ratio(over(cs.color, bgSurf2), bgSurf2);
+        assert.ok(
+          rSolid >= 4.5 && rSurf2 >= 4.5,
+          `Expected >= 4.5:1 Light Mode contrast for ${sel}, got solid=${rSolid.toFixed(2)}:1, surface2=${rSurf2.toFixed(2)}:1`,
+        );
       }
     });
   });
