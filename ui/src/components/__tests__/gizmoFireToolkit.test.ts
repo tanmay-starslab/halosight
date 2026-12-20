@@ -272,9 +272,9 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
         assert.equal(forwardTab.defaultPrevented, true);
         assert.equal(document.activeElement, firstFocus);
 
-        // ARIA tablist / tabpanel attributes on all 4 tabs and both panels
+        // ARIA tablist / tabpanel attributes on all 5 tabs and panels
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         const canvasPanel = modal.el.querySelector<HTMLElement>('#gf-canvas-wrap');
         const scriptPanel = modal.el.querySelector<HTMLElement>('#gf-script-pane');
         assert.equal(canvasPanel?.getAttribute('role'), 'tabpanel');
@@ -285,7 +285,7 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
         for (const tab of tabs) {
           assert.ok(tab.id.startsWith('gf-tab-'), `tab missing id: ${tab.outerHTML}`);
           const ctrl = tab.getAttribute('aria-controls');
-          assert.ok(ctrl === 'gf-canvas-wrap' || ctrl === 'gf-script-pane');
+          assert.ok(ctrl === 'gf-canvas-wrap' || ctrl === 'gf-script-pane' || ctrl === 'gf-lab-pane');
           const selected = tab.getAttribute('aria-selected') === 'true';
           assert.equal(tab.getAttribute('tabindex'), selected ? '0' : '-1');
         }

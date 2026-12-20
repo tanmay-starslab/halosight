@@ -213,7 +213,7 @@ describe('SwiftToolkitModal configuration, registration, and UI invariants', () 
 
         // 1. Main WAI-ARIA tabs + stage tabpanel
         const mainTabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[data-swt-tab]'));
-        assert.equal(mainTabs.length, 4);
+        assert.equal(mainTabs.length, 5);
         const stagePanel = modal.el.querySelector<HTMLElement>('#swt-stage-panel');
         assert.ok(stagePanel);
         assert.equal(stagePanel.getAttribute('role'), 'tabpanel');

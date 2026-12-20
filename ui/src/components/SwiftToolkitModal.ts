@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
@@ -28,7 +29,7 @@ export type SwiftPresetId =
 
 export type SwiftAgnMode = 'thermal' | 'kinetic_jet';
 
-export type SwiftTabId = 'baryon' | 'gsmf-sfrd' | 'phase' | 'exports';
+export type SwiftTabId = 'baryon' | 'gsmf-sfrd' | 'phase' | 'exports' | 'lab';
 export type SwiftExportTabId = 'python' | 'yaml' | 'bibtex';
 
 export interface SwiftToolkitRequestPayload {
@@ -414,6 +415,13 @@ function injectStyles(): void {
   display: grid;
   grid-template-columns: 320px 1fr;
 }
+.swt-body.swt-body-lab {
+  grid-template-columns: 1fr;
+}
+.swt-body.swt-body-lab .swt-sidebar,
+.swt-body.swt-body-lab .swt-kpi-strip {
+  display: none;
+}
 @media (max-width: 920px) {
   .swt-body {
     grid-template-columns: 1fr;
@@ -744,6 +752,7 @@ export class SwiftToolkitModal {
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private realToolsBar: McmcSimRealToolsBar | null = null;
+  private labView: LabView | null = null;
 
   constructor(opts: SwiftToolkitModalOptions = {}) {
     this.opts = opts;
@@ -792,10 +801,14 @@ export class SwiftToolkitModal {
     void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.renderStage();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     if (this.runDebounceTimer !== null) {
       clearTimeout(this.runDebounceTimer);
@@ -812,6 +825,7 @@ export class SwiftToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close();
     if (this.keydownHandler && typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.keydownHandler);
@@ -823,6 +837,34 @@ export class SwiftToolkitModal {
       this.backdrop.remove();
       this.backdrop = null;
     }
+  }
+
+  private ensureLabViewMounted(host: HTMLElement): void {
+    if (!this.labView) {
+      this.labView = new LabView('swift', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'baryon';
+          if (this.backdrop) {
+            syncRovingTablistState(
+              Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]')),
+              (t) => t.dataset.swtTab === 'baryon',
+            );
+            this.backdrop.querySelector<HTMLElement>('#swt-stage-panel')?.setAttribute('aria-labelledby', 'swt-tab-baryon');
+          }
+          this.renderStage();
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   public isModalOpen(): boolean {
@@ -1000,6 +1042,7 @@ export class SwiftToolkitModal {
               <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-gsmf" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
               <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-phase" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="phase">Gas Phase Diagram</button>
               <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-exports" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
+              <button type="button" class="swt-tab" data-cursor="pointer" role="tab" id="swt-tab-lab" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="lab" data-tooltip="Runs swiftsimio itself on your HDF5 snapshot">Your data</button>
             </div>
 
             <div class="swt-stage" id="swt-stage-panel" role="tabpanel" aria-labelledby="swt-tab-baryon" tabindex="0" data-swt-stage></div>
@@ -1454,6 +1497,7 @@ export class SwiftToolkitModal {
   }
 
   private renderColdSkeletons(): void {
+    if (this.activeTab === 'lab') return;
     const stage = this.backdrop?.querySelector<HTMLElement>('[data-swt-stage]');
     if (!stage) return;
     stage.innerHTML = `<div class="swt-panel">${renderSkeletonCardStack({
@@ -1467,6 +1511,7 @@ export class SwiftToolkitModal {
   }
 
   private clearColdSkeletons(): void {
+    if (this.activeTab === 'lab') return;
     const stage = this.backdrop?.querySelector<HTMLElement>('[data-swt-stage]');
     if (!stage) return;
     stage.innerHTML = `<div class="swt-panel"><span class="swt-subtitle">${
@@ -1542,6 +1587,18 @@ export class SwiftToolkitModal {
   private renderStage(): void {
     const stage = this.backdrop?.querySelector<HTMLElement>('[data-swt-stage]');
     if (!stage) return;
+
+    const isLab = this.activeTab === 'lab';
+    this.backdrop?.querySelector('.swt-body')?.classList.toggle('swt-body-lab', isLab);
+    const pill = this.backdrop?.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) pill.hidden = isLab;
+    if (isLab) {
+      this.ensureLabViewMounted(stage);
+      if (this.isOpen) {
+        this._bindRovingTablists();
+      }
+      return;
+    }
 
     if (!this.lastResult) {
       if (this.lastError) {

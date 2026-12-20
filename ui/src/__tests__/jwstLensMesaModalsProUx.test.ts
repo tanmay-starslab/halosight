@@ -68,7 +68,7 @@ describe('JWST, Lensing & Stellar Toolkit Modals Pro-Studio UX (mounted)', () =>
       'Loading MESA BibTeX citations',
     ],
     canvases: 3,
-    tabs: 4,
+    tabs: 5,
     pointerSelectors: ['.mesa-preset-btn', '#mesa-wind-select', 'input[type="range"]'],
     lightSelector: '.mesa-modal-card',
     errorTexts: ['MESA inlist_project unavailable.', 'MESA run_mesa.sh unavailable.', 'MESA BibTeX unavailable.'],
