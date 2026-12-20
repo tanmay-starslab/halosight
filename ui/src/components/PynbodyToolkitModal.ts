@@ -12,6 +12,7 @@ import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
@@ -260,7 +261,7 @@ export interface PynbodyToolkitModalOptions {
   onClose?: () => void;
 }
 
-type ActiveTab = 'profiles' | 'circularity' | 'tangos' | 'export';
+type ActiveTab = 'profiles' | 'circularity' | 'tangos' | 'export' | 'lab';
 
 const STYLE_ID = 'pynbody-toolkit-modal-styles';
 
@@ -385,6 +386,14 @@ function ensureStyles(): void {
   min-height: 0;
   overflow: hidden;
 }
+.pynbody-tk-body.pynbody-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.pynbody-tk-body.pynbody-tk-body-lab .pynbody-tk-sidebar,
+.pynbody-tk-body.pynbody-tk-body-lab .pynbody-tk-kpis,
+.pynbody-tk-body.pynbody-tk-body-lab .pynbody-tk-status-line {
+  display: none;
+}
 @media (max-width: 920px) {
   .pynbody-tk-body {
     grid-template-columns: 1fr;
@@ -503,6 +512,7 @@ function ensureStyles(): void {
 }
 .pynbody-tk-tab {
   min-height: 28px;
+  min-width: 24px;
   padding: 6px 12px;
   border-radius: 7px;
   border: 1px solid transparent;
@@ -523,6 +533,9 @@ function ensureStyles(): void {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+.pynbody-tk-panel[hidden] {
+  display: none;
 }
 .pynbody-tk-canvas-grid {
   display: grid;
@@ -709,6 +722,7 @@ export class PynbodyToolkitModal {
   private isOpen = false;
   private isPopout = false;
   private activeTab: ActiveTab = 'profiles';
+  private labView: LabView | null = null;
   private params: PynbodyToolkitParams = { ...DEFAULT_PYNBODY_PARAMS };
   private activePresetId = 'nihao_mw';
   private pendingPresetId: string | null = null;
@@ -787,10 +801,14 @@ export class PynbodyToolkitModal {
     void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     if (!this.isOpen) {
       this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
@@ -826,6 +844,7 @@ export class PynbodyToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.keydownHandler);
@@ -1092,6 +1111,9 @@ export class PynbodyToolkitModal {
               <button type="button" role="tab" id="pynbody-tab-export" class="pynbody-tk-tab" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="pynbody-panel-export" tabindex="-1">
                 Python &amp; BibTeX
               </button>
+              <button type="button" role="tab" id="pynbody-tab-lab" class="pynbody-tk-tab" data-tab="lab" data-cursor="pointer" aria-selected="false" aria-controls="pynbody-panel-lab" tabindex="-1" data-tooltip="Runs pynbody and tangos on your snapshot or parameters">
+                Your data
+              </button>
             </div>
 
             <div id="pynbody-panel-profiles" class="pynbody-tk-panel" data-panel="profiles" role="tabpanel" aria-labelledby="pynbody-tab-profiles" tabindex="0">
@@ -1148,6 +1170,8 @@ export class PynbodyToolkitModal {
                 <pre class="pynbody-tk-code" data-slot="bibtex-code" tabindex="0"></pre>
               </div>
             </div>
+
+            <div id="pynbody-panel-lab" class="pynbody-tk-panel" data-panel="lab" role="tabpanel" aria-labelledby="pynbody-tab-lab" tabindex="0" hidden></div>
 
             <div class="pynbody-tk-status-line" data-slot="status" aria-live="polite">Ready.</div>
           </main>
@@ -1297,14 +1321,43 @@ export class PynbodyToolkitModal {
     this.backdrop = backdrop;
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#pynbody-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('pynbody-tangos', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('profiles'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private switchTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
     const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    tabs.forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
     syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.backdrop.querySelector('.pynbody-tk-body')?.classList.toggle('pynbody-tk-body-lab', isLab);
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (badge) badge.hidden = isLab;
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.lastResponse) {
       this.renderActiveTabPlots(this.lastResponse);
     }

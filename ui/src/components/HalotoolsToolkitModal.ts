@@ -9,6 +9,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -149,7 +150,7 @@ export interface HalotoolsToolkitModalOptions {
   onPopOut?: () => void;
 }
 
-type ActiveTab = 'charts' | 'script' | 'bibtex';
+type ActiveTab = 'charts' | 'script' | 'bibtex' | 'lab';
 
 export const HOD_PRESETS: readonly HodPresetMeta[] = [
   {
@@ -370,6 +371,14 @@ function injectStyles(): void {
   grid-template-columns: 310px 1fr;
   min-height: 0;
   overflow: hidden;
+}
+.ht-body.ht-body-lab {
+  grid-template-columns: 1fr;
+}
+.ht-body.ht-body-lab .ht-sidebar,
+.ht-body.ht-body-lab .ht-kpi-bar,
+.ht-body.ht-body-lab .ht-status-line {
+  display: none;
 }
 @media (max-width: 900px) {
   .ht-body {
@@ -628,6 +637,7 @@ export class HalotoolsToolkitModal {
   private isOpenFlag = false;
   private isPopoutMode = false;
   private activeTab: ActiveTab = 'charts';
+  private labView: LabView | null = null;
   private req: HalotoolsRequestPayload = defaultHalotoolsRequest('sdss_mr21');
   private result: HalotoolsResultPayload | null = null;
   private engineStatus: HalotoolsEngineStatus | null = null;
@@ -670,7 +680,7 @@ export class HalotoolsToolkitModal {
       this.resizeObserver = observeElementResize(
         this.el.querySelector('.ht-main') ?? this.el,
         () => {
-          if (this.isOpenFlag) this.renderCharts();
+          if (this.isOpenFlag && this.activeTab !== 'lab') this.renderCharts();
         },
       );
     }
@@ -689,10 +699,14 @@ export class HalotoolsToolkitModal {
     this._bindRovingTablists();
     void this.fetchEngineStatus();
     void this.runModel();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.resizeObserver?.disconnect();
@@ -707,6 +721,7 @@ export class HalotoolsToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.abortPendingRequests();
     this.resizeObserver?.disconnect();
@@ -943,6 +958,7 @@ export class HalotoolsToolkitModal {
               <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts" tabindex="0">HOD &amp; Clustering</button>
               <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script" tabindex="-1">run_halotools.py</button>
               <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex" tabindex="-1">BibTeX</button>
+              <button type="button" class="ht-tab" data-cursor="pointer" role="tab" id="ht-tab-lab" aria-selected="false" aria-controls="ht-panel-lab" tabindex="-1" data-tooltip="Runs halotools and halomod on your clustering table or parameters">Your data</button>
               <span class="ht-status-line" id="ht-status-line" aria-live="polite">Ready</span>
             </div>
 
@@ -982,6 +998,7 @@ export class HalotoolsToolkitModal {
                 <pre class="ht-pre" id="ht-bibtex-pre"></pre>
               </div>
             </div>
+            <div class="ht-tabpanel" id="ht-panel-lab" role="tabpanel" aria-labelledby="ht-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -1154,23 +1171,16 @@ export class HalotoolsToolkitModal {
       void this.runModel();
     });
 
-    const tabMap: Array<[ActiveTab, string, string]> = [
-      ['charts', '#ht-tab-charts', '#ht-panel-charts'],
-      ['script', '#ht-tab-script', '#ht-panel-script'],
-      ['bibtex', '#ht-tab-bibtex', '#ht-panel-bibtex'],
+    const tabButtons: Array<[ActiveTab, string]> = [
+      ['charts', '#ht-tab-charts'],
+      ['script', '#ht-tab-script'],
+      ['bibtex', '#ht-tab-bibtex'],
+      ['lab', '#ht-tab-lab'],
     ];
 
-    for (const [tabId, btnSel] of tabMap) {
+    for (const [tabId, btnSel] of tabButtons) {
       q(btnSel)?.addEventListener('click', () => {
-        this.activeTab = tabId;
-        this.syncTablistState();
-        for (const [tid, , pSel] of tabMap) {
-          const panel = q<HTMLElement>(pSel);
-          if (panel) panel.hidden = tid !== this.activeTab;
-        }
-        if (this.activeTab === 'charts') {
-          this.renderCharts();
-        }
+        this.switchTab(tabId);
       });
     }
 
@@ -1230,6 +1240,52 @@ export class HalotoolsToolkitModal {
     if (modChk) modChk.checked = this.req.modulate_with_cen;
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el?.querySelector<HTMLElement>('#ht-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('halotools', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('charts'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(tabId: ActiveTab): void {
+    this.activeTab = tabId;
+    this.syncTablistState();
+    const isLab = tabId === 'lab';
+    this.el?.querySelector('.ht-body')?.classList.toggle('ht-body-lab', isLab);
+    const badge = this.el?.querySelector<HTMLElement>('#ht-engine-badge');
+    if (badge) badge.hidden = isLab;
+    const panelMap: Array<[ActiveTab, string]> = [
+      ['charts', '#ht-panel-charts'],
+      ['script', '#ht-panel-script'],
+      ['bibtex', '#ht-panel-bibtex'],
+      ['lab', '#ht-panel-lab'],
+    ];
+    for (const [tid, pSel] of panelMap) {
+      const panel = this.el?.querySelector<HTMLElement>(pSel);
+      if (panel) panel.hidden = tid !== this.activeTab;
+    }
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.activeTab === 'charts') {
+      this.renderCharts();
+    }
+  }
+
   private syncTablistState(): void {
     if (!this.el) return;
     const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -1238,7 +1294,9 @@ export class HalotoolsToolkitModal {
         ? 'ht-tab-charts'
         : this.activeTab === 'script'
           ? 'ht-tab-script'
-          : 'ht-tab-bibtex';
+          : this.activeTab === 'bibtex'
+            ? 'ht-tab-bibtex'
+            : 'ht-tab-lab';
     syncRovingTablistState(tabs, (btn) => btn.id === activeId);
   }
 
@@ -1706,7 +1764,7 @@ export class HalotoolsToolkitModal {
   }
 
   private renderCharts(): void {
-    if (!this.el || !this.activeResult()) return;
+    if (this.activeTab === 'lab' || !this.el || !this.activeResult()) return;
     this.drawHodChart();
     this.drawWpChart();
     this.drawPkChart();

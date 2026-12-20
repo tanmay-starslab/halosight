@@ -53,7 +53,7 @@ describe('Dual-Engine DSPS / Diffstar Toolkit (UI, Icon, Registry, DeepLinks, CS
   });
 
   it('renders hints as data-tooltip, with no dot separators, native title attributes, and with light and reduced-motion rules', async () => {
-    await assertModalShell({ name: 'DspsToolkitModal', create: () => new DspsToolkitModal(), tabs: 3, panels: 1, liveRegion: true, tooltips: true, themeRules: true });
+    await assertModalShell({ name: 'DspsToolkitModal', create: () => new DspsToolkitModal(), tabs: 4, panels: 2, liveRegion: true, tooltips: true, themeRules: true });
   });
 
   it('uses copyTextToClipboard with failure reporting, toggles aria-selected on tabs, and exposes lg_eps_ms/n_time/n_wave', () => {

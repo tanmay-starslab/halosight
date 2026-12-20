@@ -373,9 +373,9 @@ describe('PynbodyToolkitModal helpers and registration invariants', () => {
         // Verify tab/tabpanel ARIA linkage before open
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
         const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
-        assert.equal(tabs.length, 4);
-        assert.equal(panels.length, 4);
-        for (let i = 0; i < 4; i++) {
+        assert.equal(tabs.length, 5);
+        assert.equal(panels.length, 5);
+        for (let i = 0; i < 5; i++) {
           assert.ok(tabs[i].id, `Tab ${i} missing id`);
           assert.equal(tabs[i].getAttribute('aria-controls'), panels[i].id);
           assert.equal(panels[i].getAttribute('aria-labelledby'), tabs[i].id);

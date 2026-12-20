@@ -262,7 +262,7 @@ describe('ReboundToolkitModal helpers, registration, and UI invariants', () => {
     assert.equal(json.warnings.length, 1);
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
-    await assertModalShell({ name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
+    await assertModalShell({ name: 'ReboundToolkitModal', create: () => new ReboundToolkitModal(), tabs: 4, liveRegion: true, tooltips: false });
   });
   it('renders non-snapping slider steps and limits, and roving tabindex on the tabs', async () => {
     await mounted(

@@ -2,6 +2,7 @@ import '../styles/emcee-dynesty-toolkit-modal.css';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -23,7 +24,7 @@ export type EmceeDynestyPresetId =
   | 'schechter_lf'
   | 'powerlaw_sed';
 
-export type EmceeDynestyTabId = 'corner' | 'fit' | 'diagnostics' | 'export';
+export type EmceeDynestyTabId = 'corner' | 'fit' | 'diagnostics' | 'export' | 'lab';
 
 const EMCEE_AXIS_LABEL_MAP: Record<string, string> = {
   'log10 Wavelength (um)': 'log\u2081\u2080 \u03bb (\u03bcm)',
@@ -306,6 +307,7 @@ export class EmceeDynestyToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private isOpen = false;
   private activeTab: EmceeDynestyTabId = 'corner';
+  private labView: LabView | null = null;
   private params: EmceeDynestyParams = { ...PRESET_DEFAULTS.exoplanet_rv };
   private lastResponse: EmceeDynestyResponse | null = null;
   private lastBridgeStatus: EmceeDynestyBridgeStatus | null = null;
@@ -340,7 +342,7 @@ export class EmceeDynestyToolkitModal {
       this.mount();
       this.resizeObserver?.disconnect();
       this.resizeObserver = observeElementResize(this.dialog, () => {
-        if (this.isOpen && this.lastResponse) this.renderActiveCanvas();
+        if (this.isOpen && this.lastResponse && this.activeTab !== 'lab') this.renderActiveCanvas();
       });
     }
     if (!this.dialog) return;
@@ -366,6 +368,7 @@ export class EmceeDynestyToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -382,6 +385,7 @@ export class EmceeDynestyToolkitModal {
   }
 
   public destroy(): void {
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.cancelPendingWork();
     this.detachGlobalListeners();
@@ -446,7 +450,7 @@ export class EmceeDynestyToolkitModal {
 
     if (!this.resizeHandler) {
       this.resizeHandler = () => {
-        if (this.isOpen && this.lastResponse) {
+        if (this.isOpen && this.lastResponse && this.activeTab !== 'lab') {
           this.renderActiveCanvas();
         }
       };
@@ -621,6 +625,7 @@ export class EmceeDynestyToolkitModal {
             <button type="button" role="tab" id="ed-tab-fit" aria-selected="false" aria-controls="ed-panel-fit" data-tab="fit" data-cursor="pointer" tabindex="-1">Model Fit</button>
             <button type="button" role="tab" id="ed-tab-diagnostics" aria-selected="false" aria-controls="ed-panel-diagnostics" data-tab="diagnostics" data-cursor="pointer" tabindex="-1">Chains & Evidence</button>
             <button type="button" role="tab" id="ed-tab-export" aria-selected="false" aria-controls="ed-panel-export" data-tab="export" data-cursor="pointer" tabindex="-1">Python & BibTeX</button>
+            <button type="button" role="tab" id="ed-tab-lab" aria-selected="false" aria-controls="ed-panel-lab" data-tab="lab" data-cursor="pointer" tabindex="-1" data-tooltip="Runs emcee or dynesty on your data table or parameters">Your data</button>
           </div>
 
           <div class="emcee-dynesty-panels">
@@ -653,6 +658,7 @@ export class EmceeDynestyToolkitModal {
               <pre class="code-preview" data-role="script-preview"></pre>
               <pre class="code-preview" data-role="bibtex-preview"></pre>
             </div>
+            <div id="ed-panel-lab" role="tabpanel" aria-labelledby="ed-tab-lab" data-panel="lab" hidden></div>
           </div>
         </section>
       </div>
@@ -947,15 +953,48 @@ export class EmceeDynestyToolkitModal {
     setBadge('nData', String(this.params.nData));
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.dialog?.querySelector<HTMLElement>('#ed-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('emcee-dynesty', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'corner';
+          this.updateTabUi();
+          this.renderActiveCanvas();
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private updateTabUi(): void {
     if (!this.dialog) return;
     const tabs = Array.from(this.dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    tabs.forEach((tab) => tab.classList.toggle('active', tab.dataset.tab === this.activeTab));
     syncRovingTablistState(tabs, (tab) => tab.dataset.tab === this.activeTab);
+    const isLab = this.activeTab === 'lab';
+    this.dialog.classList.toggle('emcee-dynesty-mode-lab', isLab);
+    this.dialog.querySelector('.emcee-dynesty-body')?.classList.toggle('emcee-dynesty-body-lab', isLab);
+    const pill = this.dialog.querySelector<HTMLElement>('[data-role="bridge-pill"]');
+    if (pill) pill.hidden = isLab;
 
     const panels = this.dialog.querySelectorAll<HTMLElement>('[data-panel]');
     panels.forEach((panel) => {
       panel.hidden = panel.dataset.panel !== this.activeTab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+    }
   }
 
   private scheduleDebouncedRun(): void {
@@ -1440,7 +1479,7 @@ export class EmceeDynestyToolkitModal {
   }
 
   private renderActiveCanvas(): void {
-    if (!this.lastResponse || !this.dialog) return;
+    if (!this.lastResponse || !this.dialog || this.activeTab === 'lab') return;
     if (this.activeTab === 'corner') {
       this.drawCornerPlot(this.lastResponse);
     } else if (this.activeTab === 'fit') {

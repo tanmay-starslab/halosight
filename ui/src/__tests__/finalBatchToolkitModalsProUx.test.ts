@@ -48,7 +48,7 @@ describe('Wave 177F Final-Batch Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading REBOUND BibTeX citations',
     ],
     canvases: 4,
-    tabs: 3,
+    tabs: 4,
     pointerSelectors: ['.rebound-tk-btn', '.rebound-tk-select', '.rebound-tk-range'],
     errorSelector: '.rebound-tk-banner.error',
     errorTexts: ['REBOUND Python export unavailable.', 'REBOUND BibTeX unavailable.'],

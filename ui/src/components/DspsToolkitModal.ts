@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
@@ -30,7 +31,7 @@ import {
 } from '../lib/sedSpectraRealTools';
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
 export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
-export type DspsTabId = 'sfh' | 'sed' | 'gradients';
+export type DspsTabId = 'sfh' | 'sed' | 'gradients' | 'lab';
 
 export interface DspsToolkitRequest {
   preset_id: string;
@@ -355,6 +356,15 @@ function ensureStyles(): void {
       flex: 1;
       overflow: hidden;
     }
+    .dsps-body.dsps-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .dsps-body.dsps-body-lab .dsps-sidebar,
+    .dsps-body.dsps-body-lab .dsps-kpi-grid,
+    .dsps-body.dsps-body-lab .dsps-table-wrap,
+    .dsps-body.dsps-body-lab .dsps-status-line {
+      display: none;
+    }
     .dsps-sidebar {
       padding: 14px;
       border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
@@ -470,6 +480,8 @@ function ensureStyles(): void {
       font-family: var(--font-sans);
       font-size: 12px;
       font-weight: 600;
+      min-height: 24px;
+      min-width: 24px;
       padding: 6px 12px;
       border-radius: 7px;
       border: 1px solid transparent;
@@ -641,7 +653,11 @@ export class DspsToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      syncRovingTablistState(tabs, (btn) => btn.dataset.dspsTab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -657,6 +673,7 @@ export class DspsToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private state: DspsToolkitRequest = { ...DSPS_DEFAULT_REQUEST };
   private activeTab: DspsTabId = 'sfh';
+  private labView: LabView | null = null;
   private lastResult: DspsToolkitResult | null = null;
   private bridgeStatus: DspsBridgeStatus | null = null;
   private jaxEnvReady = false;
@@ -706,6 +723,9 @@ export class DspsToolkitModal {
     void this.fetchBridgeStatus();
     void this.runModel();
       this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
   }
 
   private destroyed = false;
@@ -726,6 +746,7 @@ export class DspsToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
@@ -742,6 +763,7 @@ export class DspsToolkitModal {
   public destroy(): void {
     this.destroyed = true;
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.focusTrap = null;
@@ -887,10 +909,12 @@ export class DspsToolkitModal {
               <button type="button" id="dsps-tab-sfh" class="dsps-tab active" role="tab" aria-selected="true" aria-controls="dsps-tabpanel" tabindex="0" data-dsps-tab="sfh" data-cursor="pointer" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
               <button type="button" id="dsps-tab-sed" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="sed" data-cursor="pointer" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
               <button type="button" id="dsps-tab-gradients" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-tabpanel" tabindex="-1" data-dsps-tab="gradients" data-cursor="pointer" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+              <button type="button" id="dsps-tab-lab" class="dsps-tab" role="tab" aria-selected="false" aria-controls="dsps-panel-lab" tabindex="-1" data-dsps-tab="lab" data-cursor="pointer" data-tooltip="Runs dsps and JAX on your SFH table or parameters">Your data</button>
             </div>
             <div id="dsps-tabpanel" class="dsps-canvas-wrap" role="tabpanel" aria-labelledby="dsps-tab-sfh">
               <canvas role="img" class="dsps-canvas" data-dsps-canvas data-cursor="crosshair" aria-label="Dsps diagnostic plot"></canvas>
             </div>
+            <div id="dsps-panel-lab" role="tabpanel" aria-labelledby="dsps-tab-lab" hidden></div>
             <div class="dsps-table-wrap">
               <table class="dsps-table" data-dsps-table>
                 <thead>
@@ -1010,10 +1034,7 @@ export class DspsToolkitModal {
     overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]').forEach((tab) => {
       tab.addEventListener('click', () => {
         const next = (tab.dataset.dspsTab as DspsTabId) || 'sfh';
-        this.activeTab = next;
-        syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]')), (b) => b.dataset.dspsTab === next);
-        overlay.querySelector<HTMLElement>('#dsps-tabpanel')?.setAttribute('aria-labelledby', `dsps-tab-${next}`);
-        this.drawActiveChart();
+        this.switchTab(next);
       });
     });
 
@@ -1403,7 +1424,52 @@ export class DspsToolkitModal {
       .join('');
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.overlay?.querySelector<HTMLElement>('#dsps-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('dsps', {
+        onOpenBuiltin: () => this.switchTab('sfh'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(next: DspsTabId): void {
+    this.activeTab = next;
+    const overlay = this.overlay;
+    if (!overlay) return;
+    const tabs = Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.dspsTab === next));
+    syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]')), (b) => b.dataset.dspsTab === next);
+    const isLab = next === 'lab';
+    overlay.querySelector('.dsps-body')?.classList.toggle('dsps-body-lab', isLab);
+    const badge = overlay.querySelector<HTMLElement>('[data-dsps-bridge]');
+    if (badge) badge.hidden = isLab;
+    const builtinPanel = overlay.querySelector<HTMLElement>('#dsps-tabpanel');
+    const labPanel = overlay.querySelector<HTMLElement>('#dsps-panel-lab');
+    if (builtinPanel) {
+      builtinPanel.hidden = isLab;
+      if (!isLab) builtinPanel.setAttribute('aria-labelledby', `dsps-tab-${next}`);
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.drawActiveChart();
+  }
+
   private drawActiveChart(): void {
+    if (this.activeTab === 'lab') return;
     if (!this.canvas || !this.lastResult) return;
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const setup = prepareHiDpiCanvas(this.canvas, { minSize: 16 });

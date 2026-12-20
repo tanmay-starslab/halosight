@@ -53,7 +53,7 @@ const SED_TOOLKIT_MODALS: readonly ModalSpec[] = [
       'Synthesizing CIGALE panchromatic photometry table',
     ],
     usesLinesHelper: true,
-    hasTablist: false,
+    hasTablist: true,
     coldResultGuard: /if \(!this\.data\)\s*\{\s*this\.renderColdSkeletons\(\);\s*\}/,
     errorCleanupCalls: 1,
   },

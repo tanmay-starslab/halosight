@@ -138,6 +138,59 @@
   overflow: hidden;
 }
 
+.cigale-body.cigale-body-lab {
+  grid-template-columns: 1fr;
+}
+
+.cigale-body.cigale-body-lab .cigale-controls,
+.cigale-body.cigale-body-lab .cigale-kpi-strip {
+  display: none;
+}
+
+.cigale-card.cigale-mode-lab .cigale-footer {
+  display: none;
+}
+
+.cigale-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  padding-bottom: 8px;
+}
+
+.cigale-tab {
+  min-height: 28px;
+  min-width: 24px;
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cigale-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.cigale-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
+
+.cigale-panel-wrap[hidden],
+.cigale-lab-pane[hidden] {
+  display: none;
+}
+
 .cigale-controls {
   padding: 12px 14px;
   border-right: 1px solid var(--border-hairline);

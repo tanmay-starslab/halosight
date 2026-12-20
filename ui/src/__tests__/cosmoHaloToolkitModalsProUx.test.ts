@@ -49,7 +49,7 @@ describe('Cosmology & Halo Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading halotools BibTeX citations',
     ],
     canvases: 3,
-    tabs: 3,
+    tabs: 4,
     pointerSelectors: ['.ht-btn', '.ht-select', '.ht-range'],
     errorSelector: '.ht-error',
     lightSelector: '.ht-pre',
