@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
@@ -38,7 +39,7 @@ export type ProspectorPresetId =
   | 'quiescent_elliptical'
   | 'dusty_agn_host'
   | 'jwst_highz_burst';
-export type ProspectorTabId = 'sed' | 'sfh' | 'script';
+export type ProspectorTabId = 'sed' | 'sfh' | 'script' | 'lab';
 
 interface ProspectorSedPoint {
   rest_wave_um: number;
@@ -286,6 +287,7 @@ export class ProspectorToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: ProspectorTabId = 'sed';
+  private labView: LabView | null = null;
   private activePreset: ProspectorPresetId = 'star_forming_disk';
   private loading = false;
   private errorMsg: string | null = null;
@@ -389,7 +391,10 @@ export class ProspectorToolkitModal {
       void this.probeBridgeStatus();
     }
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setTab('lab');
+    }
   }
 
   private async probeBridgeStatus(): Promise<void> {
@@ -464,6 +469,7 @@ export class ProspectorToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -491,9 +497,30 @@ export class ProspectorToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close();
     document.removeEventListener('keydown', this.handleKeyDown);
     this.dispose();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#prospector-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('prospector', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setTab('sed'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private applyPreset(presetId: ProspectorPresetId, triggerRun = true): void {
@@ -644,6 +671,9 @@ export class ProspectorToolkitModal {
       const style = document.createElement('style');
       style.id = 'cgs-prospector-responsive-styles';
       style.textContent = `
+        .prospector-layout.prospector-layout-lab { grid-template-columns: 1fr; }
+        .prospector-layout.prospector-layout-lab .prospector-sidebar,
+        .prospector-layout.prospector-layout-lab .prospector-kpi-strip { display: none; }
         @media (max-width: 1024px) {
           .prospector-layout { grid-template-columns: 1fr !important; overflow-y: auto; }
           .prospector-sidebar { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
@@ -770,6 +800,7 @@ export class ProspectorToolkitModal {
               <button type="button" id="prospector-tab-sed" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" data-cursor="pointer" aria-controls="prospector-panel-sed" aria-selected="true">SED &amp; Residuals</button>
               <button type="button" id="prospector-tab-sfh" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" data-cursor="pointer" aria-controls="prospector-panel-sfh" aria-selected="false">SFH &amp; Posterior</button>
               <button type="button" id="prospector-tab-script" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" data-cursor="pointer" aria-controls="prospector-panel-script" aria-selected="false">run_prospector.py</button>
+              <button type="button" id="prospector-tab-lab" role="tab" tabindex="-1" class="prospector-tab" data-tab="lab" data-cursor="pointer" aria-controls="prospector-panel-lab" aria-selected="false" data-tooltip="Runs Prospector itself on your photometry or 1D spectrum">Your data</button>
             </div>
 
             <div id="prospector-panel-sed" class="prospector-panel" data-panel="sed" role="tabpanel" aria-labelledby="prospector-tab-sed">
@@ -799,6 +830,8 @@ export class ProspectorToolkitModal {
               <pre class="prospector-code-block"><code class="prospector-script-code"></code></pre>
               <pre class="prospector-code-block prospector-bib-block"><code class="prospector-bibtex-code"></code></pre>
             </div>
+
+            <div id="prospector-panel-lab" class="prospector-panel" data-panel="lab" role="tabpanel" aria-labelledby="prospector-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -957,7 +990,7 @@ export class ProspectorToolkitModal {
     });
 
     this.unsubTheme = store.subscribe(() => {
-      if (this.openState && this.result) {
+      if (this.openState && this.result && this.activeTab !== 'lab') {
         this.drawSedCanvas();
         this.drawSfhCanvas();
       }
@@ -965,7 +998,7 @@ export class ProspectorToolkitModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState && this.result) {
+        if (this.openState && this.result && this.activeTab !== 'lab') {
           this.drawSedCanvas();
           this.drawSfhCanvas();
         }
@@ -979,10 +1012,19 @@ export class ProspectorToolkitModal {
 
   private setTab(tab: ProspectorTabId): void {
     this.activeTab = tab;
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab')), (btn) => btn.dataset.tab === tab);
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab'));
+    tabs.forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.prospector-layout')?.classList.toggle('prospector-layout-lab', isLab);
+    if (this.bridgeBadgeEl) this.bridgeBadgeEl.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('.prospector-panel').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.result) {
       requestAnimationFrame(() => {
         if (tab === 'sed') this.drawSedCanvas();
@@ -1704,6 +1746,7 @@ export class ProspectorToolkitModal {
   }
 
   public dispose(): void {
+    this.disposeLabView();
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;

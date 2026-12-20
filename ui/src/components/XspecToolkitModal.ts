@@ -9,6 +9,8 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -353,6 +355,13 @@ function ensureStylesInjected(): void {
       min-height: 0;
       flex: 1;
     }
+    .xspec-body.xspec-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .xspec-body.xspec-body-lab .xspec-sidebar,
+    .xspec-body.xspec-body-lab .xspec-kpi-row {
+      display: none;
+    }
     @media (max-width: 900px) {
       .xspec-body { grid-template-columns: 1fr; }
     }
@@ -608,7 +617,10 @@ export class XspecToolkitModal {
   private statistic: XspecStatisticId = 'cstat';
   private exposureKs = 50;
   private runFit = true;
+  private mainTab: 'spectrum' | 'lab' = 'spectrum';
   private scriptTab: XspecScriptTabId = 'xcm';
+  private labView: LabView | null = null;
+  private unbindMainTablist: (() => void) | null = null;
   private params: XspecModelParams = { ...PRESET_DEFAULTS.seyfert_agn.params };
   private lastResult: XspecToolkitResponse | null = null;
   private bridgeStatus: XspecBridgeStatus | null = null;
@@ -647,7 +659,7 @@ export class XspecToolkitModal {
       }
     };
     this.onResize = () => {
-      if (this.openState) this.drawPlot();
+      if (this.openState && this.mainTab !== 'lab') this.drawPlot();
     };
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('resize', this.onResize);
@@ -655,7 +667,7 @@ export class XspecToolkitModal {
     const wrap = this.backdrop.querySelector<HTMLDivElement>('.xspec-canvas-wrap');
     if (typeof ResizeObserver !== 'undefined' && wrap) {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState) this.drawPlot();
+        if (this.openState && this.mainTab !== 'lab') this.drawPlot();
       });
       this.resizeObserver.observe(wrap);
     } else {
@@ -694,9 +706,16 @@ export class XspecToolkitModal {
     } else {
       this.drawPlot();
     }
+    this._bindMainTablist();
+    if (this.mainTab === 'lab') {
+      this.setMainTab('lab');
+    }
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
+    this.unbindMainTablist?.();
+    this.unbindMainTablist = null;
+    this.disposeLabView();
     if (!this.openState) return;
     this.openState = false;
     this.requestGen += 1;
@@ -710,6 +729,7 @@ export class XspecToolkitModal {
     const opener = this.previouslyFocused;
     this.previouslyFocused = null;
     if (
+      !opts?.silent &&
       opener &&
       opener !== document.body &&
       opener !== document.documentElement &&
@@ -718,11 +738,14 @@ export class XspecToolkitModal {
     ) {
       opener.focus({ preventScroll: true });
     }
-    uisfx.play('popover-close');
+    if (!opts?.silent) uisfx.play('popover-close');
     this.options.onClose?.();
   }
 
   public destroy(): void {
+    this.unbindMainTablist?.();
+    this.unbindMainTablist = null;
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.openState = false;
     this.requestGen += 1;
@@ -850,6 +873,12 @@ export class XspecToolkitModal {
               <div class="xspec-kpi"><div class="xspec-kpi-label">Fitted &Gamma; / N<sub>H</sub></div><div class="xspec-kpi-val">&mdash;</div></div>
             </div>
 
+            <div class="xspec-tabs" role="tablist" aria-label="XSPEC views" data-xspec-main-tablist>
+              <button type="button" id="xspec-main-tab-spectrum" role="tab" tabindex="0" aria-selected="true" aria-controls="xspec-main-pane-spectrum" class="xspec-tab active" data-cursor="pointer" data-xspec-main-tab="spectrum">Spectrum &amp; Fit</button>
+              <button type="button" id="xspec-main-tab-lab" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-main-pane-lab" class="xspec-tab" data-cursor="pointer" data-xspec-main-tab="lab" data-tooltip="Runs XSPEC or pyxspec itself on your X-ray PHA spectrum">Your data</button>
+            </div>
+
+            <div id="xspec-main-pane-spectrum" role="tabpanel" aria-labelledby="xspec-main-tab-spectrum" style="display:flex;flex-direction:column;gap:10px;">
             <div class="xspec-canvas-wrap">
               <canvas role="img" data-cursor="crosshair" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
             </div>
@@ -870,6 +899,9 @@ export class XspecToolkitModal {
               </div>
               <pre id="xspec-script-panel" class="xspec-code" role="tabpanel" aria-labelledby="xspec-tab-xcm" tabindex="0" data-xspec-code></pre>
             </div>
+            </div>
+
+            <div id="xspec-main-pane-lab" role="tabpanel" aria-labelledby="xspec-main-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -950,9 +982,19 @@ export class XspecToolkitModal {
       this.exportJson();
     });
 
+    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-xspec-main-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.xspecMainTab as 'spectrum' | 'lab' | undefined;
+        if (tab) this.setMainTab(tab);
+      });
+    });
+
     const tabButtons = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-xspec-tab]'));
     const codePanel = this.backdrop.querySelector<HTMLPreElement>('[data-xspec-code]');
     const activateTab = (tab: XspecScriptTabId, focusBtn?: HTMLButtonElement) => {
+      if (this.mainTab !== 'spectrum') {
+        this.setMainTab('spectrum');
+      }
       this.scriptTab = tab;
       let activeId = 'xspec-tab-xcm';
       tabButtons.forEach((b) => {
@@ -1413,7 +1455,57 @@ export class XspecToolkitModal {
     pre.textContent = this.activeScriptText();
   }
 
+  private _bindMainTablist(): void {
+    this.unbindMainTablist?.();
+    const tl = this.backdrop.querySelector<HTMLElement>('[data-xspec-main-tablist]');
+    if (!tl) return;
+    const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.xspecMainTab === this.mainTab);
+    this.unbindMainTablist = bindRovingTablist(tl);
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop.querySelector<HTMLElement>('#xspec-main-pane-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('xspec', {
+        onNotify: this.options.onNotify,
+        onOpenBuiltin: () => this.setMainTab('spectrum'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setMainTab(tab: 'spectrum' | 'lab'): void {
+    this.mainTab = tab;
+    const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-xspec-main-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.xspecMainTab === tab));
+    syncRovingTablistState(tabs, (b) => b.dataset.xspecMainTab === tab);
+    const isLab = tab === 'lab';
+    this.backdrop.querySelector('.xspec-body')?.classList.toggle('xspec-body-lab', isLab);
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
+    if (badge) badge.hidden = isLab;
+    const specPane = this.backdrop.querySelector<HTMLElement>('#xspec-main-pane-spectrum');
+    const labPane = this.backdrop.querySelector<HTMLElement>('#xspec-main-pane-lab');
+    if (specPane) specPane.style.display = isLab ? 'none' : 'flex';
+    if (labPane) labPane.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.lastResult) this.drawPlot();
+  }
+
   private drawPlot(): void {
+    if (this.mainTab === 'lab') return;
     const canvas = this.backdrop.querySelector<HTMLCanvasElement>('[data-xspec-canvas]');
     if (!canvas || !this.lastResult) return;
     const rect = canvas.getBoundingClientRect();

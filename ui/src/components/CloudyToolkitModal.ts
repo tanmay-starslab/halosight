@@ -11,6 +11,8 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
@@ -287,6 +289,44 @@ function ensureStyles(): void {
   grid-template-columns: 280px 1fr;
   overflow: hidden;
 }
+.cloudy-tk-body.cloudy-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.cloudy-tk-body.cloudy-tk-body-lab .cloudy-tk-sidebar,
+.cloudy-tk-body.cloudy-tk-body-lab .cloudy-tk-kpis {
+  display: none;
+}
+.cloudy-tk-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.09));
+  padding-bottom: 6px;
+}
+.cloudy-tk-tab {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline, rgba(255, 255, 255, 0.14));
+  background: var(--bg-surface-2, rgba(26, 28, 36, 0.65));
+  color: var(--text-secondary, #c0c6d2);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.cloudy-tk-tab.active {
+  background: var(--accent-soft, rgba(217, 164, 65, 0.16));
+  border-color: var(--accent-border, rgba(217, 164, 65, 0.48));
+  color: var(--accent-text, #f2cf80);
+  font-weight: 600;
+}
+.cloudy-tk-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+}
 @media (max-width: 900px) {
   .cloudy-tk-body {
     grid-template-columns: 1fr;
@@ -502,6 +542,9 @@ export class CloudyToolkitModal {
   private runUpstreamBtn: HTMLButtonElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private realBridge: RealDataBridgeBarHandle | null = null;
+  private activeTab: 'model' | 'lab' = 'model';
+  private labView: LabView | null = null;
+  private unbindTablist: (() => void) | null = null;
 
   constructor(private opts: CloudyToolkitModalOptions = {}) {
     ensureStyles();
@@ -513,7 +556,7 @@ export class CloudyToolkitModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
+      if (this.openFlag && changed.has('theme') && this.activeTab !== 'lab') {
         this.drawAllPlots();
       }
     });
@@ -565,12 +608,19 @@ export class CloudyToolkitModal {
     })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
+    this._bindTablist();
     this.el.querySelector<HTMLElement>('[data-slot="preset"]')?.focus();
     void this.realBridge?.refreshEnvStatus();
     void this.runModel(options?.presetId);
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.disposeLabView();
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -729,6 +779,12 @@ export class CloudyToolkitModal {
           <section class="cloudy-tk-main">
             <div class="cloudy-tk-kpis" data-slot="kpis"></div>
 
+            <div class="cloudy-tk-tabs" role="tablist" aria-label="CLOUDY views">
+              <button type="button" id="cloudy-tab-model" class="cloudy-tk-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="cloudy-panel-model" data-tab="model" data-cursor="pointer">Ionization &amp; Cooling</button>
+              <button type="button" id="cloudy-tab-lab" class="cloudy-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="cloudy-panel-lab" data-tab="lab" data-cursor="pointer" data-tooltip="Runs Cloudy itself on your input deck or parameters">Your data</button>
+            </div>
+
+            <div id="cloudy-panel-model" class="cloudy-tk-panel-wrap" role="tabpanel" aria-labelledby="cloudy-tab-model">
             <div class="cloudy-tk-plots">
               <div class="cloudy-tk-plot-box">
                 <div class="cloudy-tk-plot-head">
@@ -774,6 +830,9 @@ export class CloudyToolkitModal {
                 <pre class="cloudy-tk-pre" data-slot="deck" tabindex="0" aria-label="Generated halosight_cloudy.in deck"></pre>
               </div>
             </div>
+            </div>
+
+            <div id="cloudy-panel-lab" role="tabpanel" aria-labelledby="cloudy-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -923,6 +982,12 @@ export class CloudyToolkitModal {
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.tab as 'model' | 'lab' | undefined;
+        if (next) this.setActiveTab(next);
+      });
+    });
     this.runUpstreamBtn?.addEventListener('click', () => {
       if (this.openFlag) void this.runModel(undefined, true);
     });
@@ -1241,7 +1306,57 @@ export class CloudyToolkitModal {
     this.deckPre.textContent = d.cloudy_in_deck;
   }
 
+  private _bindTablist(): void {
+    this.unbindTablist?.();
+    const tl = this.el.querySelector<HTMLElement>('.cloudy-tk-tabs[role="tablist"]');
+    if (!tl) return;
+    const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+    this.unbindTablist = bindRovingTablist(tl);
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#cloudy-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('cloudy', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('model'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setActiveTab(tab: 'model' | 'lab'): void {
+    this.activeTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('.cloudy-tk-tab[data-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    syncRovingTablistState(tabs, (b) => b.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.cloudy-tk-body')?.classList.toggle('cloudy-tk-body-lab', isLab);
+    if (this.engineBadgeEl) this.engineBadgeEl.hidden = isLab;
+    if (this.realBridge?.element) this.realBridge.element.hidden = isLab;
+    const modelPanel = this.el.querySelector<HTMLElement>('#cloudy-panel-model');
+    const labPanel = this.el.querySelector<HTMLElement>('#cloudy-panel-lab');
+    if (modelPanel) modelPanel.style.display = isLab ? 'none' : 'flex';
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.data) this.drawAllPlots();
+  }
+
   private drawAllPlots(): void {
+    if (this.activeTab === 'lab') return;
     this.drawIonPlot();
     this.drawCoolingPlot();
   }
@@ -1503,7 +1618,7 @@ export class CloudyToolkitModal {
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
+      if (this.openFlag && this.data && this.activeTab !== 'lab') {
         this.drawAllPlots();
       }
     });
@@ -1516,7 +1631,10 @@ export class CloudyToolkitModal {
   }
 
   destroy(): void {
+    this.unbindTablist?.();
+    this.unbindTablist = null;
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.realBridge?.destroy();
     this.realBridge = null;
     this.close({ silent: true });

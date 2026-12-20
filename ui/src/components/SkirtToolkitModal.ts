@@ -12,6 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
@@ -20,7 +21,7 @@ import {
   type RealDataBridgeBarHandle,
   type ToolkitUploadInspectResult,
 } from '../lib/toolkitRealDataBridge';
-export type SkirtTabId = 'maps' | 'sed' | 'export';
+export type SkirtTabId = 'maps' | 'sed' | 'export' | 'lab';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
 interface SkirtPresetSpec {
@@ -215,6 +216,13 @@ function ensureSkirtStyles(): void {
       min-height: 0;
       flex: 1;
       overflow: hidden;
+    }
+    .skirt-body.skirt-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .skirt-body.skirt-body-lab .skirt-sidebar,
+    .skirt-body.skirt-body-lab .skirt-kpi-strip {
+      display: none;
     }
     @media (max-width: 860px) {
       .skirt-body { grid-template-columns: 1fr; overflow-y: auto; }
@@ -425,6 +433,7 @@ export class SkirtToolkitModal {
   private openFlag = false;
   private activeTab: SkirtTabId = 'maps';
   private exportSubTab: SkirtExportSubTab = 'ski';
+  private labView: LabView | null = null;
 
   private preset = 'mw_spiral';
   private inclinationDeg = 60.0;
@@ -472,7 +481,7 @@ export class SkirtToolkitModal {
     this.bindEvents();
 
     this.unsubscribeStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (this.openFlag && this.activeTab !== 'lab' && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawAll();
       }
     });
@@ -505,8 +514,9 @@ export class SkirtToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    if (!this.openFlag) return;
     this._unbindRovingTablists();
+    this.disposeLabView();
+    if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
     this.abortCtrl?.abort();
@@ -525,6 +535,7 @@ export class SkirtToolkitModal {
   dispose(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.realBridge?.destroy();
     this.realBridge = null;
     this.reqSeq += 1;
@@ -536,6 +547,36 @@ export class SkirtToolkitModal {
     }
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+  }
+
+  destroy(): void {
+    this.close({ silent: true });
+    this.dispose();
+    this.el.remove();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#skirt-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('skirt', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'maps';
+          this.syncTabs();
+          requestAnimationFrame(() => this.redrawAll());
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private renderShell(): void {
@@ -665,6 +706,7 @@ export class SkirtToolkitModal {
               <button type="button" id="skirt-tab-maps" class="skirt-tab" role="tab" tabindex="0" data-cursor="pointer" data-tab="maps" aria-controls="skirt-panel-maps" aria-selected="true">2D Mock Maps</button>
               <button type="button" id="skirt-tab-sed" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="sed" aria-controls="skirt-panel-sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
               <button type="button" id="skirt-tab-export" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="export" aria-controls="skirt-panel-export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+              <button type="button" id="skirt-tab-lab" class="skirt-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="lab" aria-controls="skirt-panel-lab" aria-selected="false" data-tooltip="Runs SKIRT 9 or RADMC-3D on your dust geometry or SED">Your data</button>
             </div>
             <div id="skirt-panel-maps" class="skirt-pane active" data-pane="maps" role="tabpanel" aria-labelledby="skirt-tab-maps">
               <div class="skirt-map-grid">
@@ -727,6 +769,7 @@ export class SkirtToolkitModal {
               </div>
               <pre class="skirt-code-pre" data-role="code-pre" tabindex="0" aria-label="Exported radiative transfer input deck preview"></pre>
             </div>
+            <div id="skirt-panel-lab" class="skirt-pane" data-pane="lab" role="tabpanel" aria-labelledby="skirt-tab-lab"></div>
           </section>
         </div>
       </div>
@@ -1039,9 +1082,16 @@ export class SkirtToolkitModal {
 
   private syncTabs(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    const isLab = this.activeTab === 'lab';
+    this.el.querySelector('.skirt-body')?.classList.toggle('skirt-body-lab', isLab);
+    if (this.provenancePillEl) this.provenancePillEl.hidden = isLab;
+    if (this.realBridge?.element) this.realBridge.element.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+    }
   }
 
   private scheduleRun(): void {
@@ -1275,7 +1325,7 @@ export class SkirtToolkitModal {
   }
 
   private redrawAll(): void {
-    if (!this.data || !this.openFlag) return;
+    if (!this.data || !this.openFlag || this.activeTab === 'lab') return;
     if (this.activeTab === 'maps') {
       this.draw2dMap(this.optCanvas, this.data.optical_map, this.data.map_size, OPTICAL_STOPS, true);
       this.draw2dMap(this.almaCanvas, this.data.alma_map, this.data.map_size, ALMA_STOPS, true);

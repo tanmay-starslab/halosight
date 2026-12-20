@@ -18,7 +18,7 @@ describe('Hydro-Simulation Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading PLUTO 4.4 pluto.ini deck preview',
     ],
     canvases: 2,
-    tabs: 3,
+    tabs: 4,
     pointerSelectors: ['.athena-preset-btn', '.athena-chip', '#athena-solver-select', 'input[type="range"]'],
     lightSelector: '.athena-code-block',
     errorTexts: ['Athena++ athinput preview unavailable.'],

@@ -253,20 +253,27 @@ describe('TridentYtToolkitModal happy-dom runtime behavior & WCAG 2.2 AA complia
 
         // Verify WCAG 2.2 AA tablist wiring and roving tabindex
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].id, 'tyt-tab-preview');
         assert.equal(tabs[0].getAttribute('aria-controls'), 'tyt-panel');
         assert.equal(tabs[0].getAttribute('aria-selected'), 'true');
         assert.equal(tabs[0].getAttribute('tabindex'), '0');
-        for (const inactive of tabs.slice(1)) {
+        for (const inactive of tabs.slice(1, 4)) {
           assert.equal(inactive.getAttribute('aria-controls'), 'tyt-panel');
           assert.equal(inactive.getAttribute('tabindex'), '-1');
         }
-        const panel = modal.el.querySelector<HTMLElement>('[role="tabpanel"]');
+        assert.equal(tabs[4].id, 'tyt-tab-lab');
+        assert.equal(tabs[4].getAttribute('aria-controls'), 'tyt-panel-lab');
+        assert.equal(tabs[4].getAttribute('tabindex'), '-1');
+        const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
+        assert.equal(panels.length, 2);
+        const panel = panels[0];
         assert.ok(panel);
         assert.equal(panel.id, 'tyt-panel');
         assert.equal(panel.getAttribute('aria-labelledby'), 'tyt-tab-preview');
         assert.equal(panel.getAttribute('tabindex'), '0');
+        assert.equal(panels[1].id, 'tyt-panel-lab');
+        assert.equal(panels[1].getAttribute('aria-labelledby'), 'tyt-tab-lab');
 
         // Switch tab to yt_script and verify aria-labelledby + roving tabindex update
         tabs[1].click();

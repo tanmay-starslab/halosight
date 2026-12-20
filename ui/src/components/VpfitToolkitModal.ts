@@ -9,6 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { fetchEnvs } from '../lib/managedEnvs';
 import {
@@ -139,6 +140,7 @@ interface VpfitBridgeStatus {
 }
 
 type ExportTabId = 'f26' | 'voigtfit' | 'bibtex';
+type MainTabId = 'fit' | 'lab';
 
 const SUPPORTED_IONS: readonly { id: string; label: string; mass: number }[] = [
   { id: 'HI', label: 'H I', mass: 1.00794 },
@@ -309,6 +311,12 @@ export function ensureVpfitStyles(): void {
   display: grid;
   grid-template-columns: minmax(430px, 46%) minmax(0, 1fr);
   overflow: hidden;
+}
+.vpfit-body.vpfit-body-lab {
+  grid-template-columns: 1fr;
+}
+.vpfit-body.vpfit-body-lab .vpfit-left {
+  display: none;
 }
 @media (max-width: 980px) {
   .vpfit-body {
@@ -564,6 +572,8 @@ export class VpfitToolkitModal {
   private observedSpectraUpload: Array<{ ion: string; vel_kms: number[]; flux_obs: number[]; flux_err: number[] }> | null = null;
   private installBusy = false;
   private exportTab: ExportTabId = 'f26';
+  private activeMainTab: MainTabId = 'fit';
+  private labView: LabView | null = null;
   private pendingTimer: number | null = null;
   private fetchSeq = 0;
   private bridgeSeq = 0;
@@ -643,7 +653,7 @@ export class VpfitToolkitModal {
 
         <div class="vpfit-metrics" data-vpfit-metrics></div>
 
-        <div class="vpfit-header" style="padding:6px 14px;gap:8px;">
+        <div class="vpfit-header" data-vpfit-upload-bar style="padding:6px 14px;gap:8px;">
           <div class="vpfit-controls">
             <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-vpfit-file style="display:none;" aria-label="Upload user absorber spectrum" />
             <button type="button" class="vpfit-btn" data-cursor="pointer" data-vpfit-upload data-tooltip="Upload observed 1D spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Spectrum (CSV / FITS / JSON / HDF5)</button>
@@ -707,6 +717,11 @@ export class VpfitToolkitModal {
           </div>
 
           <div class="vpfit-right">
+            <div class="vpfit-tab-list" role="tablist" aria-label="VPFIT views">
+              <button type="button" id="vpfit-main-tab-fit" class="vpfit-tab active" data-cursor="pointer" role="tab" tabindex="0" aria-selected="true" aria-controls="vpfit-main-pane-fit" data-vpfit-main-tab="fit">Fit &amp; Profiles</button>
+              <button type="button" id="vpfit-main-tab-lab" class="vpfit-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="vpfit-main-pane-lab" data-vpfit-main-tab="lab" data-tooltip="Runs VPFIT or VoigtFit itself on your 1D absorption spectrum">Your data</button>
+            </div>
+            <div id="vpfit-main-pane-fit" role="tabpanel" aria-labelledby="vpfit-main-tab-fit" style="display:flex;flex-direction:column;gap:10px;">
             <section class="vpfit-section">
               <div class="vpfit-section-head">
                 <h3 class="vpfit-section-title">Multi-Ion Profiles &amp; Normalized Residuals</h3>
@@ -732,6 +747,8 @@ export class VpfitToolkitModal {
               </div>
               <pre id="vpfit-export-panel" class="vpfit-export-pre" data-vpfit-export role="tabpanel" aria-labelledby="vpfit-tab-f26"></pre>
             </section>
+            </div>
+            <div id="vpfit-main-pane-lab" role="tabpanel" aria-labelledby="vpfit-main-tab-lab" hidden></div>
           </div>
         </div>
       </div>
@@ -909,9 +926,19 @@ export class VpfitToolkitModal {
       this.scheduleEvaluate();
     });
 
+    this.el.querySelectorAll<HTMLButtonElement>('[data-vpfit-main-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.vpfitMainTab as MainTabId | undefined;
+        if (tab) this.setMainTab(tab);
+      });
+    });
+
     this.tabButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = (btn.dataset.vpfitTab as ExportTabId) ?? 'f26';
+        if (this.activeMainTab !== 'fit') {
+          this.setMainTab('fit');
+        }
         this.exportTab = tab;
         syncRovingTablistState(Array.from(this.tabButtons), (b) => b.dataset.vpfitTab === tab);
         this.exportPreEl.setAttribute('aria-labelledby', `vpfit-tab-${tab}`);
@@ -937,7 +964,7 @@ export class VpfitToolkitModal {
     });
 
     this.unsubscribeStore = store.subscribe(() => {
-      if (this.openState && this.lastResult) {
+      if (this.openState && this.lastResult && this.activeMainTab !== 'lab') {
         this.drawPlot();
       }
     });
@@ -1017,6 +1044,54 @@ export class VpfitToolkitModal {
     }
     this.attachResizeObserver();
     this._bindRovingTablists();
+    if (this.activeMainTab === 'lab') {
+      this.setMainTab('lab');
+    }
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#vpfit-main-pane-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('vpfit', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setMainTab('fit'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setMainTab(tab: MainTabId): void {
+    this.activeMainTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vpfit-main-tab]'));
+    tabs.forEach((b) => b.classList.toggle('active', b.dataset.vpfitMainTab === tab));
+    syncRovingTablistState(tabs, (b) => b.dataset.vpfitMainTab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.vpfit-body')?.classList.toggle('vpfit-body-lab', isLab);
+    this.metricsEl.hidden = isLab;
+    const uploadBar = this.el.querySelector<HTMLElement>('[data-vpfit-upload-bar]');
+    if (uploadBar) uploadBar.hidden = isLab;
+    const pill = this.el.querySelector<HTMLElement>('[data-role="provenance-pill"]');
+    if (pill) pill.hidden = isLab;
+    const fitPane = this.el.querySelector<HTMLElement>('#vpfit-main-pane-fit');
+    const labPane = this.el.querySelector<HTMLElement>('#vpfit-main-pane-lab');
+    if (fitPane) fitPane.style.display = isLab ? 'none' : 'flex';
+    if (labPane) labPane.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    if (this.lastResult) {
+      this.drawPlot();
+    }
   }
 
   private attachResizeObserver(): void {
@@ -1024,7 +1099,7 @@ export class VpfitToolkitModal {
     if (typeof ResizeObserver === 'undefined') return;
     const target = this.canvasEl.parentElement ?? this.canvasEl;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openState && this.lastResult) {
+      if (this.openState && this.lastResult && this.activeMainTab !== 'lab') {
         this.drawPlot();
       }
     });
@@ -1040,6 +1115,7 @@ export class VpfitToolkitModal {
     this._unbindRovingTablists();
     this.detachResizeObserver();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     if (!this.openState) return;
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -1069,6 +1145,7 @@ export class VpfitToolkitModal {
     this._unbindRovingTablists();
     this.detachResizeObserver();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.fetchSeq += 1;
@@ -1084,6 +1161,10 @@ export class VpfitToolkitModal {
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
     this.el.remove();
+  }
+
+  destroy(): void {
+    this.dispose();
   }
 
   private scheduleEvaluate(): void {
@@ -1654,6 +1735,7 @@ export class VpfitToolkitModal {
   }
 
   private drawPlot(): void {
+    if (this.activeMainTab === 'lab') return;
     const res = this.lastResult;
     if (!res || res.ion_spectra.length === 0) return;
 

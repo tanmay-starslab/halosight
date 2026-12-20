@@ -8,6 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -31,7 +32,7 @@ export type AthenaPresetId =
 
 export type AthenaRiemannSolver = 'hll' | 'hlld';
 export type AthenaSlopeLimiter = 'mc' | 'minmod' | 'none';
-export type AthenaTabId = 'field' | 'diagnostics' | 'decks';
+export type AthenaTabId = 'field' | 'diagnostics' | 'decks' | 'lab';
 export type AthenaField2DKey = 'rho' | 'pressure' | 'speed' | 'b_mag';
 
 export interface AthenaPresetSpec {
@@ -291,6 +292,7 @@ export class AthenaToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: AthenaTabId = 'field';
+  private labView: LabView | null = null;
   private activePreset: AthenaPresetId = 'brio_wu_mhd';
   private activeField2D: AthenaField2DKey = 'rho';
   private loading = false;
@@ -395,10 +397,14 @@ export class AthenaToolkitModal {
     }
     void this.runSimulation();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     if (this.runTimer !== null) {
       window.clearTimeout(this.runTimer);
       this.runTimer = null;
@@ -428,6 +434,7 @@ export class AthenaToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.close();
     this.focusTrap?.destroy();
     if (this.unsubTheme) {
@@ -572,6 +579,14 @@ export class AthenaToolkitModal {
         .athena-modal-card select {
           min-height: 24px;
           min-width: 24px;
+        }
+        .athena-layout.athena-layout-lab {
+          grid-template-columns: 1fr;
+        }
+        .athena-layout.athena-layout-lab .athena-sidebar,
+        .athena-layout.athena-layout-lab .athena-kpi-strip,
+        .athena-layout.athena-layout-lab .athena-status-bar {
+          display: none;
         }
         [data-theme="light"] .athena-kpi-card,
         [data-theme="light"] .athena-code-block {
@@ -742,6 +757,7 @@ export class AthenaToolkitModal {
               <button type="button" role="tab" tabindex="0" id="athena-tab-field" aria-controls="athena-panel-field" aria-selected="true" class="athena-tab-btn is-active" data-cursor="pointer" data-tab="field">Profile / 2D Field</button>
               <button type="button" role="tab" tabindex="-1" id="athena-tab-diagnostics" aria-controls="athena-panel-diagnostics" aria-selected="false" class="athena-tab-btn" data-cursor="pointer" data-tab="diagnostics">Conservation &amp; Energy</button>
               <button type="button" role="tab" tabindex="-1" id="athena-tab-decks" aria-controls="athena-panel-decks" aria-selected="false" class="athena-tab-btn" data-cursor="pointer" data-tab="decks">athinput / pluto.ini / BibTeX</button>
+              <button type="button" role="tab" tabindex="-1" id="athena-tab-lab" aria-controls="athena-panel-lab" aria-selected="false" class="athena-tab-btn" data-cursor="pointer" data-tab="lab" data-tooltip="Runs Athena++ or athena_read on your .athdf snapshot or parameters">Your data</button>
             </div>
 
             <section id="athena-panel-field" role="tabpanel" aria-labelledby="athena-tab-field" class="athena-panel" data-panel="field">
@@ -797,6 +813,8 @@ export class AthenaToolkitModal {
                 <pre class="athena-code-block athena-bib-block" data-role="bibtex-pre"></pre>
               </div>
             </section>
+
+            <section id="athena-panel-lab" role="tabpanel" aria-labelledby="athena-tab-lab" class="athena-panel" data-panel="lab" hidden></section>
           </main>
         </div>
       </div>
@@ -817,7 +835,7 @@ export class AthenaToolkitModal {
     this.bindEvents();
 
     this.unsubTheme = store.subscribe(() => {
-      if (this.openState && this.result) {
+      if (this.openState && this.result && this.activeTab !== 'lab') {
         this.drawFieldCanvas();
         this.drawEnergyCanvas();
       }
@@ -1038,15 +1056,42 @@ export class AthenaToolkitModal {
     });
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#athena-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('athena', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('field'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private switchTab(tab: AthenaTabId): void {
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-tab]').forEach((btn) => {
-      btn.classList.toggle('is-active', ((btn) => btn.dataset.tab === tab)(btn));
+      btn.classList.toggle('is-active', btn.dataset.tab === tab);
     });
+    const isLab = tab === 'lab';
+    this.el.querySelector('.athena-layout')?.classList.toggle('athena-layout-lab', isLab);
+    if (this.bridgeBadgeEl) this.bridgeBadgeEl.hidden = isLab;
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (tab === 'field') this.drawFieldCanvas();
     if (tab === 'diagnostics') this.drawEnergyCanvas();
   }
@@ -1572,6 +1617,7 @@ export class AthenaToolkitModal {
   }
 
   private drawFieldCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.fieldCanvas;
     if (!canvas || !this.result) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -1927,6 +1973,7 @@ export class AthenaToolkitModal {
   }
 
   private drawEnergyCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.energyCanvas;
     if (!canvas || !this.result) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);

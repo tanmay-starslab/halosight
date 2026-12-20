@@ -79,6 +79,6 @@ describe('ProspectorToolkitModal (Dual-Engine SED Studio)', () => {
     assert.ok(registry.includes("deepLinkLabId: 'prospector'"));
   });
   it('mounts as a labelled dialog with tabs, a live region, data-tooltip hints and no dot separators or native titles', async () => {
-    await assertModalShell({ name: 'ProspectorToolkitModal', create: () => new ProspectorToolkitModal(), tabs: 3, liveRegion: true, tooltips: false });
+    await assertModalShell({ name: 'ProspectorToolkitModal', create: () => new ProspectorToolkitModal(), tabs: 4, panels: 4, liveRegion: true, tooltips: false });
   });
 });

@@ -243,13 +243,15 @@ describe('RascasToolkitModal configuration, registration, and UI invariants', ()
         // 1. aria-hidden="false" on backdrop, dialog focus trap, and WCAG tablist/tabpanel attributes
         assert.equal(modal.el.getAttribute('aria-hidden'), 'false');
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].getAttribute('tabindex'), '0');
         assert.equal(tabs[1].getAttribute('tabindex'), '-1');
         assert.equal(tabs[0].getAttribute('aria-controls'), 'rascas-panel-maps');
+        assert.equal(tabs[4].id, 'rascas-tab-lab');
+        assert.equal(tabs[4].getAttribute('aria-controls'), 'rascas-panel-lab');
 
         const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
-        assert.equal(panels.length, 4);
+        assert.equal(panels.length, 5);
         assert.equal(panels[0].getAttribute('aria-labelledby'), 'rascas-tab-maps');
         const codePres = Array.from(modal.el.querySelectorAll<HTMLElement>('.rascas-tk-code'));
         assert.equal(codePres.length, 2);
@@ -289,6 +291,16 @@ describe('RascasToolkitModal configuration, registration, and UI invariants', ()
         assert.equal(modal.el.getAttribute('aria-hidden'), 'true');
         await new Promise((r) => setTimeout(r, 25));
         assert.equal(document.activeElement, triggerBtn);
+
+        // 7. Reopening while on Your data tab keeps focus on a visible dialog control (not hidden #rascas-preset)
+        await modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        tabs[4].click();
+        await new Promise((r) => setTimeout(r, 10));
+        modal.close({ silent: true });
+        await modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(document.activeElement, modal.el.querySelector('#rascas-tab-lab'));
 
         modal.destroy();
       } finally {
