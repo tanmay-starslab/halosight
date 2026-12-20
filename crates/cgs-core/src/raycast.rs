@@ -200,10 +200,10 @@ fn support_pad(hsml: f32, vol_kpc3: f64, max_r_eq_cap: f64) -> f64 {
 /// sizes), returns the legacy `(0.05, 1e-3, 15.0)` kpc constants bit-for-bit unchanged.
 ///
 /// For sub-kpc ISM/molecular-cloud boxes (`0.0 < box_size_kpc < 1.0`), scales probe bounds
-/// linearly with `box_size_kpc` per the standard cell-resolution / optical-depth adaptive
-/// ray-marching criterion (`delta ~ 0.8 * h_i`, floor well below typical cell scale so dense
-/// clumps are not skipped in one probe step while remaining bounded above floating-point
-/// underflow; e.g., Rybicki & Lightman 1979; Harries 2015 adaptive grid ray-marching).
+/// linearly with `box_size_kpc` using empirically calibrated heuristic factors `(1e-4, 1e-5,
+/// 0.25)` paired with the `0.8 * h_i` Voronoi probe-and-bisect rule so dense clumps are not
+/// skipped in a single probe step while staying above floating-point underflow (motivated by
+/// cell-resolution / optical-depth adaptive stepping; e.g., Rybicki & Lightman 1979; Harries 2015).
 /// On a `0.002 kpc` (`2 pc`) box such as `bundle_dhandha_m57_s1000` (median `hsml = 8.91e-6 kpc`,
 /// min `hsml = 2.54e-7 kpc`), this yields `(2.0e-7, 2.0e-8, 5.0e-4)` kpc.
 #[inline]

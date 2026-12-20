@@ -624,13 +624,8 @@ fn evaluate_cell_linear_snapshot_with_lut_inner(
                 return 0.0;
             }
             let vol_kpc3 = if snapshot.meta.format.is_cartesian_grid() {
-                let hsml_is_dx = cartesian_hsml_is_dx_override.unwrap_or_else(|| {
-                    cartesian_cell_hsml_is_dx(
-                        snapshot.mass_msun[cid],
-                        snapshot.nh_cm3[cid],
-                        snapshot.hsml_kpc[cid],
-                    )
-                });
+                let hsml_is_dx = cartesian_hsml_is_dx_override
+                    .unwrap_or_else(|| cartesian_hsml_is_dx(snapshot));
                 cartesian_cell_volume_kpc3(
                     snapshot.mass_msun[cid],
                     snapshot.nh_cm3[cid],
@@ -889,61 +884,103 @@ pub(crate) fn cell_volume_and_h_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) 
     ((4.0 / 3.0) * std::f64::consts::PI * r * r * r, h)
 }
 
-/// Check whether a single Cartesian/AMR cell stores raw cube edge length `hsml == dx`
-/// (`V_mn / hsml^3 ≈ 1.0`, e.g., `convert_the_well_ism.py`) rather than sphere-equivalent diameter
-/// `hsml == (6/pi)^(1/3) * dx` (`V_mn / hsml^3 ≈ pi/6 ≈ 0.5236`, `amr_cells_from_yt`).
-/// Void-clamped (`nh_cm3 <= 1.01e-12`) and floor-clamped (`hsml_kpc <= 1.001e-3`) cells return
-/// `false`, preserving `amr_cells_from_yt` behavior bit-for-bit.
+/// Deterministic, non-aliasing sample index in `[0, n)` that avoids power-of-2 /
+/// cubic-grid-stride boundary-plane aliasing on `64^3`, `128^3`, `256^3` grids.
 #[inline]
-fn cartesian_cell_hsml_is_dx(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> bool {
-    let m = mass_msun as f64;
-    let nh = nh_cm3 as f64;
-    let hsml = hsml_kpc as f64;
-    if !(m.is_finite()
-        && m > 0.0
-        && nh.is_finite()
-        && nh > 1.01e-12
-        && hsml.is_finite()
-        && hsml > 1.001e-3)
-    {
-        return false;
+fn sample_index_non_aliasing(k: usize, num_samples: usize, n: usize) -> usize {
+    if n <= num_samples {
+        k.min(n - 1)
+    } else {
+        let bucket = n / num_samples;
+        let jitter = if bucket > 1 {
+            k.wrapping_mul(17) % bucket
+        } else {
+            0
+        };
+        (k * bucket + jitter).min(n - 1)
     }
-    let v_mn = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH;
-    let v_cube = hsml * hsml * hsml;
-    if !(v_mn.is_finite() && v_mn > 0.0 && v_cube.is_finite() && v_cube > 0.0) {
-        return false;
-    }
-    let ratio = v_mn / v_cube;
-    ratio.is_finite() && (0.85..=1.15).contains(&ratio)
 }
 
-/// Snapshot-level detector for whether a Cartesian/AMR snapshot encodes `hsml == dx` rather than
-/// `hsml == (6/pi)^(1/3) * dx` (`amr_cells_from_yt`). Samples up to 256 evenly spaced cells above
-/// both the `1.001e-3 kpc` hsml floor and `1.01e-12 cm^-3` void floor; returns `true` only when
-/// the median `V_mn / hsml^3` falls in `[0.85, 1.15]` (well separated from `pi/6 ≈ 0.5236`).
-fn cartesian_hsml_is_dx(snapshot: &GasSnapshot) -> bool {
-    let n = snapshot.len();
+/// Chebyshev separation ratio `max(|dx|, |dy|, |dz|) / (0.5 * (hsml_i + hsml_j))` between
+/// two distinct cells above the `1.001e-3 kpc` floor (`None` for coincident or floor-clamped
+/// cells). Independent of `nh_cm3`, `mass_msun`, and hydrogen fraction `X_H`:
+/// - `hsml == dx` grids have face-adjacent ratios `== 1.0` (`>= 1.0` for all disjoint cubes).
+/// - `amr_cells_from_yt` (`hsml == (6/pi)^(1/3) * dx`) grids have face-adjacent ratios
+///   `== (pi/6)^(1/3) ≈ 0.8060`.
+#[inline]
+fn cheb_hsml_ratio(snapshot: &GasSnapshot, i: usize, j: usize) -> Option<f64> {
+    if i == j {
+        return None;
+    }
+    let hi = snapshot.hsml_kpc[i] as f64;
+    let hj = snapshot.hsml_kpc[j] as f64;
+    if !(hi.is_finite() && hi > 1.001e-3 && hj.is_finite() && hj > 1.001e-3) {
+        return None;
+    }
+    let xi = snapshot.x_kpc[i] as f64;
+    let yi = snapshot.y_kpc[i] as f64;
+    let zi = snapshot.z_kpc[i] as f64;
+    let xj = snapshot.x_kpc[j] as f64;
+    let yj = snapshot.y_kpc[j] as f64;
+    let zj = snapshot.z_kpc[j] as f64;
+    if !(xi.is_finite()
+        && yi.is_finite()
+        && zi.is_finite()
+        && xj.is_finite()
+        && yj.is_finite()
+        && zj.is_finite())
+    {
+        return None;
+    }
+    let d_cheb = (xi - xj).abs().max((yi - yj).abs()).max((zi - zj).abs());
+    let h_mid = 0.5 * (hi + hj);
+    if d_cheb.is_finite() && d_cheb > 0.0 && h_mid.is_finite() && h_mid > 0.0 {
+        let ratio = d_cheb / h_mid;
+        if ratio.is_finite() {
+            return Some(ratio);
+        }
+    }
+    None
+}
+
+/// Fallback convention check using explicit per-cell `X_H` (`element_abundances.h_frac`)
+/// when grid geometry has no face-adjacent neighbors (e.g., single-cell or heavily strided grids).
+/// Returns `false` (`amr_cells_from_yt`) when explicit `X_H` is absent so datasets with custom
+/// `X_H` overrides (such as Athena++ `X_H = 0.4`) are never misclassified.
+fn explicit_xh_hsml_is_dx(snapshot: &GasSnapshot) -> bool {
+    let Some(ea) = snapshot.element_abundances.as_ref() else {
+        return false;
+    };
+    if ea.h_frac.is_empty() {
+        return false;
+    }
+    let n = snapshot.len().min(ea.h_frac.len());
     if n == 0 {
         return false;
     }
-    const MAX_SAMPLES: usize = 256;
-    let stride = (n / MAX_SAMPLES).max(1);
+    const MAX_SAMPLES: usize = 64;
+    let probes = n.min(256);
     let mut ratios = Vec::with_capacity(MAX_SAMPLES.min(n));
-    for cid in (0..n).step_by(stride) {
+    for k in 0..probes {
         if ratios.len() >= MAX_SAMPLES {
             break;
         }
+        let cid = sample_index_non_aliasing(k, probes, n);
         let m = snapshot.mass_msun[cid] as f64;
         let nh = snapshot.nh_cm3[cid] as f64;
         let hsml = snapshot.hsml_kpc[cid] as f64;
+        let xh = ea.h_frac[cid] as f64;
         if m.is_finite()
             && m > 0.0
             && nh.is_finite()
             && nh > 1.01e-12
             && hsml.is_finite()
             && hsml > 1.001e-3
+            && xh.is_finite()
+            && xh > 0.0
+            && xh <= 1.0
         {
-            let v_mn = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH;
+            let v_mn = (m / nh) * VOL_KPC3_PER_MSUN_PER_NH * (xh / HYDROGEN_MASS_FRAC);
             let v_cube = hsml * hsml * hsml;
             if v_mn.is_finite() && v_mn > 0.0 && v_cube.is_finite() && v_cube > 0.0 {
                 ratios.push(v_mn / v_cube);
@@ -956,6 +993,135 @@ fn cartesian_hsml_is_dx(snapshot: &GasSnapshot) -> bool {
     let mid = ratios.len() / 2;
     ratios.select_nth_unstable_by(mid, f64::total_cmp);
     (0.85..=1.15).contains(&ratios[mid])
+}
+
+/// Snapshot-level `X_H`-independent detector for whether a Cartesian/AMR snapshot encodes
+/// `hsml == dx` (`convert_the_well_ism.py` / Well Athena++ bundles) rather than sphere-equivalent
+/// `hsml == (6/pi)^(1/3) * dx` (`amr_cells_from_yt` / RAMSES / Enzo).
+///
+/// Compares face-adjacent Chebyshev cell spacing to `hsml_kpc` on sampled cells above the
+/// `1.001e-3 kpc` floor (`~1.0` for `hsml == dx` vs `(pi/6)^(1/3) ≈ 0.806` for `amr_cells_from_yt`),
+/// falling back to explicit per-cell `h_mass_fraction` (never hardcoded `X_H = 0.76`) only when
+/// geometry has no adjacent cells.
+fn cartesian_hsml_is_dx_with_index(
+    snapshot: &GasSnapshot,
+    index: Option<&SpatialIndex>,
+) -> bool {
+    if !snapshot.meta.format.is_cartesian_grid() {
+        return false;
+    }
+    let n = snapshot.len();
+    if n < 2 {
+        return explicit_xh_hsml_is_dx(snapshot);
+    }
+
+    let max_samples = if index.is_some() { 64 } else { 16 };
+    let max_probes = n.min(if index.is_some() { 256 } else { 128 });
+    let mut sample_ids = Vec::with_capacity(max_samples.min(n));
+    for k in 0..max_probes {
+        if sample_ids.len() >= max_samples {
+            break;
+        }
+        let cid = sample_index_non_aliasing(k, max_probes, n);
+        let h = snapshot.hsml_kpc[cid] as f64;
+        if h.is_finite()
+            && h > 1.001e-3
+            && snapshot.x_kpc[cid].is_finite()
+            && snapshot.y_kpc[cid].is_finite()
+            && snapshot.z_kpc[cid].is_finite()
+        {
+            sample_ids.push(cid);
+        }
+    }
+    if sample_ids.is_empty() {
+        return false;
+    }
+
+    let mut min_ratios = Vec::with_capacity(sample_ids.len());
+    if let Some(idx) = index {
+        let mut scratch = Vec::with_capacity(12);
+        for &cid in &sample_ids {
+            idx.nearest_k_into(
+                [
+                    snapshot.x_kpc[cid],
+                    snapshot.y_kpc[cid],
+                    snapshot.z_kpc[cid],
+                ],
+                12,
+                &mut scratch,
+            );
+            let mut best = f64::INFINITY;
+            for &(j, _) in &scratch {
+                if let Some(r) = cheb_hsml_ratio(snapshot, cid, j) {
+                    if r < best {
+                        best = r;
+                    }
+                }
+            }
+            if best.is_finite() {
+                min_ratios.push(best);
+            }
+        }
+    } else {
+        for &cid in &sample_ids {
+            let lo = cid.saturating_sub(2);
+            let hi = (cid + 2).min(n - 1);
+            let mut best = f64::INFINITY;
+            for j in lo..=hi {
+                if let Some(r) = cheb_hsml_ratio(snapshot, cid, j) {
+                    if r < best {
+                        best = r;
+                    }
+                }
+            }
+            if best.is_finite() {
+                min_ratios.push(best);
+            }
+        }
+        // If cells are shuffled/transposed so array-local neighbors are not spatially adjacent,
+        // scan a bounded sample across the snapshot to recover spatial neighbor spacing.
+        let has_tight = min_ratios.iter().any(|&r| (0.72..=1.05).contains(&r));
+        if !has_tight {
+            min_ratios.clear();
+            let scan_n = n.min(2048);
+            for &cid in &sample_ids {
+                let mut best = f64::INFINITY;
+                for s in 0..scan_n {
+                    let j = sample_index_non_aliasing(s, scan_n, n);
+                    if let Some(r) = cheb_hsml_ratio(snapshot, cid, j) {
+                        if r < best {
+                            best = r;
+                        }
+                    }
+                }
+                if best.is_finite() {
+                    min_ratios.push(best);
+                }
+            }
+        }
+    }
+
+    let mut n_amr = 0usize;
+    let mut n_dx = 0usize;
+    for &r in &min_ratios {
+        if (0.72..=0.90).contains(&r) {
+            n_amr += 1;
+        } else if (0.95..=1.05).contains(&r) {
+            n_dx += 1;
+        }
+    }
+
+    if n_amr > 0 && n_amr >= n_dx {
+        false
+    } else if n_dx > n_amr {
+        true
+    } else {
+        explicit_xh_hsml_is_dx(snapshot)
+    }
+}
+
+fn cartesian_hsml_is_dx(snapshot: &GasSnapshot) -> bool {
+    cartesian_hsml_is_dx_with_index(snapshot, None)
 }
 
 /// Recover cubic cell volume `dx^3` for Cartesian/AMR grids under both supported `hsml`
@@ -1621,7 +1787,7 @@ fn deposit_gas_level_cartesian_grid(
         )),
         _ => None,
     };
-    let hsml_is_dx = cartesian_hsml_is_dx(snapshot);
+    let hsml_is_dx = cartesian_hsml_is_dx_with_index(snapshot, Some(index));
 
     let grid_cells: Vec<ActiveGridCell> = candidate_ids
         .par_iter()
@@ -2038,7 +2204,11 @@ fn deposit_gas_level_inner(
                 );
                 let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
 
-                if gx + raw_rad_vox < 0.0
+                if !gx.is_finite()
+                    || !gy.is_finite()
+                    || !gz.is_finite()
+                    || !raw_rad_vox.is_finite()
+                    || gx + raw_rad_vox < 0.0
                     || gx - raw_rad_vox >= n as f32
                     || gy + raw_rad_vox < 0.0
                     || gy - raw_rad_vox >= n as f32
@@ -2086,6 +2256,9 @@ fn deposit_gas_level_inner(
                     let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
                     let iz0 = (gz - raw_rad_vox).floor().max(0.0) as usize;
                     let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                    if ix0 > ix1 || iy0 > iy1 || iz0 > iz1 {
+                        return acc;
+                    }
                     acc.0.push(ActiveGasCell {
                         gx,
                         gy,
@@ -2102,11 +2275,19 @@ fn deposit_gas_level_inner(
                         iz1,
                     });
                 } else {
-                    // Large diffuse halo cell -> deposit on coarse nc^3 lattice and prolongate
+                    // Large diffuse halo cell -> deposit on coarse nc^3 lattice and prolongate.
+                    // Keep the full physical radius (`>= 1.5`, never capped at `nc`) for kernel
+                    // evaluation and normalization (`inv_rad_vox`, `weight_scale`); only clamp the
+                    // iteration bounds to `[0, nc_max]` so cells whose M4 kernel spans the whole
+                    // zoom cube are deposited with exact weights rather than distorted or dropped.
                     let cgx = (gx as f64 * coarse_scale) as f32;
                     let cgy = (gy as f64 * coarse_scale) as f32;
                     let cgz = (gz as f64 * coarse_scale) as f32;
-                    let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).clamp(1.5, nc as f32);
+                    let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).max(1.5);
+                    if !(cgx.is_finite() && cgy.is_finite() && cgz.is_finite() && crad.is_finite())
+                    {
+                        return acc;
+                    }
                     let r_f64 = crad as f64;
                     let weight_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
                     let ix0 = (cgx - crad).floor().max(0.0) as usize;
@@ -2601,6 +2782,8 @@ fn deposit_gas_exact_inner(
         )),
         _ => None,
     };
+    let hsml_is_dx_override = (field == VolumeField::Rho && snapshot.meta.format.is_cartesian_grid())
+        .then(|| cartesian_hsml_is_dx(snapshot));
     let parts: Vec<CubeParticle> = (0..snapshot.len())
         .into_par_iter()
         .filter_map(|cid| {
@@ -2615,12 +2798,13 @@ fn deposit_gas_exact_inner(
             if g.iter().any(|&c| !c.is_finite() || c + h < 0.0 || c - h > n as f64) {
                 return None;
             }
-            let raw_val = evaluate_cell_linear_snapshot_with_lut(
+            let raw_val = evaluate_cell_linear_snapshot_with_lut_inner(
                 field,
                 snapshot,
                 cid,
                 redshift,
                 cloudy_lut.as_ref(),
+                hsml_is_dx_override,
             );
             let val = match vel_moment {
                 Some((shift, false)) => raw_val - shift,
@@ -5975,6 +6159,111 @@ mod tests {
             .map(|&v| 10.0_f64.powf(v as f64) * v_vox_amr)
             .sum();
         assert!((sum_mass_amr - total_mass_amr).abs() / total_mass_amr < 1e-4);
+
+        // 3. Custom X_H override in amr_cells_from_yt (e.g., X_H = 0.4 via athena_units.py)
+        //    scales nh_cm3 by 0.4/0.76 without changing hsml, giving V_mn(0.76)/hsml^3 ≈ 0.995.
+        //    Geometry-based detection must still classify this as sphere-equivalent (`false`)
+        //    and conserve mass identically (never inflating volume by 6/pi).
+        let mut amr_xh04 = amr.clone();
+        for nh_i in &mut amr_xh04.nh_cm3 {
+            *nh_i *= 0.4 / 0.76;
+        }
+        let amr_xh04_idx = SpatialIndex::build(&amr_xh04);
+        assert!(
+            !cartesian_hsml_is_dx(&amr_xh04),
+            "amr_cells_from_yt with X_H=0.4 must not be misclassified as hsml==dx"
+        );
+        assert!(!cartesian_hsml_is_dx_with_index(&amr_xh04, Some(&amr_xh04_idx)));
+        let rl_amr_xh04 = deposit_gas_level(
+            &amr_xh04,
+            &amr_xh04_idx,
+            [0.0; 3],
+            amr_xh04.meta.rvir_kpc,
+            16,
+            VolumeField::Rho,
+            0.0,
+            1,
+            Default::default(),
+        );
+        let sum_mass_amr_xh04: f64 = rl_amr_xh04
+            .data
+            .iter()
+            .map(|&v| 10.0_f64.powf(v as f64) * v_vox_amr)
+            .sum();
+        assert!(
+            (sum_mass_amr_xh04 - total_mass_amr).abs() / total_mass_amr < 1e-4,
+            "X_H=0.4 AMR Rho mass conservation failed: got {sum_mass_amr_xh04}, expected {total_mass_amr}"
+        );
+
+        // 4. Pure-hydrogen (X_H = 1.0) and void-clamped (nh <= 1e-12) hsml==dx grids must
+        //    still be detected as hsml==dx, including direct per-cell Rho evaluations.
+        let mut tgc_xh10 = tgc.clone();
+        for nh_i in &mut tgc_xh10.nh_cm3 {
+            *nh_i *= 1.0 / 0.76;
+        }
+        tgc_xh10.nh_cm3[0] = 1.0e-12; // void-clamped cell
+        let tgc_xh10_idx = SpatialIndex::build(&tgc_xh10);
+        assert!(cartesian_hsml_is_dx(&tgc_xh10));
+        assert!(cartesian_hsml_is_dx_with_index(&tgc_xh10, Some(&tgc_xh10_idx)));
+        let void_rho = evaluate_cell_linear_snapshot(VolumeField::Rho, &tgc_xh10, 0, 0.0);
+        let expected_void_rho = (tgc_xh10.mass_msun[0] as f64) / 0.00202_f64.powi(3);
+        assert!((void_rho - expected_void_rho).abs() / expected_void_rho < 1e-5);
+
+        // 5. Shuffled cell ordering without a SpatialIndex still detects hsml==dx and AMR
+        //    conventions via the bounded spatial scan fallback.
+        let mut shuffled_tgc = tgc.clone();
+        let n_shuf = shuffled_tgc.len();
+        for i in 0..n_shuf {
+            let j = (i * 131 + 17) % n_shuf;
+            shuffled_tgc.x_kpc.swap(i, j);
+            shuffled_tgc.y_kpc.swap(i, j);
+            shuffled_tgc.z_kpc.swap(i, j);
+            shuffled_tgc.nh_cm3.swap(i, j);
+            shuffled_tgc.mass_msun.swap(i, j);
+            shuffled_tgc.hsml_kpc.swap(i, j);
+        }
+        assert!(cartesian_hsml_is_dx(&shuffled_tgc));
+        let mut shuffled_amr = amr_xh04.clone();
+        for i in 0..n_shuf {
+            let j = (i * 131 + 17) % n_shuf;
+            shuffled_amr.x_kpc.swap(i, j);
+            shuffled_amr.y_kpc.swap(i, j);
+            shuffled_amr.z_kpc.swap(i, j);
+            shuffled_amr.nh_cm3.swap(i, j);
+            shuffled_amr.mass_msun.swap(i, j);
+            shuffled_amr.hsml_kpc.swap(i, j);
+        }
+        assert!(!cartesian_hsml_is_dx(&shuffled_amr));
+
+        // 6. Single-cell fallback: defaults to AMR (`false`) without explicit X_H, and honors
+        //    explicit `element_abundances.h_frac` when present.
+        let mut single_cell = tgc.clone();
+        single_cell.meta.num_cells = 1;
+        single_cell.x_kpc.truncate(1);
+        single_cell.y_kpc.truncate(1);
+        single_cell.z_kpc.truncate(1);
+        single_cell.vx_kms.truncate(1);
+        single_cell.vy_kms.truncate(1);
+        single_cell.vz_kms.truncate(1);
+        single_cell.nh_cm3.truncate(1);
+        single_cell.temp_k.truncate(1);
+        single_cell.metallicity_zsun.truncate(1);
+        single_cell.hsml_kpc.truncate(1);
+        single_cell.mass_msun.truncate(1);
+        single_cell.x_hi.truncate(1);
+        assert!(!cartesian_hsml_is_dx(&single_cell));
+        single_cell.nh_cm3[0] *= 0.4 / 0.76;
+        single_cell.element_abundances = Some(crate::snapshot::ElementAbundances {
+            c_frac: vec![0.0],
+            n_frac: vec![0.0],
+            o_frac: vec![0.0],
+            ne_frac: vec![0.0],
+            mg_frac: vec![0.0],
+            si_frac: vec![0.0],
+            fe_frac: vec![0.0],
+            h_frac: vec![0.4],
+        });
+        assert!(cartesian_hsml_is_dx(&single_cell));
     }
 
     #[test]
@@ -5993,6 +6282,8 @@ mod tests {
 
         // Sub-pc uniform Cartesian grid matching bundle_dhandha_m57_s1000 nested L1 scale:
         // half_width = 2.5e-4 kpc (box = 5e-4 kpc = 0.5 pc), 4^3 cells -> dx = 1.25e-4 kpc.
+        // Note: dx <= 1.001e-3 kpc exercises the `cell_volume_and_h_kpc` mass/nH path (the
+        // `hsml == dx > 1.001e-3 kpc` branch is covered above at `dx = 0.00202 kpc`).
         let hw = 2.5e-4_f64;
         let n_side = 4usize;
         let dx = (2.0 * hw) / n_side as f64;
@@ -6103,9 +6394,10 @@ mod tests {
             l4.half_width_kpc
         );
 
-        // Regression guard: unstructured sub-pc zoom where a large nearby cell lies past
-        // the coarse lattice boundary (gz > n, raw_rad_vox > K_MAX_VOX, cgz - crad >= nc)
-        // must be skipped instead of panicking in build_z_csr (observed on dhandha L4).
+        // Regression guard: unstructured sub-pc zoom where a large nearby cell lies outside the
+        // zoom cube (`z = 2.5e-5 kpc`, `gz = 61.333 > n`) yet its physical M4 kernel
+        // (`h_gas = 1.804e-4 kpc`, `raw_rad_vox = 384.9`) overlaps the entire L4 cube.
+        // Preserving unclamped physical `crad` avoids kernel distortion and silent dropping.
         let mut usnap = snap.clone();
         usnap.meta.format = SimFormat::YtGeneric;
         usnap.meta.num_cells = 1;
@@ -6125,5 +6417,60 @@ mod tests {
         let (ul4, _) = voxelize_single_level_with_bounds(&usnap, &uidx, &mreq, 4, None, None)
             .expect("unstructured L4 level");
         assert!((ul4.half_width_kpc - 3.75e-6).abs() <= 1e-15);
+        assert!(
+            ul4.data.iter().any(|&v| v > 0),
+            "overlapping sub-pc L4 cell must not be silently dropped"
+        );
+
+        let raw_ul4 = deposit_gas_level(
+            &usnap,
+            &uidx,
+            [0.0; 3],
+            3.75e-6,
+            16,
+            VolumeField::NH,
+            0.0,
+            4,
+            Default::default(),
+        );
+        assert!(
+            raw_ul4.data.iter().all(|v| v.is_finite()),
+            "every voxel in L4 lies well inside h_gas = 1.804e-4 kpc and must be finite"
+        );
+        // Check deposited value at center voxel (ix=8, iy=8, iz=8) matches analytical M4 kernel
+        let (vol_u, h_u) = cell_volume_and_h_kpc(1.0e-3, 10.0, 4.0e-5);
+        let dx_u = (2.0 * 3.75e-6_f64) / 16.0;
+        let vx = -3.75e-6 + 8.5 * dx_u;
+        let vy = -3.75e-6 + 8.5 * dx_u;
+        let vz = -3.75e-6 + 8.5 * dx_u - 2.5e-5;
+        let q = (vx * vx + vy * vy + vz * vz).sqrt() / h_u;
+        let w_q = sph_cubic_spline(q);
+        let expected_nh_center = 10.0 * vol_u * (M4_3D_NORM / (h_u * h_u * h_u)) * w_q;
+        let got_nh_center = 10.0_f64.powf(raw_ul4.data[8 + 16 * (8 + 16 * 8)] as f64);
+        let rel_center = (got_nh_center - expected_nh_center).abs() / expected_nh_center;
+        assert!(
+            rel_center < 1e-3,
+            "L4 coarse-grid M4 deposition distorted: got {got_nh_center}, expected {expected_nh_center} (rel={rel_center})"
+        );
+        // Voxels closer to z = 2.5e-5 kpc (iz=15) must have strictly higher nH than iz=0
+        let nh_z0 = raw_ul4.data[8 + 16 * 8];
+        let nh_z15 = raw_ul4.data[8 + 16 * (8 + 16 * 15)];
+        assert!(nh_z15 > nh_z0, "expected iz=15 ({nh_z15}) > iz=0 ({nh_z0})");
+
+        // Boundary guard: cell whose outer edge lies just outside the L4 cube (z - h_gas ~ hw)
+        // must not panic in build_z_csr even if f32 coarse projection puts cgz - crad near nc.
+        usnap.z_kpc = vec![(3.75e-6 + h_u - 1e-10) as f32];
+        let uidx_edge = SpatialIndex::build(&usnap);
+        let _ = deposit_gas_level(
+            &usnap,
+            &uidx_edge,
+            [0.0; 3],
+            3.75e-6,
+            16,
+            VolumeField::NH,
+            0.0,
+            4,
+            Default::default(),
+        );
     }
 }
