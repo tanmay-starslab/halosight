@@ -11,6 +11,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import { LabView } from './LabView';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -149,9 +150,10 @@ export interface PyigmToolkitResult {
 
 export interface PyigmToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
 }
 
-type PyigmTab = 'cddf' | 'incidence' | 'cgm' | 'export';
+type PyigmTab = 'cddf' | 'incidence' | 'cgm' | 'export' | 'lab';
 
 export const PYIGM_PRESET_IDS: readonly string[] = [
   'cos_halos_z02',
@@ -467,6 +469,30 @@ function ensureStyles(): void {
       flex: 1;
       overflow: hidden;
     }
+    .pyigm-tk-body.pyigm-tk-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .pyigm-tk-body.pyigm-tk-body-lab .pyigm-tk-sidebar,
+    .pyigm-tk-body.pyigm-tk-body-lab .pyigm-tk-kpis,
+    .pyigm-tk-body.pyigm-tk-body-lab .pyigm-tk-error {
+      display: none;
+    }
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-slot="bridge-badge"],
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-action="install-env"],
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-action="run-upstream"],
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-action="export-csv"],
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-action="export-json"],
+    .pyigm-tk-dialog.pyigm-tk-mode-lab [data-action="export-py"] {
+      display: none !important;
+    }
+    .pyigm-tk-lab-panel {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+    }
+    .pyigm-tk-lab-panel[hidden] {
+      display: none;
+    }
     @media (max-width: 920px) {
       .pyigm-tk-body {
         grid-template-columns: 1fr;
@@ -705,7 +731,11 @@ export class PyigmToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -725,6 +755,7 @@ export class PyigmToolkitModal {
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private installBusy = false;
   private activeTab: PyigmTab = 'cddf';
+  private labView: LabView | null = null;
   private isOpen = false;
   private statusAbort: AbortController | null = null;
   private runAbort: AbortController | null = null;
@@ -861,6 +892,7 @@ export class PyigmToolkitModal {
               <button type="button" id="pyigm-tab-incidence" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="incidence" data-cursor="pointer">l(z) &amp; Mean Free Path</button>
               <button type="button" id="pyigm-tab-cgm" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-canvas" tabindex="-1" data-tab="cgm" data-cursor="pointer">CGM Covering Fraction</button>
               <button type="button" id="pyigm-tab-export" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-export" tabindex="-1" data-tab="export" data-cursor="pointer">Python &amp; BibTeX</button>
+              <button type="button" id="pyigm-tab-lab" class="pyigm-tk-tab" role="tab" aria-selected="false" aria-controls="pyigm-panel-lab" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs pyigm on your absorber catalog or parameters">Your data</button>
             </div>
 
             <div id="pyigm-panel-canvas" class="pyigm-tk-canvas-card" role="tabpanel" aria-labelledby="pyigm-tab-cddf" data-panel="canvas">
@@ -877,6 +909,8 @@ export class PyigmToolkitModal {
               <div class="pyigm-tk-canvas-title">BibTeX Citations</div>
               <pre class="pyigm-tk-code" data-slot="bibtex-code"></pre>
             </div>
+
+            <div id="pyigm-panel-lab" class="pyigm-tk-lab-panel" role="tabpanel" aria-labelledby="pyigm-tab-lab" data-panel="lab" hidden></div>
           </main>
         </div>
       </div>
@@ -922,7 +956,7 @@ export class PyigmToolkitModal {
       } else if (action === 'clear-upload') {
         this.uploadedDataset = null;
         this.syncUploadUi();
-        if (this.activeTab !== 'export') {
+        if (this.activeTab !== 'export' && this.activeTab !== 'lab') {
           this.renderCanvas();
         }
       }
@@ -964,7 +998,7 @@ export class PyigmToolkitModal {
     const wrap = this.overlay.querySelector<HTMLElement>('.pyigm-tk-canvas-wrap');
     if (wrap) {
       this.resizeObserver = observeElementResize(wrap, () => {
-        if (this.isOpen && this.activeTab !== 'export') {
+        if (this.isOpen && this.activeTab !== 'export' && this.activeTab !== 'lab') {
           this.renderCanvas();
         }
       });
@@ -1043,19 +1077,50 @@ export class PyigmToolkitModal {
     const tabs = Array.from(this.overlay.querySelectorAll<HTMLButtonElement>('[data-tab]'));
     syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
     const canvasPanel = this.overlay.querySelector<HTMLElement>('[data-panel="canvas"]');
-    if (canvasPanel && this.activeTab !== 'export') {
+    if (canvasPanel && this.activeTab !== 'export' && this.activeTab !== 'lab') {
       canvasPanel.setAttribute('aria-labelledby', `pyigm-tab-${this.activeTab}`);
     }
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.overlay.querySelector<HTMLElement>('#pyigm-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('pyigm', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('cddf'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private switchTab(tab: PyigmTab): void {
     this.activeTab = tab;
     this.syncTablistState();
+    const isLab = tab === 'lab';
+    this.overlay.querySelector('.pyigm-tk-body')?.classList.toggle('pyigm-tk-body-lab', isLab);
+    this.overlay.querySelector('.pyigm-tk-dialog')?.classList.toggle('pyigm-tk-mode-lab', isLab);
     const canvasPanel = this.overlay.querySelector<HTMLElement>('[data-panel="canvas"]');
     const exportPanel = this.overlay.querySelector<HTMLElement>('[data-panel="export"]');
+    const labPanel = this.overlay.querySelector<HTMLElement>('[data-panel="lab"]');
     if (canvasPanel && exportPanel) {
-      canvasPanel.style.display = tab === 'export' ? 'none' : 'flex';
+      canvasPanel.style.display = tab === 'export' || isLab ? 'none' : 'flex';
       exportPanel.style.display = tab === 'export' ? 'flex' : 'none';
+    }
+    if (labPanel) {
+      labPanel.hidden = !isLab;
+    }
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
     }
     if (tab !== 'export') {
       this.renderCanvas();
@@ -1106,10 +1171,15 @@ export class PyigmToolkitModal {
     closeBtn?.focus();
     this.syncTablistState();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.overlay.querySelector<HTMLButtonElement>('#pyigm-tab-lab')?.focus();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -1126,8 +1196,9 @@ export class PyigmToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
-    this.close();
+    this.close({ silent: true });
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
     this.overlay.remove();
@@ -1408,7 +1479,7 @@ export class PyigmToolkitModal {
       this.renderBridgeBadge();
       this.renderSummary();
       this.renderExportPanels();
-      if (this.activeTab !== 'export') {
+      if (this.activeTab !== 'export' && this.activeTab !== 'lab') {
         this.renderCanvas();
       }
     } catch (err) {
@@ -1487,6 +1558,7 @@ export class PyigmToolkitModal {
   }
 
   private renderCanvas(): void {
+    if (this.activeTab === 'lab' || this.activeTab === 'export') return;
     const canvas = this.overlay.querySelector<HTMLCanvasElement>('[data-slot="canvas"]');
     const titleEl = this.overlay.querySelector<HTMLElement>('[data-slot="canvas-title"]');
     if (!canvas || !this.activeResult()) return;

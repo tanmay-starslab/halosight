@@ -11,6 +11,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { LabView } from './LabView';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitJson,
@@ -28,7 +29,7 @@ import {
 } from '../lib/sedSpectraRealTools';
 export type PianistpyProfileKind = 'nfw' | 'hernquist' | 'dehnen' | 'plummer';
 export type PianistpyAnisotropyModel = 'isotropic' | 'osipkov_merritt' | 'cuddeford';
-export type PianistpyTabId = 'density' | 'df' | 'los' | 'particles';
+export type PianistpyTabId = 'density' | 'df' | 'los' | 'particles' | 'lab';
 
 export interface PianistpyToolkitRequest {
   preset_id: string;
@@ -355,6 +356,20 @@ function ensureStyles(): void {
       grid-template-columns: 310px 1fr;
       overflow: hidden;
     }
+    .hs-pianistpy-body.hs-pianistpy-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .hs-pianistpy-body.hs-pianistpy-body-lab .hs-pianistpy-controls,
+    .hs-pianistpy-body.hs-pianistpy-body-lab .hs-pianistpy-kpis,
+    .hs-pianistpy-body.hs-pianistpy-body-lab .hs-pianistpy-error-box,
+    .hs-pianistpy-body.hs-pianistpy-body-lab .hs-pianistpy-status {
+      display: none;
+    }
+    .hs-pianistpy-window.hs-pianistpy-mode-lab [data-role="bridge-badge"],
+    .hs-pianistpy-window.hs-pianistpy-mode-lab [data-action="install-env"],
+    .hs-pianistpy-window.hs-pianistpy-mode-lab [data-action="run-upstream"] {
+      display: none !important;
+    }
     .hs-pianistpy-controls {
       padding: 14px 16px;
       overflow-y: auto;
@@ -489,6 +504,15 @@ function ensureStyles(): void {
       border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
       background: var(--bg-canvas, #0a1020);
     }
+    .hs-pianistpy-canvas-wrap[hidden],
+    .hs-pianistpy-lab-panel[hidden] {
+      display: none;
+    }
+    .hs-pianistpy-lab-panel {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+    }
     .hs-pianistpy-canvas {
       width: 100%;
       height: 100%;
@@ -609,6 +633,7 @@ function ensureStyles(): void {
 
 export interface PianistpyToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
 }
 
 export class PianistpyToolkitModal {
@@ -618,7 +643,11 @@ export class PianistpyToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -638,6 +667,7 @@ export class PianistpyToolkitModal {
   private uploadedPairs: { xCol: string; yCol: string; xs: number[]; ys: number[] } | null = null;
   private installBusy = false;
   private activeTab: PianistpyTabId = 'density';
+  private labView: LabView | null = null;
   private isOpen = false;
   private requestSeq = 0;
   private activeController: AbortController | null = null;
@@ -649,6 +679,7 @@ export class PianistpyToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly onPopOut?: () => void;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === 'Escape' && !ev.defaultPrevented && this.isOpen) {
       consumeEscapeEvent(ev);
@@ -668,6 +699,7 @@ export class PianistpyToolkitModal {
 
   constructor(options: PianistpyToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
+    this.onNotify = options.onNotify;
     ensureStyles();
 
     this.el = document.createElement('div');
@@ -810,11 +842,13 @@ export class PianistpyToolkitModal {
               <button type="button" id="pianistpy-tab-df" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="df">Phase-Space f(E,L)</button>
               <button type="button" id="pianistpy-tab-los" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="los">LOS Dispersion</button>
               <button type="button" id="pianistpy-tab-particles" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-tabpanel" data-tab="particles">3D Particle IC Preview</button>
+              <button type="button" id="pianistpy-tab-lab" class="hs-pianistpy-tab" data-cursor="pointer" role="tab" tabindex="-1" aria-selected="false" aria-controls="pianistpy-panel-lab" data-tab="lab" data-tooltip="Runs pianistpy equilibrium sampling on your parameters">Your data</button>
             </div>
             <div id="pianistpy-tabpanel" class="hs-pianistpy-canvas-wrap" role="tabpanel" aria-labelledby="pianistpy-tab-density">
               <div class="hs-pianistpy-skeleton-layer" data-role="canvas-skeleton" hidden></div>
               <canvas role="img" class="hs-pianistpy-canvas" data-cursor="crosshair" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
             </div>
+            <div id="pianistpy-panel-lab" class="hs-pianistpy-lab-panel" role="tabpanel" aria-labelledby="pianistpy-tab-lab" hidden></div>
             <div class="hs-pianistpy-status" data-role="status" role="status" aria-live="polite">Ready to solve spherical anisotropic halo equilibrium.</div>
           </section>
         </div>
@@ -1087,10 +1121,47 @@ export class PianistpyToolkitModal {
     setText('n_particles', readVal('n_particles'));
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#pianistpy-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('pianistpy', {
+        onNotify: this.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('density'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private setActiveTab(tab: PianistpyTabId): void {
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
-    this.el.querySelector<HTMLElement>('#pianistpy-tabpanel')?.setAttribute('aria-labelledby', `pianistpy-tab-${tab}`);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.hs-pianistpy-body')?.classList.toggle('hs-pianistpy-body-lab', isLab);
+    this.el.querySelector('.hs-pianistpy-window')?.classList.toggle('hs-pianistpy-mode-lab', isLab);
+    const tabpanel = this.el.querySelector<HTMLElement>('#pianistpy-tabpanel');
+    const labPanel = this.el.querySelector<HTMLElement>('#pianistpy-panel-lab');
+    if (tabpanel) {
+      tabpanel.hidden = isLab;
+      if (!isLab) {
+        tabpanel.setAttribute('aria-labelledby', `pianistpy-tab-${tab}`);
+      }
+    }
+    if (labPanel) {
+      labPanel.hidden = !isLab;
+    }
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.drawCanvas();
   }
 
@@ -1113,17 +1184,22 @@ export class PianistpyToolkitModal {
     this.syncInputsFromRequest();
     this.resizeObserver?.disconnect();
     this.resizeObserver = observeElementResize(this.canvasEl.parentElement as HTMLElement, () => {
-      if (this.isOpen) this.drawCanvas();
+      if (this.isOpen && this.activeTab !== 'lab') this.drawCanvas();
     });
     const closeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="close"]');
     closeBtn?.focus();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+      this.el.querySelector<HTMLButtonElement>('#pianistpy-tab-lab')?.focus();
+    }
     void this.fetchBridgeStatus();
     await this.runSolver();
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -1146,6 +1222,7 @@ export class PianistpyToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.activeController?.abort();
     this.activeController = null;
@@ -1399,6 +1476,7 @@ export class PianistpyToolkitModal {
   }
 
   private drawCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const setup = prepareHiDpiCanvas(this.canvasEl, { minSize: 16 });
     if (!setup) return;
     const { ctx, w: width, h: height } = setup;

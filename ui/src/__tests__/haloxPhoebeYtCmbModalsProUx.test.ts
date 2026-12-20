@@ -20,7 +20,7 @@ const MODALS: readonly ModalSpec[] = [
     name: 'HaloxToolkitModal',
     file: 'src/components/HaloxToolkitModal.ts',
     expectedCanvases: 3,
-    expectedTabs: 0,
+    expectedTabs: 2,
     expectRangeSliders: false,
     skeletonLabels: ['Solving halox halo mass function and bias metrics'],
     coldGuardPattern:
