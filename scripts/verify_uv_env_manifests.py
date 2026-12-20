@@ -1429,8 +1429,8 @@ def _parse_lab_preflight_caveat_packages(labs_api_path: Path) -> Set[Tuple[str, 
         fields = entry.group("fields")
         tk_m = re.search(r'\btoolkit:\s*"([^"]+)"', fields)
         pkg_m = re.search(r'\bpackage:\s*"([^"]+)"', fields)
-        no_whl_m = re.search(r"\bno_wheel_platforms:\s*&\[([^\]]+)\]", fields)
-        if tk_m and pkg_m and no_whl_m and no_whl_m.group(1).strip():
+        no_whl_m = re.search(r"\bno_wheel_platforms:\s*&\[([^\]]*)\]", fields)
+        if tk_m and pkg_m and no_whl_m and re.search(r'"[^"]+"', no_whl_m.group(1)):
             out.add((tk_m.group(1).strip(), normalize_pkg_name(pkg_m.group(1).strip())))
     return out
 

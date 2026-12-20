@@ -511,6 +511,24 @@ def test_lab_manifest_allows_platform_wheel_caveat_registered_in_labs_api(tmp_pa
     assert not report2.ok
     assert "LAB_UPSTREAM_PKG_MISSING_FROM_LOCK" in _violation_codes(report2)
 
+    # Empty or comment-only no_wheel_platforms must not exempt a missing package.
+    labs_api.write_text(
+        'pub const LAB_PREFLIGHT_CAVEATS: &[LabPreflightCaveat] = &[LabPreflightCaveat {\n'
+        '    toolkit: "enzo-grackle",\n'
+        '    package: "gracklepy",\n'
+        '    pinned_version: "1.2",\n'
+        '    python_abi: "cp312",\n'
+        '    wheel_platforms: &["linux-x86_64"],\n'
+        '    no_wheel_platforms: &[ /* none */ ],\n'
+        '    caveat: "test",\n'
+        '}];\n',
+        encoding="utf-8",
+    )
+    other.unlink()
+    report3 = mod.audit_repository(repo)
+    assert not report3.ok
+    assert "LAB_UPSTREAM_PKG_MISSING_FROM_LOCK" in _violation_codes(report3)
+
 
 def test_fallback_toml_parser_rejects_duplicate_keys() -> None:
     with pytest.raises(mod.TomlParseError, match="Duplicate TOML key"):

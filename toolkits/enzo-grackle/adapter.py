@@ -70,7 +70,6 @@ def check_platform_wheel(system_name=None, machine_name=None):
 
 def compute(inputs, opt, log=print):
     """Run primordial chemistry & cooling curves with gracklepy (or legacy pygrackle)."""
-    import importlib
     import importlib.metadata as meta
     import math
     import os
@@ -202,16 +201,20 @@ def compute(inputs, opt, log=print):
 
     wheel_ok, plat_key, plat_msg = check_platform_wheel()
 
-    # Import gracklepy first, with fallback to legacy pygrackle
+    # Import gracklepy first, with fallback to legacy pygrackle (explicit static imports for SAST)
     grackle_mod = None
     pkg_name = None
-    for cand in ("gracklepy", "pygrackle"):
+    try:
+        import gracklepy as grackle_mod
+
+        pkg_name = "gracklepy"
+    except ImportError:
         try:
-            grackle_mod = importlib.import_module(cand)
-            pkg_name = cand
-            break
+            import pygrackle as grackle_mod
+
+            pkg_name = "pygrackle"
         except ImportError:
-            continue
+            pass
 
     if grackle_mod is None or pkg_name is None:
         if not wheel_ok:
@@ -226,11 +229,18 @@ def compute(inputs, opt, log=print):
 
     chemistry_data = getattr(grackle_mod, "chemistry_data", None)
     setup_fluid_container = getattr(grackle_mod, "setup_fluid_container", None)
-    if chemistry_data is None:
-        chemistry_data = importlib.import_module(f"{pkg_name}.grackle_wrapper").chemistry_data
-    if setup_fluid_container is None:
-        setup_fluid_container = importlib.import_module(f"{pkg_name}.utilities.convenience").setup_fluid_container
-    phys_consts = importlib.import_module(f"{pkg_name}.utilities.physical_constants")
+    if pkg_name == "gracklepy":
+        if chemistry_data is None:
+            from gracklepy.grackle_wrapper import chemistry_data
+        if setup_fluid_container is None:
+            from gracklepy.utilities.convenience import setup_fluid_container
+        from gracklepy.utilities import physical_constants as phys_consts
+    else:
+        if chemistry_data is None:
+            from pygrackle.grackle_wrapper import chemistry_data
+        if setup_fluid_container is None:
+            from pygrackle.utilities.convenience import setup_fluid_container
+        from pygrackle.utilities import physical_constants as phys_consts
     mass_hydrogen_cgs = float(phys_consts.mass_hydrogen_cgs)
     sec_per_Myr = float(phys_consts.sec_per_Myr)
 
@@ -317,11 +327,14 @@ def compute(inputs, opt, log=print):
     nh_ref = 10.0 ** max(-6.0, min(8.0, log10_nh))
     z_solar = 10.0 ** log10_z if (metal_cooling and log10_z > -5.9) else 0.0
     solar_z_frac = float(getattr(chem, "SolarMetalFractionByMass", 0.01295))
+    h_frac = fin(getattr(chem, "HydrogenFractionByMass", 0.76))
+    if h_frac is None or h_frac <= 0.0:
+        h_frac = 0.76
 
     temp_grid = np.logspace(1.0, 8.0, n_temp)
     fc = setup_fluid_container(
         chem,
-        density=np.full_like(temp_grid, nh_ref * mass_hydrogen_cgs / 0.76),
+        density=np.full_like(temp_grid, nh_ref * mass_hydrogen_cgs / h_frac),
         temperature=temp_grid,
         metal_mass_fraction=z_solar * solar_z_frac,
         converge=True,
@@ -333,9 +346,17 @@ def compute(inputs, opt, log=print):
     t_cool_arr = np.asarray(fc["cooling_time"], dtype=float) * float(chem.time_units) / sec_per_Myr
     mu_arr = np.asarray(fc["mean_molecular_weight"], dtype=float)
 
-    data_name = data_file.name if data_file is not None else (
-        Path(str(getattr(chem, "grackle_data_file", ""))).name or None
-    )
+    if data_file is not None:
+        data_name = data_file.name
+    else:
+        raw_data_file = getattr(chem, "grackle_data_file", None)
+        if isinstance(raw_data_file, (bytes, bytearray)):
+            raw_data_str = bytes(raw_data_file).decode("utf-8", errors="replace").strip()
+        elif raw_data_file is None:
+            raw_data_str = ""
+        else:
+            raw_data_str = str(raw_data_file).strip()
+        data_name = (Path(raw_data_str).name or None) if raw_data_str else None
     idx_1e4 = int(np.argmin(np.abs(np.log10(temp_grid) - 4.0)))
     finite_tcool = np.abs(t_cool_arr[np.isfinite(t_cool_arr)])
     finite_mu = mu_arr[np.isfinite(mu_arr)]

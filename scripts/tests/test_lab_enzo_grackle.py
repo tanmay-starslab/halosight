@@ -46,7 +46,7 @@ def _make_fake_grackle_modules(pkg_name: str, base_dir: Path, recorded: dict) ->
             self.primordial_chemistry = 0
             self.metal_cooling = 0
             self.UVbackground = 0
-            self.grackle_data_file = ""
+            self.grackle_data_file = b""
             self.LWbackground_intensity = 0.0
             self.H2_self_shielding = 0
             self.comoving_coordinates = 0
@@ -125,7 +125,7 @@ def _write_fake_pkg_tree(root: Path, pkg_name: str) -> Path:
         "        self.primordial_chemistry = 0\n"
         "        self.metal_cooling = 0\n"
         "        self.UVbackground = 0\n"
-        "        self.grackle_data_file = ''\n"
+        "        self.grackle_data_file = b''\n"
         "        self.LWbackground_intensity = 0.0\n"
         "        self.H2_self_shielding = 0\n"
         "        self.comoving_coordinates = 0\n"
@@ -427,6 +427,102 @@ def test_lab_runtime_and_run_py_parity_with_package_fallback(tmp_path, pkg_name)
     expected_res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     actual_res = json.loads((job / "run_py_results.json").read_text(encoding="utf-8"))
     assert actual_res == expected_res
+
+
+def test_no_table_run_decodes_bytes_grackle_data_file_to_none(tmp_path):
+    ad = _load_adapter()
+    recorded: dict = {}
+    fake_mods = _make_fake_grackle_modules("gracklepy", tmp_path, recorded)
+
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("GRACKLE_DATA_FILE", "GRACKLE_INPUT_DATA_DIR")}
+    with (
+        mock.patch.dict(sys.modules, fake_mods),
+        mock.patch.dict(os.environ, clean_env, clear=True),
+    ):
+        res = ad.compute(
+            {},
+            _defaults(uv_background=False, metal_cooling=False, primordial_chemistry=1, n_temp=10, figure=False),
+            log=lambda _: None,
+        )
+
+    assert res["grackle_initialized"] is True
+    assert res["uv_background"] is False
+    assert res["metal_cooling"] is False
+    assert res["primordial_chemistry"] == 1
+    assert res["grackle_data_file"] is None
+    assert recorded["grackle_data_file"] == b""
+
+    # Verify non-empty bytes grackle_data_file and HydrogenFractionByMass on chem are handled cleanly.
+    spec_rt = importlib.util.spec_from_file_location("halosight_lab_run_mod", RUNTIME)
+    rt_mod = importlib.util.module_from_spec(spec_rt)
+    spec_rt.loader.exec_module(rt_mod)
+
+    job = tmp_path / "job_no_table"
+    job.mkdir(parents=True)
+    ctx = rt_mod.LabContext(job)
+    try:
+        with (
+            mock.patch.dict(sys.modules, fake_mods),
+            mock.patch.dict(os.environ, clean_env, clear=True),
+        ):
+            summary = ad.run_cooling(
+                ctx,
+                {},
+                _defaults(uv_background=False, metal_cooling=False, primordial_chemistry=1, n_temp=10, figure=False),
+            )
+    finally:
+        ctx.close()
+
+    assert summary["grackle_data_file"] is None
+    results_json = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    summary_json = json.loads((job / "artifacts" / "summary.json").read_text(encoding="utf-8"))
+    assert results_json["grackle_data_file"] is None
+    col_idx = [c["id"] for c in summary_json["columns"]].index("grackle_data_file")
+    assert summary_json["rows"][0][col_idx] is None
+
+    # Non-empty bytes grackle_data_file (set internally by gracklepy) decodes to its basename.
+    orig_init = fake_mods["gracklepy"].chemistry_data.initialize
+
+    def init_with_bytes_table(self):
+        self.grackle_data_file = b"/opt/grackle/input/CloudyData_bytes.h5"
+        return orig_init(self)
+
+    fake_mods["gracklepy"].chemistry_data.initialize = init_with_bytes_table  # type: ignore[method-assign]
+    with (
+        mock.patch.dict(sys.modules, fake_mods),
+        mock.patch.dict(os.environ, clean_env, clear=True),
+    ):
+        res_bytes = ad.compute(
+            {},
+            _defaults(uv_background=False, metal_cooling=False, primordial_chemistry=1, n_temp=10, figure=False),
+            log=lambda _: None,
+        )
+    assert res_bytes["grackle_data_file"] == "CloudyData_bytes.h5"
+
+
+def test_hydrogen_fraction_by_mass_uses_chem_attribute_when_present(tmp_path):
+    ad = _load_adapter()
+    recorded: dict = {}
+    fake_mods = _make_fake_grackle_modules("gracklepy", tmp_path, recorded)
+    fake_mods["gracklepy"].chemistry_data.HydrogenFractionByMass = 0.715768377353088514  # type: ignore[attr-defined]
+    orig_setup = fake_mods["gracklepy"].setup_fluid_container
+
+    def capture_setup(chem, density, temperature, metal_mass_fraction=0.0, converge=True):
+        recorded["density_0"] = float(density[0])
+        return orig_setup(chem, density, temperature, metal_mass_fraction=metal_mass_fraction, converge=converge)
+
+    fake_mods["gracklepy"].setup_fluid_container = capture_setup  # type: ignore[attr-defined]
+    table = _write_valid_cooling_table(tmp_path / "CloudyData_UVB=HM2012.h5")
+
+    with mock.patch.dict(sys.modules, fake_mods):
+        ad.compute(
+            {"cooling_table": str(table)},
+            _defaults(primordial_chemistry=0, log10_nh_cm3=0.0, n_temp=8, figure=False),
+            log=lambda _: None,
+        )
+
+    expected_density = 1.6726219e-24 / 0.715768377353088514
+    assert recorded["density_0"] == pytest.approx(expected_density)
 
 
 def test_runtime_subprocess_reports_missing_package_honestly(tmp_path):
