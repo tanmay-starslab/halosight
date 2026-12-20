@@ -10,6 +10,7 @@ Ready-to-upload `README.md` cards for Hugging Face datasets, one file per datase
 - [icm-atlas-web-1](icm-atlas-web-1.md) ICM galaxy-cluster atlas, icm-atlas-web-1
 - [igm-atlas-data](igm-atlas-data.md) IGM cosmic-web atlas
 - [ism-atlas-3d](ism-atlas-3d.md) Multiphase ISM 3D and sightline atlas
+- [ism-the-well-web-0](ism-the-well-web-0.md) HaloSight ISM real 3D simulation bundle (The Well `supernova_explosion_64`, `t=29`, CC-BY-4.0)
 - [public-sims-web-0](public-sims-web-0.md) AGORA and CAMELS CGM explorer web pack
 - [tng50-mwm31-cutouts](tng50-mwm31-cutouts.md) TNG50-1 MW and M31 analogue slim cutouts
 - [tng50-sub488530-cgm](tng50-sub488530-cgm.md) TNG50-1 subhalo 488530 CGM cutout
