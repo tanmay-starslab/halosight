@@ -1109,3 +1109,55 @@ async fn bricked_sync_render_of_a_big_view_asks_for_a_job() {
     assert!(ok.provenance.unwrap()["bricked"]["bytes_in_view"].as_u64().unwrap() <= SYNC_MAX_DOWNLOAD_BYTES);
     assert!(mock.ranges.reqs.load(SeqCst) > 0);
 }
+
+#[tokio::test]
+async fn provenance_propagates_support_capped_cells_and_maxmin_wide_coverage() {
+    let mock = Mock::start().await;
+    mock.put("910020", wide_kernel_bundle(910020));
+    let app = crate::build_router(mock.state("maps-hosted-capped-prov"));
+
+    // 1. Velocity-dispersion map still caps wide cells at 24 px; provenance must emit the real count.
+    let sigma_body = json!({
+        "source": "hosted_cells",
+        "object_id": "910020",
+        "field": "velsigma_los",
+        "method": "weighted",
+        "half_extent_kpc": 20.0,
+        "n_pix": 64
+    });
+    let (s, j) = call_json(&app, "POST", "/api/maps/render", sigma_body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let capped = j["support_capped_cells"].as_u64().unwrap();
+    assert!(capped > 0, "expected capped cells for wide-kernel velsigma_los: {j}");
+    assert_eq!(j["provenance"]["support_capped_cells"].as_u64(), Some(capped));
+
+    // Export settings header carries the same provenance.support_capped_cells count.
+    let mut export_body = sigma_body;
+    export_body["format"] = "npy".into();
+    let (s, h, _) = call(&app, "POST", "/api/maps/export", export_body).await;
+    assert_eq!(s, StatusCode::OK);
+    let settings: Value = serde_json::from_str(h.get("x-cgs-map-settings").unwrap().to_str().unwrap()).unwrap();
+    assert_eq!(settings["provenance"]["support_capped_cells"].as_u64(), Some(capped));
+
+    // 2. Hosted Fast maxip/minip on wide cells at fine pixels use coarse levels (0% blank, 0 capped).
+    // Keep n_pix=128 (pixel ~0.078 kpc, cell >=50 kpc => >640 px) so MAP_BYTES_IN_FLIGHT stays tiny
+    // alongside parallel 4096-px budget tests.
+    for method in ["maxip", "minip"] {
+        let body = json!({
+            "source": "hosted_cells",
+            "object_id": "910020",
+            "field": "nH",
+            "method": method,
+            "half_extent_kpc": 5.0,
+            "n_pix": 128
+        });
+        let (s, j) = call_json(&app, "POST", "/api/maps/render", body).await;
+        assert_eq!(s, StatusCode::OK, "{method}: {j}");
+        assert_eq!(j["support_capped_cells"].as_u64(), Some(0), "{method}");
+        assert_eq!(j["provenance"]["support_capped_cells"].as_u64(), Some(0), "{method}");
+        assert!(j["coarse_cells"].as_u64().unwrap() > 0, "{method} should take coarse levels");
+        let vals = j["values"].as_array().unwrap();
+        let blank = vals.iter().filter(|v| v.is_null()).count();
+        assert_eq!(blank, 0, "{method} left {blank}/{} blank pixels", vals.len());
+    }
+}

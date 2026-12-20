@@ -144,7 +144,7 @@ left holes (issue 2928). Now:
   of support; measured 0.41 percent for a 100 pixel cell against a pixel-centre reference); against `exact_cubic` the map differs by a median of 0.0001 dex once pixels are finer than the cells.
   Block-averaging a 4096 px map to 512 px reproduces the 512 px map to a median 0.0006 dex (20 kpc view).
 - `FieldMap.coarse_cells` counts the cells that took the coarse path; `FieldMap.support_capped_cells` counts
-  cells still cut at 24 pixels. That is nonzero only for `maxip`, `minip` and velocity-dispersion maps, which
+  cells still cut at 24 pixels. That is nonzero only for velocity-dispersion maps, which
   cannot be upsampled; those keep the cap and say so.
 - Pixels finer than a cell's support show the smoothing kernel of that cell, not extra information.
 
