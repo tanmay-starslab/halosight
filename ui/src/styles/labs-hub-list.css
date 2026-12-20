@@ -134,10 +134,10 @@
   order: 4;
 }
 
-/* Tool row: name and one line, status, star, float */
+/* Tool row: name and one line, status, star, window menu trigger */
 .labs-hub-window .labs-hub-card-shell,
 .labs-hub-window .labs-hub-card-shell.has-toolkit-bar {
-  grid-template-columns: minmax(0, 1fr) 96px 30px 76px;
+  grid-template-columns: minmax(0, 1fr) 96px 30px 30px;
 }
 .labs-hub-window .labs-hub-card-shell .labs-hub-card {
   grid-column: 1;
@@ -192,7 +192,7 @@
   grid-column: 3;
   grid-row: 1;
 }
-.labs-hub-window .labs-hub-card-shell .labs-hub-toolkit-float {
+.labs-hub-window .labs-hub-card-shell .labs-hub-window-menu-trigger {
   grid-column: 4;
   grid-row: 1;
 }

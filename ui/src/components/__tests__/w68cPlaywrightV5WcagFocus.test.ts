@@ -151,6 +151,7 @@ describe('Wave 68C LabsHubModal Escape focus restoration', () => {
       assert.ok(calls.length <= 1);
     }, false);
     await hubScenario((hub, _d, calls) => {
+      hub.el.querySelector<HTMLElement>('[data-action="open-window-mode-menu"]')!.click();
       hub.el.querySelector<HTMLElement>('[data-action="float-toolkit"]')!.click();
       assert.ok(calls.some((c) => c.startsWith('float:')), 'float button hands the toolkit off');
     }, false);

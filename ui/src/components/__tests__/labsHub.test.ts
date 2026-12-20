@@ -334,6 +334,8 @@ describe('LabsHubModal WCAG 2.2 AA ARIA linkage and focus trap', () => {
 
         hub.open();
         await new Promise((r) => setTimeout(r, 20));
+        const menuTrigger = hub.el.querySelector<HTMLButtonElement>('[data-action="open-window-mode-menu"]')!;
+        menuTrigger.click();
         const floatBtn = hub.el.querySelector<HTMLButtonElement>('[data-action="float-toolkit"]')!;
         floatBtn.click();
         assert.ok(floatedToolkit.length > 0);
@@ -679,18 +681,20 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
             false,
             `Dual-Engine Toolkits section must stay visible on category tab ${cat.id}`,
           );
-          const popoutBtns = toolkitsSection.querySelectorAll('[data-action="popout-toolkit"]');
-          assert.ok(popoutBtns.length > 0, `Pop Out buttons must render on category tab ${cat.id}`);
+          const menuTriggers = toolkitsSection.querySelectorAll('[data-action="open-window-mode-menu"]');
+          assert.ok(menuTriggers.length > 0, `Window mode menu triggers must render on category tab ${cat.id}`);
           const backendShortcut = toolkitsSection.querySelector<HTMLButtonElement>(
             '.labs-hub-backends-shortcut[data-action="open-backend-settings"]',
           );
           assert.ok(backendShortcut, `Scientific Backends shortcut must exist on category tab ${cat.id}`);
         }
 
-        // Click Pop Out on a toolkit in a category tab
+        // Open window mode menu and click Pop Out on a toolkit in a category tab
         const cgmTab = hub.el.querySelector<HTMLButtonElement>('[data-category="cgm-spectroscopy"]')!;
         cgmTab.click();
-        const popoutBtn = toolkitsSection.querySelector<HTMLButtonElement>('[data-action="popout-toolkit"]')!;
+        const menuTrigger = toolkitsSection.querySelector<HTMLButtonElement>('[data-action="open-window-mode-menu"]')!;
+        menuTrigger.click();
+        const popoutBtn = hub.el.querySelector<HTMLButtonElement>('[data-slot="window-menu"] [data-action="popout-toolkit"]')!;
         popoutBtn.click();
         assert.equal(poppedOutToolkits.length, 1);
 
@@ -780,6 +784,162 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
           'Destroyed LabsHubModal must no longer react to showExplanations changes',
         );
         probeUnsub();
+      } finally {
+        hub.destroy();
+      }
+    });
+  });
+
+  it('deduplicates StudioWorkspace at rest to pinned/recent/quick-launch labs, searches full catalog, and opens LabsHub via Browse all labs', async () => {
+    await withDom(async ({ window, document }) => {
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+      window.localStorage.removeItem('halosight.recentStudioLabs.v1');
+
+      let openedHubCount = 0;
+      const launched: string[] = [];
+      const actions = createStubActions({
+        onOpenRockstarToolkit: () => launched.push('rockstar'),
+      });
+      const studio = new StudioWorkspace({
+        actions,
+        onOpenLabsHub: () => {
+          openedHubCount += 1;
+        },
+      });
+      document.body.appendChild(studio.el);
+
+      try {
+        const restCards = studio.el.querySelectorAll('.cgs-studio-card');
+        assert.ok(
+          restCards.length > 0 && restCards.length <= 8,
+          `StudioWorkspace at rest must render a compact quick-launch subset (got ${restCards.length})`,
+        );
+        assert.ok(
+          restCards.length < LABS_HUB_CATALOG.length,
+          'StudioWorkspace at rest must not duplicate the entire LabsHub catalog',
+        );
+
+        // Browse all labs button opens LabsHubModal
+        const browseBtn = studio.el.querySelector<HTMLButtonElement>('[data-action="browse-all-labs"]');
+        assert.ok(browseBtn, 'Browse all labs button must render in StudioWorkspace');
+        assert.equal(browseBtn.textContent?.trim(), 'Browse all labs');
+        browseBtn.click();
+        assert.equal(openedHubCount, 1);
+
+        // Searching in StudioWorkspace still finds labs outside the default subset
+        const searchEl = studio.el.querySelector<HTMLInputElement>('[data-slot="studio-search"]')!;
+        searchEl.value = 'rockstar';
+        searchEl.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const rockstarCard = studio.el.querySelector<HTMLButtonElement>(
+          '.cgs-studio-card[data-lab-id="rockstar-toolkit"]',
+        );
+        assert.ok(rockstarCard, 'Studio search must still find matching labs from the full catalog');
+        rockstarCard.click();
+        assert.deepEqual(launched, ['rockstar']);
+
+        // Clearing search returns to compact quick-launch subset, now including the recently launched lab
+        searchEl.value = '';
+        searchEl.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const restoredCards = studio.el.querySelectorAll('.cgs-studio-card');
+        assert.ok(restoredCards.length <= 8, 'Clearing search restores compact quick-launch subset');
+        assert.ok(
+          studio.el.querySelector('.cgs-studio-card[data-lab-id="rockstar-toolkit"]'),
+          'Recently launched lab stays pinned in Studio quick-launch subset',
+        );
+      } finally {
+        studio.destroy();
+        window.localStorage.removeItem('halosight.recentStudioLabs.v1');
+        clearLabFavorites();
+        resetLabFavoritesCacheForTests();
+      }
+    });
+  });
+
+  it('replaces repeated Float Window / Pop Out buttons in LabsHubModal with an accessible, keyboard-operable window-mode menu', async () => {
+    await withDom(async ({ window, document }) => {
+      resetBackendsStatusCacheForTests();
+      resetLabFavoritesCacheForTests();
+      clearLabFavorites();
+
+      const floated: string[] = [];
+      const popped: string[] = [];
+      const hub = new LabsHubModal({
+        ...createStubActions(),
+        onFloatToolkit: (id) => floated.push(id),
+        onPopOutToolkit: (id) => popped.push(id),
+      });
+      document.body.appendChild(hub.el);
+
+      try {
+        hub.open();
+        await new Promise((r) => setTimeout(r, 20));
+
+        // Zero inline Float Window / Pop Out buttons rendered across the ~100 cards at rest
+        assert.equal(hub.el.querySelectorAll('[data-action="float-toolkit"]').length, 0);
+        assert.equal(hub.el.querySelectorAll('[data-action="popout-toolkit"]').length, 0);
+
+        const tkTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="toolkits-grid"] [data-action="open-window-mode-menu"]',
+        )!;
+        assert.ok(tkTrigger, 'Toolkit card must render compact window-mode menu trigger');
+        assert.equal(tkTrigger.getAttribute('aria-haspopup'), 'menu');
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'false');
+        assert.ok((tkTrigger.getAttribute('aria-label') ?? '').length > 0);
+
+        // Open menu on toolkit card via click
+        tkTrigger.click();
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'true');
+        const menu = hub.el.querySelector<HTMLElement>('[data-slot="window-menu"][role="menu"]')!;
+        assert.equal(menu.hidden, false);
+
+        const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'));
+        assert.equal(items.length, 2, 'Window-mode menu must expose Float Window and Pop Out');
+        assert.equal(items[0].dataset.action, 'float-toolkit');
+        assert.match(items[0].textContent ?? '', /Float Window/);
+        assert.equal(items[1].dataset.action, 'popout-toolkit');
+        assert.match(items[1].textContent ?? '', /Pop Out/);
+        assert.equal(document.activeElement, items[0], 'Opening menu focuses first menuitem');
+
+        // ArrowDown / ArrowUp navigates menu items
+        items[0].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[1]);
+        items[1].dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, items[0]);
+
+        // Escape closes ONLY the menu (not LabsHubModal) and restores focus to trigger
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(menu.hidden, true);
+        assert.equal(tkTrigger.getAttribute('aria-expanded'), 'false');
+        assert.equal(hub.isOpen(), true, 'Escape on open window menu must keep LabsHubModal open');
+        assert.equal(document.activeElement, tkTrigger, 'Escape must restore focus to menu trigger');
+
+        // Linked lab card also exposes window-mode menu with Pop Out and Float Window
+        const labTrigger = hub.el.querySelector<HTMLButtonElement>(
+          '[data-slot="grid"] .has-toolkit-bar [data-action="open-window-mode-menu"]',
+        )!;
+        assert.ok(labTrigger, 'Linked lab card must render window-mode menu trigger');
+        labTrigger.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(menu.hidden, false);
+        const popoutItem = menu.querySelector<HTMLButtonElement>('[data-action="popout-toolkit"]')!;
+        popoutItem.click();
+        assert.equal(popped.length, 1);
+        assert.equal(menu.hidden, true);
+
+        // Float Window from menu invokes onFloatToolkit and closes modal
+        tkTrigger.click();
+        const floatItem = menu.querySelector<HTMLButtonElement>('[data-action="float-toolkit"]')!;
+        floatItem.click();
+        assert.equal(floated.length, 1);
+        assert.equal(hub.isOpen(), false);
       } finally {
         hub.destroy();
       }

@@ -5391,6 +5391,7 @@ function bootstrap(): () => void {
         .then(({ StudioWorkspace }) => {
           const sw = new StudioWorkspace({
             actions: labsHubModalOptions,
+            onOpenLabsHub: () => openLabsHub(),
           });
           studioWorkspaceInstance = sw;
           if (studioPanelPlaceholder.isConnected) {
