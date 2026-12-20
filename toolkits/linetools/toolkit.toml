@@ -1,0 +1,116 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "linetools"
+name = "linetools"
+summary = "CGM/IGM absorption-line identification, rest-frame equivalent width, and AODM column density via linetools"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "linetools"      # built-in kernel: /api/toolkits/linetools/run
+
+[upstream]
+package = "linetools"
+import = "linetools"
+tested_version = "0.3.2"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://github.com/linetools/linetools"
+citation = "Prochaska et al. 2017, linetools: Absorption and emission line analysis (Zenodo 10.5281/zenodo.1036773)"
+backend_id = "linetools"           # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "spectrum"
+kind = "spectrum_table"
+label = "1D absorption spectrum"
+required = true
+extensions = [".dat", ".txt", ".csv", ".tsv", ".fits"]
+max_bytes = 32_000_000
+help = "1D spectrum table with wavelength (Angstrom), flux, 1-sigma error, and optional continuum column (or FITS)"
+example = "examples/demo_cos_ovi_doublet.dat"
+
+[[options]]
+id = "linelist"
+type = "enum"
+label = "linetools LineList"
+choices = ["Strong", "ISM", "HI", "EUV", "Galaxy", "CO", "H2"]
+default = "Strong"
+help = "Atomic/molecular transition catalog from linetools.lists.linelist.LineList"
+
+[[options]]
+id = "z_abs"
+type = "float"
+label = "Absorber redshift z_abs"
+default = 0.226
+min = -0.01
+max = 15.0
+
+[[options]]
+id = "v_min_kms"
+type = "float"
+label = "Velocity window min (km/s)"
+default = -120.0
+min = -5000.0
+max = 5000.0
+
+[[options]]
+id = "v_max_kms"
+type = "float"
+label = "Velocity window max (km/s)"
+default = 120.0
+min = -5000.0
+max = 5000.0
+
+[[options]]
+id = "snr_threshold"
+type = "float"
+label = "Detection S/N threshold"
+default = 3.0
+min = 0.5
+max = 50.0
+
+[[options]]
+id = "max_lines"
+type = "int"
+label = "Max covered transitions to measure"
+default = 25
+min = 1
+max = 100
+advanced = true
+
+[[options]]
+id = "normalized"
+type = "bool"
+label = "Spectrum is already continuum-normalized"
+default = false
+
+[[options]]
+id = "poly_order"
+type = "int"
+label = "Sigma-clipped continuum order"
+default = 2
+min = 0
+max = 6
+when = "normalized == false"
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Absorption lines velocity plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run linetools"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:lines", "table:ions", "figure:lines", "json:results"]
+
+[cluster]
+supported = false
