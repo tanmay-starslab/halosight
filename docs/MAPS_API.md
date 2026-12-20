@@ -108,10 +108,10 @@ The bundle (`gas.cgs1`, median 54 MB, 84 bytes per cell, 400 kpc cutout) is fetc
 
 - Pixels: 16 up to `hosted_cells.max_pix` (4096 unless `CGS_MAX_MAP_PIX` is set, which wins). Above it: 413 `map_too_large` with `requested` and `max`.
 - Depth: the whole bundle along the line of sight unless `depth_kpc` is given.
-- `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` are limited by estimated time, not a fixed count: the number of pixel-cell evaluations times a per-process calibrated cost, divided by the threads, must not exceed `CGS_MAP_EXACT_BUDGET` seconds (default 30). Above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `estimated_s`, `budget_s`, `budget` (the same limit as a count on this server's pool), `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
+- `deposition: fast` has no work limit besides memory. `exact_cubic` and `exact_wendland` are limited by estimated time, not a fixed count: the number of pixel-cell evaluations times a per-process calibrated cost, divided by the threads, must not exceed `CGS_MAP_EXACT_BUDGET` seconds (default 30). Above it the answer is 413 `exact_budget_exceeded` with `pixel_cell_evals`, `estimated_s`, `budget_s`, `budget` (the same limit as a count on this server's pool), `threads`, `n_pix_x`, `n_pix_y` and `suggestion: "fast"`.
 - Region: the cells reach 400 kpc from the halo centre. A view wholly outside answers 422 `out_of_region`; a view partly outside renders, leaves the empty pixels NaN and sets `provenance.region.outside_bundle`. Sky projections need the observer inside the cutout.
 - A bundle larger than `max_bundle_bytes_inmem` (512 MiB, `CGS_HOSTED_CELLS_MAX_MB`) is refused before it is downloaded: 413 `bundle_too_large_use_bricked`, unless a bricked pack of the object exists (next section).
-- `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A wait of more than `download_timeout_s` (120) for a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; the transfer carries on and the next request joins it.
+- `/render` and `/export` serve a bundle that is already on the server, or one that is at most `sync_max_download_bytes` (16 MiB). Otherwise 409 `use_jobs` with `preflight_url` and `bytes`: post to `/api/maps/jobs`. A stall of more than `download_timeout_s` (120 s with no new bytes) while downloading a bundle answers 504 `bundle_download_timeout` with `bytes_done` and `bytes_total`; steady progress resets the idle timer, and on a timeout the transfer (and any `.part` file) continues so the next request joins or resumes it.
 - A download is checked against the SHA-256 the host publishes (`x-linked-etag` on Hugging Face), and against the ETag kept with the cached file. A mismatch, a truncated file or a file that is not a bundle is deleted and answers 502 `bundle_download_failed` with `detail.reason` (`sha256_mismatch`, `corrupt_bundle`, `transfer`) and `Retry-After: 5`.
 
 ### Bricked real cells (objects over 512 MiB, ICM, IGM)
@@ -159,7 +159,7 @@ No render and no full download (a HEAD request, or the file already on disk): `{
 | Variable | Default | Meaning |
 |---|---|---|
 | `CGS_HOSTED_CELLS_MAX_MB` | 512 | largest bundle file held in memory for maps |
-| `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S` | 120 | how long one request waits for a bundle |
+| `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S` | 120 | download idle timeout in seconds (no new bytes) before a request returns 504 |
 
 ### Contract errors
 

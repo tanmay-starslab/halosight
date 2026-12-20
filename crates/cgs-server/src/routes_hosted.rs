@@ -1315,6 +1315,32 @@ pub(crate) async fn fetch_and_cache_to_disk_capped(
     reject_html_upstream: bool,
     body_cap: usize,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    fetch_and_cache_to_disk_capped_with_client(
+        state,
+        upstream_url,
+        cache_path,
+        req_timeout,
+        prefer_local,
+        reject_html_upstream,
+        body_cap,
+        &state.hosted_http_client,
+    )
+    .await
+}
+
+/// [`fetch_and_cache_to_disk_capped`] using a caller-supplied [`reqwest::Client`] (used by
+/// hosted maps so the per-chunk `read_timeout` stays above `CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_and_cache_to_disk_capped_with_client(
+    state: &AppState,
+    upstream_url: &str,
+    cache_path: &Path,
+    req_timeout: Option<Duration>,
+    prefer_local: bool,
+    reject_html_upstream: bool,
+    body_cap: usize,
+    client: &reqwest::Client,
+) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
     // Reject symlinks or escapes in cache_path or any existing parent directory up front.
     let root_check = state.cache.root().to_path_buf();
     let path_check = cache_path.to_path_buf();
@@ -1348,6 +1374,7 @@ pub(crate) async fn fetch_and_cache_to_disk_capped(
         prefer_local,
         reject_html_upstream,
         body_cap,
+        client,
     )
     .await?;
 
@@ -1374,6 +1401,7 @@ pub(crate) async fn fetch_and_cache_to_disk_capped(
     Ok((tokio::fs::File::from_std(std_file), cache_header))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_cache_to_disk_inner(
     state: &AppState,
     upstream_url: &str,
@@ -1382,6 +1410,7 @@ async fn fetch_and_cache_to_disk_inner(
     prefer_local: bool,
     reject_html_upstream: bool,
     body_cap: usize,
+    client: &reqwest::Client,
 ) -> Result<&'static str, (StatusCode, String)> {
     let mut has_stale = false;
     if let Some(status) = check_cache_file_status(&state.cache, cache_path).await {
@@ -1517,7 +1546,7 @@ async fn fetch_and_cache_to_disk_inner(
 
                 let mut resp_opt: Option<reqwest::Response> = None;
                 for range_attempt in 0..2 {
-                    let mut req = state.hosted_http_client.get(upstream_url);
+                    let mut req = client.get(upstream_url);
                     req = apply_hf_token_if_hub(req, upstream_url, state.hf_token.as_deref());
                     if let Some(t) = req_timeout {
                         req = req.timeout(t);
