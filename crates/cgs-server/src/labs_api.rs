@@ -547,6 +547,28 @@ fn check_input_content(kind: &str, label: &str, body: &[u8]) -> Result<(), Strin
             if body.starts_with(b"SIMPLE  =") {
                 return Ok(());
             }
+            if body.starts_with(&[0x1f, 0x8b]) {
+                let mut hdr = [0u8; 9];
+                let mut dec = flate2::read::GzDecoder::new(body);
+                let mut read = 0usize;
+                while read < hdr.len() {
+                    match std::io::Read::read(&mut dec, &mut hdr[read..]) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(_) => {
+                            return Err(format!(
+                                "{label} is not a valid gzip-compressed FITS spectrum"
+                            ));
+                        }
+                    }
+                }
+                if hdr[..read].starts_with(b"SIMPLE  =") {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "{label} gzip payload must be a FITS file (missing 'SIMPLE  =' header)"
+                ));
+            }
             let text = std::str::from_utf8(body).map_err(|_| {
                 format!("{label} must be a UTF-8 ASCII table or a FITS spectrum")
             })?;
@@ -2142,6 +2164,14 @@ def run_script(action, inputs, options):
         let spec_ok = b"WAVE FLUX ERR\n1260.0 1.0 0.05\n1260.1 0.9 0.05\n";
         assert!(check_input_content("spectrum_table", "1D spectrum", spec_ok).is_ok());
         assert!(check_input_content("spectrum_table", "1D spectrum", b"SIMPLE  =                    T").is_ok());
+        let mut gz_fits = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz_fits, b"SIMPLE  =                    T\n").unwrap();
+        let gz_fits_bytes = gz_fits.finish().unwrap();
+        assert!(check_input_content("spectrum_table", "1D spectrum", &gz_fits_bytes).is_ok());
+        let mut gz_bad = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz_bad, b"NOT A FITS FILE\n").unwrap();
+        let gz_bad_bytes = gz_bad.finish().unwrap();
+        assert!(check_input_content("spectrum_table", "1D spectrum", &gz_bad_bytes).is_err());
         assert!(check_input_content("spectrum_table", "1D spectrum", b"bad\nonly text").is_err());
 
         let mesa_ok = b"1 2\nmodel_number star_age log_L log_Teff\n1 1e5 0.0 3.76\n";
