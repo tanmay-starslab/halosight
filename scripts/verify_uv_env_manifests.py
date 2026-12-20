@@ -146,6 +146,9 @@ RUST_BUNDLED_RE = re.compile(
 RUST_PYTHON_VERSION_RE = re.compile(
     r'pub\s+const\s+PYTHON_VERSION\s*:\s*&str\s*=\s*"([^"]+)"\s*;'
 )
+RUST_MIN_HOST_PYTHON_RE = re.compile(
+    r"pub\s+const\s+MIN_HOST_PYTHON\s*:\s*\(\s*u32\s*,\s*u32\s*\)\s*=\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)\s*;"
+)
 RUST_TOOLKIT_GROUPS_RE = re.compile(
     r"const\s+TOOLKIT_GROUPS\b[^=]*=\s*&\[(?P<body>.*?)\]\s*;",
     re.DOTALL,
@@ -619,6 +622,7 @@ class EnvGroupSummary:
     group: str
     pyproject_path: str
     lock_path: str
+    python_version: str = ""
     direct_deps_count: int = 0
     locked_packages_count: int = 0
     virtual_packages_count: int = 0
@@ -639,6 +643,7 @@ class EnvGroupSummary:
             "group": self.group,
             "pyproject_path": self.pyproject_path,
             "lock_path": self.lock_path,
+            "python_version": self.python_version,
             "ok": self.ok,
             "direct_deps_count": self.direct_deps_count,
             "locked_packages_count": self.locked_packages_count,
@@ -889,12 +894,79 @@ def audit_uv_pins(uv_pins_path: Path) -> Tuple[str, int, List[AuditViolation]]:
 # ---------------------------------------------------------------------------
 
 
+EXACT_REQ_PY_RE = re.compile(r"^==\s*(\d+)\.(\d+)(?:\.\*)?$")
+PY_MAJOR_MINOR_RE = re.compile(r"^(\d+)\.(\d+)(?:\.\d+)?$")
+
+
+def _parse_python_major_minor(raw: str) -> Optional[Tuple[int, int]]:
+    m = PY_MAJOR_MINOR_RE.match(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def _parse_exact_requires_python(raw: str) -> Optional[Tuple[int, int]]:
+    m = EXACT_REQ_PY_RE.match(raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)))
+
+
+def _specifier_allows_major_minor(spec: str, ver: Tuple[int, int]) -> bool:
+    """Return True if all comma-separated PEP 440 major.minor clauses allow `ver`."""
+    clauses = [c.strip() for c in spec.split(",") if c.strip()]
+    if not clauses:
+        return False
+    for clause in clauses:
+        m = SPECIFIER_CLAUSE_RE.match(clause)
+        if not m:
+            return False
+        op, raw_v = m.group(1), m.group(2)
+        wildcard = raw_v.endswith(".*")
+        base_v = raw_v[:-2] if wildcard else raw_v
+        target = _parse_python_major_minor(base_v)
+        if target is None:
+            return False
+        if op in ("==", "==="):
+            if ver != target:
+                return False
+        elif op == "!=":
+            if ver == target:
+                return False
+        elif op == ">=":
+            if ver < target:
+                return False
+        elif op == "<=":
+            if ver > target:
+                return False
+        elif op == ">":
+            if ver <= target:
+                return False
+        elif op == "<":
+            if ver >= target:
+                return False
+        elif op == "~=":
+            if ver[0] != target[0] or ver < target:
+                return False
+    return True
+
+
+def _parse_min_host_python(envs_rs_path: Path) -> Tuple[int, int]:
+    if not envs_rs_path.is_file():
+        return (3, 10)
+    m = RUST_MIN_HOST_PYTHON_RE.search(envs_rs_path.read_text(encoding="utf-8"))
+    if not m:
+        return (3, 10)
+    return (int(m.group(1)), int(m.group(2)))
+
+
 def audit_env_group(
     group: str,
     group_dir: Path,
     expected_python_version: str,
     toolkit_group_map: Dict[str, str],
     repo_root: Path,
+    min_python: Tuple[int, int] = (3, 10),
 ) -> Tuple[EnvGroupSummary, Set[str]]:
     """Audit one environment group's ``pyproject.toml`` and ``uv.lock``.
 
@@ -922,6 +994,7 @@ def audit_env_group(
     direct_deps: List[str] = []
     selftest_imports: List[str] = []
     pyproject_req_py: Optional[str] = None
+    group_py_ver: str = expected_python_version
 
     # --- 1. Audit pyproject.toml ---
     if not pyproject_path.is_file():
@@ -934,6 +1007,37 @@ def audit_env_group(
         except TomlParseError as exc:
             summary.add(py_rel, "INVALID_TOML", f"Failed to parse pyproject.toml: {exc}")
             py_data = {}
+
+        tool_hs = (py_data.get("tool") or {}).get("halosight") if isinstance(py_data.get("tool"), dict) else None
+        override_py_tuple: Optional[Tuple[int, int]] = None
+        if isinstance(tool_hs, dict):
+            raw_override = tool_hs.get("python-version")
+            if raw_override is None:
+                raw_override = tool_hs.get("python_version")
+            if raw_override is not None:
+                if not isinstance(raw_override, str) or not raw_override.strip():
+                    summary.add(
+                        py_rel,
+                        "INVALID_GROUP_PYTHON_VERSION",
+                        f"[tool.halosight].python-version must be a non-empty string, got {raw_override!r}",
+                    )
+                else:
+                    parsed_override = _parse_python_major_minor(raw_override)
+                    if parsed_override is None:
+                        summary.add(
+                            py_rel,
+                            "INVALID_GROUP_PYTHON_VERSION",
+                            f"[tool.halosight].python-version {raw_override!r} is not a valid X.Y version",
+                        )
+                    elif parsed_override < min_python:
+                        summary.add(
+                            py_rel,
+                            "INVALID_GROUP_PYTHON_VERSION",
+                            f"[tool.halosight].python-version {raw_override!r} is below minimum {min_python[0]}.{min_python[1]}",
+                        )
+                    else:
+                        override_py_tuple = parsed_override
+                        group_py_ver = f"{parsed_override[0]}.{parsed_override[1]}"
 
         proj = py_data.get("project")
         if not isinstance(proj, dict):
@@ -955,11 +1059,33 @@ def audit_env_group(
                 summary.add(py_rel, "MISSING_REQUIRES_PYTHON", "[project].requires-python is missing")
             else:
                 pyproject_req_py = req_py.strip()
-                if pyproject_req_py != expected_req_py:
+                exact_ver = _parse_exact_requires_python(pyproject_req_py)
+                if exact_ver is not None:
+                    if exact_ver < min_python:
+                        summary.add(
+                            py_rel,
+                            "REQUIRES_PYTHON_MISMATCH",
+                            f"[project].requires-python is {pyproject_req_py!r}, below minimum {min_python[0]}.{min_python[1]}",
+                        )
+                    else:
+                        expected_req_py = pyproject_req_py
+                        if override_py_tuple is None:
+                            group_py_ver = f"{exact_ver[0]}.{exact_ver[1]}"
+                        elif not _specifier_allows_major_minor(pyproject_req_py, override_py_tuple):
+                            summary.add(
+                                py_rel,
+                                "GROUP_PYTHON_VERSION_CONFLICT",
+                                f"[tool.halosight].python-version ({group_py_ver!r}) does not satisfy [project].requires-python ({pyproject_req_py!r})",
+                            )
+                elif override_py_tuple is not None and _specifier_allows_major_minor(
+                    pyproject_req_py, override_py_tuple
+                ):
+                    expected_req_py = pyproject_req_py
+                else:
                     summary.add(
                         py_rel,
                         "REQUIRES_PYTHON_MISMATCH",
-                        f"[project].requires-python is {pyproject_req_py!r}, expected {expected_req_py!r}",
+                        f"[project].requires-python is {pyproject_req_py!r}, expected '==X.Y.*' (>= {min_python[0]}.{min_python[1]}) or compatible specifier with [tool.halosight].python-version",
                     )
 
             deps = proj.get("dependencies")
@@ -1067,6 +1193,8 @@ def audit_env_group(
                                 f"selftest-import {mod!r} (root {root_mod!r}) maps to {mapped!r} in TOOLKIT_GROUPS, expected {group!r}",
                             )
                 summary.selftest_imports_count = len(selftest_imports)
+
+    summary.python_version = group_py_ver
 
     # --- 2. Audit uv.lock ---
     locked_names: Set[str] = set()
@@ -1424,6 +1552,8 @@ def audit_repository(repo_root: Path) -> AuditReport:
     report.uv_pins_platforms = uv_platforms
     report.global_violations.extend(uv_pin_violations)
 
+    min_python = _parse_min_host_python(repo_root / ENVS_RS_RELPATH)
+
     # Audit every declared group (preserving declared order)
     locked_by_group: Dict[str, Set[str]] = {}
     for group in declared_groups:
@@ -1433,6 +1563,7 @@ def audit_repository(repo_root: Path) -> AuditReport:
             expected_python_version=python_version,
             toolkit_group_map=toolkit_group_map,
             repo_root=repo_root,
+            min_python=min_python,
         )
         report.groups.append(grp_summary)
         locked_by_group[group] = locked_names

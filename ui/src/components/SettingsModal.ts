@@ -199,6 +199,7 @@ export interface BackendPackageStatusItem {
   install_cmd: string;
   upgrade_cmd?: string;
   mamba_cmd?: string;
+  env_group?: string | null;
 }
 
 export interface BackendsStatusPayload {
@@ -210,6 +211,7 @@ export interface BackendsStatusPayload {
   probe_duration_ms?: number;
   probe_cached?: boolean;
   probe_error?: string | null;
+  probe_warning?: string | null;
   total_packages: number;
   installed_packages: number;
   toolkit_count?: number;
@@ -3470,7 +3472,8 @@ export class SettingsModal {
         ...data,
         packages: Array.isArray(data.packages) ? data.packages : [],
       };
-      this.backendsError = data.probe_error ?? null;
+      const hasManagedEnv = this.backendsPayload.packages.some((p) => Boolean(p.env_group));
+      this.backendsError = data.probe_error ?? (!hasManagedEnv ? (data.probe_warning ?? null) : null);
       setCachedBackendsStatus(data);
 
       // Merge server-persisted modes into local settings store without clobbering local overrides
