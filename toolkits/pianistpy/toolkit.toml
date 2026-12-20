@@ -1,7 +1,7 @@
 # Lab manifest: the server builds the options form, validates requests and starts jobs from it.
 id = "pianistpy"
 name = "PIANISTpy (JAX)"
-summary = "Velocity-anisotropic, radially truncated spherical equilibrium halos and 6D N-body particle sampling via pianistpy and JAX"
+summary = "Velocity-anisotropic, radially truncated spherical equilibrium halos and 6D N-body particle sampling via pianistpy and JAX (~3-4 min on CPU for default DF/sampler tables; timeout_s = 600)"
 env = "jax"                        # managed environment group (toolkits/envs/jax)
 native_fallback = "pianistpy"      # built-in kernel: /api/toolkits/pianistpy/run
 

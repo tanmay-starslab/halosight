@@ -15,6 +15,7 @@ def preflight_galapy(require_db=False):
     import importlib.metadata as meta
     import io
     import os
+    import sys
     from pathlib import Path
 
     quiet = io.StringIO()
@@ -23,7 +24,7 @@ def preflight_galapy(require_db=False):
             import galapy
     except ImportError as exc:
         raise ImportError(
-            "Missing upstream package 'galapy-fit' (import 'galapy'). Install the 'sed' managed "
+            "needs galapy-fit (import 'galapy'), not installed. Install the 'sed' managed "
             "environment (or run: pip install galapy-fit && galapy-download-database)."
         ) from exc
 
@@ -45,13 +46,57 @@ def preflight_galapy(require_db=False):
         "full galapy.Galaxy.GXY panchromatic SED synthesis."
     )
 
+    def _resolve_db_root(candidate_dir):
+        if not candidate_dir.is_dir():
+            return None
+        nested_ssp = candidate_dir / "galapy_database" / "SSP"
+        if nested_ssp.is_dir() and any(nested_ssp.rglob("*.dat")):
+            return candidate_dir
+        direct_ssp = candidate_dir / "SSP"
+        if candidate_dir.name == "galapy_database" and direct_ssp.is_dir() and any(direct_ssp.rglob("*.dat")):
+            return candidate_dir.parent
+        return None
+
     env_db = os.environ.get("GALAPY_DB", "").strip()
     if env_db:
         db_dir = Path(env_db)
-        has_files = db_dir.is_dir() and (any(db_dir.rglob("*.hdf5")) or any(db_dir.rglob("*.h5")))
+        datapath_root = _resolve_db_root(db_dir)
+        if datapath_root is None:
+            if require_db:
+                raise FileNotFoundError(
+                    f"{db_note} (Checked GALAPY_DB={db_dir.name!r} for galapy_database/SSP/*.dat tables.)"
+                )
+            return {
+                "galapy_version": galapy_version,
+                "database_hint": db_note,
+                "env_checked": True,
+                "env_has_files": False,
+            }
+        rc = getattr(galapy, "rcParams", None)
+        if isinstance(rc, dict):
+            cur = list(rc.get("datapath") or [])
+            root_str = str(datapath_root)
+            if root_str not in cur:
+                rc["datapath"] = [root_str, *cur]
+            csp_mod = sys.modules.get("galapy.CompositeStellarPopulation")
+            if csp_mod is not None and hasattr(csp_mod, "list_ssp_libs"):
+                csp_mod._SSP_LIB = dict(zip(*csp_mod.list_ssp_libs(True)))
+        return {
+            "galapy_version": galapy_version,
+            "database_hint": db_note,
+            "env_checked": True,
+            "env_has_files": True,
+        }
+
+    rc = getattr(galapy, "rcParams", None)
+    if isinstance(rc, dict):
+        rc_paths = list(rc.get("datapath") or [str(Path.home() / ".galapy")])
+        has_files = any(_resolve_db_root(Path(str(dp))) is not None for dp in rc_paths)
         if not has_files:
             if require_db:
-                raise FileNotFoundError(f"{db_note} (Checked GALAPY_DB={db_dir.name!r}.)")
+                raise FileNotFoundError(
+                    f"{db_note} (Checked galapy.rcParams['datapath'] for galapy_database/SSP/*.dat tables.)"
+                )
             return {
                 "galapy_version": galapy_version,
                 "database_hint": db_note,
@@ -317,7 +362,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
     database_available = False
     database_note = db_hint
 
-    if mode in ("auto", "sed"):
+    if mode == "auto" and pre.get("env_checked") and not pre.get("env_has_files"):
+        log(f"galapy GXY database unavailable; running galapy.Cosmology.CSM + SFH. {db_hint}")
+    elif mode in ("auto", "sed"):
         try:
             with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
                 from galapy.Galaxy import GXY
@@ -393,6 +440,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         d_l_mpc = round(dl_raw, 3)
 
         sfh_obj = SFH(model=sfh_model)
+        sfh_obj.set_parameters(**{amp_key: psi_max, "tau_star": tau_star_yr})
         sfr_raw = float(sfh_obj(age_yr))
         if not math.isfinite(sfr_raw):
             raise ValueError(f"Non-finite SFR from galapy.StarFormationHistory.SFH: {sfr_raw}")

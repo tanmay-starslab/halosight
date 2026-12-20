@@ -4,8 +4,6 @@
 The exported run.py embeds its source verbatim.
 """
 
-from __future__ import annotations
-
 import inspect
 
 
@@ -94,7 +92,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             import unxt as u
     except ImportError as exc:
         raise ImportError(
-            "Missing upstream package 'galax' (or 'jax'/'unxt'). Install the 'jax' managed "
+            "needs galax (or 'jax'/'unxt'), not installed. Install the 'jax' managed "
             "environment (or run: pip install galax jax unxt)."
         ) from exc
 

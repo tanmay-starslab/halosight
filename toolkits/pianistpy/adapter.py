@@ -86,7 +86,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             import pianistpy as pp
     except ImportError as exc:
         raise ImportError(
-            "Missing upstream package 'pianistpy' (or 'jax'). Install the 'jax' managed "
+            "needs pianistpy (or 'jax'), not installed. Install the 'jax' managed "
             "environment (or run: pip install pianistpy jax)."
         ) from exc
 
@@ -281,6 +281,21 @@ def compute(inputs, opt, log=print, _plot_data=None):
     v_r = np.sum(pos * vel, axis=1) / r_safe
     v_sq = np.sum(vel * vel, axis=1)
     v_t = np.sqrt(np.maximum(v_sq - v_r * v_r, 0.0))
+    r_xy = np.hypot(pos[:, 0], pos[:, 1])
+    on_axis = r_xy <= 1.0e-12 * r_safe
+    r_xy_safe = np.where(on_axis, 1.0, r_xy)
+    e_theta = np.stack([
+        np.where(on_axis, 1.0, (pos[:, 0] * pos[:, 2]) / (r_safe * r_xy_safe)),
+        np.where(on_axis, 0.0, (pos[:, 1] * pos[:, 2]) / (r_safe * r_xy_safe)),
+        np.where(on_axis, 0.0, -r_xy / r_safe),
+    ], axis=1)
+    e_phi = np.stack([
+        np.where(on_axis, 0.0, -pos[:, 1] / r_xy_safe),
+        np.where(on_axis, 1.0, pos[:, 0] / r_xy_safe),
+        np.zeros_like(r_safe),
+    ], axis=1)
+    v_theta = np.sum(vel * e_theta, axis=1)
+    v_phi = np.sum(vel * e_phi, axis=1)
 
     total_mass = float(np.sum(mass))
     if not math.isfinite(total_mass) or total_mass <= 0.0:
@@ -322,10 +337,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not np.any(mask):
             continue
         r_mid = float(np.median(r[mask]))
-        sr = float(np.std(v_r[mask]))
-        st = float(np.std(v_t[mask]))
+        sr_sq = float(np.var(v_r[mask]))
+        st_sq = float(np.var(v_theta[mask]) + np.var(v_phi[mask]))
+        sr = math.sqrt(max(sr_sq, 0.0))
+        st = math.sqrt(max(st_sq, 0.0))
         s1d = float(math.sqrt(np.mean(v_sq[mask]) / 3.0))
-        beta_sh = 1.0 - (st * st) / max(2.0 * sr * sr, 1.0e-9)
+        beta_sh = 1.0 - st_sq / max(2.0 * sr_sq, 1.0e-9)
         m_enc_sh = float(np.sum(mass[r <= edges[b_idx + 1]]))
         shells.append({
             "r_mid_kpc": round(r_mid, 4),

@@ -11,17 +11,12 @@ import inspect
 
 def _install_imp_shim():
     """Provide Python <3.12 `imp.find_module` from importlib.util for pyigm on Python 3.12."""
-    import sys
-
-    if "imp" in sys.modules:
-        return
-    try:
-        import imp  # noqa: F401
-        return
-    except ModuleNotFoundError:
-        pass
     import importlib.util
+    import sys
     import types
+
+    if "imp" in sys.modules or importlib.util.find_spec("imp") is not None:
+        return
 
     def find_module(name, path=None):
         spec = importlib.util.find_spec(name)
@@ -131,9 +126,19 @@ def compute(inputs, opt, log=print, _plot_data=None):
             from pyigm.fN.fnmodel import FNModel
     except ImportError as exc:
         raise ImportError(
-            "Missing upstream package 'pyigm'. Install the 'cgm' managed environment "
-            "(or run: pip install git+https://github.com/pyigm/pyigm.git)."
+            "needs pyigm, not installed. Install the 'cgm' managed environment "
+            "(or run: pip install git+https://github.com/pyigm/pyigm.git@fef47716146bdafbf073c43603a5e24511ff3e38)."
         ) from exc
+
+    try:
+        from astropy import cosmology as ap_cosmo
+        planck18_cosmo = ap_cosmo.FlatLambdaCDM(H0=67.4, Om0=0.315)
+    except Exception:
+        planck18_cosmo = None
+    try:
+        from pyigm.utils import cosm_xz as pyigm_cosm_xz
+    except Exception:
+        pyigm_cosm_xz = None
 
     try:
         pyigm_version = meta.version("pyigm")
@@ -300,6 +305,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
         return rows
 
     def _dx_dz(z_val):
+        z_safe = max(0.0, float(z_val))
+        if pyigm_cosm_xz is not None and planck18_cosmo is not None:
+            return float(pyigm_cosm_xz(z_safe, cosmo=planck18_cosmo, flg_return=1))
         zp1 = 1.0 + max(-0.999999, z_val)
         return (zp1 * zp1) / math.sqrt(0.315 * zp1 ** 3 + 0.685)
 
@@ -333,23 +341,21 @@ def compute(inputs, opt, log=print, _plot_data=None):
     log(f"Running pyigm {pyigm_version} (cddf_model={cddf_model}, z={z})")
 
     with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
-        try:
-            fn_default = FNModel.default_model(use_mcmc=False)
-        except TypeError:
-            fn_default = FNModel.default_model()
-
-        fn_active = fn_default
-        upstream_model_label = "FNModel.default_model"
-        if cddf_model == "inoue2014":
+        if cddf_model == "prochaska2014":
             try:
-                fn_active = FNModel("I14")
-                upstream_model_label = "FNModel('I14')"
-            except Exception:
-                fn_active = None
-                upstream_model_label = "Inoue2014 (pyigm cosmology)"
-        elif cddf_model == "double_power_law":
+                fn_active = FNModel.default_model(use_mcmc=False)
+            except TypeError:
+                fn_active = FNModel.default_model()
+            upstream_model_label = "FNModel.default_model"
+            cddf_provenance = "upstream_pyigm"
+        elif cddf_model == "inoue2014":
+            fn_active = FNModel("Gamma", cosmo=planck18_cosmo)
+            upstream_model_label = "FNModel('Gamma')"
+            cddf_provenance = "upstream_pyigm"
+        else:
             fn_active = None
-            upstream_model_label = "DoublePowerLaw (pyigm cosmology)"
+            upstream_model_label = "DoublePowerLaw (analytic parameterization; not pyigm.FNModel)"
+            cddf_provenance = "analytic_approximation"
 
     trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     ln10 = math.log(10.0)
@@ -366,7 +372,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
     def _clamp_z_for_fn(z_eval):
         if len(fn_zmnx) == 2 and not fn_zmnx[0] <= z_eval <= fn_zmnx[1]:
             z_clamped["on"] = True
-            return min(max(z_eval, fn_zmnx[0]), fn_zmnx[1])
+            z_eval = min(max(z_eval, fn_zmnx[0]), fn_zmnx[1])
+        if getattr(fn_active, "mtype", None) == "Gamma":
+            if z_eval <= 0.0:
+                z_clamped["on"] = True
+                z_eval = 1.0e-4
+            for zcut in (1.2, 2.0, 4.7):
+                if abs(z_eval - zcut) <= 1.0e-6:
+                    z_eval = z_eval + 1.0e-5
+                    break
         return z_eval
 
     def _eval_log_fnx(grid_arr, z_eval):
@@ -378,27 +392,6 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 delta_g = (gamma_z - 1.5) * (1.0 - 0.65 * dla_w)
                 raw_vals = raw_vals + delta_g * math.log10((1.0 + max(-0.999999, z_use)) / 3.4)
             return raw_vals
-        if cddf_model == "inoue2014":
-            nhi = 10.0 ** np.asarray(grid_arr, dtype=float)
-            zp1 = 1.0 + max(-0.999999, z_eval)
-            if z_eval < 1.2:
-                f_laf_z = 500.0 * (zp1 / 2.2) ** 0.2
-            elif z_eval < 4.7:
-                f_laf_z = 500.0 * (zp1 / 2.2) ** 2.7
-            else:
-                f_laf_z = 500.0 * (5.7 / 2.2) ** 2.7 * (zp1 / 5.7) ** 4.5
-            beta_laf = 1.7
-            norm_laf = (beta_laf - 1.0) / (1.0e12 ** (1.0 - beta_laf) - 1.0e23 ** (1.0 - beta_laf))
-            d2n_laf = f_laf_z * norm_laf * (nhi ** (-beta_laf)) * np.exp(-((nhi / 1.0e21) ** 1.2))
-            u_dla = zp1 / 3.0
-            f_dla_z = 1.1 * (u_dla if z_eval < 2.0 else u_dla * u_dla)
-            x_c = nhi / 1.6e17
-            g_dla = np.maximum(
-                (x_c ** (-0.9)) * np.exp(-nhi / 3.5e21) * (1.0 - np.exp(-x_c)),
-                0.0,
-            ) / 3.73535e18
-            d2n_dndz = np.maximum(d2n_laf + f_dla_z * g_dla, 1.0e-40)
-            return np.log10(np.maximum(d2n_dndz / _dx_dz(z_eval), 1.0e-40))
 
         arr = np.asarray(grid_arr, dtype=float)
         log_f_star = -21.70 - 1.25 * (dpl_log_n_star - 20.5)
@@ -414,12 +407,11 @@ def compute(inputs, opt, log=print, _plot_data=None):
         return log_f_star - dpl_beta_1 * x_d - log10_denom + z_shift
 
     def _calc_lox(z_eval, lo, hi, steps=40):
-        if fn_active is not None and cddf_model == "prochaska2014" and abs(gamma_z - 1.5) <= 1.0e-6:
-            try:
-                z_use = _clamp_z_for_fn(z_eval)
-                return float(fn_active.calculate_lox(z_use, lo, logNmax=hi))
-            except Exception:
-                pass
+        if fn_active is not None and (
+            cddf_model == "inoue2014" or (cddf_model == "prochaska2014" and abs(gamma_z - 1.5) <= 1.0e-6)
+        ):
+            z_use = _clamp_z_for_fn(z_eval)
+            return float(fn_active.calculate_lox(z_use, lo, NHI_max=hi))
         g = np.linspace(lo, hi, steps + 1)
         lf = _eval_log_fnx(g, z_eval)
         return float(max(0.0, trapz(ln10 * (10.0 ** (lf + g)), g)))
@@ -563,6 +555,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "toolkit": "pyigm",
         "pyigm_version": pyigm_version,
         "cddf_model": cddf_model,
+        "cddf_provenance": cddf_provenance,
+        "mfp_w14_provenance": "analytic_approximation (Worseck+2014 parameterization)",
+        "cgm_profile_provenance": "analytic_approximation (empirical covering model)",
         "upstream_model": upstream_model_label,
         "redshift": round(z, 4),
         "fn_valid_z_range": list(fn_zmnx) or None,
@@ -672,7 +667,12 @@ def analyze(ctx, inputs, options):
     ctx.progress(None, f"running pyigm ({options['cddf_model']}, z={options['redshift']})")
     plot_data = {} if options.get("figure", True) else None
     res = compute(inputs, options, log=ctx.log, _plot_data=plot_data)
-    ctx.engine("IGM/CGM absorber statistics", "pyigm", res["pyigm_version"], module="pyigm")
+    engine_scope = (
+        "IGM/CGM absorber statistics (pyigm.FNModel CDDF/l(X); analytic W14 MFP & CGM covering)"
+        if res["cddf_provenance"] == "upstream_pyigm"
+        else "IGM/CGM absorber statistics (analytic DPL CDDF, W14 MFP & CGM covering)"
+    )
+    ctx.engine(engine_scope, "pyigm", res["pyigm_version"], module="pyigm")
     ctx.progress(0.75, "writing results")
 
     sum_cols = [
@@ -680,17 +680,25 @@ def analyze(ctx, inputs, options):
         {"id": "value", "label": "Value"},
         {"id": "unit", "label": "Unit"},
     ]
+    z_range_str = (
+        f"[{res['fn_valid_z_range'][0]}, {res['fn_valid_z_range'][1]}]"
+        if res["fn_valid_z_range"]
+        else "N/A"
+    )
     sum_rows = [
         ["CDDF model", res["cddf_model"], ""],
+        ["CDDF provenance", res["cddf_provenance"], ""],
         ["Upstream model", res["upstream_model"], ""],
         ["Redshift z", res["redshift"], ""],
+        ["FNModel valid z range", z_range_str, ""],
+        ["z clamped to FNModel range", str(res["z_clamped_to_fn_range"]).lower(), ""],
         ["l(z) pLLS", res["l_z_plls"], ""],
         ["l(z) LLS", res["l_z_lls"], ""],
         ["l(z) DLA", res["l_z_dla"], ""],
         ["Omega_HI x 10^3", res["omega_hi_1e3"], ""],
-        ["lambda_mfp (W14)", res["lambda_mfp_w14_pmpc"], "pMpc"],
+        ["lambda_mfp (W14 analytic)", res["lambda_mfp_w14_pmpc"], "pMpc"],
         ["lambda_mfp (CDDF)", res["lambda_mfp_cddf_pmpc"], "pMpc"],
-        ["CGM f_c (0.5 R_vir)", res["cgm_fc_at_0p5_rvir"], ""],
+        ["CGM f_c (0.5 R_vir, analytic)", res["cgm_fc_at_0p5_rvir"], ""],
         ["Catalog absorbers", res["catalog_evaluated"], ""],
     ]
     rel = ctx.write_json("summary.json", _table(sum_cols, sum_rows))

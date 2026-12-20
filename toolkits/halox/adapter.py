@@ -86,7 +86,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             import jax.numpy as jnp
     except ImportError as exc:
         raise ImportError(
-            "Missing upstream package 'halox' (or 'jax'). Install the 'jax' managed "
+            "needs halox (or 'jax'), not installed. Install the 'jax' managed "
             "environment (or run: pip install halox jax jax-cosmo)."
         ) from exc
 
@@ -118,7 +118,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
     tinker_fn = getattr(hmf_mod, "tinker08_mass_function", None) if hmf_mod is not None else None
     if not callable(tinker_fn):
         raise ImportError(
-            "Upstream 'halox.hmf.tinker08_mass_function' is unavailable. Install halox>=2.1.1 in the 'jax' environment."
+            "needs halox>=2.1.1 ('halox.hmf.tinker08_mass_function' unavailable), not installed "
+            "or incomplete. Install halox>=2.1.1 in the 'jax' environment."
         )
 
     try:

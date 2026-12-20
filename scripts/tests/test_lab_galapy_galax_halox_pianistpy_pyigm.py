@@ -6,6 +6,8 @@ for toolkits/{galapy, galax, halox, pianistpy, pyigm}/.
 from __future__ import annotations
 
 import ast
+import dataclasses
+import importlib
 import importlib.util
 import json
 import os
@@ -161,7 +163,7 @@ def _run_job(lab_id: str, py: Path, tmp_path: Path, inputs: dict, options: dict,
         capture_output=True,
         text=True,
         env=env,
-        timeout=300,
+        timeout=420,
     )
     events = [json.loads(line) for line in (job / "events.ndjson").read_text(encoding="utf-8").splitlines()]
     return proc, job, events
@@ -244,6 +246,9 @@ def test_manifest_schema_static_imports_and_missing_env(lab_id: str, tmp_path: P
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert proc.returncode == 1
     assert "ImportError" in proc.stderr and (spec["import"] in proc.stderr or spec["package"] in proc.stderr)
+    assert "needs " in proc.stderr and "not installed" in proc.stderr
+    if lab_id == "pyigm":
+        assert "fef47716146bdafbf073c43603a5e24511ff3e38" in proc.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -251,18 +256,20 @@ def test_manifest_schema_static_imports_and_missing_env(lab_id: str, tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def _install_stub_galapy(monkeypatch, *, gxy_missing_db: bool = False):
+def _install_stub_galapy(monkeypatch, *, gxy_missing_db: bool = False, rc_datapaths: list[str] | None = None):
     galapy_pkg = types.ModuleType("galapy")
     galapy_pkg.__version__ = "0.6.3-stub"
+    if rc_datapaths is not None:
+        galapy_pkg.rcParams = {"datapath": list(rc_datapaths)}
     galaxy_mod = types.ModuleType("galapy.Galaxy")
     cosmo_mod = types.ModuleType("galapy.Cosmology")
     sfh_mod = types.ModuleType("galapy.StarFormationHistory")
-    calls = {"gxy": 0, "csm": 0, "sfh": 0}
+    calls = {"gxy": 0, "csm": 0, "sfh": 0, "sfh_params": []}
 
     class _FakeGXY:
         def __init__(self, age: float, redshift: float, sfh=None):
             if gxy_missing_db:
-                raise FileNotFoundError("SSP HDF5 table not downloaded (~/.galapy)")
+                raise FileNotFoundError("SSP table not downloaded (~/.galapy)")
             calls["gxy"] += 1
             self.age = age
             self.redshift = redshift
@@ -291,12 +298,21 @@ def _install_stub_galapy(monkeypatch, *, gxy_missing_db: bool = False):
         def __init__(self, model: str = "insitu"):
             calls["sfh"] += 1
             self.model = model
+            self.params = {
+                "psi_max": 100.0,
+                "psi_norm": 1.0 if model == "delayedexp" else 100.0,
+                "tau_star": 1.0e8 if model == "delayedexp" else 3.0e8,
+            }
+
+        def set_parameters(self, **kwargs):
+            self.params.update(kwargs)
+            calls["sfh_params"].append(dict(kwargs))
 
         def __call__(self, age_yr: float) -> float:
-            return 35.0 * math_exp_decay(age_yr)
-
-    def math_exp_decay(age_yr: float) -> float:
-        return max(0.1, float(np.exp(-age_yr / 1.0e9)))
+            amp_key = "psi_max" if self.model == "insitu" else "psi_norm"
+            amp = float(self.params[amp_key])
+            tau = max(float(self.params["tau_star"]), 1.0)
+            return amp * max(0.05, float(np.exp(-age_yr / tau)))
 
     galaxy_mod.GXY = _FakeGXY
     cosmo_mod.CSM = _FakeCSM
@@ -353,7 +369,9 @@ def _install_stub_galax(monkeypatch):
     gc_mod = types.ModuleType("galax.coordinates")
     gd_mod = types.ModuleType("galax.dynamics")
     unxt_mod = types.ModuleType("unxt")
-    calls = {"orbits": 0, "potentials": []}
+    eqx_mod = types.ModuleType("equinox")
+    xmm_mod = types.ModuleType("xmmutablemap")
+    calls = {"orbits": 0, "potentials": [], "compat_composite": 0}
 
     class _Quantity:
         def __init__(self, value, unit: str = ""):
@@ -365,6 +383,12 @@ def _install_stub_galax(monkeypatch):
 
     unxt_mod.Quantity = _Quantity
     unxt_mod.ustrip = lambda _unit, q: np.asarray(getattr(q, "value", q), dtype=float)
+    eqx_mod.field = (
+        lambda *, static=False, default_factory=None: (
+            dataclasses.field(default_factory=default_factory) if default_factory is not None else dataclasses.field()
+        )
+    )
+    xmm_mod.ImmutableMap = dict
 
     class _Pot:
         def __init__(self, kind: str, **kwargs):
@@ -394,14 +418,26 @@ def _install_stub_galax(monkeypatch):
             r = np.linalg.norm(arr, axis=-1)
             return _Quantity(1.0e7 / np.maximum(r, 0.5) ** 2, "Msun / kpc3")
 
-    class _Composite(_Pot):
-        def __init__(self, **comps):
-            super().__init__("composite", **comps)
+    class _AbstractComposite(_Pot):
+        def __init_subclass__(cls, **kwargs):
+            super().__init_subclass__(**kwargs)
+            dataclasses.dataclass(cls)
+
+        def __post_init__(self):
+            calls["compat_composite"] += 1
+            self.kind = "composite"
+            self.kwargs = self._data
+            calls["potentials"].append("composite")
+
+    def _composite_typeerror(**_comps):
+        raise TypeError("object.__init__() takes exactly one argument (the instance to initialize)")
 
     gp_mod.HernquistPotential = lambda **kw: _Pot("hernquist", **kw)
     gp_mod.MiyamotoNagaiPotential = lambda **kw: _Pot("miyamoto_nagai", **kw)
     gp_mod.NFWPotential = lambda **kw: _Pot("nfw", **kw)
-    gp_mod.CompositePotential = _Composite
+    gp_mod.CompositePotential = _composite_typeerror
+    gp_mod.AbstractCompositePotential = _AbstractComposite
+    gp_mod.default_constants = {}
 
     class _Coord:
         def __init__(self, q, p, t=None):
@@ -444,6 +480,8 @@ def _install_stub_galax(monkeypatch):
     monkeypatch.setitem(sys.modules, "galax.coordinates", gc_mod)
     monkeypatch.setitem(sys.modules, "galax.dynamics", gd_mod)
     monkeypatch.setitem(sys.modules, "unxt", unxt_mod)
+    monkeypatch.setitem(sys.modules, "equinox", eqx_mod)
+    monkeypatch.setitem(sys.modules, "xmmutablemap", xmm_mod)
     return calls
 
 
@@ -589,10 +627,13 @@ def _install_stub_pyigm(monkeypatch):
     calls = {"eval": 0, "lox": 0}
 
     class _FakeFNModel:
-        zmnx = (0.5, 3.0)
-
-        def __init__(self, model_type: str = "Hspline"):
+        def __init__(self, model_type: str = "Hspline", cosmo=None):
+            if model_type not in ("Hspline", "Gamma", "PowerLaw"):
+                raise OSError("Invalid mtype")
+            self.mtype = model_type
             self.model_type = model_type
+            self.cosmo = cosmo
+            self.zmnx = (0.0, 10.0) if model_type == "Gamma" else (0.5, 3.0)
 
         @classmethod
         def default_model(cls, use_mcmc: bool = False):
@@ -600,17 +641,25 @@ def _install_stub_pyigm(monkeypatch):
 
         def evaluate(self, logN, z: float):
             calls["eval"] += 1
-            if not 0.5 <= z <= 3.0:
+            if self.mtype == "Gamma" and float(z) <= 0.0:
+                raise ValueError(f"z={z} must be > 0 for Gamma")
+            if not self.zmnx[0] <= z <= self.zmnx[1]:
                 raise ValueError(f"z={z} outside zmnx (would trigger pdb.set_trace)")
             arr = np.asarray(logN, dtype=float)
-            vals = -18.30 - 1.50 * (arr - 17.2) + 0.5 * np.log10((1.0 + z) / 3.4)
+            slope = -1.65 if self.mtype == "Gamma" else -1.50
+            vals = -18.30 + slope * (arr - 17.2) + 0.5 * np.log10((1.0 + z) / 3.4)
             return vals.reshape(-1, 1)
 
-        def calculate_lox(self, z: float, logNmin: float, logNmax: float = 22.0) -> float:
+        def calculate_lox(
+            self, z: float, logNmin: float, NHI_max: float | None = None, neval: int = 10000
+        ) -> float:
             calls["lox"] += 1
-            if not 0.5 <= z <= 3.0:
+            hi = 23.0 if NHI_max is None else float(NHI_max)
+            if self.mtype == "Gamma" and float(z) <= 0.0:
+                raise ValueError(f"z={z} must be > 0 for Gamma")
+            if not self.zmnx[0] <= z <= self.zmnx[1]:
                 raise ValueError(f"z={z} outside zmnx")
-            g = np.linspace(logNmin, logNmax, 41)
+            g = np.linspace(logNmin, hi, 41)
             lf = self.evaluate(g, z).ravel()
             trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
             return float(trapz(np.log(10.0) * (10.0 ** (lf + g)), g))
@@ -698,11 +747,15 @@ def _assert_run_py_offline_parity(
     in_file.parent.mkdir(parents=True, exist_ok=True)
     in_file.write_bytes(demo_path.read_bytes())
     script = mod.run_script(LAB_SPECS[lab_id]["action"], {slot: rel_in}, opts)
-    ns: dict = {"__name__": "__main__"}
+    run_py = job / "run.py"
+    run_py.write_text(script, encoding="utf-8")
     monkeypatch.chdir(job)
-    exec(compile(script, str(job / "run.py"), "exec"), ns)  # noqa: S102
+    spec = importlib.util.spec_from_file_location(f"{lab_id}_run_py_offline", run_py)
+    assert spec is not None and spec.loader is not None
+    run_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(run_mod)
+    run_res = json.loads(json.dumps(run_mod.compute(run_mod.INPUTS, run_mod.OPTIONS), allow_nan=False))
     art_res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
-    run_res = json.loads((job / "run_py_results.json").read_text(encoding="utf-8"))
     assert run_res == art_res
 
 
@@ -710,14 +763,40 @@ def test_galapy_database_preflight_and_offline(monkeypatch: pytest.MonkeyPatch, 
     mod = _load_adapter("galapy")
     rt = _load_runtime()
 
-    # 1. Missing GALAPY_DB directory fails explicitly mentioning galapy-download-database in mode='sed'
-    _install_stub_galapy(monkeypatch, gxy_missing_db=False)
+    # 1. Missing or wrong-extension GALAPY_DB directory fails explicitly mentioning galapy-download-database
+    _install_stub_galapy(monkeypatch, gxy_missing_db=False, rc_datapaths=[])
     monkeypatch.setenv("GALAPY_DB", str(tmp_path / "missing_galapy_db"))
     with pytest.raises(FileNotFoundError, match="galapy-download-database"):
         mod.compute({}, _defaults("galapy", mode="sed", figure=False))
+
+    bad_ext_db = tmp_path / "hdf5_only_db"
+    bad_ext_db.mkdir()
+    (bad_ext_db / "dummy.hdf5").write_bytes(b"h5")
+    monkeypatch.setenv("GALAPY_DB", str(bad_ext_db))
+    with pytest.raises(FileNotFoundError, match="galapy-download-database"):
+        mod.compute({}, _defaults("galapy", mode="sed", figure=False))
+
+    # Real galapy_database/SSP/*.dat layout passes preflight and wires galapy.rcParams["datapath"]
+    valid_root = tmp_path / "galapy_home"
+    ssp_file = valid_root / "galapy_database" / "SSP" / "parsec22" / "NT.dat"
+    ssp_file.parent.mkdir(parents=True)
+    ssp_file.write_text("# dat\n", encoding="utf-8")
+    monkeypatch.setenv("GALAPY_DB", str(valid_root / "galapy_database"))
+    pre_ok = mod.preflight_galapy(require_db=True)
+    assert pre_ok["env_has_files"] is True
+    assert str(valid_root) in sys.modules["galapy"].rcParams["datapath"]
     monkeypatch.delenv("GALAPY_DB", raising=False)
 
-    # 2. Missing GXY database in mode='sed' raises FileNotFoundError mentioning galapy-download-database
+    # 2. Missing rcParams SSP tables in mode='sed' raises FileNotFoundError; mode='auto' falls back cleanly
+    _install_stub_galapy(monkeypatch, gxy_missing_db=False, rc_datapaths=[str(tmp_path / "empty_rc_dir")])
+    with pytest.raises(FileNotFoundError, match="galapy-download-database"):
+        mod.compute({}, _defaults("galapy", mode="sed", figure=False))
+    res_rc_auto = mod.compute({}, _defaults("galapy", mode="auto", figure=False))
+    assert res_rc_auto["upstream_scope"] == "cosmology_sfh"
+    assert res_rc_auto["database_available"] is False
+    assert "galapy-download-database" in res_rc_auto["database_note"]
+
+    # 2b. Missing GXY database in mode='sed' raises FileNotFoundError mentioning galapy-download-database
     _install_stub_galapy(monkeypatch, gxy_missing_db=True)
     with pytest.raises(FileNotFoundError, match="galapy-download-database"):
         mod.compute({}, _defaults("galapy", mode="sed", figure=False))
@@ -729,6 +808,24 @@ def test_galapy_database_preflight_and_offline(monkeypatch: pytest.MonkeyPatch, 
     assert "galapy-download-database" in res_auto["database_note"]
     assert res_auto["luminosity_distance_mpc"] > 0.0
     assert res_auto["sfr_msun_yr"] > 0.0
+
+    # 3b. Diagnostic SFH respects both psi_max_msun_yr and tau_star_gyr
+    res_sfh_a = mod.compute(
+        {},
+        _defaults("galapy", mode="cosmology_sfh", sfh_kind="delayed_exponential", psi_max_msun_yr=50.0, tau_star_gyr=0.3, figure=False),
+    )
+    res_sfh_b = mod.compute(
+        {},
+        _defaults("galapy", mode="cosmology_sfh", sfh_kind="delayed_exponential", psi_max_msun_yr=500.0, tau_star_gyr=0.3, figure=False),
+    )
+    res_sfh_c = mod.compute(
+        {},
+        _defaults("galapy", mode="cosmology_sfh", sfh_kind="delayed_exponential", psi_max_msun_yr=50.0, tau_star_gyr=1.5, figure=False),
+    )
+    assert res_sfh_b["sfr_msun_yr"] > res_sfh_a["sfr_msun_yr"] * 5.0
+    assert res_sfh_c["sfr_msun_yr"] > res_sfh_a["sfr_msun_yr"]
+    assert res_sfh_b["sfh_curve"] != res_sfh_a["sfh_curve"]
+    assert res_sfh_c["sfh_curve"] != res_sfh_a["sfh_curve"]
 
     # 4. Full GXY panchromatic SED + uploaded photometry + artifacts
     calls = _install_stub_galapy(monkeypatch, gxy_missing_db=False)
@@ -794,6 +891,7 @@ def test_galax_validation_and_offline(monkeypatch: pytest.MonkeyPatch, tmp_path:
     finally:
         ctx.close()
     assert calls["orbits"] == 3
+    assert calls["compat_composite"] == 1
     assert summary["n_orbits"] == 3
     assert (job / "artifacts" / "orbits.json").is_file()
     assert (job / "artifacts" / "rotation_curve.json").is_file()
@@ -879,6 +977,10 @@ def test_pianistpy_validation_and_offline(monkeypatch: pytest.MonkeyPatch, tmp_p
     assert calls["solve"] == 1 and calls["sample"] == 1
     assert summary["n_particles"] == 128
     assert summary["virial_ratio_2t_over_w"] > 0.0
+    # Isotropic Gaussian velocity samples must yield beta near 0 (not ~0.785 from std(v_t))
+    res_iso = mod.compute({}, _defaults("pianistpy", anisotropy="isotropic", n_particles=2000, figure=False))
+    mean_beta = float(np.mean([s["beta_anisotropy"] for s in res_iso["shells"]]))
+    assert abs(mean_beta) < 0.15, f"expected isotropic beta ~ 0, got {mean_beta}"
     assert (job / "artifacts" / "summary.json").is_file()
     assert (job / "artifacts" / "shells.json").is_file()
     assert (job / "artifacts" / "particles.json").is_file()
@@ -902,12 +1004,12 @@ def test_pyigm_imp_shim_z_clamp_and_offline(monkeypatch: pytest.MonkeyPatch, tmp
     monkeypatch.delitem(sys.modules, "imp", raising=False)
     try:
         mod._install_imp_shim()
-        import imp  # type: ignore[import-not-found]  # noqa: PLC0415
+        imp_mod = importlib.import_module("imp")
 
-        path = imp.find_module("numpy")[1]
+        path = imp_mod.find_module("numpy")[1]
         assert Path(path).is_dir() and (Path(path) / "__init__.py").is_file()
         with pytest.raises(ImportError):
-            imp.find_module("definitely_nonexistent_mod_xyz")
+            imp_mod.find_module("definitely_nonexistent_mod_xyz")
     finally:
         if getattr(sys.modules.get("imp"), "__file__", None) is None:
             sys.modules.pop("imp", None)
@@ -932,11 +1034,26 @@ def test_pyigm_imp_shim_z_clamp_and_offline(monkeypatch: pytest.MonkeyPatch, tmp
     finally:
         ctx.close()
     assert calls["eval"] >= 1
+    assert calls["lox"] >= 1
     assert summary["l_z_lls"] > 0.0
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res["cddf_provenance"] == "upstream_pyigm"
     assert res["fn_valid_z_range"] == [0.5, 3.0]
     assert res["z_clamped_to_fn_range"] is True
     assert res["catalog_evaluated"] == 4
+    sum_table = json.loads((job / "artifacts" / "summary.json").read_text(encoding="utf-8"))
+    sum_metrics = {row[0]: row[1] for row in sum_table["rows"]}
+    assert sum_metrics["z clamped to FNModel range"] == "true"
+    assert sum_metrics["FNModel valid z range"] == "[0.5, 3.0]"
+    assert sum_metrics["CDDF provenance"] == "upstream_pyigm"
+
+    res_i14 = mod.compute({}, _defaults("pyigm", cddf_model="inoue2014", z_min=0.0, z_max=5.5, n_z_bins=8, figure=False))
+    assert res_i14["upstream_model"] == "FNModel('Gamma')"
+    assert res_i14["cddf_provenance"] == "upstream_pyigm"
+    assert res_i14["z_clamped_to_fn_range"] is True
+
+    res_dpl = mod.compute({}, _defaults("pyigm", cddf_model="double_power_law", n_z_bins=8, figure=False))
+    assert res_dpl["cddf_provenance"] == "analytic_approximation"
     assert (job / "artifacts" / "summary.json").is_file()
     assert (job / "artifacts" / "cddf.json").is_file()
     assert (job / "artifacts" / "incidence.json").is_file()
@@ -1035,7 +1152,7 @@ def test_real_upstream_pianistpy_and_run_py_parity(tmp_path: Path) -> None:
     assert res["n_particles"] == 128
     assert (job / "artifacts" / "pianistpy.png").is_file()
 
-    out_py = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=120)
+    out_py = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=360)
     assert out_py.returncode == 0, out_py.stderr
     assert json.loads((job / "run_py_results.json").read_text(encoding="utf-8")) == res
 
