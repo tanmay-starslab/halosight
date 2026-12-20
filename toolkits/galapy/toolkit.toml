@@ -1,0 +1,107 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "galapy"
+name = "GalaPy"
+summary = "Panchromatic UV-to-radio galaxy SED synthesis and SFH/cosmology modeling via galapy-fit (full GXY SED requires running `galapy-download-database` once to fetch SSP/dust/filter tables)"
+env = "sed"                        # managed environment group (toolkits/envs/sed)
+native_fallback = "galapy"         # built-in kernel: /api/toolkits/galapy/run
+
+[upstream]
+package = "galapy-fit"
+import = "galapy"
+tested_version = "0.6.3"
+licence = "GPL-3.0-or-later"
+redistributable = true
+homepage = "https://github.com/TommasoRonconi/galapy"
+citation = "Ronconi et al. 2024, A&A 685, A161"
+bibcode = "2024A&A...685A.161R"
+backend_id = "galapy"              # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "sed_table"
+label = "Observed photometry table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional photometry table with columns wave_um (or lambda_um / wavelength_a), f_nu_mjy (or flux_mjy / flux_ujy), and optional err_mjy. Leave empty for forward panchromatic SED synthesis."
+example = "examples/demo_galapy_photometry.csv"
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "sed", "cosmology_sfh"]
+default = "auto"
+help = "auto runs full galapy.Galaxy.GXY panchromatic SED if the model database is present, else falls back to galapy.Cosmology.CSM + SFH; sed requires `galapy-download-database` tables"
+
+[[options]]
+id = "sfh_kind"
+type = "enum"
+label = "Star-formation history model"
+choices = ["in_situ", "delayed_exponential", "log_normal"]
+default = "in_situ"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 2.0
+min = 0.0001
+max = 15.0
+
+[[options]]
+id = "age_gyr"
+type = "float"
+label = "Galaxy age (Gyr)"
+default = 0.5
+min = 0.01
+max = 13.5
+
+[[options]]
+id = "tau_star_gyr"
+type = "float"
+label = "SFH characteristic timescale tau_star (Gyr)"
+default = 0.3
+min = 0.01
+max = 10.0
+
+[[options]]
+id = "psi_max_msun_yr"
+type = "float"
+label = "SFH amplitude psi_max / psi_norm (Msun/yr)"
+default = 50.0
+min = 0.001
+max = 100000.0
+
+[[options]]
+id = "cosmology"
+type = "enum"
+label = "Cosmology"
+choices = ["Planck18", "Planck15", "WMAP9"]
+default = "Planck18"
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Panchromatic SED & SFH plot"
+default = true
+
+[[actions]]
+id = "synthesize"
+label = "Run GalaPy"
+entry = "adapter.py:synthesize"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:sed", "table:photometry", "figure:galapy", "json:results"]
+
+[cluster]
+supported = false

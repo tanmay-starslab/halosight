@@ -1,0 +1,135 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "pianistpy"
+name = "PIANISTpy (JAX)"
+summary = "Velocity-anisotropic, radially truncated spherical equilibrium halos and 6D N-body particle sampling via pianistpy and JAX"
+env = "jax"                        # managed environment group (toolkits/envs/jax)
+native_fallback = "pianistpy"      # built-in kernel: /api/toolkits/pianistpy/run
+
+[upstream]
+package = "pianistpy"
+import = "pianistpy"
+tested_version = "0.9.0"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/barrytchiang/PIANISTpy"
+citation = "Chiang, van den Bosch & Schive 2026, arXiv:2610.28758"
+bibcode = "2026arXiv261028758C"
+backend_id = "pianistpy"           # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "kinematics_table"
+kind = "kinematics_table"
+label = "Radial velocity dispersion profile (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional comparison table with columns r_kpc and sigma_kms (or v_rms_kms). Compares sampled PIANISTpy particle dispersion shells against target kinematics."
+example = "examples/demo_halo_kinematics.csv"
+
+[[options]]
+id = "profile"
+type = "enum"
+label = "Density profile"
+choices = ["nfw", "hernquist", "plummer", "dehnen"]
+default = "nfw"
+
+[[options]]
+id = "anisotropy"
+type = "enum"
+label = "Velocity anisotropy model"
+choices = ["osipkov_merritt", "isotropic", "cuddeford"]
+default = "osipkov_merritt"
+
+[[options]]
+id = "mass_msun"
+type = "float"
+label = "Reference halo mass (Msun)"
+default = 1000000000000.0
+min = 1000000.0
+max = 10000000000000000.0
+
+[[options]]
+id = "r_s_kpc"
+type = "float"
+label = "Scale radius r_s (kpc)"
+default = 16.0
+min = 0.1
+max = 500.0
+
+[[options]]
+id = "dehnen_gamma"
+type = "float"
+label = "Dehnen inner slope gamma"
+default = 1.0
+min = 0.0
+max = 1.95
+when = "profile == dehnen"
+advanced = true
+
+[[options]]
+id = "r_a_kpc"
+type = "float"
+label = "Anisotropy radius r_a (kpc)"
+default = 25.0
+min = 0.1
+max = 2000.0
+
+[[options]]
+id = "beta_0"
+type = "float"
+label = "Central anisotropy beta_0 (Cuddeford)"
+default = 0.0
+min = -0.95
+max = 0.95
+when = "anisotropy == cuddeford"
+advanced = true
+
+[[options]]
+id = "r_t_kpc"
+type = "float"
+label = "Truncation radius r_t (kpc)"
+default = 220.0
+min = 1.0
+max = 5000.0
+
+[[options]]
+id = "n_particles"
+type = "int"
+label = "Sampled N-body particles"
+default = 600
+min = 64
+max = 4000
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Radial profile & virial diagnostics plot"
+default = true
+
+[[actions]]
+id = "sample"
+label = "Run PIANISTpy (JAX)"
+entry = "adapter.py:sample"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:shells", "table:particles", "figure:pianistpy", "json:results"]
+
+[cluster]
+supported = false

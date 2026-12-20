@@ -1,0 +1,149 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "halox"
+name = "halox (JAX)"
+summary = "Differentiable halo mass function (Tinker+08), sigma(M), linear bias (Tinker+10), concentration-mass c(M,z), and JAX autodiff cosmological sensitivities via halox"
+env = "jax"                        # managed environment group (toolkits/envs/jax)
+native_fallback = "halox"          # built-in kernel: /api/toolkits/halox/run
+
+[upstream]
+package = "halox"
+import = "halox"
+tested_version = "2.1.1"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/fkeruzore/halox"
+citation = "Keruzore & Moreau 2025, arXiv:2509.22478; Tinker et al. 2008, ApJ 688, 709; Tinker et al. 2010, ApJ 724, 878"
+bibcode = "2025arXiv250922478K"
+backend_id = "halox"               # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "halo_catalog"
+kind = "halo_catalog"
+label = "Halo catalog table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional halo catalog with column log10_mass (or m_halo_msun) and optional z / redshift"
+example = "examples/demo_halo_catalog.csv"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.0
+min = 0.0
+max = 10.0
+
+[[options]]
+id = "mdef"
+type = "enum"
+label = "Overdensity mass definition"
+choices = ["200m", "200c", "500c", "vir"]
+default = "200m"
+
+[[options]]
+id = "log10_m_min"
+type = "float"
+label = "Minimum log10(M)"
+default = 10.0
+min = 6.0
+max = 15.0
+
+[[options]]
+id = "log10_m_max"
+type = "float"
+label = "Maximum log10(M)"
+default = 15.2
+min = 10.0
+max = 17.0
+
+[[options]]
+id = "n_mass_bins"
+type = "int"
+label = "Mass grid bins"
+default = 32
+min = 8
+max = 120
+
+[[options]]
+id = "mass_unit"
+type = "enum"
+label = "Mass axis convention"
+choices = ["msun", "msun_h"]
+default = "msun"
+
+[[options]]
+id = "compute_autodiff"
+type = "bool"
+label = "Compute JAX autodiff sensitivities (d ln HMF / d sigma8, Omega_m)"
+default = true
+
+[[options]]
+id = "omega_m"
+type = "float"
+label = "Cosmological Omega_m"
+default = 0.3153
+min = 0.08
+max = 0.95
+advanced = true
+
+[[options]]
+id = "omega_b"
+type = "float"
+label = "Cosmological Omega_b"
+default = 0.0493
+min = 0.005
+max = 0.25
+advanced = true
+
+[[options]]
+id = "h"
+type = "float"
+label = "Dimensionless Hubble parameter h"
+default = 0.6736
+min = 0.45
+max = 0.95
+advanced = true
+
+[[options]]
+id = "sigma8"
+type = "float"
+label = "Amplitude sigma8"
+default = 0.8111
+min = 0.4
+max = 1.3
+advanced = true
+
+[[options]]
+id = "n_s"
+type = "float"
+label = "Scalar spectral index n_s"
+default = 0.9649
+min = 0.8
+max = 1.15
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "HMF, bias & autodiff sensitivity plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run halox (JAX)"
+entry = "adapter.py:analyze"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:hmf", "table:catalog", "figure:halox", "json:results"]
+
+[cluster]
+supported = false
