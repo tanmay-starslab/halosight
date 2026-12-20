@@ -644,3 +644,124 @@ def test_spherical_crop_keeps_crop_radius_separate_and_cgs1_writes_origin_and_cr
     ox, oy, oz, cr = struct.unpack("<4d", raw[-32:])
     assert (ox, oy, oz) == pytest.approx((-500.0, -500.0, -500.0))
     assert cr == pytest.approx(60.0)
+
+
+def _write_subkpc_ism_hdf5(
+    path: Path,
+    box_kpc: float | None = 0.06,
+    coords_kpc: np.ndarray | None = None,
+) -> None:
+    h5py = pytest.importorskip("h5py")
+    bridge = _load_bridge()
+    if coords_kpc is None:
+        g = np.linspace(0.01, 0.05, 4, dtype=np.float32)
+        xg, yg, zg = np.meshgrid(g, g, g, indexing="ij")
+        coords_kpc = np.stack([xg.reshape(-1), yg.reshape(-1), zg.reshape(-1)], axis=1)
+    n = coords_kpc.shape[0]
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        if box_kpc is not None:
+            hdr.attrs["BoxSize"] = box_kpc
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 1.0
+        hdr.attrs["ComovingIntegrationOn"] = 0
+        hdr.attrs["UnitLength_in_cm"] = bridge.UNIT_LENGTH_CM
+        hdr.attrs["UnitMass_in_g"] = bridge.UNIT_MASS_G
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = bridge.UNIT_VEL_CMS
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=coords_kpc)
+        pt0.create_dataset("Velocities", data=np.zeros((n, 3), dtype=np.float32))
+        pt0.create_dataset("Density", data=np.full(n, 1e-6, dtype=np.float32))
+        pt0.create_dataset("InternalEnergy", data=np.full(n, 100.0, dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(n, 1e-8, dtype=np.float32))
+
+
+def test_subkpc_ism_box_preserves_view_extent_and_rvir_without_1kpc_floor(tmp_path: Path) -> None:
+    import io
+    import struct
+
+    bridge = _load_bridge()
+
+    # 1. Full 60 pc (0.06 kpc) periodic ISM box
+    p_full = tmp_path / "ism_60pc.hdf5"
+    _write_subkpc_ism_hdf5(p_full, box_kpc=0.06)
+    meta, arrays, stars, _ = bridge.load_parttype0_multifile(str(p_full))
+    assert meta["box_size_kpc"] == pytest.approx(0.06)
+    assert meta["view_extent_kpc"] == pytest.approx(0.06)
+    assert 0.0 < meta["rvir_kpc"] < 0.06
+
+    # CGS1 header preserves sub-kpc box_size_kpc and rvir_kpc
+    buf = io.BytesIO()
+    bridge.write_cgs1(buf, meta, arrays, stars)
+    _magic, _ver, _n, _z, cgs_box, _cx, _cy, _cz, cgs_rvir, _code, _flags = struct.unpack_from(
+        "<4sIQddddddII", buf.getvalue(), 0
+    )
+    assert cgs_box == pytest.approx(0.06)
+    assert cgs_rvir == pytest.approx(meta["rvir_kpc"])
+
+    # 2. Sub-kpc spherical radius crop (25 pc) and bbox crop (30 pc) on a boxless 0.10 kpc ISM volume
+    p_boxless = tmp_path / "ism_boxless.hdf5"
+    g = np.linspace(-0.05, 0.05, 5, dtype=np.float32)
+    xg, yg, zg = np.meshgrid(g, g, g, indexing="ij")
+    coords = np.stack([xg.reshape(-1), yg.reshape(-1), zg.reshape(-1)], axis=1)
+    _write_subkpc_ism_hdf5(p_boxless, box_kpc=None, coords_kpc=coords)
+
+    meta_boxless, *_ = bridge.load_parttype0_multifile(str(p_boxless))
+    assert 0.05 < meta_boxless["box_size_kpc"] < 0.25
+    assert meta_boxless["view_extent_kpc"] == pytest.approx(meta_boxless["box_size_kpc"])
+    assert 0.0 < meta_boxless["rvir_kpc"] < 0.25
+
+    meta_rad, *_ = bridge.load_parttype0_multifile(
+        str(p_boxless), center_kpc=(0.0, 0.0, 0.0), radius_kpc=0.025
+    )
+    assert meta_rad["box_size_kpc"] == pytest.approx(0.05)
+    assert meta_rad["view_extent_kpc"] == pytest.approx(0.05)
+    assert 0.0 < meta_rad["rvir_kpc"] <= 0.025 * 0.85 + 1e-9
+
+    meta_bbox, *_ = bridge.load_parttype0_multifile(
+        str(p_boxless), bbox=(-0.015, -0.015, -0.015, 0.015, 0.015, 0.015)
+    )
+    assert meta_bbox["box_size_kpc"] == pytest.approx(0.03)
+    assert meta_bbox["view_extent_kpc"] == pytest.approx(0.03)
+    assert 0.0 < meta_bbox["rvir_kpc"] <= 0.03 * 0.35 + 1e-9
+
+
+@pytest.mark.parametrize("bad_radius", [0.0, -0.1, float("nan"), float("inf")])
+def test_hdf5_bridge_rejects_nonpositive_or_nonfinite_radius(tmp_path: Path, bad_radius: float) -> None:
+    bridge = _load_bridge()
+    p = tmp_path / "ism_60pc.hdf5"
+    _write_subkpc_ism_hdf5(p, box_kpc=0.06)
+    with pytest.raises(ValueError, match="radius_kpc"):
+        bridge.load_parttype0_multifile(str(p), center_kpc=(0.03, 0.03, 0.03), radius_kpc=bad_radius)
+
+
+def test_hdf5_bridge_rejects_invalid_bbox_center_and_negative_boxsize(tmp_path: Path) -> None:
+    bridge = _load_bridge()
+    p = tmp_path / "ism_60pc.hdf5"
+    _write_subkpc_ism_hdf5(p, box_kpc=0.06)
+
+    # Zero-extent bbox (both CLI-style string parsing and direct API)
+    with pytest.raises(ValueError, match="extent must be finite and positive"):
+        bridge.load_parttype0_multifile(str(p), bbox=(0.02, 0.02, 0.02, 0.02, 0.02, 0.02))
+    with pytest.raises(ValueError, match="finite"):
+        bridge._parse_bbox("0,0,0,nan,1,1")
+    with pytest.raises(ValueError, match="finite"):
+        bridge.load_parttype0_multifile(str(p), center_kpc=(float("nan"), 0.0, 0.0))
+
+    # CLI rejects --radius <= 0 and nan
+    for bad_cli_r in ("0", "-1", "nan"):
+        proc = subprocess.run(
+            [sys.executable, str(BRIDGE), str(p), "--radius", bad_cli_r],
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 1
+        assert "radius_kpc" in proc.stderr
+
+    # Negative Header BoxSize rejected
+    p_neg_box = tmp_path / "neg_box.hdf5"
+    _write_subkpc_ism_hdf5(p_neg_box, box_kpc=-1.0)
+    with pytest.raises(ValueError, match="BoxSize"):
+        bridge.load_parttype0_multifile(str(p_neg_box))
+

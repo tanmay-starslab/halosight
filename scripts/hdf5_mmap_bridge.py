@@ -53,6 +53,9 @@ UNIT_MASS_G = 1.0e10 * MSUN_G        # 10^10 Msun in g
 UNIT_LENGTH_CM = 3.0856775814913673e21  # 1 kpc in cm (exact IAU 2012, matches universal_import.rs)
 UNIT_VEL_CMS = 1.0e5                 # 1 km/s in cm/s
 YR_TO_S = 3.15576e7
+# Tiny positive guard so degenerate/coincident cells never yield 0.0 kpc metadata,
+# while preserving sub-kpc ISM boxes (e.g. 0.01-0.5 kpc = 10-500 pc).
+MIN_POSITIVE_EXTENT_KPC = 1.0e-6
 
 # CGS1 v4 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
 CGS1_VERSION = 4
@@ -2162,7 +2165,50 @@ def _parse_center(raw: Optional[str]) -> Optional[tuple[float, float, float]]:
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if len(parts) != 3:
         raise ValueError(f"--center requires 3 comma-separated floats (x,y,z), got: {raw}")
-    return (float(parts[0]), float(parts[1]), float(parts[2]))
+    vals = (float(parts[0]), float(parts[1]), float(parts[2]))
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"--center coordinates must be finite, got: {vals}")
+    return vals
+
+
+def _validate_center_kpc(center_kpc: Optional[tuple[float, float, float]]) -> Optional[tuple[float, float, float]]:
+    """Validate optional 3D crop center [kpc]; reject non-finite coordinates."""
+    if center_kpc is None:
+        return None
+    if len(center_kpc) != 3:
+        raise ValueError(f"center_kpc must have 3 coordinates, got {center_kpc!r}")
+    vals = (float(center_kpc[0]), float(center_kpc[1]), float(center_kpc[2]))
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"center_kpc coordinates must be finite, got {center_kpc!r}")
+    return vals
+
+
+def _validate_radius_kpc(radius_kpc: Optional[float]) -> Optional[float]:
+    """Validate optional spherical crop radius [kpc]; reject <= 0 or non-finite values."""
+    if radius_kpc is None:
+        return None
+    r = float(radius_kpc)
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"radius_kpc must be a finite positive number, got {radius_kpc!r}")
+    return r
+
+
+def _validate_bbox_extent_kpc(bbox_span) -> float:
+    """Return max axis span [kpc] for a bbox; reject zero/negative or non-finite extents."""
+    eff_extent = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]))
+    if not math.isfinite(eff_extent) or eff_extent <= 0.0:
+        raise ValueError(
+            f"Invalid bbox: extent must be finite and positive, got {[float(v) for v in bbox_span]}"
+        )
+    return eff_extent
+
+
+def _resolve_view_extent_kpc(box_size_kpc: float, crop_radius_kpc: Optional[float]) -> float:
+    """Return active view extent [kpc] without a 1.0 kpc floor (preserves sub-kpc ISM boxes)."""
+    extent = 2.0 * crop_radius_kpc if crop_radius_kpc is not None else float(box_size_kpc)
+    if not math.isfinite(extent) or extent <= 0.0:
+        raise ValueError(f"view_extent_kpc must be a finite positive number, got {extent!r}")
+    return extent
 
 
 def _attach_signed_lists(argv: list[str], options: tuple[str, ...]) -> list[str]:
@@ -3212,6 +3258,8 @@ def load_parttype0_multifile(
     """
     import numpy as np
 
+    radius_kpc = _validate_radius_kpc(radius_kpc)
+    center_kpc = _validate_center_kpc(center_kpc)
     t_start = time.perf_counter()
     shards, _ = discover_hdf5_shards(path)
     if not shards:
@@ -3306,11 +3354,18 @@ def load_parttype0_multifile(
             hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
         # SWIFT stores h; the deposit kernels take the support radius H = kernel_gamma * h.
         hsml_to_support = _swift_kernel_gamma(f0, units_info["warnings"].append) if sim_code == "SWIFT" else 1.0
-        has_box_size = ("BoxSize" in header0) or (
-            bool(units_info.get("units_from_hydro"))
-            and "hydro" in f0
-            and "boxlen" in f0["hydro"].attrs
-        )
+        if primary_box_raw is not None and primary_box_raw < 0.0:
+            raise ValueError(
+                f"Header BoxSize must be non-negative, got {primary_box_raw!r}"
+            )
+        has_box_size = (
+            ("BoxSize" in header0)
+            or (
+                bool(units_info.get("units_from_hydro"))
+                and "hydro" in f0
+                and "boxlen" in f0["hydro"].attrs
+            )
+        ) and header_box_kpc is not None and math.isfinite(header_box_kpc) and header_box_kpc > 0.0
 
     # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
     load_warnings = units_info["warnings"]
@@ -3330,6 +3385,10 @@ def load_parttype0_multifile(
     if not has_box_size:
         _warn_once("Header BoxSize not found; periodic wrapping is off")
     periodic_box = header_box_kpc if (has_box_size and header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
+    bbox_center_pre = bbox_span_pre = None
+    if bbox is not None:
+        bbox_center_pre, _, bbox_span_pre = _bbox_center_and_extent(bbox, periodic_box)
+        _validate_bbox_extent_kpc(bbox_span_pre)
 
     # Determine active shard indices (respecting .cgs-idx shard/brick culling before touching bulk files)
     active_shard_indices: list[int] = []
@@ -3425,8 +3484,8 @@ def load_parttype0_multifile(
     # Resolve sphere center when radius_kpc is specified
     sphere_center = None
     radius_sq = None
-    if radius_kpc is not None and radius_kpc > 0.0:
-        radius_sq = float(radius_kpc) * float(radius_kpc)
+    if radius_kpc is not None:
+        radius_sq = radius_kpc * radius_kpc
         if center_kpc is not None:
             sphere_center = np.array(center_kpc, dtype=np.float64)
         elif cutout_center is not None:
@@ -3957,7 +4016,8 @@ def load_parttype0_multifile(
     if sphere_center is not None:
         center = sphere_center
     elif bbox is not None:
-        center, _, bbox_span = _bbox_center_and_extent(bbox, periodic_box)
+        center = bbox_center_pre
+        bbox_span = bbox_span_pre
     elif center_kpc is not None:
         center = np.array(center_kpc, dtype=np.float64)
     elif cutout_center is not None:
@@ -3981,28 +4041,31 @@ def load_parttype0_multifile(
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
+    finite_r = r_all[np.isfinite(r_all)] if n > 0 else r_all
     if not has_box_size:
         # No header box: size from the loaded cells, not the 1000-code-unit fallback.
-        header_box_kpc = max(2.0 * float(np.max(r_all)), 1.0) if n > 0 else 1.0
-    r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
-    r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
+        header_box_kpc = (
+            max(2.0 * float(np.max(finite_r)), MIN_POSITIVE_EXTENT_KPC)
+            if finite_r.size > 0
+            else 1.0
+        )
+    r_p95 = float(np.percentile(finite_r, 95.0)) if finite_r.size > 0 else 100.0
+    r_p90 = float(np.percentile(finite_r, 90.0)) if finite_r.size > 0 else 0.5 * header_box_kpc
 
     full_box = False
     crop_radius_kpc: Optional[float] = None
-    if radius_kpc is not None and radius_kpc > 0.0:
-        crop_radius_kpc = float(radius_kpc)
-        box_size_kpc = header_box_kpc if has_box_size else max(2.0 * crop_radius_kpc, 1.0)
-        rvir_kpc = max(min(r_p90, crop_radius_kpc * 0.85), 1.0)
+    if radius_kpc is not None:
+        crop_radius_kpc = radius_kpc
+        box_size_kpc = header_box_kpc if has_box_size else 2.0 * crop_radius_kpc
+        rvir_kpc = max(min(r_p90, crop_radius_kpc * 0.85), MIN_POSITIVE_EXTENT_KPC)
     elif bbox is not None:
-        if bbox_span is None:
-            _, _, bbox_span = _bbox_center_and_extent(bbox, periodic_box)
-        eff_extent = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]), 1.0)
+        eff_extent = _validate_bbox_extent_kpc(bbox_span)
         crop_radius_kpc = 0.5 * eff_extent
         box_size_kpc = header_box_kpc if has_box_size else eff_extent
-        rvir_kpc = min(r_p90, eff_extent * 0.35)
-    elif cutout_half_kpc is not None and cutout_half_kpc > 0.0:
+        rvir_kpc = max(min(r_p90, eff_extent * 0.35), MIN_POSITIVE_EXTENT_KPC)
+    elif cutout_half_kpc is not None and math.isfinite(cutout_half_kpc) and cutout_half_kpc > 0.0:
         box_size_kpc = 2.0 * cutout_half_kpc
-        rvir_kpc = min(r_p90, cutout_half_kpc * 0.62)
+        rvir_kpc = max(min(r_p90, cutout_half_kpc * 0.62), MIN_POSITIVE_EXTENT_KPC)
     elif header_box_kpc > 2.2 * (2.0 * max(r_p95, 1.0)):
         # Subhalo cutout or cosmological zoom-in inside a much larger cosmological box.
         # For cosmological zoom-ins (e.g. FIRE-2 m11d), the high-resolution Lagrangian region
@@ -4052,7 +4115,7 @@ def load_parttype0_multifile(
             rvir_kpc = min(rvir_est, half_kpc * 0.65)
     else:
         box_size_kpc = header_box_kpc
-        rvir_kpc = max(r_p90, 1.0)
+        rvir_kpc = max(r_p90, MIN_POSITIVE_EXTENT_KPC)
         # Uncropped cosmological box: keep the simulation axes, since one galaxy's disk
         # must not set the frame of the whole volume. Isolated runs keep their disk frame.
         full_box = (
@@ -4067,12 +4130,12 @@ def load_parttype0_multifile(
             coord_scale=coord_scale,
             center=center,
             periodic_box=periodic_box,
-            rvir_kpc=max(rvir_kpc, 1.0),
+            rvir_kpc=max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
             warn=_warn_once,
         )
 
     # Subtract systemic velocity using inner galaxy gas
-    view_extent_kpc = max(2.0 * crop_radius_kpc, 1.0) if crop_radius_kpc is not None else box_size_kpc
+    view_extent_kpc = _resolve_view_extent_kpc(box_size_kpc, crop_radius_kpc)
     r_inner = min(30.0, 0.15 * view_extent_kpc * 0.5)
     inner_mask = r_all < r_inner
     if int(np.count_nonzero(inner_mask)) >= 32:
@@ -4169,8 +4232,9 @@ def load_parttype0_multifile(
         "redshift": z,
         "box_size_kpc": box_size_kpc,
         "crop_radius_kpc": crop_radius_kpc,
+        "view_extent_kpc": view_extent_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
-        "rvir_kpc": max(rvir_kpc, 1.0),
+        "rvir_kpc": max(rvir_kpc, MIN_POSITIVE_EXTENT_KPC),
         "code_type": code_type,
         "xhat": (1.0, 0.0, 0.0),
         "yhat": (0.0, 1.0, 0.0),
@@ -4705,12 +4769,14 @@ def amr_cells_from_yt(
     in the same units and conventions as the HDF5 path."""
     import numpy as np
 
+    radius_kpc = _validate_radius_kpc(radius_kpc)
+    center_kpc = _validate_center_kpc(center_kpc)
     t0 = time.perf_counter()
     per = np.asarray(ds.periodicity, dtype=bool)
     domain_kpc = ds.domain_width.to("kpc").d
     left_kpc = ds.domain_left_edge.to("kpc").d
     right_kpc = ds.domain_right_edge.to("kpc").d
-    has_radius = radius_kpc is not None and radius_kpc > 0.0
+    has_radius = radius_kpc is not None
 
     bbox_center = None
     bbox_span = None
@@ -4719,6 +4785,7 @@ def amr_cells_from_yt(
         boxes, bbox_center, bbox_span = _yt_periodic_bbox_boxes(
             bbox, left_kpc, right_kpc, domain_kpc, per
         )
+        _validate_bbox_extent_kpc(bbox_span)
         yt_boxes = [
             ds.box(
                 ds.arr(le, "kpc").to("code_length"),
@@ -4747,11 +4814,11 @@ def amr_cells_from_yt(
         )
         if box_region is not None:
             region = ds.intersection([region, box_region])
-        crop_radius_kpc = float(radius_kpc)
-        box_size_kpc = domain_max_kpc if domain_max_kpc > 0.0 else max(2.0 * crop_radius_kpc, 1.0)
+        crop_radius_kpc = radius_kpc
+        box_size_kpc = domain_max_kpc if domain_max_kpc > 0.0 else 2.0 * crop_radius_kpc
     elif box_region is not None:
         region = box_region
-        eff_extent = max(float(np.max(bbox_span)), 1.0)
+        eff_extent = _validate_bbox_extent_kpc(bbox_span)
         crop_radius_kpc = 0.5 * eff_extent
         box_size_kpc = domain_max_kpc if domain_max_kpc > 0.0 else eff_extent
     else:
@@ -4870,11 +4937,12 @@ def amr_cells_from_yt(
         x_hi = np.clip(cols["hi_raw"], 0.0, 1.0)
     else:
         x_hi = np.zeros(n, dtype=np.float64)
+    view_extent_kpc = _resolve_view_extent_kpc(box_size_kpc, crop_radius_kpc)
     norms = np.linalg.norm(coords, axis=1)
     finite_norms = norms[np.isfinite(norms)]
-    r_p90 = float(np.percentile(finite_norms, 90.0)) if finite_norms.size else 1.0
+    r_p90 = float(np.percentile(finite_norms, 90.0)) if finite_norms.size else 0.5 * view_extent_kpc
     if not math.isfinite(r_p90):
-        r_p90 = 1.0
+        r_p90 = 0.5 * view_extent_kpc
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
     arrays = {
@@ -4905,14 +4973,14 @@ def amr_cells_from_yt(
         if (is_periodic_full_box and is_cubic_domain)
         else None
     )
-    view_extent_kpc = max(2.0 * crop_radius_kpc, 1.0) if crop_radius_kpc is not None else box_size_kpc
     meta = {
         "num_cells": n,
         "redshift": float(getattr(ds, "current_redshift", 0.0) or 0.0),
         "box_size_kpc": box_size_kpc,
         "crop_radius_kpc": crop_radius_kpc,
+        "view_extent_kpc": view_extent_kpc,
         "center_kpc": (float(center[0]), float(center[1]), float(center[2])),
-        "rvir_kpc": max(min(r_p90, 0.5 * view_extent_kpc), 1.0),
+        "rvir_kpc": max(min(r_p90, 0.5 * view_extent_kpc), MIN_POSITIVE_EXTENT_KPC),
         "code_type": code_type,
         "periodic": is_periodic_full_box,
         "periodic_origin_kpc": periodic_origin_kpc,
