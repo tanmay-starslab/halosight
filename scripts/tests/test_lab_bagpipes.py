@@ -170,6 +170,7 @@ def test_manifest_hygiene_and_missing_env_preflight(tmp_path):
     assert MANIFEST["env"] == "sed"
     assert MANIFEST["upstream"]["package"] == "bagpipes"
     assert MANIFEST["upstream"]["backend_id"] == "bagpipes"
+    assert MANIFEST["upstream"]["licence"] == "GPL-3.0"
     assert DEMO.is_file()
 
     # Static-import hygiene: adapter.py must not use dynamic importlib.import_module or __import__
@@ -271,6 +272,111 @@ def test_offline_validation_and_stub_execution(tmp_path, monkeypatch):
     res_spec = mod.compute({"observations": str(spec_file)}, _defaults(mode="forward_model", figure=False))
     assert res_spec["data_kind"] == "spectrum"
     assert res_spec["chi2"] is not None
+
+    # 4. Headerless >=25-band photometry ([band, wave, flux, err]) stays photometry under data_kind='auto'
+    hl_phot = tmp_path / "headerless_26_bands.dat"
+    hl_lines = [
+        f"filt_{i:02d} {2.5 - 0.05 * i if i % 2 else 0.35 + 0.05 * i:.4f} {0.5 + 0.1 * i:.4f} 0.05"
+        for i in range(26)
+    ]
+    hl_phot.write_text("\n".join(hl_lines) + "\n", encoding="utf-8")
+    res_hl_phot = mod.compute({"observations": str(hl_phot)}, _defaults(mode="forward_model", figure=False))
+    assert res_hl_phot["data_kind"] == "photometry"
+    assert res_hl_phot["n_observations"] == 26
+    assert len(res_hl_phot["photometry"]) == 26
+
+    # Headered table with fwhm_a (and no band col) >=25 rows stays photometry, and unitless wave > 100 infers Angstrom
+    fwhm_a_csv = tmp_path / "fwhm_a_26.csv"
+    fwhm_a_csv.write_text(
+        "wave,fwhm_a,flux_ujy,err_ujy\n"
+        + "\n".join(f"{3500.0 + 100.0 * i:.1f},200.0,1.0,0.05" for i in range(26))
+        + "\n",
+        encoding="utf-8",
+    )
+    res_fwhm_a = mod.compute({"observations": str(fwhm_a_csv)}, _defaults(mode="forward_model", figure=False))
+    assert res_fwhm_a["data_kind"] == "photometry"
+    assert res_fwhm_a["photometry"][0]["wave_um"] == pytest.approx(0.35, abs=1e-5)
+
+    # 5. Zero-valued posterior median (dust:Av == 0.0) must not be clobbered by av_mag fallback
+    import bagpipes as bp_stub
+
+    orig_fit_cls = bp_stub.fit
+
+    class _ZeroAvFit(orig_fit_cls):
+        def __init__(self, galaxy, fit_instructions, run=".", n_posterior=500):
+            super().__init__(galaxy, fit_instructions, run=run, n_posterior=n_posterior)
+            self.posterior.samples["dust:Av"] = np.zeros(40, dtype=float)
+
+    monkeypatch.setattr(bp_stub, "fit", _ZeroAvFit)
+    calls["model_galaxy"].clear()
+    res_zero_av = mod.compute({"observations": str(DEMO)}, _defaults(mode="fit", av_mag=0.75, figure=False))
+    assert calls["model_galaxy"][-1][0]["dust"]["Av"] == 0.0
+    av_rec = next(r for r in res_zero_av["posterior_summary"] if r["key"] == "dust:Av")
+    assert av_rec["median"] == 0.0
+
+    # 6. Exact chi2_red dof across SFH / fixed-z modes and nonpositive dof handling
+    monkeypatch.setattr(bp_stub, "fit", orig_fit_cls)
+    res_dbl_free = mod.compute({"observations": str(DEMO)}, _defaults(mode="fit", sfh_model="dblplaw", redshift_window=0.35, figure=False))
+    assert res_dbl_free["chi2_red"] == pytest.approx(res_dbl_free["chi2"] / (8 - 5), rel=1e-12)
+
+    res_dbl_fixed_z = mod.compute({"observations": str(DEMO)}, _defaults(mode="fit", sfh_model="dblplaw", redshift_window=0.0, figure=False))
+    assert res_dbl_fixed_z["chi2_red"] == pytest.approx(res_dbl_fixed_z["chi2"] / (8 - 4), rel=1e-12)
+
+    res_del_free = mod.compute({"observations": str(DEMO)}, _defaults(mode="fit", sfh_model="delayed", redshift_window=0.35, figure=False))
+    assert res_del_free["chi2_red"] == pytest.approx(res_del_free["chi2"] / (8 - 6), rel=1e-12)
+
+    # Nonpositive dof (4 bands < 5 free params) returns finite chi2 and chi2_red=None
+    four_bands = tmp_path / "four_bands.csv"
+    four_bands.write_text(
+        "band,wave_um,flux_ujy,err_ujy\nu,0.35,0.1,0.01\ng,0.48,0.2,0.01\nr,0.62,0.3,0.01\ni,0.76,0.4,0.01\n",
+        encoding="utf-8",
+    )
+    res_nonpos_dof = mod.compute({"observations": str(four_bands)}, _defaults(mode="fit", sfh_model="dblplaw", redshift_window=0.35, figure=False))
+    assert res_nonpos_dof["chi2"] is not None
+    assert res_nonpos_dof["chi2_red"] is None
+
+    # Spectrum fit also subtracts actual free params (30 - 5 = 25)
+    res_spec_fit = mod.compute({"observations": str(spec_file)}, _defaults(mode="fit", sfh_model="dblplaw", redshift_window=0.35, figure=False))
+    assert res_spec_fit["chi2_red"] == pytest.approx(res_spec_fit["chi2"] / (30 - 5), rel=1e-12)
+
+    # 7. Unrounded residual chi2 on faint fluxes (where rounded err_obs_ujy == 0.0) in both photometry and spectrum
+    orig_model_galaxy = bp_stub.model_galaxy
+
+    class _FaintModelGalaxy:
+        def __init__(self, model_components, filt_list=None, spec_wavs=None, phot_units="ergscma"):
+            self.sfh = types.SimpleNamespace(formed_mass=10.8, stellar_mass=10.55, sfr=1.0, mass_weighted_age=2.0)
+            self.photometry = np.full(len(filt_list), 1.0e-6, dtype=float) if filt_list else None
+            if spec_wavs is not None:
+                wavs = np.asarray(spec_wavs, dtype=float)
+                c_ang_s = 2.99792458e18
+                # f_lam corresponding to 1.0e-6 uJy at each wavelength
+                flam = 1.0e-6 * 1.0e-29 * c_ang_s / (wavs ** 2)
+                self.spectrum = np.column_stack([wavs, flam])
+            else:
+                self.spectrum = None
+
+    monkeypatch.setattr(bp_stub, "model_galaxy", _FaintModelGalaxy)
+    faint_phot = tmp_path / "faint_phot.csv"
+    faint_phot.write_text(
+        "band,wave_um,flux_ujy,err_ujy\nb1,0.45,1.2e-6,1.0e-7\nb2,0.85,1.2e-6,1.0e-7\n",
+        encoding="utf-8",
+    )
+    res_faint_phot = mod.compute({"observations": str(faint_phot)}, _defaults(mode="forward_model", figure=False))
+    assert res_faint_phot["photometry"][0]["err_obs_ujy"] == 0.0
+    assert res_faint_phot["chi2"] == pytest.approx(8.0, rel=1e-9)
+    assert res_faint_phot["chi2_red"] == pytest.approx(4.0, rel=1e-9)
+
+    faint_spec = tmp_path / "faint_spec.dat"
+    faint_spec.write_text(
+        "\n".join(f"{4000.0 + i * 20.0:.1f} 1.2e-6 1.0e-7" for i in range(30)) + "\n",
+        encoding="utf-8",
+    )
+    res_faint_spec = mod.compute({"observations": str(faint_spec)}, _defaults(mode="forward_model", figure=False))
+    assert res_faint_spec["data_kind"] == "spectrum"
+    assert res_faint_spec["spectrum"][0]["err_obs_ujy"] == 0.0
+    assert res_faint_spec["chi2"] == pytest.approx(120.0, rel=1e-9)
+    assert res_faint_spec["chi2_red"] == pytest.approx(4.0, rel=1e-9)
+    monkeypatch.setattr(bp_stub, "model_galaxy", orig_model_galaxy)
 
 
 def test_real_upstream_bagpipes_forward_and_fit(tmp_path):

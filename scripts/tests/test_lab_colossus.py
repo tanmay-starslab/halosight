@@ -94,7 +94,9 @@ def _run_job(py: Path, tmp_path: Path, inputs: dict, options: dict):
 
 def _install_stub_colossus(monkeypatch):
     """Install minimal offline colossus stub in sys.modules for unit tests."""
-    calls = {"setCosmology": [], "splashbackModel": []}
+    import warnings
+
+    calls = {"setCosmology": [], "splashbackModel": [], "compositeProfile": []}
 
     col_mod = types.ModuleType("colossus")
     cosmo_pkg = types.ModuleType("colossus.cosmology")
@@ -146,11 +148,16 @@ def _install_stub_colossus(monkeypatch):
     comp_mod = types.ModuleType("colossus.halo.profile_composite")
     splash_mod = types.ModuleType("colossus.halo.splashback")
 
-    conc_mod.concentration = lambda m, mdef, z, model="diemer19": (
-        7.5 * ((np.asarray(m, dtype=float) / 1e14) ** (-0.09))
-        if np.asarray(m).ndim > 0
-        else 7.5 * ((float(m) / 1e14) ** (-0.09))
-    )
+    def fake_conc(m, mdef, z, model="diemer19"):
+        if model == "dutton14" and float(z) > 6.0:
+            warnings.warn("Model dutton14 outside redshift validity range.", UserWarning)
+        return (
+            7.5 * ((np.asarray(m, dtype=float) / 1e14) ** (-0.09))
+            if np.asarray(m).ndim > 0
+            else 7.5 * ((float(m) / 1e14) ** (-0.09))
+        )
+
+    conc_mod.concentration = fake_conc
     mass_adv_mod.changeMassDefinitionCModel = lambda m, z, m_in, m_out, c_model="diemer19": (float(m) * 0.85, 950.0, 5.2)
     mass_defs_mod.changeMassDefinition = lambda m, c, z, m_in, m_out: (float(m), 1100.0, float(c) * 1.1)
 
@@ -162,12 +169,20 @@ def _install_stub_colossus(monkeypatch):
 
     nfw_mod.NFWProfile = lambda **kw: _FakeProf()
     ein_mod.EinastoProfile = lambda **kw: _FakeProf()
-    comp_mod.compositeProfile = lambda *a, **kw: _FakeProf()
+
+    def fake_comp(*args, **kwargs):
+        calls["compositeProfile"].append((args, kwargs))
+        return _FakeProf()
+
+    comp_mod.compositeProfile = fake_comp
 
     def fake_splash(q_out, Gamma=2.0, nu200m=1.0, z=0.0, model="diemer20", statistic="median", rspdef=None):
         if rspdef is None or nu200m is None:
             raise ValueError("rspdef and nu200m are required in colossus >= 1.3")
         calls["splashbackModel"].append({"Gamma": Gamma, "nu200m": nu200m, "z": z, "rspdef": rspdef})
+        if float(nu200m) > 5.0 or float(nu200m) < 0.0 or float(z) > 8.0 or float(z) < 0.0:
+            warnings.warn("Found no input values within the limits of model diemer20.", UserWarning)
+            return np.array([], dtype=float), np.array([False])
         return 0.54 * (1.0 + 0.53 * 0.31) * (1.0 + 1.36 * math.exp(-Gamma / 3.04)), np.array([True])
 
     splash_mod.splashbackModel = fake_splash
@@ -274,9 +289,40 @@ def test_offline_validation_and_stub_analyze(tmp_path, monkeypatch):
     assert summary["n_catalog"] == 4
     assert calls["setCosmology"][0][0] == "planck18"
     assert calls["splashbackModel"][0]["rspdef"] == "sp-apr-mn"
+    assert calls["compositeProfile"][0][1]["outer_names"] == ["mean", "pl"]
     assert (job / "artifacts" / "summary.json").is_file()
     assert (job / "artifacts" / "catalog.json").is_file()
     assert (job / "artifacts" / "results.json").is_file()
+
+    # Out-of-range diemer20 (z > 8 and nu200m > 5) + concentration warning surfacing
+    res_highz = mod.compute({}, _defaults(redshift=10.0, conc_model="dutton14", figure=False))
+    assert res_highz["r_sp_over_r200m"] is None
+    assert res_highz["r_sp_kpc_h"] is None
+    assert any("diemer20" in w for w in res_highz["warnings"])
+    assert any("dutton14" in w for w in res_highz["warnings"])
+
+    res_highm = mod.compute({}, _defaults(log10_halo_mass=16.0, redshift=1.0, figure=False))
+    assert res_highm["nu200m"] > 5.0
+    assert res_highm["r_sp_over_r200m"] is None
+    assert res_highm["r_sp_kpc_h"] is None
+    assert any("diemer20" in w for w in res_highm["warnings"])
+
+    # Mixed catalog with one valid row and one out-of-range row, plus figure generation with r_sp=None
+    mix_cat = tmp_path / "mix_cat.csv"
+    mix_cat.write_text("halo_id,log10_mass,z\nin_bounds,13.5,0.5\nout_bounds,14.5,2.5\n", encoding="utf-8")
+    job_oob = tmp_path / "offline_oob_job"
+    job_oob.mkdir()
+    ctx_oob = rt_mod.LabContext(job_oob)
+    try:
+        summary_oob = mod.analyze(ctx_oob, {"halo_catalog": str(mix_cat)}, _defaults(redshift=10.0, figure=True))
+    finally:
+        ctx_oob.close()
+    assert summary_oob["r_sp_over_r200m"] is None
+    res_oob = json.loads((job_oob / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_oob["catalog"][0]["r_sp_over_r200m"] is not None
+    assert res_oob["catalog"][1]["r_sp_over_r200m"] is None
+    assert res_oob["catalog"][1]["r_sp_kpc_h"] is None
+    assert (job_oob / "artifacts" / "diagnostics.png").is_file()
 
 
 def test_real_upstream_colossus_and_run_py_parity(tmp_path):
@@ -332,7 +378,45 @@ def test_real_upstream_colossus_and_run_py_parity(tmp_path):
     assert len(res2["catalog"]) == 1
     assert res2["r_sp_over_r200m"] < res1["r_sp_over_r200m"]
 
-    # 3. Invalid input fails loudly
+    # 3. Real upstream diemer20 out-of-range (z=10.0, nu200m>5, and catalog row) returns None + warning cleanly
+    oob_cat = tmp_path / "oob_cat.csv"
+    oob_cat.write_text("halo_id,log10_mass,z\nlow_z,13.5,0.5\nhigh_nu,14.5,2.5\n", encoding="utf-8")
+    job_oob_real = tmp_path / "run_oob_real"
+    job_oob_real.mkdir()
+    proc_oob, job_oob_r, _ = _run_job(
+        py,
+        job_oob_real,
+        {"halo_catalog": str(oob_cat)},
+        _defaults(redshift=10.0, figure=True, grid_points=24),
+    )
+    assert proc_oob.returncode == 0, proc_oob.stdout + proc_oob.stderr
+    res_oob_r = json.loads((job_oob_r / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_oob_r["r_sp_over_r200m"] is None
+    assert res_oob_r["r_sp_kpc_h"] is None
+    assert res_oob_r["profile_curve"][0]["rho_dk14"] is None
+    assert res_oob_r["catalog"][0]["r_sp_over_r200m"] is not None
+    assert res_oob_r["catalog"][1]["r_sp_over_r200m"] is None
+    assert any("diemer20" in w for w in res_oob_r["warnings"])
+    assert any("DK14" in w for w in res_oob_r["warnings"])
+    assert (job_oob_r / "artifacts" / "diagnostics.png").is_file()
+
+    job_nu_real = tmp_path / "run_nu_real"
+    job_nu_real.mkdir()
+    proc_nu, job_nu_r, _ = _run_job(
+        py,
+        job_nu_real,
+        {},
+        _defaults(redshift=3.0, log10_halo_mass=14.0, conc_model="dutton14", figure=False, grid_points=24),
+    )
+    assert proc_nu.returncode == 0, proc_nu.stdout + proc_nu.stderr
+    res_nu_r = json.loads((job_nu_r / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res_nu_r["nu200m"] > 5.0
+    assert res_nu_r["r_sp_over_r200m"] is None
+    assert res_nu_r["profile_curve"][0]["rho_dk14"] is not None
+    assert any("diemer20" in w for w in res_nu_r["warnings"])
+    assert any("dutton14" in w or "redshift" in w.lower() for w in res_nu_r["warnings"])
+
+    # 4. Invalid input fails loudly
     bad_cat = tmp_path / "bad_cat.csv"
     bad_cat.write_text("halo_id,log10_mass,z\nh1,25.0,0.0\n", encoding="utf-8")
     job3_dir = tmp_path / "bad_job"

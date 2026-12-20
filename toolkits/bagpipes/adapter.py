@@ -199,6 +199,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric value on row {line_no}: {line!r}") from exc
                 w_is_angstrom = w_key.endswith("_a")
+                w_is_micron = w_key.endswith("_um")
                 fw_is_angstrom = fw_key is not None and fw_key.endswith("_a")
             else:
                 # Headerless: either [band, wave, flux, err] or [wave, flux, err]
@@ -224,6 +225,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     raise ValueError(f"Non-numeric observation row {line_no}: {line!r}") from exc
                 fw_raw = None
                 w_is_angstrom = False
+                w_is_micron = False
                 fw_is_angstrom = False
 
             if not (math.isfinite(w_raw) and math.isfinite(f_val) and math.isfinite(e_val)):
@@ -239,6 +241,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "band": band_lbl,
                 "w_raw": w_raw,
                 "w_is_angstrom": w_is_angstrom,
+                "w_is_micron": w_is_micron,
                 "fw_raw": fw_raw,
                 "fw_is_angstrom": fw_is_angstrom,
                 "flux_ujy": f_val,
@@ -248,9 +251,13 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if not obs_points:
             raise ValueError("Observations table contains zero numeric data rows")
 
-        # Resolve wavelength units (headerless > 100 treated as Angstrom)
+        # Resolve wavelength units (headerless or unitless header > 100 treated as Angstrom)
         median_w = float(np.median([p["w_raw"] for p in obs_points]))
-        assume_angstrom = any(p["w_is_angstrom"] for p in obs_points) or (header_cols is None and median_w > 100.0)
+        has_unit_col = any(p["w_is_angstrom"] or p["w_is_micron"] for p in obs_points)
+        assume_angstrom = any(p["w_is_angstrom"] for p in obs_points) or (not has_unit_col and median_w > 100.0)
+        if header_cols is not None and not has_unit_col and median_w > 100.0:
+            log("bagpipes: inferred Angstrom units for unitless wavelength column (median > 100)")
+        has_explicit_band = any(bool(pt["band"]) for pt in obs_points)
         for idx, pt in enumerate(obs_points, start=1):
             w_um = pt["w_raw"] * 1.0e-4 if assume_angstrom else pt["w_raw"]
             pt["wave_um"] = w_um
@@ -263,7 +270,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 pt["band"] = f"band_{idx:02d}"
 
         if data_kind_req == "auto":
-            has_band_col = (header_cols is not None and any(k in header_cols for k in ("band", "filter", "name", "fwhm_um")))
+            has_band_col = has_explicit_band or (
+                header_cols is not None
+                and any(k in header_cols for k in ("band", "filter", "name", "fwhm_um", "width_um", "fwhm_a"))
+            )
             resolved_kind = "spectrum" if (len(obs_points) >= 25 and not has_band_col) else "photometry"
         else:
             resolved_kind = data_kind_req
@@ -382,6 +392,17 @@ def compute(inputs, opt, log=print, _plot_data=None):
             if include_nebular:
                 fit_inst["nebular"] = {"logU": log_u}
 
+            def _count_free_params(inst):
+                n_free = 0
+                for val in inst.values():
+                    if isinstance(val, dict):
+                        n_free += _count_free_params(val)
+                    elif isinstance(val, tuple) and len(val) == 2:
+                        n_free += 1
+                return n_free
+
+            n_free_params = _count_free_params(fit_inst)
+
             is_spec = resolved_kind == "spectrum"
             fluxes_ujy = np.asarray([p["flux_ujy"] for p in obs_points], dtype=float)
             errs_ujy = np.asarray([p["err_ujy"] for p in obs_points], dtype=float)
@@ -457,12 +478,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 posterior_summary.append(rec)
                 return fin(p50)
 
-            z_best = _pct("redshift", "Redshift z") or redshift
-            m_form_best = _pct(f"{sfh_model}:massformed", "log10(M_formed / M_sun)", "Msun") or log10_mass
-            zmet_best = _pct(f"{sfh_model}:metallicity", "Metallicity Z / Z_sun", "Z_sun") or metallicity
-            tau_best = _pct(f"{sfh_model}:tau", "SFH timescale tau", "Gyr") or tau_gyr
-            age_best = _pct(f"{sfh_model}:age", "SFH age", "Gyr") or age_gyr
-            av_best = _pct("dust:Av", "Attenuation A_V", "mag") or av_mag
+            def _pick(val, fallback):
+                return val if val is not None else fallback
+
+            z_best = _pick(_pct("redshift", "Redshift z"), redshift)
+            m_form_best = _pick(_pct(f"{sfh_model}:massformed", "log10(M_formed / M_sun)", "Msun"), log10_mass)
+            zmet_best = _pick(_pct(f"{sfh_model}:metallicity", "Metallicity Z / Z_sun", "Z_sun"), metallicity)
+            tau_best = _pick(_pct(f"{sfh_model}:tau", "SFH timescale tau", "Gyr"), tau_gyr)
+            age_best = _pick(_pct(f"{sfh_model}:age", "SFH age", "Gyr"), age_gyr)
+            av_best = _pick(_pct("dust:Av", "Attenuation A_V", "mag"), av_mag)
             _pct("stellar_mass", "log10(M_* / M_sun)", "Msun")
             _pct("sfr", "SFR (100 Myr)", "Msun/yr")
             _pct("mass_weighted_age", "Mass-weighted age", "Gyr")
@@ -537,6 +561,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     phot_units="mujy",
                 )
             active_z = redshift
+            n_free_params = 0
+
+        def _chi2_stats(diffs):
+            if not diffs:
+                return None, None
+            c2 = fin(sum(diffs))
+            dof = len(diffs) - n_free_params
+            c2_red = fin(c2 / dof) if (c2 is not None and dof > 0) else None
+            return c2, c2_red
 
         sfh_obj = getattr(mod_best, "sfh", None)
         stellar_mass = fin(getattr(sfh_obj, "stellar_mass", log10_mass))
@@ -546,6 +579,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         if filt_points:
             phot_mod = np.asarray(getattr(mod_best, "photometry", []), dtype=float).ravel()
+            phot_diffs = []
             for idx, pt in enumerate(filt_points):
                 f_mod = fin(phot_mod[idx]) if idx < phot_mod.size else None
                 f_obs = fin(pt.get("flux_ujy"))
@@ -559,41 +593,34 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     "flux_model_ujy": round(f_mod, 6) if f_mod is not None else None,
                     "ab_mag_model": round(ab_mag, 4) if ab_mag is not None else None,
                 })
+                if obs_points and resolved_kind == "photometry":
+                    if f_obs is not None and f_mod is not None and e_obs is not None and e_obs > 0.0:
+                        phot_diffs.append(((f_obs - f_mod) / e_obs) ** 2)
             if obs_points and resolved_kind == "photometry":
-                diffs = [
-                    ((r["flux_obs_ujy"] - r["flux_model_ujy"]) / r["err_obs_ujy"]) ** 2
-                    for r in phot_rows
-                    if r["flux_obs_ujy"] is not None and r["flux_model_ujy"] is not None and r["err_obs_ujy"]
-                ]
-                if diffs:
-                    chi2 = fin(sum(diffs))
-                    chi2_red = fin(sum(diffs) / max(len(diffs) - (4 if do_fit else 0), 1))
+                chi2, chi2_red = _chi2_stats(phot_diffs)
 
         spec_arr = np.asarray(getattr(mod_best, "spectrum", []), dtype=float)
         if spec_arr.ndim == 2 and spec_arr.shape[1] >= 2:
+            spec_diffs = []
             for idx, row in enumerate(spec_arr):
                 w_a = float(row[0])
                 flam = float(row[1])
                 if not (math.isfinite(w_a) and math.isfinite(flam)):
                     continue
                 f_mod_ujy = max(0.0, flam * (w_a ** 2) / c_ang_s * 1.0e29)
-                f_obs = obs_points[idx]["flux_ujy"] if (obs_points and resolved_kind == "spectrum" and idx < len(obs_points)) else None
-                e_obs = obs_points[idx]["err_ujy"] if (obs_points and resolved_kind == "spectrum" and idx < len(obs_points)) else None
+                f_obs = fin(obs_points[idx]["flux_ujy"]) if (obs_points and resolved_kind == "spectrum" and idx < len(obs_points)) else None
+                e_obs = fin(obs_points[idx]["err_ujy"]) if (obs_points and resolved_kind == "spectrum" and idx < len(obs_points)) else None
                 spec_rows.append({
                     "wave_obs_um": round(w_a * 1.0e-4, 5),
                     "flux_model_ujy": round(f_mod_ujy, 6),
                     "flux_obs_ujy": round(f_obs, 6) if f_obs is not None else None,
                     "err_obs_ujy": round(e_obs, 6) if e_obs is not None else None,
                 })
+                if obs_points and resolved_kind == "spectrum":
+                    if f_obs is not None and e_obs is not None and e_obs > 0.0:
+                        spec_diffs.append(((f_obs - f_mod_ujy) / e_obs) ** 2)
             if obs_points and resolved_kind == "spectrum":
-                diffs = [
-                    ((r["flux_obs_ujy"] - r["flux_model_ujy"]) / r["err_obs_ujy"]) ** 2
-                    for r in spec_rows
-                    if r["flux_obs_ujy"] is not None and r["err_obs_ujy"]
-                ]
-                if diffs:
-                    chi2 = fin(sum(diffs))
-                    chi2_red = fin(sum(diffs) / max(len(diffs) - (4 if do_fit else 0), 1))
+                chi2, chi2_red = _chi2_stats(spec_diffs)
 
     if _plot_data is not None:
         _plot_data["photometry"] = phot_rows

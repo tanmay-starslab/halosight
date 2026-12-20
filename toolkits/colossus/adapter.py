@@ -252,8 +252,35 @@ def compute(inputs, opt, log=print, _plot_data=None):
         z_lo = max(0.0, z - dz)
         f_z = -(1.0 + z) * ((float(cosmo.growthFactor(z_hi)) - float(cosmo.growthFactor(z_lo))) / max(z_hi - z_lo, 1.0e-12)) / max(d_z, 1.0e-12)
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
+    surfaced_warnings = []
+
+    def _add_warning(msg):
+        text = str(msg).strip()
+        if text and text not in surfaced_warnings:
+            surfaced_warnings.append(text)
+
+    def _parse_splashback(rsp_res, nu_val, z_val, context_label):
+        if isinstance(rsp_res, (tuple, list)):
+            vals = np.asarray(rsp_res[0], dtype=float).ravel()
+            mask = (
+                np.asarray(rsp_res[1], dtype=bool).ravel()
+                if len(rsp_res) > 1
+                else np.ones(vals.shape, dtype=bool)
+            )
+        else:
+            vals = np.asarray(rsp_res, dtype=float).ravel()
+            mask = np.ones(vals.shape, dtype=bool)
+        if vals.size == 0 or mask.size == 0 or not bool(mask[0]) or not math.isfinite(float(vals[0])):
+            _add_warning(
+                f"{context_label}: splashback model 'diemer20' is valid only for "
+                f"0 <= nu200m <= 5.0 and 0 <= z <= 8.0 (got nu200m={nu_val:.3f}, z={z_val:.3f}); "
+                "returning r_sp=None."
+            )
+            return None
+        return float(vals[0])
+
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
         c_target = float(concentration.concentration(m_target, mdef, z, model=conc_model))
         if mdef == "200m":
             m200m_nu = m_target
@@ -263,7 +290,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         rsp_res = splashback.splashbackModel(
             "RspR200m", Gamma=gamma, nu200m=nu200m, z=z, model="diemer20", statistic="median", rspdef=rsp_def
         )
-        r_sp_over_r200m = float(np.asarray(rsp_res[0] if isinstance(rsp_res, (tuple, list)) else rsp_res).item())
+        r_sp_over_r200m = _parse_splashback(rsp_res, nu200m, z, "target_halo")
         dn_dlnm_target = float(mass_function.massFunction(m_target, z, mdef=mdef, model=hmf_model, q_out="dndlnM"))
 
         if mdef == "200c":
@@ -278,7 +305,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         r200c_kpc_f = float(r200c_kpc)
         r200m_kpc_f = float(r200m_kpc)
         c200m_f = float(c200m)
-        r_sp_kpc_f = r_sp_over_r200m * r200m_kpc_f
+        r_sp_kpc_f = (r_sp_over_r200m * r200m_kpc_f) if r_sp_over_r200m is not None else None
 
         # Power spectrum P(k, z)
         k_grid = np.logspace(-3.0, 1.5, n_pts)
@@ -298,22 +325,29 @@ def compute(inputs, opt, log=print, _plot_data=None):
         # Radial halo profiles: NFW, Einasto, DK14
         p_nfw = profile_nfw.NFWProfile(M=m200c, c=c200c, z=z, mdef="200c")
         p_ein = profile_einasto.EinastoProfile(M=m200c, c=c200c, z=z, mdef="200c")
+        p_dk14 = None
         try:
-            from colossus.halo import profile_composite
-            p_dk14 = profile_composite.compositeProfile(
-                "dk14", outer_names=["pl"], M=m200c, c=c200c, z=z, mdef="200c", norm=1.0, slope=1.5
-            )
-        except ImportError:
-            from colossus.halo import profile_dk14
-            p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
-                M=m200c, c=c200c, z=z, mdef="200c", outer_terms=["pl"]
-            )
+            try:
+                from colossus.halo import profile_composite
+                p_dk14 = profile_composite.compositeProfile(
+                    "dk14", outer_names=["mean", "pl"], M=m200c, c=c200c, z=z, mdef="200c", norm=1.0, slope=1.5
+                )
+            except ImportError:
+                from colossus.halo import profile_dk14
+                p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
+                    M=m200c, c=c200c, z=z, mdef="200c", outer_terms=["mean", "pl"]
+                )
+        except Exception as exc:
+            _add_warning(f"DK14 profile unavailable for nu200m={nu200m:.2f}, z={z:.2f}: {exc}")
 
         r_ratios = np.geomspace(0.02, 4.0, n_pts)
         r_kpc = r_ratios * r200m_kpc_f
         rho_nfw = np.maximum(np.asarray(p_nfw.density(r_kpc), dtype=float), 1.0e-30)
         rho_ein = np.maximum(np.asarray(p_ein.density(r_kpc), dtype=float), 1.0e-30)
-        rho_dk14 = np.maximum(np.asarray(p_dk14.density(r_kpc), dtype=float), 1.0e-30)
+        if p_dk14 is not None:
+            rho_dk14 = np.maximum(np.asarray(p_dk14.density(r_kpc), dtype=float), 1.0e-30)
+        else:
+            rho_dk14 = None
 
         # Evaluate catalog rows (or single target halo if no catalog supplied)
         eval_rows = catalog_inputs if catalog_inputs else [{"halo_id": "target_halo", "log10_mass": log_m, "z": z}]
@@ -322,13 +356,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
             mz = 10.0 ** entry["log10_mass"]
             zz = entry["z"]
             c_row = float(concentration.concentration(mz, mdef, zz, model=conc_model))
-            m200m_row = mz if mdef == "200m" else float(mass_defs.changeMassDefinition(mz, c_row, zz, mdef, "200m")[0])
-            _, r200m_row, _ = mass_defs.changeMassDefinition(m200m_row, c_row, zz, "200m", "200m")
+            if mdef == "200m":
+                m200m_row = mz
+                _, r200m_row, _ = mass_defs.changeMassDefinition(m200m_row, c_row, zz, "200m", "200m")
+            else:
+                m200m_row, r200m_row, _ = mass_defs.changeMassDefinition(mz, c_row, zz, mdef, "200m")
             nu_row = float(np.asarray(peaks.peakHeight(m200m_row, zz), dtype=float).item())
             rsp_row = splashback.splashbackModel(
                 "RspR200m", Gamma=gamma, nu200m=nu_row, z=zz, model="diemer20", statistic="median", rspdef=rsp_def
             )
-            rsp_ratio_row = float(np.asarray(rsp_row[0] if isinstance(rsp_row, (tuple, list)) else rsp_row).item())
+            rsp_ratio_row = _parse_splashback(rsp_row, nu_row, zz, f"catalog[{entry['halo_id']}]")
             dn_row = float(mass_function.massFunction(mz, zz, mdef=mdef, model=hmf_model, q_out="dndlnM"))
             catalog_results.append({
                 "halo_id": entry["halo_id"],
@@ -337,10 +374,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "nu": fin(round(nu_row, 4)),
                 "concentration": fin(round(c_row, 4)),
                 "r200m_kpc_h": fin(round(float(r200m_row), 2)),
-                "r_sp_over_r200m": fin(round(rsp_ratio_row, 4)),
-                "r_sp_kpc_h": fin(round(rsp_ratio_row * float(r200m_row), 2)),
+                "r_sp_over_r200m": fin(round(rsp_ratio_row, 4)) if rsp_ratio_row is not None else None,
+                "r_sp_kpc_h": fin(round(rsp_ratio_row * float(r200m_row), 2)) if rsp_ratio_row is not None else None,
                 "dn_dlnm": fin(dn_row),
             })
+
+    for w_rec in caught_warnings:
+        msg = str(w_rec.message).strip()
+        if "Found no input values within the limits of model diemer20" in msg:
+            continue
+        _add_warning(msg)
+    for w_msg in surfaced_warnings:
+        log(f"warning: {w_msg}")
 
     power_spectrum = [
         {"k_h_mpc": fin(k), "pk_z": fin(pk)}
@@ -356,9 +401,11 @@ def compute(inputs, opt, log=print, _plot_data=None):
             "r_kpc_h": fin(rk),
             "rho_nfw": fin(rn),
             "rho_einasto": fin(re),
-            "rho_dk14": fin(rd),
+            "rho_dk14": fin(rd) if rd is not None else None,
         }
-        for rr, rk, rn, re, rd in zip(r_ratios, r_kpc, rho_nfw, rho_ein, rho_dk14)
+        for rr, rk, rn, re, rd in zip(
+            r_ratios, r_kpc, rho_nfw, rho_ein, rho_dk14 if rho_dk14 is not None else [None] * len(r_ratios)
+        )
     ]
 
     if _plot_data is not None:
@@ -393,6 +440,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "r_sp_kpc_h": fin(r_sp_kpc_f),
         "dn_dlnm": fin(dn_dlnm_target),
         "n_catalog": len(catalog_inputs),
+        "warnings": surfaced_warnings,
         "catalog": catalog_results,
         "power_spectrum": power_spectrum,
         "hmf_curve": hmf_curve,
@@ -411,7 +459,9 @@ def _figure(res, png_path, plot_data=None):
     src = plot_data if plot_data is not None else res
     hmf = src.get("hmf_curve") or []
     prof = src.get("profile_curve") or []
-    rsp_ratio = float(src.get("r_sp_over_r200m") or res.get("r_sp_over_r200m") or 1.0)
+    rsp_raw = src.get("r_sp_over_r200m")
+    if rsp_raw is None:
+        rsp_raw = res.get("r_sp_over_r200m")
 
     fig, axes = plt.subplots(1, 3, figsize=(11.2, 3.6), dpi=120)
 
@@ -444,9 +494,13 @@ def _figure(res, png_path, plot_data=None):
         rr = np.array([p["r_over_r200m"] for p in prof], dtype=float)
         ax2.loglog(rr, np.maximum([p["rho_nfw"] for p in prof], 1e-30), color="#1f4e78", lw=1.4, label="NFW")
         ax2.loglog(rr, np.maximum([p["rho_einasto"] for p in prof], 1e-30), color="#2ca25f", lw=1.4, ls="-.", label="Einasto")
-        ax2.loglog(rr, np.maximum([p["rho_dk14"] for p in prof], 1e-30), color="#d95f02", lw=1.7, label="DK14")
+        dk_vals = [p["rho_dk14"] for p in prof]
+        if all(v is not None for v in dk_vals):
+            ax2.loglog(rr, np.maximum(dk_vals, 1e-30), color="#d95f02", lw=1.7, label="DK14")
     ax2.axvline(1.0, color="#666666", ls=":", lw=1.0, label=r"$R_{200m}$")
-    ax2.axvline(rsp_ratio, color="#756bb1", ls="--", lw=1.2, label=rf"$R_{{sp}}$ ({rsp_ratio:.2f}$R_{{200m}}$)")
+    if rsp_raw is not None:
+        rsp_ratio = float(rsp_raw)
+        ax2.axvline(rsp_ratio, color="#756bb1", ls="--", lw=1.2, label=rf"$R_{{sp}}$ ({rsp_ratio:.2f}$R_{{200m}}$)")
     ax2.set_xlabel(r"$r / R_{200m}$")
     ax2.set_ylabel(r"$\rho(r)$ ($h^2 M_\odot\mathrm{kpc}^{-3}$)")
     ax2.set_title("Halo Density Profiles")
