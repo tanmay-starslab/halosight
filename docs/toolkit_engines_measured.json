@@ -58,6 +58,7 @@
   },
   "enzo-grackle": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/enzo-grackle/run stays builtin_rust without pygrackle/gracklepy; /api/labs adds gracklepy==1.2 (pygrackle fallback) requiring a Cloudy .h5 table (gracklepy not yet locked in cgm; linux-x86_64 and macOS x86_64/arm64 wheels only, no Windows or linux-aarch64 wheel, #2986, #2935)",
    "requested": "builtin_rust"
   },
   "galapy": {
@@ -149,6 +150,7 @@
   },
   "ramses": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/ramses/run stays builtin_rust without an uploaded RAMSES dataset; real upstream osyris 3.2.1 (with yt fallback) runs via /api/labs using confined output_XXXXX directory input (cgm, #2985, #2935)",
    "requested": "builtin_rust"
   },
   "rascas": {
