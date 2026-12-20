@@ -1,0 +1,126 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "voigtfit"
+name = "VoigtFit"
+summary = "Multi-component absorption-line Voigt profile fitting with LSF convolution and Chebyshev continuum"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "voigtfit"       # built-in kernel: /api/toolkits/voigtfit/run
+
+[upstream]
+package = "VoigtFit"
+import = "VoigtFit"
+tested_version = "3.22"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/jkrogager/VoigtFit"
+citation = "Krogager 2018, VoigtFit: A Python package for Voigt profile fitting (arXiv:1803.01187)"
+backend_id = "voigtfit"            # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "spectrum"
+kind = "spectrum_table"
+label = "1D absorption spectrum"
+required = true
+extensions = [".dat", ".txt", ".csv", ".tsv", ".fits"]
+max_bytes = 32_000_000
+help = "1D spectrum table with wavelength (Angstrom), flux, and 1-sigma error columns (or FITS)"
+example = "examples/demo_cos_ovi_doublet.dat"
+
+[[options]]
+id = "line_tags"
+type = "string"
+label = "VoigtFit line tags"
+default = "OVI_1031, OVI_1037"
+help = "Comma-separated VoigtFit transition tags (e.g., OVI_1031, OVI_1037 or HI_1215 or MgII_2796, MgII_2803)"
+
+[[options]]
+id = "z_sys"
+type = "float"
+label = "Systemic redshift z_sys"
+default = 0.226
+min = -0.01
+max = 15.0
+
+[[options]]
+id = "res_kms"
+type = "float"
+label = "Spectral resolution FWHM (km/s)"
+default = 18.0
+min = 0.1
+max = 1000.0
+help = "Constant LSF FWHM in km/s (c / R), e.g., 18.0 for HST/COS or 6.7 for Keck/HIRES"
+
+[[options]]
+id = "n_components"
+type = "int"
+label = "Components per ion"
+default = 2
+min = 1
+max = 8
+
+[[options]]
+id = "velspan_kms"
+type = "float"
+label = "Fitting region half-width (km/s)"
+default = 300.0
+min = 20.0
+max = 5000.0
+
+[[options]]
+id = "normalized"
+type = "bool"
+label = "Spectrum is already continuum-normalized"
+default = false
+
+[[options]]
+id = "cheb_order"
+type = "int"
+label = "Chebyshev continuum order"
+default = 1
+min = 0
+max = 5
+when = "normalized == false"
+advanced = true
+help = "Maximum Chebyshev polynomial order per fitting region (0 = constant, 1 = linear)"
+
+[[options]]
+id = "initial_b_kms"
+type = "float"
+label = "Initial b parameter (km/s)"
+default = 20.0
+min = 1.0
+max = 200.0
+advanced = true
+
+[[options]]
+id = "initial_log_n"
+type = "float"
+label = "Initial log10 N (cm^-2)"
+default = 14.0
+min = 10.0
+max = 22.0
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Voigt profile fit plot"
+default = true
+
+[[actions]]
+id = "fit"
+label = "Run VoigtFit"
+entry = "adapter.py:fit"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:components", "table:totals", "figure:fit", "json:results"]
+
+[cluster]
+supported = false
