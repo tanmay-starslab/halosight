@@ -983,6 +983,12 @@ pub(crate) async fn run_probe_uncached(
                         modes: BTreeMap::new(),
                         packages: parsed.packages,
                     };
+                    if let Err(diag) = crate::envs::validate_host_python_version(
+                        &resp.python_executable,
+                        &resp.python_version,
+                    ) {
+                        resp.probe_error = Some(diag);
+                    }
                     overlay_group_envs(&script_arg, envs, &mut resp).await;
                     (resp, true)
                 }

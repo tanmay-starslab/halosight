@@ -31,7 +31,13 @@ Each directory is one environment group that HaloSight installs with one button
   built by an admin and read by a group, set `CGS_ENVS_SHARED=1`: the root uses `0750`
   (preserving `2750` setgid if already set) so group members have read/execute access without
   write access, and group-writable (`g+w`) or world-writable (`o+w`) roots are refused.
-  Installs use `uv` from `CGS_UV`, `<root>/tools/uv/<version>/`, `<root>/tools/uv/uv` or `PATH`; uv provides CPython 3.12.
+  Installs use `uv` from `CGS_UV`, `<root>/tools/uv/<version>/`, `<root>/tools/uv/uv` or `PATH`; `uv`
+  downloads and manages CPython per group (default `3.12`, configurable via
+  `requires-python` or `[tool.halosight].python-version`), independent of host Python
+  (host fallbacks below Python `3.10` such as legacy `3.9.6` are refused with a diagnostic).
+  Before `uv sync`, preflight checks verify `uv` availability/auto-bootstrap, `git`/`git-lfs`
+  when the group has git dependencies, and available disk space on the environments root,
+  exposing OS-specific macOS/Linux/Windows install hints via `GET /api/envs`.
   With none of these, the first install fetches the uv pinned in `uv-pins.txt` (version plus a sha256 per
   platform) into `<root>/tools/uv/<version>/`: from the archive the desktop app ships in this folder, else
   from the uv GitHub release. The sha256 is checked before anything is unpacked. Docker and Apptainer

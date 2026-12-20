@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -43,6 +43,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 pub const PYTHON_VERSION: &str = "3.12";
+/// Minimum supported host Python fallback version (`3.10`). Legacy `3.9.x` (such as macOS
+/// `/usr/bin/python3` 3.9.6) is refused when probing host fallbacks; managed envs use `uv`
+/// to download modern CPython independently of the host interpreter.
+pub const MIN_HOST_PYTHON: (u32, u32) = (3, 10);
 const UV_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_CONCURRENT_OPS: usize = 2;
 /// shortcut: rough wheel-to-disk unpack factor for the free-space check; measure per group later.
@@ -95,6 +99,527 @@ pub struct GroupSpec {
     pub id: String,
     pub pyproject: String,
     pub lock: String,
+    pub python_version: String,
+}
+
+/// Alias for `GroupSpec` representing a managed environment group definition.
+pub type EnvGroup = GroupSpec;
+
+/// Result of probing a host Python fallback interpreter against `MIN_HOST_PYTHON`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HostPythonProbe {
+    pub executable: String,
+    pub version: Option<String>,
+    pub ok: bool,
+    pub diagnostic: Option<String>,
+}
+
+/// Target operating system used to format actionable preflight install hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    Macos,
+    Linux,
+    Windows,
+    Other,
+}
+
+impl HostOs {
+    pub fn current() -> Self {
+        match std::env::consts::OS {
+            "macos" => Self::Macos,
+            "linux" => Self::Linux,
+            "windows" => Self::Windows,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Single check entry inside a `GroupPreflightReport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreflightCheck {
+    pub id: String,
+    pub ok: bool,
+    pub status: String,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+/// Host probe inputs for `preflight_group_install_with_probe` (separates I/O from decision logic).
+#[derive(Clone, Debug)]
+pub struct PreflightProbe {
+    pub os: HostOs,
+    pub uv_found: bool,
+    pub uv_bootstrap_version: Option<String>,
+    pub git_available: bool,
+    pub git_lfs_available: bool,
+    pub free_bytes: Option<u64>,
+}
+
+/// Structured pre-install readiness report for a managed environment group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupPreflightReport {
+    pub group: String,
+    pub python_version: String,
+    pub os: HostOs,
+    pub ok: bool,
+    pub needs_git: bool,
+    pub needs_git_lfs: bool,
+    pub uv_available: bool,
+    pub uv_auto_bootstrap: bool,
+    pub git_available: bool,
+    pub git_lfs_available: bool,
+    pub required_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub disk_ok: bool,
+    pub blocking_reason: Option<String>,
+    pub checks: Vec<PreflightCheck>,
+    pub install_hints: Vec<String>,
+}
+
+impl GroupPreflightReport {
+    /// Map the first failing preflight check to its HTTP status code and actionable error message.
+    pub fn blocking_http_error(&self) -> Option<(StatusCode, String)> {
+        if self.ok {
+            return None;
+        }
+        let failing = self.checks.iter().find(|c| !c.ok);
+        let status = match failing.map(|c| c.id.as_str()) {
+            Some("disk_space") => StatusCode::INSUFFICIENT_STORAGE,
+            Some("git") | Some("git_lfs") => StatusCode::FAILED_DEPENDENCY,
+            _ => StatusCode::CONFLICT,
+        };
+        let msg = self
+            .blocking_reason
+            .clone()
+            .unwrap_or_else(|| "Environment preflight failed.".to_string());
+        Some((status, msg))
+    }
+}
+
+/// Parse `(major, minor)` from a Python version string such as `"3.9.6"`, `"Python 3.12.4"`, or `"3.11"`.
+pub fn parse_python_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let rest = if let Some(idx) = trimmed.to_ascii_lowercase().strip_prefix("python") {
+        trimmed[trimmed.len() - idx.len()..].trim_start()
+    } else {
+        trimmed
+    };
+    let token = rest.split_whitespace().next()?;
+    let mut parts = token.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn normalize_python_version_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = if let Some(idx) = trimmed.to_ascii_lowercase().strip_prefix("python") {
+        trimmed[trimmed.len() - idx.len()..].trim_start()
+    } else {
+        trimmed
+    };
+    let token = rest.split_whitespace().next()?;
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Validate a host Python fallback version against `MIN_HOST_PYTHON` (`(3, 10)`).
+/// Refuses legacy `3.9.x` (e.g. macOS `/usr/bin/python3` 3.9.6) with a clear diagnostic pointing
+/// users to HaloSight's managed `uv` Python download.
+pub fn validate_host_python_version(
+    executable: &str,
+    version_output: &str,
+) -> Result<(u32, u32), String> {
+    let min_str = format!("{}.{}", MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1);
+    let Some((major, minor)) = parse_python_major_minor(version_output) else {
+        return Err(format!(
+            "Could not parse Python version from host interpreter {executable} ({version_output:?}). \
+             HaloSight requires Python {min_str}+; install a managed environment in Settings so uv \
+             downloads CPython automatically, or set CGS_PYTHON to a Python {min_str}+ interpreter."
+        ));
+    };
+    if (major, minor) < MIN_HOST_PYTHON {
+        let found = normalize_python_version_token(version_output)
+            .unwrap_or_else(|| format!("{major}.{minor}"));
+        return Err(format!(
+            "Host Python fallback ({executable}) is {found}, which is below HaloSight's minimum \
+             supported Python {min_str}+ (legacy Python 3.9.x such as macOS /usr/bin/python3 3.9.6 \
+             is not supported). Install a managed environment in HaloSight so uv downloads CPython \
+             automatically, or set CGS_PYTHON to a Python {min_str}+ interpreter."
+        ));
+    }
+    Ok((major, minor))
+}
+
+/// Probe a host Python executable and check its version against `MIN_HOST_PYTHON`.
+pub fn probe_host_python(executable: &str) -> HostPythonProbe {
+    let mut attempt = 0u8;
+    let output = loop {
+        let res = std::process::Command::new(executable)
+            .args([
+                "-c",
+                "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+            ])
+            .stdin(Stdio::null())
+            .output();
+        match res {
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other,
+        }
+    };
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let ver = normalize_python_version_token(&stdout);
+            match validate_host_python_version(executable, &stdout) {
+                Ok(_) => HostPythonProbe {
+                    executable: executable.to_string(),
+                    version: ver,
+                    ok: true,
+                    diagnostic: None,
+                },
+                Err(diag) => HostPythonProbe {
+                    executable: executable.to_string(),
+                    version: ver,
+                    ok: false,
+                    diagnostic: Some(diag),
+                },
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                stderr.chars().take(200).collect()
+            };
+            HostPythonProbe {
+                executable: executable.to_string(),
+                version: None,
+                ok: false,
+                diagnostic: Some(format!(
+                    "Host Python fallback ({executable}) failed version probe ({detail}). \
+                     Install a managed environment so uv downloads CPython automatically, or set CGS_PYTHON."
+                )),
+            }
+        }
+        Err(err) => HostPythonProbe {
+            executable: executable.to_string(),
+            version: None,
+            ok: false,
+            diagnostic: Some(format!(
+                "Host Python fallback ({executable}) could not be executed ({err}). \
+                 Install a managed environment so uv downloads CPython automatically, or set CGS_PYTHON."
+            )),
+        },
+    }
+}
+
+/// Extract per-group Python `major.minor` from `pyproject.toml`: checks
+/// `[tool.halosight] python-version` (or `python_version`) first, then `requires-python = "==X.Y.*"`,
+/// defaulting to `PYTHON_VERSION` (`"3.12"`).
+pub fn resolve_group_python_version(pyproject: &str) -> String {
+    let mut in_halosight = false;
+    for line in pyproject.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_halosight = t == "[tool.halosight]";
+            continue;
+        }
+        if in_halosight {
+            for key in ["python-version", "python_version"] {
+                if let Some(rest) = t.strip_prefix(key) {
+                    let rest = rest.trim_start();
+                    if let Some(val_part) = rest.strip_prefix('=') {
+                        let candidate = val_part.trim().trim_matches('"').trim_matches('\'');
+                        if let Some((maj, min)) = parse_python_major_minor(candidate) {
+                            if (maj, min) >= MIN_HOST_PYTHON {
+                                return format!("{maj}.{min}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for line in pyproject.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("requires-python") {
+            let rest = rest.trim_start();
+            if let Some(val_part) = rest.strip_prefix('=') {
+                let raw = val_part.trim().trim_matches('"').trim_matches('\'');
+                if let Some(exact) = raw.strip_prefix("==") {
+                    let base = exact.trim().trim_end_matches(".*");
+                    if let Some((maj, min)) = parse_python_major_minor(base) {
+                        if (maj, min) >= MIN_HOST_PYTHON {
+                            return format!("{maj}.{min}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    PYTHON_VERSION.to_string()
+}
+
+pub fn uv_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: brew install uv (or set CGS_UV)",
+        HostOs::Linux => "Linux: curl -LsSf https://astral.sh/uv/install.sh | sh (or set CGS_UV)",
+        HostOs::Windows => {
+            "Windows: winget install --id=astral-sh.uv -e (or set CGS_UV)"
+        }
+        HostOs::Other => "Install uv (https://docs.astral.sh/uv/) or set CGS_UV",
+    }
+}
+
+pub fn git_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: xcode-select --install (or brew install git)",
+        HostOs::Linux => "Linux: sudo apt install git (Debian/Ubuntu) or sudo dnf install git",
+        HostOs::Windows => "Windows: winget install --id Git.Git -e",
+        HostOs::Other => "Install git and ensure it is on PATH",
+    }
+}
+
+pub fn git_lfs_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: brew install git-lfs && git lfs install",
+        HostOs::Linux => {
+            "Linux: sudo apt install git-lfs && git lfs install (or conda install -c conda-forge git-lfs)"
+        }
+        HostOs::Windows => "Windows: winget install --id GitHub.GitLFS -e && git lfs install",
+        HostOs::Other => "Install git-lfs and run `git lfs install`",
+    }
+}
+
+pub fn disk_space_hint(os: HostOs, needed_mb: u64) -> String {
+    match os {
+        HostOs::Macos => format!(
+            "macOS: free at least {needed_mb} MB on ~/Library/Application Support/HaloSight, clear uv cache, or point CGS_ENVS_DIR to another volume."
+        ),
+        HostOs::Linux => format!(
+            "Linux: free at least {needed_mb} MB on $XDG_DATA_HOME/halosight, clear uv cache, or set CGS_ENVS_DIR to a larger filesystem."
+        ),
+        HostOs::Windows => format!(
+            "Windows: free at least {needed_mb} MB on %LOCALAPPDATA%\\HaloSight, clear uv cache, or set CGS_ENVS_DIR to another drive."
+        ),
+        HostOs::Other => format!(
+            "Free at least {needed_mb} MB on the environments root, clear uv cache, or set CGS_ENVS_DIR."
+        ),
+    }
+}
+
+/// Evaluate pre-install dependencies and disk threshold for a group from probed host state.
+pub fn preflight_group_install_with_probe(
+    spec: &GroupSpec,
+    probe: &PreflightProbe,
+) -> GroupPreflightReport {
+    let py_ver = spec.python_version();
+    let pkgs = parse_lock_for_python(&spec.lock, py_ver);
+    let needs_git = pkgs.iter().any(|p| p.git);
+    let needs_git_lfs = spec.needs_git_lfs();
+    let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
+    let required_bytes = 2 * estimate;
+
+    let mut checks = Vec::with_capacity(4);
+    let mut install_hints = Vec::new();
+    let mut blocking_reason: Option<String> = None;
+
+    // 1. uv availability / auto-bootstrap
+    let uv_auto_bootstrap = !probe.uv_found && probe.uv_bootstrap_version.is_some();
+    let uv_ok = probe.uv_found || uv_auto_bootstrap;
+    let uv_check = if probe.uv_found {
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: format!("uv is ready (will manage CPython {py_ver})."),
+            hint: None,
+        }
+    } else if let Some(ref ver) = probe.uv_bootstrap_version {
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: true,
+            status: "auto_bootstrap".to_string(),
+            message: format!(
+                "uv {ver} will be bootstrapped automatically (sha256-verified) to install CPython {py_ver}."
+            ),
+            hint: None,
+        }
+    } else {
+        let hint = uv_install_hint(probe.os).to_string();
+        let msg = format!(
+            "uv was not found and no bundled bootstrap archive is available for this platform. {hint}."
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(uv_check);
+
+    // 2. git (when group has git dependencies)
+    let git_ok = !needs_git || probe.git_available;
+    let git_check = if !needs_git {
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: true,
+            status: "not_required".to_string(),
+            message: "No git dependencies in lockfile.".to_string(),
+            hint: None,
+        }
+    } else if probe.git_available {
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: "git is available for source dependencies.".to_string(),
+            hint: None,
+        }
+    } else {
+        let hint = git_install_hint(probe.os).to_string();
+        let msg = format!(
+            "The {} environment builds packages from git, and git was not found on this machine. {hint}.",
+            spec.id
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(git_check);
+
+    // 3. git-lfs (when group fetches from git-lfs backed repositories such as CIGALE)
+    let git_lfs_ok = !needs_git_lfs || probe.git_lfs_available;
+    let git_lfs_check = if !needs_git_lfs {
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: true,
+            status: "not_required".to_string(),
+            message: "git-lfs is not required for this environment.".to_string(),
+            hint: None,
+        }
+    } else if probe.git_lfs_available {
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: "git-lfs is available.".to_string(),
+            hint: None,
+        }
+    } else {
+        let hint = git_lfs_install_hint(probe.os).to_string();
+        let msg = format!(
+            "The {} environment needs git-lfs (pcigale ships its data through it), and git-lfs was not found on this machine. {hint}.",
+            spec.id
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(git_lfs_check);
+
+    // 4. Disk space threshold on env root
+    let disk_ok = probe
+        .free_bytes
+        .is_none_or(|free| free >= required_bytes);
+    let disk_check = if disk_ok {
+        PreflightCheck {
+            id: "disk_space".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: match probe.free_bytes {
+                Some(free) => format!(
+                    "{} MB free ({} MB needed).",
+                    free >> 20,
+                    required_bytes >> 20
+                ),
+                None => format!("About {} MB needed.", required_bytes >> 20),
+            },
+            hint: None,
+        }
+    } else {
+        let free = probe.free_bytes.unwrap_or(0);
+        let needed_mb = required_bytes >> 20;
+        let hint = disk_space_hint(probe.os, needed_mb);
+        let msg = format!(
+            "Not enough disk space: {} MB free, about {} MB needed. {hint}",
+            free >> 20,
+            needed_mb
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "disk_space".to_string(),
+            ok: false,
+            status: "insufficient".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(disk_check);
+
+    let ok = uv_ok && git_ok && git_lfs_ok && disk_ok;
+
+    GroupPreflightReport {
+        group: spec.id.clone(),
+        python_version: py_ver.to_string(),
+        os: probe.os,
+        ok,
+        needs_git,
+        needs_git_lfs,
+        uv_available: probe.uv_found,
+        uv_auto_bootstrap,
+        git_available: probe.git_available,
+        git_lfs_available: probe.git_lfs_available,
+        required_bytes,
+        free_bytes: probe.free_bytes,
+        disk_ok,
+        blocking_reason,
+        checks,
+        install_hints,
+    }
 }
 
 /// The CIGALE source on gitlab.lam.fr stores its data with git-lfs; `git clone` without it fails
@@ -119,11 +644,27 @@ impl GroupSpec {
     }
 
     pub fn new(id: &str, pyproject: &str, lock: &str) -> Self {
+        let python_version = resolve_group_python_version(pyproject);
         Self {
             id: id.to_string(),
             pyproject: pyproject.to_string(),
             lock: lock.to_string(),
+            python_version,
         }
+    }
+
+    pub fn with_python_version(mut self, version: impl Into<String>) -> Self {
+        let raw = version.into();
+        if let Some((maj, min)) = parse_python_major_minor(&raw) {
+            self.python_version = format!("{maj}.{min}");
+        } else if !raw.trim().is_empty() {
+            self.python_version = raw.trim().to_string();
+        }
+        self
+    }
+
+    pub fn python_version(&self) -> &str {
+        &self.python_version
     }
 
     pub fn lock_hash(&self) -> String {
@@ -354,7 +895,7 @@ pub struct LockedPackage {
     pub download_bytes: u64,
 }
 
-fn wheel_fits_host(file: &str) -> bool {
+fn wheel_fits_host_for_python(file: &str, python_version: &str) -> bool {
     let any = file.ends_with("-any.whl");
     let os = any
         || if cfg!(target_os = "macos") {
@@ -371,7 +912,11 @@ fn wheel_fits_host(file: &str) -> bool {
             "aarch64" => file.contains("aarch64") || file.contains("arm64"),
             _ => true,
         };
-    let py = file.contains("cp312") || file.contains("abi3") || file.contains("py3");
+    let cp_tag = match parse_python_major_minor(python_version) {
+        Some((maj, min)) => format!("cp{maj}{min}"),
+        None => "cp312".to_string(),
+    };
+    let py = file.contains(&cp_tag) || file.contains("abi3") || file.contains("py3");
     os && arch && py
 }
 
@@ -384,8 +929,9 @@ fn field_u64(line: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-/// Parse a `uv.lock`: one entry per `[[package]]`, skipping the group's own virtual project.
-pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
+/// Parse a `uv.lock` for the given target `python_version`: one entry per `[[package]]`, skipping
+/// the group's own virtual project.
+pub fn parse_lock_for_python(lock: &str, python_version: &str) -> Vec<LockedPackage> {
     let mut out: Vec<LockedPackage> = Vec::new();
     let mut cur: Option<(LockedPackage, u64, bool)> = None; // (pkg, sdist size, virtual)
     let flush = |cur: &mut Option<(LockedPackage, u64, bool)>, out: &mut Vec<LockedPackage>| {
@@ -435,7 +981,7 @@ pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
         } else if line.contains(".whl\"") {
             let url = line.split('"').nth(1).unwrap_or("");
             let file = url.rsplit('/').next().unwrap_or("");
-            if wheel_fits_host(file) {
+            if wheel_fits_host_for_python(file, python_version) {
                 p.download_bytes = p
                     .download_bytes
                     .max(field_u64(line, "size = ").unwrap_or(0));
@@ -444,6 +990,11 @@ pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
     }
     flush(&mut cur, &mut out);
     out
+}
+
+/// Parse a `uv.lock` using the default `PYTHON_VERSION`.
+pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
+    parse_lock_for_python(lock, PYTHON_VERSION)
 }
 
 fn version_map(lock: &str) -> BTreeMap<String, String> {
@@ -1162,8 +1713,14 @@ impl EnvsManager {
         Ok(exe)
     }
 
-    /// The commands that build `env_dir` from the group's bundled lock. Pure; exposed for tests.
-    pub fn plan(&self, uv: &Path, env_dir: &Path) -> Vec<Step> {
+    /// The commands that build `env_dir` from the group's bundled lock using `python_version`.
+    /// Pure; exposed for tests.
+    pub fn plan_with_python(
+        &self,
+        uv: &Path,
+        env_dir: &Path,
+        python_version: &str,
+    ) -> Vec<Step> {
         let project = env_dir.join("project");
         let s = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         let sync = |extra: &[&str]| {
@@ -1174,7 +1731,7 @@ impl EnvsManager {
                 "--managed-python",
                 "--python",
             ]);
-            a.push(PYTHON_VERSION.into());
+            a.push(python_version.into());
             a.extend(s(&["--no-progress", "--color", "never", "--project"]));
             a.push(project.clone().into_os_string());
             a.extend(s(extra));
@@ -1187,11 +1744,11 @@ impl EnvsManager {
             Step {
                 phase: "python",
                 program: uv.to_path_buf(),
-                // `--no-bin`: never drop a `python3.12` shim into the user's ~/.local/bin.
+                // `--no-bin`: never drop a `python3.x` shim into the user's ~/.local/bin.
                 args: s(&[
                     "python",
                     "install",
-                    PYTHON_VERSION,
+                    python_version,
                     "--no-bin",
                     "--no-progress",
                     "--color",
@@ -1214,6 +1771,17 @@ impl EnvsManager {
                 args: selftest,
             },
         ]
+    }
+
+    /// The commands that build `env_dir` for a specific `GroupSpec` using its configured Python
+    /// version.
+    pub fn plan_for_group(&self, spec: &GroupSpec, uv: &Path, env_dir: &Path) -> Vec<Step> {
+        self.plan_with_python(uv, env_dir, spec.python_version())
+    }
+
+    /// The commands that build `env_dir` with the default `PYTHON_VERSION`. Pure; exposed for tests.
+    pub fn plan(&self, uv: &Path, env_dir: &Path) -> Vec<Step> {
+        self.plan_with_python(uv, env_dir, PYTHON_VERSION)
     }
 
     /// Cleared environment plus an allowlist (PATH, home, temp, proxies, CA bundles), then uv's
@@ -1415,6 +1983,55 @@ impl EnvsManager {
         }
     }
 
+    /// Run pre-install dependency and disk checks for `spec`.
+    pub fn preflight_group_install_spec(
+        &self,
+        spec: &GroupSpec,
+        root_override: Option<&Path>,
+    ) -> GroupPreflightReport {
+        let pkgs = parse_lock_for_python(&spec.lock, spec.python_version());
+        let needs_git = pkgs.iter().any(|p| p.git);
+        let needs_git_lfs = spec.needs_git_lfs();
+        let uv_found = self.find_uv().is_some();
+        let uv_bootstrap_version = if uv_found {
+            None
+        } else {
+            self.bootstrap_pin().map(|p| p.version)
+        };
+        let git_available = if needs_git {
+            git_command_available(&["--version"])
+        } else {
+            true
+        };
+        let git_lfs_available = if needs_git_lfs {
+            git_available && git_lfs_available()
+        } else {
+            true
+        };
+        let root_path = root_override.or(self.root.as_deref());
+        let probe = PreflightProbe {
+            os: HostOs::current(),
+            uv_found,
+            uv_bootstrap_version,
+            git_available,
+            git_lfs_available,
+            free_bytes: root_path.and_then(free_bytes),
+        };
+        preflight_group_install_with_probe(spec, &probe)
+    }
+
+    /// Run structured pre-install dependency, disk, and OS hint checks for `group`.
+    pub fn preflight_group_install(
+        &self,
+        group: &str,
+    ) -> Result<GroupPreflightReport, (StatusCode, String)> {
+        let spec = self.group(group).ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Unknown environment {group:?}"),
+        ))?;
+        Ok(self.preflight_group_install_spec(spec, None))
+    }
+
     /// Status of every bundled group (`GET /api/envs`).
     pub fn status(&self, sizes: bool) -> Value {
         let root = self.root.as_deref();
@@ -1425,6 +2042,7 @@ impl EnvsManager {
             "uv": self.find_uv().map(|p| p.display().to_string()),
             "uv_bootstrap": self.bootstrap_pin().map(|p| p.version),
             "python": PYTHON_VERSION,
+            "min_host_python": format!("{}.{}", MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1),
             "free_bytes": root.and_then(free_bytes),
             "groups": groups,
         });
@@ -1466,7 +2084,7 @@ impl EnvsManager {
             .as_deref()
             .map(version_map)
             .unwrap_or_default();
-        let pkgs = parse_lock(&g.lock);
+        let pkgs = parse_lock_for_python(&g.lock, g.python_version());
         let packages: Vec<Value> = g
             .direct_deps()
             .iter()
@@ -1491,9 +2109,11 @@ impl EnvsManager {
                 .and_then(|d| std::fs::read_to_string(d.join(f)).ok())
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         };
+        let preflight = self.preflight_group_install_spec(g, None);
         json!({
             "id": g.id,
             "description": g.description(),
+            "python_version": g.python_version(),
             "state": state,
             "bundled_lock": bundled_hash,
             "installed_lock": installed_hash,
@@ -1503,6 +2123,7 @@ impl EnvsManager {
             "packages": packages,
             "changes": changes,
             "selftest": read_json("selftest.json"),
+            "preflight": preflight,
             "op": op.map(|o| json!({ "id": o.id, "kind": o.kind })),
             "last_error": self
                 .group_dir(&g.id)
@@ -1524,6 +2145,10 @@ impl EnvsManager {
         let uv = self.find_uv();
         let bootstrap = self.bootstrap_pin();
         if uv.is_none() && bootstrap.is_none() {
+            let preflight = self.preflight_group_install_spec(&spec, None);
+            if let Some(err) = preflight.blocking_http_error() {
+                return Err(err);
+            }
             return Err((
                 StatusCode::CONFLICT,
                 "uv was not found. Install uv (https://docs.astral.sh/uv/) or set CGS_UV."
@@ -1531,27 +2156,12 @@ impl EnvsManager {
             ));
         }
         let root = self.ensure_root().map_err(|e| (StatusCode::CONFLICT, e))?;
-        let pkgs = parse_lock(&spec.lock);
-        let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
-        if let Some(free) = free_bytes(&root) {
-            if free < 2 * estimate {
-                return Err((
-                    StatusCode::INSUFFICIENT_STORAGE,
-                    format!(
-                        "Not enough disk space: {} MB free, about {} MB needed.",
-                        free >> 20,
-                        (2 * estimate) >> 20
-                    ),
-                ));
-            }
-        }
-        if pkgs.iter().any(|p| p.git) {
-            if let Err(msg) = git_preflight(group) {
-                return Err((StatusCode::FAILED_DEPENDENCY, msg));
-            }
+        let preflight = self.preflight_group_install_spec(&spec, Some(&root));
+        if let Some(err) = preflight.blocking_http_error() {
+            return Err(err);
         }
         let needs_github =
-            pkgs.iter().any(|p| p.git) || !root.join("python").is_dir() || bootstrap.is_some();
+            preflight.needs_git || !root.join("python").is_dir() || preflight.uv_auto_bootstrap;
         self.check_network(needs_github)
             .await
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -1659,7 +2269,7 @@ impl EnvsManager {
             }
             let deadline = tokio::time::Instant::now() + self.timeout;
             let extra = usize::from(bootstrap.is_some());
-            let total = self.plan(Path::new("uv"), &env_dir).len() + extra;
+            let total = self.plan_for_group(&spec, Path::new("uv"), &env_dir).len() + extra;
             let uv = match (uv, &bootstrap) {
                 (Some(uv), _) => uv,
                 (None, Some(pin)) => {
@@ -1673,7 +2283,7 @@ impl EnvsManager {
                 }
                 (None, None) => return Err(("uv was not found".into(), false)),
             };
-            let steps = self.plan(&uv, &env_dir);
+            let steps = self.plan_for_group(&spec, &uv, &env_dir);
             let env = self.step_env(&env_dir);
             for (i, step) in steps.iter().enumerate() {
                 frame(
@@ -1880,28 +2490,12 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-/// Git sources need `git` on the host, and the cigale group (pcigale) also needs git-lfs. Checked
-/// before the install starts so the reason shows at once and not after minutes of building.
-fn git_preflight(group: &str) -> Result<(), String> {
-    let ok = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    if !ok(&["--version"]) {
-        return Err(format!(
-            "The {group} environment builds packages from git, and git was not found on this machine. Install git and retry."
-        ));
-    }
-    if group == "cigale" && !ok(&["lfs", "version"]) {
-        return Err(
-            "The cigale environment needs git-lfs (pcigale ships its data through it), and git-lfs was not found on this machine. Install git-lfs, run 'git lfs install', and retry."
-                .to_string(),
-        );
-    }
-    Ok(())
+fn git_command_available(args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 async fn run_step(
@@ -1997,6 +2591,22 @@ pub(crate) fn compute_envs_status_etag(generation: u64, sizes: bool, payload: &V
         // consecutive polls without any environment state change; omit it from the
         // weak ETag input (RFC 9110 §8.8.3.2) so idle polls reliably receive 304.
         obj.remove("free_bytes");
+        if let Some(groups) = obj.get_mut("groups").and_then(Value::as_array_mut) {
+            for g in groups {
+                if let Some(pf) = g.get_mut("preflight").and_then(Value::as_object_mut) {
+                    pf.remove("free_bytes");
+                    if let Some(checks) = pf.get_mut("checks").and_then(Value::as_array_mut) {
+                        for chk in checks {
+                            if chk.get("id").and_then(Value::as_str) == Some("disk_space") {
+                                if let Some(chk_obj) = chk.as_object_mut() {
+                                    chk_obj.remove("message");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let payload_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let mut material = Vec::with_capacity(24 + payload_bytes.len());

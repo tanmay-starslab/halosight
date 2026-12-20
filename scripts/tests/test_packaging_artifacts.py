@@ -390,7 +390,7 @@ class TestPackagingArtifacts(unittest.TestCase):
             classifiers = data["project"].get("classifiers", [])
             self.assertIn("License :: OSI Approved :: MIT License", classifiers)
             self.assertIn("Topic :: Scientific/Engineering :: Astronomy", classifiers)
-            for py_ver in ("3.9", "3.10", "3.11", "3.12", "3.13"):
+            for py_ver in ("3.10", "3.11", "3.12", "3.13"):
                 self.assertIn(f"Programming Language :: Python :: {py_ver}", classifiers)
             keywords = data["project"].get("keywords", [])
             self.assertGreaterEqual(len(keywords), 5)
