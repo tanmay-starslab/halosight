@@ -86,8 +86,8 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
     await assertModalShell({
       name: 'LenstronomyToolkitModal',
       create: () => new LenstronomyToolkitModal(),
-      tabs: 4,
-      panels: 4,
+      tabs: 5,
+      panels: 5,
       liveRegion: true,
       canvases: true,
       themeRules: true,
@@ -128,10 +128,10 @@ describe('LenstronomyToolkitModal presets, formatting, WCAG invariants, and regi
       modal.open();
       try {
         const tabs = () => Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tab"]'));
-        assert.deepEqual(tabs().map((t) => t.tabIndex), [0, -1, -1, -1]);
+        assert.deepEqual(tabs().map((t) => t.tabIndex), [0, -1, -1, -1, -1]);
         tabs()[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
-        assert.deepEqual(tabs().map((t) => t.getAttribute('aria-selected')), ['false', 'true', 'false', 'false']);
-        assert.deepEqual(tabs().map((t) => t.tabIndex), [-1, 0, -1, -1]);
+        assert.deepEqual(tabs().map((t) => t.getAttribute('aria-selected')), ['false', 'true', 'false', 'false', 'false']);
+        assert.deepEqual(tabs().map((t) => t.tabIndex), [-1, 0, -1, -1, -1]);
         tabs()[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
         assert.equal(tabs()[0].getAttribute('aria-selected'), 'true');
       } finally {

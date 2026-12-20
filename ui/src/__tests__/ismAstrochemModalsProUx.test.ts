@@ -56,7 +56,7 @@ const MODALS: readonly ModalSpec[] = [
     name: 'RadexToolkitModal',
     file: 'src/components/RadexToolkitModal.ts',
     expectedCanvases: 2,
-    expectedTabs: 3,
+    expectedTabs: 4,
     skeletonLabels: [
       'Solving RADEX statistical equilibrium metrics',
       'Loading molecular line transition table',

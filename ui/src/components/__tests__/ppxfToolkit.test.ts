@@ -38,8 +38,8 @@ describe('PpxfToolkitModal presets, accessibility, and Dual-Engine invariants', 
     assert.ok(seyfert && seyfert.gas_v_kms !== seyfert.v_kms, 'seyfert_agn should have decoupled gas kinematics');
   });
 
-  it('opens as an accessible dialog with three selectable tabs, no dot separators and no native title tooltips', async () => {
-    await assertModalShell({ name: 'PpxfToolkitModal', create: () => new PpxfToolkitModal(), tabs: 3, panels: 1, liveRegion: true, canvases: true });
+  it('opens as an accessible dialog with selectable tabs, no dot separators and no native title tooltips', async () => {
+    await assertModalShell({ name: 'PpxfToolkitModal', create: () => new PpxfToolkitModal(), tabs: 4, panels: 2, liveRegion: true, canvases: true });
   });
 
   it('moves tab selection with the arrow keys (roving tablist)', async () => {

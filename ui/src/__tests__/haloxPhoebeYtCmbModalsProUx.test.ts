@@ -31,7 +31,7 @@ const MODALS: readonly ModalSpec[] = [
     name: 'PhoebeToolkitModal',
     file: 'src/components/PhoebeToolkitModal.ts',
     expectedCanvases: 2,
-    expectedTabs: 4,
+    expectedTabs: 5,
     expectRangeSliders: true,
     skeletonLabels: ['Synthesizing PHOEBE binary light curve and Roche metrics'],
     coldGuardPattern: /if \(!this\.lastResult\) \{\s*this\.renderColdSkeletons\(\);\s*\}/,

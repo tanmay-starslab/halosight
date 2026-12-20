@@ -80,6 +80,20 @@
   overflow: hidden;
 }
 
+.lenstronomy-body.lenstronomy-body-lab {
+  grid-template-columns: 1fr;
+  overflow-y: auto;
+}
+
+.lenstronomy-body.lenstronomy-body-lab .lenstronomy-controls,
+.lenstronomy-body.lenstronomy-body-lab .lenstronomy-kpi-strip {
+  display: none;
+}
+
+.lenstronomy-engine-pill[hidden] {
+  display: none;
+}
+
 .lenstronomy-controls {
   padding: 14px 16px;
   border-right: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.12));

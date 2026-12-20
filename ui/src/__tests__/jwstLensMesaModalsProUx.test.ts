@@ -50,7 +50,7 @@ describe('JWST, Lensing & Stellar Toolkit Modals Pro-Studio UX (mounted)', () =>
       'Loading lenstronomy BibTeX citation',
     ],
     canvases: 1,
-    tabs: 4,
+    tabs: 5,
     pointerSelectors: ['.lenstronomy-close', '.lenstronomy-btn', '#lens-preset', 'input[type="range"]', 'input[type="checkbox"]'],
     lightSelector: '.lenstronomy-modal',
     errorTexts: ['lenstronomy multiple-image table unavailable.', 'lenstronomy script unavailable.', 'lenstronomy BibTeX unavailable.'],
