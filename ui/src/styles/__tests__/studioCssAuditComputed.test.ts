@@ -2,7 +2,9 @@
  * Computed-style replacements for source-grep tests that lived in studioCssAudit.test.ts (#2876).
  * The real stylesheets are applied to a happy-dom document and cascade-resolved values are asserted:
  * theme aliases, light/dark token and CVD contrast, monotonic z-index tiers, grid/flex overflow
- * guards, drawer positioning, badge/pill/status contrast, and plotTheme light tokens.
+ * guards, drawer positioning, badge/pill/status contrast, plotTheme light tokens, lazy-split
+ * sentinel activation & studio.css non-duplication, TNG SALSA banner/popover, LocalDataBrowser
+ * inline styles, and science-modal responsive breakpoints.
  */
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -77,14 +79,16 @@ const assertMinWidthZero = (el: HTMLElement, label: string) => {
   assert.ok(mv === '0' || mv === '0px', `${label} min-width must be 0, got "${mv}"`);
 };
 
-/** Nest elements: nest(document, '.a', '.b.c') returns the innermost element of <.a><.b class=c/></.a>. */
+/** Nest elements: nest(document, '.a', '#id.b.c') returns the innermost element of <.a><.b id=id class=c/></.a>. */
 function nest(document: Document, ...compounds: string[]): HTMLElement {
   let parent: HTMLElement = document.body;
   for (const c of compounds) {
     const tag = c.match(/^[a-z]+/)?.[0] ?? 'div';
     const el = document.createElement(tag);
+    const idMatch = c.match(/#([\w-]+)/);
+    if (idMatch) el.id = idMatch[1];
     el.className = Array.from(c.matchAll(/\.([\w-]+)/g)).map((m) => m[1]).join(' ');
-    for (const m of c.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+    for (const m of c.matchAll(/\[([\w-]+)(?:=['"]?([^'"\]]*)['"]?)?\]/g)) {
       el.setAttribute(m[1], m[2] ?? '');
     }
     parent.appendChild(el);
@@ -753,7 +757,21 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
     );
   });
 
-  it('resolves .spectra-caliper-* Wave-86A theme tokens, 24px targets, and reduced-motion parity', async () => {
+  it('resolves .spectra-caliper-* Wave-86A theme tokens, 24px targets, reduced-motion parity, and non-duplication in studio/observatory sheets', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'spectra-observatory.css']);
+      const badgeBefore = getComputedStyle(nest(document, '.spectra-caliper-badge'));
+      assert.notEqual(badgeBefore.zIndex, '8', 'studio.css + spectra-observatory.css must not duplicate .spectra-caliper-badge');
+      assert.notEqual(badgeBefore.height, '24px', 'studio.css + spectra-observatory.css must not duplicate .spectra-caliper-badge height');
+      const offsetBefore = getComputedStyle(nest(document, '.spectra-hover-readout.caliper-offset'));
+      assert.notEqual(offsetBefore.top, '36px', 'studio.css + spectra-observatory.css must not duplicate .spectra-hover-readout.caliper-offset');
+
+      loadSheets(document, ['spectra-caliper-overlay.css']);
+      assert.equal(badgeBefore.zIndex, '8');
+      assert.equal(badgeBefore.height, '24px');
+      assert.equal(offsetBefore.top, '36px');
+    });
+
     await withDom(
       ({ document }) => {
         loadSheets(document, ['studio.css', 'spectra-caliper-overlay.css']);
@@ -1155,5 +1173,300 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
         assert.ok(rGpWarnSection >= 4.5, `${theme} .gp-tk-hint-warn on .gp-tk-section contrast is ${rGpWarnSection.toFixed(2)}:1`);
       }
     });
+  });
+
+  it('keeps TNG SALSA banner/popover rules out of studio.css and verifies layout, 24px target, and badge contrast in tng-salsa-banner.css', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css']);
+      const banner = nest(document, '.spectra-salsa-banner');
+      const infoWrap = nest(document, '.tng-info-wrap');
+      assert.notEqual(getComputedStyle(banner).display, 'flex', 'studio.css must not duplicate .spectra-salsa-banner');
+      assert.notEqual(getComputedStyle(infoWrap).display, 'inline-flex', 'studio.css must not duplicate .tng-info-wrap');
+      assert.notEqual(getComputedStyle(infoWrap).position, 'relative', 'studio.css must not duplicate .tng-info-wrap position');
+
+      loadSheets(document, ['tng-salsa-banner.css']);
+      assert.equal(getComputedStyle(banner).display, 'flex');
+      assert.equal(getComputedStyle(infoWrap).display, 'inline-flex');
+      assert.equal(getComputedStyle(infoWrap).position, 'relative');
+
+      const hiddenBanner = nest(document, '.spectra-salsa-banner[hidden]');
+      assert.equal(getComputedStyle(hiddenBanner).display, 'none');
+      const hiddenPopover = nest(document, '.tng-info-popover[hidden]');
+      assert.equal(getComputedStyle(hiddenPopover).display, 'none');
+
+      const infoBtn = nest(document, '.tng-info-wrap', 'button.tng-info-btn');
+      const btnCs = getComputedStyle(infoBtn);
+      assert.ok(Math.max(parseFloat(btnCs.minWidth) || 0, parseFloat(btnCs.width) || 0) >= 24, '.tng-info-btn >= 24px wide');
+      assert.ok(Math.max(parseFloat(btnCs.minHeight) || 0, parseFloat(btnCs.height) || 0) >= 24, '.tng-info-btn >= 24px tall');
+
+      const root = document.documentElement;
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const baseBg = theme === 'dark'
+          ? over(rs.getPropertyValue('--bg-surface'), [0, 0, 0])
+          : over(rs.getPropertyValue('--bg-surface-solid'), over(rs.getPropertyValue('--bg-canvas'), [255, 255, 255]));
+        document.body.replaceChildren();
+        const tag = nest(document, '.spectra-salsa-banner', '.spectra-salsa-tag');
+        const bannerBg = over(getComputedStyle(tag.parentElement!).backgroundColor, baseBg);
+        const tagBg = over(getComputedStyle(tag).backgroundColor, bannerBg);
+        const tagFg = over(getComputedStyle(tag).color, tagBg);
+        const r = ratio(tagFg, tagBg);
+        assert.ok(r >= 4.5, `${theme} .spectra-salsa-tag contrast is ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('verifies lazy-split sentinel activation and studio.css non-duplication across all extracted stylesheets via computed styles', async () => {
+    type SentinelSpec = {
+      sheet: string;
+      chain: string[];
+      prop: 'display' | 'position' | 'zIndex' | 'borderRadius' | 'borderTopStyle' | 'backgroundColor' | 'backdropFilter' | 'fontWeight' | 'gridTemplateColumns' | 'whiteSpace' | 'scrollPaddingTop' | 'flexDirection';
+      want: string;
+      rootAttrs?: Record<string, string>;
+      checkCssVar?: [string, string];
+    };
+
+    const specs: SentinelSpec[] = [
+      { sheet: 'hdf5-modal.css', chain: ['.hdf5-dropzone'], prop: 'borderRadius', want: '10px' },
+      { sheet: 'ion-zoom-modal.css', chain: ['.ion-zoom-lsf-picker'], prop: 'display', want: 'inline-flex' },
+      { sheet: 'export-modal.css', chain: ['.export-card', '[data-export-catalog-csv]'], prop: 'whiteSpace', want: 'nowrap' },
+      { sheet: 'ask-chat-drawer.css', chain: ['#ask-chat-drawer'], prop: 'backdropFilter', want: 'blur(18px) saturate(135%)' },
+      { sheet: 'labs-hub-modal.css', chain: ['.labs-hub-window'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'project-bundle-modal.css', chain: ['.pb-card'], prop: 'borderRadius', want: '16px' },
+      { sheet: 'command-palette.css', chain: ['.palette-input-wrap'], prop: 'display', want: 'flex' },
+      { sheet: 'perf-profiler-modal.css', chain: ['.pp-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'help-modal.css', chain: ['.help-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'settings-modal.css', chain: ['.settings-modal-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'remote-compute-modal.css', chain: ['.rcm-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'notebook-console-drawer.css', chain: ['.nb-drawer'], prop: 'position', want: 'fixed' },
+      { sheet: 'universal-importer-modal.css', chain: ['.uimp-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'agent-dashboard.css', chain: ['.agent-ws-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'terminal-drawer.css', chain: ['.terminal-drawer'], prop: 'position', want: 'fixed' },
+      { sheet: 'observatory-2d-inspector.css', chain: ['.obs2d-drawer'], prop: 'display', want: 'grid' },
+      { sheet: 'archive-collector-modal.css', chain: ['.arch-backdrop'], prop: 'position', want: 'fixed' },
+      { sheet: 'voigt-lab-modal.css', chain: ['.vl-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'bayesian-absorber-modal.css', chain: ['.ba-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'scaling-explorer-modal.css', chain: ['.scaling-explorer-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'dm-halo-lab-modal.css', chain: ['.dmh-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'starforge-gmc-modal.css', chain: ['.sfg-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'ml-phase-space-modal.css', chain: ['.mlps-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'exoplanet-spec-modal.css', chain: ['.exospec-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'cosmo-evolution-modal.css', chain: ['.cosmo-evo-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'xray-binary-modal.css', chain: ['.xrb-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'grb-afterglow-modal.css', chain: ['.grb-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'blazar-neutrino-modal.css', chain: ['.blz-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'pdr-astrochem-modal.css', chain: ['.pdr-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'habitability-ebm-modal.css', chain: ['.hab-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'dust-polarization-modal.css', chain: ['.dustpol-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'proto-disk-modal.css', chain: ['.pdisk-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'transients-modal.css', chain: ['.trn-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'reionization-modal.css', chain: ['.reion-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'stellar-evo-modal.css', chain: ['.stevo-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'chem-evo-modal.css', chain: ['.ce-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'gw-smbh-modal.css', chain: ['.gw-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'cmb-spectra-modal.css', chain: ['.cmb-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'galactic-dynamics-modal.css', chain: ['.gal-dyn-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'stellar-wind-modal.css', chain: ['.swind-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'athena-toolkit-modal.css', chain: ['.athena-modal-card'], prop: 'flexDirection', want: 'column' },
+      { sheet: 'cigale-toolkit-modal.css', chain: ['.cigale-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'arepo-sublink-toolkit-modal.css', chain: ['.arepo-modal-backdrop'], prop: 'position', want: 'fixed' },
+      { sheet: 'radex-toolkit-modal.css', chain: ['.radex-modal-card'], prop: 'flexDirection', want: 'column' },
+      { sheet: 'enzo-grackle-toolkit-modal.css', chain: ['.enzo-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'radio-observatory-modal.css', chain: ['.ro-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'jwst-alma-modal.css', chain: ['.ja-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'xrism-sz-modal.css', chain: ['.xrism-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'agn-smbh-modal.css', chain: ['.agn-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'neutron-star-modal.css', chain: ['.ns-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'mock-sps-modal.css', chain: ['.sps-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'camels-suite-modal.css', chain: ['.camels-card'], prop: 'flexDirection', want: 'column' },
+      { sheet: 'prospector-toolkit-modal.css', chain: ['.prospector-modal-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'lenstronomy-toolkit-modal.css', chain: ['.lenstronomy-modal'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'emcee-dynesty-toolkit-modal.css', chain: ['.emcee-dynesty-overlay'], prop: 'position', want: 'fixed' },
+      { sheet: 'multi-messenger-modal.css', chain: ['.mm-studio-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'multi-sim-compare-modal.css', chain: ['.ms-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'outflows-lab-modal.css', chain: ['.of-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'mhd-topology-modal.css', chain: ['.mhd-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'substructure-lab-modal.css', chain: ['.sub-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'analysis-view.css', chain: ['.analysis-toolbar'], prop: 'display', want: 'flex' },
+      { sheet: 'perf-hud.css', chain: ['.perf-hud-fps'], prop: 'fontWeight', want: '600' },
+      { sheet: 'shortcuts-modal.css', chain: ['#shortcuts-modal', '.shortcuts-card'], prop: 'borderRadius', want: '14px' },
+      { sheet: 'roi-bundle-panel.css', chain: ['#roi-bundle-panel'], prop: 'borderTopStyle', want: 'solid' },
+      { sheet: 'spectrum-explainer-modal.css', chain: ['#spectrum-explainer-modal', '.explainer-card'], prop: 'backdropFilter', want: 'blur(18px) saturate(135%)' },
+      { sheet: 'explorer-hud.css', chain: ['.explorer-hud'], prop: 'zIndex', want: '24' },
+      { sheet: 'workflow-workbench-modal.css', chain: ['.wf-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'workflow-stepper.css', chain: ['.wf-stepper'], prop: 'position', want: 'fixed' },
+      { sheet: 'lss-bao-modal.css', chain: ['.lss-backdrop'], prop: 'zIndex', want: '200' },
+      { sheet: 'hands-free-card.css', chain: ['.cgs-hf-card'], prop: 'position', want: 'absolute' },
+      { sheet: 'dnd-overlay.css', chain: ['.cgs-dnd-overlay'], prop: 'zIndex', want: '2000' },
+      { sheet: 'local-survey-control.css', chain: ['.local-survey-menu'], prop: 'position', want: 'fixed' },
+      { sheet: 'settings-accent-theme.css', chain: ['.settings-accent-grid'], prop: 'display', want: 'grid' },
+      { sheet: 'physical-intuition-strip.css', chain: ['.physical-intuition-strip'], prop: 'borderRadius', want: '9px' },
+      { sheet: 'sightline-finder-popover.css', chain: ['.sf-header'], prop: 'display', want: 'flex' },
+      { sheet: 'detectability-strip.css', chain: ['.studio-shell', '.spectra-root', '[data-emission-sb-strip]'], prop: 'display', want: 'flex' },
+      { sheet: 'velocity-stack-xcorr.css', chain: ['.spectra-xcorr-strip'], prop: 'zIndex', want: '8' },
+      { sheet: 'obs-detectability-controls.css', chain: ['.spectra-root', '.obs-controls-strip'], prop: 'display', want: 'flex' },
+      { sheet: 'unified-tooltip.css', chain: ['.cgs-tooltip-card'], prop: 'zIndex', want: '9500' },
+      { sheet: 'rail-shortcuts-customizer.css', chain: ['.rail-shortcuts-customizer'], prop: 'borderRadius', want: '8px' },
+      { sheet: 'spectra-controls-popover.css', chain: ['.spectra-controls-popover'], prop: 'zIndex', want: '65' },
+      { sheet: 'cgs-toast.css', chain: ['.cgs-toast'], prop: 'zIndex', want: '2100' },
+      { sheet: 'explorer-mode-shell.css', chain: ['.top-header'], prop: 'gridTemplateColumns', want: 'auto 1fr auto', rootAttrs: { 'data-ui-mode': 'explorer' } },
+      { sheet: 'lab-modal-scrollability.css', chain: ['.modal-backdrop', '.sim-modal-card'], prop: 'flexDirection', want: 'column' },
+      { sheet: 'top-header-menu-dropdown.css', chain: ['.menu-dropdown'], prop: 'zIndex', want: '60' },
+      { sheet: 'spectra-inspector-bar.css', chain: ['.spectra-inspector-bar'], prop: 'display', want: 'flex' },
+      { sheet: 'accent-themes-optional.css', chain: [], prop: 'display', want: '', rootAttrs: { 'data-theme': 'dark', 'data-accent-theme': 'solar' }, checkCssVar: ['--accent', '#dca843'] },
+      { sheet: 'modal-table-scroll-margins.css', chain: ['.tng-table-wrap'], prop: 'scrollPaddingTop', want: '36px' },
+      { sheet: 'ion-zoom-export-glass.css', chain: ['[data-zoom-copy-latex]'], prop: 'whiteSpace', want: 'nowrap' },
+      { sheet: 'spectra-dock-popover-controls.css', chain: ['.field-chip'], prop: 'display', want: 'inline-flex' },
+    ];
+
+    for (const spec of specs) {
+      await withDom(({ document }) => {
+        loadSheets(document, ['studio.css']);
+        if (spec.rootAttrs) {
+          for (const [k, v] of Object.entries(spec.rootAttrs)) {
+            document.documentElement.setAttribute(k, v);
+          }
+        }
+        const target = spec.chain.length > 0 ? nest(document, ...spec.chain) : document.documentElement;
+        if (spec.checkCssVar) {
+          const [varName, wantVar] = spec.checkCssVar;
+          assert.notEqual(
+            getComputedStyle(target).getPropertyValue(varName).trim(),
+            wantVar,
+            `studio.css alone must not resolve ${spec.sheet} ${varName}`,
+          );
+          loadSheets(document, [spec.sheet]);
+          assert.equal(
+            getComputedStyle(target).getPropertyValue(varName).trim(),
+            wantVar,
+            `${spec.sheet} must resolve ${varName}`,
+          );
+        } else {
+          assert.notEqual(
+            getComputedStyle(target)[spec.prop],
+            spec.want,
+            `studio.css alone must not duplicate ${spec.sheet} ${spec.chain.join(' ')}`,
+          );
+          loadSheets(document, [spec.sheet]);
+          assert.equal(
+            getComputedStyle(target)[spec.prop],
+            spec.want,
+            `${spec.sheet} must style ${spec.chain.join(' ')} ${spec.prop}`,
+          );
+        }
+      });
+    }
+  });
+
+  it('verifies rest-state Light & Dark Mode contrast and 24px target sizes on modal/drawer delete and danger controls', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, [
+        'studio.css',
+        'notebook-console-drawer.css',
+        'bayesian-absorber-modal.css',
+        'voigt-lab-modal.css',
+      ]);
+      for (const sel of ['button.ba-del-btn', 'button.vl-del-btn']) {
+        const cs = getComputedStyle(nest(document, sel));
+        assert.ok(parseFloat(cs.width) >= 24, `${sel} width >= 24px`);
+        assert.ok(parseFloat(cs.height) >= 24, `${sel} height >= 24px`);
+      }
+
+      const root = document.documentElement;
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const canvas = over(rs.getPropertyValue('--bg-canvas'), theme === 'dark' ? [0, 0, 0] : [255, 255, 255]);
+        const surface = over(rs.getPropertyValue(theme === 'dark' ? '--bg-surface-solid' : '--bg-surface-solid'), canvas);
+        document.body.replaceChildren();
+        const btn = nest(document, 'button.nb-btn.nb-btn-danger');
+        const cs = getComputedStyle(btn);
+        const bg = over(cs.backgroundColor, surface);
+        const fg = over(cs.color, bg);
+        const r = ratio(fg, bg);
+        assert.ok(r >= 4.5, `${theme} .nb-btn-danger rest-state contrast is ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('verifies LocalDataBrowserModal 24px targets, :focus-visible --accent-primary-text rings, and selected icon contrast', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css']);
+      ensureLocalDataBrowserStyles();
+      const root = document.documentElement;
+
+      for (const sel of ['button.ldb-root-pill', 'button.ldb-filter-pill', 'button.ldb-btn', 'button.ldb-crumb-btn', 'button.ldb-close']) {
+        const cs = getComputedStyle(nest(document, sel));
+        const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
+        const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
+        assert.ok(w >= 24, `${sel} width/minWidth >= 24px, got ${w}`);
+        assert.ok(h >= 24, `${sel} height/minHeight >= 24px, got ${h}`);
+      }
+
+      for (const theme of ['dark', 'light'] as const) {
+        root.setAttribute('data-theme', theme);
+        const rs = getComputedStyle(root);
+        const wantAccentText = rs.getPropertyValue('--accent-primary-text').trim();
+        const wantFocusRing = rs.getPropertyValue('--focus-ring').trim();
+        document.body.replaceChildren();
+
+        const btn = nest(document, 'button.ldb-btn');
+        btn.focus();
+        assert.equal(btn.matches(':focus-visible'), true, `${theme} .ldb-btn must match :focus-visible`);
+        const btnCs = getComputedStyle(btn);
+        assert.equal(btnCs.outlineWidth, '2px');
+        assert.equal(btnCs.outlineStyle, 'solid');
+        // Dark mode uses LocalDataBrowserModal's --accent-primary-text; Light mode [data-theme='light'] button:focus-visible (0,2,1) resolves --focus-ring
+        assert.equal(btnCs.outlineColor, theme === 'dark' ? wantAccentText : wantFocusRing);
+
+        const icon = nest(document, '.ldb-card', '.ldb-entry-row.selected', '.ldb-entry-icon');
+        const row = icon.parentElement!;
+        const card = row.parentElement!;
+        assert.equal(getComputedStyle(icon).color, wantAccentText);
+        const baseBg = theme === 'dark' ? [0, 0, 0] as Rgb : [255, 255, 255] as Rgb;
+        const cardBg = over(getComputedStyle(card).backgroundColor, baseBg);
+        const rowBg = over(getComputedStyle(row).backgroundColor, cardBg);
+        const iconFg = over(getComputedStyle(icon).color, rowBg);
+        const r = ratio(iconFg, rowBg);
+        assert.ok(r >= 4.5, `${theme} .ldb-entry-row.selected .ldb-entry-icon contrast is ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('switches light-theme science modals to single-column layout at @media (max-width: 1120px) and keeps >= 24px controls', async () => {
+    const modals = [
+      { sheet: 'cosmo-evolution-modal.css', body: '.cosmo-evo-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.cosmo-evo-close-btn', 'button.cosmo-evo-play-btn', 'button.cosmo-evo-step-btn', 'button.cosmo-evo-epoch-chip'] },
+      { sheet: 'reionization-modal.css', body: '.reion-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.reion-close-btn'] },
+      { sheet: 'stellar-evo-modal.css', body: '.stevo-body', colsWide: '266px minmax(0, 1fr)', buttons: ['button.stevo-close-btn'] },
+    ];
+
+    for (const m of modals) {
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', m.sheet]);
+          const bodyCs = getComputedStyle(nest(document, m.body));
+          assert.equal(bodyCs.gridTemplateColumns, m.colsWide, `${m.sheet} wide gridTemplateColumns`);
+          for (const btnSel of m.buttons) {
+            const cs = getComputedStyle(nest(document, btnSel));
+            const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
+            const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
+            assert.ok(w >= 24, `${btnSel} width/minWidth >= 24px, got ${w}`);
+            assert.ok(h >= 24, `${btnSel} height/minHeight >= 24px, got ${h}`);
+          }
+        },
+        { width: 1440, height: 900 },
+      );
+
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', m.sheet]);
+          const bodyCs = getComputedStyle(nest(document, m.body));
+          assert.equal(bodyCs.gridTemplateColumns, '1fr', `${m.sheet} <= 1120px gridTemplateColumns`);
+          assert.equal(bodyCs.overflowY, 'auto', `${m.sheet} <= 1120px overflowY`);
+        },
+        { width: 1024, height: 800 },
+      );
+    }
   });
 });
