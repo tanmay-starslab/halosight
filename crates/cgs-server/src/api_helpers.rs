@@ -226,7 +226,7 @@ pub mod cosmo_igm_upstream {
     /// (`managed_group.is_none()`), omit `-I` so user site-packages (`pip install --user`,
     /// common on shared/HPC clusters) remain discoverable — matching `envs::isolate_managed_python`,
     /// `backends_api`, and `trident_yt_api::detect_local_engine_status_for_python_async`.
-    fn python_isolation_args(managed_group: Option<&str>) -> &'static [&'static str] {
+    pub(crate) fn python_isolation_args(managed_group: Option<&str>) -> &'static [&'static str] {
         if managed_group.is_some() {
             &["-I"]
         } else {
@@ -859,58 +859,15 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         axum::extract::State(state): axum::extract::State<AppState>,
         Json(mut payload): Json<Value>,
     ) -> Response {
-        if let Some(obj) = payload.as_object_mut() {
-            let mut err_msg: Option<String> = None;
-            let check_pos = |obj: &serde_json::Map<String, Value>, key: &str, strict_pos: bool| -> Result<Option<f64>, String> {
-                match obj.get(key) {
-                    None | Some(Value::Null) => Ok(None),
-                    Some(Value::Number(n)) => {
-                        let v = n
-                            .as_f64()
-                            .filter(|x| x.is_finite())
-                            .ok_or_else(|| format!("Parameter '{key}' must be a finite number"))?;
-                        if strict_pos && v <= 0.0 {
-                            return Err(format!("Parameter '{key}' must be positive (> 0), got {v}"));
-                        }
-                        if !strict_pos && v < 0.0 {
-                            return Err(format!("Parameter '{key}' must be non-negative (>= 0), got {v}"));
-                        }
-                        Ok(Some(v))
-                    }
-                    Some(_) => Err(format!("Parameter '{key}' must be a number")),
-                }
-            };
-
-            let h0_l = check_pos(obj, "h0", true);
-            let h0_u = check_pos(obj, "H0", true);
-            let h_dim = check_pos(obj, "h", true);
-            match (h0_l, h0_u, h_dim) {
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => err_msg = Some(e),
-                (Ok(Some(a)), Ok(Some(b)), _) if (a - b).abs() > 1.0e-9 => {
-                    err_msg = Some("Conflicting values supplied for 'h0' and 'H0'".to_string());
-                }
-                (Ok(None), Ok(Some(h0_val)), _) => {
-                    obj.insert("h0".to_string(), json!(h0_val));
-                }
-                _ => {}
-            }
-            if err_msg.is_none() {
-                for (key, strict_pos) in [
-                    ("omega_b_h2", true),
-                    ("omega_c_h2", false),
-                    ("tau_reio", false),
-                    ("sum_mnu_ev", false),
-                    ("n_eff", true),
-                    ("r_tensor", false),
-                    ("redshift_pk", false),
-                ] {
-                    if let Err(e) = check_pos(obj, key, strict_pos) {
-                        err_msg = Some(e);
-                        break;
-                    }
+        match crate::camb_class_toolkit_api::parse_camb_class_payload(payload.clone()) {
+            Ok(req) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("h0".to_string(), json!(req.h0));
+                    obj.remove("H0");
+                    obj.remove("h");
                 }
             }
-            if let Some(msg) = err_msg {
+            Err(msg) => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({
@@ -992,11 +949,18 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             assert_eq!(ht_val["ok"], false);
             assert_eq!(ht_val["engine_mode"], "analytical_preview");
 
-            // Non-physical camb-class upstream inputs (e.g. H0 = -5, h0 = 0) return 400 with clear error
-            for bad_camb in [
-                serde_json::json!({ "H0": -5 }),
-                serde_json::json!({ "h0": 0 }),
-                serde_json::json!({ "h": -0.5 }),
+            // Non-physical or out-of-range camb-class upstream inputs return 400 with clear error
+            for (bad_camb, expected_substr) in [
+                (serde_json::json!({ "H0": -5 }), "must be positive"),
+                (serde_json::json!({ "h0": 0 }), "must be positive"),
+                (serde_json::json!({ "h": -0.5 }), "must be positive"),
+                (serde_json::json!({ "H0": 5.0 }), "between 45 and 95"),
+                (serde_json::json!({ "h0": 250.0 }), "between 45 and 95"),
+                (serde_json::json!({ "h": 0.05 }), "between 45 and 95"),
+                (serde_json::json!({ "h": 2.5 }), "between 45 and 95"),
+                (serde_json::json!({ "h0": 67.4, "h": 0.7 }), "Conflicting"),
+                (serde_json::json!({ "l_max": 0 }), "must be positive"),
+                (serde_json::json!({ "num_k": 0 }), "must be positive"),
             ] {
                 let camb_req = Request::builder()
                     .method("POST")
@@ -1012,7 +976,7 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 assert!(
                     camb_val["error"]
                         .as_str()
-                        .is_some_and(|e| e.contains("must be positive")),
+                        .is_some_and(|e| e.contains(expected_substr)),
                     "bad_camb={bad_camb}: {camb_val}"
                 );
             }

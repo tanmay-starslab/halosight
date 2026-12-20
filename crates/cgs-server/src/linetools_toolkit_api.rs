@@ -410,6 +410,7 @@ mod tests {
         std::fs::write(
             &py_path,
             r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
 echo '{"python_version":"3.12.1","packages":{"linetools":"0.3.2","astropy":"6.1.0"}}'
 "#,
         )
@@ -462,6 +463,7 @@ echo '{"python_version":"3.12.1","packages":{"linetools":"0.3.2","astropy":"6.1.
         std::fs::write(
             &py_path,
             r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
 echo '{"python_version":"3.12.1","packages":{"linetools":null,"astropy":null}}'
 "#,
         )

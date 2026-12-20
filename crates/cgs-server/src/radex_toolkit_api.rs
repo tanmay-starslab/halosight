@@ -99,6 +99,7 @@ async fn invoke_radex_worker(
         }
     }
     crate::envs::isolate_managed_python(&mut cmd, env_group);
+    cmd.args(crate::cosmo_igm_upstream::python_isolation_args(env_group));
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("NUMBA_CACHE_DIR", std::env::temp_dir().join("halosight_numba_cache"))
         .arg(&worker_script)
@@ -700,6 +701,7 @@ mod tests {
         std::fs::write(
             &py_path,
             r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
 echo '{"python_version":"3.12.1","packages":{"pythonradex":"3.0.2","despotic":null,"spectralradex":null}}'
 "#,
         )

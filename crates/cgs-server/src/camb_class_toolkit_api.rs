@@ -50,7 +50,7 @@ fn parse_opt_usize(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>,
     }
 }
 
-fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> {
+pub(crate) fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> {
     let obj = payload
         .as_object()
         .ok_or_else(|| "Request body must be a JSON object".to_string())?;
@@ -108,12 +108,27 @@ fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> 
 
     let h0_lower = parse_opt_f64(obj, "h0")?;
     let h0_upper = parse_opt_f64(obj, "H0")?;
+    let h_dim = parse_opt_f64(obj, "h")?;
+    if let Some(h_val) = h_dim {
+        if !h_val.is_finite() || h_val <= 0.0 {
+            return Err(format!("Parameter 'h' must be positive (> 0), got {h_val}"));
+        }
+    }
     if let (Some(a), Some(b)) = (h0_lower, h0_upper) {
         if (a - b).abs() > 1.0e-9 {
             return Err("Conflicting values supplied for 'h0' and 'H0'".to_string());
         }
     }
-    if let Some(v) = h0_lower.or(h0_upper) {
+    let h0_explicit = h0_lower.or(h0_upper);
+    if let (Some(h0_val), Some(h_val)) = (h0_explicit, h_dim) {
+        if (h0_val - h_val * 100.0).abs() > 1.0e-6 {
+            return Err(
+                "Conflicting values supplied for 'h0'/'H0' and 'h' (expected H0 = 100 * h)"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(v) = h0_explicit.or_else(|| h_dim.map(|h_val| h_val * 100.0)) {
         req.h0 = v;
     }
     if let Some(v) = parse_opt_f64(obj, "omega_b_h2")? {
@@ -735,11 +750,18 @@ mod tests {
         for bad_payload in [
             serde_json::json!({ "H0": -5 }),
             serde_json::json!({ "h0": -5 }),
+            serde_json::json!({ "h": -0.5 }),
             serde_json::json!({ "H0": 0 }),
             serde_json::json!({ "h0": 0 }),
+            serde_json::json!({ "h": 0 }),
             serde_json::json!({ "h0": 5.0 }),
+            serde_json::json!({ "h": 0.05 }),
             serde_json::json!({ "h0": 250.0 }),
+            serde_json::json!({ "h": 2.5 }),
             serde_json::json!({ "h0": 67.4, "H0": 70.0 }),
+            serde_json::json!({ "h0": 67.4, "h": 0.7 }),
+            serde_json::json!({ "l_max": 0 }),
+            serde_json::json!({ "num_k": 0 }),
             serde_json::json!({ "omega_b_h2": 0.0 }),
             serde_json::json!({ "omega_c_h2": -0.1 }),
             serde_json::json!({ "n_eff": 0.0 }),
@@ -768,23 +790,27 @@ mod tests {
             assert!(!err.is_empty(), "payload {bad_payload} missing error message");
         }
 
-        // Valid uppercase H0 alias is honored
-        let ok_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/toolkits/camb-class/run")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        serde_json::json!({ "preset": null, "H0": 71.5 }).to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok_resp.status(), StatusCode::OK);
-        let bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
-        let v: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!((v["params"]["h0"].as_f64().unwrap() - 71.5).abs() < 1e-6);
+        // Valid uppercase H0 alias and dimensionless h alias are honored
+        for (body, expected_h0) in [
+            (serde_json::json!({ "preset": null, "H0": 71.5 }), 71.5),
+            (serde_json::json!({ "preset": null, "h": 0.715 }), 71.5),
+        ] {
+            let ok_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/camb-class/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok_resp.status(), StatusCode::OK, "body={body}");
+            let bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!((v["params"]["h0"].as_f64().unwrap() - expected_h0).abs() < 1e-6);
+        }
     }
 }

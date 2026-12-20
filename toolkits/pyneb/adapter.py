@@ -33,9 +33,12 @@ def compute(obs_path, opt, log=print):
             "the line file must include a header row and at least one data row "
             "(for example: 'LINE OBJ1' followed by 'O3_5007A 424.7')"
         )
-    if opt["delimiter"] == "whitespace" and len(rows[0].split(None)) < 2 and ("," in rows[0] or "\t" in rows[0]):
+    if opt["delimiter"] == "whitespace" and "," in rows[0] and (
+        len(rows[0].split(None)) < 2
+        or any(tok.startswith(",") or tok.endswith(",") for tok in rows[0].split(None))
+    ):
         raise ValueError(
-            "could not split columns using whitespace delimiter; the file looks comma- or tab-delimited "
+            "could not split columns using whitespace delimiter; the file looks comma-delimited "
             "(update the Delimiter option)"
         )
     header_cols = [c.strip() for c in rows[0].split(delimiter) if c.strip()] if delimiter is None else [c.strip() for c in rows[0].split(delimiter)]
@@ -86,18 +89,8 @@ def compute(obs_path, opt, log=print):
     names = [str(n) for n in obs.names]
     log(f"PyNeb read {len(got)} lines for {n_orig} object(s): {', '.join(names)}")
 
-    stride = opt["mc_samples"] + 1 if opt["mc_samples"] > 0 else 1  # PyNeb: [orig, MC-1..MC-N] per object
-    if opt["mc_samples"] > 0:
-        obs.addMonteCarloObs(N=opt["mc_samples"], random_seed=opt["seed"])
-        log(f"added {opt['mc_samples']} Monte Carlo realisations per object (seed {opt['seed']})")
-
-    if opt["corrected"]:
-        try:
-            obs.correctData(normWave=4861.0)
-        except Exception as exc:
-            raise ValueError(f"PyNeb line normalisation failed: {exc}") from exc
-        ebv = [0.0] * n_orig
-    else:
+    # Validate original Balmer fluxes before MC sampling so large uncertainties do not fail valid runs.
+    if not opt["corrected"]:
         for need in ("H1r_6563A", "H1r_4861A"):
             if need not in got:
                 raise ValueError(
@@ -110,6 +103,19 @@ def compute(obs_path, opt, log=print):
                 raise ValueError(
                     f"{need} must have finite positive (> 0) intensities for extinction correction"
                 )
+
+    stride = opt["mc_samples"] + 1 if opt["mc_samples"] > 0 else 1  # PyNeb: [orig, MC-1..MC-N] per object
+    if opt["mc_samples"] > 0:
+        obs.addMonteCarloObs(N=opt["mc_samples"], random_seed=opt["seed"])
+        log(f"added {opt['mc_samples']} Monte Carlo realisations per object (seed {opt['seed']})")
+
+    if opt["corrected"]:
+        try:
+            obs.correctData(normWave=4861.0)
+        except Exception as exc:
+            raise ValueError(f"PyNeb line normalisation failed: {exc}") from exc
+        ebv = [0.0] * n_orig
+    else:
         try:
             obs.extinction.law = opt["extinction_law"]
             obs.def_EBV(label1="H1r_6563A", label2="H1r_4861A", r_theo=opt["balmer_ratio"])

@@ -610,9 +610,9 @@ fn looks_like_pyneb_label(tok: &str) -> bool {
 
 fn split_pyneb_row(line: &str) -> Vec<&str> {
     if line.contains(',') {
-        line.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+        line.split(',').map(str::trim).collect()
     } else if line.contains('\t') {
-        line.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect()
+        line.split('\t').map(str::trim).collect()
     } else {
         line.split_whitespace().collect()
     }
@@ -635,9 +635,9 @@ fn check_pyneb_line_table(label: &str, body: &[u8]) -> Result<(), String> {
     }
 
     let header = split_pyneb_row(rows[0]);
-    if header.len() < 2 {
+    if header.len() < 2 || header.iter().any(|h| h.is_empty()) {
         return Err(format!(
-            "{label} header row must have at least 2 columns (for example: 'LINE OBJ1')"
+            "{label} header row must have at least 2 non-empty columns (for example: 'LINE OBJ1')"
         ));
     }
 
@@ -645,9 +645,17 @@ fn check_pyneb_line_table(label: &str, body: &[u8]) -> Result<(), String> {
     let mut rows_mode = false;
     for (idx, row) in rows.iter().enumerate().skip(1) {
         let cells = split_pyneb_row(row);
-        if cells.len() < 2 {
+        if cells.len() != header.len() {
             return Err(format!(
-                "{label} row {} has fewer than 2 columns; expected a label/name followed by numeric intensities",
+                "{label} row {} has {} column(s), expected {} to match the header",
+                idx + 1,
+                cells.len(),
+                header.len()
+            ));
+        }
+        if cells[0].is_empty() {
+            return Err(format!(
+                "{label} row {} has an empty label/name cell",
                 idx + 1
             ));
         }
@@ -660,6 +668,12 @@ fn check_pyneb_line_table(label: &str, body: &[u8]) -> Result<(), String> {
                 && header
                     .get(col_idx)
                     .is_some_and(|h| matches!(*h, "E(B-V)" | "cHbeta"));
+            if cell.is_empty() {
+                return Err(format!(
+                    "{label} contains an empty intensity cell on row {}",
+                    idx + 1
+                ));
+            }
             let val = cell.parse::<f64>().map_err(|_| {
                 format!(
                     "{label} contains non-numeric intensity '{}' on row {}",
@@ -692,35 +706,57 @@ fn check_pyneb_line_table(label: &str, body: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_python_exception_prefix(msg: &str) -> &str {
+    if let Some((prefix, rest)) = msg.split_once(':') {
+        let p = prefix.trim();
+        let is_ident_path = !p.is_empty()
+            && p.split('.').all(|seg| {
+                !seg.is_empty()
+                    && seg
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+        let is_exc_name = is_ident_path
+            && (p.ends_with("Error")
+                || p.ends_with("Exception")
+                || p.ends_with("Warning")
+                || matches!(
+                    p,
+                    "StopIteration"
+                        | "StopAsyncIteration"
+                        | "SystemExit"
+                        | "KeyboardInterrupt"
+                        | "GeneratorExit"
+                ));
+        if is_exc_name {
+            return rest.trim();
+        }
+    }
+    msg
+}
+
 /// Strip raw Python exception class names and traceback/path noise from lab job errors.
 fn format_lab_job_error(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Lab job failed without an error message".to_string();
     }
-    let cleaned = if trimmed.contains("Traceback (most recent call last):") {
-        crate::cosmo_igm_upstream::sanitize_worker_stderr(trimmed)
-    } else {
-        trimmed.to_string()
-    };
+    let cleaned = crate::cosmo_igm_upstream::sanitize_worker_stderr(trimmed);
+    if cleaned.is_empty() {
+        return "Lab job failed without an error message".to_string();
+    }
     let mut msg = cleaned.as_str();
-    for prefix in [
-        "ValueError:",
-        "TypeError:",
-        "IndexError:",
-        "KeyError:",
-        "RuntimeError:",
-        "UnicodeDecodeError:",
-        "ZeroDivisionError:",
-        "OSError:",
-    ] {
-        if let Some(rest) = msg.strip_prefix(prefix) {
-            msg = rest.trim();
+    for _ in 0..3 {
+        let next = strip_python_exception_prefix(msg);
+        if next == msg || next.is_empty() {
             break;
         }
+        msg = next;
     }
     if msg.is_empty() {
-        trimmed.to_string()
+        cleaned
     } else {
         msg.to_string()
     }
@@ -2063,6 +2099,12 @@ def run_script(action, inputs, options):
         let bad_neg = check_pyneb_line_table("Line intensities", b"LINE A\nO3_5007A -5.0\n").unwrap_err();
         assert!(bad_neg.contains("negative"), "{bad_neg}");
 
+        let missing_cell = check_pyneb_line_table("Line intensities", b"NAME,H1r_4861A,O3_5007A\nDEMO_A,,424.7\n").unwrap_err();
+        assert!(missing_cell.contains("empty intensity"), "{missing_cell}");
+
+        let mismatched_cols = check_pyneb_line_table("Line intensities", b"NAME,H1r_4861A,O3_5007A\nDEMO_A,100\n").unwrap_err();
+        assert!(mismatched_cols.contains("expected 3"), "{mismatched_cols}");
+
         assert_eq!(
             format_lab_job_error("ValueError: H1r_6563A is needed for the Balmer-decrement extinction correction"),
             "H1r_6563A is needed for the Balmer-decrement extinction correction"
@@ -2070,6 +2112,22 @@ def run_script(action, inputs, options):
         assert_eq!(
             format_lab_job_error("IndexError: list index out of range"),
             "list index out of range"
+        );
+        assert_eq!(
+            format_lab_job_error("FileNotFoundError: [Errno 2] No such file or directory: '/var/tmp/secret/lines__demo.dat'"),
+            "[Errno 2] No such file or directory: 'lines__demo.dat'"
+        );
+        assert_eq!(
+            format_lab_job_error("PyNebError: bad table in /home/alice/inputs/demo.dat"),
+            "bad table in demo.dat"
+        );
+        assert_eq!(
+            format_lab_job_error("AttributeError: 'NoneType' object has no attribute 'obsIntens'"),
+            "'NoneType' object has no attribute 'obsIntens'"
+        );
+        assert_eq!(
+            format_lab_job_error("NameError: name 'foo' is not defined"),
+            "name 'foo' is not defined"
         );
     }
 

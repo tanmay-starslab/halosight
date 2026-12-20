@@ -1815,23 +1815,111 @@ def _evaluate_camb_class_uploaded_rows(
     return None
 
 
+def _opt_camb_float(req: dict[str, Any], key: str) -> float | None:
+    raw = req.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        fail("camb-class", f"Parameter '{key}' must be a finite number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        fail("camb-class", f"Parameter '{key}' must be a finite number")
+    if not math.isfinite(val):
+        fail("camb-class", f"Parameter '{key}' must be a finite number")
+    return val
+
+
+def _opt_camb_pos_int(req: dict[str, Any], key: str, default: int) -> int:
+    raw = req.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        fail("camb-class", f"Parameter '{key}' must be a positive integer")
+    if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
+        fail("camb-class", f"Parameter '{key}' must be a positive integer")
+    val = int(raw)
+    if val <= 0:
+        fail("camb-class", f"Parameter '{key}' must be positive (> 0)")
+    return val
+
+
 def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
     target = str(req.get("code_target", "camb")).strip().lower()
-    h0 = float(req.get("h0", 67.36))
-    ombh2 = float(req.get("omega_b_h2", 0.02237))
-    omch2 = float(req.get("omega_c_h2", 0.12))
-    tau = float(req.get("tau_reio", 0.0544))
-    ln10_as = float(req.get("ln10_10_as", 3.044))
+    h0_l = _opt_camb_float(req, "h0")
+    h0_u = _opt_camb_float(req, "H0")
+    h_dim = _opt_camb_float(req, "h")
+    if h_dim is not None and h_dim <= 0.0:
+        fail("camb-class", f"Parameter 'h' must be positive (> 0), got {h_dim}")
+    if h0_l is not None and h0_u is not None and abs(h0_l - h0_u) > 1.0e-9:
+        fail("camb-class", "Conflicting values supplied for 'h0' and 'H0'")
+    h0_explicit = h0_l if h0_l is not None else h0_u
+    if h0_explicit is not None and h_dim is not None and abs(h0_explicit - h_dim * 100.0) > 1.0e-6:
+        fail(
+            "camb-class",
+            "Conflicting values supplied for 'h0'/'H0' and 'h' (expected H0 = 100 * h)",
+        )
+    h0 = (
+        h0_explicit
+        if h0_explicit is not None
+        else (h_dim * 100.0 if h_dim is not None else 67.36)
+    )
+    if h0 <= 0.0:
+        fail("camb-class", f"Parameter 'h0' (Hubble constant H0) must be positive (> 0 km/s/Mpc), got {h0}")
+    if not (45.0 <= h0 <= 95.0):
+        fail(
+            "camb-class",
+            f"Parameter 'h0' (Hubble constant H0) must be between 45 and 95 km/s/Mpc, got {h0}",
+        )
+
+    ombh2 = _opt_camb_float(req, "omega_b_h2")
+    ombh2 = 0.02237 if ombh2 is None else ombh2
+    if ombh2 <= 0.0:
+        fail("camb-class", f"Parameter 'omega_b_h2' must be positive (> 0), got {ombh2}")
+
+    omch2 = _opt_camb_float(req, "omega_c_h2")
+    omch2 = 0.12 if omch2 is None else omch2
+    if omch2 < 0.0:
+        fail("camb-class", f"Parameter 'omega_c_h2' must be non-negative (>= 0), got {omch2}")
+
+    tau = _opt_camb_float(req, "tau_reio")
+    tau = 0.0544 if tau is None else tau
+    if tau < 0.0:
+        fail("camb-class", f"Parameter 'tau_reio' must be non-negative (>= 0), got {tau}")
+
+    ln10_as = _opt_camb_float(req, "ln10_10_as")
+    ln10_as = 3.044 if ln10_as is None else ln10_as
     a_s = math.exp(ln10_as) * 1e-10
-    ns = float(req.get("n_s", 0.9649))
-    mnu = max(0.0, float(req.get("sum_mnu_ev", 0.06)))
-    n_eff = float(req.get("n_eff", 3.044))
-    w0 = float(req.get("w0", -1.0))
-    wa = float(req.get("wa", 0.0))
-    r_tensor = max(0.0, float(req.get("r_tensor", 0.0)))
-    z_pk = max(0.0, float(req.get("redshift_pk", 0.0)))
-    lmax = int(min(max(int(req.get("l_max", 2500)), 500), 4000))
-    num_k = int(min(max(int(req.get("num_k", 160)), 24), 400))
+    ns = _opt_camb_float(req, "n_s")
+    ns = 0.9649 if ns is None else ns
+
+    mnu = _opt_camb_float(req, "sum_mnu_ev")
+    mnu = 0.06 if mnu is None else mnu
+    if mnu < 0.0:
+        fail("camb-class", f"Parameter 'sum_mnu_ev' must be non-negative (>= 0 eV), got {mnu}")
+
+    n_eff = _opt_camb_float(req, "n_eff")
+    n_eff = 3.044 if n_eff is None else n_eff
+    if n_eff <= 0.0:
+        fail("camb-class", f"Parameter 'n_eff' must be positive (> 0), got {n_eff}")
+
+    w0 = _opt_camb_float(req, "w0")
+    w0 = -1.0 if w0 is None else w0
+    wa = _opt_camb_float(req, "wa")
+    wa = 0.0 if wa is None else wa
+
+    r_tensor = _opt_camb_float(req, "r_tensor")
+    r_tensor = 0.0 if r_tensor is None else r_tensor
+    if r_tensor < 0.0:
+        fail("camb-class", f"Parameter 'r_tensor' must be non-negative (>= 0), got {r_tensor}")
+
+    z_pk = _opt_camb_float(req, "redshift_pk")
+    z_pk = 0.0 if z_pk is None else z_pk
+    if z_pk < 0.0:
+        fail("camb-class", f"Parameter 'redshift_pk' must be non-negative (>= 0), got {z_pk}")
+
+    lmax = min(max(_opt_camb_pos_int(req, "l_max", 2500), 500), 4000)
+    num_k = min(max(_opt_camb_pos_int(req, "num_k", 160), 24), 400)
     nonlinear_model = str(req.get("nonlinear_model", "halofit_takahashi")).strip().lower()
     if nonlinear_model not in ("linear", "halofit_takahashi", "hmcode2020"):
         nonlinear_model = "halofit_takahashi"
