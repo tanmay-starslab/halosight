@@ -1,0 +1,128 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "emcee-dynesty"
+name = "emcee / dynesty"
+summary = "Affine-invariant MCMC ensemble sampling (emcee) and nested sampling with Bayesian evidence ln(Z) (dynesty) for astrophysical models"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "emcee-dynesty"  # built-in kernel: /api/toolkits/emcee-dynesty/run
+
+[upstream]
+package = "emcee"
+import = "emcee"
+tested_version = "3.1.6"
+licence = "MIT"
+redistributable = true
+homepage = "https://emcee.readthedocs.io"
+citation = "Foreman-Mackey et al. 2013, PASP 125, 306 (emcee); Speagle 2020, MNRAS 493, 3132 (dynesty)"
+bibcode = "2013PASP..125..306F"
+backend_id = "emcee-dynesty"       # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "data_table"
+kind = "bayesian_data_table"
+label = "Observed (x, y, y_err) data table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Optional table with columns (x, y, [y_err]) matching the chosen forward model. Leave empty to generate deterministic synthetic observations."
+example = "examples/demo_exoplanet_rv.csv"
+
+[[options]]
+id = "sampler"
+type = "enum"
+label = "Sampler backend"
+choices = ["both", "emcee", "dynesty"]
+default = "both"
+help = "Run emcee EnsembleSampler, dynesty NestedSampler, or both for posterior & evidence comparison"
+
+[[options]]
+id = "model"
+type = "enum"
+label = "Astrophysical forward model"
+choices = ["exoplanet_rv", "galaxy_rotation", "schechter_lf", "powerlaw_sed"]
+default = "exoplanet_rv"
+
+[[options]]
+id = "n_walkers"
+type = "int"
+label = "emcee walkers"
+default = 16
+min = 8
+max = 64
+
+[[options]]
+id = "n_steps"
+type = "int"
+label = "emcee MCMC steps"
+default = 180
+min = 40
+max = 1000
+
+[[options]]
+id = "burn_frac"
+type = "float"
+label = "emcee burn-in fraction"
+default = 0.33
+min = 0.1
+max = 0.75
+advanced = true
+
+[[options]]
+id = "n_live"
+type = "int"
+label = "dynesty live points"
+default = 80
+min = 25
+max = 300
+
+[[options]]
+id = "dlogz"
+type = "float"
+label = "dynesty stopping dlogZ"
+default = 0.3
+min = 0.05
+max = 2.0
+advanced = true
+
+[[options]]
+id = "snr_synthetic"
+type = "float"
+label = "Synthetic data S/N"
+default = 15.0
+min = 3.0
+max = 200.0
+advanced = true
+help = "Used only when no data_table is uploaded"
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Posterior & model fit plot"
+default = true
+
+[[actions]]
+id = "sample"
+label = "Run emcee / dynesty"
+entry = "adapter.py:sample"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "table:posteriors", "figure:posterior", "json:results"]
+
+[cluster]
+supported = false

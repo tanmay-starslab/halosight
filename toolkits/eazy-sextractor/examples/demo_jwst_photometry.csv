@@ -1,0 +1,10 @@
+# JWST NIRCam high-z Lyman-break dropout galaxy at z ~ 10.4 (F090W/F115W dropout)
+band,lambda_um,flux_ujy,flux_err_ujy
+F090W,0.902,0.002,0.015
+F115W,1.154,0.008,0.015
+F150W,1.501,0.195,0.016
+F200W,1.989,0.235,0.018
+F277W,2.762,0.210,0.019
+F356W,3.568,0.185,0.018
+F410M,4.082,0.175,0.020
+F444W,4.404,0.165,0.020
