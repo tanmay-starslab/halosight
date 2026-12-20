@@ -13,12 +13,14 @@ use axum::{
     Json,
 };
 use cgs_core::linetools_toolkit::{
-    linetools_presets, probe_linetools_bridge_candidates, run_linetools_toolkit,
-    LinetoolsToolkitRequest, LinetoolsToolkitResult,
+    linetools_presets, run_linetools_toolkit, LinetoolsBridgeStatus, LinetoolsToolkitRequest,
+    LinetoolsToolkitResult,
 };
 
 use crate::backends_api::BackendExecutionMode;
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{
+    prefer_upstream_from_request, probe_managed_packages, run_managed_python_worker_value,
+};
 use crate::{resolve_python_executable, AppState};
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
@@ -80,29 +82,44 @@ fn resolve_linetools_request(raw: serde_json::Value) -> Result<LinetoolsToolkitR
 }
 
 /// `GET /api/toolkits/linetools/status`
+/// Uses the exact managed env Python and isolation used by `Run` and `/api/toolkit-engines`.
 pub async fn linetools_status_handler(State(state): State<AppState>) -> Response {
-    let (managed_py, group) = state
+    let (_, managed_group) = state
         .envs
         .toolkit_python("linetools", resolve_python_executable);
-    let res = tokio::task::spawn_blocking(move || {
-        let mut owned: Vec<(String, bool)> = Vec::new();
-        if group.is_some() {
-            owned.push((managed_py, true));
+    let probe = probe_managed_packages(&state, "linetools", &["linetools", "astropy"]).await;
+    let sanitize_ver = |name: &str| -> Option<String> {
+        probe
+            .packages
+            .get(name)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.contains('/') && !v.contains('\\'))
+            .map(ToOwned::to_owned)
+    };
+    let linetools_version = sanitize_ver("linetools");
+    let astropy_version = sanitize_ver("astropy");
+    let probe_note = if linetools_version.is_some() {
+        if managed_group.is_some() {
+            "Managed cgm uv environment with upstream linetools detected.".to_string()
+        } else {
+            "Local Python linetools bridge detected.".to_string()
         }
-        owned.push(("python3".to_string(), false));
-        owned.push(("python".to_string(), false));
-        let refs: Vec<(&str, bool)> = owned.iter().map(|(s, iso)| (s.as_str(), *iso)).collect();
-        probe_linetools_bridge_candidates(&refs)
-    })
-    .await;
-    match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("linetools bridge probe failed: {e}") })),
-        )
-            .into_response(),
-    }
+    } else {
+        "Analytical Preview active (Morton 2003 / Cashman+17 + AODM); install the managed cgm env for upstream linetools.".to_string()
+    };
+    let status = LinetoolsBridgeStatus {
+        toolkit_id: "linetools".to_string(),
+        native_available: true,
+        native_engine: "HaloSight Analytical Preview (Morton 2003 / Cashman+17 + AODM)"
+            .to_string(),
+        python_bridge_available: linetools_version.is_some(),
+        linetools_version,
+        astropy_version,
+        install_command: "uv sync (managed cgm env) or pip install linetools astropy".to_string(),
+        probe_note,
+    };
+    (StatusCode::OK, Json(status)).into_response()
 }
 
 /// `POST /api/toolkits/linetools/run`
@@ -373,6 +390,102 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("linetools"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_linetools_status_aligns_with_managed_env_and_toolkit_engines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = crate::test_temp::unique_test_dir("cgs-linetools-managed-status");
+        let envs_root = tmp.join("envs_root");
+        let env_name = "1111111111111111-1111111111111111";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/cgm").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
+echo '{"python_version":"3.12.1","packages":{"linetools":"0.3.2","astropy":"6.1.0"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/cgm/current"), env_name).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root.clone()), vec![]));
+        let app = build_router(state);
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/linetools/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_json: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["python_bridge_available"], true);
+        assert_eq!(status_json["linetools_version"], "0.3.2");
+        assert_eq!(status_json["astropy_version"], "6.1.0");
+        assert_eq!(status_json["engine"]["upstream_importable"], true);
+        assert_eq!(status_json["engine"]["upstream_version"], "0.3.2");
+
+        let eng_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkit-engines?slug=linetools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eng_resp.status(), StatusCode::OK);
+        let eng_bytes = eng_resp.into_body().collect().await.unwrap().to_bytes();
+        let eng_json: serde_json::Value = serde_json::from_slice(&eng_bytes).unwrap();
+        assert_eq!(eng_json["toolkits"][0], status_json["engine"]);
+
+        // Now simulate a managed cgm env where linetools is NOT installed:
+        // status must report false rather than falling back to host python3.
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
+echo '{"python_version":"3.12.1","packages":{"linetools":null,"astropy":null}}'
+"#,
+        )
+        .unwrap();
+        let state2 = AppState::new(tmp.join("ui2"), tmp.join("cache2"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root), vec![]));
+        let app2 = build_router(state2);
+        let status2 = app2
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/linetools/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status2.status(), StatusCode::OK);
+        let s2_bytes = status2.into_body().collect().await.unwrap().to_bytes();
+        let s2_json: serde_json::Value = serde_json::from_slice(&s2_bytes).unwrap();
+        assert_eq!(s2_json["python_bridge_available"], false);
+        assert_eq!(s2_json["engine"]["upstream_importable"], false);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

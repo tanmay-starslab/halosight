@@ -9139,6 +9139,97 @@ with h5py.File(path, "w") as f:
         assert!(!mode.is_empty());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_prospector_translates_specmodel_zero_error_across_upstream_and_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = crate::test_temp::unique_test_dir("cgs-prospector-specmodel-zero");
+        let envs_root = tmp.join("envs_root");
+        let env_name = "1111111111111111-1111111111111111";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/sed").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+echo '{"ok":false,"toolkit":"prospector","engine_mode":"analytical_preview","error":"Upstream prospect.models.SpecModel failed: 0"}'
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/sed/current"), env_name).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root), vec![]));
+        let app = build_router(state);
+
+        // 1. /api/toolkits/prospector/upstream translates SpecModel failed: 0
+        let up_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "highz_starburst" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_resp.status(), StatusCode::BAD_REQUEST);
+        let up_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        let up_err = up_json["error"].as_str().unwrap_or("");
+        assert!(up_err.contains("SPS_HOME"), "{up_json}");
+        assert!(up_err.contains("FSPS"), "{up_json}");
+        assert!(!up_err.contains("SpecModel failed: 0"), "{up_json}");
+
+        // 2. /api/toolkits/prospector/run in strict upstream backend mode translates SpecModel failed: 0
+        let mode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "toolkit": "prospector", "mode": "upstream" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+
+        let run_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/prospector/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": "highz_starburst" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let run_bytes = run_resp.into_body().collect().await.unwrap().to_bytes();
+        let run_json: serde_json::Value = serde_json::from_slice(&run_bytes).unwrap();
+        let run_err = run_json["error"].as_str().unwrap_or("");
+        assert!(run_err.contains("SPS_HOME"), "{run_json}");
+        assert!(run_err.contains("FSPS"), "{run_json}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_cloudy_toolkit_run_endpoint() {
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cloudy");

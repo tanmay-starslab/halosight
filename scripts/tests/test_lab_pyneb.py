@@ -330,3 +330,138 @@ def test_every_offered_layout_and_delimiter_gives_the_same_answer(tmp_path, layo
     by = {o["name"]: o for o in res["objects"]}
     assert by["DEMO_A"]["Te"] == pytest.approx(10000, rel=0.01)
     assert by["DEMO_B"]["ne"] == pytest.approx(1000, rel=0.05)
+
+
+def test_pyneb_adapter_validates_malformed_uploads_clearly(tmp_path, monkeypatch):
+    import types
+
+    fake_pn = types.ModuleType("pyneb")
+    fake_pn.__version__ = "0.0.0-test"
+    fake_pn.LINE_LABEL_LIST = {"O3": ["5007A"], "H1r": ["4861A", "6563A"]}
+    fake_pn.BLEND_LIST = []
+
+    class _FakeObs:
+        def readData(self, *args, **kwargs):
+            raise RuntimeError("raw internal parser failure")
+
+    fake_pn.Observation = _FakeObs
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pn)
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+
+    mod = load_adapter()
+
+    bad_bin = tmp_path / "binary.dat"
+    bad_bin.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError, match="UTF-8"):
+        mod.compute(str(bad_bin), defaults(figure=False), log=lambda m: None)
+
+    comments_only = tmp_path / "comments.dat"
+    comments_only.write_text("# comment only\n\n")
+    with pytest.raises(ValueError, match="empty"):
+        mod.compute(str(comments_only), defaults(figure=False), log=lambda m: None)
+
+    single_row = tmp_path / "one_row.dat"
+    single_row.write_text("LINE OBJ1\n")
+    with pytest.raises(ValueError, match="header row and at least one data row"):
+        mod.compute(str(single_row), defaults(figure=False), log=lambda m: None)
+
+    comma_mismatch = tmp_path / "comma_mismatch.dat"
+    comma_mismatch.write_text("LINE,OBJ1\nO3_5007A,424.7\n")
+    with pytest.raises(ValueError, match="Delimiter"):
+        mod.compute(str(comma_mismatch), defaults(figure=False, delimiter="whitespace"), log=lambda m: None)
+
+    comma_space_mismatch = tmp_path / "comma_space_mismatch.dat"
+    comma_space_mismatch.write_text("LINE, OBJ1\nO3_5007A, 424.7\n")
+    with pytest.raises(ValueError, match="Delimiter"):
+        mod.compute(str(comma_space_mismatch), defaults(figure=False, delimiter="whitespace"), log=lambda m: None)
+
+    unparseable = tmp_path / "unparseable.dat"
+    unparseable.write_text("LINE OBJ1\nO3_5007A bad_float\n")
+    with pytest.raises(ValueError, match="could not parse the line file"):
+        mod.compute(str(unparseable), defaults(figure=False), log=lambda m: None)
+
+
+def test_pyneb_adapter_validates_original_balmer_fluxes_before_mc(tmp_path, monkeypatch):
+    import numpy as np
+    import types
+
+    fake_pn = types.ModuleType("pyneb")
+    fake_pn.__version__ = "0.0.0-test"
+    fake_pn.LINE_LABEL_LIST = {"O3": ["5007A"], "H1r": ["4861A", "6563A"], "N2": ["5755A", "6584A"], "S2": ["6716A", "6731A"]}
+    fake_pn.BLEND_LIST = []
+    fake_pn.diags_dict = {"[NII] 5755/6584": ("N2", "L(5755)/L(6584)"), "[SII] 6731/6716": ("S2", "L(6731)/L(6716)")}
+
+    class _Line:
+        def __init__(self, label, vals):
+            self.label = label
+            self.atom = label.split("_")[0]
+            self.obsIntens = np.array(vals, dtype=float)
+            self.corrIntens = self.obsIntens
+            self.to_eval = "L(5007)"
+
+    class _FakeObs:
+        def __init__(self):
+            self.lineLabels = ["H1r_4861A", "H1r_6563A"]
+            self.n_obs = 1
+            self.names = ["OBJ1"]
+            self.extinction = types.SimpleNamespace(law="CCM89", E_BV=np.array([0.1]))
+            self._lines = {}
+
+        def readData(self, path, *args, **kwargs):
+            text = Path(path).read_text()
+            for row in text.splitlines()[1:]:
+                parts = row.split()
+                if parts and parts[0] in ("H1r_4861A", "H1r_6563A"):
+                    self._lines[parts[0]] = _Line(parts[0], [float(parts[1])])
+
+        def getLine(self, label):
+            return self._lines.get(label)
+
+        def addMonteCarloObs(self, N, random_seed=None):
+            # Inject a nonpositive MC realization (e.g. from large err_default) alongside valid orig flux.
+            for line in self._lines.values():
+                orig = float(line.obsIntens[0])
+                line.obsIntens = np.array([orig] + [-5.0 if i == 0 else orig for i in range(N)], dtype=float)
+            self.extinction.E_BV = np.array([0.1] * (N + 1), dtype=float)
+
+        def def_EBV(self, **kwargs):
+            pass
+
+        def correctData(self, **kwargs):
+            pass
+
+        def getUniqueAtoms(self):
+            return []
+
+    class _FakeDiags:
+        def __init__(self):
+            self.diags = {"[NII] 5755/6584": True, "[SII] 6731/6716": True}
+
+        def addDiagsFromObs(self, obs):
+            pass
+
+        def getCrossTemDen(self, *args, **kwargs):
+            n = kwargs["obs"].extinction.E_BV.size
+            te = np.array([10000.0] + [np.nan if i == 0 else 10100.0 for i in range(n - 1)])
+            ne = np.array([100.0] + [np.nan if i == 0 else 105.0 for i in range(n - 1)])
+            return te, ne
+
+    fake_pn.Observation = _FakeObs
+    fake_pn.Diagnostics = _FakeDiags
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pn)
+    monkeypatch.setitem(sys.modules, "numpy", np)
+
+    mod = load_adapter()
+
+    # Valid positive original Balmer fluxes must succeed even if an MC realization draws <= 0.
+    valid_mc = tmp_path / "valid_mc.dat"
+    valid_mc.write_text("LINE OBJ1\nH1r_4861A 100.0\nH1r_6563A 286.0\n")
+    res = mod.compute(str(valid_mc), defaults(figure=False, abundances=False, mc_samples=4, seed=1), log=lambda m: None)
+    assert res["objects"][0]["Te"] == pytest.approx(10000.0)
+    assert res["objects"][0]["Te_p16"] == pytest.approx(10100.0)
+
+    # Nonpositive original Balmer flux must still fail clearly even when mc_samples > 0.
+    bad_orig = tmp_path / "bad_orig.dat"
+    bad_orig.write_text("LINE OBJ1\nH1r_4861A 0.0\nH1r_6563A 286.0\n")
+    with pytest.raises(ValueError, match="finite positive"):
+        mod.compute(str(bad_orig), defaults(figure=False, abundances=False, mc_samples=4, seed=1), log=lambda m: None)

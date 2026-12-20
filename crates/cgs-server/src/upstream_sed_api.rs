@@ -499,7 +499,8 @@ async fn invoke_worker(
     })?;
 
     if !exit.success() {
-        let err_msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+        let raw_err = String::from_utf8_lossy(&err_buf);
+        let err_msg = crate::cosmo_igm_upstream::sanitize_worker_stderr(&raw_err);
         let detail = if err_msg.is_empty() {
             format!("Upstream SED worker exited with status {:?}", exit.code())
         } else {
@@ -798,6 +799,39 @@ pub fn validate_run_request(req: &UpstreamSedRunRequest) -> Result<(), String> {
 }
 
 /// `POST /api/upstream-sed/run`
+/// Translate cryptic Prospector `SpecModel` / FSPS failures (such as `"SpecModel failed: 0"`
+/// from a missing `SPS_HOME` or `TemplateLibrary` lookup) into an actionable user-facing error.
+pub(crate) fn translate_prospector_error(raw: &str) -> String {
+    let sanitized = crate::cosmo_igm_upstream::sanitize_worker_stderr(raw);
+    let candidate = if sanitized.is_empty() {
+        raw.trim()
+    } else {
+        sanitized.as_str()
+    };
+    let lower = candidate.to_ascii_lowercase();
+    let raw_lower = raw.trim().to_ascii_lowercase();
+    let is_specmodel_zero = lower.contains("specmodel failed: 0")
+        || raw_lower.contains("specmodel failed: 0")
+        || lower.contains("specmodel failed: keyerror(0)")
+        || raw_lower.contains("specmodel failed: keyerror(0)")
+        || ((lower.contains("specmodel failed") || raw_lower.contains("specmodel failed"))
+            && (lower.ends_with(": 0")
+                || lower.contains("sps_home")
+                || lower.contains("emlines_info.dat")
+                || lower.contains("nonetype")));
+    if is_specmodel_zero {
+        return "Prospector SpecModel failed to initialize: FSPS data files (SPS_HOME) are missing or the requested template/model parameters are invalid. Set SPS_HOME to a valid FSPS data checkout or check the SFH/nebular parameters.".to_string();
+    }
+    if (lower.contains("sps_home") || lower.contains("emlines_info.dat") || lower.contains("fsps"))
+        && !lower.contains("set sps_home")
+    {
+        return format!(
+            "{candidate} (check that SPS_HOME points to FSPS stellar population data files and that model parameters are valid)"
+        );
+    }
+    candidate.to_string()
+}
+
 pub async fn upstream_sed_run_handler(
     State(state): State<AppState>,
     Json(req): Json<UpstreamSedRunRequest>,
@@ -897,7 +931,14 @@ pub async fn upstream_sed_run_handler(
             )
                 .into_response(),
         },
-        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err((code, msg)) => {
+            let clean_msg = if matches!(engine_lc.as_str(), "prospector" | "prospect") {
+                translate_prospector_error(&msg)
+            } else {
+                msg
+            };
+            (code, Json(serde_json::json!({ "error": clean_msg }))).into_response()
+        }
     }
 }
 
@@ -1269,6 +1310,70 @@ echo '{"python_version":"3.12.0","packages":[{"name":"bagpipes","display_name":"
         assert_eq!(val["installed_count"], 2);
         assert_eq!(val["upstream_engines_available"], serde_json::json!(["bagpipes"]));
         assert_eq!(val["samplers_available"], serde_json::json!(["nautilus"]));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn translate_prospector_error_turns_specmodel_zero_into_actionable_message() {
+        let translated = translate_prospector_error("Upstream prospect.models.SpecModel failed: 0");
+        assert!(translated.contains("SPS_HOME"), "{translated}");
+        assert!(translated.contains("FSPS"), "{translated}");
+        assert!(
+            translated.contains("invalid") || translated.contains("parameters"),
+            "{translated}"
+        );
+
+        let short = translate_prospector_error("SpecModel failed: 0");
+        assert!(short.contains("SPS_HOME"), "{short}");
+
+        let unrelated = translate_prospector_error("Unsupported SFH model 'bogus'");
+        assert_eq!(unrelated, "Unsupported SFH model 'bogus'");
+
+        let traceback = concat!(
+            "Traceback (most recent call last):\n",
+            "  File \"/home/alice/secret/prospect/model.py\", line 42, in build\n",
+            "    raise RuntimeError('bad prior')\n",
+            "RuntimeError: invalid prior in /var/tmp/secret/grid.h5\n",
+        );
+        let sanitized = translate_prospector_error(traceback);
+        assert!(!sanitized.contains("/home/alice"), "{sanitized}");
+        assert!(!sanitized.contains("/var/tmp/secret"), "{sanitized}");
+        assert!(!sanitized.contains("Traceback"), "{sanitized}");
+        assert!(sanitized.contains("grid.h5"), "{sanitized}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invoke_worker_sanitizes_raw_stderr_tracebacks_and_host_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = unique_test_dir("upstream_sed_stderr_sanitize");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let py = tmp.join("fake_python");
+        std::fs::write(
+            &py,
+            r#"#!/bin/sh
+cat >&2 <<'EOF'
+Traceback (most recent call last):
+  File "/home/alice/halosight/scripts/upstream_sed_worker.py", line 99, in main
+    load_model("/var/tmp/secret/ssp_grid.h5")
+RuntimeError: failed reading /var/tmp/secret/ssp_grid.h5
+EOF
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = invoke_worker((py.to_str().unwrap(), Some("sed")), "run", Some(b"{}"), 5)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!err.1.contains("/home/alice"), "{}", err.1);
+        assert!(!err.1.contains("/var/tmp/secret"), "{}", err.1);
+        assert!(!err.1.contains("Traceback"), "{}", err.1);
+        assert!(err.1.contains("ssp_grid.h5"), "{}", err.1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

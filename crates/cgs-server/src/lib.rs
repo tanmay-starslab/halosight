@@ -5808,10 +5808,11 @@ async fn prospector_run_handler(
                 return Ok(axum::Json(out_val));
             }
         } else if backend_pref == backends_api::BackendExecutionMode::Upstream {
-            let err_msg = val
+            let raw_err = val
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Backend execution mode for prospector is set to 'upstream', but astro-prospector is not installed in the managed 'sed' environment.");
+            let err_msg = upstream_sed_api::translate_prospector_error(raw_err);
             return Err((
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 axum::Json(serde_json::json!({ "error": err_msg })),
@@ -5833,7 +5834,7 @@ async fn prospector_upstream_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(payload): axum::Json<serde_json::Value>,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    let (status, val) = cosmo_igm_upstream::run_managed_python_worker_value(
+    let (status, mut val) = cosmo_igm_upstream::run_managed_python_worker_value(
         &state,
         "prospector",
         "upstream_bagpipes_prospector_worker.py",
@@ -5841,6 +5842,14 @@ async fn prospector_upstream_handler(
         payload,
     )
     .await;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(raw_err) = obj.get("error").and_then(|v| v.as_str()).map(str::to_owned) {
+            obj.insert(
+                "error".to_string(),
+                serde_json::Value::String(upstream_sed_api::translate_prospector_error(&raw_err)),
+            );
+        }
+    }
     if status == axum::http::StatusCode::OK && val.get("ok").and_then(|v| v.as_bool()) == Some(false)
     {
         return (axum::http::StatusCode::BAD_REQUEST, axum::Json(val));

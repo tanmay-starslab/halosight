@@ -226,7 +226,7 @@ pub mod cosmo_igm_upstream {
     /// (`managed_group.is_none()`), omit `-I` so user site-packages (`pip install --user`,
     /// common on shared/HPC clusters) remain discoverable — matching `envs::isolate_managed_python`,
     /// `backends_api`, and `trident_yt_api::detect_local_engine_status_for_python_async`.
-    fn python_isolation_args(managed_group: Option<&str>) -> &'static [&'static str] {
+    pub(crate) fn python_isolation_args(managed_group: Option<&str>) -> &'static [&'static str] {
         if managed_group.is_some() {
             &["-I"]
         } else {
@@ -857,8 +857,29 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
     /// `POST /api/toolkits/camb-class/upstream`
     pub async fn camb_class_upstream_handler(
         axum::extract::State(state): axum::extract::State<AppState>,
-        Json(payload): Json<Value>,
+        Json(mut payload): Json<Value>,
     ) -> Response {
+        match crate::camb_class_toolkit_api::parse_camb_class_payload(payload.clone()) {
+            Ok(req) => {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("h0".to_string(), json!(req.h0));
+                    obj.remove("H0");
+                    obj.remove("h");
+                }
+            }
+            Err(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "ok": false,
+                        "toolkit": "camb-class",
+                        "engine_mode": "analytical_preview",
+                        "error": msg,
+                    })),
+                )
+                    .into_response();
+            }
+        }
         run_upstream_cosmo_igm_worker(&state, "camb-class", payload).await
     }
 
@@ -927,6 +948,38 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             let ht_val: serde_json::Value = serde_json::from_slice(&ht_bytes).unwrap();
             assert_eq!(ht_val["ok"], false);
             assert_eq!(ht_val["engine_mode"], "analytical_preview");
+
+            // Non-physical or out-of-range camb-class upstream inputs return 400 with clear error
+            for (bad_camb, expected_substr) in [
+                (serde_json::json!({ "H0": -5 }), "must be positive"),
+                (serde_json::json!({ "h0": 0 }), "must be positive"),
+                (serde_json::json!({ "h": -0.5 }), "must be positive"),
+                (serde_json::json!({ "H0": 5.0 }), "between 45 and 95"),
+                (serde_json::json!({ "h0": 250.0 }), "between 45 and 95"),
+                (serde_json::json!({ "h": 0.05 }), "between 45 and 95"),
+                (serde_json::json!({ "h": 2.5 }), "between 45 and 95"),
+                (serde_json::json!({ "h0": 67.4, "h": 0.7 }), "Conflicting"),
+                (serde_json::json!({ "l_max": 0 }), "must be positive"),
+                (serde_json::json!({ "num_k": 0 }), "must be positive"),
+            ] {
+                let camb_req = Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bad_camb.to_string()))
+                    .unwrap();
+                let camb_resp = app.clone().oneshot(camb_req).await.unwrap();
+                assert_eq!(camb_resp.status(), StatusCode::BAD_REQUEST, "bad_camb={bad_camb}");
+                let camb_bytes = camb_resp.into_body().collect().await.unwrap().to_bytes();
+                let camb_val: serde_json::Value = serde_json::from_slice(&camb_bytes).unwrap();
+                assert_eq!(camb_val["ok"], false);
+                assert!(
+                    camb_val["error"]
+                        .as_str()
+                        .is_some_and(|e| e.contains(expected_substr)),
+                    "bad_camb={bad_camb}: {camb_val}"
+                );
+            }
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

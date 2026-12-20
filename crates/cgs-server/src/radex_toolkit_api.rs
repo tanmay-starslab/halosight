@@ -99,6 +99,7 @@ async fn invoke_radex_worker(
         }
     }
     crate::envs::isolate_managed_python(&mut cmd, env_group);
+    cmd.args(crate::cosmo_igm_upstream::python_isolation_args(env_group));
     cmd.env("PYTHONUNBUFFERED", "1")
         .env("NUMBA_CACHE_DIR", std::env::temp_dir().join("halosight_numba_cache"))
         .arg(&worker_script)
@@ -335,29 +336,69 @@ pub async fn radex_run_handler(
     Ok(Json(resp))
 }
 
-/// Detect whether local external `radex`, `pythonradex`, `despotic`, or `spectralradex` tools are installed.
+/// Detect whether local external `radex`, `pythonradex`, `despotic`, or `spectralradex` tools are installed
+/// using the exact managed env Python and isolation used by `Run` and `/api/toolkit-engines`.
 pub async fn radex_status_handler(
     State(state): State<AppState>,
 ) -> Result<Json<cgs_core::RadexBridgeStatus>, (StatusCode, Json<Value>)> {
-    let (python_exe, env_group) = state
+    let (_, managed_group) = state
         .envs
         .toolkit_python("radex", resolve_python_executable);
-    let env_group_owned = env_group.map(ToOwned::to_owned);
-    let status = tokio::task::spawn_blocking(move || {
-        cgs_core::detect_radex_bridge_with_python(
-            Some(&python_exe),
-            env_group_owned.as_deref(),
-            None,
-        )
-    })
-    .await
-    .map_err(|err| {
+    let (probe, radex_res) = tokio::join!(
+        crate::cosmo_igm_upstream::probe_managed_packages(
+            &state,
+            "radex",
+            &["pythonradex", "despotic", "spectralradex"],
+        ),
+        tokio::task::spawn_blocking(|| {
+            cgs_core::probe_radex_binary("radex", std::time::Duration::from_secs(3))
+        })
+    );
+    let radex_available = radex_res.map_err(|err| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": format!("RADEX status probe failed: {err}") })),
         )
     })?;
-    Ok(Json(status))
+    let sanitize_ver = |name: &str| -> Option<String> {
+        probe
+            .packages
+            .get(name)
+            .and_then(|v| v.as_deref())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.contains('/') && !v.contains('\\'))
+            .map(ToOwned::to_owned)
+    };
+    let pythonradex_version = sanitize_ver("pythonradex");
+    let despotic_version = sanitize_ver("despotic");
+    let spectralradex_version = sanitize_ver("spectralradex");
+    let pythonradex_available = pythonradex_version.is_some();
+    let despotic_available = despotic_version.is_some();
+    let spectralradex_available = spectralradex_version.is_some();
+    let external_available =
+        radex_available || pythonradex_available || despotic_available || spectralradex_available;
+    let active_mode = if external_available {
+        "upstream_ready".to_string()
+    } else {
+        "analytical_preview".to_string()
+    };
+
+    Ok(Json(cgs_core::RadexBridgeStatus {
+        toolkit_id: "radex".to_string(),
+        native_engine: "cgs-core::radex_toolkit".to_string(),
+        collision_rate_model: cgs_core::radex_toolkit::COLLISION_RATE_MODEL_NATIVE.to_string(),
+        external_available,
+        radex_available,
+        pythonradex_available,
+        despotic_available,
+        spectralradex_available,
+        pythonradex_version,
+        despotic_version,
+        spectralradex_version,
+        env_group: managed_group.map(ToOwned::to_owned),
+        active_mode,
+        install_hint: "Install the managed radex uv env (or pip install pythonradex)".to_string(),
+    }))
 }
 
 /// Upload a LAMDA `.dat` molecular datafile or observed SLED table (`.csv`, `.tsv`, `.json`, `.fits`, `.hdf5`).
@@ -641,5 +682,73 @@ mod tests {
             .expect("build request");
         let bad_resp = app.oneshot(bad_req).await.expect("dispatch request");
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_radex_status_uses_managed_env_python_matching_toolkit_engines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let tmp = crate::test_temp::unique_test_dir("cgs_radex_managed_status");
+        let envs_root = tmp.join("envs_root");
+        let env_name = "1111111111111111-1111111111111111";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/radex").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        // Verify `-I` isolation is active in the managed env probe and return pythonradex 3.0.2
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+[ "$1" = "-I" ] || exit 1
+echo '{"python_version":"3.12.1","packages":{"pythonradex":"3.0.2","despotic":null,"spectralradex":null}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/radex/current"), env_name).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root), vec![]));
+        let app = crate::build_router(state);
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/radex/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_json["pythonradex_available"], true);
+        assert_eq!(status_json["pythonradex_version"], "3.0.2");
+        assert_eq!(status_json["env_group"], "radex");
+        assert_eq!(status_json["active_mode"], "upstream_ready");
+        assert_eq!(status_json["engine"]["upstream_importable"], true);
+        assert_eq!(status_json["engine"]["upstream_version"], "3.0.2");
+
+        let eng_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkit-engines?slug=radex")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eng_resp.status(), StatusCode::OK);
+        let eng_bytes = eng_resp.into_body().collect().await.unwrap().to_bytes();
+        let eng_json: Value = serde_json::from_slice(&eng_bytes).unwrap();
+        assert_eq!(eng_json["toolkits"][0], status_json["engine"]);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

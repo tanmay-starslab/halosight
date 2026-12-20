@@ -393,3 +393,26 @@ def test_run_camb_class_missing_package_fails_honestly() -> None:
     payload = json.loads(proc.stdout)
     assert payload["ok"] is False
     assert payload["engine_mode"] == "analytical_preview"
+
+
+def test_run_camb_class_validates_bounds_h_alias_and_zero_grid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _install_fake_camb(monkeypatch)
+    worker = _load_module("upstream_cosmo_igm_worker", WORKER_PATH)
+
+    # Dimensionless h alias is converted to h0 = 100 * h
+    res = worker.run_camb_class({"code_target": "camb", "h": 0.715})
+    assert res["ok"] is True
+    assert captured["cosmology"]["H0"] == pytest.approx(71.5)
+
+    for bad_req in [
+        {"code_target": "camb", "h0": 5.0},
+        {"code_target": "camb", "H0": 250.0},
+        {"code_target": "camb", "h": -0.5},
+        {"code_target": "camb", "h0": 67.4, "h": 0.7},
+        {"code_target": "camb", "l_max": 0},
+        {"code_target": "camb", "num_k": 0},
+    ]:
+        with pytest.raises(SystemExit):
+            worker.run_camb_class(bad_req)
