@@ -854,17 +854,25 @@ export function ensureFitsWorkspaceStyles(): void {
     .cgs-fits-field { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 10.5px; color: var(--text-muted, inherit); }
     .cgs-fits-field[hidden] { display: flex; visibility: hidden; }
     .cgs-fits-field > .cgs-fits-num { width: 100%; box-sizing: border-box; }
-    .cgs-fits-status { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; min-height: 5.6em; }
-    .cgs-fits-status .cgs-fits-set-note { min-height: 5.4em; flex: 1 1 auto; overflow-wrap: anywhere; }
-    .cgs-fits-bar { height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; visibility: hidden; width: 100%; box-sizing: border-box; flex-shrink: 0; }
-    .cgs-fits-bar.is-on { visibility: visible; }
+    .cgs-fits-status { display: none; align-items: flex-start; justify-content: space-between; gap: 6px; }
+    .cgs-fits-status.is-on { display: flex; }
+    .cgs-fits-status[hidden] { display: none; }
+    .cgs-fits-status .cgs-fits-set-note { min-height: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
+    .cgs-fits-status .cgs-fits-set-note:empty { display: none; }
+    .cgs-fits-bar { display: none; height: 6px; border-radius: 3px; background: var(--border-subtle); overflow: hidden; width: 100%; box-sizing: border-box; flex-shrink: 0; }
+    .cgs-fits-bar.is-on { display: block; }
+    .cgs-fits-bar[hidden] { display: none; }
     .cgs-fits-bar > i { display: block; height: 100%; width: 0; background: var(--accent-blue, #38bdf8); }
     .cgs-fits-num[aria-invalid="true"] { outline: 2px solid var(--accent-warn, #e8a33d); }
     .cgs-fits-set-note.is-error { color: var(--accent-warn, #e8a33d); opacity: 1; }
-    .cgs-fits-status [data-slot="cancel-btn"][aria-hidden="true"] { visibility: hidden; }
-    .cgs-fits-status-actions { display: grid; flex: 0 0 auto; }
+    .cgs-fits-status-actions { display: none; flex: 0 0 auto; margin-left: auto; }
+    .cgs-fits-status-actions.is-on { display: grid; }
+    .cgs-fits-status-actions[hidden] { display: none; }
     .cgs-fits-status-actions > * { grid-area: 1 / 1; }
-    .cgs-fits-status [data-slot="hosted-act"][aria-hidden="true"] { visibility: hidden; }
+    .cgs-fits-status [data-slot="cancel-btn"][hidden],
+    .cgs-fits-status [data-slot="hosted-act"][hidden],
+    .cgs-fits-status [data-slot="cancel-btn"][aria-hidden="true"],
+    .cgs-fits-status [data-slot="hosted-act"][aria-hidden="true"] { display: none; }
     .cgs-fits-canvas-stage.has-cell-note { flex-direction: column; gap: 4px; }
     .cgs-fits-canvas-stage.has-cell-note .cgs-fits-canvas { height: auto; flex: 1 1 0; min-height: 0; }
     .cgs-fits-cell-note { display: none; flex: 0 0 auto; margin: 0; width: 100%; min-height: 2.6em; font-size: 11px; line-height: 1.3; color: var(--text-muted, inherit); overflow-wrap: anywhere; }
@@ -1875,14 +1883,14 @@ export class FitsWorkspace {
       </div>
       <div class="cgs-fits-body" data-slot="fits-body">
         <aside class="cgs-fits-settings" data-slot="maps-settings" aria-label="Map settings">
-          <div class="cgs-fits-status">
+          <div class="cgs-fits-status" data-slot="status-box" hidden aria-hidden="true">
             <p class="cgs-fits-set-note" data-slot="status-note" role="status" aria-live="polite"></p>
-            <div class="cgs-fits-status-actions">
-              <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" aria-hidden="true" tabindex="-1" data-tooltip="Stop this request">Cancel</button>
-              <button type="button" class="cgs-fits-chip" data-slot="hosted-act" aria-hidden="true" tabindex="-1" data-tooltip="Real cells of this object">Start</button>
+            <div class="cgs-fits-status-actions" data-slot="status-actions" hidden aria-hidden="true">
+              <button type="button" class="cgs-fits-chip" data-slot="cancel-btn" hidden aria-hidden="true" tabindex="-1" disabled data-tooltip="Stop this request">Cancel</button>
+              <button type="button" class="cgs-fits-chip" data-slot="hosted-act" hidden aria-hidden="true" tabindex="-1" disabled data-tooltip="Real cells of this object">Start</button>
             </div>
           </div>
-          <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true"><i data-slot="job-fill"></i></div>
+          <div class="cgs-fits-bar" data-slot="job-bar" role="progressbar" aria-label="Estimated progress of the map job" aria-valuemin="0" aria-valuemax="100" aria-hidden="true" hidden><i data-slot="job-fill"></i></div>
           <details class="cgs-fits-set-group" open>
             <summary class="cgs-fits-set-h">Color scale</summary>
             <div class="cgs-fits-set-pair">
@@ -5855,7 +5863,7 @@ export class FitsWorkspace {
     const save = q<HTMLButtonElement>('export-save');
     if (save && this.exporting) save.disabled = true;
 
-    // Status line: refusal, progress, why the controls are off, then size notes. Cancel is hidden, not removed, so nothing moves.
+    // Status line: refusal, progress, why the controls are off, then size notes. Collapse when idle so Color scale sits at the top.
     const secs = this.renderStartedAt ? Math.floor((Date.now() - this.renderStartedAt) / 1000) : 0;
     const obj = store.get().activeObject;
     const ownSnapshot = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
@@ -5883,19 +5891,36 @@ export class FitsWorkspace {
       st.setAttribute('role', this.mapError ? 'alert' : 'status');
       st.classList.toggle('is-error', Boolean(this.mapError));
     }
+    const cancelOn = this.renderStartedAt > 0;
     const cancel = q<HTMLButtonElement>('cancel-btn');
     if (cancel) {
-      const on = this.renderStartedAt > 0;
-      cancel.setAttribute('aria-hidden', String(!on));
-      cancel.tabIndex = on ? 0 : -1;
+      cancel.hidden = !cancelOn;
+      cancel.disabled = !cancelOn;
+      cancel.setAttribute('aria-hidden', String(!cancelOn));
+      cancel.tabIndex = cancelOn ? 0 : -1;
     }
+    const actOn = this.hostedAct !== null && this.renderStartedAt === 0;
     const act = q<HTMLButtonElement>('hosted-act');
     if (act) {
-      const on = this.hostedAct !== null && this.renderStartedAt === 0;
       if (this.hostedAct) act.textContent = this.hostedAct.label;
-      act.setAttribute('aria-hidden', String(!on));
-      act.tabIndex = on ? 0 : -1;
-      act.disabled = !on;
+      act.hidden = !actOn;
+      act.setAttribute('aria-hidden', String(!actOn));
+      act.tabIndex = actOn ? 0 : -1;
+      act.disabled = !actOn;
+    }
+    const actionsOn = cancelOn || actOn;
+    const actions = q<HTMLElement>('status-actions');
+    if (actions) {
+      actions.classList.toggle('is-on', actionsOn);
+      actions.hidden = !actionsOn;
+      actions.setAttribute('aria-hidden', String(!actionsOn));
+    }
+    const statusOn = status.trim().length > 0 || actionsOn;
+    const statusBox = q<HTMLElement>('status-box') ?? this.settingsEl.querySelector<HTMLElement>('.cgs-fits-status');
+    if (statusBox) {
+      statusBox.classList.toggle('is-on', statusOn);
+      statusBox.hidden = !statusOn;
+      statusBox.setAttribute('aria-hidden', String(!statusOn));
     }
     // The line under the map: what it is drawn from. Its space is kept whenever real cells are on offer, so nothing moves.
     this.canvasStageEl.classList.toggle('has-cell-note', hostedOn);
@@ -5914,6 +5939,7 @@ export class FitsWorkspace {
     if (bar) {
       const on = this.jobProgress !== null;
       bar.classList.toggle('is-on', on);
+      bar.hidden = !on;
       bar.setAttribute('aria-hidden', String(!on));
       if (on) bar.setAttribute('aria-valuenow', String(Math.round((this.jobProgress ?? 0) * 100)));
       const fill = bar.firstElementChild as HTMLElement | null;

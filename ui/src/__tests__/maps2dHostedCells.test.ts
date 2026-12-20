@@ -207,16 +207,34 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
   });
 
   it('a download over 100 MB waits for Start and asks nothing twice', async () => {
-    await mount({ bytes: 240e6 }, async ({ fw, mock }) => {
+    await mount({ bytes: 240e6 }, async ({ fw, mock, doc }) => {
       await until(() => text(fw, 'status-note') === 'Download 240 MB of real cells, once');
       assert.equal(renders(mock).length, 0);
+      const win = doc.defaultView!;
+      const statusBox = q<HTMLElement>(fw, 'status-box');
+      const actions = q<HTMLElement>(fw, 'status-actions');
       const act = q<HTMLButtonElement>(fw, 'hosted-act');
+      const cancel = q<HTMLButtonElement>(fw, 'cancel-btn');
+      const bar = q<HTMLElement>(fw, 'job-bar');
       assert.equal(act.textContent, 'Start');
+      assert.equal(act.hidden, false);
       assert.equal(act.getAttribute('aria-hidden'), 'false');
+      assert.notEqual(win.getComputedStyle(act).display, 'none');
+      assert.equal(statusBox.hidden, false);
+      assert.equal(statusBox.classList.contains('is-on'), true);
+      assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(actions.hidden, false);
+      assert.equal(win.getComputedStyle(actions).display, 'grid');
+      assert.equal(cancel.hidden, true);
+      assert.equal(bar.hidden, true);
       act.click();
       await until(() => /^Real gas cells/.test(cellNote(fw)), 8000);
       assert.equal(mock.calls.filter((c) => c.url === '/api/maps/jobs' && c.method === 'POST').length, 1);
-      assert.equal(q<HTMLButtonElement>(fw, 'hosted-act').getAttribute('aria-hidden'), 'true');
+      for (const el of [statusBox, actions, act, cancel, bar]) {
+        assert.equal(el.hidden, true);
+        assert.equal(el.getAttribute('aria-hidden'), 'true');
+        assert.equal(win.getComputedStyle(el).display, 'none');
+      }
     });
   });
 

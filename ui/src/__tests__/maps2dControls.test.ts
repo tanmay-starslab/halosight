@@ -284,4 +284,58 @@ describe('2D maps controls: mounted workspace', () => {
     assert.ok(block.length > 100);
     assert.doesNotMatch(block, /\btitle=/);
   });
+
+  it('collapses status box, actions, and job bar when idle so Color scale sits at the top, and reveals status text when active', async () => {
+    await mount(2048, async (fw, _calls, doc) => {
+      await tick(60);
+      const win = doc.defaultView!;
+      const aside = q<HTMLElement>(fw, '[data-slot="maps-settings"]');
+      const statusBox = q<HTMLElement>(fw, '[data-slot="status-box"]');
+      const actions = q<HTMLElement>(fw, '[data-slot="status-actions"]');
+      const cancelBtn = q<HTMLButtonElement>(fw, '[data-slot="cancel-btn"]');
+      const hostedAct = q<HTMLButtonElement>(fw, '[data-slot="hosted-act"]');
+      const jobBar = q<HTMLElement>(fw, '[data-slot="job-bar"]');
+      const statusNote = q<HTMLElement>(fw, '[data-slot="status-note"]');
+
+      assert.equal(statusNote.textContent, '');
+      for (const el of [statusBox, actions, cancelBtn, hostedAct, jobBar]) {
+        assert.equal(el.hidden, true);
+        assert.equal(el.getAttribute('aria-hidden'), 'true');
+        assert.equal(el.classList.contains('is-on'), false);
+        assert.equal(win.getComputedStyle(el).display, 'none');
+      }
+      assert.equal(cancelBtn.disabled, true);
+      assert.equal(cancelBtn.tabIndex, -1);
+      assert.equal(hostedAct.disabled, true);
+      assert.equal(hostedAct.tabIndex, -1);
+
+      const firstVisible = Array.from(aside.children).find(
+        (child) => !(child as HTMLElement).hidden && win.getComputedStyle(child as HTMLElement).display !== 'none',
+      );
+      assert.match(firstVisible?.querySelector('summary')?.textContent ?? '', /^Color scale$/);
+    });
+
+    await mount(null, async (fw, _calls, doc) => {
+      await tick(60);
+      const win = doc.defaultView!;
+      const statusBox = q<HTMLElement>(fw, '[data-slot="status-box"]');
+      const actions = q<HTMLElement>(fw, '[data-slot="status-actions"]');
+      const jobBar = q<HTMLElement>(fw, '[data-slot="job-bar"]');
+      const statusNote = q<HTMLElement>(fw, '[data-slot="status-note"]');
+
+      assert.match(statusNote.textContent ?? '', /Older server/);
+      assert.equal(statusBox.hidden, false);
+      assert.equal(statusBox.getAttribute('aria-hidden'), 'false');
+      assert.equal(statusBox.classList.contains('is-on'), true);
+      assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+
+      assert.equal(actions.hidden, true);
+      assert.equal(actions.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(actions).display, 'none');
+
+      assert.equal(jobBar.hidden, true);
+      assert.equal(jobBar.getAttribute('aria-hidden'), 'true');
+      assert.equal(win.getComputedStyle(jobBar).display, 'none');
+    });
+  });
 });
