@@ -26,6 +26,7 @@ EXPECTED_WELL_IDS = [
     "supernova_explosion_64_t29",
     "supernova_explosion_64_t58",
     "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+    "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
 ]
 
 
@@ -142,6 +143,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "supernova_explosion_64_t29",
             "supernova_explosion_64_t58",
             "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+            "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
             "polymathic-ai/turbulence_gravity_cooling",
             "Hirashima",
             "Ohana",
@@ -160,6 +162,9 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
             "ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8",
             "67b3f96ecb79c020b7f524663a816ee4023d0673b3f8d34ef02d079485b48e92",
+            "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
+            "a740ebbea4399250f1282e482836134390b0718d5c6c6cb307fcb7e67f9f16f6",
+            "654cde942ce6545a3382320443263792ea5e30b28e0e98b9b10a4886f1c0b1eb",
         ):
             self.assertIn(needle, self.card)
 

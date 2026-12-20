@@ -242,7 +242,7 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(len(st["bundles"]), 2)
         st_tgc = reg["standalone_datasets"][1]
         self.assertEqual(st_tgc["id"], "ism-the-well-turbulence-gravity-cooling")
-        self.assertEqual(len(st_tgc["bundles"]), 1)
+        self.assertEqual(len(st_tgc["bundles"]), 2)
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
@@ -275,6 +275,12 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(obj_tgc.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho4p45_Z1_T100_t49/")
         self.assertEqual(obj_tgc.bundle_bytes, 12583160)
         self.assertEqual(obj_tgc.bundle_sha256, "ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8")
+
+        obj_tgc_contrast = dc.standalone_object(REG["standalone_datasets"][1], REG["standalone_datasets"][1]["bundles"][1])
+        self.assertIsNone(obj_tgc_contrast.viz)
+        self.assertEqual(obj_tgc_contrast.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49/")
+        self.assertEqual(obj_tgc_contrast.bundle_bytes, 12583160)
+        self.assertEqual(obj_tgc_contrast.bundle_sha256, "a740ebbea4399250f1282e482836134390b0718d5c6c6cb307fcb7e67f9f16f6")
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")

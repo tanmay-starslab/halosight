@@ -1557,3 +1557,23 @@ async fn provenance_propagates_support_capped_cells_and_maxmin_wide_coverage() {
         assert_eq!(blank, 0, "{method} left {blank}/{} blank pixels", vals.len());
     }
 }
+
+#[tokio::test]
+async fn ism_the_well_bundles_route_to_ism_the_well_web_0_for_maps() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-ism-the-well-routing");
+    for raw_id in [
+        "supernova_explosion_64_t29",
+        "supernova_explosion_64_t58",
+        "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+        "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
+    ] {
+        let want = format!("{}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1", mock.prefix);
+        for object_id in [format!("ism-{raw_id}"), raw_id.to_string()] {
+            let urls = candidate_urls(&state, &object_id, raw_id).unwrap();
+            assert_eq!(urls.first(), Some(&want), "{object_id}: {urls:?}");
+            assert!(!urls.iter().any(|u| u.contains("ism-atlas-3d")), "{object_id}: {urls:?}");
+            assert!(!urls.iter().any(|u| u.contains("cgm-")), "{object_id}: {urls:?}");
+        }
+    }
+}

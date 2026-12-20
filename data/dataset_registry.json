@@ -2117,7 +2117,7 @@
    "hf_repos": [
     "tanmay-starslab/ism-the-well-web-0"
    ],
-   "object_count": 1,
+   "object_count": 2,
    "capabilities": {
     "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundle only; no 3D viz cubes or manifest_v2.json built yet",
     "viz_cubes_stars": "no: pure-hydro ISM grid with no star particles or deposited star cubes",
@@ -2134,7 +2134,8 @@
    "license": "CC-BY-4.0",
    "atlas_parity": "none: standalone gas.cgs1 cell bundle without deposited viz cubes or catalog_901.json entry",
    "decisions": [
-    "#2961: registered HaloSight's live public CC-BY-4.0 3D self-gravitating turbulent ISM bundle (tanmay-starslab/ism-the-well-web-0: turbulence_gravity_cooling_rho4p45_Z1_T100_t49 at 1.0 t_ff = 21.9125 Myr, HF commit f31df41c2a8ca523c69) under standalone_datasets pending dedicated SimFormat integration and catalog/viz wiring"
+    "#2961: registered HaloSight's live public CC-BY-4.0 3D self-gravitating turbulent ISM bundle (tanmay-starslab/ism-the-well-web-0: turbulence_gravity_cooling_rho4p45_Z1_T100_t49 at 1.0 t_ff = 21.9125 Myr, HF commit f31df41c2a8ca523c69) under standalone_datasets pending dedicated SimFormat integration and catalog/viz wiring",
+    "#2961: registered contrast CC-BY-4.0 3D self-gravitating turbulent ISM bundle (tanmay-starslab/ism-the-well-web-0: turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49 at 1.0 t_ff = 6.9294 Myr, rho0 = 44.5 cm^-3, Z = 0.1 Zsun, T0 = 100 K, HF commit 217b2453011c1ddc5d9ba2000084a9c9e72aca7e) under standalone_datasets"
    ],
    "bundles": [
     {
@@ -2180,6 +2181,53 @@
       "nh_cm3 derived from density assuming constant X_H=0.76",
       "mass_msun derived as density * (1e6 Msun / 64^3)",
       "z_zsun broadcasts scalar Z=1.0 Zsun uniformly",
+      "x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')",
+      "element_abundances, ne_cm3, bfield_ug, sfr_msun_yr, dust_msun, stars, and BHs omitted (abundance_source='solar_scaled_Z')"
+     ]
+    },
+    {
+     "object_id": "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
+     "trajectory_index": 0,
+     "timestep_index": 49,
+     "time_tff": 1.0,
+     "time_myr": 6.9294,
+     "rho0_cm3": 44.5,
+     "z_zsun": 0.1,
+     "t0_k": 100.0,
+     "m_gas_msun": 333515.4,
+     "grid_shape": [
+      64,
+      64,
+      64
+     ],
+     "num_cells": 262144,
+     "box_size_pc": 60.0,
+     "box_size_kpc": 0.06,
+     "dx_pc": 0.9375,
+     "hsml_kpc": 0.0009375,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3072,
+     "gas_cgs1_path": "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49/gas.cgs1",
+     "gas_cgs1_bytes": 12583160,
+     "gas_cgs1_sha256": "a740ebbea4399250f1282e482836134390b0718d5c6c6cb307fcb7e67f9f16f6",
+     "manifest_path": "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49/manifest.json",
+     "manifest_bytes": 5378,
+     "manifest_sha256": "654cde942ce6545a3382320443263792ea5e30b28e0e98b9b10a4886f1c0b1eb",
+     "upstream_hf_repo": "polymathic-ai/turbulence_gravity_cooling",
+     "upstream_file": "data/test/turbulence_gravity_cooling_rho0_44.5_Z_0.1_T0_100.hdf5",
+     "upstream_bytes": 3179282432,
+     "upstream_sha256": "d86bb480a0873ec7dbceb69434710b87abf6cfd889ce698648ca529086872951",
+     "citations": [
+      "Hirashima et al. (2023), MNRAS 526(3):4054-4066, doi:10.1093/mnras/stad2864 (arXiv:2302.00026)",
+      "Ohana et al. (2024), NeurIPS 37, doi:10.52202/079017-1430 (arXiv:2412.00568)"
+     ],
+     "caveats": [
+      "hsml=dx=0.0009375 kpc (0.9375 pc uniform voxel width in 60.00 pc / 0.060000 kpc box)",
+      "resampled 64^3 uniform Cartesian grid (262,144 cells)",
+      "nh_cm3 derived from density assuming constant X_H=0.76",
+      "mass_msun derived as density * (1e6 Msun / 64^3)",
+      "z_zsun broadcasts scalar Z=0.1 Zsun uniformly",
       "x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')",
       "element_abundances, ne_cm3, bfield_ug, sfr_msun_yr, dust_msun, stars, and BHs omitted (abundance_source='solar_scaled_Z')"
      ]
