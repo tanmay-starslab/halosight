@@ -1571,6 +1571,7 @@ async fn ism_the_well_bundles_route_to_ism_the_well_web_0_for_maps() {
         "wibking_mhd570_solar_circle",
         "wibking_hydro1000_solar_circle",
         "cosmicgrain_cg10_z0",
+        "bundle_dhandha_m57_s1000",
     ] {
         let want = format!("{}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1", mock.prefix);
         for object_id in [format!("ism-{raw_id}"), raw_id.to_string()] {

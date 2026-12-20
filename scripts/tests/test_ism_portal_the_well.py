@@ -31,6 +31,7 @@ EXPECTED_WELL_IDS = [
     "wibking_mhd570_solar_circle",
     "wibking_hydro1000_solar_circle",
     "cosmicgrain_cg10_z0",
+    "bundle_dhandha_m57_s1000",
 ]
 
 
@@ -59,6 +60,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 "ism-wibking-krumholz-2023-mw-mhd",
                 "ism-wibking-krumholz-2023-mw-hydro",
                 "ism-cosmicgrain-ii-cg10",
+                "ism-dhandha-2024-arepo-m57",
             )
         }
         self.card = (ROOT / "docs" / "dataset_cards" / "ism-the-well-web-0.md").read_text(
@@ -91,6 +93,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 "ism-wibking-krumholz-2023-mw-mhd",
                 "ism-wibking-krumholz-2023-mw-hydro",
                 "ism-cosmicgrain-ii-cg10",
+                "ism-dhandha-2024-arepo-m57",
             ],
         )
         self.assertEqual(rcb_json["hf_repo"], "tanmay-starslab/ism-the-well-web-0")
@@ -104,7 +107,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         )
         self.assertEqual(
             rcb_json["upstream_zenodo_records"],
-            ["10.5281/zenodo.4744917", "10.5281/zenodo.24602201"],
+            ["10.5281/zenodo.4744917", "10.5281/zenodo.24602201", "10.5281/zenodo.8176097"],
         )
         self.assertEqual(rcb_json["license"], "CC-BY-4.0")
         self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
@@ -150,6 +153,10 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                     self.assertEqual(b["geometry"], "native_gadget4_sph_cells")
                     self.assertEqual(b["flags"], 3654)
                     self.assertEqual(b["code_id"], 1)
+                elif oid == "bundle_dhandha_m57_s1000":
+                    self.assertEqual(b["geometry"], "native_arepo_voronoi_cells")
+                    self.assertEqual(b["flags"], 3074)
+                    self.assertEqual(b["code_id"], 11)
                 else:
                     self.assertEqual(b["geometry"], "native_gizmo_mfm_cells")
                     self.assertEqual(b["code_id"], 2)
@@ -178,6 +185,13 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertIn("10.5281/zenodo.24602201", attr_text)
         self.assertIn("10.5281/zenodo.24602200", attr_text)
         self.assertIn("10.5281/zenodo.24600005", attr_text)
+        self.assertIn("Dhandha", attr_text)
+        self.assertIn("Faes", attr_text)
+        self.assertIn("Smith", attr_text)
+        self.assertIn("10.1093/mnras/stae862", attr_text)
+        self.assertIn("arXiv:2307.12428", attr_text)
+        self.assertIn("10.5281/zenodo.8176097", attr_text)
+        self.assertIn("10.5281/zenodo.7946648", attr_text)
 
         caveats_text = "\n".join(rcb["caveats"])
         for needle in (
@@ -200,6 +214,11 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "tracked_element_fractions",
             "PartType6",
             "43,258",
+            "278,717",
+            "SGChem",
+            "code_id=11",
+            "516",
+            "0.3785",
         ):
             self.assertIn(needle, caveats_text)
 
@@ -210,6 +229,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertIn('<p id="lic-real-cells-the-well">', lic_p)
         self.assertIn('<p id="lic-real-cells-wibking">', lic_p)
         self.assertIn('<p id="lic-real-cells-cosmicgrain">', lic_p)
+        self.assertIn('<p id="lic-real-cells-dhandha">', lic_p)
         for needle in (
             "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
             "CC-BY-4.0",
@@ -221,12 +241,17 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "wibking_mhd570_solar_circle",
             "wibking_hydro1000_solar_circle",
             "cosmicgrain_cg10_z0",
+            "bundle_dhandha_m57_s1000",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
             "10.5281/zenodo.24602201",
             "10.5281/zenodo.24602200",
             "10.5281/zenodo.24600005",
+            "10.5281/zenodo.8176097",
+            "10.5281/zenodo.7946648",
+            "10.1093/mnras/stae862",
+            "arXiv:2307.12428",
             "polymathic-ai/turbulence_gravity_cooling",
             "Hirashima",
             "Ohana",
@@ -235,9 +260,14 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "Huscher",
             "Saydjari",
             "Finlator",
+            "Dhandha",
+            "Faes",
+            "Smith",
             "flags=3075",
             "flags=3074",
             "flags=3654",
+            "code_id=11",
+            "SGChem",
             "Grackle",
             "PartType6",
             "SH03 eEOS",
@@ -272,15 +302,24 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "cosmicgrain_cg10_z0",
             "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f",
             "88b0678ac1e902d690860ce86537a8d3e176e68f745a03cbda0cd452c79100bf",
+            "bundle_dhandha_m57_s1000",
+            "42a7e3d0a8530de12d45d1563246dcab20a8396dea902b2f638269e7abc498fd",
+            "30dfcf297588fbeeac1541d5fd3c980e9943e84fc3791c7b9949b99ed109cb73",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
             "10.5281/zenodo.24602201",
             "10.5281/zenodo.24602200",
             "10.5281/zenodo.24600005",
+            "10.5281/zenodo.8176097",
+            "10.5281/zenodo.7946648",
+            "10.1093/mnras/stae862",
+            "arXiv:2307.12428",
             "flags=3075",
             "flags=3074",
             "flags=3654",
+            "code_id=11",
+            "SGChem",
             "Grackle",
             "PartType6",
             "tracked_element_fractions",
