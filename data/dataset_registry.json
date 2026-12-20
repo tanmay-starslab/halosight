@@ -2006,24 +2006,24 @@
    "hf_repos": [
     "tanmay-starslab/ism-the-well-web-0"
    ],
-   "object_count": 1,
+   "object_count": 2,
    "capabilities": {
-    "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundle only; no 3D viz cubes or manifest_v2.json built yet",
+    "viz_cubes_gas": "no: standalone CGS1 v4 gas.cgs1 cell bundles only; no 3D viz cubes or manifest_v2.json built yet",
     "viz_cubes_stars": "no: pure-hydro ISM grid with no star particles or deposited star cubes",
     "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
     "dust_alpha": "n/a: no star cubes or dust block exist for this dataset",
     "cell_bundles": "yes",
-    "bricked": "n/a: 64^3 volume (12,583,160 B) fits in one gas.cgs1 bundle",
-    "native_pack": "no: no cgs-native-pack/1 pack built; uniform 64^3 CGS1 v4 bundle is hosted directly",
+    "bricked": "n/a: 64^3 volumes (12,583,160 B each) fit in one gas.cgs1 bundle per epoch",
+    "native_pack": "no: no cgs-native-pack/1 pack built; uniform 64^3 CGS1 v4 bundles are hosted directly",
     "maps_hosted_cells": "no: not wired into ui/src/data/catalog_901.json yet",
     "sightlines_hosted_raycast": "no: not wired into ui/src/data/catalog_901.json yet; direct POST /api/hosted/raycast verified locally against cgs-server (HTTP 200, hosted_option_b)",
     "star_dm_particles": "no: pure-hydro grid without star or dark-matter particles"
    },
    "licence_key": "The Well (Polymathic AI)",
    "license": "CC-BY-4.0",
-   "atlas_parity": "none: standalone gas.cgs1 cell bundle without deposited viz cubes or catalog_901.json entry",
+   "atlas_parity": "none: standalone gas.cgs1 cell bundles without deposited viz cubes or catalog_901.json entry",
    "decisions": [
-    "#2961: registered HaloSight's first live public CC-BY-4.0 3D ISM real-simulation bundle (tanmay-starslab/ism-the-well-web-0, supernova_explosion_64_t29) under standalone_datasets pending dedicated SimFormat integration and catalog/viz wiring"
+    "#2961: registered HaloSight's live public CC-BY-4.0 3D ISM real-simulation bundles (tanmay-starslab/ism-the-well-web-0: supernova_explosion_64_t29 at 0.1000 Myr and supernova_explosion_64_t58 at 0.2000 Myr) under standalone_datasets pending dedicated SimFormat integration and catalog/viz wiring"
    ],
    "bundles": [
     {
@@ -2049,6 +2049,47 @@
      "manifest_path": "supernova_explosion_64_t29/manifest.json",
      "manifest_bytes": 5079,
      "manifest_sha256": "a481290261bdd494e8d51f80898d44c478b1d36e71841ed0d828942fd9e42d80",
+     "upstream_hf_repo": "polymathic-ai/supernova_explosion_64",
+     "upstream_file": "data/test/supernova_explosion_Msun_0.1_dim64_file_00.hdf5",
+     "upstream_bytes": 771751936,
+     "upstream_sha256": "d0bed320c9384a45f9bd74c5cd02def0f9f29281ff7f90355a2691ca9dfd9f67",
+     "citations": [
+      "Hirashima et al. (2023), MNRAS 526:4054, doi:10.1093/mnras/stad2864 (arXiv:2302.00026)",
+      "Hirashima et al. (2023), arXiv:2311.08460",
+      "Ohana et al. (2024), NeurIPS 37, arXiv:2412.00568"
+     ],
+     "caveats": [
+      "hsml=dx=0.0009375 kpc (0.9375 pc uniform voxel width)",
+      "nh_cm3 derived from density assuming constant X_H=0.76",
+      "mass_msun derived as density * (1e6 Msun / 64^3)",
+      "z_zsun broadcasts scalar Z=1.0 Zsun uniformly",
+      "x_hi=0.0 delegates HI ionization to CLOUDY equilibrium (hi_source='cloudy_table')",
+      "element_abundances, ne_cm3, bfield_ug, sfr_msun_yr, dust_msun, stars, and BHs omitted (abundance_source='solar_scaled_Z')"
+     ]
+    },
+    {
+     "object_id": "supernova_explosion_64_t58",
+     "trajectory_index": 0,
+     "timestep_index": 58,
+     "time_myr": 0.2,
+     "grid_shape": [
+      64,
+      64,
+      64
+     ],
+     "num_cells": 262144,
+     "box_size_pc": 60.0,
+     "dx_pc": 0.9375,
+     "hsml_kpc": 0.0009375,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3072,
+     "gas_cgs1_path": "supernova_explosion_64_t58/gas.cgs1",
+     "gas_cgs1_bytes": 12583160,
+     "gas_cgs1_sha256": "ee11ac07447ee0d8dcca89e292967224995d33c8b82b8f390ba65d8d46d95fe5",
+     "manifest_path": "supernova_explosion_64_t58/manifest.json",
+     "manifest_bytes": 5080,
+     "manifest_sha256": "1a7f1a212fe44468ea3185d27dc388f6e2d2e6bfa27699af02cfda3d2f9bce25",
      "upstream_hf_repo": "polymathic-ai/supernova_explosion_64",
      "upstream_file": "data/test/supernova_explosion_Msun_0.1_dim64_file_00.hdf5",
      "upstream_bytes": 771751936,
