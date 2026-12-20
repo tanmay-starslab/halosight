@@ -831,9 +831,10 @@
     }
     .spectra-subset-badge {
       position: static;
-      height: 22px;
+      min-height: 24px;
+      height: 24px;
       max-width: 100%;
-      padding: 0 5px 0 8px;
+      padding: 0 2px 0 8px;
       border-radius: 6px;
       display: inline-flex;
       align-items: center;
@@ -862,8 +863,10 @@
       flex-shrink: 0;
     }
     .spectra-subset-clear {
-      width: 16px;
-      height: 16px;
+      width: 24px;
+      height: 24px;
+      min-width: 24px;
+      min-height: 24px;
       border-radius: 50%;
       display: inline-flex;
       align-items: center;

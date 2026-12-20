@@ -593,13 +593,12 @@ function mapHttpErrorOf(status: number, body: unknown, retryAfter?: string | nul
   return new MapHttpError(describeMapHttpError(status, body, retryAfter), info?.action ?? null);
 }
 
-let fitsWorkspaceStylesInjected = false;
-function ensureFitsWorkspaceStyles(): void {
-  if (fitsWorkspaceStylesInjected || typeof document === 'undefined') return;
-  fitsWorkspaceStylesInjected = true;
-  if (document.getElementById('cgs-fits-workspace-styles')) return;
+const FITS_WORKSPACE_STYLE_ID = 'cgs-fits-workspace-styles';
+
+export function ensureFitsWorkspaceStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(FITS_WORKSPACE_STYLE_ID)) return;
   const style = document.createElement('style');
-  style.id = 'cgs-fits-workspace-styles';
+  style.id = FITS_WORKSPACE_STYLE_ID;
   style.textContent = `
     .cgs-fits-workspace {
       display: none;

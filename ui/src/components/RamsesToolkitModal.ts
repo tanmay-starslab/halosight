@@ -306,6 +306,8 @@ export function fmtMemoryGb(gb: number): string {
 
 const STYLE_ID = 'cgs-ramses-toolkit-styles';
 
+export { ensureStyles as ensureRamsesToolkitStyles };
+
 function ensureStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');

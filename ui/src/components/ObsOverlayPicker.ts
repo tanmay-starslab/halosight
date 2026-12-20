@@ -24,7 +24,7 @@ import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 
 const OBS_STYLES_ID = 'cgs-obs-overlay-w36a-styles';
 
-function ensureObsOverlayStyles(): void {
+export function ensureObsOverlayStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(OBS_STYLES_ID)) return;
   const style = document.createElement('style');
   style.id = OBS_STYLES_ID;
@@ -264,8 +264,10 @@ function ensureObsOverlayStyles(): void {
       opacity: 0.45;
     }
     .obs-bibtex-btn {
-      height: 17px;
-      padding: 0 5px;
+      min-width: 24px;
+      min-height: 24px;
+      height: 24px;
+      padding: 0 7px;
       border-radius: 4px;
       border: 1px solid var(--border-strong);
       background: var(--bg-surface-2, rgba(255, 255, 255, 0.08));

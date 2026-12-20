@@ -333,6 +333,8 @@ function prepCanvas(
   return { ctx, w: rect.width, h: rect.height };
 }
 
+export { ensureStyles as ensureEazySextractorStyles };
+
 function ensureStyles(): void {
   if (document.getElementById('cgs-eazy-sep-styles')) return;
   const style = document.createElement('style');

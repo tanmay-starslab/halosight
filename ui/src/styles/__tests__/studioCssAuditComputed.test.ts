@@ -8,6 +8,15 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { ensureCambClassToolkitStyles } from '../../components/CambClassToolkitModal';
+import { ensureEazySextractorStyles } from '../../components/EazySextractorToolkitModal';
+import { ensureFitsWorkspaceStyles } from '../../components/FitsWorkspace';
+import { ensureZoomStyles } from '../../components/IonZoomModal';
+import { ensureObsOverlayStyles } from '../../components/ObsOverlayPicker';
+import { ensurePynbodyToolkitStyles } from '../../components/PynbodyToolkitModal';
+import { ensureRamsesToolkitStyles } from '../../components/RamsesToolkitModal';
+import { injectRockstarToolkitStyles } from '../../components/RockstarToolkitModal';
+import { ensureVpfitStyles } from '../../components/VpfitToolkitModal';
 import { withDom } from '../../test/domHarness';
 import { getPlotTheme } from '../../utils/plotTheme';
 
@@ -68,8 +77,9 @@ function nest(document: Document, ...compounds: string[]): HTMLElement {
     const tag = c.match(/^[a-z]+/)?.[0] ?? 'div';
     const el = document.createElement(tag);
     el.className = Array.from(c.matchAll(/\.([\w-]+)/g)).map((m) => m[1]).join(' ');
-    const role = c.match(/\[role="(\w+)"\]/)?.[1];
-    if (role) el.setAttribute('role', role);
+    for (const m of c.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+      el.setAttribute(m[1], m[2] ?? '');
+    }
     parent.appendChild(el);
     parent = el;
   }
@@ -521,6 +531,260 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
           rSolid >= 4.5 && rSurf2 >= 4.5,
           `Expected >= 4.5:1 Light Mode contrast for ${sel}, got solid=${rSolid.toFixed(2)}:1, surface2=${rSurf2.toFixed(2)}:1`,
         );
+      }
+    });
+  });
+
+  it('gives FitsWorkspace PV panel and canvas wrapper non-zero heights across desktop and compact viewports', async () => {
+    for (const [width, height, expectedH, expectedMinH] of [
+      [900, 900, '168px', '136px'],
+      [900, 720, '136px', '112px'],
+      [900, 640, '112px', '96px'],
+    ] as const) {
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', 'observatory-2d-inspector.css']);
+          ensureFitsWorkspaceStyles();
+          const pv = nest(document, '.cgs-fits-body', '.obs2d-pv-panel');
+          assert.equal(getComputedStyle(pv).minHeight, '140px');
+          const pvVisible = nest(document, '.cgs-fits-body', '.obs2d-pv-panel.visible');
+          const csVisible = getComputedStyle(pvVisible);
+          assert.equal(csVisible.height, expectedH, `${width}x${height} visible PV height`);
+          assert.equal(csVisible.minHeight, expectedMinH, `${width}x${height} visible PV minHeight`);
+          const canvasWrap = nest(document, '.obs2d-pv-panel.visible', '.obs2d-pv-canvas-wrap');
+          const csWrap = getComputedStyle(canvasWrap);
+          assert.equal(csWrap.flexGrow, '1');
+          assert.equal(csWrap.flexShrink, '1');
+          assert.equal(csWrap.minHeight, '96px');
+        },
+        { width, height },
+      );
+    }
+
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, ['studio.css', 'observatory-2d-inspector.css']);
+        ensureFitsWorkspaceStyles();
+        const pvVisible = nest(document, '.cgs-fits-body', '.obs2d-pv-panel.visible');
+        const cs = getComputedStyle(pvVisible);
+        assert.equal(cs.minHeight, '136px');
+        assert.equal(cs.gridColumn, '3');
+        assert.equal(cs.gridRow, '2');
+      },
+      { width: 1440, height: 900 },
+    );
+  });
+
+  it('wraps Spectra primary toolbar cleanly and activates compact 1360px rules above 1180px', async () => {
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, ['studio.css', 'spectra-observatory.css']);
+        const row = nest(document, '.studio-shell', '.spectra-row-primary');
+        const csRow = getComputedStyle(row);
+        assert.equal(csRow.overflowX, 'auto');
+        assert.equal(csRow.flexWrap, 'wrap');
+        assertMinWidthZero(row, '.spectra-row-primary');
+        const scrubber = nest(document, '.spectra-scrubber-group');
+        assertMinWidthZero(scrubber, '.spectra-scrubber-group');
+        assert.equal(getComputedStyle(scrubber).flexShrink, '1');
+        const seg = nest(document, '.studio-shell', '.spectra-view-tabs', 'button.segmented-btn');
+        assert.equal(getComputedStyle(seg).height, '30px');
+      },
+      { width: 1440, height: 900 },
+    );
+
+    // Proves compact breakpoint widened from 1180px to 1360px (triggers at 1350px and 1280px)
+    for (const width of [1350, 1280]) {
+      await withDom(
+        ({ document }) => {
+          loadSheets(document, ['studio.css', 'spectra-observatory.css']);
+          const row = nest(document, '.studio-shell', '.spectra-row-primary');
+          assert.equal(getComputedStyle(row).flexWrap, 'wrap', `width=${width} must not revert to nowrap`);
+          const seg = nest(document, '.studio-shell', '.spectra-view-tabs', 'button.segmented-btn');
+          const csSeg = getComputedStyle(seg);
+          assert.equal(csSeg.height, '24px', `width=${width} segmented-btn height`);
+          assert.equal(csSeg.paddingLeft, '5px', `width=${width} segmented-btn paddingLeft`);
+          assert.equal(csSeg.fontSize, '11px', `width=${width} segmented-btn fontSize`);
+          const barToggle = nest(document, '.studio-shell', 'button.spectra-bar-toggle');
+          const csToggle = getComputedStyle(barToggle);
+          assert.equal(csToggle.paddingLeft, '6px', `width=${width} spectra-bar-toggle paddingLeft`);
+          assert.equal(csToggle.gap, '3px', `width=${width} spectra-bar-toggle gap`);
+        },
+        { width, height: 800 },
+      );
+    }
+  });
+
+  it('meets WCAG 2.2 AA (>= 4.5:1) Dark Mode contrast on EazySextractor .ezs-tab.active', async () => {
+    await withDom(({ document }) => {
+      withSheets(document);
+      ensureEazySextractorStyles();
+      document.documentElement.setAttribute('data-theme', 'dark');
+      const tab = nest(document, 'button.ezs-tab.active');
+      const cs = getComputedStyle(tab);
+      const bg = over(cs.backgroundColor, [0, 0, 0]);
+      const fg = over(cs.color, bg);
+      const r = ratio(fg, bg);
+      assert.ok(r >= 4.5, `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1, got ${r.toFixed(2)}:1`);
+    });
+  });
+
+  it('applies Light Mode theme overrides with >= 4.5:1 active tab contrast in Rockstar and Pynbody modals', async () => {
+    await withDom(({ document }) => {
+      withSheets(document);
+      injectRockstarToolkitStyles();
+      ensurePynbodyToolkitStyles();
+      const root = document.documentElement;
+      const sample = (selectors: string[]) =>
+        selectors.map((sel) => {
+          const el = nest(document, sel);
+          const cs = getComputedStyle(el);
+          return [sel, `${cs.backgroundColor}|${cs.color}|${cs.borderTopColor}`] as const;
+        });
+
+      const rockstarSels = [
+        '.rockstar-tk-header',
+        '.rockstar-tk-sidebar',
+        '.rockstar-tk-kpi',
+        'button.rockstar-tk-btn',
+        '.rockstar-tk-table th',
+        '.rockstar-tk-code',
+        'button.rockstar-tk-tab[aria-selected="true"]',
+      ];
+      const pynbodySels = [
+        '.pynbody-tk-header',
+        'button.pynbody-tk-btn',
+        '.pynbody-tk-canvas-box',
+        '.pynbody-tk-canvas-title',
+        '.pynbody-tk-code',
+        'button.pynbody-tk-tab[aria-selected="true"]',
+      ];
+
+      root.setAttribute('data-theme', 'dark');
+      const darkRockstar = new Map(sample(rockstarSels));
+      const darkPynbody = new Map(sample(pynbodySels));
+
+      root.setAttribute('data-theme', 'light');
+      for (const [sel, val] of sample(rockstarSels)) {
+        assert.notEqual(val, darkRockstar.get(sel), `Expected Light Mode override for ${sel}`);
+      }
+      for (const [sel, val] of sample(pynbodySels)) {
+        assert.notEqual(val, darkPynbody.get(sel), `Expected Light Mode override for ${sel}`);
+      }
+
+      const rs = getComputedStyle(root);
+      const canvas = over(rs.getPropertyValue('--bg-canvas'), [255, 255, 255]);
+      const lightSolid = over(rs.getPropertyValue('--bg-surface-solid'), canvas);
+      for (const sel of ['button.rockstar-tk-tab[aria-selected="true"]', 'button.pynbody-tk-tab[aria-selected="true"]']) {
+        const cs = getComputedStyle(nest(document, sel));
+        const bg = over(cs.backgroundColor, lightSolid);
+        const r = ratio(over(cs.color, bg), bg);
+        assert.ok(r >= 4.5, `Expected Light Mode ${sel} contrast >= 4.5:1, got ${r.toFixed(2)}:1`);
+      }
+    });
+  });
+
+  it('resolves monotonic z-index tiers and IonZoom backdropFilter on component-injected modal and popover shells', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'modal-backdrop-shell.css']);
+      ensureRamsesToolkitStyles();
+      ensureObsOverlayStyles();
+      ensureZoomStyles();
+
+      const csRoot = getComputedStyle(document.documentElement);
+      const zModal = Number(csRoot.getPropertyValue('--z-modal').trim());
+      const zModalTop = Number(csRoot.getPropertyValue('--z-modal-top').trim());
+
+      assert.equal(Number(getComputedStyle(nest(document, '.modal-overlay')).zIndex), zModal);
+      assert.equal(Number(getComputedStyle(nest(document, '.ramses-backdrop')).zIndex), zModal);
+      assert.equal(Number(getComputedStyle(nest(document, '.obs-popover')).zIndex), zModalTop);
+      assert.equal(Number(getComputedStyle(nest(document, '.obs-upload-backdrop')).zIndex), zModalTop);
+      const ionZoomCs = getComputedStyle(nest(document, '.ion-zoom-backdrop'));
+      assert.equal(Number(ionZoomCs.zIndex), zModalTop);
+      assert.equal(ionZoomCs.backdropFilter, 'none');
+    });
+  });
+
+  it('prevents 1024px-1280px split grid clipping and preserves Light Mode contrast in CambClass and Vpfit modals', async () => {
+    await withDom(
+      ({ document }) => {
+        withSheets(document);
+        ensureCambClassToolkitStyles();
+        ensureVpfitStyles();
+        const root = document.documentElement;
+
+        assert.equal(getComputedStyle(nest(document, '.camb-modal-body')).gridTemplateColumns, '310px minmax(0, 1fr)');
+        assertMinWidthZero(nest(document, '.camb-main'), '.camb-main');
+        assert.equal(getComputedStyle(nest(document, '.camb-tabs')).flexWrap, 'wrap');
+        assert.equal(getComputedStyle(nest(document, '.camb-table-wrap')).overflowX, 'auto');
+
+        assert.equal(getComputedStyle(nest(document, '.vpfit-body')).gridTemplateColumns, 'minmax(430px, 46%) minmax(0, 1fr)');
+        assertMinWidthZero(nest(document, '.vpfit-left'), '.vpfit-left');
+        assertMinWidthZero(nest(document, '.vpfit-right'), '.vpfit-right');
+
+        root.setAttribute('data-theme', 'dark');
+        const darkWrapBg = getComputedStyle(nest(document, '.camb-canvas-wrap')).backgroundColor;
+        root.setAttribute('data-theme', 'light');
+        assert.notEqual(getComputedStyle(nest(document, '.camb-canvas-wrap')).backgroundColor, darkWrapBg);
+
+        const rs = getComputedStyle(root);
+        const canvas = over(rs.getPropertyValue('--bg-canvas'), [255, 255, 255]);
+        const lightSolid = over(rs.getPropertyValue('--bg-surface-solid'), canvas);
+        const errCs = getComputedStyle(nest(document, '.camb-error'));
+        const errBg = over(errCs.backgroundColor, lightSolid);
+        const errRatio = ratio(over(errCs.color, errBg), errBg);
+        assert.ok(errRatio >= 4.5, `Expected Light Mode .camb-error contrast >= 4.5:1, got ${errRatio.toFixed(2)}:1`);
+      },
+      { width: 1280, height: 800 },
+    );
+  });
+
+  it('resolves .spectra-caliper-* Wave-86A theme tokens, 24px targets, and reduced-motion parity', async () => {
+    await withDom(
+      ({ document }) => {
+        loadSheets(document, ['studio.css', 'spectra-caliper-overlay.css']);
+        const root = document.documentElement;
+        for (const theme of ['dark', 'light']) {
+          root.setAttribute('data-theme', theme);
+          const rs = getComputedStyle(root);
+          for (const sel of ['[data-caliper-readout]', '.spectra-caliper-badge']) {
+            const cs = getComputedStyle(nest(document, sel));
+            assert.equal(cs.backgroundColor, rs.getPropertyValue('--bg-surface').trim(), `${theme} ${sel} bg`);
+            assert.equal(cs.borderTopColor, rs.getPropertyValue('--border-subtle').trim(), `${theme} ${sel} border`);
+            assert.equal(cs.color, rs.getPropertyValue('--accent-text').trim(), `${theme} ${sel} color`);
+          }
+        }
+        for (const sel of ['button.spectra-caliper-clear', 'button[data-caliper-latex]', 'button.spectra-caliper-latex']) {
+          const cs = getComputedStyle(nest(document, sel));
+          assert.ok(parseFloat(cs.minHeight) >= 24, `${sel} minHeight >= 24`);
+          assert.ok(parseFloat(cs.minWidth) >= 24, `${sel} minWidth >= 24`);
+          assert.equal(cs.animation, 'none', `${sel} reduced-motion animation`);
+          assert.equal(cs.transition, 'none', `${sel} reduced-motion transition`);
+        }
+      },
+      { reducedMotion: true },
+    );
+  });
+
+  it('enforces WCAG 2.2 SC 2.5.8 >= 24x24px minimum target sizes on compact clear and action buttons (#2941)', async () => {
+    await withDom(({ document }) => {
+      loadSheets(document, ['studio.css', 'spectra-observatory.css', 'ion-zoom-modal.css', 'chem-evo-modal.css']);
+      ensureObsOverlayStyles();
+      ensureZoomStyles();
+
+      const targets: Array<[string, number, number]> = [
+        ['button.spectra-subset-clear', 24, 24],
+        ['button.ion-zoom-lsf-clear', 24, 24],
+        ['button.ion-zoom-continuum-deg-btn', 24, 24],
+        ['button.obs-bibtex-btn', 24, 24],
+        ['button.ce-mini-action', 24, 24],
+      ];
+      for (const [sel, minW, minH] of targets) {
+        const cs = getComputedStyle(nest(document, sel));
+        const w = Math.max(parseFloat(cs.minWidth) || 0, parseFloat(cs.width) || 0);
+        const h = Math.max(parseFloat(cs.minHeight) || 0, parseFloat(cs.height) || 0);
+        assert.ok(w >= minW, `${sel} computed width/minWidth must be >= ${minW}px, got ${w}px`);
+        assert.ok(h >= minH, `${sel} computed height/minHeight must be >= ${minH}px, got ${h}px`);
       }
     });
   });
