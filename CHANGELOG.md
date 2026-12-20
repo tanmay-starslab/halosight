@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DREAMS Project discoverability and local Option B access: added direct `DREAMS Project` entry points in `ScaleRail`, `TopHeader` File menu, and `CommandPalette` opening `Hdf5Modal` on the `'dreams'` tab ([#2960](https://github.com/tanmay-starslab/halosight/pull/2960)).
+- Public 3D ISM simulation catalog (`docs/ISM_PUBLIC_SIMULATIONS.md`) and `USEOFDATA.md` license audit covering The Well, STARFORGE, CATS, TIGRESS, and SILCC ([#2962](https://github.com/tanmay-starslab/halosight/pull/2962)).
+- The Well `supernova_explosion_64` (`CC-BY-4.0`) HDF5-to-CGS1 v4 converter (`scripts/convert_the_well_ism.py`) and unit tests ([#2969](https://github.com/tanmay-starslab/halosight/pull/2969)).
+- Five Tier-1 upstream lab toolkits (`rbcodes`, `arepo-sublink`, `swift`, `gizmo-fire`, and `mesa`) wired to existing managed `uv` environments (`cgm` / `dyn`), aligned `prefer_upstream` / `engine_mode` routing for `pyneb` and `rbcodes`, and upload-time HDF5/table input validation ([#2972](https://github.com/tanmay-starslab/halosight/pull/2972)).
+- Live `CC-BY-4.0` 3D ISM dataset `tanmay-starslab/ism-the-well-web-0` (`supernova_explosion_64_t29`) registered in `data/dataset_registry.json`, `USEOFDATA.md`, and `docs/dataset_cards/ism-the-well-web-0.md` ([#2973](https://github.com/tanmay-starslab/halosight/pull/2973)).
+- 4-portal Playwright smoke check (`ui/scripts/qa_portal_pages.mjs`) across `/portals/{cgm,icm,ism,igm}/index.html`, 7 migrated HappyDOM computed-style CSS audit groups, and `24 px` / WCAG AA target checks ([#2975](https://github.com/tanmay-starslab/halosight/pull/2975)).
+- 362 live `tanmay-starslab/icm-cells-0` 400 kpc `cgs-bricked/1` ICM packs (352 TNG-Cluster and 10 SIMBA-100) wired across the catalog, `icm` portal, `cgs-core`, `cgs-server` routing, and `docs/dataset_cards/icm-cells-0.md` ([#2976](https://github.com/tanmay-starslab/halosight/pull/2976)).
+
+### Changed
+
+- Dataset cards and registry accuracy: added `docs/dataset_cards/auriga-z0-web-0.md` with upstream simulation terms and corrected the `icm-atlas-derived-0` object count ([#2965](https://github.com/tanmay-starslab/halosight/pull/2965)).
+- Managed Python environment modernization: raised the Python floor to `>=3.10` in `python/cgs_client` and CI, added per-group `python_version` metadata and `MIN_HOST_PYTHON = (3, 10)` diagnostics, and added `preflight_group_install` checks before `uv sync` ([#2966](https://github.com/tanmay-starslab/halosight/pull/2966)).
+- Hosted ICM and CGM dataset routing: routed 20 live `TNG300-1` ICM `gas.cgs1` bundles from `tanmay-starslab/tng-illustris-z0-web-0` ahead of sightline-only packs and updated `tng50-sub488530-native` live status in `data/dataset_registry.json` ([#2968](https://github.com/tanmay-starslab/halosight/pull/2968)).
+- Dataset cards and `USEOFDATA.md` provenance cleanup: aligned TNG-Cluster vs. IllustrisTNG/SIMBA scope on `icm-atlas-3d-1` / `icm-atlas-web-1`, added verified DOIs to `ism-atlas-3d`, split SIMBA-25 vs. SIMBA-100 counts, and moved owner upload checklists into `docs/dataset_cards/README.md` ([#2971](https://github.com/tanmay-starslab/halosight/pull/2971)).
+- Added `supernova_explosion_64_t58` (`0.2000 Myr`) to `tanmay-starslab/ism-the-well-web-0` across `data/dataset_registry.json`, `USEOFDATA.md`, `docs/dataset_cards/ism-the-well-web-0.md`, `docs/ISM_PUBLIC_SIMULATIONS.md`, and conformance tests ([#2979](https://github.com/tanmay-starslab/halosight/pull/2979)).
+
+### Fixed
+
+- UI polish and accessibility: added a primary **Load real-cell map** action to the 2D Maps hosted empty state, replaced the raw star text glyph in `HelpModal.ts` with an accessible inline SVG, and migrated 10 CSS audit checks to HappyDOM computed-style tests (fixing `[data-theme='light'] .enzo-icon` contrast) ([#2963](https://github.com/tanmay-starslab/halosight/pull/2963)).
+- Hosted 2D maps resilience and error reporting: replaced the fixed bundle download deadline with an idle-progress download timeout (`#2929`) and included `threads` in 413 `exact_budget_exceeded` details (`#2930`) ([#2964](https://github.com/tanmay-starslab/halosight/pull/2964)).
+- Hosted 2D map provenance and extremum wide-cell coverage: propagated `support_capped_cells` into hosted render, job, and export provenance JSON and extended coarse-level deposition to Fast `MaxIp` and `MinIp` maps ([#2967](https://github.com/tanmay-starslab/halosight/pull/2967)).
+- Hosted raycast cache root validation: allowed a symlinked Hugging Face cache root directory in `validate_cache_path_no_symlink` while preserving strict inner symlink and `..` escape confinement ([#2970](https://github.com/tanmay-starslab/halosight/pull/2970)).
+- Sub-kpc ISM bridge scaling: replaced the hardcoded `1.0` kpc floor on `view_extent_kpc`, `rvir_kpc`, and box extents in `scripts/hdf5_mmap_bridge.py` with `MIN_POSITIVE_EXTENT_KPC = 1.0e-6` and added upfront positive/finite coordinate validation ([#2974](https://github.com/tanmay-starslab/halosight/pull/2974)).
+
 ## [0.9.4] - 2026-12-17
 
 ### Added
