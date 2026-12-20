@@ -14,7 +14,7 @@ redistributable = true
 homepage = "https://emcee.readthedocs.io"
 citation = "Foreman-Mackey et al. 2013, PASP 125, 306 (emcee); Speagle 2020, MNRAS 493, 3132 (dynesty)"
 bibcode = "2013PASP..125..306F"
-backend_id = "emcee-dynesty"       # BACKEND_CATALOG id used by the Install button
+backend_id = "emcee"              # BACKEND_CATALOG id used by the Install button (dynesty is also registered as id="dynesty")
 
 [[inputs]]
 id = "data_table"

@@ -87,6 +87,7 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
     "galfit",
     "galpy",
     "gizmo_analysis",
+    "gracklepy",
     "grizli",
     "halo_analysis",
     "halomod",

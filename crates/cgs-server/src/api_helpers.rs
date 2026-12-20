@@ -1098,7 +1098,7 @@ pub mod toolkit_guard {
         ("dsps", "dsps", true),
         ("eazy-sextractor", "eazy", true),
         ("emcee-dynesty", "emcee", false),
-        ("enzo-grackle", "pygrackle", false),
+        ("enzo-grackle", "gracklepy", false),
         ("galapy", "galapy", false),
         ("galax", "galax", true),
         ("galfit", "statmorph", true),
@@ -1149,7 +1149,7 @@ pub mod toolkit_guard {
         ("cigale", &["pcigale"]),
         ("eazy-sextractor", &["sep"]),
         ("emcee-dynesty", &["emcee", "dynesty"]),
-        ("enzo-grackle", &["pygrackle", "yt"]),
+        ("enzo-grackle", &["gracklepy", "pygrackle", "yt"]),
         ("galfit", &["statmorph"]),
         ("galpy-gala", &["galpy", "gala"]),
         ("gizmo-fire", &["gizmo_analysis"]),
@@ -1287,8 +1287,13 @@ pub mod toolkit_guard {
     /// The engine block for one toolkit, from a probe of the env its `Run` uses.
     pub async fn engine_view(state: &AppState, slug: &str, request: &Value) -> Option<Value> {
         let (slug, module, default_upstream) = policy_for(slug)?;
-        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), so yt counts as importable.
-        let modules: &[&str] = if slug == "trident-yt" { &[module, "yt"] } else { &[module] };
+        // trident-yt runs upstream with yt alone (engine_used `upstream_yt`), and enzo-grackle
+        // supports legacy pygrackle fallback alongside primary gracklepy.
+        let modules: &[&str] = match slug {
+            "trident-yt" => &[module, "yt"],
+            "enzo-grackle" => &[module, "pygrackle"],
+            _ => &[module],
+        };
         let probe = probe_managed_packages(state, slug, modules).await;
         let version = modules.iter().find_map(|m| probe.packages.get(*m).cloned().flatten());
         let importable = version.is_some();

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { PynebToolkitModal } from '../PynebToolkitModal';
+import { labApi, type LabJobView, type LabManifest } from '../../lib/labClient';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { withDom } from '../../test/domHarness';
 
@@ -290,6 +291,163 @@ describe('PynebToolkitModal behavioral DOM tests (happy-dom)', () => {
       } finally {
         globalThis.fetch = origFetch;
         window.requestAnimationFrame = origRaf;
+      }
+    });
+  });
+
+  it('disposes LabView on close() (stopping poll timer) and remounts cleanly when open() is called with cached data', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const origRaf = window.requestAnimationFrame;
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+      const origRun = labApi.run;
+      const origJob = labApi.job;
+      const origCreateObjectURL = globalThis.URL.createObjectURL;
+      const origRevokeObjectURL = globalThis.URL.revokeObjectURL;
+
+      window.requestAnimationFrame = (() => 0) as unknown as typeof window.requestAnimationFrame;
+
+      const requestedLabIds: string[] = [];
+      let jobPolls = 0;
+      let runCalls = 0;
+
+      (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = () =>
+        'blob:pyneb-test';
+      (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = () => {};
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/toolkits/pyneb/status')) {
+          return new Response(
+            JSON.stringify({
+              available: false,
+              python_executable: 'python3',
+              pyneb_version: null,
+              default_engine: 'native_rust',
+              message: 'native',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/toolkits/pyneb/run')) {
+          runCalls += 1;
+          return new Response(JSON.stringify(makeMockPynebResponse()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({}), {
+          status: 404,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const pynebManifest: LabManifest = {
+        id: 'pyneb',
+        name: 'PyNeb',
+        summary: 'Upstream PyNeb lab',
+        upstream: {
+          package: 'PyNeb',
+          import: 'pyneb',
+          citation: 'Luridiana et al. 2015',
+          backend_id: 'pyneb',
+        },
+        inputs: [
+          {
+            id: 'lines',
+            kind: 'table',
+            label: 'Line fluxes',
+            required: false,
+            extensions: ['.csv', '.tsv'],
+            max_bytes: 1024,
+          },
+        ],
+        options: [{ id: 'figure', type: 'bool', label: 'Plot', default: true }],
+        actions: [
+          {
+            id: 'run',
+            label: 'Run PyNeb',
+            entry: 'adapter.py:run',
+            timeout_s: 60,
+            outputs: ['table:summary'],
+          },
+        ],
+      };
+
+      labApi.getLab = async (id: string) => {
+        requestedLabIds.push(id);
+        return {
+          manifest: pynebManifest,
+          engine: { available: true, package: 'PyNeb', version: '1.1.18', python: 'python3' },
+        };
+      };
+      labApi.getSession = async () => null;
+      labApi.sessions = async () => [];
+      labApi.run = async () => ({ job_id: 'pyneb-job-1' });
+      labApi.job = async (jobId: string): Promise<LabJobView> => {
+        jobPolls += 1;
+        return {
+          job: { job_id: jobId, toolkit: 'pyneb', action: 'run', status: 'running' },
+          progress: 0.5,
+          stage: 'running',
+          engines: [{ step: 'run', package: 'PyNeb', version: '1.1.18' }],
+          artifacts: [],
+          messages: [],
+          summary: null,
+          log_tail: '',
+        };
+      };
+
+      const modal = new PynebToolkitModal();
+      try {
+        document.body.appendChild(modal.el);
+        modal.open();
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.equal(runCalls, 1, 'initial open should populate this.data');
+        assert.deepEqual(requestedLabIds, ['pyneb']);
+
+        const labViewEl = document.body.querySelector<HTMLElement>('.lab-view[data-lab-toolkit="pyneb"]');
+        assert.ok(labViewEl, 'LabView should be mounted on initial open');
+
+        // Start a running job to verify poll timer stops on close()
+        labViewEl.querySelector<HTMLButtonElement>('[data-lab-run="run"]')?.click();
+        await new Promise((r) => setTimeout(r, 30));
+        const pollsAtClose = jobPolls;
+        assert.ok(pollsAtClose >= 1, 'expected at least 1 job poll while running');
+
+        modal.close({ silent: true });
+        assert.equal(
+          document.body.querySelector('.lab-view[data-lab-toolkit="pyneb"]'),
+          null,
+          'close() must destroy and remove LabView from DOM',
+        );
+
+        await new Promise((r) => setTimeout(r, 1100));
+        assert.equal(jobPolls, pollsAtClose, 'close() must stop LabView poll timer');
+
+        // Re-open when this.data is already populated -> must remount LabView cleanly
+        modal.open();
+        await new Promise((r) => setTimeout(r, 30));
+        assert.equal(runCalls, 1, 're-open with cached data should not re-fetch /run');
+        assert.equal(requestedLabIds.length, 2, 're-open must create and load a fresh LabView');
+        assert.ok(
+          document.body.querySelector('.lab-view[data-lab-toolkit="pyneb"]'),
+          're-open must remount LabView into DOM',
+        );
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        window.requestAnimationFrame = origRaf;
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+        labApi.run = origRun;
+        labApi.job = origJob;
+        (globalThis.URL as unknown as { createObjectURL: (b: Blob) => string }).createObjectURL = origCreateObjectURL;
+        (globalThis.URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = origRevokeObjectURL;
       }
     });
   });

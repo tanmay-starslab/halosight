@@ -6,7 +6,7 @@ native_fallback = "thor"         # built-in kernel: /api/toolkits/thor/run
 
 [upstream]
 package = "thor"
-import = "thor_rt"
+import = "thor"
 tested_version = "1.0"
 licence = "MIT"
 redistributable = false

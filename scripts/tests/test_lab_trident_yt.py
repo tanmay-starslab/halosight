@@ -247,7 +247,7 @@ def test_manifest_hygiene_and_missing_env_preflight(tmp_path):
     assert MANIFEST["native_fallback"] == "trident-yt"
     assert MANIFEST["upstream"]["package"] == "trident"
     assert MANIFEST["upstream"]["import"] == "trident"
-    assert MANIFEST["upstream"]["backend_id"] == "trident-yt"
+    assert MANIFEST["upstream"]["backend_id"] == "trident"
     assert DEMO.is_file()
 
     # Static-import hygiene: adapter.py must not use dynamic importlib.import_module or __import__

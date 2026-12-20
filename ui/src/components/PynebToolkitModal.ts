@@ -603,13 +603,19 @@ export class PynebToolkitModal {
     if (!this.data && !this.loading) {
       void this.runCalculation();
     } else {
-      window.requestAnimationFrame(() => this.drawDiagnosticCanvas());
+      if (this.activeTab === 'lab' && !this.labView) {
+        this.renderMain();
+      } else {
+        window.requestAnimationFrame(() => this.drawDiagnosticCanvas());
+      }
     }
       this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.labView?.destroy();
+    this.labView = null;
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openFlag = false;
     document.removeEventListener('keydown', this.handleKeyDown);

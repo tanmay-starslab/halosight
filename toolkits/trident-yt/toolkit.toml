@@ -14,7 +14,7 @@ redistributable = true
 homepage = "https://trident-project.org"
 citation = "Hummels, Smith & Silvia 2017, ApJ 847, 59 (Trident); Turk et al. 2011, ApJS 192, 9 (yt)"
 bibcode = "2017ApJ...847...59H"
-backend_id = "trident-yt"          # BACKEND_CATALOG id used by the Install button
+backend_id = "trident"            # BACKEND_CATALOG id used by the Install button (yt is also registered as id="yt")
 
 [[inputs]]
 id = "dataset"

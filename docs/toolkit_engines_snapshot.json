@@ -138,7 +138,7 @@
    "default_engine": "builtin_rust",
    "default_run_tries_upstream": false,
    "env_group": "cgm",
-   "module": "pygrackle",
+   "module": "gracklepy",
    "python_available": true,
    "slug": "enzo-grackle",
    "upstream_importable": false,

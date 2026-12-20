@@ -6,7 +6,7 @@ native_fallback = "skirt"        # built-in kernel: /api/toolkits/skirt/run
 
 [upstream]
 package = "skirt"
-import = "skirt"
+import = "pts"
 tested_version = "9.0"
 licence = "MIT"
 redistributable = false

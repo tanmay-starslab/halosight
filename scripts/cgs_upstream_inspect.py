@@ -147,6 +147,7 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     # 39. cigale
     "pcigale": "cigale",
     # 40. enzo-grackle
+    "gracklepy": "enzo-grackle",
     "pygrackle": "enzo-grackle",
     # 41. ramses
     "pymses": "ramses",

@@ -26,6 +26,7 @@ LAB_SPECS = {
         "env": "cgm",
         "package": "emcee",
         "import": "emcee",
+        "backend_id": "emcee",
         "tested_version": "3.1.6",
         "licence": "MIT",
         "redistributable": True,
@@ -171,7 +172,7 @@ def test_manifest_schema_static_imports_and_missing_env(lab_id: str, tmp_path: P
     assert manifest["upstream"]["tested_version"] == spec["tested_version"]
     assert manifest["upstream"]["licence"] == spec["licence"]
     assert manifest["upstream"]["redistributable"] is spec["redistributable"]
-    assert manifest["upstream"]["backend_id"] == lab_id
+    assert manifest["upstream"]["backend_id"] == spec.get("backend_id", lab_id)
     assert manifest["actions"][0]["id"] == spec["action"]
     assert manifest["actions"][0]["entry"] == f"adapter.py:{spec['action']}"
     assert manifest["cluster"] == {"supported": False}
