@@ -153,9 +153,9 @@ export interface HostedError {
   action: 'retry' | 'fast' | null;
 }
 
-/** Standing limit for hosted cell packs: gas cells only, no stars or dark matter yet. */
+/** Standing limit for hosted cell packs: gas cells only; stars need local PartType4, dark matter unsupported. */
 export const HOSTED_GAS_ONLY_LIMIT =
-  'Hosted packs currently include gas cells only. Stellar and dark-matter maps require a local simulation file.';
+  'Hosted packs currently include gas cells only. Stellar maps require a local simulation file with PartType4; dark-matter maps are not supported yet.';
 
 /** Plain words for a contract error code; null for codes this table does not know. */
 export function hostedErrorInfo(code: string, detail: unknown): HostedError | null {

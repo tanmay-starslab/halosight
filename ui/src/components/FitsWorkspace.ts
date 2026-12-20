@@ -5793,11 +5793,11 @@ export class FitsWorkspace {
     // Particle type: only what the server says the snapshot holds
     const part = q<HTMLSelectElement>('particle-select');
     if (part) {
-      const hostedGasOnlyWhy = 'Hosted packs include gas cells only; requires a local simulation file';
+      const hostedStarWhy = 'Hosted packs include gas cells only; requires a local simulation file with PartType4';
       const why = (id: MapParticle): string | null => {
         if (lim.legacy) return 'This server maps gas only';
         const r = particleDisabledReason(lim, id);
-        return r !== null && hostedOn ? hostedGasOnlyWhy : r;
+        return id === 'star' && hostedOn && r !== null ? hostedStarWhy : r;
       };
       const tips: string[] = [];
       part.querySelectorAll<HTMLOptionElement>('option').forEach((o) => {
