@@ -38,7 +38,7 @@
   },
   "cigale": {
    "default": "Analytical Preview (cgs-core::cigale_toolkit)",
-   "note": "2026-12-20: /api/toolkits/cigale/run stays Analytical Preview (cgs-core::cigale_toolkit); /api/labs (cigale env, pcigale 2025.1, not yet installed) adds strict preflight requiring pcigale, git-lfs, and the CIGALE stellar/dust template database (CIGALE_DB_PATH or built on install), failing honestly when absent (#3010, #2935)",
+   "note": "2026-12-20: /api/toolkits/cigale/run stays Analytical Preview (cgs-core::cigale_toolkit); /api/labs (cigale env, pcigale 2025.1, not yet installed) adds strict runtime preflight requiring pcigale and the CIGALE stellar/dust template database (CIGALE_DB_PATH or built on install, with git-lfs required at install time), failing honestly when absent (#3010, #2935)",
    "requested": "Analytical Preview (cgs-core::cigale_toolkit)"
   },
   "cloudy": {
@@ -98,7 +98,7 @@
   },
   "grizli": {
    "default": "builtin_rust",
-   "note": "2026-12-20: /api/toolkits/grizli/run stays builtin_rust (requested returned HTTP 422); /api/labs adds strict unbundled preflight requiring grizli (plus GRIZLI calibration files and an uploaded *.beams.fits input, redistributable=false), failing honestly when absent (#3016, #2935)",
+   "note": "2026-12-20: /api/toolkits/grizli/run stays builtin_rust (requested returned HTTP 422); /api/labs adds strict unbundled preflight requiring grizli and an uploaded *.beams.fits/*.beams.fits.gz input (with GRIZLI calibration files required at runtime, redistributable=false), failing honestly when absent (#3016, #2935)",
    "requested": "HTTP 422"
   },
   "halotools": {
@@ -128,7 +128,7 @@
   },
   "msaexp": {
    "default": "rust-msaexp-native",
-   "note": "2026-12-20: /api/toolkits/msaexp/run stays rust-msaexp-native; /api/labs adds strict unbundled preflight requiring msaexp (plus calibration data and an uploaded *.spec.fits/.fits.gz or ASCII 1D spectrum, redistributable=false), failing honestly when absent (#3016, #2935)",
+   "note": "2026-12-20: /api/toolkits/msaexp/run stays rust-msaexp-native; /api/labs adds strict unbundled preflight requiring msaexp and an uploaded 1D spectrum (.fits/.fits.gz or ASCII .csv/.tsv/.dat/.txt; with msaexp calibration data required at runtime, redistributable=false), failing honestly when absent (#3016, #2935)",
    "requested": "rust-msaexp-native"
   },
   "phoebe": {
@@ -143,7 +143,7 @@
   },
   "powderday": {
    "default": "builtin_rust",
-   "note": "2026-12-20: /api/toolkits/powderday/run stays builtin_rust; /api/labs adds strict unbundled preflight requiring powderday, hyperion (Fortran/MPI/HDF5 + SPS_HOME), POWDERDAY_EXE/pd_front_end.py on PATH, and an uploaded snapshot or parameters_model.py (redistributable=false), failing honestly when absent (#3016, #2935)",
+   "note": "2026-12-20: /api/toolkits/powderday/run stays builtin_rust; /api/labs adds strict unbundled preflight requiring powderday, POWDERDAY_EXE or pd_front_end.py on PATH, and an uploaded snapshot or parameters_model.py (with hyperion Fortran/MPI/HDF5 and FSPS SPS_HOME required at runtime/SED read, redistributable=false), failing honestly when absent (#3016, #2935)",
    "requested": "builtin_rust"
   },
   "ppxf": {
@@ -173,7 +173,7 @@
   },
   "radex": {
    "default": "upstream_pythonradex",
-   "note": "2026-12-20: /api/labs (radex, pythonradex 3.0.2) also available for non-LTE molecular line radiative transfer (LVG/uniform-sphere/slab) with bundled LAMDA molecules or uploaded lamda_datafile and optional SLED observations (#3005, #2935)",
+   "note": "2026-12-20: /api/labs (radex, pythonradex 3.0.2) also available for non-LTE molecular line radiative transfer (LVG/uniform-sphere/slab) using synthesized/calibrated approximate rigid-rotor LAMDA-format tables (CO/HCN/HCO+/CS) or uploaded lamda_datafile and optional SLED observations (#3005, #2935)",
    "requested": "upstream_pythonradex"
   },
   "ramses": {
