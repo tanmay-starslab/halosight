@@ -1,0 +1,161 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "prospector"
+name = "Prospector"
+summary = "Galaxy stellar population modeling, continuity/parametric SFHs, and FSPS + dynesty SED inference via astro-prospector"
+env = "sed"                        # managed environment group (toolkits/envs/sed)
+native_fallback = "prospector"     # built-in kernel: /api/toolkits/prospector/run
+
+[upstream]
+package = "astro-prospector"
+import = "prospect"
+tested_version = "1.4.1"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/bd-j/prospector"
+citation = "Johnson et al. 2021, ApJS 254, 22; Leja et al. 2017, ApJ 837, 170"
+bibcode = "2021ApJS..254...22J"
+backend_id = "prospector"          # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "sed_table"
+label = "Photometry table (optional)"
+required = false
+extensions = [".csv", ".dat", ".txt", ".tsv"]
+max_bytes = 32_000_000
+help = "Optional photometry table (band, wave_um, [fwhm_um,] flux_ujy, err_ujy). Leave empty for forward SpecModel + sedpy (+ FSPS when SPS_HOME is set)."
+example = "examples/demo_gal_photometry.csv"
+
+[[options]]
+id = "mode"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "model_only", "sps_predict", "fit"]
+default = "auto"
+help = "auto builds SpecModel + sedpy and runs FSPS (plus dynesty fit if observations are given) when SPS_HOME is installed; sps_predict and fit require SPS_HOME/FSPS data files"
+
+[[options]]
+id = "sfh_model"
+type = "enum"
+label = "Star formation history"
+choices = ["continuity_leja19", "parametric_sfh"]
+default = "continuity_leja19"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 0.7
+min = 0.005
+max = 14.0
+
+[[options]]
+id = "log_mass"
+type = "float"
+label = "Formed mass log10(M_* / M_sun)"
+default = 10.5
+min = 6.0
+max = 13.0
+
+[[options]]
+id = "logzsol"
+type = "float"
+label = "Stellar metallicity log10(Z / Z_sun)"
+default = -0.2
+min = -2.0
+max = 0.3
+
+[[options]]
+id = "tage_gyr"
+type = "float"
+label = "Age t_age (Gyr, parametric SFH)"
+default = 4.0
+min = 0.05
+max = 13.7
+when = "sfh_model == parametric_sfh"
+
+[[options]]
+id = "tau_gyr"
+type = "float"
+label = "e-folding timescale tau (Gyr, parametric SFH)"
+default = 1.5
+min = 0.05
+max = 20.0
+when = "sfh_model == parametric_sfh"
+
+[[options]]
+id = "dust2"
+type = "float"
+label = "Diffuse dust optical depth tau_V (dust2)"
+default = 0.4
+min = 0.0
+max = 4.0
+
+[[options]]
+id = "add_neb_emission"
+type = "bool"
+label = "FSPS/Cloudy nebular emission"
+default = true
+
+[[options]]
+id = "gas_logu"
+type = "float"
+label = "Ionization parameter log10(U)"
+default = -2.5
+min = -4.0
+max = -1.0
+when = "add_neb_emission == true"
+advanced = true
+
+[[options]]
+id = "gas_logz"
+type = "float"
+label = "Gas-phase metallicity log10(Z_gas / Z_sun)"
+default = -0.2
+min = -2.0
+max = 0.5
+when = "add_neb_emission == true"
+advanced = true
+
+[[options]]
+id = "nlive_init"
+type = "int"
+label = "dynesty initial live points"
+default = 60
+min = 20
+max = 500
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "SFH & SED diagnostic plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run Prospector"
+entry = "adapter.py:run_prospector"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:sfh", "table:photometry", "figure:sed", "json:results"]
+
+[cluster]
+supported = false
