@@ -118,6 +118,14 @@ def load_registry(path: Path = REGISTRY) -> dict:
     return json.loads(path.read_text())
 
 
+def all_records(reg: dict) -> list[dict]:
+    return list(reg.get("datasets", [])) + list(reg.get("standalone_datasets", []))
+
+
+def find_record(reg: dict, dataset_id: str) -> dict | None:
+    return next((r for r in all_records(reg) if r.get("id") == dataset_id), None)
+
+
 def catalog_groups() -> dict[tuple[str, str], list[dict]]:
     g: dict[tuple[str, str], list[dict]] = {}
     for o in json.loads(CATALOG.read_text()):
@@ -131,47 +139,68 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
     catalog = catalog_groups() if catalog is None else catalog
     lic = (ROOT / "USEOFDATA.md").read_text().lower() if licence_text is None else licence_text.lower()
     lic = lic[lic.find("## 7. data-use terms"):] if "## 7. data-use terms" in lic else lic  # the sourced terms, not the citation tables
-    recs = reg.get("datasets", [])
-    seen = set()
-    for r in recs:
-        rid = r.get("id", "?")
-        for k in RECORD_KEYS:
-            if k not in r:
-                errs.append(f"{rid}: record lacks '{k}'")
-        caps = r.get("capabilities", {})
-        for c in CAPS:
-            if c not in caps:
-                errs.append(f"{rid}: capability '{c}' missing from the record")
-            elif parse_cap(caps[c])[0] == "bad":
-                errs.append(f"{rid}: capability '{c}' must be 'yes', 'no: reason' or 'n/a: reason', got {caps[c]!r}")
-        for c in caps:
-            if c not in CAPS:
-                errs.append(f"{rid}: unknown capability '{c}'")
-        yes = {c for c in CAPS if parse_cap(caps.get(c))[0] == "yes"}
-        for c, need in (("star_gzip_fallback", {"viz_cubes_stars"}), ("dust_alpha", {"viz_cubes_stars"}), ("maps_hosted_cells", {"cell_bundles", "bricked"}),
-                        ("sightlines_hosted_raycast", {"cell_bundles", "bricked"})):
-            if c in yes and not (need & yes):
-                errs.append(f"{rid}: '{c}' is yes but none of {sorted(need)} is")
-        if r.get("licence_key") and r["licence_key"].lower() not in lic:
-            errs.append(f"{rid}: licence_key '{r['licence_key']}' has no entry in USEOFDATA.md Section 7")
-        ap = r.get("atlas_parity", "")
-        live_ids = {g["dataset"] for g in json.loads((FIXTURES.parent / "atlas_parity_live" / "galaxies.json").read_text())["galaxies"]}
-        if not ((ap.startswith("none:") and ap[5:].strip()) or (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir())
-                or (ap == "live:atlas_parity_live" and rid in live_ids)):
-            errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>', 'live:atlas_parity_live' (the dataset has a galaxy in "
-                        f"scripts/tests/fixtures/atlas_parity_live/galaxies.json) or 'none: reason', got {ap!r}")
-        if not r.get("decisions"):
-            errs.append(f"{rid}: decisions is empty (link the owner decision or write 'none: reason')")
-        key = (r.get("scale"), r.get("suite"))
-        if key in seen:
-            errs.append(f"{rid}: duplicate record for {key}")
-        seen.add(key)
-        if key in catalog and r.get("object_count") != len(catalog[key]):
-            errs.append(f"{rid}: object_count {r.get('object_count')} but the catalog has {len(catalog[key])}")
-        if key not in catalog:
-            errs.append(f"{rid}: no catalog objects for {key} (stale record?)")
+    live_ids = {g["dataset"] for g in json.loads((FIXTURES.parent / "atlas_parity_live" / "galaxies.json").read_text())["galaxies"]}
+    seen_ids: set[str] = set()
+    seen_keys: set[tuple] = set()
+    seen_catalog: set[tuple] = set()
+    for section, is_catalog in (("datasets", True), ("standalone_datasets", False)):
+        for r in reg.get(section, []):
+            rid = r.get("id", "?")
+            if rid in seen_ids:
+                errs.append(f"{rid}: duplicate record id")
+            seen_ids.add(rid)
+            for k in RECORD_KEYS:
+                if k not in r:
+                    errs.append(f"{rid}: record lacks '{k}'")
+            if "hf_repos" in r and (not isinstance(r["hf_repos"], list) or not r["hf_repos"]):
+                errs.append(f"{rid}: hf_repos must be a non-empty list")
+            caps = r.get("capabilities", {})
+            for c in CAPS:
+                if c not in caps:
+                    errs.append(f"{rid}: capability '{c}' missing from the record")
+                elif parse_cap(caps[c])[0] == "bad":
+                    errs.append(f"{rid}: capability '{c}' must be 'yes', 'no: reason' or 'n/a: reason', got {caps[c]!r}")
+            for c in caps:
+                if c not in CAPS:
+                    errs.append(f"{rid}: unknown capability '{c}'")
+            yes = {c for c in CAPS if parse_cap(caps.get(c))[0] == "yes"}
+            for c, need in (("star_gzip_fallback", {"viz_cubes_stars"}), ("dust_alpha", {"viz_cubes_stars"}),
+                            ("maps_hosted_cells", {"cell_bundles", "bricked"}), ("sightlines_hosted_raycast", {"cell_bundles", "bricked"})):
+                if c in yes and not (need & yes):
+                    errs.append(f"{rid}: '{c}' is yes but none of {sorted(need)} is")
+            if r.get("licence_key") and r["licence_key"].lower() not in lic:
+                errs.append(f"{rid}: licence_key '{r['licence_key']}' has no entry in USEOFDATA.md Section 7")
+            ap = r.get("atlas_parity", "")
+            if not ((ap.startswith("none:") and ap[5:].strip()) or (ap.startswith("fixture:") and (ROOT / "scripts" / "tests" / "fixtures" / ap[8:]).is_dir())
+                    or (ap == "live:atlas_parity_live" and rid in live_ids)):
+                errs.append(f"{rid}: atlas_parity must be 'fixture:<dir under scripts/tests/fixtures>', 'live:atlas_parity_live' (the dataset has a galaxy in "
+                            f"scripts/tests/fixtures/atlas_parity_live/galaxies.json) or 'none: reason', got {ap!r}")
+            if not r.get("decisions"):
+                errs.append(f"{rid}: decisions is empty (link the owner decision or write 'none: reason')")
+            key = (r.get("scale"), r.get("suite"))
+            if key in seen_keys:
+                errs.append(f"{rid}: duplicate record for {key}")
+            seen_keys.add(key)
+            if is_catalog:
+                seen_catalog.add(key)
+                if key in catalog and r.get("object_count") != len(catalog[key]):
+                    errs.append(f"{rid}: object_count {r.get('object_count')} but the catalog has {len(catalog[key])}")
+                if key not in catalog:
+                    errs.append(f"{rid}: no catalog objects for {key} (stale record?)")
+            else:
+                if key in catalog:
+                    errs.append(f"{rid}: standalone record has catalog objects for {key} (move to 'datasets')")
+                if "bundles" in r:
+                    bundles = r["bundles"]
+                    if not isinstance(bundles, list) or r.get("object_count") != len(bundles):
+                        n_b = len(bundles) if isinstance(bundles, list) else "not a list"
+                        errs.append(f"{rid}: object_count {r.get('object_count')} does not match bundles ({n_b})")
+                    if isinstance(bundles, list):
+                        for b in bundles:
+                            if not b.get("object_id") or not b.get("gas_cgs1_path"):
+                                errs.append(f"{rid}: standalone bundle lacks object_id or gas_cgs1_path")
     for key, objs in catalog.items():
-        if key not in seen:
+        if key not in seen_catalog:
             errs.append(f"catalog suite {key} ({len(objs)} objects) has no registry record")
     return errs
 
@@ -212,9 +241,11 @@ def smallest_star_level(man: dict) -> str:
 class Obj:
     """One object: its viz folder (manifest, cubes) and its cells folder (gas.cgs1, bricks)."""
 
-    def __init__(self, name: str, viz: Src, cells: Src | None, manifest_name: str = "manifest_v2.json", cells_base_url: str | None = None):
+    def __init__(self, name: str, viz: Src | None, cells: Src | None, manifest_name: str = "manifest_v2.json",
+                 cells_base_url: str | None = None, bundle_bytes: int | None = None, bundle_sha256: str | None = None):
         self.name, self.viz, self.cells, self.manifest_name, self.cells_base_url = name, viz, cells, manifest_name, cells_base_url
-        self.man_text = viz.get(manifest_name)
+        self.bundle_bytes, self.bundle_sha256 = bundle_bytes, bundle_sha256
+        self.man_text = viz.get(manifest_name) if viz is not None else None
         self.man = json.loads(self.man_text) if self.man_text else None
         self._decoded: dict = {}
 
@@ -292,6 +323,10 @@ def chk_cell_bundles(o: Obj, ctx) -> tuple[str, str]:
     s, size, etag = o.cells.head("gas.cgs1")
     if s != 200 or not size:
         return "FAIL", f"gas.cgs1 HTTP {s}"
+    if o.bundle_bytes is not None and size != o.bundle_bytes:
+        return "FAIL", f"gas.cgs1 bytes {size} != expected {o.bundle_bytes}"
+    if o.bundle_sha256 and etag and etag != o.bundle_sha256:
+        return "FAIL", f"gas.cgs1 sha256 {etag[:12]} != expected {o.bundle_sha256[:12]}"
     if o.cells.local:
         rec = o.cells.get("gas.cgs1.json")
         if rec:
@@ -372,15 +407,21 @@ assert list(CHECKS) == CAPS
 def run_object(o: Obj, caps: dict, ctx: dict) -> dict[str, tuple[str, str]]:
     """capability -> (PASS|FAIL|WARN|SKIP|DECL, detail). DECL: declared no or n/a and absent, as declared."""
     out: dict[str, tuple[str, str]] = {}
-    if o.man is None:
+    viz_caps = ("viz_cubes_gas", "viz_cubes_stars", "star_gzip_fallback", "dust_alpha")
+    needs_manifest = any(parse_cap(caps[c])[0] == "yes" for c in viz_caps)
+    if o.man is None and needs_manifest:
         return {"manifest": ("FAIL", f"{o.manifest_name} not found")} | {c: ("FAIL", "no manifest") for c in CAPS if parse_cap(caps[c])[0] == "yes"}
-    ok, msg = validate_manifest(o.man_text.decode() if isinstance(o.man_text, bytes) else o.man_text)
-    out["manifest"] = ("PASS" if ok else "FAIL", msg)
+    if o.man is not None:
+        ok, msg = validate_manifest(o.man_text.decode() if isinstance(o.man_text, bytes) else o.man_text)
+        out["manifest"] = ("PASS" if ok else "FAIL", msg)
+    else:
+        ok = False
+        out["manifest"] = ("DECL", "no viz cubes")
     for cap, fn in CHECKS.items():
         kind, reason = parse_cap(caps[cap])
         if kind == "yes":
             try:
-                out[cap] = fn(o, ctx) if ok or cap in ("cell_bundles", "bricked", "native_pack") else ("FAIL", "manifest invalid")
+                out[cap] = fn(o, ctx) if ok or cap not in viz_caps else ("FAIL", "manifest invalid")
             except Exception as e:  # noqa: BLE001 a check that cannot run is a failure, not a pass
                 out[cap] = ("FAIL", f"{type(e).__name__}: {e}")
         elif cap == "star_gzip_fallback" and ok:   # the one declared-absent gap that must be re-checked: a present fallback means the registry is stale
@@ -403,6 +444,24 @@ def catalog_object(rec: dict, o: dict) -> Obj:
     return Obj(o["id"], Src(viz), Src(cells) if cells else None, cells_base_url=cells)
 
 
+def standalone_object(rec: dict, b: dict) -> Obj:
+    oid = b["object_id"]
+    ov = rec.get("object_overrides", {}).get(oid, {})
+    hf_base = f"https://huggingface.co/datasets/{rec['hf_repos'][0]}/resolve/main/"
+    gas_path = b.get("gas_cgs1_path", f"{oid}/gas.cgs1")
+    rel_dir = gas_path.rsplit("/", 1)[0] + "/" if "/" in gas_path else ""
+    cells = ov.get("cells_base") or (hf_base + rel_dir)
+    viz = ov.get("viz_base")
+    return Obj(
+        oid,
+        Src(viz) if viz else None,
+        Src(cells),
+        cells_base_url=cells,
+        bundle_bytes=b.get("gas_cgs1_bytes"),
+        bundle_sha256=b.get("gas_cgs1_sha256"),
+    )
+
+
 def pick(objs: list[dict], n: int) -> list[dict]:
     if n >= len(objs):
         return objs
@@ -411,7 +470,8 @@ def pick(objs: list[dict], n: int) -> list[dict]:
 
 
 def fixture_obj(d: Path) -> Obj:
-    return Obj(d.name, Src(d / "viz"), Src(d / "cells"))
+    cells = d / "cells" if (d / "cells").is_dir() or not (d / "gas.cgs1").is_file() else d
+    return Obj(d.name, Src(d / "viz"), Src(cells))
 
 
 def offline(reg: dict, ctx: dict) -> tuple[list[str], dict]:
@@ -432,7 +492,7 @@ def offline(reg: dict, ctx: dict) -> tuple[list[str], dict]:
         results[f"fixture:{fx['id']}"] = {d.name: res}
         covered |= {c for c, (s, _) in res.items() if s == "PASS"}
         errs += [f"fixture {fx['id']}: {c} {s} {m}" for c, (s, m) in res.items() if s == "FAIL"]
-    declared = {c for r in reg["datasets"] for c in CAPS if parse_cap(r["capabilities"].get(c))[0] == "yes"}
+    declared = {c for r in all_records(reg) for c in CAPS if parse_cap(r["capabilities"].get(c))[0] == "yes"}
     for c in sorted(declared - covered - NEEDS_SERVER):
         errs.append(f"capability '{c}' is declared yes by a dataset but no committed fixture exercises it")
     return errs, results
@@ -442,7 +502,7 @@ def live(reg: dict, ids: list[str], sample: int, ctx: dict) -> tuple[list[str], 
     errs: list[str] = []
     results: dict = {}
     groups = catalog_groups()
-    for rec in reg["datasets"]:
+    for rec in reg.get("datasets", []):
         if ids and rec["id"] not in ids:
             continue
         objs = pick([o for o in groups[(rec["scale"], rec["suite"])] if o["id"] not in rec.get("exclude_objects", {})], sample)
@@ -451,6 +511,16 @@ def live(reg: dict, ids: list[str], sample: int, ctx: dict) -> tuple[list[str], 
             res = run_object(catalog_object(rec, o), rec["capabilities"], ctx)
             results[rec["id"]][o["id"]] = res
             errs += [f"{rec['id']} {o['id']}: {c} {m}" for c, (s, m) in res.items() if s == "FAIL"]
+    for rec in reg.get("standalone_datasets", []):
+        if ids and rec["id"] not in ids:
+            continue
+        bundles = pick(rec.get("bundles", []), sample)
+        results[rec["id"]] = {}
+        for b in bundles:
+            oid = b["object_id"]
+            res = run_object(standalone_object(rec, b), rec["capabilities"], ctx)
+            results[rec["id"]][oid] = res
+            errs += [f"{rec['id']} {oid}: {c} {m}" for c, (s, m) in res.items() if s == "FAIL"]
     return errs, results
 
 
@@ -466,7 +536,7 @@ def require_conformance(staged: Path, dataset_id: str | None, skip: bool) -> Non
     if skip:
         print("WARNING: --skip-conformance: the staged object was NOT checked. A bad manifest can break the viewer for every user of this dataset.", file=sys.stderr)
         return
-    rec = next((r for r in load_registry()["datasets"] if r["id"] == dataset_id), None) if dataset_id else None
+    rec = find_record(load_registry(), dataset_id) if dataset_id else None
     if dataset_id and rec is None:
         raise SystemExit(f"dataset '{dataset_id}' has no record in data/dataset_registry.json: add one first (docs/ADDING_A_DATASET.md)")
     errs, res = local_object(staged, rec)
@@ -481,7 +551,7 @@ def require_registered_repo(repo: str, skip: bool) -> None:
         print("WARNING: --skip-conformance: the target repo was NOT checked against data/dataset_registry.json.", file=sys.stderr)
         return
     full = repo if "/" in repo else f"tanmay-starslab/{repo}"
-    if not any(full in r["hf_repos"] for r in load_registry()["datasets"]):
+    if not any(full in r["hf_repos"] for r in all_records(load_registry())):
         raise SystemExit(f"{full} is in no record's hf_repos in data/dataset_registry.json: register the dataset first (docs/ADDING_A_DATASET.md)")
 
 
@@ -513,7 +583,7 @@ def main(argv=None) -> int:
     if a.upload_manifest:
         ctx["upload_manifest"] = json.loads(a.upload_manifest.read_text())
     if a.local:
-        rec = next((r for r in reg["datasets"] if r["id"] == a.dataset), None)
+        rec = find_record(reg, a.dataset) if a.dataset else None
         errs, res = local_object(a.local, rec)
         results = {a.dataset or "staged": {str(a.local): res}}
     elif a.live:
@@ -530,7 +600,9 @@ def main(argv=None) -> int:
     if a.report:
         a.report.write_text(json.dumps({"errors": errs, "results": results}, indent=1))
     n = sum(len(o) for o in results.values())
-    print(f"\n{len(reg['datasets'])} datasets in the registry, {n} object checks, {len(errs)} undeclared gaps")
+    n_standalone = len(reg.get("standalone_datasets", []))
+    standalone_note = f" (+{n_standalone} standalone)" if n_standalone else ""
+    print(f"\n{len(reg['datasets'])} datasets{standalone_note} in the registry, {n} object checks, {len(errs)} undeclared gaps")
     for e in errs:
         print("  FAIL", e)
     return 1 if errs else 0

@@ -141,6 +141,21 @@ class TestMutations(Staged):
         with self.assertRaises(SystemExit):
             dc.require_conformance(self.d, "no-such-dataset", skip=False)
 
+    def test_standalone_upload_gate_without_viz_manifest(self):
+        bundle_dir = self.tmp / "standalone_bundle"
+        bundle_dir.mkdir()
+        shutil.copy2(self.d / "cells" / "gas.cgs1", bundle_dir / "gas.cgs1")
+        dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
+        (bundle_dir / "gas.cgs1").unlink()
+        with self.assertRaises(SystemExit):
+            dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
+
+    def test_require_registered_repo_accepts_standalone_and_rejects_unknown(self):
+        dc.require_registered_repo("tanmay-starslab/ism-the-well-web-0", skip=False)
+        dc.require_registered_repo("ism-the-well-web-0", skip=False)
+        with self.assertRaises(SystemExit):
+            dc.require_registered_repo("tanmay-starslab/no-such-repo", skip=False)
+
 
 class TestRegistry(unittest.TestCase):
     def problems(self, reg):
@@ -214,6 +229,32 @@ class TestRegistry(unittest.TestCase):
         reg["fixtures"][0]["capabilities"]["cell_bundles"] = "no: x"
         errs, _ = dc.offline(reg, {})
         self.assertTrue(any("'cell_bundles'" in e and "no committed fixture" in e for e in errs))
+
+    def test_standalone_record_validation_and_live_object_builder(self):
+        reg = copy.deepcopy(REG)
+        st = reg["standalone_datasets"][0]
+        self.assertEqual(st["id"], "ism-the-well-supernova-64")
+        st["object_count"] = 2
+        self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
+
+        reg = copy.deepcopy(REG)
+        del reg["standalone_datasets"][0]["capabilities"]["cell_bundles"]
+        self.assertTrue(any("'cell_bundles' missing" in e for e in self.problems(reg)))
+
+        reg = copy.deepcopy(REG)
+        reg["standalone_datasets"][0]["licence_key"] = "Missing Standalone Licence"
+        self.assertTrue(any("USEOFDATA" in e for e in self.problems(reg)))
+
+        reg = copy.deepcopy(REG)
+        reg["standalone_datasets"][0]["scale"] = reg["datasets"][0]["scale"]
+        reg["standalone_datasets"][0]["suite"] = reg["datasets"][0]["suite"]
+        errs = self.problems(reg)
+        self.assertTrue(any("duplicate record" in e for e in errs))
+
+        obj = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][0])
+        self.assertIsNone(obj.viz)
+        self.assertEqual(obj.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/")
+        self.assertEqual(obj.bundle_bytes, 12583160)
 
 
 if __name__ == "__main__":
