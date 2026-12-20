@@ -3,6 +3,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -48,7 +49,7 @@ export function grismCentreRedshift(grism: GrizliGrismId): number {
   return Math.min(7, Math.max(0.4, Number((Math.round(z / 0.02) * 0.02).toFixed(2))));
 }
 
-export type GrizliTabId = 'beams' | 'spec_pz' | 'line_maps' | 'code';
+export type GrizliTabId = 'beams' | 'spec_pz' | 'line_maps' | 'code' | 'lab';
 
 export interface GrizliToolkitRequest {
   preset_id: string;
@@ -424,6 +425,20 @@ function ensureStyles(): void {
       grid-template-columns: 300px 1fr;
       overflow: hidden;
     }
+    .hs-grizli-body.hs-grizli-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .hs-grizli-body.hs-grizli-body-lab .hs-grizli-controls,
+    .hs-grizli-body.hs-grizli-body-lab [data-role="kpi-row"],
+    .hs-grizli-body.hs-grizli-body-lab [data-role="error-banner"],
+    .hs-grizli-body.hs-grizli-body-lab [data-role="pa-selector"] {
+      display: none;
+    }
+    .hs-grizli-window.hs-grizli-mode-lab [data-role="bridge-badge"],
+    .hs-grizli-window.hs-grizli-mode-lab [data-action="install-env"],
+    .hs-grizli-window.hs-grizli-mode-lab [data-action="run-upstream"] {
+      display: none !important;
+    }
     .hs-grizli-controls {
       padding: 14px 16px;
       border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
@@ -528,6 +543,17 @@ function ensureStyles(): void {
       display: flex;
       flex-direction: column;
       gap: 10px;
+    }
+    .hs-grizli-panel[hidden],
+    .hs-grizli-lab-pane[hidden] {
+      display: none;
+    }
+    .hs-grizli-lab-pane {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: auto;
     }
     .hs-grizli-canvas-wrap {
       flex: 1;
@@ -692,13 +718,16 @@ function divergingColor(v: number, light: boolean): [number, number, number] {
 
 export interface GrizliToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
 }
 
 export class GrizliToolkitModal {
   readonly el: HTMLElement;
   private readonly onPopOut?: () => void;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private backdrop: HTMLDivElement | null = null;
   private activeTab: GrizliTabId = 'beams';
+  private labView: LabView | null = null;
   private activePaIndex = 0;
   private req: GrizliToolkitRequest = { ...GRIZLI_PRESET_REQUESTS.niriss_glass_z185 };
   private result: GrizliToolkitResponse | null = null;
@@ -720,6 +749,7 @@ export class GrizliToolkitModal {
 
   constructor(options: GrizliToolkitModalOptions = {}) {
     this.onPopOut = options.onPopOut;
+    this.onNotify = options.onNotify;
     const backdrop = document.createElement('div');
     backdrop.className = 'hs-grizli-backdrop';
     backdrop.hidden = true;
@@ -755,12 +785,20 @@ export class GrizliToolkitModal {
       this.backdrop.setAttribute('aria-hidden', 'false');
     }
     this.focusTrap.activate();
+    this.bindTablist();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.backdrop?.querySelector<HTMLButtonElement>('#grizli-tab-lab')?.focus();
+    }
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
     await this.runSolver();
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    this.disposeLabView();
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -789,6 +827,7 @@ export class GrizliToolkitModal {
   }
 
   public destroy(): void {
+    this.disposeLabView();
     this.close();
     this.unbindTablist?.();
     this.unbindTablist = null;
@@ -999,18 +1038,19 @@ export class GrizliToolkitModal {
                 <button type="button" id="grizli-tab-spec_pz" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="spec_pz" aria-controls="grizli-tabpanel" aria-selected="false">1D Spectrum & p(z)</button>
                 <button type="button" id="grizli-tab-line_maps" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="line_maps" aria-controls="grizli-tabpanel" aria-selected="false">2D Line Maps</button>
                 <button type="button" id="grizli-tab-code" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="code" aria-controls="grizli-tabpanel" aria-selected="false">Python & BibTeX</button>
+                <button type="button" id="grizli-tab-lab" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="lab" aria-controls="grizli-panel-lab" aria-selected="false" data-tooltip="Runs grizli on your beams FITS file or parameters">Your data</button>
               </div>
               <div data-role="pa-selector"></div>
             </div>
             <div id="grizli-tabpanel" class="hs-grizli-panel" data-role="panel" role="tabpanel" aria-labelledby="grizli-tab-beams"></div>
+            <div id="grizli-panel-lab" class="hs-grizli-lab-pane" role="tabpanel" aria-labelledby="grizli-tab-lab" tabindex="0" hidden></div>
           </section>
         </div>
       </div>
     `;
 
     this.bindControls();
-    this.unbindTablist?.();
-    this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
+    this.bindTablist();
     this.syncControlsFromRequest();
     this.renderColdSkeletons();
   }
@@ -1193,13 +1233,69 @@ export class GrizliToolkitModal {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab as GrizliTabId;
         if (next && next !== this.activeTab) {
-          this.activeTab = next;
-          syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (b) => b.dataset.tab === next);
-          this.backdrop?.querySelector<HTMLElement>('#grizli-tabpanel')?.setAttribute('aria-labelledby', `grizli-tab-${next}`);
-          this.renderActivePanel();
+          this.switchTab(next);
         }
       });
     });
+  }
+
+  private bindTablist(): void {
+    this.unbindTablist?.();
+    const tablist = this.backdrop?.querySelector<HTMLElement>('[role="tablist"]') ?? null;
+    this.unbindTablist = bindRovingTablist(tablist);
+    syncRovingTablistState(
+      Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []),
+      (b) => b.dataset.tab === this.activeTab,
+    );
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#grizli-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('grizli', {
+        onNotify: this.onNotify,
+        onOpenBuiltin: () => this.switchTab('beams'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(next: GrizliTabId): void {
+    this.activeTab = next;
+    syncRovingTablistState(
+      Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []),
+      (b) => b.dataset.tab === next,
+    );
+    const isLab = next === 'lab';
+    this.backdrop?.querySelector('.hs-grizli-body')?.classList.toggle('hs-grizli-body-lab', isLab);
+    this.backdrop?.querySelector('.hs-grizli-window')?.classList.toggle('hs-grizli-mode-lab', isLab);
+    const builtinPanel = this.backdrop?.querySelector<HTMLElement>('#grizli-tabpanel');
+    const labPanel = this.backdrop?.querySelector<HTMLElement>('#grizli-panel-lab');
+    if (builtinPanel) {
+      builtinPanel.hidden = isLab;
+      if (!isLab) {
+        builtinPanel.setAttribute('aria-labelledby', `grizli-tab-${next}`);
+      }
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      if (this.resizeObserver) {
+        this.resizeObserver.disconnect();
+        this.resizeObserver = null;
+      }
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderActivePanel();
   }
 
   private syncControlsFromRequest(): void {
@@ -1404,6 +1500,7 @@ export class GrizliToolkitModal {
   }
 
   private renderActivePanel(): void {
+    if (this.activeTab === 'lab') return;
     const panel = this.backdrop?.querySelector<HTMLElement>('[data-role="panel"]');
     if (!panel || !this.result) return;
     if (this.resizeObserver) {

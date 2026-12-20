@@ -10,6 +10,7 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -23,7 +24,7 @@ import {
   type UploadedToolkitDataset,
 } from '../lib/toolkitRealTools';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
-export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
+export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence' | 'lab';
 
 export const AGAMA_UPLOAD_ACCEPT = TOOLKIT_UPLOAD_ACCEPT
   .split(',')
@@ -519,6 +520,35 @@ function ensureStyles(): void {
   flex: 1;
   min-height: 0;
 }
+.hs-agama-body.hs-agama-body-lab {
+  grid-template-columns: 1fr;
+}
+.hs-agama-body.hs-agama-body-lab .hs-agama-sidebar,
+.hs-agama-body.hs-agama-body-lab .hs-agama-footer {
+  display: none;
+}
+.hs-agama-modal.hs-agama-mode-lab [data-slot="bridge-badge"],
+.hs-agama-modal.hs-agama-mode-lab [data-action="install-env"],
+.hs-agama-modal.hs-agama-mode-lab [data-action="run-upstream"] {
+  display: none !important;
+}
+.hs-agama-tabpanel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.hs-agama-tabpanel[hidden],
+.hs-agama-lab-pane[hidden] {
+  display: none;
+}
+.hs-agama-lab-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
 .hs-agama-sidebar {
   padding: 14px;
   border-right: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.22));
@@ -706,7 +736,7 @@ export class AgamaToolkitModal {
       syncRovingTablistState(tabs, (t) => t.dataset.tab === this.activeTab);
     }
     const tabpanel = this.el.querySelector<HTMLElement>('#hs-agama-tabpanel');
-    if (tabpanel) {
+    if (tabpanel && this.activeTab !== 'lab') {
       tabpanel.setAttribute('aria-labelledby', `hs-agama-tab-${this.activeTab}`);
     }
   }
@@ -722,6 +752,7 @@ export class AgamaToolkitModal {
   private isOpenFlag = false;
   private isPopout = false;
   private activeTab: AgamaTabId = 'actions';
+  private labView: LabView | null = null;
   private req: AgamaToolkitRequest = defaultAgamaRequest();
   private result: AgamaToolkitResponse | null = null;
   private bridgeStatus: AgamaBridgeStatus | null = null;
@@ -795,8 +826,13 @@ export class AgamaToolkitModal {
     uisfx.play('popover-open');
     this._bindRovingTablists();
 
-    const closeBtn = this.el.querySelector<HTMLElement>('[data-action="close"]');
-    closeBtn?.focus();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.el.querySelector<HTMLElement>('#hs-agama-tab-lab')?.focus();
+    } else {
+      const closeBtn = this.el.querySelector<HTMLElement>('[data-action="close"]');
+      closeBtn?.focus();
+    }
 
     if (this.canvasWrapEl && !this.resizeObserver) {
       this.resizeObserver = observeElementResize(this.canvasWrapEl, () => {
@@ -810,6 +846,7 @@ export class AgamaToolkitModal {
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     const shouldRestoreFocus = opts?.restoreFocus !== false;
     const hadFocusTrap = Boolean(this.focusTrap);
     this.focusTrap?.deactivate({ restoreFocus: shouldRestoreFocus });
@@ -840,6 +877,7 @@ export class AgamaToolkitModal {
 
   dispose(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     this.close({ silent: true, restoreFocus: false });
     this.resizeObserver?.disconnect();
@@ -998,9 +1036,10 @@ export class AgamaToolkitModal {
                 <button type="button" id="hs-agama-tab-rotation" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="rotation" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Rotation Curve v_c(R)</button>
                 <button type="button" id="hs-agama-tab-ellipsoid" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="ellipsoid" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
                 <button type="button" id="hs-agama-tab-convergence" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="convergence" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Convergence &amp; Meridional (R, z)</button>
+                <button type="button" id="hs-agama-tab-lab" class="hs-agama-tab" data-cursor="pointer" role="tab" data-tab="lab" aria-selected="false" aria-controls="hs-agama-panel-lab" tabindex="-1" data-tooltip="Runs agama on your potential INI or parameters">Your data</button>
               </div>
             </div>
-            <div id="hs-agama-tabpanel" role="tabpanel" aria-labelledby="hs-agama-tab-actions" tabindex="0" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+            <div id="hs-agama-tabpanel" class="hs-agama-tabpanel" role="tabpanel" aria-labelledby="hs-agama-tab-actions" tabindex="0">
               <div class="hs-agama-kpis">
                 <div class="hs-agama-kpi">
                   <div class="hs-agama-kpi-label">Solar v_c (8.2 kpc)</div>
@@ -1023,6 +1062,7 @@ export class AgamaToolkitModal {
                 <canvas role="img" class="hs-agama-canvas" data-cursor="crosshair" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
               </div>
             </div>
+            <div id="hs-agama-panel-lab" class="hs-agama-lab-pane" role="tabpanel" aria-labelledby="hs-agama-tab-lab" tabindex="0" hidden></div>
             <footer class="hs-agama-footer">
               <span data-slot="footer-info">Ready\u2003Vasiliev (2019), MNRAS, 482, 1525</span>
               <div class="hs-agama-export-row">
@@ -1059,9 +1099,7 @@ export class AgamaToolkitModal {
 
       const tab = btn.dataset.tab as AgamaTabId | undefined;
       if (tab) {
-        this.activeTab = tab;
-        this.syncTablistState();
-        this.renderCanvas();
+        this.switchTab(tab);
         return;
       }
 
@@ -1644,7 +1682,45 @@ export class AgamaToolkitModal {
     return document.documentElement.dataset.theme === 'light';
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#hs-agama-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('agama', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('actions'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(tab: AgamaTabId): void {
+    this.activeTab = tab;
+    this.syncTablistState();
+    const isLab = tab === 'lab';
+    this.el.querySelector('.hs-agama-body')?.classList.toggle('hs-agama-body-lab', isLab);
+    this.el.querySelector('.hs-agama-modal')?.classList.toggle('hs-agama-mode-lab', isLab);
+    const builtinPanel = this.el.querySelector<HTMLElement>('#hs-agama-tabpanel');
+    const labPanel = this.el.querySelector<HTMLElement>('#hs-agama-panel-lab');
+    if (builtinPanel) builtinPanel.hidden = isLab;
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderCanvas();
+  }
+
   private renderCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const hasUpstream = this.activeEngineMode === 'upstream' && this.upstreamResult !== null;
     if (!this.canvasEl || !this.canvasWrapEl || (!this.result && !hasUpstream)) return;
     const setup = prepareHiDpiCanvas(this.canvasEl, { minSize: 16 });

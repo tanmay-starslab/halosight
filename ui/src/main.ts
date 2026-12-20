@@ -1427,6 +1427,7 @@ function bootstrap(): () => void {
     () => import('./components/PowderdayToolkitModal'),
     (m) =>
       new m.PowderdayToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('powderday'),
       }),
     lazyModalBase,
@@ -1436,6 +1437,7 @@ function bootstrap(): () => void {
     () => import('./components/GrizliToolkitModal'),
     (m) =>
       new m.GrizliToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('grizli'),
       }),
     lazyModalBase,
@@ -1445,6 +1447,7 @@ function bootstrap(): () => void {
     () => import('./components/MsaexpToolkitModal'),
     (m) =>
       new m.MsaexpToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('msaexp'),
       }),
     lazyModalBase,

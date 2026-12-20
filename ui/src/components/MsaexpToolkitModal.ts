@@ -9,6 +9,8 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type MsaexpGrating =
@@ -293,7 +295,10 @@ export function serializeMsaexpCsv(res: MsaexpToolkitResponse): string {
 export interface MsaexpToolkitModalOptions {
   onClose?: () => void;
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
 }
+
+type MsaexpTabId = 'fit' | 'lab';
 
 const STYLE_ID = 'msaexp-toolkit-modal-styles';
 
@@ -393,6 +398,52 @@ function ensureStyles(): void {
   padding: 14px 18px 18px;
   overflow: auto;
   flex: 1;
+}
+.msaexp-body.msaexp-body-lab {
+  grid-template-columns: 1fr;
+}
+.msaexp-body.msaexp-body-lab .msaexp-sidebar {
+  display: none;
+}
+.msaexp-dialog.msaexp-mode-lab [data-slot="bridge-pill"] {
+  display: none !important;
+}
+.msaexp-tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border-subtle, rgba(148, 175, 220, 0.2));
+  padding-bottom: 8px;
+}
+.msaexp-tab {
+  padding: 6px 12px;
+  min-height: 24px;
+  min-width: 24px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle, rgba(148, 175, 220, 0.28));
+  background: transparent;
+  color: var(--text-secondary, #b2c2de);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.msaexp-tab[aria-selected="true"] {
+  background: #0369a1;
+  border-color: #38bdf8;
+  color: #ffffff;
+}
+.msaexp-tab:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+.msaexp-panel-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.msaexp-panel-wrap[hidden] {
+  display: none;
 }
 @media (max-width: 960px) {
   .msaexp-body { grid-template-columns: 1fr; }
@@ -604,9 +655,21 @@ function ensureStyles(): void {
   background: #dcfce7;
   color: #166534;
 }
+:root[data-theme="light"] .msaexp-tab,
+[data-theme="light"] .msaexp-tab {
+  color: #334155;
+  border-color: #94a3b8;
+}
+:root[data-theme="light"] .msaexp-tab[aria-selected="true"],
+[data-theme="light"] .msaexp-tab[aria-selected="true"] {
+  background: #0369a1;
+  border-color: #0369a1;
+  color: #ffffff;
+}
 @media (prefers-reduced-motion: reduce) {
   .msaexp-btn,
-  .msaexp-preset-btn {
+  .msaexp-preset-btn,
+  .msaexp-tab {
     transition: none;
     animation: none;
   }
@@ -653,6 +716,9 @@ export class MsaexpToolkitModal {
   private isOpen = false;
   private isPopout = false;
   private mounted = false;
+  private activeTab: MsaexpTabId = 'fit';
+  private labView: LabView | null = null;
+  private rovingTablistCleanups: Array<() => void> = [];
   private specCanvas: HTMLCanvasElement | null = null;
   private pzCanvas: HTMLCanvasElement | null = null;
   private resizeObserverSpec: ResizeObserver | null = null;
@@ -706,8 +772,14 @@ export class MsaexpToolkitModal {
     this.isOpen = true;
     window.addEventListener('keydown', this.handleKeyDown);
     uisfx.play('popover-open');
-    const closeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="close"]');
-    closeBtn?.focus();
+    this.bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.el.querySelector<HTMLButtonElement>('#msaexp-tab-lab')?.focus();
+    } else {
+      const closeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="close"]');
+      closeBtn?.focus();
+    }
     void this.fetchBridgeStatus();
     await this.runFit();
   }
@@ -729,6 +801,8 @@ export class MsaexpToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
@@ -746,6 +820,8 @@ export class MsaexpToolkitModal {
 
   public destroy(): void {
     this.destroyed = true;
+    this.unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.focusTrap?.destroy();
     this.focusTrap = null;
@@ -878,6 +954,11 @@ export class MsaexpToolkitModal {
             </section>
           </aside>
           <main class="msaexp-main">
+            <div class="msaexp-tabs" role="tablist" aria-label="msaexp views">
+              <button type="button" id="msaexp-tab-fit" class="msaexp-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="msaexp-panel-fit" data-msaexp-tab="fit" data-cursor="pointer">NIRSpec Extraction &amp; Fit</button>
+              <button type="button" id="msaexp-tab-lab" class="msaexp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="msaexp-panel-lab" data-msaexp-tab="lab" data-cursor="pointer" data-tooltip="Runs msaexp on your 1D spectrum or parameters">Your data</button>
+            </div>
+            <div id="msaexp-panel-fit" class="msaexp-panel-wrap" role="tabpanel" aria-labelledby="msaexp-tab-fit">
             <section class="msaexp-kpi-grid" data-slot="kpis">
               <div class="msaexp-kpi"><div class="msaexp-kpi-label">Spectroscopic z_spec</div><div class="msaexp-kpi-value" data-kpi="z_spec">---</div></div>
               <div class="msaexp-kpi"><div class="msaexp-kpi-label">Reduced chi2 (dof)</div><div class="msaexp-kpi-value" data-kpi="chi2">---</div></div>
@@ -917,6 +998,8 @@ export class MsaexpToolkitModal {
                 </table>
               </div>
             </section>
+            </div>
+            <div id="msaexp-panel-lab" class="msaexp-panel-wrap" role="tabpanel" aria-labelledby="msaexp-tab-lab" tabindex="0" hidden></div>
           </main>
         </div>
       </div>
@@ -929,6 +1012,12 @@ export class MsaexpToolkitModal {
     });
 
     backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    backdrop.querySelectorAll<HTMLButtonElement>('[data-msaexp-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.msaexpTab as MsaexpTabId | undefined;
+        if (tab) this.switchTab(tab);
+      });
+    });
     backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => {
       if (this.options.onPopOut) {
         this.options.onPopOut();
@@ -1278,7 +1367,63 @@ export class MsaexpToolkitModal {
     this.renderPzCanvas();
   }
 
+  private bindRovingTablists(): void {
+    this.unbindRovingTablists();
+    this.rovingTablistCleanups = Array.from(
+      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-msaexp-tab]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.msaexpTab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
+  }
+
+  private unbindRovingTablists(): void {
+    for (const fn of this.rovingTablistCleanups) fn();
+    this.rovingTablistCleanups = [];
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#msaexp-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('msaexp', {
+        onNotify: this.options.onNotify,
+        onOpenBuiltin: () => this.switchTab('fit'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private switchTab(tab: MsaexpTabId): void {
+    this.activeTab = tab;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-msaexp-tab]'));
+    syncRovingTablistState(tabs, (b) => b.dataset.msaexpTab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.msaexp-body')?.classList.toggle('msaexp-body-lab', isLab);
+    this.el.querySelector('.msaexp-dialog')?.classList.toggle('msaexp-mode-lab', isLab);
+    const fitPanel = this.el.querySelector<HTMLElement>('#msaexp-panel-fit');
+    const labPanel = this.el.querySelector<HTMLElement>('#msaexp-panel-lab');
+    if (fitPanel) fitPanel.hidden = isLab;
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderSpectrumCanvas();
+    this.renderPzCanvas();
+  }
+
   private renderSpectrumCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.specCanvas;
     const res = this.lastResult;
     if (!canvas || !res || res.spectrum.length < 2) return;
@@ -1447,6 +1592,7 @@ export class MsaexpToolkitModal {
   }
 
   private renderPzCanvas(): void {
+    if (this.activeTab === 'lab') return;
     const canvas = this.pzCanvas;
     const res = this.lastResult;
     if (!canvas || !res || res.pz_curve.length < 2) return;

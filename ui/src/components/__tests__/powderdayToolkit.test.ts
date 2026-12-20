@@ -404,7 +404,7 @@ describe('Dual-Engine Powderday/Firefly Toolkit (UI, Icon, Registry, DeepLinks, 
 
         // 1. WAI-ARIA tablist/tabpanel & roving tabindex
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].id, 'pd-tab-sed');
         assert.equal(tabs[0].getAttribute('aria-controls'), 'pd-tabpanel');
         assert.equal(tabs[0].getAttribute('tabindex'), '0');

@@ -335,7 +335,7 @@ describe('Dual-Engine Agama Toolkit Modal & Wiring', () => {
 
         // Verify WCAG tablist/tabpanel attributes & roving tabindex
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].getAttribute('tabindex'), '0');
         assert.equal(tabs[1].getAttribute('tabindex'), '-1');
         assert.equal(tabs[0].getAttribute('aria-controls'), 'hs-agama-tabpanel');

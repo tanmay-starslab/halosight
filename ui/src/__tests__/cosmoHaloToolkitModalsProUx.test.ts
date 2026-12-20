@@ -62,7 +62,7 @@ describe('Cosmology & Halo Toolkit Modals Pro-Studio UX (mounted)', () => {
     runPath: '/api/toolkits/agama/run',
     skeletonLabels: ['Loading Agama action-angle galactic dynamics KPIs'],
     canvases: 1,
-    tabs: 4,
+    tabs: 5,
     pointerSelectors: ['.hs-agama-btn', '#hs-agama-preset', '#hs-agama-df'],
     errorSelector: '.hs-agama-error',
     lightSelector: '.hs-agama-modal',

@@ -220,7 +220,7 @@ describe('SmartToolkitModal DOM runtime, focus trap, uploads, and upstream execu
 
         // Verify ARIA wiring on tabs and panels
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-        assert.equal(tabs.length, 4);
+        assert.equal(tabs.length, 5);
         assert.equal(tabs[0].getAttribute('aria-controls'), 'sm-tk-panel-sed');
         assert.equal(tabs[0].getAttribute('tabindex'), '0');
         assert.equal(tabs[1].getAttribute('tabindex'), '-1');
