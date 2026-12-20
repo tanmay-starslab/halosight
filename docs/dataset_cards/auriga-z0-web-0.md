@@ -23,6 +23,3 @@ These are derived visualisation and sightline products. HaloSight's MIT licence 
 ## Code
 
 https://github.com/tanmay-starslab/halosight (MIT, code only).
-
-
-Note for the owner: the live card currently has copy-pasted IllustrisTNG terms (`license_name: illustristng-data-terms`, `license_link: https://www.tng-project.org/data/docs/background/#citation`) and stale size 69.52 GB; this card replaces them with Auriga terms (`license_name: upstream-simulation-terms`) and 125.06 GB.
