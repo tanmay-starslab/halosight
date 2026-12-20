@@ -25,6 +25,7 @@ EXPECTED_SYNTHETIC_IDS = [
 EXPECTED_WELL_IDS = [
     "supernova_explosion_64_t29",
     "supernova_explosion_64_t58",
+    "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
 ]
 
 
@@ -43,9 +44,11 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.portal_html = (ROOT / "portals" / "ism" / "index.html").read_text(encoding="utf-8")
         self.portal_data = _extract_portal_data(self.portal_html)
         self.registry = dc.load_registry()
-        self.standalone = next(
-            r for r in self.registry["standalone_datasets"] if r["id"] == "ism-the-well-supernova-64"
-        )
+        self.standalone_records = {
+            r["id"]: r
+            for r in self.registry["standalone_datasets"]
+            if r["id"] in ("ism-the-well-supernova-64", "ism-the-well-turbulence-gravity-cooling")
+        }
         self.card = (ROOT / "docs" / "dataset_cards" / "ism-the-well-web-0.md").read_text(
             encoding="utf-8"
         )
@@ -67,13 +70,20 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         rcb_html = self.portal_data["galaxies"]["real_cell_bundles"]
         self.assertEqual(rcb_json, rcb_html)
 
-        self.assertEqual(rcb_json["dataset_id"], "ism-the-well-supernova-64")
+        self.assertEqual(rcb_json["dataset_id"], "ism-the-well-web-0")
+        self.assertEqual(
+            rcb_json["dataset_ids"],
+            ["ism-the-well-supernova-64", "ism-the-well-turbulence-gravity-cooling"],
+        )
         self.assertEqual(rcb_json["hf_repo"], "tanmay-starslab/ism-the-well-web-0")
         self.assertEqual(
             rcb_json["repo_url"],
             "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
         )
-        self.assertEqual(rcb_json["upstream_hf_repo"], "polymathic-ai/supernova_explosion_64")
+        self.assertEqual(
+            rcb_json["upstream_hf_repos"],
+            ["polymathic-ai/supernova_explosion_64", "polymathic-ai/turbulence_gravity_cooling"],
+        )
         self.assertEqual(rcb_json["license"], "CC-BY-4.0")
         self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
         self.assertIn("no 3D viz cubes", rcb_json["provenance_note"])
@@ -81,14 +91,20 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         bundles_by_id = {b["id"]: b for b in rcb_json["list"]}
         self.assertEqual(list(bundles_by_id), EXPECTED_WELL_IDS)
 
-        reg_by_id = {b["object_id"]: b for b in self.standalone["bundles"]}
+        reg_by_id = {
+            b["object_id"]: (rec, b)
+            for rec in self.standalone_records.values()
+            for b in rec["bundles"]
+        }
         self.assertEqual(set(bundles_by_id), set(reg_by_id))
 
         for oid, b in bundles_by_id.items():
-            rb = reg_by_id[oid]
+            rec, rb = reg_by_id[oid]
             expected_dir = rcb_json["cells_base"].replace("{id}", oid)
-            obj = dc.standalone_object(self.standalone, rb)
+            obj = dc.standalone_object(rec, rb)
             self.assertEqual(expected_dir, obj.cells.base)
+            self.assertEqual(b["dataset_id"], rec["id"])
+            self.assertEqual(b["upstream_hf_repo"], rb["upstream_hf_repo"])
             self.assertEqual(b["gas_cgs1_url"], f"{expected_dir}gas.cgs1")
             self.assertEqual(b["manifest_url"], f"{expected_dir}manifest.json")
             self.assertEqual(b["gas_cgs1_bytes"], rb["gas_cgs1_bytes"])
@@ -97,7 +113,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             self.assertEqual(b["manifest_sha256"], rb["manifest_sha256"])
             self.assertEqual(b["grid_shape"], [64, 64, 64])
             self.assertEqual(b["num_cells"], 262144)
-            self.assertEqual(b["hsml_kpc"], 0.0009375)
+            self.assertEqual(b["hsml_kpc"], rb["hsml_kpc"])
             self.assertEqual(b["license"], "CC-BY-4.0")
             self.assertFalse(b["viz"])
 
@@ -106,8 +122,10 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         attr_text = "\n".join(rcb["attribution"])
         self.assertIn("Hirashima", attr_text)
         self.assertIn("10.1093/mnras/stad2864", attr_text)
+        self.assertIn("arXiv:2302.00026", attr_text)
         self.assertIn("arXiv:2311.08460", attr_text)
         self.assertIn("Ohana", attr_text)
+        self.assertIn("arXiv:2412.00568", attr_text)
         self.assertIn("10.52202/079017-1430", attr_text)
 
         caveats_text = "\n".join(rcb["caveats"])
@@ -123,6 +141,8 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "CC-BY-4.0",
             "supernova_explosion_64_t29",
             "supernova_explosion_64_t58",
+            "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+            "polymathic-ai/turbulence_gravity_cooling",
             "Hirashima",
             "Ohana",
             "hsml = dx",
@@ -132,7 +152,15 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             self.assertIn(needle, lic_p)
 
         # Dataset card keeps CC-BY-4.0 attribution and caveats consistent.
-        for needle in ("cc-by-4.0", "hsml = dx", "64^3", "solar_scaled_Z"):
+        for needle in (
+            "cc-by-4.0",
+            "hsml = dx",
+            "64^3",
+            "solar_scaled_Z",
+            "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
+            "ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8",
+            "67b3f96ecb79c020b7f524663a816ee4023d0673b3f8d34ef02d079485b48e92",
+        ):
             self.assertIn(needle, self.card)
 
     def test_galaxies_js_galaxy_index_loads_cleanly(self) -> None:
