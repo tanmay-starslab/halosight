@@ -1,0 +1,4 @@
+label,x_kpc,y_kpc,z_kpc,vx_kms,vy_kms,vz_kms
+Solar_Circle,8.122,0.0,0.025,11.1,232.24,7.25
+Thick_Disk,9.2,1.4,0.85,-32.0,198.0,28.5
+Halo_Stream,-12.5,3.2,4.6,65.0,-145.0,-55.0

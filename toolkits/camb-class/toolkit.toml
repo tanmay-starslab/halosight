@@ -1,0 +1,178 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "camb-class"
+name = "CAMB / CLASS"
+summary = "Boltzmann CMB temperature/polarization/lensing spectra and linear/nonlinear matter power spectrum P(k) via CAMB & CLASS"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "camb-class"     # built-in kernel: /api/toolkits/camb-class/run
+
+[upstream]
+package = "camb"
+import = "camb"
+tested_version = "2.0.5"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://camb.info"
+citation = "Lewis, Challinor & Lasenby 2000, ApJ 538, 473 (CAMB); Blas, Lesgourgues & Tram 2011, JCAP 07, 034 (CLASS)"
+bibcode = "2000ApJ...538..473L"
+backend_id = "camb-class"          # BACKEND_CATALOG id used by the Install button
+
+[[inputs]]
+id = "observations"
+kind = "cosmology_spectrum"
+label = "Observed CMB D_ell or P(k) table (optional)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 8_000_000
+help = "Optional CSV/TSV/ASCII table with (ell, d_tt_uk2, [err]) or (k_h_mpc, p_nl_mpc3_h3/p_lin_mpc3_h3, [err]) to evaluate chi2 against the Boltzmann prediction"
+example = "examples/demo_planck_tt_sample.csv"
+
+[[options]]
+id = "code_target"
+type = "enum"
+label = "Boltzmann code"
+choices = ["camb", "class"]
+default = "camb"
+help = "Upstream Boltzmann solver: camb (Lewis et al. 2000) or classy / CLASS (Blas et al. 2011)"
+
+[[options]]
+id = "nonlinear_model"
+type = "enum"
+label = "Nonlinear P(k) prescription"
+choices = ["halofit_takahashi", "hmcode2020", "linear"]
+default = "halofit_takahashi"
+
+[[options]]
+id = "h0"
+type = "float"
+label = "Hubble constant $H_0$ (km/s/Mpc)"
+default = 67.36
+min = 45.0
+max = 95.0
+
+[[options]]
+id = "omega_b_h2"
+type = "float"
+label = "Baryon density $\\Omega_b h^2$"
+default = 0.02237
+min = 0.012
+max = 0.035
+
+[[options]]
+id = "omega_c_h2"
+type = "float"
+label = "CDM density $\\Omega_c h^2$"
+default = 0.12
+min = 0.04
+max = 0.25
+
+[[options]]
+id = "tau_reio"
+type = "float"
+label = "Reionization optical depth $\\tau$"
+default = 0.0544
+min = 0.01
+max = 0.20
+
+[[options]]
+id = "ln10_10_as"
+type = "float"
+label = "Primordial amplitude $\\ln(10^{10} A_s)$"
+default = 3.044
+min = 2.2
+max = 3.8
+
+[[options]]
+id = "n_s"
+type = "float"
+label = "Scalar spectral index $n_s$"
+default = 0.9649
+min = 0.80
+max = 1.15
+
+[[options]]
+id = "sum_mnu_ev"
+type = "float"
+label = "Sum of neutrino masses $\\Sigma m_\\nu$ (eV)"
+default = 0.06
+min = 0.0
+max = 1.2
+
+[[options]]
+id = "n_eff"
+type = "float"
+label = "Effective neutrino species $N_{\\rm eff}$"
+default = 3.044
+min = 1.5
+max = 5.0
+advanced = true
+
+[[options]]
+id = "w0"
+type = "float"
+label = "Dark energy $w_0$"
+default = -1.0
+min = -2.0
+max = -0.3
+advanced = true
+
+[[options]]
+id = "wa"
+type = "float"
+label = "Dark energy $w_a$"
+default = 0.0
+min = -2.0
+max = 1.5
+advanced = true
+
+[[options]]
+id = "r_tensor"
+type = "float"
+label = "Tensor-to-scalar ratio $r$"
+default = 0.0
+min = 0.0
+max = 0.5
+advanced = true
+
+[[options]]
+id = "redshift_pk"
+type = "float"
+label = "Matter $P(k)$ redshift $z$"
+default = 0.0
+min = 0.0
+max = 5.0
+advanced = true
+
+[[options]]
+id = "l_max"
+type = "int"
+label = "Maximum multipole $\\ell_{\\max}$"
+default = 2500
+min = 500
+max = 4000
+advanced = true
+
+[[options]]
+id = "num_k"
+type = "int"
+label = "Matter $P(k)$ grid points"
+default = 120
+min = 24
+max = 400
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "CMB & matter P(k) plot"
+default = true
+
+[[actions]]
+id = "compute_spectra"
+label = "Run CAMB / CLASS"
+entry = "adapter.py:compute_spectra"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:derived", "table:cmb", "table:matter_pk", "figure:spectra", "json:results"]
+
+[cluster]
+supported = false
