@@ -1584,8 +1584,8 @@ describe('studio.css theme tokens and modal overrides (computed style)', () => {
           const labCard = nest(document, '.labs-hub-window', '.labs-hub-grid', '.labs-hub-group', '.labs-hub-card-shell');
           const labRowH = parseFloat(getComputedStyle(labCard).height);
           assert.ok(labRowH > 0 && labRowH <= 38, `${theme} lab row height (${labRowH}px) must stay compact <= 38px`);
-          // At 1280x720: 96vh (~691px) minus header (~53px), tabs (~39px), body padding (20px), missions (36px), toolkits head (28px) => >= 515px
-          assert.ok(Math.floor(515 / tkRowH) >= 10, `${theme} 1280x720 viewport must fit >= 10 compact rows (got ${Math.floor(515 / tkRowH)})`);
+          // At 1280x720: 96vh (~691px) minus header (~65px), tabs (~51px), body padding (38px), missions (36px), toolkits head (28px) => ~473px
+          assert.ok(Math.floor(473 / tkRowH) >= 10, `${theme} 1280x720 viewport must fit >= 10 compact rows (got ${Math.floor(473 / tkRowH)})`);
 
           const labBtn = nest(document, '.labs-hub-window', '.labs-hub-card-shell', 'button.labs-hub-card');
           assertMinTargetSize(labBtn, `${theme} .labs-hub-card`, 24, 24);

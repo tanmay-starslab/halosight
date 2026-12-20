@@ -143,7 +143,7 @@ export function labsHubStatusText(
   if (prov.probed && !prov.installed && (prov.packageIds.length > 0 || ctx?.hasUpstreamPackage)) {
     return 'Needs setup';
   }
-  if (!prov.probed && !ctx?.labsProbed && (ctx?.hasUpstreamPackage ?? true)) {
+  if (!prov.probed && (ctx?.hasUpstreamPackage ?? true)) {
     return 'Checking…';
   }
   return 'Preview';
@@ -211,10 +211,14 @@ function renderEngineLabel(
             ? 'checking'
             : 'preview';
   const detail =
-    ctx?.labEngine?.available && prov.mode !== 'preview'
-      ? `Real upstream ${spec.externalCodeName}${ctx.labEngine.version ? ` (v${ctx.labEngine.version})` : ''} available via /api/labs.`
-      : ctx?.labEngine && !ctx.labEngine.available && prov.mode !== 'preview'
-        ? `Real upstream lab (${spec.externalCodeName}) needs setup${ctx.labEngine.env ? ` in ${ctx.labEngine.env}` : ''}. Click to configure in Settings > Scientific Backends.`
+    label === 'Real upstream'
+      ? ctx?.labEngine?.available
+        ? `Real upstream ${spec.externalCodeName}${ctx.labEngine.version ? ` (v${ctx.labEngine.version})` : ''} available via /api/labs.`
+        : prov.tooltip
+      : label === 'Needs setup'
+        ? ctx?.labEngine && !ctx.labEngine.available
+          ? `Real upstream lab (${spec.externalCodeName}) needs setup${ctx.labEngine.env ? ` in ${ctx.labEngine.env}` : ''}. Click to configure in Settings > Scientific Backends.`
+          : `${spec.externalCodeName} needs setup (upstream package not installed). Click to install or configure in Settings > Scientific Backends.`
         : label === 'Checking…'
           ? `Checking local Python environment and lab manifests for ${spec.externalCodeName}. Click to configure in Settings > Scientific Backends.`
           : prov.tooltip;

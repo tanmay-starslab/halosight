@@ -53,13 +53,23 @@ export interface LabManifest {
   actions: { id: string; label: string; entry: string; timeout_s: number; outputs: string[] }[];
 }
 
+export interface LabPreflightCaveat {
+  toolkit: string;
+  package: string;
+  pinned_version: string;
+  python_abi: string;
+  wheel_platforms: string[];
+  no_wheel_platforms: string[];
+  caveat: string;
+}
+
 export interface LabEngineStatus {
   available: boolean;
   version: string | null;
   python: string;
   env_group?: string | null;
   env?: string | null;
-  preflight?: string | null;
+  preflight?: LabPreflightCaveat | null;
 }
 
 export interface LabListEntry {
@@ -72,7 +82,7 @@ export interface LabListEntry {
 export interface LabsListPayload {
   labs: LabListEntry[];
   errors?: string[];
-  preflight_caveats?: Record<string, string>;
+  preflight_caveats?: LabPreflightCaveat[];
 }
 
 export interface LabArtifact {
@@ -227,13 +237,30 @@ onStatusCacheInvalidated((keyOrPrefix) => {
   }
 });
 
+function clonePreflightCaveat(c: LabPreflightCaveat): LabPreflightCaveat {
+  return {
+    ...c,
+    wheel_platforms: Array.isArray(c.wheel_platforms) ? [...c.wheel_platforms] : [],
+    no_wheel_platforms: Array.isArray(c.no_wheel_platforms) ? [...c.no_wheel_platforms] : [],
+  };
+}
+
 function cloneLabsPayload(payload: LabsListPayload | null): LabsListPayload | null {
   if (!payload) return null;
   return {
     ...payload,
     labs: Array.isArray(payload.labs)
-      ? payload.labs.map((lab) => ({ ...lab, engine: { ...lab.engine } }))
+      ? payload.labs.map((lab) => ({
+          ...lab,
+          engine: {
+            ...lab.engine,
+            ...(lab.engine.preflight ? { preflight: clonePreflightCaveat(lab.engine.preflight) } : {}),
+          },
+        }))
       : [],
+    ...(Array.isArray(payload.preflight_caveats)
+      ? { preflight_caveats: payload.preflight_caveats.map(clonePreflightCaveat) }
+      : {}),
   };
 }
 
@@ -286,11 +313,13 @@ export async function fetchLabsList(opts: {
   req = (async (): Promise<LabsListPayload | null> => {
     try {
       const resp = await fetcher(`${base}/api/labs`);
+      if (labsCacheGeneration !== startGen) return cachedLabsPayload;
       if (!resp.ok) return cachedLabsPayload;
       const data = (await resp.json()) as LabsListPayload;
+      if (labsCacheGeneration !== startGen) return cachedLabsPayload;
       if (!data || !Array.isArray(data.labs)) return cachedLabsPayload;
       cachedLabsPayload = cloneLabsPayload(data);
-      cachedLabsAtMs = labsCacheGeneration === startGen ? Date.now() : 0;
+      cachedLabsAtMs = Date.now();
       emitLabsListChange();
       return cachedLabsPayload;
     } catch {

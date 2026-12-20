@@ -711,6 +711,14 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         ),
         'Needs setup',
       );
+      // Non-manifest upstream toolkits must stay Checking… if /api/labs resolves before /api/backends/status.
+      assert.equal(
+        labsHubStatusText(
+          { toolkitId: 'athena', kind: 'preview', label: 'Built-in Preview', mode: 'auto', installed: false, probed: false, version: null, packageIds: [], tooltip: '' },
+          { labEngine: null, labsProbed: true, hasUpstreamPackage: true },
+        ),
+        'Checking…',
+      );
 
       const hub = new LabsHubModal(createStubActions());
       document.body.appendChild(hub.el);
@@ -761,10 +769,49 @@ describe('LabsHubModal live DOM lifecycle, starring parity, category tabs, and f
         assert.ok(tkIds.indexOf('athena') < tkIds.indexOf('bagpipes'));
         assert.ok(tkIds.indexOf('bagpipes') < tkIds.indexOf('prospector'));
 
-        // Linked catalog row also reflects manifest-backed status and sorts real labs before pure preview tools.
+        // Linked catalog row also reflects manifest-backed status and sorts real labs before unconfigured/preview tools.
+        const cosmoGroup = hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-group[data-group-category="cosmology-exoplanets"]')!;
+        const cosmoIds = Array.from(cosmoGroup.querySelectorAll<HTMLElement>('.labs-hub-card-shell')).map((el) => el.dataset.labId);
+        const enzoIdx = cosmoIds.indexOf('enzo-grackle-toolkit');
+        const reboundIdx = cosmoIds.indexOf('rebound-toolkit');
+        const lssBaoIdx = cosmoIds.indexOf('lss-bao');
+        assert.ok(enzoIdx >= 0 && reboundIdx >= 0 && lssBaoIdx >= 0, 'cosmology-exoplanets group must contain enzo-grackle-toolkit, rebound-toolkit, and lss-bao');
+        assert.ok(enzoIdx < reboundIdx, 'Real upstream enzo-grackle-toolkit sorts before unconfigured rebound-toolkit');
+        assert.ok(enzoIdx < lssBaoIdx, 'Real upstream enzo-grackle-toolkit sorts before preview lss-bao');
+
+        // Also check cgm-spectroscopy group: unconfigured upstream toolkit sorts ahead of pure preview lab.
         const cgmGroup = hub.el.querySelector<HTMLElement>('[data-slot="grid"] .labs-hub-group[data-group-category="cgm-spectroscopy"]')!;
         const cgmIds = Array.from(cgmGroup.querySelectorAll<HTMLElement>('.labs-hub-card-shell')).map((el) => el.dataset.labId);
-        assert.ok(cgmIds.indexOf('enzo-grackle') < cgmIds.indexOf('voigt-lab'));
+        const cloudyIdx = cgmIds.indexOf('cloudy-toolkit');
+        const voigtIdx = cgmIds.indexOf('voigt-lab');
+        assert.ok(cloudyIdx >= 0 && voigtIdx >= 0, 'cgm-spectroscopy group must contain cloudy-toolkit and voigt-lab');
+        assert.ok(cloudyIdx < voigtIdx, 'cloudy-toolkit sorts before preview voigt-lab');
+
+        // Contradictory tooltip guard: if prov.installed ('Installed') or prov.kind === 'native' ('Real upstream')
+        // coincides with !labEngine.available, tooltip must match the visible label (not say "needs setup").
+        setCachedLabsList({
+          labs: [
+            { id: 'athena', name: 'Athena', summary: 'MHD', engine: { available: false, version: null, python: 'python3.12', env: 'sim' } },
+            { id: 'pyneb', name: 'PyNeb', summary: 'Nebular', engine: { available: false, version: null, python: 'python3.12', env: 'spec' } },
+          ],
+        });
+        assert.equal(tkStatus('athena'), 'Installed');
+        const athenaTip = hub.el.querySelector<HTMLElement>('.labs-hub-toolkit-card[data-toolkit-id="athena"] .labs-hub-status')?.dataset.tooltip ?? '';
+        assert.ok(!/needs setup/i.test(athenaTip), `Installed status tooltip must not claim needs setup: ${athenaTip}`);
+        assert.equal(tkStatus('pyneb'), 'Real upstream');
+        const pynebTip = hub.el.querySelector<HTMLElement>('.labs-hub-toolkit-card[data-toolkit-id="pyneb"] .labs-hub-status')?.dataset.tooltip ?? '';
+        assert.ok(!/needs setup/i.test(pynebTip), `Real upstream status tooltip must not claim needs setup: ${pynebTip}`);
+
+        // Honesty race guard: when /api/labs resolves before /api/backends/status, non-manifest toolkits stay Checking….
+        resetBackendsStatusCacheForTests();
+        setCachedLabsList({
+          labs: [
+            { id: 'mesa', name: 'MESA', summary: 'Stars', engine: { available: true, version: '0.4.0', python: 'python3.12', env: 'dyn' } },
+          ],
+        });
+        assert.equal(tkStatus('mesa'), 'Real upstream');
+        assert.equal(tkStatus('athena'), 'Checking…');
+        assert.equal(tkStatus('cloudy'), 'Checking…');
 
         // Starred items still pin ahead of unstarred Real upstream items.
         toggleLabFavorite(favoriteKeyForToolkit('prospector'));

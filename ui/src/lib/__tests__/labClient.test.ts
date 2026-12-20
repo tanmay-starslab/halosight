@@ -6,12 +6,18 @@ import {
   checkOption,
   defaultOptions,
   engineBadgeText,
+  fetchLabsList,
   formatCell,
+  getCachedLabsList,
   isOptionVisible,
   newSessionId,
+  resetLabsListCacheForTests,
+  subscribeLabsList,
   type LabManifest,
   type LabOptionSpec,
+  type LabsListPayload,
 } from '../labClient';
+import { invalidateStatusCaches } from '../../api/client';
 
 const readUi = (rel: string): string => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -72,6 +78,101 @@ describe('lab framework client helpers', () => {
   it('makes session ids the server accepts', () => {
     const id = newSessionId();
     assert.match(id, /^[a-z0-9_-]{8,64}$/);
+  });
+
+  it('discards stale /api/labs responses from invalidated generations without overwriting newer cache state', async () => {
+    resetLabsListCacheForTests();
+    const seen: (LabsListPayload | null)[] = [];
+    const unsub = subscribeLabsList((p) => seen.push(p));
+
+    let resolveFirst!: (resp: Response) => void;
+    let resolveSecond!: (resp: Response) => void;
+    let callIdx = 0;
+
+    const fetcher = (async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return new Promise<Response>((res) => {
+          resolveFirst = res;
+        });
+      }
+      return new Promise<Response>((res) => {
+        resolveSecond = res;
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const p1 = fetchLabsList({ fetcher, apiBase: '' });
+      invalidateStatusCaches('/api/envs');
+      const p2 = fetchLabsList({ fetcher, apiBase: '' });
+
+      const freshPayload: LabsListPayload = {
+        labs: [
+          {
+            id: 'enzo-grackle',
+            name: 'Enzo + Grackle',
+            summary: 'Cooling solver',
+            engine: {
+              available: true,
+              version: '1.2',
+              python: 'python3.12',
+              env_group: 'cgm',
+              env: 'cgm',
+              preflight: {
+                toolkit: 'enzo-grackle',
+                package: 'gracklepy',
+                pinned_version: '1.2',
+                python_abi: 'cp312',
+                wheel_platforms: ['linux-x86_64'],
+                no_wheel_platforms: ['windows'],
+                caveat: 'cp312 wheel only on linux-x86_64/macOS',
+              },
+            },
+          },
+        ],
+        preflight_caveats: [
+          {
+            toolkit: 'enzo-grackle',
+            package: 'gracklepy',
+            pinned_version: '1.2',
+            python_abi: 'cp312',
+            wheel_platforms: ['linux-x86_64'],
+            no_wheel_platforms: ['windows'],
+            caveat: 'cp312 wheel only on linux-x86_64/macOS',
+          },
+        ],
+      };
+
+      resolveSecond({
+        ok: true,
+        status: 200,
+        json: async () => freshPayload,
+      } as unknown as Response);
+      await p2;
+      assert.equal(getCachedLabsList()?.labs[0].engine.available, true);
+
+      resolveFirst({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          labs: [
+            {
+              id: 'enzo-grackle',
+              name: 'Enzo + Grackle',
+              summary: 'Cooling solver',
+              engine: { available: false, version: null, python: 'python3.12' },
+            },
+          ],
+        }),
+      } as unknown as Response);
+      await p1;
+
+      assert.equal(getCachedLabsList()?.labs[0].engine.available, true, 'stale response must not overwrite newer cache');
+      assert.equal(seen.length, 1, 'stale response must not notify subscribers');
+    } finally {
+      unsub();
+      resetLabsListCacheForTests();
+    }
   });
 });
 
