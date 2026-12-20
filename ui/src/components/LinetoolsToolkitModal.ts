@@ -11,6 +11,7 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   Wave3dRealToolsBar,
@@ -447,7 +448,7 @@ export function parseUploadedSpectrum1D(
   return finalizeSpectrumArrays(waves, fluxes, errs, conts);
 }
 
-type LinetoolsTab = 'stack' | 'aodm' | 'catalog' | 'export';
+type LinetoolsTab = 'stack' | 'aodm' | 'catalog' | 'export' | 'lab';
 
 export interface LinetoolsToolkitModalOptions {
   onNotify?: (title: string, subtitle?: string) => void;
@@ -579,6 +580,13 @@ function ensureStyles(): void {
   min-height: 0;
   flex: 1;
   overflow: hidden;
+}
+.lt-tk-body.lt-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.lt-tk-body.lt-tk-body-lab .lt-tk-sidebar,
+.lt-tk-body.lt-tk-body-lab .lt-tk-kpis {
+  display: none;
 }
 @media (max-width: 900px) {
   .lt-tk-body {
@@ -909,6 +917,7 @@ export class LinetoolsToolkitModal {
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private realToolsBar: Wave3dRealToolsBar | null = null;
+  private labView: LabView | null = null;
 
   constructor(opts: LinetoolsToolkitModalOptions = {}) {
     this.opts = opts;
@@ -958,6 +967,7 @@ export class LinetoolsToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     this.abortPendingRequests();
     if (!this.isOpen) return;
     this.isOpen = false;
@@ -975,6 +985,7 @@ export class LinetoolsToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.abortPendingRequests();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
@@ -988,6 +999,26 @@ export class LinetoolsToolkitModal {
     this.realToolsBar = null;
     this.el.remove();
     this.isOpen = false;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('.lt-tk-panel');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('linetools', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('stack'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private abortPendingRequests(): void {
@@ -1164,7 +1195,7 @@ export class LinetoolsToolkitModal {
             </div>
           </div>
           <div class="lt-tk-header-actions">
-            <span class="lt-tk-badge ${bridgeReady || upstreamActive ? 'bridge-ready' : ''}" data-lt-engine-badge data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution')}">${bridgeLabel}</span>
+            <span class="lt-tk-badge ${bridgeReady || upstreamActive ? 'bridge-ready' : ''}" data-lt-engine-badge ${this.activeTab === 'lab' ? 'hidden' : ''} data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution')}">${bridgeLabel}</span>
             ${
               !this.popoutMode && this.opts.onPopOut
                 ? '<button type="button" class="lt-tk-btn" data-act="popout" data-cursor="pointer" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
@@ -1177,9 +1208,9 @@ export class LinetoolsToolkitModal {
             }
           </div>
         </header>
-        <div data-lt-realtools-slot></div>
+        <div data-lt-realtools-slot ${this.activeTab === 'lab' ? 'hidden' : ''}></div>
 
-        <div class="lt-tk-body">
+        <div class="lt-tk-body${this.activeTab === 'lab' ? ' lt-tk-body-lab' : ''}">
           <aside class="lt-tk-sidebar">
             <div class="lt-tk-field">
               <label class="lt-tk-label" for="lt-preset">Astrophysical Preset</label>
@@ -1282,10 +1313,11 @@ export class LinetoolsToolkitModal {
               <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
               <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
               <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
+              <button type="button" id="lt-tab-lab" class="lt-tk-tab" role="tab" data-tab="lab" data-cursor="pointer" aria-controls="lt-tk-panel" tabindex="${this.activeTab === 'lab' ? '0' : '-1'}" aria-selected="${this.activeTab === 'lab'}" data-tooltip="Runs linetools itself on your 1D absorption spectrum">Your data</button>
             </div>
 
             <div class="lt-tk-panel" role="tabpanel" id="lt-tk-panel" aria-labelledby="lt-tab-${this.activeTab}">
-              ${this.renderTabContent()}
+              ${this.activeTab === 'lab' ? '' : this.renderTabContent()}
             </div>
           </section>
         </div>
@@ -1295,7 +1327,11 @@ export class LinetoolsToolkitModal {
     this.bindEvents();
     this._unbindRovingTablists();
     this._bindRovingTablists();
-    this.drawCanvases();
+    if (this.activeTab === 'lab') {
+      this.ensureLabViewMounted();
+    } else {
+      this.drawCanvases();
+    }
 
     if (focusedTab) {
       const restoredTab = this.el.querySelector<HTMLElement>(`[role="tab"][data-tab="${focusedTab}"]`);
@@ -1717,7 +1753,9 @@ export class LinetoolsToolkitModal {
 
   private switchTab(next: LinetoolsTab): void {
     if (next === this.activeTab) return;
-    this.readInputsIntoRequest();
+    if (this.activeTab !== 'lab') {
+      this.readInputsIntoRequest();
+    }
     this.activeTab = next;
 
     this.el.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]').forEach((tabBtn) => {
@@ -1726,6 +1764,13 @@ export class LinetoolsToolkitModal {
       tabBtn.setAttribute('tabindex', selected ? '0' : '-1');
     });
 
+    const isLab = next === 'lab';
+    this.el.querySelector('.lt-tk-body')?.classList.toggle('lt-tk-body-lab', isLab);
+    const badge = this.el.querySelector<HTMLElement>('[data-lt-engine-badge]');
+    if (badge) badge.hidden = isLab;
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-lt-realtools-slot]');
+    if (rtSlot) rtSlot.hidden = isLab;
+
     const panel = this.el.querySelector<HTMLElement>('.lt-tk-panel');
     if (panel) {
       if (this.resizeObserver) {
@@ -1733,6 +1778,10 @@ export class LinetoolsToolkitModal {
         this.resizeObserver = null;
       }
       panel.setAttribute('aria-labelledby', `lt-tab-${next}`);
+      if (isLab) {
+        this.ensureLabViewMounted();
+        return;
+      }
       panel.innerHTML = this.renderTabContent();
       this.bindPanelEvents();
       this.drawCanvases();
@@ -1881,7 +1930,7 @@ export class LinetoolsToolkitModal {
   }
 
   private drawCanvases(): void {
-    if (!this.result) return;
+    if (!this.result || this.activeTab === 'lab') return;
     if (this.activeTab === 'stack') {
       const canvas = this.el.querySelector<HTMLCanvasElement>('#lt-stack-canvas');
       if (canvas) {

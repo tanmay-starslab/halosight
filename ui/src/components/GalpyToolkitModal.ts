@@ -10,6 +10,7 @@ import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
@@ -337,7 +338,7 @@ export interface GalpyToolkitModalOptions {
   onClose?: () => void;
 }
 
-type GalpyTabId = 'orbit' | 'rotcurve' | 'conservation' | 'export';
+type GalpyTabId = 'orbit' | 'rotcurve' | 'conservation' | 'export' | 'lab';
 
 const STYLE_ID = 'galpy-toolkit-modal-styles';
 
@@ -461,6 +462,14 @@ function ensureStyles(): void {
   min-height: 0;
   flex: 1;
   overflow: hidden;
+}
+.galpy-tk-body.galpy-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.galpy-tk-body.galpy-tk-body-lab .galpy-tk-sidebar,
+.galpy-tk-body.galpy-tk-body-lab .galpy-tk-kpis,
+.galpy-tk-body.galpy-tk-body-lab .galpy-tk-status-line {
+  display: none;
 }
 @media (max-width: 900px) {
   .galpy-tk-body { grid-template-columns: 1fr; overflow-y: auto; }
@@ -718,6 +727,7 @@ export class GalpyToolkitModal {
   private previouslyFocused: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private realToolsBar: Wave3dRealToolsBar | null = null;
+  private labView: LabView | null = null;
 
   constructor(opts: GalpyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -760,10 +770,14 @@ export class GalpyToolkitModal {
     void this.fetchBridgeStatus();
     void this.realToolsBar?.refreshEnvStatus();
     void this.runSimulation();
+    if (this.activeTab === 'lab') {
+      this.renderStage();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     if (!this.isOpen) {
       this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
@@ -792,6 +806,7 @@ export class GalpyToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close({ silent: true });
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
@@ -799,6 +814,28 @@ export class GalpyToolkitModal {
     this.realToolsBar?.dispose();
     this.realToolsBar = null;
     this.backdrop.remove();
+  }
+
+  private ensureLabViewMounted(host: HTMLElement): void {
+    if (!this.labView) {
+      this.labView = new LabView('galpy-gala', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => {
+          this.activeTab = 'orbit';
+          this.syncTabState();
+          this.renderStage();
+        },
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
   }
 
   private abortPendingRequests(): void {
@@ -971,6 +1008,7 @@ export class GalpyToolkitModal {
               <button type="button" id="galpy-tab-rotcurve" class="galpy-tk-tab" role="tab" data-tab="rotcurve" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Rotation Curve</button>
               <button type="button" id="galpy-tab-conservation" class="galpy-tk-tab" role="tab" data-tab="conservation" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Jacobi &amp; Actions</button>
               <button type="button" id="galpy-tab-export" class="galpy-tk-tab" role="tab" data-tab="export" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1">Python &amp; BibTeX</button>
+              <button type="button" id="galpy-tab-lab" class="galpy-tk-tab" role="tab" data-tab="lab" data-cursor="pointer" aria-selected="false" aria-controls="galpy-stage" tabindex="-1" data-tooltip="Runs galpy and gala itself on your initial phase-space table">Your data</button>
             </div>
 
             <div id="galpy-stage" class="galpy-tk-stage" role="tabpanel" aria-labelledby="galpy-tab-orbit" tabindex="0"></div>
@@ -1294,6 +1332,7 @@ export class GalpyToolkitModal {
   }
 
   private setColdLoading(active: boolean): void {
+    if (this.activeTab === 'lab') return;
     const kpis = this.q<HTMLDivElement>('#galpy-kpis');
     if (kpis) {
       if (active) {
@@ -1464,6 +1503,16 @@ export class GalpyToolkitModal {
   private renderStage(): void {
     const stage = this.q<HTMLDivElement>('#galpy-stage');
     if (!stage) return;
+    const isLab = this.activeTab === 'lab';
+    this.q('.galpy-tk-body')?.classList.toggle('galpy-tk-body-lab', isLab);
+    const badge = this.q<HTMLElement>('#galpy-tk-bridge-badge');
+    if (badge) badge.hidden = isLab;
+    const rtSlot = this.q<HTMLElement>('[data-galpy-realtools-slot]');
+    if (rtSlot) rtSlot.hidden = isLab;
+    if (isLab) {
+      this.ensureLabViewMounted(stage);
+      return;
+    }
     const hasUpstream =
       this.upstreamResult?.engine_mode === 'upstream' && Boolean(this.upstreamResult.result);
     if (!this.result && !hasUpstream) return;
@@ -1526,6 +1575,7 @@ export class GalpyToolkitModal {
   }
 
   private redrawActiveCanvases(): void {
+    if (this.activeTab === 'lab') return;
     if (!this.result && !this.upstreamResult?.result) return;
     if (this.activeTab === 'orbit') {
       this.drawOrbitXY();

@@ -65,7 +65,7 @@ describe('Radiative-Transfer, X-ray & Voigt Toolkit Modals Pro-Studio UX (mounte
       'Loading VoigtFit LaTeX and Python export deck',
     ],
     canvases: 1,
-    tabs: 4,
+    tabs: 6,
     pointerSelectors: ['.vf-tk-btn', '.vf-tk-select', '.vf-tk-line-chip'],
     errorSelector: '.vf-tk-error',
     lightSelector: '.vf-tk-btn',

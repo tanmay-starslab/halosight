@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -27,7 +28,7 @@ import { openPopoutWindow } from '../lib/popoutWindow';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
-export type ColossusTabId = 'profiles' | 'power' | 'hmf' | 'concentration';
+export type ColossusTabId = 'profiles' | 'power' | 'hmf' | 'concentration' | 'lab';
 
 export interface ColossusToolkitParams {
   cosmology_name: string;
@@ -344,6 +345,11 @@ function ensureStyles(): void {
   grid-template-columns: 286px 1fr;
   overflow: hidden;
 }
+.colossus-tk-body.colossus-tk-body-lab { grid-template-columns: 1fr; }
+.colossus-tk-body.colossus-tk-body-lab .colossus-tk-sidebar,
+.colossus-tk-body.colossus-tk-body-lab .colossus-tk-kpis,
+.colossus-tk-body.colossus-tk-body-lab .colossus-tk-export-grid,
+.colossus-tk-body.colossus-tk-body-lab [data-slot="upstream-uploaded"] { display: none !important; }
 @media (max-width: 920px) {
   .colossus-tk-body { grid-template-columns: 1fr; overflow-y: auto; }
 }
@@ -527,6 +533,7 @@ export class ColossusToolkitModal {
   private backdrop: HTMLDivElement | null = null;
   private params: ColossusToolkitParams = { ...DEFAULT_COLOSSUS_PARAMS };
   private activeTab: ColossusTabId = 'profiles';
+  private labView: LabView | null = null;
   private lastResult: ColossusToolkitResponse | null = null;
   private bridgeStatus: ColossusExternalBridgeStatus | null = null;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
@@ -613,7 +620,10 @@ export class ColossusToolkitModal {
 
     void this.fetchBridgeStatus();
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.setActiveTab('lab');
+    }
   }
 
   public isModalOpen(): boolean {
@@ -623,6 +633,7 @@ export class ColossusToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.disposeLabView();
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -642,6 +653,7 @@ export class ColossusToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.close();
     this.unsubSettings?.();
     this.unsubSettings = null;
@@ -649,6 +661,50 @@ export class ColossusToolkitModal {
     this.resizeObserver = null;
     this.backdrop?.remove();
     this.backdrop = null;
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#colossus-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('colossus', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('profiles'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setActiveTab(tab: ColossusTabId): void {
+    this.activeTab = tab;
+    const tabs = Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []);
+    syncRovingTablistState(tabs, (b) => b.dataset.tab === tab);
+    const isLab = tab === 'lab';
+    this.backdrop?.querySelector('.colossus-tk-body')?.classList.toggle('colossus-tk-body-lab', isLab);
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (badge) badge.hidden = isLab;
+    const plotsPanel = this.backdrop?.querySelector<HTMLElement>('#colossus-panel-plots');
+    const labPanel = this.backdrop?.querySelector<HTMLElement>('#colossus-panel-lab');
+    if (plotsPanel) {
+      plotsPanel.hidden = isLab;
+      if (!isLab) {
+        plotsPanel.setAttribute('aria-labelledby', `colossus-tab-${tab}`);
+      }
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderPlots();
   }
 
   private mount(): void {
@@ -748,7 +804,10 @@ export class ColossusToolkitModal {
               <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
               <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
               <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" data-cursor="pointer" id="colossus-tab-lab" aria-controls="colossus-panel-lab" aria-selected="false" data-tab="lab" data-tooltip="Runs colossus itself on your halo catalog">Your data</button>
             </div>
+
+            <section id="colossus-panel-lab" role="tabpanel" aria-labelledby="colossus-tab-lab" data-slot="lab-panel" hidden></section>
 
             <section id="colossus-panel-plots" role="tabpanel" aria-labelledby="colossus-tab-profiles" class="colossus-tk-plots" data-slot="plots">
               <div class="colossus-tk-plot-box">
@@ -876,11 +935,7 @@ export class ColossusToolkitModal {
     root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as ColossusTabId;
-        this.activeTab = tab;
-        syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b === btn);
-        const panel = root.querySelector<HTMLElement>('#colossus-panel-plots');
-        panel?.setAttribute('aria-labelledby', btn.id);
-        this.renderPlots();
+        this.setActiveTab(tab);
       });
     });
 
@@ -1526,7 +1581,7 @@ export class ColossusToolkitModal {
   }
 
   private renderPlots(): void {
-    if (!this.backdrop || !this.lastResult) return;
+    if (!this.backdrop || !this.lastResult || this.activeTab === 'lab') return;
     const r = this.lastResult;
     const plotsHost = this.backdrop.querySelector<HTMLElement>('[data-slot="plots"]');
     const rightBox = this.backdrop.querySelector<HTMLElement>('[data-slot="plot-right-box"]');
