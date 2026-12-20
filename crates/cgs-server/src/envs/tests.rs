@@ -2357,10 +2357,9 @@ fn selftest_py_works_without_tomllib_for_python_3_10() {
     let Some(py) = py else {
         return;
     };
-    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-selftest-py310"));
-    std::fs::create_dir_all(&*dir).unwrap();
-    let pyproject = dir.join("pyproject.toml");
-    let out_json = dir.join("selftest.json");
+    let dir = crate::test_temp::TestTempDir::new("envs-selftest-py310");
+    let pyproject = dir.path().join("pyproject.toml");
+    let out_json = dir.path().join("selftest.json");
     std::fs::write(
         &pyproject,
         "[project]\nname = \"halosight-env-py310\"\nrequires-python = \"==3.10.*\"\n\n\
@@ -2426,15 +2425,15 @@ async fn group_status_detects_python_version_change_with_unchanged_lock() {
 
 #[test]
 fn cached_managed_python_checks_exact_minor_version() {
-    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-py-cache-check"));
-    let py_root = dir.join("python");
+    let dir = crate::test_temp::TestTempDir::new("envs-py-cache-check");
+    let py_root = dir.path().join("python");
     std::fs::create_dir_all(py_root.join("bin")).unwrap();
     std::fs::create_dir_all(py_root.join("cpython-3.12.8-linux-x86_64-gnu")).unwrap();
 
-    assert!(has_cached_managed_python(&dir, "3.12"));
-    assert!(!has_cached_managed_python(&dir, "3.13"));
-    assert!(!has_cached_managed_python(&dir, "3.10"));
-    assert!(!has_cached_managed_python(&dir, "3.1"));
+    assert!(has_cached_managed_python(dir.path(), "3.12"));
+    assert!(!has_cached_managed_python(dir.path(), "3.13"));
+    assert!(!has_cached_managed_python(dir.path(), "3.10"));
+    assert!(!has_cached_managed_python(dir.path(), "3.1"));
 }
 
 #[test]
