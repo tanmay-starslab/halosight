@@ -2,6 +2,7 @@
 
 Ready-to-upload `README.md` cards for Hugging Face datasets, one file per dataset. They are not uploaded yet: the owner decides. Each states the publisher's own data terms with the source and the date read, or says "terms not found". The full record is `USEOFDATA.md` Section 7. A new dataset adds a card here (see `docs/ADDING_A_DATASET.md`).
 
+- [auriga-z0-web-0](auriga-z0-web-0.md) Auriga z=0 CGM explorer web pack
 - [icm-atlas-3d-0](icm-atlas-3d-0.md) ICM galaxy-cluster atlas, icm-atlas-3d-0
 - [icm-atlas-3d-1](icm-atlas-3d-1.md) ICM galaxy-cluster atlas, icm-atlas-3d-1
 - [icm-atlas-derived-0](icm-atlas-derived-0.md) ICM atlas derived cubes
