@@ -1,0 +1,161 @@
+{
+  "schema": "halosight.athena_units_presets/1",
+  "provenance_warning": "User-supplied calibration presets, not intrinsic to dimensionless Athena++ dumps. Dimensionless Athena++ .athdf files do not encode physical CGS units; applying a preset imposes an assumed astrophysical scaling and gas composition for local inspection or conversion.",
+  "physical_constants_cgs": {
+    "proton_mass_g": 1.67262192369e-24,
+    "boltzmann_k_erg_k": 1.380649e-16,
+    "pc_cm": 3.0856775814913673e18,
+    "msun_g": 1.988409870698051e33
+  },
+  "presets": {
+    "tigress_solar_neighborhood": {
+      "label": "TIGRESS Solar-Neighborhood Multiphase ISM (Kim & Ostriker 2017)",
+      "calibration_origin": "User-supplied calibration preset, not intrinsic to dimensionless Athena++ dumps.",
+      "description": "Fiducial TIGRESS solar-neighborhood galactic-disk ISM code units: 1 code length = 1 pc (1024 pc horizontal box), 1 code velocity = 1 km/s, rho_unit = 1.4 m_p cm^-3 (n_H = 1 cm^-3, X_H = 1/1.4).",
+      "L_box_pc": 1024.0,
+      "code_box_length": 1024.0,
+      "length_unit_cm": 3.0856775814913673e18,
+      "rho_unit": 2.341670693166e-24,
+      "vel_unit": 100000.0,
+      "mu": 1.2727272727272727,
+      "X_H": 0.7142857142857143,
+      "gamma": 1.6666666666666667,
+      "periodicity": [true, true, false],
+      "citations": [
+        {
+          "short": "Kim & Ostriker (2017)",
+          "title": "Three-phase Interstellar Medium in Galaxies Resolving Evolution with Star Formation and Supernova Feedback (TIGRESS): Algorithms, Fiducial Model, and Convergence",
+          "authors": "Kim, C.-G. & Ostriker, E. C.",
+          "journal": "ApJ",
+          "volume": 846,
+          "pages": "133",
+          "year": 2017,
+          "doi": "10.3847/1538-4357/aa8599",
+          "notes": "Section 2.1 fiducial solar-neighborhood units: L_0 = 1 pc, v_0 = 1 km/s, rho_0 = 1.4 m_H cm^-3 (mu_H = 1.4)."
+        },
+        {
+          "short": "Draine (2011)",
+          "title": "Physics of the Interstellar and Intergalactic Medium",
+          "authors": "Draine, B. T.",
+          "publisher": "Princeton University Press",
+          "year": 2011,
+          "notes": "Ch. 1 neutral atomic ISM mean molecular weight mu = 1.4 / 1.1 = 1.273 for n_He/n_H = 0.1."
+        }
+      ]
+    },
+    "draine_warm_ionized_ism": {
+      "label": "Diffuse Warm Ionized ISM (Draine 2011)",
+      "calibration_origin": "User-supplied calibration preset, not intrinsic to dimensionless Athena++ dumps.",
+      "description": "Diffuse warm ionized ISM scaling on a 100 pc unit box: 1 code length = 100 pc, n_H = 1.0 cm^-3 at X_H = 0.70, v_unit = 10 km/s (T_unit ~ 7.4e3 K at mu = 0.61).",
+      "L_box_pc": 100.0,
+      "code_box_length": 1.0,
+      "length_unit_cm": 3.0856775814913673e20,
+      "rho_unit": 2.389459890985714e-24,
+      "vel_unit": 1000000.0,
+      "mu": 0.61,
+      "X_H": 0.7,
+      "gamma": 1.6666666666666667,
+      "periodicity": [true, true, true],
+      "citations": [
+        {
+          "short": "Draine (2011)",
+          "title": "Physics of the Interstellar and Intergalactic Medium",
+          "authors": "Draine, B. T.",
+          "publisher": "Princeton University Press",
+          "year": 2011,
+          "notes": "Ch. 1 & Table 1.4 solar-abundance diffuse ISM (X_H ~ 0.70, Y_He ~ 0.28, Z ~ 0.02; fully ionized H+He mu ~ 0.61, c_s ~ 10 km/s)."
+        }
+      ]
+    },
+    "molecular_cloud_gmc": {
+      "label": "Standard Giant Molecular Cloud Scaling (Larson 1981 / Draine 2011)",
+      "calibration_origin": "User-supplied calibration preset, not intrinsic to dimensionless Athena++ dumps.",
+      "description": "Molecular cloud (GMC) scaling on a 20 pc unit box: 1 code length = 20 pc, n_H = 100 cm^-3 at X_H = 0.70, v_unit = 2 km/s, molecular H2+He mean molecular weight mu = 2.33.",
+      "L_box_pc": 20.0,
+      "code_box_length": 1.0,
+      "length_unit_cm": 6.171355162982735e19,
+      "rho_unit": 2.389459890985714e-22,
+      "vel_unit": 200000.0,
+      "mu": 2.33,
+      "X_H": 0.7,
+      "gamma": 1.6666666666666667,
+      "periodicity": [true, true, true],
+      "citations": [
+        {
+          "short": "Larson (1981)",
+          "title": "Turbulence and star formation in molecular clouds",
+          "authors": "Larson, R. B.",
+          "journal": "MNRAS",
+          "volume": 194,
+          "pages": "809",
+          "year": 1981,
+          "doi": "10.1093/mnras/194.4.809",
+          "notes": "Size-linewidth and density-size scalings for ~20 pc GMCs (n_H ~ 100 cm^-3, sigma_v ~ 2 km/s)."
+        },
+        {
+          "short": "Draine (2011)",
+          "title": "Physics of the Interstellar and Intergalactic Medium",
+          "authors": "Draine, B. T.",
+          "publisher": "Princeton University Press",
+          "year": 2011,
+          "notes": "Ch. 1 & Ch. 32 cold molecular H2+He gas mean molecular weight mu = 2.33, X_H ~ 0.70."
+        },
+        {
+          "short": "Burkhart et al. (2020)",
+          "title": "The Catalogue for Astrophysical Turbulence Simulations (CATS)",
+          "authors": "Burkhart, B. et al.",
+          "journal": "ApJ",
+          "volume": 905,
+          "pages": "14",
+          "year": 2020,
+          "doi": "10.3847/1538-4357/abc484",
+          "notes": "Dimensionless compressible MHD turbulence simulations calibrated with user-supplied GMC physical scales."
+        }
+      ]
+    },
+    "cats_trml_fielding2020_ism": {
+      "label": "Radiative Turbulent Mixing Layer Calibration (Fielding et al. 2020)",
+      "calibration_origin": "User-supplied calibration preset, not intrinsic to dimensionless Athena++ dumps.",
+      "description": "Illustrative physical CGS calibration for dimensionless CATS/Athena++ radiative turbulent mixing layers (x,y in [-0.5, 0.5] -> 100 pc width; hot-phase n_H = 1e-3 cm^-3; v_unit = 100 km/s; T_hot ~ 7.4e5 K, T_cold ~ 7.4e3 K at chi=100).",
+      "L_box_pc": 100.0,
+      "code_box_length": 1.0,
+      "length_unit_cm": 3.0856775814913673e20,
+      "rho_unit": 2.389459890985714e-27,
+      "vel_unit": 10000000.0,
+      "mu": 0.61,
+      "X_H": 0.7,
+      "gamma": 1.6666666666666667,
+      "periodicity": [true, true, false],
+      "citations": [
+        {
+          "short": "Fielding et al. (2020)",
+          "title": "Multiphase Gas and the Fractal Nature of Radiative Turbulent Mixing Layers",
+          "authors": "Fielding, D. B., Ostriker, E. C., Bryan, G. L., & Jermyn, A. S.",
+          "journal": "ApJL",
+          "volume": 894,
+          "pages": "L24",
+          "year": 2020,
+          "doi": "10.3847/2041-8213/ab8d2c"
+        },
+        {
+          "short": "Burkhart et al. (2020)",
+          "title": "The Catalogue for Astrophysical Turbulence Simulations (CATS)",
+          "authors": "Burkhart, B. et al.",
+          "journal": "ApJ",
+          "volume": 905,
+          "pages": "14",
+          "year": 2020,
+          "doi": "10.3847/1538-4357/abc484"
+        },
+        {
+          "short": "Draine (2011)",
+          "title": "Physics of the Interstellar and Intergalactic Medium",
+          "authors": "Draine, B. T.",
+          "publisher": "Princeton University Press",
+          "year": 2011,
+          "notes": "Ionized diffuse ISM/interface mean molecular weight mu = 0.61, X_H = 0.70."
+        }
+      ]
+    }
+  }
+}
