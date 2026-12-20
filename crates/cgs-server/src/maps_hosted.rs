@@ -6,7 +6,7 @@
 //! wait on the same download and parse, and a client that goes away does not stop it.
 
 use crate::routes_hosted::{
-    apply_hf_token_if_hub, cached_etag, confined_upstream_url, fetch_and_cache_to_disk_capped,
+    apply_hf_token_if_hub, cached_etag, confined_upstream_url, fetch_and_cache_to_disk_capped_with_client,
     part_paths_for_dest, remove_confined_if_exists, safe_join_relative,
 };
 use crate::{hosted_raycast, maps_api::MapRenderRequest, AppState, LoadedSnapshot};
@@ -19,7 +19,7 @@ use axum::{
 use cgs_core::{GasSnapshot, SimFormat, SpatialIndex};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -43,9 +43,17 @@ pub(crate) fn max_inmem_bytes() -> u64 {
     env_u64("CGS_HOSTED_CELLS_MAX_MB", 512) * MIB
 }
 
-/// Per-chunk read-idle timeout in seconds before a request answers 504 (`CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S`, default 120).
+/// Download idle timeout in seconds (no new bytes) before a request answers 504 (`CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S`, default 120).
 pub(crate) fn download_timeout_s() -> u64 {
     env_u64("CGS_HOSTED_CELLS_DOWNLOAD_TIMEOUT_S", 120)
+}
+
+/// Per-chunk HTTP client read timeout for hosted-map bundle downloads. Always exceeds
+/// `download_timeout_s()` so stalled transfers trigger 504 `bundle_download_timeout` and continue
+/// in the background instead of aborting early with 502 `bundle_download_failed`.
+pub(crate) fn client_read_timeout() -> Duration {
+    Duration::from_secs(download_timeout_s().saturating_add(30))
+        .max(crate::routes_hosted::HOSTED_HTTP_READ_TIMEOUT)
 }
 
 /// Side cap for hosted maps: `CGS_MAX_MAP_PIX` when set (it wins), else 4096.
@@ -265,16 +273,17 @@ impl Stages {
     }
     /// Copy the state of a shared load into this job.
     fn mirror(&self, p: &Prog) {
-        match p.phase.load(SeqCst) {
+        let (phase, bytes_done, bytes_total, _, download_skipped) = p.snapshot();
+        match phase {
             PH_DOWNLOAD => {
                 self.begin(0);
-                self.set_bytes(p.bytes_done.load(SeqCst), p.bytes_total.load(SeqCst));
+                self.set_bytes(bytes_done, bytes_total);
             }
             PH_PARSE => {
-                if p.download_skipped.load(SeqCst) {
+                if download_skipped {
                     self.skip(0);
                 } else {
-                    self.set_bytes(p.bytes_total.load(SeqCst), p.bytes_total.load(SeqCst));
+                    self.set_bytes(bytes_total, bytes_total);
                     self.finish(0);
                 }
                 self.begin(1);
@@ -347,49 +356,149 @@ const PH_DOWNLOAD: u8 = 0;
 const PH_PARSE: u8 = 1;
 const PH_DONE: u8 = 2;
 
+struct ProgState {
+    phase: u8,
+    bytes_done: u64,
+    bytes_total: u64,
+    /// Bumped whenever `bytes_done` or `phase` changes so waiters reset their idle timer on any real progress.
+    progress_seq: u64,
+    download_skipped: bool,
+    active_gen: u64,
+    polling_gen: Option<u64>,
+}
+
 /// Shared progress of one load.
 struct Prog {
-    phase: AtomicU8,
-    bytes_done: AtomicU64,
-    bytes_total: AtomicU64,
-    /// Bumped whenever `bytes_done` or `phase` changes so waiters reset their idle timer on any real progress.
-    progress_seq: AtomicU64,
-    download_skipped: AtomicBool,
+    inner: Mutex<ProgState>,
     notify: tokio::sync::Notify,
 }
 
 impl Prog {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            phase: AtomicU8::new(PH_DOWNLOAD),
-            bytes_done: AtomicU64::new(0),
-            bytes_total: AtomicU64::new(0),
-            progress_seq: AtomicU64::new(0),
-            download_skipped: AtomicBool::new(false),
+            inner: Mutex::new(ProgState {
+                phase: PH_DOWNLOAD,
+                bytes_done: 0,
+                bytes_total: 0,
+                progress_seq: 0,
+                download_skipped: false,
+                active_gen: 0,
+                polling_gen: None,
+            }),
             notify: tokio::sync::Notify::new(),
         })
     }
 
-    fn set_bytes_done(&self, n: u64) {
-        let prev = self.bytes_done.swap(n, SeqCst);
-        if n != prev {
-            self.progress_seq.fetch_add(1, SeqCst);
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ProgState> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn snapshot(&self) -> (u8, u64, u64, u64, bool) {
+        let g = self.lock_state();
+        (g.phase, g.bytes_done, g.bytes_total, g.progress_seq, g.download_skipped)
+    }
+
+    /// Reset phase and byte counters before attempting another candidate URL.
+    fn reset_for_attempt(&self) {
+        {
+            let mut g = self.lock_state();
+            g.phase = PH_DOWNLOAD;
+            g.bytes_done = 0;
+            g.bytes_total = 0;
+            g.download_skipped = false;
+            g.active_gen += 1;
+            g.polling_gen = None;
+            g.progress_seq += 1;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn start_download(&self, total: u64) -> u64 {
+        let dl_gen = {
+            let mut g = self.lock_state();
+            g.phase = PH_DOWNLOAD;
+            g.bytes_done = 0;
+            g.bytes_total = total;
+            g.download_skipped = false;
+            g.active_gen += 1;
+            let dl_gen = g.active_gen;
+            g.polling_gen = Some(dl_gen);
+            g.progress_seq += 1;
+            dl_gen
+        };
+        self.notify.notify_waiters();
+        dl_gen
+    }
+
+    fn stop_polling(&self, dl_gen: u64) {
+        let mut g = self.lock_state();
+        if g.polling_gen == Some(dl_gen) {
+            g.polling_gen = None;
+        }
+    }
+
+    fn set_bytes_done_for(&self, dl_gen: u64, n: u64) {
+        let changed = {
+            let mut g = self.lock_state();
+            if g.polling_gen == Some(dl_gen) && g.phase == PH_DOWNLOAD && n > g.bytes_done {
+                g.bytes_done = n;
+                g.progress_seq += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
             self.notify.notify_waiters();
         }
     }
 
+    fn finish_download(&self, bytes: u64, skipped: bool) {
+        let changed = {
+            let mut g = self.lock_state();
+            g.polling_gen = None;
+            if skipped {
+                g.download_skipped = true;
+            }
+            g.bytes_total = bytes;
+            if bytes != g.bytes_done {
+                g.bytes_done = bytes;
+                g.progress_seq += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn set_download_skipped(&self) {
+        self.lock_state().download_skipped = true;
+    }
+
     fn set_phase(&self, phase: u8) {
-        self.phase.store(phase, SeqCst);
-        self.progress_seq.fetch_add(1, SeqCst);
+        {
+            let mut g = self.lock_state();
+            g.polling_gen = None;
+            g.phase = phase;
+            g.progress_seq += 1;
+        }
         self.notify.notify_waiters();
     }
 }
 
-struct AbortOnDrop(tokio::task::AbortHandle);
+struct PollerGuard {
+    handle: tokio::task::AbortHandle,
+    prog: Arc<Prog>,
+    dl_gen: u64,
+}
 
-impl Drop for AbortOnDrop {
+impl Drop for PollerGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.prog.stop_polling(self.dl_gen);
+        self.handle.abort();
     }
 }
 
@@ -525,7 +634,7 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
             Some(i) => i,
             None => describe_from_disk(&cache_path, url, loaded.snapshot.len() as u64).await,
         };
-        prog.download_skipped.store(true, SeqCst);
+        prog.set_download_skipped();
         return Ok(Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 }));
     }
     let local = disk_len(&cache_path).await;
@@ -545,27 +654,37 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     if total > max {
         return Err(HostedErr::too_large(object_id, total));
     }
-    prog.bytes_total.store(total, SeqCst);
+    let dl_gen = prog.start_download(total);
     // bytes of a running download: the size of its partial file
     let poller = {
         let part = part_paths_for_dest(&cache_path).0;
         let prog_poll = Arc::clone(prog);
         let h = tokio::spawn(async move {
-            let mut last = None;
+            let mut last = 0u64;
             loop {
                 if let Some(n) = disk_len(&part).await {
-                    if last != Some(n) {
-                        last = Some(n);
-                        prog_poll.set_bytes_done(n);
+                    if n > last {
+                        last = n;
+                        prog_poll.set_bytes_done_for(dl_gen, n);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         });
-        AbortOnDrop(h.abort_handle())
+        PollerGuard { handle: h.abort_handle(), prog: Arc::clone(prog), dl_gen }
     };
     let t_dl = Instant::now();
-    let fetched = fetch_and_cache_to_disk_capped(state, url, &cache_path, None, false, true, max as usize).await;
+    let fetched = fetch_and_cache_to_disk_capped_with_client(
+        state,
+        url,
+        &cache_path,
+        None,
+        false,
+        true,
+        max as usize,
+        &state.hosted_maps_http_client,
+    )
+    .await;
     drop(poller);
     let cache_header = match fetched {
         Ok((_file, hdr)) => hdr,
@@ -576,12 +695,8 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         }
     };
     let download_ms = if cache_header == "HIT" { 0 } else { t_dl.elapsed().as_millis() as u64 };
-    if cache_header == "HIT" {
-        prog.download_skipped.store(true, SeqCst);
-    }
     let bytes = disk_len(&cache_path).await.unwrap_or(0);
-    prog.set_bytes_done(bytes);
-    prog.bytes_total.store(bytes, SeqCst);
+    prog.finish_download(bytes, cache_header == "HIT");
     if bytes > max {
         return Err(HostedErr::too_large(object_id, bytes));
     }
@@ -662,7 +777,10 @@ async fn describe_from_disk(path: &std::path::Path, url: &str, n_cells: u64) -> 
 async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> FlightResult {
     let urls = candidate_urls(&state, &selection.object_id, &selection.raw_id)?;
     let mut err: Option<HostedErr> = None;
-    for url in &urls {
+    for (idx, url) in urls.iter().enumerate() {
+        if idx > 0 {
+            prog.reset_for_attempt();
+        }
         match load_one(&state, &selection.object_id, url, &prog).await {
             Ok(Some(b)) => {
                 lock(resolved()).insert(selection.raw_id.clone(), url.clone());
@@ -729,15 +847,20 @@ async fn get_bundle_within(
                 tokio::spawn(async move {
                     let res = run_load(st, sel.clone(), prog.clone()).await;
                     prog.set_phase(PH_DONE);
+                    {
+                        let mut map = lock(flights());
+                        if map.get(&sel.raw_id).is_some_and(|cur| Arc::ptr_eq(cur, &fl)) {
+                            map.remove(&sel.raw_id);
+                        }
+                    }
                     let _ = fl.tx.send_replace(Some(res));
-                    lock(flights()).remove(&sel.raw_id);
                 });
                 f
             }
         }
     };
     let mut rx = flight.tx.subscribe();
-    let mut last_seq = flight.prog.progress_seq.load(SeqCst);
+    let mut last_seq = flight.prog.snapshot().3;
     let mut idle_deadline = Instant::now() + idle_timeout;
     loop {
         if let Some(s) = stages {
@@ -763,12 +886,11 @@ async fn get_bundle_within(
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let seq = flight.prog.progress_seq.load(SeqCst);
+        let (phase, bytes_done, bytes_total, seq, _) = flight.prog.snapshot();
         if seq != last_seq {
             last_seq = seq;
             idle_deadline = Instant::now() + idle_timeout;
         }
-        let phase = flight.prog.phase.load(SeqCst);
         let now = Instant::now();
         if phase == PH_DOWNLOAD && now >= idle_deadline {
             let mut e = HostedErr::new(
@@ -781,8 +903,8 @@ async fn get_bundle_within(
                 ),
                 json!({
                     "object_id": selection.object_id,
-                    "bytes_done": flight.prog.bytes_done.load(SeqCst),
-                    "bytes_total": flight.prog.bytes_total.load(SeqCst),
+                    "bytes_done": bytes_done,
+                    "bytes_total": bytes_total,
                     "download_timeout_s": idle_timeout.as_secs_f64().round() as u64,
                 }),
             );

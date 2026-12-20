@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 /// Tests only: a smaller view cap (0 = none). Tests that set it hold `tests::BRICKED_LOCK`.
 #[cfg(test)]
-pub(crate) static CAP_OVERRIDE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CAP_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A bricked pack that can serve maps.
 #[derive(Clone)]

@@ -593,6 +593,9 @@ pub struct AppState {
     /// Dedicated redirect-safe HTTP client for hosted asset & Hugging Face fetches so upstream
     /// responses cannot redirect to arbitrary third-party or internal hosts.
     pub hosted_http_client: reqwest::Client,
+    /// Redirect-safe HTTP client for hosted-map bundle downloads, with a `read_timeout` strictly
+    /// above `maps_hosted::download_timeout_s()` so stalls answer 504 instead of aborting early.
+    pub hosted_maps_http_client: reqwest::Client,
     /// Dedicated loopback-only HTTP client (`no_proxy` + `redirect::Policy::none`) for SAMP XML-RPC
     /// calls so the SAMP lockfile `secret` and `samp.private-key` never leak off loopback.
     pub samp_http_client: reqwest::Client,
@@ -714,6 +717,8 @@ impl AppState {
             .build()
             .expect("failed to build hardened AppState HTTP client");
         let hosted_http_client = routes_hosted::build_hosted_http_client();
+        let hosted_maps_http_client =
+            routes_hosted::build_hosted_http_client_with_read_timeout(maps_hosted::client_read_timeout());
         let samp_http_client = vo_api::build_samp_loopback_client();
 
         let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
@@ -801,6 +806,7 @@ impl AppState {
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             hosted_http_client,
+            hosted_maps_http_client,
             samp_http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
