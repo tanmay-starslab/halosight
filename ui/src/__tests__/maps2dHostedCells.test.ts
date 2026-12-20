@@ -5,6 +5,7 @@ import { clearHostedVizManifestCache } from '../lib/hostedVizCube';
 import {
   downloadLine,
   errorCodeOf,
+  HOSTED_GAS_ONLY_LIMIT,
   hostedErrorInfo,
   parsePreflight,
   parseProvenance,
@@ -119,6 +120,12 @@ describe('hosted cell maps: pure helpers', () => {
       assert.doesNotMatch(info.text, / \u00b7 |\|/);
     }
     assert.equal(hostedErrorInfo('invalid_fov', { reason: 'rvir missing' })?.text, 'Field of view refused, rvir missing');
+    assert.equal(hostedErrorInfo('particle_type_unavailable', { requested: 'star', available: ['gas'] })?.text, HOSTED_GAS_ONLY_LIMIT);
+    assert.equal(hostedErrorInfo('particle_type_unavailable', { requested: 'dm', available: ['gas'] })?.text, HOSTED_GAS_ONLY_LIMIT);
+    assert.equal(describeMapHttpError(422, { code: 'particle_type_unavailable', detail: { requested: 'dm', available: ['gas'] } }), HOSTED_GAS_ONLY_LIMIT);
+    assert.match(HOSTED_GAS_ONLY_LIMIT, /gas cells only/i);
+    assert.match(HOSTED_GAS_ONLY_LIMIT, /local simulation file with PartType4/i);
+    assert.match(HOSTED_GAS_ONLY_LIMIT, /dark-matter maps are not supported yet/i);
     assert.equal(hostedErrorInfo('nope', {}), null);
     assert.deepEqual(errorCodeOf({ error_code: 'queue_full', error_detail: { a: 1 } }), { code: 'queue_full', detail: { a: 1 } });
     // The code wins over the status: a 413 that is not "map too large" and a 404 that is not "newer server".
@@ -505,6 +512,178 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
           false,
           'post-await requestMapLimits callback must abort when workspace became inactive',
         );
+      } finally {
+        fw.destroy();
+        store.selectObject(prev);
+      }
+    });
+  });
+
+  it('surfaces the gas-only limit via the PR #2991 status reveal on 422 particle_type_unavailable for star and DM requests', async () => {
+    const assertErrorReveal = (win: Window, fw: FitsWorkspace) => {
+      const statusBox = q<HTMLElement>(fw, 'status-box');
+      const statusNote = q<HTMLElement>(fw, 'status-note');
+      const actions = q<HTMLElement>(fw, 'status-actions');
+      const cancelBtn = q<HTMLButtonElement>(fw, 'cancel-btn');
+      const hostedAct = q<HTMLButtonElement>(fw, 'hosted-act');
+      const jobBar = q<HTMLElement>(fw, 'job-bar');
+
+      assert.equal(statusBox.classList.contains('is-on'), true);
+      assert.equal(statusBox.hidden, false);
+      assert.equal(win.getComputedStyle(statusBox).display, 'flex');
+      assert.equal(win.getComputedStyle(statusBox).position, 'static');
+      assert.equal(statusNote.getAttribute('role'), 'alert');
+      assert.equal(statusNote.getAttribute('aria-live'), 'assertive');
+      assert.equal(statusNote.classList.contains('is-error'), true);
+      assert.doesNotMatch(statusNote.textContent ?? '', /[\u00b7\u2022|]/);
+      for (const el of [actions, cancelBtn, hostedAct, jobBar]) {
+        assert.equal(el.hidden, true);
+        assert.equal(el.getAttribute('aria-hidden'), 'true');
+        assert.equal(win.getComputedStyle(el).display, 'none');
+      }
+      assert.match(cellNote(fw), /^Preview from 8 cube/);
+    };
+
+    await mount({ cached: true, renderFail: [422, 'particle_type_unavailable', { requested: 'star', available: ['gas'] }] }, async ({ fw, doc }) => {
+      await until(() => text(fw, 'status-note') === HOSTED_GAS_ONLY_LIMIT);
+      const win = doc.defaultView!;
+      assertErrorReveal(win, fw);
+
+      const statusNote = q<HTMLElement>(fw, 'status-note');
+      const darkColor = win.getComputedStyle(statusNote).color;
+      assert.equal(darkColor, '#e8a33d');
+      const prevTheme = doc.documentElement.getAttribute('data-theme');
+      doc.documentElement.setAttribute('data-theme', 'light');
+      // HappyDOM caches style matching across ancestor attribute changes until re-attached.
+      const lightProbe = statusNote.cloneNode(true) as HTMLElement;
+      statusNote.replaceWith(lightProbe);
+      try {
+        const lightColor = win.getComputedStyle(lightProbe).color;
+        assert.notEqual(lightColor, darkColor);
+        assert.equal(lightColor, '#8a5300');
+      } finally {
+        lightProbe.replaceWith(statusNote);
+        if (prevTheme === null) doc.documentElement.removeAttribute('data-theme');
+        else doc.documentElement.setAttribute('data-theme', prevTheme);
+      }
+
+      const partSel = q<HTMLSelectElement>(fw, 'particle-select');
+      assert.equal(partSel.querySelector<HTMLOptionElement>('option[value="star"]')!.disabled, true);
+      assert.equal(partSel.querySelector<HTMLOptionElement>('option[value="dm"]')!.disabled, true);
+      const tip = partSel.getAttribute('data-tooltip') ?? '';
+      assert.match(tip, /Stars: Hosted packs include gas cells only; requires a local simulation file with PartType4/);
+      assert.doesNotMatch(tip, /Dark matter:.*local simulation file/i);
+      assert.equal(partSel.hasAttribute('title'), false);
+    });
+
+    await mount({ bytes: 54e6, jobFail: [422, 'particle_type_unavailable', { requested: 'dm', available: ['gas'] }] }, async ({ fw, doc }) => {
+      await until(() => text(fw, 'status-note') === HOSTED_GAS_ONLY_LIMIT, 8000);
+      assertErrorReveal(doc.defaultView!, fw);
+    });
+  });
+
+  it('preserves the server dark-matter disabled reason while distinguishing stellar PartType4 limit on hosted cells', async () => {
+    const dmReason = 'dark matter particles (PartType1) are not loaded; only gas, stars and black holes are kept';
+    const pack = await vizPack();
+    await withDom(async ({ document }) => {
+      localStorage.clear();
+      localStorage.setItem('cgs.maps2d.v1', JSON.stringify({ particle: 'dm', serverDemo: false }));
+      const mock = createMockCells({ cached: true });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('manifest_v2.json')) return new Response(JSON.stringify(pack.manifest));
+        if (u.includes('gas/L0/nH.gz')) return new Response(pack.gz);
+        if (u.includes('/api/maps/limits')) {
+          const base = await (await mock.handle(input, init))!.json() as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              ...base,
+              particle_types: [
+                { id: 'gas', label: 'Gas', available: true, count: 100, fields: [] },
+                { id: 'star', label: 'Stars', available: false, count: 0, fields: [], reason: 'this snapshot has no star particles (PartType4)' },
+                { id: 'dm', label: 'Dark matter', available: false, count: 0, reason: dmReason },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return (await mock.handle(input, init)) ?? new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const prev = store.get().activeObject;
+      store.selectObject(hostedObj(prev));
+      const fw = new FitsWorkspace();
+      document.body.append(fw.el);
+      fw.setActive(true);
+      try {
+        await until(() => text(fw, 'particle-note').includes(dmReason));
+        const partSel = q<HTMLSelectElement>(fw, 'particle-select');
+        const tip = partSel.getAttribute('data-tooltip') ?? '';
+        assert.match(tip, /Stars: Hosted packs include gas cells only; requires a local simulation file with PartType4/);
+        assert.equal(tip.includes(`Dark matter: ${dmReason}`), true);
+        assert.equal(text(fw, 'particle-note'), `Dark matter unavailable: ${dmReason}. Showing gas`);
+      } finally {
+        fw.destroy();
+        store.selectObject(prev);
+      }
+    });
+  });
+
+  it('reveals gas-only limit when a stellar request hits particle_type_unavailable and re-collapses when switching back to gas', async () => {
+    const pack = await vizPack();
+    await withDom(async ({ document }) => {
+      localStorage.clear();
+      localStorage.setItem('cgs.maps2d.v1', JSON.stringify({ particle: 'star', serverDemo: false }));
+      const mock = createMockCells({ cached: true });
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('manifest_v2.json')) return new Response(JSON.stringify(pack.manifest));
+        if (u.includes('gas/L0/nH.gz')) return new Response(pack.gz);
+        if (u.includes('/api/maps/limits')) {
+          const base = await (await mock.handle(input, init))!.json() as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({
+              ...base,
+              particle_types: [
+                { id: 'gas', label: 'Gas', available: true, count: 100, fields: [] },
+                { id: 'star', label: 'Stars', available: true, count: 100, fields: ['mass'] },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (u.endsWith('/api/maps/render') && init?.method === 'POST') {
+          const body = typeof init.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+          if (body.particle === 'star') {
+            return new Response(
+              JSON.stringify({
+                error: 'The hosted cells hold gas only, not star',
+                code: 'particle_type_unavailable',
+                detail: { requested: 'star', available: ['gas'] },
+              }),
+              { status: 422, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+        }
+        return (await mock.handle(input, init)) ?? new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const prev = store.get().activeObject;
+      store.selectObject(hostedObj(prev));
+      const fw = new FitsWorkspace();
+      document.body.append(fw.el);
+      fw.setActive(true);
+      try {
+        await until(() => text(fw, 'status-note') === HOSTED_GAS_ONLY_LIMIT);
+        const statusBox = q<HTMLElement>(fw, 'status-box');
+        assert.equal(statusBox.classList.contains('is-on'), true);
+
+        const partSel = q<HTMLSelectElement>(fw, 'particle-select');
+        partSel.value = 'gas';
+        partSel.dispatchEvent(new Event('change'));
+        await until(() => cellNote(fw).startsWith('Real gas cells'), 8000);
+        assert.equal(text(fw, 'status-note'), '');
+        assert.equal(statusBox.classList.contains('is-on'), false);
       } finally {
         fw.destroy();
         store.selectObject(prev);
