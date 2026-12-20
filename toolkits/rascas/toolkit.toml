@@ -1,0 +1,66 @@
+# Lab manifest: external RASCAS / COLT binary preflight & execution.
+id = "rascas"
+name = "RASCAS / COLT"
+summary = "Cosmological resonant-line MCRT via external RASCAS or COLT binary (requires RASCAS_EXE/rascas or COLT_EXE/colt)"
+native_fallback = "rascas"       # built-in kernel: /api/toolkits/rascas/run
+
+[upstream]
+package = "rascas"
+import = "rascas"
+tested_version = "1.0"
+licence = "CeCILL-B"
+redistributable = false
+homepage = "https://rascas.readthedocs.io/"
+citation = "Michel-Dansac et al. 2020, A&A 635, A154 (RASCAS); Smith et al. 2015, MNRAS 449, 4336 (COLT)"
+bibcode = "2020A&A...635A.154M"
+backend_id = "rascas"
+
+[[inputs]]
+id = "config"
+kind = "rascas_config"
+label = "RASCAS params_RASCAS.cfg or COLT YAML config"
+required = false
+extensions = [".cfg", ".nml", ".ini", ".yaml", ".yml", ".txt"]
+max_bytes = 8_000_000
+help = "RASCAS params_RASCAS.cfg section-based config or COLT config.yaml (required when executing external RASCAS/COLT binary)"
+
+[[options]]
+id = "engine"
+type = "enum"
+label = "MCRT binary"
+choices = ["auto", "rascas", "colt"]
+default = "auto"
+
+[[options]]
+id = "line"
+type = "enum"
+label = "Resonant line"
+choices = ["lya", "mgii", "civ"]
+default = "lya"
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Redshift z"
+default = 2.35
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "n_photons"
+type = "int"
+label = "Photon packets"
+default = 2000
+min = 100
+max = 10000000
+
+[[actions]]
+id = "run"
+label = "Run RASCAS / COLT"
+entry = "adapter.py:run_rascas"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false

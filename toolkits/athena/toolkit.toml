@@ -1,0 +1,66 @@
+# Lab manifest: external Athena++ / athena_read preflight & execution.
+id = "athena"
+name = "Athena++"
+summary = "Grid MHD simulation and .athdf inspection via external Athena++ binary or athena_read (requires ATHENA_EXE/athena or athena_read)"
+native_fallback = "athena"       # built-in kernel: /api/toolkits/athena/run
+
+[upstream]
+package = "athena"
+import = "athena_read"
+tested_version = "24.0"
+licence = "BSD-3-Clause"
+redistributable = false
+homepage = "https://www.athena-astro.org/"
+citation = "Stone et al. 2020, ApJS 249, 4 (Athena++ AMR MHD framework)"
+bibcode = "2020ApJS..249....4S"
+backend_id = "athena"
+
+[[inputs]]
+id = "input_file"
+kind = "athena_input"
+label = "Athena++ athinput parameter file or .athdf snapshot (optional)"
+required = false
+extensions = [".athinput", ".athdf", ".hdf5", ".h5", ".txt", ".in"]
+max_bytes = 256_000_000
+help = "Optional .athdf/.hdf5 snapshot (parsed via athena_read) or athinput text file; generated defaults assume the Athena++ binary was compiled with the matching --prob=..."
+
+[[options]]
+id = "engine"
+type = "enum"
+label = "Execution mode"
+choices = ["auto", "athena", "athena_read"]
+default = "auto"
+
+[[options]]
+id = "problem"
+type = "enum"
+label = "Problem preset"
+choices = ["orszag_tang", "blast", "sod", "kh"]
+default = "orszag_tang"
+
+[[options]]
+id = "nx1"
+type = "int"
+label = "Grid cells Nx1"
+default = 64
+min = 16
+max = 2048
+
+[[options]]
+id = "tlim"
+type = "float"
+label = "Simulation end time tlim"
+default = 0.5
+min = 0.01
+max = 100.0
+
+[[actions]]
+id = "run"
+label = "Run Athena++"
+entry = "adapter.py:run_athena"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false

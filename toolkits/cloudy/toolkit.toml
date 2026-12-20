@@ -1,0 +1,76 @@
+# Lab manifest: external compiled binary preflight & execution for Cloudy.
+id = "cloudy"
+name = "Cloudy"
+summary = "1D photoionization and radiative transfer via external Cloudy binary (requires CLOUDY_EXE or cloudy on PATH)"
+native_fallback = "cloudy"       # built-in kernel: /api/toolkits/cloudy/run
+
+[upstream]
+package = "cloudy"
+import = "cloudy"
+tested_version = "c23.01"
+licence = "BSD-style"
+redistributable = false
+homepage = "https://gitlab.nublado.org/cloudy/cloudy"
+citation = "Chatzikos et al. 2023, RMxAA 59, 327; Ferland et al. 2017, RMxAA 53, 385"
+bibcode = "2023RMxAA..59..327C"
+backend_id = "cloudy"
+
+[[inputs]]
+id = "input_deck"
+kind = "cloudy_input"
+label = "Cloudy input script (optional)"
+required = false
+extensions = [".in", ".txt"]
+max_bytes = 8_000_000
+help = "Optional Cloudy .in input script; leave empty to run a default photoionization deck from the options below"
+
+[[options]]
+id = "temperature_k"
+type = "float"
+label = "Blackbody temperature (K)"
+default = 40000.0
+min = 1000.0
+max = 100000000.0
+
+[[options]]
+id = "log_u"
+type = "float"
+label = "Ionization parameter log10(U)"
+default = -2.0
+min = -6.0
+max = 2.0
+
+[[options]]
+id = "log_nh_cm3"
+type = "float"
+label = "Hydrogen density log10(n_H / cm^-3)"
+default = 2.0
+min = -6.0
+max = 12.0
+
+[[options]]
+id = "metallicity_zsun"
+type = "float"
+label = "Metallicity (Z / Z_sun)"
+default = 1.0
+min = 0.001
+max = 20.0
+
+[[options]]
+id = "stop_column_log_nh"
+type = "float"
+label = "Stopping column density log10(N_H / cm^-2)"
+default = 21.0
+min = 15.0
+max = 25.0
+
+[[actions]]
+id = "run"
+label = "Run Cloudy"
+entry = "adapter.py:run_cloudy"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "json:results"]
+
+[cluster]
+supported = false
