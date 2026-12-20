@@ -409,7 +409,7 @@ fn catalog_hf_entries(
         };
         let rows: Vec<Row> =
             serde_json::from_str(include_str!("../../../ui/src/data/catalog_901.json"))
-                .unwrap_or_default();
+                .expect("embedded catalog_901.json must be valid JSON");
         let mut map = std::collections::HashMap::with_capacity(rows.len());
         for row in rows {
             let Some(scale) = AtlasScale::from_slug(&row.scale) else {
@@ -2622,7 +2622,9 @@ mod tests {
             "../../../ui/src/data/catalog_901.json"
         ))
         .unwrap();
+        let mut cgm_checked = 0usize;
         for o in catalog.iter().filter(|o| o["scale"] == "CGM") {
+            cgm_checked += 1;
             let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
             let urls =
                 resolve_option_b_candidate_urls(&state, id, raw, None, None, None).unwrap();
@@ -2637,6 +2639,7 @@ mod tests {
                 assert_eq!(urls.first(), Some(&format!("{base}gas.cgs1")), "{id}: {urls:?}");
             }
         }
+        assert_eq!(cgm_checked, 507);
 
         // (b) icm-tngc_h0 & icm-tng300_sub1338052 still resolve cleanly with omitted base_url
         let tngc_urls =
