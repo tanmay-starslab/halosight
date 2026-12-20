@@ -18,6 +18,7 @@ import {
   labApi,
   newSessionId,
   type LabEngineStatus,
+  type LabInputSpec,
   type LabJobView,
   type LabManifest,
   type LabSession,
@@ -26,12 +27,182 @@ import {
 } from '../lib/labClient';
 import { escapeHtml, formatInlineLatexHtml } from '../utils/mathFormat';
 import { settingsStore } from '../state/settingsStore';
+import { store } from '../state/store';
+import type { CosmicObject } from '../types';
 
 export interface LabViewOptions {
   onNotify?: (msg: string, sub?: string) => void;
   /** Opens the built-in (Rust) kernel view of the same toolkit. */
   onOpenBuiltin?: () => void;
+  /** Optional override for the active object (defaults to `store.get().activeObject`). */
+  getSelectedObject?: () => CosmicObject | null | undefined;
 }
+
+export interface SelectedObjectResolution {
+  supported: boolean;
+  ref: string | null;
+  name: string | null;
+  reason: string;
+}
+
+const KNOWN_FILE_EXT_RE =
+  /\.(?:hdf5|h5|hf5|cgs-snap|cgs1|fits|fit|fts|csv|tsv|dat|data|txt|asc|ascii|in|ini|cfg|toml|yaml|yml|param|feedme|json|npz|npy|std|tipsy|athdf|athinput|db|sqlite|sqlite3|f26|xcm|pha|ski|xml|list|enzo|ecsv|tab|ipac|tbl|nml|inp|gz|tar|zip)$/i;
+
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const URI_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;
+
+function validateLocalSnapshotPath(
+  raw: unknown,
+  label: string,
+): { ok: true; stripped: string; baseName: string; hasTrailingSlash: boolean } | { ok: false; reason: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: `${label} is remote-only without a local snapshot path` };
+  }
+  if (raw.includes('\0')) {
+    return { ok: false, reason: 'Selected object path is invalid' };
+  }
+  const rawPath = raw.trim();
+  if (!rawPath) {
+    return { ok: false, reason: `${label} is remote-only without a local snapshot path` };
+  }
+  if (URI_SCHEME_RE.test(rawPath) || URI_PREFIX_RE.test(rawPath)) {
+    return {
+      ok: false,
+      reason: `${label} is an uploaded, demo, or remote source without a local filesystem path`,
+    };
+  }
+  if (rawPath.startsWith('-') || /^(?:\/\/|\\\\)/.test(rawPath)) {
+    return { ok: false, reason: 'Selected object path is invalid' };
+  }
+  if (rawPath.startsWith('~') && !rawPath.startsWith('~/')) {
+    return { ok: false, reason: `${label} does not have a valid local filesystem path` };
+  }
+  const hasTrailingSlash = /[\\/]$/.test(rawPath);
+  const stripped = rawPath.replace(/[\\/]+$/, '');
+  const isAbsoluteLocal =
+    /^\/[^/]/.test(stripped) || /^~\/.+/.test(stripped) || /^[A-Za-z]:[\\/].+/.test(stripped);
+  if (!isAbsoluteLocal) {
+    return { ok: false, reason: `${label} does not have an absolute local filesystem path` };
+  }
+  const segments = stripped.split(/[\\/]/);
+  if (segments.some((seg) => seg === '..')) {
+    return { ok: false, reason: "Selected object path cannot contain '..'" };
+  }
+  const baseName = segments[segments.length - 1] ?? '';
+  if (!baseName || baseName === '.' || baseName.startsWith('-')) {
+    return { ok: false, reason: 'Selected object path is invalid' };
+  }
+  return { ok: true, stripped, baseName, hasTrailingSlash };
+}
+
+export function inputAcceptsDirectory(
+  manifest: Pick<LabManifest, 'input_kind' | 'accepts_directory' | 'inputs'>,
+  spec: LabInputSpec,
+): boolean {
+  if (spec.input_kind === 'file') return false;
+  if (spec.accepts_directory || spec.input_kind === 'directory' || spec.kind === 'directory') {
+    return true;
+  }
+  return Boolean(
+    (manifest.accepts_directory || manifest.input_kind === 'directory') &&
+      manifest.inputs.length === 1 &&
+      spec.extensions.length === 0,
+  );
+}
+
+/**
+ * Determine whether the currently selected object exposes a local snapshot path compatible
+ * with a lab input slot. Never fabricates paths for remote-only catalog entries or accepts
+ * virtual URIs / bare labels.
+ */
+export function resolveSelectedObjectForSlot(
+  manifest: Pick<LabManifest, 'input_kind' | 'accepts_directory' | 'inputs'>,
+  spec: LabInputSpec,
+  obj: CosmicObject | null | undefined,
+): SelectedObjectResolution {
+  if (!obj) {
+    return { supported: false, ref: null, name: null, reason: 'No object is currently selected' };
+  }
+  const label = obj.name?.trim() || 'Selected object';
+  const validated = validateLocalSnapshotPath(obj.hdf5Path, label);
+  if (!validated.ok) {
+    return { supported: false, ref: null, name: null, reason: validated.reason };
+  }
+  const { stripped, baseName, hasTrailingSlash } = validated;
+
+  const acceptsDir = inputAcceptsDirectory(manifest, spec);
+  const looksLikeFile = KNOWN_FILE_EXT_RE.test(baseName);
+  const lower = baseName.toLowerCase();
+  const extMatch =
+    spec.extensions.length === 0 || spec.extensions.some((ext) => lower.endsWith(ext.toLowerCase()));
+
+  if (acceptsDir && spec.extensions.length === 0) {
+    if (looksLikeFile) {
+      return {
+        supported: false,
+        ref: null,
+        name: null,
+        reason: `${baseName} is a file, not a directory`,
+      };
+    }
+    return {
+      supported: true,
+      ref: `path:${stripped}`,
+      name: baseName,
+      reason: `Use local directory ${baseName}`,
+    };
+  }
+
+  if (acceptsDir) {
+    if (hasTrailingSlash && looksLikeFile) {
+      return {
+        supported: false,
+        ref: null,
+        name: null,
+        reason: `${baseName} is a file, not a directory`,
+      };
+    }
+    if (!looksLikeFile || extMatch) {
+      return {
+        supported: true,
+        ref: `path:${stripped}`,
+        name: baseName,
+        reason: `Use selected object ${baseName}`,
+      };
+    }
+    return {
+      supported: false,
+      ref: null,
+      name: null,
+      reason: `${baseName} does not match ${spec.extensions.join(', ')}`,
+    };
+  }
+
+  if (hasTrailingSlash) {
+    return {
+      supported: false,
+      ref: null,
+      name: null,
+      reason: `${baseName} is a directory, not a file`,
+    };
+  }
+  if (!extMatch) {
+    return {
+      supported: false,
+      ref: null,
+      name: null,
+      reason: `${baseName} does not match ${spec.extensions.join(', ')}`,
+    };
+  }
+  return {
+    supported: true,
+    ref: `path:${stripped}`,
+    name: baseName,
+    reason: `Use local file ${baseName}`,
+  };
+}
+
+let nextLabViewId = 1;
 
 const POLL_MS = 1000;
 
@@ -58,7 +229,10 @@ function injectLabStyles(): void {
     .lab-field .lab-err { color: #f87171; font-size: 11px; }
     .lab-file { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .lab-file-name { font-family: var(--font-mono, monospace); color: var(--text-primary, #f8fafc); word-break: break-all; }
-    .lab-btn { min-height: 28px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border-subtle, rgba(148,163,184,0.3)); background: var(--bg-elevated, rgba(30,41,59,0.6)); color: var(--text-primary, #f8fafc); font-size: 12px; font-weight: 600; cursor: pointer; }
+    .lab-obj-note { font-size: 11px; color: var(--text-secondary, #94a3b8); line-height: 1.35; }
+    [data-theme='light'] .lab-obj-note { color: var(--text-secondary, #4b4b4b); }
+    .lab-btn { min-height: 28px; min-width: 24px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border-subtle, rgba(148,163,184,0.3)); background: var(--bg-elevated, #1e293b); color: var(--text-primary, #f8fafc); font-size: 12px; font-weight: 600; cursor: pointer; }
+    [data-theme='light'] .lab-btn:not(.lab-btn-primary) { background: var(--bg-elevated, #f4f4f4); color: var(--text-primary, #171717); }
     .lab-btn:disabled { opacity: 0.55; cursor: default; }
     .lab-btn-primary { background: #0369a1; border-color: #0369a1; color: #ffffff; }
     .lab-btn:focus-visible, .lab-field input:focus-visible, .lab-field select:focus-visible { outline: 2px solid var(--accent-primary-text, #38bdf8); outline-offset: 2px; }
@@ -106,6 +280,8 @@ export class LabView {
   private resultsRenderSeq = 0;
   private objectUrls: string[] = [];
   private destroyed = false;
+  private unsubscribeStore: (() => void) | null = null;
+  private readonly viewId = nextLabViewId++;
   /** Kept across re-renders so figures and tables are not fetched again on every option change. */
   private readonly resultsEl: HTMLElement;
 
@@ -123,6 +299,13 @@ export class LabView {
     this.resultsEl = document.createElement('section');
     this.resultsEl.className = 'lab-results';
     this.resultsEl.setAttribute('aria-live', 'polite');
+    if (!this.opts.getSelectedObject) {
+      this.unsubscribeStore = store.subscribe((_state, changed) => {
+        if (!this.destroyed && this.manifest && changed.has('activeObject')) {
+          this.render();
+        }
+      });
+    }
   }
 
   private storageKey(): string {
@@ -202,6 +385,8 @@ export class LabView {
 
   destroy(): void {
     this.destroyed = true;
+    this.unsubscribeStore?.();
+    this.unsubscribeStore = null;
     this.resultsRenderSeq += 1;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
@@ -278,18 +463,31 @@ export class LabView {
     void this.renderResults();
   }
 
+  private selectedObject(): CosmicObject | null | undefined {
+    return this.opts.getSelectedObject ? this.opts.getSelectedObject() : store.get().activeObject;
+  }
+
   private inputHtml(slot: string): string {
-    const spec = this.manifest?.inputs.find((i) => i.id === slot);
-    if (!spec) return '';
+    const m = this.manifest;
+    const spec = m?.inputs.find((i) => i.id === slot);
+    if (!m || !spec) return '';
     const cur = this.session.inputs[slot];
     const accept = spec.extensions.join(',');
+    const sel = resolveSelectedObjectForSlot(m, spec, this.selectedObject());
+    const safeSlot = escapeHtml(slot);
+    const noteId = `lab-${this.viewId}-${slot.replace(/[^a-zA-Z0-9_-]/g, '_')}-selected-note`;
+    const noteHtml = sel.supported
+      ? `<span class="lab-obj-note" id="${noteId}" data-lab-selected-ready="${safeSlot}">Selected: ${escapeHtml(sel.name ?? '')}</span>`
+      : `<span class="lab-obj-note" id="${noteId}" data-lab-selected-note="${safeSlot}">${escapeHtml(sel.reason)}</span>`;
     return `
-      <div class="lab-field" data-lab-input="${escapeHtml(slot)}">
+      <div class="lab-field" data-lab-input="${safeSlot}">
         <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required ? '' : ' (optional)'}</span>
         <div class="lab-file">
-          <button type="button" class="lab-btn" data-lab-pick>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${escapeHtml(slot)}" hidden tabindex="-1" aria-hidden="true" />
-          ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${escapeHtml(slot)}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
+          <button type="button" class="lab-btn" data-lab-pick>Open file</button><input type="file" accept="${escapeHtml(accept)}" data-lab-file="${safeSlot}" hidden tabindex="-1" aria-hidden="true" />
+          ${spec.example ? `<button type="button" class="lab-btn" data-lab-example="${safeSlot}" data-tooltip="Synthetic demo file shipped with the lab, not an observation">Demo file</button>` : ''}
+          <button type="button" class="lab-btn" data-lab-use-selected="${safeSlot}" data-tooltip="${escapeHtml(sel.reason)}" aria-describedby="${noteId}" ${sel.supported ? '' : 'disabled'}>Use selected object</button>
         </div>
+        ${noteHtml}
         ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${cur.bytes ? ` (${escapeHtml(Number(cur.bytes).toLocaleString())} bytes)` : ''}</span>` : '<span>No file</span>'}
         ${cur?.preview?.length ? `<details><summary>Preview</summary><pre class="lab-pre">${escapeHtml(cur.preview.join('\n'))}</pre></details>` : ''}
       </div>`;
@@ -459,6 +657,19 @@ export class LabView {
         const slot = el.dataset.labExample ?? '';
         const ex = this.manifest?.inputs.find((i) => i.id === slot)?.example ?? 'example';
         this.session.inputs[slot] = { ref: 'example', name: ex.split('/').pop() ?? ex };
+        this.scheduleSave();
+        this.render();
+      });
+    });
+    root.querySelectorAll<HTMLElement>('[data-lab-use-selected]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const slot = el.dataset.labUseSelected ?? '';
+        const m = this.manifest;
+        const spec = m?.inputs.find((i) => i.id === slot);
+        if (!m || !spec) return;
+        const sel = resolveSelectedObjectForSlot(m, spec, this.selectedObject());
+        if (!sel.supported || !sel.ref || !sel.name) return;
+        this.session.inputs[slot] = { ref: sel.ref, name: sel.name };
         this.scheduleSave();
         this.render();
       });

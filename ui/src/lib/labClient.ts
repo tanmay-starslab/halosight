@@ -28,6 +28,8 @@ export interface LabInputSpec {
   required: boolean;
   extensions: string[];
   max_bytes: number;
+  input_kind?: string | null;
+  accepts_directory?: boolean;
   help?: string | null;
   example?: string | null;
 }
@@ -38,6 +40,8 @@ export interface LabManifest {
   summary: string;
   env?: string | null;
   native_fallback?: string | null;
+  input_kind?: string | null;
+  accepts_directory?: boolean;
   upstream: {
     package: string;
     import: string;
