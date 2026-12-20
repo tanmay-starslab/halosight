@@ -445,12 +445,12 @@ def _install_stub_pynbody_tangos(monkeypatch):
             self._sizes = {"dm": dm, "star": star, "gas": gas}
             self._sub = {}
             for fam, n in self._sizes.items():
+                setattr(self, fam, _SubDict(self, fam))
                 if n > 0:
                     s = types.SimpleNamespace(
                         __setitem__=lambda self_s, k, v, _f=fam: self._set_fam(_f, k, v),
                     )
                     self._sub[fam] = s
-                    setattr(self, fam, _SubDict(self, fam))
 
         def _set_fam(self, fam, k, v):
             self.setdefault(f"_{fam}", {})[k] = np.asarray(v, dtype=float)
@@ -499,6 +499,9 @@ def _install_stub_pynbody_tangos(monkeypatch):
         def __init__(self, parent, fam):
             self._p = parent
             self._f = fam
+
+        def __len__(self):
+            return self._p._sizes[self._f]
 
         def __setitem__(self, k, v):
             self._p._set_fam(self._f, k, v)
@@ -606,15 +609,18 @@ def _install_stub_pynbody_tangos(monkeypatch):
     tg_core.get_default_session = lambda: state["session"]
     tg_core.Simulation = lambda name: types.SimpleNamespace(basename=name)
     tg_core.TimeStep = lambda sim, ext: types.SimpleNamespace(sim=sim, extension=ext, redshift=0.0, time_gyr=13.8)
-    tg_core.Halo = lambda ts, hid, *_args: _HaloObj(ts, hid)
+    tg_core_halo = types.ModuleType("tangos.core.halo")
+    tg_core_halo.Halo = lambda ts, hid, *_args: _HaloObj(ts, hid)
     tg_core.get_or_create_dictionary_item = lambda _s, name: name
     tg_core.HaloProperty = lambda h, key, val: h.props.__setitem__(key, val)
     tg_core.HaloLink = lambda *_args: None
+    tg_core.halo = tg_core_halo
     tg.core = tg_core
 
     monkeypatch.setitem(sys.modules, "pynbody", pb)
     monkeypatch.setitem(sys.modules, "tangos", tg)
     monkeypatch.setitem(sys.modules, "tangos.core", tg_core)
+    monkeypatch.setitem(sys.modules, "tangos.core.halo", tg_core_halo)
     return state
 
 
@@ -695,6 +701,8 @@ def _install_stub_ytree(monkeypatch):
         nodes = []
         for idx, ln in enumerate(lines):
             parts = ln.split()
+            if len(parts) == 1 and parts[0].isdigit():
+                continue
             nodes.append(
                 _Node(
                     uid=int(parts[1]) if len(parts) > 1 else idx,

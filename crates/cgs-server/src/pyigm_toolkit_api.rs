@@ -94,14 +94,10 @@ pub async fn pyigm_run_handler(
     State(state): State<AppState>,
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    let prefer_upstream = raw
-        .get("prefer_upstream")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || raw
-            .get("engine_mode")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("upstream"));
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "pyigm");
+    let choice = crate::toolkit_guard::choose_engine_for("pyigm", backend_pref, &raw);
+    let prefer_upstream = choice != crate::toolkit_guard::EngineChoice::Preview;
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let uploaded_rows = raw.get("uploaded_rows").cloned();
 
     let req = match resolve_pyigm_request(raw) {
@@ -185,6 +181,21 @@ pub async fn pyigm_run_handler(
                     }
                 }
                 payload.engine_used = format!("upstream_pyigm ({ver})");
+            } else if strict_upstream {
+                let err_status = if status.is_success() {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    status
+                };
+                let err_msg = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Upstream Python 'pyigm' is unavailable in HaloSight's managed 'cgm' environment.");
+                return (
+                    err_status,
+                    Json(serde_json::json!({ "error": err_msg })),
+                )
+                    .into_response();
             }
         }
     }

@@ -327,8 +327,8 @@
   },
   {
    "backend_mode": "auto",
-   "default_engine": "builtin_rust",
-   "default_run_tries_upstream": false,
+   "default_engine": "upstream",
+   "default_run_tries_upstream": true,
    "env_group": "ppxf",
    "module": "ppxf",
    "python_available": true,

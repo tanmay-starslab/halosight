@@ -330,33 +330,27 @@ async fn run_upstream_rebound_worker(
 /// Run the REBOUND Symplectic N-Body Dynamics Studio (`POST /api/toolkits/rebound/run`).
 pub async fn rebound_toolkit_run_handler(
     State(state): State<AppState>,
-    Json(req): Json<ReboundToolkitRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Result<Json<ReboundToolkitResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let req: ReboundToolkitRequest = serde_json::from_value(raw.clone()).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Invalid REBOUND request payload: {err}") })),
+        )
+    })?;
     if let Err(msg) = validate_rebound_request(&req) {
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))));
     }
 
-    let mode_pref = req
-        .engine_mode
-        .as_deref()
-        .unwrap_or("auto")
-        .trim()
-        .to_ascii_lowercase();
-    let effective_mode = if mode_pref == "auto" {
-        match crate::toolkit_guard::backend_mode(&state, "rebound") {
-            crate::backends_api::BackendExecutionMode::Upstream => "upstream",
-            crate::backends_api::BackendExecutionMode::Preview => "preview",
-            crate::backends_api::BackendExecutionMode::Auto => "auto",
-        }
-    } else {
-        mode_pref.as_str()
-    };
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "rebound");
+    let choice = crate::toolkit_guard::choose_engine_for("rebound", backend_pref, &raw);
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let bridge_status = redact_rebound_bridge_status(probe_rebound_status(&state).await);
 
-    let want_upstream = match effective_mode {
-        "upstream" => true,
-        "preview" => false,
-        _ => bridge_status.available,
+    let want_upstream = match choice {
+        crate::toolkit_guard::EngineChoice::RequireUpstream => true,
+        crate::toolkit_guard::EngineChoice::Preview => false,
+        crate::toolkit_guard::EngineChoice::TryUpstream => bridge_status.available,
     };
 
     let mut fallback_warning: Option<String> = None;
@@ -374,7 +368,7 @@ pub async fn rebound_toolkit_run_handler(
         match run_upstream_rebound_worker(&state, &prepared).await {
             Ok(resp) => return Ok(Json(resp)),
             Err((code, msg)) => {
-                if effective_mode == "upstream" {
+                if strict_upstream {
                     return Err((code, Json(serde_json::json!({ "error": msg }))));
                 }
                 tracing::warn!(

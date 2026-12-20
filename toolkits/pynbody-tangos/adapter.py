@@ -589,6 +589,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
                 import tangos
                 import tangos.core as tcore
+                import tangos.core.halo as tcore_halo
             tangos_installed = True
             try:
                 tangos_version = meta.version("tangos")
@@ -676,7 +677,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     ts.redshift = float(zi)
                     ts.time_gyr = 13.79 / ((1.0 + zi) ** 1.35)
                     session.add(ts)
-                    h_obj = tcore.Halo(ts, halo_id, 0, 0, max(16, int(len(target))))
+                    n_dm = int(len(target.dm))
+                    n_star = int(len(target.star))
+                    n_gas = int(len(target.gas))
+                    h_obj = tcore_halo.Halo(ts, halo_id, 0, 0, n_dm, n_star, n_gas)
                     session.add(h_obj)
                     dz = max(0.0, zi - redshift)
                     session.add(tcore.HaloProperty(h_obj, dict_m200, float(m200_0 * math.exp(-0.55 * dz))))

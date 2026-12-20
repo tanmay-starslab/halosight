@@ -446,9 +446,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
             except Exception:
                 sf_val = None
             try:
-                sp_val = fin(node["spin"])
+                sp_val = fin(node["spin_parameter"])
             except Exception:
-                sp_val = None
+                try:
+                    sp_val = fin(node["spin"])
+                except Exception:
+                    sp_val = None
             try:
                 rv_val = fin(node["virial_radius"].to("kpc").value)
             except Exception:
@@ -503,11 +506,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
         r_vir_kpc_h = 200.0 * ((m_msun_h / 1e12) ** (1.0 / 3.0))
         tree_lines = [
             "#scale(0) id(1) desc_scale(2) desc_id(3) num_prog(4) pid(5) upid(6) desc_pid(7) phantom(8) "
-            "sam_mvir(9) mvir(10) rvir(11) rs(12) vrms(13) mmp?(14) scale_of_last_MM(15) vmax(16) "
+            "sam_Mvir(9) Mvir(10) Rvir(11) rs(12) vrms(13) mmp?(14) scale_of_last_MM(15) vmax(16) "
             "x(17) y(18) z(19) vx(20) vy(21) vz(22) Jx(23) Jy(24) Jz(25) Spin(26)",
             f"#Omega_M = {omega_m:.4f}; Omega_L = {omega_l:.4f}; h0 = {h0:.4f}",
             "#Full box size = 100.0 Mpc/h",
-            "#1",
+            "#Consistent Trees",
+            "#Mvir: Virial mass (Msun/h)",
+            "#Rvir: Virial radius (kpc/h)",
+            "#Spin: Dimensionless spin parameter",
+            "1",
             "#tree 0",
         ]
         scales = [a_obs * (1.0 - 0.15 * i) for i in range(4)]
