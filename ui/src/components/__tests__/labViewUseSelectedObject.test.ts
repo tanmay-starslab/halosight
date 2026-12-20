@@ -130,6 +130,216 @@ describe('LabView "Use selected object" handoff (happy-dom)', () => {
     assert.match(dirInHdf5.reason, /is a directory, not a file/);
   });
 
+  it('rejects virtual URIs, URLs, bare labels, traversal, leading dashes, tilde-user, NUL bytes, drive roots, and disguised files', () => {
+    const hdf5Manifest = makeManifest({});
+    const pynebManifest = makeManifest({
+      id: 'pyneb',
+      name: 'PyNeb',
+      inputs: [
+        {
+          id: 'lines',
+          kind: 'line_flux_table',
+          label: 'Line flux table',
+          required: true,
+          extensions: ['.dat', '.txt', '.csv', '.tsv'],
+          max_bytes: 1_000_000,
+        },
+      ],
+    });
+    const ramsesManifest = makeManifest({
+      id: 'ramses',
+      name: 'RAMSES',
+      inputs: [
+        {
+          id: 'snapshot',
+          kind: 'ramses_output',
+          label: 'RAMSES output_XXXXX directory',
+          required: true,
+          extensions: [],
+          max_bytes: 256_000_000,
+          input_kind: 'directory',
+          accepts_directory: true,
+        },
+      ],
+    });
+
+    const rejectedCases: Array<{
+      name: string;
+      path: string;
+      manifest: LabManifest;
+      reasonPattern: RegExp;
+    }> = [
+      {
+        name: 'universal-upload hdf5',
+        path: 'universal-upload://snapshot.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'universal-upload csv',
+        path: 'universal-upload://particles.csv',
+        manifest: pynebManifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'universal-demo directory',
+        path: 'universal-demo://ramses',
+        manifest: ramsesManifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'demo scheme',
+        path: 'demo://tng50-1/fof_subhalo_tab_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'https URL',
+        path: 'https://example.com/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'http directory URL',
+        path: 'http://example.com/output_00001/',
+        manifest: ramsesManifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 's3 URL',
+        path: 's3://bucket/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'file URL',
+        path: 'file:///data/sims/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'atlas prefix',
+        path: 'atlas:tng50-1:488530',
+        manifest: hdf5Manifest,
+        reasonPattern: /without a local filesystem path/i,
+      },
+      {
+        name: 'bare filename label',
+        path: 'snapshot_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /absolute local filesystem path/i,
+      },
+      {
+        name: 'relative traversal',
+        path: '../secret/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /absolute local filesystem path/i,
+      },
+      {
+        name: 'embedded traversal',
+        path: '/data/../secret/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /\.\./,
+      },
+      {
+        name: 'leading dash relative',
+        path: '-bad/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /invalid/i,
+      },
+      {
+        name: 'leading dash basename',
+        path: '/data/sims/-snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /invalid/i,
+      },
+      {
+        name: 'other user tilde',
+        path: '~root/snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /valid local filesystem path/i,
+      },
+      {
+        name: 'bare tilde slash',
+        path: '~/',
+        manifest: ramsesManifest,
+        reasonPattern: /absolute local filesystem path/i,
+      },
+      {
+        name: 'windows drive root',
+        path: 'C:\\',
+        manifest: ramsesManifest,
+        reasonPattern: /absolute local filesystem path/i,
+      },
+      {
+        name: 'windows UNC path',
+        path: '\\\\server\\share\\snap_099.hdf5',
+        manifest: hdf5Manifest,
+        reasonPattern: /invalid/i,
+      },
+      {
+        name: 'NUL byte',
+        path: '/data/sims/snap_099.hdf5\0',
+        manifest: hdf5Manifest,
+        reasonPattern: /invalid/i,
+      },
+      {
+        name: 'nml file in directory slot',
+        path: '/data/sims/model.nml',
+        manifest: ramsesManifest,
+        reasonPattern: /is a file, not a directory/i,
+      },
+      {
+        name: 'inp file in directory slot',
+        path: '/data/sims/model.inp',
+        manifest: ramsesManifest,
+        reasonPattern: /is a file, not a directory/i,
+      },
+      {
+        name: 'file with trailing slash in directory slot',
+        path: '/data/sims/snap_099.hdf5/',
+        manifest: ramsesManifest,
+        reasonPattern: /is a file, not a directory/i,
+      },
+    ];
+
+    for (const tc of rejectedCases) {
+      const res = resolveSelectedObjectForSlot(
+        tc.manifest,
+        tc.manifest.inputs[0],
+        makeLocalObject({ name: tc.name, hdf5Path: tc.path }),
+      );
+      assert.equal(res.supported, false, `${tc.name} (${tc.path}) should be rejected`);
+      assert.equal(res.ref, null, `${tc.name} must not emit a path ref`);
+      assert.match(res.reason, tc.reasonPattern, `${tc.name} reason mismatch`);
+    }
+
+    // Valid tilde-home and Windows drive paths still work
+    const homeRes = resolveSelectedObjectForSlot(
+      hdf5Manifest,
+      hdf5Manifest.inputs[0],
+      makeLocalObject({ hdf5Path: '~/sims/snap_099.hdf5' }),
+    );
+    assert.deepEqual(homeRes, {
+      supported: true,
+      ref: 'path:~/sims/snap_099.hdf5',
+      name: 'snap_099.hdf5',
+      reason: 'Use local file snap_099.hdf5',
+    });
+
+    const winRes = resolveSelectedObjectForSlot(
+      hdf5Manifest,
+      hdf5Manifest.inputs[0],
+      makeLocalObject({ hdf5Path: 'C:\\data\\sims\\snap_099.hdf5' }),
+    );
+    assert.deepEqual(winRes, {
+      supported: true,
+      ref: 'path:C:\\data\\sims\\snap_099.hdf5',
+      name: 'snap_099.hdf5',
+      reason: 'Use local file snap_099.hdf5',
+    });
+  });
+
   it('disables button with plain tooltip/note for remote-only or unsupported objects, enables on local match, and hands off path on click', async () => {
     const prevObject = store.get().activeObject;
     await withDom(async ({ document }) => {
@@ -186,6 +396,8 @@ describe('LabView "Use selected object" handoff (happy-dom)', () => {
         const remoteNote = view.el.querySelector<HTMLElement>('[data-lab-selected-note="dataset"]');
         assert.ok(remoteNote, 'disabled state should surface a plain note');
         assert.match(remoteNote.textContent ?? '', /remote-only/i);
+        assert.ok(remoteNote.id, 'disabled note must have an id for aria-describedby');
+        assert.equal(remoteBtn.getAttribute('aria-describedby'), remoteNote.id);
         assert.equal(view.el.querySelector('[data-lab-file-name]'), null);
 
         // Run button remains disabled because required input is unset
@@ -213,6 +425,10 @@ describe('LabView "Use selected object" handoff (happy-dom)', () => {
         assert.equal(enabledBtn.disabled, false);
         assert.equal(enabledBtn.dataset.tooltip, 'Use local file snap_099.hdf5');
         assert.equal(view.el.querySelector('[data-lab-selected-note="dataset"]'), null);
+        const readyNote = view.el.querySelector<HTMLElement>('[data-lab-selected-ready="dataset"]');
+        assert.ok(readyNote, 'supported state should display selected object name inline');
+        assert.match(readyNote.textContent ?? '', /snap_099\.hdf5/);
+        assert.equal(enabledBtn.getAttribute('aria-describedby'), readyNote.id);
 
         enabledBtn.click();
         assert.equal(view.el.querySelector('[data-lab-file-name]')?.textContent?.trim(), 'snap_099.hdf5');
