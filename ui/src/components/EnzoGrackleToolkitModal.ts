@@ -954,10 +954,10 @@ export class EnzoGrackleToolkitModal {
             if (this.provenancePillEl) {
               this.provenancePillEl.textContent = `Real Upstream (${eng})`;
             }
-            if (eng === 'pygrackle') {
+            if (eng === 'gracklepy' || eng === 'pygrackle') {
               const medMu = Number(res.result.median_mu);
               const minTc = Number(res.result.min_cooling_time_myr);
-              this.statusEl.textContent = `Upstream pygrackle\u2003median mu = ${fmtFinite(medMu, 3)}\u2003min |t_cool| = ${fmtFinite(minTc, 3, 'Myr')}`;
+              this.statusEl.textContent = `Upstream ${eng}\u2003median mu = ${fmtFinite(medMu, 3)}\u2003min |t_cool| = ${fmtFinite(minTc, 3, 'Myr')}`;
             } else if (eng === 'yt') {
               const z = Number(res.result.current_redshift);
               const fields = Number(res.result.field_count);

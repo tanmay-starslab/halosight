@@ -820,6 +820,155 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
                 self.assertEqual(out_fail["engine_mode"], "analytical_preview")
                 self.assertIsNone(out_fail["result"])
 
+    def test_probe_enzo_grackle_detects_gracklepy_only_and_legacy_pygrackle_fallback(self) -> None:
+        mod = _load_worker_module()
+
+        def fake_find_spec(only_name: str):
+            def _find(name: str):
+                return object() if name == only_name else None
+
+            return _find
+
+        def fake_version(only_dist: str, ver: str):
+            def _ver(dist: str):
+                if dist == only_dist:
+                    return ver
+                raise importlib.metadata.PackageNotFoundError(dist)
+
+            return _ver
+
+        with (
+            mock.patch.object(mod.importlib.util, "find_spec", side_effect=fake_find_spec("gracklepy")),
+            mock.patch.object(mod.importlib.metadata, "version", side_effect=fake_version("gracklepy", "1.2")),
+        ):
+            probe_gp = mod.probe_toolkit("enzo-grackle")
+        self.assertTrue(probe_gp["upstream_available"])
+        by_name = {p["name"]: p for p in probe_gp["packages"]}
+        self.assertTrue(by_name["gracklepy"]["installed"])
+        self.assertEqual(by_name["gracklepy"]["version"], "1.2")
+        self.assertFalse(by_name["pygrackle"]["installed"])
+
+        with (
+            mock.patch.object(mod.importlib.util, "find_spec", side_effect=fake_find_spec("pygrackle")),
+            mock.patch.object(mod.importlib.metadata, "version", side_effect=fake_version("pygrackle", "3.2.0")),
+        ):
+            probe_pg = mod.probe_toolkit("enzo-grackle")
+        self.assertTrue(probe_pg["upstream_available"])
+        by_name_pg = {p["name"]: p for p in probe_pg["packages"]}
+        self.assertFalse(by_name_pg["gracklepy"]["installed"])
+        self.assertTrue(by_name_pg["pygrackle"]["installed"])
+        self.assertEqual(by_name_pg["pygrackle"]["version"], "3.2.0")
+
+    def test_run_enzo_grackle_mocked_gracklepy_uses_submodule_api_without_pygrackle(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy not installed")
+        import numpy as np  # type: ignore
+
+        mod = _load_worker_module()
+        recorded: dict[str, object] = {}
+
+        with tempfile.TemporaryDirectory() as td:
+            data_file = Path(td) / "CloudyData_UVB=HM2012.h5"
+            data_file.write_bytes(b"FAKEHDF5")
+
+            class FakeChem:
+                SolarMetalFractionByMass = 0.01295
+
+                def __init__(self) -> None:
+                    self.use_grackle = 0
+                    self.with_radiative_cooling = 0
+                    self.primordial_chemistry = 0
+                    self.metal_cooling = 0
+                    self.UVbackground = 0
+                    self.LWbackground_intensity = 0.0
+                    self.H2_self_shielding = 0
+                    self.grackle_data_file = ""
+                    self.comoving_coordinates = 1
+                    self.a_units = 0.0
+                    self.a_value = 0.0
+                    self.density_units = 0.0
+                    self.length_units = 0.0
+                    self.time_units = 0.0
+
+                def set_velocity_units(self) -> None:
+                    recorded["set_velocity_units"] = True
+
+                def initialize(self) -> int:
+                    recorded["initialized"] = True
+                    return 1
+
+            class FakeFluidContainer(dict):
+                def calculate_cooling_time(self) -> None:
+                    n = len(self["temperature"])
+                    self["cooling_time"] = np.full(n, -0.25, dtype=float)
+
+                def calculate_temperature(self) -> None:
+                    pass
+
+                def calculate_mean_molecular_weight(self) -> None:
+                    n = len(self["temperature"])
+                    self["mean_molecular_weight"] = np.full(n, 1.24, dtype=float)
+
+            def fake_setup_fc(chem, density, temperature, metal_mass_fraction=0.0, converge=True):
+                fc = FakeFluidContainer()
+                fc["temperature"] = temperature
+                fc["density"] = density
+                return fc
+
+            # Match real gracklepy==1.2 layout where chemistry_data and setup_fluid_container
+            # live under submodules rather than package root, with no legacy pygrackle installed.
+            fake_gracklepy = types.ModuleType("gracklepy")
+            fake_gracklepy.__file__ = str(Path(td) / "gracklepy" / "__init__.py")
+            fake_wrapper = types.ModuleType("gracklepy.grackle_wrapper")
+            fake_wrapper.chemistry_data = FakeChem  # type: ignore[attr-defined]
+            fake_utils = types.ModuleType("gracklepy.utilities")
+            fake_conv = types.ModuleType("gracklepy.utilities.convenience")
+            fake_conv.setup_fluid_container = fake_setup_fc  # type: ignore[attr-defined]
+            fake_consts = types.ModuleType("gracklepy.utilities.physical_constants")
+            fake_consts.mass_hydrogen_cgs = 1.6726219e-24  # type: ignore[attr-defined]
+            fake_consts.sec_per_Myr = 3.15576e13  # type: ignore[attr-defined]
+
+            fake_probe = {
+                "toolkit": "enzo-grackle",
+                "env_group": "cgm",
+                "packages": [
+                    {"name": "gracklepy", "installed": True, "version": "1.2"},
+                    {"name": "pygrackle", "installed": False, "version": None},
+                    {"name": "yt", "installed": False, "version": None},
+                ],
+                "upstream_available": True,
+            }
+
+            with (
+                mock.patch.object(mod, "probe_toolkit", return_value=fake_probe),
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "gracklepy": fake_gracklepy,
+                        "gracklepy.grackle_wrapper": fake_wrapper,
+                        "gracklepy.utilities": fake_utils,
+                        "gracklepy.utilities.convenience": fake_conv,
+                        "gracklepy.utilities.physical_constants": fake_consts,
+                        "pygrackle": None,
+                    },
+                ),
+            ):
+                out = mod.run_enzo_grackle(
+                    None,
+                    None,
+                    {
+                        "redshift": 12.0,
+                        "uv_background": True,
+                        "metal_cooling": True,
+                        "grackle_data_file": str(data_file),
+                    },
+                )
+                self.assertEqual(out["engine_mode"], "upstream")
+                self.assertEqual(out["result"]["engine"], "gracklepy")
+                self.assertTrue(out["result"]["grackle_initialized"])
+                self.assertTrue(recorded.get("initialized"))
+                self.assertEqual(len(out["result"]["cooling_curve"]), 32)
+
     def test_run_enzo_grackle_mocked_yt_guards_non_hdf5_uploads(self) -> None:
         mod = _load_worker_module()
         yt_calls: list[str] = []
