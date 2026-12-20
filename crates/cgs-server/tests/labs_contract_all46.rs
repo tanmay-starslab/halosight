@@ -714,8 +714,13 @@ async fn upload_and_input_path_confinement_rejects_traversal_with_4xx() {
     );
 
     // Traversal / malformed input references on POST /api/labs/run -> 4xx (never 200/500)
+    let etc_passwd_expected_err = if Path::new("/etc/passwd").exists() {
+        "outside allowed user data roots"
+    } else {
+        "does not exist"
+    };
     let bad_refs = [
-        ("path:/etc/passwd", "outside allowed user data roots"),
+        ("path:/etc/passwd", etc_passwd_expected_err),
         ("/etc/passwd", "unknown input reference"),
         (
             &format!("session:{sid}/../../etc/passwd"),
