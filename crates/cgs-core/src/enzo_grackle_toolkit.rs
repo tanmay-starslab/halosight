@@ -1735,18 +1735,20 @@ fn detect_local_enzo_grackle_uncached_candidates(
         }
     }
 
-    // 2. Probe `pygrackle` (`gracklepy` / `pygrackle` dist metadata) and `yt`
+    // 2. Probe `gracklepy` (primary) / legacy `pygrackle` and `yt`
     const PY_PROBE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
-def check(name, dists=()):
-    if iu.find_spec(name) is None:
-        return None
-    for d in (*dists, name):
-        try:
-            return md.version(d)
-        except Exception:
+def check(names, dists=()):
+    for name in names:
+        if iu.find_spec(name) is None:
             continue
-    return "installed"
-print(json.dumps({"pygrackle": check("pygrackle", ("gracklepy", "pygrackle")), "yt": check("yt")}))"#;
+        for d in (*dists, name):
+            try:
+                return md.version(d)
+            except Exception:
+                continue
+        return "installed"
+    return None
+print(json.dumps({"pygrackle": check(("gracklepy", "pygrackle"), ("gracklepy", "pygrackle")), "yt": check(("yt",))}))"#;
 
     let mut pygrackle_available = false;
     let mut pygrackle_version = None;
@@ -2487,6 +2489,80 @@ mod tests {
             assert!(!st_missing.enzo_available);
             assert!(st_missing.enzo_version.is_none());
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn py_probe_detects_gracklepy_only_and_legacy_pygrackle_fallback() {
+        let _lock = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::fs::PermissionsExt;
+
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-gracklepy-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let gracklepy_site = tmp.join("gracklepy_only");
+        let pygrackle_site = tmp.join("pygrackle_only");
+        let empty_site = tmp.join("empty");
+        std::fs::create_dir_all(gracklepy_site.join("gracklepy")).unwrap();
+        std::fs::create_dir_all(gracklepy_site.join("gracklepy-1.2.dist-info")).unwrap();
+        std::fs::write(gracklepy_site.join("gracklepy/__init__.py"), "").unwrap();
+        std::fs::write(
+            gracklepy_site.join("gracklepy-1.2.dist-info/METADATA"),
+            "Metadata-Version: 2.1\nName: gracklepy\nVersion: 1.2\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(pygrackle_site.join("pygrackle")).unwrap();
+        std::fs::create_dir_all(pygrackle_site.join("pygrackle-3.2.0.dist-info")).unwrap();
+        std::fs::write(pygrackle_site.join("pygrackle/__init__.py"), "").unwrap();
+        std::fs::write(
+            pygrackle_site.join("pygrackle-3.2.0.dist-info/METADATA"),
+            "Metadata-Version: 2.1\nName: pygrackle\nVersion: 3.2.0\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(&empty_site).unwrap();
+
+        let make_wrapper = |name: &str, site_dir: &Path| {
+            let wrapper = tmp.join(name);
+            let script = format!(
+                "#!/bin/sh\nexec python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); exec(compile(sys.argv[2], \"<probe>\", \"exec\"))' '{}' \"$2\"\n",
+                site_dir.to_string_lossy()
+            );
+            std::fs::write(&wrapper, script).unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            wrapper.to_string_lossy().into_owned()
+        };
+
+        let gracklepy_py = make_wrapper("py_gracklepy.sh", &gracklepy_site);
+        let pygrackle_py = make_wrapper("py_pygrackle.sh", &pygrackle_site);
+        let empty_py = make_wrapper("py_empty.sh", &empty_site);
+
+        clear_enzo_grackle_status_cache();
+        let st_gracklepy = probe_enzo_grackle_status_with_candidates(&[(&gracklepy_py, true)], true);
+        assert!(st_gracklepy.pygrackle_available);
+        assert_eq!(st_gracklepy.pygrackle_version.as_deref(), Some("1.2"));
+        assert!(st_gracklepy.external_bridge_ready);
+        assert_eq!(st_gracklepy.mode, "dual_engine_ready");
+
+        let st_legacy = probe_enzo_grackle_status_with_candidates(&[(&pygrackle_py, true)], true);
+        assert!(st_legacy.pygrackle_available);
+        assert_eq!(st_legacy.pygrackle_version.as_deref(), Some("3.2.0"));
+        assert!(st_legacy.external_bridge_ready);
+
+        let st_empty = probe_enzo_grackle_status_with_candidates(&[(&empty_py, true)], true);
+        assert!(!st_empty.pygrackle_available);
+        assert!(st_empty.pygrackle_version.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

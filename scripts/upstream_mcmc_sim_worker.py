@@ -57,7 +57,8 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
     "eazy-sextractor": [("eazy", "eazy"), ("sep", "sep"), ("astropy", "astropy")],
     "swift": [("swiftsimio", "swiftsimio"), ("h5py", "h5py"), ("unyt", "unyt")],
     "enzo-grackle": [
-        ("pygrackle", "gracklepy"),
+        ("gracklepy", "gracklepy"),
+        ("pygrackle", "pygrackle"),
         ("yt", "yt"),
         ("h5py", "h5py"),
     ],
@@ -126,7 +127,7 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
     elif toolkit == "swift":
         avail = any(p["installed"] and p["name"] in ("swiftsimio", "h5py") for p in pkgs)
     elif toolkit == "enzo-grackle":
-        avail = any(p["installed"] and p["name"] in ("pygrackle", "yt") for p in pkgs)
+        avail = any(p["installed"] and p["name"] in ("gracklepy", "pygrackle", "yt") for p in pkgs)
     elif toolkit == "gizmo-fire":
         avail = any(p["installed"] and p["name"] == "gizmo_analysis" for p in pkgs)
     elif toolkit == "arepo-sublink":
@@ -2036,7 +2037,7 @@ def _sanitize_grackle_data_filename(raw: str) -> str | None:
     return trimmed
 
 
-def _resolve_grackle_data_file(params: dict[str, Any], pygrackle_mod: Any) -> Path | None:
+def _resolve_grackle_data_file(params: dict[str, Any], grackle_mod: Any) -> Path | None:
     raw_requested = str(params.get("grackle_data_file") or "").strip().strip('"').strip("'")
     safe_name = _sanitize_grackle_data_filename(raw_requested) if raw_requested else None
 
@@ -2072,7 +2073,7 @@ def _resolve_grackle_data_file(params: dict[str, Any], pygrackle_mod: Any) -> Pa
     env_dir = os.environ.get("GRACKLE_INPUT_DATA_DIR", "").strip()
     if env_dir:
         allowed_dirs.append(Path(env_dir))
-    mod_file = getattr(pygrackle_mod, "__file__", None)
+    mod_file = getattr(grackle_mod, "__file__", None)
     if mod_file:
         pkg_dir = Path(mod_file).resolve().parent
         allowed_dirs.extend([
@@ -2122,7 +2123,9 @@ def _merge_enzo_param_cards(params: dict[str, Any], cards: dict[str, str]) -> di
 
 def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("enzo-grackle")
-    has_grackle = any(p["name"] == "pygrackle" and p["installed"] for p in probe["packages"])
+    has_gracklepy = any(p["name"] == "gracklepy" and p["installed"] for p in probe["packages"])
+    has_pygrackle = any(p["name"] == "pygrackle" and p["installed"] for p in probe["packages"])
+    has_grackle = has_gracklepy or has_pygrackle
     has_yt = any(p["name"] == "yt" and p["installed"] for p in probe["packages"])
     if not (has_grackle or has_yt):
         return {
@@ -2130,7 +2133,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             "upstream_available": False,
             "env_group": "cgm",
             "packages": probe["packages"],
-            "warnings": ["Neither pygrackle/gracklepy nor yt is installed in the active environment."],
+            "warnings": ["Neither gracklepy/pygrackle nor yt is installed in the active environment."],
             "result": None,
         }
 
@@ -2143,11 +2146,51 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
         extra_warnings.extend(param_info.get("warnings", []))
 
     if has_grackle:
+        pkg_name = "gracklepy" if has_gracklepy else "pygrackle"
         try:
             import numpy as np  # type: ignore
-            import pygrackle  # type: ignore
-            from pygrackle import chemistry_data, setup_fluid_container  # type: ignore
-            from pygrackle.utilities.physical_constants import mass_hydrogen_cgs, sec_per_Myr  # type: ignore
+
+            # Import gracklepy first when available, with legacy pygrackle fallback (explicit static imports for SAST)
+            grackle_mod: Any = None
+            if has_gracklepy:
+                try:
+                    import gracklepy as grackle_mod  # type: ignore
+
+                    pkg_name = "gracklepy"
+                except ImportError:
+                    import pygrackle as grackle_mod  # type: ignore
+
+                    pkg_name = "pygrackle"
+            else:
+                try:
+                    import pygrackle as grackle_mod  # type: ignore
+
+                    pkg_name = "pygrackle"
+                except ImportError:
+                    import gracklepy as grackle_mod  # type: ignore
+
+                    pkg_name = "gracklepy"
+
+            chemistry_data = getattr(grackle_mod, "chemistry_data", None)
+            setup_fluid_container = getattr(grackle_mod, "setup_fluid_container", None)
+            if pkg_name == "gracklepy":
+                if chemistry_data is None:
+                    from gracklepy.grackle_wrapper import chemistry_data  # type: ignore
+                if setup_fluid_container is None:
+                    from gracklepy.utilities.convenience import setup_fluid_container  # type: ignore
+                from gracklepy.utilities.physical_constants import (  # type: ignore
+                    mass_hydrogen_cgs,
+                    sec_per_Myr,
+                )
+            else:
+                if chemistry_data is None:
+                    from pygrackle.grackle_wrapper import chemistry_data  # type: ignore
+                if setup_fluid_container is None:
+                    from pygrackle.utilities.convenience import setup_fluid_container  # type: ignore
+                from pygrackle.utilities.physical_constants import (  # type: ignore
+                    mass_hydrogen_cgs,
+                    sec_per_Myr,
+                )
 
             chem = chemistry_data()
             chem.use_grackle = 1
@@ -2161,7 +2204,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             chem.LWbackground_intensity = float(effective_params.get("j21_lw", 0.0) or 0.0)
             chem.H2_self_shielding = 3
 
-            data_file = _resolve_grackle_data_file(effective_params, pygrackle)
+            data_file = _resolve_grackle_data_file(effective_params, grackle_mod)
             if data_file is not None:
                 chem.grackle_data_file = str(data_file)
             elif chem.UVbackground or chem.metal_cooling:
@@ -2179,7 +2222,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             chem.set_velocity_units()
             init_rc = chem.initialize()
             if init_rc is not None and int(init_rc) == 0:
-                raise RuntimeError("pygrackle chemistry_data.initialize() returned 0")
+                raise RuntimeError(f"{pkg_name} chemistry_data.initialize() returned 0")
 
             log10_nh = float(effective_params.get("log10_nh_cm3", 3.0) or 0.0)
             nh_ref = 10.0 ** max(-6.0, min(8.0, log10_nh))
@@ -2209,7 +2252,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
                 "packages": probe["packages"],
                 "warnings": extra_warnings,
                 "result": {
-                    "engine": "pygrackle",
+                    "engine": pkg_name,
                     "filename": filename,
                     "primordial_chemistry": int(chem.primordial_chemistry),
                     "metal_cooling": bool(chem.metal_cooling),
@@ -2231,7 +2274,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
                 },
             }
         except Exception as exc:
-            extra_warnings.append(f"pygrackle initialization/cooling failed ({exc}); using Analytical Preview.")
+            extra_warnings.append(f"{pkg_name} initialization/cooling failed ({exc}); using Analytical Preview.")
 
     # yt fallback for Enzo AMR HDF5 inspection (never pass .param/.csv to yt.load)
     if has_yt and file_path is not None and filename:

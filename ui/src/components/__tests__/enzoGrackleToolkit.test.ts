@@ -368,10 +368,10 @@ describe('EnzoGrackleToolkitModal presets, formatting, WCAG 2.2 AA, and registra
               engine_mode: 'upstream',
               upstream_available: true,
               env_group: 'cgm',
-              packages: [{ name: 'pygrackle', installed: true, version: '3.2.0' }],
+              packages: [{ name: 'gracklepy', installed: true, version: '1.2' }],
               warnings: [],
               result: {
-                engine: 'pygrackle',
+                engine: 'gracklepy',
                 grackle_initialized: true,
                 median_mu: 1.23,
                 min_cooling_time_myr: 0.42,
@@ -487,6 +487,10 @@ describe('EnzoGrackleToolkitModal presets, formatting, WCAG 2.2 AA, and registra
         }
         const badge = modal.el.querySelector('[data-rt-badge]')!;
         assert.match(badge.textContent ?? '', /^Upstream/);
+        assert.match(
+          modal.el.querySelector('[data-role="status"]')?.textContent ?? '',
+          /Upstream gracklepy\s+median mu =/,
+        );
 
         // Editing slider resets provenance back to Analytical Preview
         j21Slider.value = '-3';
