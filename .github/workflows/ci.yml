@@ -276,7 +276,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - python-version: "3.9"
+          - python-version: "3.10"
             os: ubuntu-22.04
           - python-version: "3.12"
             os: ubuntu-latest
@@ -293,13 +293,13 @@ jobs:
           cache: pip
           cache-dependency-path: |
             .github/requirements/python-sdk-*.txt
-            .github/requirements/py39/*.txt
+            .github/requirements/py310/*.txt
             python/cgs_client/pyproject.toml
 
       - name: Install SDK test & build tools
         run: |
-          if [ "${{ matrix.python-version }}" = "3.9" ]; then
-            python -m pip install -r .github/requirements/py39/python-sdk-base.txt
+          if [ "${{ matrix.python-version }}" = "3.10" ]; then
+            python -m pip install -r .github/requirements/py310/python-sdk-base.txt
           else
             python -m pip install -r .github/requirements/python-sdk-typed.txt
           fi
@@ -312,7 +312,7 @@ jobs:
           python -m pytest -q python/cgs_client/tests
 
       - name: Type-check cgs_client with mypy --strict
-        if: matrix.python-version != '3.9'
+        if: matrix.python-version != '3.10'
         run: python -m mypy --strict python/cgs_client/cgs_client
 
       - name: Build sdist/wheel and verify isolated wheel & sdist installs + halosight-mcp

@@ -137,6 +137,6 @@ exact 128^3 5.1 s; `x-cgs-fetch-ms` 3.1 ms.
 - Parity against the hosted cubes (a native brick at exactly the L2 voxel compared with the hosted L2 cube) was not run,
   so "no popping" rests on using the same per-cell values, kernel support and encoding, not on a measured comparison.
   The hosted manifest's L0 deposit block reports 2,026,865 elements against 2,028,706 cells in the cache; not resolved.
-- The upload (`scripts/upload_hybrid_zoom_hf.py`) has not been run: the owner must log in to Hugging Face first. The
-  dataset is created private; check the IllustrisTNG terms before making per-cell data public.
+- Uploaded publicly at `tanmay-starslab/tng50-sub488530-native` (`gas.cgsn` 113,607,536 B, `gas.cgs-idx` 341,328 B,
+  `pack.json` 82,477 B); IllustrisTNG data terms are recorded in `USEOFDATA.md` Section 7.
 - Only a local file source was exercised end to end; the HF path is tested against a local Range server only.

@@ -217,4 +217,41 @@ describe('Phase A1: SettingsModal Scientific Backends UI (mounted)', () => {
       assert.ok(!copied[0].includes('bagpipes'), 'installed package is not');
     });
   });
+
+  it('suppresses host probe_warning error banner when managed envs are active', async () => {
+    const prev = globalThis.fetch;
+    try {
+      await withDom(async () => {
+        const managedPayload = {
+          ...payload,
+          python_version: '3.9.6',
+          env_type: 'system',
+          probe_error: null,
+          probe_warning: 'Host Python fallback (python3) is 3.9.6.',
+          packages: [{ ...pkg('bagpipes', true), env_group: 'sed' }],
+        };
+        globalThis.fetch = (async (u: RequestInfo | URL) =>
+          new Response(
+            JSON.stringify(
+              String(u).includes('/api/backends/status')
+                ? managedPayload
+                : { ok: true, groups: [], ops: [] },
+            ),
+            { status: 200 },
+          )) as typeof fetch;
+        const modal = new SettingsModal();
+        document.body.appendChild(modal.el);
+        modal.open('scientific_backends');
+        await new Promise((r) => setTimeout(r, 60));
+        try {
+          const errEl = modal.el.querySelector<HTMLElement>('[data-slot="backends-error"]')!;
+          assert.equal(errEl.hidden, true, 'probe_warning should not show error banner when managed env is active');
+        } finally {
+          modal.close({ silent: true });
+        }
+      });
+    } finally {
+      globalThis.fetch = prev;
+    }
+  });
 });

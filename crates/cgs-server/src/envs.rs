@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -43,6 +43,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 pub const PYTHON_VERSION: &str = "3.12";
+/// Minimum supported host Python fallback version (`3.10`). Legacy `3.9.x` (such as macOS
+/// `/usr/bin/python3` 3.9.6) is refused when probing host fallbacks; managed envs use `uv`
+/// to download modern CPython independently of the host interpreter.
+pub const MIN_HOST_PYTHON: (u32, u32) = (3, 10);
 const UV_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_CONCURRENT_OPS: usize = 2;
 /// shortcut: rough wheel-to-disk unpack factor for the free-space check; measure per group later.
@@ -66,11 +70,90 @@ const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppx
 
 /// Self-test run inside the new env with `python -I`: import every module listed under
 /// `[tool.halosight] selftest-imports` and record the interpreter version.
-const SELFTEST_PY: &str = r#"
-import importlib, json, platform, sys, tomllib
-with open(sys.argv[1], "rb") as fh:
-    cfg = tomllib.load(fh)
-mods = cfg.get("tool", {}).get("halosight", {}).get("selftest-imports", [])
+/// Supports Python 3.10+ (uses `tomllib` on 3.11+, `tomli` if installed, else a pure-stdlib fallback).
+const SELFTEST_PY: &str = r##"
+import ast, importlib, json, platform, re, sys
+
+def _load_selftest_imports(path):
+    try:
+        import tomllib
+        with open(path, "rb") as fh:
+            return tomllib.load(fh).get("tool", {}).get("halosight", {}).get("selftest-imports", [])
+    except ImportError:
+        pass
+    try:
+        import tomli
+        with open(path, "rb") as fh:
+            return tomli.load(fh).get("tool", {}).get("halosight", {}).get("selftest-imports", [])
+    except ImportError:
+        pass
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = fh.readlines()
+    in_hs = False
+    collecting = False
+    buf = []
+    depth = 0
+    for raw in lines:
+        out, q, esc = [], None, False
+        for ch in raw:
+            if esc:
+                out.append(ch)
+                esc = False
+                continue
+            if ch == "\\" and q == '"':
+                out.append(ch)
+                esc = True
+                continue
+            if q:
+                out.append(ch)
+                if ch == q:
+                    q = None
+            elif ch in ('"', "'"):
+                q = ch
+                out.append(ch)
+            elif ch == "#":
+                break
+            else:
+                out.append(ch)
+        s = "".join(out).strip()
+        if not s:
+            continue
+        if s.startswith("[") and not collecting:
+            in_hs = re.sub(r"\s+", "", s) == "[tool.halosight]"
+            continue
+        if not in_hs:
+            continue
+        if not collecting:
+            m = re.match(r"^selftest-imports\s*=\s*(.*)$", s)
+            if not m:
+                continue
+            rhs = m.group(1)
+            collecting = True
+        else:
+            rhs = s
+        buf.append(rhs)
+        q, esc = None, False
+        for ch in rhs:
+            if esc:
+                esc = False
+                continue
+            if ch == "\\" and q == '"':
+                esc = True
+                continue
+            if q:
+                if ch == q:
+                    q = None
+            elif ch in ('"', "'"):
+                q = ch
+            elif ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+        if depth <= 0 and buf:
+            break
+    return ast.literal_eval(" ".join(buf)) if buf else []
+
+mods = _load_selftest_imports(sys.argv[1])
 res = {"python": platform.python_version(), "imports": {}, "ok": True}
 for m in mods:
     try:
@@ -84,7 +167,7 @@ with open(sys.argv[2], "w") as fh:
 for m, r in res["imports"].items():
     print("import " + m + ": " + r)
 sys.exit(0 if res["ok"] else 1)
-"#;
+"##;
 
 // ---------------------------------------------------------------------------------------------
 // Group specs and lock parsing
@@ -95,6 +178,666 @@ pub struct GroupSpec {
     pub id: String,
     pub pyproject: String,
     pub lock: String,
+    pub python_version: String,
+}
+
+/// Alias for `GroupSpec` representing a managed environment group definition.
+pub type EnvGroup = GroupSpec;
+
+/// Result of probing a host Python fallback interpreter against `MIN_HOST_PYTHON`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HostPythonProbe {
+    pub executable: String,
+    pub version: Option<String>,
+    pub ok: bool,
+    pub diagnostic: Option<String>,
+}
+
+/// Target operating system used to format actionable preflight install hints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostOs {
+    Macos,
+    Linux,
+    Windows,
+    Other,
+}
+
+impl HostOs {
+    pub fn current() -> Self {
+        match std::env::consts::OS {
+            "macos" => Self::Macos,
+            "linux" => Self::Linux,
+            "windows" => Self::Windows,
+            _ => Self::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Single check entry inside a `GroupPreflightReport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PreflightCheck {
+    pub id: String,
+    pub ok: bool,
+    pub status: String,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+/// Host probe inputs for `preflight_group_install_with_probe` (separates I/O from decision logic).
+#[derive(Clone, Debug)]
+pub struct PreflightProbe {
+    pub os: HostOs,
+    pub uv_found: bool,
+    pub uv_bootstrap_version: Option<String>,
+    pub git_available: bool,
+    pub git_lfs_available: bool,
+    pub free_bytes: Option<u64>,
+}
+
+/// Structured pre-install readiness report for a managed environment group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GroupPreflightReport {
+    pub group: String,
+    pub python_version: String,
+    pub os: HostOs,
+    pub ok: bool,
+    pub needs_git: bool,
+    pub needs_git_lfs: bool,
+    pub uv_available: bool,
+    pub uv_auto_bootstrap: bool,
+    pub git_available: bool,
+    pub git_lfs_available: bool,
+    pub required_bytes: u64,
+    pub free_bytes: Option<u64>,
+    pub disk_ok: bool,
+    pub blocking_reason: Option<String>,
+    pub checks: Vec<PreflightCheck>,
+    pub install_hints: Vec<String>,
+}
+
+impl GroupPreflightReport {
+    /// Map the first failing preflight check to its HTTP status code and actionable error message.
+    pub fn blocking_http_error(&self) -> Option<(StatusCode, String)> {
+        if self.ok {
+            return None;
+        }
+        let failing = self.checks.iter().find(|c| !c.ok);
+        let status = match failing.map(|c| c.id.as_str()) {
+            Some("disk_space") => StatusCode::INSUFFICIENT_STORAGE,
+            Some("git") | Some("git_lfs") => StatusCode::FAILED_DEPENDENCY,
+            _ => StatusCode::CONFLICT,
+        };
+        let msg = self
+            .blocking_reason
+            .clone()
+            .unwrap_or_else(|| "Environment preflight failed.".to_string());
+        Some((status, msg))
+    }
+}
+
+/// Parse `(major, minor)` from a Python version string such as `"3.9.6"`, `"Python 3.12.4"`, or `"3.11"`.
+pub fn parse_python_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let rest = if let Some(idx) = trimmed.to_ascii_lowercase().strip_prefix("python") {
+        trimmed[trimmed.len() - idx.len()..].trim_start()
+    } else {
+        trimmed
+    };
+    let token = rest.split_whitespace().next()?;
+    let mut parts = token.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+    let minor: u32 = minor_digits.parse().ok()?;
+    Some((major, minor))
+}
+
+fn normalize_python_version_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = if let Some(idx) = trimmed.to_ascii_lowercase().strip_prefix("python") {
+        trimmed[trimmed.len() - idx.len()..].trim_start()
+    } else {
+        trimmed
+    };
+    let token = rest.split_whitespace().next()?;
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Where a probed host Python interpreter came from, used to tailor diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostPythonSource {
+    /// Implicit fallback discovery (`python3` on PATH).
+    Fallback,
+    /// Active virtual/conda environment (`CGS_PYTHON_ENV`, `VIRTUAL_ENV`, `CONDA_PREFIX`).
+    Environment,
+    /// Explicit interpreter override via `CGS_PYTHON`.
+    ExplicitCgsPython,
+}
+
+impl HostPythonSource {
+    fn subject(self, executable: &str) -> String {
+        match self {
+            Self::Fallback => format!("Host Python fallback ({executable})"),
+            Self::Environment => format!("Active Python environment ({executable})"),
+            Self::ExplicitCgsPython => format!("Configured CGS_PYTHON interpreter ({executable})"),
+        }
+    }
+
+    fn remediation(self, min_str: &str) -> String {
+        match self {
+            Self::Fallback | Self::Environment => format!(
+                "Install a managed environment in HaloSight so uv downloads CPython automatically, \
+                 or set CGS_PYTHON to a Python {min_str}+ interpreter."
+            ),
+            Self::ExplicitCgsPython => format!(
+                "Point CGS_PYTHON to a Python {min_str}+ interpreter, or unset CGS_PYTHON and \
+                 install a managed environment in HaloSight so uv downloads CPython automatically."
+            ),
+        }
+    }
+}
+
+/// Validate a Python interpreter version against `MIN_HOST_PYTHON` (`(3, 10)`) with source-aware wording.
+pub fn validate_host_python_version_for_source(
+    executable: &str,
+    version_output: &str,
+    source: HostPythonSource,
+) -> Result<(u32, u32), String> {
+    let min_str = format!("{}.{}", MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1);
+    let subject = source.subject(executable);
+    let remediation = source.remediation(&min_str);
+    let Some((major, minor)) = parse_python_major_minor(version_output) else {
+        return Err(format!(
+            "Could not parse Python version from {subject} ({version_output:?}). \
+             HaloSight requires Python {min_str}+. {remediation}"
+        ));
+    };
+    if (major, minor) < MIN_HOST_PYTHON {
+        let found = normalize_python_version_token(version_output)
+            .unwrap_or_else(|| format!("{major}.{minor}"));
+        return Err(format!(
+            "{subject} is {found}, which is below HaloSight's minimum \
+             supported Python {min_str}+ (legacy Python 3.9.x such as macOS /usr/bin/python3 3.9.6 \
+             is not supported). {remediation}"
+        ));
+    }
+    Ok((major, minor))
+}
+
+/// Validate a host Python fallback version against `MIN_HOST_PYTHON` (`(3, 10)`).
+/// Refuses legacy `3.9.x` (e.g. macOS `/usr/bin/python3` 3.9.6) with a clear diagnostic pointing
+/// users to HaloSight's managed `uv` Python download.
+pub fn validate_host_python_version(
+    executable: &str,
+    version_output: &str,
+) -> Result<(u32, u32), String> {
+    validate_host_python_version_for_source(executable, version_output, HostPythonSource::Fallback)
+}
+
+/// Probe a host Python executable and check its version against `MIN_HOST_PYTHON`.
+pub fn probe_host_python(executable: &str) -> HostPythonProbe {
+    let mut attempt = 0u8;
+    let output = loop {
+        let res = std::process::Command::new(executable)
+            .args([
+                "-c",
+                "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+            ])
+            .stdin(Stdio::null())
+            .output();
+        match res {
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 =>
+            {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => break other,
+        }
+    };
+    match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let ver = normalize_python_version_token(&stdout);
+            match validate_host_python_version(executable, &stdout) {
+                Ok(_) => HostPythonProbe {
+                    executable: executable.to_string(),
+                    version: ver,
+                    ok: true,
+                    diagnostic: None,
+                },
+                Err(diag) => HostPythonProbe {
+                    executable: executable.to_string(),
+                    version: ver,
+                    ok: false,
+                    diagnostic: Some(diag),
+                },
+            }
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                stderr.chars().take(200).collect()
+            };
+            HostPythonProbe {
+                executable: executable.to_string(),
+                version: None,
+                ok: false,
+                diagnostic: Some(format!(
+                    "Host Python fallback ({executable}) failed version probe ({detail}). \
+                     Install a managed environment so uv downloads CPython automatically, or set CGS_PYTHON."
+                )),
+            }
+        }
+        Err(err) => HostPythonProbe {
+            executable: executable.to_string(),
+            version: None,
+            ok: false,
+            diagnostic: Some(format!(
+                "Host Python fallback ({executable}) could not be executed ({err}). \
+                 Install a managed environment so uv downloads CPython automatically, or set CGS_PYTHON."
+            )),
+        },
+    }
+}
+
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_kv<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let val = rest.strip_prefix('=')?.trim();
+    if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+    {
+        Some(&val[1..val.len() - 1])
+    } else {
+        Some(val)
+    }
+}
+
+fn normalize_toml_header(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.starts_with("[[") {
+        Some(trimmed.chars().filter(|c| !c.is_whitespace()).collect())
+    } else {
+        None
+    }
+}
+
+fn looks_like_pep440_range(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.split(',').all(|clause| {
+            let c = clause.trim();
+            ["===", "~=", ">=", "<=", "!=", "==", ">", "<"]
+                .iter()
+                .find_map(|op| c.strip_prefix(op))
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty() && v.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+        })
+}
+
+/// Strictly resolve per-group Python `major.minor` from `pyproject.toml`: checks
+/// `[tool.halosight] python-version` (or `python_version`) first, then `[project] requires-python = "==X.Y.*"`,
+/// returning an error for malformed or `< MIN_HOST_PYTHON` values.
+pub fn try_resolve_group_python_version(pyproject: &str) -> Result<String, String> {
+    let min_str = format!("{}.{}", MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1);
+    let mut section: Option<String> = None;
+    let mut project_req: Option<String> = None;
+
+    for raw_line in pyproject.lines() {
+        let t = strip_toml_inline_comment(raw_line).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = normalize_toml_header(t) {
+            section = Some(hdr);
+            continue;
+        }
+        match section.as_deref() {
+            Some("[tool.halosight]") => {
+                for key in ["python-version", "python_version"] {
+                    if let Some(candidate) = parse_toml_kv(t, key) {
+                        let Some((maj, min)) = parse_python_major_minor(candidate) else {
+                            return Err(format!(
+                                "Malformed [tool.halosight].{key} value {candidate:?}"
+                            ));
+                        };
+                        if (maj, min) < MIN_HOST_PYTHON {
+                            return Err(format!(
+                                "[tool.halosight].{key} {maj}.{min} is below minimum supported Python {min_str}"
+                            ));
+                        }
+                        return Ok(format!("{maj}.{min}"));
+                    }
+                }
+            }
+            Some("[project]") if project_req.is_none() => {
+                if let Some(raw) = parse_toml_kv(t, "requires-python") {
+                    project_req = Some(raw.trim().to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(raw) = project_req {
+        if let Some(exact) = raw.strip_prefix("==") {
+            let base = exact.trim().trim_end_matches(".*");
+            let Some((maj, min)) = parse_python_major_minor(base) else {
+                return Err(format!("Malformed [project].requires-python {raw:?}"));
+            };
+            if (maj, min) < MIN_HOST_PYTHON {
+                return Err(format!(
+                    "[project].requires-python {raw:?} is below minimum supported Python {min_str}"
+                ));
+            }
+            return Ok(format!("{maj}.{min}"));
+        }
+        if !looks_like_pep440_range(&raw) {
+            return Err(format!("Malformed [project].requires-python {raw:?}"));
+        }
+    }
+
+    Ok(PYTHON_VERSION.to_string())
+}
+
+/// Extract per-group Python `major.minor` from `pyproject.toml`: checks
+/// `[tool.halosight] python-version` (or `python_version`) first, then `[project] requires-python = "==X.Y.*"`,
+/// defaulting to `PYTHON_VERSION` (`"3.12"`). Logs a warning if a configured value is malformed or `< 3.10`.
+pub fn resolve_group_python_version(pyproject: &str) -> String {
+    match try_resolve_group_python_version(pyproject) {
+        Ok(ver) => ver,
+        Err(err) => {
+            tracing::warn!("{err}; falling back to Python {PYTHON_VERSION}");
+            PYTHON_VERSION.to_string()
+        }
+    }
+}
+
+pub fn uv_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: brew install uv (or set CGS_UV)",
+        HostOs::Linux => "Linux: curl -LsSf https://astral.sh/uv/install.sh | sh (or set CGS_UV)",
+        HostOs::Windows => {
+            "Windows: winget install --id=astral-sh.uv -e (or set CGS_UV)"
+        }
+        HostOs::Other => "Install uv (https://docs.astral.sh/uv/) or set CGS_UV",
+    }
+}
+
+pub fn git_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: xcode-select --install (or brew install git)",
+        HostOs::Linux => "Linux: sudo apt install git (Debian/Ubuntu) or sudo dnf install git",
+        HostOs::Windows => "Windows: winget install --id Git.Git -e",
+        HostOs::Other => "Install git and ensure it is on PATH",
+    }
+}
+
+pub fn git_lfs_install_hint(os: HostOs) -> &'static str {
+    match os {
+        HostOs::Macos => "macOS: brew install git-lfs && git lfs install",
+        HostOs::Linux => {
+            "Linux: sudo apt install git-lfs && git lfs install (or conda install -c conda-forge git-lfs)"
+        }
+        HostOs::Windows => "Windows: winget install --id GitHub.GitLFS -e && git lfs install",
+        HostOs::Other => "Install git-lfs and run `git lfs install`",
+    }
+}
+
+pub fn disk_space_hint(os: HostOs, needed_mb: u64) -> String {
+    match os {
+        HostOs::Macos => format!(
+            "macOS: free at least {needed_mb} MB on ~/Library/Application Support/HaloSight, clear uv cache, or point CGS_ENVS_DIR to another volume."
+        ),
+        HostOs::Linux => format!(
+            "Linux: free at least {needed_mb} MB on $XDG_DATA_HOME/halosight, clear uv cache, or set CGS_ENVS_DIR to a larger filesystem."
+        ),
+        HostOs::Windows => format!(
+            "Windows: free at least {needed_mb} MB on %LOCALAPPDATA%\\HaloSight, clear uv cache, or set CGS_ENVS_DIR to another drive."
+        ),
+        HostOs::Other => format!(
+            "Free at least {needed_mb} MB on the environments root, clear uv cache, or set CGS_ENVS_DIR."
+        ),
+    }
+}
+
+/// Evaluate pre-install dependencies and disk threshold for a group from probed host state.
+pub fn preflight_group_install_with_probe(
+    spec: &GroupSpec,
+    probe: &PreflightProbe,
+) -> GroupPreflightReport {
+    let py_ver = spec.python_version();
+    let pkgs = parse_lock_for_python(&spec.lock, py_ver);
+    let needs_git = pkgs.iter().any(|p| p.git);
+    let needs_git_lfs = spec.needs_git_lfs();
+    let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
+    let required_bytes = 2 * estimate;
+
+    let mut checks = Vec::with_capacity(4);
+    let mut install_hints = Vec::new();
+    let mut blocking_reason: Option<String> = None;
+
+    // 1. uv availability / auto-bootstrap
+    let uv_auto_bootstrap = !probe.uv_found && probe.uv_bootstrap_version.is_some();
+    let uv_ok = probe.uv_found || uv_auto_bootstrap;
+    let uv_check = if probe.uv_found {
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: format!("uv is ready (will manage CPython {py_ver})."),
+            hint: None,
+        }
+    } else if let Some(ref ver) = probe.uv_bootstrap_version {
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: true,
+            status: "auto_bootstrap".to_string(),
+            message: format!(
+                "uv {ver} will be bootstrapped automatically (sha256-verified) to install CPython {py_ver}."
+            ),
+            hint: None,
+        }
+    } else {
+        let hint = uv_install_hint(probe.os).to_string();
+        let msg = format!(
+            "uv was not found and no bundled bootstrap archive is available for this platform. {hint}."
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "uv".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(uv_check);
+
+    // 2. git (when group has git dependencies)
+    let git_ok = !needs_git || probe.git_available;
+    let git_check = if !needs_git {
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: true,
+            status: "not_required".to_string(),
+            message: "No git dependencies in lockfile.".to_string(),
+            hint: None,
+        }
+    } else if probe.git_available {
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: "git is available for source dependencies.".to_string(),
+            hint: None,
+        }
+    } else {
+        let hint = git_install_hint(probe.os).to_string();
+        let msg = format!(
+            "The {} environment builds packages from git, and git was not found on this machine. {hint}.",
+            spec.id
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "git".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(git_check);
+
+    // 3. git-lfs (when group fetches from git-lfs backed repositories such as CIGALE)
+    let git_lfs_ok = !needs_git_lfs || probe.git_lfs_available;
+    let git_lfs_check = if !needs_git_lfs {
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: true,
+            status: "not_required".to_string(),
+            message: "git-lfs is not required for this environment.".to_string(),
+            hint: None,
+        }
+    } else if probe.git_lfs_available {
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: "git-lfs is available.".to_string(),
+            hint: None,
+        }
+    } else {
+        let hint = git_lfs_install_hint(probe.os).to_string();
+        let msg = format!(
+            "The {} environment requires git-lfs to fetch repository data, and git-lfs was not found on this machine. {hint}.",
+            spec.id
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "git_lfs".to_string(),
+            ok: false,
+            status: "missing".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(git_lfs_check);
+
+    // 4. Disk space threshold on env root
+    let disk_ok = probe
+        .free_bytes
+        .is_none_or(|free| free >= required_bytes);
+    let disk_check = if disk_ok {
+        PreflightCheck {
+            id: "disk_space".to_string(),
+            ok: true,
+            status: "ready".to_string(),
+            message: match probe.free_bytes {
+                Some(free) => format!(
+                    "{} MB free ({} MB needed).",
+                    free >> 20,
+                    required_bytes >> 20
+                ),
+                None => format!("About {} MB needed.", required_bytes >> 20),
+            },
+            hint: None,
+        }
+    } else {
+        let free = probe.free_bytes.unwrap_or(0);
+        let needed_mb = required_bytes >> 20;
+        let hint = disk_space_hint(probe.os, needed_mb);
+        let msg = format!(
+            "Not enough disk space: {} MB free, about {} MB needed. {hint}",
+            free >> 20,
+            needed_mb
+        );
+        install_hints.push(hint.clone());
+        if blocking_reason.is_none() {
+            blocking_reason = Some(msg.clone());
+        }
+        PreflightCheck {
+            id: "disk_space".to_string(),
+            ok: false,
+            status: "insufficient".to_string(),
+            message: msg,
+            hint: Some(hint),
+        }
+    };
+    checks.push(disk_check);
+
+    let ok = uv_ok && git_ok && git_lfs_ok && disk_ok;
+
+    GroupPreflightReport {
+        group: spec.id.clone(),
+        python_version: py_ver.to_string(),
+        os: probe.os,
+        ok,
+        needs_git,
+        needs_git_lfs,
+        uv_available: probe.uv_found,
+        uv_auto_bootstrap,
+        git_available: probe.git_available,
+        git_lfs_available: probe.git_lfs_available,
+        required_bytes,
+        free_bytes: probe.free_bytes,
+        disk_ok,
+        blocking_reason,
+        checks,
+        install_hints,
+    }
 }
 
 /// The CIGALE source on gitlab.lam.fr stores its data with git-lfs; `git clone` without it fails
@@ -119,11 +862,47 @@ impl GroupSpec {
     }
 
     pub fn new(id: &str, pyproject: &str, lock: &str) -> Self {
+        let python_version = resolve_group_python_version(pyproject);
         Self {
             id: id.to_string(),
             pyproject: pyproject.to_string(),
             lock: lock.to_string(),
+            python_version,
         }
+    }
+
+    /// Override the group's Python `major.minor` version, validating against `MIN_HOST_PYTHON`.
+    pub fn try_with_python_version(mut self, version: impl Into<String>) -> Result<Self, String> {
+        let raw = version.into();
+        let trimmed = raw.trim();
+        let Some((maj, min)) = parse_python_major_minor(trimmed) else {
+            return Err(format!("Invalid group Python version {raw:?}"));
+        };
+        if (maj, min) < MIN_HOST_PYTHON {
+            return Err(format!(
+                "Group Python version {maj}.{min} is below minimum supported Python {}.{}",
+                MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1
+            ));
+        }
+        self.python_version = format!("{maj}.{min}");
+        Ok(self)
+    }
+
+    /// Builder override for the group's Python `major.minor` version; ignores values that fail
+    /// `MIN_HOST_PYTHON` validation (logging a warning).
+    pub fn with_python_version(self, version: impl Into<String>) -> Self {
+        let raw = version.into();
+        match self.clone().try_with_python_version(&raw) {
+            Ok(updated) => updated,
+            Err(err) => {
+                tracing::warn!("{err}; keeping {}", self.python_version);
+                self
+            }
+        }
+    }
+
+    pub fn python_version(&self) -> &str {
+        &self.python_version
     }
 
     pub fn lock_hash(&self) -> String {
@@ -354,7 +1133,7 @@ pub struct LockedPackage {
     pub download_bytes: u64,
 }
 
-fn wheel_fits_host(file: &str) -> bool {
+fn wheel_fits_host_for_python(file: &str, python_version: &str) -> bool {
     let any = file.ends_with("-any.whl");
     let os = any
         || if cfg!(target_os = "macos") {
@@ -371,7 +1150,11 @@ fn wheel_fits_host(file: &str) -> bool {
             "aarch64" => file.contains("aarch64") || file.contains("arm64"),
             _ => true,
         };
-    let py = file.contains("cp312") || file.contains("abi3") || file.contains("py3");
+    let cp_tag = match parse_python_major_minor(python_version) {
+        Some((maj, min)) => format!("cp{maj}{min}"),
+        None => "cp312".to_string(),
+    };
+    let py = file.contains(&cp_tag) || file.contains("abi3") || file.contains("py3");
     os && arch && py
 }
 
@@ -384,8 +1167,9 @@ fn field_u64(line: &str, key: &str) -> Option<u64> {
         .ok()
 }
 
-/// Parse a `uv.lock`: one entry per `[[package]]`, skipping the group's own virtual project.
-pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
+/// Parse a `uv.lock` for the given target `python_version`: one entry per `[[package]]`, skipping
+/// the group's own virtual project.
+pub fn parse_lock_for_python(lock: &str, python_version: &str) -> Vec<LockedPackage> {
     let mut out: Vec<LockedPackage> = Vec::new();
     let mut cur: Option<(LockedPackage, u64, bool)> = None; // (pkg, sdist size, virtual)
     let flush = |cur: &mut Option<(LockedPackage, u64, bool)>, out: &mut Vec<LockedPackage>| {
@@ -435,7 +1219,7 @@ pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
         } else if line.contains(".whl\"") {
             let url = line.split('"').nth(1).unwrap_or("");
             let file = url.rsplit('/').next().unwrap_or("");
-            if wheel_fits_host(file) {
+            if wheel_fits_host_for_python(file, python_version) {
                 p.download_bytes = p
                     .download_bytes
                     .max(field_u64(line, "size = ").unwrap_or(0));
@@ -446,9 +1230,14 @@ pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
     out
 }
 
-fn version_map(lock: &str) -> BTreeMap<String, String> {
+/// Parse a `uv.lock` using the default `PYTHON_VERSION`.
+pub fn parse_lock(lock: &str) -> Vec<LockedPackage> {
+    parse_lock_for_python(lock, PYTHON_VERSION)
+}
+
+fn version_map_for_python(lock: &str, python_version: &str) -> BTreeMap<String, String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for p in parse_lock(lock) {
+    for p in parse_lock_for_python(lock, python_version) {
         map.entry(normalize_name(&p.name))
             .and_modify(|v| {
                 if !v.split(" | ").any(|x| x == p.version) {
@@ -461,9 +1250,18 @@ fn version_map(lock: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// Packages whose locked version differs between two locks: `(name, from, to)`.
-pub fn lock_changes(old: &str, new: &str) -> Vec<(String, Option<String>, Option<String>)> {
-    let (a, b) = (version_map(old), version_map(new));
+/// Packages whose locked version differs between two locks for the given target Python versions:
+/// `(name, from, to)`.
+pub fn lock_changes_for_python(
+    old: &str,
+    new: &str,
+    old_python: &str,
+    new_python: &str,
+) -> Vec<(String, Option<String>, Option<String>)> {
+    let (a, b) = (
+        version_map_for_python(old, old_python),
+        version_map_for_python(new, new_python),
+    );
     let mut names: Vec<&String> = a.keys().chain(b.keys()).collect();
     names.sort();
     names.dedup();
@@ -472,6 +1270,11 @@ pub fn lock_changes(old: &str, new: &str) -> Vec<(String, Option<String>, Option
         .filter(|n| a.get(*n) != b.get(*n))
         .map(|n| (n.clone(), a.get(n).cloned(), b.get(n).cloned()))
         .collect()
+}
+
+/// Packages whose locked version differs between two locks: `(name, from, to)`.
+pub fn lock_changes(old: &str, new: &str) -> Vec<(String, Option<String>, Option<String>)> {
+    lock_changes_for_python(old, new, PYTHON_VERSION, PYTHON_VERSION)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -832,6 +1635,41 @@ pub struct Op {
     finished: AtomicBool,
 }
 
+const TOOL_PROBE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ToolProbeCache {
+    git_checked_at: Option<(std::time::Instant, bool)>,
+    git_lfs_checked_at: Option<(std::time::Instant, bool)>,
+}
+
+/// Return true when `<root>/python` already holds a `uv`-managed CPython matching `python_version`
+/// (`major.minor`).
+pub fn has_cached_managed_python(root: &Path, python_version: &str) -> bool {
+    let py_dir = root.join("python");
+    let Ok(rd) = std::fs::read_dir(&py_dir) else {
+        return false;
+    };
+    let ver = parse_python_major_minor(python_version)
+        .map(|(maj, min)| format!("{maj}.{min}"))
+        .unwrap_or_else(|| python_version.trim().to_string());
+    let dot_pat = format!("-{ver}.");
+    let dash_pat = format!("-{ver}-");
+    let prefix_dot = format!("{ver}.");
+    rd.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || name == "bin" {
+            return false;
+        }
+        let matches_ver = name.contains(&dot_pat)
+            || name.contains(&dash_pat)
+            || name == ver
+            || name.starts_with(&prefix_dot);
+        matches_ver && entry.path().is_dir()
+    })
+}
+
 pub struct EnvsManager {
     root: Option<PathBuf>,
     groups: Vec<GroupSpec>,
@@ -850,6 +1688,9 @@ pub struct EnvsManager {
     /// Monotonic counter incremented whenever a managed environment is activated, removed,
     /// or its cache is cleared so status-probe caches invalidate immediately.
     generation: AtomicU64,
+    /// Short-TTL cache for `git` / `git-lfs` availability so idle `GET /api/envs` polls
+    /// do not fork subprocesses on every tick.
+    tool_probe_cache: Mutex<ToolProbeCache>,
 }
 
 enum StepEnd {
@@ -874,6 +1715,7 @@ impl EnvsManager {
             ops: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            tool_probe_cache: Mutex::new(ToolProbeCache::default()),
         }
     }
 
@@ -1162,8 +2004,14 @@ impl EnvsManager {
         Ok(exe)
     }
 
-    /// The commands that build `env_dir` from the group's bundled lock. Pure; exposed for tests.
-    pub fn plan(&self, uv: &Path, env_dir: &Path) -> Vec<Step> {
+    /// The commands that build `env_dir` from the group's bundled lock using `python_version`.
+    /// Pure; exposed for tests.
+    pub fn plan_with_python(
+        &self,
+        uv: &Path,
+        env_dir: &Path,
+        python_version: &str,
+    ) -> Vec<Step> {
         let project = env_dir.join("project");
         let s = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         let sync = |extra: &[&str]| {
@@ -1174,7 +2022,7 @@ impl EnvsManager {
                 "--managed-python",
                 "--python",
             ]);
-            a.push(PYTHON_VERSION.into());
+            a.push(python_version.into());
             a.extend(s(&["--no-progress", "--color", "never", "--project"]));
             a.push(project.clone().into_os_string());
             a.extend(s(extra));
@@ -1187,11 +2035,11 @@ impl EnvsManager {
             Step {
                 phase: "python",
                 program: uv.to_path_buf(),
-                // `--no-bin`: never drop a `python3.12` shim into the user's ~/.local/bin.
+                // `--no-bin`: never drop a `python3.x` shim into the user's ~/.local/bin.
                 args: s(&[
                     "python",
                     "install",
-                    PYTHON_VERSION,
+                    python_version,
                     "--no-bin",
                     "--no-progress",
                     "--color",
@@ -1214,6 +2062,17 @@ impl EnvsManager {
                 args: selftest,
             },
         ]
+    }
+
+    /// The commands that build `env_dir` for a specific `GroupSpec` using its configured Python
+    /// version.
+    pub fn plan_for_group(&self, spec: &GroupSpec, uv: &Path, env_dir: &Path) -> Vec<Step> {
+        self.plan_with_python(uv, env_dir, spec.python_version())
+    }
+
+    /// The commands that build `env_dir` with the default `PYTHON_VERSION`. Pure; exposed for tests.
+    pub fn plan(&self, uv: &Path, env_dir: &Path) -> Vec<Step> {
+        self.plan_with_python(uv, env_dir, PYTHON_VERSION)
     }
 
     /// Cleared environment plus an allowlist (PATH, home, temp, proxies, CA bundles), then uv's
@@ -1415,17 +2274,171 @@ impl EnvsManager {
         }
     }
 
+    fn probe_git_tools(
+        &self,
+        needs_git: bool,
+        needs_git_lfs: bool,
+        use_cache: bool,
+    ) -> (bool, bool) {
+        let git_available = if !needs_git {
+            true
+        } else if use_cache {
+            let cached = self
+                .tool_probe_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.git_checked_at)
+                .filter(|(at, _)| at.elapsed() < TOOL_PROBE_TTL)
+                .map(|(_, ok)| ok);
+            if let Some(ok) = cached {
+                ok
+            } else {
+                let ok = git_command_available(&["--version"]);
+                if let Ok(mut g) = self.tool_probe_cache.lock() {
+                    g.git_checked_at = Some((std::time::Instant::now(), ok));
+                }
+                ok
+            }
+        } else {
+            git_command_available(&["--version"])
+        };
+
+        let git_lfs_ok = if !needs_git_lfs {
+            true
+        } else if !git_available {
+            false
+        } else if use_cache {
+            let cached = self
+                .tool_probe_cache
+                .lock()
+                .ok()
+                .and_then(|g| g.git_lfs_checked_at)
+                .filter(|(at, _)| at.elapsed() < TOOL_PROBE_TTL)
+                .map(|(_, ok)| ok);
+            if let Some(ok) = cached {
+                ok
+            } else {
+                let ok = git_lfs_available();
+                if let Ok(mut g) = self.tool_probe_cache.lock() {
+                    g.git_lfs_checked_at = Some((std::time::Instant::now(), ok));
+                }
+                ok
+            }
+        } else {
+            git_lfs_available()
+        };
+
+        (git_available, git_lfs_ok)
+    }
+
+    fn preflight_group_install_with_options(
+        &self,
+        spec: &GroupSpec,
+        root_override: Option<&Path>,
+        use_tool_cache: bool,
+        shared_uv: Option<(bool, Option<&str>)>,
+        shared_free_bytes: Option<Option<u64>>,
+    ) -> GroupPreflightReport {
+        let pkgs = parse_lock_for_python(&spec.lock, spec.python_version());
+        let needs_git = pkgs.iter().any(|p| p.git);
+        let needs_git_lfs = spec.needs_git_lfs();
+        let (uv_found, uv_bootstrap_version) = match shared_uv {
+            Some((found, boot)) => (found, boot.map(str::to_string)),
+            None => {
+                let found = self.find_uv().is_some();
+                let boot = if found {
+                    None
+                } else {
+                    self.bootstrap_pin().map(|p| p.version)
+                };
+                (found, boot)
+            }
+        };
+        let (git_available, git_lfs_available) =
+            self.probe_git_tools(needs_git, needs_git_lfs, use_tool_cache);
+        let free = match shared_free_bytes {
+            Some(v) => v,
+            None => root_override.or(self.root.as_deref()).and_then(free_bytes),
+        };
+        let probe = PreflightProbe {
+            os: HostOs::current(),
+            uv_found,
+            uv_bootstrap_version,
+            git_available,
+            git_lfs_available,
+            free_bytes: free,
+        };
+        preflight_group_install_with_probe(spec, &probe)
+    }
+
+    /// Run pre-install dependency and disk checks for `spec`.
+    pub fn preflight_group_install_spec(
+        &self,
+        spec: &GroupSpec,
+        root_override: Option<&Path>,
+    ) -> GroupPreflightReport {
+        self.preflight_group_install_with_options(spec, root_override, false, None, None)
+    }
+
+    /// Run structured pre-install dependency, disk, and OS hint checks for `group`.
+    pub fn preflight_group_install(
+        &self,
+        group: &str,
+    ) -> Result<GroupPreflightReport, (StatusCode, String)> {
+        let spec = self.group(group).ok_or((
+            StatusCode::NOT_FOUND,
+            format!("Unknown environment {group:?}"),
+        ))?;
+        Ok(self.preflight_group_install_spec(spec, None))
+    }
+
+    fn installed_python_version(cur: &Path) -> Option<String> {
+        if let Ok(raw) = std::fs::read_to_string(cur.join("python_version")) {
+            if let Some((maj, min)) = parse_python_major_minor(&raw) {
+                return Some(format!("{maj}.{min}"));
+            }
+        }
+        if let Ok(raw) = std::fs::read_to_string(cur.join("selftest.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some((maj, min)) = v
+                    .get("python")
+                    .and_then(Value::as_str)
+                    .and_then(parse_python_major_minor)
+                {
+                    return Some(format!("{maj}.{min}"));
+                }
+            }
+        }
+        if let Ok(py_toml) = std::fs::read_to_string(cur.join("project").join("pyproject.toml")) {
+            return Some(resolve_group_python_version(&py_toml));
+        }
+        None
+    }
+
     /// Status of every bundled group (`GET /api/envs`).
     pub fn status(&self, sizes: bool) -> Value {
         let root = self.root.as_deref();
-        let groups: Vec<Value> = self.groups.iter().map(|g| self.group_status(g)).collect();
+        let uv_path = self.find_uv();
+        let uv_bootstrap = if uv_path.is_some() {
+            None
+        } else {
+            self.bootstrap_pin().map(|p| p.version)
+        };
+        let free = root.and_then(free_bytes);
+        let shared_uv = (uv_path.is_some(), uv_bootstrap.as_deref());
+        let groups: Vec<Value> = self
+            .groups
+            .iter()
+            .map(|g| self.group_status(g, shared_uv, free))
+            .collect();
         let mut out = json!({
             "root": root.map(|r| r.display().to_string()),
             "shared": self.shared,
-            "uv": self.find_uv().map(|p| p.display().to_string()),
-            "uv_bootstrap": self.bootstrap_pin().map(|p| p.version),
+            "uv": uv_path.map(|p| p.display().to_string()),
+            "uv_bootstrap": uv_bootstrap,
             "python": PYTHON_VERSION,
-            "free_bytes": root.and_then(free_bytes),
+            "min_host_python": format!("{}.{}", MIN_HOST_PYTHON.0, MIN_HOST_PYTHON.1),
+            "free_bytes": free,
             "groups": groups,
         });
         if sizes {
@@ -1437,7 +2450,12 @@ impl EnvsManager {
         out
     }
 
-    fn group_status(&self, g: &GroupSpec) -> Value {
+    fn group_status(
+        &self,
+        g: &GroupSpec,
+        shared_uv: (bool, Option<&str>),
+        shared_free_bytes: Option<u64>,
+    ) -> Value {
         let op = self.active_op(&g.id);
         if op.is_none() {
             self.sweep(&g.id);
@@ -1449,24 +2467,28 @@ impl EnvsManager {
         let installed_lock = cur
             .as_ref()
             .and_then(|d| std::fs::read_to_string(d.join("project").join("uv.lock")).ok());
+        let installed_py = cur.as_deref().and_then(Self::installed_python_version);
         let bundled_hash = g.lock_hash();
         let installed_hash = installed_lock.as_deref().map(lock_hash);
+        let lock_changed = installed_hash.as_deref() != Some(bundled_hash.as_str());
+        let python_changed = installed_py
+            .as_deref()
+            .is_some_and(|p| p != g.python_version());
         let state = match (&op, &cur) {
             (Some(_), _) => "installing",
             (None, None) if pointer_exists => "broken",
             (None, None) => "absent",
             (None, Some(d)) if !venv_python(d).is_file() => "broken",
-            (None, Some(_)) if installed_hash.as_deref() != Some(bundled_hash.as_str()) => {
-                "update-available"
-            }
+            (None, Some(_)) if lock_changed || python_changed => "update-available",
             _ => "ready",
         };
-        let bundled = version_map(&g.lock);
+        let bundled = version_map_for_python(&g.lock, g.python_version());
+        let inst_py_for_lock = installed_py.as_deref().unwrap_or(g.python_version());
         let installed = installed_lock
             .as_deref()
-            .map(version_map)
+            .map(|l| version_map_for_python(l, inst_py_for_lock))
             .unwrap_or_default();
-        let pkgs = parse_lock(&g.lock);
+        let pkgs = parse_lock_for_python(&g.lock, g.python_version());
         let packages: Vec<Value> = g
             .direct_deps()
             .iter()
@@ -1479,21 +2501,42 @@ impl EnvsManager {
                 })
             })
             .collect();
-        let changes: Vec<Value> = match installed_lock.as_deref() {
-            Some(old) if state == "update-available" => lock_changes(old, &g.lock)
-                .into_iter()
-                .map(|(n, a, b)| json!({ "name": n, "from": a, "to": b }))
-                .collect(),
+        let mut changes: Vec<Value> = match installed_lock.as_deref() {
+            Some(old) if state == "update-available" => {
+                lock_changes_for_python(old, &g.lock, inst_py_for_lock, g.python_version())
+                    .into_iter()
+                    .map(|(n, a, b)| json!({ "name": n, "from": a, "to": b }))
+                    .collect()
+            }
             _ => Vec::new(),
         };
+        if state == "update-available" && python_changed {
+            changes.insert(
+                0,
+                json!({
+                    "name": "python",
+                    "from": installed_py,
+                    "to": g.python_version(),
+                }),
+            );
+        }
         let read_json = |f: &str| {
             cur.as_ref()
                 .and_then(|d| std::fs::read_to_string(d.join(f)).ok())
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         };
+        let preflight = self.preflight_group_install_with_options(
+            g,
+            None,
+            true,
+            Some(shared_uv),
+            Some(shared_free_bytes),
+        );
         json!({
             "id": g.id,
             "description": g.description(),
+            "python_version": g.python_version(),
+            "installed_python_version": installed_py,
             "state": state,
             "bundled_lock": bundled_hash,
             "installed_lock": installed_hash,
@@ -1503,6 +2546,7 @@ impl EnvsManager {
             "packages": packages,
             "changes": changes,
             "selftest": read_json("selftest.json"),
+            "preflight": preflight,
             "op": op.map(|o| json!({ "id": o.id, "kind": o.kind })),
             "last_error": self
                 .group_dir(&g.id)
@@ -1524,34 +2568,25 @@ impl EnvsManager {
         let uv = self.find_uv();
         let bootstrap = self.bootstrap_pin();
         if uv.is_none() && bootstrap.is_none() {
-            return Err((
-                StatusCode::CONFLICT,
-                "uv was not found. Install uv (https://docs.astral.sh/uv/) or set CGS_UV."
-                    .to_string(),
-            ));
+            let preflight = self.preflight_group_install_spec(&spec, None);
+            return Err(preflight.blocking_http_error().unwrap_or_else(|| {
+                (
+                    StatusCode::CONFLICT,
+                    format!(
+                        "uv was not found and no bundled bootstrap archive is available for this platform. {}.",
+                        uv_install_hint(HostOs::current())
+                    ),
+                )
+            }));
         }
         let root = self.ensure_root().map_err(|e| (StatusCode::CONFLICT, e))?;
-        let pkgs = parse_lock(&spec.lock);
-        let estimate = pkgs.iter().map(|p| p.download_bytes).sum::<u64>() * UNPACK_FACTOR;
-        if let Some(free) = free_bytes(&root) {
-            if free < 2 * estimate {
-                return Err((
-                    StatusCode::INSUFFICIENT_STORAGE,
-                    format!(
-                        "Not enough disk space: {} MB free, about {} MB needed.",
-                        free >> 20,
-                        (2 * estimate) >> 20
-                    ),
-                ));
-            }
+        let preflight = self.preflight_group_install_spec(&spec, Some(&root));
+        if let Some(err) = preflight.blocking_http_error() {
+            return Err(err);
         }
-        if pkgs.iter().any(|p| p.git) {
-            if let Err(msg) = git_preflight(group) {
-                return Err((StatusCode::FAILED_DEPENDENCY, msg));
-            }
-        }
-        let needs_github =
-            pkgs.iter().any(|p| p.git) || !root.join("python").is_dir() || bootstrap.is_some();
+        let needs_github = preflight.needs_git
+            || !has_cached_managed_python(&root, spec.python_version())
+            || preflight.uv_auto_bootstrap;
         self.check_network(needs_github)
             .await
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
@@ -1654,12 +2689,14 @@ impl EnvsManager {
                 .map_err(|e| (e.to_string(), false))?;
             std::fs::write(project.join("uv.lock"), &spec.lock)
                 .map_err(|e| (e.to_string(), false))?;
+            std::fs::write(env_dir.join("python_version"), spec.python_version())
+                .map_err(|e| (e.to_string(), false))?;
             if spec.needs_git_lfs() && !git_lfs_available() {
                 return Err((GIT_LFS_MISSING_MSG.to_string(), false));
             }
             let deadline = tokio::time::Instant::now() + self.timeout;
             let extra = usize::from(bootstrap.is_some());
-            let total = self.plan(Path::new("uv"), &env_dir).len() + extra;
+            let total = self.plan_for_group(&spec, Path::new("uv"), &env_dir).len() + extra;
             let uv = match (uv, &bootstrap) {
                 (Some(uv), _) => uv,
                 (None, Some(pin)) => {
@@ -1673,7 +2710,7 @@ impl EnvsManager {
                 }
                 (None, None) => return Err(("uv was not found".into(), false)),
             };
-            let steps = self.plan(&uv, &env_dir);
+            let steps = self.plan_for_group(&spec, &uv, &env_dir);
             let env = self.step_env(&env_dir);
             for (i, step) in steps.iter().enumerate() {
                 frame(
@@ -1880,28 +2917,12 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
-/// Git sources need `git` on the host, and the cigale group (pcigale) also needs git-lfs. Checked
-/// before the install starts so the reason shows at once and not after minutes of building.
-fn git_preflight(group: &str) -> Result<(), String> {
-    let ok = |args: &[&str]| {
-        std::process::Command::new("git")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    if !ok(&["--version"]) {
-        return Err(format!(
-            "The {group} environment builds packages from git, and git was not found on this machine. Install git and retry."
-        ));
-    }
-    if group == "cigale" && !ok(&["lfs", "version"]) {
-        return Err(
-            "The cigale environment needs git-lfs (pcigale ships its data through it), and git-lfs was not found on this machine. Install git-lfs, run 'git lfs install', and retry."
-                .to_string(),
-        );
-    }
-    Ok(())
+fn git_command_available(args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 async fn run_step(
@@ -1997,6 +3018,41 @@ pub(crate) fn compute_envs_status_etag(generation: u64, sizes: bool, payload: &V
         // consecutive polls without any environment state change; omit it from the
         // weak ETag input (RFC 9110 §8.8.3.2) so idle polls reliably receive 304.
         obj.remove("free_bytes");
+        if let Some(groups) = obj.get_mut("groups").and_then(Value::as_array_mut) {
+            for g in groups {
+                if let Some(pf) = g.get_mut("preflight").and_then(Value::as_object_mut) {
+                    pf.remove("free_bytes");
+                    let first_failing_is_disk = pf
+                        .get("checks")
+                        .and_then(Value::as_array)
+                        .and_then(|checks| {
+                            checks
+                                .iter()
+                                .find(|c| c.get("ok").and_then(Value::as_bool) == Some(false))
+                        })
+                        .and_then(|c| c.get("id").and_then(Value::as_str))
+                        == Some("disk_space");
+                    let disk_blocking_reason = pf.get("disk_ok").and_then(Value::as_bool)
+                        == Some(false)
+                        && pf
+                            .get("blocking_reason")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.starts_with("Not enough disk space:"));
+                    if first_failing_is_disk || disk_blocking_reason {
+                        pf.remove("blocking_reason");
+                    }
+                    if let Some(checks) = pf.get_mut("checks").and_then(Value::as_array_mut) {
+                        for chk in checks {
+                            if chk.get("id").and_then(Value::as_str) == Some("disk_space") {
+                                if let Some(chk_obj) = chk.as_object_mut() {
+                                    chk_obj.remove("message");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     let payload_bytes = serde_json::to_vec(&canonical).unwrap_or_default();
     let mut material = Vec::with_capacity(24 + payload_bytes.len());

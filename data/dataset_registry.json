@@ -196,7 +196,8 @@
     "tanmay-starslab/tng50-mwm31-web-0",
     "tanmay-starslab/tng50-mwm31-web-1",
     "tanmay-starslab/tng50-mwm31-web-2",
-    "tanmay-starslab/tng50-mwm31-web-3"
+    "tanmay-starslab/tng50-mwm31-web-3",
+    "tanmay-starslab/tng50-sub488530-native"
    ],
    "object_count": 198,
    "capabilities": {
@@ -206,7 +207,7 @@
     "dust_alpha": "no: partial, deposited dust at S3 for 182 of 198 objects (parallel audit coverage.csv, 2026-12-15); the rest were built without it",
     "cell_bundles": "yes",
     "bricked": "n/a: objects fit one gas.cgs1 bundle",
-    "native_pack": "no: only the TNG50 subhalo 488530 pilot exists and it is not uploaded (USEOFDATA.md)",
+    "native_pack": "no: only the TNG50 subhalo 488530 pilot is uploaded publicly (tanmay-starslab/tng50-sub488530-native: gas.cgsn 113,607,536 B, gas.cgs-idx 341,328 B, pack.json 82,477 B); the remaining 197 objects have no native pack",
     "maps_hosted_cells": "no: the hosted-cells map route is not on main yet (hires-maps work in flight, contract in the audit folder)",
     "sightlines_hosted_raycast": "yes",
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
@@ -654,7 +655,8 @@
    "suite": "TNG300-1",
    "hf_repos": [
     "tanmay-starslab/icm-atlas-3d-0",
-    "tanmay-starslab/icm-atlas-web-0"
+    "tanmay-starslab/icm-atlas-web-0",
+    "tanmay-starslab/tng-illustris-z0-web-0"
    ],
    "object_count": 20,
    "capabilities": {
@@ -662,19 +664,82 @@
     "viz_cubes_stars": "yes",
     "star_gzip_fallback": "no: .rgba.gz listed in the manifests but not uploaded (HTTP 404 on every sampled object); scripts/make_star_gz.py writes them",
     "dust_alpha": "yes",
-    "cell_bundles": "no: no hosted gas.cgs1 (cluster cutouts are too large for one bundle); bricked packs are the route",
-    "bricked": "no: no hosted gas.cgsb pack found for any sampled object; see docs/bricked-cells.md",
+    "cell_bundles": "yes",
+    "bricked": "n/a: objects fit one gas.cgs1 bundle",
     "native_pack": "no: no native pack built for this dataset",
-    "maps_hosted_cells": "no: no hosted cells to draw a map from",
-    "sightlines_hosted_raycast": "no: no hosted cells; sightlines use the deposited cubes",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
     "star_dm_particles": "no: no hosted star or dark-matter particle table; the maps API has no dm loader (docs/MAPS_API.md)"
    },
    "licence_key": "IllustrisTNG",
    "atlas_parity": "fixture:atlas_parity",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it",
-    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200"
-   ]
+    "gas .u8.gz copies (#2914) are hosted and sha256-verified against the manifests (47,003 of 54,720 cubes public on 2026-12-17, the last repo icm-atlas-3d-1 still uploading). Gas WebP is lossless (R=G=B=q): the portals read WebP first and the hosted viewer falls back to the gz, both give the exact cube. The conformance WARN for viz_cubes_gas clears once every listed gz returns 200",
+    "TNG300-1 ICM routing (#2916): all 20 objects share the 400 kpc gas.cgs1 bundles live on tanmay-starslab/tng-illustris-z0-web-0; object_overrides.<id>.cells_base and cgs-server hosted_raycast/maps_hosted route icm-tng300_sub* there while icm-atlas-web-0 keeps the ICM sightlines"
+   ],
+   "object_overrides": {
+    "icm-tng300_sub1338052": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1338052/"
+    },
+    "icm-tng300_sub1350644": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1350644/"
+    },
+    "icm-tng300_sub1355775": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1355775/"
+    },
+    "icm-tng300_sub1367418": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1367418/"
+    },
+    "icm-tng300_sub1370133": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1370133/"
+    },
+    "icm-tng300_sub1373756": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1373756/"
+    },
+    "icm-tng300_sub1374416": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1374416/"
+    },
+    "icm-tng300_sub1378965": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1378965/"
+    },
+    "icm-tng300_sub1379575": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1379575/"
+    },
+    "icm-tng300_sub1383502": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1383502/"
+    },
+    "icm-tng300_sub1383532": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1383532/"
+    },
+    "icm-tng300_sub1387471": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1387471/"
+    },
+    "icm-tng300_sub1390930": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1390930/"
+    },
+    "icm-tng300_sub1396739": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1396739/"
+    },
+    "icm-tng300_sub1400458": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1400458/"
+    },
+    "icm-tng300_sub1404688": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1404688/"
+    },
+    "icm-tng300_sub1404742": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1404742/"
+    },
+    "icm-tng300_sub1409345": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1409345/"
+    },
+    "icm-tng300_sub1443129": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1443129/"
+    },
+    "icm-tng300_sub1451907": {
+     "cells_base": "https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/tng300_sub1451907/"
+    }
+   }
   },
   {
    "id": "igm-simba-100",

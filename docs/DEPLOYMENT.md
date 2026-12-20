@@ -108,7 +108,7 @@ or `cargo build --release --bin cgs-server` there.
 
 ## 3. Python SDK (`cgs-client`) via `pip install`
 
-[`python/cgs_client`](../python/cgs_client/README.md) is a zero-dependency Python 3.9+ SDK for REST, `/ws/live` JSON-RPC 2.0, NumPy volume push, `yt`/Trident LightRays, and all 46 Dual-Engine Astronomy Toolkits.
+[`python/cgs_client`](../python/cgs_client/README.md) is a zero-dependency Python 3.10+ SDK for REST, `/ws/live` JSON-RPC 2.0, NumPy volume push, `yt`/Trident LightRays, and all 46 Dual-Engine Astronomy Toolkits.
 
 ```bash
 # Core zero-dependency install (editable or wheel)

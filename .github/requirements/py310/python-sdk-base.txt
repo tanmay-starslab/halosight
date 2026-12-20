@@ -1,0 +1,4 @@
+# Python 3.10 lane only. Kept out of .github/requirements/ so Dependabot does not
+# propose numpy >=2.3 (which requires Python >=3.11); python-sdk-typed.txt covers 3.12/3.13.
+build==1.6.1
+pytest==9.2.0

@@ -245,6 +245,8 @@ pub struct BackendsStatusResponse {
     pub probe_cached: bool,
     #[serde(default)]
     pub probe_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_warning: Option<String>,
     pub total_packages: usize,
     pub installed_packages: usize,
     pub toolkit_count: usize,
@@ -525,17 +527,23 @@ pub fn resolve_python_from_env(
     resolve_python_from_env_full(cgs_python, None, virtual_env, conda_prefix)
 }
 
-pub fn resolve_python_executable() -> String {
+pub fn resolve_python_executable_with_source() -> (String, bool) {
     let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let explicit_cgs = cgs_py.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
     let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
     let venv = std::env::var("VIRTUAL_ENV").ok();
     let conda = std::env::var("CONDA_PREFIX").ok();
-    resolve_python_from_env_full(
+    let exe = resolve_python_from_env_full(
         cgs_py.as_deref(),
         cgs_py_env.as_deref(),
         venv.as_deref(),
         conda.as_deref(),
-    )
+    );
+    (exe, explicit_cgs)
+}
+
+pub fn resolve_python_executable() -> String {
+    resolve_python_executable_with_source().0
 }
 
 fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
@@ -669,6 +677,18 @@ fn sanitize_executable_label(raw: &str) -> String {
     } else {
         crate::security::sanitized_path_label(Path::new(trimmed))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fallback_status_for_test(
+    py_bin: &str,
+    probe_error: Option<String>,
+) -> BackendsStatusResponse {
+    let mut status = fallback_status(py_bin, probe_error.unwrap_or_default());
+    if status.probe_error.as_deref() == Some("") {
+        status.probe_error = None;
+    }
+    status
 }
 
 fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
@@ -825,6 +845,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
         probe_duration_ms: 0,
         probe_cached: false,
         probe_error: Some(err_msg),
+        probe_warning: None,
         total_packages: total,
         installed_packages: 0,
         toolkit_count: 46,
@@ -909,12 +930,12 @@ pub(crate) async fn run_probe_uncached(
 ) -> (BackendsStatusResponse, bool) {
     let cache_dir = backends.cache_dir.clone();
     let prep = tokio::task::spawn_blocking(move || {
-        let py_bin = resolve_python_executable();
+        let (py_bin, explicit_cgs_python) = resolve_python_executable_with_source();
         let script_path = locate_probe_script(&cache_dir);
-        (py_bin, script_path)
+        (py_bin, explicit_cgs_python, script_path)
     })
     .await;
-    let (py_bin, script_path_opt) = match prep {
+    let (py_bin, explicit_cgs_python, script_path_opt) = match prep {
         Ok(v) => v,
         Err(_) => {
             return (
@@ -977,12 +998,27 @@ pub(crate) async fn run_probe_uncached(
                         probe_duration_ms: parsed.probe_duration_ms,
                         probe_cached: false,
                         probe_error: None,
+                        probe_warning: None,
                         total_packages: parsed.total_packages,
                         installed_packages: parsed.installed_packages,
                         toolkit_count: parsed.toolkit_count,
                         modes: BTreeMap::new(),
                         packages: parsed.packages,
                     };
+                    let py_source = if explicit_cgs_python {
+                        crate::envs::HostPythonSource::ExplicitCgsPython
+                    } else if resp.env_type != "system" {
+                        crate::envs::HostPythonSource::Environment
+                    } else {
+                        crate::envs::HostPythonSource::Fallback
+                    };
+                    if let Err(diag) = crate::envs::validate_host_python_version_for_source(
+                        &resp.python_executable,
+                        &resp.python_version,
+                        py_source,
+                    ) {
+                        resp.probe_warning = Some(diag);
+                    }
                     overlay_group_envs(&script_arg, envs, &mut resp).await;
                     (resp, true)
                 }
