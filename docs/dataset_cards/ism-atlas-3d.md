@@ -18,7 +18,7 @@ These are derived visualisation and sightline products. HaloSight's MIT licence 
 ## Please cite
 
 - Kim & Ostriker (2017), ApJ 846, 133, DOI: 10.3847/1538-4357/aa8599 (TIGRESS)
-- Walch et al. (2015), MNRAS 454, 238, DOI: 10.1093/mnras/stv1975 (SILCC)
+- Walch et al. (2015), MNRAS 454, 246, DOI: 10.1093/mnras/stv1975 (SILCC)
 - Grudic et al. (2021), MNRAS 506, 2199, DOI: 10.1093/mnras/stab1347 (STARFORGE)
 - Gronke & Oh (2018), MNRAS 480, L111, DOI: 10.1093/mnrasl/sly131
 - McCourt et al. (2018), MNRAS 473, 5407, DOI: 10.1093/mnras/stx2687

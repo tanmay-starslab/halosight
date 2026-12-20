@@ -7,7 +7,7 @@ pretty_name: ICM atlas derived cubes
 
 # ICM atlas derived cubes (`tanmay-starslab/icm-atlas-derived-0`)
 
-Derived 3D gas cubes (density, O VIII, thermal pressure, entropy, line-of-sight velocity dispersion) for 362 clusters (352 TNG-Cluster and 10 SIMBA-100; 123.49 GB), on the boxes of icm-atlas-3d-0 and icm-atlas-3d-1 (4000, 1000, 250, 62.5 and 15 kpc). Each object has `viz/manifest_v2.json` with only the new fields. Referenced via per-field `base_url` from `icm-atlas-web-0` and `icm-atlas-web-1` manifests for the extra ICM fields in the 3D view.
+Derived 3D gas cubes across 7 fields (density `rho`, `OVIII`, thermal pressure `Pth`, entropy `K`, and 3-axis within-voxel velocity dispersions `sigvx`, `sigvy`, `sigvz` along disk axes x/y/z) for 362 clusters (352 TNG-Cluster and 10 SIMBA-100; 123.49 GB), on the boxes of icm-atlas-3d-0 and icm-atlas-3d-1 (4000, 1000, 250, 62.5 and 15 kpc). Each object has `viz/manifest_v2.json` with only the new fields. Referenced via per-field `base_url` from `icm-atlas-web-0` and `icm-atlas-web-1` manifests for the extra ICM fields in the 3D view.
 
 ## Data terms
 
