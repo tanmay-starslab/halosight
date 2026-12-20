@@ -27,7 +27,7 @@ Default is what Run does with an empty body. Requested is a body with `prefer_up
 | dsps | dsps | jax | 0.4.8 | upstream | upstream_dsps (0.4.8) | upstream_dsps (0.4.8) |  |
 | eazy-sextractor | eazy | sed | 0.8.7 | upstream | upstream_sep (1.4.1) | upstream_sep (1.4.1) |  |
 | emcee-dynesty | emcee | cgm | 3.1.6 | builtin_rust | builtin_rust | upstream_emcee (3.1.6) |  |
-| enzo-grackle | pygrackle | cgm | no | builtin_rust | builtin_rust | builtin_rust |  |
+| enzo-grackle | pygrackle | cgm | no | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/enzo-grackle/run stays builtin_rust without pygrackle/gracklepy; /api/labs adds gracklepy==1.2 (pygrackle fallback) requiring a Cloudy .h5 table (gracklepy not yet locked in cgm; linux-x86_64 and macOS x86_64/arm64 wheels only, no Windows or linux-aarch64 wheel, #2986, #2935) |
 | galapy | galapy | sed | installed | builtin_rust | cgs-core native Rust analytical panchromatic SED preview | upstream_galapy (0.6.3) |  |
 | galax | galax | jax | 0.1.0 | upstream | upstream_galax (0.1.0) | upstream_galax (0.1.0) |  |
 | galfit | statmorph | sed | 0.7.3 | upstream | upstream_statmorph (0.7.3) | upstream_statmorph (0.7.3) |  |
@@ -49,7 +49,7 @@ Default is what Run does with an empty body. Requested is a body with `prefer_up
 | pynbody-tangos | pynbody | cgm | 2.8.0 | upstream | upstream_pynbody (2.8.0) | upstream_pynbody (2.8.0) |  |
 | pyneb | pyneb | cgm | 1.1.32 | builtin_rust | native_rust | external_pyneb | 2026-12-20: requested transitioned from HTTP 422 to external_pyneb (PyNeb 1.1.32); /api/labs (cgm) also available (#2972, #2935) |
 | radex | pythonradex | radex | 3.0.2 | upstream | upstream_pythonradex | upstream_pythonradex |  |
-| ramses | osyris | cgm | 3.2.1 | builtin_rust | builtin_rust | builtin_rust |  |
+| ramses | osyris | cgm | 3.2.1 | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/ramses/run stays builtin_rust without an uploaded RAMSES dataset; real upstream osyris 3.2.1 (with yt fallback) runs via /api/labs using confined output_XXXXX directory input (cgm, #2985, #2935) |
 | rascas | rascas | host python | no | builtin_rust | rust_native_rascas_colt_mcrt | rust_native_rascas_colt_mcrt |  |
 | rbcodes | rbcodes | cgm | 3.1.0 | builtin_rust | native_rust_rbcodes | python_rbcodes_bridge | 2026-12-20: requested runs python_rbcodes_bridge (rbcodes 3.1.0, excluded from upstream/external_ summary prefix); /api/labs (cgm) also available (#2972, #2935) |
 | rebound | rebound | dyn | 5.2.3 | upstream | upstream_rebound | upstream_rebound |  |
