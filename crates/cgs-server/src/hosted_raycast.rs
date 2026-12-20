@@ -1325,6 +1325,130 @@ mod tests {
         srv.abort();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hosted_raycast_works_with_symlinked_cache_root_and_still_blocks_inner_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let cgs_bytes = Arc::new(make_real_arepo_cgs1_bytes());
+        let bytes_route = Arc::clone(&cgs_bytes);
+
+        let mock_hf = Router::new()
+            .route(
+                "/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/342447/gas.cgs1",
+                get(move || {
+                    let b = Arc::clone(&bytes_route);
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                            (*b).clone(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/datasets/tanmay-starslab/evil-repo/resolve/main/999998/gas.cgs1",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                        Vec::<u8>::new(),
+                    )
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hf).await;
+        });
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-symlink-root");
+        let real_cache = tmp.join("scratch/cgs-cache");
+        let link_cache = tmp.join("home/.cache/huggingface");
+        let outside_dir = tmp.join("outside");
+        std::fs::create_dir_all(&real_cache).unwrap();
+        std::fs::create_dir_all(link_cache.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        symlink(&real_cache, &link_cache).unwrap();
+
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
+        let base_url = format!("{prefix}tng50-mwm31-web-3/resolve/main/342447/");
+        let state = AppState::new(tmp.join("ui"), &link_cache)
+            .with_hosted_raycast_prefix(&prefix);
+        let mut state = state;
+        state.hosted_http_client = reqwest::Client::new();
+        let app = crate::build_router(state.clone());
+
+        // 1. Live POST /api/hosted/raycast succeeds when cache root itself is a symlink
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-342447",
+                "base_url": base_url,
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0],
+                "ions": ["HI"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["source"], "hosted_option_b");
+        assert_eq!(body["cache_status"], "MISS");
+
+        // Clear memory cache to exercise disk HIT path through the symlinked cache root
+        if let Ok(mut guard) = state.object_cache.write() {
+            guard.clear();
+        }
+        let (status_hit, body_hit) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-342447",
+                "base_url": base_url,
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0],
+                "ions": ["HI"]
+            }),
+        )
+        .await;
+        assert_eq!(status_hit, StatusCode::OK, "body={body_hit}");
+        assert_eq!(body_hit["cache_status"], "HIT");
+
+        // 2. An escaping symlink placed inside the symlinked cache root is still rejected
+        let evil_dir = real_cache.join("hf/evil-repo/resolve/main/999998");
+        std::fs::create_dir_all(&evil_dir).unwrap();
+        let outside_bundle = outside_dir.join("evil.cgs1");
+        std::fs::write(&outside_bundle, &*cgs_bytes).unwrap();
+        symlink(&outside_bundle, evil_dir.join("gas.cgs1")).unwrap();
+
+        let (status_evil, body_evil) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-999998",
+                "bundle_url": format!("{prefix}evil-repo/resolve/main/999998/gas.cgs1"),
+                "p0": [10.0, -100.0, 0.0],
+                "p1": [10.0, 100.0, 0.0],
+                "ions": ["HI"]
+            }),
+        )
+        .await;
+        assert_ne!(status_evil, StatusCode::OK, "escaping inner symlink must not succeed");
+        assert!(
+            body_evil["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Unsafe HF cache path"),
+            "expected Unsafe HF cache path rejection, got: {body_evil}"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn hosted_raycast_rejects_untrusted_bundle_urls_and_invalid_inputs() {
         let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-validation");

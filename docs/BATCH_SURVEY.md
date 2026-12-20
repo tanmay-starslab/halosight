@@ -31,8 +31,8 @@ O VI  50        4      4          1.00   0.80 to 1.00          13.5
 
 Four rays per bin is a smoke test, not a result. For a measurement use many azimuths or a random draw.
 
-Hosted bundles are downloaded from Hugging Face and cached. If the default cache directory is a symlink the
-server refuses it (`Unsafe HF cache path`); set `CGS_CACHE_DIR` to a plain directory.
+Hosted bundles are downloaded from Hugging Face and cached (under `CGS_CACHE_DIR` or the default cache
+directory; symlinked cache roots are supported as long as they resolve to a real directory).
 
 Re-running the same command resumes: finished rays are skipped, so an interrupted survey costs only the
 rays that were not done.
