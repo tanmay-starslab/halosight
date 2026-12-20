@@ -423,28 +423,88 @@ fn has_allowed_ext(name: &str, slot: &LabInput) -> bool {
 }
 
 /// Refuse an upload whose content cannot be what the slot asks for, so the job never fails later
-/// with a raw parser error. Only `line_flux_table` is checked today: UTF-8 text with at least one
-/// row of a label followed by a finite number.
+/// with a raw parser error.
 fn check_input_content(kind: &str, label: &str, body: &[u8]) -> Result<(), String> {
-    if kind != "line_flux_table" {
-        return Ok(());
-    }
-    let text = std::str::from_utf8(body).map_err(|_| format!("{label} must be a text file"))?;
-    let has_row = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .any(|l| {
-            l.split(|c: char| c.is_whitespace() || c == ',')
-                .skip(1)
-                .any(|t| t.parse::<f64>().is_ok_and(f64::is_finite))
-        });
-    if has_row {
-        Ok(())
-    } else {
-        Err(format!(
-            "{label} has no numeric rows; expected lines such as 'O3_5007A 424.7'"
-        ))
+    const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
+    match kind {
+        "hdf5" | "tng_hdf5" | "swift_hdf5" | "gizmo_hdf5" => {
+            if !body.starts_with(HDF5_MAGIC) {
+                return Err(format!(
+                    "{label} must be a valid HDF5 file (missing \\x89HDF magic header)"
+                ));
+            }
+            Ok(())
+        }
+        "line_flux_table" => {
+            let text = std::str::from_utf8(body).map_err(|_| format!("{label} must be a text file"))?;
+            let has_row = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .any(|l| {
+                    l.split(|c: char| c.is_whitespace() || c == ',')
+                        .skip(1)
+                        .any(|t| t.parse::<f64>().is_ok_and(f64::is_finite))
+                });
+            if has_row {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label} has no numeric rows; expected lines such as 'O3_5007A 424.7'"
+                ))
+            }
+        }
+        "spectrum_table" => {
+            if body.starts_with(b"SIMPLE  =") {
+                return Ok(());
+            }
+            let text = std::str::from_utf8(body).map_err(|_| {
+                format!("{label} must be a UTF-8 ASCII table or a FITS spectrum")
+            })?;
+            let numeric_rows = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .filter(|l| {
+                    l.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                        .filter(|t| t.parse::<f64>().is_ok_and(f64::is_finite))
+                        .count()
+                        >= 2
+                })
+                .count();
+            if numeric_rows >= 2 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label} has too few numeric rows; expected wavelength and flux columns"
+                ))
+            }
+        }
+        "mesa_table" => {
+            let text = std::str::from_utf8(body)
+                .map_err(|_| format!("{label} must be a UTF-8 MESA .data text file"))?;
+            let has_mesa_cols = (text.contains("log_L") && text.contains("log_Teff"))
+                || (text.contains("zone") && text.contains("mass"))
+                || (text.contains("logT") && text.contains("logRho"));
+            let has_num = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .any(|l| {
+                    l.split_whitespace()
+                        .filter(|t| t.parse::<f64>().is_ok_and(f64::is_finite))
+                        .count()
+                        >= 2
+                });
+            if has_mesa_cols && has_num {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{label} does not look like a MESA history.data or profile*.data table"
+                ))
+            }
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1604,6 +1664,35 @@ def run_script(action, inputs, options):
             assert!(e.starts_with("Line intensities"), "{e}");
         }
         assert!(check_input_content("other", "x", b"a b c").is_ok());
+    }
+
+    #[test]
+    fn hdf5_spectrum_and_mesa_uploads_validate_cleanly() {
+        assert!(check_input_content("hdf5", "Snapshot", b"\x89HDF\r\n\x1a\n\x00\x00").is_ok());
+        for kind in ["hdf5", "tng_hdf5", "swift_hdf5", "gizmo_hdf5"] {
+            let err = check_input_content(kind, "Snapshot", b"not hdf5").unwrap_err();
+            assert!(err.contains("HDF5"), "{kind}: {err}");
+        }
+
+        let spec_ok = b"WAVE FLUX ERR\n1260.0 1.0 0.05\n1260.1 0.9 0.05\n";
+        assert!(check_input_content("spectrum_table", "1D spectrum", spec_ok).is_ok());
+        assert!(check_input_content("spectrum_table", "1D spectrum", b"SIMPLE  =                    T").is_ok());
+        assert!(check_input_content("spectrum_table", "1D spectrum", b"bad\nonly text").is_err());
+
+        let mesa_ok = b"1 2\nmodel_number star_age log_L log_Teff\n1 1e5 0.0 3.76\n";
+        assert!(check_input_content("mesa_table", "MESA table", mesa_ok).is_ok());
+        assert!(check_input_content("mesa_table", "MESA table", b"a b\n1 2\n").is_err());
+    }
+
+    #[test]
+    fn wave2_tier1_manifests_load_and_validate() {
+        let tk = repo_toolkits();
+        for id in ["pyneb", "rbcodes", "arepo-sublink", "swift", "gizmo-fire", "mesa"] {
+            let m = load_manifest(&tk, id).unwrap_or_else(|e| panic!("{id} failed: {e}"));
+            let opts = validate_options(&m, &Map::new()).unwrap();
+            assert!(!m.actions.is_empty(), "{id} has no actions");
+            assert!(!opts.is_empty(), "{id} has no options");
+        }
     }
 
     #[test]

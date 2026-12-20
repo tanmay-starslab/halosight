@@ -6,7 +6,7 @@
 //!   centroid velocity & `v_90` kinematics, COS/HIRES/UVES/MUSE/JWST instrument presets,
 //!   and canonical `run_rbcodes.py` + BibTeX export.
 
-use crate::{backends_api::BackendExecutionMode, AppState};
+use crate::{toolkit_guard::EngineChoice, AppState};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -14,7 +14,7 @@ use axum::{
     Json,
 };
 use cgs_core::rbcodes_toolkit::{
-    detect_local_rbcodes_bridge_with_python, run_rbcodes_toolkit_with_python,
+    detect_local_rbcodes_bridge_with_python, run_rbcodes_toolkit_with_python, ContinuumBasis,
     RbcodesToolkitRequest, RbcodesToolkitResult,
 };
 
@@ -41,16 +41,52 @@ pub async fn rbcodes_status_handler(State(state): State<AppState>) -> Response {
 /// `POST /api/toolkits/rbcodes/run`
 pub async fn rbcodes_run_handler(
     State(state): State<AppState>,
-    Json(mut req): Json<RbcodesToolkitRequest>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
-    match crate::toolkit_guard::backend_mode(&state, "rbcodes") {
-        BackendExecutionMode::Preview => {
-            req.prefer_python_bridge = false;
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "rbcodes request body must be a JSON object" })),
+        )
+            .into_response();
+    }
+    let mut req: RbcodesToolkitRequest = match serde_json::from_value(raw.clone()) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": format!("Invalid rbcodes request: {msg}") })),
+            )
+                .into_response();
         }
-        BackendExecutionMode::Upstream => {
+    };
+
+    let backend_pref = crate::toolkit_guard::backend_mode(&state, "rbcodes");
+    let choice = crate::toolkit_guard::choose_engine_for("rbcodes", backend_pref, &raw);
+    match choice {
+        EngineChoice::Preview => {
+            let explicit_preview = backend_pref == crate::backends_api::BackendExecutionMode::Preview
+                || raw.get("engine_mode").is_some()
+                || raw.get("prefer_upstream").is_some();
+            if explicit_preview {
+                req.prefer_python_bridge = false;
+            }
+        }
+        EngineChoice::TryUpstream => {
             req.prefer_python_bridge = true;
         }
-        BackendExecutionMode::Auto => {}
+        EngineChoice::RequireUpstream => {
+            if req.continuum_basis != ContinuumBasis::Legendre {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": "Upstream rbcodes rb_spec only supports Legendre continuum fitting; use continuum_basis=\"legendre\" or engine_mode=\"preview\"."
+                    })),
+                )
+                    .into_response();
+            }
+            req.prefer_python_bridge = true;
+        }
     }
 
     let (python_exe, managed_group) = state
@@ -324,11 +360,70 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["engine_used"], "native_rust_rbcodes");
+
+        // Preview mode with prefer_upstream: true still runs native_rust_rbcodes
+        let prefer_in_preview = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/rbcodes/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset_id": "cos_ovi_cgm",
+                            "prefer_upstream": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prefer_in_preview.status(), StatusCode::OK);
+        let bytes2 = prefer_in_preview.into_body().collect().await.unwrap().to_bytes();
+        let val2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(val2["engine_used"], "native_rust_rbcodes");
+
+        // Switch back to Auto mode: strict upstream mode rejects non-Legendre continuum basis cleanly with 422
+        let auto_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"toolkit":"rbcodes","mode":"auto"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auto_resp.status(), StatusCode::OK);
+
+        let strict_cheb = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/rbcodes/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset_id": "cos_ovi_cgm",
+                            "continuum_basis": "chebyshev",
+                            "engine_mode": "upstream"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(strict_cheb.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

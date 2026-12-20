@@ -1,0 +1,44 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "mesa"
+name = "MESA (mesa_reader)"
+summary = "Parse real MESA history.data & profile*.data stellar evolution outputs via mesa_reader (running MESA itself requires $MESA_DIR)"
+env = "dyn"                        # managed environment group (toolkits/envs/dyn)
+native_fallback = "mesa"           # built-in kernel: /api/toolkits/mesa/run
+
+[upstream]
+package = "mesa-reader"
+import = "mesa_reader"
+tested_version = "0.4.0"
+licence = "MIT"
+redistributable = true
+homepage = "https://github.com/wmwolf/py_mesa_reader"
+citation = "Paxton et al. 2011, ApJS 192, 3; Paxton et al. 2019, ApJS 243, 10; Wolf py_mesa_reader"
+bibcode = "2011ApJS..192....3P"
+backend_id = "mesa"
+
+[[inputs]]
+id = "data"
+kind = "mesa_table"
+label = "MESA history.data or profile*.data"
+required = true
+extensions = [".data", ".txt", ".dat"]
+max_bytes = 64_000_000
+help = "MESA ASCII output (history.data with log_L/log_Teff or profile*.data with zone/mass)"
+example = "examples/demo_1msun_history.data"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "HRD / structure diagnostic plot"
+default = true
+
+[[actions]]
+id = "analyze"
+label = "Run mesa_reader"
+entry = "adapter.py:analyze_mesa"
+timeout_s = 600
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:hrd", "json:results"]
+
+[cluster]
+supported = false

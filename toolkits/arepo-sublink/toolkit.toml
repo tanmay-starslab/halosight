@@ -1,0 +1,53 @@
+# Lab manifest: the server builds the options form, validates requests and starts jobs from it.
+id = "arepo-sublink"
+name = "AREPO / IllustrisTNG"
+summary = "IllustrisTNG & AREPO HDF5 snapshot and SubFind catalog inspection via illustris_python"
+env = "cgm"                        # managed environment group (toolkits/envs/cgm)
+native_fallback = "arepo-sublink"  # built-in kernel: /api/toolkits/arepo-sublink/run
+
+[upstream]
+package = "illustris-python"
+import = "illustris_python"
+tested_version = "1.1.1"
+licence = "BSD-3-Clause"
+redistributable = true
+homepage = "https://github.com/illustristng/illustris_python"
+citation = "Nelson et al. 2019, Computational Astrophysics and Cosmology, 6, 2"
+bibcode = "2019ComAC...6....2N"
+backend_id = "arepo-sublink"
+
+[[inputs]]
+id = "dataset"
+kind = "tng_hdf5"
+label = "AREPO / IllustrisTNG HDF5 snapshot or groupcat"
+required = true
+extensions = [".hdf5", ".h5"]
+max_bytes = 256_000_000
+help = "IllustrisTNG/AREPO HDF5 cutout, snapshot shard, or FoF/SubFind catalog with /Header"
+example = "examples/demo_tng_subhalo.hdf5"
+
+[[options]]
+id = "snap_num"
+type = "int"
+label = "Snapshot number"
+default = 99
+min = 0
+max = 9999
+help = "Snapshot index used when staging the HDF5 file for illustris_python"
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Diagnostic summary plot"
+default = true
+
+[[actions]]
+id = "inspect"
+label = "Run illustris_python"
+entry = "adapter.py:inspect_tng"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "figure:overview", "json:results"]
+
+[cluster]
+supported = false

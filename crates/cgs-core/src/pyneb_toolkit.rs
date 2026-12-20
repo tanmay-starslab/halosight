@@ -790,7 +790,8 @@ pub const PYNEB_KNOWN_PRESETS: &[&str] = &["orion", "izw18", "ngc7027", "m101_ng
 #[derive(Deserialize)]
 struct PynebToolkitRequestPartial {
     preset: Option<String>,
-    engine_mode: Option<PynebEngineMode>,
+    engine_mode: Option<String>,
+    prefer_upstream: Option<bool>,
     primary_temp_diag: Option<TempDiagnostic>,
     primary_density_diag: Option<DensityDiagnostic>,
     ratio_o3_4363_5007: Option<f64>,
@@ -817,8 +818,32 @@ impl<'de> Deserialize<'de> for PynebToolkitRequest {
         // Preserve caller-supplied preset string (including "custom" or unknown names so server
         // validation can reject invalid preset IDs cleanly).
         req.preset = preset_id;
-        if let Some(v) = p.engine_mode {
-            req.engine_mode = v;
+        let normalized_mode = match p.engine_mode.as_deref() {
+            Some(raw) => {
+                let m = raw.trim().to_ascii_lowercase();
+                match m.as_str() {
+                    "native_rust" | "preview" => Some(PynebEngineMode::NativeRust),
+                    "external_pyneb" | "upstream" | "external_bridge" => {
+                        Some(PynebEngineMode::ExternalPyneb)
+                    }
+                    "auto" => None,
+                    _ => {
+                        return Err(serde::de::Error::custom(format!(
+                            "unknown engine_mode '{raw}'; expected native_rust, external_pyneb, upstream, preview, or auto"
+                        )));
+                    }
+                }
+            }
+            None => None,
+        };
+        if let Some(mode) = normalized_mode {
+            req.engine_mode = mode;
+        } else if let Some(prefer) = p.prefer_upstream {
+            req.engine_mode = if prefer {
+                PynebEngineMode::ExternalPyneb
+            } else {
+                PynebEngineMode::NativeRust
+            };
         }
         if let Some(v) = p.primary_temp_diag {
             req.primary_temp_diag = v;
@@ -1906,5 +1931,27 @@ mod tests {
             script.contains("def _fmt_log10_ratio(num, denom):"),
             "generated script must guard log10(n_h / o_h) against non-positive values"
         );
+    }
+
+    #[test]
+    fn pyneb_request_accepts_prefer_upstream_and_standard_engine_mode_aliases() {
+        let by_prefer: PynebToolkitRequest =
+            serde_json::from_str(r#"{"prefer_upstream": true}"#).unwrap();
+        assert_eq!(by_prefer.engine_mode, PynebEngineMode::ExternalPyneb);
+
+        let by_upstream: PynebToolkitRequest =
+            serde_json::from_str(r#"{"prefer_upstream": true, "engine_mode": "upstream"}"#)
+                .unwrap();
+        assert_eq!(by_upstream.engine_mode, PynebEngineMode::ExternalPyneb);
+
+        let by_auto_prefer: PynebToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "auto", "prefer_upstream": true}"#).unwrap();
+        assert_eq!(by_auto_prefer.engine_mode, PynebEngineMode::ExternalPyneb);
+
+        let by_preview: PynebToolkitRequest =
+            serde_json::from_str(r#"{"engine_mode": "preview", "prefer_upstream": true}"#).unwrap();
+        assert_eq!(by_preview.engine_mode, PynebEngineMode::NativeRust);
+
+        assert!(serde_json::from_str::<PynebToolkitRequest>(r#"{"engine_mode": "bogus"}"#).is_err());
     }
 }
