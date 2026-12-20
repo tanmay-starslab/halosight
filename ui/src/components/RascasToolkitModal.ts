@@ -15,6 +15,7 @@ import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   augmentScriptWithUpload,
@@ -299,7 +300,7 @@ export function fmtSci(v: number, digits = 2): string {
   return v.toExponential(digits);
 }
 
-type ActiveTab = 'maps' | 'spectrum' | 'radial' | 'export';
+type ActiveTab = 'maps' | 'spectrum' | 'radial' | 'export' | 'lab';
 
 export interface RascasToolkitModalOptions {
   onNotify?: (title: string, detail?: string) => void;
@@ -434,6 +435,13 @@ function ensureStyles(): void {
   flex: 1;
   overflow: hidden;
 }
+.rascas-tk-body.rascas-tk-body-lab {
+  grid-template-columns: 1fr;
+}
+.rascas-tk-body.rascas-tk-body-lab .rascas-tk-controls,
+.rascas-tk-body.rascas-tk-body-lab .rascas-tk-kpis {
+  display: none;
+}
 @media (max-width: 860px) {
   .rascas-tk-body { grid-template-columns: 1fr; overflow-y: auto; }
 }
@@ -523,6 +531,8 @@ function ensureStyles(): void {
   padding-bottom: 8px;
 }
 .rascas-tk-tab {
+  min-height: 24px;
+  min-width: 24px;
   background: transparent;
   color: #cbd5e1;
   border: 1px solid transparent;
@@ -686,6 +696,7 @@ export class RascasToolkitModal {
   private result: RascasToolkitResult | null = null;
   private bridgeStatus: RascasBridgeStatus | null = null;
   private activeTab: ActiveTab = 'maps';
+  private labView: LabView | null = null;
   private openState = false;
   private previouslyFocused: HTMLElement | null = null;
   private runController: AbortController | null = null;
@@ -750,10 +761,14 @@ export class RascasToolkitModal {
     this.backdrop?.querySelector<HTMLElement>('#rascas-preset')?.focus();
     void this.fetchStatus();
     void this.runSimulation();
+    if (this.activeTab === 'lab') {
+      this.setTab('lab');
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.openState = false;
     this.abortPendingRequests();
     window.removeEventListener('keydown', this.onKeyDown);
@@ -780,6 +795,7 @@ export class RascasToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.realBridge?.destroy();
     this.realBridge = null;
     this.close({ silent: true });
@@ -906,6 +922,7 @@ export class RascasToolkitModal {
               <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-spectrum" aria-controls="rascas-panel-spectrum" aria-selected="false" tabindex="-1" data-tab="spectrum" data-cursor="pointer">Integrated Spectrum</button>
               <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-radial" aria-controls="rascas-panel-radial" aria-selected="false" tabindex="-1" data-tab="radial" data-cursor="pointer">Radial SB Profile</button>
               <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-export" aria-controls="rascas-panel-export" aria-selected="false" tabindex="-1" data-tab="export" data-cursor="pointer">Export &amp; Code</button>
+              <button type="button" class="rascas-tk-tab" role="tab" id="rascas-tab-lab" aria-controls="rascas-panel-lab" aria-selected="false" tabindex="-1" data-tab="lab" data-cursor="pointer" data-tooltip="Runs RASCAS or COLT on your resonant-line parameters">Your data</button>
             </div>
             <div role="tabpanel" id="rascas-panel-maps" aria-labelledby="rascas-tab-maps" tabindex="0" data-tabpanel="maps">
               <div class="rascas-tk-canvas-grid">
@@ -951,6 +968,7 @@ export class RascasToolkitModal {
                 <pre class="rascas-tk-code" tabindex="0" data-code="cfg"></pre>
               </div>
             </div>
+            <div role="tabpanel" id="rascas-panel-lab" aria-labelledby="rascas-tab-lab" tabindex="0" data-tabpanel="lab" hidden></div>
           </section>
         </div>
       </div>
@@ -1147,13 +1165,42 @@ export class RascasToolkitModal {
     }
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#rascas-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('rascas', {
+        onNotify: this.options.onNotify,
+        onOpenBuiltin: () => this.setTab('maps'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private setTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
     this._syncTablistState();
+    const isLab = tab === 'lab';
+    this.backdrop.querySelector('.rascas-tk-body')?.classList.toggle('rascas-tk-body-lab', isLab);
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-role="bridge-badge"]');
+    if (badge) badge.hidden = isLab;
+    if (this.realBridge?.element) this.realBridge.element.hidden = isLab;
     this.backdrop.querySelectorAll<HTMLElement>('[data-tabpanel]').forEach((panel) => {
       panel.hidden = panel.dataset.tabpanel !== tab;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     this.renderVisuals();
   }
 
@@ -1323,7 +1370,7 @@ export class RascasToolkitModal {
   }
 
   private renderVisuals(): void {
-    if (!this.result || !this.backdrop) return;
+    if (!this.result || !this.backdrop || this.activeTab === 'lab') return;
     if (this.activeTab === 'maps') {
       this.drawMapCanvas('sb', this.result.narrowband_sb_map, 'magma', 'SB');
       this.drawMapCanvas('m1', this.result.moment1_vel_map, 'diverging', 'km/s');

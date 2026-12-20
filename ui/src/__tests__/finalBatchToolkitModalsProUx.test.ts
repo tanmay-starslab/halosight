@@ -84,7 +84,7 @@ describe('Wave 177F Final-Batch Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading VPFIT f26 and VoigtFit export deck',
     ],
     canvases: 1,
-    tabs: 3,
+    tabs: 5,
     interact: (body) => body.querySelector<HTMLButtonElement>('[data-vpfit-add-comp]')!.click(),
     pointerSelectors: ['.vpfit-btn', '.vpfit-select', '.vpfit-cell-select', '.vpfit-del-btn'],
     errorSelector: '[data-vpfit-error]',

@@ -10,6 +10,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -216,7 +217,8 @@ export class ThorToolkitModal {
   private statusAbortController: AbortController | null = null;
   private upstreamAbortController: AbortController | null = null;
   private errorMsg: string | null = null;
-  private activeDiagTab: 'summary' | 'voronoi' | 'script' = 'summary';
+  private activeDiagTab: 'summary' | 'voronoi' | 'script' | 'lab' = 'summary';
+  private labView: LabView | null = null;
   private resizeObservers: ResizeObserver[] = [];
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private themeObserver: MutationObserver | null = null;
@@ -251,6 +253,9 @@ export class ThorToolkitModal {
       this.syncInputsToDom();
       void this.runSimulation();
     }
+    if (this.activeDiagTab === 'lab') {
+      this.setDiagTab('lab');
+    }
   }
 
   public isModalOpen(): boolean {
@@ -258,6 +263,7 @@ export class ThorToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
+    this.disposeLabView();
     this.runAbortController?.abort();
     this.runAbortController = null;
     this.statusAbortController?.abort();
@@ -289,6 +295,7 @@ export class ThorToolkitModal {
 
   public destroy(): void {
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.tablistCleanup?.();
     this.tablistCleanup = null;
     this.runAbortController?.abort();
@@ -438,6 +445,14 @@ export class ThorToolkitModal {
         min-height: 0;
         overflow: hidden;
       }
+      .thor-body.thor-body-lab {
+        grid-template-columns: 1fr;
+      }
+      .thor-body.thor-body-lab .thor-sidebar,
+      .thor-body.thor-body-lab .thor-kpi-grid,
+      .thor-body.thor-body-lab .thor-canvas-grid {
+        display: none;
+      }
       @media (max-width: 960px) {
         .thor-body {
           grid-template-columns: 1fr;
@@ -586,6 +601,7 @@ export class ThorToolkitModal {
         font-weight: 600;
         padding: 5px 10px;
         min-height: 24px;
+        min-width: 24px;
         border-radius: 7px;
         border: 1px solid transparent;
         background: transparent;
@@ -880,8 +896,10 @@ export class ThorToolkitModal {
                 <button type="button" class="thor-tab active" role="tab" id="thor-tab-summary" aria-selected="true" aria-controls="thor-tabpanel-body" tabindex="0" data-cursor="pointer" data-thor-tab="summary">Scattering &amp; Escape Diagnostics</button>
                 <button type="button" class="thor-tab" role="tab" id="thor-tab-voronoi" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-cursor="pointer" data-thor-tab="voronoi">Voronoi Mesh Shells</button>
                 <button type="button" class="thor-tab" role="tab" id="thor-tab-script" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-cursor="pointer" data-thor-tab="script">Python &amp; BibTeX</button>
+                <button type="button" class="thor-tab" role="tab" id="thor-tab-lab" aria-selected="false" aria-controls="thor-tabpanel-lab" tabindex="-1" data-cursor="pointer" data-thor-tab="lab" data-tooltip="Runs THOR on your Voronoi halo parameters or spectrum">Your data</button>
               </div>
               <div id="thor-tabpanel-body" role="tabpanel" aria-labelledby="thor-tab-summary" tabindex="0" data-thor-tab-body></div>
+              <div id="thor-tabpanel-lab" role="tabpanel" aria-labelledby="thor-tab-lab" tabindex="0" data-thor-lab-body hidden></div>
             </section>
           </main>
         </div>
@@ -949,13 +967,9 @@ export class ThorToolkitModal {
     this.tablistCleanup = bindRovingTablist(tablistEl, '[data-thor-tab]');
     tabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.thorTab as 'summary' | 'voronoi' | 'script' | undefined;
+        const tab = btn.dataset.thorTab as 'summary' | 'voronoi' | 'script' | 'lab' | undefined;
         if (!tab) return;
-        this.activeDiagTab = tab;
-        syncRovingTablistState(tabBtns, (t) => t === btn);
-        const panel = overlay.querySelector<HTMLElement>('[data-thor-tab-body]');
-        if (panel && btn.id) panel.setAttribute('aria-labelledby', btn.id);
-        this.renderDiagTab();
+        this.setDiagTab(tab);
       });
     });
 
@@ -1021,7 +1035,7 @@ export class ThorToolkitModal {
     window.addEventListener('keydown', this.keydownHandler);
 
     this.themeObserver = new MutationObserver(() => {
-      if (this.isOpen && this.result) {
+      if (this.isOpen && this.result && this.activeDiagTab !== 'lab') {
         this.drawSpectrumCanvas();
         this.drawSbCanvas();
       }
@@ -1496,7 +1510,56 @@ export class ThorToolkitModal {
       .join('');
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#thor-tabpanel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('thor', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setDiagTab('summary'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setDiagTab(tab: 'summary' | 'voronoi' | 'script' | 'lab'): void {
+    this.activeDiagTab = tab;
+    const tabBtns = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-thor-tab]'));
+    syncRovingTablistState(tabBtns, (t) => t.dataset.thorTab === tab);
+    const isLab = tab === 'lab';
+    this.el.querySelector('.thor-body')?.classList.toggle('thor-body-lab', isLab);
+    const badge = this.el.querySelector<HTMLElement>('[data-thor-badge]');
+    if (badge) badge.hidden = isLab;
+    const diagBody = this.el.querySelector<HTMLElement>('[data-thor-tab-body]');
+    const labBody = this.el.querySelector<HTMLElement>('[data-thor-lab-body]');
+    if (diagBody) {
+      diagBody.hidden = isLab;
+      if (!isLab) diagBody.setAttribute('aria-labelledby', `thor-tab-${tab}`);
+    }
+    if (labBody) labBody.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderDiagTab();
+    if (this.result) {
+      requestAnimationFrame(() => {
+        this.drawSpectrumCanvas();
+        this.drawSbCanvas();
+      });
+    }
+  }
+
   private renderDiagTab(): void {
+    if (this.activeDiagTab === 'lab') return;
     const body = this.el?.querySelector<HTMLElement>('[data-thor-tab-body]');
     if (!body || !this.result) return;
     const d = this.result.diagnostics;
@@ -1604,6 +1667,7 @@ export class ThorToolkitModal {
   }
 
   private drawSpectrumCanvas(): void {
+    if (this.activeDiagTab === 'lab') return;
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-thor-spec-canvas]');
     if (!canvas || !this.result || this.result.spectrum.length === 0) return;
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
@@ -1732,6 +1796,7 @@ export class ThorToolkitModal {
   }
 
   private drawSbCanvas(): void {
+    if (this.activeDiagTab === 'lab') return;
     const canvas = this.el.querySelector<HTMLCanvasElement>('[data-thor-sb-canvas]');
     if (!canvas || !this.result || this.result.sb_profile.length === 0) return;
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });

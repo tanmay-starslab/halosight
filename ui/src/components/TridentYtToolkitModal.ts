@@ -11,6 +11,7 @@ import { UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import {
   Wave3dRealToolsBar,
@@ -189,7 +190,7 @@ export interface TridentYtToolkitModalOptions {
   onPopOut?: () => void;
 }
 
-type ActiveTab = 'preview' | 'yt_script' | 'salsa_script' | 'bibtex';
+type ActiveTab = 'preview' | 'yt_script' | 'salsa_script' | 'bibtex' | 'lab';
 
 export const SIM_CODES: readonly SimCodeId[] = [
   'IllustrisTNG',
@@ -321,6 +322,12 @@ function injectStyles(): void {
   min-height: 0;
   display: grid;
   grid-template-columns: 320px 1fr;
+}
+.tyt-body.tyt-body-lab {
+  grid-template-columns: 1fr;
+}
+.tyt-body.tyt-body-lab .tyt-sidebar {
+  display: none;
 }
 @media (max-width: 920px) {
   .tyt-body {
@@ -640,6 +647,7 @@ export class TridentYtToolkitModal {
   private uploadedDataset: UploadedDatasetInspection | null = null;
   private upstreamResult: UpstreamRunResponse | null = null;
   private activeTab: ActiveTab = 'preview';
+  private labView: LabView | null = null;
   private loading = false;
   private errorMsg: string | null = null;
   private popoutMode = false;
@@ -716,6 +724,9 @@ export class TridentYtToolkitModal {
     uisfx.play('popover-open');
     this.render();
     this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.ensureLabViewMounted();
+    }
     const dialog = this.el.querySelector<HTMLElement>('.tyt-dialog') ?? this.el;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
@@ -730,6 +741,7 @@ export class TridentYtToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.loading = false;
     const wasOpen = this.isOpen();
@@ -751,6 +763,7 @@ export class TridentYtToolkitModal {
   public dispose(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.disposeLabView();
     this.abortPendingRequests();
     this.loading = false;
     this.unsubscribeTheme?.();
@@ -762,6 +775,61 @@ export class TridentYtToolkitModal {
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onKeyDown);
     }
+  }
+
+  public destroy(): void {
+    this.close({ silent: true });
+    this.dispose();
+    this.el.remove();
+  }
+
+  private ensureLabViewMounted(): void {
+    const host = this.el.querySelector<HTMLElement>('#tyt-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('trident-yt', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.setActiveTab('preview'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
+  private setActiveTab(next: ActiveTab): void {
+    this.activeTab = next;
+    const allTabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('.tyt-tab'));
+    allTabs.forEach((t) => {
+      t.classList.toggle('active', t.dataset.tab === next);
+    });
+    syncRovingTablistState(allTabs, (t) => t.dataset.tab === next);
+    const isLab = next === 'lab';
+    this.el.querySelector('.tyt-body')?.classList.toggle('tyt-body-lab', isLab);
+    const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
+    if (badge) badge.hidden = isLab;
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-tyt-realtools-slot]');
+    if (rtSlot) rtSlot.hidden = isLab;
+    const panel = this.el.querySelector<HTMLElement>('[data-role="panel"]');
+    const labPanel = this.el.querySelector<HTMLElement>('[data-role="lab-panel"]');
+    if (panel) {
+      panel.hidden = isLab;
+      if (!isLab) {
+        panel.setAttribute('aria-labelledby', `tyt-tab-${next}`);
+      }
+    }
+    if (labPanel) labPanel.hidden = !isLab;
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
+    this.renderPanel();
   }
 
   private ensureRealToolsBar(): Wave3dRealToolsBar {
@@ -1031,7 +1099,7 @@ export class TridentYtToolkitModal {
             <div class="tyt-subtitle">Turk+11, Hummels+17, Boyd+20</div>
           </div>
           <div class="tyt-header-actions">
-            <span class="tyt-engine-badge" data-role="engine-badge">Analytical Preview</span>
+            <span class="tyt-engine-badge" data-role="engine-badge"${this.activeTab === 'lab' ? ' hidden' : ''}>Analytical Preview</span>
             <button type="button" class="tyt-btn tyt-btn-primary" data-act="run" data-cursor="pointer">Run Preview</button>
             ${
               this.popoutMode
@@ -1045,8 +1113,8 @@ export class TridentYtToolkitModal {
             }
           </div>
         </div>
-        <div data-tyt-realtools-slot></div>
-        <div class="tyt-body">
+        <div data-tyt-realtools-slot${this.activeTab === 'lab' ? ' hidden' : ''}></div>
+        <div class="tyt-body${this.activeTab === 'lab' ? ' tyt-body-lab' : ''}">
           <aside class="tyt-sidebar" data-role="sidebar"></aside>
           <section class="tyt-main">
             <div class="tyt-tabs" role="tablist" aria-label="Toolkit views">
@@ -1054,8 +1122,10 @@ export class TridentYtToolkitModal {
               <button type="button" id="tyt-tab-yt_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'yt_script'}" tabindex="${this.activeTab === 'yt_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script" data-cursor="pointer">run_yt_trident.py</button>
               <button type="button" id="tyt-tab-salsa_script" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'salsa_script'}" tabindex="${this.activeTab === 'salsa_script' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script" data-cursor="pointer">run_salsa_catalog.py</button>
               <button type="button" id="tyt-tab-bibtex" role="tab" aria-controls="tyt-panel" aria-selected="${this.activeTab === 'bibtex'}" tabindex="${this.activeTab === 'bibtex' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex" data-cursor="pointer">BibTeX</button>
+              <button type="button" id="tyt-tab-lab" role="tab" aria-controls="tyt-panel-lab" aria-selected="${this.activeTab === 'lab'}" tabindex="${this.activeTab === 'lab' ? '0' : '-1'}" class="tyt-tab ${this.activeTab === 'lab' ? 'active' : ''}" data-tab="lab" data-cursor="pointer" data-tooltip="Runs yt and Trident itself on your simulation snapshot or ray">Your data</button>
             </div>
-            <div class="tyt-panel" id="tyt-panel" role="tabpanel" aria-labelledby="tyt-tab-${this.activeTab}" tabindex="0" data-role="panel"></div>
+            <div class="tyt-panel" id="tyt-panel" role="tabpanel" aria-labelledby="tyt-tab-${this.activeTab === 'lab' ? 'preview' : this.activeTab}" tabindex="0" data-role="panel"${this.activeTab === 'lab' ? ' hidden' : ''}></div>
+            <div class="tyt-panel" id="tyt-panel-lab" role="tabpanel" aria-labelledby="tyt-tab-lab" tabindex="0" data-role="lab-panel"${this.activeTab === 'lab' ? '' : ' hidden'}></div>
           </section>
         </div>
       </div>
@@ -1085,16 +1155,7 @@ export class TridentYtToolkitModal {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab as ActiveTab;
         if (!next || next === this.activeTab) return;
-        this.activeTab = next;
-        const allTabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('.tyt-tab'));
-        allTabs.forEach((t) => {
-          const isActive = t.dataset.tab === this.activeTab;
-          t.classList.toggle('active', isActive);
-        });
-        syncRovingTablistState(allTabs, (t) => t.dataset.tab === this.activeTab);
-        const panel = this.el.querySelector<HTMLElement>('[data-role="panel"]');
-        panel?.setAttribute('aria-labelledby', `tyt-tab-${this.activeTab}`);
-        this.renderPanel();
+        this.setActiveTab(next);
       });
     });
 
@@ -1328,6 +1389,7 @@ export class TridentYtToolkitModal {
   }
 
   private renderPanel(): void {
+    if (this.activeTab === 'lab') return;
     const panel = this.el.querySelector<HTMLElement>('[data-role="panel"]');
     if (!panel) return;
 
