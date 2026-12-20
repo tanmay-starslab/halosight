@@ -136,6 +136,7 @@ Present in the map answer, in a finished job's `result` and `settings`, and in e
 | `n_cells_in_view` | cells whose kernel support meets the view box (width, height and depth window) |
 | `cell_support_kpc` | `p10`, `p50`, `p90` of the kernel support radius of those cells, times `hsml_fac` (the size the kernels use); `null` when none |
 | `pixel_kpc`, `finer_than_cells` | pixel size; true when it is below `p50`, meaning most of the extra pixels are interpolation |
+| `support_capped_cells` | number of cells whose support was cut at 24 pixels (Fast `velsigma_los` with `weighted` or `slice`; 0 for all other fields, methods, or `exact_*` depositions) |
 | `region` | `{kind: "cutout_400kpc", outside_bundle}` |
 | `particle_types`, `deposition` | `["gas"]`; the deposition actually used |
 | `elapsed_ms` | `total`, `download`, `parse`, `render`, `encode` |
@@ -186,6 +187,6 @@ The live projection RPC, the panel grid and the stellar composite keep their 512
 The `fast` deposition no longer cuts a cell's kernel at 24 pixels. Cells wider than 48 pixels are
 deposited on a coarse grid and upsampled, so mass and shape are kept at any pixel count. A map response
 reports `coarse_cells` (cells that took this path) and `support_capped_cells` (cells still cut at 24
-pixels: `maxip`, `minip` and velocity-dispersion maps only). When pixels are finer than the cell support,
+pixels: Fast `velsigma_los` maps with `weighted` or `slice` only). When pixels are finer than the cell support,
 the extra pixels show the smoothing kernel of the cells; they carry no new information. Details and
 accuracy in `docs/SPH_DEPOSITION.md`.

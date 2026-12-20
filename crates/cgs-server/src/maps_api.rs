@@ -823,6 +823,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
                         n_in_view,
                         support,
                         pixel_kpc,
+                        support_capped_cells: map.support_capped_cells,
                         outside_bundle,
                         deposition: &map.deposition,
                         total_ms: t_req.elapsed().as_millis() as u64,
