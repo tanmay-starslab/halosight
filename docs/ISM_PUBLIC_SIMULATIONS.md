@@ -53,7 +53,7 @@ No unrelated directories were modified:
 
 Note: `polymathic-ai/turbulent_radiative_layer_2D` also carries `license: cc-by-4.0`, but is 2D only (not suited for 3D HaloSight cubes). `MHD_256` is referenced in The Well docs, but its Flatiron HTTP directory returned HTTP 403 and no `polymathic-ai/MHD_256` repo appeared in the HF listing on 2026-12-19.
 
-- **HaloSight ingestion path:** Uniform Cartesian HDF5 cubes with `density`, `pressure`/`temperature`, `velocity` (and `magnetic_field` for `MHD_64`). Convert a single chosen timestep slice `(x, y, z)` to `gas.cgs1` via a thin adapter (or NPZ/FITS bridge input) with explicit physical units and metallicity; verify physical unit definitions in each upstream paper before populating `nh_cm3`/`temp_k`/`vx_kms`.
+- **HaloSight ingestion path:** Uniform Cartesian HDF5 cubes with `density`, `pressure`/`temperature`, `velocity` (and `magnetic_field` for `MHD_64`). For `polymathic-ai/supernova_explosion_64`, use [`scripts/convert_the_well_ism.py`](../scripts/convert_the_well_ism.py) (tested in [`scripts/tests/test_convert_the_well_ism.py`](../scripts/tests/test_convert_the_well_ism.py); verified end-to-end in Section 6 below). For other Well suites, verify physical unit definitions in each upstream paper before populating `nh_cm3`/`temp_k`/`vx_kms`.
 
 ---
 
@@ -204,3 +204,20 @@ Every newly ingested real public ISM suite must follow [`ADDING_A_DATASET.md`](A
 1. Record verified redistribution license/terms in `USEOFDATA.md` Section 7 and add a card under `docs/dataset_cards/`.
 2. Add or update the suite entry in `data/dataset_registry.json`.
 3. Validate `manifest_v2.json` via `node scripts/_validate_manifest.mjs`, pass `scripts/dataset_conformance.py DATASET_ID --local STAGED`, and upload files first and manifest last.
+
+---
+
+## 6. Verified The Well (`supernova_explosion_64`) Converter & End-to-End `cgs-server` Raycast
+
+An end-to-end prototype conversion and Rust `cgs-server` raycast was verified for one `CC-BY-4.0` volume from `polymathic-ai/supernova_explosion_64` (neither the raw HDF5 nor the derived `gas.cgs1` is committed to git):
+
+- **Converter & Unit Test:** [`scripts/convert_the_well_ism.py`](../scripts/convert_the_well_ism.py) and [`scripts/tests/test_convert_the_well_ism.py`](../scripts/tests/test_convert_the_well_ism.py) (synthetic $4^3$ HDF5 fixture).
+- **Verified Input HDF5 (local only):** `data/test/supernova_explosion_Msun_0.1_dim64_file_00.hdf5` (`771,751,936` B, SHA-256 `d0bed320c9384a45f9bd74c5cd02def0f9f29281ff7f90355a2691ca9dfd9f67`, `CC-BY-4.0`; Hirashima et al. 2023 *MNRAS* 526:4054, doi:[`10.1093/mnras/stad2864`](https://doi.org/10.1093/mnras/stad2864), `arXiv:2311.08460`; Ohana et al. 2024, `arXiv:2412.00568`).
+- **Physical Calibration & Output Bundle (`traj=0`, `timestep=29`, $t = 0.10\,\mathrm{Myr}$):**
+  - ASURA-FDPS code units $M_u = 10^6\,M_\odot$, $L_u = 60.0\,\mathrm{pc}$ (`box_size_kpc = 0.060`, `rvir_kpc = 0.030`, $\Delta x = 0.9375\,\mathrm{pc} = 0.0009375\,\mathrm{kpc}$), $G=1$ ($\rho_u = 3.1333 \times 10^{-22}\,\mathrm{g\,cm^{-3}}$, $v_u = 8.46652\,\mathrm{km\,s^{-1}}$; cross-checked against HDF5 $P/(\rho T) \approx 1.868 \times 10^{-4}$ for $\mu = 0.616$).
+  - Generated `gas.cgs1`: `12,583,160` B (`262,144` cells, CGS1 v4, `code_id = 5` / `SimFormat::AthenaPP` for `SfGasModel::None` and `is_cartesian_grid = true`, `flags = 3072` `VSYS | FILE_BASIS`, SHA-256 `aa71a990e8724b12c951d30a06a3f3cfc16d5cee399ddaf42381c760eef2779a`).
+- **Honest Field Provenance & Caveats:** `temp_k` and unit-scaled `velocity` come from native HDF5 fields; `nh_cm3` is derived assuming $X_H = 0.76$; `mass_msun` is $\rho_{\rm sim} \times (M_u / 64^3)$; `hsml_kpc = 0.0009375\,\mathrm{kpc}$; `z_zsun` broadcasts the scalar `Z = 1.0 Zsun` uniformly; `x_hi = 0.0` delegates H I ionization to CLOUDY (`hi_source = "cloudy_table"`); optional CGS1 blocks (`element_abundances`, $n_e$, $\mathbf{B}$, SFR, dust, stars, BHs) are absent (`abundance_source = "solar_scaled_Z"`); and the $64^3$ ($\sim 0.94\,\mathrm{pc}$) Eulerian resampling smooths sub-parsec shock substructure.
+- **Verified End-to-End Rust `cgs-server` Raycast (`POST /api/hosted/raycast`, `prefer_local: true`):** Returned `HTTP 200` with `source = "hosted_option_b"`, `synthetic = false`, `data_provenance = "simulation_cells"`, `hi_source = "cloudy_table"`, `abundance_source = "solar_scaled_Z"`:
+  - **Axis sightline** (`p0 = [-0.029, 0, 0]`, `p1 = [0.029, 0, 0]`): `num_cells_intersected = 62`, `total_nh_cm2 = 6.600e+21`, $\log_{10} N(\mathrm{H\,I}) = 21.82$, $\log_{10} N(\mathrm{C\,II}) = 18.00$, $\log_{10} N(\mathrm{Si\,II}) = 17.31$, $\log_{10} N(\mathrm{Mg\,II}) = 17.42$, $\log_{10} N(\mathrm{O\,VI}) = 11.48$, $\log_{10} N(\mathrm{O\,VII}) = 14.01$.
+  - **Angular sightline** (`scale = "ISM"`, `impact_b = 0.1`, `azimuth_deg = 25`, `inclination_deg = 60`): `num_cells_intersected = 104`, `total_nh_cm2 = 3.055e+21`, $\log_{10} N(\mathrm{H\,I}) = 21.48$, $\log_{10} N(\mathrm{C\,II}) = 17.72$, $\log_{10} N(\mathrm{C\,IV}) = 11.87$, $\log_{10} N(\mathrm{O\,VI}) = 13.62$, $\log_{10} N(\mathrm{O\,VII}) = 15.32$.
+- **Next Integration Step:** Before publishing hosted catalog bundles, add a dedicated `SimFormat` variant in [`crates/cgs-core/src/snapshot.rs`](../crates/cgs-core/src/snapshot.rs) instead of overloading `SimFormat::AthenaPP` (`5`), and register suite cards and `data/dataset_registry.json` entries per [`ADDING_A_DATASET.md`](ADDING_A_DATASET.md).
