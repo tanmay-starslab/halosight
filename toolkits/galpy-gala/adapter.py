@@ -76,8 +76,8 @@ def compute(ic_path, opt, log=print, _plot_data=None):
         try:
             import astropy.units as u
             import galpy
-            from galpy.actionAngle import actionAngleStaeckel
-            from galpy.df import streamspraydf
+            import galpy.df as galpy_df
+            from galpy.actionAngle import actionAngleStaeckel, estimateDeltaStaeckel
             from galpy.orbit import Orbit
             from galpy.potential import (
                 HernquistPotential,
@@ -126,6 +126,7 @@ def compute(ic_path, opt, log=print, _plot_data=None):
         p = Path(path_str)
         if not p.is_file():
             raise ValueError(f"Initial condition file not found: {p}")
+        max_ic_rows = 64
         ext = p.suffix.lower().lstrip(".")
         if ext in ("fits", "fit"):
             from astropy.io import fits
@@ -138,7 +139,8 @@ def compute(ic_path, opt, log=print, _plot_data=None):
                 if thdu is None:
                     raise ValueError("FITS file contains no binary/ASCII table HDU")
                 cols = [c.name for c in thdu.columns]
-                rows = [{c: row[c] for c in cols} for row in thdu.data[:64]]
+                n_total_rows = len(thdu.data)
+                rows = [{c: row[c] for c in cols} for row in thdu.data[:max_ic_rows]]
         else:
             lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
             if len(lines) < 2:
@@ -146,19 +148,29 @@ def compute(ic_path, opt, log=print, _plot_data=None):
             if ext == "tsv" or ("\t" in lines[0] and "," not in lines[0]):
                 reader = csv.DictReader(lines, delimiter="\t")
                 cols = [c.strip() for c in (reader.fieldnames or []) if c]
-                rows = [{(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()} for r in reader][:64]
+                all_rows = [{(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()} for r in reader]
+                n_total_rows = len(all_rows)
+                rows = all_rows[:max_ic_rows]
             elif "," in lines[0]:
                 reader = csv.DictReader(lines, delimiter=",")
                 cols = [c.strip() for c in (reader.fieldnames or []) if c]
-                rows = [{(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()} for r in reader][:64]
+                all_rows = [{(k or "").strip(): (v.strip() if isinstance(v, str) else v) for k, v in r.items()} for r in reader]
+                n_total_rows = len(all_rows)
+                rows = all_rows[:max_ic_rows]
             else:
                 cols = lines[0].split()
+                data_lines = lines[1:]
+                n_total_rows = len(data_lines)
                 rows = []
-                for ln in lines[1:65]:
+                for ln in data_lines[:max_ic_rows]:
                     parts = ln.split()
                     if len(parts) < len(cols):
                         raise ValueError(f"Row has fewer columns than header: {ln!r}")
                     rows.append(dict(zip(cols, parts)))
+
+        n_truncated = max(0, n_total_rows - max_ic_rows)
+        if n_truncated > 0:
+            log(f"Warning: truncated initial_conditions table from {n_total_rows} to {max_ic_rows} rows")
 
         if not rows:
             raise ValueError("Initial condition table contains no data rows")
@@ -184,6 +196,7 @@ def compute(ic_path, opt, log=print, _plot_data=None):
 
         out_ics = []
         if all(c is not None for c in cart):
+            coord_frame = "cartesian_input"
             for idx, r in enumerate(rows):
                 vals = [float(r[c]) for c in cart]
                 if not all(math.isfinite(v) for v in vals):
@@ -199,6 +212,7 @@ def compute(ic_path, opt, log=print, _plot_data=None):
             and (icrs[2] is not None or plx_col is not None)
             and icrs[3] is not None and icrs[4] is not None and icrs[5] is not None
         ):
+            coord_frame = "icrs_to_astropy_galactocentric_right_handed"
             from astropy.coordinates import Galactocentric, SkyCoord
 
             ras, decs, dists, pmras, pmdecs, rvs, lbls = [], [], [], [], [], [], []
@@ -252,10 +266,14 @@ def compute(ic_path, opt, log=print, _plot_data=None):
                 "Initial condition table must have Cartesian (x,y,z,vx,vy,vz) or "
                 "ICRS (ra,dec,dist/parallax,pmra,pmdec,rv) columns"
             )
-        return out_ics
+        return out_ics, {
+            "coord_frame": coord_frame,
+            "n_input_rows": n_total_rows,
+            "n_truncated_rows": n_truncated,
+        }
 
     if ic_path:
-        ics = _parse_ic_file(ic_path)
+        ics, ic_meta = _parse_ic_file(ic_path)
     else:
         ic_vals = [
             float(opt["x_kpc"]), float(opt["y_kpc"]), float(opt["z_kpc"]),
@@ -268,6 +286,11 @@ def compute(ic_path, opt, log=print, _plot_data=None):
             "x_kpc": ic_vals[0], "y_kpc": ic_vals[1], "z_kpc": ic_vals[2],
             "vx_kms": ic_vals[3], "vy_kms": ic_vals[4], "vz_kms": ic_vals[5],
         }]
+        ic_meta = {
+            "coord_frame": "default_left_handed_galactocentric",
+            "n_input_rows": 1,
+            "n_truncated_rows": 0,
+        }
 
     for ic in ics:
         r0 = math.sqrt(ic["x_kpc"] ** 2 + ic["y_kpc"] ** 2 + ic["z_kpc"] ** 2)
@@ -311,6 +334,8 @@ def compute(ic_path, opt, log=print, _plot_data=None):
             "max_rel_energy_drift": float(f"{de_rel:.3e}"),
             "is_bound": bool(e0 < 0.0),
         }
+        if akw.get("warning"):
+            row["actions_warning"] = akw["warning"]
         traj = {
             "label": label,
             "t_gyr": t_arr,
@@ -398,7 +423,11 @@ def compute(ic_path, opt, log=print, _plot_data=None):
                     phys = get_physical(o)
                     j_unit = phys["ro"] * phys["vo"]
                     om_unit_gyr = (phys["vo"] / phys["ro"]) * kms_gyr_to_kpc
-                    aas = actionAngleStaeckel(pot=pots, delta=0.45)
+                    r_arr_int = np.hypot(x, y) / phys["ro"]
+                    z_arr_int = z / phys["ro"]
+                    delta_est = fin(estimateDeltaStaeckel(pots, r_arr_int, z_arr_int))
+                    delta_use = delta_est if (delta_est is not None and delta_est > 0.0) else 0.45
+                    aas = actionAngleStaeckel(pot=pots, delta=delta_use)
                     jr_s, _lz_s, jz_s, omr_s, omp_s, omz_s = aas.actionsFreqs(o, use_physical=False)
                     jr_v = fin(float(np.asarray(jr_s).flat[0]) * j_unit)
                     jz_v = fin(float(np.asarray(jz_s).flat[0]) * j_unit)
@@ -412,37 +441,48 @@ def compute(ic_path, opt, log=print, _plot_data=None):
                         "omega_phi": omp_v,
                         "omega_z": omz_v,
                     }
-                except Exception:
-                    actions_kw = {}
+                    if jr_v is None or jz_v is None:
+                        msg = f"galpy action-angle calculation returned non-finite actions for {ic['label']!r}"
+                        log(f"Warning: {msg}")
+                        actions_kw["warning"] = msg
+                except Exception as exc:
+                    msg = f"galpy action-angle calculation failed for {ic['label']!r}: {exc}"
+                    log(f"Warning: {msg}")
+                    actions_kw = {"warning": msg}
 
             row, traj = _summarize_orbit(ic["label"], ts_gyr, x, y, z, vx, vy, vz, phi_arr, actions_kw)
             orbits_out.append(row)
             trajectories.append(traj)
 
         if workflow == "stream" and prog_orb is not None:
-            np.random.seed(seed)
+            spray_cls = getattr(galpy_df, "fardal15spraydf", None) or galpy_df.streamspraydf
             n_half = max(n_stream // 2, 2)
-            for leading_flag, arm_name in ((True, "leading"), (False, "trailing")):
-                spdf = streamspraydf(
-                    prog_mass * u.Msun,
-                    progenitor=prog_orb,
-                    pot=pots,
-                    rtpot=pots,
-                    tdisrupt=t_total_gyr * u.Gyr,
-                    leading=leading_flag,
-                )
-                sampled = spdf.sample(n=n_half, return_orbit=True, returndt=True)
-                orbs = sampled[0] if isinstance(sampled, tuple) else sampled
-                sx = np.asarray(orbs.x(quantity=True).to_value(u.kpc), dtype=float)
-                sy = np.asarray(orbs.y(quantity=True).to_value(u.kpc), dtype=float)
-                sz = np.asarray(orbs.z(quantity=True).to_value(u.kpc), dtype=float)
-                for j in range(len(sx)):
-                    stream_particles.append({
-                        "x_kpc": round(float(sx[j]), 4),
-                        "y_kpc": round(float(sy[j]), 4),
-                        "z_kpc": round(float(sz[j]), 4),
-                        "arm": arm_name,
-                    })
+            prev_rng_state = np.random.get_state()
+            try:
+                np.random.seed(seed)
+                for arm_name in ("leading", "trailing"):
+                    spdf = spray_cls(
+                        prog_mass * u.Msun,
+                        progenitor=prog_orb,
+                        pot=pots,
+                        rtpot=pots,
+                        tdisrupt=t_total_gyr * u.Gyr,
+                        tail=arm_name,
+                    )
+                    sampled = spdf.sample(n=n_half, return_orbit=True, returndt=True)
+                    orbs = sampled[0] if isinstance(sampled, tuple) else sampled
+                    sx = np.asarray(orbs.x(quantity=True).to_value(u.kpc), dtype=float)
+                    sy = np.asarray(orbs.y(quantity=True).to_value(u.kpc), dtype=float)
+                    sz = np.asarray(orbs.z(quantity=True).to_value(u.kpc), dtype=float)
+                    for j in range(len(sx)):
+                        stream_particles.append({
+                            "x_kpc": round(float(sx[j]), 4),
+                            "y_kpc": round(float(sy[j]), 4),
+                            "z_kpc": round(float(sz[j]), 4),
+                            "arm": arm_name,
+                        })
+            finally:
+                np.random.set_state(prev_rng_state)
     else:
         pot = gp.CCompositePotential()
         if bulge_mass > 0:
@@ -501,15 +541,26 @@ def compute(ic_path, opt, log=print, _plot_data=None):
                     aa = gaa.find_actions_staeckel_fudge(pot, orb)
                     acts = np.asarray(aa["actions"].to_value(u.kpc * u.km / u.s), dtype=float).reshape(-1)
                     freqs = np.asarray(aa["freqs"].to_value(u.rad / u.Gyr), dtype=float).reshape(-1)
+                    jr_v = fin(acts[0]) if acts.size >= 3 else None
+                    jz_v = fin(acts[2]) if acts.size >= 3 else None
+                    omr_v = fin(freqs[0]) if freqs.size >= 3 else None
+                    omp_v = fin(freqs[1]) if freqs.size >= 3 else None
+                    omz_v = fin(freqs[2]) if freqs.size >= 3 else None
                     actions_kw = {
-                        "j_r": max(0.0, fin(acts[0])) if acts.size >= 3 else None,
-                        "j_z": max(0.0, fin(acts[2])) if acts.size >= 3 else None,
-                        "omega_r": abs(fin(freqs[0])) if freqs.size >= 3 else None,
-                        "omega_phi": abs(fin(freqs[1])) if freqs.size >= 3 else None,
-                        "omega_z": abs(fin(freqs[2])) if freqs.size >= 3 else None,
+                        "j_r": max(0.0, jr_v) if jr_v is not None else None,
+                        "j_z": max(0.0, jz_v) if jz_v is not None else None,
+                        "omega_r": abs(omr_v) if omr_v is not None else None,
+                        "omega_phi": abs(omp_v) if omp_v is not None else None,
+                        "omega_z": abs(omz_v) if omz_v is not None else None,
                     }
-                except Exception:
-                    actions_kw = {}
+                    if jr_v is None or jz_v is None:
+                        msg = f"gala action-angle calculation returned non-finite actions for {ic['label']!r}"
+                        log(f"Warning: {msg}")
+                        actions_kw["warning"] = msg
+                except Exception as exc:
+                    msg = f"gala action-angle calculation failed for {ic['label']!r}: {exc}"
+                    log(f"Warning: {msg}")
+                    actions_kw = {"warning": msg}
 
             row, traj = _summarize_orbit(
                 ic["label"], t_gyr, xyz[0], xyz[1], xyz[2], vxyz[0], vxyz[1], vxyz[2], phi_arr, actions_kw
@@ -525,12 +576,22 @@ def compute(ic_path, opt, log=print, _plot_data=None):
             sx = np.asarray(stream_obj.x.to_value(u.kpc), dtype=float)
             sy = np.asarray(stream_obj.y.to_value(u.kpc), dtype=float)
             sz = np.asarray(stream_obj.z.to_value(u.kpc), dtype=float)
+            lt_arr = np.asarray(stream_obj.lead_trail)
             for j in range(len(sx)):
+                lt_raw = lt_arr[j]
+                lt_str = lt_raw.decode("utf-8", errors="replace") if isinstance(lt_raw, (bytes, bytearray)) else str(lt_raw)
+                lt_low = lt_str.strip().lower()
+                if lt_low.startswith("l"):
+                    arm_name = "leading"
+                elif lt_low.startswith("t"):
+                    arm_name = "trailing"
+                else:
+                    raise ValueError(f"Unexpected gala lead_trail label {lt_str!r} at particle {j}")
                 stream_particles.append({
                     "x_kpc": round(float(sx[j]), 4),
                     "y_kpc": round(float(sy[j]), 4),
                     "z_kpc": round(float(sz[j]), 4),
-                    "arm": "leading" if (j % 2 == 0) else "trailing",
+                    "arm": arm_name,
                 })
 
     if _plot_data is not None:
@@ -547,6 +608,12 @@ def compute(ic_path, opt, log=print, _plot_data=None):
         "t_total_gyr": t_total_gyr,
         "n_steps": n_steps,
         "n_orbits": len(orbits_out),
+        "ic_metadata": ic_meta,
+        "coordinate_frame_note": (
+            "Default/demo Cartesian ICs use left-handed Galactocentric coordinates (Sun at x=+8.122 kpc, "
+            "v_y=+232.24 km/s, prograde L_z > 0); ICRS uploads convert via astropy.coordinates.Galactocentric() "
+            "right-handed coordinates (Sun at x=-8.122 kpc, prograde L_z < 0)."
+        ),
         "v_circ_solar_kms": round(v_circ_solar, 2),
         "escape_vel_solar_kms": round(v_esc_solar, 2),
         "orbits": orbits_out,

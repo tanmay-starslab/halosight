@@ -15,6 +15,7 @@ def compute(obs_path, opt, log=print, _plot_data=None):
     import importlib.metadata as meta
     import math
     from pathlib import Path
+    import re
     import numpy as np
 
     code_target = str(opt["code_target"]).strip().lower()
@@ -138,30 +139,44 @@ def compute(obs_path, opt, log=print, _plot_data=None):
         return rows
 
     def _evaluate_obs(obs_rows, cmb, matter_pk):
-        def _find_key(row, cands):
+        def _find_key(row, cands, *, exact_only=()):
             lmap = {str(k).strip().lower(): str(k) for k in row.keys()}
             for c in cands:
                 if c in lmap:
                     return lmap[c]
             for c in cands:
-                if len(c) < 2:
+                if len(c) < 2 or c in exact_only:
                     continue
+                c_toks = tuple(t for t in re.split(r"[^a-z0-9]+", c) if t)
                 for lk, orig in lmap.items():
-                    if c in lk:
-                        return orig
+                    toks = tuple(t for t in re.split(r"[^a-z0-9]+", lk) if t)
+                    if len(c_toks) == 1:
+                        if c_toks[0] in toks:
+                            return orig
+                    elif c_toks and len(toks) >= len(c_toks):
+                        for i in range(len(toks) - len(c_toks) + 1):
+                            if toks[i : i + len(c_toks)] == c_toks:
+                                return orig
             return None
 
+        max_obs_rows = 250
+        n_total_rows = len(obs_rows)
+        rows_used = obs_rows[:max_obs_rows]
+        n_truncated = max(0, n_total_rows - max_obs_rows)
+        if n_truncated > 0:
+            log(f"Warning: truncated uploaded observations from {n_total_rows} to {max_obs_rows} rows")
+
         first = obs_rows[0]
-        ell_key = _find_key(first, ("ell", "multipole", "l"))
-        k_key = _find_key(first, ("k_h_mpc", "k_mpc", "k", "wavenumber"))
-        err_key = _find_key(first, ("err", "sigma", "error", "unc", "d_err", "pk_err"))
+        ell_key = _find_key(first, ("ell", "multipole", "l"), exact_only=("l",))
+        k_key = _find_key(first, ("k_h_mpc", "k_mpc", "k_h", "k", "wavenumber"), exact_only=("k",))
+        err_key = _find_key(first, ("err", "sigma", "error", "unc", "uncertainty", "d_err", "pk_err"))
 
         if ell_key is not None and cmb:
             channels = (
-                ("tt", ("d_tt_uk2", "d_tt", "tt", "dl_tt", "cl_tt")),
-                ("te", ("d_te_uk2", "d_te", "te", "dl_te")),
-                ("ee", ("d_ee_uk2", "d_ee", "ee", "dl_ee")),
-                ("bb", ("d_bb_uk2", "d_bb", "bb", "dl_bb")),
+                ("tt", ("d_tt_uk2", "d_tt", "dl_tt", "cl_tt", "c_tt", "tt")),
+                ("te", ("d_te_uk2", "d_te", "dl_te", "cl_te", "c_te", "te")),
+                ("ee", ("d_ee_uk2", "d_ee", "dl_ee", "cl_ee", "c_ee", "ee")),
+                ("bb", ("d_bb_uk2", "d_bb", "dl_bb", "cl_bb", "c_bb", "bb")),
                 ("phiphi", ("d_phiphi_1e7", "d_phiphi", "phiphi", "pp")),
             )
             chosen_ch = "tt"
@@ -173,9 +188,20 @@ def compute(obs_path, opt, log=print, _plot_data=None):
                     y_key = kf
                     break
             if y_key is None:
-                y_key = _find_key(first, ("dl", "d_ell", "cl", "power", "y", "value"))
+                y_key = _find_key(first, ("dl", "d_ell", "cl", "power", "y", "value"), exact_only=("y",))
             if y_key is None or y_key == ell_key:
                 raise ValueError("CMB observations table lacks a power spectrum column (e.g., d_tt_uk2)")
+
+            y_toks = tuple(t for t in re.split(r"[^a-z0-9]+", y_key.strip().lower()) if t)
+            is_cl = chosen_ch != "phiphi" and (
+                y_key.strip().lower() in ("cl", "cl_tt", "c_tt", "cl_te", "c_te", "cl_ee", "c_ee", "cl_bb", "c_bb")
+                or "cl" in y_toks
+            )
+            if is_cl:
+                log(
+                    f"Converting CMB {chosen_ch.upper()} column {y_key!r} from C_ell to "
+                    "D_ell = ell*(ell+1)/(2*pi)*C_ell"
+                )
 
             fmap = {
                 "tt": "d_tt_uk2",
@@ -186,27 +212,61 @@ def compute(obs_path, opt, log=print, _plot_data=None):
             }
             mx = np.asarray([float(pt["ell"]) for pt in cmb], dtype=float)
             my = np.asarray([float(pt[fmap[chosen_ch]]) for pt in cmb], dtype=float)
+            ell_min, ell_max = float(mx[0]), float(mx[-1])
             pts = []
             chi2 = 0.0
             frac_sq = []
-            for row in obs_rows[:250]:
+            n_excluded = 0
+            n_synthesized_err = 0
+            for row in rows_used:
                 xv = fin(row.get(ell_key))
                 yv = fin(row.get(y_key))
-                if xv is None or yv is None or xv < 2.0:
+                if xv is None or yv is None:
                     continue
-                pred = float(np.interp(xv, mx, my))
+                if xv < ell_min or xv > ell_max:
+                    n_excluded += 1
+                    continue
                 eraw = fin(row.get(err_key)) if err_key else None
-                ev = eraw if (eraw is not None and eraw > 0.0) else max(1e-6, abs(yv) * 0.05)
+                if is_cl:
+                    cl_fac = xv * (xv + 1.0) / (2.0 * math.pi)
+                    yv = yv * cl_fac
+                    if eraw is not None:
+                        eraw = eraw * cl_fac
+                pred = float(np.interp(xv, mx, my))
+                if eraw is not None and eraw > 0.0:
+                    ev = eraw
+                else:
+                    ev = max(1e-6, abs(yv) * 0.05)
+                    n_synthesized_err += 1
                 resid = yv - pred
                 chi2 += (resid / ev) ** 2
                 frac_sq.append((resid / max(1e-6, abs(pred))) ** 2)
                 pts.append({"x": xv, "y": yv, "err": ev, "model": pred, "residual": resid})
+            if n_excluded > 0:
+                log(
+                    f"Warning: excluded {n_excluded} CMB observation row(s) outside computed multipole range "
+                    f"[{int(ell_min)}, {int(ell_max)}]"
+                )
+            if n_synthesized_err > 0:
+                log(
+                    f"Warning: synthesized 5% uncertainty for {n_synthesized_err} CMB point(s) "
+                    "without valid positive error bars"
+                )
             if not pts:
-                raise ValueError("Observations table contained no valid CMB multipole rows (ell >= 2)")
+                raise ValueError(
+                    f"Observations table contained no valid CMB multipole rows within "
+                    f"[{int(ell_min)}, {int(ell_max)}] (excluded {n_excluded} out-of-range)"
+                )
             return {
                 "kind": "cmb",
                 "channel": chosen_ch,
                 "n_points": len(pts),
+                "n_total_rows": n_total_rows,
+                "n_truncated_rows": n_truncated,
+                "n_excluded_out_of_range": n_excluded,
+                "n_synthesized_err": n_synthesized_err,
+                "converted_from_cl": is_cl,
+                "valid_range": [int(ell_min), int(ell_max)],
                 "chi2": round(chi2, 4),
                 "reduced_chi2": round(chi2 / len(pts), 4),
                 "rms_frac_residual": round(math.sqrt(sum(frac_sq) / len(frac_sq)), 5),
@@ -217,38 +277,72 @@ def compute(obs_path, opt, log=print, _plot_data=None):
             y_key = _find_key(
                 first,
                 ("p_nl_mpc3_h3", "p_nl", "p_lin_mpc3_h3", "p_lin", "pk", "p_k", "power", "y", "value"),
+                exact_only=("y",),
             )
             if y_key is None or y_key == k_key:
                 raise ValueError("Matter P(k) observations table lacks a power column (e.g., p_nl_mpc3_h3)")
+            k_from_mpc = k_key.strip().lower() in ("k_mpc", "k_1_mpc", "k_inv_mpc")
+            if k_from_mpc:
+                log(f"Converting wavenumber column {k_key!r} from 1/Mpc to h/Mpc using h={h:.5f}")
             use_lin = "lin" in y_key.lower()
             mk = np.asarray([float(pt["k_h_mpc"]) for pt in matter_pk], dtype=float)
             mp = np.asarray(
                 [float(pt["p_lin_mpc3_h3" if use_lin else "p_nl_mpc3_h3"]) for pt in matter_pk],
                 dtype=float,
             )
+            k_min, k_max = float(mk[0]), float(mk[-1])
             log_mk = np.log10(np.maximum(mk, 1e-12))
             log_mp = np.log10(np.maximum(mp, 1e-30))
             pts = []
             chi2 = 0.0
             frac_sq = []
-            for row in obs_rows[:250]:
-                kv = fin(row.get(k_key))
+            n_excluded = 0
+            n_synthesized_err = 0
+            for row in rows_used:
+                kv_raw = fin(row.get(k_key))
                 pv = fin(row.get(y_key))
-                if kv is None or pv is None or kv <= 0.0 or pv <= 0.0:
+                if kv_raw is None or pv is None or kv_raw <= 0.0 or pv <= 0.0:
+                    continue
+                kv = (kv_raw / h) if k_from_mpc else kv_raw
+                if kv < k_min or kv > k_max:
+                    n_excluded += 1
                     continue
                 pred = float(10.0 ** float(np.interp(math.log10(kv), log_mk, log_mp)))
                 eraw = fin(row.get(err_key)) if err_key else None
-                ev = eraw if (eraw is not None and eraw > 0.0) else max(1e-6, abs(pv) * 0.05)
+                if eraw is not None and eraw > 0.0:
+                    ev = eraw
+                else:
+                    ev = max(1e-6, abs(pv) * 0.05)
+                    n_synthesized_err += 1
                 resid = pv - pred
                 chi2 += (resid / ev) ** 2
                 frac_sq.append((resid / max(1e-6, abs(pred))) ** 2)
                 pts.append({"x": kv, "y": pv, "err": ev, "model": pred, "residual": resid})
+            if n_excluded > 0:
+                log(
+                    f"Warning: excluded {n_excluded} P(k) observation row(s) outside computed range "
+                    f"[{k_min:.3e}, {k_max:.3e}] h/Mpc"
+                )
+            if n_synthesized_err > 0:
+                log(
+                    f"Warning: synthesized 5% uncertainty for {n_synthesized_err} P(k) point(s) "
+                    "without valid positive error bars"
+                )
             if not pts:
-                raise ValueError("Observations table contained no valid positive P(k) rows")
+                raise ValueError(
+                    f"Observations table contained no valid positive P(k) rows within "
+                    f"[{k_min:.3e}, {k_max:.3e}] h/Mpc (excluded {n_excluded} out-of-range)"
+                )
             return {
                 "kind": "pk",
                 "channel": "linear" if use_lin else "nonlinear",
                 "n_points": len(pts),
+                "n_total_rows": n_total_rows,
+                "n_truncated_rows": n_truncated,
+                "n_excluded_out_of_range": n_excluded,
+                "n_synthesized_err": n_synthesized_err,
+                "k_unit_converted_from_mpc": k_from_mpc,
+                "valid_range": [float(f"{k_min:.6e}"), float(f"{k_max:.6e}")],
                 "chi2": round(chi2, 4),
                 "reduced_chi2": round(chi2 / len(pts), 4),
                 "rms_frac_residual": round(math.sqrt(sum(frac_sq) / len(frac_sq)), 5),
@@ -318,6 +412,7 @@ def compute(obs_path, opt, log=print, _plot_data=None):
             class_params["non linear"] = "halofit"
         elif nonlinear_model == "hmcode2020":
             class_params["non linear"] = "hmcode"
+            class_params["hmcode_version"] = "2020"
 
         cosmo = Class()
         try:
@@ -346,6 +441,8 @@ def compute(obs_path, opt, log=print, _plot_data=None):
                     if (raw_cls is not None and "bb" in raw_cls and ell < len(raw_cls["bb"]))
                     else 0.0
                 )
+                # Note: CLASS returns total lensed BB (lensed_cl) and unlensed primordial tensor BB (raw_cl);
+                # subtracting raw_cl["bb"] approximates lensing BB by neglecting sub-percent lensing of tensors when r > 0.
                 d_bb_lens = max(0.0, d_bb_tot - d_bb_tensor)
                 d_pp = (
                     float(cls["pp"][ell]) * ((ell * (ell + 1.0)) ** 2) / (2.0 * math.pi) * 1.0e7
@@ -415,7 +512,7 @@ def compute(obs_path, opt, log=print, _plot_data=None):
         pars.set_for_lmax(lmax, lens_potential_accuracy=1 if nonlinear_model != "linear" else 0)
         pars.WantTensors = r_tensor > 0.0
         redshifts = sorted({0.0, z_pk}, reverse=True)
-        pars.set_matter_power(redshifts=redshifts, kmax=10.0)
+        pars.set_matter_power(redshifts=redshifts, kmax=max(10.0, 10.5 * h))
         if camb_model is not None:
             pars.NonLinear = (
                 camb_model.NonLinear_none if nonlinear_model == "linear" else camb_model.NonLinear_both
@@ -430,7 +527,7 @@ def compute(obs_path, opt, log=print, _plot_data=None):
         s_8 = sigma8 * math.sqrt(omega_m / 0.3)
 
         cmb_out = []
-        powers = results.get_cmb_power_spectra(pars, CMB_unit="muK") or {}
+        powers = results.get_cmb_power_spectra(CMB_unit="muK") or {}
         total = powers.get("total")
         lensed_scalar = powers.get("lensed_scalar")
         tensor = powers.get("tensor")
@@ -471,24 +568,47 @@ def compute(obs_path, opt, log=print, _plot_data=None):
                 })
 
         pk_out = []
-        kh, z_arr, pk_lin_arr = results.get_matter_power_spectrum(minkh=1e-4, maxkh=10.0, npoints=num_k)
-        z_idx = int(np.argmin(np.abs(np.asarray(z_arr, dtype=float) - z_pk)))
-        pk_lin_z = np.asarray(pk_lin_arr[z_idx], dtype=float)
-        pk_nl_z = pk_lin_z
-        if nonlinear_model != "linear" and hasattr(results, "get_nonlinear_matter_power_spectrum"):
-            try:
-                _, z_nl, pk_nl_arr = results.get_nonlinear_matter_power_spectrum(minkh=1e-4, maxkh=10.0, npoints=num_k)
-                z_nl_idx = int(np.argmin(np.abs(np.asarray(z_nl, dtype=float) - z_pk)))
-                pk_nl_z = np.asarray(pk_nl_arr[z_nl_idx], dtype=float)
-            except Exception:
-                pk_nl_z = pk_lin_z
-        for idx, k_h in enumerate(kh):
-            k_h_f = float(k_h)
-            p_lin_f = max(1e-12, float(pk_lin_z[idx]))
-            p_nl_f = max(1e-12, float(pk_nl_z[idx])) if idx < len(pk_nl_z) else p_lin_f
+        kh_lin_raw, z_lin_arr, pk_lin_arr = results.get_linear_matter_power_spectrum(
+            hubble_units=True,
+            k_hunit=True,
+            have_power_spectra=True,
+            nonlinear=False,
+        )
+        z_lin_idx = int(np.argmin(np.abs(np.asarray(z_lin_arr, dtype=float) - z_pk)))
+        kh_lin_arr = np.asarray(kh_lin_raw, dtype=float)
+        pk_lin_raw = np.asarray(pk_lin_arr[z_lin_idx], dtype=float)
+        pos_lin = (kh_lin_arr > 0.0) & (pk_lin_raw > 0.0)
+        k_grid_arr = np.asarray(k_h_grid, dtype=float)
+        pk_lin_grid = 10.0 ** np.interp(
+            np.log10(k_grid_arr),
+            np.log10(kh_lin_arr[pos_lin]),
+            np.log10(pk_lin_raw[pos_lin]),
+        )
+
+        if nonlinear_model != "linear":
+            kh_nl_raw, z_nl_arr, pk_nl_arr = results.get_nonlinear_matter_power_spectrum(
+                hubble_units=True,
+                k_hunit=True,
+                have_power_spectra=True,
+            )
+            z_nl_idx = int(np.argmin(np.abs(np.asarray(z_nl_arr, dtype=float) - z_pk)))
+            kh_nl_arr = np.asarray(kh_nl_raw, dtype=float)
+            pk_nl_raw = np.asarray(pk_nl_arr[z_nl_idx], dtype=float)
+            pos_nl = (kh_nl_arr > 0.0) & (pk_nl_raw > 0.0)
+            pk_nl_grid = 10.0 ** np.interp(
+                np.log10(k_grid_arr),
+                np.log10(kh_nl_arr[pos_nl]),
+                np.log10(pk_nl_raw[pos_nl]),
+            )
+        else:
+            pk_nl_grid = pk_lin_grid
+
+        for idx, k_h in enumerate(k_h_grid):
+            p_lin_f = max(1e-12, float(pk_lin_grid[idx]))
+            p_nl_f = max(1e-12, float(pk_nl_grid[idx]))
             pk_out.append({
-                "k_h_mpc": float(f"{k_h_f:.6e}"),
-                "k_mpc": float(f"{(k_h_f * h):.6e}"),
+                "k_h_mpc": float(f"{k_h:.6e}"),
+                "k_mpc": float(f"{(k_h * h):.6e}"),
                 "p_lin_mpc3_h3": float(f"{p_lin_f:.6e}"),
                 "p_nl_mpc3_h3": float(f"{p_nl_f:.6e}"),
                 "nl_boost_ratio": round(p_nl_f / max(1e-12, p_lin_f), 5),

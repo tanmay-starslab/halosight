@@ -23,7 +23,7 @@ label = "Observed CMB D_ell or P(k) table (optional)"
 required = false
 extensions = [".csv", ".tsv", ".dat", ".txt"]
 max_bytes = 8_000_000
-help = "Optional CSV/TSV/ASCII table with (ell, d_tt_uk2, [err]) or (k_h_mpc, p_nl_mpc3_h3/p_lin_mpc3_h3, [err]) to evaluate chi2 against the Boltzmann prediction"
+help = "Optional CSV/TSV/ASCII table with (ell, d_tt_uk2 [or cl_tt in uK^2], [err]) or (k_h_mpc [or k_mpc], p_nl_mpc3_h3/p_lin_mpc3_h3, [err]) to evaluate chi2 against the Boltzmann prediction"
 example = "examples/demo_planck_tt_sample.csv"
 
 [[options]]

@@ -127,6 +127,9 @@ def _install_stub_camb(monkeypatch):
 
         def set_matter_power(self, redshifts=None, kmax=10.0):
             self.redshifts = list(redshifts or [0.0])
+            self.kmax = kmax
+
+    camb_captured = {"cmb_params": [], "kmax": None}
 
     class _FakeResults:
         def __init__(self, pars):
@@ -138,8 +141,9 @@ def _install_stub_camb(monkeypatch):
         def get_sigma8_0(self):
             return 0.811
 
-        def get_cmb_power_spectra(self, pars, CMB_unit="muK"):
-            ell = np.arange(pars.lmax + 1, dtype=float)
+        def get_cmb_power_spectra(self, params=None, CMB_unit="muK"):
+            camb_captured["cmb_params"].append(params)
+            ell = np.arange(self.pars.lmax + 1, dtype=float)
             tt = 5750.0 * np.exp(-((ell - 220.0) / 140.0) ** 2) + 200.0
             ee = 42.0 * np.exp(-((ell - 400.0) / 220.0) ** 2) + 1.0
             bb = 0.05 * np.ones_like(ell)
@@ -147,27 +151,66 @@ def _install_stub_camb(monkeypatch):
             tot = np.column_stack([tt, ee, bb, te])
             return {"total": tot, "lensed_scalar": tot, "tensor": tot * 0.0, "lens_potential": np.ones((len(ell), 1)) * 1e-7}
 
+        def get_linear_matter_power_spectrum(
+            self,
+            var1=None,
+            var2=None,
+            hubble_units=True,
+            k_hunit=True,
+            have_power_spectra=True,
+            params=None,
+            nonlinear=False,
+        ):
+            kh = np.geomspace(1e-5, 16.0, 200)
+            zs = np.asarray(self.pars.redshifts, dtype=float)
+            pk = np.tile(2.5e4 * (kh / 0.02) / (1.0 + (kh / 0.02) ** 3.2), (len(zs), 1))
+            if nonlinear and self.pars.NonLinear != 0:
+                pk = pk * (1.0 + 0.5 * kh[None, :])
+            return kh, zs, pk
+
+        def get_nonlinear_matter_power_spectrum(
+            self,
+            var1=None,
+            var2=None,
+            hubble_units=True,
+            k_hunit=True,
+            have_power_spectra=True,
+            params=None,
+        ):
+            return self.get_linear_matter_power_spectrum(
+                var1=var1,
+                var2=var2,
+                hubble_units=hubble_units,
+                k_hunit=k_hunit,
+                have_power_spectra=have_power_spectra,
+                params=params,
+                nonlinear=True,
+            )
+
         def get_matter_power_spectrum(self, minkh=1e-4, maxkh=10.0, npoints=120):
             kh = np.geomspace(minkh, maxkh, npoints)
             zs = np.asarray(self.pars.redshifts, dtype=float)
             pk = np.tile(2.5e4 * (kh / 0.02) / (1.0 + (kh / 0.02) ** 3.2), (len(zs), 1))
+            if self.pars.NonLinear != 0:
+                pk = pk * (1.0 + 0.5 * kh[None, :])
             return kh, zs, pk
 
-        def get_nonlinear_matter_power_spectrum(self, minkh=1e-4, maxkh=10.0, npoints=120):
-            kh, zs, pk = self.get_matter_power_spectrum(minkh, maxkh, npoints)
-            return kh, zs, pk * (1.0 + 0.5 * kh[None, :])
+    def _make_results(pars):
+        camb_captured["kmax"] = getattr(pars, "kmax", None)
+        return _FakeResults(pars)
 
     camb_mod.CAMBparams = _FakeParams
-    camb_mod.get_results = lambda pars: _FakeResults(pars)
+    camb_mod.get_results = _make_results
     monkeypatch.setitem(sys.modules, "camb", camb_mod)
     monkeypatch.setitem(sys.modules, "camb.model", model_mod)
 
     classy_mod = types.ModuleType("classy")
     classy_mod.__version__ = "3.4.4.0-stub"
-    captured = {"cleaned": False, "emptied": False}
+    captured = {"cleaned": False, "emptied": False, "params": None, "camb": camb_captured}
 
     class _FakeClass:
         def set(self, params):
+            captured["params"] = dict(params)
             self.lmax = int(params["l_max_scalars"])
 
         def compute(self):
@@ -284,6 +327,12 @@ def test_offline_validation_and_stub_compute(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Observations table must contain"):
         mod.compute(str(bad_obs), _defaults(figure=False))
 
+    # Substring-collision columns ("cell", "scatter", "trunc") must not falsely match ell/tt/unc
+    collide_obs = tmp_path / "collide_obs.csv"
+    collide_obs.write_text("cell,scatter,trunc\n100.0,2500.0,50.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Observations table must contain"):
+        mod.compute(str(collide_obs), _defaults(figure=False))
+
     rt_spec = importlib.util.spec_from_file_location("halosight_lab_run_cc", RUNTIME)
     rt_mod = importlib.util.module_from_spec(rt_spec)
     rt_spec.loader.exec_module(rt_mod)
@@ -297,19 +346,57 @@ def test_offline_validation_and_stub_compute(tmp_path, monkeypatch):
         ctx1.close()
     assert s1["code_target"] == "camb"
     assert math.isfinite(s1["uploaded_reduced_chi2"])
+    res1 = json.loads((job1 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+    assert res1["matter_pk"][-1]["nl_boost_ratio"] > 1.5
+    assert classy_cap["camb"]["cmb_params"][-1] is None
     assert (job1 / "artifacts" / "derived.json").is_file()
     assert (job1 / "artifacts" / "cmb.json").is_file()
     assert (job1 / "artifacts" / "matter_pk.json").is_file()
     assert (job1 / "artifacts" / "results.json").is_file()
 
+    # Out-of-range multipole exclusion (l_max=500 excludes rows 540..1450 of DEMO)
+    res_500 = mod.compute(str(DEMO), _defaults(l_max=500, figure=False), log=lambda _: None)
+    assert res_500["uploaded_evaluation"]["n_points"] == 4
+    assert res_500["uploaded_evaluation"]["n_excluded_out_of_range"] == 4
+    all_high_cmb = tmp_path / "high_ell.csv"
+    all_high_cmb.write_text("ell,d_tt_uk2,err\n900,2000.0,50.0\n1200,1000.0,40.0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="excluded 2 out-of-range"):
+        mod.compute(str(all_high_cmb), _defaults(l_max=500, figure=False), log=lambda _: None)
+
+    # C_ell conversion, synthesized uncertainty flagging, and row truncation reporting
+    cl_obs = tmp_path / "cl_trunc_obs.csv"
+    cl_rows = ["ell,cl_tt"] + [f"{100 + i},{2000.0 / ((100 + i) * (101 + i) / (2.0 * math.pi))}" for i in range(260)]
+    cl_obs.write_text("\n".join(cl_rows) + "\n", encoding="utf-8")
+    res_cl = mod.compute(str(cl_obs), _defaults(l_max=1000, figure=False), log=lambda _: None)
+    ev_cl = res_cl["uploaded_evaluation"]
+    assert ev_cl["converted_from_cl"] is True
+    assert ev_cl["n_points"] == 250
+    assert ev_cl["n_total_rows"] == 260
+    assert ev_cl["n_truncated_rows"] == 10
+    assert ev_cl["n_synthesized_err"] == 250
+
+    # P(k) out-of-range exclusion + k_mpc conversion + high H0 kmax bound
+    pk_obs = tmp_path / "pk_obs.csv"
+    pk_obs.write_text("k_mpc,p_nl_mpc3_h3,err\n1e-6,100.0,5.0\n0.1,5000.0,250.0\n50.0,1.0,0.5\n", encoding="utf-8")
+    res_pk = mod.compute(str(pk_obs), _defaults(h0=140.0, omega_c_h2=0.05, figure=False), log=lambda _: None)
+    assert classy_cap["camb"]["kmax"] >= 10.5 * 1.4
+    ev_pk = res_pk["uploaded_evaluation"]
+    assert ev_pk["kind"] == "pk"
+    assert ev_pk["k_unit_converted_from_mpc"] is True
+    assert ev_pk["n_points"] == 1
+    assert ev_pk["n_excluded_out_of_range"] == 2
+    assert abs(ev_pk["points"][0]["x"] - (0.1 / 1.4)) < 1e-6
+
     job2 = tmp_path / "offline_class"
     job2.mkdir()
     ctx2 = rt_mod.LabContext(job2)
     try:
-        s2 = mod.compute_spectra(ctx2, {}, _defaults(code_target="class", figure=False))
+        s2 = mod.compute_spectra(ctx2, {}, _defaults(code_target="class", nonlinear_model="hmcode2020", figure=False))
     finally:
         ctx2.close()
     assert s2["code_target"] == "class"
+    assert classy_cap["params"]["non linear"] == "hmcode"
+    assert classy_cap["params"]["hmcode_version"] == "2020"
     assert classy_cap["cleaned"] is True and classy_cap["emptied"] is True
 
 
@@ -320,13 +407,13 @@ def test_nonphysical_inputs_fail_loudly_upstream(tmp_path):
 
     bad_obs = tmp_path / "bad_obs.csv"
     bad_obs.write_text("col1,col2\n10,20\n", encoding="utf-8")
-    for inp, opts, expected_msg in [
+    for idx, (inp, opts, expected_msg) in enumerate([
         ({}, _defaults(h0=-5.0, figure=False), "Hubble constant"),
         ({}, _defaults(h0=30.0, omega_c_h2=0.25, figure=False), "closure bound"),
         ({}, _defaults(w0=0.0, wa=0.0, figure=False), "early matter domination"),
         ({"observations": str(bad_obs)}, _defaults(figure=False), "Observations table must contain"),
-    ]:
-        sub = tmp_path / f"err_{abs(hash(expected_msg)) % 10000}"
+    ]):
+        sub = tmp_path / f"err_{idx}"
         sub.mkdir()
         proc, _, ev = _run_job(py, sub, inp, opts)
         assert proc.returncode == 1
@@ -354,7 +441,9 @@ def test_real_upstream_camb_class_and_run_py_parity(tmp_path):
     res = json.loads((job / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert 0.75 < res["derived"]["sigma_8_z0"] < 0.88
     assert 140.0 < res["derived"]["r_d_mpc"] < 155.0
+    assert res["matter_pk"][-1]["nl_boost_ratio"] > 1.5
     assert res["uploaded_evaluation"] is not None and res["uploaded_evaluation"]["n_points"] == 8
+    assert res["uploaded_evaluation"]["n_excluded_out_of_range"] == 0
     assert (job / "artifacts" / "spectra.png").is_file()
 
     out = subprocess.run([str(py), "-I", "run.py"], cwd=job, capture_output=True, text=True, timeout=120)
@@ -377,27 +466,36 @@ def test_real_upstream_camb_class_and_run_py_parity(tmp_path):
     res_c = json.loads((job_c / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert abs(res_c["derived"]["sigma_8_z0"] - res["derived"]["sigma_8_z0"]) < 0.02
     assert abs(res_c["derived"]["r_d_mpc"] - res["derived"]["r_d_mpc"]) < 1.5
+    assert res_c["matter_pk"][-1]["nl_boost_ratio"] > 1.5
     assert (job_c / "artifacts" / "spectra.png").is_file()
 
     out_c = subprocess.run([str(py), "-I", "run.py"], cwd=job_c, capture_output=True, text=True, timeout=120)
     assert out_c.returncode == 0, out_c.stderr
     assert json.loads((job_c / "run_py_results.json").read_text(encoding="utf-8")) == res_c
 
-    # 3. Single-call spy: confirm camb.get_results runs ONCE even when figure=True
+    # 3. Single-call spy & out-of-range + P(k) upload checks on real CAMB
+    pk_csv = tmp_path / "real_pk.csv"
+    pk_csv.write_text("k_h_mpc,p_nl_mpc3_h3,err\n0.05,12000.0,1000.0\n0.2,1800.0,200.0\n50.0,0.1,0.05\n", encoding="utf-8")
     spy_code = "\n".join([
-        "import importlib.util, tempfile, camb",
+        "import importlib.util, tempfile, camb, camb.results",
         "from pathlib import Path",
         f"rt_s = importlib.util.spec_from_file_location('rt', {str(RUNTIME)!r})",
         "rt_m = importlib.util.module_from_spec(rt_s); rt_s.loader.exec_module(rt_m)",
         f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r})",
         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
-        "calls = []; orig = camb.get_results",
+        f"r_500 = m.compute({str(DEMO)!r}, {_defaults(l_max=500, num_k=32, figure=False)!r}, log=lambda _: None)",
+        "assert r_500['uploaded_evaluation']['n_points'] == 4 and r_500['uploaded_evaluation']['n_excluded_out_of_range'] == 4",
+        f"r_pk = m.compute({str(pk_csv)!r}, {_defaults(l_max=800, num_k=32, figure=False)!r}, log=lambda _: None)",
+        "assert r_pk['uploaded_evaluation']['kind'] == 'pk' and r_pk['uploaded_evaluation']['n_points'] == 2",
+        "assert r_pk['uploaded_evaluation']['n_excluded_out_of_range'] == 1",
+        "calls = []; calc_calls = []; orig = camb.get_results; orig_calc = camb.results.CAMBdata.calc_power_spectra",
         "camb.get_results = lambda *a, **k: (calls.append(1), orig(*a, **k))[1]",
+        "camb.results.CAMBdata.calc_power_spectra = lambda self, *a, **k: (calc_calls.append(1), orig_calc(self, *a, **k))[1]",
         "with tempfile.TemporaryDirectory() as d:",
         "    ctx = rt_m.LabContext(Path(d))",
         f"    m.compute_spectra(ctx, {{}}, {_defaults(l_max=1000, num_k=32, figure=True)!r})",
         "    ctx.close()",
-        "assert len(calls) == 1, calls",
+        "assert len(calls) == 1 and len(calc_calls) == 1, (calls, calc_calls)",
     ])
     spy = subprocess.run([str(py), "-I", "-c", spy_code], capture_output=True, text=True, timeout=120)
     assert spy.returncode == 0, spy.stderr

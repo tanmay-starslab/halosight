@@ -118,6 +118,9 @@ def _install_stub_galpy(monkeypatch):
         def __rmul__(self, other):
             return _FakeQuantity(other)
 
+        def __mul__(self, other):
+            return self
+
         def __truediv__(self, _other):
             return self
 
@@ -200,7 +203,7 @@ def _install_stub_galpy(monkeypatch):
 
     class _FakeStream:
         def __init__(self, *a, **k):
-            pass
+            assert k.get("tail") in ("leading", "trailing"), k
 
         def sample(self, n=10, return_orbit=True, returndt=True):
             o = _FakeOrbit([_FakeQuantity(8.0)])
@@ -209,7 +212,9 @@ def _install_stub_galpy(monkeypatch):
 
     orb_mod.Orbit = _FakeOrbit
     aa_mod.actionAngleStaeckel = _FakeAA
+    aa_mod.estimateDeltaStaeckel = lambda pot, r, z: 0.45
     df_mod.streamspraydf = _FakeStream
+    df_mod.fardal15spraydf = _FakeStream
     conv_mod.get_physical = lambda o: {"ro": 8.0, "vo": 220.0}
 
     monkeypatch.setitem(sys.modules, "astropy", astropy_mod)
@@ -221,6 +226,7 @@ def _install_stub_galpy(monkeypatch):
     monkeypatch.setitem(sys.modules, "galpy.df", df_mod)
     monkeypatch.setitem(sys.modules, "galpy.util", util_mod)
     monkeypatch.setitem(sys.modules, "galpy.util.conversion", conv_mod)
+    return _FakeQuantity
 
 
 def test_manifest_hygiene_and_missing_env_preflight(tmp_path):
@@ -264,7 +270,7 @@ def test_manifest_hygiene_and_missing_env_preflight(tmp_path):
 
 
 def test_offline_validation_and_stub_integrate(tmp_path, monkeypatch):
-    _install_stub_galpy(monkeypatch)
+    _FakeQuantity = _install_stub_galpy(monkeypatch)
     mod = _load_adapter()
 
     with pytest.raises(ValueError, match="Unsupported dynamics engine"):
@@ -305,11 +311,112 @@ def test_offline_validation_and_stub_integrate(tmp_path, monkeypatch):
     job2 = tmp_path / "offline_csv"
     job2.mkdir()
     ctx2 = rt_mod.LabContext(job2)
+    np.random.seed(12345)
+    expected_next = float(np.random.random())
+    np.random.seed(12345)
     try:
         s2 = mod.integrate(ctx2, {"initial_conditions": str(DEMO)}, _defaults(workflow="stream", figure=False))
     finally:
         ctx2.close()
     assert s2["n_orbits"] == 3
+    # Global RNG state must not be mutated by galpy stream sampling
+    assert float(np.random.random()) == expected_next
+
+    # TSV input + >64 rows truncation reporting
+    tsv_path = tmp_path / "many.tsv"
+    tsv_lines = ["label\tx\ty\tz\tvx\tvy\tvz"] + [
+        f"s{i}\t8.1\t0.0\t0.1\t10.0\t220.0\t5.0" for i in range(70)
+    ]
+    tsv_path.write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+    logs = []
+    res_trunc = mod.compute(str(tsv_path), _defaults(workflow="orbit", figure=False), log=logs.append)
+    assert res_trunc["n_orbits"] == 64
+    assert res_trunc["ic_metadata"]["n_input_rows"] == 70
+    assert res_trunc["ic_metadata"]["n_truncated_rows"] == 6
+    assert any("truncated" in m for m in logs)
+
+    # Offline stubbed gala: verify lead_trail mapping ('t' first -> trailing, 'l' -> leading) and NaN action guard
+    gala_mod = types.ModuleType("gala")
+    gala_mod.__version__ = "1.13.0-stub"
+    gd_mod = types.ModuleType("gala.dynamics")
+    gaa_mod = types.ModuleType("gala.dynamics.actionangle")
+    ms_mod = types.ModuleType("gala.dynamics.mockstream")
+    gp_mod = types.ModuleType("gala.potential")
+    gu_mod = types.ModuleType("gala.units")
+    gu_mod.galactic = object()
+
+    class _FakeGalaPot(dict):
+        def circular_velocity(self, xyz):
+            arr = np.asarray(xyz.value, dtype=float)
+            return _FakeQuantity(np.full(arr.shape[1] if arr.ndim > 1 else 1, 220.0))
+
+        def energy(self, xyz):
+            arr = np.asarray(xyz.value, dtype=float)
+            return _FakeQuantity(np.full(arr.shape[1] if arr.ndim > 1 else 1, -1.2e5))
+
+    class _FakeGalaOrb:
+        def __init__(self, n):
+            self.t = _FakeQuantity(np.linspace(0.0, 1.0, n))
+            self.xyz = _FakeQuantity(np.vstack([8.0 * np.cos(np.linspace(0.0, 1.0, n)), 8.0 * np.sin(np.linspace(0.0, 1.0, n)), np.zeros(n)]))
+            self.v_xyz = _FakeQuantity(np.vstack([-220.0 * np.sin(np.linspace(0.0, 1.0, n)), 220.0 * np.cos(np.linspace(0.0, 1.0, n)), np.zeros(n)]))
+
+    _FakeGalaPot.HernquistPotential = lambda *a, **k: _FakeGalaPot()
+    _FakeGalaPot.MiyamotoNagaiPotential = lambda *a, **k: _FakeGalaPot()
+    _FakeGalaPot.NFWPotential = lambda *a, **k: _FakeGalaPot()
+    _FakeGalaPot.CCompositePotential = _FakeGalaPot
+    _FakeGalaPot.integrate_orbit = lambda self, w0, dt=None, n_steps=10: _FakeGalaOrb(n_steps + 1)
+
+    class _FakePSP:
+        def __init__(self, pos=None, vel=None):
+            pass
+
+    class _FakeStreamObj:
+        def __init__(self):
+            self.x = _FakeQuantity(np.array([8.0, 8.1, 8.2, 8.3]))
+            self.y = _FakeQuantity(np.array([-0.5, 0.5, -0.6, 0.6]))
+            self.z = _FakeQuantity(np.zeros(4))
+            self.lead_trail = np.array(["t", "l", "t", "l"])
+
+    class _FakeGen:
+        def __init__(self, df, pot):
+            pass
+
+        def run(self, w0, m, dt=None, n_steps=1):
+            return _FakeStreamObj(), None
+
+    gp_mod.HernquistPotential = _FakeGalaPot.HernquistPotential
+    gp_mod.MiyamotoNagaiPotential = _FakeGalaPot.MiyamotoNagaiPotential
+    gp_mod.NFWPotential = _FakeGalaPot.NFWPotential
+    gp_mod.CCompositePotential = _FakeGalaPot
+    gd_mod.PhaseSpacePosition = _FakePSP
+    gaa_mod.find_actions_staeckel_fudge = lambda pot, orb: {
+        "actions": _FakeQuantity(np.array([float("nan"), 1800.0, 0.4])),
+        "freqs": _FakeQuantity(np.array([26.0, 20.0, float("nan")])),
+    }
+    ms_mod.FardalStreamDF = lambda **k: object()
+    ms_mod.MockStreamGenerator = _FakeGen
+    gd_mod.actionangle = gaa_mod
+    gd_mod.mockstream = ms_mod
+    gala_mod.dynamics = gd_mod
+    gala_mod.potential = gp_mod
+    gala_mod.units = gu_mod
+
+    monkeypatch.setitem(sys.modules, "gala", gala_mod)
+    monkeypatch.setitem(sys.modules, "gala.dynamics", gd_mod)
+    monkeypatch.setitem(sys.modules, "gala.dynamics.actionangle", gaa_mod)
+    monkeypatch.setitem(sys.modules, "gala.dynamics.mockstream", ms_mod)
+    monkeypatch.setitem(sys.modules, "gala.potential", gp_mod)
+    monkeypatch.setitem(sys.modules, "gala.units", gu_mod)
+
+    nan_logs = []
+    res_g_nan = mod.compute(None, _defaults(engine="gala", workflow="actions", n_steps=50, figure=False), log=nan_logs.append)
+    assert res_g_nan["orbits"][0]["j_r_kpc_kms"] is None
+    assert res_g_nan["orbits"][0]["j_z_kpc_kms"] == 0.4
+    assert res_g_nan["orbits"][0]["omega_r_gyr_inv"] == 26.0
+    assert any("non-finite actions" in m for m in nan_logs), nan_logs
+
+    res_g_st = mod.compute(None, _defaults(engine="gala", workflow="stream", n_steps=50, n_stream_particles=10, figure=False), log=lambda _: None)
+    assert [p["arm"] for p in res_g_st["stream_particles"]] == ["trailing", "leading", "trailing", "leading"]
 
 
 def test_invalid_inputs_fail_loudly_upstream(tmp_path):
@@ -319,12 +426,12 @@ def test_invalid_inputs_fail_loudly_upstream(tmp_path):
 
     bad_csv = tmp_path / "bad_cols.csv"
     bad_csv.write_text("a,b,c\n1,2,3\n", encoding="utf-8")
-    for inp, opts, expected_msg in [
+    for idx, (inp, opts, expected_msg) in enumerate([
         ({"initial_conditions": str(bad_csv)}, _defaults(figure=False), "Cartesian"),
         ({}, _defaults(figure=False, x_kpc=0.0, y_kpc=0.0, z_kpc=0.0), "must be > 0"),
         ({}, _defaults(figure=False, bulge_mass_1e10=0.0, disk_mass_1e10=0.0, halo_mass_1e10=0.0), "positive mass"),
-    ]:
-        sub = tmp_path / f"err_{abs(hash(expected_msg)) % 10000}"
+    ]):
+        sub = tmp_path / f"err_{idx}"
         sub.mkdir()
         proc, _, ev = _run_job(py, sub, inp, opts)
         assert proc.returncode == 1
@@ -377,29 +484,60 @@ def test_real_upstream_galpy_gala_and_run_py_parity(tmp_path):
     assert res_g["n_orbits"] == 1
     assert abs(res_g["v_circ_solar_kms"] - res["v_circ_solar_kms"]) < 2.0
     assert res_g["orbits"][0]["max_rel_energy_drift"] < 1e-3
+    assert res_g["orbits"][0]["j_r_kpc_kms"] is not None
+    assert res_g["orbits"][0]["j_z_kpc_kms"] is not None
     assert (job_g / "artifacts" / "orbit.png").is_file()
 
     out_g = subprocess.run([str(py), "-I", "run.py"], cwd=job_g, capture_output=True, text=True, timeout=120)
     assert out_g.returncode == 0, out_g.stderr
     assert json.loads((job_g / "run_py_results.json").read_text(encoding="utf-8")) == res_g
 
-    # 3. gala stream + galpy stream + ICRS CSV input + single-call spy
+    # 3. gala stream + galpy stream + physical arm labels + ICRS/parallax/TSV/FITS inputs + single-call spy
     icrs_csv = tmp_path / "icrs.csv"
     icrs_csv.write_text("label,ra,dec,dist_kpc,pmra,pmdec,rv\nGD1,148.5,36.2,8.4,-4.2,-12.5,-24.0\n", encoding="utf-8")
+    plx_tsv = tmp_path / "icrs_plx.tsv"
+    plx_tsv.write_text("label\tra\tdec\tparallax\tpmra\tpmdec\trv\nGD1_plx\t148.5\t36.2\t0.1190476\t-4.2\t-12.5\t-24.0\n", encoding="utf-8")
+    fits_ic = tmp_path / "ic_cart.fits"
     check_code = "\n".join([
-        "import importlib.util, tempfile",
+        "import importlib.util, math, tempfile",
         "from pathlib import Path",
+        "import numpy as np",
+        "from astropy.io import fits",
         "import galpy.orbit, gala.potential",
         f"rt_s = importlib.util.spec_from_file_location('rt', {str(RUNTIME)!r})",
         "rt_m = importlib.util.module_from_spec(rt_s); rt_s.loader.exec_module(rt_m)",
         f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r})",
         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)",
+        "cols = fits.ColDefs([",
+        "    fits.Column(name='label', format='16A', array=np.array(['FITS_Sun'])),",
+        "    fits.Column(name='x', format='D', array=np.array([8.122])),",
+        "    fits.Column(name='y', format='D', array=np.array([0.0])),",
+        "    fits.Column(name='z', format='D', array=np.array([0.025])),",
+        "    fits.Column(name='vx', format='D', array=np.array([11.1])),",
+        "    fits.Column(name='vy', format='D', array=np.array([232.24])),",
+        "    fits.Column(name='vz', format='D', array=np.array([7.25])),",
+        "])",
+        f"fits.BinTableHDU.from_columns(cols).writeto({str(fits_ic)!r}, overwrite=True)",
+        f"r_fits = m.compute({str(fits_ic)!r}, {_defaults(engine='galpy', workflow='orbit', n_steps=100, figure=False)!r}, log=lambda _: None)",
+        "assert r_fits['n_orbits'] == 1 and r_fits['orbits'][0]['label'] == 'FITS_Sun'",
         f"r_icrs = m.compute({str(icrs_csv)!r}, {_defaults(engine='galpy', workflow='orbit', n_steps=100, figure=False)!r}, log=lambda _: None)",
         "assert r_icrs['n_orbits'] == 1 and r_icrs['orbits'][0]['label'] == 'GD1'",
+        "assert r_icrs['ic_metadata']['coord_frame'] == 'icrs_to_astropy_galactocentric_right_handed'",
+        f"r_plx = m.compute({str(plx_tsv)!r}, {_defaults(engine='galpy', workflow='orbit', n_steps=100, figure=False)!r}, log=lambda _: None)",
+        "assert r_plx['n_orbits'] == 1 and r_plx['orbits'][0]['label'] == 'GD1_plx'",
+        "assert abs(r_plx['orbits'][0]['r_init_kpc'] - r_icrs['orbits'][0]['r_init_kpc']) < 0.01",
         f"r_gs = m.compute(None, {_defaults(engine='gala', workflow='stream', n_steps=100, n_stream_particles=40, figure=False)!r}, log=lambda _: None)",
         "assert r_gs['n_stream_particles'] == 40",
+        "gs_lead = [math.atan2(p['y_kpc'], p['x_kpc']) for p in r_gs['stream_particles'] if p['arm'] == 'leading']",
+        "gs_trail = [math.atan2(p['y_kpc'], p['x_kpc']) for p in r_gs['stream_particles'] if p['arm'] == 'trailing']",
+        "assert gs_lead and gs_trail and (sum(gs_lead)/len(gs_lead)) > 0.05 and (sum(gs_trail)/len(gs_trail)) < -0.05",
+        "np.random.seed(999); exp_rng = float(np.random.random()); np.random.seed(999)",
         f"r_ps = m.compute(None, {_defaults(engine='galpy', workflow='stream', n_steps=100, n_stream_particles=40, figure=False)!r}, log=lambda _: None)",
+        "assert float(np.random.random()) == exp_rng",
         "assert r_ps['n_stream_particles'] == 40",
+        "ps_lead = [math.atan2(p['y_kpc'], p['x_kpc']) for p in r_ps['stream_particles'] if p['arm'] == 'leading']",
+        "ps_trail = [math.atan2(p['y_kpc'], p['x_kpc']) for p in r_ps['stream_particles'] if p['arm'] == 'trailing']",
+        "assert ps_lead and ps_trail and (sum(ps_lead)/len(ps_lead)) > 0.05 and (sum(ps_trail)/len(ps_trail)) < -0.05",
         "calls = []; orig_int = galpy.orbit.Orbit.integrate",
         "galpy.orbit.Orbit.integrate = lambda self, *a, **k: (calls.append(1), orig_int(self, *a, **k))[1]",
         "with tempfile.TemporaryDirectory() as d:",

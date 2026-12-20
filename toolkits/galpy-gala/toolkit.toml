@@ -23,7 +23,7 @@ label = "Initial phase-space table (optional)"
 required = false
 extensions = [".csv", ".tsv", ".dat", ".txt", ".fits"]
 max_bytes = 16_000_000
-help = "Optional CSV/TSV/ASCII/FITS table with Galactocentric Cartesian (x, y, z, vx, vy, vz in kpc, km/s) or ICRS (ra, dec, dist/parallax, pmra, pmdec, rv)"
+help = "Optional CSV/TSV/ASCII/FITS table with Galactocentric Cartesian (x, y, z, vx, vy, vz in kpc, km/s) or ICRS (ra, dec, dist/parallax, pmra, pmdec, rv; converted via astropy Galactocentric right-handed frame with Sun at x=-8.122 kpc, prograde L_z < 0)"
 example = "examples/demo_orbits_ic.csv"
 
 [[options]]
@@ -65,7 +65,7 @@ label = "Initial x (kpc)"
 default = 8.122
 min = -200.0
 max = 200.0
-help = "Used when no initial_conditions file is provided"
+help = "Used when no initial_conditions file is provided (left-handed Galactocentric convention: Sun at x=+8.122 kpc, v_y=+232.24 km/s so prograde L_z > 0; ICRS uploads use astropy right-handed frame with Sun at x=-8.122 kpc, L_z < 0)"
 
 [[options]]
 id = "y_kpc"
