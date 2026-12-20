@@ -174,6 +174,7 @@ export class LabsHubModal {
   private openState = false;
   private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: (e: KeyboardEvent) => void;
+  private resizeHandler: () => void;
 
   constructor(private readonly actions: LabsHubModalOptions) {
     this.el = document.createElement('div');
@@ -181,6 +182,14 @@ export class LabsHubModal {
     this.el.dataset.labsHubModal = 'true';
     this.el.setAttribute('aria-hidden', 'true');
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
+    this.resizeHandler = () => {
+      if (this.openState && !this.windowMenuEl.hidden && this.activeWindowMenuTrigger?.isConnected) {
+        this.positionWindowMenu(this.activeWindowMenuTrigger);
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', this.resizeHandler);
+    }
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
     this._unsubStore = store.subscribe((state, changed) => {
@@ -697,6 +706,8 @@ export class LabsHubModal {
           this.closeWindowMenu({ restoreFocus: true });
           return;
         case 'Tab':
+          e.preventDefault();
+          e.stopPropagation();
           this.closeWindowMenu({ restoreFocus: true });
           return;
         default:
@@ -975,10 +986,39 @@ export class LabsHubModal {
         aria-label="Window options for ${escapeHtml(spec.name)}"
         aria-haspopup="menu"
         aria-expanded="false"
-        aria-controls="labs-hub-window-menu"
         data-tooltip="Float window or pop out ${escapeHtml(spec.name)}"
       >${FLOAT_WINDOW_ICON_SVG}</button>
     `;
+  }
+
+  private positionWindowMenu(trigger: HTMLButtonElement): void {
+    const rect = trigger.getBoundingClientRect();
+    const winEl = this.el.querySelector<HTMLElement>('.labs-hub-window');
+    const winRect = winEl?.getBoundingClientRect();
+    const hasWinRect = Boolean(winRect && winRect.width > 0 && winRect.height > 0);
+    const menuW = Math.max(this.windowMenuEl.offsetWidth || 0, 156);
+    const menuH = Math.max(this.windowMenuEl.offsetHeight || 0, 72);
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
+
+    // Clamp inside both the viewport and .labs-hub-window (which sets overflow: hidden).
+    const boundsLeft = hasWinRect ? Math.max(8, winRect!.left + 8) : 8;
+    const boundsRight = hasWinRect ? Math.min(vw - 8, winRect!.right - 8) : vw - 8;
+    const boundsTop = hasWinRect ? Math.max(8, winRect!.top + 8) : 8;
+    const boundsBottom = hasWinRect ? Math.min(vh - 8, winRect!.bottom - 8) : vh - 8;
+
+    const viewportLeft = Math.max(boundsLeft, Math.min(rect.right - menuW, boundsRight - menuW));
+    const viewportTop =
+      rect.bottom + 4 + menuH <= boundsBottom
+        ? rect.bottom + 4
+        : Math.max(boundsTop, rect.top - menuH - 4);
+
+    // .labs-hub-window establishes the position:fixed containing block (contain: layout / transform).
+    // CSS fixed-position offsets inside a containing block are measured from its padding box.
+    const originLeft = hasWinRect ? winRect!.left + (winEl?.clientLeft ?? 0) : 0;
+    const originTop = hasWinRect ? winRect!.top + (winEl?.clientTop ?? 0) : 0;
+    this.windowMenuEl.style.left = `${Math.round(viewportLeft - originLeft)}px`;
+    this.windowMenuEl.style.top = `${Math.round(viewportTop - originTop)}px`;
   }
 
   private openWindowMenu(trigger: HTMLButtonElement, focusTarget: 'first' | 'last' = 'first'): void {
@@ -1023,17 +1063,10 @@ export class LabsHubModal {
     `;
 
     this.windowMenuEl.hidden = false;
-    const rect = trigger.getBoundingClientRect();
-    const menuW = Math.max(this.windowMenuEl.offsetWidth || 0, 156);
-    const menuH = Math.max(this.windowMenuEl.offsetHeight || 0, 72);
-    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
-    const left = Math.max(8, Math.min(rect.right - menuW, vw - menuW - 8));
-    const top = rect.bottom + 4 + menuH <= vh - 8 ? rect.bottom + 4 : Math.max(8, rect.top - menuH - 4);
-    this.windowMenuEl.style.left = `${Math.round(left)}px`;
-    this.windowMenuEl.style.top = `${Math.round(top)}px`;
+    this.positionWindowMenu(trigger);
 
     trigger.setAttribute('aria-expanded', 'true');
+    trigger.setAttribute('aria-controls', 'labs-hub-window-menu');
     this.activeWindowMenuTrigger = trigger;
 
     const items = this.windowMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
@@ -1045,6 +1078,7 @@ export class LabsHubModal {
     const prevTrigger = this.activeWindowMenuTrigger;
     if (prevTrigger) {
       prevTrigger.setAttribute('aria-expanded', 'false');
+      prevTrigger.removeAttribute('aria-controls');
     }
     this.activeWindowMenuTrigger = null;
     if (this.windowMenuEl) {
@@ -1056,7 +1090,31 @@ export class LabsHubModal {
     }
   }
 
+  private restoreFocusAfterGridRefresh(toolkitId: string | undefined, fromToolkitsSection: boolean): void {
+    if (toolkitId) {
+      const scope = fromToolkitsSection ? this.toolkitsGridEl : this.gridEl;
+      const findInScope = (root: HTMLElement) =>
+        Array.from(root.querySelectorAll<HTMLButtonElement>('[data-action="open-window-mode-menu"]')).find(
+          (btn) => btn.dataset.toolkitId === toolkitId,
+        );
+      const nextTrigger = findInScope(scope) ?? findInScope(this.el);
+      if (nextTrigger) {
+        nextTrigger.focus();
+        return;
+      }
+    }
+    this.searchInput.focus();
+  }
+
   private renderGrid(): void {
+    const hadMenuFocus =
+      !this.windowMenuEl.hidden &&
+      typeof document !== 'undefined' &&
+      this.windowMenuEl.contains(document.activeElement);
+    const activeMenuToolkitId = hadMenuFocus ? this.activeWindowMenuTrigger?.dataset.toolkitId : undefined;
+    const fromToolkitsSection = Boolean(
+      hadMenuFocus && this.activeWindowMenuTrigger?.closest('[data-slot="toolkits-grid"]'),
+    );
     this.closeWindowMenu({ restoreFocus: false });
     const favorites = getLabFavorites();
     const { count: visibleToolkitCount, favoriteKeys: visibleToolkitKeys } = this.renderToolkitsSection();
@@ -1078,6 +1136,9 @@ export class LabsHubModal {
         this.emptyEl.hidden = false;
       } else {
         this.emptyEl.hidden = true;
+      }
+      if (hadMenuFocus) {
+        this.restoreFocusAfterGridRefresh(activeMenuToolkitId, true);
       }
       return;
     }
@@ -1118,6 +1179,9 @@ export class LabsHubModal {
             : 'No labs match your filter.';
       }
       this.emptyEl.hidden = false;
+      if (hadMenuFocus) {
+        this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);
+      }
       return;
     }
 
@@ -1180,6 +1244,9 @@ export class LabsHubModal {
         `;
       })
       .join('');
+    if (hadMenuFocus) {
+      this.restoreFocusAfterGridRefresh(activeMenuToolkitId, fromToolkitsSection);
+    }
   }
 
   private handleKeydown(e: KeyboardEvent): void {
@@ -1191,6 +1258,12 @@ export class LabsHubModal {
         return;
       }
       this.close();
+      return;
+    }
+    if (e.key === 'Tab' && !this.windowMenuEl.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeWindowMenu({ restoreFocus: true });
     }
   }
 
@@ -1229,8 +1302,9 @@ export class LabsHubModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    // Register before ModalFocusTrap so Escape/Tab on an open window menu run before focus-trap wrapping.
     document.addEventListener('keydown', this.keydownHandler, true);
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('popover-open');
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
@@ -1285,6 +1359,9 @@ export class LabsHubModal {
 
   destroy(): void {
     this.destroyed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.resizeHandler);
+    }
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;

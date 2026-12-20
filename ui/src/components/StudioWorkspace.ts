@@ -564,6 +564,7 @@ export class StudioWorkspace {
         const labId = cardBtn.dataset.labId;
         if (labId) {
           recordRecentStudioLabId(labId);
+          this.renderCards();
         }
         const key = cardBtn.dataset.labAction as keyof LabsHubActions | undefined;
         if (key && this.actions[key]) {
@@ -661,7 +662,7 @@ export class StudioWorkspace {
       this.gridEl.innerHTML = `
         <div class="cgs-studio-empty" data-slot="studio-empty" role="status" aria-live="polite">
           <p class="cgs-studio-empty-msg">${msg}</p>
-          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Show all labs</button>
+          <button type="button" class="cgs-studio-empty-btn" data-action="clear-studio-filter">Reset filter</button>
         </div>
       `;
       return;
@@ -709,6 +710,7 @@ export class StudioWorkspace {
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
+      this.renderCards();
       requestAnimationFrame(() => this.syncCategoryPills());
     }
   }

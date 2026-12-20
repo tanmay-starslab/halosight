@@ -26,6 +26,7 @@
   border-radius: 14px;
   box-shadow: var(--shadow-modal);
   overflow: hidden;
+  contain: layout;
 }
 
 .modal-backdrop.open .labs-hub-window {
