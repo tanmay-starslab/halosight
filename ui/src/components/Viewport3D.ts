@@ -35,6 +35,7 @@ import type {
 import { settingsStore } from '../state/settings';
 import { setGpuTierInfo } from '../lib/gpuTierInfo';
 import { store } from '../state/store';
+import { workspaceRouter } from '../state/workspaceRouter';
 import type { CosmicObject, LayerState, StudioState } from '../types';
 import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
@@ -554,10 +555,79 @@ function ensureCameraPresetStyles(): void {
   border-color: rgba(24, 24, 27, 0.13);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(24, 24, 27, 0.14);
 }
+.cgs-cam-preset-pill[hidden] {
+  display: none !important;
+}
 .cgs-cam-preset-pill.drawer-narrow-hidden {
   opacity: 0;
   pointer-events: none;
   transform: translateY(-4px);
+}
+.cgs-v3d-empty-state {
+  position: absolute;
+  inset: 0;
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: var(--bg-canvas);
+}
+.cgs-v3d-empty-state[hidden] {
+  display: none !important;
+}
+.cgs-v3d-empty-card {
+  max-width: 360px;
+  width: 100%;
+  padding: 18px 20px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-1);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+.cgs-v3d-empty-title {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.cgs-v3d-empty-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+.cgs-v3d-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+.cgs-v3d-empty-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.cgs-v3d-empty-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+.cgs-v3d-empty-btn:focus-visible {
+  outline: 2px solid var(--accent-border, var(--gold));
+  outline-offset: 2px;
 }
 .cgs-cam-preset-btn {
   appearance: none;
@@ -920,7 +990,10 @@ export class Viewport3D {
   private telemetryConsumerKeys = new Set<string>();
   private paneVisible = true;
   private pendingDeferredReload = false;
+  private emptyStateReason: 'no-webgl' | 'no-data' | null = null;
+  private emptyStateEl: HTMLElement | null = null;
   private readonly onNotify?: (msg: string, sub?: string) => void;
+  private readonly onOpenLocalSnapshot?: () => void;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
@@ -958,8 +1031,13 @@ export class Viewport3D {
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
-  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void; deferInitialMount?: boolean }) {
+  constructor(opts?: {
+    onNotify?: (msg: string, sub?: string) => void;
+    onOpenLocalSnapshot?: () => void;
+    deferInitialMount?: boolean;
+  }) {
     this.onNotify = opts?.onNotify;
+    this.onOpenLocalSnapshot = opts?.onOpenLocalSnapshot;
     this.paneVisible = !opts?.deferInitialMount;
     const initialSettings = settingsStore.get();
     this.fpsGovernor = new AdaptiveFpsGovernor(
@@ -1179,7 +1257,7 @@ export class Viewport3D {
       if (changed.has('uiMode')) {
         // Sent before ready too: it only flips the iframe's data-ui-mode, which hides the 3D rail under the Explorer picker.
         this.postRaw({ type: 'cgs-set-ui-mode', mode: state.uiMode });
-        this.setRenderStudioHidden(state.uiMode === 'explorer');
+        this.setRenderStudioHidden(state.uiMode === 'explorer' || this.emptyStateReason !== null);
         this.updatePresetPillVisibility();
         if (state.uiMode !== 'explorer') {
           // Leaving explorer: the iframe shows the last explorer layer's quantity (vmag, Bmag, ...); show research's.
@@ -1888,11 +1966,108 @@ export class Viewport3D {
     const height = this.el.clientHeight || 0;
     this.hudStatusLaneEl?.classList.toggle('cgs-hud-lane-compact', width > 0 && width < 480);
     if (!this.presetPillEl) return;
+    if (this.emptyStateReason !== null) {
+      this.presetPillEl.hidden = true;
+      return;
+    }
+    this.presetPillEl.hidden = false;
     // Left-docked camera rail (left: 12px, top: 374px, width: 44px, height: ~135px) clears #v3d-left-rail
     // (y=52..366px) and bottom-left .v3d-scale (bottom: 14px, height: ~30px); hide when height < 564px.
     const hideForTinyHeight = height > 0 && height < 564;
     this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
+  }
+
+  getEmptyState(): 'no-webgl' | 'no-data' | null {
+    return this.emptyStateReason;
+  }
+
+  setEmptyState(reason: 'no-webgl' | 'no-data' | null, detail?: string): void {
+    this.emptyStateReason = reason;
+    if (!reason) {
+      if (this.emptyStateEl) this.emptyStateEl.hidden = true;
+      this.updatePresetPillVisibility();
+      this.setRenderStudioHidden(store.get().uiMode === 'explorer');
+      return;
+    }
+
+    if (this.presetPillEl) this.presetPillEl.hidden = true;
+    this.setBrightnessPopoverOpen(false);
+    this.setRenderStudioHidden(true);
+    if (this.renderStudioPanel?.isOpen()) {
+      this.renderStudioPanel.setOpen(false);
+    }
+    if (this.lodHudEl) this.lodHudEl.hidden = true;
+    if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+
+    if (!this.emptyStateEl) {
+      const wrap = document.createElement('div');
+      wrap.className = 'cgs-v3d-empty-state';
+      wrap.setAttribute('data-slot', 'v3d-empty-state');
+      wrap.setAttribute('role', 'status');
+      wrap.setAttribute('aria-live', 'polite');
+
+      const card = document.createElement('div');
+      card.className = 'cgs-v3d-empty-card';
+
+      const title = document.createElement('h2');
+      title.className = 'cgs-v3d-empty-title';
+      title.setAttribute('data-slot', 'v3d-empty-title');
+
+      const body = document.createElement('p');
+      body.className = 'cgs-v3d-empty-body';
+      body.setAttribute('data-slot', 'v3d-empty-body');
+
+      const actions = document.createElement('div');
+      actions.className = 'cgs-v3d-empty-actions';
+      actions.setAttribute('data-slot', 'v3d-empty-actions');
+
+      card.append(title, body, actions);
+      wrap.appendChild(card);
+      wrap.addEventListener('click', (ev) => {
+        const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-action]');
+        if (!btn) return;
+        const action = btn.dataset.action;
+        if (action === 'empty-open-spectra') {
+          workspaceRouter.setActive('spectra');
+        } else if (action === 'empty-open-2d-maps') {
+          workspaceRouter.setActive('fits');
+        } else if (action === 'empty-open-snapshot') {
+          this.onOpenLocalSnapshot?.();
+        }
+      });
+      this.el.appendChild(wrap);
+      this.emptyStateEl = wrap;
+    }
+
+    this.emptyStateEl.dataset.emptyReason = reason;
+    const titleEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-title"]')!;
+    const bodyEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-body"]')!;
+    const actionsEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-actions"]')!;
+
+    if (reason === 'no-webgl') {
+      titleEl.textContent = '3D View needs WebGL2';
+      bodyEl.textContent = detail || 'This browser does not provide WebGL2. Spectra and 2D Maps still work.';
+    } else {
+      titleEl.textContent = 'No 3D volume data';
+      bodyEl.textContent = detail || '3D volume data is unavailable for this object. Spectra and 2D Maps still work.';
+    }
+
+    actionsEl.innerHTML = '';
+    const addBtn = (action: string, label: string) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cgs-v3d-empty-btn';
+      b.dataset.action = action;
+      b.textContent = label;
+      actionsEl.appendChild(b);
+    };
+    if (reason === 'no-data' && this.onOpenLocalSnapshot) {
+      addBtn('empty-open-snapshot', 'Open Snapshot…');
+    }
+    addBtn('empty-open-spectra', 'Open Spectra');
+    addBtn('empty-open-2d-maps', 'Open 2D Maps');
+    this.emptyStateEl.hidden = false;
   }
 
   private ensureHudStatusLane(): HTMLElement {
@@ -2079,6 +2254,7 @@ export class Viewport3D {
     this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
     this.stopHandsFree();
     this.iframeReady = false;
+    this.setEmptyState(null);
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -2446,7 +2622,7 @@ export class Viewport3D {
     root.className = 'cgs-rs-root';
     root.setAttribute('data-render-studio', '');
     root.dataset.open = 'false';
-    root.hidden = store.get().uiMode === 'explorer';
+    root.hidden = store.get().uiMode === 'explorer' || this.emptyStateReason !== null;
 
     const toggle = document.createElement('button');
     toggle.type = 'button';
@@ -2488,7 +2664,7 @@ export class Viewport3D {
           engineMode: this.activeSplatRenderMode.engineMode,
           radiativeTransfer: this.activeSplatRenderMode.radiativeTransfer,
         });
-        panel.setHidden(st.uiMode === 'explorer');
+        panel.setHidden(st.uiMode === 'explorer' || this.emptyStateReason !== null);
         if (this.view3dRules) panel.applyView3dRules(this.view3dRules);
         // The iframe has not seen any Studio state yet: the first emit sends only what the user changes.
         this.studioBaseline = panel.getState();
@@ -2862,6 +3038,19 @@ export class Viewport3D {
         });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
+      if (msg.webgl2 === false) {
+        this.iframeReady = false;
+        for (const resolve of this.readyWaiters) {
+          resolve(false);
+        }
+        this.readyWaiters.clear();
+        this.clearStaleLoadingState();
+        this.setEmptyState(
+          'no-webgl',
+          typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined,
+        );
+        return;
+      }
       this.iframeReady = true;
       for (const resolve of this.readyWaiters) {
         resolve(true);
@@ -2873,6 +3062,14 @@ export class Viewport3D {
         this.pendingRenderMode = null;
       }
       this.clearStaleLoadingState();
+      if (msg.hasVolumeData === false) {
+        this.setEmptyState(
+          'no-data',
+          typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined,
+        );
+      } else {
+        this.setEmptyState(null);
+      }
       store.updateTelemetry({ lastError: null });
       if (typeof msg.gridN === 'number') {
         window.dispatchEvent(
@@ -2888,6 +3085,11 @@ export class Viewport3D {
         );
       }
       this.syncLiveStateAfterReady();
+    } else if (msg.type === 'cgs:viewport-empty') {
+      const reason = msg.reason === 'no-webgl' ? 'no-webgl' : 'no-data';
+      const detail = typeof msg.message === 'string' && msg.message.trim() ? msg.message.trim() : undefined;
+      this.clearStaleLoadingState();
+      this.setEmptyState(reason, detail);
     } else if (msg.type === 'cgs:local-res-changed') {
       const nextN = Number(msg.n);
       if (nextN === 128 || nextN === 256) {

@@ -844,6 +844,7 @@ function bootstrap(): () => void {
 
   const viewport = new Viewport3D({
     onNotify: (msg, sub) => showToast(msg, sub),
+    onOpenLocalSnapshot: () => void hdf5Modal.open(),
     deferInitialMount: shouldDefer3dMount,
   });
   volumeDecodeClient.warmup();

@@ -1312,8 +1312,8 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Labs & Tools Hub',
-      `Browse all science, spectroscopy, astrophysics, data, and compute labs (${formatShortcutLabel('Mod+Shift+L')})`,
+      'Labs Hub',
+      `Browse built-in labs and standalone astrophysics toolkits (${formatShortcutLabel('Mod+Shift+L')})`,
       'labs hub all labs tools window browser launcher catalog',
       38,
       () => this.extraActions.onOpenLabsHub?.(),

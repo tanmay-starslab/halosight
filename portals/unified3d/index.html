@@ -2387,6 +2387,63 @@
     min-width: 220px;
     white-space: normal !important;
   }
+
+  /* Hide inert 3D toolbars and overlays when WebGL2 is unavailable or no volume data is loaded */
+  [data-webgl-missing="1"] #v3d-left-rail,
+  [data-webgl-missing="1"] #v3d-controls-drawer,
+  [data-webgl-missing="1"] .v3d-orb,
+  [data-webgl-missing="1"] .v3d-fsb,
+  [data-webgl-missing="1"] .v3d-tr,
+  [data-webgl-missing="1"] .v3d-leg,
+  [data-webgl-missing="1"] .v3d-doppler-leg,
+  [data-webgl-missing="1"] .v3d-scale,
+  [data-webgl-missing="1"] .v3d-id,
+  [data-webgl-missing="1"] .v3d-pv,
+  [data-webgl-missing="1"] .v3d-tt,
+  [data-viewport-empty="1"] #v3d-left-rail,
+  [data-viewport-empty="1"] #v3d-controls-drawer,
+  [data-viewport-empty="1"] .v3d-orb,
+  [data-viewport-empty="1"] .v3d-fsb,
+  [data-viewport-empty="1"] .v3d-tr,
+  [data-viewport-empty="1"] .v3d-leg,
+  [data-viewport-empty="1"] .v3d-doppler-leg,
+  [data-viewport-empty="1"] .v3d-scale,
+  [data-viewport-empty="1"] .v3d-id,
+  [data-viewport-empty="1"] .v3d-pv,
+  [data-viewport-empty="1"] .v3d-tt {
+    display: none !important;
+  }
+  .v3d-empty-state {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    box-sizing: border-box;
+    pointer-events: auto;
+  }
+  .v3d-empty-card {
+    max-width: 360px;
+    padding: 18px 20px;
+    border-radius: 12px;
+    border: 1px solid var(--cgs-glass-border);
+    background: var(--cgs-glass-bg);
+    color: var(--cgs-ink);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+  }
+  .v3d-empty-title {
+    margin: 0 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--cgs-ink);
+  }
+  .v3d-empty-body {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--cgs-muted);
+  }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 </head>
@@ -9745,6 +9802,55 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
       return;
     }
     viewer = v;
+    window.__unified3dViewer = v;
+    const renderEmptyState = (reason, title, body) => {
+      if (!root) return;
+      root.innerHTML = "";
+      const wrap = document.createElement("div");
+      wrap.className = "v3d-empty-state";
+      wrap.setAttribute("role", "status");
+      wrap.setAttribute("aria-live", "polite");
+      wrap.dataset.emptyReason = reason;
+      const card = document.createElement("div");
+      card.className = "v3d-empty-card";
+      const h = document.createElement("h2");
+      h.className = "v3d-empty-title";
+      h.textContent = title;
+      const p = document.createElement("p");
+      p.className = "v3d-empty-body";
+      p.textContent = body;
+      card.append(h, p);
+      wrap.appendChild(card);
+      root.appendChild(wrap);
+    };
+    if (!v || v.webgl2 === false) {
+      document.documentElement.dataset.webglMissing = "1";
+      delete document.documentElement.dataset.viewportEmpty;
+      renderEmptyState(
+        "no-webgl",
+        "3D View needs WebGL2",
+        isEmbeddedStudio
+          ? "This browser does not provide WebGL2. Spectra and 2D Maps still work."
+          : "This browser does not provide WebGL2.",
+      );
+      postToParent({
+        type: "cgs-unified3d-ready",
+        mode,
+        webgl2: false,
+        hasVolumeData: false,
+        voronoiCapable: false,
+        snapshot: qs.get("object_id") || "local-hdf5",
+        halfKpc: app.halfKpc,
+      });
+      return;
+    }
+    delete document.documentElement.dataset.webglMissing;
+    const hasVolumeData = Boolean(v.manifest);
+    if (!hasVolumeData) {
+      document.documentElement.dataset.viewportEmpty = "1";
+    } else {
+      delete document.documentElement.dataset.viewportEmpty;
+    }
     if (adaptiveQualityReceived) {
       v?.setAdaptiveQuality?.(adaptiveQualityState);
     }
@@ -9759,7 +9865,6 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
       v.refreshLines?.();
       v.select?.(app.selectedId);
     }
-    window.__unified3dViewer = v;
     const glCanvas = root?.querySelector?.("canvas");
     if (glCanvas) {
       glCanvas.setAttribute("role", "img");
@@ -9891,6 +9996,8 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
     postToParent({
       type: "cgs-unified3d-ready",
       mode,
+      webgl2: true,
+      hasVolumeData,
       voronoiCapable: voronoiInspectorAvailable,
       snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
       halfKpc: h0 ?? app.halfKpc,
@@ -9902,7 +10009,31 @@ Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).
   }).catch((err) => {
     if (!cancelled) {
       console.error("[unified3d] mount failed:", err);
-      showToast("3D stage failed to initialize. Check console for details.", { warn: true, durationMs: 5000 });
+      document.documentElement.dataset.viewportEmpty = "1";
+      if (root) {
+        root.innerHTML = "";
+        const wrap = document.createElement("div");
+        wrap.className = "v3d-empty-state";
+        wrap.setAttribute("role", "status");
+        wrap.setAttribute("aria-live", "polite");
+        wrap.dataset.emptyReason = "no-data";
+        const card = document.createElement("div");
+        card.className = "v3d-empty-card";
+        const h = document.createElement("h2");
+        h.className = "v3d-empty-title";
+        h.textContent = "No 3D volume data";
+        const p = document.createElement("p");
+        p.className = "v3d-empty-body";
+        p.textContent = "3D volume data could not be loaded for this object.";
+        card.append(h, p);
+        wrap.appendChild(card);
+        root.appendChild(wrap);
+      }
+      postToParent({
+        type: "cgs:viewport-empty",
+        reason: "no-data",
+        message: "3D volume data could not be loaded for this object.",
+      });
     }
   });
 });

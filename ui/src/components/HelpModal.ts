@@ -725,7 +725,7 @@ export class HelpModal {
             <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
             <li><strong>Synthesize 16-Ion Spectra &amp; Voigt Zoom:</strong> Press <kbd>Space</kbd> to cast a sightline, step hosted sightlines with <kbd>←</kbd>/<kbd>→</kbd>, or click any ion panel to open the full-resolution <strong>Ion Zoom / Voigt Refit</strong> modal.</li>
             <li><strong>Analysis View (Phase Diagram + Clickable Radial Profile):</strong> Switch the right pane to <strong>Analysis</strong> to explore the 2D density–temperature phase diagram alongside interactive radial profiles — click any impact radius to jump the 3D sightline beam directly there.</li>
-            <li><strong>Persistent Workspace &amp; Shareable Deep-Links:</strong> Your scale, object, layout, theme, and sound state persist in <code>localStorage</code> and sync automatically to the URL hash. Press <kbd>L</kbd> or use <strong>File → Copy Link (Shareable URL)</strong> to copy a direct link to your exact view.</li>
+            <li><strong>Persistent Workspace &amp; Shareable Deep-Links:</strong> Your scale, object, layout, theme, and sound state persist in <code>localStorage</code> and sync automatically to the URL hash. Press <kbd>L</kbd> or use <strong>File → Copy Link</strong> to copy a direct link to your exact view.</li>
           </ul>
         `;
       case 'catalog':
@@ -797,7 +797,7 @@ export class HelpModal {
       case 'hdf5':
         return `
           <h3>Local HDF5 Directory Browser &amp; Snapshot Loading</h3>
-          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Simulation / Snapshot…</strong> (<kbd>${formatShortcutLabel('Mod+O')}</kbd>) or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Snapshot…</strong> (<kbd>${formatShortcutLabel('Mod+O')}</kbd>) or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
           <ul>
             <li><strong>Built-In HDF5 Directory Browser:</strong> Navigate your local workstation or cluster directories directly inside the modal via the Rust server (<code>GET /api/fs/list</code>), jump with quick folder shortcut pills (<code>Home</code>, <code>Scratch</code>, parent <code>↑</code>), inspect file sizes, and click any highlighted <code>.hdf5</code> / <code>.h5</code> snapshot to open it immediately.</li>
             <li><strong>Supported Formats:</strong> <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>

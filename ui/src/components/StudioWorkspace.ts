@@ -346,7 +346,7 @@ export class StudioWorkspace {
       <div class="cgs-studio-header">
         <div class="cgs-studio-heading">
           <h1 class="cgs-studio-title">Studio Workspace</h1>
-          <p class="cgs-studio-subtitle">Launch analysis labs, workflows, and simulation toolkits</p>
+          <p class="cgs-studio-subtitle">Workflows, agent runs, and built-in labs. Open Labs in the top bar for standalone toolkits.</p>
         </div>
         <div class="cgs-studio-quick-actions" role="group" aria-label="Workspace quick actions">
           <button
