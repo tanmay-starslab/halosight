@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import { labApi, type LabJobView, type LabManifest } from '../../lib/labClient';
@@ -15,7 +17,7 @@ interface Wave5bLabCase {
   builtinTabSelector: string;
   bodyLabSelector: string;
   labPanelSelector: string;
-  create: () => {
+  create: (opts?: { onNotify?: (msg: string, sub?: string) => void }) => {
     el?: HTMLElement;
     open: () => void | Promise<void>;
     close: (opts?: { silent?: boolean }) => void;
@@ -31,7 +33,7 @@ const WAVE5B_CASES: readonly Wave5bLabCase[] = [
     builtinTabSelector: '#gp-tk-tab-sed',
     bodyLabSelector: '.gp-tk-body.gp-tk-body-lab',
     labPanelSelector: '#gp-tk-panel-lab',
-    create: () => new GalapyToolkitModal(),
+    create: (opts) => new GalapyToolkitModal(opts),
   },
   {
     labId: 'galax',
@@ -40,7 +42,7 @@ const WAVE5B_CASES: readonly Wave5bLabCase[] = [
     builtinTabSelector: '#galax-tk-tab-orbits',
     bodyLabSelector: '.galax-tk-body.galax-tk-body-lab',
     labPanelSelector: '#galax-tk-panel-lab',
-    create: () => new GalaxToolkitModal(),
+    create: (opts) => new GalaxToolkitModal(opts),
   },
   {
     labId: 'halox',
@@ -49,7 +51,7 @@ const WAVE5B_CASES: readonly Wave5bLabCase[] = [
     builtinTabSelector: '#halox-tab-charts',
     bodyLabSelector: '.halox-body.halox-body-lab',
     labPanelSelector: '#halox-panel-lab',
-    create: () => new HaloxToolkitModal(),
+    create: (opts) => new HaloxToolkitModal(opts),
   },
   {
     labId: 'pianistpy',
@@ -58,7 +60,7 @@ const WAVE5B_CASES: readonly Wave5bLabCase[] = [
     builtinTabSelector: '#pianistpy-tab-density',
     bodyLabSelector: '.hs-pianistpy-body.hs-pianistpy-body-lab',
     labPanelSelector: '#pianistpy-panel-lab',
-    create: () => new PianistpyToolkitModal(),
+    create: (opts) => new PianistpyToolkitModal(opts),
   },
   {
     labId: 'pyigm',
@@ -67,7 +69,7 @@ const WAVE5B_CASES: readonly Wave5bLabCase[] = [
     builtinTabSelector: '#pyigm-tab-cddf',
     bodyLabSelector: '.pyigm-tk-body.pyigm-tk-body-lab',
     labPanelSelector: '#pyigm-panel-lab',
-    create: () => new PyigmToolkitModal(),
+    create: (opts) => new PyigmToolkitModal(opts),
   },
 ];
 
@@ -254,5 +256,67 @@ describe('Wave-5b LabView integration in existing modals (happy-dom)', () => {
         }
       });
     });
+
+    it(`${c.labId}: forwards LabView failure notifications through modal onNotify`, async () => {
+      await withDom(async ({ document }) => {
+        const origFetch = globalThis.fetch;
+        const origGetLab = labApi.getLab;
+        const origGetSession = labApi.getSession;
+        const origSessions = labApi.sessions;
+        const origRun = labApi.run;
+        const notices: Array<{ msg: string; sub?: string }> = [];
+
+        globalThis.fetch = (async () =>
+          new Response(JSON.stringify({}), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          })) as typeof fetch;
+
+        labApi.getLab = async (id: string) => ({
+          manifest: makeManifest(id, c.pkgName),
+          engine: { available: true, package: c.pkgName, version: '1.0.0', python: 'python3' },
+        });
+        labApi.getSession = async () => null;
+        labApi.sessions = async () => [];
+        labApi.run = async () => {
+          throw new Error('boom');
+        };
+
+        const modal = c.create({ onNotify: (msg, sub) => notices.push({ msg, sub }) });
+        try {
+          if (modal.el && !modal.el.isConnected) document.body.appendChild(modal.el);
+          await modal.open();
+          await tick();
+          document.body.querySelector<HTMLButtonElement>(c.tabSelector)?.click();
+          await tick();
+          document.body.querySelector<HTMLButtonElement>(`[data-lab-toolkit="${c.labId}"] [data-lab-run="run"]`)?.click();
+          await tick();
+          assert.deepEqual(notices, [{ msg: 'Run failed', sub: 'boom' }]);
+        } finally {
+          modal.destroy?.();
+          globalThis.fetch = origFetch;
+          labApi.getLab = origGetLab;
+          labApi.getSession = origGetSession;
+          labApi.sessions = origSessions;
+          labApi.run = origRun;
+        }
+      });
+    });
   }
+
+  it('ui/src/main.ts wires onNotify into all 5 wave-5b modal factories', () => {
+    const mainPath = resolve(process.cwd(), 'src/main.ts');
+    const src = readFileSync(mainPath, 'utf8');
+    for (const ctor of [
+      'GalapyToolkitModal',
+      'GalaxToolkitModal',
+      'HaloxToolkitModal',
+      'PyigmToolkitModal',
+      'PianistpyToolkitModal',
+    ]) {
+      const re = new RegExp(`new m\\.${ctor}\\(\\{[\\s\\S]*?\\}\\),[\\s\\S]*?lazyModalBase`);
+      const block = src.match(re)?.[0] ?? '';
+      assert.match(block, /onNotify:\s*\(msg,\s*sub\)\s*=>\s*showToast\(msg,\s*sub\)/, `main.ts must wire onNotify into ${ctor}`);
+    }
+  });
 });

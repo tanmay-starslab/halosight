@@ -1345,6 +1345,7 @@ function bootstrap(): () => void {
     () => import('./components/GalapyToolkitModal'),
     (m) =>
       new m.GalapyToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galapy'),
         onRunUpstream: ({ redshift, points }) => {
           const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
@@ -1385,6 +1386,7 @@ function bootstrap(): () => void {
     () => import('./components/GalaxToolkitModal'),
     (m) =>
       new m.GalaxToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('galax'),
       }),
     lazyModalBase,
@@ -1394,6 +1396,7 @@ function bootstrap(): () => void {
     () => import('./components/HaloxToolkitModal'),
     (m) =>
       new m.HaloxToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('halox'),
       }),
     lazyModalBase,
@@ -1460,6 +1463,7 @@ function bootstrap(): () => void {
     () => import('./components/PyigmToolkitModal'),
     (m) =>
       new m.PyigmToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('pyigm'),
       }),
     lazyModalBase,
@@ -1469,6 +1473,7 @@ function bootstrap(): () => void {
     () => import('./components/PianistpyToolkitModal'),
     (m) =>
       new m.PianistpyToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
         onPopOut: () => popOutToolkit('pianistpy'),
       }),
     lazyModalBase,
