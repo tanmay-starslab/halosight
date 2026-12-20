@@ -236,7 +236,7 @@ class TestRegistry(unittest.TestCase):
 
     def test_standalone_record_validation_and_live_object_builder(self):
         reg = copy.deepcopy(REG)
-        self.assertEqual(len(reg["standalone_datasets"]), 5)
+        self.assertEqual(len(reg["standalone_datasets"]), 6)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
         self.assertEqual(len(st["bundles"]), 2)
@@ -252,6 +252,9 @@ class TestRegistry(unittest.TestCase):
         st_cg = reg["standalone_datasets"][4]
         self.assertEqual(st_cg["id"], "ism-cosmicgrain-ii-cg10")
         self.assertEqual(len(st_cg["bundles"]), 1)
+        st_dh = reg["standalone_datasets"][5]
+        self.assertEqual(st_dh["id"], "ism-dhandha-2024-arepo-m57")
+        self.assertEqual(len(st_dh["bundles"]), 1)
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
@@ -314,6 +317,12 @@ class TestRegistry(unittest.TestCase):
         self.assertEqual(obj_cg.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/cosmicgrain_cg10_z0/")
         self.assertEqual(obj_cg.bundle_bytes, 223712)
         self.assertEqual(obj_cg.bundle_sha256, "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f")
+
+        obj_dh = dc.standalone_object(REG["standalone_datasets"][5], REG["standalone_datasets"][5]["bundles"][0])
+        self.assertIsNone(obj_dh.viz)
+        self.assertEqual(obj_dh.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/bundle_dhandha_m57_s1000/")
+        self.assertEqual(obj_dh.bundle_bytes, 14493532)
+        self.assertEqual(obj_dh.bundle_sha256, "42a7e3d0a8530de12d45d1563246dcab20a8396dea902b2f638269e7abc498fd")
 
     def test_tng50_native_pack_registry_and_useofdata_accurate(self):
         tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")
