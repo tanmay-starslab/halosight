@@ -237,16 +237,23 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
     }
 }
 
-/// Live public CC-BY-4.0 3D ISM cell bundles converted from The Well
-/// (`polymathic-ai/supernova_explosion_64` and `polymathic-ai/turbulence_gravity_cooling`,
-/// uniform 64^3 grid, `hsml=dx`, `solar_scaled_Z`)
-/// hosted in `tanmay-starslab/ism-the-well-web-0`.
-const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 5] = [
+/// Live public CC-BY-4.0 3D ISM & MHD cell bundles hosted in `tanmay-starslab/ism-the-well-web-0`:
+/// - The Well (`polymathic-ai/supernova_explosion_64` and `polymathic-ai/turbulence_gravity_cooling`,
+///   uniform 64^3 grid, `hsml=dx`, `solar_scaled_Z`)
+/// - Wibking & Krumholz (2023) GIZMO MFM + Grackle MHD & HYDRO control solar-circle patches
+///   (`zenodo:4744917`, `wibking_mhd570_solar_circle` with `B`-field `flags=3075`, and
+///   `wibking_hydro1000_solar_circle` unmagnetized control `flags=3074`)
+/// - CosmicGrain II GADGET-4 Milky Way-analog live-dust patch
+///   (`zenodo:24602201`, `cosmicgrain_cg10_z0`, 2,660 SPH cells, tracked elements, `flags=3654`)
+const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 8] = [
     "supernova_explosion_64_t29",
     "supernova_explosion_64_t58",
     "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
     "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
     "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
+    "wibking_mhd570_solar_circle",
+    "wibking_hydro1000_solar_circle",
+    "cosmicgrain_cg10_z0",
 ];
 
 /// Returns `true` when `raw_id` is one of the live `CC-BY-4.0` 3D ISM `gas.cgs1` bundles in
@@ -2797,10 +2804,12 @@ mod tests {
         srv.abort();
     }
 
-    /// All live CC-BY-4.0 3D ISM bundles (`supernova_explosion_64_t29`,
+    /// All live CC-BY-4.0 3D ISM & MHD bundles (`supernova_explosion_64_t29`,
     /// `supernova_explosion_64_t58`, `turbulence_gravity_cooling_rho4p45_Z1_T100_t49`,
-    /// `turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49`, and
-    /// `turbulence_gravity_cooling_rho0p445_Z1_T1000_t49`) from
+    /// `turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49`,
+    /// `turbulence_gravity_cooling_rho0p445_Z1_T1000_t49`,
+    /// `wibking_mhd570_solar_circle`, `wibking_hydro1000_solar_circle`, and
+    /// `cosmicgrain_cg10_z0`) from
     /// `tanmay-starslab/ism-the-well-web-0` must resolve cleanly (prefixed `ism-`, unprefixed,
     /// and with `scale: "ISM"`), while keeping existing `ism-atlas-3d` objects on `ism-atlas-3d`
     /// and respecting explicit custom `base_url` overrides.
@@ -2815,6 +2824,9 @@ mod tests {
             "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
             "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
             "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
+            "wibking_mhd570_solar_circle",
+            "wibking_hydro1000_solar_circle",
+            "cosmicgrain_cg10_z0",
         ] {
             let want = format!("{prefix}ism-the-well-web-0/resolve/main/{raw}/gas.cgs1");
             let prefixed_id = format!("ism-{raw}");

@@ -16,7 +16,7 @@ describe('Wave 177F Final-Batch Toolkit Modals Pro-Studio UX (mounted)', () => {
       'Loading PIANISTpy anisotropic halo profiles and phase-space diagnostics',
     ],
     canvases: 1,
-    tabs: 4,
+    tabs: 5,
     pointerSelectors: ['.hs-pianistpy-btn', '#pianistpy-preset'],
     errorSelector: '[data-role="error-banner"]',
     lightSelector: '.hs-pianistpy-error-box',

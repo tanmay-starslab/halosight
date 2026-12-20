@@ -1,0 +1,83 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for Grizli.
+id = "grizli"
+name = "Grizli"
+summary = "JWST/HST slitless grism multi-PA beam extraction, redshift fitting, and emission-line fluxes via grizli (requires *.beams.fits files and GRIZLI calibration data)"
+native_fallback = "grizli"       # built-in kernel: /api/toolkits/grizli/run
+
+[upstream]
+package = "grizli"
+import = "grizli"
+tested_version = "1.14.3"
+licence = "MIT"
+redistributable = false
+homepage = "https://grizli.readthedocs.io/"
+citation = "Brammer 2019, ascl:1905.001 (Grizli); Brammer & Matharu 2021"
+bibcode = "2019ascl.soft05001B"
+backend_id = "grizli"
+
+[[inputs]]
+id = "beams_fits"
+kind = "grizli_beams"
+label = "Grizli *.beams.fits file (required for upstream run)"
+required = false
+extensions = [".beams.fits", ".beams.fits.gz"]
+max_bytes = 256_000_000
+help = "Multi-PA slitless grism *.beams.fits file (for example object_00001.beams.fits) fitted with grizli.multifit.MultiBeam. Upstream grizli does not run without a *.beams.fits file."
+
+[[options]]
+id = "z_min"
+type = "float"
+label = "Redshift grid minimum z_min"
+default = 0.4
+min = 0.0
+max = 14.5
+
+[[options]]
+id = "z_max"
+type = "float"
+label = "Redshift grid maximum z_max"
+default = 3.6
+min = 0.1
+max = 15.0
+
+[[options]]
+id = "fcontam"
+type = "float"
+label = "Contamination weight fcontam"
+default = 0.2
+min = 0.0
+max = 5.0
+
+[[options]]
+id = "min_sens"
+type = "float"
+label = "Minimum sensitivity threshold"
+default = 0.05
+min = 0.0
+max = 1.0
+advanced = true
+
+[[options]]
+id = "fitter"
+type = "enum"
+label = "Template solver"
+choices = ["nnls", "lstsq"]
+default = "nnls"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Redshift p(z) & line-flux plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run Grizli"
+entry = "adapter.py:run_grizli"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:line_fluxes", "figure:grizli", "json:results"]
+
+[cluster]
+supported = false

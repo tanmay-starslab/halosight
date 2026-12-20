@@ -1,0 +1,97 @@
+# Lab manifest: unbundled Python toolkit preflight & execution for SMART.
+id = "smart"
+name = "SMART"
+summary = "Panchromatic AGN/starburst/cirrus radiative-transfer SED fitting via ch-var/SMART (distributed as SMART_v1.0.7z / SMART_v1.0_mac.7z; not on PyPI)"
+native_fallback = "smart"        # built-in kernel: /api/toolkits/smart/run
+
+[upstream]
+package = "smart"
+import = "smart"
+tested_version = "1.0"
+licence = "GPL-3.0"
+redistributable = false
+homepage = "https://github.com/ch-var/SMART"
+citation = "Varnava & Efstathiou 2024, MNRAS 531, 2304 (SMART); Efstathiou et al. 2022, MNRAS 512, 5183"
+bibcode = "2024MNRAS.531.2304V"
+backend_id = "smart"
+
+[[inputs]]
+id = "photometry"
+kind = "sed_table"
+label = "Broadband photometry table (required for upstream run)"
+required = false
+extensions = [".csv", ".tsv", ".dat", ".txt"]
+max_bytes = 16_000_000
+help = "Photometry table with columns (wave_um, flux_ujy, err_ujy) or native SMART format (micron, flux_jy, err_jy, quality, source) for ch-var/SMART MCMC fitting."
+
+[[options]]
+id = "redshift"
+type = "float"
+label = "Galaxy redshift z"
+default = 2.4
+min = 0.0
+max = 15.0
+
+[[options]]
+id = "host_geometry"
+type = "enum"
+label = "Host galaxy geometry"
+choices = ["sph", "disc"]
+default = "sph"
+
+[[options]]
+id = "agn_model"
+type = "enum"
+label = "AGN torus model"
+choices = ["CYGNUS", "Fritz", "SKIRTOR", "Siebenmorgen"]
+default = "CYGNUS"
+
+[[options]]
+id = "agn_type"
+type = "int"
+label = "AGN type (1 = Type 1, 2 = Type 2)"
+default = 1
+min = 1
+max = 2
+
+[[options]]
+id = "n_walkers"
+type = "int"
+label = "MCMC walkers"
+default = 128
+min = 32
+max = 512
+
+[[options]]
+id = "seed"
+type = "int"
+label = "Random seed"
+default = 42
+min = 0
+max = 2147483647
+advanced = true
+
+[[options]]
+id = "delimiter"
+type = "enum"
+label = "Delimiter (ASCII)"
+choices = ["auto", "whitespace", "comma", "tab"]
+default = "auto"
+advanced = true
+
+[[options]]
+id = "figure"
+type = "bool"
+label = "Best-fit RT SED plot"
+default = true
+
+[[actions]]
+id = "run"
+label = "Run SMART"
+entry = "adapter.py:run_smart"
+timeout_s = 900
+max_timeout_s = 86400
+outputs = ["table:summary", "table:params", "json:results"]
+
+[cluster]
+supported = false

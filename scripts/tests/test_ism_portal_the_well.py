@@ -28,6 +28,9 @@ EXPECTED_WELL_IDS = [
     "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
     "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
     "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
+    "wibking_mhd570_solar_circle",
+    "wibking_hydro1000_solar_circle",
+    "cosmicgrain_cg10_z0",
 ]
 
 
@@ -49,7 +52,14 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.standalone_records = {
             r["id"]: r
             for r in self.registry["standalone_datasets"]
-            if r["id"] in ("ism-the-well-supernova-64", "ism-the-well-turbulence-gravity-cooling")
+            if r["id"]
+            in (
+                "ism-the-well-supernova-64",
+                "ism-the-well-turbulence-gravity-cooling",
+                "ism-wibking-krumholz-2023-mw-mhd",
+                "ism-wibking-krumholz-2023-mw-hydro",
+                "ism-cosmicgrain-ii-cg10",
+            )
         }
         self.card = (ROOT / "docs" / "dataset_cards" / "ism-the-well-web-0.md").read_text(
             encoding="utf-8"
@@ -75,7 +85,13 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertEqual(rcb_json["dataset_id"], "ism-the-well-web-0")
         self.assertEqual(
             rcb_json["dataset_ids"],
-            ["ism-the-well-supernova-64", "ism-the-well-turbulence-gravity-cooling"],
+            [
+                "ism-the-well-supernova-64",
+                "ism-the-well-turbulence-gravity-cooling",
+                "ism-wibking-krumholz-2023-mw-mhd",
+                "ism-wibking-krumholz-2023-mw-hydro",
+                "ism-cosmicgrain-ii-cg10",
+            ],
         )
         self.assertEqual(rcb_json["hf_repo"], "tanmay-starslab/ism-the-well-web-0")
         self.assertEqual(
@@ -85,6 +101,10 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertEqual(
             rcb_json["upstream_hf_repos"],
             ["polymathic-ai/supernova_explosion_64", "polymathic-ai/turbulence_gravity_cooling"],
+        )
+        self.assertEqual(
+            rcb_json["upstream_zenodo_records"],
+            ["10.5281/zenodo.4744917", "10.5281/zenodo.24602201"],
         )
         self.assertEqual(rcb_json["license"], "CC-BY-4.0")
         self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
@@ -106,16 +126,34 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             obj = dc.standalone_object(rec, rb)
             self.assertEqual(expected_dir, obj.cells.base)
             self.assertEqual(b["dataset_id"], rec["id"])
-            self.assertEqual(b["upstream_hf_repo"], rb["upstream_hf_repo"])
+            if "upstream_hf_repo" in rb:
+                self.assertEqual(b["upstream_hf_repo"], rb["upstream_hf_repo"])
+            else:
+                self.assertEqual(b["upstream_zenodo_record"], rb["upstream_zenodo_record"])
+                self.assertEqual(b["upstream_doi"], rb["upstream_doi"])
             self.assertEqual(b["gas_cgs1_url"], f"{expected_dir}gas.cgs1")
             self.assertEqual(b["manifest_url"], f"{expected_dir}manifest.json")
             self.assertEqual(b["gas_cgs1_bytes"], rb["gas_cgs1_bytes"])
             self.assertEqual(b["gas_cgs1_sha256"], rb["gas_cgs1_sha256"])
             self.assertEqual(b["manifest_bytes"], rb["manifest_bytes"])
             self.assertEqual(b["manifest_sha256"], rb["manifest_sha256"])
-            self.assertEqual(b["grid_shape"], [64, 64, 64])
-            self.assertEqual(b["num_cells"], 262144)
-            self.assertEqual(b["hsml_kpc"], rb["hsml_kpc"])
+            self.assertEqual(b["num_cells"], rb["num_cells"])
+            if "grid_shape" in rb:
+                self.assertEqual(b["grid_shape"], rb["grid_shape"])
+                self.assertEqual(b["hsml_kpc"], rb["hsml_kpc"])
+            else:
+                self.assertIsNone(b["grid_shape"])
+                self.assertEqual(b["hsml_kpc_median"], rb["hsml_kpc_median"])
+                self.assertEqual(b["flags"], rb["flags"])
+                self.assertEqual(b["code_id"], rb["code_id"])
+                if oid == "cosmicgrain_cg10_z0":
+                    self.assertEqual(b["geometry"], "native_gadget4_sph_cells")
+                    self.assertEqual(b["flags"], 3654)
+                    self.assertEqual(b["code_id"], 1)
+                else:
+                    self.assertEqual(b["geometry"], "native_gizmo_mfm_cells")
+                    self.assertEqual(b["code_id"], 2)
+                    self.assertEqual(b["flags"], 3075 if "mhd" in oid else 3074)
             self.assertEqual(b["license"], "CC-BY-4.0")
             self.assertFalse(b["viz"])
 
@@ -129,15 +167,49 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertIn("Ohana", attr_text)
         self.assertIn("arXiv:2412.00568", attr_text)
         self.assertIn("10.52202/079017-1430", attr_text)
+        self.assertIn("Wibking", attr_text)
+        self.assertIn("Krumholz", attr_text)
+        self.assertIn("10.1093/mnras/stac2648", attr_text)
+        self.assertIn("arXiv:2105.04136", attr_text)
+        self.assertIn("10.5281/zenodo.4744917", attr_text)
+        self.assertIn("Huscher", attr_text)
+        self.assertIn("Saydjari", attr_text)
+        self.assertIn("Finlator", attr_text)
+        self.assertIn("10.5281/zenodo.24602201", attr_text)
+        self.assertIn("10.5281/zenodo.24602200", attr_text)
+        self.assertIn("10.5281/zenodo.24600005", attr_text)
 
         caveats_text = "\n".join(rcb["caveats"])
-        for needle in ("hsml=dx", "64^3", "solar_scaled_Z", "X_H=0.76", "cloudy_table"):
+        for needle in (
+            "hsml=dx",
+            "64^3",
+            "solar_scaled_Z",
+            "X_H=0.76",
+            "cloudy_table",
+            "217,865",
+            "148,913",
+            "Grackle",
+            "flags=3075",
+            "flags=3074",
+            "ElectronAbundance=1.0",
+            "NeutralHydrogenAbundance=GrackleHI",
+            "Z_SOLAR_WIERSMA09",
+            "2,660",
+            "flags=3654",
+            "SH03 eEOS",
+            "tracked_element_fractions",
+            "PartType6",
+            "43,258",
+        ):
             self.assertIn(needle, caveats_text)
 
         # Credits modal in portals/ism/index.html must also carry CC-BY-4.0 attribution and caveats.
-        m = re.search(r'<p id="lic-real-cells">.*?</p>', self.portal_html, re.S)
+        m = re.search(r'<section id="lic-real-cells">.*?</section>', self.portal_html, re.S)
         self.assertIsNotNone(m, "missing #lic-real-cells in portals/ism/index.html")
         lic_p = m.group(0)
+        self.assertIn('<p id="lic-real-cells-the-well">', lic_p)
+        self.assertIn('<p id="lic-real-cells-wibking">', lic_p)
+        self.assertIn('<p id="lic-real-cells-cosmicgrain">', lic_p)
         for needle in (
             "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0",
             "CC-BY-4.0",
@@ -146,9 +218,30 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
             "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
             "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
+            "wibking_mhd570_solar_circle",
+            "wibking_hydro1000_solar_circle",
+            "cosmicgrain_cg10_z0",
+            "10.5281/zenodo.4744917",
+            "10.1093/mnras/stac2648",
+            "arXiv:2105.04136",
+            "10.5281/zenodo.24602201",
+            "10.5281/zenodo.24602200",
+            "10.5281/zenodo.24600005",
             "polymathic-ai/turbulence_gravity_cooling",
             "Hirashima",
             "Ohana",
+            "Wibking",
+            "Krumholz",
+            "Huscher",
+            "Saydjari",
+            "Finlator",
+            "flags=3075",
+            "flags=3074",
+            "flags=3654",
+            "Grackle",
+            "PartType6",
+            "SH03 eEOS",
+            "tracked_element_fractions",
             "hsml = dx",
             "64³",
             "solar_scaled_Z",
@@ -170,6 +263,27 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
             "c4171260765ff0d4a0c2d5fa2ca6561ac1cc21541b7c4baa7d1227f0a50a0268",
             "049940a254d1b8a33b00897aaa56fbd4f7ce1f88f8f4ba6ca4353dcd7c8835b9",
+            "wibking_mhd570_solar_circle",
+            "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d",
+            "9c0a810ce3dd5acb1f6ea8bf9a3e215b3d1c47e103c5e9024b924e0b9950cda3",
+            "wibking_hydro1000_solar_circle",
+            "b06d62124ce9b46c2d4f1e569b93a7a7d3c8f0621fcab33bb44a41bfb4b31333",
+            "841ee8c421a2b00a33bba19d709a67d3820aec2b8101cc3936b68385f3ce4e6d",
+            "cosmicgrain_cg10_z0",
+            "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f",
+            "88b0678ac1e902d690860ce86537a8d3e176e68f745a03cbda0cd452c79100bf",
+            "10.5281/zenodo.4744917",
+            "10.1093/mnras/stac2648",
+            "arXiv:2105.04136",
+            "10.5281/zenodo.24602201",
+            "10.5281/zenodo.24602200",
+            "10.5281/zenodo.24600005",
+            "flags=3075",
+            "flags=3074",
+            "flags=3654",
+            "Grackle",
+            "PartType6",
+            "tracked_element_fractions",
         ):
             self.assertIn(needle, self.card)
 

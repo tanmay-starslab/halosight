@@ -556,7 +556,8 @@ fn mem_get(state: &AppState, url: &str) -> Option<Arc<LoadedSnapshot>> {
 /// Candidate bundle URLs for an object: the ones `/api/hosted/raycast` tries (including
 /// `tng-illustris-z0-web-0` for the 20 TNG300-1 ICM halos, `icm-cells-0` for the 362
 /// TNG-Cluster + SIMBA-100 bricked ICM packs, and `ism-the-well-web-0` for the live CC-BY-4.0
-/// 3D ISM bundles), then every shard repo of the CGM atlas
+/// 3D ISM & MHD bundles including `wibking_mhd570_solar_circle`,
+/// `wibking_hydro1000_solar_circle`, and `cosmicgrain_cg10_z0`), then every shard repo of the CGM atlas
 /// (`<repo>/resolve/main/<id>/gas.cgs1`); the url that served it last first.
 pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) -> Result<Vec<String>, HostedErr> {
     let mut v = hosted_raycast::resolve_option_b_candidate_urls(state, object_id, raw_id, None, None, None)

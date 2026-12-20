@@ -18,6 +18,7 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { LabView } from './LabView';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
@@ -393,9 +394,10 @@ export function fmtGalaxSci(value: number | undefined | null, digits = 1): strin
 export interface GalaxToolkitModalOptions {
   onClose?: () => void;
   onPopOut?: () => void;
+  onNotify?: (msg: string, sub?: string) => void;
 }
 
-type GalaxTabId = 'orbits' | 'conservation' | 'gradients' | 'export';
+type GalaxTabId = 'orbits' | 'conservation' | 'gradients' | 'export' | 'lab';
 
 let galaxStylesInjected = false;
 function injectGalaxStyles(): void {
@@ -511,6 +513,19 @@ function injectGalaxStyles(): void {
       grid-template-columns: 300px 1fr;
       overflow: hidden;
     }
+    .galax-tk-body.galax-tk-body-lab {
+      grid-template-columns: 1fr;
+    }
+    .galax-tk-body.galax-tk-body-lab .galax-tk-sidebar,
+    .galax-tk-body.galax-tk-body-lab .galax-tk-kpi-grid,
+    .galax-tk-body.galax-tk-body-lab .galax-tk-error,
+    .galax-tk-body.galax-tk-body-lab .galax-tk-loading {
+      display: none;
+    }
+    .galax-tk-dialog.galax-tk-mode-lab [data-galax-badge],
+    .galax-tk-dialog.galax-tk-mode-lab [data-galax-run] {
+      display: none;
+    }
     @media (max-width: 900px) {
       .galax-tk-body {
         grid-template-columns: 1fr;
@@ -614,6 +629,8 @@ function injectGalaxStyles(): void {
       flex-wrap: wrap;
     }
     .galax-tk-tab {
+      min-width: 24px;
+      min-height: 28px;
       height: 28px;
       padding: 0 12px;
       border-radius: 6px;
@@ -638,6 +655,9 @@ function injectGalaxStyles(): void {
     }
     .galax-tk-panel.active {
       display: flex;
+    }
+    .galax-tk-panel[hidden] {
+      display: none;
     }
     .galax-tk-canvas-row {
       display: grid;
@@ -1154,7 +1174,11 @@ export class GalaxToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[data-galax-tab]'));
+      syncRovingTablistState(tabs, (btn) => btn.dataset.galaxTab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -1169,6 +1193,7 @@ export class GalaxToolkitModal {
   private mounted = false;
   private openState = false;
   private activeTab: GalaxTabId = 'orbits';
+  private labView: LabView | null = null;
   private request: GalaxToolkitRequest = defaultGalaxRequest();
   private lastResult: GalaxToolkitResponse | null = null;
   private bridgeStatus: GalaxBridgeStatus | null = null;
@@ -1220,11 +1245,16 @@ export class GalaxToolkitModal {
     } else {
       this.redrawCanvases();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    if (this.activeTab === 'lab') {
+      this.switchTab('lab');
+      this.backdrop.querySelector<HTMLButtonElement>('#galax-tk-tab-lab')?.focus();
+    }
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.openState = false;
@@ -1244,6 +1274,7 @@ export class GalaxToolkitModal {
 
   public destroy(): void {
     this._unbindRovingTablists();
+    this.disposeLabView();
     this.focusTrap?.destroy();
     if (typeof document !== 'undefined') {
       document.removeEventListener('keydown', this.handleKeyDown);
@@ -1455,6 +1486,7 @@ export class GalaxToolkitModal {
               <button type="button" id="galax-tk-tab-conservation" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-conservation" data-galax-tab="conservation" data-cursor="pointer">Energy Drift &amp; Rotation Curve</button>
               <button type="button" id="galax-tk-tab-gradients" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-gradients" data-galax-tab="gradients" data-cursor="pointer">Autodiff Gradients</button>
               <button type="button" id="galax-tk-tab-export" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-export" data-galax-tab="export" data-cursor="pointer">Python / JAX &amp; Export</button>
+              <button type="button" id="galax-tk-tab-lab" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="galax-tk-panel-lab" data-galax-tab="lab" data-cursor="pointer" data-tooltip="Runs galax orbit integration on your initial conditions or parameters">Your data</button>
             </div>
 
             <div id="galax-tk-panel-orbits" class="galax-tk-panel active" data-galax-panel="orbits" role="tabpanel" aria-labelledby="galax-tk-tab-orbits">
@@ -1522,6 +1554,8 @@ export class GalaxToolkitModal {
               <div class="galax-tk-section-title">BibTeX References</div>
               <pre class="galax-tk-code" data-galax-bib-code></pre>
             </div>
+
+            <div id="galax-tk-panel-lab" class="galax-tk-panel" data-galax-panel="lab" role="tabpanel" aria-labelledby="galax-tk-tab-lab" hidden></div>
           </section>
         </div>
       </div>
@@ -1642,14 +1676,43 @@ export class GalaxToolkitModal {
     });
   }
 
+  private ensureLabViewMounted(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('#galax-tk-panel-lab');
+    if (!host) return;
+    if (!this.labView) {
+      this.labView = new LabView('galax', {
+        onNotify: this.opts.onNotify,
+        onOpenBuiltin: () => this.switchTab('orbits'),
+      });
+      void this.labView.load();
+    }
+    if (this.labView.el.parentElement !== host) {
+      host.replaceChildren(this.labView.el);
+    }
+  }
+
+  private disposeLabView(): void {
+    this.labView?.destroy();
+    this.labView = null;
+  }
+
   private switchTab(tab: GalaxTabId): void {
     this.activeTab = tab;
     const root = this.backdrop;
     if (!root) return;
     syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[data-galax-tab]')), (btn) => btn.dataset.galaxTab === tab);
+    const isLab = tab === 'lab';
+    root.querySelector('.galax-tk-body')?.classList.toggle('galax-tk-body-lab', isLab);
+    root.querySelector('.galax-tk-dialog')?.classList.toggle('galax-tk-mode-lab', isLab);
     root.querySelectorAll<HTMLElement>('[data-galax-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.galaxPanel === tab);
+      const active = panel.dataset.galaxPanel === tab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
+    if (isLab) {
+      this.ensureLabViewMounted();
+      return;
+    }
     if (this.lastResult) {
       requestAnimationFrame(() => this.redrawCanvases());
     }
@@ -1911,7 +1974,7 @@ export class GalaxToolkitModal {
   }
 
   private redrawCanvases(): void {
-    if (!this.lastResult || !this.backdrop) return;
+    if (this.activeTab === 'lab' || !this.lastResult || !this.backdrop) return;
     if (this.activeTab === 'orbits') {
       this.drawOrbitXY();
       this.drawOrbitRZ();
