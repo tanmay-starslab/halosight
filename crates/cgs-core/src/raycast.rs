@@ -428,7 +428,7 @@ impl SpatialIndex {
     /// Clip the ray interval `[0, length_kpc]` to the loaded data support. Returns `None` when
     /// the ray misses the data, so path outside the cutout is never booked to its boundary cells.
     /// `dir` must be unit length (the ray-sphere quadratic and `length_kpc` assume it).
-    pub(crate) fn clip_to_support(
+    pub fn clip_to_support(
         &self,
         origin: [f64; 3],
         dir: [f64; 3],

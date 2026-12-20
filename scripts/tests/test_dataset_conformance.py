@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -214,6 +215,38 @@ class TestRegistry(unittest.TestCase):
         reg["fixtures"][0]["capabilities"]["cell_bundles"] = "no: x"
         errs, _ = dc.offline(reg, {})
         self.assertTrue(any("'cell_bundles'" in e and "no committed fixture" in e for e in errs))
+
+    def test_tng50_native_pack_registry_and_useofdata_accurate(self):
+        tng50 = next(r for r in REG["datasets"] if r["id"] == "cgm-tng50-1")
+        self.assertIn("tanmay-starslab/tng50-sub488530-native", tng50["hf_repos"])
+        self.assertNotIn("not uploaded", tng50["capabilities"]["native_pack"].lower())
+        dc.require_registered_repo("tanmay-starslab/tng50-sub488530-native", skip=False)
+
+        useofdata = (dc.ROOT / "USEOFDATA.md").read_text()
+        row = next(ln for ln in useofdata.splitlines() if "TNG50-1 subhalo 488530 native gas pack" in ln)
+        self.assertIn("tanmay-starslab/tng50-sub488530-native", row)
+        self.assertNotIn("not uploaded", row.lower())
+
+    def test_icm_tng300_routes_all_20_objects_to_tng_illustris(self):
+        rec = next(r for r in REG["datasets"] if r["id"] == "icm-tng300-1")
+        self.assertIn("tanmay-starslab/tng-illustris-z0-web-0", rec["hf_repos"])
+        self.assertNotIn("tanmay-starslab/icm-cells-0", rec["hf_repos"])
+        for cap in ("cell_bundles", "maps_hosted_cells", "sightlines_hosted_raycast"):
+            self.assertEqual(rec["capabilities"][cap], "yes")
+        objs = dc.catalog_groups()[("ICM", "TNG300-1")]
+        self.assertEqual(len(objs), 20)
+        with (
+            mock.patch.object(dc.Src, "get", return_value=None) as mock_get,
+            mock.patch.object(dc, "_http_get", side_effect=AssertionError("unexpected live HTTP GET")),
+        ):
+            for o in objs:
+                mapped = dc.catalog_object(rec, o)
+                want = f"https://huggingface.co/datasets/tanmay-starslab/tng-illustris-z0-web-0/resolve/main/{o['rawId']}/"
+                self.assertEqual(mapped.cells_base_url, want)
+                self.assertEqual(mapped.cells.base, want)
+                self.assertNotIn("icm-cells-0", mapped.cells_base_url)
+                self.assertEqual(mapped.viz.base, o["vizUrl"].replace("{id}", o["rawId"]))
+            self.assertEqual(mock_get.call_count, 20)
 
 
 if __name__ == "__main__":

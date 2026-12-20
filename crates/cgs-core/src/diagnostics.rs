@@ -347,6 +347,38 @@ pub fn spice_non_finite_anomaly(
     })
 }
 
+/// Build an [`AnomalyFlag`] of kind [`AnomalyKind::PartialCutoutCoverage`] when a ray
+/// extends beyond the loaded gas-cell cutout (more than 1 kpc and more than 0.5% of the
+/// requested path lies outside `SpatialIndex` support).
+pub fn partial_cutout_coverage_anomaly(
+    requested_path_kpc: f64,
+    covered_path_kpc: f64,
+    support_radius_kpc: f64,
+) -> Option<AnomalyFlag> {
+    if !requested_path_kpc.is_finite()
+        || requested_path_kpc <= 0.0
+        || !covered_path_kpc.is_finite()
+        || covered_path_kpc <= 0.0
+    {
+        return None;
+    }
+    let uncovered_kpc = (requested_path_kpc - covered_path_kpc).max(0.0);
+    let coverage_fraction = (covered_path_kpc / requested_path_kpc).clamp(0.0, 1.0);
+    if uncovered_kpc <= 1.0 || coverage_fraction >= 0.995 {
+        return None;
+    }
+    let pct = coverage_fraction * 100.0;
+    Some(AnomalyFlag {
+        kind: AnomalyKind::PartialCutoutCoverage,
+        severity: AnomalySeverity::Warning,
+        ion: None,
+        metric_value: Some(pct),
+        summary: format!(
+            "Sightline extends beyond the hosted gas-cell cutout ({covered_path_kpc:.1} of {requested_path_kpc:.1} kpc covered, {pct:.0}%; support radius ~{support_radius_kpc:.0} kpc) — missing path is not a physical non-detection"
+        ),
+    })
+}
+
 /// Typed scientific provenance capsule attached to `/api/ray/cast`, `/api/spectrum`, and
 /// `/api/raycast/compound` responses.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -399,6 +431,7 @@ pub enum AnomalyKind {
     VoigtPoorFit,
     LutBoundaryClamped,
     NonFiniteIonDensity,
+    PartialCutoutCoverage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1565,5 +1598,19 @@ mod tests {
             "SIMBA anomaly should report 10^4 K, got: {}",
             eeos_flag.summary
         );
+    }
+
+    #[test]
+    fn test_partial_cutout_coverage_anomaly_flags_truncated_rays() {
+        assert!(partial_cutout_coverage_anomaly(400.0, 400.0, 400.0).is_none());
+        assert!(partial_cutout_coverage_anomaly(400.0, 399.2, 400.0).is_none());
+        assert!(partial_cutout_coverage_anomaly(400.0, 0.0, 400.0).is_none());
+
+        let flag = partial_cutout_coverage_anomaly(4000.0, 800.0, 400.0)
+            .expect("expected warning flag for 20% covered sightline");
+        assert_eq!(flag.kind, AnomalyKind::PartialCutoutCoverage);
+        assert_eq!(flag.severity, AnomalySeverity::Warning);
+        assert!((flag.metric_value.unwrap() - 20.0).abs() < 1e-6);
+        assert!(flag.summary.contains("800.0 of 4000.0 kpc covered"));
     }
 }

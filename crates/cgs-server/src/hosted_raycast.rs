@@ -17,8 +17,8 @@ use cgs_core::{
     absorbers::{spice_extract_ions_with_report, Absorber, SpiceConfig},
     atlas::AtlasScale,
     diagnostics::{
-        flag_sightline_anomalies_with_model, spice_non_finite_anomaly, AnomalyFlag,
-        ProvenanceCapsule,
+        flag_sightline_anomalies_with_model, partial_cutout_coverage_anomaly,
+        spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
     },
     kinematics::SpectrumKinematics,
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec},
@@ -151,6 +151,19 @@ pub struct HostedRayCastResponse {
     /// Present when the cells came from a bricked pack: bricks and bytes this sightline needed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bricked: Option<crate::bricked_cells::BrickedStats>,
+    /// Ray coverage against the loaded gas-cell cutout support.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<HostedRayCoverage>,
+}
+
+/// Cutout coverage summary for `POST /api/hosted/raycast`.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostedRayCoverage {
+    pub requested_path_kpc: f64,
+    pub covered_path_kpc: f64,
+    pub coverage_fraction: f64,
+    pub support_radius_kpc: f64,
+    pub partial_coverage: bool,
 }
 
 /// Structured fallback response when no Option B gas bundle exists for an object yet.
@@ -219,6 +232,38 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
     }
 }
 
+/// The 20 TNG300-1 halos whose 400 kpc `gas.cgs1` bundles are already live in
+/// `tanmay-starslab/tng-illustris-z0-web-0` (shared across CGM and ICM catalog entries;
+/// `icm-atlas-web-0` holds ICM sightlines and metadata only).
+const TNG300_ICM_LIVE_CELLS_RAW_IDS: [&str; 20] = [
+    "tng300_sub1338052",
+    "tng300_sub1350644",
+    "tng300_sub1355775",
+    "tng300_sub1367418",
+    "tng300_sub1370133",
+    "tng300_sub1373756",
+    "tng300_sub1374416",
+    "tng300_sub1378965",
+    "tng300_sub1379575",
+    "tng300_sub1383502",
+    "tng300_sub1383532",
+    "tng300_sub1387471",
+    "tng300_sub1390930",
+    "tng300_sub1396739",
+    "tng300_sub1400458",
+    "tng300_sub1404688",
+    "tng300_sub1404742",
+    "tng300_sub1409345",
+    "tng300_sub1443129",
+    "tng300_sub1451907",
+];
+
+/// Returns `true` when `raw_id` is one of the 20 TNG300-1 objects with a live `gas.cgs1` bundle
+/// in `tanmay-starslab/tng-illustris-z0-web-0`.
+pub(crate) fn is_tng300_icm_live_cells_raw_id(raw_id: &str) -> bool {
+    TNG300_ICM_LIVE_CELLS_RAW_IDS.contains(&raw_id)
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -253,15 +298,35 @@ pub(crate) fn resolve_option_b_candidate_urls(
         return Ok(out);
     }
 
+    let atlas_scale = parse_scale(scale, object_id);
+    let tng300_cells_url = is_tng300_icm_live_cells_raw_id(raw_id)
+        .then(|| format!("{prefix}tng-illustris-z0-web-0/resolve/main/{raw_id}/gas.cgs1"));
+
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
         if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
             let trimmed_base = raw_base.trim_end_matches('/');
+            // ICM catalog entries set baseUrl to icm-atlas-web-0 (sightlines/metadata only);
+            // prefer the live gas.cgs1 in tng-illustris-z0-web-0 before falling back to
+            // icm-atlas-web-0 so warm and cold paths avoid 404 round-trips, while still
+            // letting any explicit non-icm-atlas-web-0 override win first.
+            if let Some(ref url) = tng300_cells_url {
+                if atlas_scale == AtlasScale::Icm
+                    && trimmed_base.starts_with(&format!("{prefix}icm-atlas-web-0/"))
+                {
+                    let _ = push_confined(url);
+                }
+            }
             let _ = push_confined(&format!("{trimmed_base}/gas.cgs1"));
             let _ = push_confined(&format!("{trimmed_base}/cells.cgs1"));
         }
     }
 
-    let atlas_scale = parse_scale(scale, object_id);
+    if atlas_scale == AtlasScale::Icm {
+        if let Some(ref url) = tng300_cells_url {
+            let _ = push_confined(url);
+        }
+    }
+
     if let Some(entry) = state.registry.get(atlas_scale) {
         let trimmed_hf = entry.hf_base_url.trim_end_matches('/');
         if trimmed_hf.starts_with(prefix) {
@@ -364,13 +429,17 @@ pub(crate) fn build_hosted_ray_spec(
         return Err("azimuth_deg and inclination_deg must be finite".to_string());
     }
     let scale_str = req.scale.as_deref().unwrap_or("CGM");
-    let box_kpc = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
-        snap.meta.box_size_kpc
-    } else {
-        req.box_size
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(400.0)
-    };
+    let box_kpc = req
+        .box_size
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            let extent = snap.meta.view_extent_kpc();
+            if extent.is_finite() && extent > 0.0 {
+                extent
+            } else {
+                400.0
+            }
+        });
     let length_kpc = default_ray_length_kpc(scale_str, snap.meta.rvir_kpc, box_kpc);
     let ray = build_ray_from_angles(
         box_kpc,
@@ -722,6 +791,32 @@ async fn load_or_fetch_hosted_bundle(
     Err((status, checked, last_err))
 }
 
+fn out_of_coverage_response(
+    object_id: String,
+    bundle_url: String,
+    oracle_note: Option<String>,
+    support_radius_kpc: f64,
+    requested_path_kpc: f64,
+) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(HostedRayCastUnavailable {
+            available: false,
+            source: "hosted_option_b_unavailable",
+            object_id,
+            fallback_reason: format!(
+                "Requested sightline lies outside the hosted bundle's ~{support_radius_kpc:.0} kpc gas-cell cutout (0.0 of {requested_path_kpc:.1} kpc covered)."
+            ),
+            checked_urls: vec![bundle_url],
+            oracle_note,
+            error: format!(
+                "ray_out_of_coverage: sightline has no overlap with hosted cutout (support radius {support_radius_kpc:.1} kpc)"
+            ),
+        }),
+    )
+        .into_response()
+}
+
 /// `POST /api/hosted/raycast`
 ///
 /// Resolves an object's Hugging Face Option B (`CGS1`) gas bundle (or optional
@@ -878,6 +973,33 @@ pub(crate) async fn hosted_raycast_handler(
         Ok(r) => r,
         Err(msg) => return bad(msg),
     };
+    let requested_path_kpc = ray_spec.length_kpc;
+    let support = loaded.index.support();
+    let dir_norm = (ray_spec.direction[0].powi(2)
+        + ray_spec.direction[1].powi(2)
+        + ray_spec.direction[2].powi(2))
+    .sqrt();
+    if !dir_norm.is_finite() || dir_norm <= 0.0 {
+        return bad("ray.direction must be a non-zero finite vector".to_string());
+    }
+    let unit_dir = [
+        ray_spec.direction[0] / dir_norm,
+        ray_spec.direction[1] / dir_norm,
+        ray_spec.direction[2] / dir_norm,
+    ];
+    if loaded
+        .index
+        .clip_to_support(ray_spec.origin_kpc, unit_dir, requested_path_kpc)
+        .is_none()
+    {
+        return out_of_coverage_response(
+            object_id,
+            bundle_url,
+            oracle_note,
+            support.support_radius,
+            requested_path_kpc,
+        );
+    }
 
     // 3. Execute real Rust `cgs-core` `cast_ray` + CLOUDY + SPICE on blocking pool
     let counters = state.counters.clone();
@@ -887,6 +1009,9 @@ pub(crate) async fn hosted_raycast_handler(
     let include_flux_lsf = req.include_flux_lsf;
     let attribution_req = req.attribution.clone();
     let synthesis_in = synthesis;
+    let support_radius_kpc = support.support_radius;
+    let object_id_worker = object_id.clone();
+    let bundle_url_worker = bundle_url.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
@@ -894,6 +1019,10 @@ pub(crate) async fn hosted_raycast_handler(
             loaded
                 .index
                 .cast_ray_with_hi_model(&loaded.snapshot, &ray_spec, hi_model);
+        let covered_path_kpc = rc.multi_messenger.covered_path_kpc;
+        if rc.samples.is_empty() || !covered_path_kpc.is_finite() || covered_path_kpc <= 0.0 {
+            return Ok(None);
+        }
         let z_red = ray_spec.redshift.unwrap_or(loaded.snapshot.meta.redshift);
         apply_ionization_model_to_raycast(&mut rc, &loaded.snapshot, z_red, model, hi_model);
 
@@ -938,6 +1067,21 @@ pub(crate) async fn hosted_raycast_handler(
 
         trim_unrequested_flux_arrays(&mut spectra, include_flux_true, include_flux_lsf);
         let mut anomalies = diag.anomalies;
+        let requested_path_kpc = ray_spec.length_kpc;
+        let coverage_fraction = if requested_path_kpc > 0.0 {
+            (covered_path_kpc / requested_path_kpc).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let partial_flag = partial_cutout_coverage_anomaly(
+            requested_path_kpc,
+            covered_path_kpc,
+            support_radius_kpc,
+        );
+        let partial_coverage = partial_flag.is_some();
+        if let Some(flag) = partial_flag {
+            anomalies.push(flag);
+        }
         let absorbers = spice.map(|cfg| {
             let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
             if let Some(flag) =
@@ -948,12 +1092,12 @@ pub(crate) async fn hosted_raycast_handler(
             report.absorbers
         });
 
-        HostedRayCastResponse {
+        Ok::<Option<HostedRayCastResponse>, String>(Some(HostedRayCastResponse {
             available: true,
             source: "hosted_option_b".to_string(),
-            object_id,
-            snapshot_source: bundle_url.clone(),
-            bundle_url,
+            object_id: object_id_worker,
+            snapshot_source: bundle_url_worker.clone(),
+            bundle_url: bundle_url_worker,
             cache_status,
             oracle_proxied: false,
             synthetic: false,
@@ -982,12 +1126,31 @@ pub(crate) async fn hosted_raycast_handler(
             noise_seed: synthesis.noise_seed.to_string(),
             absorbers,
             bricked: bricked_stats,
-        }
+            coverage: Some(HostedRayCoverage {
+                requested_path_kpc,
+                covered_path_kpc,
+                coverage_fraction,
+                support_radius_kpc,
+                partial_coverage,
+            }),
+        }))
     })
     .await;
 
     match res {
-        Ok(payload) => crate::binary_payload::respond(&headers, payload),
+        Ok(Ok(Some(payload))) => crate::binary_payload::respond(&headers, payload),
+        Ok(Ok(None)) => out_of_coverage_response(
+            object_id,
+            bundle_url,
+            oracle_note,
+            support.support_radius,
+            requested_path_kpc,
+        ),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Hosted raycast worker failed: {e}") })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Hosted raycast worker failed: {e}") })),
@@ -1742,5 +1905,210 @@ mod tests {
         }
         assert_eq!(n, 507, "CGM catalog size changed; update this audit");
         assert!(suites.len() >= 14, "suites in catalog: {suites:?}");
+    }
+
+    /// All 20 TNG300-1 ICM catalog objects must resolve first to their live `gas.cgs1` bundle in
+    /// `tng-illustris-z0-web-0` (both with `catalog_901.json` `baseUrl` and without `base_url`),
+    /// while non-TNG300 ICM suites must not route to `tng-illustris-z0-web-0` or `icm-cells-0`.
+    #[test]
+    fn every_catalog_tng300_icm_object_resolves_to_tng_illustris_bundle() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../ui/src/data/catalog_901.json"
+        );
+        let catalog: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-tng300-icm-resolve");
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let prefix = "https://huggingface.co/datasets/tanmay-starslab/";
+        let mut n = 0;
+        for o in catalog
+            .iter()
+            .filter(|o| o["scale"] == "ICM" && o["suite"] == "TNG300-1")
+        {
+            let (id, raw) = (o["id"].as_str().unwrap(), o["rawId"].as_str().unwrap());
+            let base = o["baseUrl"].as_str().unwrap();
+            let want = format!("{prefix}tng-illustris-z0-web-0/resolve/main/{raw}/gas.cgs1");
+
+            let with_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), Some(base), None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(with_base.first(), Some(&want), "{id} with baseUrl: {with_base:?}");
+            assert!(
+                !with_base.iter().any(|u| u.contains("icm-cells-0")),
+                "{id} must not reference icm-cells-0: {with_base:?}"
+            );
+
+            let without_base =
+                resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert_eq!(
+                without_base.first(),
+                Some(&want),
+                "{id} without baseUrl: {without_base:?}"
+            );
+            n += 1;
+        }
+        assert_eq!(n, 20, "expected 20 TNG300-1 ICM catalog entries");
+
+        // Explicit custom base_url override (e.g. local mock server) still takes priority.
+        let custom_base = format!("{prefix}custom-override/resolve/main/tng300_sub1338052/");
+        let custom_urls = resolve_option_b_candidate_urls(
+            &state,
+            "icm-tng300_sub1338052",
+            "tng300_sub1338052",
+            Some("ICM"),
+            Some(&custom_base),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_urls.first(),
+            Some(&format!("{prefix}custom-override/resolve/main/tng300_sub1338052/gas.cgs1"))
+        );
+
+        // Other ICM suites stay on icm-atlas-web-0 only.
+        for (id, raw) in [
+            ("icm-tngc_h14258311", "tngc_h14258311"),
+            ("icm-simba100_c01_h0", "simba100_c01_h0"),
+        ] {
+            let urls = resolve_option_b_candidate_urls(&state, id, raw, Some("ICM"), None, None)
+                .unwrap();
+            assert!(
+                !urls.iter().any(|u| u.contains("tng-illustris-z0-web-0") || u.contains("icm-cells-0")),
+                "{id}: unexpected bundle candidate {urls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_raycast_rejects_out_of_coverage_icm_rays_and_flags_partial_cutout_coverage() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-hosted-raycast-coverage");
+        let cache_dir = tmp.join("cache");
+        let cgs_bytes = make_real_arepo_cgs1_bytes();
+
+        // Populate local cache for tng300_sub1338052 under tng-illustris-z0-web-0
+        let cached_file = cache_dir
+            .join("hf")
+            .join("tng-illustris-z0-web-0")
+            .join("resolve")
+            .join("main")
+            .join("tng300_sub1338052")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, &cgs_bytes).unwrap();
+
+        let app = crate::build_router(AppState::new(tmp.join("ui"), cache_dir));
+        let icm_base = "https://huggingface.co/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tng300_sub1338052/";
+
+        // 1. Explicit ray at b = 1 Mpc (matching catalog 8 Mpc boxSize with impactB = 0.25) misses
+        //    the ~250 kpc cutout completely -> must return 422 available: false (never empty 200 OK).
+        let (st_miss_ray, body_miss_ray) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "icm-tng300_sub1338052",
+                "base_url": icm_base,
+                "scale": "ICM",
+                "box_size": 8000.0,
+                "ray": {
+                    "origin_kpc": [1000.0, -372.0, 0.0],
+                    "direction": [0.0, 1.0, 0.0],
+                    "length_kpc": 744.0
+                },
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st_miss_ray, StatusCode::UNPROCESSABLE_ENTITY, "body={body_miss_ray}");
+        assert_eq!(body_miss_ray["available"], false);
+        assert_eq!(body_miss_ray["source"], "hosted_option_b_unavailable");
+        assert!(
+            body_miss_ray["fallback_reason"]
+                .as_str()
+                .unwrap()
+                .contains("outside the hosted bundle"),
+            "body={body_miss_ray}"
+        );
+
+        // 2. Angular ICM request with impact_b = 0.25 and box_size = 8000.0 -> b = 1 Mpc -> also rejected.
+        let (st_miss_ang, body_miss_ang) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "icm-tng300_sub1338052",
+                "base_url": icm_base,
+                "scale": "ICM",
+                "box_size": 8000.0,
+                "impact_b": 0.25,
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st_miss_ang, StatusCode::UNPROCESSABLE_ENTITY, "body={body_miss_ang}");
+        assert_eq!(body_miss_ang["available"], false);
+        assert_eq!(body_miss_ang["source"], "hosted_option_b_unavailable");
+
+        // 3. Partial-coverage ray crossing the cutout center from -1000 to +1000 kpc -> succeeds with
+        //    explicit coverage metadata and PartialCutoutCoverage warning flag.
+        let (st_partial, body_partial) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "icm-tng300_sub1338052",
+                "base_url": icm_base,
+                "scale": "ICM",
+                "box_size": 8000.0,
+                "p0": [20.0, -1000.0, 0.0],
+                "p1": [20.0, 1000.0, 0.0],
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st_partial, StatusCode::OK, "body={body_partial}");
+        assert_eq!(body_partial["available"], true);
+        assert_eq!(body_partial["coverage"]["partial_coverage"], true);
+        assert!(
+            body_partial["coverage"]["coverage_fraction"].as_f64().unwrap() < 0.5,
+            "coverage={}",
+            body_partial["coverage"]
+        );
+        assert!(
+            body_partial["anomalies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["kind"] == "PartialCutoutCoverage"),
+            "anomalies={}",
+            body_partial["anomalies"]
+        );
+
+        // 4. Fully covered sightline inside the cutout -> partial_coverage: false, no coverage warning.
+        let (st_ok, body_ok) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "icm-tng300_sub1338052",
+                "base_url": icm_base,
+                "scale": "ICM",
+                "box_size": 8000.0,
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "body={body_ok}");
+        assert_eq!(body_ok["available"], true);
+        assert_eq!(body_ok["coverage"]["partial_coverage"], false);
+        assert!(
+            !body_ok["anomalies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["kind"] == "PartialCutoutCoverage"),
+            "anomalies={}",
+            body_ok["anomalies"]
+        );
     }
 }
