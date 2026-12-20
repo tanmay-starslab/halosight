@@ -169,6 +169,7 @@ describe('Final-5 LabView integration in existing modals (happy-dom)', () => {
         };
 
         const modal = c.create();
+        let disposed = false;
         try {
           if (modal.el && !modal.el.isConnected) document.body.appendChild(modal.el);
           await modal.open();
@@ -240,13 +241,33 @@ describe('Final-5 LabView integration in existing modals (happy-dom)', () => {
           await modal.open();
           await tick();
           assert.equal(requestedLabIds.length, 2);
-          assert.ok(document.body.querySelector(`.lab-view[data-lab-toolkit="${c.labId}"]`));
+          const reopenedLabView = document.body.querySelector<HTMLElement>(`.lab-view[data-lab-toolkit="${c.labId}"]`);
+          assert.ok(reopenedLabView);
           const activeEl = document.activeElement as HTMLElement | null;
           assert.ok(activeEl, `${c.labId}: expected activeElement on reopen`);
           assert.equal(activeEl, labTab, `${c.labId}: expected focus on visible Your data tab on reopen`);
-        } finally {
+
+          // Calling destroy()/dispose() directly while still open stops polling and removes LabView
+          reopenedLabView.querySelector<HTMLButtonElement>('[data-lab-run="run"]')?.click();
+          await tick(30);
+          const pollsAtDispose = jobPolls;
+          assert.ok(pollsAtDispose > pollsAtClose, `${c.labId}: expected poll before direct destroy/dispose`);
+
           if (modal.destroy) modal.destroy();
           else modal.dispose?.();
+          disposed = true;
+          assert.equal(
+            document.body.querySelector(`.lab-view[data-lab-toolkit="${c.labId}"]`),
+            null,
+            `${c.labId}: destroy()/dispose() while open must remove LabView from DOM`,
+          );
+          await tick(1100);
+          assert.equal(jobPolls, pollsAtDispose, `${c.labId}: poll timer must stop on direct destroy()/dispose()`);
+        } finally {
+          if (!disposed) {
+            if (modal.destroy) modal.destroy();
+            else modal.dispose?.();
+          }
           globalThis.fetch = origFetch;
           labApi.getLab = origGetLab;
           labApi.getSession = origGetSession;

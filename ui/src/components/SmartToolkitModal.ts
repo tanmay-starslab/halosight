@@ -390,13 +390,14 @@ export class SmartToolkitModal {
     void this.fetchBridgeStatus();
     if (!this.result) {
       void this.runFit();
-    } else {
-      this.renderActiveView();
     }
     if (this.activeTab === 'lab') {
       this.renderActiveView();
       this.dialog.querySelector<HTMLButtonElement>('#sm-tk-tab-lab')?.focus();
     } else {
+      if (this.result) {
+        this.renderActiveView();
+      }
       const closeBtn = this.dialog.querySelector<HTMLButtonElement>('[data-action="close"]');
       closeBtn?.focus();
     }
@@ -788,7 +789,7 @@ export class SmartToolkitModal {
             <button type="button" id="sm-tk-tab-corner" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-corner" tabindex="-1" data-tab="corner">Posterior Corner &amp; Marginals</button>
             <button type="button" id="sm-tk-tab-tables" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-tables" tabindex="-1" data-tab="tables">Credible Intervals &amp; Bands</button>
             <button type="button" id="sm-tk-tab-export" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-export" tabindex="-1" data-tab="export">Python Bridge &amp; BibTeX</button>
-            <button type="button" id="sm-tk-tab-lab" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-lab" tabindex="-1" data-tab="lab" data-tooltip="Runs SMART Bayesian SED fitter on your photometry table or parameters">Your data</button>
+            <button type="button" id="sm-tk-tab-lab" class="sm-tk-tab" data-cursor="pointer" role="tab" aria-selected="false" aria-controls="sm-tk-panel-lab" tabindex="-1" data-tab="lab" data-tooltip="Runs SMART Bayesian SED fitter on your photometry table">Your data</button>
           </div>
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>

@@ -1038,7 +1038,7 @@ export class GrizliToolkitModal {
                 <button type="button" id="grizli-tab-spec_pz" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="spec_pz" aria-controls="grizli-tabpanel" aria-selected="false">1D Spectrum & p(z)</button>
                 <button type="button" id="grizli-tab-line_maps" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="line_maps" aria-controls="grizli-tabpanel" aria-selected="false">2D Line Maps</button>
                 <button type="button" id="grizli-tab-code" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="code" aria-controls="grizli-tabpanel" aria-selected="false">Python & BibTeX</button>
-                <button type="button" id="grizli-tab-lab" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="lab" aria-controls="grizli-panel-lab" aria-selected="false" data-tooltip="Runs grizli on your beams FITS file or parameters">Your data</button>
+                <button type="button" id="grizli-tab-lab" class="hs-grizli-tab" role="tab" tabindex="-1" data-cursor="pointer" data-tab="lab" aria-controls="grizli-panel-lab" aria-selected="false" data-tooltip="Runs grizli on your beams FITS file">Your data</button>
               </div>
               <div data-role="pa-selector"></div>
             </div>

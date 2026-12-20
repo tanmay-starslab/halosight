@@ -956,9 +956,9 @@ export class MsaexpToolkitModal {
           <main class="msaexp-main">
             <div class="msaexp-tabs" role="tablist" aria-label="msaexp views">
               <button type="button" id="msaexp-tab-fit" class="msaexp-tab" role="tab" tabindex="0" aria-selected="true" aria-controls="msaexp-panel-fit" data-msaexp-tab="fit" data-cursor="pointer">NIRSpec Extraction &amp; Fit</button>
-              <button type="button" id="msaexp-tab-lab" class="msaexp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="msaexp-panel-lab" data-msaexp-tab="lab" data-cursor="pointer" data-tooltip="Runs msaexp on your 1D spectrum or parameters">Your data</button>
+              <button type="button" id="msaexp-tab-lab" class="msaexp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="msaexp-panel-lab" data-msaexp-tab="lab" data-cursor="pointer" data-tooltip="Runs msaexp on your 1D spectrum">Your data</button>
             </div>
-            <div id="msaexp-panel-fit" class="msaexp-panel-wrap" role="tabpanel" aria-labelledby="msaexp-tab-fit">
+            <div id="msaexp-panel-fit" class="msaexp-panel-wrap" role="tabpanel" aria-labelledby="msaexp-tab-fit" tabindex="0">
             <section class="msaexp-kpi-grid" data-slot="kpis">
               <div class="msaexp-kpi"><div class="msaexp-kpi-label">Spectroscopic z_spec</div><div class="msaexp-kpi-value" data-kpi="z_spec">---</div></div>
               <div class="msaexp-kpi"><div class="msaexp-kpi-label">Reduced chi2 (dof)</div><div class="msaexp-kpi-value" data-kpi="chi2">---</div></div>

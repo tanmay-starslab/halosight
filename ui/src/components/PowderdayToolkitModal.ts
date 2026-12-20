@@ -924,7 +924,7 @@ export class PowderdayToolkitModal {
               <button type="button" id="pd-tab-images" class="pd-tab" data-cursor="pointer" data-pd-tab="images" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Mock Images (UV / Opt / JWST / ALMA)</button>
               <button type="button" id="pd-tab-dust" class="pd-tab" data-cursor="pointer" data-pd-tab="dust" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">3D Dust Temperature T(r)</button>
               <button type="button" id="pd-tab-firefly" class="pd-tab" data-cursor="pointer" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
-              <button type="button" id="pd-tab-lab" class="pd-tab" data-cursor="pointer" data-pd-tab="lab" role="tab" aria-selected="false" aria-controls="pd-panel-lab" tabindex="-1" data-tooltip="Runs powderday radiative transfer on your snapshot or parameters">Your data</button>
+              <button type="button" id="pd-tab-lab" class="pd-tab" data-cursor="pointer" data-pd-tab="lab" role="tab" aria-selected="false" aria-controls="pd-panel-lab" tabindex="-1" data-tooltip="Runs powderday radiative transfer on your snapshot or parameters_model.py">Your data</button>
             </div>
             <div id="pd-tabpanel" class="pd-canvas-wrap" role="tabpanel" aria-labelledby="pd-tab-sed">
               <div class="pd-skeleton-layer" data-pd-canvas-skeleton hidden></div>
