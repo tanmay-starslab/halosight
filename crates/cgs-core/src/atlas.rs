@@ -227,6 +227,8 @@ impl AtlasRegistry {
                         "tanmay-starslab/icm-atlas-web-1".into(),
                         "tanmay-starslab/icm-atlas-3d-0".into(),
                         "tanmay-starslab/icm-atlas-3d-1".into(),
+                        "tanmay-starslab/icm-cells-0".into(),
+                        "tanmay-starslab/tng-illustris-z0-web-0".into(),
                     ],
                     portal_url: "https://icm.tanmaysingh.uk/".into(),
                     simulations: vec![
@@ -1429,7 +1431,7 @@ mod tests {
             // 4. HF repo parity across catalog_901.json and portal index.html
             let mut expected_repos: HashSet<String> = HashSet::new();
             for item in &scale_items {
-                for key in ["baseUrl", "vizUrl"] {
+                for key in ["baseUrl", "vizUrl", "cellsUrl"] {
                     if let Some(u) = item.get(key).and_then(|v| v.as_str()) {
                         if let Some(repo) = extract_hf_repo(u) {
                             expected_repos.insert(repo);
@@ -1440,7 +1442,7 @@ mod tests {
             if let Some(ds) = portal_data.pointer("/viz/dataset").and_then(|v| v.as_str()) {
                 expected_repos.insert(ds.to_string());
             }
-            for ptr in ["/viz/base", "/galaxies/base", "/galaxies/viz_base"] {
+            for ptr in ["/viz/base", "/galaxies/base", "/galaxies/viz_base", "/galaxies/cells_base"] {
                 if let Some(u) = portal_data.pointer(ptr).and_then(|v| v.as_str()) {
                     if let Some(repo) = extract_hf_repo(u) {
                         expected_repos.insert(repo);

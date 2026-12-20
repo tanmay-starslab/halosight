@@ -120,6 +120,8 @@ export interface CosmicObject {
   reader?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
   baseUrl?: string;
+  /** Hosted gas-cell bundle or bricked pack base URL (when hosted separately from `baseUrl`). */
+  cellsBaseUrl?: string;
   /** Hosted 5-level 256^3 3D cube base URL (always ends in `/`). */
   vizBaseUrl?: string;
   /** Hosted `manifest_v2.json` URL for `unified3d`. */

@@ -248,6 +248,32 @@ class TestRegistry(unittest.TestCase):
                 self.assertEqual(mapped.viz.base, o["vizUrl"].replace("{id}", o["rawId"]))
             self.assertEqual(mock_get.call_count, 20)
 
+    def test_icm_tng_cluster_and_simba100_route_all_362_objects_to_icm_cells_0(self):
+        groups = dc.catalog_groups()
+        for ds_id, suite, count in (
+            ("icm-tng-cluster", "TNG-Cluster", 352),
+            ("icm-simba-100", "SIMBA-100", 10),
+        ):
+            rec = next(r for r in REG["datasets"] if r["id"] == ds_id)
+            self.assertIn("tanmay-starslab/icm-cells-0", rec["hf_repos"])
+            self.assertNotIn("tanmay-starslab/tng-illustris-z0-web-0", rec["hf_repos"])
+            for cap in ("bricked", "maps_hosted_cells", "sightlines_hosted_raycast"):
+                self.assertEqual(rec["capabilities"][cap], "yes", (ds_id, cap))
+            objs = groups[("ICM", suite)]
+            self.assertEqual(len(objs), count)
+            with (
+                mock.patch.object(dc.Src, "get", return_value=None) as mock_get,
+                mock.patch.object(dc, "_http_get", side_effect=AssertionError("unexpected live HTTP GET")),
+            ):
+                for o in objs:
+                    mapped = dc.catalog_object(rec, o)
+                    want = f"https://huggingface.co/datasets/tanmay-starslab/icm-cells-0/resolve/main/{o['rawId']}/"
+                    self.assertEqual(mapped.cells_base_url, want)
+                    self.assertEqual(mapped.cells.base, want)
+                    self.assertEqual(o.get("cellsUrl"), want)
+                    self.assertEqual(mapped.viz.base, o["vizUrl"].replace("{id}", o["rawId"]))
+                self.assertEqual(mock_get.call_count, count)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,11 +34,12 @@ const reg = makeRegistry(CFG), {ION} = reg;
    sightline server is asked with ?galaxy=<id> only when its /api/health says it serves several galaxies (health.galaxies) */
 const GIX = galaxyIndex(CFG);
 const LEGACY = {catalog_url: CFG.catalog_url, bin_dir: CFG.bin_dir, components_url: CFG.components_url, components_dir: CFG.components_dir, viz: CFG.viz, frame: CFG.frame,
-  galaxy: CFG.galaxy, n_static: CFG.n_static};
+  galaxy: CFG.galaxy, n_static: CFG.n_static, cells_base: CFG.cells_base || null};
 let GAL = GIX ? resolveGalaxy(GIX, location.hash, location.search) : (CFG.galaxy && CFG.galaxy.subhalo_id != null ? normId(CFG.galaxy.subhalo_id) : null);
 const isDefGal = () => !GIX || GAL === GIX.default;
 function applyPack(pack, gj) {
   Object.assign(CFG, {catalog_url: pack.catalog_url, bin_dir: pack.bin_dir, components_url: pack.components_url, viz: pack.viz,
+    cells_base: pack.cells_base || null,
     components_dir: pack.legacy ? LEGACY.components_dir : null});   /* per-sightline slices: the default galaxy's built site only */
   if (pack.legacy) Object.assign(CFG, {frame: LEGACY.frame, galaxy: LEGACY.galaxy, n_static: LEGACY.n_static});
   else { const e = GIX.byId.get(pack.id) || {}, g = gj || {};

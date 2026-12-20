@@ -8,6 +8,7 @@ Ready-to-upload `README.md` cards for Hugging Face datasets, one file per datase
 - [icm-atlas-derived-0](icm-atlas-derived-0.md) ICM atlas derived cubes
 - [icm-atlas-web-0](icm-atlas-web-0.md) ICM galaxy-cluster atlas, icm-atlas-web-0
 - [icm-atlas-web-1](icm-atlas-web-1.md) ICM galaxy-cluster atlas, icm-atlas-web-1
+- [icm-cells-0](icm-cells-0.md) ICM 400 kpc bricked gas-cell packs, icm-cells-0
 - [igm-atlas-data](igm-atlas-data.md) IGM cosmic-web atlas
 - [ism-atlas-3d](ism-atlas-3d.md) Multiphase ISM 3D and sightline atlas
 - [public-sims-web-0](public-sims-web-0.md) AGORA and CAMELS CGM explorer web pack
