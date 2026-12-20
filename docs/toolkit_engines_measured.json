@@ -22,14 +22,17 @@
   },
   "athena": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/athena/run stays builtin_rust; /api/labs adds strict external-binary/module preflight requiring ATHENA_EXE, athena/athena++ on PATH, or Python athena_read (for .athdf), failing honestly when absent (#3000, #2935)",
    "requested": "builtin_rust"
   },
   "bagpipes": {
    "default": "upstream_bagpipes (1.4.1)",
+   "note": "2026-12-20: /api/labs (sed, bagpipes 1.4.1) also available for forward BC03+Cloudy SPS (bagpipes.model_galaxy) or Nautilus Bayesian SED fitting (bagpipes.fit) with optional photometry/spectrum (#2993, #2935)",
    "requested": "upstream_bagpipes (1.4.1)"
   },
   "camb-class": {
    "default": "upstream_camb",
+   "note": "2026-12-20: /api/labs (dyn, camb 2.0.5 and classy/CLASS) also available for Boltzmann CMB spectra and linear/nonlinear matter P(k) with optional chi2 comparison (#2994, #2935)",
    "requested": "upstream_camb"
   },
   "cigale": {
@@ -38,10 +41,12 @@
   },
   "cloudy": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/cloudy/run stays builtin_rust; /api/labs adds strict external-binary preflight requiring CLOUDY_EXE (with CLOUDY_DATA_PATH) or cloudy on PATH (redistributable=false), failing honestly when absent (#3000, #2935)",
    "requested": "builtin_rust"
   },
   "colossus": {
    "default": "cgs-core::colossus_toolkit (Rust Analytical Preview)",
+   "note": "2026-12-20: /api/toolkits/colossus/run defaults to cgs-core::colossus_toolkit (prefer_upstream runs upstream_colossus 1.4.0); /api/labs (cgm, colossus 1.4.0) also available for cosmology, HMF, c(M,z), profiles, and splashback (#2993, #2935)",
    "requested": "upstream_colossus (1.4.0)"
   },
   "dsps": {
@@ -75,6 +80,7 @@
   },
   "galpy-gala": {
    "default": "upstream_galpy (1.12.2)",
+   "note": "2026-12-20: /api/labs (dyn, galpy 1.12.2 and gala) also available for 3D orbit integration, Staeckel action-angles, rotation curves, and tidal streams (#2994, #2935)",
    "requested": "upstream_galpy (1.12.2)"
   },
   "gizmo-fire": {
@@ -100,6 +106,7 @@
   },
   "linetools": {
    "default": "upstream_linetools (0.3.2)",
+   "note": "2026-12-20: /api/labs (cgm, linetools 0.3.2) also available for XSpectrum1D, LineList, and AbsLine rest-EW/AODM analysis on uploaded or bundled demo 1D spectra (#2990, #2935)",
    "requested": "upstream_linetools (0.3.2)"
   },
   "mesa": {
@@ -129,6 +136,7 @@
   },
   "prospector": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/prospector/run defaults to builtin_rust (prefer_upstream runs upstream_prospector 1.4.1); /api/labs (sed, astro-prospector 1.4.1 + astro-sedpy) runs model_only (SpecModel + sedpy) without SPS_HOME, while sps_predict and fit (FSPS + dynesty) preflight SPS_HOME for data/emlines_info.dat, SPECTRA/, and ISOCHRONES/ (#3001, #2935)",
    "requested": "upstream_prospector (1.4.1)"
   },
   "pyigm": {
@@ -155,6 +163,7 @@
   },
   "rascas": {
    "default": "rust_native_rascas_colt_mcrt",
+   "note": "2026-12-20: /api/toolkits/rascas/run stays rust_native_rascas_colt_mcrt; /api/labs adds strict external-binary preflight requiring RASCAS_EXE/rascas or COLT_EXE/colt on PATH (redistributable=false), failing honestly when absent (#3000, #2935)",
    "requested": "rust_native_rascas_colt_mcrt"
   },
   "rbcodes": {
@@ -172,6 +181,7 @@
   },
   "skirt": {
    "default": "builtin_rust",
+   "note": "2026-12-20: /api/toolkits/skirt/run stays builtin_rust; /api/labs adds strict external-binary preflight requiring SKIRT_EXE/skirt or RADMC3D_EXE/radmc3d on PATH (redistributable=false), failing honestly when absent (#3000, #2935)",
    "requested": "builtin_rust"
   },
   "smart": {
@@ -185,22 +195,27 @@
   },
   "thor": {
    "default": "halosight-rust-thor-mcrt",
+   "note": "2026-12-20: /api/toolkits/thor/run stays halosight-rust-thor-mcrt; /api/labs adds strict external-binary preflight requiring THOR_EXE or thor on PATH (redistributable=false), failing honestly when absent (#3000, #2935)",
    "requested": "halosight-rust-thor-mcrt"
   },
   "trident-yt": {
    "default": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)",
+   "note": "2026-12-20: /api/labs (cgm, yt 4.4.4 + trident 1.4.2) also available for synthetic CGM sightline rays/spectra on uploaded HDF5 or uniform-grid halos, using ion_table/TRIDENT_ION_TABLE/~/.trident/config.tri when present or placeholder config to avoid interactive download (#3001, #2935)",
    "requested": "upstream_yt+trident (yt 4.4.4, trident 1.4.2)"
   },
   "voigtfit": {
    "default": "upstream_voigtfit (3.22)",
+   "note": "2026-12-20: /api/labs (cgm, VoigtFit 3.22) also available for multi-component Voigt profile fitting with LSF convolution and Chebyshev continuum on uploaded or bundled demo 1D spectra (#2990, #2935)",
    "requested": "upstream_voigtfit (3.22)"
   },
   "vpfit": {
    "default": "Analytical Preview (cgs-core::vpfit_toolkit)",
+   "note": "2026-12-20: /api/toolkits/vpfit/run stays Analytical Preview (cgs-core::vpfit_toolkit); /api/labs adds strict external-binary preflight requiring VPFIT_EXE or vpfit on PATH (source-only academic build, no conda/pip package), failing honestly when absent (#3000, #2935)",
    "requested": "Analytical Preview (cgs-core::vpfit_toolkit)"
   },
   "xspec": {
    "default": "Analytical Preview (cgs-core::xspec_toolkit)",
+   "note": "2026-12-20: /api/toolkits/xspec/run stays Analytical Preview (cgs-core::xspec_toolkit); /api/labs adds strict NASA HEASoft preflight requiring $HEADAS/bin/xspec, XSPEC_EXE, xspec on PATH, or pyxspec (redistributable=false), failing honestly when absent (#3000, #2935)",
    "requested": "Analytical Preview (cgs-core::xspec_toolkit)"
   }
  }

@@ -18,12 +18,12 @@ Default is what Run does with an empty body. Requested is a body with `prefer_up
 |---|---|---|---|---|---|---|---|
 | agama | agama | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
 | arepo-sublink | illustris_python | cgm | 1.1.1 | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/arepo-sublink/run stays builtin_rust without an uploaded HDF5 snapshot; real upstream illustris_python 1.1.1 runs via /api/labs (cgm, #2972, #2935) |
-| athena | athena_read | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
-| bagpipes | bagpipes | sed | 1.4.1 | upstream | upstream_bagpipes (1.4.1) | upstream_bagpipes (1.4.1) |  |
-| camb-class | camb | dyn | 2.0.5 | upstream | upstream_camb | upstream_camb |  |
+| athena | athena_read | host python | no | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/athena/run stays builtin_rust; /api/labs adds strict external-binary/module preflight requiring ATHENA_EXE, athena/athena++ on PATH, or Python athena_read (for .athdf), failing honestly when absent (#3000, #2935) |
+| bagpipes | bagpipes | sed | 1.4.1 | upstream | upstream_bagpipes (1.4.1) | upstream_bagpipes (1.4.1) | 2026-12-20: /api/labs (sed, bagpipes 1.4.1) also available for forward BC03+Cloudy SPS (bagpipes.model_galaxy) or Nautilus Bayesian SED fitting (bagpipes.fit) with optional photometry/spectrum (#2993, #2935) |
+| camb-class | camb | dyn | 2.0.5 | upstream | upstream_camb | upstream_camb | 2026-12-20: /api/labs (dyn, camb 2.0.5 and classy/CLASS) also available for Boltzmann CMB spectra and linear/nonlinear matter P(k) with optional chi2 comparison (#2994, #2935) |
 | cigale | pcigale | cigale | no | builtin_rust | Analytical Preview (cgs-core::cigale_toolkit) | Analytical Preview (cgs-core::cigale_toolkit) |  |
-| cloudy | cloudy | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
-| colossus | colossus | cgm | 1.4.0 | builtin_rust | cgs-core::colossus_toolkit (Rust Analytical Preview) | upstream_colossus (1.4.0) |  |
+| cloudy | cloudy | host python | no | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/cloudy/run stays builtin_rust; /api/labs adds strict external-binary preflight requiring CLOUDY_EXE (with CLOUDY_DATA_PATH) or cloudy on PATH (redistributable=false), failing honestly when absent (#3000, #2935) |
+| colossus | colossus | cgm | 1.4.0 | builtin_rust | cgs-core::colossus_toolkit (Rust Analytical Preview) | upstream_colossus (1.4.0) | 2026-12-20: /api/toolkits/colossus/run defaults to cgs-core::colossus_toolkit (prefer_upstream runs upstream_colossus 1.4.0); /api/labs (cgm, colossus 1.4.0) also available for cosmology, HMF, c(M,z), profiles, and splashback (#2993, #2935) |
 | dsps | dsps | jax | 0.4.8 | upstream | upstream_dsps (0.4.8) | upstream_dsps (0.4.8) |  |
 | eazy-sextractor | eazy | sed | 0.8.7 | upstream | upstream_sep (1.4.1) | upstream_sep (1.4.1) |  |
 | emcee-dynesty | emcee | cgm | 3.1.6 | builtin_rust | builtin_rust | upstream_emcee (3.1.6) |  |
@@ -31,34 +31,34 @@ Default is what Run does with an empty body. Requested is a body with `prefer_up
 | galapy | galapy | sed | installed | builtin_rust | cgs-core native Rust analytical panchromatic SED preview | upstream_galapy (0.6.3) |  |
 | galax | galax | jax | 0.1.0 | upstream | upstream_galax (0.1.0) | upstream_galax (0.1.0) |  |
 | galfit | statmorph | sed | 0.7.3 | upstream | upstream_statmorph (0.7.3) | upstream_statmorph (0.7.3) |  |
-| galpy-gala | galpy | dyn | 1.12.2 | upstream | upstream_galpy (1.12.2) | upstream_galpy (1.12.2) |  |
+| galpy-gala | galpy | dyn | 1.12.2 | upstream | upstream_galpy (1.12.2) | upstream_galpy (1.12.2) | 2026-12-20: /api/labs (dyn, galpy 1.12.2 and gala) also available for 3D orbit integration, Staeckel action-angles, rotation curves, and tidal streams (#2994, #2935) |
 | gizmo-fire | gizmo_analysis | cgm | 1.1 | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/gizmo-fire/run stays builtin_rust without an uploaded HDF5 snapshot; real upstream gizmo_analysis 1.1 runs via /api/labs (cgm, #2972, #2935) |
 | grizli | grizli | host python | no | builtin_rust | builtin_rust | HTTP 422 |  |
 | halotools | halotools | dyn | 0.9.5 | builtin_rust | native_rust (Analytical Preview) | upstream_halomod (2.2.3) |  |
 | halox | halox | jax | 2.1.1 | upstream | upstream_halox (2.1.1) | upstream_halox (2.1.1) |  |
 | lenstronomy | lenstronomy | dyn | 1.14.3 | upstream | upstream | upstream |  |
-| linetools | linetools | cgm | 0.3.2 | upstream | upstream_linetools (0.3.2) | upstream_linetools (0.3.2) |  |
+| linetools | linetools | cgm | 0.3.2 | upstream | upstream_linetools (0.3.2) | upstream_linetools (0.3.2) | 2026-12-20: /api/labs (cgm, linetools 0.3.2) also available for XSpectrum1D, LineList, and AbsLine rest-EW/AODM analysis on uploaded or bundled demo 1D spectra (#2990, #2935) |
 | mesa | mesa_reader | dyn | 0.4.0 | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/mesa/run stays builtin_rust without $MESA_DIR; real upstream mesa_reader 0.4.0 runs via /api/labs (dyn, #2972, #2935) |
 | msaexp | msaexp | host python | no | builtin_rust | rust-msaexp-native | rust-msaexp-native |  |
 | phoebe | phoebe | dyn | 2.5.4 | upstream | upstream_phoebe | upstream_phoebe |  |
 | pianistpy | pianistpy | jax | 0.9.0 | builtin_rust | Analytical Preview (Native Rust PIANISTpy Solver) | upstream_pianistpy (0.9.0) |  |
 | powderday | powderday | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
 | ppxf | ppxf | ppxf | 9.6.2 | builtin_rust | upstream_ppxf (9.6.2) | upstream_ppxf (9.6.2) |  |
-| prospector | prospect | sed | installed | builtin_rust | builtin_rust | upstream_prospector (1.4.1) |  |
+| prospector | prospect | sed | installed | builtin_rust | builtin_rust | upstream_prospector (1.4.1) | 2026-12-20: /api/toolkits/prospector/run defaults to builtin_rust (prefer_upstream runs upstream_prospector 1.4.1); /api/labs (sed, astro-prospector 1.4.1 + astro-sedpy) runs model_only (SpecModel + sedpy) without SPS_HOME, while sps_predict and fit (FSPS + dynesty) preflight SPS_HOME for data/emlines_info.dat, SPECTRA/, and ISOCHRONES/ (#3001, #2935) |
 | pyigm | pyigm | cgm | 0.1.dev0 | builtin_rust | native_rust | upstream_pyigm (0.1.dev0) |  |
 | pynbody-tangos | pynbody | cgm | 2.8.0 | upstream | upstream_pynbody (2.8.0) | upstream_pynbody (2.8.0) |  |
 | pyneb | pyneb | cgm | 1.1.32 | builtin_rust | native_rust | external_pyneb | 2026-12-20: requested transitioned from HTTP 422 to external_pyneb (PyNeb 1.1.32); /api/labs (cgm) also available (#2972, #2935) |
 | radex | pythonradex | radex | 3.0.2 | upstream | upstream_pythonradex | upstream_pythonradex |  |
 | ramses | osyris | cgm | 3.2.1 | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/ramses/run stays builtin_rust without an uploaded RAMSES dataset; real upstream osyris 3.2.1 (with yt fallback) runs via /api/labs using confined output_XXXXX directory input (cgm, #2985, #2935) |
-| rascas | rascas | host python | no | builtin_rust | rust_native_rascas_colt_mcrt | rust_native_rascas_colt_mcrt |  |
+| rascas | rascas | host python | no | builtin_rust | rust_native_rascas_colt_mcrt | rust_native_rascas_colt_mcrt | 2026-12-20: /api/toolkits/rascas/run stays rust_native_rascas_colt_mcrt; /api/labs adds strict external-binary preflight requiring RASCAS_EXE/rascas or COLT_EXE/colt on PATH (redistributable=false), failing honestly when absent (#3000, #2935) |
 | rbcodes | rbcodes | cgm | 3.1.0 | builtin_rust | native_rust_rbcodes | python_rbcodes_bridge | 2026-12-20: requested runs python_rbcodes_bridge (rbcodes 3.1.0, excluded from upstream/external_ summary prefix); /api/labs (cgm) also available (#2972, #2935) |
 | rebound | rebound | dyn | 5.2.3 | upstream | upstream_rebound | upstream_rebound |  |
 | rockstar | ytree | cgm | 3.3.1 | upstream | upstream | upstream |  |
-| skirt | pts | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
+| skirt | pts | host python | no | builtin_rust | builtin_rust | builtin_rust | 2026-12-20: /api/toolkits/skirt/run stays builtin_rust; /api/labs adds strict external-binary preflight requiring SKIRT_EXE/skirt or RADMC3D_EXE/radmc3d on PATH (redistributable=false), failing honestly when absent (#3000, #2935) |
 | smart | smart | host python | no | builtin_rust | builtin_rust | builtin_rust |  |
 | swift | swiftsimio | cgm | 12.4.0 | builtin_rust | Analytical Preview (cgs-core::swift_toolkit) | Analytical Preview (cgs-core::swift_toolkit) | 2026-12-20: /api/toolkits/swift/run stays Analytical Preview without an uploaded HDF5 snapshot; real upstream swiftsimio 12.4.0 runs via /api/labs (cgm, #2972, #2935) |
-| thor | thor | host python | no | builtin_rust | halosight-rust-thor-mcrt | halosight-rust-thor-mcrt |  |
-| trident-yt | trident | cgm | 1.4.2 | upstream | upstream_yt+trident (yt 4.4.4, trident 1.4.2) | upstream_yt+trident (yt 4.4.4, trident 1.4.2) |  |
-| voigtfit | VoigtFit | cgm | 3.22 | upstream | upstream_voigtfit (3.22) | upstream_voigtfit (3.22) |  |
-| vpfit | vpfit | host python | no | builtin_rust | Analytical Preview (cgs-core::vpfit_toolkit) | Analytical Preview (cgs-core::vpfit_toolkit) |  |
-| xspec | xspec | host python | no | builtin_rust | Analytical Preview (cgs-core::xspec_toolkit) | Analytical Preview (cgs-core::xspec_toolkit) |  |
+| thor | thor | host python | no | builtin_rust | halosight-rust-thor-mcrt | halosight-rust-thor-mcrt | 2026-12-20: /api/toolkits/thor/run stays halosight-rust-thor-mcrt; /api/labs adds strict external-binary preflight requiring THOR_EXE or thor on PATH (redistributable=false), failing honestly when absent (#3000, #2935) |
+| trident-yt | trident | cgm | 1.4.2 | upstream | upstream_yt+trident (yt 4.4.4, trident 1.4.2) | upstream_yt+trident (yt 4.4.4, trident 1.4.2) | 2026-12-20: /api/labs (cgm, yt 4.4.4 + trident 1.4.2) also available for synthetic CGM sightline rays/spectra on uploaded HDF5 or uniform-grid halos, using ion_table/TRIDENT_ION_TABLE/~/.trident/config.tri when present or placeholder config to avoid interactive download (#3001, #2935) |
+| voigtfit | VoigtFit | cgm | 3.22 | upstream | upstream_voigtfit (3.22) | upstream_voigtfit (3.22) | 2026-12-20: /api/labs (cgm, VoigtFit 3.22) also available for multi-component Voigt profile fitting with LSF convolution and Chebyshev continuum on uploaded or bundled demo 1D spectra (#2990, #2935) |
+| vpfit | vpfit | host python | no | builtin_rust | Analytical Preview (cgs-core::vpfit_toolkit) | Analytical Preview (cgs-core::vpfit_toolkit) | 2026-12-20: /api/toolkits/vpfit/run stays Analytical Preview (cgs-core::vpfit_toolkit); /api/labs adds strict external-binary preflight requiring VPFIT_EXE or vpfit on PATH (source-only academic build, no conda/pip package), failing honestly when absent (#3000, #2935) |
+| xspec | xspec | host python | no | builtin_rust | Analytical Preview (cgs-core::xspec_toolkit) | Analytical Preview (cgs-core::xspec_toolkit) | 2026-12-20: /api/toolkits/xspec/run stays Analytical Preview (cgs-core::xspec_toolkit); /api/labs adds strict NASA HEASoft preflight requiring $HEADAS/bin/xspec, XSPEC_EXE, xspec on PATH, or pyxspec (redistributable=false), failing honestly when absent (#3000, #2935) |
