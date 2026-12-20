@@ -231,7 +231,7 @@ def _install_stub_emcee_dynesty(monkeypatch):
     emcee_mod.__version__ = "3.1.6-stub"
     dynesty_mod = types.ModuleType("dynesty")
     dynesty_mod.__version__ = "3.2.0-stub"
-    calls = {"emcee": 0, "dynesty": 0}
+    calls = {"emcee": 0, "dynesty": 0, "log_likes": []}
 
     class _FakeSampler:
         def __init__(self, nwalkers, ndim, log_prob_fn):
@@ -271,7 +271,7 @@ def _install_stub_emcee_dynesty(monkeypatch):
             calls["dynesty"] += 1
             u = np.full(self.ndim, 0.5)
             theta = self.prior_transform(u)
-            self.log_like(theta)
+            calls["log_likes"].append(float(self.log_like(theta)))
             samples = theta[None, :] + self.rstate.normal(0.0, 0.05, size=(120, self.ndim))
             self.results = types.SimpleNamespace(
                 logz=np.array([-18.4, -14.2]),
@@ -298,7 +298,7 @@ def _install_stub_eazy_sep(monkeypatch):
     templates_mod = types.ModuleType("eazy.templates")
     sep_mod = types.ModuleType("sep")
     sep_mod.__version__ = "1.4.1-stub"
-    calls = {"igm": [], "sep": 0}
+    calls = {"igm": [], "sep": 0, "masks": []}
 
     class _Template:
         def __init__(self, arrays=None, name=""):
@@ -325,7 +325,8 @@ def _install_stub_eazy_sep(monkeypatch):
             return np.where(np.asarray(wave_obs, dtype=float) < ly_cut, 0.005, 1.0)
 
     class _Background:
-        def __init__(self, data):
+        def __init__(self, data, mask=None):
+            calls["masks"].append(mask)
             self.globalback = float(np.median(data))
             self.globalrms = max(float(np.std(data)), 1.0)
             self._arr = np.full_like(data, self.globalback)
@@ -336,31 +337,32 @@ def _install_stub_eazy_sep(monkeypatch):
         def __rsub__(self, other):
             return other - self._arr
 
-    def _extract(data_sub, thresh, err=1.0, minarea=5):
+    def _extract(data_sub, thresh, err=1.0, minarea=5, mask=None):
         calls["sep"] += 1
         n = 4
-        dt = np.dtype([("x", float), ("y", float), ("a", float), ("b", float), ("theta", float)])
+        dt = np.dtype([("x", float), ("y", float), ("a", float), ("b", float), ("theta", float), ("flag", int)])
         arr = np.zeros(n, dtype=dt)
         arr["x"] = [20.0, 42.0, 60.0, 75.0]
         arr["y"] = [22.0, 40.0, 58.0, 70.0]
         arr["a"] = [2.2, 2.5, 2.0, 1.8]
         arr["b"] = [1.9, 2.1, 1.7, 1.6]
         arr["theta"] = [0.1, 0.4, -0.2, 0.0]
+        arr["flag"] = [0, 2, 0, 4]
         return arr
 
-    def _sum_circle(data_sub, x, y, r, err=1.0):
+    def _sum_circle(data_sub, x, y, r, err=1.0, mask=None):
         n = len(x)
         return np.full(n, 420.0), np.full(n, 14.0), np.zeros(n, dtype=int)
 
-    def _kron_radius(data_sub, x, y, a, b, theta, r):
+    def _kron_radius(data_sub, x, y, a, b, theta, r, mask=None):
         n = len(x)
         return np.full(n, 1.6), np.zeros(n, dtype=int)
 
-    def _sum_ellipse(data_sub, x, y, a, b, theta, r, subpix=1, err=1.0):
+    def _sum_ellipse(data_sub, x, y, a, b, theta, r, subpix=1, err=1.0, mask=None):
         n = len(x)
         return np.linspace(500.0, 900.0, n), np.full(n, 16.0), np.zeros(n, dtype=int)
 
-    def _flux_radius(data_sub, x, y, rmax, frac, normflux=None, subpix=5):
+    def _flux_radius(data_sub, x, y, rmax, frac, normflux=None, subpix=5, mask=None):
         n = len(x)
         return np.full(n, 2.4), np.zeros(n, dtype=int)
 
@@ -391,7 +393,7 @@ def _install_stub_halotools(monkeypatch, include_halomod=True):
     ht_pkg = types.ModuleType("halotools")
     ht_pkg.__version__ = "0.9.5-stub"
     emp_mod = types.ModuleType("halotools.empirical_models")
-    calls = {"hod": [], "halomod": 0}
+    calls = {"hod": [], "halomod": 0, "halomod_kwargs": []}
 
     class _FakeHod:
         def __init__(self, model_name, redshift=0.1, modulate_with_cenocc=True):
@@ -424,8 +426,9 @@ def _install_stub_halotools(monkeypatch, include_halomod=True):
         hm_mod.__version__ = "2.2.3-stub"
 
         class _FakeTracerHaloModel:
-            def __init__(self, **_kw):
+            def __init__(self, **kw):
                 calls["halomod"] += 1
+                calls["halomod_kwargs"].append(kw)
                 self.m = np.geomspace(1.0e10, 1.0e16, 60)
                 self.dndlnm = 1.0e-3 * (self.m / 1.0e12) ** (-0.9)
                 self.halo_bias = 0.8 + 0.5 * (self.m / 1.0e12) ** 0.3
@@ -454,7 +457,7 @@ def _install_stub_halotools(monkeypatch, include_halomod=True):
 def _install_stub_rebound(monkeypatch):
     reb_mod = types.ModuleType("rebound")
     reb_mod.__version__ = "5.2.3-stub"
-    calls = {"integrators": [], "megno_seeds": []}
+    calls = {"integrators": [], "megno_seeds": [], "masses": []}
 
     class _FakeParticle:
         def __init__(self, m, x, y, z):
@@ -482,6 +485,7 @@ def _install_stub_rebound(monkeypatch):
             self._megno_on = False
 
         def add(self, m=0.0, x=None, y=None, z=0.0, vx=0.0, vy=0.0, vz=0.0, a=None, e=0.0, inc=0.0, **_kw):
+            calls["masses"].append(float(m))
             if a is not None and a > 0.0:
                 px, py = float(a), 0.0
                 self._elems.append((float(a), float(e), float(inc)))
@@ -585,6 +589,166 @@ def test_emcee_dynesty_validation_confinement_and_offline(monkeypatch, tmp_path:
     res_rot = mod.compute({}, _defaults("emcee-dynesty", sampler="emcee", model="galaxy_rotation", figure=False))
     assert res_rot["dynesty"] is None
     assert res_rot["emcee"]["n_walkers"] == 16
+
+
+def test_review_regressions_emcee_eazy_halotools_rebound(monkeypatch, tmp_path: Path) -> None:
+    """Regression coverage for R1 + Codex findings across all 4 adapters."""
+    # 1. emcee-dynesty: Gaussian normalization in _log_like, mixed y_err rejection, non-UTF8, synthetic_* filename
+    calls_ed = _install_stub_emcee_dynesty(monkeypatch)
+    mod_ed = _load_adapter("emcee-dynesty")
+
+    mixed_tbl = tmp_path / "mixed_err.dat"
+    mixed_tbl.write_text("0.0 1.0 0.1\n1.0 2.0\n2.0 3.0 0.1\n3.0 4.0 0.1\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mixes rows"):
+        mod_ed.compute({"data_table": str(mixed_tbl)}, _defaults("emcee-dynesty", figure=False))
+
+    bad_utf8 = tmp_path / "bad_utf8.csv"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+    with pytest.raises(ValueError, match="UTF-8"):
+        mod_ed.compute({"data_table": str(bad_utf8)}, _defaults("emcee-dynesty", figure=False))
+
+    # Exact-fit data with known sigma=2.0 -> log_like at truth equals -N * log(sqrt(2*pi)*2.0)
+    const_sigma = 2.0
+    n_pts = 8
+    xs = np.linspace(0.0, 21.0, n_pts)
+    ys = 42.0 * np.sin((2.0 * np.pi / 14.5) * xs + 0.75)
+    # Name file starting with 'synthetic_' to verify user upload is not treated as synthetic data
+    synth_named = tmp_path / "synthetic_user_rv.csv"
+    lines = ["x,y,y_err"] + [f"{x:.6f},{y:.6f},{const_sigma}" for x, y in zip(xs, ys)]
+    synth_named.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    calls_ed["log_likes"].clear()
+    res_ed = mod_ed.compute({"data_table": str(synth_named)}, _defaults("emcee-dynesty", sampler="dynesty", figure=False))
+    assert res_ed["dynesty"]["converged"] is True
+    assert res_ed["dynesty"]["stopping_reason"] == "dlogz"
+    # At the prior midpoint u=0.5 (K=62.5, P=22, phi=0), log_like must include the Gaussian norm term
+    expected_norm = -n_pts * float(np.log(np.sqrt(2.0 * np.pi) * const_sigma))
+    assert calls_ed["log_likes"][0] < expected_norm
+
+    # Parent-directory symlink escape check when allowed_roots is unset
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "secret.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    work_sub = tmp_path / "work_sub"
+    work_sub.mkdir()
+    link_dir = work_sub / "escaped_parent"
+    link_dir.symlink_to(outside_dir)
+    with pytest.raises(ValueError, match="escapes its parent directory"):
+        mod_ed.compute({"data_table": str(link_dir / "secret.csv")}, _defaults("emcee-dynesty", figure=False))
+
+    # 2. eazy-sextractor: objects['flag'] preservation, negative flux mag_auto=None, NaN Kron radius, masked pixels, z_peak in pz_curve
+    calls_es = _install_stub_eazy_sep(monkeypatch)
+    mod_es = _load_adapter("eazy-sextractor")
+    import sep as sep_stub
+
+    def _kron_with_nan(data_sub, x, y, a, b, theta, r, mask=None):
+        return np.array([np.nan, 1.8, np.nan, 2.0]), np.zeros(len(x), dtype=int)
+
+    def _sum_ellipse_mixed(data_sub, x, y, a, b, theta, r, subpix=1, err=1.0, mask=None):
+        return np.array([500.0, -25.0, 200.0, 0.0]), np.full(len(x), 10.0), np.array([1, 0, 0, 0])
+
+    monkeypatch.setattr(sep_stub, "kron_radius", _kron_with_nan)
+    monkeypatch.setattr(sep_stub, "sum_ellipse", _sum_ellipse_mixed)
+
+    # Image containing NaN pixel triggers mask propagation
+    img_arr = np.full((24, 24), 10.0)
+    img_arr[5, 5] = np.nan
+    img_nan_path = tmp_path / "nan_img.dat"
+    img_nan_path.write_text("\n".join(" ".join(str(v) for v in row) for row in img_arr) + "\n", encoding="utf-8")
+    res_es = mod_es.compute(
+        {"image": str(img_nan_path)},
+        _defaults("eazy-sextractor", z_min=0.0, z_max=15.0, z_step=0.05, figure=False),
+    )
+    assert calls_es["masks"][-1] is not None and bool(calls_es["masks"][-1][5, 5]) is True
+    srcs = res_es["sep"]["sources"]
+    # Negative and zero flux_auto sources must have mag_auto=None and flux_radius_r50_px=None
+    neg_srcs = [s for s in srcs if s["flux_auto_adu"] <= 0.0]
+    assert len(neg_srcs) == 2
+    for ns in neg_srcs:
+        assert ns["mag_auto"] is None
+        assert ns["flux_radius_r50_px"] is None
+    # Kron radius NaNs must fall back to 1.5, never NaN
+    assert all(np.isfinite(s["kron_radius_px"]) and s["kron_radius_px"] >= 1.5 for s in srcs)
+    # objects["flag"] bits ([0, 2, 0, 4]) must be preserved OR'd with flag_auto ([1, 0, 0, 0])
+    flags_by_x = {s["x_px"]: s["flag"] for s in srcs}
+    assert flags_by_x[20.0] == 1
+    assert flags_by_x[42.0] == 2
+    assert flags_by_x[75.0] == 4
+    # z_peak must appear in pz_curve even when downsampled
+    assert any(abs(p["z"] - res_es["eazy"]["z_peak"]) < 1.0e-4 for p in res_es["eazy"]["pz_curve"])
+
+    # 3. halotools: Tinker+10 HMF normalization, sat_conc_ratio wired into halomod, fallback_notice, _project_wp accuracy
+    calls_ht = _install_stub_halotools(monkeypatch, include_halomod=True)
+    mod_ht = _load_adapter("halotools")
+    mod_ht.compute({}, _defaults("halotools", sat_conc_ratio=2.0, figure=False))
+    hm_kw = calls_ht["halomod_kwargs"][-1]
+    assert hm_kw["tracer_profile_model"] == "NFW"
+    assert hm_kw["tracer_concentration_model"] == "Duffy08"
+    assert hm_kw["tracer_concentration_params"] == {"norm": pytest.approx(2.0)}
+
+    # Verify Tinker+10 HMF normalization and _project_wp log-spaced projection accuracy on xi=(5/r)^1.8
+    import halomod as hm_stub
+
+    _orig_init = hm_stub.TracerHaloModel.__init__
+
+    def _pl_init(self, **kw):
+        _orig_init(self, **kw)
+        self.r = np.geomspace(0.05, 250.0, 200)
+        self.corr_1h_auto_tracer = (5.0 / self.r) ** 1.8
+        self.corr_2h_auto_tracer = np.zeros_like(self.r)
+        self.corr_auto_tracer = self.corr_1h_auto_tracer
+
+    monkeypatch.setattr(hm_stub.TracerHaloModel, "__init__", _pl_init)
+    res_wp60 = mod_ht.compute({}, _defaults("halotools", pi_max_mpc_h=60.0, figure=False))
+    res_wp200 = mod_ht.compute({}, _defaults("halotools", pi_max_mpc_h=200.0, figure=False))
+    # Exact 2 * int_0^pi_max (5 / sqrt(0.1^2 + pi^2))^1.8 d_pi: ~418.9 at pi_max=60, ~420.0 at pi_max=200
+    assert res_wp60["projected_corr"][0]["rp_mpc_h"] == pytest.approx(0.1)
+    assert res_wp60["projected_corr"][0]["wp_tot"] == pytest.approx(418.9, rel=0.01)
+    assert res_wp200["projected_corr"][0]["wp_tot"] == pytest.approx(420.0, rel=0.01)
+
+    # Fallback notice logged & recorded when halomod is absent under halo_solver="auto"
+    _install_stub_halotools(monkeypatch, include_halomod=False)
+    res_ht_fb = mod_ht.compute({}, _defaults("halotools", halo_model="tinker10", figure=False))
+    assert res_ht_fb["backend_used"] == "halotools"
+    assert res_ht_fb["fallback_notice"] is not None
+    # Verify Tinker+10 HMF integral and reasonable galaxy density (~1e-3 - 1e-2 h^3/Mpc^3, not 19x inflated)
+    nu_grid = np.geomspace(1.0e-4, 20.0, 20000)
+    f_t10 = nu_grid * 0.368 * (1.0 + (0.589 * nu_grid) ** 1.458) * (nu_grid ** (-0.486)) * np.exp(-0.5 * 0.864 * nu_grid ** 2)
+    norm_t10 = float(np.trapezoid(f_t10, np.log(nu_grid)) if hasattr(np, "trapezoid") else np.trapz(f_t10, np.log(nu_grid)))
+    assert 0.95 < norm_t10 < 1.02
+    assert 1.0e-4 < res_ht_fb["n_gal_h3_mpc3"] < 2.0e-2
+
+    # 4. rebound: mass_scale on uploaded IC table & non-finite MEGNO/energy/orbital handling
+    calls_rb = _install_stub_rebound(monkeypatch)
+    mod_rb = _load_adapter("rebound")
+    calls_rb["masses"].clear()
+    mod_rb.compute(
+        {"initial_conditions": str(LAB_SPECS["rebound"]["demo"])},
+        _defaults("rebound", mass_scale=5.0, figure=False),
+    )
+    # Primary mass unchanged (1.0), companion masses scaled by 5.0
+    assert calls_rb["masses"][0] == pytest.approx(1.0)
+    assert calls_rb["masses"][1] == pytest.approx(0.00003 * 5.0)
+    assert calls_rb["masses"][2] == pytest.approx(0.00095 * 5.0)
+    assert calls_rb["masses"][3] == pytest.approx(0.00045 * 5.0)
+
+    # Non-finite energy / MEGNO / orbital elements must produce None / Non-finite (not 0.0 or 500.0)
+    import rebound as reb_stub
+
+    monkeypatch.setattr(reb_stub.Simulation, "megno", lambda self: float("nan"))
+    monkeypatch.setattr(reb_stub.Simulation, "energy", lambda self: float("nan") if self.t > 0.0 else -0.001)
+    monkeypatch.setattr(
+        reb_stub.Simulation,
+        "orbits",
+        lambda self, jacobi_masses=True: [types.SimpleNamespace(a=float("nan"), e=float("nan"), inc=float("nan")) for _ in self._elems],
+    )
+    res_nan = mod_rb.compute({}, _defaults("rebound", n_samples=20, figure=False))
+    assert res_nan["megno_final"] is None
+    assert res_nan["chaos_regime"] == "Non-finite (diverged)"
+    assert res_nan["lyapunov_time"] is None
+    assert res_nan["max_rel_energy_error"] is None
+    assert res_nan["rms_rel_energy_error"] is None
+    assert res_nan["bodies"][1]["final_e"] is None
+    assert res_nan["bodies"][1]["final_inc_deg"] is None
 
 
 def test_eazy_sextractor_validation_confinement_and_offline(monkeypatch, tmp_path: Path) -> None:
@@ -857,6 +1021,28 @@ def test_real_upstream_halotools_and_run_py_parity(tmp_path: Path) -> None:
     res2 = json.loads((job2 / "artifacts" / "results.json").read_text(encoding="utf-8"))
     assert res2["b_gal"] > res1["b_gal"]
     assert res2["n_gal_h3_mpc3"] < res1["n_gal_h3_mpc3"]
+
+    # Varying sat_conc_ratio under halomod changes small-scale 1-halo clustering
+    if res1["backend_used"] == "halomod":
+        proc3, job3, _ = _run_job(
+            "halotools",
+            py,
+            tmp_path / "ht3",
+            {},
+            _defaults("halotools", sat_conc_ratio=2.5, figure=False),
+        )
+        assert proc3.returncode == 0, proc3.stderr
+        res3 = json.loads((job3 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+        proc4, job4, _ = _run_job(
+            "halotools",
+            py,
+            tmp_path / "ht4",
+            {},
+            _defaults("halotools", sat_conc_ratio=1.0, figure=False),
+        )
+        assert proc4.returncode == 0, proc4.stderr
+        res4 = json.loads((job4 / "artifacts" / "results.json").read_text(encoding="utf-8"))
+        assert res3["projected_corr"][0]["wp_1h"] > res4["projected_corr"][0]["wp_1h"]
 
 
 def test_real_upstream_rebound_and_run_py_parity(tmp_path: Path) -> None:

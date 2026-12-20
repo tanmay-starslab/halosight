@@ -144,10 +144,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         if roots and not any(resolved.is_relative_to(r) for r in roots):
             raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        if not roots:
+            cur = p if p.is_absolute() else (Path.cwd().resolve() / p)
+            for anc in (cur, *cur.parents):
+                if anc == anc.parent:
+                    break
+                if anc.is_symlink():
+                    anc_res = anc.resolve(strict=True)
+                    anc_par_res = anc.parent.resolve(strict=True)
+                    if not anc_res.is_relative_to(anc_par_res):
+                        raise ValueError(f"{label} symlink {anc.name!r} escapes its parent directory")
 
         if resolved.suffix.lower() not in allowed_exts:
             raise ValueError(
@@ -238,7 +244,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError(f"Data table must contain at least 4 valid rows (got {len(xs)})")
         x_arr = np.asarray(xs, dtype=float)
         y_arr = np.asarray(ys, dtype=float)
-        if all(e is not None for e in errs):
+        has_err = [e is not None for e in errs]
+        if any(has_err) and not all(has_err):
+            raise ValueError("Data table mixes rows with and without y_err; provide y_err on every row or omit it")
+        if all(has_err):
             e_arr = np.asarray(errs, dtype=float)
         else:
             span = max(float(np.std(y_arr)), 1.0e-3)
@@ -325,12 +334,19 @@ def compute(inputs, opt, log=print, _plot_data=None):
     truth = np.asarray(spec["truth"], dtype=float)
     ndim = len(param_names)
 
+    def _decode_utf8(raw_bytes, label):
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{label} must be UTF-8 encoded text: {exc}") from exc
+
     rng = np.random.default_rng(seed)
     data_raw = inputs_map.get("data_table")
     if data_raw is not None and str(data_raw).strip():
         fname, raw_bytes = _read_confined_bytes(data_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Data table")
-        x_obs, y_obs, y_err = _parse_data_table(raw_bytes.decode("utf-8"))
+        x_obs, y_obs, y_err = _parse_data_table(_decode_utf8(raw_bytes, "Data table"))
         input_source = fname
+        is_synthetic = False
     else:
         x_obs = spec["x_grid"].copy()
         y_clean = _eval_model(model_name, x_obs, truth)
@@ -339,16 +355,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
         y_err = np.full_like(x_obs, sigma)
         y_obs = y_clean + rng.normal(0.0, sigma, size=x_obs.shape)
         input_source = f"synthetic_{model_name}"
+        is_synthetic = True
 
     n_data = int(len(x_obs))
     dof = max(1, n_data - ndim)
+    log_like_norm = -float(np.sum(np.log(math.sqrt(2.0 * math.pi) * y_err)))
 
     def _log_like(theta):
         pred = _eval_model(model_name, x_obs, theta)
         chi2 = float(np.sum(((y_obs - pred) / y_err) ** 2))
         if not math.isfinite(chi2):
             return -np.inf
-        return -0.5 * chi2
+        return -0.5 * chi2 + log_like_norm
 
     def _log_prob(theta):
         if np.any(theta < lo) or np.any(theta > hi):
@@ -385,7 +403,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
     if emcee_mod is not None:
         span = hi - lo
-        if input_source.startswith("synthetic_"):
+        if is_synthetic:
             centers = np.clip(truth + 0.03 * span * rng.standard_normal(ndim), lo + 0.02 * span, hi - 0.02 * span)
         else:
             cand = rng.uniform(lo, hi, size=(512, ndim))
@@ -454,11 +472,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
             nlive=n_live,
             rstate=dy_rng,
         )
+        maxiter_dyn = 2000
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet), warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            dsampler.run_nested(dlogz=dlogz, maxiter=2000, print_progress=False)
+            dsampler.run_nested(dlogz=dlogz, maxiter=maxiter_dyn, print_progress=False)
 
         dres = dsampler.results
+        n_iter_dyn = int(getattr(dres, "niter", len(dres.samples)))
+        dyn_converged = n_iter_dyn < maxiter_dyn
+        if not dyn_converged:
+            log(f"dynesty stopped at maxiter={maxiter_dyn} before reaching dlogz={dlogz}")
         logz = float(dres.logz[-1])
         logzerr = float(dres.logzerr[-1])
         info_h = float(dres.information[-1]) if hasattr(dres, "information") and len(dres.information) else None
@@ -485,8 +508,10 @@ def compute(inputs, opt, log=print, _plot_data=None):
         dynesty_res = {
             "version": dynesty_version,
             "n_live": n_live,
-            "n_iter": int(getattr(dres, "niter", len(dres.samples))),
+            "n_iter": n_iter_dyn,
             "n_calls": int(np.sum(getattr(dres, "ncall", [0]))),
+            "converged": dyn_converged,
+            "stopping_reason": "dlogz" if dyn_converged else "maxiter",
             "log_evidence": round(logz, 4),
             "log_evidence_err": round(logzerr, 4),
             "kl_information_h": fin(round(info_h, 4)) if info_h is not None else None,

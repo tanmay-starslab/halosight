@@ -101,6 +101,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
     except Exception:
         halotools_version = str(getattr(halotools, "__version__", "installed"))
 
+    fallback_notice = None
     halomod_mod = None
     halomod_version = None
     TracerHaloModel = None
@@ -120,6 +121,8 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     "Missing upstream package 'halomod'. Install the 'dyn' managed environment "
                     "(or run: pip install halomod)."
                 ) from exc
+            fallback_notice = "halomod unavailable; fell back to analytic halo-model approximation"
+            log(fallback_notice)
 
     if isinstance(inputs, (str, Path)):
         inputs_map = {"observations": str(inputs)}
@@ -166,10 +169,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         if roots and not any(resolved.is_relative_to(r) for r in roots):
             raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        if not roots:
+            cur = p if p.is_absolute() else (Path.cwd().resolve() / p)
+            for anc in (cur, *cur.parents):
+                if anc == anc.parent:
+                    break
+                if anc.is_symlink():
+                    anc_res = anc.resolve(strict=True)
+                    anc_par_res = anc.parent.resolve(strict=True)
+                    if not anc_res.is_relative_to(anc_par_res):
+                        raise ValueError(f"{label} symlink {anc.name!r} escapes its parent directory")
 
         if resolved.suffix.lower() not in allowed_exts:
             raise ValueError(
@@ -268,11 +277,17 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError("Observed clustering table contains zero valid rows")
         return kind or "wp", rows
 
+    def _decode_utf8(raw_bytes, label):
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{label} must be UTF-8 encoded text: {exc}") from exc
+
     obs_raw = inputs_map.get("observations")
     obs_kind, obs_rows = None, None
     if obs_raw is not None and str(obs_raw).strip():
         _, obs_bytes = _read_confined_bytes(obs_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Observed clustering table")
-        obs_kind, obs_rows = _parse_obs_clustering(obs_bytes.decode("utf-8"))
+        obs_kind, obs_rows = _parse_obs_clustering(_decode_utf8(obs_bytes, "Observed clustering table"))
 
     trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
 
@@ -285,7 +300,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         x1 = np.asarray(xi_1h, dtype=float)[ok][order]
         x2 = np.asarray(xi_2h, dtype=float)[ok][order]
         xt = np.asarray(xi_tot, dtype=float)[ok][order]
-        pi_grid = np.linspace(0.0, pi_max, 96)
+        pi_grid = np.concatenate(([0.0], np.geomspace(1.0e-3, pi_max, 256)))
         out = []
         for rp in rp_grid:
             rr = np.sqrt(rp * rp + pi_grid * pi_grid)
@@ -391,15 +406,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 Neff=3.046,
                 m_nu=[0.0, 0.0, 0.06] * u.eV,
             )
-            thm = TracerHaloModel(
-                z=z,
-                sigma_8=sigma_8,
-                n=n_s,
-                cosmo_model=cosmo,
-                hmf_model=hmf_name,
-                bias_model=bias_name,
-                hod_model="Zheng05",
-                hod_params={
+            thm_kwargs = {
+                "z": z,
+                "sigma_8": sigma_8,
+                "n": n_s,
+                "cosmo_model": cosmo,
+                "hmf_model": hmf_name,
+                "bias_model": bias_name,
+                "hod_model": "Zheng05",
+                "hod_params": {
                     "M_min": log_m_min,
                     "sig_logm": sigma_log_m,
                     "M_0": log_m0,
@@ -407,10 +422,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     "alpha": alpha,
                     "central": modulate,
                 },
-            )
-            if abs(sat_conc_ratio - 1.0) > 1.0e-4 and hasattr(thm, "tracer_concentration_params"):
-                # Apply satellite concentration boost if supported, otherwise reflected in diagnostic
-                pass
+            }
+            if abs(sat_conc_ratio - 1.0) > 1.0e-4:
+                thm_kwargs["tracer_profile_model"] = "NFW"
+                thm_kwargs["tracer_concentration_model"] = "Duffy08"
+                thm_kwargs["tracer_concentration_params"] = {"norm": sat_conc_ratio}
+            thm = TracerHaloModel(**thm_kwargs)
 
             lm_src = np.log10(np.maximum(np.asarray(thm.m, dtype=float), 1.0))
             order_m = np.argsort(lm_src)
@@ -451,8 +468,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
             f_nu = big_a * math.sqrt(2.0 * a_st / math.pi) * (1.0 + (a_st * nu_m ** 2) ** (-p_st)) * (nu_m) * np.exp(-0.5 * a_st * nu_m ** 2)
             bh_out = 1.0 + (a_st * nu_m ** 2 - 1.0) / 1.686 + (2.0 * p_st / 1.686) / (1.0 + (a_st * nu_m ** 2) ** p_st)
         else:
-            # Tinker+10 HMF & bias approximation at Delta=200
-            f_nu = 0.368 * (1.0 + (0.589 * nu_m) ** (-2.5)) * (nu_m ** 0.5) * np.exp(-0.5 * 0.864 * nu_m ** 2)
+            # Tinker+10 Eq. (8) at Delta=200: alpha=0.368, beta=0.589, gamma=0.864, -2*phi=+1.458, 2*eta=-0.486
+            # Include the nu factor so f_nu represents nu * f(nu) in dn/dlnM = (rho_m/M) * nu * f(nu) * |dln(sigma)/dlnM|
+            f_nu = (
+                nu_m
+                * 0.368
+                * (1.0 + (0.589 * nu_m) ** 1.458)
+                * (nu_m ** (-0.486))
+                * np.exp(-0.5 * 0.864 * nu_m ** 2)
+            )
             y_d = math.log10(200.0)
             big_a_b = 1.0 + 0.24 * y_d * math.exp(-((4.0 / y_d) ** 4))
             a_b = 0.44 * y_d - 0.88
@@ -559,17 +583,26 @@ def compute(inputs, opt, log=print, _plot_data=None):
         else:
             xp = k_out
             yp = pgg_out
-        for r in obs_rows:
+        x_lo, x_hi = float(xp[0]), float(xp[-1])
+        in_range_rows = [r for r in obs_rows if x_lo <= r["x"] <= x_hi]
+        if not in_range_rows:
+            raise ValueError(
+                f"Observed {obs_kind} x coordinates fall outside model grid [{x_lo:.4g}, {x_hi:.4g}]"
+            )
+        for r in in_range_rows:
             pred = float(np.exp(np.interp(math.log(r["x"]), np.log(xp), np.log(np.maximum(yp, 1.0e-30)))))
             d = r["y"] - pred
             diffs.append(d)
             if r["err"] is not None:
                 chi2_terms.append((d / r["err"]) ** 2)
+        dof_obs = len(chi2_terms)
         obs_comparison = {
             "observable": obs_kind,
-            "n_points": len(obs_rows),
+            "n_points": len(in_range_rows),
+            "n_points_skipped": len(obs_rows) - len(in_range_rows),
             "rms_residual": round(math.sqrt(sum(d * d for d in diffs) / len(diffs)), 4),
-            "reduced_chi2": round(sum(chi2_terms) / len(chi2_terms), 4) if chi2_terms else None,
+            "dof": dof_obs if chi2_terms else None,
+            "reduced_chi2": round(sum(chi2_terms) / dof_obs, 4) if chi2_terms else None,
         }
 
     if _plot_data is not None:
@@ -583,6 +616,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "halotools_version": halotools_version,
         "halomod_version": halomod_version,
         "backend_used": backend_used,
+        "fallback_notice": fallback_notice,
         "survey_preset": survey_preset,
         "halo_model": halo_model,
         "redshift": z,
@@ -657,13 +691,15 @@ def _table(columns, rows):
 
 
 def model(ctx, inputs, options):
-    ctx.progress(None, f"running halotools HOD & halo-model clustering (z={options['redshift']:.2f})")
+    sp = str(options.get("survey_preset", "custom")).strip().lower()
+    z_label = f"preset={sp}" if sp != "custom" else f"z={options['redshift']:.2f}"
+    ctx.progress(None, f"running halotools HOD & halo-model clustering ({z_label})")
     plot_data = {} if options["figure"] else None
     res = compute(inputs, options, log=ctx.log, _plot_data=plot_data)
     ctx.engine("HOD occupation modeling", "halotools", res["halotools_version"], module="halotools")
     if res["halomod_version"] is not None and res["backend_used"] == "halomod":
         ctx.engine("halo-model clustering", "halomod", res["halomod_version"], module="halomod")
-    ctx.progress(0.75, "writing results")
+    ctx.progress(0.75, f"writing results (z={res['redshift']:.2f})")
 
     sum_cols = [
         {"id": "metric", "label": "Metric"},

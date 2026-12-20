@@ -182,10 +182,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         if roots and not any(resolved.is_relative_to(r) for r in roots):
             raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        if not roots:
+            cur = p if p.is_absolute() else (Path.cwd().resolve() / p)
+            for anc in (cur, *cur.parents):
+                if anc == anc.parent:
+                    break
+                if anc.is_symlink():
+                    anc_res = anc.resolve(strict=True)
+                    anc_par_res = anc.parent.resolve(strict=True)
+                    if not anc_res.is_relative_to(anc_par_res):
+                        raise ValueError(f"{label} symlink {anc.name!r} escapes its parent directory")
 
         suffix = resolved.suffix.lower()
         if suffix not in allowed_exts:
@@ -218,6 +224,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
         if len(raw_bytes) > max_bytes:
             raise ValueError(f"{label} {p.name!r} exceeds maximum allowed size ({max_bytes} bytes)")
         return resolved.name, suffix, raw_bytes
+
+    def _decode_utf8(raw_bytes, label):
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{label} must be UTF-8 encoded text: {exc}") from exc
 
     def _parse_photometry(raw_text):
         sep_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
@@ -258,7 +270,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 try:
                     lam_um = float(rmap[wk])
                     f_val = float(rmap[fk])
-                    e_val = float(rmap[ek]) if ek is not None else max(abs(f_val) * 0.08, 0.02)
+                    e_val = float(rmap[ek]) if ek is not None else None
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric photometry on row {line_no}: {line!r}") from exc
             else:
@@ -266,16 +278,25 @@ def compute(inputs, opt, log=print, _plot_data=None):
                     bname = parts[0]
                     lam_um = float(parts[1])
                     f_val = float(parts[2])
-                    e_val = float(parts[3]) if len(parts) >= 4 else max(abs(f_val) * 0.08, 0.02)
+                    e_val = float(parts[3]) if len(parts) >= 4 else None
                 except ValueError as exc:
                     raise ValueError(f"Non-numeric photometry on row {line_no}: {line!r}") from exc
             if not (math.isfinite(lam_um) and lam_um > 0.05 and lam_um < 100.0):
                 raise ValueError(f"Row {line_no} wavelength lambda_um={lam_um} must be in (0.05, 100) um")
-            if not (math.isfinite(f_val) and math.isfinite(e_val) and e_val > 0.0):
-                raise ValueError(f"Row {line_no} contains invalid flux or flux_err")
+            if not math.isfinite(f_val):
+                raise ValueError(f"Row {line_no} contains non-finite flux")
+            if e_val is not None and (not math.isfinite(e_val) or e_val <= 0.0):
+                raise ValueError(f"Row {line_no} contains invalid flux_err")
             bands.append({"band": str(bname), "lambda_um": lam_um, "flux_ujy": f_val, "flux_err_ujy": e_val})
         if len(bands) < 3:
             raise ValueError(f"Photometry table must have at least 3 bands (got {len(bands)})")
+        if any(b["flux_err_ujy"] is None for b in bands):
+            abs_fluxes = [abs(b["flux_ujy"]) for b in bands if abs(b["flux_ujy"]) > 0.0]
+            ref_flux = float(np.median(abs_fluxes)) if abs_fluxes else 1.0
+            floor = max(0.02 * ref_flux, 1.0e-30)
+            for b in bands:
+                if b["flux_err_ujy"] is None:
+                    b["flux_err_ujy"] = max(abs(b["flux_ujy"]) * 0.08, floor)
         bands.sort(key=lambda b: b["lambda_um"])
         return bands
 
@@ -300,7 +321,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             sep_map = {"auto": None, "whitespace": None, "comma": ",", "tab": "\t"}
             sep = sep_map[delim_opt]
             rows = []
-            for raw_line in raw_bytes.decode("utf-8").splitlines():
+            for raw_line in _decode_utf8(raw_bytes, "2D image").splitlines():
                 line = raw_line.strip()
                 if not line or line.startswith("#"):
                     continue
@@ -315,10 +336,15 @@ def compute(inputs, opt, log=print, _plot_data=None):
             arr = np.asarray(rows, dtype=np.float64)
         if arr.shape[0] < 16 or arr.shape[1] < 16:
             raise ValueError(f"Uploaded 2D image shape {arr.shape} must be at least 16x16")
-        if not np.all(np.isfinite(arr)):
-            med = float(np.nanmedian(arr)) if np.any(np.isfinite(arr)) else 0.0
-            arr = np.where(np.isfinite(arr), arr, med)
-        return np.ascontiguousarray(arr, dtype=np.float64)
+        finite_mask = np.isfinite(arr)
+        if not np.any(finite_mask):
+            raise ValueError("Uploaded 2D image contains no finite pixels")
+        if not np.all(finite_mask):
+            img_mask = np.ascontiguousarray(~finite_mask, dtype=bool)
+            arr = np.where(finite_mask, arr, 0.0)
+        else:
+            img_mask = None
+        return np.ascontiguousarray(arr, dtype=np.float64), img_mask
 
     preset_catalogs = {
         "jwst_highz_dropout": [
@@ -382,7 +408,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         phot_raw = inputs_map.get("photometry")
         if phot_raw is not None and str(phot_raw).strip():
             fname, _, raw_bytes = _read_confined_bytes(phot_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Photometry table")
-            bands = _parse_photometry(raw_bytes.decode("utf-8"))
+            bands = _parse_photometry(_decode_utf8(raw_bytes, "Photometry table"))
             phot_source = fname
         else:
             bands = preset_catalogs[preset]
@@ -437,7 +463,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
         f_obs = np.array([b["flux_ujy"] for b in bands], dtype=float)
         f_err = np.array([b["flux_err_ujy"] for b in bands], dtype=float)
         sig_tot = np.sqrt(f_err ** 2 + (sys_err * np.maximum(f_obs, 0.0)) ** 2)
-        inv_sig = 1.0 / np.maximum(sig_tot, 1.0e-9)
+        inv_sig = 1.0 / np.maximum(sig_tot, 1.0e-30)
 
         zgrid = np.arange(z_min, z_max + 0.5 * z_step, z_step)
         zgrid = zgrid[zgrid <= z_max + 1.0e-9]
@@ -503,7 +529,6 @@ def compute(inputs, opt, log=print, _plot_data=None):
             for k, nm in enumerate(t_names)
         ]
 
-        # Also evaluate eazy.templates.Template.integrate_filter at z_peak as direct cross-check
         eazy_best_pred = model_flux_grid[best_iz]
         band_fits = [
             {
@@ -515,11 +540,12 @@ def compute(inputs, opt, log=print, _plot_data=None):
             }
             for j in range(n_f)
         ]
-        # Downsample p(z) table for compact JSON/table storage
+        # Downsample p(z) table for compact JSON/table storage while preserving exact z_peak bin
         stride = max(1, len(zgrid) // 120)
+        pz_indices = sorted(set(range(0, len(zgrid), stride)) | {best_iz})
         pz_curve = [
             {"z": round(float(zgrid[i]), 4), "pz": round(float(pz[i]), 6), "chi2": round(float(chi2_grid[i]), 4)}
-            for i in range(0, len(zgrid), stride)
+            for i in pz_indices
         ]
 
         eazy_res = {
@@ -550,7 +576,7 @@ def compute(inputs, opt, log=print, _plot_data=None):
             fname_img, suffix_img, raw_img_bytes = _read_confined_bytes(
                 img_raw, {".fits", ".csv", ".tsv", ".dat", ".txt"}, 32_000_000, "2D image"
             )
-            data = _parse_image_2d(suffix_img, raw_img_bytes)
+            data, img_mask = _parse_image_2d(suffix_img, raw_img_bytes)
             img_source = fname_img
         else:
             rng = np.random.default_rng(seed)
@@ -567,23 +593,40 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 sig_s = sigma_psf * float(rng.uniform(0.9, 1.4))
                 data += amp * np.exp(-0.5 * ((xx - cx) ** 2 + (yy - cy) ** 2) / (sig_s * sig_s))
             data = np.ascontiguousarray(data, dtype=np.float64)
+            img_mask = None
             img_source = "synthetic_field"
 
-        bkg = sep_mod.Background(data)
+        bkg = sep_mod.Background(data, mask=img_mask) if img_mask is not None else sep_mod.Background(data)
         data_sub = data - np.asarray(bkg.back(), dtype=np.float64)
         global_bkg = float(bkg.globalback)
-        global_rms = max(float(bkg.globalrms), 1.0e-6)
-        objects = sep_mod.extract(data_sub, detect_thresh, err=global_rms, minarea=detect_minarea)
+        raw_rms = float(bkg.globalrms)
+        if not math.isfinite(raw_rms):
+            raise ValueError("SEP background RMS is non-finite")
+        global_rms = max(raw_rms, 1.0e-30)
+        extract_kw = {"err": global_rms, "minarea": detect_minarea}
+        if img_mask is not None:
+            extract_kw["mask"] = img_mask
+        objects = sep_mod.extract(data_sub, detect_thresh, **extract_kw)
         n_det = int(len(objects))
         sources = []
         if n_det > 0:
+            ap_kw = {"err": global_rms}
+            kr_kw = {}
+            ell_kw = {"subpix": 1, "err": global_rms}
+            r50_kw = {"subpix": 5}
+            if img_mask is not None:
+                ap_kw["mask"] = img_mask
+                kr_kw["mask"] = img_mask
+                ell_kw["mask"] = img_mask
+                r50_kw["mask"] = img_mask
             flux_ap, ferr_ap, flag_ap = sep_mod.sum_circle(
-                data_sub, objects["x"], objects["y"], aperture_r, err=global_rms
+                data_sub, objects["x"], objects["y"], aperture_r, **ap_kw
             )
             kr, _ = sep_mod.kron_radius(
-                data_sub, objects["x"], objects["y"], objects["a"], objects["b"], objects["theta"], 6.0
+                data_sub, objects["x"], objects["y"], objects["a"], objects["b"], objects["theta"], 6.0, **kr_kw
             )
-            kr_safe = np.maximum(np.asarray(kr, dtype=float), 1.5)
+            kr_arr = np.asarray(kr, dtype=float)
+            kr_safe = np.where(np.isfinite(kr_arr), np.maximum(kr_arr, 1.5), 1.5)
             flux_auto, ferr_auto, flag_auto = sep_mod.sum_ellipse(
                 data_sub,
                 objects["x"],
@@ -592,54 +635,69 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 objects["b"],
                 objects["theta"],
                 2.5 * kr_safe,
-                subpix=1,
-                err=global_rms,
+                **ell_kw,
             )
+            flux_auto_arr = np.asarray(flux_auto, dtype=float)
+            pos_flux = np.isfinite(flux_auto_arr) & (flux_auto_arr > 0.0)
+            norm_flux = np.where(pos_flux, flux_auto_arr, 1.0)
             r50, _ = sep_mod.flux_radius(
                 data_sub,
                 objects["x"],
                 objects["y"],
                 6.0 * np.maximum(objects["a"], 1.0),
                 0.5,
-                normflux=np.maximum(flux_auto, 1.0e-6),
-                subpix=5,
+                normflux=norm_flux,
+                **r50_kw,
             )
-            order = np.argsort(-np.asarray(flux_auto, dtype=float))
+            r50_arr = np.where(pos_flux, np.asarray(r50, dtype=float), np.nan)
+            has_obj_flag = "flag" in (objects.dtype.names or ())
+            order = np.argsort(-np.where(np.isfinite(flux_auto_arr), flux_auto_arr, -np.inf))
+
+            def _fmt_flux(v):
+                fv = fin(v)
+                if fv is None:
+                    return None
+                return round(fv, 3) if abs(fv) >= 1.0 else fv
+
             for rank, idx in enumerate(order[:64], start=1):
-                fa = float(flux_auto[idx])
-                fea = max(float(ferr_auto[idx]), 1.0e-6)
+                fa = float(flux_auto_arr[idx])
+                fea = float(ferr_auto[idx])
                 fap = float(flux_ap[idx])
-                mag_auto = mag_zp - 2.5 * math.log10(max(fa, 1.0e-6))
+                mag_auto = round(mag_zp - 2.5 * math.log10(fa), 4) if (math.isfinite(fa) and fa > 0.0) else None
+                snr_val = round(fa / fea, 2) if (math.isfinite(fa) and math.isfinite(fea) and fea > 0.0) else None
                 a_px = float(objects["a"][idx])
                 b_px = float(objects["b"][idx])
-                ellip = 1.0 - b_px / max(a_px, 1.0e-6)
+                ellip = 1.0 - b_px / max(a_px, 1.0e-30)
+                obj_flag = int(objects["flag"][idx]) if has_obj_flag else 0
                 sources.append({
                     "id": rank,
                     "x_px": round(float(objects["x"][idx]), 3),
                     "y_px": round(float(objects["y"][idx]), 3),
-                    "flux_auto_adu": round(fa, 3),
-                    "flux_auto_err_adu": round(fea, 3),
-                    "flux_aper_adu": round(fap, 3),
-                    "snr": round(fa / fea, 2),
-                    "mag_auto": round(mag_auto, 4),
+                    "flux_auto_adu": _fmt_flux(fa),
+                    "flux_auto_err_adu": _fmt_flux(fea),
+                    "flux_aper_adu": _fmt_flux(fap),
+                    "snr": snr_val,
+                    "mag_auto": mag_auto,
                     "kron_radius_px": round(float(kr_safe[idx]), 3),
-                    "flux_radius_r50_px": fin(round(float(r50[idx]), 3)),
+                    "flux_radius_r50_px": fin(round(float(r50_arr[idx]), 3)) if math.isfinite(r50_arr[idx]) else None,
                     "ellipticity": round(max(0.0, min(1.0, ellip)), 4),
-                    "flag": int(flag_auto[idx] | flag_ap[idx]),
+                    "flag": int(obj_flag | int(flag_auto[idx]) | int(flag_ap[idx])),
                 })
 
         sep_res = {
             "sep_version": sep_version,
             "input_source": img_source,
             "image_shape": [int(data.shape[0]), int(data.shape[1])],
+            "aperture_radius_px": aperture_r,
             "global_background_adu": round(global_bkg, 4),
-            "global_rms_adu": round(global_rms, 4),
+            "global_rms_adu": round(global_rms, 4) if abs(global_rms) >= 1.0e-3 else global_rms,
             "n_detected": n_det,
             "sources": sources,
         }
         if _plot_data is not None:
             _plot_data["data_sub"] = data_sub.tolist()
             _plot_data["sources"] = sources
+            _plot_data["aperture_radius_px"] = aperture_r
 
     return {
         "eazy_version": eazy_version,
@@ -687,10 +745,11 @@ def _figure(res, png_path, plot_data=None):
     if has_sep:
         ax = axes[ax_idx]
         img = np.asarray(src.get("data_sub", np.zeros((32, 32))), dtype=float)
-        rms = max(float(res["sep"]["global_rms_adu"]), 1.0e-3)
+        rms = max(float(res["sep"]["global_rms_adu"]), 1.0e-30)
+        ap_r = float(src.get("aperture_radius_px") or res["sep"].get("aperture_radius_px") or 4.0)
         ax.imshow(img, origin="lower", cmap="gray_r", vmin=-2.0 * rms, vmax=10.0 * rms)
         for s in res["sep"]["sources"]:
-            circ = plt.Circle((s["x_px"], s["y_px"]), radius=4.0, fill=False, edgecolor="#ef4444", lw=1.2)
+            circ = plt.Circle((s["x_px"], s["y_px"]), radius=ap_r, fill=False, edgecolor="#ef4444", lw=1.2)
             ax.add_patch(circ)
         ax.set_xlabel("x (px)")
         ax.set_ylabel("y (px)")

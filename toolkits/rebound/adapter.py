@@ -121,10 +121,16 @@ def compute(inputs, opt, log=print, _plot_data=None):
 
         if roots and not any(resolved.is_relative_to(r) for r in roots):
             raise ValueError(f"{label} path {p.name!r} is outside allowed input roots")
-        if p.is_symlink() and not roots:
-            parent_res = p.parent.resolve()
-            if not resolved.is_relative_to(parent_res):
-                raise ValueError(f"{label} symlink {p.name!r} escapes its parent directory")
+        if not roots:
+            cur = p if p.is_absolute() else (Path.cwd().resolve() / p)
+            for anc in (cur, *cur.parents):
+                if anc == anc.parent:
+                    break
+                if anc.is_symlink():
+                    anc_res = anc.resolve(strict=True)
+                    anc_par_res = anc.parent.resolve(strict=True)
+                    if not anc_res.is_relative_to(anc_par_res):
+                        raise ValueError(f"{label} symlink {anc.name!r} escapes its parent directory")
 
         if resolved.suffix.lower() not in allowed_exts:
             raise ValueError(
@@ -238,45 +244,54 @@ def compute(inputs, opt, log=print, _plot_data=None):
             raise ValueError("Primary body (row 1) must have strictly positive mass")
         return bodies
 
+    def _decode_utf8(raw_bytes, label):
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{label} must be UTF-8 encoded text: {exc}") from exc
+
     def _preset_bodies(name):
         if name == "kozai_lidov_triple":
             return [
                 {"mode": "elements", "name": "Host Star", "m": 1.0, "a": 0.0},
-                {"mode": "elements", "name": "Inner Planet", "m": 0.00095 * mass_scale, "a": 1.0, "e": 0.08, "inc": math.radians(5.0), "omega": math.radians(20.0), "Omega": 0.0, "f": 0.0},
-                {"mode": "elements", "name": "Inclined Perturber", "m": 0.20 * mass_scale, "a": 3.8, "e": 0.15, "inc": math.radians(72.0), "omega": math.radians(90.0), "Omega": math.radians(40.0), "f": math.radians(150.0)},
+                {"mode": "elements", "name": "Inner Planet", "m": 0.00095, "a": 1.0, "e": 0.08, "inc": math.radians(5.0), "omega": math.radians(20.0), "Omega": 0.0, "f": 0.0},
+                {"mode": "elements", "name": "Inclined Perturber", "m": 0.20, "a": 3.8, "e": 0.15, "inc": math.radians(72.0), "omega": math.radians(90.0), "Omega": math.radians(40.0), "f": math.radians(150.0)},
             ], 1.0 / (2.0 * math.pi), "yr"
         if name == "binary_smbh_disk":
             return [
                 {"mode": "elements", "name": "SMBH Primary", "m": 1.0, "a": 0.0},
-                {"mode": "elements", "name": "SMBH Secondary", "m": 0.35 * mass_scale, "a": 0.5, "e": 0.2, "inc": 0.0, "omega": 0.0, "Omega": 0.0, "f": math.radians(180.0)},
-                {"mode": "elements", "name": "Circumbinary Ring A", "m": 1.0e-5 * mass_scale, "a": 1.8, "e": 0.05, "inc": math.radians(4.0), "omega": 0.0, "Omega": 0.0, "f": 0.0},
-                {"mode": "elements", "name": "Circumbinary Ring B", "m": 1.0e-5 * mass_scale, "a": 2.4, "e": 0.08, "inc": math.radians(6.0), "omega": math.radians(60.0), "Omega": 0.0, "f": math.radians(120.0)},
+                {"mode": "elements", "name": "SMBH Secondary", "m": 0.35, "a": 0.5, "e": 0.2, "inc": 0.0, "omega": 0.0, "Omega": 0.0, "f": math.radians(180.0)},
+                {"mode": "elements", "name": "Circumbinary Ring A", "m": 1.0e-5, "a": 1.8, "e": 0.05, "inc": math.radians(4.0), "omega": 0.0, "Omega": 0.0, "f": 0.0},
+                {"mode": "elements", "name": "Circumbinary Ring B", "m": 1.0e-5, "a": 2.4, "e": 0.08, "inc": math.radians(6.0), "omega": math.radians(60.0), "Omega": 0.0, "f": math.radians(120.0)},
             ], 1.49099, "kyr"
         if name == "solar_system_giants":
             return [
                 {"mode": "elements", "name": "Sun", "m": 1.0, "a": 0.0},
-                {"mode": "elements", "name": "Jupiter", "m": 9.5479e-4 * mass_scale, "a": 5.203, "e": 0.0489, "inc": math.radians(1.30), "omega": math.radians(273.8), "Omega": math.radians(100.5), "f": 0.0},
-                {"mode": "elements", "name": "Saturn", "m": 2.8588e-4 * mass_scale, "a": 9.537, "e": 0.0565, "inc": math.radians(2.49), "omega": math.radians(339.4), "Omega": math.radians(113.7), "f": math.radians(80.0)},
-                {"mode": "elements", "name": "Uranus", "m": 4.3662e-5 * mass_scale, "a": 19.19, "e": 0.0457, "inc": math.radians(0.77), "omega": math.radians(96.9), "Omega": math.radians(74.0), "f": math.radians(170.0)},
-                {"mode": "elements", "name": "Neptune", "m": 5.1514e-5 * mass_scale, "a": 30.07, "e": 0.0113, "inc": math.radians(1.77), "omega": math.radians(273.2), "Omega": math.radians(131.8), "f": math.radians(250.0)},
+                {"mode": "elements", "name": "Jupiter", "m": 9.5479e-4, "a": 5.203, "e": 0.0489, "inc": math.radians(1.30), "omega": math.radians(273.8), "Omega": math.radians(100.5), "f": 0.0},
+                {"mode": "elements", "name": "Saturn", "m": 2.8588e-4, "a": 9.537, "e": 0.0565, "inc": math.radians(2.49), "omega": math.radians(339.4), "Omega": math.radians(113.7), "f": math.radians(80.0)},
+                {"mode": "elements", "name": "Uranus", "m": 4.3662e-5, "a": 19.19, "e": 0.0457, "inc": math.radians(0.77), "omega": math.radians(96.9), "Omega": math.radians(74.0), "f": math.radians(170.0)},
+                {"mode": "elements", "name": "Neptune", "m": 5.1514e-5, "a": 30.07, "e": 0.0113, "inc": math.radians(1.77), "omega": math.radians(273.2), "Omega": math.radians(131.8), "f": math.radians(250.0)},
             ], 1.0 / (2.0 * math.pi), "yr"
         return [
             {"mode": "elements", "name": "Host Star", "m": 1.0, "a": 0.0},
-            {"mode": "elements", "name": "Inner Super-Earth", "m": 3.0e-5 * mass_scale, "a": 0.45, "e": 0.04, "inc": math.radians(1.2), "omega": math.radians(25.0), "Omega": 0.0, "f": 0.0},
-            {"mode": "elements", "name": "Resonant Giant b", "m": 9.5e-4 * mass_scale, "a": 1.00, "e": 0.05, "inc": math.radians(0.5), "omega": math.radians(60.0), "Omega": 0.0, "f": math.radians(120.0)},
-            {"mode": "elements", "name": "Resonant Giant c", "m": 4.5e-4 * mass_scale, "a": 1.59, "e": 0.06, "inc": math.radians(1.8), "omega": math.radians(190.0), "Omega": 0.0, "f": math.radians(240.0)},
+            {"mode": "elements", "name": "Inner Super-Earth", "m": 3.0e-5, "a": 0.45, "e": 0.04, "inc": math.radians(1.2), "omega": math.radians(25.0), "Omega": 0.0, "f": 0.0},
+            {"mode": "elements", "name": "Resonant Giant b", "m": 9.5e-4, "a": 1.00, "e": 0.05, "inc": math.radians(0.5), "omega": math.radians(60.0), "Omega": 0.0, "f": math.radians(120.0)},
+            {"mode": "elements", "name": "Resonant Giant c", "m": 4.5e-4, "a": 1.59, "e": 0.06, "inc": math.radians(1.8), "omega": math.radians(190.0), "Omega": 0.0, "f": math.radians(240.0)},
         ], 1.0 / (2.0 * math.pi), "yr"
 
     ic_raw = inputs_map.get("initial_conditions")
     if ic_raw is not None and str(ic_raw).strip():
         fname, ic_bytes = _read_confined_bytes(ic_raw, {".csv", ".tsv", ".dat", ".txt"}, 16_000_000, "Initial conditions table")
-        bodies_spec = _parse_ic_table(ic_bytes.decode("utf-8"))
+        bodies_spec = _parse_ic_table(_decode_utf8(ic_bytes, "Initial conditions table"))
         time_scale = 1.0 / (2.0 * math.pi)
         time_unit = "yr"
         input_source = fname
     else:
         bodies_spec, time_scale, time_unit = _preset_bodies(preset)
         input_source = f"preset:{preset}"
+
+    for body in bodies_spec[1:]:
+        body["m"] *= mass_scale
 
     t_end_code = t_end / time_scale
     dt_code = dt / time_scale
@@ -325,27 +340,35 @@ def compute(inputs, opt, log=print, _plot_data=None):
         en = float(sim.energy())
         lv = sim.angular_momentum()
         ln = math.sqrt(sum(float(c) ** 2 for c in lv))
-        re = (en - e0) / e_denom
-        rl = (ln - l0) / l_denom
+        re = fin((en - e0) / e_denom)
+        rl = fin((ln - l0) / l_denom)
         times.append(round(t_phys, 5))
-        rel_e_err.append(re if math.isfinite(re) else 0.0)
-        rel_l_err.append(rl if math.isfinite(rl) else 0.0)
+        rel_e_err.append(re)
+        rel_l_err.append(rl)
         if megno_active and float(sim.t) > 1.0e-12:
-            ym = max(-100.0, min(500.0, float(sim.megno())))
-            megno_series.append(round(ym, 5) if math.isfinite(ym) else 0.0)
-        else:
+            raw_ym = fin(sim.megno())
+            if raw_ym is None:
+                megno_series.append(None)
+            else:
+                ym = max(-100.0, min(500.0, raw_ym))
+                megno_series.append(round(ym, 5))
+        elif megno_active:
             megno_series.append(0.0)
+        else:
+            megno_series.append(None)
         for i in range(n_bodies):
             p = sim.particles[i]
-            traj[i]["x"].append(float(p.x))
-            traj[i]["y"].append(float(p.y))
-            traj[i]["z"].append(float(p.z))
+            traj[i]["x"].append(fin(p.x))
+            traj[i]["y"].append(fin(p.y))
+            traj[i]["z"].append(fin(p.z))
         orbits = sim.orbits(jacobi_masses=True)
         for i in range(1, n_bodies):
             o = orbits[i - 1]
+            e_val = fin(o.e)
+            inc_val = fin(o.inc)
             traj[i]["a_series"].append(fin(o.a))
-            traj[i]["e_series"].append(max(0.0, fin(o.e) or 0.0))
-            traj[i]["inc_deg_series"].append(round(math.degrees(fin(o.inc) or 0.0), 4))
+            traj[i]["e_series"].append(max(0.0, e_val) if e_val is not None else None)
+            traj[i]["inc_deg_series"].append(round(math.degrees(inc_val), 4) if inc_val is not None else None)
 
     _record()
     for k in range(1, n_samples):
@@ -356,25 +379,40 @@ def compute(inputs, opt, log=print, _plot_data=None):
             sim.integrate(t_target, exact_finish_time=0)
         _record()
 
-    max_rel_e = max((abs(v) for v in rel_e_err), default=0.0)
-    rms_rel_e = math.sqrt(sum(v * v for v in rel_e_err) / max(1, len(rel_e_err)))
-    max_rel_l = max((abs(v) for v in rel_l_err), default=0.0)
-    megno_final = megno_series[-1] if megno_series else 0.0
+    if any(v is None for v in rel_e_err) or not rel_e_err:
+        max_rel_e = None
+        rms_rel_e = None
+    else:
+        max_rel_e = max(abs(v) for v in rel_e_err)
+        rms_rel_e = math.sqrt(sum(v * v for v in rel_e_err) / len(rel_e_err))
+
+    if any(v is None for v in rel_l_err) or not rel_l_err:
+        max_rel_l = None
+    else:
+        max_rel_l = max(abs(v) for v in rel_l_err)
+
     if not enable_megno:
+        megno_final = None
         chaos_regime = "Disabled"
         lyapunov_time = None
     elif not megno_active:
+        megno_final = None
         chaos_regime = "Unsupported (leapfrog)"
         lyapunov_time = None
-    elif megno_final > 2.6:
-        chaos_regime = "Chaotic"
-        lyapunov_time = round(t_end / (2.0 * max(megno_final, 1.0e-6)), 4)
-    elif megno_final < 1.5:
-        chaos_regime = "Periodic / Resonant"
-        lyapunov_time = None
     else:
-        chaos_regime = "Quasi-Periodic (Regular)"
-        lyapunov_time = None
+        megno_final = megno_series[-1] if megno_series else None
+        if megno_final is None:
+            chaos_regime = "Non-finite (diverged)"
+            lyapunov_time = None
+        elif megno_final > 2.6:
+            chaos_regime = "Chaotic"
+            lyapunov_time = round(t_end / (2.0 * max(megno_final, 1.0e-6)), 4)
+        elif megno_final < 1.5:
+            chaos_regime = "Periodic / Resonant"
+            lyapunov_time = None
+        else:
+            chaos_regime = "Quasi-Periodic (Regular)"
+            lyapunov_time = None
 
     body_summaries = []
     for i, tr in enumerate(traj):
@@ -389,16 +427,18 @@ def compute(inputs, opt, log=print, _plot_data=None):
                 "inc_max_deg": None,
             })
         else:
-            a_vals = [v for v in tr["a_series"] if v is not None]
-            e_vals = tr["e_series"]
-            inc_vals = tr["inc_deg_series"]
+            last_a = tr["a_series"][-1] if tr["a_series"] else None
+            last_e = tr["e_series"][-1] if tr["e_series"] else None
+            last_inc = tr["inc_deg_series"][-1] if tr["inc_deg_series"] else None
+            e_vals = [v for v in tr["e_series"] if v is not None]
+            inc_vals = [v for v in tr["inc_deg_series"] if v is not None]
             body_summaries.append({
                 "name": tr["name"],
                 "mass": tr["mass"],
-                "final_a": round(a_vals[-1], 5) if a_vals else None,
-                "final_e": round(e_vals[-1], 5) if e_vals else None,
+                "final_a": round(last_a, 5) if last_a is not None else None,
+                "final_e": round(last_e, 5) if last_e is not None else None,
                 "e_max": round(max(e_vals), 5) if e_vals else None,
-                "final_inc_deg": round(inc_vals[-1], 3) if inc_vals else None,
+                "final_inc_deg": round(last_inc, 3) if last_inc is not None else None,
                 "inc_max_deg": round(max(inc_vals), 3) if inc_vals else None,
             })
 
@@ -417,9 +457,9 @@ def compute(inputs, opt, log=print, _plot_data=None):
         "time_unit": time_unit,
         "n_bodies": n_bodies,
         "total_steps": int(getattr(sim, "steps_done", 0) or round(t_end_code / dt_code)),
-        "max_rel_energy_error": fin(max_rel_e),
-        "rms_rel_energy_error": fin(rms_rel_e),
-        "max_rel_angmom_error": fin(max_rel_l),
+        "max_rel_energy_error": fin(max_rel_e) if max_rel_e is not None else None,
+        "rms_rel_energy_error": fin(rms_rel_e) if rms_rel_e is not None else None,
+        "max_rel_angmom_error": fin(max_rel_l) if max_rel_l is not None else None,
         "megno_final": megno_final if megno_active else None,
         "chaos_regime": chaos_regime,
         "lyapunov_time": lyapunov_time,
@@ -459,13 +499,18 @@ def _figure(res, png_path, plot_data=None):
     ax0.legend(frameon=False, fontsize=7)
 
     if times.size:
-        ax1.semilogy(times, np.maximum(np.abs(rel_e), 1.0e-16), color="#1d4ed8", lw=1.3)
+        finite_e = np.isfinite(rel_e)
+        if np.any(finite_e):
+            ax1.semilogy(times[finite_e], np.maximum(np.abs(rel_e[finite_e]), 1.0e-16), color="#1d4ed8", lw=1.3)
     ax1.set_xlabel(f"Time ({t_unit})")
     ax1.set_ylabel(r"$|\Delta E / E_0|$")
-    ax1.set_title(f"Energy Conservation (max={res['max_rel_energy_error']:.1e})")
+    max_e_str = f"{res['max_rel_energy_error']:.1e}" if res["max_rel_energy_error"] is not None else "non-finite"
+    ax1.set_title(f"Energy Conservation (max={max_e_str})")
 
     if times.size and megno.size:
-        ax2.plot(times, megno, color="#dc2626", lw=1.4, label="MEGNO <Y(t)>")
+        finite_m = np.isfinite(megno)
+        if np.any(finite_m):
+            ax2.plot(times[finite_m], megno[finite_m], color="#dc2626", lw=1.4, label="MEGNO <Y(t)>")
         ax2.axhline(2.0, color="#64748b", ls="--", lw=1.0, label="Regular (Y=2)")
     ax2.set_xlabel(f"Time ({t_unit})")
     ax2.set_ylabel("MEGNO Y(t)")
