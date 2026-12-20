@@ -1567,6 +1567,7 @@ async fn ism_the_well_bundles_route_to_ism_the_well_web_0_for_maps() {
         "supernova_explosion_64_t58",
         "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
         "turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49",
+        "turbulence_gravity_cooling_rho0p445_Z1_T1000_t49",
     ] {
         let want = format!("{}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1", mock.prefix);
         for object_id in [format!("ism-{raw_id}"), raw_id.to_string()] {
