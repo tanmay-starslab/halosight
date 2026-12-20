@@ -12,7 +12,7 @@ tested_version = "3.2.1"
 licence = "BSD-3-Clause"
 redistributable = true
 homepage = "https://osyris.readthedocs.io"
-citation = "Teyssier 2002, A&A 385, 337; Peray et al. (osyris); Turk et al. 2011, ApJS 192, 9 (yt)"
+citation = "Teyssier 2002, A&A 385, 337; Vaytet et al. (osyris); Turk et al. 2011, ApJS 192, 9 (yt)"
 bibcode = "2002A&A...385..337T"
 backend_id = "ramses"
 

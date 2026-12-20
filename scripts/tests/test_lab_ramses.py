@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tomllib
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -248,6 +250,10 @@ def test_real_upstream_execution_and_run_py_parity(tmp_path):
     assert res["redshift"] == pytest.approx(1.0, rel=1e-6)
     assert res["box_size_kpc"] == pytest.approx(80.0, rel=1e-4)
     assert res["gas_mass_total_msun"] > 0.0
+    expected_log_nh = float(
+        np.median(np.log10(np.linspace(0.6, 1.8, 8) * 1.0e-26 * 0.76 / 1.67262192369e-24))
+    )
+    assert res["median_log_nh_cm3"] == pytest.approx(expected_log_nh, abs=1e-4)
     assert res["hot_gas_fraction"] == pytest.approx(0.5, rel=1e-5)
     assert res["cool_gas_fraction"] == pytest.approx(0.5, rel=1e-5)
     assert res["mean_metallicity"] == pytest.approx(0.5 * 0.0127, rel=1e-4)
@@ -306,6 +312,11 @@ def test_osyris_staging_and_auto_fallback_to_yt(tmp_path):
         assert res_o["redshift"] == pytest.approx(res_y["redshift"], rel=1e-6)
         assert res_o["box_size_kpc"] == pytest.approx(res_y["box_size_kpc"], rel=1e-4)
         assert res_o["gas_mass_total_msun"] == pytest.approx(res_y["gas_mass_total_msun"], rel=1e-3)
+        assert res_o["median_log_nh_cm3"] == pytest.approx(res_y["median_log_nh_cm3"], abs=1e-4)
+        assert res_o["median_log_t_k"] == pytest.approx(res_y["median_log_t_k"], abs=5e-4)
+        assert res_o["hot_gas_fraction"] == pytest.approx(res_y["hot_gas_fraction"], rel=1e-4)
+        assert res_o["cool_gas_fraction"] == pytest.approx(res_y["cool_gas_fraction"], rel=1e-4)
+        assert res_o["mean_metallicity"] == pytest.approx(res_y["mean_metallicity"], rel=1e-4)
     else:
         # Exercise osyris staging (snapshot__output_00001 -> output_00001) and auto fallback to yt
         stub_dir = tmp_path / "stub_osyris"
@@ -372,3 +383,108 @@ def test_osyris_staging_and_auto_fallback_to_yt(tmp_path):
     assert res_fb["engine_package"] == "yt"
     assert res_fb["n_cells"] == 512
     assert any("osyris fallback to yt" in w for w in res_fb["warnings"])
+
+
+def test_projection_bounds_mass_conservation_and_nh_abundance(tmp_path):
+    spec = importlib.util.spec_from_file_location("ramses_adapter", LAB_DIR / "adapter.py")
+    adapter = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(adapter)
+
+    # 1. Refined AMR footprint projection conserves mass and spreads coarse cells across pixels
+    pos_kpc = np.array([
+        [20.0, 20.0, 40.0],  # coarse cell covering [0, 40] x [0, 40]
+        [45.0, 5.0, 40.0],   # fine cell covering [40, 50] x [0, 10]
+        [75.0, 75.0, 40.0],  # fine cell covering [70, 80] x [70, 80]
+    ])
+    dx_kpc = np.array([40.0, 10.0, 10.0])
+    mass_msun = np.array([16.0, 2.0, 4.0])
+    sigma, xedges, yedges = adapter._project_surface_density(
+        pos_kpc, dx_kpc, mass_msun, 0, 1, domain_bounds_kpc=((0.0, 80.0), (0.0, 80.0), (0.0, 80.0))
+    )
+    assert xedges[0] == pytest.approx(0.0)
+    assert xedges[-1] == pytest.approx(80.0)
+    assert yedges[0] == pytest.approx(0.0)
+    assert yedges[-1] == pytest.approx(80.0)
+    px = float(xedges[1] - xedges[0])
+    py = float(yedges[1] - yedges[0])
+    assert px == pytest.approx(10.0)
+    assert py == pytest.approx(10.0)
+    assert float(np.sum(sigma) * px * py) == pytest.approx(float(np.sum(mass_msun)), rel=1e-12)
+    # Coarse cell (mass 16 over 4x4=16 pixels of 10x10 kpc) -> 0.01 Msun/kpc^2 per pixel
+    assert np.allclose(sigma[:4, :4], 16.0 / 1600.0)
+    assert sigma[4, 0] == pytest.approx(2.0 / 100.0)
+    assert sigma[7, 7] == pytest.approx(4.0 / 100.0)
+
+    # 2. Upstream DEMO projection bounds (0..80 kpc) and mass conservation for available readers
+    py = _upstream_python()
+    if py is not None:
+        readers = [r for r in ("osyris", "yt") if _has_pkg(py, r)]
+        for reader in readers:
+            code = (
+                f"import json, importlib.util, numpy as np; "
+                f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
+                "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                f"res = m.compute({str(DEMO)!r}, {_defaults(reader=reader, figure=False)!r}, log=lambda _: None); "
+                f"pos, dx, mass, nh, temp, dom = m._load_plot_arrays({str(DEMO)!r}, {_defaults(reader=reader)!r}, {reader!r}); "
+                "sig, xe, ye = m._project_surface_density(pos, dx, mass, 0, 1, domain_bounds_kpc=dom); "
+                "proj_mass = float(np.sum(sig) * (xe[1] - xe[0]) * (ye[1] - ye[0])); "
+                "print(json.dumps({"
+                "'x0': float(xe[0]), 'x1': float(xe[-1]), 'y0': float(ye[0]), 'y1': float(ye[-1]), "
+                "'proj_mass': proj_mass, 'total_mass': float(np.sum(mass)), "
+                "'med_log_nh_plot': float(np.median(np.log10(nh))), 'med_log_nh_res': res['median_log_nh_cm3']"
+                "}))"
+            )
+            proc = subprocess.run([str(py), "-I", "-c", code], capture_output=True, text=True, timeout=120)
+            assert proc.returncode == 0, proc.stderr
+            out = json.loads(proc.stdout)
+            assert out["x0"] == pytest.approx(0.0, abs=1e-6)
+            assert out["x1"] == pytest.approx(80.0, rel=1e-4)
+            assert out["y0"] == pytest.approx(0.0, abs=1e-6)
+            assert out["y1"] == pytest.approx(80.0, rel=1e-4)
+            assert out["proj_mass"] == pytest.approx(out["total_mass"], rel=1e-10)
+            assert out["med_log_nh_plot"] == pytest.approx(out["med_log_nh_res"], abs=1e-6)
+
+    # 3. Reader-provided H_fraction and _load_plot_arrays dx->mass fallback
+    stub_dir = tmp_path / "stub_xh_osyris"
+    stub_dir.mkdir()
+    (stub_dir / "osyris.py").write_text(
+        "import numpy as np\n"
+        "__version__ = '3.2.1-xh'\n"
+        "class _Arr:\n"
+        "    def __init__(self, vals): self.values = np.asarray(vals, dtype=float)\n"
+        "    def __len__(self): return len(self.values)\n"
+        "    def to(self, _u): return self\n"
+        "class _Pos:\n"
+        "    def __init__(self, x, y, z): self.x, self.y, self.z = _Arr(x), _Arr(y), _Arr(z)\n"
+        "class _Ds:\n"
+        "    def __init__(self, nout, path=''):\n"
+        "        self.meta = {'ncpu': 1, 'ndim': 3, 'levelmin': 3, 'levelmax': 3, 'aexp': 0.5, 'boxlen': 1.0, 'unit_l': 2.468542065193093e23}\n"
+        "    def load(self, verbose=False):\n"
+        "        return {\n"
+        "            'mesh': {\n"
+        "                'position': _Pos([5.0, 15.0], [5.0, 15.0], [5.0, 15.0]),\n"
+        "                'dx': _Arr([3.085677581491367e22, 3.085677581491367e22]),\n"
+        "                'density': _Arr([1.0e-26, 1.0e-26]),\n"
+        "                'H_fraction': _Arr([0.70, 0.70]),\n"
+        "                'temperature': _Arr([5.0e4, 2.0e5]),\n"
+        "            }\n"
+        "        }\n"
+        "def RamsesDataset(nout, path=''): return _Ds(nout, path=path)\n",
+        encoding="utf-8",
+    )
+    stub_code = (
+        f"import json, sys, importlib.util, numpy as np; sys.path.insert(0, {str(stub_dir)!r}); "
+        f"s = importlib.util.spec_from_file_location('ad', {str(LAB_DIR / 'adapter.py')!r}); "
+        "m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+        f"res = m.compute({str(DEMO)!r}, {_defaults(reader='osyris', figure=False)!r}, log=lambda _: None); "
+        f"pos, dx, mass, nh, temp, dom = m._load_plot_arrays({str(DEMO)!r}, {_defaults(reader='osyris')!r}, 'osyris'); "
+        "print(json.dumps({'res_nh': res['median_log_nh_cm3'], 'plot_nh': float(np.median(np.log10(nh))), 'mass': float(mass[0])}))"
+    )
+    proc_stub = subprocess.run([sys.executable, "-c", stub_code], capture_output=True, text=True, timeout=60)
+    assert proc_stub.returncode == 0, proc_stub.stderr
+    out_stub = json.loads(proc_stub.stdout)
+    expected_xh70 = float(np.log10(1.0e-26 * 0.70 / 1.67262192369e-24))
+    assert out_stub["res_nh"] == pytest.approx(expected_xh70, abs=1e-6)
+    assert out_stub["plot_nh"] == pytest.approx(expected_xh70, abs=1e-6)
+    assert out_stub["mass"] > 0.0
