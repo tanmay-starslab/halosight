@@ -399,12 +399,12 @@ const HALO_PALETTE = [
   '#ec4899',
 ];
 
-let stylesInjected = false;
+const ROCKSTAR_STYLE_ID = 'cgs-rockstar-toolkit-styles';
 
-function injectRockstarToolkitStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
+export function injectRockstarToolkitStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(ROCKSTAR_STYLE_ID)) return;
   const style = document.createElement('style');
+  style.id = ROCKSTAR_STYLE_ID;
   style.textContent = `
     .rockstar-tk-backdrop {
       position: fixed;

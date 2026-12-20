@@ -264,6 +264,8 @@ type ActiveTab = 'profiles' | 'circularity' | 'tangos' | 'export';
 
 const STYLE_ID = 'pynbody-toolkit-modal-styles';
 
+export { ensureStyles as ensurePynbodyToolkitStyles };
+
 function ensureStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');

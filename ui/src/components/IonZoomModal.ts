@@ -840,7 +840,7 @@ interface CanvasLayout {
 
 const STYLE_ELEMENT_ID = 'cgs-ion-zoom-styles';
 
-function ensureZoomStyles(): void {
+export function ensureZoomStyles(): void {
   if (document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ELEMENT_ID;
@@ -1462,9 +1462,10 @@ function ensureZoomStyles(): void {
       background: rgba(255, 255, 255, 0.72);
     }
     .ion-zoom-continuum-deg-btn {
-      min-width: 22px;
+      min-width: 24px;
+      min-height: 24px;
       height: 24px;
-      padding: 0 5px;
+      padding: 0 6px;
       border: none;
       border-radius: 4px;
       background: transparent;

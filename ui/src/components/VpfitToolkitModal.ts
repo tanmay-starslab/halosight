@@ -150,7 +150,7 @@ const SUPPORTED_IONS: readonly { id: string; label: string; mass: number }[] = [
 
 const VPFIT_STYLE_ID = 'cgs-vpfit-toolkit-styles';
 
-function ensureVpfitStyles(): void {
+export function ensureVpfitStyles(): void {
   if (document.getElementById(VPFIT_STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = VPFIT_STYLE_ID;

@@ -1,4 +1,4 @@
-// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (35 tests; happy-dom load-order check in-file, plus 14 computed-style tests in studioCssAuditComputed.test.ts covering theme aliases, token/CVD/badge/pill/status contrast, monotonic z-index tiers, grid/flex overflow guards, and drawer positioning); what remains here are stylesheet text checks that happy-dom cannot compute: lazy-split import and non-duplication wiring (bundle structure, no DOM output), :focus-visible / :hover pseudo-states and @media/@container cascade rules, rule-location audits, and cross-file selector deduplication; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
+// Source-level on purpose: audits studio.css and sibling stylesheets rule by rule (29 tests; happy-dom load-order check in-file, plus 22 computed-style tests in studioCssAuditComputed.test.ts covering theme aliases, token/CVD/badge/pill/status/modal-tab contrast, monotonic z-index tiers, grid/flex overflow guards, FitsWorkspace PV & Spectra responsive heights/wrapping, caliper tokens/reduced-motion, 24px targets, and drawer positioning); what remains here are stylesheet text checks that happy-dom cannot compute: lazy-split import and non-duplication wiring (bundle structure, no DOM output), :focus-visible / :hover pseudo-states, rule-location audits, repo-wide hardcoded z-index / --accent-primary token lints, and cross-file selector deduplication; no covering test beyond e2e_a11y_smoke.py axe contrast and target size on its audited surfaces (e2e_hud_layout.py measures only the standalone 3D page).
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -164,9 +164,6 @@ function getVarValue(block: string, varName: string): string {
 }
 
 describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invariants', () => {
-  const darkThemeBlock = extractRuleBody(studioCss, ":root,\n[data-theme='dark']");
-  const lightThemeBlock = extractRuleBody(studioCss, "[data-theme='light']");
-
   it('wires CommandPalette root backdrop class so computed --z-palette applies (computed z-index tiers live in studioCssAuditComputed.test.ts)', () => {
     // Source-level on purpose: CommandPalette constructor is guarded here without mounting full app state;
     // the full monotonic z-index scale and mounted backdrop/drawer z-index checks run in studioCssAuditComputed.test.ts.
@@ -214,71 +211,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
   });
 
   // Note: .modal-card/.modal-header base rules moved to studioCssAuditComputed.test.ts.
+  // Note: FitsWorkspace PV panel & canvas wrapper heights and Spectra primary toolbar wrapping/1360px compact rules moved to studioCssAuditComputed.test.ts.
 
-  it('gives FitsWorkspace PV diagram panel and canvas wrapper non-zero visible heights', () => {
-    const fitsSrc = readFileSync(resolve(process.cwd(), 'src/components/FitsWorkspace.ts'), 'utf8');
-    const pvVisible = extractRuleBody(fitsSrc, '.cgs-fits-body > .obs2d-pv-panel.visible');
-    assert.match(pvVisible, /height:\s*168px;/);
-    assert.match(pvVisible, /min-height:\s*136px;/);
-    assert.match(
-      fitsSrc,
-      /@media\s*\(max-height:\s*760px\)\s*\{\s*\.cgs-fits-body\s*>\s*\.obs2d-pv-panel\.visible\s*\{[^}]*height:\s*136px;[^}]*min-height:\s*112px;/,
-    );
-
-    const obs2dCss = readFileSync(
-      resolve(process.cwd(), 'src/styles/observatory-2d-inspector.css'),
-      'utf8',
-    );
-    const pvCanvasWrap = extractRuleBody(obs2dCss, '.obs2d-pv-panel.visible .obs2d-pv-canvas-wrap');
-    assert.match(pvCanvasWrap, /flex:\s*1 1 auto;/);
-    assert.match(pvCanvasWrap, /min-height:\s*96px;/);
-  });
-
-  it('prevents .spectra-row-primary clipping at 1280px with overflow-x and widened 1360px compact breakpoint', () => {
-    const spectraSrc = readFileSync(resolve(process.cwd(), 'src/styles/spectra-observatory.css'), 'utf8');
-    const rowPrimary = extractRuleBody(spectraSrc, '.spectra-row-primary');
-    assert.match(rowPrimary, /overflow-x:\s*auto;/);
-    assert.match(rowPrimary, /scrollbar-width:\s*none;/);
-    assert.match(rowPrimary, /min-width:\s*0;/);
-
-    assert.match(spectraSrc, /@media\s*\(max-width:\s*1360px\)\s*\{/);
-    assert.doesNotMatch(spectraSrc, /@media\s*\(max-width:\s*1180px\)\s*\{/);
-    assert.match(
-      spectraSrc,
-      /\.spectra-view-tabs \.segmented-btn,\s*\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;/,
-    );
-    assert.match(
-      spectraSrc,
-      /\.spectra-bar-toggle,\s*\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
-    );
-    assert.match(
-      studioCss,
-      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-view-tabs \.segmented-btn\s*\{[^}]*height:\s*24px;[^}]*padding:\s*0 5px;[^}]*font-size:\s*11px;/,
-    );
-    assert.match(
-      studioCss,
-      /@media\s*\(max-width:\s*1360px\)\s*\{[\s\S]*?\.studio-shell \.spectra-bar-toggle\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*3px;/,
-    );
-  });
-
-  it('keeps EazySextractor tab foreground contrast and bans direct --accent-primary foreground/outline usage', () => {
-    // Source-level on purpose: token resolution and CVD WCAG AA contrast moved to studioCssAuditComputed.test.ts;
-    // remaining checks cover component-inline <style> templates and repo-wide static CSS token lints.
-    const darkAccent = parseHexRgb(getVarValue(darkThemeBlock, '--accent-primary'));
-    const ezsModalTs = readFileSync(
-      resolve(process.cwd(), 'src/components/EazySextractorToolkitModal.ts'),
-      'utf8',
-    );
-    const ezsActiveTab = extractRuleBody(ezsModalTs, '.ezs-tab.active');
-    const ezsFgMatch = ezsActiveTab.match(/color:\s*(#[0-9a-fA-F]{6});/);
-    assert.ok(ezsFgMatch, 'Expected hex foreground color on .ezs-tab.active');
-    const ezsRatio = contrastRatio(parseHexRgb(ezsFgMatch[1]), darkAccent);
-    assert.ok(
-      ezsRatio >= 4.5,
-      `Expected Dark Mode .ezs-tab.active contrast >= 4.5:1 against --accent-primary, got ${ezsRatio.toFixed(2)}:1`,
-    );
-
-    // Ensure no foreground color: or outline: uses --accent-primary directly across styles/components
+  it('bans direct --accent-primary foreground/outline usage across styles and components (.ezs-tab.active contrast is computed in studioCssAuditComputed.test.ts)', () => {
+    // Source-level on purpose: repo-wide static CSS token lint across styles and component <style> templates;
+    // computed contrast for .ezs-tab.active and CVD/theme tokens runs in studioCssAuditComputed.test.ts.
     const cssSources = [
       allModalCss,
       readFileSync(resolve(process.cwd(), 'src/components/LocalDataBrowserModal.ts'), 'utf8'),
@@ -300,119 +237,11 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
     );
   });
 
-  it('gives FitsWorkspace .obs2d-pv-panel explicit height and min-height so PV canvas never collapses to 0px', () => {
-    const fitsWorkspaceTs = readFileSync(
-      resolve(process.cwd(), 'src/components/FitsWorkspace.ts'),
-      'utf8',
-    );
-    const pvPanelRule = extractRuleBody(fitsWorkspaceTs, '.cgs-fits-body > .obs2d-pv-panel');
-    assert.match(pvPanelRule, /height:\s*clamp\(/);
-    assert.match(pvPanelRule, /min-height:\s*140px;/);
-  });
-
-  it('allows Spectra primary toolbar to wrap cleanly and never clips scrubber or Controls toggle', () => {
-    const spectraPaneTs = readFileSync(
-      resolve(process.cwd(), 'src/styles/spectra-observatory.css'),
-      'utf8',
-    );
-    const rowPrimary = extractRuleBody(spectraPaneTs, '.spectra-row-primary');
-    assert.match(rowPrimary, /flex-wrap:\s*wrap;/);
-    assert.doesNotMatch(rowPrimary, /flex-wrap:\s*nowrap;/);
-
-    const scrubberGroup = extractRuleBody(spectraPaneTs, '.spectra-scrubber-group');
-    assert.match(scrubberGroup, /min-width:\s*0;/);
-    assert.match(scrubberGroup, /flex-shrink:\s*1;/);
-
-    const studioPrimaryRules = [
-      ...studioCss.matchAll(/\.studio-shell\s+\.spectra-row-primary\s*\{([^}]*)\}/g),
-    ].map((m) => m[1]);
-    assert.ok(studioPrimaryRules.length >= 2, 'Expected responsive .studio-shell .spectra-row-primary rules');
-    for (const body of studioPrimaryRules) {
-      assert.doesNotMatch(body, /flex-wrap:\s*nowrap;/);
-    }
-  });
-
   // Note: .labs-hub-controls/.labs-hub-search-wrap, Enzo/Grackle grid & .enzo-code-pre,
-  // .terminal-drawer bottom offset, and Light Mode .arepo-badge-* contrast moved to studioCssAuditComputed.test.ts.
+  // .terminal-drawer bottom offset, Light Mode .arepo-badge-* contrast, Rockstar/Pynbody Light Mode
+  // overrides/contrast, and CambClass/Vpfit split grid/contrast moved to studioCssAuditComputed.test.ts.
 
-  it('defines Light theme overrides with WCAG 2.2 AA contrast in RockstarToolkitModal and PynbodyToolkitModal', () => {
-    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
-
-    const rockstarSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/RockstarToolkitModal.ts'),
-      'utf8',
-    );
-    for (const sel of [
-      "[data-theme='light'] .rockstar-tk-header",
-      "[data-theme='light'] .rockstar-tk-sidebar",
-      "[data-theme='light'] .rockstar-tk-kpi",
-      "[data-theme='light'] .rockstar-tk-btn",
-      "[data-theme='light'] .rockstar-tk-table th",
-      "[data-theme='light'] .rockstar-tk-code",
-      "[data-theme='light'] .rockstar-tk-tab[aria-selected=\"true\"]",
-    ]) {
-      assert.ok(rockstarSrc.includes(sel), `Expected ${sel} in RockstarToolkitModal.ts`);
-    }
-    const rockstarTabMatch = rockstarSrc.match(
-      /\[data-theme='light'\] \.rockstar-tk-tab\[aria-selected="true"\]\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
-    );
-    assert.ok(rockstarTabMatch, 'Expected hex color on Light Mode Rockstar active tab');
-    const rockstarTabRatio = contrastRatio(parseHexRgb(rockstarTabMatch[1]), lightSolid);
-    assert.ok(
-      rockstarTabRatio >= 4.5,
-      `Expected >= 4.5:1 contrast for Light Mode Rockstar active tab, got ${rockstarTabRatio.toFixed(2)}:1`,
-    );
-
-    const pynbodySrc = readFileSync(
-      resolve(process.cwd(), 'src/components/PynbodyToolkitModal.ts'),
-      'utf8',
-    );
-    for (const sel of [
-      "[data-theme='light'] .pynbody-tk-header",
-      "[data-theme='light'] .pynbody-tk-btn",
-      "[data-theme='light'] .pynbody-tk-canvas-box",
-      "[data-theme='light'] .pynbody-tk-canvas-title",
-      "[data-theme='light'] .pynbody-tk-code",
-      "[data-theme='light'] .pynbody-tk-tab[aria-selected=\"true\"]",
-    ]) {
-      assert.ok(pynbodySrc.includes(sel), `Expected ${sel} in PynbodyToolkitModal.ts`);
-    }
-    const pynbodyTabMatch = pynbodySrc.match(
-      /\[data-theme='light'\] \.pynbody-tk-tab\[aria-selected="true"\]\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
-    );
-    assert.ok(pynbodyTabMatch, 'Expected hex color on Light Mode Pynbody active tab');
-    const pynbodyTabRatio = contrastRatio(parseHexRgb(pynbodyTabMatch[1]), lightSolid);
-    assert.ok(
-      pynbodyTabRatio >= 4.5,
-      `Expected >= 4.5:1 contrast for Light Mode Pynbody active tab, got ${pynbodyTabRatio.toFixed(2)}:1`,
-    );
-  });
-
-  it('unifies modal/popover z-indices across studio.css and all component stylesheets on the monotonic scale', () => {
-    assert.match(extractRuleBody(modalBackdropShellCss, '.modal-overlay'), /z-index:\s*var\(--z-modal\);/);
-
-    const ramsesSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/RamsesToolkitModal.ts'),
-      'utf8',
-    );
-    assert.match(ramsesSrc, /\.ramses-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal,\s*200\);/);
-
-    const obsSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/ObsOverlayPicker.ts'),
-      'utf8',
-    );
-    assert.match(obsSrc, /\.obs-popover\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
-    assert.match(obsSrc, /\.obs-upload-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);/);
-
-    const ionZoomSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/IonZoomModal.ts'),
-      'utf8',
-    );
-    assert.match(
-      ionZoomSrc,
-      /\.ion-zoom-backdrop\s*\{[^}]*z-index:\s*var\(--z-modal-top,\s*220\);[^}]*backdrop-filter:\s*none;/s,
-    );
-
+  it('bans hardcoded z-index >= 95 in component sources (modal/popover computed z-indices run in studioCssAuditComputed.test.ts)', () => {
     const componentsDir = resolve(process.cwd(), 'src/components');
     for (const file of readdirSync(componentsDir)) {
       if (!file.endsWith('.ts')) continue;
@@ -425,43 +254,6 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
         );
       }
     }
-  });
-
-  it('prevents 1024px-1280px split grid clipping in CambClassToolkitModal and VpfitToolkitModal', () => {
-    const lightSolid = parseHexRgb(getVarValue(lightThemeBlock, '--bg-surface-solid'));
-
-    const cambSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/CambClassToolkitModal.ts'),
-      'utf8',
-    );
-    assert.match(
-      cambSrc,
-      /\.camb-modal-body\s*\{[^}]*grid-template-columns:\s*310px\s+minmax\(0,\s*1fr\);/,
-    );
-    assert.match(cambSrc, /\.camb-main\s*\{[^}]*min-width:\s*0;/);
-    assert.match(cambSrc, /\.camb-tabs\s*\{[^}]*flex-wrap:\s*wrap;/);
-    assert.match(cambSrc, /\.camb-table-wrap\s*\{[^}]*overflow-x:\s*auto;/);
-    assert.ok(cambSrc.includes("[data-theme='light'] .camb-canvas-wrap"));
-    const cambErrMatch = cambSrc.match(
-      /\[data-theme='light'\] \.camb-error\s*\{[^}]*color:\s*(#[0-9a-fA-F]{6});/,
-    );
-    assert.ok(cambErrMatch, 'Expected hex color on Light Mode .camb-error');
-    const cambErrRatio = contrastRatio(parseHexRgb(cambErrMatch[1]), lightSolid);
-    assert.ok(
-      cambErrRatio >= 4.5,
-      `Expected >= 4.5:1 contrast for Light Mode .camb-error, got ${cambErrRatio.toFixed(2)}:1`,
-    );
-
-    const vpfitSrc = readFileSync(
-      resolve(process.cwd(), 'src/components/VpfitToolkitModal.ts'),
-      'utf8',
-    );
-    assert.match(
-      vpfitSrc,
-      /\.vpfit-body\s*\{[^}]*grid-template-columns:\s*minmax\(430px,\s*46%\)\s+minmax\(0,\s*1fr\);/,
-    );
-    assert.match(vpfitSrc, /\.vpfit-left\s*\{[^}]*min-width:\s*0;/);
-    assert.match(vpfitSrc, /\.vpfit-right\s*\{[^}]*min-width:\s*0;/);
   });
 
   it('imports canonical getPlotTheme in light-theme science modals (pill & plotTheme contrast computed in studioCssAuditComputed.test.ts)', () => {
@@ -1434,7 +1226,7 @@ describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, casc
     assert.ok(allStyleFiles.length >= 105, `Expected >= 105 stylesheets, found ${allStyleFiles.length}`);
   });
 
-  it('keeps .spectra-caliper-* rules exclusively in spectra-caliper-overlay.css with Wave-86A tokens, 24px targets, and reduced-motion parity', () => {
+  it('keeps .spectra-caliper-* rules exclusively in spectra-caliper-overlay.css without hardcoded backdrops (tokens, 24px targets & reduced-motion run in studioCssAuditComputed.test.ts)', () => {
     const spectraObsCss = readStyle('spectra-observatory.css');
     assert.doesNotMatch(
       spectraObsCss,
@@ -1450,20 +1242,6 @@ describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, casc
       spectraCaliperOverlayCss,
       /rgba\(20,\s*18,\s*13,\s*0\.94\)|rgba\(255,\s*253,\s*247,\s*0\.96\)/,
       'spectra-caliper-overlay.css must use Wave-86A theme tokens instead of hardcoded caliper backdrops',
-    );
-
-    const badgeBody = extractRuleBody(spectraCaliperOverlayCss, '[data-caliper-readout],\n.spectra-caliper-badge');
-    assert.match(badgeBody, /background:\s*var\(--bg-surface\);/);
-    assert.match(badgeBody, /border:\s*1px solid var\(--border-subtle\);/);
-    assert.match(badgeBody, /color:\s*var\(--accent-text\);/);
-
-    assert.match(
-      spectraCaliperOverlayCss,
-      /\.spectra-caliper-clear,\s*\[data-caliper-latex\],\s*\.spectra-caliper-latex\s*\{[^}]*min-height:\s*24px;[^}]*min-width:\s*24px;/s,
-    );
-    assert.match(
-      spectraCaliperOverlayCss,
-      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.spectra-caliper-clear,[^}]*\.spectra-caliper-latex/s,
     );
   });
 

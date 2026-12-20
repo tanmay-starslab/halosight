@@ -284,6 +284,8 @@ const PRESET_ALIAS_MAP: Record<string, CambClassPresetId> = {
 
 const STYLE_ID = 'camb-class-toolkit-modal-styles';
 
+export { ensureStyles as ensureCambClassToolkitStyles };
+
 function ensureStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
