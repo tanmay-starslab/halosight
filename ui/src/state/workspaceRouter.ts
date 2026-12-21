@@ -51,13 +51,19 @@ export const WORKSPACE_SYNC_CHANNEL = 'cgs-workspace-sync';
  *   (`layoutMode === 'split'`) is explicitly enabled; otherwise full-width 3D.
  * - Other workspaces (`fits`, `studio`) hide SplitPane and preserve `layoutMode`.
  */
+function isValidLayoutMode(v: unknown): v is LayoutMode {
+  return v === 'split' || v === '3d' || v === 'spectra';
+}
+
 export function resolveEffectiveSplitLayout(
   activeWorkspace: WorkspaceId,
   layoutMode: LayoutMode,
 ): LayoutMode {
-  if (activeWorkspace === 'spectra') return 'spectra';
-  if (activeWorkspace === 'cgm') return layoutMode === 'split' ? 'split' : '3d';
-  return layoutMode;
+  const ws = normalizeWorkspaceId(activeWorkspace) ?? 'cgm';
+  const safeLayout: LayoutMode = isValidLayoutMode(layoutMode) ? layoutMode : '3d';
+  if (ws === 'spectra') return 'spectra';
+  if (ws === 'cgm') return safeLayout === 'split' ? 'split' : '3d';
+  return safeLayout;
 }
 
 /**
@@ -97,36 +103,76 @@ export interface BroadcastChannelLike {
 
 export type BroadcastChannelFactory = (name: string) => BroadcastChannelLike | null;
 
-const WORKSPACE_ALIASES: Record<string, WorkspaceId> = {
-  cgm: 'cgm',
-  '3d': 'cgm',
-  '3dview': 'cgm',
-  '3d-view': 'cgm',
-  halo: 'cgm',
-  'cgm3d': 'cgm',
-  fits: 'fits',
-  '2d': 'fits',
-  maps: 'fits',
-  '2dmaps': 'fits',
-  '2d-maps': 'fits',
-  imaging: 'fits',
-  image: 'fits',
-  ifu: 'fits',
-  spectra: 'spectra',
-  '1d': 'spectra',
-  spec: 'spectra',
-  spectroscopy: 'spectra',
-  voigt: 'spectra',
-  studio: 'studio',
-  labs: 'studio',
-  agent: 'studio',
-  hub: 'studio',
-};
+const FORBIDDEN_ROUTER_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+  'isprototypeof',
+]);
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isForbiddenRouterKey(key: string): boolean {
+  return FORBIDDEN_ROUTER_KEYS.has(key.toLowerCase());
+}
+
+function safeNormalizeToolkitId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || isForbiddenRouterKey(trimmed)) return null;
+  return normalizeToolkitId(trimmed);
+}
+
+function splitUrlParts(rawHref: string): { pathPart: string; queryPart: string; hashPart?: string } {
+  const hashIdx = rawHref.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+  const hashPart = hashIdx >= 0 ? rawHref.slice(hashIdx + 1) : undefined;
+  const qIdx = withoutHash.indexOf('?');
+  const pathPart = qIdx >= 0 ? withoutHash.slice(0, qIdx) : withoutHash;
+  const queryPart = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : '';
+  return { pathPart, queryPart, hashPart };
+}
+
+const WORKSPACE_ALIAS_ENTRIES: ReadonlyArray<readonly [string, WorkspaceId]> = [
+  ['cgm', 'cgm'],
+  ['3d', 'cgm'],
+  ['3dview', 'cgm'],
+  ['3d-view', 'cgm'],
+  ['halo', 'cgm'],
+  ['cgm3d', 'cgm'],
+  ['fits', 'fits'],
+  ['2d', 'fits'],
+  ['maps', 'fits'],
+  ['2dmaps', 'fits'],
+  ['2d-maps', 'fits'],
+  ['imaging', 'fits'],
+  ['image', 'fits'],
+  ['ifu', 'fits'],
+  ['spectra', 'spectra'],
+  ['1d', 'spectra'],
+  ['spec', 'spectra'],
+  ['spectroscopy', 'spectra'],
+  ['voigt', 'spectra'],
+  ['studio', 'studio'],
+  ['labs', 'studio'],
+  ['agent', 'studio'],
+  ['hub', 'studio'],
+];
+
+const WORKSPACE_ALIASES: ReadonlyMap<string, WorkspaceId> = new Map(WORKSPACE_ALIAS_ENTRIES);
 
 export function normalizeWorkspaceId(raw: string | null | undefined): WorkspaceId | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
-  return WORKSPACE_ALIASES[cleaned] ?? null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || isForbiddenRouterKey(trimmed)) return null;
+  const cleaned = trimmed.replace(/[\s_-]+/g, '');
+  if (!cleaned || isForbiddenRouterKey(cleaned)) return null;
+  return WORKSPACE_ALIASES.get(cleaned) ?? null;
 }
 
 function getRawWorkspaceParam(params: URLSearchParams): string | null {
@@ -140,7 +186,7 @@ function getRawWorkspaceParam(params: URLSearchParams): string | null {
 export function hasExplicitWorkspaceInSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): boolean {
-  if (!search) return false;
+  if (typeof search !== 'string' || !search) return false;
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     const raw = getRawWorkspaceParam(params);
@@ -153,7 +199,7 @@ export function hasExplicitWorkspaceInSearch(
 export function parseWorkspaceFromSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): WorkspaceId {
-  if (!search) return 'cgm';
+  if (typeof search !== 'string' || !search) return 'cgm';
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     const raw = getRawWorkspaceParam(params);
@@ -166,7 +212,7 @@ export function parseWorkspaceFromSearch(
 export function isPopoutSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): boolean {
-  if (!search) return false;
+  if (typeof search !== 'string' || !search) return false;
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     const popoutRaw = (params.get('popout') ?? '').trim().toLowerCase();
@@ -184,8 +230,9 @@ export function buildWorkspaceUrl(
   opts?: { popout?: boolean },
 ): string {
   const safeWorkspace = normalizeWorkspaceId(workspace) ?? 'cgm';
+  const safeBase = typeof baseHref === 'string' && baseHref ? baseHref : 'http://localhost/';
   try {
-    const url = new URL(baseHref);
+    const url = new URL(safeBase);
     url.searchParams.delete('live_token');
     url.searchParams.delete('code');
     url.searchParams.delete('toolkit');
@@ -201,9 +248,8 @@ export function buildWorkspaceUrl(
     }
     return url.toString();
   } catch {
-    const [withoutHash, hashPart] = baseHref.split('#');
-    const [pathPart, queryPart] = withoutHash.split('?');
-    const params = new URLSearchParams(queryPart ?? '');
+    const { pathPart, queryPart, hashPart } = splitUrlParts(safeBase);
+    const params = new URLSearchParams(queryPart);
     params.delete('live_token');
     params.delete('code');
     params.delete('toolkit');
@@ -226,8 +272,9 @@ export function buildWorkspaceUrl(
 export function buildMainWindowUrl(
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
 ): string {
+  const safeBase = typeof baseHref === 'string' && baseHref ? baseHref : 'http://localhost/';
   try {
-    const url = new URL(baseHref);
+    const url = new URL(safeBase);
     url.searchParams.delete('live_token');
     url.searchParams.delete('code');
     url.searchParams.delete('workspace');
@@ -239,9 +286,8 @@ export function buildMainWindowUrl(
     url.searchParams.delete('tk');
     return url.toString();
   } catch {
-    const [withoutHash, hashPart] = baseHref.split('#');
-    const [pathPart, queryPart] = withoutHash.split('?');
-    const params = new URLSearchParams(queryPart ?? '');
+    const { pathPart, queryPart, hashPart } = splitUrlParts(safeBase);
+    const params = new URLSearchParams(queryPart);
     params.delete('live_token');
     params.delete('code');
     params.delete('workspace');
@@ -263,10 +309,11 @@ export function syncWorkspaceToUrl(
 ): void {
   if (typeof window === 'undefined' || !window.history?.replaceState) return;
   try {
-    const nextUrl = buildWorkspaceUrl(workspace, window.location.href, opts);
+    const safeWorkspace = normalizeWorkspaceId(workspace) ?? 'cgm';
+    const nextUrl = buildWorkspaceUrl(safeWorkspace, window.location.href, opts);
     if (nextUrl !== window.location.href) {
       if (opts?.pushState && typeof window.history.pushState === 'function') {
-        window.history.pushState({ cgsWorkspace: workspace }, '', nextUrl);
+        window.history.pushState({ cgsWorkspace: safeWorkspace }, '', nextUrl);
       } else {
         window.history.replaceState(window.history.state, '', nextUrl);
       }
@@ -279,11 +326,11 @@ export function syncWorkspaceToUrl(
 export function parseToolkitFromSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): string | null {
-  if (!search) return null;
+  if (typeof search !== 'string' || !search) return null;
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     const raw = params.get('toolkit') ?? params.get('tk');
-    return normalizeToolkitId(raw);
+    return safeNormalizeToolkitId(raw);
   } catch {
     return null;
   }
@@ -293,9 +340,10 @@ export function buildToolkitUrl(
   toolkitId: string,
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
 ): string {
-  const cleanId = normalizeToolkitId(toolkitId) ?? toolkitId.trim().toLowerCase();
+  const cleanId = safeNormalizeToolkitId(toolkitId);
+  const safeBase = typeof baseHref === 'string' && baseHref ? baseHref : 'http://localhost/';
   try {
-    const url = new URL(baseHref);
+    const url = new URL(safeBase);
     url.searchParams.delete('live_token');
     url.searchParams.delete('code');
     url.searchParams.delete('workspace');
@@ -304,12 +352,15 @@ export function buildToolkitUrl(
     url.searchParams.delete('popout');
     url.searchParams.delete('window');
     url.searchParams.delete('tk');
-    url.searchParams.set('toolkit', cleanId);
+    if (cleanId) {
+      url.searchParams.set('toolkit', cleanId);
+    } else {
+      url.searchParams.delete('toolkit');
+    }
     return url.toString();
   } catch {
-    const [withoutHash, hashPart] = baseHref.split('#');
-    const [pathPart, queryPart] = withoutHash.split('?');
-    const params = new URLSearchParams(queryPart ?? '');
+    const { pathPart, queryPart, hashPart } = splitUrlParts(safeBase);
+    const params = new URLSearchParams(queryPart);
     params.delete('live_token');
     params.delete('code');
     params.delete('workspace');
@@ -318,7 +369,11 @@ export function buildToolkitUrl(
     params.delete('popout');
     params.delete('window');
     params.delete('tk');
-    params.set('toolkit', cleanId);
+    if (cleanId) {
+      params.set('toolkit', cleanId);
+    } else {
+      params.delete('toolkit');
+    }
     const qs = params.toString();
     const hash = hashPart !== undefined ? `#${hashPart}` : '';
     return `${pathPart}${qs ? `?${qs}` : ''}${hash}`;
@@ -331,21 +386,19 @@ export function syncToolkitToUrl(
 ): void {
   if (typeof window === 'undefined' || !window.history?.replaceState) return;
   try {
-    const url = new URL(window.location.href);
-    if (toolkitId) {
-      url.searchParams.delete('workspace');
-      url.searchParams.delete('ws');
-      url.searchParams.delete('popout');
-      url.searchParams.delete('tk');
-      url.searchParams.set('toolkit', toolkitId);
+    const normalized = safeNormalizeToolkitId(toolkitId);
+    let nextUrl: string;
+    if (normalized) {
+      nextUrl = buildToolkitUrl(normalized, window.location.href);
     } else {
+      const url = new URL(window.location.href);
       url.searchParams.delete('toolkit');
       url.searchParams.delete('tk');
+      nextUrl = url.toString();
     }
-    const nextUrl = url.toString();
     if (nextUrl !== window.location.href) {
       if (opts?.pushState && typeof window.history.pushState === 'function') {
-        window.history.pushState({ cgsToolkit: toolkitId }, '', nextUrl);
+        window.history.pushState({ cgsToolkit: normalized }, '', nextUrl);
       } else {
         window.history.replaceState(window.history.state, '', nextUrl);
       }
@@ -355,19 +408,30 @@ export function syncToolkitToUrl(
   }
 }
 
+function normalizeZero(n: number): number {
+  return Object.is(n, -0) ? 0 : n;
+}
+
 function sanitizeRay(raw: unknown): RayGeometry | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
-  const impactB = Number(r.impactB);
-  const azimuthDeg = Number(r.azimuthDeg);
-  const inclinationDeg = Number(r.inclinationDeg);
-  if (!Number.isFinite(impactB) || !Number.isFinite(azimuthDeg) || !Number.isFinite(inclinationDeg)) {
+  const impactB = hasOwn(r, 'impactB') ? r.impactB : undefined;
+  const azimuthDeg = hasOwn(r, 'azimuthDeg') ? r.azimuthDeg : undefined;
+  const inclinationDeg = hasOwn(r, 'inclinationDeg') ? r.inclinationDeg : undefined;
+  if (
+    typeof impactB !== 'number' ||
+    !Number.isFinite(impactB) ||
+    typeof azimuthDeg !== 'number' ||
+    !Number.isFinite(azimuthDeg) ||
+    typeof inclinationDeg !== 'number' ||
+    !Number.isFinite(inclinationDeg)
+  ) {
     return undefined;
   }
   return {
-    impactB: Math.max(0, Math.min(0.95, impactB)),
-    azimuthDeg: ((azimuthDeg % 360) + 360) % 360,
-    inclinationDeg: Math.max(0, Math.min(180, inclinationDeg)),
+    impactB: normalizeZero(Math.max(0, Math.min(0.95, impactB))),
+    azimuthDeg: normalizeZero(((azimuthDeg % 360) + 360) % 360),
+    inclinationDeg: normalizeZero(Math.max(0, Math.min(180, inclinationDeg))),
   };
 }
 
@@ -387,31 +451,33 @@ export type PopoutWindowRoute =
 export function parsePopoutWindowFromSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): string | null {
-  if (!search) return null;
+  if (typeof search !== 'string' || !search) return null;
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
     const raw = (params.get('window') ?? '').trim();
     if (!raw) return null;
     const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').toLowerCase();
-    return cleaned || null;
+    if (!cleaned || isForbiddenRouterKey(cleaned)) return null;
+    return cleaned;
   } catch {
     return null;
   }
 }
 
 export function resolvePopoutWindowRoute(windowId: string): PopoutWindowRoute {
+  if (typeof windowId !== 'string') return { kind: 'unknown', windowId: '' };
   const key = windowId.trim().toLowerCase();
-  if (!key) return { kind: 'unknown', windowId: '' };
+  if (!key || isForbiddenRouterKey(key)) return { kind: 'unknown', windowId: '' };
   if (key === 'docs-portal' || key === 'docs') return { kind: 'docs' };
   if (key === 'terminal-workbench' || key === 'terminal') return { kind: 'terminal' };
   if (key === 'agent-dashboard' || key === 'agents') return { kind: 'agent-dashboard' };
   if (key === 'labs-hub') return { kind: 'labs-hub' };
   if (key === 'settings') return { kind: 'settings' };
   if (key.startsWith('toolkit-')) {
-    const tk = normalizeToolkitId(key.slice('toolkit-'.length));
+    const tk = safeNormalizeToolkitId(key.slice('toolkit-'.length));
     if (tk) return { kind: 'toolkit', toolkitId: tk };
   }
-  const directTk = normalizeToolkitId(key);
+  const directTk = safeNormalizeToolkitId(key);
   if (directTk) return { kind: 'toolkit', toolkitId: directTk };
   const labId = normalizeDeepLinkLabId(key);
   if (labId) return { kind: 'lab', labId };
@@ -419,6 +485,7 @@ export function resolvePopoutWindowRoute(windowId: string): PopoutWindowRoute {
 }
 
 export function sanitizeSyncText(raw: string, maxLen: number): string {
+  if (typeof raw !== 'string' || !Number.isFinite(maxLen) || maxLen <= 0) return '';
   return raw
     .replace(/[\x00-\x1f\x7f]+/g, '')
     .trim()
@@ -428,98 +495,142 @@ export function sanitizeSyncText(raw: string, maxLen: number): string {
 const VALID_OBJECT_UNITS = new Set<CosmicObject['unit']>(['AU', 'pc', 'kpc', 'Mpc']);
 
 export function sanitizeNativeSnapshot(raw: unknown): CosmicObject | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
-  if (typeof r.id !== 'string' || typeof r.name !== 'string') return undefined;
+  if (
+    !hasOwn(r, 'id') ||
+    typeof r.id !== 'string' ||
+    !hasOwn(r, 'name') ||
+    typeof r.name !== 'string'
+  ) {
+    return undefined;
+  }
   const id = sanitizeSyncText(r.id, MAX_SYNC_OBJECT_ID_LEN);
   const name = sanitizeSyncText(r.name, 160);
-  if (!id || !name) return undefined;
-  if (!isValidScale(r.scale)) return undefined;
-  const unit = typeof r.unit === 'string' && VALID_OBJECT_UNITS.has(r.unit as CosmicObject['unit'])
-    ? (r.unit as CosmicObject['unit'])
-    : 'kpc';
-  const redshift = Number(r.redshift);
-  const boxSize = Number(r.boxSize);
-  const cells = Number(r.cells);
-  if (!Number.isFinite(redshift) || !Number.isFinite(boxSize) || !Number.isFinite(cells)) {
+  if (!id || !name || isForbiddenRouterKey(id)) return undefined;
+  if (!hasOwn(r, 'scale') || !isValidScale(r.scale)) return undefined;
+  const unit =
+    hasOwn(r, 'unit') &&
+    typeof r.unit === 'string' &&
+    VALID_OBJECT_UNITS.has(r.unit as CosmicObject['unit'])
+      ? (r.unit as CosmicObject['unit'])
+      : 'kpc';
+  const redshift = hasOwn(r, 'redshift') ? r.redshift : undefined;
+  const boxSize = hasOwn(r, 'boxSize') ? r.boxSize : undefined;
+  const cells = hasOwn(r, 'cells') ? r.cells : undefined;
+  if (
+    typeof redshift !== 'number' ||
+    !Number.isFinite(redshift) ||
+    typeof boxSize !== 'number' ||
+    !Number.isFinite(boxSize) ||
+    typeof cells !== 'number' ||
+    !Number.isFinite(cells)
+  ) {
     return undefined;
   }
   const obj: CosmicObject = {
     id,
     name,
     scale: r.scale,
-    suite: typeof r.suite === 'string' ? sanitizeSyncText(r.suite, 80) : 'Local HDF5',
-    redshift,
-    massLabel: typeof r.massLabel === 'string' ? sanitizeSyncText(r.massLabel, 80) : '',
-    boxSize,
+    suite:
+      hasOwn(r, 'suite') && typeof r.suite === 'string'
+        ? sanitizeSyncText(r.suite, 80)
+        : 'Local HDF5',
+    redshift: normalizeZero(redshift),
+    massLabel:
+      hasOwn(r, 'massLabel') && typeof r.massLabel === 'string'
+        ? sanitizeSyncText(r.massLabel, 80)
+        : '',
+    boxSize: normalizeZero(boxSize),
     unit,
-    cells,
+    cells: normalizeZero(cells),
   };
-  if (typeof r.rawId === 'string') obj.rawId = sanitizeSyncText(r.rawId, MAX_SYNC_OBJECT_ID_LEN);
-  if (typeof r.hdf5Path === 'string') {
+  if (hasOwn(r, 'rawId') && typeof r.rawId === 'string') {
+    const cleanedRawId = sanitizeSyncText(r.rawId, MAX_SYNC_OBJECT_ID_LEN);
+    if (cleanedRawId && !isForbiddenRouterKey(cleanedRawId)) obj.rawId = cleanedRawId;
+  }
+  if (hasOwn(r, 'hdf5Path') && typeof r.hdf5Path === 'string') {
     const cleanedPath = sanitizeSyncText(r.hdf5Path, MAX_SYNC_FITS_PATH_LEN);
     if (cleanedPath) obj.hdf5Path = cleanedPath;
   }
-  if (typeof r.isNativeBenchmark === 'boolean') obj.isNativeBenchmark = r.isNativeBenchmark;
-  if (typeof r.m200c === 'number' && Number.isFinite(r.m200c)) obj.m200c = r.m200c;
-  if (typeof r.mstar === 'number' && Number.isFinite(r.mstar)) obj.mstar = r.mstar;
-  if (typeof r.r200c === 'number' && Number.isFinite(r.r200c)) obj.r200c = r.r200c;
-  if (typeof r.sfr === 'number' && Number.isFinite(r.sfr)) obj.sfr = r.sfr;
-  if (typeof r.central === 'boolean') obj.central = r.central;
-  if (typeof r.nRays === 'number' && Number.isFinite(r.nRays)) obj.nRays = r.nRays;
+  if (hasOwn(r, 'isNativeBenchmark') && typeof r.isNativeBenchmark === 'boolean') {
+    obj.isNativeBenchmark = r.isNativeBenchmark;
+  }
+  if (hasOwn(r, 'm200c') && typeof r.m200c === 'number' && Number.isFinite(r.m200c)) {
+    obj.m200c = normalizeZero(r.m200c);
+  }
+  if (hasOwn(r, 'mstar') && typeof r.mstar === 'number' && Number.isFinite(r.mstar)) {
+    obj.mstar = normalizeZero(r.mstar);
+  }
+  if (hasOwn(r, 'r200c') && typeof r.r200c === 'number' && Number.isFinite(r.r200c)) {
+    obj.r200c = normalizeZero(r.r200c);
+  }
+  if (hasOwn(r, 'sfr') && typeof r.sfr === 'number' && Number.isFinite(r.sfr)) {
+    obj.sfr = normalizeZero(r.sfr);
+  }
+  if (hasOwn(r, 'central') && typeof r.central === 'boolean') {
+    obj.central = r.central;
+  }
+  if (hasOwn(r, 'nRays') && typeof r.nRays === 'number' && Number.isFinite(r.nRays)) {
+    obj.nRays = normalizeZero(r.nRays);
+  }
   return obj;
 }
 
 export function sanitizeSyncPayload(raw: unknown): WorkspaceSyncPayload | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const src = raw as Record<string, unknown>;
   const out: WorkspaceSyncPayload = {};
   let hasAny = false;
 
-  if (typeof src.objectId === 'string') {
+  if (hasOwn(src, 'objectId') && typeof src.objectId === 'string') {
     const cleanedObjectId = sanitizeSyncText(src.objectId, MAX_SYNC_OBJECT_ID_LEN);
-    if (cleanedObjectId.length > 0) {
+    if (cleanedObjectId.length > 0 && !isForbiddenRouterKey(cleanedObjectId)) {
       out.objectId = cleanedObjectId;
       hasAny = true;
     }
   }
-  const nativeSnapshot = sanitizeNativeSnapshot(src.nativeSnapshot);
-  if (nativeSnapshot) {
-    out.nativeSnapshot = nativeSnapshot;
-    hasAny = true;
+  if (hasOwn(src, 'nativeSnapshot')) {
+    const nativeSnapshot = sanitizeNativeSnapshot(src.nativeSnapshot);
+    if (nativeSnapshot) {
+      out.nativeSnapshot = nativeSnapshot;
+      hasAny = true;
+    }
   }
-  if (isValidScale(src.scale)) {
+  if (hasOwn(src, 'scale') && isValidScale(src.scale)) {
     out.scale = src.scale;
     hasAny = true;
   }
-  if (isValidTheme(src.theme)) {
+  if (hasOwn(src, 'theme') && isValidTheme(src.theme)) {
     out.theme = src.theme;
     hasAny = true;
   }
-  if (typeof src.colorblindSafe === 'boolean') {
+  if (hasOwn(src, 'colorblindSafe') && typeof src.colorblindSafe === 'boolean') {
     out.colorblindSafe = src.colorblindSafe;
     hasAny = true;
   }
-  const ray = sanitizeRay(src.ray);
-  if (ray) {
-    out.ray = ray;
-    hasAny = true;
+  if (hasOwn(src, 'ray')) {
+    const ray = sanitizeRay(src.ray);
+    if (ray) {
+      out.ray = ray;
+      hasAny = true;
+    }
   }
-  if (typeof src.workspace === 'string') {
+  if (hasOwn(src, 'workspace') && typeof src.workspace === 'string') {
     const ws = normalizeWorkspaceId(src.workspace);
     if (ws) {
       out.workspace = ws;
       hasAny = true;
     }
   }
-  if (typeof src.toolkit === 'string') {
-    const tk = normalizeToolkitId(src.toolkit);
+  if (hasOwn(src, 'toolkit') && typeof src.toolkit === 'string') {
+    const tk = safeNormalizeToolkitId(src.toolkit);
     if (tk) {
       out.toolkit = tk;
       hasAny = true;
     }
   }
-  if (typeof src.fitsPath === 'string') {
+  if (hasOwn(src, 'fitsPath') && typeof src.fitsPath === 'string') {
     const cleanedFitsPath = sanitizeSyncText(src.fitsPath, MAX_SYNC_FITS_PATH_LEN);
     if (cleanedFitsPath.length > 0) {
       out.fitsPath = cleanedFitsPath;
@@ -583,9 +694,12 @@ export class WorkspaceRouter {
         : parseWorkspaceFromSearch();
     this.activeToolkit =
       opts?.initialToolkit !== undefined
-        ? normalizeToolkitId(opts.initialToolkit)
+        ? safeNormalizeToolkitId(opts.initialToolkit)
         : parseToolkitFromSearch();
-    this.senderId = opts?.senderId ?? generateTabId();
+    this.senderId =
+      typeof opts?.senderId === 'string' && opts.senderId.trim()
+        ? opts.senderId.trim()
+        : generateTabId();
     const shouldAutoConnect =
       opts?.autoConnect === true ||
       (opts?.autoConnect !== false && (Boolean(opts?.channelFactory) || typeof window !== 'undefined'));
@@ -611,6 +725,7 @@ export class WorkspaceRouter {
   }
 
   runWithRemoteSyncSuppression(fn: () => void): void {
+    if (typeof fn !== 'function') return;
     this.externalRemoteSyncDepth += 1;
     try {
       fn();
@@ -637,7 +752,7 @@ export class WorkspaceRouter {
       });
     }
     if (changed) {
-      for (const fn of this.workspaceListeners) {
+      for (const fn of Array.from(this.workspaceListeners)) {
         try {
           fn(resolved);
         } catch {
@@ -648,6 +763,7 @@ export class WorkspaceRouter {
   }
 
   subscribe(fn: (ws: WorkspaceId) => void): () => void {
+    if (typeof fn !== 'function') return () => {};
     this.workspaceListeners.add(fn);
     return () => {
       this.workspaceListeners.delete(fn);
@@ -658,7 +774,7 @@ export class WorkspaceRouter {
     next: string | null,
     opts?: { updateUrl?: boolean; pushState?: boolean },
   ): void {
-    const normalized = next ? normalizeToolkitId(next) : null;
+    const normalized = safeNormalizeToolkitId(next);
     const changed = this.activeToolkit !== normalized;
     this.activeToolkit = normalized;
     if (opts?.updateUrl !== false) {
@@ -668,7 +784,7 @@ export class WorkspaceRouter {
       );
     }
     if (changed) {
-      for (const fn of this.toolkitListeners) {
+      for (const fn of Array.from(this.toolkitListeners)) {
         try {
           fn(normalized);
         } catch {
@@ -679,6 +795,7 @@ export class WorkspaceRouter {
   }
 
   subscribeToolkit(fn: (toolkitId: string | null) => void): () => void {
+    if (typeof fn !== 'function') return () => {};
     this.toolkitListeners.add(fn);
     return () => {
       this.toolkitListeners.delete(fn);
@@ -686,6 +803,7 @@ export class WorkspaceRouter {
   }
 
   onRemoteSync(fn: (payload: WorkspaceSyncPayload) => void): () => void {
+    if (typeof fn !== 'function') return () => {};
     this.syncListeners.add(fn);
     return () => {
       this.syncListeners.delete(fn);
@@ -693,6 +811,7 @@ export class WorkspaceRouter {
   }
 
   onPeerCountChange(fn: (peerCount: number) => void): () => void {
+    if (typeof fn !== 'function') return () => {};
     this.peerListeners.add(fn);
     return () => {
       this.peerListeners.delete(fn);
@@ -762,7 +881,7 @@ export class WorkspaceRouter {
   }
 
   broadcastState(payload: WorkspaceSyncPayload): boolean {
-    if (this.applyingRemote) return false;
+    if (this.isApplyingRemoteSync()) return false;
     const clean = sanitizeSyncPayload(payload);
     if (!clean) return false;
     return this.postRaw({
@@ -774,7 +893,8 @@ export class WorkspaceRouter {
   }
 
   popOut(workspace: WorkspaceId = this.active): { url: string; opened: boolean } {
-    const url = buildWorkspaceUrl(workspace, undefined, { popout: true });
+    const targetWorkspace = normalizeWorkspaceId(workspace) ?? 'cgm';
+    const url = buildWorkspaceUrl(targetWorkspace, undefined, { popout: true });
     if (typeof window === 'undefined' || typeof window.open !== 'function') {
       return { url, opened: false };
     }
@@ -800,7 +920,10 @@ export class WorkspaceRouter {
   }
 
   popOutToolkit(toolkitId: string): { url: string; opened: boolean } {
-    const normalized = normalizeToolkitId(toolkitId) ?? toolkitId.trim().toLowerCase();
+    const normalized = safeNormalizeToolkitId(toolkitId);
+    if (!normalized) {
+      return { url: buildMainWindowUrl(), opened: false };
+    }
     const url = buildToolkitUrl(normalized);
     if (typeof window === 'undefined' || typeof window.open !== 'function') {
       return { url, opened: false };
@@ -826,7 +949,7 @@ export class WorkspaceRouter {
   }
 
   private notifyPeerListeners(): void {
-    for (const fn of this.peerListeners) {
+    for (const fn of Array.from(this.peerListeners)) {
       try {
         fn(this.peers.size);
       } catch {
@@ -838,7 +961,7 @@ export class WorkspaceRouter {
   private applyRemotePayload(payload: WorkspaceSyncPayload): void {
     this.applyingRemote = true;
     try {
-      for (const fn of this.syncListeners) {
+      for (const fn of Array.from(this.syncListeners)) {
         try {
           fn(payload);
         } catch {
@@ -861,26 +984,38 @@ export class WorkspaceRouter {
   }
 
   private handleIncomingMessage(raw: unknown): void {
-    if (!raw || typeof raw !== 'object') return;
-    const msg = raw as Partial<WorkspaceSyncMessage>;
-    if (typeof msg.senderId !== 'string' || !msg.senderId || msg.senderId === this.senderId) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const msg = raw as Record<string, unknown>;
+    const rawSenderId = hasOwn(msg, 'senderId') ? msg.senderId : undefined;
+    const kind = hasOwn(msg, 'kind') ? msg.kind : undefined;
+    if (typeof rawSenderId !== 'string') return;
+    const senderId = sanitizeSyncText(rawSenderId, MAX_SYNC_OBJECT_ID_LEN);
+    if (
+      !senderId ||
+      senderId !== rawSenderId ||
+      isForbiddenRouterKey(senderId) ||
+      senderId === this.senderId
+    ) {
+      return;
+    }
+    if (kind !== 'bye' && kind !== 'hello' && kind !== 'hello-ack' && kind !== 'state-sync') {
       return;
     }
 
-    if (msg.kind === 'bye') {
-      if (this.peers.delete(msg.senderId)) {
+    if (kind === 'bye') {
+      if (this.peers.delete(senderId)) {
         this.notifyPeerListeners();
       }
       return;
     }
 
     const prevPeers = this.peers.size;
-    this.peers.add(msg.senderId);
+    this.peers.add(senderId);
     if (this.peers.size !== prevPeers) {
       this.notifyPeerListeners();
     }
 
-    if (msg.kind === 'hello') {
+    if (kind === 'hello') {
       let snapshot: WorkspaceSyncPayload | null = null;
       if (this.stateProvider) {
         try {
@@ -898,16 +1033,8 @@ export class WorkspaceRouter {
       return;
     }
 
-    if (msg.kind === 'hello-ack') {
-      const payload = sanitizeSyncPayload(msg.payload);
-      if (payload) {
-        this.applyRemotePayload(payload);
-      }
-      return;
-    }
-
-    if (msg.kind !== 'state-sync') return;
-    const payload = sanitizeSyncPayload(msg.payload);
+    const rawPayload = hasOwn(msg, 'payload') ? msg.payload : undefined;
+    const payload = sanitizeSyncPayload(rawPayload);
     if (!payload) return;
 
     this.applyRemotePayload(payload);
