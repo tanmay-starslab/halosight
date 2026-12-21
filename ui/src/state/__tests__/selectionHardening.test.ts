@@ -226,6 +226,47 @@ describe('state/selection hardening', () => {
     assert.equal(final.catalogBrush?.vertices?.[0][0], 0);
   });
 
+  it('clones bboxKpc and previewCloudXyz in cgs-set-subset-mask broadcast details', async () => {
+    const evalResp = makeEvalResponse('mask');
+    globalThis.fetch = (async () => new Response(JSON.stringify(evalResp), { status: 200 })) as typeof fetch;
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevCustomEvent = (globalThis as { CustomEvent?: unknown }).CustomEvent;
+    const dispatched: Array<{ detail?: { bboxKpc: number[] | null; previewCloudXyz: number[][] } }> = [];
+    Object.assign(globalThis, {
+      CustomEvent: class MockCustomEvent<T> {
+        type: string;
+        detail: T;
+        constructor(type: string, init?: { detail: T }) {
+          this.type = type;
+          this.detail = init?.detail as T;
+        }
+      },
+      window: {
+        dispatchEvent: (ev: { detail?: { bboxKpc: number[] | null; previewCloudXyz: number[][] } }) => {
+          dispatched.push(ev);
+          return true;
+        },
+      },
+    });
+    try {
+      selectionStore.addPredicateBrush({ kind: 'range1d', field: 'vlos_kms', min: -10, max: 10 });
+      await selectionStore.evaluateWithBackend();
+      const last = dispatched[dispatched.length - 1]?.detail;
+      assert.ok(last);
+      last.bboxKpc![0] = 777;
+      last.previewCloudXyz[0][0] = 888;
+      const st = selectionStore.get();
+      assert.equal(st.evaluation?.combined.bbox_kpc?.[0], -10);
+      assert.equal(st.evaluation?.preview_cloud_xyz[0][0], 1);
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as { window?: unknown }).window;
+      else Object.assign(globalThis, { window: prevWindow });
+      if (prevCustomEvent === undefined) delete (globalThis as { CustomEvent?: unknown }).CustomEvent;
+      else Object.assign(globalThis, { CustomEvent: prevCustomEvent });
+    }
+  });
+
   it('rejects non-finite polygon vertices and inherited prototype field values', () => {
     assert.equal(
       pointInPolygon2D(0, 0, [[-1, -1], [1, -1], [Number.NaN, 1]]),

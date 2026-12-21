@@ -51,7 +51,12 @@ function isValidCompareMode(mode: unknown): mode is ComparisonViewMode {
 
 function cloneRecord<T extends Record<string, unknown>>(rec: T | undefined): T | undefined {
   if (!rec || typeof rec !== 'object') return undefined;
-  return { ...rec };
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = v;
+  }
+  return out as T;
 }
 
 function cloneHostedEntry(entry: HostedSightlineEntry): HostedSightlineEntry {
@@ -83,7 +88,9 @@ function normalizeCatalog(catalog: HostedSightlineEntry[] | undefined): HostedSi
     const trimmed = entry.id.trim();
     if (trimmed.length === 0 || seen.has(trimmed)) continue;
     seen.add(trimmed);
-    out.push(cloneHostedEntry(entry));
+    const cloned = cloneHostedEntry(entry);
+    cloned.id = trimmed;
+    out.push(cloned);
     if (out.length >= MAX_COMPARISON_CATALOG) break;
   }
   return out;
@@ -207,7 +214,13 @@ export function getPinnedRef(): PinnedComparisonRef | null {
 
 export function setPinnedRef(ref: PinnedComparisonRef | null): void {
   if (ref !== null) {
-    if (!ref || typeof ref !== 'object' || typeof ref.id !== 'string' || ref.id.trim().length === 0) {
+    if (
+      !ref ||
+      typeof ref !== 'object' ||
+      typeof ref.id !== 'string' ||
+      ref.id.trim().length === 0 ||
+      !Number.isFinite(ref.pinnedAt)
+    ) {
       return;
     }
     pinnedRef = clonePinnedRef(ref);

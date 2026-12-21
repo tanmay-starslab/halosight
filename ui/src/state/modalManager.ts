@@ -116,8 +116,11 @@ export class ModalManager {
       ensureSharedModalStyles();
       this.pushToStackTop(modal.id);
     } else if (prev && prev !== modal) {
+      const closedIdx = this.openStack.indexOf(modal.id);
+      const focusTarget = this.returnFocusTargets.get(modal.id) ?? null;
       this.openStack = this.openStack.filter((entry) => entry !== modal.id);
       this.returnFocusTargets.delete(modal.id);
+      this.propagateFocusTargetAbove(modal.id, prev.el, focusTarget, closedIdx);
     }
     return () => {
       if (this.registry.get(modal.id) === modal) {

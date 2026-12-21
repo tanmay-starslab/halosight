@@ -17,8 +17,8 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
 const read = (key: string): unknown => {
-  if (typeof localStorage === 'undefined') return null;
   try {
+    if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(key);
     if (typeof raw !== 'string') return null;
     return JSON.parse(raw);
@@ -27,8 +27,8 @@ const read = (key: string): unknown => {
   }
 };
 const write = (key: string, v: unknown): void => {
-  if (typeof localStorage === 'undefined') return;
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(key, JSON.stringify(v));
   } catch {
     // blocked storage: state holds for this session only

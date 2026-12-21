@@ -173,7 +173,7 @@ describe('state/comparison', () => {
       catalog: [
         { id: '', b_kpc: 10 },
         { id: '   ', b_kpc: 12 },
-        { id: 'ray-1', b_kpc: 20, lines: ['OVI'], logN: { OVI: 14.1 } },
+        { id: '  ray-1  ', b_kpc: 20, lines: ['OVI'], logN: { OVI: 14.1 } },
         { id: 'ray-1', b_kpc: 99 },
       ],
       spectrum: [srcSpec],
@@ -190,8 +190,9 @@ describe('state/comparison', () => {
     input.spectrum![0].fluxErr![0] = 9;
     input.spectrum![0].atom!.f = 999;
 
-    // Empty-ID ref and bad patch must preserve existing valid ref
+    // Empty-ID ref, non-finite pinnedAt, and bad patch must preserve existing valid ref
     setPinnedRef(makeRef({ id: '' }));
+    setPinnedRef(makeRef({ id: 'bad-ts', pinnedAt: Number.NaN }));
     assert.equal(getPinnedRef()?.id, 'tng50_h1');
     assert.equal(patchPinnedRef(Number.NaN, { bKpc: 1 }), false);
     assert.equal(patchPinnedRef(5000, { id: '   ' }), false);
@@ -223,11 +224,72 @@ describe('state/comparison', () => {
     assert.equal(final.id, 'tng50_h1');
     assert.equal(final.bKpc, 60);
     assert.equal(final.catalog.length, 1);
+    assert.equal(final.catalog[0].id, 'ray-1');
     assert.equal(final.catalog[0].b_kpc, 20);
     assert.deepEqual(final.catalog[0].lines, ['OVI']);
     assert.ok(Math.abs(final.spectrum![0].fluxErr![0] - 0.05) < 1e-6);
     assert.equal(final.spectrum![0].atom?.f, 0.1325);
     assert.ok(Math.abs(final.spectrum![0].voigtFit[1] - 0.5) < 1e-6);
+  });
+
+  it('filters prototype-polluting keys in catalog ions/records and guards blink timers without window', () => {
+    const ionsWithProto = JSON.parse(
+      '{"OVI":{"logN":14.3},"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2}}',
+    );
+    const logNWithProto = JSON.parse(
+      '{"OVI":14.3,"__proto__":99,"constructor":1,"prototype":2}',
+    );
+    setPinnedRef(
+      makeRef({
+        catalog: [{ id: 'ray-proto', b_kpc: 15, ions: ionsWithProto, logN: logNWithProto }],
+      }),
+    );
+
+    const savedEntry = getPinnedRef()!.catalog[0];
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.ions ?? {}, 'OVI'), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.ions ?? {}, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.ions ?? {}, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.ions ?? {}, 'prototype'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.logN ?? {}, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.logN ?? {}, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(savedEntry.logN ?? {}, 'prototype'), false);
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    try {
+      // Missing window.setInterval / clearInterval does not throw
+      Object.assign(globalThis, { window: {} });
+      assert.doesNotThrow(() => setCompareMode('blink'));
+      assert.doesNotThrow(() => clearPinnedRef());
+
+      // Active blink timer invokes setInterval and clearInterval cleanly
+      let intervalCb: (() => void) | null = null;
+      let cleared = 0;
+      Object.assign(globalThis, {
+        window: {
+          setInterval: (cb: () => void) => {
+            intervalCb = cb;
+            return 42;
+          },
+          clearInterval: (id: number) => {
+            if (id === 42) cleared += 1;
+          },
+        },
+      });
+      setPinnedRef(makeRef());
+      setCompareMode('blink');
+      assert.ok(intervalCb);
+      (intervalCb as () => void)();
+      assert.equal(getBlinkSide(), 'ref');
+      clearPinnedRef();
+      assert.equal(cleared, 1);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        Object.assign(globalThis, { window: prevWindow });
+      }
+    }
   });
 
   it('bounds catalog, spectrum, and fallbackRadial arrays on pinned comparison refs', () => {

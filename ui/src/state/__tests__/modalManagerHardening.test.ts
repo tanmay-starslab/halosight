@@ -170,6 +170,18 @@ describe('state/modalManager hardening', () => {
       mm.close('C');
       await flushRaf();
       assert.equal(document.activeElement, outsideBtn);
+
+      // Re-registering closed replacement for open A propagates outsideBtn to C
+      mm.register(a.modal);
+      outsideBtn.focus();
+      mm.open('A', () => { a.open = true; aBtn.focus(); });
+      mm.open('C', () => { c.open = true; cBtn.focus(); });
+      const closedReplacementA = makeToggleModal('A', { el: elA });
+      mm.register(closedReplacementA.modal);
+      a.open = false;
+      mm.close('C');
+      await flushRaf();
+      assert.equal(document.activeElement, outsideBtn);
     });
   });
 

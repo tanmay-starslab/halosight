@@ -898,8 +898,12 @@ class SelectionStore {
       massFraction: ev?.combined.mass_fraction ?? 0,
       volumeFraction: ev?.combined.volume_fraction ?? 0,
       halfWidthKpc: ev?.half_width_kpc ?? (this.lastContext.boxSizeKpc ? this.lastContext.boxSizeKpc * 0.5 : 200),
-      bboxKpc: ev?.combined.bbox_kpc ?? null,
-      previewCloudXyz: ev?.preview_cloud_xyz ?? [],
+      bboxKpc: ev?.combined.bbox_kpc
+        ? ([...ev.combined.bbox_kpc] as [number, number, number, number, number, number])
+        : null,
+      previewCloudXyz: Array.isArray(ev?.preview_cloud_xyz)
+        ? ev.preview_cloud_xyz.map(([x, y, z]) => [x, y, z] as [number, number, number])
+        : [],
       phaseBounds: extractPhaseBounds(enabled),
       sourceLabel: ev?.source_label ?? '',
     };

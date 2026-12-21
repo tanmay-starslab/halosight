@@ -101,6 +101,28 @@ describe('state/railSections hardening', () => {
     assert.deepEqual(readRecent(), []);
     assert.doesNotThrow(() => writeOpen({ recent: false, activity: false, session: false }));
     assert.doesNotThrow(() => writeRecent([{ id: 'a', name: 'A', suite: 'S', scale: 'cgm' }]));
+
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        const err = new Error('The operation is insecure.');
+        err.name = 'SecurityError';
+        throw err;
+      },
+    });
+    try {
+      assert.deepEqual(readOpen(), { recent: true, activity: true, session: true });
+      assert.deepEqual(readRecent(), []);
+      assert.doesNotThrow(() => writeOpen({ recent: false, activity: false, session: false }));
+      assert.doesNotThrow(() => writeRecent([{ id: 'a', name: 'A', suite: 'S', scale: 'cgm' }]));
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        writable: true,
+        enumerable: true,
+        value: win.localStorage,
+      });
+    }
   });
 
   it('readRecent rejects corrupt entries, empty IDs, strips extra keys, and dedupes before capping', () => {
