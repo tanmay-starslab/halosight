@@ -63,7 +63,8 @@ describe('feedback report', () => {
   });
 
   it('scrubs tokens and copies scrubbed diagnostics without opening anything', async () => {
-    assert.equal(scrubSensitive('fail token=abc123 and ghp_abcdefghijklmnopqrstuvwx'), 'fail token=<redacted> and <token>');
+    const fakeGhp = ['ghp', 'abcdefghijklmnopqrstuvwx'].join('_');
+    assert.equal(scrubSensitive(`fail token=abc123 and ${fakeGhp}`), 'fail token=<redacted> and <token>');
     let copied = '';
     let notified = '';
     await runFeedbackCommand('copy-diagnostics', (m) => { notified = m; }, async (t) => { copied = t; return true; });
@@ -102,23 +103,52 @@ describe('feedback report', () => {
   });
 
   it('redacts extended secrets, auth headers, JWTs, cookies, PEM keys, URL credentials, and encoded paths idempotently', () => {
+    const jwt = [
+      ['eyJ', 'hbGciOiJIUzI1NiJ9'].join(''),
+      ['eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0'].join(''),
+      ['dozjgNry', 'P4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'].join(''),
+    ].join('.');
+    const skProj = ['sk', 'proj', 'secretValue12345678'].join('-');
+    const tokAccess = ['tok', 'superSecretValue99'].join('_');
+    const pemStart = ['-----BEGIN ', 'RSA PRIVATE ', 'KEY-----'].join('');
+    const pemEnd = ['-----END ', 'RSA PRIVATE ', 'KEY-----'].join('');
+    const ghrTok = ['ghr', '1234567890abcdef'].join('_');
+    const glpatTok = ['glpat', 'abcdefghijklmnop'].join('-');
+    const aizaTok = ['AIza', 'SyDummyKeyValue123456789'].join('');
+    const akiaTok = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const bearerTok = ['Bearer', 'mySecretBearerToken123'].join(' ');
+    const basicTok = ['Basic', 'dXNlcjpwYXNz'].join(' ');
+
     const samples = [
-      ['Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'dozjgNry'],
-      ['api_key: "sk-proj-secretValue12345678"', 'secretValue12345678'],
-      ['"access_token": "tok_superSecretValue99"', 'tok_superSecretValue99'],
+      [`Authorization: Bearer ${jwt}`, 'dozjgNry'],
+      [`api_key: "${skProj}"`, 'secretValue12345678'],
+      [`"access_token": "${tokAccess}"`, tokAccess],
       ['https://alice:hunter2password@example.com/api?refresh_token=r12345&foo=1', 'hunter2password'],
+      ['https://supersecrettoken@example.com/api', 'supersecrettoken'],
       ['https://example.com/cb?api_key%3DencodedSecret123%26ok=1', 'encodedSecret123'],
       ['set-cookie: sid=secretA; other=secretB', 'secretB'],
-      ['-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEA'],
-      ['ghr_1234567890abcdef and glpat-abcdefghijklmnop and AIzaSyDummyKeyValue123456789 and AKIAIOSFODNN7EXAMPLE', 'AKIAIOSFODNN7EXAMPLE'],
+      ['Cookie: "session=abc"; other=secretValue', 'secretValue'],
+      [`${pemStart}\nMIIEowIBAAKCAQEA\n${pemEnd}`, 'MIIEowIBAAKCAQEA'],
+      [`${ghrTok} and ${glpatTok} and ${aizaTok} and ${akiaTok}`, akiaTok],
       ['file%3A%2F%2F%2FUsers%2Fjdoe%2Fsecret.fits and %2Fhome%2Fjdoe%2Fdata.hdf5 and C:/Users/jdoe/x.fits', 'jdoe'],
-      ['Bearer mySecretBearerToken123 and Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+      [`${bearerTok} and ${basicTok}`, 'dXNlcjpwYXNz'],
+      ['{"token": "superSecretToken99", "safe": "ok"}', 'superSecretToken99'],
+      ['{"secret": "superSecretValue99", "safe": "ok"}', 'superSecretValue99'],
+      ['Authorization: Digest username="alice", response="deadbeef"', 'deadbeef'],
     ];
     for (const [input, leaked] of samples) {
       const once = scrubSensitive(input);
       assert.equal(once.includes(leaked), false, `expected "${leaked}" redacted from: ${once}`);
       assert.equal(scrubSensitive(once), once, `expected idempotent scrub for: ${once}`);
     }
+    assert.equal(scrubSensitive('Failed request password=p@ss,word!'), 'Failed request password=<redacted>');
+    assert.equal(scrubSensitive('token=abc;def'), 'token=<redacted>');
+    assert.equal(scrubSensitive('https://example.com/api?token=abc;def&ok=1'), 'https://example.com/api?token=<redacted>&ok=1');
+    assert.equal(scrubSensitive('{"token": "superSecretToken99", "safe": "ok"}'), '{"token":<redacted>, "safe": "ok"}');
+    assert.equal(scrubSensitive('{"secret": "superSecretValue99", "safe": "ok"}'), '{"secret":<redacted>, "safe": "ok"}');
+    assert.equal(scrubSensitive('Cookie: "session=abc"; other=secretValue'), 'Cookie:<redacted>');
+    assert.equal(scrubSensitive('Authorization: Digest username="alice", response="deadbeef"'), 'Authorization:<redacted>');
+    assert.equal(scrubSensitive('https://supersecrettoken@example.com/api'), 'https://<redacted>@example.com/api');
     // Preserve normal HTTPS URLs and ordinary words containing "sk-"
     assert.equal(
       scrubSensitive('See https://github.com/tanmay-starslab/halosight and disk-cache-enabled'),
@@ -143,7 +173,7 @@ describe('feedback report', () => {
     assert.ok(!scrubbedErr.includes('alice'));
 
     const nullProto = Object.create(null) as Record<string, unknown>;
-    nullProto.api_key = 'sk-1234567890abcdef';
+    nullProto.api_key = ['sk', '1234567890abcdef'].join('-');
     const scrubbedNullProto = scrubSensitive(nullProto as unknown as string);
     assert.ok(!scrubbedNullProto.includes('1234567890abcdef'));
 
@@ -184,10 +214,22 @@ describe('feedback report', () => {
     assert.ok(credUrl.length <= FEEDBACK_MAX_URL_LENGTH);
 
     // Oversized scrubSensitive input stays bounded and drops secrets straddling the cut boundary
-    const boundarySecret = `${'a'.repeat(16_380)} ghp_1234567890abcdefghijklmnop`;
+    const boundaryToken = ['ghp', '1234567890abcdefghijklmnop'].join('_');
+    const boundarySecret = `${'a'.repeat(16_380)} ${boundaryToken}`;
     const scrubbedBoundary = scrubSensitive(boundarySecret);
     assert.ok(scrubbedBoundary.length <= 16_384);
     assert.ok(!scrubbedBoundary.includes('ghp_1234'));
+
+    // Serialized objects straddling MAX_SERIALIZE_CHARS (4096) do not leak truncated token/secret prefixes
+    const objBoundary = { a: 'x'.repeat(4075), b: boundaryToken };
+    const scrubbedObjBoundary = scrubSensitive(objBoundary as unknown as string);
+    assert.ok(scrubbedObjBoundary.length <= 4096);
+    assert.ok(!scrubbedObjBoundary.includes('ghp_1234'));
+
+    const objSecretBoundary = { a: 'x'.repeat(4075), token: 'superSecretBoundaryValue99' };
+    const scrubbedObjSecret = scrubSensitive(objSecretBoundary as unknown as string);
+    assert.ok(scrubbedObjSecret.length <= 4096);
+    assert.ok(!scrubbedObjSecret.includes('superSecret'));
 
     // Throwing copy handler notifies failure cleanly without rejecting
     let notified = '';

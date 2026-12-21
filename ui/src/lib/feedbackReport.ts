@@ -30,16 +30,24 @@ const MAX_SERIALIZE_CHARS = 4_096;
 
 const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const COOKIE_QUOTED_KEY_RE =
+  /(\\"|["'])(?<![A-Za-z0-9])(set-cookie|cookie)\1\s*([:=])\s*(?:<redacted>(?=$|[\s&,;}\])"'])|\\"(?:[^"\\]|\\\\|\\(?!"))*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}\]]+)/gi;
 const COOKIE_HEADER_RE =
-  /(\\"|["']?)(?<![A-Za-z0-9])(set-cookie|cookie)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n]*)/gi;
+  /(?<![A-Za-z0-9])(set-cookie|cookie)\s*(:)\s*(?:<redacted>(?=$|[\r\n])|(?:\\"(?:[^"\\]|\\\\|\\(?!"))*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(?=\s*(?:[,}\]]|$))|[^\r\n]*)/gi;
+const AUTH_QUOTED_KEY_RE =
+  /(\\"|["'])(?<![A-Za-z0-9])(proxy-authorization|authorization)\1\s*([:=])\s*(?:<redacted>(?=$|[\s&,;}\])"'])|\\"(?:[^"\\]|\\\\|\\(?!"))*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}\]]+)/gi;
+const AUTH_HEADER_RE =
+  /(?<![A-Za-z0-9])(proxy-authorization|authorization)\s*(:)\s*(?:<redacted>(?=$|[\r\n])|(?:\\"(?:[^"\\]|\\\\|\\(?!"))*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')(?=\s*(?:[,}\]]|$))|[^\r\n]*)/gi;
+const SECRET_QUOTED_KEY_RE =
+  /(\\"|["'])(?<![A-Za-z0-9])(x-tng-api-key|authorization|proxy-authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|private[_-]?key|api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|secret|token)\1\s*([:=])\s*(?:<redacted>(?=$|[\s&,;}\])"'])|\\"(?:[^"\\]|\\\\|\\(?!"))*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s,}\]]+)/gi;
 const SECRET_KV_RE =
-  /(\\"|["']?)(?<![A-Za-z0-9])(x-tng-api-key|authorization|proxy-authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|private[_-]?key|api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\])]+)/gi;
+  /(?<![A-Za-z0-9])(x-tng-api-key|authorization|proxy-authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|private[_-]?key|api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?key|secret|token)\s*([:=])\s*(?:<redacted>(?=$|[\s&,;}\])"'])|\\"(?:[^"\\]|\\\\|\\(?!"))*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&"']+)/gi;
 const SECRET_PARAM_RE =
-  /(?:(?<![A-Za-z0-9])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|passwd|pwd|secret|token|key|auth)(=|%3[Dd])(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"',)}\]])+)/gi;
+  /(?:(?<![A-Za-z0-9])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|passwd|pwd|secret|token|key|auth)(=|%3[Dd])(?:<redacted>(?=$|[\s&,;}\])"'])|\\"(?:[^"\\]|\\\\|\\(?!"))*(?:\\"|$)|"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|(?:(?!%(?:26|20|22|27))[^\s&"'])+)/gi;
 const AUTH_SCHEME_RE = /(?<![A-Za-z0-9])(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const TOKEN_LITERAL_RE =
   /(?<![A-Za-z0-9])(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?:gh[pousr]|github_pat|sk|pk_(?:live|test)|sk_(?:live|test)|hf|npm)_[A-Za-z0-9_-]{12,}|(?:glpat|sk|pypi|xox[baprs])-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9_-])/g;
-const URL_USERINFO_RE = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#:]+:[^\s/@?#]+@/gi;
+const URL_USERINFO_RE = /(?<![A-Za-z0-9+.-])([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi;
 const PARTIAL_PLACEHOLDERS = ['<redacted>', '<token>', '<path>'] as const;
 
 export type FeedbackKind = 'bug' | 'feedback';
@@ -134,7 +142,7 @@ function readErrorSummary(err: Error): string {
 
 function toSafeJsonValue(value: unknown, ancestors: WeakSet<object>, depth: number): unknown {
   if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return sliceSafe(value, MAX_SERIALIZE_CHARS);
+  if (typeof value === 'string') return scrubBounded(value, MAX_SERIALIZE_CHARS, true);
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'boolean') return value;
   if (typeof value === 'bigint') return String(value);
@@ -265,7 +273,7 @@ function toSafeJsonValue(value: unknown, ancestors: WeakSet<object>, depth: numb
 function safeErrorProp(err: Error, prop: 'name' | 'message', fallback: string): string {
   try {
     const val = err[prop];
-    return typeof val === 'string' ? sliceSafe(val, MAX_SERIALIZE_CHARS) : fallback;
+    return typeof val === 'string' ? scrubBounded(val, MAX_SERIALIZE_CHARS, true) : fallback;
   } catch {
     return fallback;
   }
@@ -282,21 +290,21 @@ function safeStringifyValue(value: unknown): string {
     if (value instanceof Error) return readErrorSummary(value);
     const safeObj = toSafeJsonValue(value, new WeakSet<object>(), 0);
     const json = JSON.stringify(safeObj);
-    return typeof json === 'string' ? sliceSafe(json, MAX_SERIALIZE_CHARS) : '';
+    return typeof json === 'string' ? scrubBounded(json, MAX_SERIALIZE_CHARS, true) : '';
   } catch {
     return '[unserializable]';
   }
 }
 
-/** Remove secrets, tokens, URL credentials, home-directory paths, file URLs and drive paths so no secret or user path leaves the app. */
-export function scrubSensitive(text: string): string {
-  const raw = safeStringifyValue(text);
-  if (!raw) return '';
-  const bounded = sliceSafe(raw, MAX_SCRUB_INPUT_CHARS + MAX_SCRUB_LOOKAHEAD_CHARS);
-  const redacted = stripUnsafeControlChars(bounded, true)
+function applyScrubRules(text: string): string {
+  return text
     .replace(PEM_PRIVATE_KEY_RE, '<redacted>')
-    .replace(COOKIE_HEADER_RE, '$1$2$1$3<redacted>')
-    .replace(SECRET_KV_RE, '$1$2$1$3<redacted>')
+    .replace(COOKIE_QUOTED_KEY_RE, '$1$2$1$3<redacted>')
+    .replace(COOKIE_HEADER_RE, '$1$2<redacted>')
+    .replace(AUTH_QUOTED_KEY_RE, '$1$2$1$3<redacted>')
+    .replace(AUTH_HEADER_RE, '$1$2<redacted>')
+    .replace(SECRET_QUOTED_KEY_RE, '$1$2$1$3<redacted>')
+    .replace(SECRET_KV_RE, '$1$2<redacted>')
     .replace(SECRET_PARAM_RE, '$1$2<redacted>')
     .replace(AUTH_SCHEME_RE, '$1 <redacted>')
     .replace(TOKEN_LITERAL_RE, '<token>')
@@ -308,8 +316,21 @@ export function scrubSensitive(text: string): string {
     .replace(/(^|[\s"'(=:])\/(?:home|Users|root|scratch|data|tmp|var|mnt|opt|private|Volumes)\/[^\s"')]*/g, '$1<path>')
     .replace(/(^|[\s"'(=&])%2[Ff](?:home|Users|root|scratch|data|tmp|var|mnt|opt|private|Volumes)%2[Ff][^\s"'&;)]*/g, '$1<path>')
     .replace(/(^|[\s"'(=:])~\/[^\s"')]*/g, '$1<path>');
-  if (redacted.length <= MAX_SCRUB_INPUT_CHARS) return redacted;
-  return trimPartialPlaceholder(sliceSafe(redacted, MAX_SCRUB_INPUT_CHARS));
+}
+
+function scrubBounded(raw: string, maxLen: number, allowNewlineAndTab: boolean): string {
+  if (!raw) return '';
+  const bounded = sliceSafe(raw, maxLen + MAX_SCRUB_LOOKAHEAD_CHARS);
+  const redacted = applyScrubRules(stripUnsafeControlChars(bounded, allowNewlineAndTab));
+  if (redacted.length <= maxLen) return redacted;
+  return trimPartialPlaceholder(sliceSafe(redacted, maxLen));
+}
+
+/** Remove secrets, tokens, URL credentials, home-directory paths, file URLs and drive paths so no secret or user path leaves the app. */
+export function scrubSensitive(text: string): string {
+  const raw = safeStringifyValue(text);
+  if (!raw) return '';
+  return scrubBounded(raw, MAX_SCRUB_INPUT_CHARS, true);
 }
 
 function sanitizeLineField(value: unknown, maxLen: number): string {

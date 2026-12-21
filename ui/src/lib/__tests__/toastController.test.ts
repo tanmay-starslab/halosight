@@ -226,7 +226,10 @@ describe('toastController hardening', () => {
       const boundedToast = Array.from(document.querySelectorAll('.cgs-toast')).pop()!;
       const text = boundedToast.querySelector('.cgs-toast-text')?.textContent ?? '';
       assert.equal(text.length, 512);
-      assert.ok(!/[\r\n\x00-\x1f]/.test(text));
+      assert.ok(!Array.from(text).some((ch) => {
+        const code = ch.charCodeAt(0);
+        return code < 0x20 || code === 0x7f;
+      }));
       assert.equal(boundedToast.querySelector('.cgs-toast-sub')?.textContent, 'sub line');
 
       // maxVisible upper cap holds at 20
@@ -239,7 +242,7 @@ describe('toastController hardening', () => {
     });
   });
 
-  it('handles missing/throwing root and non-object options safely', async () => {
+  it('handles missing/throwing root, non-object options, and malformed signal objects safely', async () => {
     await withDom(async ({ document }) => {
       const brokenRoot = {
         appendChild() {
@@ -251,6 +254,42 @@ describe('toastController hardening', () => {
       await flushMicrotasks();
       assert.equal(ctrl.getActiveCount(), 0);
       ctrl.dispose();
+
+      // Passing `{ signal: {} }` or a signal with throwing getter must not throw TypeError
+      const badSignalCtrl = createToastController(document.body, {
+        signal: {} as unknown as AbortSignal,
+      });
+      badSignalCtrl('Works despite malformed signal');
+      await flushMicrotasks();
+      assert.equal(badSignalCtrl.getActiveCount(), 1);
+      badSignalCtrl.dispose();
+
+      const throwingSignalCtrl = createToastController(document.body, {
+        signal: {
+          get aborted(): boolean {
+            throw new Error('broken aborted getter');
+          },
+          addEventListener() {
+            throw new Error('broken addEventListener');
+          },
+          removeEventListener() {
+            throw new Error('broken removeEventListener');
+          },
+        } as unknown as AbortSignal,
+      });
+      throwingSignalCtrl('Works despite throwing signal');
+      await flushMicrotasks();
+      assert.equal(throwingSignalCtrl.getActiveCount(), 1);
+      throwingSignalCtrl.dispose();
+
+      const ac = new AbortController();
+      const abortCtrl = createToastController(document.body, { signal: ac.signal });
+      abortCtrl('Will abort');
+      await flushMicrotasks();
+      assert.equal(abortCtrl.getActiveCount(), 1);
+      ac.abort();
+      assert.equal(abortCtrl.getActiveCount(), 0);
+
       assert.equal(document.querySelectorAll('.cgs-toast').length, 0);
     });
   });

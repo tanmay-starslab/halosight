@@ -134,7 +134,14 @@ export function createToastController(
       : DEFAULT_MAX_VISIBLE_TOASTS;
   const loadCss =
     typeof safeOptions.loadCss === 'function' ? safeOptions.loadCss : () => Promise.resolve();
-  const signal = safeOptions.signal && typeof safeOptions.signal === 'object' ? safeOptions.signal : undefined;
+  const rawSignal = safeOptions.signal;
+  const signal =
+    rawSignal &&
+    typeof rawSignal === 'object' &&
+    typeof rawSignal.addEventListener === 'function' &&
+    typeof rawSignal.removeEventListener === 'function'
+      ? rawSignal
+      : undefined;
 
   let toastCssLoaded = false;
   let toastCssPromise: Promise<boolean> | null = null;
@@ -263,15 +270,29 @@ export function createToastController(
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    signal?.removeEventListener('abort', onAbort);
+    try {
+      signal?.removeEventListener('abort', onAbort);
+    } catch {
+      // Ignore errors from custom/malformed AbortSignal implementations during cleanup.
+    }
     dismissAll();
   };
 
   if (signal) {
-    if (signal.aborted) {
+    let isAborted = false;
+    try {
+      isAborted = Boolean(signal.aborted);
+    } catch {
+      isAborted = false;
+    }
+    if (isAborted) {
       disposed = true;
     } else {
-      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        signal.addEventListener('abort', onAbort, { once: true });
+      } catch {
+        // Ignore errors from custom/malformed AbortSignal implementations.
+      }
     }
   }
 
