@@ -11,9 +11,22 @@ export interface NavHistoryEntry {
 export type NavHistoryInput = Omit<NavHistoryEntry, 'timestamp'>;
 
 const DEFAULT_MAX_DEPTH = 50;
+const MAX_DEPTH_LIMIT = 10_000;
+
+function normalizeMaxDepth(maxDepth: number): number {
+  if (typeof maxDepth !== 'number' || !Number.isFinite(maxDepth)) {
+    return DEFAULT_MAX_DEPTH;
+  }
+  return Math.max(1, Math.min(MAX_DEPTH_LIMIT, Math.floor(maxDepth)));
+}
 
 function normalizeSightlineIdx(idx: number | undefined): number | undefined {
-  return typeof idx === 'number' && Number.isFinite(idx) ? idx : undefined;
+  if (typeof idx !== 'number' || !Number.isFinite(idx)) return undefined;
+  return idx === 0 ? 0 : idx;
+}
+
+function cloneEntry(entry: NavHistoryEntry): NavHistoryEntry {
+  return { ...entry };
 }
 
 function isSameLocation(
@@ -43,7 +56,7 @@ export class NavigationHistory {
   private listeners = new Set<() => void>();
 
   constructor(maxDepth: number = DEFAULT_MAX_DEPTH) {
-    this.maxDepth = Math.max(1, Math.floor(maxDepth));
+    this.maxDepth = normalizeMaxDepth(maxDepth);
   }
 
   isNavigating(): boolean {
@@ -52,24 +65,26 @@ export class NavigationHistory {
 
   push(entry: Omit<NavHistoryEntry, 'timestamp'>): void {
     if (this.isNavigating()) return;
+    if (!entry || typeof entry !== 'object') return;
 
     const sightlineIdx = normalizeSightlineIdx(entry.sightlineIdx);
-    const cur = this.index >= 0 ? this.stack[this.index] : null;
+    const cursor = Math.max(-1, Math.min(this.index, this.stack.length - 1));
+    const cur = cursor >= 0 ? this.stack[cursor] : null;
     if (cur && isSameLocation(cur, entry.scale, entry.galaxyId, sightlineIdx)) {
       return;
     }
 
-    if (this.index < this.stack.length - 1) {
-      this.stack.splice(this.index + 1);
+    if (cursor < this.stack.length - 1) {
+      this.stack.splice(cursor + 1);
     }
 
-    const next: NavHistoryEntry = {
+    const next: NavHistoryEntry = Object.freeze({
       scale: entry.scale,
       galaxyId: entry.galaxyId,
       ...(sightlineIdx !== undefined ? { sightlineIdx } : {}),
       ...(entry.label !== undefined ? { label: entry.label } : {}),
       timestamp: Date.now(),
-    };
+    });
 
     this.stack.push(next);
 
@@ -83,7 +98,7 @@ export class NavigationHistory {
   }
 
   canBack(): boolean {
-    return this.index > 0;
+    return this.index > 0 && this.index < this.stack.length;
   }
 
   canForward(): boolean {
@@ -95,7 +110,7 @@ export class NavigationHistory {
     this.index -= 1;
     const entry = this.stack[this.index];
     this.notify();
-    return { ...entry };
+    return entry ? cloneEntry(entry) : null;
   }
 
   forward(): NavHistoryEntry | null {
@@ -103,22 +118,22 @@ export class NavigationHistory {
     this.index += 1;
     const entry = this.stack[this.index];
     this.notify();
-    return { ...entry };
+    return entry ? cloneEntry(entry) : null;
   }
 
   current(): NavHistoryEntry | null {
     if (this.index < 0 || this.index >= this.stack.length) return null;
-    return { ...this.stack[this.index] };
+    return cloneEntry(this.stack[this.index]);
   }
 
   peekBack(): NavHistoryEntry | null {
     if (!this.canBack()) return null;
-    return { ...this.stack[this.index - 1] };
+    return cloneEntry(this.stack[this.index - 1]);
   }
 
   peekForward(): NavHistoryEntry | null {
     if (!this.canForward()) return null;
-    return { ...this.stack[this.index + 1] };
+    return cloneEntry(this.stack[this.index + 1]);
   }
 
   size(): number {
@@ -149,7 +164,9 @@ export class NavigationHistory {
   }
 
   private notify(): void {
-    for (const fn of this.listeners) {
+    const snapshot = Array.from(this.listeners);
+    for (const fn of snapshot) {
+      if (!this.listeners.has(fn)) continue;
       try {
         fn();
       } catch {

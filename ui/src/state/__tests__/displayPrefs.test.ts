@@ -74,6 +74,91 @@ describe('displayPrefs storage', () => {
   it('sanitize rejects non-objects', () => {
     assert.deepEqual(sanitizeDisplayPrefs(null), {});
     assert.deepEqual(sanitizeDisplayPrefs(7), {});
+    assert.deepEqual(sanitizeDisplayPrefs([]), {});
+    assert.deepEqual(sanitizeDisplayPrefs({ v: 1, host: null, layers: { gas: false } }), {});
+    assert.deepEqual(sanitizeDisplayPrefs({ v: 1, host: [], layers: { gas: false } }), {});
+    assert.deepEqual(sanitizeDisplayPrefs({ v: 1, host: 'bad', layers: { gas: false } }), {});
+    assert.deepEqual(sanitizeDisplayPrefs({ v: 1, host: { layers: [], transfer: [] } }), {});
+  });
+
+  it('guards against prototype pollution and inherited properties', () =>
+    withDom(() => {
+      const inherited = Object.create({
+        v: 1,
+        host: { layers: { gas: false }, transfer: { colormap: 'viridis' }, renderMode3d: 'voronoi' },
+      });
+      assert.deepEqual(sanitizeDisplayPrefs(inherited), {});
+
+      const nullProto = Object.create(null) as Record<string, unknown>;
+      nullProto.v = 1;
+      const nullHost = Object.create(null) as Record<string, unknown>;
+      nullHost.renderMode3d = 'slice';
+      nullProto.host = nullHost;
+      assert.deepEqual(sanitizeDisplayPrefs(nullProto), { renderMode3d: 'slice' });
+
+      const protoJson = JSON.parse('{"v":1,"__proto__":{"polluted":true},"constructor":{"prototype":{"x":1}},"host":{"__proto__":{"gas":false},"layers":{"starMix":0.4,"__proto__":{"stars":false}}}}');
+      assert.deepEqual(sanitizeDisplayPrefs(protoJson), { layers: { starMix: 0.4 } });
+      assert.equal(({} as Record<string, unknown>).polluted, undefined);
+
+      // writeDisplayPrefs sanitizes patch values and strips forbidden keys from prev (including inside frame)
+      localStorage.setItem(
+        DISPLAY_PREFS_KEY,
+        '{"v":1,"__proto__":{"top":1},"constructor":{"bad":1},"frame":{"cmap":"ice","__proto__":{"nested":1}}}',
+      );
+      const ok = writeDisplayPrefs(
+        JSON.parse('{"__proto__":{"p":1},"layers":{"starMix":99,"dustLaw":"bogus"},"transfer":{"gamma":-1,"colormap":"invalid"}}'),
+      );
+      assert.equal(ok, true);
+      const savedText = localStorage.getItem(DISPLAY_PREFS_KEY)!;
+      assert.equal(savedText.includes('__proto__'), false);
+      assert.equal(savedText.includes('"constructor"'), false);
+      const saved = JSON.parse(savedText);
+      assert.deepEqual(saved.frame, { cmap: 'ice' });
+      assert.deepEqual(saved.host, { layers: { starMix: 1 }, transfer: { gamma: 0.4 } });
+      assert.equal(writeDisplayPrefs(null as unknown as Record<string, never>), false);
+      assert.equal(writeDisplayPrefs([] as unknown as Record<string, never>), false);
+    }));
+
+  it('handles missing localStorage and non-string/empty storage reads safely', () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    try {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: undefined,
+      });
+      assert.deepEqual(readDisplayPrefs(), {});
+      assert.equal(writeDisplayPrefs({ renderMode3d: 'slice' }), false);
+      assert.doesNotThrow(() => resetDisplayPrefs());
+
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: () => '',
+          setItem: () => {
+            throw new Error('quota');
+          },
+          removeItem: () => {
+            throw new Error('denied');
+          },
+        },
+      });
+      assert.deepEqual(readDisplayPrefs(), {});
+      assert.equal(writeDisplayPrefs({ renderMode3d: 'slice' }), false);
+      assert.doesNotThrow(() => resetDisplayPrefs());
+
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: () => 123 as unknown as string,
+          setItem: () => {},
+          removeItem: () => {},
+        },
+      });
+      assert.deepEqual(readDisplayPrefs(), {});
+    } finally {
+      if (desc) Object.defineProperty(globalThis, 'localStorage', desc);
+      else delete (globalThis as Record<string, unknown>).localStorage;
+    }
   });
 });
 
