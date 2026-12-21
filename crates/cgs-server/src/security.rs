@@ -12,10 +12,13 @@ use std::sync::{Arc, OnceLock};
 /// Returns `true` iff `ip` is a publicly routable global unicast address.
 ///
 /// Rejects loopback, RFC1918 private, link-local (including cloud metadata `169.254.169.254`),
-/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation, benchmarking
-/// (`198.18.0.0/15`, `2001:2::/48`), multicast, reserved/broadcast, IPv6 ULA (`fc00::/7`),
-/// IPv6 link-local (`fe80::/10`), discard-only (`100::/64`), Teredo (`2001::/32`), ORCHID /
-/// ORCHIDv2 (`2001:10::/28`, `2001:20::/28`), deprecated 6bone (`3ffe::/16`), IPv4-mapped IPv6
+/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation (`192.0.2.0/24`,
+/// `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `3fff::/20`), deprecated 6to4 relay
+/// anycast (`192.88.99.0/24`), benchmarking (`198.18.0.0/15`, `2001:2::/48`), multicast,
+/// reserved/broadcast, non-`2000::/3` IPv6 space (including ULA `fc00::/7`, link-local
+/// `fe80::/10`, site-local `fec0::/10`, discard-only `100::/64`, NAT64 local-use
+/// `64:ff9b:1::/48`, SRv6 SIDs `5f00::/16`), Teredo (`2001::/32`), ORCHID / ORCHIDv2
+/// (`2001:10::/28`, `2001:20::/28`), deprecated 6bone (`3ffe::/16`), IPv4-mapped IPv6
 /// (`::ffff:0:0/96` with non-global v4), deprecated SIIT IPv4-translated (`::ffff:0:0:0/96`),
 /// NAT64 (`64:ff9b::/96` with non-global embedded v4), 6to4 (`2002::/16` with non-global
 /// embedded v4), and ISATAP (`*::0000:5efe:a.b.c.d` / `*::0200:5efe:a.b.c.d` with non-global
@@ -55,6 +58,10 @@ fn is_global_unicast_v4(v4: Ipv4Addr) -> bool {
     }
     // 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24 (documentation)
     if v4.is_documentation() {
+        return false;
+    }
+    // 192.88.99.0/24 (deprecated 6to4 relay anycast, RFC 7526)
+    if o[0] == 192 && o[1] == 88 && o[2] == 99 {
         return false;
     }
     // 198.18.0.0/15 (benchmarking)
@@ -103,7 +110,29 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
         return false;
     }
-    // 6to4 prefix (2002::/16, RFC 3056) embeds an IPv4 address in s[1..=2]
+    // Unique local (fc00::/7)
+    if (s[0] & 0xfe00) == 0xfc00 {
+        return false;
+    }
+    // Link-local unicast (fe80::/10)
+    if (s[0] & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // Site-local deprecated (fec0::/10)
+    if (s[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    // Discard-only (100::/64)
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return false;
+    }
+    // IANA Global Unicast is strictly 2000::/3 (RFC 4291). Rejects all other
+    // reserved/unallocated prefixes (e.g. 0100::/8, 4000::/3, SRv6 5f00::/16, fe00::/9).
+    if (s[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // 6to4 prefix (2002::/16, RFC 3056) embeds an IPv4 address in s[1..=2].
+    // Do not early-return true so an embedded non-global ISATAP IID is still checked below.
     if s[0] == 0x2002 {
         let v4 = Ipv4Addr::new(
             (s[1] >> 8) as u8,
@@ -111,7 +140,9 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
             (s[2] >> 8) as u8,
             (s[2] & 0xff) as u8,
         );
-        return is_global_unicast_v4(v4);
+        if !is_global_unicast_v4(v4) {
+            return false;
+        }
     }
     // Teredo tunneling (2001::/32, RFC 4380)
     if s[0] == 0x2001 && s[1] == 0 {
@@ -123,6 +154,10 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     }
     // ORCHID (2001:10::/28, RFC 4843) and ORCHIDv2 (2001:20::/28, RFC 7343)
     if s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020) {
+        return false;
+    }
+    // Documentation (2001:db8::/32, RFC 3849; 3fff::/20, RFC 9637)
+    if (s[0] == 0x2001 && s[1] == 0x0db8) || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) {
         return false;
     }
     // Deprecated 6bone (3ffe::/16, RFC 3701)
@@ -142,26 +177,6 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
             return false;
         }
     }
-    // Unique local (fc00::/7)
-    if (s[0] & 0xfe00) == 0xfc00 {
-        return false;
-    }
-    // Link-local unicast (fe80::/10)
-    if (s[0] & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    // Site-local deprecated (fec0::/10)
-    if (s[0] & 0xffc0) == 0xfec0 {
-        return false;
-    }
-    // Discard-only (100::/64)
-    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
-        return false;
-    }
-    // Documentation (2001:db8::/32)
-    if s[0] == 0x2001 && s[1] == 0x0db8 {
-        return false;
-    }
     true
 }
 
@@ -171,6 +186,23 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
 #[derive(Debug, Default)]
 pub struct GlobalIpDnsResolver;
 
+pub(crate) fn filter_global_socket_addrs(
+    host: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    let allowed: Vec<SocketAddr> = addrs
+        .into_iter()
+        .filter(|addr| is_global_unicast_ip(addr.ip()))
+        .collect();
+    if allowed.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("DNS resolution for '{host}' blocked: no public global IP addresses"),
+        ));
+    }
+    Ok(allowed)
+}
+
 impl reqwest::dns::Resolve for GlobalIpDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_string();
@@ -178,17 +210,8 @@ impl reqwest::dns::Resolve for GlobalIpDnsResolver {
             let resolved = tokio::net::lookup_host((host.as_str(), 0))
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let allowed: Vec<SocketAddr> = resolved
-                .filter(|addr| is_global_unicast_ip(addr.ip()))
-                .collect();
-            if allowed.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "DNS resolution for '{host}' blocked: no public global IP addresses"
-                    ),
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
+            let allowed = filter_global_socket_addrs(&host, resolved)
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
             let addrs: reqwest::dns::Addrs = Box::new(allowed.into_iter());
             Ok(addrs)
         })
@@ -319,20 +342,34 @@ pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf])
         let norm_path = strip_windows_verbatim_prefix(canonical_path.to_path_buf());
         allowed_roots.iter().any(|root| {
             let norm_root = strip_windows_verbatim_prefix(root.clone());
-            norm_path.starts_with(&norm_root)
+            !norm_root.as_os_str().is_empty() && norm_path.starts_with(&norm_root)
         })
     }
     #[cfg(not(windows))]
     {
         allowed_roots
             .iter()
-            .any(|root| canonical_path.starts_with(root))
+            .any(|root| !root.as_os_str().is_empty() && canonical_path.starts_with(root))
     }
 }
 
 /// Returns `true` if `canon` points into a sensitive hidden directory or credential file
 /// under `$HOME` (e.g. `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gcloud`).
 pub fn is_sensitive_home_path(canon: &Path) -> bool {
+    let Some(home_str) = resolve_user_home_env() else {
+        return false;
+    };
+    let trimmed = home_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(canon_home) = std::fs::canonicalize(trimmed) else {
+        return false;
+    };
+    is_sensitive_home_path_for_home(canon, &canon_home)
+}
+
+fn is_sensitive_home_path_for_home(canon: &Path, canon_home: &Path) -> bool {
     const SENSITIVE_HOME_ENTRIES: &[&str] = &[
         ".ssh",
         ".aws",
@@ -351,17 +388,7 @@ pub fn is_sensitive_home_path(canon: &Path) -> bool {
         ".s3cfg",
         ".vault-token",
     ];
-    let Ok(home_str) = std::env::var("HOME") else {
-        return false;
-    };
-    let trimmed = home_str.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Ok(canon_home) = std::fs::canonicalize(trimmed) else {
-        return false;
-    };
-    let Ok(rel) = canon.strip_prefix(&canon_home) else {
+    let Ok(rel) = canon.strip_prefix(canon_home) else {
         return false;
     };
     let mut comps = rel.components();
@@ -611,6 +638,13 @@ pub fn confine_amr_targets(path: &Path, allowed_roots: &[PathBuf]) -> Result<(),
         if !is_within_allowed_roots(&canon, allowed_roots) {
             return Err(format!(
                 "Path '{}' inside '{}' is outside allowed data roots",
+                sanitized_path_label(ep),
+                sanitized_path_label(ctx)
+            ));
+        }
+        if is_sensitive_home_path(&canon) {
+            return Err(format!(
+                "Path '{}' inside '{}' is in a restricted sensitive location",
                 sanitized_path_label(ep),
                 sanitized_path_label(ctx)
             ));
@@ -1664,5 +1698,455 @@ mod tests {
             !status.success(),
             "child must be terminated when Windows Job Object guard drops"
         );
+    }
+
+    #[test]
+    fn test_is_global_unicast_ip_comprehensive_edge_cases() {
+        let blocked_v4 = [
+            // Unspecified / "this network" (0.0.0.0/8)
+            "0.0.0.0",
+            "0.255.255.255",
+            // RFC1918 private
+            "10.0.0.0",
+            "10.255.255.255",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.168.0.0",
+            "192.168.255.255",
+            // CGNAT (100.64.0.0/10, RFC 6598)
+            "100.64.0.0",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.255",
+            // Loopback (127.0.0.0/8)
+            "127.0.0.0",
+            "127.0.0.1",
+            "127.255.255.255",
+            // Link-local / cloud metadata (169.254.0.0/16)
+            "169.254.0.0",
+            "169.254.169.254",
+            "169.254.255.255",
+            // IETF protocol assignments (192.0.0.0/24)
+            "192.0.0.0",
+            "192.0.0.255",
+            // Documentation (TEST-NET-1/2/3)
+            "192.0.2.0",
+            "192.0.2.255",
+            "198.51.100.0",
+            "198.51.100.255",
+            "203.0.113.0",
+            "203.0.113.255",
+            // Deprecated 6to4 relay anycast (192.88.99.0/24, RFC 7526)
+            "192.88.99.0",
+            "192.88.99.1",
+            "192.88.99.255",
+            // Benchmarking (198.18.0.0/15)
+            "198.18.0.0",
+            "198.19.255.255",
+            // Multicast (224.0.0.0/4)
+            "224.0.0.0",
+            "239.255.255.255",
+            // Reserved & broadcast (240.0.0.0/4)
+            "240.0.0.0",
+            "255.255.255.255",
+        ];
+        for ip in blocked_v4 {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(!is_global_unicast_ip(parsed), "must block IPv4 {ip}");
+        }
+
+        let allowed_v4 = [
+            "1.0.0.1",
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.255.255.255",
+            "11.0.0.0",
+            "93.184.216.34",
+            "100.63.255.255",
+            "100.128.0.0",
+            "126.255.255.255",
+            "128.0.0.0",
+            "169.253.255.255",
+            "169.255.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.0.1.0",
+            "192.0.3.0",
+            "192.88.98.255",
+            "192.88.100.0",
+            "192.167.255.255",
+            "192.169.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "198.51.99.255",
+            "198.51.101.0",
+            "203.0.112.255",
+            "203.0.114.0",
+            "223.255.255.255",
+        ];
+        for ip in allowed_v4 {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(is_global_unicast_ip(parsed), "must allow IPv4 {ip}");
+        }
+
+        let blocked_v6 = [
+            // Unspecified, loopback, multicast
+            "::",
+            "::1",
+            "ff00::1",
+            "ff02::1",
+            "ff0e::1",
+            // IPv4-mapped IPv6 (::ffff:0:0/96)
+            "::ffff:0.0.0.0",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:100.127.255.254",
+            "::ffff:127.0.0.1",
+            "0:0:0:0:0:ffff:7f00:1",
+            "::ffff:169.254.169.254",
+            "::ffff:172.16.0.1",
+            "::ffff:192.0.2.1",
+            "::ffff:192.88.99.1",
+            "::ffff:192.168.1.1",
+            "::ffff:198.18.0.1",
+            "::ffff:198.51.100.1",
+            "::ffff:203.0.113.1",
+            "::ffff:224.0.0.1",
+            "::ffff:240.0.0.1",
+            "::ffff:255.255.255.255",
+            // Deprecated IPv4-compatible (::/96) and SIIT (::ffff:0:0:0/96)
+            "::127.0.0.1",
+            "::1.1.1.1",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:1.1.1.1",
+            // NAT64 well-known (64:ff9b::/96) & local-use (64:ff9b:1::/48) & non-/96
+            "64:ff9b::0.0.0.0",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::100.64.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b::172.16.0.1",
+            "64:ff9b::192.0.2.1",
+            "64:ff9b::192.88.99.1",
+            "64:ff9b::192.168.1.1",
+            "64:ff9b::198.51.100.1",
+            "64:ff9b::203.0.113.1",
+            "64:ff9b::224.0.0.1",
+            "64:ff9b::255.255.255.255",
+            "64:ff9b:1::1",
+            "64:ff9b:0:1::1",
+            // 6to4 (2002::/16) with non-global v4 or embedded non-global ISATAP IID
+            "2002:0000:0000::1",
+            "2002:0a00:0001::1",
+            "2002:6440:0001::1",
+            "2002:7f00:0001::1",
+            "2002:a9fe:a9fe::1",
+            "2002:ac10:0001::1",
+            "2002:c000:0201::1",
+            "2002:c058:6301::1",
+            "2002:c0a8:0101::1",
+            "2002:e000:0001::1",
+            "2002:f000:0001::1",
+            "2002:0101:0101:0:0000:5efe:127.0.0.1",
+            "2002:0101:0101:0:0200:5efe:169.254.169.254",
+            // Teredo (2001::/32), benchmarking, ORCHID/v2, documentation (RFC 3849 + RFC 9637), 6bone
+            "2001::",
+            "2001::1",
+            "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:1f:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "3fff::1",
+            "3fff:0fff:ffff::1",
+            "3ffe::1",
+            // ISATAP with non-global embedded IPv4
+            "2000::0000:5efe:100.64.0.1",
+            "2000::0200:5efe:169.254.169.254",
+            "2000::0300:5efe:127.0.0.1",
+            // Non-2000::/3 reserved/local/special ranges (including ULA, link-local, site-local, discard, SRv6)
+            "100::1",
+            "100:0:0:1::1",
+            "0064:ff9a::1",
+            "1000::1",
+            "4000::1",
+            "5f00::1",
+            "8000::1",
+            "fc00::1",
+            "fdff:ffff::1",
+            "fe00::1",
+            "fe80::1",
+            "febf::1",
+            "fec0::1",
+            "feff::1",
+        ];
+        for ip in blocked_v6 {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(!is_global_unicast_ip(parsed), "must block IPv6 {ip}");
+        }
+
+        let allowed_v6 = [
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "2001:2:1::1",
+            "2001:30::1",
+            "3fff:1000::1",
+            "::ffff:1.1.1.1",
+            "::ffff:93.184.216.34",
+            "::ffff:100.63.255.255",
+            "::ffff:100.128.0.1",
+            "64:ff9b::1.1.1.1",
+            "64:ff9b::8.8.8.8",
+            "2002:0101:0101::1",
+            "2002:0808:0808::1",
+            "2000::5efe:1.1.1.1",
+        ];
+        for ip in allowed_v6 {
+            let parsed: IpAddr = ip.parse().unwrap();
+            assert!(is_global_unicast_ip(parsed), "must allow IPv6 {ip}");
+        }
+    }
+
+    #[test]
+    fn test_filter_global_socket_addrs_mixed_and_blocked() {
+        let addr = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 443);
+
+        // Mixed response drops all non-global records and preserves only public ones
+        let mixed = filter_global_socket_addrs(
+            "mixed.example",
+            [
+                addr("127.0.0.1"),
+                addr("100.64.0.1"),
+                addr("::ffff:169.254.169.254"),
+                addr("64:ff9b::10.0.0.1"),
+                addr("2002:7f00:0001::1"),
+                addr("1.1.1.1"),
+                addr("64:ff9b::8.8.8.8"),
+            ],
+        )
+        .expect("public records in mixed DNS response must remain allowed");
+        assert_eq!(mixed, vec![addr("1.1.1.1"), addr("64:ff9b::8.8.8.8")]);
+
+        // All-blocked and empty responses fail closed with PermissionDenied
+        for set in [
+            vec![],
+            vec![addr("127.0.0.1"), addr("::1")],
+            vec![addr("::ffff:100.64.0.1"), addr("64:ff9b::169.254.169.254")],
+            vec![addr("2002:a9fe:a9fe::1"), addr("2001:db8::1")],
+        ] {
+            let err = filter_global_socket_addrs("blocked.example", set).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn test_is_sensitive_home_path_for_home_and_prefix_collision() {
+        let base = std::env::temp_dir().join("cgs-sec-home-check");
+        let home = base.join("alice");
+        let sibling = base.join("alice2");
+
+        // Sensitive entries under home
+        assert!(is_sensitive_home_path_for_home(&home.join(".ssh"), &home));
+        assert!(is_sensitive_home_path_for_home(
+            &home.join(".ssh").join("id_rsa"),
+            &home
+        ));
+        assert!(is_sensitive_home_path_for_home(
+            &home.join(".aws").join("credentials"),
+            &home
+        ));
+        assert!(is_sensitive_home_path_for_home(
+            &home.join(".config").join("gcloud").join("application_default_credentials.json"),
+            &home
+        ));
+        assert!(is_sensitive_home_path_for_home(&home.join(".netrc"), &home));
+
+        // Non-sensitive entries under home and prefix-collision sibling home
+        assert!(!is_sensitive_home_path_for_home(&home, &home));
+        assert!(!is_sensitive_home_path_for_home(
+            &home.join("data").join("ok.csv"),
+            &home
+        ));
+        assert!(!is_sensitive_home_path_for_home(
+            &home.join(".config").join("halosight").join("prefs.json"),
+            &home
+        ));
+        assert!(!is_sensitive_home_path_for_home(
+            &sibling.join(".ssh").join("id_rsa"),
+            &home
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_path_confinement_edge_cases_traversal_nul_prefix_collision_and_symlinks() {
+        let base = crate::test_temp::unique_test_dir("cgs-sec-edge-base");
+        let root = base.join("root");
+        let root_sibling = base.join("root2");
+        let root_alias = base.join("root_alias");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&root_sibling).unwrap();
+
+        let ok_file = root.join("ok.csv");
+        let nested_file = sub.join("data.csv");
+        let dash_file = root.join("-flag.csv");
+        let sibling_file = root_sibling.join("secret.csv");
+        std::fs::write(&ok_file, "a,b\n1,2\n").unwrap();
+        std::fs::write(&nested_file, "x,y\n3,4\n").unwrap();
+        std::fs::write(&dash_file, "bad\n").unwrap();
+        std::fs::write(&sibling_file, "sibling-secret\n").unwrap();
+
+        // Symlinks: valid in-root, symlinked root alias, dash target, sibling prefix collision,
+        // multi-hop chain, broken external symlink, and symlink loop.
+        let valid_link = root.join("link_ok.csv");
+        let dash_link = root.join("safe_name.csv");
+        let sibling_link = root.join("to_root2.csv");
+        let hop1_link = root.join("hop1.csv");
+        let hop2_link = root.join("hop2.csv");
+        let broken_link = root.join("broken.csv");
+        let loop_a = root.join("loop_a.csv");
+        let loop_b = root.join("loop_b.csv");
+
+        std::os::unix::fs::symlink(&nested_file, &valid_link).unwrap();
+        std::os::unix::fs::symlink(&root, &root_alias).unwrap();
+        std::os::unix::fs::symlink(&dash_file, &dash_link).unwrap();
+        std::os::unix::fs::symlink(&sibling_file, &sibling_link).unwrap();
+        std::os::unix::fs::symlink(&sibling_file, &hop2_link).unwrap();
+        std::os::unix::fs::symlink(&hop2_link, &hop1_link).unwrap();
+        std::os::unix::fs::symlink(root_sibling.join("missing.csv"), &broken_link).unwrap();
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let canon_sibling = std::fs::canonicalize(&root_sibling).unwrap();
+        let roots = vec![canon_root.clone()];
+
+        // Empty allowed_roots fails closed; empty root entry never matches relative paths
+        assert!(!is_within_allowed_roots(&canon_root, &[]));
+        assert!(!is_within_allowed_roots(Path::new("rel/ok.csv"), &[PathBuf::new()]));
+
+        // Prefix-collision rejection (/.../root2 vs /.../root)
+        assert!(!is_within_allowed_roots(&canon_sibling, &roots));
+        assert!(!is_within_allowed_roots(&canon_sibling.join("secret.csv"), &roots));
+        assert!(validate_confined_local_path(&sibling_file.to_string_lossy(), &roots, true).is_err());
+        assert!(validate_confined_local_path(&canon_sibling.to_string_lossy(), &roots, true).is_err());
+        assert!(validate_confined_local_path(&sibling_link.to_string_lossy(), &roots, true).is_err());
+
+        // Valid confined paths (direct, nested, `.` segment, in-root symlink, symlinked root alias)
+        assert!(validate_confined_local_path(&ok_file.to_string_lossy(), &roots, true).is_ok());
+        assert!(validate_confined_local_path(&nested_file.to_string_lossy(), &roots, true).is_ok());
+        assert!(validate_confined_local_path(
+            &format!("{}/./ok.csv", canon_root.display()),
+            &roots,
+            true
+        )
+        .is_ok());
+        assert!(validate_confined_local_path(&valid_link.to_string_lossy(), &roots, true).is_ok());
+        assert!(validate_confined_local_path(
+            &root_alias.join("ok.csv").to_string_lossy(),
+            &roots,
+            true
+        )
+        .is_ok());
+
+        // Traversal, NUL bytes, whitespace, leading dash (direct & symlink target)
+        for bad in [
+            "",
+            "   ",
+            "\0ok.csv",
+            "ok\0.csv",
+            "ok.csv\0",
+            "../ok.csv",
+            "~/../etc/passwd",
+            "-flag.csv",
+            " -flag.csv",
+        ] {
+            assert!(
+                validate_confined_local_path(bad, &roots, true).is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        assert!(validate_confined_local_path(
+            &format!("{}/sub/../ok.csv", canon_root.display()),
+            &roots,
+            true
+        )
+        .is_err());
+        assert!(validate_confined_local_path(
+            &format!("{}/..", canon_root.display()),
+            &roots,
+            true
+        )
+        .is_err());
+        assert!(validate_confined_local_path(&dash_link.to_string_lossy(), &roots, true).is_err());
+
+        // Multi-hop escaping symlink chain redacts target dir name
+        let hop_err =
+            validate_confined_local_path(&hop1_link.to_string_lossy(), &roots, true).unwrap_err();
+        assert!(hop_err.contains("outside allowed data roots"), "unexpected err: {hop_err}");
+        assert!(!hop_err.contains("root2"), "must not leak symlink target dir: {hop_err}");
+
+        // Broken symlink & symlink loop
+        assert!(validate_confined_local_path(&broken_link.to_string_lossy(), &roots, true).is_err());
+        assert!(validate_confined_local_path(&loop_a.to_string_lossy(), &roots, true).is_err());
+
+        // confine_amr_targets accepts clean in-root dir and rejects escaping/broken symlinks
+        let amr_ok = root.join("amr_ok");
+        std::fs::create_dir_all(&amr_ok).unwrap();
+        std::fs::write(amr_ok.join("info_00001.txt"), "ok").unwrap();
+        assert!(confine_amr_targets(&amr_ok, &roots).is_ok());
+
+        let amr_escape = root.join("amr_escape");
+        std::fs::create_dir_all(&amr_escape).unwrap();
+        std::os::unix::fs::symlink(&sibling_file, amr_escape.join("amr_00001.out")).unwrap();
+        assert!(confine_amr_targets(&amr_escape, &roots).is_err());
+
+        let amr_broken = root.join("amr_broken");
+        std::fs::create_dir_all(&amr_broken).unwrap();
+        std::os::unix::fs::symlink(root_sibling.join("gone"), amr_broken.join("hydro_00001.out"))
+            .unwrap();
+        assert!(confine_amr_targets(&amr_broken, &roots).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_fs_routes_reject_percent_encoded_traversal_and_nul() {
+        use crate::{build_router, AppState};
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-sec-encoded");
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        for uri in [
+            "/api/fs/list?dir=..%2F..%2Fetc",
+            "/api/fs/list?dir=%2e%2e%2fetc",
+            "/api/fs/list?dir=%2ftmp%00",
+            "/api/fs/read?path=..%2F..%2Fetc%2Fpasswd.csv",
+            "/api/fs/read?path=%2e%2e%2fetc%2Fpasswd.csv",
+            "/api/fs/read?path=%2ftmp%2fok.csv%00.csv",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{uri} must be rejected with 400 Bad Request"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
