@@ -35,7 +35,7 @@ export class RailSections {
     this.el.classList.add('rail-sections');
     this.el.innerHTML = SECTION_IDS.map(
       (id) => `<section class="rail-sec" data-sec="${id}">
-        <button type="button" class="rail-sec-head" id="rail-sec-h-${id}" aria-controls="rail-sec-b-${id}" data-tooltip="${TIPS[id]}" data-tooltip-placement="right">
+        <button type="button" class="rail-sec-head" id="rail-sec-h-${id}" aria-controls="rail-sec-b-${id}" data-tooltip="${TIPS[id]}" data-tip-placement="right">
           <svg class="rail-sec-chev" viewBox="0 0 10 10" width="10" height="10" aria-hidden="true"><path d="M3 2l4 3-4 3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>
           <span class="rail-sec-title">${TITLES[id]}</span><span class="rail-sec-count" data-count></span>
         </button>

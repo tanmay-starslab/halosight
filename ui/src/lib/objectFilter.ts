@@ -218,11 +218,14 @@ export function resolvePickerView(
   const savedPool = allObjects.filter((obj) => (favorites ? favorites.has(obj.id) : false));
   const sourcePool = isSavedMode ? savedPool : allObjects.filter((obj) => obj.scale === criteria.scale);
 
+  const normalizedRedshift = (o: CosmicObject): number =>
+    Number.isFinite(o.redshift) ? o.redshift : 0;
+
   const rules = pickerControlRules({
     scale: criteria.scale,
     isSavedMode,
     savedCount: savedPool.length,
-    distinctRedshifts: new Set(sourcePool.map((o) => o.redshift)).size,
+    distinctRedshifts: new Set(sourcePool.map(normalizedRedshift)).size,
   });
   const massBand: MassBandId = rules.massFilter.enabled ? criteria.massBand : 'ALL';
   const sortBy = effectiveSort(criteria.sortBy, rules);
@@ -252,7 +255,9 @@ export function resolvePickerView(
   } else if (sortBy === 'mass-asc') {
     filtered = [...filtered].sort(byMass(1));
   } else if (sortBy === 'redshift-desc') {
-    filtered = [...filtered].sort((a, b) => b.redshift - a.redshift || byMass(-1)(a, b));
+    filtered = [...filtered].sort(
+      (a, b) => normalizedRedshift(b) - normalizedRedshift(a) || byMass(-1)(a, b),
+    );
   } else if (sortBy === 'name-asc') {
     filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
