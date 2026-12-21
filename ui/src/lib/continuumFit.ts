@@ -229,8 +229,8 @@ export function fitLegendreContinuum(
   }
   const hasRange = Number.isFinite(vMin) && Number.isFinite(vMax);
   const rawSpan = hasRange ? vMax - vMin : 0;
-  const vSpan = Number.isFinite(rawSpan) && rawSpan > 1e-12 ? rawSpan : 0;
-  const overflowSpan = hasRange && !Number.isFinite(rawSpan);
+  const overflowSpan = hasRange && (!Number.isFinite(rawSpan) || rawSpan > Number.MAX_VALUE / 2);
+  const vSpan = !overflowSpan && rawSpan > 1e-12 ? rawSpan : 0;
   const vMid = overflowSpan ? 0.5 * vMin + 0.5 * vMax : 0;
   const vHalfSpan = overflowSpan ? 0.5 * vMax - 0.5 * vMin : 0;
 
@@ -346,18 +346,22 @@ export function fitLegendreContinuum(
     let sumWf = 0;
     let sumF = 0;
     let countF = 0;
+    let sawBadWeight = false;
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue;
       const fi = Number(flux[i]);
       sumF += fi;
       countF++;
       const w = 1.0 / (sigmas[i] * sigmas[i]);
-      if (Number.isFinite(w) && w > 0) {
+      const wf = w * fi;
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(wf)) {
         sumW += w;
-        sumWf += w * fi;
+        sumWf += wf;
+      } else {
+        sawBadWeight = true;
       }
     }
-    const useWeighted = Number.isFinite(sumW) && sumW > 0 && Number.isFinite(sumWf);
+    const useWeighted = !sawBadWeight && Number.isFinite(sumW) && sumW > 0 && Number.isFinite(sumWf);
     const meanF = useWeighted ? sumWf / sumW : countF > 0 && Number.isFinite(sumF) ? sumF / countF : 1.0;
     const c = new Float64Array(5);
     c[0] = Number.isFinite(meanF) ? meanF / Math.SQRT1_2 : 1.0 / Math.SQRT1_2;

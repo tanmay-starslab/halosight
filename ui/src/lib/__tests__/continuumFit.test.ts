@@ -253,12 +253,28 @@ test('fitLegendreContinuum hardens empty, mismatched, degenerate, non-monotonic,
   assert.ok(fitSubnormal.continuumErr.every(Number.isFinite));
   assert.ok(fitSubnormal.normalizedFlux.every((x) => Math.abs(x - 1) < 1e-12));
 
-  // Extreme velocity span [-1e308, 1e308] avoids vMax - vMin overflow
+  // Mixed overflowing and normal fluxErr must not drop the tiny-sigma pixels in the constant fallback
+  const fitMixedSigma = fitLegendreContinuum([-10, 0, 10], [1, 1, 100], [1e-200, 1e-200, 10], [], 1, 0, 0);
+  assert.ok(fitMixedSigma.continuumCurve.every((c) => Number.isFinite(c) && Math.abs(c - 34) < 1e-12));
+  assert.ok(fitMixedSigma.continuumErr.every(Number.isFinite));
+
+  // Extreme velocity span [-1e308, 1e308] and finite-span > MAX_VALUE/2 avoid 2*(v-vMin) overflow
   const fitExtremeV = fitLegendreContinuum([-1e308, 0, 1e308], [1, 2, 3], [0.1, 0.1, 0.1], [], 1, 0, 0);
   assert.ok(fitExtremeV.continuumCurve.every(Number.isFinite));
   assert.ok(Math.abs(fitExtremeV.continuumCurve[0] - 1) < 1e-9);
   assert.ok(Math.abs(fitExtremeV.continuumCurve[1] - 2) < 1e-9);
   assert.ok(Math.abs(fitExtremeV.continuumCurve[2] - 3) < 1e-9);
+
+  for (const vSpanHalfOverflow of [
+    [0, 5e307, 1e308],
+    [-5e307, 0, 5e307],
+  ]) {
+    const fitHalfOv = fitLegendreContinuum(vSpanHalfOverflow, [1, 2, 3], [0.1, 0.1, 0.1], [], 1, 0, 0);
+    assert.ok(fitHalfOv.continuumCurve.every(Number.isFinite));
+    assert.ok(Math.abs(fitHalfOv.continuumCurve[0] - 1) < 1e-9);
+    assert.ok(Math.abs(fitHalfOv.continuumCurve[1] - 2) < 1e-9);
+    assert.ok(Math.abs(fitHalfOv.continuumCurve[2] - 3) < 1e-9);
+  }
 
   // Extreme finite flux divided by small continuum stays finite
   const fitExtremeF = fitLegendreContinuum([-10, 0, 10], [1e300, -1e300, 1e-10], [1, 1, 1], [], 1, 0, 0);

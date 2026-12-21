@@ -79,10 +79,10 @@ export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPow
               count++;
             }
           }
-          coarse[j] = count > 0 ? acc / count : 0;
+          coarse[j] = count > 0 ? acc / count : Number.NaN;
         } else {
           const v = flux[Math.min(Math.max(Math.round(j * step), 0), n - 1)];
-          coarse[j] = Number.isFinite(v) ? v : 0;
+          coarse[j] = Number.isFinite(v) ? v : Number.NaN;
         }
       }
       const coarseLsf = convolveLsfDirect(coarse, sigmaPix / step);

@@ -140,9 +140,18 @@ describe('client-side re-convolution', () => {
     assert.ok(coarseOut.every(Number.isFinite));
     assert.ok(Math.abs(coarseOut[10] - 1.0) < 1e-9);
 
-    // All-non-finite input yields finite zeros
+    // Wide masked gap in coarse-grid branch (count === 0 coarse bins) must not create phantom F=0 absorption
+    const wideGapFlux = new Float64Array(400).fill(1.0);
+    wideGapFlux.fill(Number.NaN, 150, 251);
+    const wideGapOut = convolveLsf(wideGapFlux, 0.2, 1000); // sigmaPix ~ 636 > 32
+    assert.equal(wideGapOut.length, 400);
+    assert.ok(wideGapOut.every((v) => Number.isFinite(v) && Math.abs(v - 1.0) < 1e-9));
+
+    // All-non-finite input yields finite zeros (both direct and coarse branches)
     const allBad = convolveLsf([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN], 2, 20000);
     assert.ok(allBad.every((v) => v === 0));
+    const allBadCoarse = convolveLsf(new Float64Array(400).fill(Number.NaN), 0.2, 1000);
+    assert.ok(allBadCoarse.every((v) => v === 0));
 
     // Subnormal positive dv stays finite (falls through to edge-clamped uniform kernel)
     const subnormalOut = convolveLsf([1, 2, 3, 4], 1e-320, 100);
