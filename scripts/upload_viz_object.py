@@ -67,6 +67,16 @@ def _validate_object(obj: str) -> tuple[str, ...]:
     return tuple(parts)
 
 
+def _validate_revision(revision: str) -> str:
+    if (
+        not isinstance(revision, str)
+        or not revision
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in revision)
+    ):
+        raise ValueError(f"invalid revision: {revision!r}")
+    return revision
+
+
 def _resolve_contained_path(base: Path, parts: tuple[str, ...], label: str) -> Path:
     base_resolved = base.resolve()
     target = base_resolved.joinpath(*parts).resolve()
@@ -212,6 +222,7 @@ def main(argv=None) -> int:
     ap.add_argument("--object", required=True)
     ap.add_argument("--dataset")
     ap.add_argument("--originals", type=Path)
+    ap.add_argument("--revision", default="main", help="Hugging Face Hub revision (branch, tag, or commit SHA)")
     ap.add_argument("--restore", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument(
@@ -223,6 +234,7 @@ def main(argv=None) -> int:
     try:
         repo_name = _validate_repo(a.repo)
         obj_parts = _validate_object(a.object)
+        revision = _validate_revision(a.revision)
     except ValueError as exc:
         raise SystemExit(str(exc))
     prefix = f"{'/'.join(obj_parts)}/viz/"
@@ -285,7 +297,7 @@ def main(argv=None) -> int:
                             a.repo,
                             prefix + MAN,
                             repo_type="dataset",
-                            revision="main",
+                            revision=revision,
                             local_dir=tmp_dir,
                         )
                     )

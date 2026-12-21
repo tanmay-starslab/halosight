@@ -491,6 +491,12 @@ def test_upload_viz_object_validators_redaction_and_status_helpers(
         with pytest.raises(ValueError):
             uvo._validate_object(bad_obj)
 
+    assert uvo._validate_revision("main") == "main"
+    assert uvo._validate_revision("a" * 40) == "a" * 40
+    for bad_rev in ("", " ", "main\n", "bad rev", "rev\x00"):
+        with pytest.raises(ValueError):
+            uvo._validate_revision(bad_rev)
+
     # Symlink escaping originals base is rejected.
     orig_base = tmp_path / "originals"
     outside = tmp_path / "outside"
@@ -926,7 +932,43 @@ def test_upload_viz_object_main_order_backup_404_restore_and_failures(
     assert [e[0] for e in events] == ["repo_check", "conformance", "download"]
     state["dl_missing_local"] = False
 
-    # 11c. Atomic bytes writer applies umask-respecting mode and preserves existing permissions.
+    # 11c. Explicit --revision pins hf_hub_download revision and invalid --revision is rejected.
+    events.clear()
+    state["file_exc"] = None
+    pinned_rev = "0123456789abcdef0123456789abcdef01234567"
+    rc = uvo.main(
+        [
+            str(staged),
+            "--repo",
+            "tanmay-starslab/tng50-mwm31-web-0",
+            "--object",
+            "obj_pinned",
+            "--dataset",
+            "tng50",
+            "--originals",
+            str(originals),
+            "--revision",
+            pinned_rev,
+        ]
+    )
+    assert rc == 0
+    assert events[2][4] == pinned_rev
+    with pytest.raises(SystemExit, match="invalid revision"):
+        uvo.main(
+            [
+                str(staged),
+                "--repo",
+                "tanmay-starslab/tng50-mwm31-web-0",
+                "--object",
+                "obj_pinned",
+                "--dataset",
+                "tng50",
+                "--revision",
+                "bad rev",
+            ]
+        )
+
+    # 11d. Atomic bytes writer applies umask-respecting mode and preserves existing permissions.
     old_umask = os.umask(0o022)
     try:
         perm_uvo = tmp_path / "perm_uvo.bin"
