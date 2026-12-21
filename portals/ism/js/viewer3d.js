@@ -119,6 +119,11 @@ export function pickAlongRay(o, d, cubes, qmin = 1) {
   return best;
 }
 
+/* Download size (bytes) of one cube entry in a tng50-viz/2 manifest: sum of WebP parts when present, else gz or raw_bytes. */
+export function cubeDownloadBytes(c) {
+  return c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0;
+}
+
 /* ---- moving-frame FPS & quality governor (shared in portals/shared/js/adaptiveQuality.js) ---- */
 /* fix-ui V8: no literal underscores; COL_HTML is the colour-bar title with real subscripts (plain text elsewhere) */
 const COL_HTML = {nH: "N<sub>H</sub>", T: "⟨T⟩ (n<sub>H</sub>-weighted)", Z: "⟨Z⟩ (n<sub>H</sub>-weighted)",
@@ -1144,10 +1149,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (kind === "vel") { const n = manifest.levels?.[L]?.n; return n ? 4 * n ** 3 : BYTES.vel; }
     const c = kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]; return c?.raw_bytes ?? BYTES[kind]; }
   /* vel3d / derived: the download size of a key (component cubes for "vel||L" or derived fields) */
-  const dlBytes = key => { const [kind, kk, L] = key.split("|"), sum = c => c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0;
-    if (kind === "vel") return VEL_COMP_KEYS.reduce((a, c) => a + sum(fld(c)?.cubes?.[L]), 0);
-    if (kind === "gas" && isDerived(kk)) return (fld(kk)?.deps || []).reduce((a, d) => a + sum(fld(d)?.cubes?.[L]), 0);
-    return sum(kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]); };
+  const dlBytes = key => { const [kind, kk, L] = key.split("|");
+    if (kind === "vel") return VEL_COMP_KEYS.reduce((a, c) => a + cubeDownloadBytes(fld(c)?.cubes?.[L]), 0);
+    if (kind === "gas" && isDerived(kk)) return (fld(kk)?.deps || []).reduce((a, d) => a + cubeDownloadBytes(fld(d)?.cubes?.[L]), 0);
+    return cubeDownloadBytes(kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]); };
   function rtBytes() { const v = new T.Vector2(); renderer.getDrawingBufferSize(v); return v.x * v.y * ((accType === T.HalfFloatType ? 8 : 4) + (AA ? 4 : 1) * 8); }
   function half2(a, n) { const m = n >> 1, o = new Uint8Array(m * m * m); let j = 0;
     for (let z = 0; z < m; z++) for (let y = 0; y < m; y++) { const b = (2 * z * n + 2 * y) * n; for (let x = 0; x < m; x++) o[j++] = a[b + 2 * x]; }
@@ -1196,7 +1201,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (!PEND.has(key)) { const pend = (async () => { const [kind, k, L] = key.split("|");
       if (kind === "vel") return velTex(key, L, prio);
       if (kind === "gas" && isDerived(k)) return derivedTex(key, k, L, prio);
-      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0}; PROG.set(key, pr);
+      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: cubeDownloadBytes(c)}; PROG.set(key, pr);
       const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;
