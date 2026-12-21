@@ -374,7 +374,7 @@ fn has_path_traversal(value: &str) -> bool {
 fn sanitize_bibtex_value(value: &str) -> String {
     value
         .chars()
-        .filter(|&c| !matches!(c, '{' | '}' | '\r' | '\n' | '\0'))
+        .filter(|&c| !c.is_control() && !matches!(c, '{' | '}' | '\\'))
         .collect()
 }
 
@@ -683,16 +683,17 @@ pub fn parse_deeplink_query(query: &str) -> DeepLinkParams {
             return None;
         }
         let val = percent_decode_component(raw_val);
-        if val.is_empty()
-            || has_nul_or_control(&val)
-            || val.chars().count() > MAX_PROJECT_ID_CHARS
-        {
+        if val.chars().any(char::is_control) {
             return None;
         }
-        if block_parent_traversal && (val.contains("..") || val.contains('\\')) {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_PROJECT_ID_CHARS {
             return None;
         }
-        Some(val)
+        if block_parent_traversal && (trimmed.contains("..") || trimmed.contains('\\')) {
+            return None;
+        }
+        Some(trimmed.to_string())
     };
     let mut out = DeepLinkParams::default();
     for part in cleaned.split('&').take(MAX_DEEPLINK_PARAMS) {
@@ -1708,8 +1709,10 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
         {
             (true, "verified".to_string(), false)
         } else {
-            let supplied_prefix = truncate_chars(supplied_fp, 16)
-                .replace('\0', "")
+            let supplied_prefix: String = truncate_chars(supplied_fp, 16)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
                 .to_ascii_lowercase();
             errors.push(format!(
                 "Integrity fingerprint mismatch: bundle contents do not match recorded digest (expected {}, got {}).",
@@ -2456,6 +2459,17 @@ mod tests {
         assert!(rep.normalized.tags.len() <= MAX_PROJECT_TAGS);
         assert!(rep.errors.iter().all(|e| e.len() < 256));
         assert!(rep.warnings.iter().all(|w| w.len() < 256));
+
+        let mut fp_ctrl = CgsProjectBundle::default();
+        fp_ctrl.fingerprint = "\x1b[31m\n\rdeadbeef\0cafe".to_string();
+        let rep_fp_ctrl = validate_and_normalize_bundle(fp_ctrl);
+        assert!(!rep_fp_ctrl.valid);
+        assert!(rep_fp_ctrl.tamper_detected);
+        assert_eq!(rep_fp_ctrl.fingerprint_status, "mismatch");
+        assert!(rep_fp_ctrl
+            .errors
+            .iter()
+            .all(|e| !e.chars().any(char::is_control)));
     }
 
     #[test]
@@ -2471,10 +2485,22 @@ mod tests {
         assert_eq!(parsed.lab, None);
         assert_eq!(parsed.preset, None);
 
-        let bib = halosight_software_bibtex("1.0}\n@evil{x", Some("fp}\n@bad{y\0"));
+        let ctrl_dl = parse_deeplink_query(
+            "?mode=%0A&lab=%0D%0A&dataset=%0Acgm-488530%0D&theme=dark%09&preset=%20%20&palette=%20viridis%20",
+        );
+        assert_eq!(ctrl_dl.mode, None);
+        assert_eq!(ctrl_dl.lab, None);
+        assert_eq!(ctrl_dl.dataset, None);
+        assert_eq!(ctrl_dl.theme, None);
+        assert_eq!(ctrl_dl.preset, None);
+        assert_eq!(ctrl_dl.palette.as_deref(), Some("viridis"));
+
+        let bib = halosight_software_bibtex("1.0}\n@evil{x\\", Some("fp}\n@bad{y\0\x1b\\"));
         assert!(bib.starts_with("@software{HaloSight_v1_0_evilx,"));
         assert!(!bib.contains("@evil{"));
         assert!(!bib.contains("@bad{"));
+        assert!(!bib.contains('\\'));
+        assert!(!bib.chars().any(|c| c.is_control() && c != '\n'));
         assert!(!bib.contains('\0'));
 
         assert_eq!(wrap_deg_360(f64::NAN), 0.0);

@@ -872,13 +872,14 @@ pub fn cast_ion_bundle_from_snapshot(
     let z_len = if span.is_finite() {
         ((b.depth_end_frac - b.depth_start_frac) * span).max(1e-3)
     } else {
-        ((b.depth_end_frac - b.depth_start_frac) * half).max(1e-3)
+        (((b.depth_end_frac - b.depth_start_frac) * 2.0) * half).max(1e-3)
     };
     if !z_start.is_finite() || !z_len.is_finite() {
         return empty_bundle();
     }
 
     struct BundleRayData {
+        coord_kpc: [f64; 2],
         v_kms: Vec<f64>,
         flux: Vec<f64>,
         tau: Vec<f64>,
@@ -913,6 +914,7 @@ pub fn cast_ion_bundle_from_snapshot(
             ray_cfg.run_voigt_fit = false;
             let spec = synthesize_ion_spectrum(ion, &cast.samples, &ray_cfg);
             Some(BundleRayData {
+                coord_kpc: [x_rel, y_rel],
                 v_kms: spec.velocity_kms,
                 flux: spec.flux_true,
                 tau: spec.tau,
@@ -925,10 +927,12 @@ pub fn cast_ion_bundle_from_snapshot(
         .first()
         .map(|r| r.v_kms.clone())
         .unwrap_or_default();
+    let mut kept_coords_kpc = Vec::with_capacity(per_ray.len());
     let mut ray_fluxes = Vec::with_capacity(per_ray.len());
     let mut ray_taus = Vec::with_capacity(per_ray.len());
     let mut ray_log_ns = Vec::with_capacity(per_ray.len());
     for r in per_ray {
+        kept_coords_kpc.push(r.coord_kpc);
         ray_fluxes.push(r.flux);
         ray_taus.push(r.tau);
         ray_log_ns.push(r.log_n);
@@ -945,7 +949,7 @@ pub fn cast_ion_bundle_from_snapshot(
     RayBundleResult {
         summary,
         grid_n: clamped_n,
-        ray_coords_kpc,
+        ray_coords_kpc: kept_coords_kpc,
         ray_fluxes,
         ray_taus,
         ray_log_ns,
@@ -1545,5 +1549,96 @@ mod tests {
         assert_eq!(ragged_hist.n_bins, MAX_HISTOGRAM_BINS);
         assert!(ragged_hist.log_nh.sample_count <= 1);
         assert_eq!(ragged_hist.log_t.sample_count, 0);
+    }
+
+    #[test]
+    fn test_cast_ion_bundle_ray_coords_lockstep_and_overflow_zlen() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        snap.x_kpc.clear();
+        snap.y_kpc.clear();
+        snap.z_kpc.clear();
+        snap.stars = None;
+        snap.meta.periodic = false;
+        snap.meta.center_kpc = [1.7e308, 0.0, 0.0];
+        snap.meta.box_size_kpc = 200.0;
+        let index = SpatialIndex::build(&snap);
+        let cfg = SynthesisConfig::default();
+
+        // x0=-5e307, x1=5e307 has finite span (1e308) and grid_n=2 gives x_rel in {-2.5e307, 2.5e307};
+        // cx + 2.5e307 overflows to +inf and is filtered, while cx - 2.5e307 stays finite.
+        let half_overflow_roi = RoiBox {
+            x0_kpc: -5e307,
+            y0_kpc: -10.0,
+            x1_kpc: 5e307,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.2,
+            depth_end_frac: 0.8,
+        };
+        let bundle = cast_ion_bundle_from_snapshot(
+            &snap,
+            &index,
+            &half_overflow_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(bundle.summary.n_rays, 2);
+        assert_eq!(bundle.ray_coords_kpc.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_fluxes.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_taus.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_log_ns.len(), bundle.summary.n_rays);
+        assert!(bundle.ray_coords_kpc.iter().all(|c| c[0] < 0.0));
+
+        // When 2 * half overflows (half = f64::MAX > f64::MAX / 2), full-depth z_len overflows cleanly -> empty_bundle()
+        let mut huge_snap = GasSnapshot::load_preset("demo-cgm", Some(2)).unwrap();
+        huge_snap.x_kpc.clear();
+        huge_snap.y_kpc.clear();
+        huge_snap.z_kpc.clear();
+        huge_snap.stars = None;
+        huge_snap.meta.periodic = false;
+        huge_snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        huge_snap.meta.crop_radius_kpc = Some(f64::MAX);
+        let huge_index = SpatialIndex::build(&huge_snap);
+        let unit_roi = RoiBox {
+            x0_kpc: -10.0,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        let overflow_bundle = cast_ion_bundle_from_snapshot(
+            &huge_snap,
+            &huge_index,
+            &unit_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(overflow_bundle.summary.n_rays, 0);
+        assert!(overflow_bundle.ray_coords_kpc.is_empty());
+
+        // Narrow depth slab (0.25 * 2 * half = 0.5 * half) remains finite and runs
+        let narrow_roi = RoiBox {
+            x0_kpc: -10.0,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.4,
+            depth_end_frac: 0.65,
+        };
+        let narrow_bundle = cast_ion_bundle_from_snapshot(
+            &huge_snap,
+            &huge_index,
+            &narrow_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(narrow_bundle.summary.n_rays, 4);
+        assert_eq!(narrow_bundle.ray_coords_kpc.len(), 4);
     }
 }

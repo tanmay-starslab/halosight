@@ -392,9 +392,18 @@ fn point_in_polygon(x: f64, y: f64, vertices: &[[f64; 2]]) -> bool {
                 return true;
             }
         }
-        // Standard ray crossing test
-        let intersects = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        // Standard ray crossing test (overflow-safe slope form matching PreparedRegion)
+        let intersects = if (yi > y) != (yj > y) {
+            let slope = dx / dy;
+            let x_int = if slope.is_finite() {
+                slope * (y - yi) + xi
+            } else {
+                (dx * (y - yi)) / dy + xi
+            };
+            x < x_int
+        } else {
+            false
+        };
         if intersects {
             inside = !inside;
         }
@@ -928,7 +937,12 @@ where
             }
             let cnt = bvals.len();
             let inv_cnt = 1.0 / (cnt as f64);
-            let bmean = bvals.iter().sum::<f64>() * inv_cnt;
+            let raw_bmean = bvals.iter().sum::<f64>() * inv_cnt;
+            let bmean = if raw_bmean.is_finite() {
+                raw_bmean
+            } else {
+                bvals.iter().map(|&v| v * inv_cnt).sum::<f64>()
+            };
             let bvar = bvals
                 .iter()
                 .map(|&v| {
@@ -1187,7 +1201,7 @@ pub fn extract_pv_slice_with_distance(
     }
     let dx = slit.x1 - slit.x0;
     let dy = slit.y1 - slit.y0;
-    let length_px = (dx * dx + dy * dy).sqrt();
+    let length_px = dx.hypot(dy);
     if !length_px.is_finite() || length_px < 1e-3 {
         return Err("PV slit length must be > 0 pixels".to_string());
     }
@@ -1526,15 +1540,23 @@ pub fn format_ds9_regions_with_meta(
                 let sanitized_c: String = c
                     .chars()
                     .take_while(|&ch| !matches!(ch, '\r' | '\n' | '\0' | '#'))
-                    .filter(|ch| !ch.is_whitespace())
+                    .filter(|ch| !ch.is_whitespace() && !ch.is_control())
                     .collect();
                 if !sanitized_c.is_empty() && !sanitized_c.eq_ignore_ascii_case("green") {
                     comment_parts.push(format!("color={sanitized_c}"));
                 }
             }
             if let Some(ref t) = m.text {
-                let sanitized = t
-                    .replace(['\r', '\n', '\0', '{', '}'], " ")
+                let sanitized: String = t
+                    .chars()
+                    .map(|ch| {
+                        if matches!(ch, '\r' | '\n' | '\0' | '{' | '}') || ch.is_control() {
+                            ' '
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect::<String>()
                     .trim()
                     .to_string();
                 if !sanitized.is_empty() {
@@ -1870,7 +1892,7 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
             let Some(close_idx) = s.find(')') else {
                 return Err(format!("Unclosed DS9 region expression: '{s}'"));
             };
-            if close_idx <= open_idx {
+            if close_idx <= open_idx || !s[close_idx + 1..].trim().is_empty() {
                 return Err(format!("Malformed DS9 region expression: '{s}'"));
             }
             if regions.len() >= MAX_DS9_REGIONS {
@@ -3512,6 +3534,7 @@ fk5
         assert!(parse_ds9_regions("fk5\ncircle(12:00::,+04:00:00,10\")").is_err());
         assert!(parse_ds9_regions("line(1,2,3,4,0)").is_err());
         assert!(parse_ds9_regions("line(1,2,3,4,-2.5)").is_err());
+        assert!(parse_ds9_regions("circle(1,2,3)extra").is_err());
         let double_neg = parse_ds9_regions("--circle(10,10,5)").unwrap();
         assert!(double_neg.regions.is_empty());
 
@@ -3524,14 +3547,15 @@ fk5
             Ds9RegionMeta::default(),
             Ds9RegionMeta {
                 exclude: false,
-                color: Some("red\ncircle(1,1,9)#inj".to_string()),
-                text: Some("hi\0there{x}".to_string()),
+                color: Some("red\x1b\ncircle(1,1,9)#inj".to_string()),
+                text: Some("hi\0\x1bthere{x}".to_string()),
             },
         ];
         let text = format_ds9_regions_with_meta(&regs, &meta, "image");
         assert!(!text.contains("NaN"));
         assert!(!text.contains("circle(1,1,9)"));
         assert!(text.contains("color=red"));
+        assert!(!text.contains('\x1b'));
         assert!(!text.contains('\0'));
 
         // Decimation edge cases
