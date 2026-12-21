@@ -12,9 +12,12 @@
 //! snapshot. The pixels equal those of the full snapshot; the cells read keep the pack's
 //! (Morton) order.
 
-use crate::bricked::{BrickedPack, Fetch};
+use crate::bricked::{insert_fetched, BrickedPack, Fetch};
 use crate::snapshot::GasSnapshot;
 use std::collections::BTreeMap;
+
+/// Minimum squared norm accepted for map camera basis vectors (`right`, `up`, `los`).
+const MIN_AXIS_NORM_SQ: f64 = 1e-24;
 
 /// The view slab as the renderer resolves it. All lengths in kpc.
 #[derive(Debug, Clone)]
@@ -88,18 +91,33 @@ impl BrickedPack {
             return Err(MapLoadError::Unsupported("voronoi_slice"));
         }
         let ok = |v: f64| v.is_finite() && v >= 0.0;
+        let axes = [fp.right, fp.up, fp.los];
+        let axes_ok = axes.iter().all(|ax| {
+            let n2 = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+            ax.iter().all(|v| v.is_finite()) && n2.is_finite() && n2 > MIN_AXIS_NORM_SQ
+        });
         if !(ok(fp.half_x_kpc) && ok(fp.half_y_kpc) && ok(fp.pix_kpc) && fp.pix_kpc > 0.0 && ok(fp.hsml_fac) && fp.half_depth_kpc >= 0.0)
             || !fp.center_kpc.iter().chain(&fp.shift_kpc).all(|v| v.is_finite())
+            || !axes_ok
         {
-            return Err(MapLoadError::BadFootprint("non-finite or negative view size".into()));
+            return Err(MapLoadError::BadFootprint("non-finite, zero-axis, or negative view size".into()));
         }
         let shift: [f64; 3] = std::array::from_fn(|k| {
             fp.shift_kpc[0] * fp.right[k] + fp.shift_kpc[1] * fp.up[k] + fp.shift_kpc[2] * fp.los[k]
         });
         let c: [f64; 3] = std::array::from_fn(|k| fp.center_kpc[k] + shift[k]);
-        let axes = [fp.right, fp.up, fp.los];
+        if !shift.iter().all(|v| v.is_finite()) || !c.iter().all(|v| v.is_finite()) {
+            return Err(MapLoadError::BadFootprint("view center overflows finite range".into()));
+        }
         let mut out = Vec::new();
         for (i, b) in self.dir.bricks.iter().enumerate() {
+            if (0..3).any(|k| {
+                !b.bbox_min[k].is_finite()
+                    || !b.bbox_max[k].is_finite()
+                    || b.bbox_min[k] > b.bbox_max[k]
+            }) {
+                return Err(MapLoadError::Fetch(format!("brick {i} has corrupt bounding box")));
+            }
             let h = self.meta.brick_max_map_h_kpc[i] as f64 * fp.hsml_fac;
             let r = h.max(1.35 * fp.pix_kpc);
             // slab half sizes along right, up, los for this brick
@@ -113,7 +131,12 @@ impl BrickedPack {
             for (ax, &half) in axes.iter().zip(&a) {
                 let dist = (d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2]).abs();
                 let rad = (0..3).map(|k| ax[k].abs() * e[k]).sum::<f64>();
-                if dist > half + rad + slack {
+                if h.is_finite()
+                    && dist.is_finite()
+                    && rad.is_finite()
+                    && slack.is_finite()
+                    && dist > half + rad + slack
+                {
                     hit = false;
                     break;
                 }
@@ -122,7 +145,11 @@ impl BrickedPack {
             if hit && a[2].is_finite() {
                 for k in 0..3 {
                     let rad = (0..3).map(|j| a[j] * axes[j][k].abs()).sum::<f64>();
-                    if d[k].abs() > e[k] + rad + slack {
+                    if d[k].is_finite()
+                        && rad.is_finite()
+                        && slack.is_finite()
+                        && d[k].abs() > e[k] + rad + slack
+                    {
                         hit = false;
                         break;
                     }
@@ -138,15 +165,20 @@ impl BrickedPack {
     /// Fetch the bricks of `fp` (at most `max_bytes` of them) and assemble their cells.
     pub fn resolve_map(&self, fp: &MapFootprint, max_bytes: u64, fetch: &mut Fetch) -> Result<MapCells, MapLoadError> {
         let ids = self.map_bricks(fp)?;
-        let bytes: u64 = ids.iter().map(|&i| self.span(i).1 - self.span(i).0).sum();
+        let bytes = ids.iter().try_fold(0u64, |acc, &i| {
+            let (a, z) = self
+                .checked_span(i)
+                .ok_or_else(|| MapLoadError::Fetch(format!("brick {i} span is invalid or overflows u64")))?;
+            acc.checked_add(z - a)
+                .ok_or_else(|| MapLoadError::Fetch("brick byte total overflows u64".into()))
+        })?;
         if bytes > max_bytes {
             return Err(MapLoadError::TooLarge { bytes, cap: max_bytes, bricks: ids.len() });
         }
         let mut got = BTreeMap::new();
         if !ids.is_empty() {
-            for (i, b) in fetch(&ids).map_err(MapLoadError::Fetch)? {
-                got.insert(i, b);
-            }
+            let fetched = fetch(&ids).map_err(MapLoadError::Fetch)?;
+            insert_fetched(self, fetched, &ids, &mut got).map_err(MapLoadError::Fetch)?;
         }
         let snapshot = self.assemble_map(&got).map_err(MapLoadError::Fetch)?;
         Ok(MapCells { snapshot, bricks_used: ids.len(), bricks_total: self.dir.bricks.len(), bytes })
@@ -162,7 +194,9 @@ impl BrickedPack {
 
     /// Whether this pack can serve maps at all (written with the per-brick kernel bound, not periodic).
     pub fn map_ready(&self) -> Result<(), MapLoadError> {
-        if self.meta.brick_max_map_h_kpc.len() != self.dir.bricks.len() {
+        if self.meta.brick_max_map_h_kpc.len() != self.dir.bricks.len()
+            || !self.meta.brick_max_map_h_kpc.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
             return Err(MapLoadError::NeedsRepack);
         }
         if self.meta.snapshot.periodic {
@@ -610,5 +644,151 @@ mod tests {
             }
         }
         assert!(edge_reaching >= 3, "the views must include cells that reach in only through the pixel floor ({edge_reaching})");
+    }
+
+    #[test]
+    fn map_bricks_rejects_bad_axes_overflow_and_corrupt_pack_state() {
+        let snap = crate::bricked::tests::cloud(128);
+        let mut p = packed(&snap, 16, "bad_axes");
+        let base = simple_view(&snap, 10.0).fp;
+
+        // Non-finite, zero-length, and sub-threshold camera basis vectors
+        for bad in [
+            [0.0, 0.0, 0.0],
+            [1e-13, 0.0, 0.0],
+            [f64::NAN, 0.0, 0.0],
+            [f64::INFINITY, 0.0, 0.0],
+            [1e200, 0.0, 0.0],
+        ] {
+            for axis in 0..3 {
+                let mut fp = base.clone();
+                match axis {
+                    0 => fp.right = bad,
+                    1 => fp.up = bad,
+                    _ => fp.los = bad,
+                }
+                assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))), "axis {axis} {bad:?}");
+            }
+        }
+
+        // Negative / zero / non-finite scalar fields and overflowing center+shift
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut fp = base.clone();
+            fp.half_y_kpc = bad;
+            assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+            let mut fp = base.clone();
+            fp.hsml_fac = bad;
+            assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+            let mut fp = base.clone();
+            fp.pix_kpc = bad;
+            assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+        }
+        let mut fp = base.clone();
+        fp.pix_kpc = 0.0;
+        assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+        for bad_depth in [-1.0, f64::NAN, f64::NEG_INFINITY] {
+            let mut fp = base.clone();
+            fp.half_depth_kpc = bad_depth;
+            assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+        }
+        let mut fp = base.clone();
+        fp.center_kpc = [1e308, 0.0, 0.0];
+        fp.shift_kpc = [1e308, 0.0, 0.0];
+        assert!(matches!(p.pack.map_bricks(&fp), Err(MapLoadError::BadFootprint(_))));
+
+        // Boundary finite values succeed without panic
+        let mut fp = base.clone();
+        fp.half_x_kpc = 0.0;
+        fp.half_y_kpc = 0.0;
+        fp.hsml_fac = 0.0;
+        fp.half_depth_kpc = f64::INFINITY;
+        assert!(p.pack.map_bricks(&fp).is_ok());
+
+        // Extreme finite separation does not panic
+        let mut fp = base.clone();
+        fp.center_kpc = [1e308, 0.0, 0.0];
+        assert!(p.pack.map_bricks(&fp).is_ok());
+
+        // Periodic box rejected even with degenerate box_size_kpc
+        let saved_per = p.pack.meta.snapshot.periodic;
+        let saved_box = p.pack.meta.snapshot.box_size_kpc;
+        p.pack.meta.snapshot.periodic = true;
+        for box_sz in [0.0, -10.0, f64::NAN, f64::INFINITY, 100.0] {
+            p.pack.meta.snapshot.box_size_kpc = box_sz;
+            assert!(matches!(p.pack.map_bricks(&base), Err(MapLoadError::Periodic)));
+        }
+        p.pack.meta.snapshot.periodic = saved_per;
+        p.pack.meta.snapshot.box_size_kpc = saved_box;
+
+        // Mutated brick_max_map_h_kpc (NaN / negative) rejected
+        let saved_h = p.pack.meta.brick_max_map_h_kpc[0];
+        for bad_h in [f32::NAN, -1.0, f32::INFINITY] {
+            p.pack.meta.brick_max_map_h_kpc[0] = bad_h;
+            assert!(matches!(p.pack.map_bricks(&base), Err(MapLoadError::NeedsRepack)));
+        }
+        p.pack.meta.brick_max_map_h_kpc[0] = saved_h;
+
+        // Mutated corrupt brick bbox rejected
+        let saved_min = p.pack.dir.bricks[0].bbox_min[0];
+        p.pack.dir.bricks[0].bbox_min[0] = f32::NAN;
+        assert!(matches!(p.pack.map_bricks(&base), Err(MapLoadError::Fetch(_))));
+        p.pack.dir.bricks[0].bbox_min[0] = p.pack.dir.bricks[0].bbox_max[0] + 1.0;
+        assert!(matches!(p.pack.map_bricks(&base), Err(MapLoadError::Fetch(_))));
+        p.pack.dir.bricks[0].bbox_min[0] = saved_min;
+
+        // Mutated cell_offset overflow caught in resolve_map via checked_span
+        let mut full_fp = base.clone();
+        full_fp.half_x_kpc = 100.0;
+        full_fp.half_y_kpc = 100.0;
+        p.pack.dir.bricks[0].cell_offset = u64::MAX;
+        let mut noop = |_: &[usize]| -> Result<Fetched, String> { Ok(Vec::new()) };
+        assert!(matches!(p.pack.resolve_map(&full_fp, u64::MAX, &mut noop), Err(MapLoadError::Fetch(_))));
+    }
+
+    #[test]
+    fn resolve_map_rejects_missing_duplicate_unexpected_and_oob_bricks() {
+        let snap = crate::bricked::tests::cloud(128);
+        let p = packed(&snap, 16, "bad_fetch");
+        let fp = simple_view(&snap, 20.0).fp;
+        let ids = p.pack.map_bricks(&fp).unwrap();
+        assert!(!ids.is_empty());
+
+        // Missing bricks (previously silently returned empty map)
+        let mut empty = |_: &[usize]| -> Result<Fetched, String> { Ok(Vec::new()) };
+        assert!(matches!(p.pack.resolve_map(&fp, u64::MAX, &mut empty), Err(MapLoadError::Fetch(_))));
+
+        // Out-of-bounds brick index
+        let mut oob = |_: &[usize]| -> Result<Fetched, String> { Ok(vec![(999, Arc::new(Vec::new()))]) };
+        assert!(matches!(p.pack.resolve_map(&fp, u64::MAX, &mut oob), Err(MapLoadError::Fetch(_))));
+
+        // Duplicate brick index
+        let mut dup = |req: &[usize]| -> Result<Fetched, String> {
+            let i = req[0];
+            let (a, b) = p.pack.span(i);
+            let buf = Arc::new(p.data[a as usize..b as usize].to_vec());
+            Ok(vec![(i, buf.clone()), (i, buf)])
+        };
+        assert!(matches!(p.pack.resolve_map(&fp, u64::MAX, &mut dup), Err(MapLoadError::Fetch(_))));
+
+        // Unexpected brick index (if any brick falls outside the view)
+        if let Some(extra) = (0..p.pack.dir.bricks.len()).find(|j| !ids.contains(j)) {
+            let mut unexpected = |_: &[usize]| -> Result<Fetched, String> {
+                let (a, b) = p.pack.span(extra);
+                Ok(vec![(extra, Arc::new(p.data[a as usize..b as usize].to_vec()))])
+            };
+            assert!(matches!(p.pack.resolve_map(&fp, u64::MAX, &mut unexpected), Err(MapLoadError::Fetch(_))));
+        }
+
+        // Oversized brick payload
+        let mut big = |req: &[usize]| -> Result<Fetched, String> {
+            Ok(req
+                .iter()
+                .map(|&i| {
+                    let (a, b) = p.pack.span(i);
+                    (i, Arc::new(vec![0u8; (b - a + 4) as usize]))
+                })
+                .collect())
+        };
+        assert!(matches!(p.pack.resolve_map(&fp, u64::MAX, &mut big), Err(MapLoadError::Fetch(_))));
     }
 }
