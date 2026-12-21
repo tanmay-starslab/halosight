@@ -643,6 +643,14 @@ function makeTimeoutError(message: string): Error {
   return err;
 }
 
+function hasAsciiControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function linkAbortAndTimeout(
   signals: readonly (AbortSignal | null | undefined)[],
   timeoutMs: number,
@@ -651,6 +659,9 @@ function linkAbortAndTimeout(
   const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 0;
   if (activeSignals.length === 0 && safeTimeout === 0) {
     return { signal: undefined, cleanup: () => {} };
+  }
+  if (activeSignals.length === 1 && safeTimeout === 0) {
+    return { signal: activeSignals[0], cleanup: () => {} };
   }
   const ctrl = new AbortController();
   const listeners: Array<{ src: AbortSignal; fn: () => void }> = [];
@@ -686,6 +697,138 @@ function linkAbortAndTimeout(
       }
     },
   };
+}
+
+function raceBodyWithAbort<T>(
+  promise: Promise<T>,
+  res: Response,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void res.body?.cancel?.().catch(() => undefined);
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void res.body?.cancel?.().catch(() => undefined);
+      reject(makeAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+    );
+  });
+}
+
+function attachSignalCleanupToResponse(
+  res: Response,
+  signal: AbortSignal | undefined,
+  cleanup: () => void,
+): Response {
+  if (!signal) {
+    cleanup();
+    return res;
+  }
+  if (signal.aborted) {
+    void res.body?.cancel?.().catch(() => undefined);
+    cleanup();
+    throw makeAbortError(signal.reason);
+  }
+  if (res.body === null) {
+    cleanup();
+    return res;
+  }
+
+  let finished = false;
+  const onAbort = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+  };
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    signal.removeEventListener('abort', onAbort);
+    cleanup();
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  if (!Object.isFrozen(res)) {
+    for (const method of ['json', 'text', 'arrayBuffer', 'blob', 'bytes', 'formData'] as const) {
+      const orig = (res as unknown as Record<string, unknown>)[method];
+      if (typeof orig === 'function') {
+        Object.defineProperty(res, method, {
+          configurable: true,
+          value: (...args: unknown[]) =>
+            raceBodyWithAbort(
+              Promise.resolve((orig as (...a: unknown[]) => Promise<unknown>).apply(res, args)),
+              res,
+              signal,
+            ).finally(finish),
+        });
+      }
+    }
+  }
+
+  const rawBody = res.body;
+  if (rawBody && typeof rawBody.getReader === 'function' && !Object.isFrozen(rawBody)) {
+    if (typeof rawBody.cancel === 'function') {
+      const origCancel = rawBody.cancel.bind(rawBody);
+      Object.defineProperty(rawBody, 'cancel', {
+        configurable: true,
+        value: (reason?: unknown) => Promise.resolve(origCancel(reason)).finally(finish),
+      });
+    }
+    const origGetReader = rawBody.getReader.bind(rawBody);
+    Object.defineProperty(rawBody, 'getReader', {
+      configurable: true,
+      value: (...args: unknown[]) => {
+        const reader = origGetReader(...(args as []));
+        if (reader && typeof reader.read === 'function' && !Object.isFrozen(reader)) {
+          const origRead = reader.read.bind(reader);
+          Object.defineProperty(reader, 'read', {
+            configurable: true,
+            value: () =>
+              raceBodyWithAbort(origRead(), res, signal).then(
+                (chunk) => {
+                  if (chunk?.done) finish();
+                  return chunk;
+                },
+                (err) => {
+                  finish();
+                  throw err;
+                },
+              ),
+          });
+          if (typeof reader.cancel === 'function') {
+            const origReaderCancel = reader.cancel.bind(reader);
+            Object.defineProperty(reader, 'cancel', {
+              configurable: true,
+              value: (reason?: unknown) => Promise.resolve(origReaderCancel(reason)).finally(finish),
+            });
+          }
+        }
+        return reader;
+      },
+    });
+  }
+
+  return res;
 }
 
 function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
@@ -1084,14 +1227,12 @@ function parseRetryAfterMs(headers: Headers | undefined | null): number {
   return 0;
 }
 
-/**
- * Execute a fetch with bounded exponential backoff on transient HTTP 429/500/502/503/504 responses.
- */
-export async function fetchWithRetryBackoff(
+async function fetchWithRetryBackoffCore<T>(
   url: string,
   init: RequestInit,
-  opts?: TngSpectraClientOptions,
-): Promise<Response> {
+  opts: TngSpectraClientOptions | undefined,
+  consume?: (res: Response, signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T | Response> {
   const doFetch = opts?.fetchImpl ?? fetch;
   const rawRetries = Number(opts?.maxRetries ?? 0);
   const maxRetries = Number.isFinite(rawRetries)
@@ -1102,45 +1243,75 @@ export async function fetchWithRetryBackoff(
   const timeoutMs = Number(opts?.timeoutMs ?? 0);
 
   const external = linkAbortAndTimeout([init.signal, opts?.signal], 0);
+  let transferredCleanup = false;
   try {
-    let lastRes: Response | null = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (external.signal?.aborted) {
         throw makeAbortError(external.signal.reason);
       }
       const attemptAbort = linkAbortAndTimeout([external.signal], timeoutMs);
-      let res: Response;
       try {
         const attemptInit = attemptAbort.signal ? { ...init, signal: attemptAbort.signal } : init;
-        res = await doFetch(url, attemptInit);
+        const res = await doFetch(url, attemptInit);
+        const isTransient =
+          res.status === 429 ||
+          res.status === 500 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504;
+        if (!isTransient || attempt === maxRetries) {
+          if (consume) {
+            return await consume(res, attemptAbort.signal);
+          }
+          const wrapped = attachSignalCleanupToResponse(res, attemptAbort.signal, () => {
+            attemptAbort.cleanup();
+            external.cleanup();
+          });
+          transferredCleanup = true;
+          return wrapped;
+        }
+        await res.body?.cancel?.().catch(() => undefined);
+        const retryAfterMs =
+          res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
+        const delayMs = Math.max(baseDelayMs * Math.pow(2, attempt), retryAfterMs);
+        if (delayMs > 0) {
+          attemptAbort.cleanup();
+          await sleepWithAbort(delayMs, external.signal);
+        }
       } finally {
-        attemptAbort.cleanup();
-      }
-      lastRes = res;
-      const isTransient =
-        res.status === 429 ||
-        res.status === 500 ||
-        res.status === 502 ||
-        res.status === 503 ||
-        res.status === 504;
-      if (!isTransient || attempt === maxRetries) {
-        return res;
-      }
-      await res.body?.cancel?.().catch(() => undefined);
-      const retryAfterMs =
-        res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
-      const delayMs = Math.max(baseDelayMs * Math.pow(2, attempt), retryAfterMs);
-      if (delayMs > 0) {
-        await sleepWithAbort(delayMs, external.signal);
+        if (!transferredCleanup) {
+          attemptAbort.cleanup();
+        }
       }
     }
-    if (!lastRes) {
-      throw new Error('Request failed before receiving a response');
-    }
-    return lastRes;
+    throw new Error('Request failed before receiving a response');
   } finally {
-    external.cleanup();
+    if (!transferredCleanup) {
+      external.cleanup();
+    }
   }
+}
+
+/**
+ * Execute a fetch with bounded exponential backoff on transient HTTP 429/500/502/503/504 responses.
+ */
+export async function fetchWithRetryBackoff(
+  url: string,
+  init: RequestInit,
+  opts?: TngSpectraClientOptions,
+): Promise<Response> {
+  return (await fetchWithRetryBackoffCore(url, init, opts)) as Response;
+}
+
+async function fetchWithRetryBackoffAndConsume<T>(
+  url: string,
+  init: RequestInit,
+  opts: TngSpectraClientOptions | undefined,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
+  return (await fetchWithRetryBackoffCore(url, init, opts, (res, signal) =>
+    raceBodyWithAbort(consume(res), res, signal),
+  )) as T;
 }
 
 async function fetchSingleWithSignal<T>(
@@ -1157,7 +1328,7 @@ async function fetchSingleWithSignal<T>(
       throw makeAbortError(linked.signal.reason);
     }
     const res = await doFetch(url, linked.signal ? { ...init, signal: linked.signal } : init);
-    return await consume(res);
+    return await raceBodyWithAbort(consume(res), res, linked.signal);
   } finally {
     linked.cleanup();
   }
@@ -1209,15 +1380,15 @@ export async function fetchTngSpectraCatalog(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCatalog> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/catalog`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
     },
     opts,
+    (res) => parseJsonOrThrow<TngSpectraCatalog>(res, 'Failed to fetch TNG SALSA catalog'),
   );
-  return parseJsonOrThrow<TngSpectraCatalog>(res, 'Failed to fetch TNG SALSA catalog');
 }
 
 export async function fetchTngSpectraFiles(
@@ -1237,18 +1408,19 @@ export async function fetchTngSpectraFiles(
   if (query.include_integrals) params.set('include_integrals', 'true');
   if (query.source) params.set('source', query.source);
 
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/files?${params.toString()}`,
     {
       method: 'GET',
       headers: resolveHeaders(apiKey, false),
     },
     opts,
-  );
-  return parseJsonOrThrow<TngSpectraFilesResponse>(
-    res,
-    'Failed to list TNG SALSA files',
-    extraSecretsForKey(apiKey),
+    (res) =>
+      parseJsonOrThrow<TngSpectraFilesResponse>(
+        res,
+        'Failed to list TNG SALSA files',
+        extraSecretsForKey(apiKey),
+      ),
   );
 }
 
@@ -1258,7 +1430,7 @@ export async function fetchTngSpectrum(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectrumPayload> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/fetch`,
     {
       method: 'POST',
@@ -1266,11 +1438,12 @@ export async function fetchTngSpectrum(
       body: JSON.stringify(req),
     },
     opts,
-  );
-  return parseJsonOrThrow<TngSpectrumPayload>(
-    res,
-    'Failed to fetch TNG SALSA spectrum',
-    extraSecretsForKey(apiKey),
+    (res) =>
+      parseJsonOrThrow<TngSpectrumPayload>(
+        res,
+        'Failed to fetch TNG SALSA spectrum',
+        extraSecretsForKey(apiKey),
+      ),
   );
 }
 
@@ -1280,7 +1453,7 @@ export async function fetchTngSightlines(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraSightlinesResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/sightlines`,
     {
       method: 'POST',
@@ -1288,11 +1461,12 @@ export async function fetchTngSightlines(
       body: JSON.stringify(req),
     },
     opts,
-  );
-  return parseJsonOrThrow<TngSpectraSightlinesResponse>(
-    res,
-    'Failed to match TNG SALSA sightlines',
-    extraSecretsForKey(apiKey),
+    (res) =>
+      parseJsonOrThrow<TngSpectraSightlinesResponse>(
+        res,
+        'Failed to match TNG SALSA sightlines',
+        extraSecretsForKey(apiKey),
+      ),
   );
 }
 
@@ -1320,15 +1494,15 @@ export async function fetchTngSpectraCache(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCacheResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/cache`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
     },
     opts,
+    (res) => parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache'),
   );
-  return parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache');
 }
 
 export async function startTngArchiveDownload(
@@ -1359,7 +1533,7 @@ export async function pollTngArchiveDownload(
   opts?: TngSpectraClientOptions,
 ): Promise<TngArchiveDownloadJob> {
   const trimmed = typeof jobId === 'string' ? jobId.trim() : '';
-  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!trimmed || trimmed === '.' || trimmed === '..' || hasAsciiControlChar(trimmed)) {
     throw new Error('Archive download job ID is required');
   }
   const base = opts?.apiBase ?? API_BASE;
@@ -2055,7 +2229,12 @@ export function resolveActiveCutoutPosForSelection(
   }
   const [x, y, z] = activeCutout.posCkpcH;
   if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
-  if (activeCutout.sim.trim() !== target.sim.trim()) return null;
+  if (!target || typeof activeCutout.sim !== 'string' || typeof target.sim !== 'string') {
+    return null;
+  }
+  const activeSim = activeCutout.sim.trim();
+  const targetSim = target.sim.trim();
+  if (!activeSim || activeSim !== targetSim) return null;
   if (activeCutout.snap !== target.snap) return null;
   return [x, y, z];
 }
@@ -2065,11 +2244,11 @@ export function resolveActiveCutoutPosForSelection(
  */
 export function salsaArchiveSelectionKey(sel: SalsaArchiveSelection): string {
   return [
-    sel.sim.trim(),
+    typeof sel.sim === 'string' ? sel.sim.trim() : '',
     String(sel.snap),
-    sel.config.trim(),
-    sel.instrument.trim(),
-    sel.ion.trim(),
+    typeof sel.config === 'string' ? sel.config.trim() : '',
+    typeof sel.instrument === 'string' ? sel.instrument.trim() : '',
+    typeof sel.ion === 'string' ? sel.ion.trim() : '',
   ].join('|');
 }
 

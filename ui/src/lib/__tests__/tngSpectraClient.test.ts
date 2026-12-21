@@ -1504,6 +1504,144 @@ describe('R8 hardening: abort/timeout cleanup, secret redaction, safe JSON parsi
     );
 
     await assert.rejects(() => pollTngArchiveDownload('job\n123'), /job ID is required/i);
+    await assert.rejects(() => pollTngArchiveDownload('.'), /job ID is required/i);
+    await assert.rejects(() => pollTngArchiveDownload('..'), /job ID is required/i);
+  });
+
+  it('keeps timeout and caller abort signals active through streaming response body consumption', async () => {
+    const encoder = new TextEncoder();
+    const makeSlowStreamFetch = (delayMs: number, onAbortSeen: () => void): typeof fetch =>
+      (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let done = false;
+            const timer = setTimeout(() => {
+              if (done) return;
+              done = true;
+              controller.enqueue(encoder.encode(JSON.stringify({ ok: true, lines: [] })));
+              controller.close();
+            }, delayMs);
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                onAbortSeen();
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                controller.error(init.signal?.reason ?? new Error('aborted'));
+              },
+              { once: true },
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+    // 1) timeoutMs must abort stalled body reads for both fetchTngSpectrum and direct fetchWithRetryBackoff
+    let wrapperTimeoutAbortSeen = false;
+    await assert.rejects(
+      () =>
+        fetchTngSpectrum(
+          { sim: 'TNG50-1', snap: 99, ion: 'OVI', index: 0 },
+          '',
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            timeoutMs: 25,
+            fetchImpl: makeSlowStreamFetch(80, () => {
+              wrapperTimeoutAbortSeen = true;
+            }),
+          },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    );
+    assert.equal(wrapperTimeoutAbortSeen, true);
+
+    let directTimeoutAbortSeen = false;
+    const directTimeoutRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET' },
+      {
+        timeoutMs: 25,
+        fetchImpl: makeSlowStreamFetch(80, () => {
+          directTimeoutAbortSeen = true;
+        }),
+      },
+    );
+    await assert.rejects(
+      () => directTimeoutRes.json(),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    );
+    assert.equal(directTimeoutAbortSeen, true);
+
+    // 2) Caller abort via opts.signal (wrapper) and init.signal (direct fetchWithRetryBackoff) during body read
+    const wrapperCtrl = new AbortController();
+    let wrapperAbortSeen = false;
+    const wrapperTimer = setTimeout(() => wrapperCtrl.abort(), 10);
+    try {
+      await assert.rejects(
+        () =>
+          fetchTngSpectrum(
+            { sim: 'TNG50-1', snap: 99, ion: 'OVI', index: 0 },
+            '',
+            {
+              apiBase: 'http://127.0.0.1:19150',
+              signal: wrapperCtrl.signal,
+              fetchImpl: makeSlowStreamFetch(80, () => {
+                wrapperAbortSeen = true;
+              }),
+            },
+          ),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+    } finally {
+      clearTimeout(wrapperTimer);
+    }
+    assert.equal(wrapperAbortSeen, true);
+
+    const directCtrl = new AbortController();
+    let directAbortSeen = false;
+    const directRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET', signal: directCtrl.signal },
+      {
+        fetchImpl: makeSlowStreamFetch(80, () => {
+          directAbortSeen = true;
+        }),
+      },
+    );
+    const directTimer = setTimeout(() => directCtrl.abort(), 10);
+    try {
+      await assert.rejects(
+        () => directRes.json(),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+    } finally {
+      clearTimeout(directTimer);
+    }
+    assert.equal(directAbortSeen, true);
+
+    // 3) Reader consumption on direct fetchWithRetryBackoff succeeds and cleans up listeners
+    const cleanCtrl = new AbortController();
+    const cleanRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET', signal: cleanCtrl.signal },
+      {
+        timeoutMs: 500,
+        fetchImpl: makeSlowStreamFetch(5, () => {}),
+      },
+    );
+    const reader = cleanRes.body!.getReader();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    const text = new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    assert.equal(JSON.parse(text).ok, true);
   });
 
   it('guards converters against corrupt lines, mismatched flux arrays, missing geometry, and non-finite coords', () => {
@@ -1564,6 +1702,20 @@ describe('R8 hardening: abort/timeout cleanup, secret redaction, safe JSON parsi
       resolveActiveCutoutPosForSelection(
         { sim: 'TNG50-1', snap: 99, posCkpcH: [1, 2] as unknown as [number, number, number] },
         { sim: 'TNG50-1', snap: 99 },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 123 as unknown as string, snap: 99, posCkpcH: [1, 2, 3] },
+        { sim: 'TNG50-1', snap: 99 },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 'TNG50-1', snap: 99, posCkpcH: [1, 2, 3] },
+        { sim: undefined as unknown as string, snap: 99 },
       ),
       null,
     );

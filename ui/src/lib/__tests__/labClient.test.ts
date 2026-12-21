@@ -271,6 +271,37 @@ describe('lab framework client helpers', () => {
       });
       assert.equal(timedOut?.labs[0].id, 'cloudy');
 
+      // Waiter on an existing inflight fetch with timeoutMs (and no signal) respects timeoutMs without aborting shared fetch
+      resetLabsListCacheForTests();
+      let resolveTimedShared!: (resp: Response) => void;
+      let timedSharedAborted = false;
+      const timedSharedFetcher = ((_input: RequestInfo | URL, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => {
+          timedSharedAborted = true;
+        });
+        return new Promise<Response>((res) => {
+          resolveTimedShared = res;
+        });
+      }) as typeof fetch;
+
+      const timedSharedPromise = fetchLabsList({ fetcher: timedSharedFetcher, apiBase: '' });
+      const timedWaiterStart = Date.now();
+      const timedWaiterResult = await fetchLabsList({
+        fetcher: timedSharedFetcher,
+        apiBase: '',
+        timeoutMs: 25,
+      });
+      assert.equal(timedWaiterResult, null);
+      assert.ok(Date.now() - timedWaiterStart < 1000);
+      assert.equal(timedSharedAborted, false);
+      resolveTimedShared(
+        new Response(JSON.stringify({ labs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await timedSharedPromise;
+
       // Aborting a waiter on a shared inflight fetch must NOT abort the shared fetch
       resetLabsListCacheForTests();
       let resolveShared!: (resp: Response) => void;
@@ -420,6 +451,10 @@ describe('lab framework client helpers', () => {
         return new Response(null, { status: 204 });
       }) as typeof fetch;
       await assert.rejects(() => labApi.job('   '), /Invalid job ID/);
+      await assert.rejects(() => labApi.job('.'), /Invalid job ID/);
+      await assert.rejects(() => labApi.job('..'), /Invalid job ID/);
+      await assert.rejects(() => labApi.getLab('.'), /Invalid lab ID/);
+      await assert.rejects(() => labApi.getLab('..'), /Invalid lab ID/);
       await assert.rejects(() => labApi.getLab('bad\nid'), /Invalid lab ID/);
       await assert.rejects(() => labApi.fileBlob('job-1', '../etc/passwd'), /Invalid artifact path/);
       await assert.rejects(() => labApi.fileBlob('job-1', 'a/./b.png'), /Invalid artifact path/);

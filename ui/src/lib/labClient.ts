@@ -259,16 +259,24 @@ function makeTimeoutError(message: string): Error {
   return err;
 }
 
+function hasAsciiControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function assertNonEmptyId(value: string, label: string): string {
   const trimmed = typeof value === 'string' ? value.trim() : '';
-  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) {
+  if (!trimmed || trimmed === '.' || trimmed === '..' || hasAsciiControlChar(trimmed)) {
     throw new Error(`Invalid ${label}`);
   }
   return trimmed;
 }
 
 function encodeArtifactPath(path: string): string {
-  if (typeof path !== 'string' || !path.trim() || /[\x00-\x1f\x7f\\]/.test(path)) {
+  if (typeof path !== 'string' || !path.trim() || hasAsciiControlChar(path) || path.includes('\\')) {
     throw new Error('Invalid artifact path');
   }
   const parts = path.split('/');
@@ -288,23 +296,27 @@ async function fetchWithSignal<T>(
   defaultTimeoutMs: number,
   consume: (resp: Response) => Promise<T>,
 ): Promise<T> {
-  const externalSignal = opts?.signal ?? init?.signal ?? undefined;
-  if (externalSignal?.aborted) {
-    throw makeAbortError(externalSignal.reason);
+  const activeSignals = [init?.signal, opts?.signal].filter((s): s is AbortSignal => Boolean(s));
+  for (const s of activeSignals) {
+    if (s.aborted) {
+      throw makeAbortError(s.reason);
+    }
   }
   const rawTimeout = opts?.timeoutMs ?? defaultTimeoutMs;
   const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : 0;
 
-  let signal = externalSignal;
+  let signal: AbortSignal | undefined = activeSignals.length === 1 ? activeSignals[0] : undefined;
   let cleanup = () => {};
-  if (externalSignal || timeoutMs > 0) {
+  if (activeSignals.length > 1 || timeoutMs > 0) {
     const ctrl = new AbortController();
     signal = ctrl.signal;
-    const onAbort = () => {
-      ctrl.abort(externalSignal?.reason);
-    };
-    if (externalSignal) {
-      externalSignal.addEventListener('abort', onAbort, { once: true });
+    const listeners: Array<{ src: AbortSignal; fn: () => void }> = [];
+    for (const src of activeSignals) {
+      const fn = () => {
+        ctrl.abort(src.reason);
+      };
+      src.addEventListener('abort', fn, { once: true });
+      listeners.push({ src, fn });
     }
     const cancelTimer =
       timeoutMs > 0
@@ -317,8 +329,8 @@ async function fetchWithSignal<T>(
       if (cleaned) return;
       cleaned = true;
       cancelTimer();
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onAbort);
+      for (const { src, fn } of listeners) {
+        src.removeEventListener('abort', fn);
       }
     };
   }
@@ -331,26 +343,53 @@ async function fetchWithSignal<T>(
   }
 }
 
-async function raceWithAbort<T>(
+async function raceWithAbortAndTimeout<T>(
   promise: Promise<T>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
   fallbackOnAbort: () => T,
 ): Promise<T> {
-  if (signal.aborted) {
+  if (signal?.aborted) {
     return fallbackOnAbort();
   }
+  if (!signal && !(timeoutMs > 0)) {
+    return promise;
+  }
   return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let cancelTimer = () => {};
     const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cancelTimer();
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
       resolve(fallbackOnAbort());
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      cancelTimer = scheduleManagedTimeout(onAbort, timeoutMs);
+    }
     promise.then(
       (value) => {
-        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        cancelTimer();
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
         resolve(value);
       },
       (err) => {
-        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        cancelTimer();
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
         reject(err);
       },
     );
@@ -486,8 +525,12 @@ export async function fetchLabsList(opts: {
     return cachedLabsPayload;
   }
   if (!force && inflightLabsFetch) {
-    return opts.signal
-      ? raceWithAbort(inflightLabsFetch, opts.signal, () => cachedLabsPayload)
+    const waiterTimeoutMs =
+      typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? Math.floor(opts.timeoutMs)
+        : 0;
+    return opts.signal || waiterTimeoutMs > 0
+      ? raceWithAbortAndTimeout(inflightLabsFetch, opts.signal, waiterTimeoutMs, () => cachedLabsPayload)
       : inflightLabsFetch;
   }
   const fetcher = opts.fetcher ?? (typeof fetch === 'function' ? fetch : undefined);

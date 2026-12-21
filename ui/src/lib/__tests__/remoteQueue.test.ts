@@ -187,6 +187,24 @@ describe('resolveRemoteDisplayTarget', () => {
       resolveRemoteDisplayTarget({
         mode: 'remote',
         state: 'connected',
+        remote_node: 'bad\x00host',
+        profile: { ssh_host: 'bad host' },
+      }),
+      { mode: 'local', host: null },
+    );
+    assert.deepEqual(
+      resolveRemoteDisplayTarget({
+        mode: 'remote',
+        state: 'connected',
+        remote_node: 'bad\x7fhost',
+        profile: { ssh_host: 'sol.asu.edu' },
+      }),
+      { mode: 'remote', host: 'sol.asu.edu' },
+    );
+    assert.deepEqual(
+      resolveRemoteDisplayTarget({
+        mode: 'remote',
+        state: 'connected',
         remote_node: 999 as unknown as string,
         profile: { ssh_host: 'h'.repeat(256) },
       }),

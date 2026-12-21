@@ -2,10 +2,17 @@
 const STARTING_STATES = new Set(['RUNNING', 'CONFIGURING', 'COMPLETING', 'R', 'RUN', 'B']);
 const JOB_ID_RE = /^[A-Za-z0-9._[\]-]{1,128}$/;
 const JOB_STATE_RE = /^[A-Z0-9_+-]{1,32}$/;
-const ASCII_CONTROL_OR_WS_RE = /[\x00-\x20\x7f]/;
 const MAX_HOST_LEN = 255;
 const MAX_GRES_LEN = 4096;
 const MAX_GRES_ENTRIES = 64;
+
+function hasAsciiControlOrSpace(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
 
 /** Button label for a batch job that is submitted but not yet running, or null. */
 export function queuedJobLabel(
@@ -95,7 +102,7 @@ export function validateRemoteResources(input: RemoteResourceInput): string | nu
 function cleanRemoteHost(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > MAX_HOST_LEN || ASCII_CONTROL_OR_WS_RE.test(trimmed)) {
+  if (!trimmed || trimmed.length > MAX_HOST_LEN || hasAsciiControlOrSpace(trimmed)) {
     return null;
   }
   return trimmed;
