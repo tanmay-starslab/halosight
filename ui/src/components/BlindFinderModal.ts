@@ -208,6 +208,57 @@ interface ExportBundle {
 }
 
 const STYLE_ID = 'cgs-blind-finder-modal-styles';
+const MAX_SPECTRUM_UPLOAD_BYTES = 16 * 1024 * 1024;
+const VALID_TABS: ReadonlySet<BlindFinderTabId> = new Set([
+  'continuum',
+  'ranker',
+  'deblend',
+  'export',
+]);
+const VALID_PRESETS: ReadonlySet<BlindFinderPresetId> = new Set([
+  'cos_ovi_civ',
+  'hires_mgii_feii',
+  'uves_civ_siiv',
+  'active_sightline',
+  'uploaded',
+]);
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function safeFixed(value: unknown, digits: number, fallback = '--'): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback;
+}
+
+function finiteRange(
+  values: readonly number[],
+  defaultMin: number,
+  defaultMax: number,
+): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (Number.isFinite(v)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+    return [defaultMin, defaultMax];
+  }
+  if (hi <= lo) {
+    return [lo, lo + 1e-6];
+  }
+  return [lo, hi];
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  const text = String(err ?? '').trim();
+  return text || 'Unexpected error';
+}
 
 interface CanvasPalette {
   bg: string;
@@ -779,12 +830,15 @@ export class BlindFinderModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: BlindFinderTabId = 'continuum';
   private preset: BlindFinderPresetId = 'cos_ovi_civ';
   private uploadedText: string | null = null;
   private uploadedName: string | null = null;
+  private uploadSeq = 0;
+  private activeFileReader: FileReader | null = null;
   private sigmaThresh = 4.0;
   private polyOrder = 5;
   private maxComponents = 6;
@@ -793,6 +847,9 @@ export class BlindFinderModal {
   private errorMsg: string | null = null;
   private requestSeq = 0;
   private requestAbortCtrl: AbortController | null = null;
+  private exportSeq = 0;
+  private exportAbortCtrl: AbortController | null = null;
+  private renderRafId: number | null = null;
 
   private result: BlindFindResult | null = null;
   private selectedSystemIdx = 0;
@@ -813,10 +870,38 @@ export class BlindFinderModal {
     this.renderShell();
 
     this._unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && changed.has('theme')) {
+      if (!this.destroyed && this.openState && changed.has('theme')) {
         this.renderMain();
       }
     });
+  }
+
+  private cancelRenderRaf(): void {
+    if (this.renderRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+    }
+    this.renderRafId = null;
+  }
+
+  private cancelPendingWork(): void {
+    this.requestAbortCtrl?.abort();
+    this.requestAbortCtrl = null;
+    this.requestSeq = (this.requestSeq ?? 0) + 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.exportSeq = (this.exportSeq ?? 0) + 1;
+    this.uploadSeq = (this.uploadSeq ?? 0) + 1;
+    if (this.activeFileReader) {
+      const reader = this.activeFileReader;
+      this.activeFileReader = null;
+      try {
+        reader.abort();
+      } catch {
+        // Ignore abort errors from settled FileReader
+      }
+    }
+    this.cancelRenderRaf();
+    this.loading = false;
   }
 
   isOpen(): boolean {
@@ -824,29 +909,38 @@ export class BlindFinderModal {
   }
 
   open(initialPreset?: BlindFinderPresetId): void {
-    this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialPreset) {
+    if (this.destroyed) return;
+    if (
+      initialPreset &&
+      VALID_PRESETS.has(initialPreset) &&
+      (initialPreset !== 'uploaded' || this.uploadedText !== null)
+    ) {
       this.preset = initialPreset;
-      if (this.presetSelect) this.presetSelect.value = initialPreset;
+      if (
+        this.presetSelect &&
+        Array.from(this.presetSelect.options).some((opt) => opt.value === initialPreset)
+      ) {
+        this.presetSelect.value = initialPreset;
+      }
     }
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     uisfx.play('popover-open');
     if (!this.result) {
       void this.runBlindFind();
     } else {
       this.renderMain();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.requestAbortCtrl?.abort();
-    this.requestAbortCtrl = null;
-    this.requestSeq++;
-    this.loading = false;
+    this.cancelPendingWork();
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -871,24 +965,24 @@ export class BlindFinderModal {
 
           <div class="bf-header-right">
             <div class="bf-tabs" role="tablist" aria-label="Blind Finder tabs">
-              <button class="bf-tab-btn active" role="tab" tabindex="0" data-tab="continuum" data-cursor="pointer" aria-selected="true"
+              <button type="button" class="bf-tab-btn active" role="tab" tabindex="0" data-tab="continuum" data-cursor="pointer" aria-selected="true"
                 data-tip-title="Continuum & Matched-Filter Detections"
                 data-tip="Inspect raw flux, iterative sigma-clipped Chebyshev continuum, and multi-scale matched-filter S/N detections."
               >1. Continuum &amp; Detections</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="ranker" data-cursor="pointer" aria-selected="false"
+              <button type="button" class="bf-tab-btn" role="tab" tabindex="-1" data-tab="ranker" data-cursor="pointer" aria-selected="false"
                 data-tip-title="Doublet Redshift Ranker"
                 data-tip="Ranked candidate absorber redshifts with Mg II, C IV, Si IV, O VI, N V, Fe II & H I doublet EW ratio checks."
               >2. Doublet Ranker</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="deblend" data-cursor="pointer" aria-selected="false"
+              <button type="button" class="bf-tab-btn" role="tab" tabindex="-1" data-tab="deblend" data-cursor="pointer" aria-selected="false"
                 data-tip-title="BIC Auto-Voigt Deblender"
                 data-tip="Velocity-space multi-component Voigt fit and BIC(k) = chi^2 + 3k ln(N_pix) component selection curve."
               >3. BIC Voigt Deblender</button>
-              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="export" data-cursor="pointer" aria-selected="false"
+              <button type="button" class="bf-tab-btn" role="tab" tabindex="-1" data-tab="export" data-cursor="pointer" aria-selected="false"
                 data-tip-title="Publication Line-List Export"
                 data-tip="Complete Voigt line list table with one-click CSV and ApJ deluxetable* LaTeX export."
               >4. Line-List Export</button>
             </div>
-            <button class="icon-btn" data-action="close" data-cursor="pointer" aria-label="Close Blind Finder" data-tooltip="Close (Esc)">
+            <button type="button" class="icon-btn" data-action="close" data-cursor="pointer" aria-label="Close Blind Finder" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -989,21 +1083,33 @@ export class BlindFinderModal {
     this.presetSelect = this.el.querySelector('[data-slot="preset"]')!;
 
     this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+      if (e.target === this.el && !e.defaultPrevented) this.close();
     });
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
 
     this.el.querySelectorAll<HTMLButtonElement>('.bf-tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as BlindFinderTabId;
-        if (!tab || tab === this.activeTab) return;
+        const rawTab = btn.dataset.tab as BlindFinderTabId;
+        if (!rawTab || !VALID_TABS.has(rawTab) || rawTab === this.activeTab) return;
         uisfx.play('select');
-        this.setActiveTab(tab);
+        this.setActiveTab(rawTab);
       });
     });
 
     this.presetSelect.addEventListener('change', () => {
-      this.preset = this.presetSelect.value as BlindFinderPresetId;
+      const nextPreset = this.presetSelect.value as BlindFinderPresetId;
+      if (!VALID_PRESETS.has(nextPreset) || nextPreset === 'uploaded') return;
+      this.uploadSeq += 1;
+      if (this.activeFileReader) {
+        const reader = this.activeFileReader;
+        this.activeFileReader = null;
+        try {
+          reader.abort();
+        } catch {
+          // Ignore
+        }
+      }
+      this.preset = nextPreset;
       this.uploadedText = null;
       this.uploadedName = null;
       uisfx.play('select');
@@ -1011,17 +1117,54 @@ export class BlindFinderModal {
     });
 
     this.el.querySelector('[data-action="upload-spectrum"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.fileInput.click();
     });
     this.fileInput.addEventListener('change', () => {
       const file = this.fileInput.files?.[0];
-      if (!file) return;
+      this.fileInput.value = '';
+      if (!file || this.destroyed) return;
+      if (file.size > MAX_SPECTRUM_UPLOAD_BYTES) {
+        const maxMb = (MAX_SPECTRUM_UPLOAD_BYTES / (1024 * 1024)).toFixed(0);
+        const msg = `Spectrum file exceeds ${maxMb} MB limit`;
+        this.setStatus(`<span style="color:var(--red,#ef4444);">${escapeHtml(msg)}</span>`);
+        this.options.onNotify?.('Upload rejected', msg);
+        return;
+      }
+      if (this.activeFileReader) {
+        try {
+          this.activeFileReader.abort();
+        } catch {
+          // Ignore
+        }
+      }
+      const seq = ++this.uploadSeq;
       const reader = new FileReader();
+      this.activeFileReader = reader;
       reader.onload = () => {
-        this.uploadedText = String(reader.result ?? '');
-        this.uploadedName = file.name;
+        if (this.activeFileReader === reader) this.activeFileReader = null;
+        if (this.destroyed || seq !== this.uploadSeq || !this.openState) return;
+        const text = typeof reader.result === 'string' ? reader.result : String(reader.result ?? '');
+        if (!text.trim()) {
+          const msg = 'Uploaded spectrum file is empty';
+          this.setStatus(`<span style="color:var(--red,#ef4444);">${escapeHtml(msg)}</span>`);
+          this.options.onNotify?.('Upload rejected', msg);
+          return;
+        }
+        this.uploadedText = text;
+        this.uploadedName = file.name || 'Uploaded Spectrum';
         this.preset = 'uploaded';
         void this.runBlindFind();
+      };
+      reader.onerror = () => {
+        if (this.activeFileReader === reader) this.activeFileReader = null;
+        if (this.destroyed || seq !== this.uploadSeq) return;
+        const msg = `Failed to read ${file.name || 'spectrum file'}`;
+        this.setStatus(`<span style="color:var(--red,#ef4444);">${escapeHtml(msg)}</span>`);
+        this.options.onNotify?.('Upload failed', msg);
+      };
+      reader.onabort = () => {
+        if (this.activeFileReader === reader) this.activeFileReader = null;
       };
       reader.readAsText(file);
     });
@@ -1029,28 +1172,38 @@ export class BlindFinderModal {
     const bindRange = (
       attr: string,
       valAttr: string,
+      min: number,
+      max: number,
+      integer: boolean,
       fmt: (v: number) => string,
       onSet: (v: number) => void,
     ) => {
-      const inp = this.el.querySelector<HTMLInputElement>(`[data-input="${attr}"]`)!;
-      const out = this.el.querySelector<HTMLElement>(`[data-val="${valAttr}"]`)!;
+      const inp = this.el.querySelector<HTMLInputElement>(`[data-input="${attr}"]`);
+      const out = this.el.querySelector<HTMLElement>(`[data-val="${valAttr}"]`);
+      if (!inp || !out) return;
       inp.addEventListener('input', () => {
-        const v = Number(inp.value);
+        const raw = Number(inp.value);
+        if (!Number.isFinite(raw)) return;
+        const clamped = clampNumber(raw, min, max);
+        const v = integer ? Math.round(clamped) : clamped;
+        if (String(v) !== inp.value && (raw < min || raw > max || (integer && !Number.isInteger(raw)))) {
+          inp.value = String(v);
+        }
         out.innerHTML = fmt(v);
         onSet(v);
       });
     };
 
-    bindRange('sigma', 'sigma', (v) => `${v.toFixed(1)}&sigma;`, (v) => {
+    bindRange('sigma', 'sigma', 2.5, 8.0, false, (v) => `${v.toFixed(1)}&sigma;`, (v) => {
       this.sigmaThresh = v;
     });
-    bindRange('poly', 'poly', (v) => `${Math.round(v)}`, (v) => {
-      this.polyOrder = Math.round(v);
+    bindRange('poly', 'poly', 1, 9, true, (v) => `${v}`, (v) => {
+      this.polyOrder = v;
     });
-    bindRange('maxcomp', 'maxcomp', (v) => `${Math.round(v)}`, (v) => {
-      this.maxComponents = Math.round(v);
+    bindRange('maxcomp', 'maxcomp', 1, 6, true, (v) => `${v}`, (v) => {
+      this.maxComponents = v;
     });
-    bindRange('dbic', 'dbic', (v) => `${v.toFixed(1)}`, (v) => {
+    bindRange('dbic', 'dbic', 4.0, 16.0, false, (v) => `${v.toFixed(1)}`, (v) => {
       this.deltaBicThreshold = v;
     });
 
@@ -1061,6 +1214,7 @@ export class BlindFinderModal {
   }
 
   private setActiveTab(tab: BlindFinderTabId): void {
+    if (!VALID_TABS.has(tab)) return;
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.bf-tab-btn')), (b) => b.dataset.tab === tab);
     if (tab === 'export' && !this.exportBundle && this.result) {
@@ -1070,15 +1224,19 @@ export class BlindFinderModal {
   }
 
   private setStatus(html: string): void {
-    if (this.statusEl) this.statusEl.innerHTML = html;
+    if (this.statusEl && !this.destroyed) this.statusEl.innerHTML = html;
   }
 
   private async runBlindFind(): Promise<void> {
+    if (this.destroyed) return;
     this.requestAbortCtrl?.abort();
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.exportSeq = (this.exportSeq ?? 0) + 1;
     const ctrl = new AbortController();
     this.requestAbortCtrl = ctrl;
     const seq = ++this.requestSeq;
-    const isCurrent = () => seq === this.requestSeq && !ctrl.signal.aborted;
+    const isCurrent = () => !this.destroyed && seq === this.requestSeq && !ctrl.signal.aborted;
 
     this.loading = true;
     this.errorMsg = null;
@@ -1086,18 +1244,28 @@ export class BlindFinderModal {
     this.renderMain();
 
     try {
+      const safeSigma = clampNumber(Number.isFinite(this.sigmaThresh) ? this.sigmaThresh : 4.0, 2.5, 8.0);
+      const safePoly = Math.round(clampNumber(Number.isFinite(this.polyOrder) ? this.polyOrder : 5, 1, 9));
+      const safeMaxComp = Math.round(
+        clampNumber(Number.isFinite(this.maxComponents) ? this.maxComponents : 6, 1, 6),
+      );
+      const safeDbic = clampNumber(
+        Number.isFinite(this.deltaBicThreshold) ? this.deltaBicThreshold : 6.0,
+        4.0,
+        16.0,
+      );
       const body: Record<string, unknown> = {
-        sigma_thresh: this.sigmaThresh,
-        poly_order: this.polyOrder,
+        sigma_thresh: safeSigma,
+        poly_order: safePoly,
         auto_deblend_top: true,
-        max_components: this.maxComponents,
-        delta_bic_threshold: this.deltaBicThreshold,
+        max_components: safeMaxComp,
+        delta_bic_threshold: safeDbic,
       };
       if (this.preset === 'uploaded' && this.uploadedText) {
         body.text = this.uploadedText;
         body.object_name = this.uploadedName ?? 'Uploaded Spectrum';
       } else {
-        body.preset = this.preset;
+        body.preset = VALID_PRESETS.has(this.preset) && this.preset !== 'uploaded' ? this.preset : 'cos_ovi_civ';
       }
 
       const resp = await fetch(`${API_BASE}/api/spectra/blind-find`, {
@@ -1109,30 +1277,38 @@ export class BlindFinderModal {
       if (!isCurrent()) return;
       const json = (await resp.json().catch(() => null)) as (BlindFindResult & { error?: string }) | null;
       if (!isCurrent()) return;
-      if (!resp.ok || !json) {
-        throw new Error(json?.error ?? `HTTP ${resp.status}`);
+      if (!resp.ok || !json || typeof json !== 'object') {
+        throw new Error(
+          json && typeof json === 'object' && typeof json.error === 'string' && json.error
+            ? json.error
+            : `HTTP ${resp.status}`,
+        );
       }
       this.result = json;
       this.selectedSystemIdx = 0;
       this.deblend = this.result.top_deblend ?? null;
       this.exportBundle = null;
 
-      const nDet = this.result.matched_filter.detections.length;
-      const nSys = this.result.systems.length;
-      const topZ = this.result.systems[0]?.z_abs;
+      const detections = Array.isArray(this.result.matched_filter?.detections)
+        ? this.result.matched_filter.detections
+        : [];
+      const systems = Array.isArray(this.result.systems) ? this.result.systems : [];
+      const nDet = detections.length;
+      const nSys = systems.length;
+      const topZ = systems[0]?.z_abs;
       this.setStatus(
-        `<strong>${escapeHtml(this.result.object_name)}</strong><br/>` +
+        `<strong>${escapeHtml(this.result.object_name ?? 'Spectrum')}</strong><br/>` +
           `${nDet} detections, ${nSys} ranked system${nSys === 1 ? '' : 's'}` +
-          (topZ != null ? `, top z = ${topZ.toFixed(4)}` : '') +
-          `<br/>Computed in ${this.result.elapsed_ms.toFixed(1)} ms`,
+          (typeof topZ === 'number' && Number.isFinite(topZ) ? `, top z = ${topZ.toFixed(4)}` : '') +
+          `<br/>Computed in ${safeFixed(this.result.elapsed_ms, 1)} ms`,
       );
       void this.refreshExportBundle();
     } catch (err) {
       if (!isCurrent()) return;
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.errorMsg = formatErrorMessage(err);
       this.setStatus(`<span style="color:var(--red,#ef4444);">Error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
-      if (seq === this.requestSeq) {
+      if (!this.destroyed && seq === this.requestSeq) {
         if (this.requestAbortCtrl === ctrl) this.requestAbortCtrl = null;
         this.loading = false;
         this.renderMain();
@@ -1141,18 +1317,34 @@ export class BlindFinderModal {
   }
 
   private async deblendSystem(sysIdx: number, overrideLineIds?: string[]): Promise<void> {
-    if (!this.result) return;
-    const sys = this.result.systems[sysIdx];
-    if (!sys) return;
+    if (this.destroyed || !this.result) return;
+    const systems = Array.isArray(this.result.systems) ? this.result.systems : [];
+    if (!Number.isInteger(sysIdx) || sysIdx < 0 || sysIdx >= systems.length) return;
+    const sys = systems[sysIdx];
+    if (!sys || typeof sys.z_abs !== 'number' || !Number.isFinite(sys.z_abs)) return;
+
+    const cleanedOverride = Array.isArray(overrideLineIds)
+      ? overrideLineIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    const fallbackIds = Array.isArray(sys.primary_line_ids)
+      ? sys.primary_line_ids.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    const lineIds = cleanedOverride.length > 0 ? cleanedOverride : fallbackIds;
+    if (lineIds.length === 0) {
+      this.setStatus('<span style="color:var(--red,#ef4444);">Deblend error: no transitions selected</span>');
+      return;
+    }
 
     this.requestAbortCtrl?.abort();
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.exportSeq = (this.exportSeq ?? 0) + 1;
     const ctrl = new AbortController();
     this.requestAbortCtrl = ctrl;
     const seq = ++this.requestSeq;
-    const isCurrent = () => seq === this.requestSeq && !ctrl.signal.aborted;
+    const isCurrent = () => !this.destroyed && seq === this.requestSeq && !ctrl.signal.aborted;
 
     this.selectedSystemIdx = sysIdx;
-    const lineIds = overrideLineIds && overrideLineIds.length > 0 ? overrideLineIds : sys.primary_line_ids;
 
     this.loading = true;
     this.errorMsg = null;
@@ -1165,14 +1357,20 @@ export class BlindFinderModal {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           wave_a: this.result.wave_a,
-          flux_norm: this.result.continuum.flux_norm,
-          flux_norm_err: this.result.continuum.flux_norm_err,
+          flux_norm: this.result.continuum?.flux_norm ?? [],
+          flux_norm_err: this.result.continuum?.flux_norm_err ?? [],
           redshift: sys.z_abs,
           line_ids: lineIds,
           resolving_power: this.result.resolving_power,
           v_window_kms: 260.0,
-          max_components: this.maxComponents,
-          delta_bic_threshold: this.deltaBicThreshold,
+          max_components: Math.round(
+            clampNumber(Number.isFinite(this.maxComponents) ? this.maxComponents : 6, 1, 6),
+          ),
+          delta_bic_threshold: clampNumber(
+            Number.isFinite(this.deltaBicThreshold) ? this.deltaBicThreshold : 6.0,
+            4.0,
+            16.0,
+          ),
           object_name: this.result.object_name,
           null_test: true,
         }),
@@ -1181,8 +1379,12 @@ export class BlindFinderModal {
       if (!isCurrent()) return;
       const json = (await resp.json().catch(() => null)) as (AutoDeblendResult & { error?: string }) | null;
       if (!isCurrent()) return;
-      if (!resp.ok || !json) {
-        throw new Error(json?.error ?? `HTTP ${resp.status}`);
+      if (!resp.ok || !json || typeof json !== 'object') {
+        throw new Error(
+          json && typeof json === 'object' && typeof json.error === 'string' && json.error
+            ? json.error
+            : `HTTP ${resp.status}`,
+        );
       }
       this.deblend = json;
       this.exportBundle = null;
@@ -1190,17 +1392,17 @@ export class BlindFinderModal {
         this.deblend.optimal_n_comp === 0 ? ' (null model — no significant absorption)' : '';
       this.setStatus(
         `<strong>BIC Deblend Complete</strong><br/>` +
-          `${escapeHtml(this.deblend.ion)} at z = ${this.deblend.redshift.toFixed(5)}, ` +
+          `${escapeHtml(this.deblend.ion ?? '')} at z = ${safeFixed(this.deblend.redshift, 5)}, ` +
           `N_comp = ${this.deblend.optimal_n_comp}${nullSuffix}, ` +
-          `&chi;&sup2;/&nu; = ${this.deblend.chi2_red.toFixed(2)} (${this.deblend.elapsed_ms.toFixed(1)} ms)`,
+          `&chi;&sup2;/&nu; = ${safeFixed(this.deblend.chi2_red, 2)} (${safeFixed(this.deblend.elapsed_ms, 1)} ms)`,
       );
       void this.refreshExportBundle();
     } catch (err) {
       if (!isCurrent()) return;
-      this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.errorMsg = formatErrorMessage(err);
       this.setStatus(`<span style="color:var(--red,#ef4444);">Deblend error: ${escapeHtml(this.errorMsg)}</span>`);
     } finally {
-      if (seq === this.requestSeq) {
+      if (!this.destroyed && seq === this.requestSeq) {
         if (this.requestAbortCtrl === ctrl) this.requestAbortCtrl = null;
         this.loading = false;
         this.renderMain();
@@ -1209,7 +1411,13 @@ export class BlindFinderModal {
   }
 
   private async refreshExportBundle(): Promise<void> {
-    if (!this.result) return;
+    if (this.destroyed || !this.result) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    const seq = (this.exportSeq ?? 0) + 1;
+    this.exportSeq = seq;
+    const isCurrent = () => !this.destroyed && seq === this.exportSeq && !ctrl.signal.aborted;
     try {
       const resp = await fetch(`${API_BASE}/api/spectra/finder-export`, {
         method: 'POST',
@@ -1223,20 +1431,38 @@ export class BlindFinderModal {
             deblend: this.deblend,
           },
         }),
+        signal: ctrl.signal,
       });
-      if (resp.ok) {
-        this.exportBundle = (await resp.json()) as ExportBundle;
-        if (this.activeTab === 'export') {
-          this.renderMain();
-        }
+      if (!isCurrent() || !resp.ok) return;
+      const data = (await resp.json().catch(() => null)) as Partial<ExportBundle> | null;
+      if (!isCurrent() || !data || typeof data !== 'object') return;
+      this.exportBundle = {
+        csv: typeof data.csv === 'string' ? data.csv : '',
+        latex: typeof data.latex === 'string' ? data.latex : '',
+        filename_csv:
+          typeof data.filename_csv === 'string' && data.filename_csv.trim()
+            ? data.filename_csv
+            : 'halosight_line_list.csv',
+        filename_tex:
+          typeof data.filename_tex === 'string' && data.filename_tex.trim()
+            ? data.filename_tex
+            : 'halosight_line_list.tex',
+      };
+      if (this.activeTab === 'export' && this.openState) {
+        this.renderMain();
       }
     } catch {
       // Non-fatal; UI has fallback copy/export
+    } finally {
+      if (this.exportAbortCtrl === ctrl) {
+        this.exportAbortCtrl = null;
+      }
     }
   }
 
   private renderMain(): void {
-    if (!this.mainEl) return;
+    if (!this.mainEl || this.destroyed) return;
+    this.cancelRenderRaf();
 
     if (this.loading && !this.result) {
       this.mainEl.innerHTML = `<div class="bf-panel">${renderSkeletonCardStack({
@@ -1251,18 +1477,34 @@ export class BlindFinderModal {
     }
 
     if (this.errorMsg && !this.result) {
-      this.mainEl.innerHTML = `<div class="bf-panel"><div class="bf-panel-title">Pipeline Error</div><div class="bf-panel-note">${escapeHtml(this.errorMsg)}</div></div>`;
+      this.mainEl.innerHTML = `<div class="bf-panel" role="alert"><div class="bf-panel-title">Pipeline Error</div><div class="bf-panel-note">${escapeHtml(this.errorMsg)}</div></div>`;
       return;
     }
 
     const res = this.result;
     if (!res) return;
 
-    const topSys = res.systems[this.selectedSystemIdx] ?? res.systems[0] ?? null;
+    const systems = Array.isArray(res.systems) ? res.systems : [];
+    const safeIdx =
+      Number.isInteger(this.selectedSystemIdx) &&
+      this.selectedSystemIdx >= 0 &&
+      this.selectedSystemIdx < systems.length
+        ? this.selectedSystemIdx
+        : 0;
+    const topSys = systems[safeIdx] ?? systems[0] ?? null;
     const deb = this.deblend;
-    const dets = res.matched_filter.detections;
-    const maxSig = dets.reduce((acc, d) => Math.max(acc, d.significance_sigma), 0);
-    const primaryCheck = topSys?.doublet_checks[0] ?? null;
+    const dets = Array.isArray(res.matched_filter?.detections) ? res.matched_filter.detections : [];
+    const maxSig = dets.reduce(
+      (acc, d) =>
+        typeof d.significance_sigma === 'number' && Number.isFinite(d.significance_sigma)
+          ? Math.max(acc, d.significance_sigma)
+          : acc,
+      0,
+    );
+    const primaryCheck = topSys?.doublet_checks?.[0] ?? null;
+    const safeSigmaLabel = safeFixed(this.sigmaThresh, 1, '4.0');
+    const debComps = Array.isArray(deb?.components) ? deb.components : [];
+    const debLineIds = Array.isArray(deb?.line_ids) ? deb.line_ids : [];
 
     const kpiHtml = `
       <div class="bf-kpi-grid">
@@ -1270,16 +1512,16 @@ export class BlindFinderModal {
           data-tip-title="Matched-Filter Detections"
           data-tip="Contiguous absorption features exceeding the configured multi-scale significance threshold."
         >
-          <div class="bf-kpi-label">${formatMathHtml('Detections ($\\ge$' + this.sigmaThresh.toFixed(1) + '$\\sigma$)')}</div>
+          <div class="bf-kpi-label">${formatMathHtml('Detections ($\\ge$' + safeSigmaLabel + '$\\sigma$)')}</div>
           <div class="bf-kpi-val">${dets.length} lines</div>
-          <div class="bf-kpi-sub">Peak S/N = ${maxSig.toFixed(1)}&sigma;, Cont &chi;&sup2;/&nu; = ${res.continuum.continuum_chi2_red.toFixed(2)}</div>
+          <div class="bf-kpi-sub">Peak S/N = ${safeFixed(maxSig, 1)}&sigma;, Cont &chi;&sup2;/&nu; = ${safeFixed(res.continuum?.continuum_chi2_red, 2)}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="Top Candidate Redshift"
           data-tip="Highest-ranked absorber redshift from automated doublet/multiplet wavelength cross-correlation."
         >
           <div class="bf-kpi-label">${formatMathHtml('Top Absorber $z_{\\rm abs}$')}</div>
-          <div class="bf-kpi-val">${topSys ? topSys.z_abs.toFixed(5) : 'None'}</div>
+          <div class="bf-kpi-val">${topSys ? safeFixed(topSys.z_abs, 5) : 'None'}</div>
           <div class="bf-kpi-sub">${topSys ? `${escapeHtml(topSys.confidence)}, ${topSys.matched_line_count} lines (${topSys.distinct_ion_count} ions)` : 'Lower threshold or inspect spectrum'}</div>
         </div>
         <div class="bf-kpi-card"
@@ -1288,7 +1530,7 @@ export class BlindFinderModal {
         >
           <div class="bf-kpi-label">Primary Doublet</div>
           <div class="bf-kpi-val">${topSys ? escapeHtml(topSys.primary_doublet_label) : 'N/A'}</div>
-          <div class="bf-kpi-sub">${primaryCheck ? `W_b/W_r = ${primaryCheck.ew_ratio.toFixed(2)} (${escapeHtml(primaryCheck.regime_label)})` : 'No doublet pair'}</div>
+          <div class="bf-kpi-sub">${primaryCheck ? `W_b/W_r = ${safeFixed(primaryCheck.ew_ratio, 2)} (${escapeHtml(primaryCheck.regime_label)})` : 'No doublet pair'}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="BIC Selected Components"
@@ -1296,7 +1538,7 @@ export class BlindFinderModal {
         >
           <div class="bf-kpi-label">${formatMathHtml('BIC Optimal $N_{\\rm comp}$')}</div>
           <div class="bf-kpi-val">${deb ? (deb.optimal_n_comp === 0 ? '0 comp (null)' : `${deb.optimal_n_comp} comp`) : 'Pending'}</div>
-          <div class="bf-kpi-sub">${deb ? `BIC = ${deb.bic.toFixed(1)}, &chi;&sup2;/&nu; = ${deb.chi2_red.toFixed(2)}` : 'Click Deblend System'}</div>
+          <div class="bf-kpi-sub">${deb ? `BIC = ${safeFixed(deb.bic, 1)}, &chi;&sup2;/&nu; = ${safeFixed(deb.chi2_red, 2)}` : 'Click Deblend System'}</div>
         </div>
         <div class="bf-kpi-card"
           data-tip-title="Total Column Density"
@@ -1308,11 +1550,11 @@ export class BlindFinderModal {
               ? 'N/A'
               : deb.optimal_n_comp === 0
                 ? 'None'
-                : deb.components.some((c) => this.isComponentSaturated(c, deb))
-                  ? `&gt; ${deb.log10_n_total.toFixed(2)}`
-                  : `${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}`
+                : debComps.some((c) => this.isComponentSaturated(c, deb))
+                  ? `&gt; ${safeFixed(deb.log10_n_total, 2)}`
+                  : `${safeFixed(deb.log10_n_total, 2)} &plusmn; ${safeFixed(deb.log10_n_total_err, 2)}`
           }</div>
-          <div class="bf-kpi-sub">${deb ? `${escapeHtml(deb.ion)} (${deb.line_ids.join(' + ')})` : 'Run deblender'}</div>
+          <div class="bf-kpi-sub">${deb ? `${escapeHtml(deb.ion ?? '')} (${escapeHtml(debLineIds.join(' + '))})` : 'Run deblender'}</div>
         </div>
       </div>
     `;
@@ -1331,30 +1573,43 @@ export class BlindFinderModal {
     this.mainEl.innerHTML = kpiHtml + tabHtml;
     this.wireMainEvents(res);
 
-    window.requestAnimationFrame(() => {
-      if (this.activeTab === 'continuum') {
-        this.drawContinuumAndSnrCanvas(res);
-      } else if (this.activeTab === 'deblend' && this.deblend) {
-        this.drawVoigtFitCanvas(this.deblend);
-        this.drawBicCurveCanvas(this.deblend);
-      }
-    });
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      this.renderRafId = window.requestAnimationFrame(() => {
+        this.renderRafId = null;
+        if (this.destroyed || !this.openState) return;
+        if (this.activeTab === 'continuum') {
+          this.drawContinuumAndSnrCanvas(res);
+        } else if (this.activeTab === 'deblend' && this.deblend) {
+          this.drawVoigtFitCanvas(this.deblend);
+          this.drawBicCurveCanvas(this.deblend);
+        }
+      });
+    }
   }
 
   private buildContinuumTabHtml(res: BlindFindResult): string {
-    const dets = res.matched_filter.detections;
+    const dets = Array.isArray(res.matched_filter?.detections) ? res.matched_filter.detections : [];
+    const waveLen = Array.isArray(res.wave_a) ? res.wave_a.length : 0;
+    const keptPct =
+      typeof res.continuum?.kept_fraction === 'number' && Number.isFinite(res.continuum.kept_fraction)
+        ? (res.continuum.kept_fraction * 100).toFixed(1)
+        : '--';
+    const clipIters =
+      typeof res.continuum?.iterations === 'number' && Number.isFinite(res.continuum.iterations)
+        ? res.continuum.iterations
+        : 0;
     const rows = dets
       .slice(0, 12)
       .map(
         (d) => `
           <tr>
             <td class="bf-mono">#${d.index + 1}</td>
-            <td class="bf-mono">${d.lambda_obs_a.toFixed(2)} &plusmn; ${d.lambda_err_a.toFixed(2)}</td>
-            <td class="bf-mono">${d.significance_sigma.toFixed(1)}&sigma;</td>
-            <td class="bf-mono">${(d.ew_obs_a * 1000).toFixed(1)} &plusmn; ${(d.ew_obs_err_a * 1000).toFixed(1)}</td>
-            <td class="bf-mono">${d.fwhm_kms.toFixed(1)}</td>
-            <td class="bf-mono">${d.best_scale_kms.toFixed(0)}</td>
-            <td class="bf-mono">${d.flux_min.toFixed(3)}</td>
+            <td class="bf-mono">${safeFixed(d.lambda_obs_a, 2)} &plusmn; ${safeFixed(d.lambda_err_a, 2)}</td>
+            <td class="bf-mono">${safeFixed(d.significance_sigma, 1)}&sigma;</td>
+            <td class="bf-mono">${typeof d.ew_obs_a === 'number' && Number.isFinite(d.ew_obs_a) ? (d.ew_obs_a * 1000).toFixed(1) : '--'} &plusmn; ${typeof d.ew_obs_err_a === 'number' && Number.isFinite(d.ew_obs_err_a) ? (d.ew_obs_err_a * 1000).toFixed(1) : '--'}</td>
+            <td class="bf-mono">${safeFixed(d.fwhm_kms, 1)}</td>
+            <td class="bf-mono">${safeFixed(d.best_scale_kms, 0)}</td>
+            <td class="bf-mono">${safeFixed(d.flux_min, 3)}</td>
           </tr>
         `,
       )
@@ -1364,7 +1619,7 @@ export class BlindFinderModal {
       <div class="bf-panel" style="flex:1 1 auto;">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">${formatMathHtml('Raw Flux, Iterative $\\sigma$-Clipped Continuum $C(\\lambda)$ & Matched-Filter $S/N(\\lambda)$')}</h3>
-          <span class="bf-panel-note">${escapeHtml(res.instrument)}, ${res.wave_a.length} px, Kept ${(res.continuum.kept_fraction * 100).toFixed(1)}% continuum px, ${res.continuum.iterations} clip iters</span>
+          <span class="bf-panel-note">${escapeHtml(res.instrument ?? '')}, ${waveLen} px, Kept ${keptPct}% continuum px, ${clipIters} clip iters</span>
         </div>
         <div class="bf-canvas-wrap">
           <canvas role="img" class="bf-canvas" data-canvas="continuum" data-cursor="crosshair" aria-label="Blind Finder continuum plot"></canvas>
@@ -1399,7 +1654,7 @@ export class BlindFinderModal {
   }
 
   private buildRankerTabHtml(res: BlindFindResult): string {
-    const systems = res.systems;
+    const systems = Array.isArray(res.systems) ? res.systems : [];
     const rows = systems
       .map((sys, idx) => {
         const confClass =
@@ -1410,32 +1665,38 @@ export class BlindFinderModal {
               : sys.confidence === 'Candidate'
                 ? 'bf-conf-candidate'
                 : 'bf-conf-tentative';
-        const chk = sys.doublet_checks[0];
-        const ratioPct = chk ? Math.max(8, Math.min(100, ((chk.ew_ratio - 0.8) / 1.7) * 100)) : 0;
+        const chk = Array.isArray(sys.doublet_checks) ? sys.doublet_checks[0] : undefined;
+        const ewRatio = chk && typeof chk.ew_ratio === 'number' && Number.isFinite(chk.ew_ratio) ? chk.ew_ratio : null;
+        const ratioPct = ewRatio !== null ? Math.max(8, Math.min(100, ((ewRatio - 0.8) / 1.7) * 100)) : 0;
         const ratioColor = chk?.ratio_consistent ? 'var(--emerald, #10b981)' : 'var(--gold, #d97706)';
         const selected = idx === this.selectedSystemIdx ? 'bf-row-selected' : '';
+        const zText = safeFixed(sys.z_abs, 5);
+        const zErrText =
+          typeof sys.z_err === 'number' && Number.isFinite(sys.z_err)
+            ? `${(sys.z_err * 1e5).toFixed(1)}e-5`
+            : '--';
         return `
           <tr class="${selected}" data-select-sys="${idx}" data-cursor="pointer">
             <td class="bf-mono">
-              <button type="button" class="bf-row-select-btn" data-select-sys-btn="${idx}" aria-pressed="${idx === this.selectedSystemIdx}" aria-label="Select system #${sys.rank} at redshift ${sys.z_abs.toFixed(5)}" data-cursor="pointer">#${sys.rank}</button>
+              <button type="button" class="bf-row-select-btn" data-select-sys-btn="${idx}" aria-pressed="${idx === this.selectedSystemIdx}" aria-label="Select system #${sys.rank} at redshift ${zText}" data-cursor="pointer">#${sys.rank}</button>
             </td>
-            <td class="bf-mono"><strong>${sys.z_abs.toFixed(5)}</strong> &plusmn; ${(sys.z_err * 1e5).toFixed(1)}e-5</td>
+            <td class="bf-mono"><strong>${zText}</strong> &plusmn; ${zErrText}</td>
             <td><span class="bf-conf-badge ${confClass}">${escapeHtml(sys.confidence)}</span></td>
             <td><strong>${escapeHtml(sys.primary_doublet_label)}</strong></td>
             <td class="bf-mono">${sys.matched_line_count} (${sys.distinct_ion_count} ions)</td>
-            <td class="bf-mono">${sys.rms_delta_v_kms.toFixed(1)} km/s</td>
+            <td class="bf-mono">${safeFixed(sys.rms_delta_v_kms, 1)} km/s</td>
             <td>
               ${
                 chk
                   ? `<div class="bf-ratio-bar">
-                      <span>${chk.ew_ratio.toFixed(2)}</span>
+                      <span>${safeFixed(chk.ew_ratio, 2)}</span>
                       <span class="bf-ratio-track"><span class="bf-ratio-fill" style="width:${ratioPct.toFixed(0)}%;background:${ratioColor};"></span></span>
                       <span style="font-size:10px;color:var(--text-secondary);">${escapeHtml(chk.regime_label)}</span>
                     </div>`
                   : '<span style="color:var(--text-muted);">N/A</span>'
               }
             </td>
-            <td class="bf-mono">${sys.combined_significance.toFixed(1)}&sigma;</td>
+            <td class="bf-mono">${safeFixed(sys.combined_significance, 1)}&sigma;</td>
             <td>
               <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-deblend-sys="${idx}" data-cursor="pointer">Deblend &rarr;</button>
             </td>
@@ -1445,23 +1706,22 @@ export class BlindFinderModal {
       .join('');
 
     const activeSys = systems[this.selectedSystemIdx] ?? systems[0] ?? null;
-    const matchedRows = activeSys
-      ? activeSys.matched_lines
-          .map(
-            (ml) => `
-              <tr>
-                <td><strong>${escapeHtml(ml.label)}</strong></td>
-                <td class="bf-mono">${ml.lambda_rest_a.toFixed(2)}</td>
-                <td class="bf-mono">${ml.lambda_expected_a.toFixed(2)}</td>
-                <td class="bf-mono">${ml.lambda_obs_a.toFixed(2)}</td>
-                <td class="bf-mono">${ml.delta_v_kms >= 0 ? '+' : ''}${ml.delta_v_kms.toFixed(1)}</td>
-                <td class="bf-mono">${ml.ew_rest_ma.toFixed(1)} &plusmn; ${ml.ew_rest_err_ma.toFixed(1)}</td>
-                <td class="bf-mono">${ml.significance_sigma.toFixed(1)}&sigma;</td>
-              </tr>
-            `,
-          )
-          .join('')
-      : '';
+    const matchedLines = Array.isArray(activeSys?.matched_lines) ? activeSys.matched_lines : [];
+    const matchedRows = matchedLines
+      .map(
+        (ml) => `
+          <tr>
+            <td><strong>${escapeHtml(ml.label)}</strong></td>
+            <td class="bf-mono">${safeFixed(ml.lambda_rest_a, 2)}</td>
+            <td class="bf-mono">${safeFixed(ml.lambda_expected_a, 2)}</td>
+            <td class="bf-mono">${safeFixed(ml.lambda_obs_a, 2)}</td>
+            <td class="bf-mono">${typeof ml.delta_v_kms === 'number' && Number.isFinite(ml.delta_v_kms) && ml.delta_v_kms >= 0 ? '+' : ''}${safeFixed(ml.delta_v_kms, 1)}</td>
+            <td class="bf-mono">${safeFixed(ml.ew_rest_ma, 1)} &plusmn; ${safeFixed(ml.ew_rest_err_ma, 1)}</td>
+            <td class="bf-mono">${safeFixed(ml.significance_sigma, 1)}&sigma;</td>
+          </tr>
+        `,
+      )
+      .join('');
 
     return `
       <div class="bf-panel">
@@ -1496,8 +1756,8 @@ export class BlindFinderModal {
           ? `
         <div class="bf-panel">
           <div class="bf-panel-head">
-            <h3 class="bf-panel-title">${formatMathHtml(`Matched Multi-Ion Transitions at $z_{\\rm abs} = ${activeSys.z_abs.toFixed(5)}$`)}</h3>
-            <span class="bf-panel-note">Score ${activeSys.score.toFixed(1)}. Click any ranked system above to inspect its lines</span>
+            <h3 class="bf-panel-title">${formatMathHtml(`Matched Multi-Ion Transitions at $z_{\\rm abs} = ${safeFixed(activeSys.z_abs, 5)}$`)}</h3>
+            <span class="bf-panel-note">Score ${safeFixed(activeSys.score, 1)}. Click any ranked system above to inspect its lines</span>
           </div>
           <div class="bf-table-wrap">
             <table class="bf-table">
@@ -1524,19 +1784,22 @@ export class BlindFinderModal {
 
   private isComponentSaturated(c: DeblendedComponent, deb: AutoDeblendResult): boolean {
     if (typeof c.is_saturated === 'boolean') return c.is_saturated;
-    if (c.log10_n_cm2 >= 19.0 || deb.transitions.length === 0) return false;
-    return deb.transitions.every((tr) => {
+    if (!Number.isFinite(c.log10_n_cm2) || !Number.isFinite(c.b_kms)) return false;
+    const transitions = Array.isArray(deb.transitions) ? deb.transitions : [];
+    if (c.log10_n_cm2 >= 19.0 || transitions.length === 0) return false;
+    return transitions.every((tr) => {
+      if (!Number.isFinite(tr.f_osc) || !Number.isFinite(tr.lambda_rest_a)) return false;
       const tau0 =
         (1.4975e-15 * 10 ** c.log10_n_cm2 * tr.f_osc * tr.lambda_rest_a) / Math.max(c.b_kms, 1e-3);
-      return tau0 >= 5.0;
+      return Number.isFinite(tau0) && tau0 >= 5.0;
     });
   }
 
   private formatComponentLogN(c: DeblendedComponent, deb: AutoDeblendResult): string {
     if (this.isComponentSaturated(c, deb)) {
-      return `&gt; ${c.log10_n_cm2.toFixed(2)} <span style="font-size:10px;opacity:0.8;" data-tooltip="Saturated component — column density is a lower limit">(sat)</span>`;
+      return `&gt; ${safeFixed(c.log10_n_cm2, 2)} <span style="font-size:10px;opacity:0.8;" data-tooltip="Saturated component — column density is a lower limit">(sat)</span>`;
     }
-    return `${c.log10_n_cm2.toFixed(2)} &plusmn; ${c.log_n_err_dex.toFixed(2)}`;
+    return `${safeFixed(c.log10_n_cm2, 2)} &plusmn; ${safeFixed(c.log_n_err_dex, 2)}`;
   }
 
   private buildDeblendTabHtml(res: BlindFindResult, deb: AutoDeblendResult | null): string {
@@ -1575,18 +1838,18 @@ export class BlindFinderModal {
     }
 
     const compRows =
-      deb.optimal_n_comp === 0 || deb.components.length === 0
-        ? `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">Null model selected by BIC (no statistically significant absorption component; BIC(0) = ${(deb.bic_null ?? deb.bic).toFixed(1)}).</td></tr>`
+      deb.optimal_n_comp === 0 || !Array.isArray(deb.components) || deb.components.length === 0
+        ? `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">Null model selected by BIC (no statistically significant absorption component; BIC(0) = ${safeFixed(deb.bic_null ?? deb.bic, 1)}).</td></tr>`
         : deb.components
             .map(
               (c) => `
           <tr>
             <td class="bf-mono">c${c.index}</td>
-            <td class="bf-mono">${c.z_comp.toFixed(6)}</td>
-            <td class="bf-mono">${c.v_center_kms >= 0 ? '+' : ''}${c.v_center_kms.toFixed(1)} &plusmn; ${c.v_err_kms.toFixed(1)}</td>
+            <td class="bf-mono">${safeFixed(c.z_comp, 6)}</td>
+            <td class="bf-mono">${typeof c.v_center_kms === 'number' && Number.isFinite(c.v_center_kms) && c.v_center_kms >= 0 ? '+' : ''}${safeFixed(c.v_center_kms, 1)} &plusmn; ${safeFixed(c.v_err_kms, 1)}</td>
             <td class="bf-mono">${this.formatComponentLogN(c, deb)}</td>
-            <td class="bf-mono">${c.b_kms.toFixed(1)} &plusmn; ${c.b_err_kms.toFixed(1)}</td>
-            <td class="bf-mono">${c.ew_rest_ma.toFixed(1)} &plusmn; ${c.ew_rest_err_ma.toFixed(1)}</td>
+            <td class="bf-mono">${safeFixed(c.b_kms, 1)} &plusmn; ${safeFixed(c.b_err_kms, 1)}</td>
+            <td class="bf-mono">${safeFixed(c.ew_rest_ma, 1)} &plusmn; ${safeFixed(c.ew_rest_err_ma, 1)}</td>
           </tr>
         `,
             )
@@ -1595,7 +1858,7 @@ export class BlindFinderModal {
     return `
       <div class="bf-panel">
         <div class="bf-panel-head">
-          <h3 class="bf-panel-title">${formatMathHtml(`Joint Voigt Fit (${deb.ion} at $z = ${deb.redshift.toFixed(5)}$) & BIC Selection Curve`)}</h3>
+          <h3 class="bf-panel-title">${formatMathHtml(`Joint Voigt Fit (${deb.ion} at $z = ${safeFixed(deb.redshift, 5)}$) & BIC Selection Curve`)}</h3>
           <div class="bf-chip-row">${doubletChips}</div>
         </div>
         <div class="bf-deblend-grid">
@@ -1610,7 +1873,7 @@ export class BlindFinderModal {
 
       <div class="bf-panel">
         <div class="bf-panel-head">
-          <h3 class="bf-panel-title">${formatMathHtml(`BIC-Selected Voigt Components ($N_{\\rm comp} = ${deb.optimal_n_comp}$, $\\chi^2_\\nu = ${deb.chi2_red.toFixed(2)}$, $\\mathrm{BIC} = ${deb.bic.toFixed(1)}$)`)}</h3>
+          <h3 class="bf-panel-title">${formatMathHtml(`BIC-Selected Voigt Components ($N_{\\rm comp} = ${deb.optimal_n_comp}$, $\\chi^2_\\nu = ${safeFixed(deb.chi2_red, 2)}$, $\\mathrm{BIC} = ${safeFixed(deb.bic, 1)}$)`)}</h3>
           <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-export" data-cursor="pointer">Open Publication Line-List Export &rarr;</button>
         </div>
         <div class="bf-table-wrap">
@@ -1633,36 +1896,37 @@ export class BlindFinderModal {
   }
 
   private buildExportTabHtml(res: BlindFindResult, deb: AutoDeblendResult | null): string {
+    const debComps = Array.isArray(deb?.components) ? deb.components : [];
     const compRows = deb
-      ? deb.components
+      ? debComps
           .map(
             (c) => `
               <tr>
-                <td class="bf-mono">${c.z_comp.toFixed(5)}</td>
+                <td class="bf-mono">${safeFixed(c.z_comp, 5)}</td>
                 <td>${escapeHtml(deb.ion)} (c${c.index})</td>
-                <td class="bf-mono">${c.v_center_kms >= 0 ? '+' : ''}${c.v_center_kms.toFixed(1)} &plusmn; ${c.v_err_kms.toFixed(1)}</td>
+                <td class="bf-mono">${typeof c.v_center_kms === 'number' && Number.isFinite(c.v_center_kms) && c.v_center_kms >= 0 ? '+' : ''}${safeFixed(c.v_center_kms, 1)} &plusmn; ${safeFixed(c.v_err_kms, 1)}</td>
                 <td class="bf-mono">${this.formatComponentLogN(c, deb)}</td>
-                <td class="bf-mono">${c.b_kms.toFixed(1)} &plusmn; ${c.b_err_kms.toFixed(1)}</td>
-                <td class="bf-mono">${c.ew_rest_ma.toFixed(1)} &plusmn; ${c.ew_rest_err_ma.toFixed(1)}</td>
-                <td class="bf-mono">${deb.chi2_red.toFixed(2)}</td>
+                <td class="bf-mono">${safeFixed(c.b_kms, 1)} &plusmn; ${safeFixed(c.b_err_kms, 1)}</td>
+                <td class="bf-mono">${safeFixed(c.ew_rest_ma, 1)} &plusmn; ${safeFixed(c.ew_rest_err_ma, 1)}</td>
+                <td class="bf-mono">${safeFixed(deb.chi2_red, 2)}</td>
               </tr>
             `,
           )
           .join('')
       : '';
 
-    const hasSat = deb ? deb.components.some((c) => this.isComponentSaturated(c, deb)) : false;
+    const hasSat = deb ? debComps.some((c) => this.isComponentSaturated(c, deb)) : false;
     const totalRow =
       deb && deb.optimal_n_comp > 0
         ? `
         <tr style="font-weight:650;background:var(--bg-surface-2);">
-          <td class="bf-mono">${deb.redshift.toFixed(5)}</td>
+          <td class="bf-mono">${safeFixed(deb.redshift, 5)}</td>
           <td>${escapeHtml(deb.ion)} Total (N=${deb.optimal_n_comp})</td>
           <td class="bf-mono">--</td>
-          <td class="bf-mono">${hasSat ? `&gt; ${deb.log10_n_total.toFixed(2)}` : `${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}`}</td>
+          <td class="bf-mono">${hasSat ? `&gt; ${safeFixed(deb.log10_n_total, 2)}` : `${safeFixed(deb.log10_n_total, 2)} &plusmn; ${safeFixed(deb.log10_n_total_err, 2)}`}</td>
           <td class="bf-mono">--</td>
           <td class="bf-mono">--</td>
-          <td class="bf-mono">BIC ${deb.bic.toFixed(1)}</td>
+          <td class="bf-mono">BIC ${safeFixed(deb.bic, 1)}</td>
         </tr>
       `
         : '';
@@ -1732,12 +1996,18 @@ export class BlindFinderModal {
       this.setActiveTab('export');
     });
 
+    const systems = Array.isArray(res.systems) ? res.systems : [];
     this.mainEl.querySelectorAll<HTMLElement>('[data-select-sys]').forEach((row) => {
       row.addEventListener('click', (e) => {
         if ((e.target as HTMLElement).closest('[data-deblend-sys]')) return;
         const fromSelectBtn = Boolean((e.target as HTMLElement).closest('[data-select-sys-btn]'));
         const idx = Number(row.dataset.selectSys);
-        if (Number.isFinite(idx) && idx !== this.selectedSystemIdx) {
+        if (
+          Number.isInteger(idx) &&
+          idx >= 0 &&
+          idx < systems.length &&
+          idx !== this.selectedSystemIdx
+        ) {
           this.selectedSystemIdx = idx;
           uisfx.play('select');
           this.renderMain();
@@ -1754,7 +2024,7 @@ export class BlindFinderModal {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const idx = Number(btn.dataset.deblendSys);
-        if (Number.isFinite(idx)) {
+        if (Number.isInteger(idx) && idx >= 0 && idx < systems.length) {
           uisfx.play('click');
           void this.deblendSystem(idx);
         }
@@ -1763,7 +2033,10 @@ export class BlindFinderModal {
 
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-deblend-pair]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const ids = (btn.dataset.deblendPair ?? '').split(',').filter(Boolean);
+        const ids = (btn.dataset.deblendPair ?? '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean);
         if (ids.length > 0) {
           uisfx.play('click');
           void this.deblendSystem(this.selectedSystemIdx, ids);
@@ -1773,8 +2046,8 @@ export class BlindFinderModal {
 
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-preview-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.previewMode as 'latex' | 'csv';
-        if (mode && mode !== this.exportPreviewMode) {
+        const mode = btn.dataset.previewMode;
+        if ((mode === 'latex' || mode === 'csv') && mode !== this.exportPreviewMode) {
           this.exportPreviewMode = mode;
           uisfx.play('select');
           this.renderMain();
@@ -1785,22 +2058,29 @@ export class BlindFinderModal {
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-export-action]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const act = btn.dataset.exportAction;
-        if (!this.exportBundle) await this.refreshExportBundle();
-        const b = this.exportBundle;
-        if (!b) return;
-        uisfx.play('select');
-        if (act === 'copy-csv') {
-          await copyTextToClipboard(b.csv);
-          this.options.onNotify?.('Copied line-list CSV', res.object_name);
-        } else if (act === 'dl-csv') {
-          triggerDownload(b.csv, b.filename_csv, 'text/csv;charset=utf-8');
-          this.options.onNotify?.('Downloaded CSV', b.filename_csv);
-        } else if (act === 'copy-tex') {
-          await copyTextToClipboard(b.latex);
-          this.options.onNotify?.('Copied ApJ deluxetable* LaTeX', res.object_name);
-        } else if (act === 'dl-tex') {
-          triggerDownload(b.latex, b.filename_tex, 'application/x-tex;charset=utf-8');
-          this.options.onNotify?.('Downloaded ApJ LaTeX', b.filename_tex);
+        try {
+          if (!this.exportBundle) await this.refreshExportBundle();
+          if (this.destroyed || this.result !== res) return;
+          const b = this.exportBundle;
+          if (!b) return;
+          uisfx.play('select');
+          if (act === 'copy-csv') {
+            await copyTextToClipboard(b.csv);
+            this.options.onNotify?.('Copied line-list CSV', res.object_name);
+          } else if (act === 'dl-csv') {
+            triggerDownload(b.csv, b.filename_csv, 'text/csv;charset=utf-8');
+            this.options.onNotify?.('Downloaded CSV', b.filename_csv);
+          } else if (act === 'copy-tex') {
+            await copyTextToClipboard(b.latex);
+            this.options.onNotify?.('Copied ApJ deluxetable* LaTeX', res.object_name);
+          } else if (act === 'dl-tex') {
+            triggerDownload(b.latex, b.filename_tex, 'application/x-tex;charset=utf-8');
+            this.options.onNotify?.('Downloaded ApJ LaTeX', b.filename_tex);
+          }
+        } catch (err) {
+          const msg = formatErrorMessage(err);
+          this.setStatus(`<span style="color:var(--red,#ef4444);">Export error: ${escapeHtml(msg)}</span>`);
+          this.options.onNotify?.('Export failed', msg);
         }
       });
     });
@@ -1817,11 +2097,12 @@ export class BlindFinderModal {
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const wave = res.wave_a;
-    const flux = res.flux_raw;
-    const cont = res.continuum.continuum;
-    const cerr = res.continuum.continuum_err;
-    const snr = res.matched_filter.snr_profile;
+    const wave = Array.isArray(res.wave_a) ? res.wave_a : [];
+    const flux = Array.isArray(res.flux_raw) ? res.flux_raw : [];
+    const cont = Array.isArray(res.continuum?.continuum) ? res.continuum.continuum : [];
+    const cerr = Array.isArray(res.continuum?.continuum_err) ? res.continuum.continuum_err : [];
+    const snr = Array.isArray(res.matched_filter?.snr_profile) ? res.matched_filter.snr_profile : [];
+    const detections = Array.isArray(res.matched_filter?.detections) ? res.matched_filter.detections : [];
     const n = wave.length;
     if (n < 4) return;
 
@@ -1837,8 +2118,7 @@ export class BlindFinderModal {
     const topY0 = padT;
     const botY0 = padT + topH + gap;
 
-    const wMin = wave[0];
-    const wMax = wave[n - 1];
+    const [wMin, wMax] = finiteRange(wave, 1200, 1300);
     const wSpan = Math.max(1e-6, wMax - wMin);
     const xOf = (lam: number) => padL + ((lam - wMin) / wSpan) * innerW;
 
@@ -1846,19 +2126,20 @@ export class BlindFinderModal {
     let fMin = 0;
     let fMax = 1.6;
     for (let i = 0; i < n; i++) {
-      if (Number.isFinite(flux[i])) {
+      if (i < flux.length && Number.isFinite(flux[i])) {
         if (flux[i] < fMin) fMin = flux[i];
         if (flux[i] > fMax) fMax = flux[i];
       }
-      if (Number.isFinite(cont[i]) && cont[i] * 1.15 > fMax) fMax = cont[i] * 1.15;
+      if (i < cont.length && Number.isFinite(cont[i]) && cont[i] * 1.15 > fMax) fMax = cont[i] * 1.15;
     }
     fMin = Math.min(0, fMin * 1.05);
     fMax = Math.max(fMin + 0.5, fMax * 1.08);
     const yFlux = (f: number) => topY0 + topH - ((f - fMin) / (fMax - fMin)) * topH;
 
     // Bottom panel SNR bounds
-    let snrMax = Math.max(this.sigmaThresh * 1.6, 8.0);
-    for (let i = 0; i < n; i++) {
+    const safeThresh = Number.isFinite(this.sigmaThresh) ? this.sigmaThresh : 4.0;
+    let snrMax = Math.max(safeThresh * 1.6, 8.0);
+    for (let i = 0; i < snr.length; i++) {
       if (Number.isFinite(snr[i]) && snr[i] > snrMax) snrMax = snr[i];
     }
     snrMax *= 1.12;
@@ -1872,7 +2153,8 @@ export class BlindFinderModal {
 
     // Detection highlight bands across both panels
     ctx.fillStyle = pal.detectShade;
-    for (const d of res.matched_filter.detections) {
+    for (const d of detections) {
+      if (!Number.isFinite(d.lambda_min_a) || !Number.isFinite(d.lambda_max_a)) continue;
       const x1 = xOf(d.lambda_min_a);
       const x2 = xOf(d.lambda_max_a);
       const bw = Math.max(3, x2 - x1);
@@ -1915,75 +2197,102 @@ export class BlindFinderModal {
     ctx.strokeStyle = pal.flux;
     ctx.lineWidth = 1.1;
     ctx.beginPath();
+    let fluxStarted = false;
     for (let i = 0; i < n; i += stride) {
-      let lo = flux[i];
-      let loIdx = i;
-      const end = Math.min(n, i + stride);
+      let lo = Infinity;
+      let loIdx = -1;
+      const end = Math.min(n, flux.length, i + stride);
       for (let j = i; j < end; j++) {
-        if (flux[j] < lo) {
+        if (Number.isFinite(wave[j]) && Number.isFinite(flux[j]) && flux[j] < lo) {
           lo = flux[j];
           loIdx = j;
         }
       }
+      if (loIdx < 0) continue;
       const x = xOf(wave[loIdx]);
       const y = yFlux(lo);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!fluxStarted) {
+        ctx.moveTo(x, y);
+        fluxStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
-    ctx.stroke();
+    if (fluxStarted) ctx.stroke();
 
     // Continuum uncertainty band (+/- 3*err for visibility if tiny)
+    const contStride = Math.max(1, Math.floor(n / 200));
     ctx.fillStyle = pal.contBand;
     ctx.beginPath();
-    for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 200))) {
+    let bandCount = 0;
+    for (let i = 0; i < n && i < cont.length; i += contStride) {
+      if (!Number.isFinite(wave[i]) || !Number.isFinite(cont[i])) continue;
+      const errVal = i < cerr.length && Number.isFinite(cerr[i]) ? Math.max(0, cerr[i]) : 0;
       const x = xOf(wave[i]);
-      const y = yFlux(cont[i] + Math.max(cerr[i] * 3, 0.02));
-      if (i === 0) ctx.moveTo(x, y);
+      const y = yFlux(cont[i] + Math.max(errVal * 3, 0.02));
+      if (bandCount === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
+      bandCount++;
     }
-    for (let i = n - 1; i >= 0; i -= Math.max(1, Math.floor(n / 200))) {
+    for (let i = Math.min(n, cont.length) - 1; i >= 0; i -= contStride) {
+      if (!Number.isFinite(wave[i]) || !Number.isFinite(cont[i])) continue;
+      const errVal = i < cerr.length && Number.isFinite(cerr[i]) ? Math.max(0, cerr[i]) : 0;
       const x = xOf(wave[i]);
-      const y = yFlux(cont[i] - Math.max(cerr[i] * 3, 0.02));
+      const y = yFlux(cont[i] - Math.max(errVal * 3, 0.02));
       ctx.lineTo(x, y);
     }
-    ctx.closePath();
-    ctx.fill();
+    if (bandCount > 1) {
+      ctx.closePath();
+      ctx.fill();
+    }
 
     // Fitted Chebyshev continuum curve
     ctx.strokeStyle = pal.continuum;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    for (let i = 0; i < n; i += Math.max(1, Math.floor(n / 240))) {
+    let contStarted = false;
+    for (let i = 0; i < n && i < cont.length; i += Math.max(1, Math.floor(n / 240))) {
+      if (!Number.isFinite(wave[i]) || !Number.isFinite(cont[i])) continue;
       const x = xOf(wave[i]);
       const y = yFlux(cont[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!contStarted) {
+        ctx.moveTo(x, y);
+        contStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
-    ctx.stroke();
+    if (contStarted) ctx.stroke();
 
     // Matched-filter SNR curve (preserve local max per bin)
     ctx.strokeStyle = pal.snrLine;
     ctx.lineWidth = 1.3;
     ctx.beginPath();
+    let snrStarted = false;
     for (let i = 0; i < n; i += stride) {
-      let hi = snr[i];
-      let hiIdx = i;
-      const end = Math.min(n, i + stride);
+      let hi = -Infinity;
+      let hiIdx = -1;
+      const end = Math.min(n, snr.length, i + stride);
       for (let j = i; j < end; j++) {
-        if (snr[j] > hi) {
+        if (Number.isFinite(wave[j]) && Number.isFinite(snr[j]) && snr[j] > hi) {
           hi = snr[j];
           hiIdx = j;
         }
       }
+      if (hiIdx < 0) continue;
       const x = xOf(wave[hiIdx]);
       const y = ySnr(Math.max(snrMin, hi));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!snrStarted) {
+        ctx.moveTo(x, y);
+        snrStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
-    ctx.stroke();
+    if (snrStarted) ctx.stroke();
 
     // Threshold line on bottom panel
-    const yTh = ySnr(this.sigmaThresh);
+    const yTh = ySnr(safeThresh);
     ctx.save();
     ctx.strokeStyle = pal.thresh;
     ctx.lineWidth = 1.4;
@@ -1997,15 +2306,17 @@ export class BlindFinderModal {
     ctx.fillStyle = pal.thresh;
     ctx.font = `600 10.5px ${UI_MONO}`;
     ctx.textAlign = 'right';
-    ctx.fillText(`thresh = ${this.sigmaThresh.toFixed(1)}σ`, padL + innerW - 6, yTh - 5);
+    ctx.fillText(`thresh = ${safeThresh.toFixed(1)}σ`, padL + innerW - 6, yTh - 5);
 
     // Annotate top matched lines from top system (or top detections)
-    const topSys = res.systems[this.selectedSystemIdx] ?? res.systems[0];
+    const systems = Array.isArray(res.systems) ? res.systems : [];
+    const topSys = systems[this.selectedSystemIdx] ?? systems[0];
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    if (topSys) {
+    if (topSys && Array.isArray(topSys.matched_lines)) {
       let lastLabelX = -100;
       for (const ml of topSys.matched_lines) {
+        if (!Number.isFinite(ml.lambda_obs_a)) continue;
         const x = xOf(ml.lambda_obs_a);
         ctx.strokeStyle = pal.emerald;
         ctx.lineWidth = 1.1;
@@ -2023,7 +2334,8 @@ export class BlindFinderModal {
 
     // Detection peak dots on SNR panel
     ctx.fillStyle = pal.gold;
-    for (const d of res.matched_filter.detections) {
+    for (const d of detections) {
+      if (!Number.isFinite(d.lambda_obs_a) || !Number.isFinite(d.significance_sigma)) continue;
       const x = xOf(d.lambda_obs_a);
       const y = ySnr(Math.min(snrMax * 0.96, d.significance_sigma));
       ctx.beginPath();
@@ -2100,8 +2412,9 @@ export class BlindFinderModal {
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const trs = deb.transitions.slice(0, 2);
+    const trs = Array.isArray(deb.transitions) ? deb.transitions.slice(0, 2) : [];
     if (trs.length === 0) return;
+    const components = Array.isArray(deb.components) ? deb.components : [];
 
     const padL = 52;
     const padR = 16;
@@ -2113,12 +2426,16 @@ export class BlindFinderModal {
     const fluxAvailH = Math.max(120, h - padT - padB - resH - gap * trs.length);
     const panelH = Math.floor(fluxAvailH / trs.length);
 
-    const vMin = trs[0].vel_kms[0] ?? -250;
-    const vMax = trs[0].vel_kms[trs[0].vel_kms.length - 1] ?? 250;
+    const pVel = Array.isArray(trs[0].vel_kms) ? trs[0].vel_kms : [];
+    const [vMin, vMax] = finiteRange(pVel, -250, 250);
     const vSpan = Math.max(1e-6, vMax - vMin);
     const xOf = (v: number) => padL + ((v - vMin) / vSpan) * innerW;
 
     trs.forEach((tr, ti) => {
+      const vel = Array.isArray(tr.vel_kms) ? tr.vel_kms : [];
+      const obs = Array.isArray(tr.flux_obs) ? tr.flux_obs : [];
+      const model = Array.isArray(tr.model_flux) ? tr.model_flux : [];
+      const compFluxes = Array.isArray(tr.component_fluxes) ? tr.component_fluxes : [];
       const y0 = padT + ti * (panelH + gap);
       const yOf = (f: number) => y0 + panelH - ((f - -0.08) / 1.28) * panelH;
 
@@ -2144,26 +2461,45 @@ export class BlindFinderModal {
       ctx.strokeStyle = pal.flux;
       ctx.lineWidth = 1.25;
       ctx.beginPath();
-      for (let i = 0; i < tr.vel_kms.length; i++) {
-        const x = xOf(tr.vel_kms[i]);
-        const y = yOf(Math.max(-0.08, Math.min(1.2, tr.flux_obs[i])));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      let obsStarted = false;
+      for (let i = 0; i < vel.length && i < obs.length; i++) {
+        if (!Number.isFinite(vel[i]) || !Number.isFinite(obs[i])) {
+          obsStarted = false;
+          continue;
+        }
+        const x = xOf(vel[i]);
+        const y = yOf(Math.max(-0.08, Math.min(1.2, obs[i])));
+        if (!obsStarted) {
+          ctx.moveTo(x, y);
+          obsStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
       ctx.stroke();
 
       // Individual Voigt components (dashed colored lines)
-      tr.component_fluxes.forEach((cFlux, ci) => {
+      compFluxes.forEach((cFlux, ci) => {
+        if (!Array.isArray(cFlux)) return;
         ctx.save();
         ctx.strokeStyle = pal.compColors[ci % pal.compColors.length];
         ctx.lineWidth = 1.4;
         ctx.setLineDash([4, 3]);
         ctx.beginPath();
-        for (let i = 0; i < tr.vel_kms.length && i < cFlux.length; i++) {
-          const x = xOf(tr.vel_kms[i]);
+        let compStarted = false;
+        for (let i = 0; i < vel.length && i < cFlux.length; i++) {
+          if (!Number.isFinite(vel[i]) || !Number.isFinite(cFlux[i])) {
+            compStarted = false;
+            continue;
+          }
+          const x = xOf(vel[i]);
           const y = yOf(Math.max(-0.08, Math.min(1.2, cFlux[i])));
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          if (!compStarted) {
+            ctx.moveTo(x, y);
+            compStarted = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
         }
         ctx.stroke();
         ctx.restore();
@@ -2173,16 +2509,26 @@ export class BlindFinderModal {
       ctx.strokeStyle = pal.model;
       ctx.lineWidth = 2.1;
       ctx.beginPath();
-      for (let i = 0; i < tr.vel_kms.length; i++) {
-        const x = xOf(tr.vel_kms[i]);
-        const y = yOf(Math.max(-0.08, Math.min(1.2, tr.model_flux[i])));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      let modelStarted = false;
+      for (let i = 0; i < vel.length && i < model.length; i++) {
+        if (!Number.isFinite(vel[i]) || !Number.isFinite(model[i])) {
+          modelStarted = false;
+          continue;
+        }
+        const x = xOf(vel[i]);
+        const y = yOf(Math.max(-0.08, Math.min(1.2, model[i])));
+        if (!modelStarted) {
+          ctx.moveTo(x, y);
+          modelStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
       ctx.stroke();
 
       // Component centroid tick marks along top
-      deb.components.forEach((c, ci) => {
+      components.forEach((c, ci) => {
+        if (!Number.isFinite(c.v_center_kms)) return;
         const xc = xOf(c.v_center_kms);
         ctx.strokeStyle = pal.compColors[ci % pal.compColors.length];
         ctx.lineWidth = 1.6;
@@ -2197,7 +2543,7 @@ export class BlindFinderModal {
       ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText(tr.label, padL + 7, y0 + 5);
+      ctx.fillText(tr.label ?? '', padL + 7, y0 + 5);
 
       // Border & y-ticks
       ctx.strokeStyle = pal.axis;
@@ -2234,14 +2580,25 @@ export class BlindFinderModal {
     ctx.restore();
 
     const pTr = trs[0];
+    const pRes = Array.isArray(pTr.residuals_sigma) ? pTr.residuals_sigma : [];
     ctx.strokeStyle = pal.residual;
     ctx.lineWidth = 1.1;
     ctx.beginPath();
-    for (let i = 0; i < pTr.vel_kms.length; i++) {
-      const x = xOf(pTr.vel_kms[i]);
-      const y = yRes(pTr.residuals_sigma[i] ?? 0);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    let resStarted = false;
+    for (let i = 0; i < pVel.length; i++) {
+      const rv = pRes[i];
+      if (!Number.isFinite(pVel[i]) || !Number.isFinite(rv)) {
+        resStarted = false;
+        continue;
+      }
+      const x = xOf(pVel[i]);
+      const y = yRes(rv);
+      if (!resStarted) {
+        ctx.moveTo(x, y);
+        resStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
 
@@ -2284,7 +2641,9 @@ export class BlindFinderModal {
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const pts = deb.bic_curve;
+    const pts = (Array.isArray(deb.bic_curve) ? deb.bic_curve : []).filter(
+      (p) => Number.isFinite(p.n_comp) && Number.isFinite(p.bic),
+    );
     if (pts.length === 0) return;
 
     const padL = 56;
@@ -2297,13 +2656,12 @@ export class BlindFinderModal {
     ctx.fillStyle = pal.plotBg;
     ctx.fillRect(padL, padT, innerW, innerH);
 
-    const kMax = Math.max(3, pts[pts.length - 1].n_comp);
-    let bMin = Infinity;
-    let bMax = -Infinity;
-    for (const p of pts) {
-      if (p.bic < bMin) bMin = p.bic;
-      if (p.bic > bMax) bMax = p.bic;
-    }
+    const kMax = pts.reduce((acc, p) => Math.max(acc, p.n_comp), 3);
+    const [bMin, bMax] = finiteRange(
+      pts.map((p) => p.bic),
+      0,
+      12,
+    );
     const span = Math.max(12, bMax - bMin);
     const yLo = bMin - 0.14 * span;
     const yHi = bMax + 0.18 * span;
@@ -2366,8 +2724,9 @@ export class BlindFinderModal {
         ctx.fill();
       }
 
-      if (p.delta_bic != null) {
-        ctx.fillStyle = p.delta_bic <= -deb.delta_bic_threshold ? pal.emerald : pal.muted;
+      if (typeof p.delta_bic === 'number' && Number.isFinite(p.delta_bic)) {
+        const thresh = Number.isFinite(deb.delta_bic_threshold) ? deb.delta_bic_threshold : 6.0;
+        ctx.fillStyle = p.delta_bic <= -thresh ? pal.emerald : pal.muted;
         ctx.font = `600 9.5px ${UI_MONO}`;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
@@ -2412,8 +2771,10 @@ export class BlindFinderModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this.cancelPendingWork();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();
