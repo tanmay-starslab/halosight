@@ -72,70 +72,70 @@ type CanonicalModifier = 'mod' | 'ctrl' | 'meta' | 'alt' | 'shift';
 
 const MODIFIER_ORDER: readonly CanonicalModifier[] = ['mod', 'ctrl', 'meta', 'alt', 'shift'];
 
-const MODIFIER_GLYPHS: Readonly<Record<string, CanonicalModifier>> = {
-  '⌘': 'meta',
-  '⌃': 'ctrl',
-  '⌥': 'alt',
-  '⇧': 'shift',
-};
+const MODIFIER_GLYPHS: ReadonlyMap<string, CanonicalModifier> = new Map([
+  ['⌘', 'meta'],
+  ['⌃', 'ctrl'],
+  ['⌥', 'alt'],
+  ['⇧', 'shift'],
+]);
 
-const MODIFIER_ALIASES: Readonly<Record<string, CanonicalModifier>> = {
-  mod: 'mod',
-  primary: 'mod',
-  cmdorctrl: 'mod',
-  commandorcontrol: 'mod',
-  ctrl: 'ctrl',
-  control: 'ctrl',
-  ctl: 'ctrl',
-  meta: 'meta',
-  cmd: 'meta',
-  command: 'meta',
-  super: 'meta',
-  alt: 'alt',
-  opt: 'alt',
-  option: 'alt',
-  shift: 'shift',
-};
+const MODIFIER_ALIASES: ReadonlyMap<string, CanonicalModifier> = new Map([
+  ['mod', 'mod'],
+  ['primary', 'mod'],
+  ['cmdorctrl', 'mod'],
+  ['commandorcontrol', 'mod'],
+  ['ctrl', 'ctrl'],
+  ['control', 'ctrl'],
+  ['ctl', 'ctrl'],
+  ['meta', 'meta'],
+  ['cmd', 'meta'],
+  ['command', 'meta'],
+  ['super', 'meta'],
+  ['alt', 'alt'],
+  ['opt', 'alt'],
+  ['option', 'alt'],
+  ['shift', 'shift'],
+]);
 
-const KEY_ALIASES: Readonly<Record<string, string>> = {
-  '←': 'arrowleft',
-  left: 'arrowleft',
-  arrowleft: 'arrowleft',
-  '→': 'arrowright',
-  right: 'arrowright',
-  arrowright: 'arrowright',
-  '↑': 'arrowup',
-  up: 'arrowup',
-  arrowup: 'arrowup',
-  '↓': 'arrowdown',
-  down: 'arrowdown',
-  arrowdown: 'arrowdown',
-  esc: 'escape',
-  escape: 'escape',
-  '⎋': 'escape',
-  space: 'space',
-  spacebar: 'space',
-  enter: 'enter',
-  return: 'enter',
-  '↩': 'enter',
-  '⏎': 'enter',
-  tab: 'tab',
-  '⇥': 'tab',
-  backspace: 'backspace',
-  '⌫': 'backspace',
-  delete: 'delete',
-  del: 'delete',
-  '⌦': 'delete',
-  '−': '-',
-  minus: '-',
-  plus: '+',
-  backquote: '`',
-  grave: '`',
-  backslash: '\\',
-  comma: ',',
-  bracketleft: '[',
-  bracketright: ']',
-};
+const KEY_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['←', 'arrowleft'],
+  ['left', 'arrowleft'],
+  ['arrowleft', 'arrowleft'],
+  ['→', 'arrowright'],
+  ['right', 'arrowright'],
+  ['arrowright', 'arrowright'],
+  ['↑', 'arrowup'],
+  ['up', 'arrowup'],
+  ['arrowup', 'arrowup'],
+  ['↓', 'arrowdown'],
+  ['down', 'arrowdown'],
+  ['arrowdown', 'arrowdown'],
+  ['esc', 'escape'],
+  ['escape', 'escape'],
+  ['⎋', 'escape'],
+  ['space', 'space'],
+  ['spacebar', 'space'],
+  ['enter', 'enter'],
+  ['return', 'enter'],
+  ['↩', 'enter'],
+  ['⏎', 'enter'],
+  ['tab', 'tab'],
+  ['⇥', 'tab'],
+  ['backspace', 'backspace'],
+  ['⌫', 'backspace'],
+  ['delete', 'delete'],
+  ['del', 'delete'],
+  ['⌦', 'delete'],
+  ['−', '-'],
+  ['minus', '-'],
+  ['plus', '+'],
+  ['backquote', '`'],
+  ['grave', '`'],
+  ['backslash', '\\'],
+  ['comma', ','],
+  ['bracketleft', '['],
+  ['bracketright', ']'],
+]);
 
 const NON_KEYBOARD_LABEL_RE = /\b(?:Click|Drag|Scroll|Toolbar)\b/i;
 
@@ -181,7 +181,7 @@ export function normalizeShortcutChord(
 
     while (seg.length > 0) {
       const first = seg[0];
-      const glyphMod = MODIFIER_GLYPHS[first];
+      const glyphMod = MODIFIER_GLYPHS.get(first);
       if (!glyphMod) break;
       if (isLastKey && seg.length === 1) break;
       mods.add(canonicalizeModifier(glyphMod, opts.mac));
@@ -191,18 +191,18 @@ export function normalizeShortcutChord(
     if (!seg) continue;
 
     const lower = seg.toLowerCase();
-    const aliasMod = MODIFIER_ALIASES[lower];
+    const aliasMod = MODIFIER_ALIASES.get(lower);
     if (aliasMod && (!isLastKey || forcedPlusKey)) {
       mods.add(canonicalizeModifier(aliasMod, opts.mac));
       continue;
     }
 
     if (isLastKey) {
-      keyToken = KEY_ALIASES[seg] ?? KEY_ALIASES[lower] ?? lower;
+      keyToken = KEY_ALIASES.get(seg) ?? KEY_ALIASES.get(lower) ?? lower;
     } else if (aliasMod) {
       mods.add(canonicalizeModifier(aliasMod, opts.mac));
     } else {
-      extraParts.push(KEY_ALIASES[seg] ?? KEY_ALIASES[lower] ?? lower);
+      extraParts.push(KEY_ALIASES.get(seg) ?? KEY_ALIASES.get(lower) ?? lower);
     }
   }
 
@@ -239,11 +239,14 @@ export function findShortcutConflicts(
   for (const group of groups) {
     for (const item of group.items) {
       const scope = shortcutScope(group, item);
+      const itemChords = new Set<string>();
       for (const rawKey of item.keys) {
         if (NON_KEYBOARD_LABEL_RE.test(rawKey)) continue;
         const normalized = normalizeShortcutChord(rawKey, opts);
         if (!normalized) continue;
         for (const chord of expandNormalizedChord(normalized)) {
+          if (itemChords.has(chord)) continue;
+          itemChords.add(chord);
           const bucketKey = `${scope}\0${chord}`;
           let bucket = buckets.get(bucketKey);
           if (!bucket) {

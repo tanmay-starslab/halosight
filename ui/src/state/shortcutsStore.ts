@@ -35,7 +35,7 @@ export function registerLabsHubCatalog(entries: readonly LabHubEntry[]): void {
     if (!entry || typeof entry !== 'object') continue;
     const id = normalizeLabId(entry.id);
     if (!id) continue;
-    CATALOG_BY_ID.set(id, entry);
+    CATALOG_BY_ID.set(id, entry.id === id ? entry : { ...entry, id });
   }
 }
 
@@ -72,13 +72,14 @@ export function sanitizeShortcutIds(raw: unknown): string[] {
 
 function getDefaultStorage(): ShortcutsStorageLike | null {
   try {
+    const ls = (globalThis as { localStorage?: ShortcutsStorageLike | null }).localStorage;
     if (
-      typeof localStorage !== 'undefined' &&
-      localStorage !== null &&
-      typeof localStorage.getItem === 'function' &&
-      typeof localStorage.setItem === 'function'
+      ls !== undefined &&
+      ls !== null &&
+      typeof ls.getItem === 'function' &&
+      typeof ls.setItem === 'function'
     ) {
-      return localStorage;
+      return ls;
     }
   } catch {
     // ignore private browsing / SSR restrictions
@@ -86,12 +87,20 @@ function getDefaultStorage(): ShortcutsStorageLike | null {
   return null;
 }
 
+function utf8ByteLength(value: string): number {
+  return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(value).byteLength : value.length;
+}
+
 export function loadPinnedShortcutIds(storage?: ShortcutsStorageLike | null): string[] {
   const storeRef = storage === undefined ? getDefaultStorage() : storage;
   if (!storeRef || typeof storeRef.getItem !== 'function') return [...DEFAULT_SHORTCUT_IDS];
   try {
     const raw = storeRef.getItem(SHORTCUTS_STORAGE_KEY);
-    if (typeof raw !== 'string' || raw.length > MAX_SHORTCUTS_STORAGE_BYTES) {
+    if (
+      typeof raw !== 'string' ||
+      raw.length > MAX_SHORTCUTS_STORAGE_BYTES ||
+      utf8ByteLength(raw) > MAX_SHORTCUTS_STORAGE_BYTES
+    ) {
       return [...DEFAULT_SHORTCUT_IDS];
     }
     const parsed: unknown = JSON.parse(raw);
@@ -137,7 +146,7 @@ export function createShortcutsStore(storage?: ShortcutsStorageLike | null): Sho
   const listeners = new Set<() => void>();
 
   const emit = (): void => {
-    for (const fn of [...listeners]) {
+    for (const fn of Array.from(listeners)) {
       try {
         fn();
       } catch {

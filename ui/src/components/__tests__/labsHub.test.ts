@@ -10,6 +10,7 @@ import {
 import { resetBackendsStatusCacheForTests, setCachedBackendsStatus } from '../../lib/backendProvenance';
 import { resetLabsListCacheForTests, setCachedLabsList } from '../../lib/labClient';
 import { settingsStore } from '../../state/settings';
+import { DEFAULT_SHORTCUT_IDS } from '../../state/shortcutsStore';
 import {
   LAB_FAVORITES_STORAGE_KEY,
   clearLabFavorites,
@@ -158,7 +159,6 @@ describe('LabsHubModal catalog completeness and invariants', () => {
 describe('Left Sidebar Quick Shortcuts', () => {
   it('removes redundant Atlas header and duplicate shortcuts, providing customizable Quick Shortcuts', () => {
     const railSrc = src('components/ScaleRail.ts');
-    const storeSrc = src('state/shortcutsStore.ts');
     assert.ok(
       !railSrc.includes('Open Simulation'),
       'Duplicate Open Simulation button should be removed from ScaleRail.ts',
@@ -183,8 +183,8 @@ describe('Left Sidebar Quick Shortcuts', () => {
       'remote-compute',
     ]) {
       assert.ok(
-        storeSrc.includes(`'${defaultId}'`),
-        `Missing default quick shortcut "${defaultId}" in shortcutsStore.ts`,
+        DEFAULT_SHORTCUT_IDS.includes(defaultId),
+        `Missing default quick shortcut "${defaultId}" in DEFAULT_SHORTCUT_IDS`,
       );
     }
   });

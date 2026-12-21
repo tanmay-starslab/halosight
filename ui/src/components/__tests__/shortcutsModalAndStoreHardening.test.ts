@@ -112,6 +112,16 @@ describe('normalizeShortcutChord', () => {
     assert.equal(normalizeShortcutChord('   '), '');
     assert.equal(normalizeShortcutChord(null as unknown as string), '');
   });
+
+  it('ignores Object.prototype property names in glyph/modifier/key lookup tables', () => {
+    assert.equal(normalizeShortcutChord('constructor'), 'constructor');
+    assert.equal(normalizeShortcutChord('constructor+k'), 'constructor+k');
+    assert.equal(normalizeShortcutChord('toString'), 'tostring');
+    assert.equal(normalizeShortcutChord('valueOf'), 'valueof');
+    assert.equal(normalizeShortcutChord('__proto__'), '__proto__');
+    assert.equal(normalizeShortcutChord('hasOwnProperty'), 'hasownproperty');
+    assert.equal(normalizeShortcutChord('Mod+constructor', { mac: true }), 'mod+constructor');
+  });
 });
 
 describe('findShortcutConflicts', () => {
@@ -155,6 +165,28 @@ describe('findShortcutConflicts', () => {
     const macModShiftK = macConflicts.find((c) => c.chord === 'mod+shift+k');
     assert.equal(macModShiftK?.entries.length, 2);
     assert.ok(macModShiftK?.entries.some((e) => e.rawKey === '⇧⌘K'));
+  });
+
+  it('does not treat alternate chords on the same ShortcutItem as a self-conflict and preserves prototype-named keys', () => {
+    const groups: readonly ShortcutGroup[] = [
+      {
+        id: 'navigation',
+        title: 'Navigation',
+        items: [
+          { keys: ['Cmd+K', 'Mod+K'], description: 'Single Item Alias' },
+          { keys: ['constructor'], description: 'Item A' },
+        ],
+      },
+      {
+        id: 'studio',
+        title: 'Studio',
+        items: [{ keys: ['constructor'], description: 'Item B' }],
+      },
+    ];
+    const conflicts = findShortcutConflicts(groups, { mac: true });
+    assert.equal(conflicts.length, 1);
+    assert.equal(conflicts[0].chord, 'constructor');
+    assert.equal(conflicts[0].entries.length, 2);
   });
 
   it('ignores non-keyboard UI labels in SHORTCUT_GROUPS and reports only real same-scope overlaps', () => {
@@ -470,13 +502,21 @@ describe('shortcutsStore & defaultShortcuts hardening', () => {
     );
     assert.deepEqual(loadPinnedShortcutIds(partial), ['voigt-lab', 'ion-zoom']);
 
+    // Multi-byte UTF-8 payload exceeding 64 KB even when UTF-16 length <= 64 * 1024 recovers to defaults
+    const utf8Oversized = new MemoryStorage();
+    utf8Oversized.setItem(
+      SHORTCUTS_STORAGE_KEY,
+      JSON.stringify(['voigt-lab', '\u{1F600}'.repeat(22000)]),
+    );
+    assert.deepEqual(loadPinnedShortcutIds(utf8Oversized), [...DEFAULT_SHORTCUT_IDS]);
+
     // savePinnedShortcutIds sanitizes before writing
     const target = new MemoryStorage();
     savePinnedShortcutIds(['  voigt-lab ', 'bad-id', 'voigt-lab', 99 as unknown as string], target);
     assert.equal(target.raw(SHORTCUTS_STORAGE_KEY), JSON.stringify(['voigt-lab']));
   });
 
-  it('recovers when globalThis.localStorage getter throws', () => {
+  it('recovers when globalThis.localStorage getter throws and reads getter at most once per call', () => {
     const desc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
     Object.defineProperty(globalThis, 'localStorage', {
       configurable: true,
@@ -490,6 +530,23 @@ describe('shortcutsStore & defaultShortcuts hardening', () => {
       const store = createShortcutsStore();
       assert.equal(store.isDefault(), true);
       assert.doesNotThrow(() => store.resetDefaults());
+    } finally {
+      if (desc) Object.defineProperty(globalThis, 'localStorage', desc);
+      else delete (globalThis as Record<string, unknown>).localStorage;
+    }
+
+    let getterCalls = 0;
+    const mem = new MemoryStorage();
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get() {
+        getterCalls += 1;
+        return mem;
+      },
+    });
+    try {
+      loadPinnedShortcutIds();
+      assert.equal(getterCalls, 1);
     } finally {
       if (desc) Object.defineProperty(globalThis, 'localStorage', desc);
       else delete (globalThis as Record<string, unknown>).localStorage;
@@ -529,6 +586,18 @@ describe('shortcutsStore & defaultShortcuts hardening', () => {
     assert.equal(getLabCatalogEntry(42 as unknown as string), undefined);
     assert.equal(hasUnresolvedShortcutIds('bad' as unknown as string[]), false);
     assert.doesNotThrow(() => registerLabsHubCatalog(null as unknown as []));
+    registerLabsHubCatalog([
+      {
+        id: '  xrism-sz  ',
+        actionKey: 'onOpenXrismSz',
+        title: 'XRISM & SZ',
+        description: 'Test normalized catalog entry',
+        category: 'high-energy',
+        icon: 'search',
+        keywords: ['xrism'],
+      },
+    ]);
+    assert.equal(getLabCatalogEntry('xrism-sz')?.id, 'xrism-sz');
     assert.doesNotThrow(() => sanitizeShortcutIds({ bad: true }));
 
     // Throwing subscriber must not block sibling listeners or resetDefaults()
