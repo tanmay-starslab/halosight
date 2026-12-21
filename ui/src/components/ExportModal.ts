@@ -379,6 +379,15 @@ export function buildPaperPackageSummarySvg(
   ].join('\n');
 }
 
+function safeSerializeSession(ctx: ExportContext): Record<string, unknown> {
+  try {
+    const raw = ctx.serializeSession();
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
 export function buildPaperPackageRequestPayload(
   ctx: ExportContext,
   opts: {
@@ -409,12 +418,7 @@ export function buildPaperPackageRequestPayload(
     scale: ctx.scale,
   });
   const { python } = buildReproducibleScriptsForContext(ctx, opts.baseUrlOverride);
-  let sessionMetadata: Record<string, unknown> = {};
-  try {
-    sessionMetadata = ctx.serializeSession() ?? {};
-  } catch {
-    sessionMetadata = {};
-  }
+  const sessionMetadata = safeSerializeSession(ctx);
 
   const toolkitSet = new Set<string>(
     (opts.activeToolkits ?? ['CLOUDY c17.03', ctx.suite]).filter(
@@ -1796,7 +1800,9 @@ export class ExportModal {
       this.opts.onOpenVoInterop?.('votable');
     }, { signal });
 
-    bindRovingTablist(this.el.querySelector<HTMLElement>('.export-mode-seg[role="tablist"]'));
+    this.unbindRovingTablist = bindRovingTablist(
+      this.el.querySelector<HTMLElement>('.export-mode-seg[role="tablist"]'),
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const raw = btn.dataset.exportMode;
@@ -2070,6 +2076,7 @@ export class ExportModal {
   private destroyed = false;
   private listenerAbort = new AbortController();
   private unbindBackdropClick: (() => void) | null = null;
+  private unbindRovingTablist: (() => void) | null = null;
   private pngExportGen = 0;
   private fitsAbortController: AbortController | null = null;
   private packageAbortController: AbortController | null = null;
@@ -2205,6 +2212,8 @@ export class ExportModal {
     this.listenerAbort.abort();
     this.unbindBackdropClick?.();
     this.unbindBackdropClick = null;
+    this.unbindRovingTablist?.();
+    this.unbindRovingTablist = null;
     this.focusTrap?.destroy();
     this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
@@ -3333,12 +3342,7 @@ export class ExportModal {
   }
 
   private renderSessionSummary(ctx: ExportContext): void {
-    let serialized: Record<string, unknown> = {};
-    try {
-      serialized = ctx.serializeSession() ?? {};
-    } catch {
-      serialized = {};
-    }
+    const serialized = safeSerializeSession(ctx);
 
     const scaleStr =
       typeof serialized.scale === 'string' && serialized.scale.trim()
@@ -3358,10 +3362,7 @@ export class ExportModal {
     let sightlineStr = `b = ${formatKpc(ctx.bKpc)} kpc`;
     if (ray && typeof ray === 'object') {
       const isFiniteAngle = (val: unknown): val is number | string =>
-        val !== null &&
-        val !== undefined &&
-        val !== '' &&
-        typeof val !== 'boolean' &&
+        (typeof val === 'number' || (typeof val === 'string' && val.trim() !== '')) &&
         Number.isFinite(Number(val));
       const parts: string[] = [`b = ${formatKpc(ctx.bKpc)} kpc`];
       if (isFiniteAngle(ray.azimuthDeg)) {
@@ -3490,11 +3491,7 @@ export class ExportModal {
   private saveSessionJson(): void {
     const ctx = this.opts.getContext();
     try {
-      const rawCandidate = ctx.serializeSession();
-      const raw =
-        rawCandidate && typeof rawCandidate === 'object' && !Array.isArray(rawCandidate)
-          ? rawCandidate
-          : {};
+      const raw = safeSerializeSession(ctx);
       const payload: Record<string, unknown> = {
         schema: 'cgs-session',
         schemaVersion: 1,

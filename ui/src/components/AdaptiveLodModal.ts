@@ -733,6 +733,12 @@ function toFiniteTuple3(
   return fallback;
 }
 
+function hotspotLabel(classification: unknown): string {
+  return typeof classification === 'string' && classification.trim()
+    ? classification.trim()
+    : 'Hotspot';
+}
+
 function parsePositiveFinite(value: unknown): number | null {
   if (value == null || typeof value === 'boolean') return null;
   if (typeof value === 'string' && value.trim() === '') return null;
@@ -1161,9 +1167,11 @@ export class AdaptiveLodModal {
       this.opts.onInspectHotspot?.(hotspot, lodState);
       this.renderHotspotsTable();
       this.redrawSliceCanvas();
+      const label = hotspotLabel(hotspot.classification);
+      const depth = toFiniteNonNegInt(hotspot.depth, 0);
       this.opts.onNotify?.(
-        `Focused ${hotspot.classification} in 3D`,
-        joinInlineParts([`r = ${safeFixed(hotspot.radius_kpc, 1)} kpc`, `L${hotspot.depth} (dx = ${safeFixed(hotspot.voxel_size_kpc, 2)} kpc)`]),
+        `Focused ${label} in 3D`,
+        joinInlineParts([`r = ${safeFixed(hotspot.radius_kpc, 1)} kpc`, `L${depth} (dx = ${safeFixed(hotspot.voxel_size_kpc, 2)} kpc)`]),
       );
     }, { signal });
   }
@@ -1190,7 +1198,7 @@ export class AdaptiveLodModal {
               focusHotspot.center_kpc[2],
             ] as [number, number, number],
             half_size_kpc: toPositiveFiniteOr(focusHotspot.half_size_kpc, 1.0),
-            label: `${typeof focusHotspot.classification === 'string' && focusHotspot.classification.trim() ? focusHotspot.classification : 'Hotspot'} (r = ${safeFixed(focusHotspot.radius_kpc, 1)} kpc)`,
+            label: `${hotspotLabel(focusHotspot.classification)} (r = ${safeFixed(focusHotspot.radius_kpc, 1)} kpc)`,
           }
         : null;
     return {
@@ -1488,7 +1496,7 @@ export class AdaptiveLodModal {
       .map((h, idx) => {
         const tagClass = h.is_off_center ? 'svo-pill-tag off-center' : 'svo-pill-tag';
         const isSel = this.selectedHotspotId === h.node_id;
-        const label = typeof h.classification === 'string' && h.classification.trim() ? h.classification : 'Hotspot';
+        const label = hotspotLabel(h.classification);
         return `
           <tr>
             <td class="mono">${idx + 1}</td>
@@ -1770,7 +1778,7 @@ export class AdaptiveLodModal {
     const safeCount = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
     const maxCount = Math.max(
       1,
-      ...levels.map((l) => safeCount(l.non_empty_leaves) + safeCount(l.empty_leaves)),
+      ...levels.map((l) => (l ? safeCount(l.non_empty_leaves) + safeCount(l.empty_leaves) : 0)),
     );
 
     // Gridlines

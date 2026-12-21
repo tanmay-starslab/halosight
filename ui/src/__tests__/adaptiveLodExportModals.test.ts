@@ -21,7 +21,7 @@ import {
 import type { AdaptiveLodViewportState } from '../components/Viewport3D';
 
 function makeTinyPngBytes(): Uint8Array {
-  // Minimal valid PNG header + 13-byte IHDR chunk + 4-byte CRC (33 bytes total).
+  // Minimal valid PNG header + 13-byte IHDR chunk + 12-byte trailing padding (45 bytes total).
   const bytes = new Uint8Array(45);
   bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
   const dv = new DataView(bytes.buffer);
@@ -228,7 +228,11 @@ describe('AdaptiveLodModal hardening (offline)', () => {
 
       try {
         const synced: AdaptiveLodViewportState[] = [];
-        const modal = new AdaptiveLodModal({ onSyncViewportLod: (st) => synced.push(st) });
+        const notifications: Array<{ title: string; body?: string }> = [];
+        const modal = new AdaptiveLodModal({
+          onSyncViewportLod: (st) => synced.push(st),
+          onNotify: (title, body) => notifications.push({ title, body }),
+        });
         document.body.appendChild(modal.el);
 
         // Stage 0: array manifest rejected cleanly.
@@ -264,7 +268,7 @@ describe('AdaptiveLodModal hardening (offline)', () => {
         };
         assert.ok(sentSightline.origin_kpc.every((n) => typeof n === 'number' && Number.isFinite(n)));
 
-        // Inspecting hotspot with invalid center_kpc yields null focusHotspot and safe viewport bounds.
+        // Inspecting hotspot with invalid center_kpc yields null focusHotspot, safe viewport bounds, and sanitized onNotify.
         modal.el.querySelector<HTMLButtonElement>('[data-inspect-hotspot="9"]')?.click();
         const state = synced[synced.length - 1];
         assert.ok(state);
@@ -274,6 +278,11 @@ describe('AdaptiveLodModal hardening (offline)', () => {
         assert.deepEqual(state.domainCenterKpc, [0, 0, 0]);
         assert.equal(state.beerLambertStepRefKpc, 1.0);
         assert.deepEqual(state.bricks, []);
+        const lastNote = notifications[notifications.length - 1];
+        assert.ok(lastNote);
+        assert.equal(lastNote.title, 'Focused Hotspot in 3D');
+        assert.equal(lastNote.body, 'r = — kpc   L0 (dx = — kpc)');
+        assert.equal(/NaN|Infinity|undefined/.test(`${lastNote.title} ${lastNote.body ?? ''}`), false);
 
         modal.destroy();
       } finally {
@@ -362,6 +371,7 @@ describe('ExportModal hardening (offline)', () => {
 
     const pkg = buildPaperPackageRequestPayload(
       makeExportContext({
+        serializeSession: () => ['bad'] as unknown as Record<string, unknown>,
         getCatalogRows: () => {
           throw new Error('boom');
         },
@@ -370,6 +380,7 @@ describe('ExportModal hardening (offline)', () => {
     );
     assert.equal(pkg.table_rows, undefined);
     assert.equal(pkg.object_id, 'subhalo-472');
+    assert.deepEqual(pkg.session_metadata, {});
   });
 
   it('guards backdrop drag-out clicks, IME Escape, and listener disposal', async () => {
@@ -441,7 +452,7 @@ describe('ExportModal hardening (offline)', () => {
           makeExportContext({
             serializeSession: () => ({
               schemaVersion: 1,
-              ray: { azimuthDeg: null, inclinationDeg: '' },
+              ray: { azimuthDeg: '   ', inclinationDeg: [] },
               favoritesCount: -3.7,
             }),
           }),
@@ -454,9 +465,21 @@ describe('ExportModal hardening (offline)', () => {
       await flushMicrotasks();
 
       const summaryText = modal.el.querySelector('[data-session-summary]')?.textContent ?? '';
-      assert.equal(summaryText.includes('φ 0°'), false, 'null azimuthDeg must not render φ 0°');
-      assert.equal(summaryText.includes('i 0°'), false, 'blank inclinationDeg must not render i 0°');
+      assert.equal(summaryText.includes('φ 0°'), false, 'whitespace azimuthDeg must not render φ 0°');
+      assert.equal(summaryText.includes('i 0°'), false, 'array inclinationDeg must not render i 0°');
       assert.ok(summaryText.includes('0 objects'), 'negative favoritesCount must clamp to 0');
+
+      (modal as unknown as { renderSessionSummary: (ctx: ExportContext) => void }).renderSessionSummary(
+        makeExportContext({
+          serializeSession: () => ({
+            schemaVersion: 1,
+            ray: { azimuthDeg: null, inclinationDeg: '' },
+          }),
+        }),
+      );
+      const nullSummaryText = modal.el.querySelector('[data-session-summary]')?.textContent ?? '';
+      assert.equal(nullSummaryText.includes('φ 0°'), false, 'null azimuthDeg must not render φ 0°');
+      assert.equal(nullSummaryText.includes('i 0°'), false, 'blank inclinationDeg must not render i 0°');
 
       const handleFile = (modal as unknown as { handleSessionFileSelected: (f: File) => Promise<void> })
         .handleSessionFileSelected.bind(modal);
