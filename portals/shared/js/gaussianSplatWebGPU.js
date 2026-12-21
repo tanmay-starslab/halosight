@@ -596,10 +596,14 @@ fn fs_tonemap(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
   let maxCoord = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
   let coord = clamp(vec2<i32>(fragPos.xy), vec2<i32>(0, 0), maxCoord);
   let hdr = textureLoad(hdrTex, coord, 0);
-  let rgb = max(hdr.rgb, vec3<f32>(0.0, 0.0, 0.0));
+  let rgb = vec3<f32>(
+    select(0.0, hdr.r, hdr.r >= 0.0 && hdr.r <= 3.4e38),
+    select(0.0, hdr.g, hdr.g >= 0.0 && hdr.g <= 3.4e38),
+    select(0.0, hdr.b, hdr.b >= 0.0 && hdr.b <= 3.4e38)
+  );
   let lum = max(max(rgb.r, rgb.g), rgb.b);
   var mapped = vec3<f32>(0.0, 0.0, 0.0);
-  if (lum > 1e-12) {
+  if (lum > 1e-12 && lum <= 3.4e38) {
     let scaled = lum * max(1e-12, u.exposure);
     let soft = max(1e-6, u.softening);
     let stretched = asinh(scaled / soft);
@@ -628,7 +632,9 @@ fn fs_tonemap(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
  * @returns {number}
  */
 export function nextPowerOfTwo(n) {
-  const count = Math.floor(Number(n) || 0);
+  const raw = Number(n);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const count = Math.floor(raw);
   if (count <= 0) return 0;
   if (count === 1) return 1;
   let p = 1;
@@ -654,8 +660,10 @@ export function nextPowerOfTwo(n) {
  * }}
  */
 export function computeBitonicSortSchedule(splatCount, workgroupSize = ASTRO_SPLAT_WORKGROUP_SIZE) {
-  const count = Math.max(0, Math.floor(Number(splatCount) || 0));
-  const wg = Math.max(1, Math.floor(Number(workgroupSize) || ASTRO_SPLAT_WORKGROUP_SIZE));
+  const rawCount = Number(splatCount);
+  const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+  const rawWg = Number(workgroupSize);
+  const wg = Number.isFinite(rawWg) && rawWg >= 1 ? Math.floor(rawWg) : ASTRO_SPLAT_WORKGROUP_SIZE;
   if (count <= 1) {
     return {
       splatCount: count,
@@ -696,7 +704,8 @@ export function computeBitonicSortSchedule(splatCount, workgroupSize = ASTRO_SPL
  * @returns {number}
  */
 export function computeCalibratedDimmingFactor(totalWeight, splatCount) {
-  const n = Math.max(0, Math.floor(Number(splatCount) || 0));
+  const rawCount = Number(splatCount);
+  const n = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
   const tw = Number(totalWeight);
   if (n <= 0 || !Number.isFinite(tw) || tw <= 0) {
     return 1.0;
@@ -717,7 +726,21 @@ export function computeCalibratedDimmingFactor(totalWeight, splatCount) {
  * @returns {{ ok: boolean, reason: string | null, required: { rawBytes: number, projectedBytes: number, sortBytes: number, bitonicUniformBytes: number, workgroups: number } }}
  */
 export function validateWebGPUSplatLimits(deviceLimits, splatCount) {
-  const count = Math.max(0, Math.floor(Number(splatCount) || 0));
+  const rawCount = splatCount == null ? 0 : Number(splatCount);
+  if (!Number.isFinite(rawCount)) {
+    return {
+      ok: false,
+      reason: `Invalid WebGPU splatCount: ${splatCount}`,
+      required: {
+        rawBytes: 0,
+        projectedBytes: 0,
+        sortBytes: 0,
+        bitonicUniformBytes: 0,
+        workgroups: 0,
+      },
+    };
+  }
+  const count = Math.max(0, Math.floor(rawCount));
   const schedule = computeBitonicSortSchedule(count);
   const paddedCount = count > 0 ? Math.max(1, schedule.paddedCount) : 0;
   const rawBytes = count * ASTRO_SPLAT_STORAGE_STRIDE_BYTES;
@@ -785,14 +808,12 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
     return packSplatsToWebGPUStorageBuffer(decoded);
   }
 
-  const count = Math.max(
-    0,
-    Math.floor(
-      splatData?.count != null
-        ? splatData.count
-        : (splatData?.positions?.length || 0) / 3,
-    ),
+  const rawCount = Number(
+    splatData?.count != null
+      ? splatData.count
+      : (splatData?.positions?.length || 0) / 3,
   );
+  const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
   const out = new Float32Array(count * ASTRO_SPLAT_STORAGE_STRIDE_F32);
   if (count === 0) {
     return { count: 0, buffer: out, byteLength: 0, totalWeight: 0 };
@@ -860,7 +881,8 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
  */
 export async function probeWebGPUCapability(options = {}) {
   try {
-    let gpu = options.gpu;
+    const opts = options && typeof options === "object" ? options : {};
+    let gpu = opts.gpu;
     if (gpu === undefined) {
       gpu = typeof navigator !== "undefined" && navigator ? navigator.gpu : null;
     }
@@ -874,7 +896,7 @@ export async function probeWebGPUCapability(options = {}) {
     }
 
     const adapter = await gpu.requestAdapter({
-      powerPreference: options.powerPreference || "high-performance",
+      powerPreference: opts.powerPreference || "high-performance",
     });
     if (!adapter || typeof adapter.requestDevice !== "function") {
       return {
@@ -932,14 +954,15 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   if (!device || typeof device.createShaderModule !== "function") {
     throw new Error("createAstroSplatWebGPURenderer requires a valid GPUDevice");
   }
+  const opts = options && typeof options === "object" ? options : {};
 
-  let mode = options.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
+  let mode = opts.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
     ? ASTRO_SPLAT_MODE_BEER_LAMBERT
     : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
-  let sigmaRadius = Math.max(0.5, Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0);
-  let lowPassVar = Math.max(0.0, Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3);
-  const targetFormat = options.format || "bgra8unorm";
-  const canvasContext = options.context || null;
+  let sigmaRadius = Math.max(0.5, Number.isFinite(opts.sigmaRadius) ? opts.sigmaRadius : 3.0);
+  let lowPassVar = Math.max(0.0, Number.isFinite(opts.lowPassVar) ? opts.lowPassVar : 0.3);
+  const targetFormat = opts.format || "bgra8unorm";
+  const canvasContext = opts.context || null;
 
   let disposed = false;
   let deviceLost = false;
@@ -967,7 +990,11 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       activeBuffers.delete(buf);
     }
     if (typeof buf.destroy === "function") {
-      buf.destroy();
+      try {
+        buf.destroy();
+      } catch {
+        // ignore secondary destroy failure during cleanup/teardown
+      }
     }
   }
 
@@ -977,7 +1004,11 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       activeTextures.delete(tex);
     }
     if (typeof tex.destroy === "function") {
-      tex.destroy();
+      try {
+        tex.destroy();
+      } catch {
+        // ignore secondary destroy failure during cleanup/teardown
+      }
     }
   }
 
@@ -994,8 +1025,8 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   if (device.lost && typeof device.lost.then === "function") {
     device.lost.then((info) => {
       deviceLost = true;
-      if (!disposed && typeof options.onDeviceLost === "function") {
-        options.onDeviceLost(info);
+      if (!disposed && typeof opts.onDeviceLost === "function") {
+        opts.onDeviceLost(info);
       }
     }).catch(() => {
       deviceLost = true;
@@ -1005,80 +1036,92 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   // Listen to uncaptured WebGPU validation / OOM errors so failures never produce a silent blank canvas
   const uncapturedErrorHandler = (event) => {
     if (disposed) return;
-    if (typeof options.onUncapturedError === "function") {
-      options.onUncapturedError(event?.error || event);
+    if (typeof opts.onUncapturedError === "function") {
+      opts.onUncapturedError(event?.error || event);
     }
   };
+  let uncapturedListenerAttached = false;
   if (typeof device.addEventListener === "function") {
     device.addEventListener("uncapturederror", uncapturedErrorHandler);
+    uncapturedListenerAttached = true;
   }
 
-  // Compile WGSL shader modules
-  const projectModule = device.createShaderModule({
-    label: "astro-3dgs-project-wgsl",
-    code: ASTRO_SPLAT_PROJECT_WGSL,
-  });
-  const bitonicModule = device.createShaderModule({
-    label: "astro-3dgs-bitonic-sort-wgsl",
-    code: ASTRO_SPLAT_BITONIC_SORT_WGSL,
-  });
-  const renderModule = device.createShaderModule({
-    label: "astro-3dgs-render-wgsl",
-    code: ASTRO_SPLAT_RENDER_WGSL,
-  });
-  const toneMapModule = hasHdrTarget
-    ? device.createShaderModule({
-        label: "astro-3dgs-tonemap-wgsl",
-        code: ASTRO_SPLAT_TONEMAP_WGSL,
-      })
-    : null;
+  let projectPipeline;
+  let bitonicBindGroupLayout;
+  let bitonicSortPipeline;
+  let thinRenderPipeline;
+  let beerLambertRenderPipeline;
+  let toneMapPipeline;
+  let projectUniformBuffer;
+  let renderUniformBuffer;
+  let toneMapUniformBuffer;
 
-  // Compute pipelines
-  const projectPipeline = device.createComputePipeline({
-    label: "astro-3dgs-project-pipeline",
-    layout: "auto",
-    compute: {
-      module: projectModule,
-      entryPoint: "main",
-    },
-  });
+  try {
+    // Compile WGSL shader modules
+    const projectModule = device.createShaderModule({
+      label: "astro-3dgs-project-wgsl",
+      code: ASTRO_SPLAT_PROJECT_WGSL,
+    });
+    const bitonicModule = device.createShaderModule({
+      label: "astro-3dgs-bitonic-sort-wgsl",
+      code: ASTRO_SPLAT_BITONIC_SORT_WGSL,
+    });
+    const renderModule = device.createShaderModule({
+      label: "astro-3dgs-render-wgsl",
+      code: ASTRO_SPLAT_RENDER_WGSL,
+    });
+    const toneMapModule = hasHdrTarget
+      ? device.createShaderModule({
+          label: "astro-3dgs-tonemap-wgsl",
+          code: ASTRO_SPLAT_TONEMAP_WGSL,
+        })
+      : null;
 
-  const bitonicBindGroupLayout = typeof device.createBindGroupLayout === "function"
-    ? device.createBindGroupLayout({
-        label: "astro-3dgs-bitonic-bgl",
-        entries: [
-          {
-            binding: 0,
-            visibility: 4, // GPUShaderStage.COMPUTE
-            buffer: { type: "uniform", hasDynamicOffset: true },
-          },
-          {
-            binding: 1,
-            visibility: 4, // GPUShaderStage.COMPUTE
-            buffer: { type: "storage" },
-          },
-        ],
-      })
-    : null;
+    // Compute pipelines
+    projectPipeline = device.createComputePipeline({
+      label: "astro-3dgs-project-pipeline",
+      layout: "auto",
+      compute: {
+        module: projectModule,
+        entryPoint: "main",
+      },
+    });
 
-  const bitonicPipelineLayout = bitonicBindGroupLayout && typeof device.createPipelineLayout === "function"
-    ? device.createPipelineLayout({
-        label: "astro-3dgs-bitonic-pl",
-        bindGroupLayouts: [bitonicBindGroupLayout],
-      })
-    : "auto";
+    bitonicBindGroupLayout = typeof device.createBindGroupLayout === "function"
+      ? device.createBindGroupLayout({
+          label: "astro-3dgs-bitonic-bgl",
+          entries: [
+            {
+              binding: 0,
+              visibility: 4, // GPUShaderStage.COMPUTE
+              buffer: { type: "uniform", hasDynamicOffset: true },
+            },
+            {
+              binding: 1,
+              visibility: 4, // GPUShaderStage.COMPUTE
+              buffer: { type: "storage" },
+            },
+          ],
+        })
+      : null;
 
-  const bitonicSortPipeline = device.createComputePipeline({
-    label: "astro-3dgs-bitonic-sort-pipeline",
-    layout: bitonicPipelineLayout,
-    compute: {
-      module: bitonicModule,
-      entryPoint: "main",
-    },
-  });
+    const bitonicPipelineLayout = bitonicBindGroupLayout && typeof device.createPipelineLayout === "function"
+      ? device.createPipelineLayout({
+          label: "astro-3dgs-bitonic-pl",
+          bindGroupLayouts: [bitonicBindGroupLayout],
+        })
+      : "auto";
 
-  function makeRenderPipeline(label, blend, format = targetFormat) {
-    return device.createRenderPipeline({
+    bitonicSortPipeline = device.createComputePipeline({
+      label: "astro-3dgs-bitonic-sort-pipeline",
+      layout: bitonicPipelineLayout,
+      compute: {
+        module: bitonicModule,
+        entryPoint: "main",
+      },
+    });
+
+    const makeRenderPipeline = (label, blend, format = targetFormat) => device.createRenderPipeline({
       label,
       layout: "auto",
       vertex: {
@@ -1099,65 +1142,83 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
         topology: "triangle-strip",
       },
     });
+
+    thinRenderPipeline = makeRenderPipeline(
+      "astro-3dgs-render-thin",
+      {
+        color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+        alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      },
+      hasHdrTarget ? ASTRO_SPLAT_HDR_FORMAT : targetFormat,
+    );
+
+    beerLambertRenderPipeline = makeRenderPipeline("astro-3dgs-render-beer-lambert", {
+      color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+    });
+
+    toneMapPipeline = hasHdrTarget && toneMapModule
+      ? device.createRenderPipeline({
+          label: "astro-3dgs-tonemap",
+          layout: "auto",
+          vertex: {
+            module: toneMapModule,
+            entryPoint: "vs_tonemap",
+          },
+          fragment: {
+            module: toneMapModule,
+            entryPoint: "fs_tonemap",
+            targets: [
+              {
+                format: targetFormat,
+              },
+            ],
+          },
+          primitive: {
+            topology: "triangle-list",
+          },
+        })
+      : null;
+
+    // Persistent uniform buffers
+    projectUniformBuffer = trackBuffer({
+      label: "astro-3dgs-project-uniforms",
+      size: ASTRO_SPLAT_PROJECT_UNIFORMS_BYTES,
+      usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+    });
+
+    renderUniformBuffer = trackBuffer({
+      label: "astro-3dgs-render-uniforms",
+      size: ASTRO_SPLAT_RENDER_UNIFORMS_BYTES,
+      usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+    });
+
+    toneMapUniformBuffer = hasHdrTarget
+      ? trackBuffer({
+          label: "astro-3dgs-tonemap-uniforms",
+          size: ASTRO_SPLAT_TONEMAP_UNIFORMS_BYTES,
+          usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+        })
+      : null;
+  } catch (initErr) {
+    disposed = true;
+    if (uncapturedListenerAttached && typeof device.removeEventListener === "function") {
+      try {
+        device.removeEventListener("uncapturederror", uncapturedErrorHandler);
+      } catch {
+        // ignore listener removal failure during init rollback
+      }
+    }
+    for (const buf of Array.from(activeBuffers)) {
+      releaseBuffer(buf);
+    }
+    activeBuffers.clear();
+    for (const tex of Array.from(activeTextures)) {
+      releaseTexture(tex);
+    }
+    activeTextures.clear();
+    throw initErr;
   }
-
-  const thinRenderPipeline = makeRenderPipeline(
-    "astro-3dgs-render-thin",
-    {
-      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-    },
-    hasHdrTarget ? ASTRO_SPLAT_HDR_FORMAT : targetFormat,
-  );
-
-  const beerLambertRenderPipeline = makeRenderPipeline("astro-3dgs-render-beer-lambert", {
-    color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-  });
-
-  const toneMapPipeline = hasHdrTarget && toneMapModule
-    ? device.createRenderPipeline({
-        label: "astro-3dgs-tonemap",
-        layout: "auto",
-        vertex: {
-          module: toneMapModule,
-          entryPoint: "vs_tonemap",
-        },
-        fragment: {
-          module: toneMapModule,
-          entryPoint: "fs_tonemap",
-          targets: [
-            {
-              format: targetFormat,
-            },
-          ],
-        },
-        primitive: {
-          topology: "triangle-list",
-        },
-      })
-    : null;
-
-  // Persistent uniform buffers
-  const projectUniformBuffer = trackBuffer({
-    label: "astro-3dgs-project-uniforms",
-    size: ASTRO_SPLAT_PROJECT_UNIFORMS_BYTES,
-    usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
-  });
-
-  const renderUniformBuffer = trackBuffer({
-    label: "astro-3dgs-render-uniforms",
-    size: ASTRO_SPLAT_RENDER_UNIFORMS_BYTES,
-    usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
-  });
-
-  const toneMapUniformBuffer = hasHdrTarget
-    ? trackBuffer({
-        label: "astro-3dgs-tonemap-uniforms",
-        size: ASTRO_SPLAT_TONEMAP_UNIFORMS_BYTES,
-        usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
-      })
-    : null;
 
   // Dynamic storage buffers (reallocated cleanly when splat count grows)
   let splatStorageBuffer = null;
@@ -1192,30 +1253,48 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
 
   function ensureHdrTexture(width, height) {
     if (!hasHdrTarget || !toneMapPipeline || !toneMapUniformBuffer) return null;
-    const w = Math.max(1, Math.floor(Number(width) || 1));
-    const h = Math.max(1, Math.floor(Number(height) || 1));
+    const rawW = Number(width);
+    const rawH = Number(height);
+    const w = Number.isFinite(rawW) && rawW > 0 ? Math.max(1, Math.floor(rawW)) : 1;
+    const h = Number.isFinite(rawH) && rawH > 0 ? Math.max(1, Math.floor(rawH)) : 1;
     if (hdrTexture && hdrTextureView && hdrWidth === w && hdrHeight === h && toneMapBindGroup) {
       return { texture: hdrTexture, view: hdrTextureView, bindGroup: toneMapBindGroup };
     }
     releaseTexture(hdrTexture);
-    hdrTexture = device.createTexture({
+    hdrTexture = null;
+    hdrTextureView = null;
+    toneMapBindGroup = null;
+    hdrWidth = 0;
+    hdrHeight = 0;
+    const nextTex = device.createTexture({
       label: "astro-3dgs-hdr-accum",
       size: { width: w, height: h, depthOrArrayLayers: 1 },
       format: ASTRO_SPLAT_HDR_FORMAT,
       usage: GPU_TEX_USAGE_RENDER_ATTACHMENT | GPU_TEX_USAGE_TEXTURE_BINDING,
     });
-    activeTextures.add(hdrTexture);
-    hdrTextureView = hdrTexture.createView();
-    hdrWidth = w;
-    hdrHeight = h;
-    toneMapBindGroup = device.createBindGroup({
-      label: "astro-3dgs-tonemap-bg",
-      layout: toneMapPipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: toneMapUniformBuffer } },
-        { binding: 1, resource: hdrTextureView },
-      ],
-    });
+    if (!nextTex) {
+      return null;
+    }
+    activeTextures.add(nextTex);
+    try {
+      const nextView = nextTex.createView();
+      const nextBindGroup = device.createBindGroup({
+        label: "astro-3dgs-tonemap-bg",
+        layout: toneMapPipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: toneMapUniformBuffer } },
+          { binding: 1, resource: nextView },
+        ],
+      });
+      hdrTexture = nextTex;
+      hdrTextureView = nextView;
+      hdrWidth = w;
+      hdrHeight = h;
+      toneMapBindGroup = nextBindGroup;
+    } catch (err) {
+      releaseTexture(nextTex);
+      throw err;
+    }
     return { texture: hdrTexture, view: hdrTextureView, bindGroup: toneMapBindGroup };
   }
 
@@ -1337,12 +1416,15 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       const neededPasses = Math.max(1, schedule.passCount);
       if (!bitonicUniformBuffer || neededPasses > bitonicPassCapacity) {
         releaseBuffer(bitonicUniformBuffer);
-        bitonicPassCapacity = neededPasses;
-        bitonicUniformBuffer = trackBuffer({
+        bitonicUniformBuffer = null;
+        bitonicPassCapacity = 0;
+        const nextBitonicBuf = trackBuffer({
           label: "astro-3dgs-bitonic-uniforms",
-          size: bitonicPassCapacity * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES,
+          size: neededPasses * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES,
           usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
         });
+        bitonicUniformBuffer = nextBitonicBuf;
+        bitonicPassCapacity = neededPasses;
       }
 
       // Pre-populate bitonic uniform slices for every (stage, step) pass
@@ -1362,22 +1444,43 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       }
 
       rebuildBindGroups();
+    } catch (allocErr) {
+      releaseBuffer(splatStorageBuffer);
+      releaseBuffer(projectedBuffer);
+      releaseBuffer(sortBuffer);
+      splatStorageBuffer = null;
+      projectedBuffer = null;
+      sortBuffer = null;
+      splatCount = 0;
+      paddedSortCount = 0;
+      uploadedTotalWeight = 0;
+      lastSortState = null;
+      rebuildBindGroups();
+      throw allocErr;
     } finally {
       if (hasErrorScope) {
-        Promise.resolve(device.popErrorScope())
-          .then((valErr) => {
-            if (valErr && !disposed && typeof options.onUncapturedError === "function") {
-              options.onUncapturedError(valErr);
-            }
-          })
-          .catch(() => {});
-        Promise.resolve(device.popErrorScope())
-          .then((oomErr) => {
-            if (oomErr && !disposed && typeof options.onUncapturedError === "function") {
-              options.onUncapturedError(oomErr);
-            }
-          })
-          .catch(() => {});
+        try {
+          Promise.resolve(device.popErrorScope())
+            .then((valErr) => {
+              if (valErr && !disposed && typeof opts.onUncapturedError === "function") {
+                opts.onUncapturedError(valErr);
+              }
+            })
+            .catch(() => {});
+        } catch {
+          // ignore synchronous popErrorScope error during cleanup
+        }
+        try {
+          Promise.resolve(device.popErrorScope())
+            .then((oomErr) => {
+              if (oomErr && !disposed && typeof opts.onUncapturedError === "function") {
+                opts.onUncapturedError(oomErr);
+              }
+            })
+            .catch(() => {});
+        } catch {
+          // ignore synchronous popErrorScope error during cleanup
+        }
       }
     }
   }
@@ -1390,13 +1493,19 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     ensureUsable();
     const packed = packSplatsToWebGPUStorageBuffer(splatData);
     allocateSplatBuffers(packed.count);
-    splatCount = packed.count;
-    uploadedTotalWeight = packed.totalWeight;
     uploadGeneration += 1;
     lastSortState = null;
-    if (splatCount > 0 && splatStorageBuffer) {
-      device.queue.writeBuffer(splatStorageBuffer, 0, packed.buffer);
+    if (packed.count > 0 && splatStorageBuffer) {
+      try {
+        device.queue.writeBuffer(splatStorageBuffer, 0, packed.buffer);
+      } catch (err) {
+        splatCount = 0;
+        uploadedTotalWeight = 0;
+        throw err;
+      }
     }
+    splatCount = packed.count;
+    uploadedTotalWeight = packed.totalWeight;
     return {
       count: splatCount,
       paddedSortCount,
@@ -1459,6 +1568,20 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       };
     }
 
+    if (!frame || typeof frame !== "object") {
+      throw new Error("render() requires a frame object with viewMatrix, projMatrix, viewport, and focal");
+    }
+    if (!frame.viewMatrix || frame.viewMatrix.length !== 16 || !frame.projMatrix || frame.projMatrix.length !== 16) {
+      throw new Error("render() requires 16-element viewMatrix and projMatrix");
+    }
+    if (!frame.viewport || frame.viewport.length < 2 || !frame.focal || frame.focal.length < 2) {
+      throw new Error("render() requires 2-element viewport and focal");
+    }
+    const rawVpW = Number(frame.viewport[0]);
+    const rawVpH = Number(frame.viewport[1]);
+    const vpW = Number.isFinite(rawVpW) && rawVpW > 0 ? rawVpW : 1.0;
+    const vpH = Number.isFinite(rawVpH) && rawVpH > 0 ? rawVpH : 1.0;
+
     const activeSigmaRadius = Math.max(
       0.5,
       Number.isFinite(frame.sigmaRadius) ? frame.sigmaRadius : sigmaRadius,
@@ -1498,8 +1621,8 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     // Populate ProjectUniforms (176 bytes)
     projectUniformF32.set(frame.viewMatrix, 0);
     projectUniformF32.set(frame.projMatrix, 16);
-    projectUniformF32[32] = frame.viewport[0];
-    projectUniformF32[33] = frame.viewport[1];
+    projectUniformF32[32] = vpW;
+    projectUniformF32[33] = vpH;
     projectUniformF32[34] = frame.focal[0];
     projectUniformF32[35] = frame.focal[1];
     projectUniformF32[36] = activeSigmaRadius;
@@ -1513,8 +1636,8 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     device.queue.writeBuffer(projectUniformBuffer, 0, projectUniformScratch);
 
     // Populate RenderUniforms (32 bytes)
-    renderUniformF32[0] = frame.viewport[0];
-    renderUniformF32[1] = frame.viewport[1];
+    renderUniformF32[0] = vpW;
+    renderUniformF32[1] = vpH;
     renderUniformF32[2] = activeSigmaRadius;
     renderUniformF32[3] = dimmingFactor;
     renderUniformU32[4] = splatCount >>> 0;
@@ -1553,7 +1676,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     if (colorView) {
       const clearColor = frame.clearValue || { r: 0, g: 0, b: 0, a: 0 };
       if (!isBeerLambert && hasHdrTarget && toneMapPipeline) {
-        const hdr = ensureHdrTexture(frame.viewport[0], frame.viewport[1]);
+        const hdr = ensureHdrTexture(vpW, vpH);
         if (hdr) {
           // Pass 3a: Accumulate optically-thin splats in rgba16float HDR target without 8-bit clipping
           const accumPass = encoder.beginRenderPass({
@@ -1654,8 +1777,13 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    if (typeof device.removeEventListener === "function") {
-      device.removeEventListener("uncapturederror", uncapturedErrorHandler);
+    if (uncapturedListenerAttached && typeof device.removeEventListener === "function") {
+      try {
+        device.removeEventListener("uncapturederror", uncapturedErrorHandler);
+      } catch {
+        // ignore listener removal failure during teardown
+      }
+      uncapturedListenerAttached = false;
     }
     for (const buf of Array.from(activeBuffers)) {
       releaseBuffer(buf);
@@ -1739,15 +1867,17 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
  * @param {(reason: string) => void} [options.onFallback]
  */
 export async function createAstroSplatBackend(options = {}) {
-  const preferWebGPU = options.preferWebGPU !== false;
+  const opts = options && typeof options === "object" ? options : {};
+  const preferWebGPU = opts.preferWebGPU !== false;
   let activeBackend = null;
   let activeKind = "none";
-  let activeCanvas = options.canvas || null;
+  let activeCanvas = opts.canvas || null;
   let webgpuContextAcquired = false;
   let fallbackReason = null;
   let disposed = false;
+  let runtimeFailed = false;
   let lastUploadedSplats = null;
-  let currentMode = options.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
+  let currentMode = opts.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
     ? ASTRO_SPLAT_MODE_BEER_LAMBERT
     : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
 
@@ -1756,11 +1886,11 @@ export async function createAstroSplatBackend(options = {}) {
   }
 
   function createFallbackCanvasCandidate(sourceCanvas) {
-    if (typeof options.createFallbackCanvas === "function") {
-      return options.createFallbackCanvas(sourceCanvas);
+    if (typeof opts.createFallbackCanvas === "function") {
+      return opts.createFallbackCanvas(sourceCanvas);
     }
-    if (options.fallbackCanvas) {
-      return options.fallbackCanvas;
+    if (opts.fallbackCanvas) {
+      return opts.fallbackCanvas;
     }
     const doc = sourceCanvas?.ownerDocument || (typeof document !== "undefined" ? document : null);
     if (doc && typeof doc.createElement === "function") {
@@ -1792,7 +1922,7 @@ export async function createAstroSplatBackend(options = {}) {
   }
 
   function resolveWebGL2Context() {
-    if (options.gl) return options.gl;
+    if (opts.gl) return opts.gl;
 
     // If the original canvas has not been locked to a WebGPU context yet,
     // acquire WebGL2 directly on it.
@@ -1855,7 +1985,7 @@ export async function createAstroSplatBackend(options = {}) {
     }
   }
 
-  function initWebGL2Fallback(reason, preResolvedGl = null) {
+  function initWebGL2Fallback(reason, preResolvedGl = null, { rethrowUploadError = true } = {}) {
     fallbackReason = reason;
     if (activeBackend) {
       try {
@@ -1874,30 +2004,49 @@ export async function createAstroSplatBackend(options = {}) {
       );
     }
 
-    activeBackend = createAstroSplatWebGL2Renderer(gl, {
-      mode: currentMode,
-      sigmaRadius: options.sigmaRadius,
-      lowPassVar: options.lowPassVar,
-    });
+    try {
+      activeBackend = createAstroSplatWebGL2Renderer(gl, {
+        mode: currentMode,
+        sigmaRadius: opts.sigmaRadius,
+        lowPassVar: opts.lowPassVar,
+      });
+    } catch (glErr) {
+      activeKind = "none";
+      throw glErr;
+    }
     activeKind = "webgl2";
 
     if (lastUploadedSplats) {
-      if (isRawCgsBuffer(lastUploadedSplats)) {
-        const decoded = activeBackend.uploadProgressivePrefix(lastUploadedSplats, 1.0);
-        lastUploadedSplats = decoded;
-      } else {
-        activeBackend.uploadSplats(lastUploadedSplats);
+      try {
+        if (isRawCgsBuffer(lastUploadedSplats)) {
+          const decoded = activeBackend.uploadProgressivePrefix(lastUploadedSplats, 1.0);
+          lastUploadedSplats = decoded;
+        } else {
+          activeBackend.uploadSplats(lastUploadedSplats);
+        }
+      } catch (uploadErr) {
+        if (rethrowUploadError) {
+          throw uploadErr;
+        }
+        try {
+          activeBackend.uploadSplats({ count: 0 });
+        } catch {
+          // ignore secondary reset error after failed fallback re-upload
+        }
+        const uploadMsg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr);
+        fallbackReason = `${reason} (splat re-upload failed: ${uploadMsg})`;
+        lastUploadedSplats = null;
       }
     }
-    if (typeof options.onFallback === "function") {
-      options.onFallback(reason);
+    if (typeof opts.onFallback === "function") {
+      opts.onFallback(fallbackReason);
     }
   }
 
   if (preferWebGPU) {
     const probe = await probeWebGPUCapability({
-      gpu: options.gpu,
-      powerPreference: options.powerPreference,
+      gpu: opts.gpu,
+      powerPreference: opts.powerPreference,
     });
 
     if (probe.available && probe.adapter) {
@@ -1928,6 +2077,15 @@ export async function createAstroSplatBackend(options = {}) {
           Object.keys(requiredLimits).length > 0
             ? await probe.adapter.requestDevice({ requiredLimits })
             : await probe.adapter.requestDevice();
+        if (
+          !device ||
+          typeof device.createShaderModule !== "function" ||
+          !device.queue ||
+          typeof device.queue.writeBuffer !== "function" ||
+          typeof device.queue.submit !== "function"
+        ) {
+          throw new Error("WebGPU adapter.requestDevice() returned an invalid or null device");
+        }
         ownedDevice = device;
         let context = null;
         if (activeCanvas && typeof activeCanvas.getContext === "function") {
@@ -1939,7 +2097,7 @@ export async function createAstroSplatBackend(options = {}) {
           if (typeof context.configure === "function") {
             context.configure({
               device,
-              format: options.format || probe.preferredFormat,
+              format: opts.format || probe.preferredFormat,
               alphaMode: "premultiplied",
             });
             ownedContext = context;
@@ -1953,10 +2111,19 @@ export async function createAstroSplatBackend(options = {}) {
           device.pushErrorScope("validation");
         }
         const handleRuntimeWebGPUFailure = (reason) => {
-          if (disposed) return;
+          if (disposed || runtimeFailed) return;
+          runtimeFailed = true;
           const gl = resolveWebGL2Context();
           if (gl) {
-            initWebGL2Fallback(reason, gl);
+            try {
+              initWebGL2Fallback(reason, gl, { rethrowUploadError: false });
+            } catch (fbErr) {
+              const fbMsg = fbErr instanceof Error ? fbErr.message : String(fbErr);
+              fallbackReason = `${reason} (WebGL2 fallback failed: ${fbMsg})`;
+              activeBackend = null;
+              activeKind = "none";
+              releaseOwnedWebGPU();
+            }
           } else {
             fallbackReason = `${reason} (WebGL2 fallback unavailable)`;
             if (activeBackend) {
@@ -1974,9 +2141,9 @@ export async function createAstroSplatBackend(options = {}) {
         try {
           activeBackend = createAstroSplatWebGPURenderer(device, {
             mode: currentMode,
-            sigmaRadius: options.sigmaRadius,
-            lowPassVar: options.lowPassVar,
-            format: options.format || probe.preferredFormat,
+            sigmaRadius: opts.sigmaRadius,
+            lowPassVar: opts.lowPassVar,
+            format: opts.format || probe.preferredFormat,
             context,
             onDeviceLost: (info) => {
               const lostMsg = info?.message || info?.reason || "WebGPU device lost";
@@ -1999,16 +2166,22 @@ export async function createAstroSplatBackend(options = {}) {
         }
         if (hasErrorScope) {
           const validationErr = await device.popErrorScope();
-          if (validationErr) {
+          if (disposed || runtimeFailed) {
+            // Runtime device loss / uncaptured error already transitioned or disposed the backend
+          } else if (validationErr) {
             throw new Error(
               `WebGPU pipeline validation failed: ${validationErr.message || String(validationErr)}`,
             );
           }
         }
-        activeKind = "webgpu";
+        if (!disposed && !runtimeFailed) {
+          activeKind = "webgpu";
+        }
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        initWebGL2Fallback(reason);
+        if (!disposed && !runtimeFailed) {
+          const reason = err instanceof Error ? err.message : String(err);
+          initWebGL2Fallback(reason);
+        }
       }
     } else {
       initWebGL2Fallback(probe.reason);
@@ -2111,12 +2284,15 @@ export async function createAstroSplatBackend(options = {}) {
     dispose() {
       if (disposed) return;
       disposed = true;
-      if (activeBackend) {
-        activeBackend.dispose();
+      try {
+        if (activeBackend) {
+          activeBackend.dispose();
+        }
+      } finally {
         activeBackend = null;
+        releaseOwnedWebGPU();
+        lastUploadedSplats = null;
       }
-      releaseOwnedWebGPU();
-      lastUploadedSplats = null;
     },
   };
 }
