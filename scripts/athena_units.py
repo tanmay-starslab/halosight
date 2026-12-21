@@ -97,6 +97,10 @@ _TIME_TO_S: dict[str, float] = {
 }
 
 
+def _is_bool(value: Any) -> bool:
+    return isinstance(value, bool) or (np is not None and isinstance(value, np.bool_))
+
+
 def _reject_nonfinite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON numeric constant {token!r} is not allowed in Athena++ units")
 
@@ -104,7 +108,7 @@ def _reject_nonfinite_json_constant(token: str) -> Any:
 def _load_strict_json(raw_text: str, *, source_name: str) -> dict[str, Any]:
     try:
         data = json.loads(raw_text, parse_constant=_reject_nonfinite_json_constant)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"{source_name}: invalid JSON ({exc})") from None
     if not isinstance(data, dict):
         raise ValueError(f"{source_name}: expected a JSON object, got {type(data).__name__}")
@@ -113,9 +117,11 @@ def _load_strict_json(raw_text: str, *, source_name: str) -> dict[str, Any]:
 
 def _validate_raw_path_string(raw_path: str | Path, *, label: str) -> str:
     text = os.fspath(raw_path)
+    if not isinstance(text, str):
+        raise ValueError(f"{label} path must be a string path, got {type(text).__name__}")
     if not text or not text.strip():
         raise ValueError(f"{label} path must be non-empty")
-    if "\x00" in text or any(ord(ch) < 32 for ch in text):
+    if "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         raise ValueError(f"{label} path contains invalid control characters")
     return text
 
@@ -123,25 +129,34 @@ def _validate_raw_path_string(raw_path: str | Path, *, label: str) -> str:
 def ensure_no_escaping_symlink(candidate: str | Path, *, label: str = "athena_units.json") -> Path:
     """Reject symlinks (at leaf or any parent directory) whose resolved target escapes their parent directory."""
     text = _validate_raw_path_string(candidate, label=label)
-    abs_cand = os.path.abspath(text)
-    parts = Path(abs_cand).parts
-    if parts:
-        cur = Path(parts[0])
-        for part in parts[1:]:
-            cur = cur / part
-            cur_str = os.fspath(cur)
-            if os.path.islink(cur_str):
-                real_dir = os.path.realpath(os.path.dirname(cur_str))
-                real_cur = os.path.realpath(cur_str)
-                try:
-                    in_dir = os.path.commonpath([real_dir, real_cur]) == real_dir
-                except ValueError:
-                    in_dir = False
-                if not in_dir:
-                    raise PermissionError(
-                        f"Refusing symlink escaping snapshot directory: {os.path.basename(cur_str)}"
-                    )
-    return Path(os.path.realpath(abs_cand))
+    if os.path.isabs(text):
+        drive, _ = os.path.splitdrive(text)
+        cur = Path(drive + os.sep if drive else os.sep)
+        raw_parts = Path(text).parts[1:]
+    else:
+        cur = Path(os.getcwd())
+        raw_parts = Path(text).parts
+    for part in raw_parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            cur = cur.parent
+            continue
+        cur = cur / part
+        cur_str = os.fspath(cur)
+        if os.path.islink(cur_str):
+            real_dir = os.path.realpath(os.path.dirname(cur_str))
+            real_cur = os.path.realpath(cur_str)
+            try:
+                in_dir = os.path.commonpath([real_dir, real_cur]) == real_dir
+            except ValueError:
+                in_dir = False
+            if not in_dir:
+                raise PermissionError(
+                    f"Refusing symlink escaping snapshot directory: {os.path.basename(cur_str)}"
+                )
+            cur = Path(real_cur)
+    return Path(os.path.realpath(os.fspath(cur)))
 
 
 def ensure_confined_path(
@@ -179,7 +194,7 @@ def ensure_confined_path(
 
 
 def _require_positive_finite(value: Any, name: str) -> float:
-    if isinstance(value, bool):
+    if _is_bool(value):
         raise ValueError(f"Athena++ {name} must be a positive finite number, got {value!r}")
     try:
         num = float(value)
@@ -206,15 +221,14 @@ def _validate_periodicity(value: Any) -> tuple[bool, bool, bool]:
 def _parse_unit_pair(value: Any) -> tuple[float, str]:
     """Parse `[1.0, "kpc"]` or `"1 kpc"` into `(1.0, "kpc")` with positivity/finiteness checks."""
     if isinstance(value, str):
-        num, _, unit = value.strip().partition(" ")
-        value = (num, unit.strip())
-    if isinstance(value, bool):
+        parts = value.strip().split(None, 1)
+        if len(parts) != 2:
+            raise ValueError(f"Athena++ unit must be a positive finite number and a unit name, got {value!r}")
+        value = (parts[0], parts[1].strip())
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
         raise ValueError(f"Athena++ unit must be [number, unit name], got {value!r}")
-    try:
-        raw_num, unit = value
-    except (TypeError, ValueError):
-        raise ValueError(f"Athena++ unit must be [number, unit name], got {value!r}") from None
-    if isinstance(raw_num, bool):
+    raw_num, unit = value
+    if _is_bool(raw_num):
         raise ValueError(f"Athena++ unit must be a positive finite number and a unit name, got {value!r}")
     try:
         num = float(raw_num)
@@ -380,6 +394,31 @@ def calibrate_cgs_preset(raw: dict[str, Any], *, source_name: str = "athena_unit
     }
 
 
+def _as_finite_float_array(values: Any, name: str, *, strictly_positive: bool = False) -> Any:
+    if isinstance(values, (str, bytes)) or _is_bool(values):
+        raise ValueError(f"{name} must be a numeric array, got {values!r}")
+    raw = np.asarray(values)
+    if raw.dtype == np.bool_ or np.iscomplexobj(raw):
+        raise ValueError(f"{name} must contain real numeric values")
+    if raw.dtype == np.object_ and any(_is_bool(item) for item in raw.flat):
+        raise ValueError(f"{name} must contain real numeric values")
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must contain numeric values") from None
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must contain only finite values")
+    if strictly_positive and np.any(arr <= 0.0):
+        raise ValueError(f"{name} must be strictly positive")
+    return arr
+
+
+def _require_scale(scales: dict[str, Any], key: str) -> float:
+    if key not in scales:
+        raise ValueError(f"calibration['cgs_scales'] missing required key {key!r}")
+    return _require_positive_finite(scales[key], f"cgs_scales.{key}")
+
+
 def calibrate_code_arrays(
     calibration: dict[str, Any],
     *,
@@ -392,44 +431,61 @@ def calibrate_code_arrays(
     if np is None:  # pragma: no cover
         raise RuntimeError("numpy is required for array calibration")
 
+    if not isinstance(calibration, dict) or not isinstance(calibration.get("cgs_scales"), dict):
+        raise ValueError("calibration must be a dict containing a 'cgs_scales' dict")
     scales = calibration["cgs_scales"]
-    rho = np.asarray(rho_code, dtype=np.float64)
-    if not np.all(np.isfinite(rho)):
-        raise ValueError("rho_code must contain only finite values")
-    if np.any(rho <= 0.0):
-        raise ValueError("rho_code must be strictly positive")
+    rho_unit = _require_scale(scales, "rho_unit")
+    if "X_H" not in scales:
+        raise ValueError("calibration['cgs_scales'] missing required key 'X_H'")
+    x_h = _require_xh(scales["X_H"])
 
-    rho_cgs = rho * float(scales["rho_unit"])
-    nh_cm3 = rho_cgs * float(scales["X_H"]) / PROTON_MASS_G
+    rho = _as_finite_float_array(rho_code, "rho_code", strictly_positive=True)
+    with np.errstate(over="ignore"):
+        rho_cgs = rho * rho_unit
+        nh_cm3 = rho_cgs * x_h / PROTON_MASS_G
+    if not (np.all(np.isfinite(rho_cgs)) and np.all(np.isfinite(nh_cm3))):
+        raise ValueError("rho_code overflows physical CGS calibration")
     out: dict[str, Any] = {
         "rho_cgs": rho_cgs,
         "nh_cm3": nh_cm3,
     }
 
     if press_code is not None:
-        press = np.asarray(press_code, dtype=np.float64)
+        press_unit_cgs = _require_scale(scales, "press_unit_cgs")
+        temp_unit_k = _require_scale(scales, "temp_unit_k")
+        press = _as_finite_float_array(press_code, "press_code", strictly_positive=True)
         if press.shape != rho.shape:
             raise ValueError(f"press_code shape {press.shape} does not match rho_code shape {rho.shape}")
-        if not np.all(np.isfinite(press)):
-            raise ValueError("press_code must contain only finite values")
-        if np.any(press <= 0.0):
-            raise ValueError("press_code must be strictly positive")
-        out["press_cgs"] = press * float(scales["press_unit_cgs"])
-        out["temp_k"] = (press / rho) * float(scales["temp_unit_k"])
+        with np.errstate(over="ignore"):
+            press_cgs = press * press_unit_cgs
+            temp_k = (press / rho) * temp_unit_k
+        if not (np.all(np.isfinite(press_cgs)) and np.all(np.isfinite(temp_k))):
+            raise ValueError("press_code overflows physical CGS calibration")
+        out["press_cgs"] = press_cgs
+        out["temp_k"] = temp_k
 
     if vel_code is not None:
-        vel = np.asarray(vel_code, dtype=np.float64)
-        if not np.all(np.isfinite(vel)):
-            raise ValueError("vel_code must contain only finite values")
-        out["vel_cms"] = vel * float(scales["vel_unit"])
-        out["vel_kms"] = vel * (float(scales["vel_unit"]) / KM_CM)
+        vel_unit = _require_scale(scales, "vel_unit")
+        vel = _as_finite_float_array(vel_code, "vel_code")
+        with np.errstate(over="ignore"):
+            vel_cms = vel * vel_unit
+            vel_kms = vel * (vel_unit / KM_CM)
+        if not (np.all(np.isfinite(vel_cms)) and np.all(np.isfinite(vel_kms))):
+            raise ValueError("vel_code overflows physical CGS calibration")
+        out["vel_cms"] = vel_cms
+        out["vel_kms"] = vel_kms
 
     if b_code is not None:
-        bf = np.asarray(b_code, dtype=np.float64)
-        if not np.all(np.isfinite(bf)):
-            raise ValueError("b_code must contain only finite values")
-        out["b_gauss"] = bf * float(scales["b_unit_gauss"])
-        out["b_ug"] = bf * float(scales["b_unit_ug"])
+        b_unit_gauss = _require_scale(scales, "b_unit_gauss")
+        b_unit_ug = _require_scale(scales, "b_unit_ug")
+        bf = _as_finite_float_array(b_code, "b_code")
+        with np.errstate(over="ignore"):
+            b_gauss = bf * b_unit_gauss
+            b_ug = bf * b_unit_ug
+        if not (np.all(np.isfinite(b_gauss)) and np.all(np.isfinite(b_ug))):
+            raise ValueError("b_code overflows physical CGS calibration")
+        out["b_gauss"] = b_gauss
+        out["b_ug"] = b_ug
 
     return out
 
@@ -445,7 +501,10 @@ def _read_confined_json(
             raise FileNotFoundError(f"{label} not found: {resolved}")
         if not resolved.is_file():
             raise ValueError(f"{label} must be a regular file: {resolved}")
-    raw_text = resolved.read_text(encoding="utf-8")
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{resolved.name}: invalid UTF-8 ({exc})") from None
     return resolved, _load_strict_json(raw_text, source_name=resolved.name)
 
 
@@ -477,17 +536,24 @@ def load_athena_presets_catalog(
                         f"{resolved.name}: physical_constants_cgs.{key}={actual!r} mismatches {expected!r}"
                     )
 
+    raw_warning = data.get("provenance_warning")
+    if raw_warning is not None and not isinstance(raw_warning, str):
+        raise ValueError(
+            f"{resolved.name}: provenance_warning must be a string, got {type(raw_warning).__name__}"
+        )
+
     presets_raw = data.get("presets")
     if not isinstance(presets_raw, dict) or not presets_raw:
         raise ValueError(f"{resolved.name}: expected non-empty 'presets' mapping")
 
-    calibrated_presets = {
-        name: calibrate_cgs_preset(entry, source_name=f"{resolved.name}:{name}")
-        for name, entry in presets_raw.items()
-    }
+    calibrated_presets = {}
+    for name, entry in presets_raw.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{resolved.name}: preset name must be a non-empty string, got {name!r}")
+        calibrated_presets[name] = calibrate_cgs_preset(entry, source_name=f"{resolved.name}:{name}")
     return {
         "schema": data.get("schema"),
-        "provenance_warning": str(data.get("provenance_warning") or USER_CALIBRATION_NOTICE),
+        "provenance_warning": (raw_warning or "").strip() or USER_CALIBRATION_NOTICE,
         "path": str(resolved),
         "presets": calibrated_presets,
     }
@@ -517,7 +583,7 @@ def load_athena_units_file(
     resolved, user = _read_confined_json(path, allowed_root=allowed_root, label="athena_units.json")
 
     if "presets" in user:
-        if not preset:
+        if not isinstance(preset, str) or not preset.strip():
             available = ", ".join(sorted(user["presets"])) if isinstance(user["presets"], dict) else ""
             raise ValueError(
                 f"{resolved.name} is a preset catalog; specify --athena-preset NAME "
@@ -615,8 +681,23 @@ def load_athena_units_file(
 
 def preset_to_sidecar_dict(calibrated: dict[str, Any]) -> dict[str, Any]:
     """Serialize a calibrated preset into an `athena_units.json` sidecar compatible with HaloSight."""
+    if (
+        not isinstance(calibrated, dict)
+        or not isinstance(calibrated.get("cgs_scales"), dict)
+        or not isinstance(calibrated.get("parameters"), dict)
+    ):
+        raise ValueError("calibrated preset must be a dict with 'cgs_scales' and 'parameters' dicts")
     scales = calibrated["cgs_scales"]
     params = calibrated["parameters"]
+    for key in ("L_box_pc", "code_box_length", "rho_unit", "vel_unit", "length_unit_cm", "mass_unit_g", "time_unit_s"):
+        if key not in scales:
+            raise ValueError(f"calibrated preset missing cgs_scales.{key}")
+    if "X_H" not in scales:
+        raise ValueError("calibrated preset missing cgs_scales.X_H")
+    if "mu" not in params:
+        raise ValueError("calibrated preset missing parameters.mu")
+    if "calibration_origin" not in calibrated:
+        raise ValueError("calibrated preset missing calibration_origin")
     out: dict[str, Any] = {
         "calibration_origin": calibrated["calibration_origin"],
         "L_box_pc": scales["L_box_pc"],
@@ -702,7 +783,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             available = ", ".join(sorted(catalog["presets"]))
             raise ValueError(f"Unknown Athena++ preset {args.preset!r}; available presets: {available}")
         sidecar = preset_to_sidecar_dict(catalog["presets"][args.preset])
-        if args.emit_sidecar:
+        if args.emit_sidecar is not None:
             if args.allowed_dir is not None:
                 out_path = ensure_confined_path(
                     args.emit_sidecar, args.allowed_dir, must_exist=False, label="--emit-sidecar"
