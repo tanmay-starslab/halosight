@@ -39,6 +39,26 @@ const MAX_PACK_BYTES = 1024 * 1024 * 1024; // 1 GiB cap matching WebGPU maxBuffe
 const CGSSPLT_MAGIC = "CGSSPLT1";
 const CGSSPLT_VERSION = 1;
 
+let _headerCrc32Table = null;
+function computeHeaderCrc32(bytes) {
+  if (!_headerCrc32Table) {
+    const tbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let k = 0; k < 8; k += 1) {
+        c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      }
+      tbl[i] = c >>> 0;
+    }
+    _headerCrc32Table = tbl;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    crc = _headerCrc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
 /**
  * Normalize an incoming engineMode value.
  * @param {unknown} value
@@ -379,6 +399,7 @@ export function createAstroSplatStageController(options = {}) {
   const badgeEl = opts.badgeEl || null;
   let activePack = explicitDefaultPack;
   let activePackDatasetKey = null;
+  let packGen = 0;
   let loadedPack = null;
   let splatCount = 0;
   let progressiveFraction = 0;
@@ -544,6 +565,7 @@ export function createAstroSplatStageController(options = {}) {
     loadedPack = null;
     activePack = explicitDefaultPack;
     activePackDatasetKey = null;
+    packGen += 1;
     status = "idle";
     lastError = null;
   }
@@ -639,6 +661,14 @@ export function createAstroSplatStageController(options = {}) {
     }
     renderCount += 1;
     lastRenderTs = nowMs();
+
+    if (status === "error" || lastError !== null) {
+      if (status === "error") {
+        status = "ready";
+      }
+      lastError = null;
+      emitState();
+    }
 
     const t1 = typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
@@ -742,6 +772,7 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function resetPackCache() {
+    packGen += 1;
     activePack = explicitDefaultPack;
     activePackDatasetKey = null;
   }
@@ -756,21 +787,36 @@ export function createAstroSplatStageController(options = {}) {
       datasetKey !== activePackDatasetKey;
 
     if (forceRefresh || datasetChanged) {
+      packGen += 1;
       activePack = explicitDefaultPack;
       activePackDatasetKey = null;
     }
     if (activePack) return activePack;
     if (!fetchFn) return null;
+    const startPackGen = packGen;
+    const startActivationGen = activationGen;
     const base = String(getApiBase() || "").replace(/\/+$/, "");
     const resp = await fetchFn(`${base}/api/splats/status`, { signal });
-    if (signal?.aborted || disposed) {
+    if (
+      signal?.aborted ||
+      disposed ||
+      packGen !== startPackGen ||
+      activationGen !== startActivationGen ||
+      activePack !== null
+    ) {
       return null;
     }
     if (!resp || !resp.ok) {
       return null;
     }
     const data = await resp.json();
-    if (signal?.aborted || disposed) {
+    if (
+      signal?.aborted ||
+      disposed ||
+      packGen !== startPackGen ||
+      activationGen !== startActivationGen ||
+      activePack !== null
+    ) {
       return null;
     }
     const files = Array.isArray(data?.files) ? data.files : [];
@@ -843,6 +889,22 @@ export function createAstroSplatStageController(options = {}) {
       const expectedBytes = PACK_HEADER_BYTES + total * PACK_RECORD_BYTES;
       if (!Number.isSafeInteger(expectedBytes) || expectedBytes > MAX_PACK_BYTES) {
         throw new Error(`Splat pack size ${expectedBytes} bytes exceeds safety cap (${MAX_PACK_BYTES})`);
+      }
+      const flags = headView.getUint16(10, true);
+      if (flags !== 0) {
+        throw new Error(`Unsupported splat range header flags: 0x${flags.toString(16)}`);
+      }
+      const totalWeight = headView.getFloat64(24, true);
+      const boundingRadiusKpc = headView.getFloat32(32, true);
+      if (!Number.isFinite(totalWeight) || !Number.isFinite(boundingRadiusKpc) || boundingRadiusKpc < 0) {
+        throw new Error("Invalid splat range header metadata");
+      }
+      const headerCrc32 = headView.getUint32(36, true);
+      const computedHeaderCrc = computeHeaderCrc32(head.subarray(0, 36));
+      if (computedHeaderCrc !== headerCrc32) {
+        throw new Error(
+          `Splat range header CRC32 mismatch: expected 0x${headerCrc32.toString(16)}, computed 0x${computedHeaderCrc.toString(16)}`,
+        );
       }
       // Slices are written behind the original header, so the buffer grows into the exact
       // pack file and the decoder checks the header's payload CRC32 once it is complete.
@@ -1006,6 +1068,7 @@ export function createAstroSplatStageController(options = {}) {
       if (typeof msg.pack === "string" && msg.pack.trim().length > 0) {
         activePack = msg.pack;
         activePackDatasetKey = null;
+        packGen += 1;
         packRequested = true;
       }
     }
@@ -1068,6 +1131,7 @@ export function createAstroSplatStageController(options = {}) {
     splatCount = Number(res?.count) || backend.getSplatCount?.() || 0;
     progressiveFraction = Number.isFinite(rawFrac) ? Math.max(0, Math.min(1, rawFrac)) : 1.0;
     status = splatCount > 0 ? "ready" : "empty";
+    lastError = null;
     applyCanvasPresentation();
     if (splatCount > 0) {
       renderNow();

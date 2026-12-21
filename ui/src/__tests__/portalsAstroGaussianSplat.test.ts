@@ -519,8 +519,24 @@ describe('astroSplatStageController hardening', () => {
 
     throwOnRender = false;
     ctrl.scheduleRender();
+    assert.equal(ctrl.getState().status, 'ready');
+    assert.equal(ctrl.getState().error, null);
+    assert.equal(ctrl.getState().renderCount, 1);
+    assert.equal(states.at(-1)?.status, 'ready');
+    assert.equal(states.at(-1)?.error, null);
     ctrl.scheduleRender();
     assert.equal(rafCalls, 2);
+
+    // uploadSplats also clears any stale error from a prior failed render
+    throwOnRender = true;
+    ctrl.scheduleRender();
+    assert.equal(ctrl.getState().status, 'error');
+    assert.match(String(ctrl.getState().error), /mid-frame failure/);
+    throwOnRender = false;
+    ctrl.uploadSplats({ count: 4 });
+    assert.equal(ctrl.getState().status, 'ready');
+    assert.equal(ctrl.getState().error, null);
+    assert.equal(rafCalls, 3);
 
     ctrl.setAdaptiveQuality({ targetFps: 24 });
     ctrl.scheduleRender();
@@ -636,12 +652,90 @@ describe('astroSplatStageController hardening', () => {
     ctrl.dispose();
   });
 
+  it('prevents in-flight probePack from overwriting explicit pack set via setRenderMode or resetPackCache', async () => {
+    let resolveProbe!: (val: unknown) => void;
+    const mockGl = createMockWebGL2Context();
+    const pack = makeSamplePack(4);
+
+    const ctrl = createAstroSplatStageController({
+      canvas: mockGl.canvas,
+      gl: mockGl.gl,
+      gpu: null,
+      getViewer: () => makeViewer(),
+      loadBackendModule: async () => ({ createAstroSplatBackend }),
+      fetchFn: async (url: string) => {
+        if (url.includes('/api/splats/status')) {
+          return new Promise((res) => {
+            resolveProbe = res;
+          });
+        }
+        return makeRangeResp(pack, url);
+      },
+    });
+
+    const staleProbe = ctrl.probePack();
+    await ctrl.setRenderMode({ engineMode: 'astro-3dgs', pack: 'explicit.cgs-splat' });
+    assert.equal(ctrl.getState().pack, 'explicit.cgs-splat');
+
+    resolveProbe({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        files: [{ filename: 'other.cgs-splat', valid: true, splat_count: 4 }],
+      }),
+    });
+
+    assert.equal(await staleProbe, null);
+    assert.equal(ctrl.getState().pack, 'explicit.cgs-splat');
+    ctrl.dispose();
+    assert.equal(mockGl.liveCount(), 0);
+
+    // Also guard resetPackCache while probePack is in flight
+    let resolveResetProbe!: (val: unknown) => void;
+    const resetCtrl = createAstroSplatStageController({
+      fetchFn: async () =>
+        new Promise((res) => {
+          resolveResetProbe = res;
+        }),
+    });
+    const resetProbe = resetCtrl.probePack();
+    resetCtrl.resetPackCache();
+    resolveResetProbe({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        files: [{ filename: 'stale_after_reset.cgs-splat', valid: true, splat_count: 4 }],
+      }),
+    });
+    assert.equal(await resetProbe, null);
+    assert.equal(resetCtrl.getState().pack, null);
+    resetCtrl.dispose();
+  });
+
   it('rejects malformed or oversized range headers before allocating pack buffer', async () => {
     const cases = [
       { label: 'bad magic', mutate: (b: Uint8Array) => { b[0] = 0x58; }, pattern: /magic/i },
       { label: 'bad version', mutate: (b: Uint8Array) => { new DataView(b.buffer).setUint16(8, 9, true); }, pattern: /version/i },
       { label: 'bad record size', mutate: (b: Uint8Array) => { new DataView(b.buffer).setUint32(16, 128, true); }, pattern: /record size/i },
       { label: 'oversized count', mutate: (b: Uint8Array) => { new DataView(b.buffer).setUint32(12, 0xffffffff, true); }, pattern: /safety cap/i },
+      {
+        label: 'corrupt crc under 1GiB cap',
+        mutate: (b: Uint8Array) => {
+          const dv = new DataView(b.buffer);
+          dv.setUint32(12, 16_000_000, true);
+          dv.setUint32(36, dv.getUint32(36, true) ^ 0xdeadbeef, true);
+        },
+        pattern: /CRC32 mismatch/i,
+      },
+      {
+        label: 'unsupported flags under 1GiB cap',
+        mutate: (b: Uint8Array) => {
+          const dv = new DataView(b.buffer);
+          dv.setUint32(12, 16_000_000, true);
+          dv.setUint16(10, 0x0001, true);
+        },
+        pattern: /flags/i,
+      },
     ];
 
     for (const tc of cases) {
@@ -737,8 +831,34 @@ describe('gaussianSplatRenderer hardening', () => {
       1,
       1,
     );
-    assert.ok(Number.isFinite(hugeProj.det));
-    assert.ok(hugeProj.conic.every((v: number) => Number.isFinite(v)));
+    assert.ok(Number.isFinite(hugeProj.det) && hugeProj.det > 0);
+    assert.deepEqual(hugeProj.conic, [0, 0, 0]);
+    assert.equal(hugeProj.norm2D, 0);
+    assert.equal(hugeProj.truncatedNorm2D, 0);
+
+    const ultraHugeProj = projectSplatCov2D(
+      { xx: 1e280, xy: 0, xz: 0, yy: 1e280, yz: 0, zz: 1 },
+      makeIdentityMat4(),
+      1,
+      1,
+    );
+    assert.ok(Number.isFinite(ultraHugeProj.det) && ultraHugeProj.det > 0);
+    assert.deepEqual(ultraHugeProj.conic, [0, 0, 0]);
+    assert.equal(ultraHugeProj.norm2D, 0);
+    assert.equal(ultraHugeProj.truncatedNorm2D, 0);
+    assert.ok(Number.isFinite(ultraHugeProj.radiusPx));
+
+    const nanProj = projectSplatCov2D(
+      { xx: Number.NaN, xy: 0, xz: 0, yy: Number.NaN, yz: 0, zz: 1 },
+      makeIdentityMat4(),
+      1,
+      1,
+    );
+    assert.ok(Number.isFinite(nanProj.det) && nanProj.det > 0);
+    assert.ok(nanProj.conic.every((v: number) => Number.isFinite(v)));
+    assert.equal(nanProj.norm2D, 0);
+    assert.equal(nanProj.truncatedNorm2D, 0);
+    assert.ok(Number.isFinite(nanProj.cxx) && Number.isFinite(nanProj.cyy));
 
     const packed = packCgsSplats([null, { position: [0, 0, -5], scale: [1, 1, 1], weight: 2 }], null as unknown as Record<string, unknown>);
     const decoded = decodeProgressiveSplatPrefix(packed, 1.0, null as unknown as Record<string, unknown>);

@@ -260,6 +260,7 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
   const rawLowPass = Number(opts.lowPassVariance);
   const lowPass = Number.isFinite(rawLowPass) ? Math.max(0.0, rawLowPass) : 0.0;
   const rawSigma = Number(opts.sigmaRadius);
+  // Non-positive or non-finite sigmaRadius falls back to the 3-sigma default rather than clamping to 0.5.
   const sigmaRadius = Number.isFinite(rawSigma) && rawSigma > 0 ? Math.max(0.5, rawSigma) : 3.0;
 
   // Camera-space 3D covariance: Sigma_cam = W * Sigma_3D * W^T
@@ -340,20 +341,69 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
 
   // Numerically stable symmetric 2x2 eigen-decomposition
   // Avoids catastrophic cancellation for extreme aspect ratios (e.g. 10:1:1 filaments)
-  const mid = 0.5 * (cxx + cyy);
-  const halfDiff = 0.5 * (cxx - cyy);
-  const disc = Math.hypot(halfDiff, cxy);
+  const covFinite = Number.isFinite(cxx) && Number.isFinite(cyy) && Number.isFinite(cxy);
+  const scaleDown =
+    covFinite && (Math.abs(cxx) > 1e150 || Math.abs(cyy) > 1e150 || Math.abs(cxy) > 1e150)
+      ? 1e-160
+      : 1.0;
 
-  const rawLambda1 = mid + disc;
-  const rawLambda2 = mid - disc;
-  const lambda1 = Number.isFinite(rawLambda1) ? Math.max(MIN_EIGENVALUE, rawLambda1) : MIN_EIGENVALUE;
-  const lambda2 = Number.isFinite(rawLambda2) ? Math.max(MIN_EIGENVALUE, rawLambda2) : MIN_EIGENVALUE;
-  const rawDet = cxx * cyy - cxy * cxy;
-  const det = Number.isFinite(rawDet) ? Math.max(MIN_EIGENVALUE * MIN_EIGENVALUE, rawDet) : MIN_EIGENVALUE * MIN_EIGENVALUE;
+  let lambda1;
+  let lambda2;
+  let det;
+  let detOverflow = false;
+  if (!covFinite) {
+    const hasNaN = Number.isNaN(cxx) || Number.isNaN(cyy) || Number.isNaN(cxy);
+    const posInf = !hasNaN && (cxx === Number.POSITIVE_INFINITY || cyy === Number.POSITIVE_INFINITY);
+    if (posInf) {
+      detOverflow = true;
+      lambda1 = Number.MAX_VALUE;
+      lambda2 = Number.isFinite(cxx)
+        ? Math.max(MIN_EIGENVALUE, cxx)
+        : (Number.isFinite(cyy) ? Math.max(MIN_EIGENVALUE, cyy) : Number.MAX_VALUE);
+      det = Number.MAX_VALUE;
+    } else {
+      lambda1 = MIN_EIGENVALUE;
+      lambda2 = MIN_EIGENVALUE;
+      det = MIN_EIGENVALUE * MIN_EIGENVALUE;
+    }
+  } else {
+    const sCxx = cxx * scaleDown;
+    const sCyy = cyy * scaleDown;
+    const sCxy = cxy * scaleDown;
+    const mid = 0.5 * (sCxx + sCyy);
+    const halfDiff = 0.5 * (sCxx - sCyy);
+    const disc = Math.hypot(halfDiff, sCxy);
+
+    const rawLambda1 = (mid + disc) / scaleDown;
+    const rawLambda2 = (mid - disc) / scaleDown;
+    lambda1 = Number.isFinite(rawLambda1)
+      ? Math.max(MIN_EIGENVALUE, rawLambda1)
+      : (rawLambda1 > 0 ? Number.MAX_VALUE : MIN_EIGENVALUE);
+    lambda2 = Number.isFinite(rawLambda2)
+      ? Math.max(MIN_EIGENVALUE, rawLambda2)
+      : (rawLambda2 > 0 ? Number.MAX_VALUE : MIN_EIGENVALUE);
+
+    const rawDet = cxx * cyy - cxy * cxy;
+    if (Number.isFinite(rawDet)) {
+      det = Math.max(MIN_EIGENVALUE * MIN_EIGENVALUE, rawDet);
+    } else {
+      const scaledDet =
+        (cxx * 1e-160) * (cyy * 1e-160) - (cxy * 1e-160) * (cxy * 1e-160);
+      if (
+        rawDet === Number.POSITIVE_INFINITY ||
+        (Number.isNaN(rawDet) && Number.isFinite(scaledDet) && scaledDet > 0)
+      ) {
+        detOverflow = true;
+        det = Number.MAX_VALUE;
+      } else {
+        det = MIN_EIGENVALUE * MIN_EIGENVALUE;
+      }
+    }
+  }
 
   // Unit major eigenvector e1 corresponding to lambda1
   let e1x, e1y;
-  if (!Number.isFinite(cxy) || Math.abs(cxy) <= 1e-15 * lambda1) {
+  if (!covFinite || !Number.isFinite(cxy) || Math.abs(cxy) <= 1e-15 * lambda1) {
     if (cxx >= cyy) {
       e1x = 1.0;
       e1y = 0.0;
@@ -388,23 +438,42 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
   const e2y = e1x;
 
   // 3-sigma (or sigmaRadius) bounding quad half-axes
-  const r1 = sigmaRadius * Math.sqrt(lambda1);
-  const r2 = sigmaRadius * Math.sqrt(lambda2);
+  const rawR1 = sigmaRadius * Math.sqrt(lambda1);
+  const rawR2 = sigmaRadius * Math.sqrt(lambda2);
+  const r1 = Number.isFinite(rawR1) ? rawR1 : Number.MAX_VALUE;
+  const r2 = Number.isFinite(rawR2) ? rawR2 : Number.MAX_VALUE;
   const majorAxis = [e1x * r1, e1y * r1];
   const minorAxis = [e2x * r2, e2y * r2];
 
   // Inverse 2x2 covariance (conic), exact infinite-support 2D Gaussian normalization
   // 1 / (2*pi*sqrt(det)), and retained-mass renormalization for truncation at sigmaRadius
-  const invDet = 1.0 / det;
-  const conic = [cyy * invDet, -cxy * invDet, cxx * invDet];
-  const norm2D = 1.0 / (TWO_PI * Math.sqrt(det));
   const retainedMass = Math.max(1e-6, 1.0 - Math.exp(-0.5 * sigmaRadius * sigmaRadius));
-  const truncatedNorm2D = norm2D / retainedMass;
+  let conic;
+  let norm2D;
+  let truncatedNorm2D;
+  if (!covFinite || detOverflow) {
+    conic = [0, 0, 0];
+    norm2D = 0;
+    truncatedNorm2D = 0;
+  } else {
+    const invDet = 1.0 / det;
+    const cInv00 = cyy * invDet;
+    const cInv01 = -cxy * invDet;
+    const cInv11 = cxx * invDet;
+    conic =
+      Number.isFinite(cInv00) && Number.isFinite(cInv01) && Number.isFinite(cInv11)
+        ? [cInv00, cInv01, cInv11]
+        : [0, 0, 0];
+    const rawNorm2D = 1.0 / (TWO_PI * Math.sqrt(det));
+    norm2D = Number.isFinite(rawNorm2D) ? rawNorm2D : 0;
+    const rawTruncNorm2D = norm2D / retainedMass;
+    truncatedNorm2D = Number.isFinite(rawTruncNorm2D) ? rawTruncNorm2D : 0;
+  }
 
   return {
-    cxx,
-    cxy,
-    cyy,
+    cxx: Number.isFinite(cxx) ? cxx : (cxx > 0 ? Number.MAX_VALUE : 0),
+    cxy: Number.isFinite(cxy) ? cxy : 0,
+    cyy: Number.isFinite(cyy) ? cyy : (cyy > 0 ? Number.MAX_VALUE : 0),
     det,
     conic,
     lambda1,
