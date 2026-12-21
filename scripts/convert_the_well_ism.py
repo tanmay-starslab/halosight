@@ -58,7 +58,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 import h5py
@@ -94,12 +97,107 @@ NH_PER_RHO_SIM = RHO_UNIT_CGS * XH_DEFAULT / PROTON_MASS_G
 
 # SimFormat::AthenaPP (code_id = 5): SfGasModel::None & is_cartesian_grid = true (crates/cgs-core/src/snapshot.rs)
 SIMFORMAT_ATHENA_PP = 5
+MAX_GRID_DIM = 512
+
+
+def _check_path(path: Path | str, name: str) -> Path:
+    raw = str(path)
+    if not raw.strip() or "\x00" in raw:
+        raise ValueError(f"Invalid {name} path: {path!r}")
+    return Path(raw)
+
+
+def _atomic_write(path: Path, write_fn) -> None:
+    """Write ``path`` atomically via a sibling temporary file + fsync, cleaning up on error."""
+    out_path = _check_path(path, "output")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            write_fn(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _reject_external_link(
+    f: h5py.File,
+    path: str,
+    _visited: frozenset[tuple[str, tuple[str, ...]]] = frozenset(),
+) -> None:
+    """Reject HDF5 external/unsupported links and external-targeting or cyclic soft links along ``path``."""
+    parts = [p for p in path.split("/") if p and p != "."]
+    if not parts:
+        raise ValueError(f"Invalid HDF5 path {path!r}")
+    prefix = ""
+    for idx, part in enumerate(parts):
+        prefix = f"{prefix}/{part}"
+        try:
+            link = f.get(prefix, getlink=True)
+        except KeyError:
+            return
+        if link is None:
+            return
+        if isinstance(link, h5py.ExternalLink):
+            raise ValueError(f"Refusing HDF5 external link at {prefix!r}")
+        if isinstance(link, h5py.SoftLink):
+            remaining = tuple(parts[idx + 1:])
+            state = (prefix, remaining)
+            if state in _visited or len(_visited) >= 32:
+                raise ValueError(f"Refusing cyclic or overly deep HDF5 soft link at {prefix!r}")
+            link_parts = [p for p in link.path.split("/") if p and p != "."]
+            base_parts = link_parts if link.path.startswith("/") else parts[:idx] + link_parts
+            target_parts = [*base_parts, *remaining]
+            if not target_parts:
+                raise ValueError(f"Invalid HDF5 soft link target at {prefix!r}: {link.path!r}")
+            target = "/" + "/".join(target_parts)
+            _reject_external_link(f, target, _visited | {state})
+            return
+        if not isinstance(link, h5py.HardLink):
+            raise ValueError(f"Refusing unsupported HDF5 link at {prefix!r}: {type(link).__name__}")
+
+
+def _validate_hdf5_dataset(
+    obj: object,
+    path: str,
+    f: h5py.File,
+    label: str = "HDF5 path",
+) -> h5py.Dataset:
+    if not isinstance(obj, h5py.Dataset):
+        raise ValueError(f"{label} {path!r} is not a dataset")
+    if obj.file.id != f.id:
+        raise ValueError(f"Refusing HDF5 dataset resolving to external file at {path!r}")
+    if obj.is_virtual:
+        raise ValueError(f"Refusing HDF5 virtual dataset at {path!r}")
+    if getattr(obj, "external", None):
+        raise ValueError(f"Refusing HDF5 external-storage dataset at {path!r}")
+    return obj
+
+
+def _require_dataset(f: h5py.File, path: str) -> h5py.Dataset:
+    _reject_external_link(f, path)
+    if path not in f:
+        raise ValueError(f"Missing required HDF5 dataset {path!r}")
+    return _validate_hdf5_dataset(f[path], path, f)
 
 
 def sha256_file(path: Path) -> str:
     """Compute lowercase SHA-256 hex digest of a file in 4 MiB chunks."""
+    file_path = _check_path(path, "input")
+    if not stat.S_ISREG(file_path.stat().st_mode):
+        raise ValueError(f"Expected a regular file for hashing: {file_path}")
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open(file_path, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected a regular file for hashing: {file_path}")
         for chunk in iter(lambda: f.read(1 << 22), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -107,17 +205,32 @@ def sha256_file(path: Path) -> str:
 
 def _read_scalar_float(f: h5py.File, path: str, attr_name: str, default: float) -> float:
     """Read a scalar simulation parameter from `scalars/<name>` or root attrs."""
+    _reject_external_link(f, path)
     if path in f:
-        val = float(np.asarray(f[path][...]).reshape(-1)[0])
+        obj = _validate_hdf5_dataset(f[path], path, f, label="HDF5 scalar path")
+        if obj.size == 0:
+            raise ValueError(f"Empty scalar dataset {path!r}")
+        raw = obj[()] if obj.ndim == 0 else obj[(0,) * obj.ndim]
     else:
-        val = float(f.attrs.get(attr_name, default))
+        raw = f.attrs.get(attr_name, default)
+    if isinstance(raw, (bool, np.bool_)):
+        raise ValueError(f"Scalar parameter {path} must be numeric, got {raw!r}")
+    arr = np.asarray(raw)
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"Scalar parameter {path} must be real numeric, got dtype={arr.dtype}")
+    if arr.size == 0:
+        raise ValueError(f"Empty scalar parameter {path!r}")
+    val = float(arr.reshape(-1)[0])
     if not math.isfinite(val):
         raise ValueError(f"Non-finite scalar parameter {path} ({val!r})")
     return val
 
 
 def _require_finite(name: str, arr: np.ndarray) -> np.ndarray:
-    """Ensure array contains only finite numeric values."""
+    """Ensure array contains only finite real numeric values."""
+    arr = np.asarray(arr)
+    if arr.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"Input field {name!r} must be real numeric, got dtype={arr.dtype}")
     if not np.isfinite(arr).all():
         raise ValueError(f"Input field {name!r} contains non-finite values")
     return arr
@@ -125,16 +238,27 @@ def _require_finite(name: str, arr: np.ndarray) -> np.ndarray:
 
 def _axis_to_cell_centers_kpc(name: str, axis: np.ndarray) -> np.ndarray:
     """Map a normalized uniform 1D axis in `[-1, 1]` or `[-1+1/N, 1-1/N]` to cell centers in kpc."""
+    axis = np.asarray(axis)
+    if axis.dtype.kind not in ("i", "u", "f"):
+        raise ValueError(f"Axis {name!r} must be real numeric, got dtype={axis.dtype}")
+    axis = axis.astype(np.float64, copy=False)
     if axis.ndim != 1 or len(axis) == 0:
         raise ValueError(f"Expected non-empty 1D axis for {name!r}, got shape {axis.shape}")
+    if not np.isfinite(axis).all():
+        raise ValueError(f"Axis {name!r} contains non-finite values")
     n = len(axis)
     if n == 1:
         if abs(float(axis[0])) > 1.0 + 1.0e-5:
             raise ValueError(f"Single-cell axis {name!r} center {axis[0]} outside [-1, 1]")
         return np.array([0.0], dtype=np.float64)
 
-    diffs = np.diff(axis)
-    if not np.all(diffs > 0.0) or not np.allclose(diffs, diffs[0], rtol=1.0e-4, atol=1.0e-6):
+    with np.errstate(over="ignore", invalid="ignore"):
+        diffs = np.diff(axis)
+    if (
+        not np.isfinite(diffs).all()
+        or not np.all(diffs > 0.0)
+        or not np.allclose(diffs, diffs[0], rtol=1.0e-4, atol=1.0e-6)
+    ):
         raise ValueError(f"Expected uniformly spaced increasing axis {name!r}")
 
     dx_kpc = BOX_SIZE_KPC / float(n)
@@ -157,63 +281,98 @@ def convert_snapshot(
     """Convert one `(traj, timestep)` 3D volume from a Well `supernova_explosion_64` HDF5 file
     into `<out_dir>/gas.cgs1`, `<out_dir>/gas.cgs1.sha256`, and `<out_dir>/manifest.json`.
     """
-    input_hdf5 = Path(input_hdf5)
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    input_hdf5 = _check_path(input_hdf5, "input_hdf5")
+    out_dir = _check_path(out_dir, "out_dir")
+    if isinstance(traj, bool) or not isinstance(traj, int):
+        raise ValueError(f"traj must be an integer, got {traj!r}")
+    if isinstance(timestep, bool) or not isinstance(timestep, int):
+        raise ValueError(f"timestep must be an integer, got {timestep!r}")
+
+    st = input_hdf5.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Input HDF5 path is not a regular file: {input_hdf5}")
     source_sha256 = sha256_file(input_hdf5)
-    source_bytes = input_hdf5.stat().st_size
+    source_bytes = st.st_size
 
     with h5py.File(input_hdf5, "r") as f:
-        n_traj = int(f.attrs.get("n_trajectories", f["t0_fields/density"].shape[0]))
-        n_steps = int(f["dimensions/time"].shape[0])
+        time_ds = _require_dataset(f, "dimensions/time")
+        x_ds = _require_dataset(f, "dimensions/x")
+        y_ds = _require_dataset(f, "dimensions/y")
+        z_ds = _require_dataset(f, "dimensions/z")
+        rho_ds = _require_dataset(f, "t0_fields/density")
+        temp_ds = _require_dataset(f, "t0_fields/temperature")
+        press_ds = _require_dataset(f, "t0_fields/pressure")
+        vel_ds = _require_dataset(f, "t1_fields/velocity")
+
+        if time_ds.ndim != 1 or time_ds.shape[0] == 0:
+            raise ValueError(f"Expected non-empty 1D 'dimensions/time', got shape {time_ds.shape}")
+        if x_ds.ndim != 1 or y_ds.ndim != 1 or z_ds.ndim != 1:
+            raise ValueError("Expected 1D coordinate axes in dimensions/{x,y,z}")
+        nx, ny, nz = int(x_ds.shape[0]), int(y_ds.shape[0]), int(z_ds.shape[0])
+        if nx == 0 or not (nx == ny == nz):
+            raise ValueError(f"Expected non-empty cubic grid, got {(nx, ny, nz)}")
+        if nx > MAX_GRID_DIM:
+            raise ValueError(f"Grid dimension {nx} exceeds safety limit MAX_GRID_DIM={MAX_GRID_DIM}")
+
+        if rho_ds.ndim != 5 or temp_ds.ndim != 5 or press_ds.ndim != 5 or vel_ds.ndim != 6:
+            raise ValueError(
+                "Expected 5D scalar fields and 6D velocity field "
+                f"(got rho={rho_ds.shape}, T={temp_ds.shape}, P={press_ds.shape}, vel={vel_ds.shape})"
+            )
+        ds_n_traj = int(rho_ds.shape[0])
+        n_steps = int(time_ds.shape[0])
+        if "n_trajectories" in f.attrs:
+            raw_ntraj = f.attrs["n_trajectories"]
+            if isinstance(raw_ntraj, (bool, np.bool_)) or not isinstance(raw_ntraj, (int, np.integer)):
+                raise ValueError(f"Invalid n_trajectories attribute: {raw_ntraj!r}")
+            attr_ntraj = int(raw_ntraj)
+            if attr_ntraj <= 0:
+                raise ValueError(f"n_trajectories attribute must be positive, got {attr_ntraj}")
+            n_traj = min(attr_ntraj, ds_n_traj)
+        else:
+            n_traj = ds_n_traj
         if not (0 <= traj < n_traj):
             raise ValueError(f"traj={traj} out of range [0, {n_traj})")
         if not (0 <= timestep < n_steps):
             raise ValueError(f"timestep={timestep} out of range [0, {n_steps})")
 
-        x_axis = _require_finite("dimensions/x", f["dimensions/x"][...].astype(np.float64))
-        y_axis = _require_finite("dimensions/y", f["dimensions/y"][...].astype(np.float64))
-        z_axis = _require_finite("dimensions/z", f["dimensions/z"][...].astype(np.float64))
-        time_myr = float(f["dimensions/time"][timestep])
-        if not math.isfinite(time_myr):
-            raise ValueError(f"Non-finite dimensions/time[{timestep}] = {time_myr!r}")
-
-        nx, ny, nz = len(x_axis), len(y_axis), len(z_axis)
-        if nx == 0 or not (nx == ny == nz):
-            raise ValueError(f"Expected non-empty cubic grid, got {(nx, ny, nz)}")
-
         expected_scalar_shape = (nx, ny, nz)
         expected_vec_shape = (nx, ny, nz, 3)
-
-        rho_sim = _require_finite(
-            "t0_fields/density",
-            np.asarray(f["t0_fields/density"][traj, timestep], dtype=np.float64),
-        )
-        temp_k_3d = _require_finite(
-            "t0_fields/temperature",
-            np.asarray(f["t0_fields/temperature"][traj, timestep], dtype=np.float64),
-        )
-        press_sim = _require_finite(
-            "t0_fields/pressure",
-            np.asarray(f["t0_fields/pressure"][traj, timestep], dtype=np.float64),
-        )
-        vel_sim = _require_finite(
-            "t1_fields/velocity",
-            np.asarray(f["t1_fields/velocity"][traj, timestep], dtype=np.float64),
-        )
-        for field_name, arr, shape in (
-            ("t0_fields/density", rho_sim, expected_scalar_shape),
-            ("t0_fields/temperature", temp_k_3d, expected_scalar_shape),
-            ("t0_fields/pressure", press_sim, expected_scalar_shape),
-            ("t1_fields/velocity", vel_sim, expected_vec_shape),
+        for field_name, ds, tail_shape in (
+            ("t0_fields/density", rho_ds, expected_scalar_shape),
+            ("t0_fields/temperature", temp_ds, expected_scalar_shape),
+            ("t0_fields/pressure", press_ds, expected_scalar_shape),
+            ("t1_fields/velocity", vel_ds, expected_vec_shape),
         ):
-            if arr.shape != shape:
-                raise ValueError(f"Field {field_name!r} has shape {arr.shape}, expected {shape}")
+            if ds.shape[0] != ds_n_traj or ds.shape[1] != n_steps or ds.shape[2:] != tail_shape:
+                raise ValueError(
+                    f"Field {field_name!r} has shape {ds.shape}, "
+                    f"expected ({ds_n_traj}, {n_steps}, {', '.join(map(str, tail_shape))})"
+                )
+
+        x_axis = _require_finite("dimensions/x", x_ds[...]).astype(np.float64, copy=False)
+        y_axis = _require_finite("dimensions/y", y_ds[...]).astype(np.float64, copy=False)
+        z_axis = _require_finite("dimensions/z", z_ds[...]).astype(np.float64, copy=False)
+        time_raw = _require_finite("dimensions/time", np.asarray(time_ds[timestep]))
+        time_myr = float(time_raw)
+
+        rho_sim = _require_finite("t0_fields/density", rho_ds[traj, timestep]).astype(np.float64, copy=False)
+        temp_k_3d = _require_finite("t0_fields/temperature", temp_ds[traj, timestep]).astype(np.float64, copy=False)
+        press_sim = _require_finite("t0_fields/pressure", press_ds[traj, timestep]).astype(np.float64, copy=False)
+        vel_sim = _require_finite("t1_fields/velocity", vel_ds[traj, timestep]).astype(np.float64, copy=False)
 
         scalar_z = _read_scalar_float(f, "scalars/Z", "Z", 1.0)
         scalar_msun = _read_scalar_float(f, "scalars/Msun", "Msun", 0.1)
         scalar_rho0 = _read_scalar_float(f, "scalars/rho0", "rho0", 44.5)
         scalar_t0 = _read_scalar_float(f, "scalars/T0", "T0", 100.0)
+        for sname, sval in (
+            ("scalars/Z", scalar_z),
+            ("scalars/Msun", scalar_msun),
+            ("scalars/rho0", scalar_rho0),
+            ("scalars/T0", scalar_t0),
+        ):
+            if sval < 0.0:
+                raise ValueError(f"Scalar parameter {sname} must be non-negative, got {sval!r}")
 
     if (rho_sim < 0.0).any():
         raise ValueError("Input field 't0_fields/density' contains negative values")
@@ -228,12 +387,13 @@ def convert_snapshot(
     cell_mass_scale_msun = M_UNIT_MSUN / float(num_cells)
 
     rho_flat = np.maximum(rho_sim.reshape(-1), 1.0e-30)
-    vx_kms = np.ascontiguousarray((vel_sim[..., 0] * V_UNIT_KMS).reshape(-1), dtype="<f4")
-    vy_kms = np.ascontiguousarray((vel_sim[..., 1] * V_UNIT_KMS).reshape(-1), dtype="<f4")
-    vz_kms = np.ascontiguousarray((vel_sim[..., 2] * V_UNIT_KMS).reshape(-1), dtype="<f4")
-    nh_cm3 = np.ascontiguousarray(rho_flat * NH_PER_RHO_SIM, dtype="<f4")
-    temp_k = np.ascontiguousarray(np.maximum(temp_k_3d.reshape(-1), 1.0), dtype="<f4")
-    mass_msun = np.ascontiguousarray(rho_flat * cell_mass_scale_msun, dtype="<f4")
+    with np.errstate(over="ignore"):
+        vx_kms = np.ascontiguousarray((vel_sim[..., 0] * V_UNIT_KMS).reshape(-1), dtype="<f4")
+        vy_kms = np.ascontiguousarray((vel_sim[..., 1] * V_UNIT_KMS).reshape(-1), dtype="<f4")
+        vz_kms = np.ascontiguousarray((vel_sim[..., 2] * V_UNIT_KMS).reshape(-1), dtype="<f4")
+        nh_cm3 = np.ascontiguousarray(rho_flat * NH_PER_RHO_SIM, dtype="<f4")
+        temp_k = np.ascontiguousarray(np.maximum(temp_k_3d.reshape(-1), 1.0), dtype="<f4")
+        mass_msun = np.ascontiguousarray(rho_flat * cell_mass_scale_msun, dtype="<f4")
 
     arrays = {
         "x_kpc": np.ascontiguousarray(xg.reshape(-1), dtype="<f4"),
@@ -275,13 +435,14 @@ def convert_snapshot(
         ),
     }
 
+    out_dir.mkdir(parents=True, exist_ok=True)
     cgs1_path = out_dir / "gas.cgs1"
-    with open(cgs1_path, "wb") as out:
-        _bridge.write_cgs1(out, meta, arrays)
+    _atomic_write(cgs1_path, lambda out: _bridge.write_cgs1(out, meta, arrays))
 
     bundle_bytes = cgs1_path.stat().st_size
     bundle_sha256 = sha256_file(cgs1_path)
-    (out_dir / "gas.cgs1.sha256").write_text(f"{bundle_sha256}  gas.cgs1\n", encoding="utf-8")
+    sha_bytes = f"{bundle_sha256}  gas.cgs1\n".encode("utf-8")
+    _atomic_write(out_dir / "gas.cgs1.sha256", lambda out: out.write(sha_bytes))
 
     object_id = f"SN64_Msun{scalar_msun}_t{timestep:02d}"
     source_rel = (
@@ -439,18 +600,25 @@ def convert_snapshot(
         },
     }
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(_bridge._sanitize_json(manifest), indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    manifest_bytes = (
+        json.dumps(_bridge._sanitize_json(manifest), indent=2, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    _atomic_write(manifest_path, lambda out: out.write(manifest_bytes))
     return manifest
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("input_hdf5", type=Path, help="Path to The Well supernova_explosion_64 HDF5 file")
     ap.add_argument("out_dir", type=Path, help="Output directory for gas.cgs1, gas.cgs1.sha256, and manifest.json")
     ap.add_argument("--traj", type=int, default=0, help="Trajectory index (default: 0)")
     ap.add_argument("--timestep", type=int, default=29, help="Timestep index (default: 29)")
-    args = ap.parse_args()
-    manifest = convert_snapshot(args.input_hdf5, args.out_dir, traj=args.traj, timestep=args.timestep)
+    args = ap.parse_args(argv)
+    try:
+        manifest = convert_snapshot(args.input_hdf5, args.out_dir, traj=args.traj, timestep=args.timestep)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(
         json.dumps(
             {
