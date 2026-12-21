@@ -37,7 +37,7 @@ export const MODEL_RECORD = Object.freeze({
 /* Hosts the local model downloads from (shown to the user before anything is fetched). */
 export const LOCAL_HOSTS = ["cdn.jsdelivr.net", "raw.githubusercontent.com", "huggingface.co"];
 
-const SECRET_KEY_RE = /([?&]|\b)(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization)([ \t]*[=:][ \t]*)(["']?)([^\s&"'<>(),;]{6,})\4/gi;
+const SECRET_KEY_RE = /([?&]|\b)(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization)(["']?[ \t]*[=:][ \t]*)(["']?)([^\s&"'<>(),;{}]{6,})\4/gi;
 const AUTH_HDR_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const URL_USERINFO_RE = /(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi;
 const KNOWN_PREFIX_RE = /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
@@ -648,7 +648,7 @@ export async function createLocalGenerate(onProgress = () => {}, importer = (url
     return content;
   };
   generate.dispose = () => {
-    try { engine?.unload?.(); } catch { /* ignore */ }
+    try { Promise.resolve(engine?.unload?.()).catch(() => {}); } catch { /* ignore */ }
     try { w.terminate(); } catch { /* gone */ }
   };
   return generate;

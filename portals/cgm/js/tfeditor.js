@@ -15,7 +15,7 @@
 //   editor.state                       a copy of the shown state;  editor.select(i) selects band i (-1: the ramp)
 // The ramp (Default ramp, Clouds) is an editable item like a band: two handles on the canvas (low end, high end at its
 // opacity), the alpha and gradient rows act on it while it is selected, and remove drops it.
-import {buildTF, wPos, posW, fmtW, W_MIN, W_MAX, PRESETS, PRESET_LABELS, MAX_BANDS, TF_W, TF_H, THOR_NOTE, NELSON16_NOTE} from "./tf.js";
+import {buildTF, wPos, posW, fmtW, W_MIN, W_MAX, PRESETS, PRESET_LABELS, MAX_BANDS, TF_W, TF_H, THOR_NOTE, NELSON16_NOTE, GMAX_DEFAULT} from "./tf.js";
 import {pixelRatio} from "./state.js";
 import {sfx} from "./uisound.js";
 
@@ -58,26 +58,43 @@ const normRamp = r => {
   if (g) out.g = g;
   return out;
 };
+const normNum = x => {
+  if (typeof x === "number") return Number.isFinite(x) ? x : NaN;
+  if (typeof x === "string" && x.trim() !== "") {
+    const v = Number(x);
+    return Number.isFinite(v) ? v : NaN;
+  }
+  return NaN;
+};
 const normBand = b => {
   if (!b || typeof b !== "object") return null;
   const out = {c: fin(b.c, 0), w: clamp(fin(b.w, 0.1), W_MIN, W_MAX), a: clamp(fin(b.a, 0.6), 0, 1), rgb: normRgb(b.rgb)};
   const g = normGrad(b.g);
   if (g) out.g = g;
-  if (Number.isFinite(Number(b.w0))) out.w0 = Number(b.w0);
+  const w0 = normNum(b.w0);
+  if (Number.isFinite(w0)) out.w0 = w0;
   return out;
 };
 const normState = s => {
-  const src = s && typeof s === "object" ? s : {};
-  return {
-    preset: typeof src.preset === "string" ? src.preset : "ramp",
-    ramp: normRamp(src.ramp),
-    bands: Array.isArray(src.bands) ? src.bands.map(normBand).filter(Boolean) : [],
-    twoD: !!src.twoD,
-    shade: clamp(fin(src.shade, 0), 0, 1),
-    emis: typeof src.emis === "string" ? src.emis : "",
-    gamma: clamp(fin(src.gamma, 1), 0, 3),
-    win: normWin(src.win),
-  };
+  const src = s && typeof s === "object" && !Array.isArray(s) ? s : {};
+  const out = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k !== "__proto__" && k !== "constructor" && k !== "prototype") out[k] = v;
+  }
+  if (typeof src.preset === "string" && src.preset) out.preset = src.preset;
+  else delete out.preset;
+  if (typeof src.field === "string" && src.field) out.field = src.field;
+  else delete out.field;
+  const gmax = normNum(src.gmax);
+  out.gmax = Number.isFinite(gmax) && gmax > 0 ? gmax : GMAX_DEFAULT;
+  out.ramp = normRamp(src.ramp);
+  out.bands = Array.isArray(src.bands) ? src.bands.map(normBand).filter(Boolean) : [];
+  out.twoD = !!src.twoD;
+  out.shade = clamp(fin(src.shade, 0), 0, 1);
+  out.emis = typeof src.emis === "string" ? src.emis : "";
+  out.gamma = clamp(fin(src.gamma, 1), 0, 4);
+  out.win = normWin(src.win);
+  return out;
 };
 const copy = s => {
   try { return JSON.parse(JSON.stringify(normState(s))); }
@@ -142,7 +159,7 @@ export function createTfEditor({onChange = () => {}} = {}) {
   { const o = document.createElement("option"); o.value = "custom"; o.textContent = "Custom (full range)"; presetSel.appendChild(o); }
   const ac = new AbortController(), {signal} = ac;
   let disposed = false;
-  let st = {preset: "ramp", ramp: null, bands: [], twoD: false, shade: 0, emis: "", gamma: 1, win: [0, 1]}, ctx = {lut: null, hist: null, hist2: null, emis: [], field: ""}, sel = 0, baked = null;
+  let st = {preset: "ramp", ramp: null, bands: [], twoD: false, shade: 0, emis: "", gamma: 1, win: [0, 1], gmax: GMAX_DEFAULT}, ctx = {lut: null, hist: null, hist2: null, emis: [], field: ""}, sel = 0, baked = null;
   const ed = {el, get state() { return copy(st); }, set, select, redraw: () => draw()};
   const span = () => Math.max(1e-6, st.win[1] - st.win[0]), nx = v => (fin(v, st.win[0]) - st.win[0]) / span(), vx = x => st.win[0] + fin(x, 0) * span();
   const band = () => (sel >= 0 ? st.bands[sel] : null), ramp = () => (sel < 0 ? st.ramp : null), item = () => band() || ramp();

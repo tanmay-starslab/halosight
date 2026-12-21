@@ -67,6 +67,10 @@ function loadTfEditorModule() {
   ]);
 }
 
+function loadTfModule() {
+  return import(`${pathToFileURL(resolve(SHARED_DIR, 'tf.js')).href}?test=${Date.now()}-${Math.random()}`);
+}
+
 function loadTierModule() {
   return import(`${pathToFileURL(resolve(SHARED_DIR, 'tier.js')).href}?test=${Date.now()}-${Math.random()}`);
 }
@@ -191,6 +195,16 @@ describe('portals/shared/js/chat.js hardening', () => {
     const malformed = chat.claudeNote(`not a url ${FAKE_API_KV}`, []);
     assert.equal(malformed.includes('cdcd'), false);
 
+    // JSON-formatted secret keys in tool results / renderAnswer must also be redacted.
+    const jsonSecret = JSON.stringify({ [`${'api'}_${'key'}`]: 'abcdef1234', safe: 'visible' });
+    await withDom(async () => {
+      const box = document.createElement('div');
+      chat.renderAnswer(box, jsonSecret, null);
+      assert.equal(box.textContent?.includes('abcdef1234'), false);
+      assert.equal(box.textContent?.includes('[redacted]'), true);
+      assert.equal(box.textContent?.includes('visible'), true);
+    });
+
     await assert.rejects(() => chat.createClaudePost('  ')({}), /not configured/);
     await assert.rejects(() => chat.createClaudePost('javascript:alert(1)')({}), /Unsupported/);
 
@@ -304,6 +318,17 @@ describe('portals/shared/js/chat.js hardening', () => {
       gen.dispose();
       assert.equal(unloaded, 1);
       assert.equal(terminated, 2);
+
+      // Rejected promise from async unload() must be handled without unhandledRejection.
+      const genAsyncReject = await chat.createLocalGenerate(() => {}, async () => ({
+        CreateWebWorkerMLCEngine: async () => ({
+          unload: () => Promise.reject(new Error(`async unload failed ${FAKE_API_KV}`)),
+          chat: { completions: { create: async () => ({ choices: [{ message: { content: '{"answer":"ok"}' } }] }) } },
+        }),
+      }));
+      genAsyncReject.dispose();
+      await new Promise(res => setTimeout(res, 0));
+      assert.equal(terminated, 3);
     } finally {
       if (origWorker === undefined) delete (globalThis as Record<string, unknown>).Worker;
       else (globalThis as Record<string, unknown>).Worker = origWorker;
@@ -597,6 +622,55 @@ describe('portals/shared/js/tfeditor.js hardening', () => {
       (ed.el.querySelector('#v3-tf-add') as HTMLButtonElement).click();
       (ed.el.querySelector('#v3-tf-reset') as HTMLButtonElement).click();
       assert.equal(events.length, beforeDispose);
+    });
+  });
+
+  it('preserves gmax, field, unset preset, gamma up to 4, and ignores non-numeric w0', async () => {
+    const { createTfEditor } = await loadTfEditorModule();
+    const { decodeTF, encodeTF, preset } = await loadTfModule();
+
+    await withDom(async (win) => {
+      const ed = createTfEditor();
+      win.document.body.appendChild(ed.el);
+      ed.el.hidden = false;
+
+      const decoded = decodeTF('R3_5_0.8_0.2_0.9~D~EnH_4~G1.2~FT', { vmin: 2, vmax: 7 });
+      assert.ok(decoded);
+      ed.set(decoded, { vmin: 2, vmax: 7 });
+      const stDecoded = ed.state;
+      assert.equal('preset' in stDecoded, false, 'missing preset must stay unset rather than defaulting to ramp');
+      assert.equal((ed.el.querySelector('#v3-tf-preset') as HTMLSelectElement).value, 'custom');
+      assert.equal(stDecoded.gmax, 1.2);
+      assert.equal(stDecoded.field, 'T');
+      assert.equal(stDecoded.gamma, 4);
+      assert.equal(encodeTF(stDecoded, { vmin: 2, vmax: 7 }), encodeTF(decoded, { vmin: 2, vmax: 7 }));
+
+      const thor = preset('thor', { vmin: 3.9, vmax: 6.3 });
+      ed.set(thor, { vmin: 3.9, vmax: 6.3 });
+      const stThor = ed.state;
+      assert.equal(stThor.preset, 'thor');
+      assert.equal(stThor.field, 'T');
+      assert.equal(stThor.gmax, thor.gmax);
+      assert.equal(encodeTF(stThor, { vmin: 3.9, vmax: 6.3 }), 'Pthor');
+
+      ed.set({
+        bands: [
+          { c: 4, w: 0.1, a: 0.5, w0: null },
+          { c: 4.5, w: 0.1, a: 0.5, w0: '' },
+          { c: 5, w: 0.1, a: 0.5, w0: false },
+          { c: 5.5, w: 0.1, a: 0.5, w0: 0.006 },
+        ],
+        gmax: -2,
+        win: [3, 6],
+      });
+      const stBands = ed.state;
+      assert.equal('w0' in stBands.bands[0], false);
+      assert.equal('w0' in stBands.bands[1], false);
+      assert.equal('w0' in stBands.bands[2], false);
+      assert.equal(stBands.bands[3].w0, 0.006);
+      assert.equal(stBands.gmax, 0.5);
+
+      ed.dispose();
     });
   });
 });
