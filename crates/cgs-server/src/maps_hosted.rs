@@ -6,8 +6,9 @@
 //! wait on the same download and parse, and a client that goes away does not stop it.
 
 use crate::routes_hosted::{
-    apply_hf_token_if_hub, cached_etag, confined_upstream_url, fetch_and_cache_to_disk_capped_with_client,
-    part_paths_for_dest, remove_confined_if_exists, safe_join_relative,
+    apply_hf_token_if_hub, cached_etag, confined_file_len, confined_upstream_url,
+    ensure_confined_cache_file, fetch_and_cache_to_disk_capped_with_client, part_paths_for_dest,
+    remove_confined_if_exists, safe_join_relative,
 };
 use crate::{hosted_raycast, maps_api::MapRenderRequest, AppState, LoadedSnapshot};
 use axum::{
@@ -541,6 +542,9 @@ fn infos() -> &'static Mutex<HashMap<String, Arc<Info>>> {
 fn resolved() -> &'static Mutex<HashMap<String, String>> {
     RESOLVED.get_or_init(Default::default)
 }
+fn resolved_key(state: &AppState, raw_id: &str) -> String {
+    format!("{}\0{raw_id}", hosted_raycast::allowed_hf_prefix(state))
+}
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -577,9 +581,11 @@ pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) ->
             }
         }
     }
-    if let Some(known) = lock(resolved()).get(raw_id).cloned() {
-        v.retain(|u| *u != known);
-        v.insert(0, known);
+    if let Some(known) = lock(resolved()).get(&resolved_key(state, raw_id)).cloned() {
+        if confined_upstream_url(&known, &prefix).is_some() {
+            v.retain(|u| *u != known);
+            v.insert(0, known);
+        }
     }
     Ok(v)
 }
@@ -627,8 +633,15 @@ fn cache_path_for(state: &AppState, url: &str) -> Option<std::path::PathBuf> {
     safe_join_relative(&state.cache.root().join("hf"), url.strip_prefix(prefix)?)
 }
 
-async fn disk_len(path: &std::path::Path) -> Option<u64> {
-    tokio::fs::metadata(path).await.ok().filter(|m| m.is_file()).map(|m| m.len())
+async fn confined_disk_len(
+    cache_root: &std::path::Path,
+    path: &std::path::Path,
+) -> std::io::Result<Option<u64>> {
+    let root = cache_root.to_path_buf();
+    let target = path.to_path_buf();
+    tokio::task::spawn_blocking(move || confined_file_len(&root, &target))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Read, check and parse the bundle at `url`; fills the caches. `Ok(None)` means this url has no
@@ -636,16 +649,28 @@ async fn disk_len(path: &std::path::Path) -> Option<u64> {
 async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>) -> Result<Option<Bundle>, HostedErr> {
     let max = max_inmem_bytes();
     let Some(cache_path) = cache_path_for(state, url) else { return Ok(None) };
+    let cache_root = state.cache.root().to_path_buf();
     if let Some(loaded) = mem_get(state, url) {
         let known = lock(infos()).get(url).cloned();
         let info = match known {
             Some(i) => i,
-            None => describe_from_disk(&cache_path, url, loaded.snapshot.len() as u64).await,
+            None => describe_from_disk(&cache_root, &cache_path, url, loaded.snapshot.len() as u64).await,
         };
         prog.set_download_skipped();
         return Ok(Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 }));
     }
-    let local = disk_len(&cache_path).await;
+    let local = match confined_disk_len(&cache_root, &cache_path).await {
+        Ok(len) => len,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(HostedErr::download_failed(
+                object_id,
+                StatusCode::FORBIDDEN.as_u16(),
+                "unsafe_cache_path",
+                format!("Refusing unsafe cache path for {object_id}: {e}"),
+            ));
+        }
+        Err(_) => None,
+    };
     let mut expect_sha: Option<String> = None;
     let total = match local {
         Some(n) => n,
@@ -666,11 +691,12 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     // bytes of a running download: the size of its partial file
     let poller = {
         let part = part_paths_for_dest(&cache_path).0;
+        let poll_root = cache_root.clone();
         let prog_poll = Arc::clone(prog);
         let h = tokio::spawn(async move {
             let mut last = 0u64;
             loop {
-                if let Some(n) = disk_len(&part).await {
+                if let Ok(Some(n)) = confined_disk_len(&poll_root, &part).await {
                     if n > last {
                         last = n;
                         prog_poll.set_bytes_done_for(dl_gen, n);
@@ -703,7 +729,19 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         }
     };
     let download_ms = if cache_header == "HIT" { 0 } else { t_dl.elapsed().as_millis() as u64 };
-    let bytes = disk_len(&cache_path).await.unwrap_or(0);
+    let bytes = match confined_disk_len(&cache_root, &cache_path).await {
+        Ok(Some(n)) => n,
+        Ok(None) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(HostedErr::download_failed(
+                object_id,
+                StatusCode::FORBIDDEN.as_u16(),
+                "unsafe_cache_path",
+                format!("Refusing unsafe cache path for {object_id}: {e}"),
+            ));
+        }
+        Err(_) => 0,
+    };
     prog.finish_download(bytes, cache_header == "HIT");
     if bytes > max {
         return Err(HostedErr::too_large(object_id, bytes));
@@ -711,19 +749,25 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     prog.set_phase(PH_PARSE);
     let t_parse = Instant::now();
     let discard = |reason: &str, msg: String| {
-        let root = state.cache.root().to_path_buf();
-        remove_confined_if_exists(&root, &cache_path);
+        remove_confined_if_exists(&cache_root, &cache_path);
         if let Some(side) = cgs_core::atlas::cache_meta_sidecar_path(&cache_path) {
-            remove_confined_if_exists(&root, &side);
+            remove_confined_if_exists(&cache_root, &side);
         }
         HostedErr::download_failed(object_id, 200, reason, msg)
     };
     // header first: a bundle too big to parse is refused before anything is allocated
+    let probe_root = cache_root.clone();
     let probe_path = cache_path.clone();
-    let header = tokio::task::spawn_blocking(move || GasSnapshot::inspect_cgs1_header(&probe_path)).await;
+    let header = tokio::task::spawn_blocking(move || {
+        let confined = ensure_confined_cache_file(&probe_root, &probe_path)
+            .map_err(|e| (false, format!("unsafe cache path: {e}")))?;
+        GasSnapshot::inspect_cgs1_header(&confined).map_err(|e| (true, e.to_string()))
+    })
+    .await;
     let header = match header {
         Ok(Ok(h)) => h,
-        Ok(Err(e)) => return Err(discard("corrupt_bundle", format!("The downloaded cells of {object_id} are not a valid bundle: {e}"))),
+        Ok(Err((true, e))) => return Err(discard("corrupt_bundle", format!("The downloaded cells of {object_id} are not a valid bundle: {e}"))),
+        Ok(Err((false, e))) => return Err(HostedErr::download_failed(object_id, StatusCode::FORBIDDEN.as_u16(), "unsafe_cache_path", format!("Refusing unsafe cache path for {object_id}: {e}"))),
         Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
     };
     let resident = hosted_raycast::resident_estimate(header.num_cells, header.num_stars, bytes);
@@ -731,10 +775,18 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
         return Err(HostedErr::too_large(object_id, bytes));
     }
     // checksum of the bytes served; checked against the server's ETag when that is a SHA-256
+    let sum_root = cache_root.clone();
     let sum_path = cache_path.clone();
-    let sha256 = match tokio::task::spawn_blocking(move || cgs_core::derived_cache::sha256_file_hex(&sum_path)).await {
+    let sha256 = match tokio::task::spawn_blocking(move || {
+        let confined = ensure_confined_cache_file(&sum_root, &sum_path)
+            .map_err(|e| (false, format!("unsafe cache path: {e}")))?;
+        cgs_core::derived_cache::sha256_file_hex(&confined).map_err(|e| (true, e.to_string()))
+    })
+    .await
+    {
         Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(discard("unreadable", format!("Could not read the downloaded cells of {object_id}: {e}"))),
+        Ok(Err((true, e))) => return Err(discard("unreadable", format!("Could not read the downloaded cells of {object_id}: {e}"))),
+        Ok(Err((false, e))) => return Err(HostedErr::download_failed(object_id, StatusCode::FORBIDDEN.as_u16(), "unsafe_cache_path", format!("Refusing unsafe cache path for {object_id}: {e}"))),
         Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
     };
     // the host's own statement of the hash: the HEAD answer, else the ETag stored with the file
@@ -742,22 +794,25 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
     if published.is_some_and(|p| !p.eq_ignore_ascii_case(&sha256)) {
         return Err(discard("sha256_mismatch", format!("The downloaded cells of {object_id} do not match their published SHA-256")));
     }
-    let (load_path, label) = (cache_path.clone(), format!("hf-option-b:{url}"));
+    let (load_root, load_path, label) = (cache_root.clone(), cache_path.clone(), format!("hf-option-b:{url}"));
     let parsed = tokio::task::spawn_blocking(move || {
-        let snap = GasSnapshot::load_cgs1_file(&load_path).map_err(|e| e.to_string())?;
+        let confined = ensure_confined_cache_file(&load_root, &load_path)
+            .map_err(|e| (false, format!("unsafe cache path: {e}")))?;
+        let snap = GasSnapshot::load_cgs1_file(&confined).map_err(|e| (true, e.to_string()))?;
         if snap.is_empty() {
-            return Err("the bundle holds no gas cells".to_string());
+            return Err((true, "the bundle holds no gas cells".to_string()));
         }
         if snap.meta.format == SimFormat::Synthetic {
-            return Err("the bundle is marked synthetic, not real simulation cells".to_string());
+            return Err((true, "the bundle is marked synthetic, not real simulation cells".to_string()));
         }
         let index = SpatialIndex::build(&snap);
-        Ok::<_, String>(Arc::new(LoadedSnapshot { snapshot: snap, index, source: label, version: 0 }))
+        Ok::<_, (bool, String)>(Arc::new(LoadedSnapshot { snapshot: snap, index, source: label, version: 0 }))
     })
     .await;
     let loaded = match parsed {
         Ok(Ok(l)) => l,
-        Ok(Err(e)) => return Err(discard("corrupt_bundle", format!("The cells of {object_id} could not be read: {e}"))),
+        Ok(Err((true, e))) => return Err(discard("corrupt_bundle", format!("The cells of {object_id} could not be read: {e}"))),
+        Ok(Err((false, e))) => return Err(HostedErr::download_failed(object_id, StatusCode::FORBIDDEN.as_u16(), "unsafe_cache_path", format!("Refusing unsafe cache path for {object_id}: {e}"))),
         Err(e) => return Err(HostedErr::download_failed(object_id, 500, "worker_panic", e.to_string())),
     };
     if let Ok(mut g) = state.object_cache.write() {
@@ -770,10 +825,19 @@ async fn load_one(state: &AppState, object_id: &str, url: &str, prog: &Arc<Prog>
 }
 
 /// Info for a bundle that another route (the raycast) loaded: hash what is on disk.
-async fn describe_from_disk(path: &std::path::Path, url: &str, n_cells: u64) -> Arc<Info> {
+async fn describe_from_disk(cache_root: &std::path::Path, path: &std::path::Path, url: &str, n_cells: u64) -> Arc<Info> {
+    let root = cache_root.to_path_buf();
     let p = path.to_path_buf();
     let (bytes, sha256) = tokio::task::spawn_blocking(move || {
-        (std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), cgs_core::derived_cache::sha256_file_hex(&p).unwrap_or_default())
+        let Ok(confined) = ensure_confined_cache_file(&root, &p) else {
+            return (0, String::new());
+        };
+        let len = std::fs::symlink_metadata(&confined)
+            .ok()
+            .filter(|m| !m.file_type().is_symlink() && m.is_file())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        (len, cgs_core::derived_cache::sha256_file_hex(&confined).unwrap_or_default())
     })
     .await
     .unwrap_or_default();
@@ -791,7 +855,7 @@ async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> Fli
         }
         match load_one(&state, &selection.object_id, url, &prog).await {
             Ok(Some(b)) => {
-                lock(resolved()).insert(selection.raw_id.clone(), url.clone());
+                lock(resolved()).insert(resolved_key(&state, &selection.raw_id), url.clone());
                 return Ok(b);
             }
             Ok(None) => {}
@@ -809,7 +873,8 @@ async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> Fli
 
 /// A bundle already parsed in memory, with its info, without touching the network.
 pub(crate) async fn peek_cached(state: &AppState, selection: &Selection) -> Option<Bundle> {
-    let known = lock(resolved()).get(&selection.raw_id).cloned()?;
+    let known = lock(resolved()).get(&resolved_key(state, &selection.raw_id)).cloned()?;
+    confined_upstream_url(&known, hosted_raycast::allowed_hf_prefix(state))?;
     let loaded = mem_get(state, &known)?;
     let info = lock(infos()).get(&known).cloned()?;
     Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 })
@@ -842,23 +907,28 @@ async fn get_bundle_within(
         }
         return Ok(b);
     }
+    let flight_key = format!(
+        "{}\0{}",
+        hosted_raycast::allowed_hf_prefix(state),
+        selection.raw_id
+    );
     let flight = {
         let mut map = lock(flights());
-        match map.get(&selection.raw_id) {
+        match map.get(&flight_key) {
             Some(f) => f.clone(),
             None => {
                 let (tx, _rx) = tokio::sync::watch::channel(None);
                 let prog = Prog::new();
                 let f = Arc::new(Flight { tx, prog: prog.clone() });
-                map.insert(selection.raw_id.clone(), f.clone());
-                let (st, sel, fl) = (state.clone(), selection.clone(), f.clone());
+                map.insert(flight_key.clone(), f.clone());
+                let (st, sel, fl, key_owned) = (state.clone(), selection.clone(), f.clone(), flight_key.clone());
                 tokio::spawn(async move {
-                    let res = run_load(st, sel.clone(), prog.clone()).await;
+                    let res = run_load(st, sel, prog.clone()).await;
                     prog.set_phase(PH_DONE);
                     {
                         let mut map = lock(flights());
-                        if map.get(&sel.raw_id).is_some_and(|cur| Arc::ptr_eq(cur, &fl)) {
-                            map.remove(&sel.raw_id);
+                        if map.get(&key_owned).is_some_and(|cur| Arc::ptr_eq(cur, &fl)) {
+                            map.remove(&key_owned);
                         }
                     }
                     let _ = fl.tx.send_replace(Some(res));
@@ -948,17 +1018,59 @@ pub(crate) async fn preflight_info(state: &AppState, selection: &Selection) -> R
         return Ok(Preflight { bytes: b.info.bytes, cached: true, n_cells: b.info.n_cells, n_cells_exact: true });
     }
     let mut failed: Option<u16> = None;
+    let cache_root = state.cache.root().to_path_buf();
     for url in candidate_urls(state, &selection.object_id, &selection.raw_id)? {
         let Some(cache_path) = cache_path_for(state, &url) else { continue };
-        if let Some(bytes) = disk_len(&cache_path).await {
+        let local_bytes = match confined_disk_len(&cache_root, &cache_path).await {
+            Ok(len) => len,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(HostedErr::new(
+                    StatusCode::FORBIDDEN,
+                    "unsafe_cache_path",
+                    format!("Refusing unsafe cache path for {}: {e}", selection.object_id),
+                    json!({ "object_id": selection.object_id }),
+                ));
+            }
+            Err(_) => None,
+        };
+        if let Some(bytes) = local_bytes {
+            let root_p = cache_root.clone();
             let p = cache_path.clone();
-            let cells = tokio::task::spawn_blocking(move || GasSnapshot::inspect_cgs1_header(&p).ok().map(|h| h.num_cells)).await.ok().flatten();
-            return Ok(Preflight {
-                bytes,
-                cached: true,
-                n_cells: cells.unwrap_or(bytes / BYTES_PER_CELL),
-                n_cells_exact: cells.is_some(),
-            });
+            let probed = tokio::task::spawn_blocking(move || {
+                let confined = ensure_confined_cache_file(&root_p, &p)
+                    .map_err(|e| (false, e.to_string()))?;
+                GasSnapshot::inspect_cgs1_header(&confined)
+                    .map(|h| h.num_cells)
+                    .map_err(|e| (true, e.to_string()))
+            })
+            .await;
+            match probed {
+                Ok(Ok(cells)) => {
+                    return Ok(Preflight {
+                        bytes,
+                        cached: true,
+                        n_cells: cells,
+                        n_cells_exact: true,
+                    });
+                }
+                Ok(Err((false, e))) => {
+                    return Err(HostedErr::new(
+                        StatusCode::FORBIDDEN,
+                        "unsafe_cache_path",
+                        format!("Refusing unsafe cache path for {}: {e}", selection.object_id),
+                        json!({ "object_id": selection.object_id }),
+                    ));
+                }
+                Ok(Err((true, _))) => {
+                    // Evict corrupt/partial cached bundle so preflight consults upstream instead
+                    // of reporting a broken file as cached and available.
+                    remove_confined_if_exists(&cache_root, &cache_path);
+                    if let Some(side) = cgs_core::atlas::cache_meta_sidecar_path(&cache_path) {
+                        remove_confined_if_exists(&cache_root, &side);
+                    }
+                }
+                Err(_) => failed = Some(500),
+            }
         }
         match head(state, &url).await {
             Head::Found(Some(bytes), _) => {
@@ -1131,6 +1243,18 @@ fn provenance_base(p: &ProvenanceInput) -> Value {
 /// origin. The box is `|u| <= half_x`, `|v| <= half_y`, `|w| <= half_depth` about the shifted
 /// centre (camera frame); it is partly outside when its farthest corner lies farther than the radius from the origin.
 pub(crate) fn footprint_vs_cutout(shift: [f64; 3], half_x: f64, half_y: f64, half_depth: f64, radius: f64) -> (bool, bool) {
+    if !shift.iter().all(|v| v.is_finite())
+        || !half_x.is_finite()
+        || half_x < 0.0
+        || !half_y.is_finite()
+        || half_y < 0.0
+        || half_depth.is_nan()
+        || half_depth < 0.0
+        || !radius.is_finite()
+        || radius < 0.0
+    {
+        return (true, true);
+    }
     // origin in the camera frame, relative to the view centre
     let o = [-shift[0], -shift[1], -shift[2]];
     let gap = |c: f64, half: f64| (c.abs() - half).max(0.0);

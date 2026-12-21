@@ -1583,3 +1583,113 @@ async fn ism_the_well_bundles_route_to_ism_the_well_web_0_for_maps() {
         }
     }
 }
+
+#[test]
+fn r4_maps_hosted_rejects_disallowed_object_ids_and_invalid_footprint() {
+    for bad_id in [".", "cgm-.", "%2e%2e", "cgm-1&foo=bar", "cgm-1\u{0007}"] {
+        let r = req(json!({ "source": "hosted_cells", "object_id": bad_id }));
+        let err = select(&r).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST, "id={bad_id:?}");
+        assert_eq!(err.code, "invalid_object_id", "id={bad_id:?}");
+    }
+
+    assert_eq!(footprint_vs_cutout([f64::NAN, 0.0, 0.0], 50.0, 50.0, 50.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([f64::INFINITY, 0.0, 0.0], 50.0, 50.0, 50.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], -1.0, 50.0, 50.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, f64::NAN, 50.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, 50.0, f64::NAN, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, 50.0, -5.0, 400.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, 50.0, 50.0, -10.0), (true, true));
+    assert_eq!(footprint_vs_cutout([0.0; 3], 50.0, 50.0, f64::INFINITY, 400.0), (false, false));
+}
+
+#[tokio::test]
+async fn r4_maps_hosted_candidate_urls_ignores_unconfined_resolved_entry() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-r4-confined-resolved");
+    let raw_id = "919903";
+    let key = resolved_key(&state, raw_id);
+    lock(resolved()).insert(
+        key.clone(),
+        "https://evil.example/datasets/tanmay-starslab/919903/gas.cgs1".to_string(),
+    );
+    let urls = candidate_urls(&state, "cgm-919903", raw_id).unwrap();
+    let sel = Selection {
+        object_id: "cgm-919903".to_string(),
+        raw_id: raw_id.to_string(),
+        requested: "hosted_cells",
+    };
+    assert!(peek_cached(&state, &sel).await.is_none());
+    lock(resolved()).remove(&key);
+    assert!(
+        urls.iter().all(|u| u.starts_with(&mock.prefix)),
+        "unconfined URL leaked into candidates: {urls:?}"
+    );
+}
+
+#[tokio::test]
+async fn r4_maps_hosted_preflight_evicts_corrupt_cached_bundle_and_blocks_symlink() {
+    let mock = Mock::start().await;
+    let state = mock.state("maps-r4-corrupt-preflight");
+
+    // 1. Corrupt/partial cached gas.cgs1 + sidecar is evicted by preflight instead of reporting cached=true
+    let raw_corrupt = "919901";
+    let sel_corrupt = Selection {
+        object_id: format!("cgm-{raw_corrupt}"),
+        raw_id: raw_corrupt.to_string(),
+        requested: "hosted_cells",
+    };
+    let corrupt_path = state
+        .cache
+        .root()
+        .join(format!("hf/{SHARD}/resolve/main/{raw_corrupt}/gas.cgs1"));
+    std::fs::create_dir_all(corrupt_path.parent().unwrap()).unwrap();
+    std::fs::write(&corrupt_path, b"CGS1partial").unwrap();
+    let sidecar = cgs_core::atlas::cache_meta_sidecar_path(&corrupt_path).unwrap();
+    std::fs::write(&sidecar, br#"{"etag":"\"abc\""}"#).unwrap();
+
+    let err = preflight_info(&state, &sel_corrupt).await.err().unwrap();
+    assert_eq!(err.status, StatusCode::NOT_FOUND);
+    assert!(!corrupt_path.exists(), "corrupt cached bundle must be evicted");
+    assert!(!sidecar.exists(), "corrupt cached sidecar must be evicted");
+
+    // When upstream serves a healthy copy, preflight recovers with cached=false
+    let good = mock.put(raw_corrupt, bundle_bytes(100, 919901));
+    let pf = preflight_info(&state, &sel_corrupt).await.unwrap();
+    assert!(!pf.cached);
+    assert_eq!(pf.bytes, good.len() as u64);
+
+    // 2. Symlink placed inside cache root pointing outside is refused without reading target
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let raw_sym = "919902";
+        let sel_sym = Selection {
+            object_id: format!("cgm-{raw_sym}"),
+            raw_id: raw_sym.to_string(),
+            requested: "hosted_cells",
+        };
+        let outside = crate::test_temp::unique_test_dir("maps-r4-outside").join("secret.cgs1");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, bundle_bytes(50, 919902)).unwrap();
+        let sym_path = state
+            .cache
+            .root()
+            .join(format!("hf/{SHARD}/resolve/main/{raw_sym}/gas.cgs1"));
+        std::fs::create_dir_all(sym_path.parent().unwrap()).unwrap();
+        symlink(&outside, &sym_path).unwrap();
+
+        let pf_err = preflight_info(&state, &sel_sym).await.err().unwrap();
+        assert_eq!(pf_err.status, StatusCode::FORBIDDEN);
+        assert_eq!(pf_err.code, "unsafe_cache_path");
+
+        let url = format!("{}{SHARD}/resolve/main/{raw_sym}/gas.cgs1", mock.prefix);
+        let load_err = load_one(&state, &sel_sym.object_id, &url, &Prog::new())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(load_err.detail["reason"], "unsafe_cache_path");
+        assert!(std::fs::symlink_metadata(&sym_path).is_ok());
+        assert!(outside.exists());
+    }
+}

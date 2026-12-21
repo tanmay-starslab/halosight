@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     routes_hosted::{
-        confined_upstream_url, fetch_and_cache_to_disk_capped, safe_join_relative, MAX_HF_BODY_BYTES,
+        confined_upstream_url, ensure_confined_cache_file, fetch_and_cache_to_disk_capped,
+        remove_confined_if_exists, safe_join_relative, MAX_HF_BODY_BYTES,
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
@@ -188,15 +189,20 @@ pub(crate) fn allowed_hf_prefix(state: &AppState) -> &str {
     HF_ALLOWED_PREFIX
 }
 
+/// Maximum accepted normalized impact parameter `b / (box / 2)` for angular hosted raycasts.
+/// Matches `build_ray_from_angles`'s clamp upper bound so out-of-range values fail with HTTP 400
+/// instead of being silently clamped.
+const MAX_HOSTED_IMPACT_B: f64 = 1.5;
+
 /// Strip canonical UI scale prefix (`cgm-`, `icm-`, `igm-`, `ism-`) to obtain the raw HF folder ID.
 pub(crate) fn normalize_hosted_object_id(object_id: &str) -> Result<String, String> {
     let trimmed = object_id.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err("object_id must be a non-empty string up to 128 characters".to_string());
     }
-    if trimmed.contains(['/', '\\', '\0', '?', '#', '\r', '\n'])
+    if trimmed.contains(['/', '\\', '\0', '?', '#', '\r', '\n', '%'])
         || trimmed.contains("..")
-        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(
             "object_id contains disallowed path or control characters".to_string(),
@@ -210,6 +216,15 @@ pub(crate) fn normalize_hosted_object_id(object_id: &str) -> Result<String, Stri
         .unwrap_or(trimmed);
     if stripped.is_empty() {
         return Err("object_id cannot be only a scale prefix".to_string());
+    }
+    if stripped == "."
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(
+            "object_id contains disallowed path or control characters".to_string(),
+        );
     }
     Ok(stripped.to_string())
 }
@@ -467,6 +482,39 @@ fn catalog_hf_entries(
     })
 }
 
+/// Legacy `data/gal` placeholder and normalized `/portals/{cgm|icm|igm|ism}/...` local-portal
+/// paths emitted by `ui/src/data/catalog.ts` act as fallback-only hints so `resolve_option_b_candidate_urls`
+/// falls through to allowlisted HF candidates without treating them as remote candidate URLs.
+fn is_local_portal_base_url_hint(raw_base: &str) -> bool {
+    if raw_base.trim_end_matches('/') == "data/gal" {
+        return true;
+    }
+    if raw_base.contains(['\r', '\n', '\0', '?', '#', '%', '\\'])
+        || raw_base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = raw_base.strip_prefix("/portals/") else {
+        return false;
+    };
+    let trimmed = rest.trim_end_matches('/');
+    let mut parts = trimmed.split('/');
+    let Some(portal) = parts.next() else {
+        return false;
+    };
+    if !matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+        return false;
+    }
+    let mut has_subpath = false;
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        has_subpath = true;
+    }
+    has_subpath && safe_join_relative(std::path::Path::new("/"), trimmed).is_some()
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -523,8 +571,18 @@ pub(crate) fn resolve_option_b_candidate_urls(
     .then(|| format!("{prefix}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1"));
 
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw_base.starts_with(prefix) && !raw_base.contains(['\r', '\n', '\0']) {
+        // Legacy `data/gal` placeholder and normalized `/portals/{cgm|icm|igm|ism}/...`
+        // local-portal paths produced by `ui/src/data/catalog.ts` act as fallback-only hints;
+        // fall through to the allowlisted HF catalog/registry candidates without adding them.
+        if !is_local_portal_base_url_hint(raw_base) {
             let trimmed_base = raw_base.trim_end_matches('/');
+            let confined_ok = !raw_base.contains(['\r', '\n', '\0', '?', '#', '%', '\\'])
+                && !raw_base.chars().any(|c| c.is_control() || c.is_whitespace())
+                && trimmed_base.len() > prefix.trim_end_matches('/').len()
+                && confined_upstream_url(&format!("{trimmed_base}/gas.cgs1"), prefix).is_some();
+            if !confined_ok {
+                return Err(format!("Invalid base_url: must be under {prefix}"));
+            }
             // ICM catalog entries set baseUrl to icm-atlas-web-{0,1} (sightlines/metadata only);
             // prefer the live cell repo (tng-illustris-z0-web-0 for TNG300-1 gas.cgs1,
             // icm-cells-0 for TNG-Cluster and SIMBA-100 cgs-bricked/1 packs) before falling
@@ -626,21 +684,74 @@ fn apply_instrument_shorthand(
     }
 }
 
-pub(crate) fn build_hosted_ray_spec(
-    req: &HostedRayCastRequest,
-    snap: &GasSnapshot,
-) -> Result<RaySpec, String> {
+fn validate_hosted_ray_inputs(req: &HostedRayCastRequest) -> Result<(), String> {
+    if let Some(ref ray) = req.ray {
+        validate_ray_spec(ray)?;
+        let dir_norm =
+            (ray.direction[0].powi(2) + ray.direction[1].powi(2) + ray.direction[2].powi(2)).sqrt();
+        if !dir_norm.is_finite() || dir_norm <= 1e-12 {
+            return Err("ray.direction must be a non-zero finite vector".to_string());
+        }
+    }
+    if req.p0.is_some() != req.p1.is_some() {
+        return Err("Both p0 and p1 must be provided for two-point raycast".to_string());
+    }
     if let (Some(p0), Some(p1)) = (req.p0, req.p1) {
         if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
             return Err("p0 and p1 must contain finite coordinates".to_string());
         }
+        let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
+            .sqrt();
+        if !len.is_finite() || len <= 1e-6 {
+            return Err("p0 and p1 must define a non-zero ray segment".to_string());
+        }
+    }
+    if let Some(impact_b) = req.impact_b {
+        if !impact_b.is_finite() || !(0.0..=MAX_HOSTED_IMPACT_B).contains(&impact_b) {
+            return Err(format!(
+                "impact_b must be a finite number in [0, {MAX_HOSTED_IMPACT_B}], got {impact_b}"
+            ));
+        }
+    }
+    if let Some(azimuth_deg) = req.azimuth_deg {
+        if !azimuth_deg.is_finite() || !(-360.0..=360.0).contains(&azimuth_deg) {
+            return Err(format!(
+                "azimuth_deg must be a finite angle in [-360, 360], got {azimuth_deg}"
+            ));
+        }
+    }
+    if let Some(inclination_deg) = req.inclination_deg {
+        if !inclination_deg.is_finite() || !(-180.0..=180.0).contains(&inclination_deg) {
+            return Err(format!(
+                "inclination_deg must be a finite angle in [-180, 180], got {inclination_deg}"
+            ));
+        }
+    }
+    if let Some(box_size) = req.box_size {
+        if !box_size.is_finite() || box_size <= 0.0 {
+            return Err(format!(
+                "box_size must be a finite positive number, got {box_size}"
+            ));
+        }
+    }
+    if let Some(num_samples) = req.num_samples {
+        if num_samples == 0 {
+            return Err("num_samples must be >= 1".to_string());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_hosted_ray_spec(
+    req: &HostedRayCastRequest,
+    snap: &GasSnapshot,
+) -> Result<RaySpec, String> {
+    validate_hosted_ray_inputs(req)?;
+    if let (Some(p0), Some(p1)) = (req.p0, req.p1) {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let dz = p1[2] - p0[2];
         let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        if !len.is_finite() || len <= 1e-6 {
-            return Err("p0 and p1 must define a non-zero ray segment".to_string());
-        }
         let ray = RaySpec {
             origin_kpc: p0,
             direction: [dx / len, dy / len, dz / len],
@@ -653,27 +764,16 @@ pub(crate) fn build_hosted_ray_spec(
         validate_ray_spec(&ray)?;
         return Ok(ray);
     }
-    if req.p0.is_some() || req.p1.is_some() {
-        return Err("Both p0 and p1 must be provided for two-point raycast".to_string());
-    }
     if let Some(ref ray) = req.ray {
-        validate_ray_spec(ray)?;
         return Ok(ray.clone());
     }
 
     let impact_b = req.impact_b.unwrap_or(0.25);
     let azimuth_deg = req.azimuth_deg.unwrap_or(0.0);
     let inclination_deg = req.inclination_deg.unwrap_or(60.0);
-    if !impact_b.is_finite() || impact_b < 0.0 {
-        return Err(format!("impact_b must be finite and >= 0, got {impact_b}"));
-    }
-    if !azimuth_deg.is_finite() || !inclination_deg.is_finite() {
-        return Err("azimuth_deg and inclination_deg must be finite".to_string());
-    }
     let scale_str = req.scale.as_deref().unwrap_or("CGM");
     let box_kpc = req
         .box_size
-        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| {
             let extent = snap.meta.view_extent_kpc();
             if extent.is_finite() && extent > 0.0 {
@@ -868,10 +968,18 @@ async fn load_or_fetch_hosted_bundle(
     let prefix = allowed_hf_prefix(state);
     let hf_cache_root = state.cache.root().join("hf");
     let mut checked = Vec::with_capacity(candidates.len());
-    let mut saw_network_or_5xx = false;
+    let mut network_err: Option<String> = None;
+    let mut corrupt_err: Option<String> = None;
     let mut too_large: Option<String> = None;
     let mut last_err = String::new();
     let limits = hosted_limits(state.cache.max_bytes());
+    let cache_root = state.cache.root().to_path_buf();
+    let evict_corrupt = |path: &std::path::Path| {
+        remove_confined_if_exists(&cache_root, path);
+        if let Some(side) = cgs_core::atlas::cache_meta_sidecar_path(path) {
+            remove_confined_if_exists(&cache_root, &side);
+        }
+    };
 
     for url in candidates {
         checked.push(url.clone());
@@ -927,7 +1035,7 @@ async fn load_or_fetch_hosted_bundle(
                     || status == StatusCode::GATEWAY_TIMEOUT
                     || status.is_server_error()
                 {
-                    saw_network_or_5xx = true;
+                    network_err.get_or_insert_with(|| format!("{url}: HTTP {} ({msg})", status.as_u16()));
                 }
                 last_err = format!("{url}: HTTP {} ({msg})", status.as_u16());
                 continue;
@@ -936,23 +1044,36 @@ async fn load_or_fetch_hosted_bundle(
 
         // Refuse before allocating: the header gives the cell count, so a bundle whose parsed
         // size would blow the memory budget is a clear 413, not an OOM kill.
+        let probe_root = cache_root.clone();
         let probe_path = cache_path.clone();
         let probe = tokio::task::spawn_blocking(move || {
-            let len = std::fs::metadata(&probe_path).map(|m| m.len()).unwrap_or(0);
-            GasSnapshot::inspect_cgs1_header(&probe_path)
+            let confined = ensure_confined_cache_file(&probe_root, &probe_path)
+                .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
+            let len = std::fs::symlink_metadata(&confined)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            GasSnapshot::inspect_cgs1_header(&confined)
                 .map(|h| (len, h))
-                .map_err(|e| format!("Invalid Option B CGS1 bundle: {e}"))
+                .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))
         })
         .await;
         let est = match probe {
             Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
-            Ok(Err(e)) => {
-                last_err = format!("{url}: {e}");
+            Ok(Err((is_corrupt, e))) => {
+                let msg = format!("{url}: {e}");
+                if is_corrupt {
+                    evict_corrupt(&cache_path);
+                    corrupt_err.get_or_insert_with(|| msg.clone());
+                }
+                last_err = msg;
                 continue;
             }
             Err(e) => {
-                saw_network_or_5xx = true;
-                last_err = format!("{url}: CGS1 header worker panicked: {e}");
+                let msg = format!("{url}: CGS1 header worker panicked: {e}");
+                network_err.get_or_insert_with(|| msg.clone());
+                last_err = msg;
                 continue;
             }
         };
@@ -973,22 +1094,26 @@ async fn load_or_fetch_hosted_bundle(
         };
 
         // Load real CGS1 gas cells and build KD-tree on blocking pool
+        let load_root = cache_root.clone();
         let load_path = cache_path.clone();
         let source_label = format!("hf-option-b:{url}");
         let loaded_res = tokio::task::spawn_blocking(move || {
-            let snap = GasSnapshot::load_cgs1_file(&load_path)
-                .map_err(|e| format!("Invalid Option B CGS1 bundle: {e}"))?;
+            let confined = ensure_confined_cache_file(&load_root, &load_path)
+                .map_err(|e| (false, format!("Unsafe HF cache path: {e}")))?;
+            let snap = GasSnapshot::load_cgs1_file(&confined)
+                .map_err(|e| (true, format!("Invalid Option B CGS1 bundle: {e}")))?;
             if snap.is_empty() {
-                return Err("Option B CGS1 bundle contains zero gas cells".to_string());
+                return Err((true, "Option B CGS1 bundle contains zero gas cells".to_string()));
             }
             if snap.meta.format == SimFormat::Synthetic {
-                return Err(
+                return Err((
+                    true,
                     "Refusing Option B bundle marked as Synthetic rather than real simulation cells"
                         .to_string(),
-                );
+                ));
             }
             let index = SpatialIndex::build(&snap);
-            Ok::<Arc<LoadedSnapshot>, String>(Arc::new(LoadedSnapshot {
+            Ok::<Arc<LoadedSnapshot>, (bool, String)>(Arc::new(LoadedSnapshot {
                 snapshot: snap,
                 index,
                 source: source_label,
@@ -1006,24 +1131,34 @@ async fn load_or_fetch_hosted_bundle(
                 }
                 return Ok((loaded, url.clone(), cache_header));
             }
-            Ok(Err(e)) => {
-                last_err = format!("{url}: {e}");
+            Ok(Err((is_corrupt, e))) => {
+                let msg = format!("{url}: {e}");
+                if is_corrupt {
+                    evict_corrupt(&cache_path);
+                    corrupt_err.get_or_insert_with(|| msg.clone());
+                }
+                last_err = msg;
                 continue;
             }
             Err(e) => {
-                saw_network_or_5xx = true;
-                last_err = format!("{url}: CGS1 load worker panicked: {e}");
+                let msg = format!("{url}: CGS1 load worker panicked: {e}");
+                network_err.get_or_insert_with(|| msg.clone());
+                last_err = msg;
                 continue;
             }
         }
     }
 
-    // The size refusal is the actionable message; later candidates just were not cached.
+    // Preserve higher-priority failure details when later fallback candidates 404/miss.
     let status = if let Some(msg) = too_large {
         last_err = msg;
         StatusCode::PAYLOAD_TOO_LARGE
-    } else if saw_network_or_5xx {
+    } else if let Some(msg) = network_err {
+        last_err = msg;
         StatusCode::SERVICE_UNAVAILABLE
+    } else if let Some(msg) = corrupt_err {
+        last_err = msg;
+        StatusCode::BAD_GATEWAY
     } else {
         StatusCode::NOT_FOUND
     };
@@ -1104,23 +1239,8 @@ pub(crate) async fn hosted_raycast_handler(
             return bad(msg);
         }
     }
-    if let Some(ref ray) = req.ray {
-        if let Err(msg) = validate_ray_spec(ray) {
-            return bad(msg);
-        }
-    }
-    if req.p0.is_some() != req.p1.is_some() {
-        return bad("Both p0 and p1 must be provided for two-point raycast".to_string());
-    }
-    if let (Some(p0), Some(p1)) = (req.p0, req.p1) {
-        if !p0.iter().all(|v| v.is_finite()) || !p1.iter().all(|v| v.is_finite()) {
-            return bad("p0 and p1 must contain finite coordinates".to_string());
-        }
-        let len = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2))
-            .sqrt();
-        if !len.is_finite() || len <= 1e-6 {
-            return bad("p0 and p1 must define a non-zero ray segment".to_string());
-        }
+    if let Err(msg) = validate_hosted_ray_inputs(&req) {
+        return bad(msg);
     }
 
     let model = match resolve_ionization_model(req.model.as_deref()) {
@@ -1188,6 +1308,10 @@ pub(crate) async fn hosted_raycast_handler(
                 } else if status == StatusCode::SERVICE_UNAVAILABLE {
                     format!(
                         "Hugging Face Option B bundle for {object_id} is not in local cache and upstream is currently unreachable ({detail})."
+                    )
+                } else if status == StatusCode::BAD_GATEWAY {
+                    format!(
+                        "The Option B bundle for {object_id} is corrupt or invalid ({detail})."
                     )
                 } else {
                     format!(
@@ -2897,5 +3021,274 @@ mod tests {
             ))
         );
         assert!(!cc_urls.iter().any(|u| u.contains("ism-the-well-web-0")));
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_raycast_rejects_extreme_angles_impact_b_box_size_and_empty_direction() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-hosted-raycast-params");
+        let app = crate::build_router(AppState::new(tmp.join("ui"), tmp.join("cache")));
+        let snap = GasSnapshot::generate_synthetic_cgm(16, 3);
+
+        for bad_body in [
+            serde_json::json!({ "object_id": "cgm-488530", "impact_b": -0.01 }),
+            serde_json::json!({ "object_id": "cgm-488530", "impact_b": 1.6 }),
+            serde_json::json!({ "object_id": "cgm-488530", "impact_b": 100.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "impact_b": 1e20 }),
+            serde_json::json!({ "object_id": "cgm-488530", "azimuth_deg": 361.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "azimuth_deg": -361.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "azimuth_deg": 1e20 }),
+            serde_json::json!({ "object_id": "cgm-488530", "inclination_deg": 181.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "inclination_deg": -181.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "inclination_deg": 1e20 }),
+            serde_json::json!({ "object_id": "cgm-488530", "box_size": 0.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "box_size": -10.0 }),
+            serde_json::json!({ "object_id": "cgm-488530", "num_samples": 0 }),
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "ray": { "origin_kpc": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 0.0], "length_kpc": 100.0 }
+            }),
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "ray": { "origin_kpc": [0.0, 0.0, 0.0], "direction": [1e-20, 0.0, 0.0], "length_kpc": 100.0 }
+            }),
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "ray": { "origin_kpc": [0.0, 0.0, 0.0], "direction": [1e200, 0.0, 0.0], "length_kpc": 100.0 }
+            }),
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [1e200, 0.0, 0.0],
+                "p1": [-1e200, 0.0, 0.0]
+            }),
+        ] {
+            let (st, body) = post_json(&app, "/api/hosted/raycast", bad_body.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "input={bad_body} body={body}");
+            assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()), "body={body}");
+        }
+
+        // Direct non-finite checks (NaN/Inf cannot appear in strict JSON bodies).
+        let base_req: HostedRayCastRequest =
+            serde_json::from_value(serde_json::json!({ "object_id": "cgm-488530" })).unwrap();
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut r = base_req.clone();
+            r.impact_b = Some(bad_val);
+            assert!(build_hosted_ray_spec(&r, &snap).is_err());
+            let mut r = base_req.clone();
+            r.azimuth_deg = Some(bad_val);
+            assert!(build_hosted_ray_spec(&r, &snap).is_err());
+            let mut r = base_req.clone();
+            r.inclination_deg = Some(bad_val);
+            assert!(build_hosted_ray_spec(&r, &snap).is_err());
+            let mut r = base_req.clone();
+            r.box_size = Some(bad_val);
+            assert!(build_hosted_ray_spec(&r, &snap).is_err());
+            let mut r = base_req.clone();
+            r.p0 = Some([bad_val, 0.0, 0.0]);
+            r.p1 = Some([0.0, 10.0, 0.0]);
+            assert!(build_hosted_ray_spec(&r, &snap).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_raycast_rejects_traversal_unknown_object_id_and_ssrf_base_url() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-hosted-raycast-ssrf");
+        let app = crate::build_router(AppState::new(tmp.join("ui"), tmp.join("cache")));
+        let long_id = "a".repeat(129);
+
+        for bad_id in [
+            "",
+            "   ",
+            "cgm-",
+            ".",
+            "cgm-.",
+            "..",
+            "cgm-..",
+            "%2e%2e",
+            "cgm-%2e%2e%2fetc",
+            "cgm-488530&x=1",
+            "cgm-488530\u{0007}",
+            long_id.as_str(),
+        ] {
+            let (st, body) = post_json(
+                &app,
+                "/api/hosted/raycast",
+                serde_json::json!({ "object_id": bad_id, "prefer_local": true }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "object_id={bad_id:?} body={body}");
+            assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        for bad_base in [
+            "https://evil.example/repo/",
+            "http://169.254.169.254/latest/meta-data/",
+            "//evil.example/repo/",
+            "https://huggingface.co/datasets/tanmay-starslab/../other/",
+            "https://huggingface.co/datasets/tanmay-starslab/%2e%2e/other/",
+            "https://huggingface.co/datasets/tanmay-starslab/repo?q=1",
+            "https://huggingface.co/datasets/tanmay-starslab/repo#frag",
+            "https://huggingface.co/datasets/tanmay-starslab/",
+            "https://huggingface.co/datasets/tanmay-starslab-evil/repo/",
+            "https://huggingface.co/datasets/tanmay-starslab/repo\\..\\evil",
+            "../../../etc/passwd",
+            "data/gal/../evil",
+            "/portals/cgm/../evil",
+            "/portals/evil/",
+            "/portals/evil/data/",
+            "/portals/cgm/%2e%2e/evil",
+            "/portals/cgm/data?q=1",
+            "/portals/cgm/data#frag",
+            "/portals/cgm/data\\..\\evil",
+            "/portals/cgm/data evil",
+            "/portals/cgm/",
+            "/portals/cgm/./data/",
+        ] {
+            let (st, body) = post_json(
+                &app,
+                "/api/hosted/raycast",
+                serde_json::json!({
+                    "object_id": "cgm-488530",
+                    "base_url": bad_base,
+                    "prefer_local": true
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "base_url={bad_base:?} body={body}");
+            assert!(body["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        let (st_unknown, body_unknown) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-no_such_halo_r4",
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st_unknown, StatusCode::NOT_FOUND, "body={body_unknown}");
+        assert_eq!(body_unknown["available"], false);
+        assert_eq!(body_unknown["source"], "hosted_option_b_unavailable");
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_raycast_evicts_corrupt_partial_and_synthetic_cached_cgs1() {
+        let valid = make_real_arepo_cgs1_bytes();
+        let mut synthetic_snap = GasSnapshot::generate_synthetic_cgm(32, 9);
+        synthetic_snap.meta.format = SimFormat::Synthetic;
+        let synthetic_bytes = synthetic_snap.to_cgs1_bytes().unwrap();
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("partial", valid[..24].to_vec()),
+            ("garbage", b"NOT_A_CGS1_FILE".to_vec()),
+            ("empty", Vec::new()),
+            ("synthetic", synthetic_bytes),
+        ];
+
+        for (label, bytes) in cases {
+            let tmp = crate::test_temp::unique_test_dir(&format!("cgs-r4-corrupt-{label}"));
+            let cache_dir = tmp.join("cache");
+            let cached_file = cache_dir
+                .join("hf")
+                .join("tng50-sub488530-viz")
+                .join("resolve")
+                .join("main")
+                .join("gas.cgs1");
+            std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+            std::fs::write(&cached_file, &bytes).unwrap();
+            let sidecar = cgs_core::atlas::cache_meta_sidecar_path(&cached_file).unwrap();
+            std::fs::write(&sidecar, br#"{"etag":"\"deadbeef\""}"#).unwrap();
+
+            let app = crate::build_router(AppState::new(tmp.join("ui"), cache_dir));
+            let (st, body) = post_json(
+                &app,
+                "/api/hosted/raycast",
+                serde_json::json!({
+                    "object_id": "cgm-488530",
+                    "p0": [20.0, -150.0, 0.0],
+                    "p1": [20.0, 150.0, 0.0],
+                    "scale": "CGM",
+                    "prefer_local": true
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::BAD_GATEWAY, "case={label} body={body}");
+            assert_eq!(body["available"], false, "case={label} body={body}");
+            assert_eq!(body["source"], "hosted_option_b_unavailable");
+            assert!(
+                body["fallback_reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("corrupt or invalid"),
+                "case={label} body={body}"
+            );
+            assert!(
+                !body["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not in local SSD cache"),
+                "case={label} should preserve corrupt detail instead of fallback miss: body={body}"
+            );
+            assert!(!cached_file.exists(), "case={label}: corrupt gas.cgs1 must be evicted");
+            assert!(!sidecar.exists(), "case={label}: sidecar must be evicted with corrupt bundle");
+        }
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_raycast_accepts_normalized_local_portal_base_url_hints() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-local-portal-hints");
+        let cache_dir = tmp.join("cache");
+        let cached_488530 = cache_dir
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_488530.parent().unwrap()).unwrap();
+        std::fs::write(&cached_488530, make_real_arepo_cgs1_bytes()).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), cache_dir);
+        let prefix = allowed_hf_prefix(&state);
+        for (obj_id, raw_id, scale, portal_base) in [
+            ("cgm-488530", "488530", "CGM", "/portals/cgm/data/"),
+            ("cgm-342447", "342447", "CGM", "/portals/cgm/data/gal/342447/"),
+            ("ism-RTML_50pc", "RTML_50pc", "ISM", "/portals/ism/data/"),
+            ("icm-tngc_h14258311", "tngc_h14258311", "ICM", "/portals/icm/data/"),
+            ("icm-tngc_h0", "tngc_h0", "ICM", "/portals/icm/data/gal/tngc_h0/"),
+            ("igm-simba100_cosmic_web", "simba100_cosmic_web", "IGM", "/portals/igm/data/"),
+        ] {
+            let urls = resolve_option_b_candidate_urls(
+                &state,
+                obj_id,
+                raw_id,
+                Some(scale),
+                Some(portal_base),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{obj_id} ({portal_base}) failed: {e}"));
+            assert!(!urls.is_empty(), "{obj_id} ({portal_base}) resolved empty candidates");
+            assert!(
+                urls.iter().all(|u| u.starts_with(prefix)),
+                "{obj_id} ({portal_base}) leaked non-HF candidate: {urls:?}"
+            );
+        }
+
+        let app = crate::build_router(state);
+        let (st, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "base_url": "/portals/cgm/data/",
+                "scale": "CGM",
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["source"], "hosted_option_b", "body={body}");
+        assert_eq!(body["synthetic"], false, "body={body}");
     }
 }
