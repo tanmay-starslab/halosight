@@ -41,7 +41,7 @@ async function flushMicrotasks(): Promise<void> {
 function dispatchPointer(doc: Document, win: unknown, type: string, target: EventTarget, extra?: Record<string, unknown>): void {
   const Win = win as { PointerEvent?: typeof Event; MouseEvent?: typeof Event; Event: typeof Event };
   const EvCtor = Win.PointerEvent ?? Win.MouseEvent ?? Win.Event;
-  const ev = new EvCtor(type, { bubbles: true, cancelable: true, ...(extra ?? {}) });
+  const ev = new EvCtor(type, { bubbles: true, cancelable: true, ...extra });
   if (extra?.pointerType !== undefined) {
     Object.defineProperty(ev, 'pointerType', { configurable: true, value: extra.pointerType });
   }
@@ -342,6 +342,71 @@ describe('UnifiedTooltipController hardening (happy-dom)', () => {
           setRect(btn, { left: 60, top: 10, width: 80, height: 30 });
           scroller.dispatchEvent(new win.Event('scroll', { bubbles: false }) as unknown as Event);
           assert.equal(ctrl.isVisible(), false, 'anchor clipped outside scroll container must hide tooltip');
+        } finally {
+          ctrl.dispose();
+          restoreSettings();
+        }
+      }, { width: 1280, height: 720 });
+    });
+
+    it('cancels pending showTimer on relevant scroll (hover and keyboard focus) while ignoring unrelated container scroll', async (t) => {
+      await withDom(async ({ window: win, document: doc }) => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        const restoreSettings = withFreshSettings({ tooltipsEnabled: true, tooltipDelayMs: 200 });
+        const ctrl = new UnifiedTooltipController();
+        try {
+          const otherPane = doc.createElement('div');
+          otherPane.style.overflowY = 'auto';
+          setRect(otherPane, { left: 600, top: 0, width: 300, height: 400 });
+
+          const scroller = doc.createElement('div');
+          scroller.style.overflowY = 'auto';
+          setRect(scroller, { left: 0, top: 50, width: 300, height: 200 });
+
+          const btn = doc.createElement('button');
+          btn.setAttribute('data-tooltip', 'Delayed Scroll Target');
+          setRect(btn, { left: 60, top: 120, width: 80, height: 30 });
+          Object.defineProperty(btn, 'matches', {
+            configurable: true,
+            value: (sel: string) => sel === ':focus-visible',
+          });
+          scroller.appendChild(btn);
+          doc.body.appendChild(scroller);
+          doc.body.appendChild(otherPane);
+
+          ctrl.install();
+          setTipSize(ctrl.getTooltipElement()!, 160, 36);
+
+          // 1. Pointer hover + unrelated container scroll -> pending showTimer stays alive
+          dispatchPointer(doc, win, 'pointerover', btn, { pointerType: 'mouse' });
+          assert.equal(ctrl.isVisible(), false);
+          otherPane.dispatchEvent(new win.Event('scroll', { bubbles: false }) as unknown as Event);
+          t.mock.timers.tick(250);
+          assert.equal(ctrl.isVisible(), true, 'unrelated container scroll must not cancel pending hover showTimer');
+          ctrl.hide();
+
+          // 2. Pointer hover + owning container scroll -> cancels pending showTimer
+          dispatchPointer(doc, win, 'pointerover', btn, { pointerType: 'mouse' });
+          setRect(btn, { left: 60, top: -40, width: 80, height: 30 });
+          scroller.dispatchEvent(new win.Event('scroll', { bubbles: false }) as unknown as Event);
+          t.mock.timers.tick(250);
+          assert.equal(ctrl.isVisible(), false, 'owning container scroll must cancel pending hover showTimer');
+
+          // 3. Keyboard focus + window scroll -> cancels pending showTimer even without blur/pointerout
+          setRect(btn, { left: 60, top: 120, width: 80, height: 30 });
+          const FocusCtor = (win as unknown as { FocusEvent?: typeof win.Event }).FocusEvent ?? win.Event;
+          btn.dispatchEvent(new FocusCtor('focusin', { bubbles: true }) as unknown as Event);
+          setRect(btn, { left: 60, top: -80, width: 80, height: 30 });
+          win.dispatchEvent(new win.Event('scroll'));
+          t.mock.timers.tick(250);
+          assert.equal(ctrl.isVisible(), false, 'window scroll must cancel pending focus showTimer');
+
+          // 4. Keyboard focus + unrelated container scroll -> keeps pending showTimer alive
+          setRect(btn, { left: 60, top: 120, width: 80, height: 30 });
+          btn.dispatchEvent(new FocusCtor('focusin', { bubbles: true }) as unknown as Event);
+          otherPane.dispatchEvent(new win.Event('scroll', { bubbles: false }) as unknown as Event);
+          t.mock.timers.tick(250);
+          assert.equal(ctrl.isVisible(), true, 'unrelated container scroll must not cancel pending focus showTimer');
         } finally {
           ctrl.dispose();
           restoreSettings();

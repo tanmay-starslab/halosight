@@ -1178,10 +1178,21 @@ function readElementRect(el) {
   if (r.width === 0 || r.height === 0) return { kind: "invalid" };
   const right = Number.isFinite(r.right) ? r.right : r.left + r.width;
   const bottom = Number.isFinite(r.bottom) ? r.bottom : r.top + r.height;
+  if (!Number.isFinite(right) || !Number.isFinite(bottom)) {
+    return { kind: "invalid" };
+  }
   return {
     kind: "valid",
     rect: { left: r.left, top: r.top, right, bottom, width: r.width, height: r.height }
   };
+}
+function readComputedStyleSafe(win, el) {
+  if (!win || typeof win.getComputedStyle !== "function") return null;
+  try {
+    return win.getComputedStyle(el);
+  } catch {
+    return null;
+  }
 }
 function isClippingOverflow(value) {
   return value === "auto" || value === "scroll" || value === "hidden" || value === "clip";
@@ -1647,12 +1658,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.hide();
   }
   handleScroll(e) {
-    if (!this.visible || !this.activeAnchor) {
-      if (this.activeAnchor && !this.activeAnchor.isConnected) {
-        this.hide();
-      }
-      return;
-    }
+    if (!this.activeAnchor) return;
     if (!this.activeAnchor.isConnected) {
       this.hide();
       return;
@@ -1664,6 +1670,10 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
       if (typeof target.contains === "function" && !target.contains(this.activeAnchor)) {
         return;
       }
+      if (!this.visible) {
+        this.hide();
+        return;
+      }
       const cRes = readElementRect(target);
       if (cRes.kind === "valid") {
         const aRect = this.resolveAnchorRect(this.activeAnchor);
@@ -1672,7 +1682,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
           return;
         }
         const win = this.installedWin ?? (typeof window !== "undefined" ? window : null);
-        const style = win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(target) : null;
+        const style = readComputedStyleSafe(win, target);
         const clipsX = isClippingOverflow(style?.overflowX);
         const clipsY = isClippingOverflow(style?.overflowY);
         if (clipsY && (aRect.bottom <= cRes.rect.top || aRect.top >= cRes.rect.bottom) || clipsX && (aRect.right <= cRes.rect.left || aRect.left >= cRes.rect.right)) {
@@ -1680,6 +1690,9 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
           return;
         }
       }
+    } else if (!this.visible) {
+      this.hide();
+      return;
     }
     this.positionTooltip(this.activeAnchor, this.activePlacement, { hideIfOffscreen: true });
   }
@@ -1717,7 +1730,8 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     }
     const win = this.installedWin ?? (typeof window !== "undefined" ? window : null);
     const doc = this.installedDoc ?? (typeof document !== "undefined" ? document : null);
-    const rawZoom = win && typeof win.getComputedStyle === "function" && doc?.documentElement ? parseFloat(win.getComputedStyle(doc.documentElement).zoom || "1") : 1;
+    const docStyle = doc?.documentElement ? readComputedStyleSafe(win, doc.documentElement) : null;
+    const rawZoom = docStyle ? parseFloat(docStyle.zoom || "1") : 1;
     const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
     const vw = win && Number.isFinite(win.innerWidth) && win.innerWidth > 0 ? win.innerWidth : 1280;
     const vh = win && Number.isFinite(win.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 720;

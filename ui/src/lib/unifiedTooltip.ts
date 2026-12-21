@@ -561,10 +561,22 @@ function readElementRect(el: Element): RectReadResult {
   if (r.width === 0 || r.height === 0) return { kind: 'invalid' };
   const right = Number.isFinite(r.right) ? r.right : r.left + r.width;
   const bottom = Number.isFinite(r.bottom) ? r.bottom : r.top + r.height;
+  if (!Number.isFinite(right) || !Number.isFinite(bottom)) {
+    return { kind: 'invalid' };
+  }
   return {
     kind: 'valid',
     rect: { left: r.left, top: r.top, right, bottom, width: r.width, height: r.height },
   };
+}
+
+function readComputedStyleSafe(win: Window | null, el: Element): CSSStyleDeclaration | null {
+  if (!win || typeof win.getComputedStyle !== 'function') return null;
+  try {
+    return win.getComputedStyle(el);
+  } catch {
+    return null;
+  }
 }
 
 function isClippingOverflow(value: string | undefined | null): boolean {
@@ -1187,12 +1199,7 @@ export class UnifiedTooltipController {
   }
 
   private handleScroll(e?: Event): void {
-    if (!this.visible || !this.activeAnchor) {
-      if (this.activeAnchor && !this.activeAnchor.isConnected) {
-        this.hide();
-      }
-      return;
-    }
+    if (!this.activeAnchor) return;
     if (!this.activeAnchor.isConnected) {
       this.hide();
       return;
@@ -1207,6 +1214,10 @@ export class UnifiedTooltipController {
       if (typeof target.contains === 'function' && !target.contains(this.activeAnchor)) {
         return;
       }
+      if (!this.visible) {
+        this.hide();
+        return;
+      }
       const cRes = readElementRect(target);
       if (cRes.kind === 'valid') {
         const aRect = this.resolveAnchorRect(this.activeAnchor);
@@ -1215,10 +1226,7 @@ export class UnifiedTooltipController {
           return;
         }
         const win = this.installedWin ?? (typeof window !== 'undefined' ? window : null);
-        const style =
-          win && typeof win.getComputedStyle === 'function'
-            ? win.getComputedStyle(target)
-            : null;
+        const style = readComputedStyleSafe(win, target);
         const clipsX = isClippingOverflow(style?.overflowX);
         const clipsY = isClippingOverflow(style?.overflowY);
         if (
@@ -1229,6 +1237,9 @@ export class UnifiedTooltipController {
           return;
         }
       }
+    } else if (!this.visible) {
+      this.hide();
+      return;
     }
     this.positionTooltip(this.activeAnchor, this.activePlacement, { hideIfOffscreen: true });
   }
@@ -1279,10 +1290,10 @@ export class UnifiedTooltipController {
     const doc = this.installedDoc ?? (typeof document !== 'undefined' ? document : null);
 
     // Account for CSS zoom on <html> (standalone portal pages scale by 1.12 at >= 1400 px)
-    const rawZoom =
-      win && typeof win.getComputedStyle === 'function' && doc?.documentElement
-        ? parseFloat((win.getComputedStyle(doc.documentElement) as { zoom?: string }).zoom || '1')
-        : 1;
+    const docStyle = doc?.documentElement ? readComputedStyleSafe(win, doc.documentElement) : null;
+    const rawZoom = docStyle
+      ? parseFloat((docStyle as { zoom?: string }).zoom || '1')
+      : 1;
     const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
 
     const vw =
