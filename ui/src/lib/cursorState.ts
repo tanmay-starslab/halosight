@@ -43,6 +43,23 @@ export const ALL_CURSOR_TOKENS: readonly CursorToken[] = [
   'not-allowed',
 ] as const;
 
+const VALID_CURSOR_TOKENS: ReadonlySet<string> = new Set<string>(ALL_CURSOR_TOKENS);
+
+const VALID_MAP2D_TOOLS: ReadonlySet<string> = new Set<Map2DToolKind>([
+  'cursor',
+  'circle',
+  'annulus',
+  'box',
+  'polygon',
+  'slit',
+  'ruler',
+  'sightline',
+]);
+
+function isValidCursorToken(value: unknown): value is CursorToken {
+  return typeof value === 'string' && VALID_CURSOR_TOKENS.has(value);
+}
+
 /**
  * Apply a semantic cursor token to an element via `data-cursor`, clearing any stale
  * inline `style.cursor` so CSS rules remain the single source of truth.
@@ -55,7 +72,8 @@ export function setElementCursor(
   if (el.style && el.style.cursor) {
     el.style.cursor = '';
   }
-  if (!cursor || cursor === 'default') {
+  if (!el.dataset) return;
+  if (!isValidCursorToken(cursor) || cursor === 'default') {
     if (el.dataset.cursor !== undefined) {
       delete el.dataset.cursor;
     }
@@ -71,8 +89,7 @@ export function setElementCursor(
  */
 export function getElementCursor(el: HTMLElement | null | undefined): CursorToken {
   const raw = el?.dataset?.cursor;
-  if (!raw) return 'default';
-  return raw as CursorToken;
+  return isValidCursorToken(raw) ? raw : 'default';
 }
 
 /**
@@ -85,8 +102,8 @@ export function lockGlobalCursor(
   doc: Document | null | undefined = typeof document !== 'undefined' ? document : null,
 ): void {
   const root = doc?.documentElement;
-  if (!root) return;
-  if (!cursor || cursor === 'default') {
+  if (!root?.dataset) return;
+  if (!isValidCursorToken(cursor) || cursor === 'default') {
     if (root.dataset.cursorLock !== undefined) {
       delete root.dataset.cursorLock;
     }
@@ -107,9 +124,10 @@ export interface Cursor3DState {
 }
 
 export function resolve3DCursor(state: Cursor3DState): CursorToken {
-  if (state.crosshairMode) return 'crosshair';
-  if (state.dragging) return 'grabbing';
-  if (state.hoveringMarker) return 'pointer';
+  if (!state || typeof state !== 'object') return 'grab';
+  if (state.crosshairMode === true) return 'crosshair';
+  if (state.dragging === true) return 'grabbing';
+  if (state.hoveringMarker === true) return 'pointer';
   return 'grab';
 }
 
@@ -141,17 +159,21 @@ export interface Cursor2DMapState {
 }
 
 export function resolve2DMapCursor(state: Cursor2DMapState): CursorToken {
-  if (state.panning) return 'grabbing';
+  if (!state || typeof state !== 'object') return 'default';
+  if (state.panning === true) return 'grabbing';
   if (state.apertureHandle === 'resize') return 'nwse-resize';
   if (state.apertureHandle === 'move') return 'move';
   if (state.zoomTool === 'in') return 'zoom-in';
   if (state.zoomTool === 'out') return 'zoom-out';
+  if (typeof state.tool !== 'string' || !VALID_MAP2D_TOOLS.has(state.tool)) {
+    return 'default';
+  }
   if (state.tool !== 'cursor') {
     return state.inMapRect === false ? 'default' : 'crosshair';
   }
-  if (state.hoveringMarker) return 'pointer';
+  if (state.hoveringMarker === true) return 'pointer';
   if (state.inMapRect === false) return 'default';
-  if (state.canPan) return 'grab';
+  if (state.canPan === true) return 'grab';
   return 'crosshair';
 }
 
@@ -169,11 +191,12 @@ export interface CursorSpectraState {
 }
 
 export function resolveSpectraCursor(state: CursorSpectraState): CursorToken {
-  if (state.handleActive) return 'col-resize';
-  if (state.panning) return 'grabbing';
-  if (state.hoveringMarker) return 'pointer';
-  if (state.canPan && state.inPlot !== false) return 'grab';
-  if (state.inPlot) return 'crosshair';
+  if (!state || typeof state !== 'object') return 'default';
+  if (state.handleActive === true) return 'col-resize';
+  if (state.panning === true) return 'grabbing';
+  if (state.hoveringMarker === true) return 'pointer';
+  if (state.canPan === true && state.inPlot !== false) return 'grab';
+  if (state.inPlot === true) return 'crosshair';
   return 'default';
 }
 
@@ -193,12 +216,13 @@ export interface CursorAnalysisState {
 }
 
 export function resolveAnalysisCursor(state: CursorAnalysisState): CursorToken {
-  if (state.handleActive) return 'col-resize';
-  if (state.panning) return 'grabbing';
-  if (state.hoveringClickable) return 'pointer';
-  if (state.hoveringInfo) return 'help';
-  if (state.canPan && state.inPlot !== false) return 'grab';
-  if (state.inPlot) return 'crosshair';
+  if (!state || typeof state !== 'object') return 'default';
+  if (state.handleActive === true) return 'col-resize';
+  if (state.panning === true) return 'grabbing';
+  if (state.hoveringClickable === true) return 'pointer';
+  if (state.hoveringInfo === true) return 'help';
+  if (state.canPan === true && state.inPlot !== false) return 'grab';
+  if (state.inPlot === true) return 'crosshair';
   return 'default';
 }
 
@@ -207,5 +231,5 @@ export function resolveSplitterCursor(orientation: 'vertical' | 'horizontal'): C
 }
 
 export function resolveModalHeaderCursor(dragging: boolean): CursorToken {
-  return dragging ? 'grabbing' : 'grab';
+  return dragging === true ? 'grabbing' : 'grab';
 }

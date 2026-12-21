@@ -404,3 +404,132 @@ describe('controlRules: native OS menu Explorer-mode guard', () => {
     assert.ok(guardIdx > 0 && switchIdx > 0 && guardIdx < switchIdx);
   });
 });
+
+describe('controlRules hardening: null/unknown keys, prototype safety, and corrupt inputs', () => {
+  it('controlState ignores prototype-chain keys, inherited rules, and corrupt entries', () => {
+    const inherited = Object.create({
+      myToggle: { disabled: true, reason: 'inherited' },
+    }) as Record<string, { disabled: boolean; reason: string }>;
+
+    assert.deepEqual(controlState(inherited, 'myToggle'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState({}, 'constructor'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState({}, 'toString'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState({}, '__proto__'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState({}, 'hasOwnProperty', 'foo'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState(null as never, 'tooltipDelayMs'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState([] as never, '0'), { disabled: false, reason: '' });
+    assert.deepEqual(controlState({ bad: { disabled: 'yes', reason: 123 } } as never, 'bad'), {
+      disabled: false,
+      reason: '',
+    });
+    assert.deepEqual(controlState({ onlyBool: { disabled: true, reason: 42 } } as never, 'onlyBool'), {
+      disabled: true,
+      reason: '',
+    });
+    assert.deepEqual(controlState({ s: { disabled: true, reason: 'base' }, 's:null': { disabled: false, reason: '' } }, 's', null as never), {
+      disabled: true,
+      reason: 'base',
+    });
+
+    // Returned fallback ENABLED singleton is frozen against accidental mutation.
+    const fallback = controlState({}, 'missing');
+    assert.equal(Object.isFrozen(fallback), true);
+  });
+
+  it('settingsControlRules, effectiveRendererPreference, and effectiveFpsCap default safely on corrupt inputs', () => {
+    const corrupt = settingsControlRules(null as never);
+    assert.equal(controlState(corrupt, 'tooltipDelayMs').disabled, true);
+    assert.equal(controlState(corrupt, 'rendererPreference', 'webgpu').reason, NO_WEBGPU_REASON);
+    assert.equal(controlState(corrupt, 'fpsCap', '60').disabled, false);
+
+    // Truthy non-boolean strings must not act as true.
+    const stringFlags = settingsControlRules({
+      tooltipsEnabled: 'false' as never,
+      powerSaveMode: 'false' as never,
+      hasWebGpu: 'yes' as never,
+    });
+    assert.equal(controlState(stringFlags, 'tooltipDelayMs').disabled, true);
+    assert.equal(controlState(stringFlags, 'rendererPreference', 'webgpu').reason, NO_WEBGPU_REASON);
+    assert.equal(controlState(stringFlags, 'fpsCap', '60').disabled, false);
+
+    assert.equal(effectiveRendererPreference('unknown', false), 'auto');
+    assert.equal(effectiveRendererPreference('__proto__', false), 'auto');
+    assert.equal(effectiveRendererPreference(null as never, false), 'auto');
+    assert.equal(effectiveRendererPreference('webgpu', 'true' as never), 'webgpu');
+    assert.equal(effectiveFpsCap(Number.NaN, false), 60);
+    assert.equal(effectiveFpsCap(Number.POSITIVE_INFINITY, false), 60);
+    assert.equal(effectiveFpsCap(30, 'true' as never), 30);
+  });
+
+  it('activeLayoutPresetId, backendUpstreamState, effectiveBackendMode, and terminalPresetState handle corrupt inputs', () => {
+    assert.equal(activeLayoutPresetId(null as never, { uiDensity: 'compact', defaultSpectraSplitPct: 54 }), '');
+    assert.equal(activeLayoutPresetId([{ id: 'p', uiDensity: 'compact', spectraSplitPct: 54 }], null as never), '');
+    assert.equal(
+      activeLayoutPresetId(
+        [null as never, { id: 123 as never, uiDensity: 'compact', spectraSplitPct: 54 }],
+        { uiDensity: 'compact', defaultSpectraSplitPct: 54 },
+      ),
+      '',
+    );
+    assert.equal(
+      activeLayoutPresetId(
+        [{ id: 'p', uiDensity: 'compact', spectraSplitPct: 54 }],
+        { uiDensity: 'compact', defaultSpectraSplitPct: Number.NaN },
+      ),
+      '',
+    );
+
+    assert.equal(backendUpstreamState(null as never).disabled, true);
+    assert.deepEqual(backendUpstreamState({ installed: 'true' as never, pip_package: '' }), {
+      disabled: true,
+      reason: 'Install the required package first',
+    });
+    assert.equal(effectiveBackendMode('upstream', null as never), 'preview');
+    assert.equal(effectiveBackendMode('' as never, { installed: true, pip_package: 'x' }), 'preview');
+    assert.equal(effectiveBackendMode(null as never, { installed: true, pip_package: 'x' }), 'preview');
+
+    assert.equal(terminalPresetState('true' as never, false).disabled, true);
+    assert.equal(terminalPresetState(true, true).disabled, true);
+    assert.equal(terminalPresetState(true, false).disabled, false);
+  });
+
+  it('scale/workspace/shortcut/native-menu helpers stay safe for null, unknown, and prototype keys', () => {
+    assert.equal(scaleHasHostHalo('__proto__' as never), false);
+    assert.equal(scaleHasHostHalo(null as never), false);
+    assert.equal(cameraPresetsApply('cgm', null as never), false);
+    assert.equal(cameraPresetsApply(null as never, '3d'), false);
+
+    assert.equal(shortcutLabelToKeyLike(''), null);
+    assert.equal(shortcutLabelToKeyLike('   '), null);
+    assert.equal(shortcutLabelToKeyLike(null as never), null);
+    assert.deepEqual(shortcutLabelToKeyLike('toString'), {
+      key: 'toString',
+      code: '',
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+    });
+    assert.deepEqual(shortcutLabelToKeyLike('__proto__'), {
+      key: '__proto__',
+      code: '',
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+    });
+    assert.equal(isShortcutLabelResearchOnly('constructor'), false);
+    assert.equal(isResearchOnlyShortcut(null as never, null, { mac: false, editable: false }), false);
+    assert.equal(
+      isResearchOnlyShortcut(chord('a'), null, null as never),
+      true,
+    );
+    assert.equal(
+      isResearchOnlyShortcut(chord('k'), '__proto__' as never, { mac: false, editable: false }),
+      true,
+    );
+    assert.equal(isResearchOnlyNativeMenuAction('__proto__'), false);
+    assert.equal(isResearchOnlyNativeMenuAction('toString'), false);
+    assert.equal(isResearchOnlyNativeMenuAction(null as never), false);
+  });
+});

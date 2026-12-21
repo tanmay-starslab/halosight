@@ -129,3 +129,73 @@ test('contextual-cursors.css covers every CursorToken and unified3d portal defin
     );
   }
 });
+
+test('setElementCursor, getElementCursor, and lockGlobalCursor reject invalid/prototype tokens and reset stale state', () => {
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const el = win.document.createElement('div') as unknown as HTMLElement;
+
+  // Missing element / dataset / documentElement are safe no-ops.
+  setElementCursor(null, 'grab');
+  setElementCursor(undefined, 'grab');
+  setElementCursor({ style: { cursor: 'wait' } } as unknown as HTMLElement, 'grab');
+  assert.equal(getElementCursor(null), 'default');
+  assert.equal(getElementCursor({} as unknown as HTMLElement), 'default');
+  lockGlobalCursor('grabbing', null);
+  lockGlobalCursor('grabbing', {} as unknown as Document);
+
+  // Invalid or prototype-key cursor tokens clear stale state instead of poisoning data-cursor.
+  el.style.cursor = 'wait';
+  setElementCursor(el, 'grab');
+  assert.equal(getElementCursor(el), 'grab');
+
+  for (const bad of ['bogus', '__proto__', 'constructor', 'toString', 'url(x)', 123, Number.NaN]) {
+    el.style.cursor = 'wait';
+    setElementCursor(el, bad as never);
+    assert.equal(el.style.cursor, '');
+    assert.equal(el.dataset.cursor, undefined);
+    assert.equal(getElementCursor(el), 'default');
+  }
+
+  // Corrupt data-cursor already present on an element reads back as 'default'.
+  el.dataset.cursor = 'toString';
+  assert.equal(getElementCursor(el), 'default');
+
+  // Same stale-lock reset safety for lockGlobalCursor.
+  lockGlobalCursor('col-resize', doc);
+  assert.equal(doc.documentElement.dataset.cursorLock, 'col-resize');
+  lockGlobalCursor('__proto__' as never, doc);
+  assert.equal(doc.documentElement.dataset.cursorLock, undefined);
+  lockGlobalCursor('col-resize', doc);
+  lockGlobalCursor('default', doc);
+  assert.equal(doc.documentElement.dataset.cursorLock, undefined);
+});
+
+test('cursor resolvers handle null/corrupt state, unknown/prototype tools, and non-boolean flags safely', () => {
+  assert.equal(resolve3DCursor(null as never), 'grab');
+  assert.equal(resolve3DCursor({ crosshairMode: 'true' as never, dragging: 'yes' as never }), 'grab');
+
+  assert.equal(resolve2DMapCursor(null as never), 'default');
+  assert.equal(resolve2DMapCursor({ tool: 'unknown' as never, inMapRect: true }), 'default');
+  assert.equal(resolve2DMapCursor({ tool: '__proto__' as never, inMapRect: true }), 'default');
+  assert.equal(resolve2DMapCursor({ tool: 'toString' as never, inMapRect: true }), 'default');
+  assert.equal(
+    resolve2DMapCursor({ tool: 'cursor', panning: 'true' as never, canPan: 'true' as never, inMapRect: true }),
+    'crosshair',
+  );
+
+  assert.equal(resolveSpectraCursor(null as never), 'default');
+  assert.equal(
+    resolveSpectraCursor({ handleActive: 'true' as never, inPlot: 'true' as never }),
+    'default',
+  );
+
+  assert.equal(resolveAnalysisCursor(null as never), 'default');
+  assert.equal(
+    resolveAnalysisCursor({ hoveringClickable: 'true' as never, hoveringInfo: 'yes' as never, inPlot: true }),
+    'crosshair',
+  );
+
+  assert.equal(resolveSplitterCursor('unknown' as never), 'col-resize');
+  assert.equal(resolveModalHeaderCursor('true' as never), 'grab');
+});
