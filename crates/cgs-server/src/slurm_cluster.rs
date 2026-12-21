@@ -435,15 +435,18 @@ impl SlurmBackend for SystemSlurmBackend {
     fn submit_sbatch(&self, script_path: &Path) -> BoxFuture<'_, Result<String, String>> {
         let script = script_path.to_path_buf();
         Box::pin(async move {
-            let Some(bin) = find_executable_in_path("sbatch") else {
-                return Err("sbatch binary not found".to_string());
-            };
             let script_str = script
                 .to_str()
                 .ok_or_else(|| "Script path is not valid UTF-8".to_string())?;
-            if script_str.starts_with('-') || has_disallowed_raw_char(script_str) {
+            if script_str.trim().is_empty()
+                || script_str.trim_start().starts_with('-')
+                || has_disallowed_raw_char(script_str)
+            {
                 return Err("Invalid sbatch script path".to_string());
             }
+            let Some(bin) = find_executable_in_path("sbatch") else {
+                return Err("sbatch binary not found".to_string());
+            };
             run_argv_command(bin, &["--parsable", script_str], SLURM_SUBMIT_TIMEOUT).await
         })
     }
@@ -1443,6 +1446,12 @@ fn validate_sbatch_spec_with_data_roots(
     raw_data_roots: Option<&std::ffi::OsStr>,
 ) -> Result<ValidatedSbatchSpec, String> {
     let allowed = build_allowed_slurm_roots_with_override(raw_data_roots, default_jobs_dir);
+    if has_disallowed_raw_char(&req.toolkit) {
+        return Err(
+            "Invalid toolkit: control characters, null bytes, and non-space whitespace are not permitted"
+                .to_string(),
+        );
+    }
     let toolkit = req.toolkit.trim().to_ascii_lowercase();
     if !SUPPORTED_TOOLKITS.contains(&toolkit.as_str()) {
         return Err(format!(
@@ -2902,23 +2911,26 @@ pub async fn query_slurm_job_live_status(
     cluster: &SlurmClusterState,
     job_id: &str,
 ) -> SlurmJobLiveStatus {
-    if let Err(msg) = validate_job_id(job_id) {
-        return SlurmJobLiveStatus {
-            job_id: job_id.to_string(),
-            slurm_available: false,
-            binaries: SlurmBinariesStatus::default(),
-            queue_state: "invalid_job_id".to_string(),
-            exit_code: None,
-            queue_job: None,
-            script_path: None,
-            log_available: false,
-            stdout_path: None,
-            stderr_path: None,
-            stdout_tail: String::new(),
-            stderr_tail: String::new(),
-            warnings: vec![msg],
-        };
-    }
+    let job_id = match validate_job_id(job_id) {
+        Ok(id) => id,
+        Err(msg) => {
+            return SlurmJobLiveStatus {
+                job_id: job_id.to_string(),
+                slurm_available: false,
+                binaries: SlurmBinariesStatus::default(),
+                queue_state: "invalid_job_id".to_string(),
+                exit_code: None,
+                queue_job: None,
+                script_path: None,
+                log_available: false,
+                stdout_path: None,
+                stderr_path: None,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                warnings: vec![msg],
+            };
+        }
+    };
     let backend_for_probe = cluster.backend.clone();
     let binaries = tokio::task::spawn_blocking(move || backend_for_probe.probe_binaries())
         .await
@@ -2928,7 +2940,7 @@ pub async fn query_slurm_job_live_status(
     let mut queue_job: Option<SlurmJobInfo> = None;
     let mut squeue_succeeded = false;
 
-    let known_record = cluster.get_submitted_job(job_id);
+    let known_record = cluster.get_submitted_job(&job_id);
     let script_path = known_record
         .as_ref()
         .map(|r| security::sanitized_path_label(&r.script_path));
@@ -2943,7 +2955,7 @@ pub async fn query_slurm_job_live_status(
                     .map(|g| g.clone())
                     .unwrap_or_default();
                 let jobs_dir = cluster.jobs_dir.clone();
-                let job_id_match = job_id.to_string();
+                let job_id_match = job_id.clone();
                 queue_job = tokio::task::spawn_blocking(move || {
                     let jobs = parse_squeue_pipe_output(&out, &known, &jobs_dir);
                     jobs.into_iter().find(|j| j.job_id == job_id_match)
@@ -2957,7 +2969,7 @@ pub async fn query_slurm_job_live_status(
 
     let known_record_for_logs = known_record.clone();
     let jobs_dir_for_logs = cluster.jobs_dir.clone();
-    let job_id_owned = job_id.to_string();
+    let job_id_owned = job_id.clone();
     let (stdout_path, stderr_path, stdout_tail, stderr_tail) =
         tokio::task::spawn_blocking(move || {
             let (out_p, err_p) = find_job_log_files_for_record(
@@ -2990,9 +3002,9 @@ pub async fn query_slurm_job_live_status(
     } else {
         let mut sacct_state: Option<String> = None;
         if binaries.sacct {
-            match cluster.backend.query_sacct(job_id).await {
+            match cluster.backend.query_sacct(&job_id).await {
                 Ok(out) => {
-                    if let Some((st, code)) = parse_sacct_job_state(&out, job_id) {
+                    if let Some((st, code)) = parse_sacct_job_state(&out, &job_id) {
                         sacct_state = Some(st);
                         exit_code = code;
                     }
@@ -3012,7 +3024,7 @@ pub async fn query_slurm_job_live_status(
     };
 
     SlurmJobLiveStatus {
-        job_id: job_id.to_string(),
+        job_id,
         slurm_available,
         binaries,
         queue_state,
@@ -4160,16 +4172,59 @@ mod tests {
     #[tokio::test]
     async fn system_backend_and_live_status_reject_malformed_job_ids_and_paths() {
         let backend = SystemSlurmBackend;
-        assert!(backend.cancel_job("-u root").await.is_err());
-        assert!(backend.cancel_job("123;id").await.is_err());
-        assert!(backend.query_sacct("-j 1").await.is_err());
-        assert!(backend.submit_sbatch(Path::new("-evil.sbatch")).await.is_err());
+        assert!(backend
+            .cancel_job("-u root")
+            .await
+            .unwrap_err()
+            .contains("Invalid job ID"));
+        assert!(backend
+            .cancel_job("123;id")
+            .await
+            .unwrap_err()
+            .contains("Invalid job ID"));
+        assert!(backend
+            .query_sacct("-j 1")
+            .await
+            .unwrap_err()
+            .contains("Invalid job ID"));
+        assert_eq!(
+            backend
+                .submit_sbatch(Path::new("-evil.sbatch"))
+                .await
+                .unwrap_err(),
+            "Invalid sbatch script path"
+        );
+        assert_eq!(
+            backend.submit_sbatch(Path::new("")).await.unwrap_err(),
+            "Invalid sbatch script path"
+        );
+        assert_eq!(
+            backend
+                .submit_sbatch(Path::new("evil\n.sbatch"))
+                .await
+                .unwrap_err(),
+            "Invalid sbatch script path"
+        );
 
         let dir = crate::test_temp::unique_test_dir("cgs-slurm-invalid-live");
         let cluster = SlurmClusterState::new(dir.clone());
         let live = query_slurm_job_live_status(&cluster, "123;id").await;
         assert_eq!(live.queue_state, "invalid_job_id");
         assert!(!live.warnings.is_empty());
+
+        // Valid job ID with surrounding whitespace is trimmed consistently in live status
+        let live_trimmed = query_slurm_job_live_status(&cluster, " 123456 ").await;
+        assert_eq!(live_trimmed.job_id, "123456");
+
+        // Toolkit rejects control/newline chars before trimming
+        let mut req = SbatchPreviewRequest {
+            toolkit: "\nyt\n".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_sbatch_spec(&req, &dir).is_err());
+        req.toolkit = "yt\0".to_string();
+        assert!(validate_sbatch_spec(&req, &dir).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

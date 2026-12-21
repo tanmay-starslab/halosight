@@ -504,18 +504,39 @@ fn escape_posix_double_quoted(value: &str) -> String {
 
 fn is_safe_rendezvous_path(rdv: &str) -> bool {
     let prefix = format!("{REMOTE_RUN_DIR}/");
-    rdv.starts_with(&prefix) && validate_remote_path(rdv, "rendezvous").is_ok()
+    rdv.starts_with(&prefix)
+        && rdv.len() > prefix.len()
+        && !rdv.ends_with('/')
+        && rdv == rdv.trim()
+        && validate_remote_path(rdv, "rendezvous").is_ok()
 }
 
 fn is_safe_proxy_jump(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 256
-        && !value.starts_with('-')
-        && !value.contains("..")
-        && !contains_forbidden_metachar(value)
-        && value
+    if value.is_empty()
+        || value.len() > 256
+        || value.contains("..")
+        || contains_forbidden_metachar(value)
+        || !value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '@' | ',' | '[' | ']'))
+    {
+        return false;
+    }
+    value.split(',').all(|hop| {
+        if hop.is_empty() || hop.starts_with('-') {
+            return false;
+        }
+        match hop.split_once('@') {
+            Some((user, host)) => {
+                !user.is_empty()
+                    && !user.starts_with('-')
+                    && !host.is_empty()
+                    && !host.starts_with('-')
+                    && !host.contains('@')
+            }
+            None => true,
+        }
+    })
 }
 
 fn contains_forbidden_metachar(s: &str) -> bool {
@@ -7160,16 +7181,36 @@ Host bad_trav
 Host bad_space
     HostName cluster.example.edu
     ProxyJump jump1 jump2
+
+Host bad_second_hop_flag
+    HostName cluster.example.edu
+    ProxyJump jump1,-v
+
+Host bad_empty_hop
+    HostName cluster.example.edu
+    ProxyJump jump1,,jump2
+
+Host bad_leading_comma
+    HostName cluster.example.edu
+    ProxyJump ,jump1
+
+Host bad_user_at_dash_host
+    HostName cluster.example.edu
+    ProxyJump user@-host
+
+Host bad_empty_user
+    HostName cluster.example.edu
+    ProxyJump @jump1
 ";
         let hosts = parse_ssh_config(cfg);
-        assert_eq!(hosts.len(), 4);
+        assert_eq!(hosts.len(), 9);
         assert_eq!(
             hosts[0].proxy_jump.as_deref(),
             Some("user@jump1:2222,user2@[2001:db8::1]:22")
         );
-        assert_eq!(hosts[1].proxy_jump, None);
-        assert_eq!(hosts[2].proxy_jump, None);
-        assert_eq!(hosts[3].proxy_jump, None);
+        for host in &hosts[1..] {
+            assert_eq!(host.proxy_jump, None, "accepted unsafe ProxyJump for {}", host.alias);
+        }
     }
 
     #[test]
@@ -7241,8 +7282,11 @@ Host bad_space
         assert!(direct.script.contains("CGS_AUTH_TOKEN='tok'\\''$(id)'"));
         assert!(direct.script.contains("nohup '/bin/app'\\''$(id)'"));
 
-        // Persisted rendezvous_file outside `.cgs/run/` must be rejected
+        // Persisted rendezvous_file outside `.cgs/run/`, bare dir, or untrimmed whitespace must be rejected
         assert!(is_safe_rendezvous_path(".cgs/run/rdv-1234.txt"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/subdir/"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/rdv-1.txt "));
         assert!(!is_safe_rendezvous_path("/etc/passwd"));
         assert!(!is_safe_rendezvous_path("other/rdv-1234.txt"));
         assert!(!is_safe_rendezvous_path(".cgs/run/../secret"));
