@@ -245,9 +245,16 @@ pub fn attribute_tau_with_profiles(
     cells.sort_unstable_by(cmp_desc);
     if tau_total.is_finite() && tau_total > 0.0 {
         let inv_tot = 1.0 / tau_total;
-        for c in &mut cells {
-            let frac = c.tau_sum * inv_tot;
-            c.fraction = if frac.is_finite() { frac } else { 0.0 };
+        if inv_tot.is_finite() {
+            for c in &mut cells {
+                let frac = c.tau_sum * inv_tot;
+                c.fraction = if frac.is_finite() { frac } else { 0.0 };
+            }
+        } else {
+            for c in &mut cells {
+                let frac = c.tau_sum / tau_total;
+                c.fraction = if frac.is_finite() { frac } else { 0.0 };
+            }
         }
     }
 
@@ -262,21 +269,48 @@ pub fn attribute_tau_with_profiles(
             };
             (idx, bits)
         };
-        let slot: std::collections::HashMap<(usize, u64), usize> = cells
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (key(c.cell_index, c.s_kpc), i))
-            .collect();
+        let mut slot: std::collections::HashMap<(usize, u64), usize> =
+            std::collections::HashMap::with_capacity(cells.len());
+        let mut next_dup = vec![usize::MAX; cells.len()];
+        for (i, c) in cells.iter().enumerate().rev() {
+            let k = key(c.cell_index, c.s_kpc);
+            if let Some(prev) = slot.insert(k, i) {
+                next_dup[i] = prev;
+            }
+        }
         for cell in samples {
-            if let Some(&i) = slot.get(&key(cell.cell_index, cell.s_kpc)) {
+            if let Some(&head) = slot.get(&key(cell.cell_index, cell.s_kpc)) {
                 if eval.eval_cell_into(cell, &mut t_cell) {
-                    let p = &mut cells[i].profile;
-                    if p.is_empty() {
+                    let target = if next_dup[head] == usize::MAX {
+                        cells[head].profile.is_empty().then_some(head)
+                    } else {
+                        let cell_sum: f64 = t_cell[..n]
+                            .iter()
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .sum();
+                        let mut cur = head;
+                        let mut best = None;
+                        let mut best_diff = f64::INFINITY;
+                        while cur != usize::MAX {
+                            if cells[cur].profile.is_empty() {
+                                let diff = (cells[cur].tau_sum - cell_sum).abs();
+                                if diff < best_diff {
+                                    best_diff = diff;
+                                    best = Some(cur);
+                                }
+                            }
+                            cur = next_dup[cur];
+                        }
+                        best
+                    };
+                    if let Some(i) = target {
+                        let p = &mut cells[i].profile;
                         p.resize(n, 0.0);
-                    }
-                    for (a, &b) in p.iter_mut().zip(&t_cell[..n]) {
-                        if b.is_finite() && b > 0.0 {
-                            *a += b;
+                        for (a, &b) in p.iter_mut().zip(&t_cell[..n]) {
+                            if b.is_finite() && b > 0.0 {
+                                *a += b;
+                            }
                         }
                     }
                 }
@@ -736,22 +770,41 @@ mod tests {
 
         // Degenerate zero-width velocity window hitting at most one pixel
         let one_cell = slab(ion, 1, 0.0, 0.0, 1.0e4, 1e-3, 1.0e-8);
-        let a_pt = attribute_tau(ion, &[one_cell.clone()], &cfg, 0.0, 0.0);
+        let a_pt = attribute_tau(ion, std::slice::from_ref(&one_cell), &cfg, 0.0, 0.0);
         assert!(a_pt.velocity_kms.len() <= 1);
         assert!(a_pt.tau_total.is_finite() && a_pt.tau.iter().all(|v| v.is_finite()));
 
-        // 2. Non-positive temp_k, nh_cm3, z_zsun and -0.0 s_kpc with profiles enabled
-        let mut edge_cell = slab(ion, 5, -0.0, 0.0, 0.0, -1.0, 3.0e-9);
-        edge_cell.z_zsun = -0.5;
-        let a_edge = attribute_tau_with_profiles(ion, &[edge_cell], &cfg, -200.0, 200.0, true);
-        assert_eq!(a_edge.cells.len(), 1);
+        // 2. Non-positive temp_k, nh_cm3, z_zsun and -0.0/+0.0 duplicate wrap pair with profiles enabled
+        let mut edge_cell_neg = slab(ion, 5, -0.0, -20.0, 0.0, -1.0, 3.0e-9);
+        edge_cell_neg.z_zsun = -0.5;
+        let edge_cell_pos = slab(ion, 5, 0.0, 20.0, 1.0e4, 1e-3, 4.0e-9);
+        let a_edge = attribute_tau_with_profiles(
+            ion,
+            &[edge_cell_neg, edge_cell_pos],
+            &cfg,
+            -200.0,
+            200.0,
+            true,
+        );
+        assert_eq!(a_edge.cells.len(), 2);
         assert!(a_edge.tau_total.is_finite() && a_edge.tau_total > 0.0);
-        assert!(a_edge.cells[0].log_t.is_finite());
-        assert!(a_edge.cells[0].log_nh.is_finite());
-        assert!(a_edge.cells[0].log_z.is_finite());
-        assert!(a_edge.cells[0].s_kpc.is_finite());
-        assert_eq!(a_edge.cells[0].profile.len(), a_edge.velocity_kms.len());
-        assert!(a_edge.cells[0].profile.iter().all(|v| v.is_finite()));
+        for c in &a_edge.cells {
+            assert!(c.log_t.is_finite());
+            assert!(c.log_nh.is_finite());
+            assert!(c.log_z.is_finite());
+            assert!(c.s_kpc.is_finite());
+            assert_eq!(c.profile.len(), a_edge.velocity_kms.len());
+            assert!(c.profile.iter().all(|v| v.is_finite()));
+            let psum: f64 = c.profile.iter().sum();
+            assert!((psum - c.tau_sum).abs() <= 1e-9 * c.tau_sum.max(1e-30));
+        }
+
+        // Subnormal tau_total preserves unit fraction instead of overflowing 1.0 / tau_total
+        let subnormal_cell = slab(ion, 6, 0.0, 3.0e154, 1.0e4, 1e-3, 1.0e-8);
+        let a_sub = attribute_tau(ion, &[subnormal_cell], &cfg, -5.0, 5.0);
+        assert!(a_sub.tau_total > 0.0 && !(1.0 / a_sub.tau_total).is_finite());
+        assert_eq!(a_sub.cells.len(), 1);
+        assert!((a_sub.cells[0].fraction - 1.0).abs() < 1e-12);
 
         // 3. Heavily saturated column + overflowing n_ion*dl_kpc cell stay completely finite
         let sat = slab(ion, 2, 10.0, 0.0, 1.0e4, 1.0, 1.0e-2);

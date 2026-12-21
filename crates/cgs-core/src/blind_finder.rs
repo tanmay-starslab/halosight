@@ -600,8 +600,14 @@ pub fn estimate_continuum(
         } else {
             0.0
         };
-        continuum[i] = c_val_s * flux_scale;
-        continuum_err[i] = c_err_s * flux_scale;
+        let raw_c = c_val_s * flux_scale;
+        continuum[i] = if raw_c.is_finite() { raw_c } else { f64::MAX };
+        let raw_c_err = c_err_s * flux_scale;
+        continuum_err[i] = if raw_c_err.is_finite() {
+            raw_c_err
+        } else {
+            f64::MAX
+        };
 
         let inv_c_val_s = 1.0 / c_val_s;
         let f_norm = flux_s[i] * inv_c_val_s;
@@ -743,6 +749,7 @@ pub fn detect_absorption_lines(
     // Precompute inverse variance weights w_i = 1 / sigma_i^2 and weighted deficit d_i = w_i * (1 - F_i)
     let mut inv_var = vec![0.0_f64; n];
     let mut w_def = vec![0.0_f64; n];
+    let mut overflow_wdef = vec![false; n];
     for i in 0..n {
         if flux_norm[i].is_finite() && flux_norm_err[i].is_finite() && flux_norm_err[i] > 1e-6 {
             let w = 1.0 / (flux_norm_err[i] * flux_norm_err[i]);
@@ -750,6 +757,8 @@ pub fn detect_absorption_lines(
             if w.is_finite() && wd.is_finite() {
                 inv_var[i] = w;
                 w_def[i] = wd;
+            } else {
+                overflow_wdef[i] = true;
             }
         }
     }
@@ -1033,7 +1042,12 @@ pub fn detect_absorption_lines(
             let wk = wave_a[k];
             let fk = flux_norm[k];
             let ek = flux_norm_err[k];
-            if !wk.is_finite() || !fk.is_finite() || !ek.is_finite() || ek <= 0.0 {
+            if !wk.is_finite()
+                || !fk.is_finite()
+                || !ek.is_finite()
+                || ek <= 0.0
+                || overflow_wdef[k]
+            {
                 continue;
             }
             if wk < lam_lo {
@@ -1062,9 +1076,10 @@ pub fn detect_absorption_lines(
         }
         let ew_err = ew_var.sqrt().max(1e-6);
         let ew_snr = ew / ew_err;
-        // Require positive finite absorption EW, error, and genuine matched-filter peak
+        // Require positive finite absorption EW, error, EW SNR, and genuine matched-filter peak
         if !ew.is_finite()
             || !ew_err.is_finite()
+            || !ew_snr.is_finite()
             || ew <= 0.0
             || !pk_snr.is_finite()
             || pk_snr < sigma_thresh
@@ -1089,7 +1104,7 @@ pub fn detect_absorption_lines(
             for k in lo..=hi {
                 let wk = wave_a[k];
                 let fk = flux_norm[k];
-                if !wk.is_finite() || !fk.is_finite() {
+                if !wk.is_finite() || !fk.is_finite() || overflow_wdef[k] {
                     continue;
                 }
                 let pos_def = (1.0 - fk).max(0.0);
@@ -1110,7 +1125,10 @@ pub fn detect_absorption_lines(
         let half_depth = 0.5 * depth_max;
         let mut left_w = lam_lo;
         for k in lo..=hi {
-            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            if !overflow_wdef[k]
+                && wave_a[k].is_finite()
+                && flux_norm[k].is_finite()
+                && 1.0 - flux_norm[k] >= half_depth
             {
                 left_w = wave_a[k];
                 break;
@@ -1118,7 +1136,10 @@ pub fn detect_absorption_lines(
         }
         let mut right_w = lam_hi;
         for k in (lo..=hi).rev() {
-            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            if !overflow_wdef[k]
+                && wave_a[k].is_finite()
+                && flux_norm[k].is_finite()
+                && 1.0 - flux_norm[k] >= half_depth
             {
                 right_w = wave_a[k];
                 break;
@@ -1133,12 +1154,14 @@ pub fn detect_absorption_lines(
         let v_min = C_KMS * (lam_lo - lam_obs) / lam_obs.max(1.0);
         let v_max = C_KMS * (lam_hi - lam_obs) / lam_obs.max(1.0);
         let peak_tau = -(f_min.clamp(0.005, 1.0)).ln();
+        let sig_sigma = pk_snr.max(ew_snr);
         if !lam_err.is_finite()
             || !fwhm_a.is_finite()
             || !fwhm_kms.is_finite()
             || !v_min.is_finite()
             || !v_max.is_finite()
             || !peak_tau.is_finite()
+            || !sig_sigma.is_finite()
         {
             continue;
         }
@@ -1151,7 +1174,7 @@ pub fn detect_absorption_lines(
             lambda_max_a: lam_hi,
             pix_start: lo,
             pix_end: hi,
-            significance_sigma: pk_snr.max(ew_snr),
+            significance_sigma: sig_sigma,
             best_scale_kms: best_scale_kms[pk_idx],
             ew_obs_a: ew,
             ew_obs_err_a: ew_err,
@@ -1515,22 +1538,24 @@ pub fn identify_doublet_systems(
                     (d_long, d_short)
                 };
                 let ew_ratio = d_strong.ew_obs_a / d_weak.ew_obs_a.max(1e-6);
-                let raw_ew_ratio_err = ew_ratio
-                    * ((d_strong.ew_obs_err_a / d_strong.ew_obs_a.max(1e-6)).powi(2)
-                        + (d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6)).powi(2))
-                    .sqrt();
-                if !ew_ratio.is_finite() {
-                    continue;
-                }
+                let rel_strong = d_strong.ew_obs_err_a / d_strong.ew_obs_a.max(1e-6);
+                let rel_weak = d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6);
+                let raw_ew_ratio_err =
+                    ew_ratio * (rel_strong.powi(2) + rel_weak.powi(2)).sqrt();
                 let ew_ratio_err = if raw_ew_ratio_err.is_finite() {
                     raw_ew_ratio_err
                 } else {
-                    0.0
+                    ew_ratio * rel_strong.hypot(rel_weak)
                 };
+                if !ew_ratio.is_finite() {
+                    continue;
+                }
 
                 let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
                     && (d_strong.ew_obs_a / (1.0 + z).max(0.1) > 1.5 || d_strong.peak_tau_a > 4.0);
-                let ratio_ok = if spec.is_canonical_2to1 {
+                let ratio_ok = if !ew_ratio_err.is_finite() {
+                    false
+                } else if spec.is_canonical_2to1 {
                     (0.90..=2.35).contains(&ew_ratio)
                         || ((ew_ratio + 2.5 * ew_ratio_err >= 1.0)
                             && (ew_ratio - 1.5 * ew_ratio_err <= 2.35))
@@ -1542,7 +1567,7 @@ pub fn identify_doublet_systems(
                 };
 
                 // Reject severely inverted ratios (e.g., red line 3x stronger than blue line)
-                if ew_ratio + 2.0 * ew_ratio_err < 0.75 {
+                if ew_ratio_err.is_finite() && ew_ratio + 2.0 * ew_ratio_err < 0.75 {
                     continue;
                 }
 
@@ -1702,18 +1727,17 @@ pub fn identify_doublet_systems(
                     (ml, ms)
                 };
                 let ratio = m_strong.ew_rest_ma / m_weak.ew_rest_ma.max(1e-3);
-                let raw_ratio_err = ratio
-                    * ((m_strong.ew_rest_err_ma / m_strong.ew_rest_ma.max(1e-3)).powi(2)
-                        + (m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3)).powi(2))
-                    .sqrt();
-                if !ratio.is_finite() {
-                    continue;
-                }
+                let rel_strong = m_strong.ew_rest_err_ma / m_strong.ew_rest_ma.max(1e-3);
+                let rel_weak = m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3);
+                let raw_ratio_err = ratio * (rel_strong.powi(2) + rel_weak.powi(2)).sqrt();
                 let ratio_err = if raw_ratio_err.is_finite() {
                     raw_ratio_err
                 } else {
-                    0.0
+                    ratio * rel_strong.hypot(rel_weak)
                 };
+                if !ratio.is_finite() || !ratio_err.is_finite() {
+                    continue;
+                }
 
                 let strong_peak_tau = detections
                     .iter()
@@ -1803,11 +1827,23 @@ pub fn identify_doublet_systems(
             / (matched_lines.len() as f64))
             .sqrt();
 
-        let combined_sig = matched_lines
+        let raw_combined_sig = matched_lines
             .iter()
             .map(|m| m.significance_sigma * m.significance_sigma)
             .sum::<f64>()
             .sqrt();
+        let combined_sig = if raw_combined_sig.is_finite() {
+            raw_combined_sig
+        } else {
+            let h = matched_lines
+                .iter()
+                .fold(0.0_f64, |acc, m| acc.hypot(m.significance_sigma));
+            if h.is_finite() {
+                h
+            } else {
+                f64::MAX
+            }
+        };
 
         let consistent_doublets = doublet_checks.iter().filter(|d| d.ratio_consistent).count();
         let bad_doublets = doublet_checks.len().saturating_sub(consistent_doublets);
@@ -5014,9 +5050,11 @@ mod tests {
         assert_eq!(d_sat.flux_min, 0.0);
         assert!(d_sat.peak_tau_a.is_finite() && (d_sat.peak_tau_a - expected_tau_cap).abs() < 1e-12);
 
-        // Extreme negative flux pixel does not overflow w_def to Inf and erase neighbor detections
+        // Extreme negative flux pixel (both far and adjacent inside [lo, hi]) does not overflow
+        // w_def or ew_snr to Inf or erase neighbor detections
         let mut f_neg = f_sat.clone();
         f_neg[10] = -1e305;
+        f_neg[94] = -2e307;
         let mf_neg = detect_absorption_lines(
             &w_sat,
             &f_neg,
@@ -5029,9 +5067,20 @@ mod tests {
         assert!(mf_neg.detections.iter().all(|d| {
             d.lambda_obs_a.is_finite()
                 && d.ew_obs_a.is_finite()
+                && d.ew_obs_a < 10.0
                 && d.ew_obs_err_a.is_finite()
+                && d.significance_sigma.is_finite()
                 && d.peak_tau_a.is_finite()
         }));
+
+        // Extreme flux scale keeps continuum and continuum_err finite
+        let f_huge_scale: Vec<f64> = (0..n_sat)
+            .map(|i| 2e307 + (i as f64) * (1.5e308 / (n_sat as f64)))
+            .collect();
+        let cont_huge = estimate_continuum(&w_sat, &f_huge_scale, &vec![1e306; n_sat], &cfg)
+            .expect("extreme flux scale continuum");
+        assert!(cont_huge.continuum.iter().all(|v| v.is_finite()));
+        assert!(cont_huge.continuum_err.iter().all(|v| v.is_finite()));
 
         // 6. Huge finite flux_norm_err keeps err_sm finite (hypot fallback)
         let mf_big_err = detect_absorption_lines(
@@ -5083,6 +5132,29 @@ mod tests {
         assert_eq!(sys.len(), 1);
         assert!((sys[0].z_abs - 0.5).abs() < 1e-4);
         assert!(sys[0].score.is_finite() && sys[0].z_err.is_finite());
+
+        // Huge finite errors/significances use hypot instead of clamping ratio_err to 0.0 or emitting Inf
+        let mut big_strong = valid_pair(0, 2796.354, 1.0);
+        big_strong.ew_obs_err_a = 1e200;
+        big_strong.significance_sigma = 1e200;
+        let mut big_weak = valid_pair(1, 2803.531, 2.0);
+        big_weak.significance_sigma = 1e200;
+        let sys_big = identify_doublet_systems(&[big_strong, big_weak], 60.0);
+        assert_eq!(sys_big.len(), 1);
+        assert!(sys_big[0].combined_significance.is_finite());
+        assert!(sys_big[0].score.is_finite());
+        assert_eq!(sys_big[0].doublet_checks.len(), 1);
+        assert!(sys_big[0].doublet_checks[0].ew_ratio_err.is_finite()
+            && sys_big[0].doublet_checks[0].ew_ratio_err > 1e199);
+
+        // Overflowing ratio uncertainty (> f64::MAX even with hypot) drops the ratio check cleanly
+        let mut ovf_strong = valid_pair(0, 2796.354, 1.0);
+        ovf_strong.ew_obs_err_a = 1e305;
+        let ovf_weak = valid_pair(1, 2803.531, 1e-4);
+        let sys_ovf = identify_doublet_systems(&[ovf_strong, ovf_weak], 60.0);
+        assert_eq!(sys_ovf.len(), 1);
+        assert!(sys_ovf[0].doublet_checks.is_empty());
+        assert!(sys_ovf[0].score.is_finite());
 
         // 8. auto_deblend_voigt rejects empty/single-pixel/invalid redshift and handles all-continuum
         assert!(auto_deblend_voigt(&AutoDeblendRequest {
