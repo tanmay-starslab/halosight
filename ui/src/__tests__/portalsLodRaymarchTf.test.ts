@@ -330,18 +330,41 @@ describe('portals/shared/js/raymarch.js hardening', () => {
     const shortStar = raymarch.macroMax(new Uint8Array(12), 16, 4, 8);
     assert.ok(shortStar.every((v: number) => v === 255));
 
-    // Plain array with NaN, negative, and >255 values clamps cleanly instead of wrapping mod 256
-    const raw = new Float32Array(8 * 8 * 8);
-    raw[0] = Number.NaN;
-    raw[1] = -25;
-    raw[2] = 400;
-    const clamped = raymarch.macroMax(raw, 8, 1, 8);
-    assert.deepEqual(Array.from(clamped), [255]);
+    // Plain/float array with negative and >255 clamps cleanly, and isolated NaN / Inf / fractional values map conservatively
+    const clampedNegOver = new Float32Array(8 * 8 * 8);
+    clampedNegOver[1] = -25;
+    clampedNegOver[2] = 400;
+    assert.deepEqual(Array.from(raymarch.macroMax(clampedNegOver, 8, 1, 8)), [255]);
 
-    // Star sentinel alpha=255 with RGB=0 stays empty
+    const nanGas = new Float32Array(8 * 8 * 8);
+    nanGas[0] = Number.NaN;
+    assert.deepEqual(Array.from(raymarch.macroMax(nanGas, 8, 1, 8)), [255]);
+
+    const infGas = new Float32Array(8 * 8 * 8);
+    infGas[0] = Number.POSITIVE_INFINITY;
+    assert.deepEqual(Array.from(raymarch.macroMax(infGas, 8, 1, 8)), [255]);
+
+    const fracGas = new Float32Array(8 * 8 * 8);
+    fracGas[0] = 0.5;
+    assert.deepEqual(Array.from(raymarch.macroMax(fracGas, 8, 1, 8)), [1]);
+
+    assert.throws(() => raymarch.macroMax(new Uint8Array(8), 1e10, 1, 8), RangeError);
+
+    // Star sentinel alpha=255 with RGB=0 stays empty; NaN in RGB or alpha maps conservatively to 255
     const stars = new Uint8Array(8 * 8 * 8 * 4);
     for (let i = 0; i < stars.length; i += 4) stars[i + 3] = 255;
     assert.deepEqual(Array.from(raymarch.macroMax(stars, 8, 4, 8)), [0]);
+
+    const nanStarRgb = new Float32Array(8 * 8 * 8 * 4);
+    for (let i = 0; i < nanStarRgb.length; i += 4) nanStarRgb[i + 3] = 255;
+    nanStarRgb[0] = Number.NaN;
+    assert.deepEqual(Array.from(raymarch.macroMax(nanStarRgb, 8, 4, 8)), [255]);
+
+    const nanStarAlpha = new Float32Array(8 * 8 * 8 * 4);
+    for (let i = 0; i < nanStarAlpha.length; i += 4) nanStarAlpha[i + 3] = 255;
+    nanStarAlpha[3] = Number.NaN;
+    assert.deepEqual(Array.from(raymarch.macroMax(nanStarAlpha, 8, 4, 8)), [255]);
+
     stars[3] = 100; // real dust
     assert.deepEqual(Array.from(raymarch.macroMax(stars, 8, 4, 8)), [255]);
   });
@@ -456,11 +479,30 @@ describe('portals/shared/js/tf.js hardening and parity', () => {
     assert.equal(tf.evalTF(hugeBand, 0)[3], 1);
     assert.ok(tf.evalTF(hugeBand, 1e308)[3] < 0.01, 'huge-window Gaussian must decay instead of collapsing to 1');
 
-    // Non-object ramp / bands entries / hostile v never throw
+    // Non-object ramp / bands entries / hostile v / Symbol or hostile fields never throw
+    const sym = Symbol('tf');
     assert.deepEqual(tf.evalTF({ ramp: true, bands: [123, null] }, 0), [0, 0, 0, 0]);
-    assert.deepEqual(tf.evalTF(hugeState, Symbol('v')), [0, 0, 0, 0]);
+    assert.deepEqual(tf.evalTF(hugeState, sym), [0, 0, 0, 0]);
     assert.deepEqual(tf.evalTF(hugeState, true), [0, 0, 0, 0]);
     assert.deepEqual(tf.evalTF(hugeState, ''), [0, 0, 0, 0]);
+    assert.doesNotThrow(() =>
+      tf.evalTF(
+        {
+          twoD: true,
+          win: [0, 1],
+          ramp: { lo: 0, hi: 1, a: sym, g: [hostileObj, 1] },
+          bands: [{ c: 0.5, w: hostileObj, a: sym, rgb: [sym, hostileObj, 255], g: [0, 1] }],
+        },
+        0.5,
+        hostileObj,
+      ),
+    );
+    assert.equal(tf.wPos(sym), Math.log10(tf.W_MIN));
+    assert.equal(tf.wPos(hostileObj), Math.log10(tf.W_MIN));
+    assert.equal(tf.posW(sym), tf.W_MIN);
+    assert.equal(tf.posW(hostileObj), tf.W_MIN);
+    assert.equal(tf.gradMask({ g: [sym, hostileObj] }, sym), 1);
+    assert.ok(Number.isFinite(tf.gradMask({ g: [0.2, 0.8] }, sym)));
 
     // iso preset on huge finite range stays finite
     const hugeIso = tf.preset('iso', { vmin: -1e308, vmax: 1e308, volWin: [-1e308, 1e308] });
@@ -504,6 +546,28 @@ describe('portals/shared/js/tf.js hardening and parity', () => {
     const enc = tf.encodeTF(messy);
     assert.doesNotMatch(enc, /NaN|Infinity|bad-id|123bad/i);
     assert.ok(tf.decodeTF(enc, ctx));
+
+    // Invalid / non-finite rgb channels fall back to 'm' instead of synthesizing 0080ff / 0000ff
+    const encBadRgb = tf.encodeTF({
+      bands: [
+        { c: -2, w: 0.2, a: 0.5, rgb: [Number.NaN, 128, 255] },
+        { c: -1, w: 0.2, a: 0.5, rgb: ['', null, 255] },
+        { c: -0.5, w: 0.2, a: 0.5, rgb: [Symbol('r'), 128, 255] },
+      ],
+      ramp: { lo: -4, hi: -1, a: Symbol('a') },
+    });
+    assert.equal(encBadRgb, 'R-4_-1_0~B-2_0.2_0.5_m~B-1_0.2_0.5_m~B-0.5_0.2_0.5_m');
+    assert.doesNotThrow(() =>
+      tf.encodeTF({
+        bands: [{ c: -2, w: hostileObj, a: hostileObj, rgb: [hostileObj, 0, 0] }],
+      }),
+    );
+
+    // decodeTF with string ctx.vmin/vmax both sets default win and clamps win/ramp consistently
+    const decStrCtx = tf.decodeTF('R-10_5_0.8~W-9_3', { vmin: '-6', vmax: '0' });
+    assert.deepEqual(decStrCtx.win, [-6, 0]);
+    assert.equal(decStrCtx.ramp.lo, -6);
+    assert.equal(decStrCtx.ramp.hi, 0);
 
     // decodeTF with invalid ctx leaves win null instead of [undefined, undefined]
     const decNoCtx = tf.decodeTF('B-2_0.1_0.5_ff0000', {});
@@ -566,6 +630,12 @@ describe('portals/shared/js/tf.js hardening and parity', () => {
     assert.equal(short2d.gbins, 2048);
     assert.equal(short2d.p99, 0);
 
+    // Huge-range histogram & histogram2D avoid (q - 1) * s overflow for q = 230..255 on [-1e308, 1e308]
+    const hugeHist = tf.histogram(new Uint8Array([230, 240, 255]), -1e308, 1e308, [-1e308, 1e308], 16, 1);
+    assert.equal(hugeHist.counts.reduce((a: number, b: number) => a + b, 0), 3);
+    const huge2d = tf.histogram2D(new Uint8Array(27).fill(255), 3, -1e308, 1e308, [-1e308, 1e308], 0.5, 16, 8, 1);
+    assert.equal(huge2d.counts.reduce((a: number, b: number) => a + b, 0), 1);
+
     // tfUniforms & defaultWRef
     const u = tf.tfUniforms({ win: [2, -2], emis: 'nH', gamma: -3 }, { wRef: Number.NaN });
     assert.deepEqual(u.uTFWin, [-2, 2]);
@@ -574,5 +644,7 @@ describe('portals/shared/js/tf.js hardening and parity', () => {
     assert.deepEqual(tf.tfUniforms(null, null).uTFWin, [0, 1]);
     assert.equal(tf.defaultWRef({ vol_window: [Number.NaN, 0] }), 0);
     assert.equal(tf.defaultWRef({ vol_window: [-4.4, 0.4] }), -4.4 + 0.1 * (0.4 - -4.4));
+    const hugeWRef = tf.defaultWRef({ vol_window: [-1e308, 1e308] });
+    assert.ok(Number.isFinite(hugeWRef) && Math.abs(hugeWRef - -8e307) < 1e295);
   });
 });

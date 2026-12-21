@@ -372,6 +372,9 @@ export function macroMax(d, n, c = 1, B = 8) {
   const ni = Math.floor(nNum);
   if (ni <= 0) return new Uint8Array(0);
   const sh = 31 - Math.clz32(B), M = Math.ceil(ni / B), totalM = M * M * M;
+  if (!Number.isSafeInteger(totalM) || totalM > 0x7fffffff) {
+    throw new RangeError("macroMax: n is too large");
+  }
   const raw = new Uint8Array(totalM), out = new Uint8Array(totalM);
   if (!d || typeof d.length !== "number") { out.fill(255); return out; }
   const len = d.length;
@@ -380,12 +383,18 @@ export function macroMax(d, n, c = 1, B = 8) {
     if (c === 1) for (let x = 0; x < ni; x++, i++) {
       const k = row + (x >> sh);
       if (i >= len) { raw[k] = 255; continue; }
-      const rv = d[i], v = rv > 0 ? (rv >= 255 ? 255 : rv) : 0;
+      const rv = d[i];
+      if (!Number.isFinite(rv)) { raw[k] = 255; continue; }
+      const v = rv > 0 ? (rv >= 255 ? 255 : Math.ceil(rv)) : 0;
       if (v > raw[k]) raw[k] = v;
     } else for (let x = 0; x < ni; x++, i += 4) {
       const k = row + (x >> sh);
       if (i + 3 >= len) { raw[k] = 255; continue; }
-      if (d[i] > 0 || d[i + 1] > 0 || d[i + 2] > 0 || (d[i + 3] > 0 && d[i + 3] < 255)) raw[k] = 255;
+      const r0 = d[i], r1 = d[i + 1], r2 = d[i + 2], r3 = d[i + 3];
+      if (!Number.isFinite(r0) || !Number.isFinite(r1) || !Number.isFinite(r2) || !Number.isFinite(r3)
+        || r0 > 0 || r1 > 0 || r2 > 0 || (r3 > 0 && r3 < 255)) {
+        raw[k] = 255;
+      }
     }
   }
   for (let z = 0; z < M; z++) for (let y = 0; y < M; y++) for (let x = 0; x < M; x++) {

@@ -55,16 +55,21 @@ export const NELSON16 = {field: "T", emis: "nH", gamma: 1, win: [4.4, 6.3],
           {c: 5.5, w0: 0.003, a: 0.5, rgb: [255, 215, 50]},
           {c: 6.0, w0: 0.003, a: 0.7, rgb: [225, 45, 35]}].map(b => ({...b, w: Math.max(b.w0, NELSON16_WMIN)}))};
 
-const isFinNum = x => {
-  if (typeof x === "number") return Number.isFinite(x);
-  if (x == null || typeof x === "boolean" || typeof x === "symbol") return false;
+const safeNum = x => {
+  if (typeof x === "number") return x;
+  if (x == null || typeof x === "boolean" || typeof x === "symbol") return NaN;
   try {
-    if (typeof x === "string" && x.trim() === "") return false;
-    return Number.isFinite(Number(x));
+    if (typeof x === "string" && x.trim() === "") return NaN;
+    return Number(x);
   } catch {
-    return false;
+    return NaN;
   }
 };
+const toFin = x => {
+  const n = safeNum(x);
+  return Number.isFinite(n) ? n : NaN;
+};
+const isFinNum = x => Number.isFinite(safeNum(x));
 const clamp01 = x => (x <= 0 || Number.isNaN(x) ? 0 : x >= 1 ? 1 : x);
 const clamp255 = x => (x <= 0 || Number.isNaN(x) ? 0 : x >= 255 ? 255 : x);
 const norm01 = (v, lo, hi) => {
@@ -76,53 +81,56 @@ const norm01 = (v, lo, hi) => {
 
 /* band width slider (tfeditor.js): log scale, slider position = log10 w over W_MIN..W_MAX dex; the state keeps w in dex */
 export const W_MIN = 0.01, W_MAX = 2;
-export const wPos = w => Math.log10(Math.min(W_MAX, Math.max(W_MIN, +w || W_MIN)));
-export const posW = p => { const x = +p; return Number.isNaN(x) ? W_MIN : Math.min(W_MAX, Math.max(W_MIN, Math.round(10 ** x * 1000) / 1000)); };
-export const fmtW = w => { const x = isFinNum(w) ? +w : W_MIN; return x.toFixed(x < 0.1 ? 3 : 2); };
+export const wPos = w => Math.log10(Math.min(W_MAX, Math.max(W_MIN, safeNum(w) || W_MIN)));
+export const posW = p => { const x = safeNum(p); return Number.isNaN(x) ? W_MIN : Math.min(W_MAX, Math.max(W_MIN, Math.round(10 ** x * 1000) / 1000)); };
+export const fmtW = w => { const x = toFin(w), v = Number.isFinite(x) ? x : W_MIN; return v.toFixed(v < 0.1 ? 3 : 2); };
 const sstep = (a, b, x) => { if (!(b > a)) return x < a ? 0 : 1; const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const G_SOFT = 0.04;        /* soft edge of a band's gradient range (normalised units) */
 
 /* gradient mask of a band at normalised gradient magnitude g (1 when the band has no range) */
 export function gradMask(band, g) {
   if (!band || !Array.isArray(band.g) || band.g.length < 2) return 1;
-  const a = Number(band.g[0]), b = Number(band.g[1]);
+  const a = toFin(band.g[0]), b = toFin(band.g[1]);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
-  const g0 = a <= b ? a : b, g1 = a <= b ? b : a, gn = +g, gg = Number.isNaN(gn) ? 0 : gn;
+  const g0 = a <= b ? a : b, g1 = a <= b ? b : a, gn = safeNum(g), gg = Number.isNaN(gn) ? 0 : gn;
   const lo = g0 <= 0 ? 1 : sstep(g0 - G_SOFT, g0 + G_SOFT, gg), hi = g1 >= 1 ? 1 : 1 - sstep(g1 - G_SOFT, g1 + G_SOFT, gg);
   return lo * hi; }
 
 /* colormap colour at x (lut: Uint8Array(256·4) from colormaps.lut, or null = grey ramp) */
 function cmapAt(lut, x) { const u = clamp01(x), i = Math.round(u * 255) * 4;
   return lut && lut.length > i + 2
-    ? [clamp255(+lut[i]), clamp255(+lut[i + 1]), clamp255(+lut[i + 2])]
+    ? [clamp255(toFin(lut[i])), clamp255(toFin(lut[i + 1])), clamp255(toFin(lut[i + 2]))]
     : [255 * u, 255 * u, 255 * u]; }
 
 /* RGBA (alpha and colour 0..1 / 0..255 floats) of the TF at log value v and normalised gradient g */
 export function evalTF(state, v, g = 0, lut = null) {
-  if (!state || typeof state !== "object" || !isFinNum(v)) return [0, 0, 0, 0];
-  const vv = +v;
+  const vv = toFin(v);
+  if (!state || typeof state !== "object" || !Number.isFinite(vv)) return [0, 0, 0, 0];
   let sa = 0, r = 0, gg = 0, b = 0, wr = 0, nr = 0, ng = 0, nb = 0;
   const add = (al, wt, c) => { sa += al; r += al * c[0]; gg += al * c[1]; b += al * c[2]; wr += wt; nr += wt * c[0]; ng += wt * c[1]; nb += wt * c[2]; };
-  const hasWin = Array.isArray(state.win) && state.win.length >= 2 && isFinNum(state.win[0]) && isFinNum(state.win[1]);
-  const winLo = hasWin ? Math.min(+state.win[0], +state.win[1]) : 0;
-  const winHi = hasWin ? Math.max(+state.win[0], +state.win[1]) : 0;
+  const w0 = Array.isArray(state.win) && state.win.length >= 2 ? toFin(state.win[0]) : NaN;
+  const w1 = Array.isArray(state.win) && state.win.length >= 2 ? toFin(state.win[1]) : NaN;
+  const hasWin = Number.isFinite(w0) && Number.isFinite(w1);
+  const winLo = hasWin ? Math.min(w0, w1) : 0;
+  const winHi = hasWin ? Math.max(w0, w1) : 0;
   const winSpan = winHi - winLo;
   const minBandW = hasWin ? (Number.isFinite(winSpan) ? 0.6 * winSpan / (TF_W - 1) : 1.2 * (winHi * 0.5 - winLo * 0.5) / (TF_W - 1)) : 0;
   const rp = state.ramp;
   if (rp && typeof rp === "object") {
-    const rpa = clamp01(+rp.a);
-    if (rpa > 0 && isFinNum(rp.lo) && isFinNum(rp.hi)) {
-      const rlo0 = +rp.lo, rhi0 = +rp.hi;
+    const rpa = clamp01(toFin(rp.a)), rlo0 = toFin(rp.lo), rhi0 = toFin(rp.hi);
+    if (rpa > 0 && Number.isFinite(rlo0) && Number.isFinite(rhi0)) {
       const lo = Math.min(rlo0, rhi0), hi = Math.max(rlo0, rhi0);
       const x = norm01(vv, lo, hi), gm = state.twoD && rp.g ? gradMask(rp, g) : 1;
       add(rpa * x * x * gm, 1e-9 + x * 1e-6, cmapAt(lut, x)); } }
   for (const bd of Array.isArray(state.bands) ? state.bands : []) {
-    if (!bd || typeof bd !== "object" || !isFinNum(bd.c)) continue;
-    const ba = clamp01(+bd.a), bwRaw = +bd.w, bw = Number.isFinite(bwRaw) ? Math.abs(bwRaw) : 0;
+    if (!bd || typeof bd !== "object") continue;
+    const bc = toFin(bd.c);
+    if (!Number.isFinite(bc)) continue;
+    const ba = clamp01(toFin(bd.a)), bwRaw = toFin(bd.w), bw = Number.isFinite(bwRaw) ? Math.abs(bwRaw) : 0;
     /* a band narrower than ~one texel of the window would alias (or vanish) in the 256-texel bake: σ ≥ 0.6 texel */
-    const z = (vv - +bd.c) / Math.max(bw, 1e-6, minBandW), e = Math.exp(-0.5 * z * z), gm = state.twoD ? gradMask(bd, g) : 1;
+    const z = (vv - bc) / Math.max(bw, 1e-6, minBandW), e = Math.exp(-0.5 * z * z), gm = state.twoD ? gradMask(bd, g) : 1;
     const c = Array.isArray(bd.rgb) && bd.rgb.length >= 3
-      ? [clamp255(+bd.rgb[0]), clamp255(+bd.rgb[1]), clamp255(+bd.rgb[2])]
+      ? [clamp255(toFin(bd.rgb[0])), clamp255(toFin(bd.rgb[1])), clamp255(toFin(bd.rgb[2]))]
       : cmapAt(lut, hasWin ? norm01(vv, winLo, winHi) : 0.5);
     /* fallback weight for empty texels: the band's Gaussian without its height, floored so the nearest band still wins */
     add(ba * e * gm, Math.max(e, 1e-300) * 1e-6 + Math.exp(-Math.min(Math.abs(z), 700)) * 1e-12, c); }
@@ -187,36 +195,53 @@ export const GMAX_DEFAULT = 0.5;      /* dex per voxel: |∇ log v| at which the
    R<lo>_<hi>_<a>[_<g0>_<g1>]   ramp
    B<c>_<w>_<a>_<hex|m>[_<g0>_<g1>]  band (m = colormap colour)
    D 2D on · S<shade> · E<field>_<gamma> · W<lo>_<hi> · G<gmax> */
-const num = x => String(+(+x).toFixed(3));
-const hex = c => c.map(x => Math.round(clamp255(+x)).toString(16).padStart(2, "0")).join("");
+const num = x => { const n = toFin(x); return Number.isFinite(n) ? String(+n.toFixed(3)) : "0"; };
+const hex = c => c.map(x => Math.round(clamp255(toFin(x))).toString(16).padStart(2, "0")).join("");
 export function encodeTF(state, ctx = null) {
   if (!state || typeof state !== "object") return "X";
   if (ctx && typeof state.preset === "string" && PRESETS.includes(state.preset) && sameState(state, preset(state.preset, ctx))) return "P" + state.preset;
-  const t = [], gr = o => (Array.isArray(o.g) && o.g.length >= 2 && isFinNum(o.g[0]) && isFinNum(o.g[1]) ? `_${num(o.g[0])}_${num(o.g[1])}` : "");
-  if (state.ramp && typeof state.ramp === "object" && isFinNum(state.ramp.lo) && isFinNum(state.ramp.hi)) {
-    t.push(`R${num(state.ramp.lo)}_${num(state.ramp.hi)}_${num(clamp01(+state.ramp.a))}${gr(state.ramp)}`);
+  const t = [], gr = o => {
+    if (!Array.isArray(o.g) || o.g.length < 2) return "";
+    const g0 = toFin(o.g[0]), g1 = toFin(o.g[1]);
+    return Number.isFinite(g0) && Number.isFinite(g1) ? `_${num(g0)}_${num(g1)}` : "";
+  };
+  if (state.ramp && typeof state.ramp === "object") {
+    const rlo = toFin(state.ramp.lo), rhi = toFin(state.ramp.hi), ra = toFin(state.ramp.a);
+    if (Number.isFinite(rlo) && Number.isFinite(rhi)) {
+      t.push(`R${num(rlo)}_${num(rhi)}_${num(clamp01(ra))}${gr(state.ramp)}`);
+    }
   }
   for (const b of Array.isArray(state.bands) ? state.bands : []) {
-    if (!b || typeof b !== "object" || !isFinNum(b.c) || !isFinNum(b.w)) continue;
-    t.push(`B${num(b.c)}_${num(b.w)}_${num(clamp01(+b.a))}_${Array.isArray(b.rgb) && b.rgb.length >= 3 ? hex(b.rgb.slice(0, 3)) : "m"}${gr(b)}`);
+    if (!b || typeof b !== "object") continue;
+    const bc = toFin(b.c), bw = toFin(b.w), ba = toFin(b.a);
+    if (!Number.isFinite(bc) || !Number.isFinite(bw)) continue;
+    const rgbOk = Array.isArray(b.rgb) && b.rgb.length >= 3 && b.rgb.slice(0, 3).every(isFinNum);
+    t.push(`B${num(bc)}_${num(bw)}_${num(clamp01(ba))}_${rgbOk ? hex(b.rgb.slice(0, 3)) : "m"}${gr(b)}`);
   }
   if (state.twoD) t.push("D");
-  if (isFinNum(state.shade) && +state.shade > 0) t.push("S" + num(clamp01(+state.shade)));
+  const sh = toFin(state.shade);
+  if (Number.isFinite(sh) && sh > 0) t.push("S" + num(clamp01(sh)));
   if (typeof state.emis === "string" && /^[A-Za-z][A-Za-z0-9]*$/.test(state.emis)) {
-    t.push(`E${state.emis}_${num(isFinNum(state.gamma) ? Math.max(0, Math.min(4, +state.gamma)) : 1)}`);
+    const gm = toFin(state.gamma);
+    t.push(`E${state.emis}_${num(Number.isFinite(gm) ? Math.max(0, Math.min(4, gm)) : 1)}`);
   }
-  if (Array.isArray(state.win) && state.win.length >= 2 && isFinNum(state.win[0]) && isFinNum(state.win[1]) && +state.win[1] > +state.win[0]) {
-    t.push(`W${num(state.win[0])}_${num(state.win[1])}`);
+  if (Array.isArray(state.win) && state.win.length >= 2) {
+    const w0 = toFin(state.win[0]), w1 = toFin(state.win[1]);
+    if (Number.isFinite(w0) && Number.isFinite(w1) && w1 > w0) {
+      t.push(`W${num(w0)}_${num(w1)}`);
+    }
   }
-  if (isFinNum(state.gmax) && +state.gmax > 0 && +state.gmax !== GMAX_DEFAULT) t.push("G" + num(state.gmax));
+  const gx = toFin(state.gmax);
+  if (Number.isFinite(gx) && gx > 0 && gx !== GMAX_DEFAULT) t.push("G" + num(gx));
   if (typeof state.field === "string" && /^[A-Za-z][A-Za-z0-9]*$/.test(state.field)) t.push("F" + state.field);
   return t.length ? t.join("~") : "X"; }
 /* -> state, or null if s is not a valid encoding. ctx is needed for P tokens and supplies the default window. */
 export function decodeTF(s, ctx = null) {
   if (typeof s !== "string" || !s) return null;
   if (s[0] === "P") { const n = s.slice(1); return PRESETS.includes(n) && ctx ? preset(n, ctx) : null; }
-  const hasCtx = Boolean(ctx && isFinNum(ctx.vmin) && isFinNum(ctx.vmax) && +ctx.vmax > +ctx.vmin);
-  const st = {twoD: false, shade: 0, emis: "", gamma: 1, win: hasCtx ? [+ctx.vmin, +ctx.vmax] : null, gmax: GMAX_DEFAULT, bands: [], ramp: null};
+  const cvmin = ctx ? toFin(ctx.vmin) : NaN, cvmax = ctx ? toFin(ctx.vmax) : NaN;
+  const hasCtx = Number.isFinite(cvmin) && Number.isFinite(cvmax) && cvmax > cvmin;
+  const st = {twoD: false, shade: 0, emis: "", gamma: 1, win: hasCtx ? [cvmin, cvmax] : null, gmax: GMAX_DEFAULT, bands: [], ramp: null};
   const F = x => { const v = Number(x); if (x === "" || !Number.isFinite(v)) throw 0; return v; };
   const G = (p, i) => {
     if (p.length < i + 2) return null;
@@ -245,15 +270,15 @@ export function decodeTF(s, ctx = null) {
       else if (k === "F") { if (!/^[A-Za-z][A-Za-z0-9]*$/.test(p[0] || "")) throw 0; st.field = p[0]; }
       else throw 0; }
   } catch { return null; }
-  if (ctx && Number.isFinite(ctx.vmin) && Number.isFinite(ctx.vmax) && ctx.vmax > ctx.vmin) {
+  if (hasCtx) {
     if (st.win) {
-      const lo = Math.max(ctx.vmin, Math.min(ctx.vmax, st.win[0]));
-      const hi = Math.max(ctx.vmin, Math.min(ctx.vmax, st.win[1]));
-      st.win = hi > lo ? [lo, hi] : [ctx.vmin, ctx.vmax];
+      const lo = Math.max(cvmin, Math.min(cvmax, st.win[0]));
+      const hi = Math.max(cvmin, Math.min(cvmax, st.win[1]));
+      st.win = hi > lo ? [lo, hi] : [cvmin, cvmax];
     }
     if (st.ramp) {
-      const lo = Math.max(ctx.vmin, Math.min(ctx.vmax, st.ramp.lo));
-      const hi = Math.max(ctx.vmin, Math.min(ctx.vmax, st.ramp.hi));
+      const lo = Math.max(cvmin, Math.min(cvmax, st.ramp.lo));
+      const hi = Math.max(cvmin, Math.min(cvmax, st.ramp.hi));
       st.ramp.lo = Math.min(lo, hi);
       st.ramp.hi = Math.max(lo, hi);
     }
@@ -339,7 +364,9 @@ export function histogram(cube, vmin, vmax, win = [vmin, vmax], bins = 128, stri
   }
   const rawS = v1 - v0, s = Number.isFinite(rawS) ? rawS / 254 : (v1 / 254 - v0 / 254);
   const rawWs = w1 - w0, ws = Number.isFinite(rawWs) ? Math.max(rawWs, 1e-9) : Math.max(w1 * 0.5 - w0 * 0.5, 1e-9);
-  for (let q = 1; q < 256; q++) { if (!qc[q]) continue; const v = v0 + (q - 1) * s;
+  for (let q = 1; q < 256; q++) { if (!qc[q]) continue;
+    const t = (q - 1) / 254;
+    const v = Number.isFinite(rawS) ? v0 + (q - 1) * s : v0 * (1 - t) + v1 * t;
     const x = Number.isFinite(rawWs) ? (v - w0) / ws : (v * 0.5 - w0 * 0.5) / ws;
     if (!(x >= 0 && x <= 1)) continue; counts[Math.min(nb - 1, Math.floor(x * nb))] += qc[q]; }
   return {counts, logc: normLog(counts)}; }
@@ -376,7 +403,8 @@ export function histogram2D(cube, n, vmin, vmax, win = [vmin, vmax], gmax = GMAX
   for (let z = 1; z < n - 1; z += step) for (let y = 1; y < n - 1; y += step) for (let x = 1; x < n - 1; x += step) {
     const g = gradAt(cube, n, v0, v1, x, y, z); if (!(g >= 0) || !Number.isFinite(g)) continue;
     gh[Math.min(1023, Math.floor(g / 4 * 1024))]++; ng++;          /* percentile table over 0..4 dex/voxel */
-    const v = v0 + (cube[(z * n + y) * n + x] - 1) * s;
+    const t = (cube[(z * n + y) * n + x] - 1) / 254;
+    const v = Number.isFinite(rawS) ? v0 + (cube[(z * n + y) * n + x] - 1) * s : v0 * (1 - t) + v1 * t;
     const xv = Number.isFinite(rawWs) ? (v - w0) / ws : (v * 0.5 - w0 * 0.5) / ws;
     if (!(xv >= 0 && xv <= 1)) continue;
     const vb = Math.min(vbN - 1, Math.floor(xv * vbN)), gb = Math.min(gbN - 1, Math.floor(Math.min(g / gm, 1) * gbN));
@@ -399,5 +427,10 @@ export function tfUniforms(state, ctx = {}) {
 /* default log10 w_ref of an emissivity field: a tenth of the way up its volume window (n_H: −3.92 for [−4.4, 0.4]), so
    the faint, volume-filling CGM (n_H ~ 1e−5 … 1e−3.5) has W ~ 0.1 … 3 and the dense clouds and the disk are brighter
    (the shader's soft knee keeps them from clipping). The middle of the window (n_H: −2.0) left the CGM 100x too dark. */
-export const defaultWRef = f => (f && Array.isArray(f.vol_window) && f.vol_window.length >= 2 && isFinNum(f.vol_window[0]) && isFinNum(f.vol_window[1])
-  ? +f.vol_window[0] + 0.1 * (+f.vol_window[1] - +f.vol_window[0]) : 0);
+export const defaultWRef = f => {
+  if (!f || !Array.isArray(f.vol_window) || f.vol_window.length < 2) return 0;
+  const v0 = toFin(f.vol_window[0]), v1 = toFin(f.vol_window[1]);
+  if (!Number.isFinite(v0) || !Number.isFinite(v1)) return 0;
+  const span = v1 - v0;
+  return Number.isFinite(span) ? v0 + 0.1 * span : 0.9 * v0 + 0.1 * v1;
+};
