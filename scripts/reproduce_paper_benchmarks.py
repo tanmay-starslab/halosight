@@ -19,11 +19,14 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +61,54 @@ REQUIRED_JOSS_FRONTMATTER_KEYS = {
 }
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant: {token!r}")
+
+
+def _check_finite_json(value: Any, label: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{label} contains non-finite number: {value!r}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _check_finite_json(v, f"{label}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_finite_json(item, f"{label}[{idx}]")
+
+
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    target_mode = _target_file_mode(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+        os.chmod(tmp_path, target_mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def find_cargo() -> str:
     """Locate the cargo binary on PATH or standard user install directories."""
     found = shutil.which("cargo")
@@ -67,7 +118,12 @@ def find_cargo() -> str:
     cargo_home = os.environ.get("CARGO_HOME", "").strip()
     if cargo_home:
         candidates.append(Path(cargo_home) / "bin" / "cargo")
-    candidates.append(Path.home() / ".cargo" / "bin" / "cargo")
+    try:
+        home_dir: Path | None = Path.home()
+    except RuntimeError:
+        home_dir = None
+    if home_dir is not None:
+        candidates.append(home_dir / ".cargo" / "bin" / "cargo")
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -76,6 +132,8 @@ def find_cargo() -> str:
 
 def validate_yaml_lines(text: str, label: str) -> dict[str, Any]:
     """Minimal stdlib structural validator for simple YAML documents (CFF / JOSS frontmatter)."""
+    if "\x00" in text:
+        raise ValueError(f"{label}: Contains NUL byte.")
     top_keys: dict[str, str] = {}
     lines = text.splitlines()
     for lineno, line in enumerate(lines, start=1):
@@ -91,6 +149,8 @@ def validate_yaml_lines(text: str, label: str) -> dict[str, Any]:
             key = key.strip()
             if not key:
                 raise ValueError(f"{label}:{lineno}: Empty YAML key.")
+            if key in top_keys:
+                raise ValueError(f"{label}:{lineno}: Duplicate top-level YAML key {key!r}.")
             top_keys[key] = val.strip().strip('"').strip("'")
     return top_keys
 
@@ -111,6 +171,9 @@ def validate_citation_cff(path: Path) -> dict[str, Any]:
     missing = REQUIRED_CFF_KEYS - set(top_keys.keys())
     if missing:
         raise ValueError(f"{path}: Missing required CFF 1.2.0 keys: {sorted(missing)}")
+    for scalar_key in ("cff-version", "title", "message", "type", "version", "license", "repository-code"):
+        if not top_keys.get(scalar_key):
+            raise ValueError(f"{path}: Required CFF 1.2.0 key {scalar_key!r} must not be empty.")
     if top_keys.get("cff-version") != "1.2.0":
         raise ValueError(f"{path}: cff-version must be 1.2.0, got {top_keys.get('cff-version')!r}")
     if top_keys.get("type") != "software":
@@ -141,12 +204,21 @@ def parse_bibtex_entries(path: Path) -> dict[str, dict[str, Any]]:
     if not path.is_file():
         raise FileNotFoundError(f"Missing {path}")
     text = path.read_text(encoding="utf-8")
+    if "\x00" in text:
+        raise ValueError(f"{path}: Contains NUL byte.")
     if "\u00b7" in text or "\u2022" in text:
         raise ValueError(f"{path}: Contains prohibited middle-dot/bullet characters.")
 
-    # Verify global brace balance
+    # Verify global brace balance (ignoring backslash-escaped braces)
     depth = 0
+    escaped = False
     for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
         if ch == "{":
             depth += 1
         elif ch == "}":
@@ -176,7 +248,9 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     """Validate JOSS paper.md frontmatter and check 100% citation resolution against paper.bib."""
     if not md_path.is_file():
         raise FileNotFoundError(f"Missing {md_path}")
-    text = md_path.read_text(encoding="utf-8")
+    text = md_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+    if "\x00" in text:
+        raise ValueError(f"{md_path}: Contains NUL byte.")
     if "\u00b7" in text or "\u2022" in text:
         raise ValueError(f"{md_path}: Contains prohibited middle-dot/bullet characters.")
 
@@ -226,33 +300,47 @@ def validate_joss_paper(md_path: Path, bib_path: Path) -> dict[str, Any]:
     }
 
 
-def run_rust_benchmarks() -> list[dict[str, Any]]:
+def run_rust_benchmarks(timeout_sec: int = 600) -> list[dict[str, Any]]:
     """Run `cargo test -p cgs-core --test paper_benchmarks -- --nocapture` and parse results."""
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or timeout_sec < 1:
+        raise ValueError(f"timeout_sec must be a positive integer, got {timeout_sec!r}")
     cargo = find_cargo()
     cmd = [cargo, "test", "-p", "cgs-core", "--test", "paper_benchmarks", "--", "--nocapture", "--test-threads=1"]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Rust benchmark test suite timed out after {timeout_sec}s") from exc
     if proc.returncode != 0:
         sys.stderr.write(proc.stdout)
         sys.stderr.write(proc.stderr)
         raise RuntimeError(f"Rust benchmark test suite failed with exit code {proc.returncode}")
 
     results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     prefix = "PAPER_BENCHMARK_JSON:"
     for line in proc.stdout.splitlines():
         if prefix in line:
             payload = line.split(prefix, 1)[1].strip()
             try:
-                rec = json.loads(payload)
-            except json.JSONDecodeError as exc:
+                rec = json.loads(payload, parse_constant=_reject_non_finite_json)
+                _check_finite_json(rec, f"{prefix} record")
+            except ValueError as exc:
                 raise ValueError(f"Malformed {prefix} record: {exc}") from exc
             if not isinstance(rec, dict) or "id" not in rec:
                 raise ValueError(f"{prefix} record must be a JSON object with an 'id' key")
+            rec_id = rec["id"]
+            if not isinstance(rec_id, str) or not rec_id.strip():
+                raise ValueError(f"{prefix} record 'id' must be a non-empty string")
+            if rec_id in seen_ids:
+                raise ValueError(f"Duplicate benchmark id {rec_id!r}")
+            seen_ids.add(rec_id)
             results.append(rec)
 
     if not results:
@@ -272,6 +360,7 @@ def validate_summary_schema(summary: dict[str, Any]) -> None:
     """Check the recorded summary has every key the paper and tests read, with a stamped SHA."""
     if not isinstance(summary, dict):
         raise ValueError("benchmark summary must be a JSON object")
+    _check_finite_json(summary, "benchmark summary")
     missing = SUMMARY_KEYS - set(summary)
     if missing:
         raise ValueError(f"benchmark summary missing keys: {sorted(missing)}")
@@ -280,20 +369,52 @@ def validate_summary_schema(summary: dict[str, Any]) -> None:
     benchmarks = summary["benchmarks"]
     if not isinstance(benchmarks, list):
         raise ValueError("benchmark summary 'benchmarks' must be a list")
-    if len(benchmarks) != summary["benchmark_count"]:
+    benchmark_count = summary["benchmark_count"]
+    if isinstance(benchmark_count, bool) or not isinstance(benchmark_count, int) or benchmark_count < 0:
+        raise ValueError(f"benchmark summary 'benchmark_count' must be a non-negative integer: {benchmark_count!r}")
+    if len(benchmarks) != benchmark_count:
         raise ValueError("benchmark_count does not match the number of records")
+    seen_ids: set[str] = set()
     for rec in benchmarks:
         if not isinstance(rec, dict):
             raise ValueError("each benchmark record must be a JSON object")
         gap = RECORD_KEYS - set(rec)
         if gap:
             raise ValueError(f"benchmark record {rec.get('id')!r} missing keys: {sorted(gap)}")
+        rec_id = rec["id"]
+        if not isinstance(rec_id, str) or not rec_id.strip():
+            raise ValueError(f"benchmark record 'id' must be a non-empty string: {rec_id!r}")
+        if rec_id in seen_ids:
+            raise ValueError(f"duplicate benchmark record id: {rec_id!r}")
+        seen_ids.add(rec_id)
+    if not isinstance(summary["all_passed"], bool):
+        raise ValueError("benchmark summary 'all_passed' must be a boolean")
+    passed_count = summary["passed_count"]
+    if (
+        isinstance(passed_count, bool)
+        or not isinstance(passed_count, int)
+        or passed_count < 0
+        or passed_count > benchmark_count
+    ):
+        raise ValueError(
+            f"benchmark summary 'passed_count' must be an integer in [0, {benchmark_count}]: {passed_count!r}"
+        )
 
 
 def git_sha() -> str:
     """HEAD SHA of the checkout the benchmarks ran on."""
-    out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
-    return out.stdout.strip()
+    out = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    sha = out.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError(f"git rev-parse HEAD returned invalid SHA: {sha!r}")
+    return sha
 
 
 def write_summary_reports(
@@ -302,8 +423,11 @@ def write_summary_reports(
     paper_info: dict[str, Any],
 ) -> None:
     """Write machine-readable JSON and publication-ready Markdown summary tables."""
-    SUMMARY_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _check_finite_json(benchmarks, "benchmarks")
+    _check_finite_json(cff_info, "citation_cff")
+    _check_finite_json(paper_info, "paper_validation")
     generated_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    sha = git_sha()
 
     passed_count = sum(1 for b in benchmarks if b.get("status") == "PASS")
     total_count = len(benchmarks)
@@ -313,7 +437,7 @@ def write_summary_reports(
         "schema": "cgs-paper-benchmark-summary-v1",
         "generated_utc": generated_utc,
         "software_version": cff_info["version"],
-        "git_sha": git_sha(),
+        "git_sha": sha,
         "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
         "all_passed": total_count > 0 and passed_count == total_count,
         "passed_count": passed_count,
@@ -322,13 +446,13 @@ def write_summary_reports(
         "paper_validation": paper_info,
         "benchmarks": benchmarks,
     }
-    SUMMARY_JSON_PATH.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
+    json_text = json.dumps(summary_payload, indent=2, allow_nan=False) + "\n"
 
     md_lines = [
         "# HaloSight Reproducible Verification Benchmark Summary",
         "",
         f"- **Software Version:** `{cff_info['version']}` (MIT License)",
-        f"- **Git SHA:** `{git_sha()}`",
+        f"- **Git SHA:** `{sha}`",
         f"- **Generated (UTC):** `{generated_utc}`",
         "- **Reproduction Command:** `python3 scripts/reproduce_paper_benchmarks.py`",
         f"- **Benchmarks Passed:** `{passed_count} / {total_count}` ({pass_pct:.0f}%)",
@@ -342,17 +466,18 @@ def write_summary_reports(
             f"| {b['name']} | `{b['module']}` | `{b['measured_value']}` | `{b['tolerance']}` | {b['status']} |"
         )
     md_lines.append("")
-    SUMMARY_MD_PATH.write_text("\n".join(md_lines), encoding="utf-8")
+    _atomic_write_text(SUMMARY_JSON_PATH, json_text)
+    _atomic_write_text(SUMMARY_MD_PATH, "\n".join(md_lines))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="HaloSight JOSS & ApJS validation & benchmark runner.")
     parser.add_argument(
         "--verify-only",
         action="store_true",
         help="Validate CITATION.cff, paper/paper.md, paper/paper.bib, and existing benchmark summaries without running cargo test.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     cff_info = validate_citation_cff(CITATION_PATH)
     print(f"[OK] CITATION.cff valid (CFF {cff_info['cff_version']}, v{cff_info['version']}, {cff_info['license']})")
@@ -368,9 +493,12 @@ def main() -> int:
 
     if args.verify_only:
         if SUMMARY_JSON_PATH.is_file():
-            existing = json.loads(SUMMARY_JSON_PATH.read_text(encoding="utf-8"))
+            existing = json.loads(
+                SUMMARY_JSON_PATH.read_text(encoding="utf-8"),
+                parse_constant=_reject_non_finite_json,
+            )
             validate_summary_schema(existing)
-            if not existing.get("all_passed") or existing.get("benchmark_count", 0) < 10:
+            if existing.get("all_passed") is not True or existing.get("benchmark_count", 0) < 10:
                 raise ValueError(f"{SUMMARY_JSON_PATH}: Existing benchmark summary is incomplete or failing.")
             print(
                 f"[OK] Existing benchmark summary verified "
