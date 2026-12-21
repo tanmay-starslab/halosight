@@ -26,6 +26,16 @@ const K_MAX: f64 = 16.0;
 /// Voxel-integral work per deposition chunk; cancellation and the deadline are checked between
 /// chunks, so this bounds the cancel latency.
 const CHUNK_COST: f64 = 4.0e5;
+/// Hard safety cap on bytes read in a single [`read_ranges`] call (512 MiB).
+const MAX_READ_RANGE_BYTES: u64 = 512 << 20;
+/// Hard safety cap on output voxel count for [`prolong2`] (`256^3`).
+const MAX_PROLONG_VOXELS: usize = 256 * 256 * 256;
+/// Hard safety cap on unclipped kernel-sample iterations per particle in [`deposit_cube_fast`].
+/// Above this threshold, the exact analytic unit integral (`h^3`) is used to normalize the
+/// clipped in-grid voxels so huge corrupt smoothing lengths cannot hang the process.
+const MAX_FAST_FOOTPRINT_EVALS: u128 = 16_777_216;
+/// Expected pack metadata schema tag.
+const NATIVE_PACK_SCHEMA: &str = "cgs-native-pack/1";
 
 /// One field of the pack (`pack.json` `fields[]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,18 +79,39 @@ pub struct NativeCell {
 }
 
 impl NativeCell {
-    /// Decoded log10 value of a log-encoded slot (`None` for q = 0, i.e. value <= 0).
+    /// Decoded log10 value of a log-encoded slot (`None` for q = 0, i.e. value <= 0,
+    /// out-of-range slot index, or invalid/non-finite field bounds).
     pub fn log_value(&self, f: &PackField) -> Option<f64> {
-        let q = self.q[f.slot];
-        (q > 0).then(|| f.lo + (q as f64 - 1.0) * (f.hi - f.lo) / (QMAX - 1.0))
+        let q = *self.q.get(f.slot)?;
+        if q == 0 || !f.lo.is_finite() || !f.hi.is_finite() || f.hi < f.lo {
+            return None;
+        }
+        let val = f.lo + (q as f64 - 1.0) * (f.hi - f.lo) / (QMAX - 1.0);
+        val.is_finite().then_some(val)
     }
-    /// Cell volume in cm^3 (`V = 4 pi / 3 (h / 2)^3`).
+    /// Cell volume in cm^3 (`V = 4 pi / 3 (h / 2)^3`), or `0.0` if `h` is non-positive/non-finite.
     pub fn volume_cm3(&self) -> f64 {
+        if !(self.h > 0.0 && self.h.is_finite()) {
+            return 0.0;
+        }
         let r = 0.5 * self.h as f64 * KPC_CM;
-        4.0 / 3.0 * std::f64::consts::PI * r * r * r
+        let v = 4.0 / 3.0 * std::f64::consts::PI * r * r * r;
+        if v.is_finite() && v >= 0.0 {
+            v
+        } else {
+            0.0
+        }
     }
     /// Does the kernel support (AABB `pos +- h`) overlap the box `[lo, hi]`?
     pub fn touches(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        if !self.h.is_finite()
+            || self.h < 0.0
+            || self.pos.iter().any(|v| !v.is_finite())
+            || lo.iter().any(|v| !v.is_finite())
+            || hi.iter().any(|v| !v.is_finite())
+        {
+            return false;
+        }
         (0..3).all(|k| {
             let p = self.pos[k] as f64;
             let h = self.h as f64;
@@ -97,21 +128,33 @@ pub fn decode_records(bytes: &[u8]) -> Result<Vec<NativeCell>, String> {
             bytes.len()
         ));
     }
+    let count = bytes.len() / RECORD_BYTES;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| format!("failed to allocate buffer for {count} native pack records"))?;
     let f32_at = |r: &[u8], i: usize| f32::from_le_bytes([r[i], r[i + 1], r[i + 2], r[i + 3]]);
-    Ok(bytes
-        .as_chunks::<RECORD_BYTES>()
-        .0
-        .iter()
-        .map(|r| {
-            let r: &[u8] = r;
-            NativeCell {
-                pos: [f32_at(r, 0), f32_at(r, 4), f32_at(r, 8)],
-                h: f32_at(r, 12),
-                m: f32_at(r, 16),
-                q: std::array::from_fn(|k| u16::from_le_bytes([r[20 + 2 * k], r[21 + 2 * k]])),
-            }
-        })
-        .collect())
+    for (idx, r) in bytes.as_chunks::<RECORD_BYTES>().0.iter().enumerate() {
+        let r: &[u8] = r;
+        let pos = [f32_at(r, 0), f32_at(r, 4), f32_at(r, 8)];
+        let h = f32_at(r, 12);
+        let m = f32_at(r, 16);
+        if pos.iter().any(|v| !v.is_finite()) {
+            return Err(format!("record {idx} has non-finite position"));
+        }
+        if !h.is_finite() || h < 0.0 {
+            return Err(format!("record {idx} has invalid smoothing length h={h}"));
+        }
+        if !m.is_finite() || m < 0.0 {
+            return Err(format!("record {idx} has invalid mass m={m}"));
+        }
+        out.push(NativeCell {
+            pos,
+            h,
+            m,
+            q: std::array::from_fn(|k| u16::from_le_bytes([r[20 + 2 * k], r[21 + 2 * k]])),
+        });
+    }
+    Ok(out)
 }
 
 /// Merged byte ranges `[start, end)` of `gas.cgsn` covering every brick whose bbox overlaps
@@ -122,19 +165,22 @@ pub fn region_ranges(
     hi: [f32; 3],
     gap_bytes: u64,
 ) -> Vec<(u64, u64)> {
+    let rec = RECORD_BYTES as u64;
     let mut spans: Vec<(u64, u64)> = dir
         .query_frustum_aabb(lo, hi)
         .into_iter()
-        .map(|b| {
-            let a = b.cell_offset * RECORD_BYTES as u64;
-            (a, a + b.cell_count as u64 * RECORD_BYTES as u64)
+        .filter_map(|b| {
+            let a = b.cell_offset.checked_mul(rec)?;
+            let len = (b.cell_count as u64).checked_mul(rec)?;
+            let end = a.checked_add(len)?;
+            Some((a, end))
         })
         .collect();
     spans.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
     for (a, b) in spans {
         match out.last_mut() {
-            Some(last) if a <= last.1 + gap_bytes => last.1 = last.1.max(b),
+            Some(last) if a <= last.1.saturating_add(gap_bytes) => last.1 = last.1.max(b),
             _ => out.push((a, b)),
         }
     }
@@ -143,21 +189,78 @@ pub fn region_ranges(
 
 /// Read byte ranges from any seekable source (a local `gas.cgsn`).
 pub fn read_ranges<R: Read + Seek>(src: &mut R, ranges: &[(u64, u64)]) -> std::io::Result<Vec<u8>> {
-    let total: u64 = ranges.iter().map(|(a, b)| b - a).sum();
-    let mut out = Vec::with_capacity(total as usize);
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut total = 0u64;
+    for &(a, b) in ranges {
+        let len = b.checked_sub(a).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("inverted byte range [{a}, {b})"),
+            )
+        })?;
+        total = total.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "total byte range length overflows u64",
+            )
+        })?;
+    }
+    if total > MAX_READ_RANGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("total byte range {total} exceeds cap {MAX_READ_RANGE_BYTES}"),
+        ));
+    }
+    let file_len = src.seek(SeekFrom::End(0))?;
+    for &(a, b) in ranges {
+        if b > file_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("byte range [{a}, {b}) exceeds file length {file_len}"),
+            ));
+        }
+    }
+    let total_usize = usize::try_from(total).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "total byte range exceeds platform usize",
+        )
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_usize).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "failed to allocate buffer for byte ranges",
+        )
+    })?;
     for &(a, b) in ranges {
         src.seek(SeekFrom::Start(a))?;
+        let len = (b - a) as usize;
         let start = out.len();
-        out.resize(start + (b - a) as usize, 0);
-        src.read_exact(&mut out[start..])?;
+        let new_len = start.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "range buffer length overflow",
+            )
+        })?;
+        out.resize(new_len, 0);
+        src.read_exact(&mut out[start..new_len])?;
     }
     Ok(out)
 }
 
 /// Cells of the decoded ranges whose support touches the cube `center +- half`.
 pub fn cells_in_region(cells: &[NativeCell], center: [f64; 3], half: f64) -> Vec<NativeCell> {
+    if !half.is_finite() || half < 0.0 || center.iter().any(|c| !c.is_finite()) {
+        return Vec::new();
+    }
     let lo = center.map(|c| c - half);
     let hi = center.map(|c| c + half);
+    if lo.iter().any(|v| !v.is_finite()) || hi.iter().any(|v| !v.is_finite()) {
+        return Vec::new();
+    }
     cells
         .iter()
         .filter(|c| c.touches(lo, hi))
@@ -212,19 +315,46 @@ pub struct Brick {
 /// Hosted `log10-u8` encoding: 0 empty (v <= 0 or not finite), else
 /// `1 + rint((log10 v - vmin) / (vmax - vmin) * 254)` clipped to `[1, 255]`.
 pub fn encode_u8(v: f64, vmin: f64, vmax: f64) -> u8 {
-    if !(v > 0.0 && v.is_finite()) {
+    if !(v > 0.0 && v.is_finite() && vmin.is_finite() && vmax.is_finite() && vmax > vmin) {
         return 0;
     }
     let s = (v.log10() - vmin) / (vmax - vmin) * 254.0;
+    if !s.is_finite() {
+        return if s.is_nan() {
+            0
+        } else if s.is_sign_positive() {
+            255
+        } else {
+            1
+        };
+    }
     (1.0 + s.round_ties_even()).clamp(1.0, 255.0) as u8
 }
 
 /// Conservative minmod prolongation of per-voxel totals `(m^3) -> ((2m)^3)`, a port of
 /// `tngsight.deposit.prolong2`: child `sigma in {+-1}^3` gets `(u + sigma . s / 4) / 8`.
 pub fn prolong2(u: &[f64], m: usize) -> Vec<f64> {
+    if m == 0 {
+        return Vec::new();
+    }
+    let Some(m3) = m.checked_mul(m).and_then(|v| v.checked_mul(m)) else {
+        return Vec::new();
+    };
+    if u.len() < m3 {
+        return Vec::new();
+    }
+    let Some(m2) = m.checked_mul(2) else {
+        return Vec::new();
+    };
+    let Some(m2_3) = m2.checked_mul(m2).and_then(|v| v.checked_mul(m2)) else {
+        return Vec::new();
+    };
+    if m2_3 > MAX_PROLONG_VOXELS {
+        return Vec::new();
+    }
     let idx = |i: usize, j: usize, k: usize| i + m * (j + m * k);
     let mm = |a: f64, b: f64| {
-        if a * b > 0.0 {
+        if a.is_finite() && b.is_finite() && a * b > 0.0 {
             a.abs().min(b.abs()).copysign(a)
         } else {
             0.0
@@ -245,8 +375,11 @@ pub fn prolong2(u: &[f64], m: usize) -> Vec<f64> {
             u[idx(hi[0], hi[1], hi[2])] - u0,
         )
     };
-    let m2 = 2 * m;
-    let mut out = vec![0.0; m2 * m2 * m2];
+    let mut out = Vec::new();
+    if out.try_reserve_exact(m2_3).is_err() {
+        return Vec::new();
+    }
+    out.resize(m2_3, 0.0);
     for k in 0..m {
         for j in 0..m {
             for i in 0..m {
@@ -281,34 +414,18 @@ pub fn deposit_levels(
     cancel: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<(Vec<f64>, Vec<f64>), BuildError> {
-    let max_m = (n.trailing_zeros() as usize).saturating_sub(2); // keep the coarsest grid >= 4^3
-    let mut per_level: Vec<Vec<(CubeParticle, f64)>> = vec![Vec::new(); max_m + 1];
-    for c in cells {
-        let (num, den) = carry(c);
-        if num == 0.0 && den == 0.0 {
-            continue;
-        }
-        let hv = c.h as f64 / dx;
-        let k0 = 2.0 * hv;
-        let m = if k0 <= K_MAX {
-            0
-        } else {
-            ((k0 / K_MAX).log2().ceil() as usize).min(max_m)
-        };
-        let s = (1u64 << m) as f64;
-        let g = std::array::from_fn(|k| (c.pos[k] as f64 - lo[k]) / dx / s);
-        let nm = (n >> m) as f64;
-        let cost = (2.0 * hv / s + 1.0).powi(3).min(nm * nm * nm);
-        per_level[m].push((
-            CubeParticle {
-                g,
-                h: hv / s,
-                num,
-                den,
-            },
-            cost,
-        ));
+    if !(n.is_power_of_two() && (4..=256).contains(&n)) {
+        return Err(BuildError::BadRequest(format!(
+            "n = {n} must be a power of two in [4, 256]"
+        )));
     }
+    if !(dx.is_finite() && dx > 0.0) || lo.iter().any(|v| !v.is_finite()) {
+        return Err(BuildError::BadRequest("invalid grid origin or spacing".into()));
+    }
+    let n3 = n
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(n))
+        .ok_or_else(|| BuildError::BadRequest("grid size overflow".into()))?;
     let check = || -> Result<(), BuildError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(BuildError::Cancelled);
@@ -318,9 +435,63 @@ pub fn deposit_levels(
         }
         Ok(())
     };
-    let mut num = vec![0.0; n * n * n];
+    check()?;
+    let max_m = (n.trailing_zeros() as usize).saturating_sub(2); // keep the coarsest grid >= 4^3
+    let mut per_level: Vec<Vec<(CubeParticle, f64)>> = vec![Vec::new(); max_m + 1];
+    for c in cells {
+        if !c.h.is_finite() || c.h < 0.0 || c.pos.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let (num, den) = carry(c);
+        if !num.is_finite() || !den.is_finite() || (num == 0.0 && den == 0.0) {
+            continue;
+        }
+        let hv = c.h as f64 / dx;
+        if !hv.is_finite() || hv < 0.0 {
+            continue;
+        }
+        let k0 = 2.0 * hv;
+        let m = if k0 <= K_MAX {
+            0
+        } else {
+            let ratio = k0 / K_MAX;
+            if ratio.is_finite() {
+                (ratio.log2().ceil() as usize).min(max_m)
+            } else {
+                max_m
+            }
+        };
+        let s = (1u64 << m) as f64;
+        let g = std::array::from_fn(|k| (c.pos[k] as f64 - lo[k]) / dx / s);
+        if g.iter().any(|v| !v.is_finite()) {
+            continue;
+        }
+        let nm = (n >> m) as f64;
+        let cost = (2.0 * hv / s + 1.0).powi(3).min(nm * nm * nm);
+        per_level[m].push((
+            CubeParticle {
+                g,
+                h: hv / s,
+                num,
+                den,
+            },
+            if cost.is_finite() && cost >= 0.0 {
+                cost
+            } else {
+                nm * nm * nm
+            },
+        ));
+    }
+    let alloc_f64 = |len: usize| -> Result<Vec<f64>, BuildError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(len)
+            .map_err(|_| BuildError::BadRequest("grid buffer allocation failed".into()))?;
+        v.resize(len, 0.0);
+        Ok(v)
+    };
+    let mut num = alloc_f64(n3)?;
     let mut den = if with_den {
-        vec![0.0; n * n * n]
+        alloc_f64(n3)?
     } else {
         Vec::new()
     };
@@ -329,9 +500,10 @@ pub fn deposit_levels(
             continue;
         }
         let nm = n >> m;
-        let mut lnum = vec![0.0; nm * nm * nm];
+        let nm3 = nm * nm * nm;
+        let mut lnum = alloc_f64(nm3)?;
         let mut lden = if with_den {
-            vec![0.0; nm * nm * nm]
+            alloc_f64(nm3)?
         } else {
             Vec::new()
         };
@@ -350,6 +522,9 @@ pub fn deposit_levels(
             } else {
                 deposit_cube(SphKernel::CubicSpline, &chunk, nm, with_den)
             };
+            if a.len() != nm3 || (with_den && b.len() != nm3) {
+                return Err(BuildError::BadRequest("deposit buffer allocation failed".into()));
+            }
             lnum.iter_mut().zip(&a).for_each(|(x, y)| *x += y);
             lden.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
             start = end;
@@ -362,6 +537,10 @@ pub fn deposit_levels(
                 lden = prolong2(&lden, size);
             }
             size *= 2;
+            let expected = size * size * size;
+            if lnum.len() != expected || (with_den && lden.len() != expected) {
+                return Err(BuildError::BadRequest("prolongation failed".into()));
+            }
         }
         num.iter_mut().zip(&lnum).for_each(|(x, y)| *x += y);
         den.iter_mut().zip(&lden).for_each(|(x, y)| *x += y);
@@ -373,9 +552,24 @@ pub fn deposit_levels(
 /// each cell's weights are normalised over its whole (unclipped) footprint, so the in-grid part of
 /// its total lands on the grid; a cell whose footprint holds no voxel centre goes to its voxel.
 pub fn deposit_cube_fast(parts: &[CubeParticle], n: usize, with_den: bool) -> (Vec<f64>, Vec<f64>) {
-    let mut num = vec![0.0; n * n * n];
+    if n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(n3) = n.checked_mul(n).and_then(|v| v.checked_mul(n)) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut num = Vec::new();
+    if num.try_reserve_exact(n3).is_err() {
+        return (Vec::new(), Vec::new());
+    }
+    num.resize(n3, 0.0);
     let mut den = if with_den {
-        vec![0.0; n * n * n]
+        let mut d = Vec::new();
+        if d.try_reserve_exact(n3).is_err() {
+            return (Vec::new(), Vec::new());
+        }
+        d.resize(n3, 0.0);
+        d
     } else {
         Vec::new()
     };
@@ -383,41 +577,131 @@ pub fn deposit_cube_fast(parts: &[CubeParticle], n: usize, with_den: bool) -> (V
     let inside = |i: i64| (0..=last).contains(&i);
     let mut w = Vec::new();
     for p in parts {
+        if !p.h.is_finite()
+            || p.h < 0.0
+            || !p.num.is_finite()
+            || !p.den.is_finite()
+            || p.g.iter().any(|v| !v.is_finite())
+        {
+            continue;
+        }
         let h = p.h.max(1e-9);
         let lo: [i64; 3] = std::array::from_fn(|k| (p.g[k] - h - 0.5).ceil() as i64);
         let hi: [i64; 3] = std::array::from_fn(|k| (p.g[k] + h - 0.5).floor() as i64);
+        let evals = (0..3).fold(1u128, |acc, k| {
+            let span = (hi[k] as i128 - lo[k] as i128 + 1).max(0) as u128;
+            acc.saturating_mul(span)
+        });
+        let use_analytic_norm = evals > MAX_FAST_FOOTPRINT_EVALS;
+        let h3 = if use_analytic_norm {
+            let h3 = h * h * h;
+            if !(h3 > 0.0 && h3.is_finite()) {
+                continue;
+            }
+            h3
+        } else {
+            0.0
+        };
         w.clear();
         let mut sum = 0.0;
-        for iz in lo[2]..=hi[2] {
-            for iy in lo[1]..=hi[1] {
-                for ix in lo[0]..=hi[0] {
-                    let d = [ix, iy, iz].map(|i| i as f64 + 0.5);
-                    let r2: f64 = (0..3).map(|k| (d[k] - p.g[k]).powi(2)).sum();
-                    let k = kernel_3d(SphKernel::CubicSpline, r2.sqrt() / h);
-                    if k > 0.0 {
-                        sum += k;
-                        if inside(ix) && inside(iy) && inside(iz) {
-                            w.push((ix as usize + n * (iy as usize + n * iz as usize), k));
+        let (loop_lo, loop_hi) = if use_analytic_norm {
+            (lo.map(|v| v.max(0)), hi.map(|v| v.min(last)))
+        } else {
+            (lo, hi)
+        };
+        if evals > 0 && (0..3).all(|k| loop_lo[k] <= loop_hi[k]) {
+            for iz in loop_lo[2]..=loop_hi[2] {
+                for iy in loop_lo[1]..=loop_hi[1] {
+                    for ix in loop_lo[0]..=loop_hi[0] {
+                        let d = [ix, iy, iz].map(|i| i as f64 + 0.5);
+                        let r2: f64 = (0..3).map(|k| (d[k] - p.g[k]).powi(2)).sum();
+                        let k = kernel_3d(SphKernel::CubicSpline, r2.sqrt() / h);
+                        if k > 0.0 {
+                            if use_analytic_norm {
+                                let v = ix as usize + n * (iy as usize + n * iz as usize);
+                                num[v] += p.num * k / h3;
+                                if with_den {
+                                    den[v] += p.den * k / h3;
+                                }
+                            } else {
+                                sum += k;
+                                if inside(ix) && inside(iy) && inside(iz) {
+                                    w.push((ix as usize + n * (iy as usize + n * iz as usize), k));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if sum <= 0.0 {
-            let i = p.g.map(|g| g.floor() as i64);
-            if i.iter().all(|v| inside(*v)) {
-                w.push((i[0] as usize + n * (i[1] as usize + n * i[2] as usize), 1.0));
-                sum = 1.0;
+        if !use_analytic_norm {
+            if sum <= 0.0 {
+                let i = p.g.map(|g| g.floor() as i64);
+                if i.iter().all(|v| inside(*v)) {
+                    w.push((i[0] as usize + n * (i[1] as usize + n * i[2] as usize), 1.0));
+                    sum = 1.0;
+                }
             }
-        }
-        for &(v, k) in &w {
-            num[v] += p.num * k / sum;
-            if with_den {
-                den[v] += p.den * k / sum;
+            if sum > 0.0 && sum.is_finite() {
+                for &(v, k) in &w {
+                    num[v] += p.num * k / sum;
+                    if with_den {
+                        den[v] += p.den * k / sum;
+                    }
+                }
             }
         }
     }
     (num, den)
+}
+
+fn validate_pack_meta(meta: &PackMeta) -> Result<(), BuildError> {
+    if meta.schema != NATIVE_PACK_SCHEMA {
+        return Err(BuildError::BadRequest(format!(
+            "unsupported pack schema {:?}",
+            meta.schema
+        )));
+    }
+    let mut seen_names = std::collections::BTreeSet::new();
+    for f in &meta.fields {
+        if f.name.trim().is_empty() || f.name.chars().any(char::is_control) {
+            return Err(BuildError::BadRequest(format!(
+                "invalid field name {:?}",
+                f.name
+            )));
+        }
+        if !seen_names.insert(f.name.as_str()) {
+            return Err(BuildError::BadRequest(format!(
+                "duplicate field name {:?}",
+                f.name
+            )));
+        }
+        if f.slot >= N_SLOTS {
+            return Err(BuildError::BadRequest(format!(
+                "field {:?} slot {} out of range [0, {})",
+                f.name, f.slot, N_SLOTS
+            )));
+        }
+        if !matches!(f.kind.as_str(), "extensive" | "intensive" | "velocity") {
+            return Err(BuildError::BadRequest(format!(
+                "field {:?} has unknown kind {:?}",
+                f.name, f.kind
+            )));
+        }
+        if !f.lo.is_finite() || !f.hi.is_finite() || f.hi < f.lo {
+            return Err(BuildError::BadRequest(format!(
+                "field {:?} has invalid bounds [lo={}, hi={}]",
+                f.name, f.lo, f.hi
+            )));
+        }
+        if f.vmin.is_some_and(|v| !v.is_finite()) || f.vmax.is_some_and(|v| !v.is_finite()) {
+            return Err(BuildError::BadRequest(format!(
+                "field {:?} has non-finite vmin/vmax",
+                f.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Per-voxel values of one log-encoded field: number density (cm^-3) for extensive fields,
@@ -435,10 +719,29 @@ fn field_values(
 ) -> Result<Vec<f64>, BuildError> {
     let intensive = f.kind == "intensive";
     let carry = |c: &NativeCell| -> (f64, f64) {
+        if !c.m.is_finite() || c.m < 0.0 {
+            return (0.0, 0.0);
+        }
         match c.log_value(f) {
             None => (0.0, if intensive { c.m as f64 } else { 0.0 }),
-            Some(lv) if intensive => (c.m as f64 * 10f64.powf(lv), c.m as f64),
-            Some(lv) => (10f64.powf(lv) * c.volume_cm3(), 0.0),
+            Some(lv) if intensive => {
+                let phys = 10f64.powf(lv);
+                let num = c.m as f64 * phys;
+                if phys.is_finite() && num.is_finite() {
+                    (num, c.m as f64)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            Some(lv) => {
+                let phys = 10f64.powf(lv);
+                let num = phys * c.volume_cm3();
+                if phys.is_finite() && num.is_finite() {
+                    (num, 0.0)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
         }
     };
     let (num, den) = deposit_levels(cells, &carry, lo, dx, n, intensive, fast, cancel, deadline)?;
@@ -446,11 +749,27 @@ fn field_values(
         Ok(num
             .iter()
             .zip(&den)
-            .map(|(a, b)| if *b > 0.0 { a / b } else { 0.0 })
+            .map(|(a, b)| {
+                if *b > 0.0 && a.is_finite() && b.is_finite() {
+                    let v = a / b;
+                    if v.is_finite() { v } else { 0.0 }
+                } else {
+                    0.0
+                }
+            })
             .collect())
     } else {
         let vvox = (dx * KPC_CM).powi(3);
-        Ok(num.iter().map(|a| a / vvox).collect())
+        if !(vvox > 0.0 && vvox.is_finite()) {
+            return Err(BuildError::BadRequest("invalid voxel volume".into()));
+        }
+        Ok(num
+            .iter()
+            .map(|a| {
+                let v = a / vvox;
+                if v.is_finite() { v } else { 0.0 }
+            })
+            .collect())
     }
 }
 
@@ -462,6 +781,7 @@ pub fn build_brick(
     cancel: &AtomicBool,
     deadline: Option<Instant>,
 ) -> Result<Brick, BuildError> {
+    validate_pack_meta(meta)?;
     let n = req.n;
     if !(n.is_power_of_two() && (8..=256).contains(&n)) {
         return Err(BuildError::BadRequest(format!(
@@ -476,7 +796,7 @@ pub fn build_brick(
     {
         return Err(BuildError::BadRequest("region out of range".into()));
     }
-    let lookup = |name: &str| -> Result<&PackField, BuildError> {
+    let lookup = |name: &str| -> Result<(&PackField, f64, f64), BuildError> {
         let f = meta
             .field(name)
             .ok_or_else(|| BuildError::BadRequest(format!("unknown field {name:?}")))?;
@@ -485,14 +805,19 @@ pub fn build_brick(
                 "{name} is a velocity field (not composited in v1)"
             )));
         }
-        if f.vmin.is_none() || f.vmax.is_none() {
+        let (Some(v0), Some(v1)) = (f.vmin, f.vmax) else {
             return Err(BuildError::BadRequest(format!(
                 "{name} has no hosted vmin/vmax"
             )));
+        };
+        if !(v0.is_finite() && v1.is_finite() && v1 > v0) {
+            return Err(BuildError::BadRequest(format!(
+                "{name} has invalid vmin/vmax [{v0}, {v1}]"
+            )));
         }
-        Ok(f)
+        Ok((f, v0, v1))
     };
-    let fld = lookup(&req.field)?;
+    let (fld, fv0, fv1) = lookup(&req.field)?;
     let wf = match req.weight.as_deref() {
         Some(w) if !w.is_empty() => Some(lookup(w)?),
         _ => None,
@@ -511,17 +836,25 @@ pub fn build_brick(
     };
     let field = field_values(&sel, fld, lo, dx, n, cancel, fast, deadline)?;
     let weight = match wf {
-        Some(w) if w.name == fld.name => Some(field.clone()),
-        Some(w) => Some(field_values(&sel, w, lo, dx, n, cancel, fast, deadline)?),
+        Some((w, _, _)) if w.name == fld.name => Some(field.clone()),
+        Some((w, _, _)) => Some(field_values(&sel, w, lo, dx, n, cancel, fast, deadline)?),
         None => None,
     };
-    let (fv0, fv1) = (fld.vmin.unwrap(), fld.vmax.unwrap());
-    let mut rg = vec![0u8; 2 * n * n * n];
+    let n3 = n
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(n))
+        .ok_or_else(|| BuildError::BadRequest("brick size overflow".into()))?;
+    let rg_len = n3
+        .checked_mul(2)
+        .ok_or_else(|| BuildError::BadRequest("brick RG byte length overflow".into()))?;
+    let mut rg = Vec::new();
+    rg.try_reserve_exact(rg_len)
+        .map_err(|_| BuildError::BadRequest("brick RG buffer allocation failed".into()))?;
+    rg.resize(rg_len, 0u8);
     for (i, v) in field.iter().enumerate() {
         rg[2 * i] = encode_u8(*v, fv0, fv1);
     }
-    if let (Some(w), Some(wv)) = (wf, weight.as_ref()) {
-        let (w0, w1) = (w.vmin.unwrap(), w.vmax.unwrap());
+    if let (Some((_, w0, w1)), Some(wv)) = (wf, weight.as_ref()) {
         for (i, v) in wv.iter().enumerate() {
             rg[2 * i + 1] = encode_u8(*v, w0, w1);
         }
@@ -829,5 +1162,294 @@ mod tests {
         assert_eq!(encode_u8(10f64.powf(0.7), -6.0, 0.7), 255);
         assert_eq!(encode_u8(1e3, -6.0, 0.7), 255);
         assert_eq!(encode_u8(1e-6, -6.0, 0.7), 1);
+        assert_eq!(encode_u8(f64::NAN, -6.0, 0.7), 0);
+        assert_eq!(encode_u8(f64::INFINITY, -6.0, 0.7), 0);
+        assert_eq!(encode_u8(1.0, 2.0, 2.0), 0);
+        assert_eq!(encode_u8(1.0, 2.0, 1.0), 0);
+        assert_eq!(encode_u8(1.0, f64::NAN, 1.0), 0);
+        assert_eq!(encode_u8(1e100, 0.0, f64::MIN_POSITIVE), 255);
+    }
+
+    #[test]
+    fn decode_records_rejects_malformed_and_supports_unaligned() {
+        let make_rec = |x: f32, y: f32, z: f32, h: f32, m: f32| -> [u8; RECORD_BYTES] {
+            let mut r = [0u8; RECORD_BYTES];
+            r[0..4].copy_from_slice(&x.to_le_bytes());
+            r[4..8].copy_from_slice(&y.to_le_bytes());
+            r[8..12].copy_from_slice(&z.to_le_bytes());
+            r[12..16].copy_from_slice(&h.to_le_bytes());
+            r[16..20].copy_from_slice(&m.to_le_bytes());
+            r
+        };
+        assert!(decode_records(&[]).unwrap().is_empty());
+        assert!(decode_records(&[0u8; 55]).is_err());
+        assert!(decode_records(&make_rec(f32::NAN, 0.0, 0.0, 1.0, 1.0)).is_err());
+        assert!(decode_records(&make_rec(0.0, f32::INFINITY, 0.0, 1.0, 1.0)).is_err());
+        assert!(decode_records(&make_rec(0.0, 0.0, 0.0, -0.1, 1.0)).is_err());
+        assert!(decode_records(&make_rec(0.0, 0.0, 0.0, f32::NAN, 1.0)).is_err());
+        assert!(decode_records(&make_rec(0.0, 0.0, 0.0, 1.0, -1.0)).is_err());
+        assert!(decode_records(&make_rec(0.0, 0.0, 0.0, 1.0, f32::INFINITY)).is_err());
+
+        let valid = make_rec(-1.5, 2.5, 3.5, 0.5, 10.0);
+        let mut unaligned = vec![0xAAu8];
+        unaligned.extend_from_slice(&valid);
+        let decoded = decode_records(&unaligned[1..]).expect("unaligned decode");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].pos, [-1.5, 2.5, 3.5]);
+    }
+
+    #[test]
+    fn ranges_and_cell_helpers_guard_overflow_and_non_finite() {
+        use crate::io::brick_index::SpatialBrick;
+
+        // Inverted range, sum overflow, cap exceeded, and EOF check
+        let mut cursor = std::io::Cursor::new(vec![0u8; 56]);
+        assert!(read_ranges(&mut cursor, &[]).unwrap().is_empty());
+        assert!(read_ranges(&mut cursor, &[(10, 5)]).is_err());
+        assert!(read_ranges(&mut cursor, &[(0, u64::MAX), (0, 2)]).is_err());
+        assert!(read_ranges(&mut cursor, &[(0, MAX_READ_RANGE_BYTES + 1)]).is_err());
+        assert!(read_ranges(&mut cursor, &[(0, 112)]).is_err());
+
+        // region_ranges survives gap_bytes = u64::MAX, NaN bounds, and overflowing brick metadata
+        let mut dir = BrickDirectory {
+            version: 1,
+            domain_min: [-10.0; 3],
+            domain_max: [10.0; 3],
+            total_cells: 0,
+            shard_count: 1,
+            shard_fingerprints: vec![],
+            bricks: vec![
+                SpatialBrick {
+                    key: 0,
+                    shard_idx: 0,
+                    cell_offset: u64::MAX,
+                    cell_count: 10,
+                    bbox_min: [-1.0; 3],
+                    bbox_max: [1.0; 3],
+                },
+                SpatialBrick {
+                    key: 1,
+                    shard_idx: 0,
+                    cell_offset: 0,
+                    cell_count: 2,
+                    bbox_min: [-1.0; 3],
+                    bbox_max: [1.0; 3],
+                },
+                SpatialBrick {
+                    key: 2,
+                    shard_idx: 0,
+                    cell_offset: 5,
+                    cell_count: 1,
+                    bbox_min: [-1.0; 3],
+                    bbox_max: [1.0; 3],
+                },
+            ],
+        };
+        let merged = region_ranges(&dir, [-2.0; 3], [2.0; 3], u64::MAX);
+        assert_eq!(merged, vec![(0, 6 * RECORD_BYTES as u64)]);
+        assert!(region_ranges(&dir, [f32::NAN; 3], [2.0; 3], 0).is_empty());
+        dir.bricks[1].cell_offset = u64::MAX / 2;
+        assert_eq!(
+            region_ranges(&dir, [-2.0; 3], [2.0; 3], 0),
+            vec![(5 * RECORD_BYTES as u64, 6 * RECORD_BYTES as u64)]
+        );
+
+        // NativeCell safety for out-of-range slot, invalid bounds, negative/non-finite h
+        let cell = NativeCell {
+            pos: [0.0, 0.0, 0.0],
+            h: -1.0,
+            m: 1.0,
+            q: [100; N_SLOTS],
+        };
+        let bad_slot = PackField {
+            name: "bad".into(),
+            slot: N_SLOTS + 5,
+            kind: "extensive".into(),
+            lo: -1.0,
+            hi: 1.0,
+            vmin: Some(-1.0),
+            vmax: Some(1.0),
+        };
+        assert_eq!(cell.log_value(&bad_slot), None);
+        let reversed_bounds = PackField {
+            slot: 0,
+            lo: 2.0,
+            hi: 1.0,
+            ..bad_slot.clone()
+        };
+        assert_eq!(cell.log_value(&reversed_bounds), None);
+        assert_eq!(cell.volume_cm3(), 0.0);
+        assert!(!cell.touches([-5.0; 3], [5.0; 3]));
+        assert!(cells_in_region(&[cell], [0.0; 3], f64::NAN).is_empty());
+        assert!(cells_in_region(&[cell], [f64::MAX, 0.0, 0.0], f64::MAX).is_empty());
+    }
+
+    #[test]
+    fn prolong2_deposit_and_build_brick_reject_invalid_inputs() {
+        // prolong2 bounds & NaN slope safety
+        assert!(prolong2(&[], 0).is_empty());
+        assert!(prolong2(&[1.0; 7], 2).is_empty());
+        assert!(prolong2(&[1.0; 8], usize::MAX).is_empty());
+        assert!(prolong2(&[1.0; 8], 512).is_empty());
+        let p_nan = prolong2(&[f64::INFINITY, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], 2);
+        assert_eq!(p_nan.len(), 64);
+
+        // deposit_cube_fast handles n=0, non-finite inputs, and huge h without hanging
+        assert!(deposit_cube_fast(&[], 0, true).0.is_empty());
+        let bad_and_huge = [
+            CubeParticle {
+                g: [f64::NAN, 4.0, 4.0],
+                h: 1.0,
+                num: 1.0,
+                den: 1.0,
+            },
+            CubeParticle {
+                g: [4.0, 4.0, 4.0],
+                h: -1.0,
+                num: 1.0,
+                den: 1.0,
+            },
+            CubeParticle {
+                g: [4.0, 4.0, 4.0],
+                h: f64::INFINITY,
+                num: 1.0,
+                den: 1.0,
+            },
+            CubeParticle {
+                g: [4.0, 4.0, 4.0],
+                h: 1.0,
+                num: f64::NAN,
+                den: 1.0,
+            },
+            CubeParticle {
+                g: [4.0, 4.0, 4.0],
+                h: 1e6,
+                num: 10.0,
+                den: 2.0,
+            },
+        ];
+        let (num, den) = deposit_cube_fast(&bad_and_huge, 8, true);
+        assert_eq!(num.len(), 512);
+        assert!(num.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(den.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // Analytic-norm path with h^3 = +inf must short-circuit before the n^3 loop even at n=256
+        let overflow_h = [CubeParticle {
+            g: [128.0, 128.0, 128.0],
+            h: 1e120,
+            num: 1.0,
+            den: 1.0,
+        }];
+        let (num256, den256) = deposit_cube_fast(&overflow_h, 256, false);
+        assert_eq!(num256.len(), 256 * 256 * 256);
+        assert!(den256.is_empty());
+        assert!(num256.iter().all(|&v| v == 0.0));
+
+        // Finite analytic-norm path (evals > MAX_FAST_FOOTPRINT_EVALS) deposits directly without w
+        let huge_finite = [CubeParticle {
+            g: [4.0, 4.0, 4.0],
+            h: 200.0,
+            num: 10.0,
+            den: 2.0,
+        }];
+        let (num_an, den_an) = deposit_cube_fast(&huge_finite, 8, true);
+        assert_eq!(num_an.len(), 512);
+        assert!(num_an.iter().any(|&v| v > 0.0) && num_an.iter().all(|v| v.is_finite()));
+        assert!(den_an.iter().any(|&v| v > 0.0) && den_an.iter().all(|v| v.is_finite()));
+
+        // deposit_levels validates grid params and skips bad cells
+        let go = AtomicBool::new(false);
+        assert!(matches!(
+            deposit_levels(&[], &|_| (1.0, 1.0), [0.0; 3], 1.0, 0, false, true, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+        assert!(matches!(
+            deposit_levels(&[], &|_| (1.0, 1.0), [0.0; 3], 0.0, 8, false, true, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+        assert!(matches!(
+            deposit_levels(
+                &[],
+                &|_| (1.0, 1.0),
+                [f64::NAN, 0.0, 0.0],
+                1.0,
+                8,
+                false,
+                true,
+                &go,
+                None
+            ),
+            Err(BuildError::BadRequest(_))
+        ));
+        let bad_cell = NativeCell {
+            pos: [0.0, 0.0, 0.0],
+            h: f32::NAN,
+            m: 1.0,
+            q: [100; N_SLOTS],
+        };
+        let (ln, _) =
+            deposit_levels(&[bad_cell], &|_| (1.0, 0.0), [-4.0; 3], 1.0, 8, false, true, &go, None)
+                .unwrap();
+        assert!(ln.iter().all(|v| *v == 0.0));
+
+        // build_brick rejects corrupt PackMeta variants and handles overflowed 10^lv cleanly
+        let (_, base_meta, _, cells) = fixture();
+        let base_req = BrickRequest {
+            field: "nH".into(),
+            weight: None,
+            center_kpc: [0.0; 3],
+            half_kpc: 5.0,
+            n: 8,
+            deposition: Some("fast".into()),
+        };
+
+        let mut bad_schema = base_meta.clone();
+        bad_schema.schema = "wrong-schema/99".into();
+        assert!(matches!(
+            build_brick(&cells, &bad_schema, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut dup_field = base_meta.clone();
+        dup_field.fields.push(dup_field.fields[0].clone());
+        assert!(matches!(
+            build_brick(&cells, &dup_field, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut bad_name = base_meta.clone();
+        bad_name.fields[0].name = "  ".into();
+        assert!(matches!(
+            build_brick(&cells, &bad_name, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut bad_slot = base_meta.clone();
+        bad_slot.fields[0].slot = N_SLOTS;
+        assert!(matches!(
+            build_brick(&cells, &bad_slot, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut bad_kind = base_meta.clone();
+        bad_kind.fields[0].kind = "bogus".into();
+        assert!(matches!(
+            build_brick(&cells, &bad_kind, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut bad_vmin_vmax = base_meta.clone();
+        bad_vmin_vmax.fields[0].vmin = Some(1.0);
+        bad_vmin_vmax.fields[0].vmax = Some(1.0);
+        assert!(matches!(
+            build_brick(&cells, &bad_vmin_vmax, &base_req, &go, None),
+            Err(BuildError::BadRequest(_))
+        ));
+
+        let mut overflow_meta = base_meta.clone();
+        overflow_meta.fields[0].lo = 1e4;
+        overflow_meta.fields[0].hi = 2e4;
+        let overflow_brick = build_brick(&cells, &overflow_meta, &base_req, &go, None).unwrap();
+        assert!(overflow_brick.field.iter().all(|v| v.is_finite()));
     }
 }
