@@ -302,15 +302,58 @@ function svgEl<K extends keyof SVGElementTagNameMap>(
 }
 
 function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return `rgba(56, 189, 248, ${alpha})`;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
-    return `rgba(56, 189, 248, ${alpha})`;
+  const safeAlpha = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 0.15;
+  const safe = sanitizeCssColor(hex);
+  const clean = safe.replace('#', '');
+  if (clean.length === 3 || clean.length === 4) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+    }
   }
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  if (clean.length === 6 || clean.length === 8) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+    }
+  }
+  return `rgba(56, 189, 248, ${safeAlpha})`;
+}
+
+function hasValidPlotRect(g: BrushPlotGeometry | null | undefined): g is BrushPlotGeometry {
+  if (!g || !g.rect) return false;
+  const { x, y, w, h } = g.rect;
+  return (
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    Number.isFinite(w) &&
+    Number.isFinite(h) &&
+    w > 0 &&
+    h > 0
+  );
+}
+
+function hasValidDataBounds(g: BrushPlotGeometry): boolean {
+  if (
+    !Number.isFinite(g.xMin) ||
+    !Number.isFinite(g.xMax) ||
+    !Number.isFinite(g.yMin) ||
+    !Number.isFinite(g.yMax)
+  ) {
+    return false;
+  }
+  const xSpan = g.xMax - g.xMin;
+  const ySpan = g.yMax - g.yMin;
+  return (
+    Number.isFinite(xSpan) &&
+    Number.isFinite(ySpan) &&
+    Math.abs(xSpan) >= 1e-12 &&
+    Math.abs(ySpan) >= 1e-12
+  );
 }
 
 /**
@@ -325,20 +368,25 @@ export class BrushOverlay {
   private readonly opts: BrushOverlayOptions;
 
   private dragging = false;
+  private disposed = false;
+  private dragTool: BrushTool | null = null;
   private activePointerId: number | null = null;
   private startPx: [number, number] | null = null;
   private curPx: [number, number] | null = null;
   private lassoPx: Array<[number, number]> = [];
   private unsub: (() => void) | null = null;
   private abortActiveDrag: (() => void) | null = null;
+  private pointerDownHandler: ((e: PointerEvent) => void) | null = null;
 
   constructor(opts: BrushOverlayOptions) {
     ensureBrushStyles();
     this.opts = opts;
 
-    const cs = window.getComputedStyle(opts.hostEl);
-    if (!opts.hostEl.style.position && (!cs.position || cs.position === 'static')) {
-      opts.hostEl.style.position = 'relative';
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const cs = window.getComputedStyle(opts.hostEl);
+      if (!opts.hostEl.style.position && (!cs.position || cs.position === 'static')) {
+        opts.hostEl.style.position = 'relative';
+      }
     }
 
     this.svg = svgEl('svg', { class: 'cgs-brush-svg', 'aria-hidden': 'true' });
@@ -366,6 +414,7 @@ export class BrushOverlay {
     this.bindPointerEvents();
     this.syncInteractivity();
     this.unsub = selectionStore.subscribe(() => {
+      if (this.disposed) return;
       this.syncInteractivity();
       this.redrawPersisted();
     });
@@ -376,7 +425,11 @@ export class BrushOverlay {
   }
 
   syncInteractivity(): void {
+    if (this.disposed) return;
     const tool = this.currentTool();
+    if (this.dragging && this.dragTool !== null && tool !== this.dragTool) {
+      this.abortActiveDrag?.();
+    }
     const interactive = tool === 'box' || tool === 'lasso';
     this.svg.classList.toggle('is-interactive', interactive);
     this.svg.dataset.brushTool = tool;
@@ -386,11 +439,14 @@ export class BrushOverlay {
     sx: number,
     sy: number,
     g: BrushPlotGeometry,
-  ): [number, number] {
+  ): [number, number] | null {
+    if (!hasValidPlotRect(g) || !hasValidDataBounds(g)) return null;
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
     const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, sx));
     const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, sy));
-    const xVal = g.xMin + ((cx - g.rect.x) / Math.max(1e-9, g.rect.w)) * (g.xMax - g.xMin);
-    const yVal = g.yMin + (1 - (cy - g.rect.y) / Math.max(1e-9, g.rect.h)) * (g.yMax - g.yMin);
+    const xVal = g.xMin + ((cx - g.rect.x) / g.rect.w) * (g.xMax - g.xMin);
+    const yVal = g.yMin + (1 - (cy - g.rect.y) / g.rect.h) * (g.yMax - g.yMin);
+    if (!Number.isFinite(xVal) || !Number.isFinite(yVal)) return null;
     return [xVal, yVal];
   }
 
@@ -398,9 +454,12 @@ export class BrushOverlay {
     xv: number,
     yv: number,
     g: BrushPlotGeometry,
-  ): [number, number] {
-    const sx = g.rect.x + ((xv - g.xMin) / Math.max(1e-9, g.xMax - g.xMin)) * g.rect.w;
-    const sy = g.rect.y + (1 - (yv - g.yMin) / Math.max(1e-9, g.yMax - g.yMin)) * g.rect.h;
+  ): [number, number] | null {
+    if (!hasValidPlotRect(g) || !hasValidDataBounds(g)) return null;
+    if (!Number.isFinite(xv) || !Number.isFinite(yv)) return null;
+    const sx = g.rect.x + ((xv - g.xMin) / (g.xMax - g.xMin)) * g.rect.w;
+    const sy = g.rect.y + (1 - (yv - g.yMin) / (g.yMax - g.yMin)) * g.rect.h;
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
     return [sx, sy];
   }
 
@@ -408,23 +467,40 @@ export class BrushOverlay {
     while (this.persistedGroup.firstChild) {
       this.persistedGroup.removeChild(this.persistedGroup.firstChild);
     }
+    if (this.disposed) return;
     const g = this.opts.getGeometry();
-    if (!g || g.rect.w <= 8 || g.rect.h <= 8) return;
+    if (!hasValidPlotRect(g) || g.rect.w <= 8 || g.rect.h <= 8 || !hasValidDataBounds(g)) return;
 
     const subsets = this.opts.getPersistedSubsets
       ? this.opts.getPersistedSubsets()
       : selectionStore.get().subsets;
+    if (!Array.isArray(subsets)) return;
 
     for (const sub of subsets) {
-      if (!sub.enabled) continue;
+      if (!sub || !sub.enabled || !Array.isArray(sub.predicates)) continue;
+      const safeStroke = sanitizeCssColor(sub.color);
       for (const pred of sub.predicates) {
+        if (!pred || typeof pred !== 'object') continue;
         if (
           pred.kind === 'box2d' &&
           pred.x_field === this.opts.xField &&
           pred.y_field === this.opts.yField
         ) {
-          const [x0, y0] = this.dataToScreen(pred.x_min, pred.y_max, g);
-          const [x1, y1] = this.dataToScreen(pred.x_max, pred.y_min, g);
+          if (
+            !Number.isFinite(pred.x_min) ||
+            !Number.isFinite(pred.x_max) ||
+            !Number.isFinite(pred.y_min) ||
+            !Number.isFinite(pred.y_max) ||
+            pred.x_min === pred.x_max ||
+            pred.y_min === pred.y_max
+          ) {
+            continue;
+          }
+          const p0 = this.dataToScreen(pred.x_min, pred.y_max, g);
+          const p1 = this.dataToScreen(pred.x_max, pred.y_min, g);
+          if (!p0 || !p1) continue;
+          const [x0, y0] = p0;
+          const [x1, y1] = p1;
           const rx = Math.max(g.rect.x, Math.min(x0, x1));
           const ry = Math.max(g.rect.y, Math.min(y0, y1));
           const rx2 = Math.min(g.rect.x + g.rect.w, Math.max(x0, x1));
@@ -437,8 +513,8 @@ export class BrushOverlay {
             width: (rx2 - rx).toFixed(1),
             height: (ry2 - ry).toFixed(1),
             rx: 2,
-            fill: hexToRgba(sub.color, 0.13),
-            stroke: sub.color,
+            fill: hexToRgba(safeStroke, 0.13),
+            stroke: safeStroke,
             'stroke-width': 1.6,
             'stroke-dasharray': sub.combine_op === 'subtract' ? '3 3' : '5 3',
           });
@@ -447,20 +523,23 @@ export class BrushOverlay {
           pred.kind === 'polygon2d' &&
           pred.x_field === this.opts.xField &&
           pred.y_field === this.opts.yField &&
+          Array.isArray(pred.vertices) &&
           pred.vertices.length >= 3
         ) {
-          const pts = pred.vertices
-            .map(([vx, vy]) => {
-              const [sx, sy] = this.dataToScreen(vx, vy, g);
-              const clx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, sx));
-              const cly = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, sy));
-              return `${clx.toFixed(1)},${cly.toFixed(1)}`;
-            })
-            .join(' ');
+          const validPts: string[] = [];
+          for (const v of pred.vertices) {
+            if (!Array.isArray(v) || v.length < 2) continue;
+            const scr = this.dataToScreen(v[0], v[1], g);
+            if (!scr) continue;
+            const clx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, scr[0]));
+            const cly = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, scr[1]));
+            validPts.push(`${clx.toFixed(1)},${cly.toFixed(1)}`);
+          }
+          if (validPts.length < 3) continue;
           const polyEl = svgEl('polygon', {
-            points: pts,
-            fill: hexToRgba(sub.color, 0.14),
-            stroke: sub.color,
+            points: validPts.join(' '),
+            fill: hexToRgba(safeStroke, 0.14),
+            stroke: safeStroke,
             'stroke-width': 1.6,
             'stroke-linejoin': 'round',
             'stroke-dasharray': sub.combine_op === 'subtract' ? '3 3' : '5 3',
@@ -482,6 +561,10 @@ export class BrushOverlay {
     while (this.draftGroup.firstChild) {
       this.draftGroup.removeChild(this.draftGroup.firstChild);
     }
+    if (!hasValidPlotRect(g)) {
+      this.liveBadge.hidden = true;
+      return;
+    }
     const accent = '#38bdf8';
 
     if (tool === 'box' && this.startPx && this.curPx) {
@@ -502,14 +585,24 @@ export class BrushOverlay {
       });
       this.draftGroup.appendChild(rEl);
 
-      const [dx0, dyTop] = this.screenToData(x0, y0, g);
-      const [dx1, dyBot] = this.screenToData(x1, y1, g);
-      const xLbl = this.opts.xLabel ?? String(this.opts.xField);
-      const yLbl = this.opts.yLabel ?? String(this.opts.yField);
-      this.liveBadge.textContent = `${xLbl} [${dx0.toFixed(2)}, ${dx1.toFixed(2)}]  ${yLbl} [${dyBot.toFixed(2)}, ${dyTop.toFixed(2)}]`;
-      this.liveBadge.style.left = `${Math.max(8, Math.min(g.rect.x + g.rect.w - 220, x0 + 6))}px`;
-      this.liveBadge.style.top = `${Math.max(4, y0 - 24)}px`;
-      this.liveBadge.hidden = false;
+      const d0 = this.screenToData(x0, y0, g);
+      const d1 = this.screenToData(x1, y1, g);
+      if (d0 && d1) {
+        const dxLo = Math.min(d0[0], d1[0]);
+        const dxHi = Math.max(d0[0], d1[0]);
+        const dyLo = Math.min(d0[1], d1[1]);
+        const dyHi = Math.max(d0[1], d1[1]);
+        const xLbl = this.opts.xLabel ?? String(this.opts.xField);
+        const yLbl = this.opts.yLabel ?? String(this.opts.yField);
+        this.liveBadge.textContent = `${xLbl} [${dxLo.toFixed(2)}, ${dxHi.toFixed(2)}]  ${yLbl} [${dyLo.toFixed(2)}, ${dyHi.toFixed(2)}]`;
+        const left = Math.max(8, Math.min(g.rect.x + g.rect.w - 220, x0 + 6));
+        const top = Math.max(4, y0 - 24);
+        this.liveBadge.style.left = `${Number.isFinite(left) ? left : 8}px`;
+        this.liveBadge.style.top = `${Number.isFinite(top) ? top : 4}px`;
+        this.liveBadge.hidden = false;
+      } else {
+        this.liveBadge.hidden = true;
+      }
     } else if (tool === 'lasso' && this.lassoPx.length >= 2) {
       const pts = this.lassoPx
         .map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`)
@@ -525,25 +618,69 @@ export class BrushOverlay {
       this.draftGroup.appendChild(poly);
       const last = this.lassoPx[this.lassoPx.length - 1];
       this.liveBadge.textContent = `Lasso ${this.lassoPx.length} pts (release to commit)`;
-      this.liveBadge.style.left = `${Math.max(8, Math.min(g.rect.x + g.rect.w - 190, last[0] + 10))}px`;
-      this.liveBadge.style.top = `${Math.max(4, last[1] - 24)}px`;
+      const left = Math.max(8, Math.min(g.rect.x + g.rect.w - 190, last[0] + 10));
+      const top = Math.max(4, last[1] - 24);
+      this.liveBadge.style.left = `${Number.isFinite(left) ? left : 8}px`;
+      this.liveBadge.style.top = `${Number.isFinite(top) ? top : 4}px`;
       this.liveBadge.hidden = false;
+    } else {
+      this.liveBadge.hidden = true;
     }
   }
 
   private bindPointerEvents(): void {
-    const getRelPos = (e: PointerEvent): [number, number] => {
+    const getRelPos = (e: PointerEvent): [number, number] | null => {
+      if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return null;
       const rect = this.svg.getBoundingClientRect();
-      return [e.clientX - rect.left, e.clientY - rect.top];
+      if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return null;
+      const rx = e.clientX - rect.left;
+      const ry = e.clientY - rect.top;
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return null;
+      return [rx, ry];
+    };
+
+    const removeWindowDragListeners = () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        window.removeEventListener('blur', onBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+    };
+
+    const onBlur = () => {
+      this.abortActiveDrag?.();
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        this.abortActiveDrag?.();
+      }
     };
 
     const onMove = (e: PointerEvent) => {
       if (!this.dragging) return;
+      if (this.disposed || !this.svg.isConnected || !this.opts.hostEl.isConnected) {
+        this.abortActiveDrag?.();
+        return;
+      }
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
       const tool = this.currentTool();
+      if (this.dragTool !== null && tool !== this.dragTool) {
+        this.abortActiveDrag?.();
+        return;
+      }
       const g = this.opts.getGeometry();
-      if (!g) return;
-      const [px, py] = getRelPos(e);
+      if (!hasValidPlotRect(g)) {
+        this.clearDraft();
+        return;
+      }
+      const pos = getRelPos(e);
+      if (!pos) return;
+      const [px, py] = pos;
       const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, px));
       const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, py));
       this.curPx = [cx, cy];
@@ -559,12 +696,13 @@ export class BrushOverlay {
     const finishDrag = (e: PointerEvent, commit: boolean) => {
       if (!this.dragging) return;
       if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
+      const tool = this.dragTool ?? this.currentTool();
+      const toolMatches = tool === this.currentTool();
+      const mounted = !this.disposed && this.svg.isConnected && this.opts.hostEl.isConnected;
       this.dragging = false;
+      this.dragTool = null;
       this.activePointerId = null;
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
-      const tool = this.currentTool();
+      removeWindowDragListeners();
       const g = this.opts.getGeometry();
       const start = this.startPx;
       const end = this.curPx;
@@ -575,26 +713,52 @@ export class BrushOverlay {
       this.clearDraft();
       this.opts.onLiveDrag?.(false);
 
-      if (!commit || !g) return;
+      if (!commit || !mounted || !toolMatches || !hasValidPlotRect(g) || !hasValidDataBounds(g)) {
+        return;
+      }
 
       if (tool === 'box' && start && end) {
         const dxPx = Math.abs(end[0] - start[0]);
         const dyPx = Math.abs(end[1] - start[1]);
         if (dxPx >= 6 && dyPx >= 6) {
-          const [xA, yA] = this.screenToData(start[0], start[1], g);
-          const [xB, yB] = this.screenToData(end[0], end[1], g);
-          uisfx.play('select');
-          this.opts.onCommitBox(
-            Math.min(xA, xB),
-            Math.max(xA, xB),
-            Math.min(yA, yB),
-            Math.max(yA, yB),
-          );
+          const pA = this.screenToData(start[0], start[1], g);
+          const pB = this.screenToData(end[0], end[1], g);
+          if (!pA || !pB) return;
+          const xMin = Math.min(pA[0], pB[0]);
+          const xMax = Math.max(pA[0], pB[0]);
+          const yMin = Math.min(pA[1], pB[1]);
+          const yMax = Math.max(pA[1], pB[1]);
+          if (
+            Number.isFinite(xMin) &&
+            Number.isFinite(xMax) &&
+            Number.isFinite(yMin) &&
+            Number.isFinite(yMax) &&
+            xMax > xMin &&
+            yMax > yMin
+          ) {
+            uisfx.play('select');
+            this.opts.onCommitBox(xMin, xMax, yMin, yMax);
+          }
         }
       } else if (tool === 'lasso' && lasso.length >= 3) {
-        const verts = lasso.map(([lx, ly]) => this.screenToData(lx, ly, g));
-        uisfx.play('select');
-        this.opts.onCommitLasso(verts);
+        const verts: Array<[number, number]> = [];
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const [lx, ly] of lasso) {
+          const pt = this.screenToData(lx, ly, g);
+          if (!pt) continue;
+          verts.push(pt);
+          if (pt[0] < minX) minX = pt[0];
+          if (pt[0] > maxX) maxX = pt[0];
+          if (pt[1] < minY) minY = pt[1];
+          if (pt[1] > maxY) maxY = pt[1];
+        }
+        if (verts.length >= 3 && maxX > minX && maxY > minY) {
+          uisfx.play('select');
+          this.opts.onCommitLasso(verts);
+        }
       }
     };
 
@@ -602,11 +766,10 @@ export class BrushOverlay {
     const onCancel = (e: PointerEvent) => finishDrag(e, false);
 
     this.abortActiveDrag = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onCancel);
+      removeWindowDragListeners();
       if (!this.dragging) return;
       this.dragging = false;
+      this.dragTool = null;
       this.activePointerId = null;
       this.startPx = null;
       this.curPx = null;
@@ -615,13 +778,15 @@ export class BrushOverlay {
       this.opts.onLiveDrag?.(false);
     };
 
-    this.svg.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+    this.pointerDownHandler = (e: PointerEvent) => {
+      if (this.disposed || e.button !== 0) return;
       const tool = this.currentTool();
       if (tool !== 'box' && tool !== 'lasso') return;
       const g = this.opts.getGeometry();
-      if (!g) return;
-      const [px, py] = getRelPos(e);
+      if (!hasValidPlotRect(g)) return;
+      const pos = getRelPos(e);
+      if (!pos) return;
+      const [px, py] = pos;
       if (
         px < g.rect.x - 4 ||
         px > g.rect.x + g.rect.w + 4 ||
@@ -636,10 +801,17 @@ export class BrushOverlay {
         this.abortActiveDrag?.();
       }
       this.dragging = true;
+      this.dragTool = tool;
       this.activePointerId = e.pointerId;
-      window.addEventListener('pointermove', onMove);
-      window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onCancel);
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onCancel);
+        window.addEventListener('blur', onBlur);
+      }
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange);
+      }
       const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, px));
       const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, py));
       this.startPx = [cx, cy];
@@ -647,12 +819,19 @@ export class BrushOverlay {
       this.lassoPx = [[cx, cy]];
       this.opts.onLiveDrag?.(true);
       this.renderDraft(g, tool);
-    });
+    };
+    this.svg.addEventListener('pointerdown', this.pointerDownHandler);
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.abortActiveDrag?.();
     this.abortActiveDrag = null;
+    if (this.pointerDownHandler) {
+      this.svg.removeEventListener('pointerdown', this.pointerDownHandler);
+      this.pointerDownHandler = null;
+    }
     this.unsub?.();
     this.unsub = null;
     this.svg.remove();
@@ -686,6 +865,7 @@ export class SubsetPillTray {
   private readonly exportBtn: HTMLButtonElement;
   private readonly opts: SubsetPillTrayOptions;
   private unsub: (() => void) | null = null;
+  private disposed = false;
 
   constructor(opts: SubsetPillTrayOptions = {}) {
     ensureBrushStyles();
@@ -733,6 +913,7 @@ export class SubsetPillTray {
     this.bindEvents();
     this.sync(selectionStore.get());
     this.unsub = selectionStore.subscribe((st) => {
+      if (this.disposed) return;
       this.sync(st);
       this.opts.onStateChange?.(st);
     });
@@ -783,6 +964,7 @@ export class SubsetPillTray {
   }
 
   private sync(st: SelectionState): void {
+    if (!st || !Array.isArray(st.subsets)) return;
     this.el.querySelectorAll<HTMLButtonElement>('[data-brush-tool]').forEach((btn) => {
       const act = btn.dataset.brushTool === st.activeTool;
       btn.classList.toggle('active', act);
@@ -799,9 +981,12 @@ export class SubsetPillTray {
       btn.setAttribute('aria-pressed', String(act));
     });
 
-    const hasAny = st.subsets.length > 0;
+    const validSubsets = st.subsets.filter((sub): sub is SelectionSubset =>
+      Boolean(sub && typeof sub.id === 'string'),
+    );
+    const hasAny = validSubsets.length > 0;
     this.clearBtn.disabled = !hasAny;
-    this.exportBtn.disabled = !st.subsets.some((s) => s.enabled);
+    this.exportBtn.disabled = !validSubsets.some((s) => Boolean(s.enabled));
 
     if (!hasAny) {
       this.chipsRowEl.hidden = true;
@@ -810,18 +995,27 @@ export class SubsetPillTray {
     }
 
     this.chipsRowEl.hidden = false;
-    const perMap = new Map(st.evaluation?.per_subset.map((p) => [p.id, p.summary]) ?? []);
-    const chipsHtml = st.subsets
+    const rawPerSubset = st.evaluation?.per_subset;
+    const perMap = new Map(
+      Array.isArray(rawPerSubset)
+        ? rawPerSubset
+            .filter((p): p is NonNullable<typeof p> => Boolean(p && typeof p.id === 'string'))
+            .map((p) => [p.id, p.summary])
+        : [],
+    );
+    const chipsHtml = validSubsets
       .map((sub, idx) => {
         const sum = perMap.get(sub.id);
         const opSym = idx > 0 || sub.combine_op === 'invert' ? SUBSET_OP_SYMBOLS[sub.combine_op] : '';
+        const countStr =
+          sum && Number.isFinite(sum.cell_count) ? sum.cell_count.toLocaleString('en-US') : 'N/A';
         const kpi = sum
-          ? `${sum.cell_count.toLocaleString('en-US')} cells\u2003f_M ${fmtPct(sum.mass_fraction)}\u2003f_V ${fmtPct(sum.volume_fraction)}`
+          ? `${countStr} cells\u2003f_M ${fmtPct(sum.mass_fraction)}\u2003f_V ${fmtPct(sum.volume_fraction)}`
           : st.evaluating
             ? 'evaluating…'
             : 'active';
         const safeId = escapeHtml(sub.id);
-        const safeName = escapeHtml(sub.name);
+        const safeName = escapeHtml(typeof sub.name === 'string' ? sub.name : sub.id);
         const safeColor = sanitizeCssColor(sub.color);
         return `
           <span class="cgs-subset-chip${sub.enabled ? '' : ' is-disabled'}" data-subset-chip="${safeId}">
@@ -836,35 +1030,47 @@ export class SubsetPillTray {
       .join('');
 
     const comb = st.evaluation?.combined;
-    const enabledCount = st.subsets.filter((s) => s.enabled).length;
+    const enabledCount = validSubsets.filter((s) => Boolean(s.enabled)).length;
+    const combCellStr =
+      comb && Number.isFinite(comb.cell_count) ? comb.cell_count.toLocaleString('en-US') : 'N/A';
+    const combTotalStr =
+      comb && Number.isFinite(comb.total_cells) ? comb.total_cells.toLocaleString('en-US') : 'N/A';
     const combHtml =
       comb && enabledCount >= 2
-        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${comb.cell_count.toLocaleString('en-US')} / ${comb.total_cells.toLocaleString('en-US')}\u2003f_M ${fmtPct(comb.mass_fraction)}\u2003f_V ${fmtPct(comb.volume_fraction)}</span>`
+        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${combCellStr} / ${combTotalStr}\u2003f_M ${fmtPct(comb.mass_fraction)}\u2003f_V ${fmtPct(comb.volume_fraction)}</span>`
         : '';
 
     this.chipsRowEl.innerHTML = `${chipsHtml}${combHtml}`;
 
     this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-toggle]').forEach((b) => {
       b.addEventListener('click', () => {
+        const id = b.dataset.chipToggle;
+        if (!id) return;
         uisfx.play('click');
-        selectionStore.toggleSubset(b.dataset.chipToggle!);
+        selectionStore.toggleSubset(id);
       });
     });
     this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-op]').forEach((b) => {
       b.addEventListener('click', () => {
+        const id = b.dataset.chipOp;
+        if (!id) return;
         uisfx.play('select');
-        selectionStore.cycleSubsetOp(b.dataset.chipOp!);
+        selectionStore.cycleSubsetOp(id);
       });
     });
     this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-del]').forEach((b) => {
       b.addEventListener('click', () => {
+        const id = b.dataset.chipDel;
+        if (!id) return;
         uisfx.play('click');
-        selectionStore.removeSubset(b.dataset.chipDel!);
+        selectionStore.removeSubset(id);
       });
     });
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.unsub?.();
     this.unsub = null;
     this.el.remove();
