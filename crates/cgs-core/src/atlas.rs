@@ -2216,4 +2216,789 @@ mod tests {
         assert_eq!(rel, "catalog.json");
         assert!(url.ends_with("/resolve/main/catalog.json"));
     }
+
+    struct NoDupValue(serde_json::Value);
+
+    impl<'de> Deserialize<'de> for NoDupValue {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct NoDupVisitor;
+
+            impl<'de> serde::de::Visitor<'de> for NoDupVisitor {
+                type Value = NoDupValue;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("any valid JSON value without duplicate object keys")
+                }
+
+                fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::Bool(v)))
+                }
+
+                fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::Number(v.into())))
+                }
+
+                fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::Number(v.into())))
+                }
+
+                fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+                where
+                    E: serde::de::Error,
+                {
+                    let num = serde_json::Number::from_f64(v)
+                        .ok_or_else(|| E::custom("non-finite JSON number"))?;
+                    Ok(NoDupValue(serde_json::Value::Number(num)))
+                }
+
+                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::String(v.to_owned())))
+                }
+
+                fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::String(v)))
+                }
+
+                fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                    Ok(NoDupValue(serde_json::Value::Null))
+                }
+
+                fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut out = Vec::new();
+                    while let Some(NoDupValue(elem)) = seq.next_element()? {
+                        out.push(elem);
+                    }
+                    Ok(NoDupValue(serde_json::Value::Array(out)))
+                }
+
+                fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::MapAccess<'de>,
+                {
+                    let mut out = serde_json::Map::new();
+                    while let Some((k, NoDupValue(v))) = map.next_entry::<String, NoDupValue>()? {
+                        if out.insert(k.clone(), v).is_some() {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate JSON object key {k:?}"
+                            )));
+                        }
+                    }
+                    Ok(NoDupValue(serde_json::Value::Object(out)))
+                }
+            }
+
+            deserializer.deserialize_any(NoDupVisitor)
+        }
+    }
+
+    fn parse_json_no_duplicate_keys(raw: &str, label: &str) -> serde_json::Value {
+        let NoDupValue(val) = serde_json::from_str(raw)
+            .unwrap_or_else(|e| panic!("{label}: invalid JSON or duplicate key: {e}"));
+        val
+    }
+
+    fn json_id_string(val: &serde_json::Value) -> Option<String> {
+        val.as_str()
+            .map(String::from)
+            .or_else(|| val.as_u64().map(|n| n.to_string()))
+            .or_else(|| val.as_i64().map(|n| n.to_string()))
+    }
+
+    fn json_field_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+        match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        }
+    }
+
+    fn extract_hf_dataset_repo(url: &str) -> Option<&str> {
+        let rest = url.strip_prefix("https://huggingface.co/datasets/")?;
+        rest.split("/resolve/main/").next()
+    }
+
+    fn assert_safe_catalog_url(url: &str, ctx: &str, allowed_repos: &HashSet<&str>) {
+        assert!(!url.trim().is_empty(), "{ctx}: URL must not be empty");
+        assert!(
+            !url.contains("github.io"),
+            "{ctx}: URL must not reference github.io: {url:?}"
+        );
+        if url == "data/gal/" {
+            return;
+        }
+        assert!(
+            url.starts_with("https://huggingface.co/datasets/"),
+            "{ctx}: unexpected URL scheme/host: {url:?}"
+        );
+        let after_scheme = &url["https://".len()..];
+        assert!(
+            !after_scheme.contains("//"),
+            "{ctx}: URL must not contain double slashes: {url:?}"
+        );
+        assert!(
+            url.ends_with('/'),
+            "{ctx}: HF base URL must end with '/': {url:?}"
+        );
+        let repo = extract_hf_dataset_repo(url)
+            .unwrap_or_else(|| panic!("{ctx}: missing /resolve/main/ in HF URL {url:?}"));
+        assert!(
+            allowed_repos.contains(repo),
+            "{ctx}: HF repo {repo:?} missing from AtlasRegistry::hf_shard_repos"
+        );
+    }
+
+    #[test]
+    fn test_atlas_registry_invariants_and_slug_aliases() {
+        let reg = AtlasRegistry::new();
+        assert_eq!(reg.atlases.len(), 4);
+
+        let mut scales = HashSet::new();
+        let mut slugs = HashSet::new();
+        let mut portal_urls = HashSet::new();
+        let mut repo_ids = HashSet::new();
+        let mut prev_min = 0.0_f64;
+        let mut prev_max = 0.0_f64;
+
+        for entry in &reg.atlases {
+            assert!(scales.insert(entry.scale), "duplicate AtlasScale {:?}", entry.scale);
+            assert!(slugs.insert(entry.slug.as_str()), "duplicate slug {:?}", entry.slug);
+            assert!(
+                portal_urls.insert(entry.portal_url.as_str()),
+                "duplicate portal_url {:?}",
+                entry.portal_url
+            );
+            assert!(
+                repo_ids.insert(entry.hf_repo_id.as_str()),
+                "duplicate hf_repo_id {:?}",
+                entry.hf_repo_id
+            );
+            assert!(!entry.title.trim().is_empty());
+            assert!(!entry.object_label.trim().is_empty());
+            assert!(!entry.spatial_range.trim().is_empty());
+            assert!(!entry.default_object_id.trim().is_empty());
+            assert!(entry.min_scale_kpc.is_finite() && entry.min_scale_kpc > 0.0);
+            assert!(entry.max_scale_kpc.is_finite() && entry.max_scale_kpc > entry.min_scale_kpc);
+            assert!(
+                entry.min_scale_kpc > prev_min && entry.max_scale_kpc > prev_max,
+                "{}: scale range must increase monotonically",
+                entry.slug
+            );
+            prev_min = entry.min_scale_kpc;
+            prev_max = entry.max_scale_kpc;
+
+            let unique_repos: HashSet<&str> =
+                entry.hf_shard_repos.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique_repos.len(),
+                entry.hf_shard_repos.len(),
+                "{}: duplicate entries in hf_shard_repos",
+                entry.slug
+            );
+            assert!(unique_repos.contains(entry.hf_repo_id.as_str()));
+
+            let unique_sims: HashSet<&str> =
+                entry.simulations.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique_sims.len(),
+                entry.simulations.len(),
+                "{}: duplicate entries in simulations",
+                entry.slug
+            );
+        }
+
+        for (alias, expected_scale) in [
+            ("multiphase-ism/catalog.json", AtlasScale::Ism),
+            ("ISM/catalog.json", AtlasScale::Ism),
+            ("cgm-atlas/catalog.json", AtlasScale::Cgm),
+            ("/CGM/catalog.json", AtlasScale::Cgm),
+            ("icm-atlas/catalog.json", AtlasScale::Icm),
+            ("igm-atlas/catalog.json", AtlasScale::Igm),
+        ] {
+            let (entry, rel, url) = reg
+                .resolve_hf_url(alias)
+                .unwrap_or_else(|| panic!("expected alias {alias:?} to resolve"));
+            assert_eq!(entry.scale, expected_scale);
+            assert_eq!(rel, "catalog.json");
+            assert_eq!(url, format!("{}/catalog.json", entry.hf_base_url));
+        }
+    }
+
+    #[test]
+    fn test_atlas_portal_catalog_json_galaxies_and_901_parity() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+
+        let cat901_path = repo_root.join("ui/src/data/catalog_901.json");
+        let cat901_val = parse_json_no_duplicate_keys(
+            &fs::read_to_string(&cat901_path).unwrap(),
+            "ui/src/data/catalog_901.json",
+        );
+        let cat901 = cat901_val
+            .as_array()
+            .expect("catalog_901.json must be an array");
+
+        let dataset_reg_path = repo_root.join("data/dataset_registry.json");
+        let dataset_reg_val = parse_json_no_duplicate_keys(
+            &fs::read_to_string(&dataset_reg_path).unwrap(),
+            "data/dataset_registry.json",
+        );
+        let dataset_records = dataset_reg_val["datasets"]
+            .as_array()
+            .expect("dataset_registry.json datasets must be an array");
+
+        // Ensure global catalog_901 IDs are unique.
+        let mut seen_global_ids = HashSet::new();
+        for item in cat901 {
+            let gid = item["id"].as_str().expect("catalog_901 item id string");
+            assert!(
+                seen_global_ids.insert(gid),
+                "duplicate global id {gid:?} in catalog_901.json"
+            );
+        }
+
+        // Reject duplicate keys in the strict JSON helper itself.
+        let dup_probe = std::panic::catch_unwind(|| {
+            parse_json_no_duplicate_keys(r#"{"a":1,"a":2}"#, "dup_probe")
+        });
+        assert!(dup_probe.is_err(), "NoDupValue must reject duplicate JSON keys");
+
+        let reg = AtlasRegistry::new();
+        for entry in &reg.atlases {
+            let slug = entry.slug.as_str();
+            let scale_upper = slug.to_ascii_uppercase();
+            let portal_dir = repo_root.join("portals").join(slug);
+            let allowed_repos: HashSet<&str> =
+                entry.hf_shard_repos.iter().map(String::as_str).collect();
+            let allowed_sims: HashSet<&str> =
+                entry.simulations.iter().map(String::as_str).collect();
+
+            // 1. Parse portal index.html `const DATA = {...};` with duplicate-key rejection.
+            let html = fs::read_to_string(portal_dir.join("index.html")).unwrap();
+            let data_marker = "const DATA = ";
+            let data_start = html
+                .find(data_marker)
+                .expect("const DATA = not found in portal index.html")
+                + data_marker.len();
+            let data_end = html[data_start..]
+                .find(";\n")
+                .or_else(|| html[data_start..].find(";\r\n"))
+                .map(|i| data_start + i)
+                .expect("const DATA terminator not found");
+            let portal_data = parse_json_no_duplicate_keys(
+                &html[data_start..data_end],
+                &format!("portals/{slug}/index.html DATA"),
+            );
+            let portal_galaxies = portal_data["galaxies"]
+                .as_object()
+                .expect("DATA.galaxies object");
+            let portal_list = portal_galaxies["list"]
+                .as_array()
+                .expect("DATA.galaxies.list array");
+            let portal_default = json_id_string(&portal_galaxies["default"])
+                .expect("DATA.galaxies.default id");
+            assert_eq!(portal_default, entry.default_object_id);
+
+            // 2. Validate bundled portals/{slug}/data/catalog.json strictly.
+            let cat_label = format!("portals/{slug}/data/catalog.json");
+            let cat = parse_json_no_duplicate_keys(
+                &fs::read_to_string(portal_dir.join("data/catalog.json")).unwrap(),
+                &cat_label,
+            );
+            let cat_version = cat["version"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{cat_label}: version must be positive integer"));
+            assert!(cat_version >= 1, "{cat_label}: version must be >= 1");
+
+            // Note: `registry_tag` can legitimately differ between `catalog.json` and
+            // `index.html` DATA in CGM (`fbc1146a7931` vs `541fd1952662`) and IGM
+            // (`3ca175808fd0` vs `00b403779111`) because upstream sightline catalogs and
+            // portal HTML bundles are versioned independently. Both must remain non-empty.
+            assert!(
+                cat["registry_tag"].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{cat_label}: registry_tag must be non-empty"
+            );
+            assert!(
+                portal_data["registry_tag"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "portals/{slug}/index.html: DATA.registry_tag must be non-empty"
+            );
+
+            let cat_ions: Vec<&str> = cat["ions"]
+                .as_array()
+                .expect("catalog.json ions array")
+                .iter()
+                .map(|v| v.as_str().expect("ion string"))
+                .collect();
+            assert!(!cat_ions.is_empty(), "{cat_label}: ions must not be empty");
+            let cat_ion_set: HashSet<&str> = cat_ions.iter().copied().collect();
+            assert_eq!(
+                cat_ion_set.len(),
+                cat_ions.len(),
+                "{cat_label}: duplicate ions"
+            );
+            let data_ions: Vec<&str> = portal_data["ions"]
+                .as_array()
+                .expect("DATA.ions array")
+                .iter()
+                .map(|v| v["key"].as_str().expect("DATA.ions[].key string"))
+                .collect();
+            assert_eq!(
+                cat_ions, data_ions,
+                "{cat_label}: ions drifted from DATA.ions"
+            );
+
+            let cat_galaxy = cat["galaxy"].as_object().expect("catalog.json galaxy object");
+            let data_galaxy = portal_data["galaxy"]
+                .as_object()
+                .expect("DATA.galaxy object");
+            assert_eq!(
+                json_id_string(&cat_galaxy["subhalo_id"]).as_deref(),
+                Some(entry.default_object_id.as_str()),
+                "{cat_label}: galaxy.subhalo_id != default_object_id"
+            );
+            assert_eq!(
+                json_id_string(&data_galaxy["subhalo_id"]).as_deref(),
+                Some(entry.default_object_id.as_str()),
+                "portals/{slug}/index.html: DATA.galaxy.subhalo_id != default_object_id"
+            );
+            let cat_sim = cat_galaxy["sim"].as_str().expect("catalog galaxy.sim string");
+            assert!(
+                allowed_sims.contains(cat_sim),
+                "{cat_label}: galaxy.sim {cat_sim:?} missing from AtlasRegistry::simulations"
+            );
+            for (k, v) in cat_galaxy {
+                if let Some(dv) = data_galaxy.get(k) {
+                    assert!(
+                        json_field_eq(v, dv),
+                        "{cat_label}: galaxy.{k} drifted from DATA.galaxy ({v} vs {dv})"
+                    );
+                }
+            }
+
+            // Optional portals/{slug}/data/galaxy.json (present for ism, icm, igm).
+            let galaxy_json_path = portal_dir.join("data/galaxy.json");
+            if galaxy_json_path.is_file() {
+                let gal_label = format!("portals/{slug}/data/galaxy.json");
+                let gal_val = parse_json_no_duplicate_keys(
+                    &fs::read_to_string(&galaxy_json_path).unwrap(),
+                    &gal_label,
+                );
+                let gal_obj = gal_val.as_object().expect("galaxy.json must be an object");
+                for (k, v) in cat_galaxy {
+                    let gv = gal_obj
+                        .get(k)
+                        .unwrap_or_else(|| panic!("{gal_label}: missing catalog.galaxy key {k:?}"));
+                    assert!(
+                        json_field_eq(v, gv),
+                        "{gal_label}: key {k:?} drifted from catalog.galaxy ({gv} vs {v})"
+                    );
+                }
+            }
+
+            let entries = cat["entries"].as_array().expect("catalog.json entries array");
+            assert!(!entries.is_empty(), "{cat_label}: entries must not be empty");
+            let data_n_static = portal_data["n_static"]
+                .as_u64()
+                .expect("DATA.n_static integer") as usize;
+            assert_eq!(
+                entries.len(),
+                data_n_static,
+                "{cat_label}: entries.len() != DATA.n_static"
+            );
+
+            let mut seen_ray_ids = HashSet::new();
+            for (idx, ray) in entries.iter().enumerate() {
+                let rid = ray["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| panic!("{cat_label}: entry[{idx}] missing non-empty id"));
+                assert!(
+                    seen_ray_ids.insert(rid),
+                    "{cat_label}: duplicate sightline id {rid:?}"
+                );
+                assert!(
+                    ray["orientation"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                    "{cat_label}: entry {rid:?} missing orientation"
+                );
+                let b_kpc = ray["b_kpc"]
+                    .as_f64()
+                    .unwrap_or_else(|| panic!("{cat_label}: entry {rid:?} missing numeric b_kpc"));
+                assert!(
+                    b_kpc.is_finite() && b_kpc >= 0.0,
+                    "{cat_label}: entry {rid:?} invalid b_kpc {b_kpc}"
+                );
+                let az = ray["azimuth_deg"].as_f64().unwrap_or_else(|| {
+                    panic!("{cat_label}: entry {rid:?} missing numeric azimuth_deg")
+                });
+                assert!(
+                    az.is_finite(),
+                    "{cat_label}: entry {rid:?} invalid azimuth_deg {az}"
+                );
+                assert_eq!(
+                    ray["data_version"].as_u64(),
+                    Some(cat_version),
+                    "{cat_label}: entry {rid:?} data_version mismatch"
+                );
+                let lines: Vec<&str> = ray["lines"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{cat_label}: entry {rid:?} missing lines array"))
+                    .iter()
+                    .map(|v| v.as_str().expect("line ion string"))
+                    .collect();
+                assert_eq!(
+                    lines, cat_ions,
+                    "{cat_label}: entry {rid:?} lines != catalog.ions"
+                );
+                for map_key in ["logN", "logN_aod", "ions"] {
+                    let obj = ray[map_key].as_object().unwrap_or_else(|| {
+                        panic!("{cat_label}: entry {rid:?} missing {map_key} object")
+                    });
+                    let keys: HashSet<&str> = obj.keys().map(String::as_str).collect();
+                    assert_eq!(
+                        keys, cat_ion_set,
+                        "{cat_label}: entry {rid:?} {map_key} keys drifted from catalog.ions"
+                    );
+                    if map_key != "ions" {
+                        for (ik, iv) in obj {
+                            assert!(
+                                iv.is_null() || iv.as_f64().is_some_and(f64::is_finite),
+                                "{cat_label}: entry {rid:?} {map_key}.{ik} must be null or finite: {iv}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 3. Full object-level parity: DATA.galaxies.list <-> catalog_901.json.
+            let mut portal_by_id: HashMap<String, &serde_json::Value> = HashMap::new();
+            for item in portal_list {
+                let raw_id = json_id_string(&item["id"])
+                    .unwrap_or_else(|| panic!("portals/{slug}: list item missing id"));
+                assert!(
+                    portal_by_id.insert(raw_id.clone(), item).is_none(),
+                    "portals/{slug}: duplicate galaxy id {raw_id:?} in DATA.galaxies.list"
+                );
+            }
+            assert!(
+                portal_by_id.contains_key(&portal_default),
+                "portals/{slug}: default {portal_default:?} absent from DATA.galaxies.list"
+            );
+
+            let scale_901: Vec<&serde_json::Value> = cat901
+                .iter()
+                .filter(|v| v["scale"].as_str() == Some(scale_upper.as_str()))
+                .collect();
+            let mut c901_by_id: HashMap<String, &serde_json::Value> = HashMap::new();
+            for item in &scale_901 {
+                let raw_id = json_id_string(&item["rawId"])
+                    .unwrap_or_else(|| panic!("catalog_901 {scale_upper}: missing rawId"));
+                let expected_full_id = format!("{slug}-{raw_id}");
+                assert_eq!(
+                    item["id"].as_str(),
+                    Some(expected_full_id.as_str()),
+                    "catalog_901 {scale_upper}: malformed id"
+                );
+                assert!(
+                    c901_by_id.insert(raw_id.clone(), item).is_none(),
+                    "catalog_901 {scale_upper}: duplicate rawId {raw_id:?}"
+                );
+            }
+
+            let portal_id_set: HashSet<&str> = portal_by_id.keys().map(String::as_str).collect();
+            let c901_id_set: HashSet<&str> = c901_by_id.keys().map(String::as_str).collect();
+            assert_eq!(
+                portal_id_set, c901_id_set,
+                "{scale_upper}: DATA.galaxies.list IDs drifted from catalog_901.json"
+            );
+
+            let default_base = portal_galaxies.get("base").and_then(|v| v.as_str());
+            let default_viz_base = portal_galaxies.get("viz_base").and_then(|v| v.as_str());
+            let default_cells_base = portal_galaxies.get("cells_base").and_then(|v| v.as_str());
+
+            for (raw_id, p_item) in &portal_by_id {
+                let c_item = c901_by_id[raw_id];
+                let ctx = format!("{scale_upper}:{raw_id}");
+
+                let p_label = p_item["label"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| panic!("{ctx}: missing non-empty portal label"));
+                assert_eq!(
+                    c_item["name"].as_str(),
+                    Some(p_label),
+                    "{ctx}: name drifted between portal label and catalog_901"
+                );
+
+                // In portals/cgm/index.html, TNG50-1 rows intentionally omit `sim` and
+                // portals/cgm/js/{app,chat}.js default omitted `sim` to "TNG50-1".
+                let c_suite = c_item["suite"].as_str().expect("catalog_901 suite");
+                match p_item.get("sim").and_then(|v| v.as_str()) {
+                    Some(p_sim) => assert_eq!(p_sim, c_suite, "{ctx}: sim/suite drifted"),
+                    None => assert!(
+                        entry.scale == AtlasScale::Cgm && c_suite == "TNG50-1",
+                        "{ctx}: omitted portal `sim` is only valid for CGM TNG50-1 (got suite {c_suite:?})"
+                    ),
+                }
+
+                for (pk, ck) in [
+                    ("n", "nRays"),
+                    ("Mstar", "mstar"),
+                    ("M200c", "m200c"),
+                    ("R200c", "r200c"),
+                    ("SFR", "sfr"),
+                    ("central", "central"),
+                ] {
+                    assert!(
+                        json_field_eq(&p_item[pk], &c_item[ck]),
+                        "{ctx}: field {pk}/{ck} drifted ({} vs {})",
+                        p_item[pk],
+                        c_item[ck]
+                    );
+                }
+
+                let p_base = p_item
+                    .get("base")
+                    .and_then(|v| v.as_str())
+                    .or(default_base)
+                    .unwrap_or_else(|| panic!("{ctx}: missing base URL"));
+                let c_base = c_item["baseUrl"].as_str().expect("catalog_901 baseUrl");
+                assert_eq!(p_base, c_base, "{ctx}: baseUrl drifted");
+                assert_safe_catalog_url(p_base, &format!("{ctx}.baseUrl"), &allowed_repos);
+
+                // CGM omits list-level `viz_base` (and catalog_901 `vizUrl` is null),
+                // while `DATA.viz.base` points at the default subhalo 488530 viz shard.
+                let p_viz = p_item.get("viz_base").and_then(|v| v.as_str()).or_else(|| {
+                    if p_item["viz"].as_bool() == Some(true) {
+                        default_viz_base
+                    } else {
+                        None
+                    }
+                });
+                let c_viz = c_item.get("vizUrl").and_then(|v| v.as_str());
+                assert_eq!(p_viz, c_viz, "{ctx}: vizUrl drifted");
+                if let Some(u) = p_viz {
+                    assert_safe_catalog_url(u, &format!("{ctx}.vizUrl"), &allowed_repos);
+                }
+
+                let p_cells = p_item
+                    .get("cells_base")
+                    .and_then(|v| v.as_str())
+                    .or(default_cells_base);
+                let c_cells = c_item.get("cellsUrl").and_then(|v| v.as_str());
+                assert_eq!(p_cells, c_cells, "{ctx}: cellsUrl drifted");
+                if let Some(u) = p_cells {
+                    assert_safe_catalog_url(u, &format!("{ctx}.cellsUrl"), &allowed_repos);
+                }
+            }
+
+            let def_item = portal_by_id[&portal_default];
+            let def_901 = c901_by_id[&portal_default];
+            assert_eq!(
+                def_item["n"].as_u64(),
+                Some(entries.len() as u64),
+                "{cat_label}: entries.len() != DATA.galaxies.list[default].n"
+            );
+            assert_eq!(
+                def_901["suite"].as_str(),
+                Some(cat_sim),
+                "{cat_label}: galaxy.sim != catalog_901[default].suite"
+            );
+
+            // 4. Optional portals/{slug}/data/galaxies.json (present for ism, igm).
+            // Note: For IGM, `galaxies.json` list[0] (mirrored by `catalog_901.json`:
+            // Mstar=3.5e13, SFR=180.0) intentionally carries the portal box summary while
+            // `catalog.json["galaxy"]` / `galaxy.json` / `DATA.galaxy` carry the summed
+            // catalog header (Mstar=6.2807210983424e13, SFR=0.0).
+            let galaxies_json_path = portal_dir.join("data/galaxies.json");
+            if galaxies_json_path.is_file() {
+                let gj_label = format!("portals/{slug}/data/galaxies.json");
+                let gj_val = parse_json_no_duplicate_keys(
+                    &fs::read_to_string(&galaxies_json_path).unwrap(),
+                    &gj_label,
+                );
+                assert_eq!(
+                    gj_val,
+                    serde_json::Value::Object(portal_galaxies.clone()),
+                    "{gj_label}: drifted from portals/{slug}/index.html DATA.galaxies"
+                );
+                if entry.scale == AtlasScale::Ism {
+                    // `ism-the-well-web-0` hosts separate live CC-BY-4.0 real-cell bundles
+                    // and is intentionally distinct from the 6 AtlasRegistry ISM entries.
+                    let bundle_repo: HashSet<&str> =
+                        ["tanmay-starslab/ism-the-well-web-0"].into_iter().collect();
+                    let bundles = gj_val["real_cell_bundles"]["list"]
+                        .as_array()
+                        .expect("ism real_cell_bundles.list array");
+                    let mut seen_bundle_ids = HashSet::new();
+                    for b in bundles {
+                        let bid = b["id"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .expect("real_cell_bundles item id");
+                        assert!(
+                            seen_bundle_ids.insert(bid),
+                            "{gj_label}: duplicate real_cell_bundles id {bid:?}"
+                        );
+                        for key in ["gas_cgs1_url", "manifest_url", "viz_manifest_url"] {
+                            if let Some(u) = b.get(key).and_then(|v| v.as_str()) {
+                                assert!(
+                                    u.starts_with("https://huggingface.co/datasets/"),
+                                    "{gj_label}: {bid}.{key} must use HTTPS HF URL: {u:?}"
+                                );
+                                assert!(
+                                    !u.contains("github.io"),
+                                    "{gj_label}: {bid}.{key} must not use github.io: {u:?}"
+                                );
+                                let repo = extract_hf_dataset_repo(u).unwrap_or_else(|| {
+                                    panic!("{gj_label}: {bid}.{key} missing /resolve/main/: {u:?}")
+                                });
+                                assert!(
+                                    bundle_repo.contains(repo),
+                                    "{gj_label}: {bid}.{key} unexpected bundle repo {repo:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Parity against data/dataset_registry.json.
+            let ds_items: Vec<&serde_json::Value> = dataset_records
+                .iter()
+                .filter(|d| d["scale"].as_str() == Some(scale_upper.as_str()))
+                .collect();
+            let ds_count: usize = ds_items
+                .iter()
+                .map(|d| d["object_count"].as_u64().expect("dataset object_count") as usize)
+                .sum();
+            assert_eq!(
+                ds_count, entry.object_count,
+                "{scale_upper}: dataset_registry.json count != AtlasRegistry::object_count"
+            );
+            let ds_suites: HashSet<&str> = ds_items
+                .iter()
+                .map(|d| d["suite"].as_str().expect("dataset suite"))
+                .collect();
+            assert_eq!(
+                ds_suites, allowed_sims,
+                "{scale_upper}: dataset_registry.json suites != AtlasRegistry::simulations"
+            );
+            let mut ds_repos: HashSet<&str> = HashSet::new();
+            for d in &ds_items {
+                for r in d["hf_repos"].as_array().expect("dataset hf_repos array") {
+                    ds_repos.insert(r.as_str().expect("dataset hf_repo string"));
+                }
+            }
+            // Intentional split for CGM default subhalo 488530: dataset_registry tracks the
+            // raw spectra shard (`tng50-sub488530-native`), whereas AtlasRegistry indexes
+            // the web visualization shard (`tng50-sub488530-viz`).
+            let mut expected_ds_repos = allowed_repos.clone();
+            if entry.scale == AtlasScale::Cgm {
+                expected_ds_repos.remove("tanmay-starslab/tng50-sub488530-viz");
+                expected_ds_repos.insert("tanmay-starslab/tng50-sub488530-native");
+            }
+            assert_eq!(
+                ds_repos, expected_ds_repos,
+                "{scale_upper}: dataset_registry.json hf_repos drifted from AtlasRegistry"
+            );
+        }
+    }
+
+    #[test]
+    fn test_disk_cache_stale_json_offline_fallback_and_clock_skew() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-stale-json-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cache = DiskCache::new(&dir)
+            .with_max_bytes(1024 * 1024)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(3600))
+            .with_prune_interval(Duration::from_secs(600));
+
+        let cat_bytes = br#"{"version":2,"entries":[]}"#;
+        let bin_bytes = b"immutable-cube-bytes";
+        let cat_path = cache
+            .write_cached(AtlasScale::Cgm, "catalog.json", cat_bytes)
+            .unwrap();
+        let bin_path = cache
+            .write_cached(AtlasScale::Cgm, "cube.bin", bin_bytes)
+            .unwrap();
+
+        let set_mtime = |p: &Path, ts: SystemTime| {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(ts)
+                .unwrap();
+        };
+
+        // At age 120s: mutable catalog.json (>60s) is Stale yet remains readable for offline
+        // fallback, while immutable cube.bin (<3600s) stays Fresh.
+        let now = SystemTime::now();
+        let aged = now - Duration::from_secs(120);
+        set_mtime(&cat_path, aged);
+        set_mtime(&bin_path, aged);
+
+        let stale_cat = cache
+            .read_cached_checked(AtlasScale::Cgm, "catalog.json")
+            .expect("stale catalog.json must remain readable for offline fallback");
+        assert_eq!(stale_cat.status, DiskCacheEntryStatus::Stale);
+        assert_eq!(stale_cat.bytes, cat_bytes);
+        assert_eq!(
+            cache.read_cached(AtlasScale::Cgm, "catalog.json").as_deref(),
+            Some(cat_bytes.as_slice())
+        );
+
+        let fresh_bin = cache
+            .read_cached_checked(AtlasScale::Cgm, "cube.bin")
+            .expect("cube.bin within binary_ttl must remain readable");
+        assert_eq!(fresh_bin.status, DiskCacheEntryStatus::Fresh);
+        assert_eq!(fresh_bin.bytes, bin_bytes);
+
+        // Protected and pinned stale catalog entries survive prune sweeps for offline reads.
+        let rep_prot = cache.prune_at_excluding(now, Some(&cat_path));
+        assert_eq!(rep_prot.expired_removed, 0);
+        assert!(cat_path.is_file());
+
+        let pin = cache.pin_path(&cat_path);
+        let rep_pin = cache.prune_at(now);
+        assert_eq!(rep_pin.expired_removed, 0);
+        assert_eq!(
+            cache
+                .read_cached_checked(AtlasScale::Cgm, "catalog.json")
+                .map(|r| r.status),
+            Some(DiskCacheEntryStatus::Stale)
+        );
+        drop(pin);
+
+        // Once unpinned, prune expires only the stale JSON while leaving the fresh binary.
+        let rep_exp = cache.prune_at(now);
+        assert_eq!(rep_exp.expired_removed, 1);
+        assert!(cache.read_cached_checked(AtlasScale::Cgm, "catalog.json").is_none());
+        assert!(cache.read_cached_checked(AtlasScale::Cgm, "cube.bin").is_some());
+
+        // Future mtime (clock skew) classifies cleanly as Fresh without panicking/underflowing.
+        set_mtime(&bin_path, now + Duration::from_secs(3600));
+        let skewed = cache
+            .read_cached_checked(AtlasScale::Cgm, "cube.bin")
+            .expect("future-mtime entry must remain readable");
+        assert_eq!(skewed.status, DiskCacheEntryStatus::Fresh);
+        assert_eq!(skewed.bytes, bin_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
