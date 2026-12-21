@@ -15,6 +15,7 @@ import argparse
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -81,7 +82,7 @@ def _resolve_contained_path(base: Path, parts: tuple[str, ...], label: str) -> P
 def _redact_secrets(text: str) -> str:
     out = str(text)
     env_secrets = [os.environ.get(k, "") for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_API_TOKEN")]
-    for secret in sorted({s for s in env_secrets if s}, key=len, reverse=True):
+    for secret in sorted({s for s in env_secrets if len(s) >= 4}, key=len, reverse=True):
         out = out.replace(secret, "***REDACTED***")
     out = _HF_TOKEN_RE.sub("hf_***REDACTED***", out)
     out = _BEARER_RE.sub(r"\1***REDACTED***", out)
@@ -148,13 +149,29 @@ def _call_with_retry(
         except Exception as exc:  # noqa: BLE001 huggingface_hub raises several HTTP error types
             if not _is_http_429(exc) or attempt == max_attempts - 1:
                 raise
-            wait = min(max_wait_sec, base_sec * 2**attempt)
+            if base_sec == 0:
+                wait = min(max_wait_sec, base_sec)
+            else:
+                try:
+                    wait = min(max_wait_sec, base_sec * 2**attempt)
+                except OverflowError:
+                    wait = max_wait_sec
             print(f"HTTP 429, retry {attempt + 1}/{max_attempts - 1} in {wait}s", file=sys.stderr)
             sleeper(wait)
     raise RuntimeError("unreachable")
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -163,6 +180,8 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         ) as f:
             tmp_path = Path(f.name)
             f.write(data)
+            f.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -257,21 +276,31 @@ def main(argv=None) -> int:
         orig_base = a.originals or a.staged.parent / "originals"
         saved = _resolve_contained_path(orig_base, (repo_name, *obj_parts), "originals path")
         saved.mkdir(parents=True, exist_ok=True)
-        try:
-            with tempfile.TemporaryDirectory(dir=saved, prefix=".dl-") as tmp_dir:
+        dl_bytes: bytes | None = None
+        with tempfile.TemporaryDirectory(dir=saved, prefix=".dl-") as tmp_dir:
+            try:
                 dl_path = Path(
                     _call_with_retry(
-                        lambda: hf_hub_download(a.repo, prefix + MAN, repo_type="dataset", local_dir=tmp_dir)
+                        lambda: hf_hub_download(
+                            a.repo,
+                            prefix + MAN,
+                            repo_type="dataset",
+                            revision="main",
+                            local_dir=tmp_dir,
+                        )
                     )
                 )
+            except Exception as exc:  # noqa: BLE001 a new object has no manifest yet
+                if not _is_not_found(exc):
+                    raise
+                print("no manifest on the host yet:", type(exc).__name__)
+            else:
                 if not dl_path.is_file():
                     raise RuntimeError("downloaded manifest is not a regular file")
-                _write_bytes_atomic(saved / MAN, dl_path.read_bytes())
+                dl_bytes = dl_path.read_bytes()
+        if dl_bytes is not None:
+            _write_bytes_atomic(saved / MAN, dl_bytes)
             print("saved the current manifest to", saved / MAN)
-        except Exception as exc:  # noqa: BLE001 a new object has no manifest yet
-            if not _is_not_found(exc):
-                raise
-            print("no manifest on the host yet:", type(exc).__name__)
         _call_with_retry(
             lambda: api.upload_folder(
                 folder_path=str(viz_dir),

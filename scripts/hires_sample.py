@@ -11,6 +11,7 @@ import argparse
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 from collections import Counter
@@ -106,7 +107,17 @@ def pick(cat, total: int = 40) -> list[dict]:
     return sorted(out, key=lambda r: (r["bytes"], r["oid"]))[: max(total, len(out))]
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _write_json_atomic(path: Path, data: list[dict]) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -115,6 +126,8 @@ def _write_json_atomic(path: Path, data: list[dict]) -> None:
         ) as f:
             tmp_path = Path(f.name)
             json.dump(data, f, indent=1, allow_nan=False)
+            f.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:

@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -42,7 +43,17 @@ def _resolve_contained_path(base: Path, rel: str, label: str) -> Path:
     return target
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -51,6 +62,8 @@ def _write_bytes_atomic(path: Path, data: bytes) -> None:
         ) as f:
             tmp_path = Path(f.name)
             f.write(data)
+            f.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:

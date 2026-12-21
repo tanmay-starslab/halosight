@@ -6,7 +6,9 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import stat
 import subprocess
 import sys
 import types
@@ -203,6 +205,19 @@ def test_hires_sample_cli_and_atomic_write(tmp_path: Path, monkeypatch: pytest.M
     assert hs.main([str(inp), str(out)]) == 1
     assert "disk full" in capsys.readouterr().err
     assert _no_leftover_tmp(out.parent) == []
+    monkeypatch.undo()
+
+    # Atomic JSON writer applies umask-respecting mode for new files and preserves existing permissions.
+    old_umask = os.umask(0o022)
+    try:
+        perm_json = tmp_path / "perm_sample.json"
+        hs._write_json_atomic(perm_json, [{"oid": "1"}])
+        assert stat.S_IMODE(perm_json.stat().st_mode) == 0o644
+        perm_json.chmod(0o640)
+        hs._write_json_atomic(perm_json, [{"oid": "2"}])
+        assert stat.S_IMODE(perm_json.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
     # Malformed JSON / missing file via subprocess produce ERROR: without Traceback.
     bad_json = tmp_path / "bad.json"
@@ -405,6 +420,18 @@ def test_make_star_gz_path_traversal_sha_and_atomic_cleanup(
     assert gzip.decompress((out / "stars" / "s1.rgba.gz").read_bytes()) == expected
     assert _no_leftover_tmp(out / "stars") == []
 
+    # Atomic bytes writer applies umask-respecting mode for new files and preserves existing permissions.
+    old_umask = os.umask(0o022)
+    try:
+        perm_bin = tmp_path / "perm_star.bin"
+        msg._write_bytes_atomic(perm_bin, b"abc")
+        assert stat.S_IMODE(perm_bin.stat().st_mode) == 0o644
+        perm_bin.chmod(0o640)
+        msg._write_bytes_atomic(perm_bin, b"def")
+        assert stat.S_IMODE(perm_bin.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
+
     # Invalid manifest shapes (non-object, bad stars/levels, NaN n) fail cleanly with return code 1.
     bad_manifests = (
         "[]",
@@ -495,6 +522,10 @@ def test_upload_viz_object_validators_redaction_and_status_helpers(
         assert leaked not in redacted
     assert "***REDACTED***" in redacted
 
+    # Short dummy env values (< 4 chars) do not mangle unrelated error text.
+    monkeypatch.setenv("HF_TOKEN", "a")
+    assert uvo._redact_secrets("bad status") == "bad status"
+
     # Status classification does not conflate 403/500/bool with 429 or 404.
     assert uvo._is_http_429(_FakeHttpError("boom", response_status=429)) is True
     assert uvo._is_http_429(_FakeHttpError("boom", status_code=429)) is True
@@ -570,6 +601,31 @@ def test_upload_viz_object_retry_bounds(capsys: Any) -> None:
     assert calls == 1
     assert sleeps == []
 
+    # Float base_sec with high attempt count does not overflow int->float conversion.
+    sleeps.clear()
+    calls = 0
+
+    def _eventual_ok() -> str:
+        nonlocal calls
+        calls += 1
+        if calls <= 1026:
+            raise _FakeHttpError("HTTP 429", status_code=429)
+        return "done"
+
+    assert (
+        uvo._call_with_retry(
+            _eventual_ok,
+            max_attempts=1030,
+            base_sec=30.0,
+            max_wait_sec=600.0,
+            sleep_fn=sleeps.append,
+        )
+        == "done"
+    )
+    assert len(sleeps) == 1026
+    assert sleeps[-1] == 600.0
+    capsys.readouterr()
+
 
 def test_upload_viz_object_main_order_backup_404_restore_and_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
@@ -589,19 +645,28 @@ def test_upload_viz_object_main_order_backup_404_restore_and_failures(
     state: dict[str, Any] = {
         "dl_exc": None,
         "dl_429_once": True,
+        "dl_missing_local": False,
         "folder_429_once": True,
         "file_exc": None,
         "remote_manifest": b'{"schema": "viz/2", "old": true}',
     }
 
-    def _fake_hf_hub_download(repo_id: str, filename: str, repo_type: str, local_dir: str) -> str:
-        events.append(("download", repo_id, filename, repo_type))
+    def _fake_hf_hub_download(
+        repo_id: str,
+        filename: str,
+        repo_type: str,
+        local_dir: str,
+        revision: str | None = None,
+    ) -> str:
+        events.append(("download", repo_id, filename, repo_type, revision))
         if state["dl_429_once"]:
             state["dl_429_once"] = False
             raise _FakeHttpError("HTTP 429 Too Many Requests", response_status=429)
         if state["dl_exc"] is not None:
             raise state["dl_exc"]
         out_file = Path(local_dir) / filename
+        if state["dl_missing_local"]:
+            return str(out_file)
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_bytes(state["remote_manifest"])
         return str(out_file)
@@ -701,6 +766,7 @@ def test_upload_viz_object_main_order_backup_404_restore_and_failures(
         "upload_folder",
         "upload_file",
     ]
+    assert events[2][4] == "main"
     assert events[4][3] == ["manifest_v2.json"]
     assert events[6][1] == "488530/viz/manifest_v2.json"
     assert sleeps == [30, 30]
@@ -819,14 +885,36 @@ def test_upload_viz_object_main_order_backup_404_restore_and_failures(
     def _boom(_src: Any, _dst: Any) -> None:
         raise OSError("backup write failed")
 
-    monkeypatch.setattr(uvo.os, "replace", _boom)
+    with monkeypatch.context() as mp:
+        mp.setattr(uvo.os, "replace", _boom)
+        rc = uvo.main(
+            [
+                str(staged),
+                "--repo",
+                "tanmay-starslab/tng50-mwm31-web-0",
+                "--object",
+                "obj_tmp",
+                "--dataset",
+                "tng50",
+                "--originals",
+                str(originals),
+            ]
+        )
+    assert rc == 1
+    assert "backup write failed" in capsys.readouterr().err
+    assert [e[0] for e in events] == ["repo_check", "conformance", "download"]
+    assert _no_leftover_tmp(originals / "tng50-mwm31-web-0" / "obj_tmp") == []
+
+    # 11b. Local missing file after download is NOT swallowed as remote 404.
+    events.clear()
+    state["dl_missing_local"] = True
     rc = uvo.main(
         [
             str(staged),
             "--repo",
             "tanmay-starslab/tng50-mwm31-web-0",
             "--object",
-            "obj_tmp",
+            "obj_missing_local",
             "--dataset",
             "tng50",
             "--originals",
@@ -834,9 +922,21 @@ def test_upload_viz_object_main_order_backup_404_restore_and_failures(
         ]
     )
     assert rc == 1
-    assert "backup write failed" in capsys.readouterr().err
+    assert "downloaded manifest is not a regular file" in capsys.readouterr().err
     assert [e[0] for e in events] == ["repo_check", "conformance", "download"]
-    assert _no_leftover_tmp(originals / "tng50-mwm31-web-0" / "obj_tmp") == []
+    state["dl_missing_local"] = False
+
+    # 11c. Atomic bytes writer applies umask-respecting mode and preserves existing permissions.
+    old_umask = os.umask(0o022)
+    try:
+        perm_uvo = tmp_path / "perm_uvo.bin"
+        uvo._write_bytes_atomic(perm_uvo, b"v1")
+        assert stat.S_IMODE(perm_uvo.stat().st_mode) == 0o644
+        perm_uvo.chmod(0o640)
+        uvo._write_bytes_atomic(perm_uvo, b"v2")
+        assert stat.S_IMODE(perm_uvo.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
     # 12. Conformance failure prevents any hub call.
     events.clear()
