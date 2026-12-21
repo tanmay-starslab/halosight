@@ -61,9 +61,26 @@ export interface TerminalDrawerOptions {
 }
 
 export const MAX_TERMINAL_DRAWER_ENTRIES = 50;
+export const MAX_TERMINAL_ENTRY_OUTPUT_CHARS = 512 * 1024;
+export const MAX_TERMINAL_DRAWER_TOTAL_CHARS = 2 * 1024 * 1024;
+export const MAX_TERMINAL_COMMAND_CHARS = 8192;
+export const MAX_TERMINAL_ERROR_CHARS = 4096;
 export const TERMINAL_MIN_HEIGHT_PX = 180;
 /** Matches settingsStore.clampTerminalHeightPx upper bound (520px) so dragged heights persist without snap-back. */
 export const TERMINAL_MAX_HEIGHT_PX = 520;
+
+function truncateTerminalText(text: string, maxChars: number): { text: string; truncated: boolean } {
+  const raw = typeof text === 'string' ? text : '';
+  if (raw.length <= maxChars) return { text: raw, truncated: false };
+  let end = maxChars;
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return { text: raw.slice(0, end), truncated: true };
+}
 
 export function clampTerminalHeightPx(heightPx: number, viewportHeight = 900): number {
   const maxAllowed = Math.max(
@@ -306,6 +323,7 @@ export class TerminalDrawer {
 
   private openState = false;
   private running = false;
+  private statusError = '';
   private status: TerminalStatusPayload = {
     enabled: false,
     shell: '/bin/sh',
@@ -510,11 +528,20 @@ export class TerminalDrawer {
 
       this.resizeHandleEl.classList.add('is-resizing');
       lockGlobalCursor('row-resize');
+      const pointerId = ev.pointerId;
       try {
-        this.resizeHandleEl.setPointerCapture?.(ev.pointerId);
+        this.resizeHandleEl.setPointerCapture?.(pointerId);
       } catch {
         // Ignore in headless/mock DOM
       }
+
+      const releaseCapture = () => {
+        try {
+          this.resizeHandleEl.releasePointerCapture?.(pointerId);
+        } catch {
+          // Ignore if capture was already released
+        }
+      };
 
       const onMove = (moveEv: PointerEvent) => {
         const delta = startY - moveEv.clientY;
@@ -531,9 +558,11 @@ export class TerminalDrawer {
         this.activeResizeCleanup = null;
         this.resizeHandleEl.classList.remove('is-resizing');
         lockGlobalCursor(null);
+        releaseCapture();
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', finish);
         window.removeEventListener('pointercancel', finish);
+        window.removeEventListener('blur', finish);
         if (Math.round(latestHeight) !== Math.round(startHeight)) {
           settingsStore.update({ terminalHeightPx: Math.round(latestHeight) });
         }
@@ -543,14 +572,17 @@ export class TerminalDrawer {
         this.activeResizeCleanup = null;
         this.resizeHandleEl.classList.remove('is-resizing');
         lockGlobalCursor(null);
+        releaseCapture();
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', finish);
         window.removeEventListener('pointercancel', finish);
+        window.removeEventListener('blur', finish);
       };
 
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', finish);
       window.addEventListener('pointercancel', finish);
+      window.addEventListener('blur', finish);
     });
 
     this.resizeHandleEl.addEventListener('keydown', (ev) => {
@@ -643,8 +675,9 @@ export class TerminalDrawer {
 
   private renderStatus(): void {
     const enabled = this.status.enabled;
-    this.statusPillEl.textContent = enabled ? 'Enabled' : 'Disabled';
-    this.statusPillEl.className = `terminal-status-pill ${enabled ? 'is-enabled' : 'is-disabled'}`;
+    const hasError = Boolean(this.statusError);
+    this.statusPillEl.textContent = hasError ? 'Error' : enabled ? 'Enabled' : 'Disabled';
+    this.statusPillEl.className = `terminal-status-pill ${enabled && !hasError ? 'is-enabled' : 'is-disabled'}`;
 
     this.metaEl.innerHTML = '';
 
@@ -678,9 +711,21 @@ export class TerminalDrawer {
       this.metaEl.appendChild(autoChip);
     }
 
-    if (enabled) {
+    if (enabled && !hasError) {
       this.bannerEl.hidden = true;
       this.bannerEl.innerHTML = '';
+    } else if (enabled && hasError) {
+      this.bannerEl.hidden = false;
+      this.bannerEl.innerHTML = '';
+      const copy = document.createElement('div');
+      copy.className = 'terminal-optin-copy';
+      const strong = document.createElement('strong');
+      strong.textContent = 'Status error';
+      const msg = document.createElement('span');
+      msg.className = 'terminal-status-error';
+      msg.textContent = this.statusError;
+      copy.append(strong, msg);
+      this.bannerEl.appendChild(copy);
     } else {
       this.bannerEl.hidden = false;
       const reason =
@@ -696,10 +741,19 @@ export class TerminalDrawer {
           <button type="button" class="terminal-btn" data-terminal-copy-optin data-cursor="pointer">Copy</button>
         </div>
       `;
+      if (hasError) {
+        const copyWrap = this.bannerEl.querySelector<HTMLElement>('.terminal-optin-copy');
+        if (copyWrap) {
+          const errSpan = document.createElement('span');
+          errSpan.className = 'terminal-status-error';
+          errSpan.textContent = this.statusError;
+          copyWrap.appendChild(errSpan);
+        }
+      }
       const copyBtn = this.bannerEl.querySelector<HTMLButtonElement>('[data-terminal-copy-optin]');
       copyBtn?.addEventListener('click', () => {
         void copyText(OPT_IN_COMMAND_SNIPPET).then((ok) => {
-          if (ok) {
+          if (ok && !this.destroyed) {
             copyBtn.textContent = 'Copied';
             this.onNotify?.('Copied opt-in command', OPT_IN_COMMAND_SNIPPET);
           }
@@ -722,9 +776,32 @@ export class TerminalDrawer {
   }
 
   private pushEntry(entry: TerminalEntry): void {
-    this.entries.push(entry);
+    const cmd = truncateTerminalText(entry.command, MAX_TERMINAL_COMMAND_CHARS);
+    const cwd = truncateTerminalText(entry.cwd, MAX_TERMINAL_ERROR_CHARS).text;
+    const out = truncateTerminalText(entry.stdout, MAX_TERMINAL_ENTRY_OUTPUT_CHARS);
+    const err = truncateTerminalText(entry.stderr, MAX_TERMINAL_ENTRY_OUTPUT_CHARS);
+    const note = entry.error !== undefined ? truncateTerminalText(entry.error, MAX_TERMINAL_ERROR_CHARS).text : undefined;
+    this.entries.push({
+      ...entry,
+      command: cmd.text,
+      cwd,
+      stdout: out.text,
+      stderr: err.text,
+      truncated: Boolean(entry.truncated) || out.truncated || err.truncated,
+      ...(note !== undefined ? { error: note } : {}),
+    });
     if (this.entries.length > MAX_TERMINAL_DRAWER_ENTRIES) {
       this.entries.splice(0, this.entries.length - MAX_TERMINAL_DRAWER_ENTRIES);
+    }
+    const entryCharLen = (item: TerminalEntry): number =>
+      item.command.length + item.cwd.length + item.stdout.length + item.stderr.length + (item.error?.length ?? 0);
+    let totalChars = 0;
+    for (const item of this.entries) {
+      totalChars += entryCharLen(item);
+    }
+    while (this.entries.length > 1 && totalChars > MAX_TERMINAL_DRAWER_TOTAL_CHARS) {
+      const dropped = this.entries.shift()!;
+      totalChars -= entryCharLen(dropped);
     }
   }
 
@@ -865,9 +942,11 @@ export class TerminalDrawer {
     }
   }
 
-  private abortPendingRequests(): void {
+  private abortPendingRequests(): boolean {
+    const wasRunning = this.running;
     this.statusSeq += 1;
     this.execSeq += 1;
+    this.running = false;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
     this.execAbortController?.abort();
@@ -876,6 +955,7 @@ export class TerminalDrawer {
       ctrl.abort();
     }
     this.artifactAbortControllers.clear();
+    return wasRunning;
   }
 
   async refreshStatus(): Promise<void> {
@@ -891,15 +971,44 @@ export class TerminalDrawer {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
       if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          const rawErrBody: unknown = await resp.json().catch(() => ({}));
+          const errBody =
+            rawErrBody && typeof rawErrBody === 'object' ? (rawErrBody as { error?: unknown }) : {};
+          if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
+          this.status = {
+            ...this.status,
+            enabled: false,
+            disabled_reason:
+              typeof errBody.error === 'string' && errBody.error.trim()
+                ? errBody.error
+                : this.status.disabled_reason,
+          };
+          this.statusError = '';
+        } else {
+          this.statusError = `Status check failed (HTTP ${resp.status}). Refresh to retry.`;
+        }
+        this.renderStatus();
+        this.renderLog();
         return;
       }
-      const data = (await resp.json()) as TerminalStatusPayload;
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
-      this.status = data;
+      if (!rawData || typeof rawData !== 'object') {
+        this.statusError = 'Status check failed (invalid JSON response). Refresh to retry.';
+        this.renderStatus();
+        this.renderLog();
+        return;
+      }
+      this.status = rawData as TerminalStatusPayload;
+      this.statusError = '';
       this.renderStatus();
       this.renderLog();
-    } catch {
-      // keep existing status
+    } catch (err) {
+      if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
+      const msg = err instanceof Error ? err.message : 'Network error';
+      this.statusError = `Status unavailable: ${truncateTerminalText(msg, 200).text}. Refresh to retry.`;
+      this.renderStatus();
     } finally {
       if (this.statusAbortController === controller) {
         this.statusAbortController = null;
@@ -911,8 +1020,9 @@ export class TerminalDrawer {
     const trimmed = command.trim();
     if (!trimmed || this.running || this.destroyed) return;
 
-    if (this.commandHistory[this.commandHistory.length - 1] !== trimmed) {
-      this.commandHistory.push(trimmed);
+    const historyEntry = truncateTerminalText(trimmed, MAX_TERMINAL_COMMAND_CHARS).text;
+    if (this.commandHistory[this.commandHistory.length - 1] !== historyEntry) {
+      this.commandHistory.push(historyEntry);
       if (this.commandHistory.length > 100) {
         this.commandHistory.shift();
       }
@@ -937,9 +1047,11 @@ export class TerminalDrawer {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
-      const data = (await resp.json().catch(() => ({}))) as Partial<TerminalExecPayload> & {
-        error?: string;
-      };
+      const rawData: unknown = await resp.json().catch(() => ({}));
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as Partial<TerminalExecPayload> & { error?: unknown })
+          : {};
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
 
       if (!resp.ok) {
@@ -953,27 +1065,39 @@ export class TerminalDrawer {
           truncated: false,
           timed_out: false,
           duration_ms: 0,
-          error: data.error || `Command failed (HTTP ${resp.status})`,
+          error:
+            typeof data.error === 'string' && data.error
+              ? data.error
+              : `Command failed (HTTP ${resp.status})`,
         });
         if (resp.status === 403) {
           this.status.enabled = false;
-          this.status.disabled_reason = data.error ?? this.status.disabled_reason;
+          this.status.disabled_reason =
+            typeof data.error === 'string' ? data.error : this.status.disabled_reason;
+          this.statusError = '';
         }
       } else {
         const entry: TerminalEntry = {
           id,
-          command: data.command ?? trimmed,
-          cwd: data.cwd ?? this.status.cwd ?? '',
-          exit_code: data.exit_code ?? null,
-          stdout: data.stdout ?? '',
-          stderr: data.stderr ?? '',
+          command: typeof data.command === 'string' ? data.command : trimmed,
+          cwd: typeof data.cwd === 'string' ? data.cwd : (this.status.cwd ?? ''),
+          exit_code:
+            typeof data.exit_code === 'number' || data.exit_code === null
+              ? data.exit_code
+              : null,
+          stdout: typeof data.stdout === 'string' ? data.stdout : '',
+          stderr: typeof data.stderr === 'string' ? data.stderr : '',
           truncated: Boolean(data.truncated),
           timed_out: Boolean(data.timed_out),
-          duration_ms: data.duration_ms ?? 0,
+          duration_ms:
+            typeof data.duration_ms === 'number' && Number.isFinite(data.duration_ms)
+              ? data.duration_ms
+              : 0,
         };
         this.pushEntry(entry);
-        if (this.autoSaveArtifacts && !entry.timed_out && entry.exit_code === 0) {
-          void this.autoSaveEntryArtifact(entry);
+        const storedEntry = this.entries[this.entries.length - 1];
+        if (this.autoSaveArtifacts && storedEntry && !storedEntry.timed_out && storedEntry.exit_code === 0) {
+          void this.autoSaveEntryArtifact(storedEntry);
         }
       }
     } catch (err) {
@@ -994,12 +1118,15 @@ export class TerminalDrawer {
       if (this.execAbortController === controller) {
         this.execAbortController = null;
       }
-      this.running = false;
-      if (this.destroyed) return;
-      this.renderStatus();
-      this.renderLog();
-      if (this.openState && !this.inputEl.disabled) {
-        this.inputEl.focus();
+      if (seq === this.execSeq) {
+        this.running = false;
+        if (!this.destroyed) {
+          this.renderStatus();
+          this.renderLog();
+          if (this.openState && !this.inputEl.disabled) {
+            this.inputEl.focus();
+          }
+        }
       }
     }
   }
@@ -1022,11 +1149,17 @@ export class TerminalDrawer {
       });
       if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || `HTTP ${resp.status}`);
+        const rawErrBody: unknown = await resp.json().catch(() => ({}));
+        const errBody =
+          rawErrBody && typeof rawErrBody === 'object' ? (rawErrBody as { error?: unknown }) : {};
+        throw new Error(typeof errBody.error === 'string' && errBody.error ? errBody.error : `HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted) return;
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as { artifact?: { name: string; version: number } })
+          : {};
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       btn.textContent = entry.savedArtifactLabel;
@@ -1036,6 +1169,10 @@ export class TerminalDrawer {
       if (!this.destroyed) {
         btn.disabled = false;
         btn.textContent = 'Save as Artifact';
+        const cardMeta = this.entryCardMap.get(entry.id);
+        if (cardMeta && cardMeta.saveBtn === btn) {
+          cardMeta.isSaving = false;
+        }
         if (!controller.signal.aborted) {
           this.onNotify?.(
             'Artifact Save Failed',
@@ -1046,12 +1183,20 @@ export class TerminalDrawer {
     } finally {
       this.artifactAbortControllers.delete(controller);
       this.savingEntryIds.delete(entry.id);
+      if (!this.destroyed) {
+        const cardMeta = this.entryCardMap.get(entry.id);
+        if (cardMeta && cardMeta.saveBtn === btn) {
+          cardMeta.isSaving = false;
+          cardMeta.savedLabel = entry.savedArtifactLabel;
+        }
+      }
     }
   }
 
   private focusTrap: ModalFocusTrap | null = null;
 
   open(): void {
+    if (this.destroyed) return;
     if (!this.openState) {
       const active = document.activeElement;
       this.returnFocusEl = resolveModalOpenerElement(active instanceof HTMLElement ? active : null);
@@ -1072,7 +1217,7 @@ export class TerminalDrawer {
     }
     uisfx.play('click');
     void this.refreshStatus().then(() => {
-      if (this.openState) {
+      if (this.openState && !this.destroyed) {
         const cur = document.activeElement;
         const userMovedInside =
           cur instanceof HTMLElement && cur !== this.el && this.el.contains(cur);
@@ -1089,7 +1234,10 @@ export class TerminalDrawer {
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this.activeResizeCleanup?.();
-    this.abortPendingRequests();
+    const wasRunning = this.abortPendingRequests();
+    if (wasRunning && !this.destroyed) {
+      this.renderStatus();
+    }
     if (!this.openState) return;
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
@@ -1130,8 +1278,12 @@ export class TerminalDrawer {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || !resp.ok) return;
-      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted) return;
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as { artifact?: { name: string; version: number } })
+          : {};
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
@@ -1155,6 +1307,10 @@ export class TerminalDrawer {
     this.returnFocusEl = null;
     this.abortPendingRequests();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.entries = [];
+    this.commandHistory = [];
+    this.statusError = '';
     this.savingEntryIds.clear();
     this.entryCardMap.clear();
     this.emptyEl = null;

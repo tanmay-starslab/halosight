@@ -223,7 +223,12 @@ export function createAuthenticatedFetchEventSource(
         headers,
         signal: abortCtrl.signal,
       });
-      if (closed) return;
+      if (closed) {
+        if (resp.body && typeof resp.body.cancel === 'function') {
+          void resp.body.cancel().catch(() => {});
+        }
+        return;
+      }
       if (!resp.ok || !resp.body || typeof resp.body.getReader !== 'function') {
         readyState = 2;
         emit('error');
@@ -237,10 +242,13 @@ export function createAuthenticatedFetchEventSource(
       let eventType = 'message';
       let eventId = '';
       let dataLines: string[] = [];
+      let dataChars = 0;
+      let overflowed = false;
 
       const flushFrame = (): void => {
         if (dataLines.length === 0) {
           eventType = 'message';
+          dataChars = 0;
           return;
         }
         const payload = dataLines.join('\n');
@@ -248,6 +256,7 @@ export function createAuthenticatedFetchEventSource(
         const id = eventId;
         eventType = 'message';
         dataLines = [];
+        dataChars = 0;
         emit(type, payload, id);
       };
 
@@ -255,19 +264,34 @@ export function createAuthenticatedFetchEventSource(
         while (!closed) {
           const { done, value } = await reader.read();
           if (done) {
+            buffer += decoder.decode();
             if (buffer.length > 0) {
               const trailing = buffer.replace(/\r$/, '');
               if (trailing.startsWith('data:')) {
-                dataLines.push(trailing.slice(5).replace(/^ /, ''));
+                const lineVal = trailing.slice(5).replace(/^ /, '');
+                if (dataChars + lineVal.length <= MAX_SSE_BUFFER_CHARS) {
+                  dataLines.push(lineVal);
+                  dataChars += lineVal.length;
+                }
               }
               buffer = '';
             }
-            flushFrame();
+            if (!overflowed) {
+              flushFrame();
+            }
             break;
           }
           buffer += decoder.decode(value, { stream: true });
           let nlIdx = buffer.indexOf('\n');
           while (nlIdx >= 0) {
+            if (nlIdx > MAX_SSE_BUFFER_CHARS) {
+              overflowed = true;
+              buffer = '';
+              dataLines = [];
+              dataChars = 0;
+              void reader.cancel().catch(() => {});
+              break;
+            }
             const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
             buffer = buffer.slice(nlIdx + 1);
             if (rawLine === '') {
@@ -279,11 +303,29 @@ export function createAuthenticatedFetchEventSource(
               const field = colon >= 0 ? rawLine.slice(0, colon) : rawLine;
               const val = colon >= 0 ? rawLine.slice(colon + 1).replace(/^ /, '') : '';
               if (field === 'event') eventType = val;
-              else if (field === 'data') dataLines.push(val);
-              else if (field === 'id') eventId = val;
+              else if (field === 'data') {
+                dataChars += val.length + 1;
+                if (dataChars > MAX_SSE_BUFFER_CHARS) {
+                  overflowed = true;
+                  buffer = '';
+                  dataLines = [];
+                  dataChars = 0;
+                  void reader.cancel().catch(() => {});
+                  break;
+                }
+                dataLines.push(val);
+              } else if (field === 'id') eventId = val;
             }
             nlIdx = buffer.indexOf('\n');
           }
+          if (!overflowed && buffer.length > MAX_SSE_BUFFER_CHARS) {
+            overflowed = true;
+            buffer = '';
+            dataLines = [];
+            dataChars = 0;
+            void reader.cancel().catch(() => {});
+          }
+          if (overflowed) break;
         }
       } finally {
         if (activeReader === reader) {
@@ -754,7 +796,8 @@ export function parseAnsiSegmentsWithState(
 
   const incompleteIdx = trailingIncompleteEscapeIndex(input);
   if (incompleteIdx >= 0) {
-    if (!flush) {
+    const tailLen = input.length - incompleteIdx;
+    if (!flush && tailLen <= MAX_PENDING_ESCAPE_CHARS) {
       state.pendingEscape = input.slice(incompleteIdx);
     }
     input = input.slice(0, incompleteIdx);
@@ -882,6 +925,7 @@ interface WorkbenchTabState {
   historyDraft: string;
   running: boolean;
   lastError: string;
+  clearEpoch: number;
 }
 
 export interface TerminalWorkbenchPanelOptions {
@@ -899,7 +943,78 @@ export interface TerminalWorkbenchPanelOptions {
   ptyOpener?: typeof openPtyTerminal;
 }
 
-const MAX_UI_CHUNKS = 512;
+export const MAX_WORKBENCH_UI_CHUNKS = 512;
+export const MAX_WORKBENCH_CHUNK_CHARS = 128 * 1024;
+export const MAX_WORKBENCH_TOTAL_CHARS = 512 * 1024;
+export const MAX_WORKBENCH_COMMAND_CHARS = 8192;
+const MAX_UI_CHUNKS = MAX_WORKBENCH_UI_CHUNKS;
+const MAX_PENDING_ESCAPE_CHARS = 4096;
+const MAX_SSE_BUFFER_CHARS = 1024 * 1024;
+const SSE_RECONNECT_BASE_MS = 1500;
+const SSE_RECONNECT_MAX_MS = 30_000;
+const MAX_SSE_RECONNECT_ATTEMPTS = 8;
+const ALLOWED_CHUNK_STREAMS = new Set(['command', 'stdout', 'stderr', 'system']);
+
+function sanitizeChunkStream(stream: string): 'command' | 'stdout' | 'stderr' | 'system' {
+  return ALLOWED_CHUNK_STREAMS.has(stream)
+    ? (stream as 'command' | 'stdout' | 'stderr' | 'system')
+    : 'stdout';
+}
+
+function truncateWorkbenchText(text: string, maxChars: number): string {
+  const raw = typeof text === 'string' ? text : '';
+  if (raw.length <= maxChars) return raw;
+  let end = maxChars;
+  if (end > 0) {
+    const code = raw.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return raw.slice(0, end);
+}
+
+function normalizeWorkbenchChunk(chunk: TerminalOutputChunk): TerminalOutputChunk {
+  const stream = sanitizeChunkStream(chunk.stream);
+  const maxChars = stream === 'command' ? MAX_WORKBENCH_COMMAND_CHARS : MAX_WORKBENCH_CHUNK_CHARS;
+  return {
+    ...chunk,
+    stream,
+    text: truncateWorkbenchText(chunk.text, maxChars),
+  };
+}
+
+function capTabChunks(tab: WorkbenchTabState): void {
+  if (tab.chunks.length > MAX_UI_CHUNKS) {
+    tab.chunks.splice(0, tab.chunks.length - MAX_UI_CHUNKS);
+  }
+  let totalChars = 0;
+  for (const c of tab.chunks) {
+    totalChars += c.text.length;
+  }
+  while (tab.chunks.length > 1 && totalChars > MAX_WORKBENCH_TOTAL_CHARS) {
+    const dropped = tab.chunks.shift()!;
+    totalChars -= dropped.text.length;
+  }
+}
+
+function appendAnsiSegments(parent: HTMLElement, segments: AnsiSegment[]): void {
+  for (const seg of segments) {
+    if (!seg.text) continue;
+    if (seg.classes.length === 0) {
+      parent.append(
+        typeof document.createTextNode === 'function'
+          ? document.createTextNode(seg.text)
+          : seg.text,
+      );
+      continue;
+    }
+    const span = document.createElement('span');
+    span.className = seg.classes.join(' ');
+    span.textContent = seg.text;
+    parent.append(span);
+  }
+}
 
 async function copyTextSafe(text: string): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -984,10 +1099,16 @@ export class TerminalWorkbenchPanel {
   private tabOrder: string[] = [];
   private activeTabId: string | null = null;
   private activeAbortCtrls = new Map<string, AbortController>();
+  private refreshAbortCtrl: AbortController | null = null;
+  private createAbortCtrls = new Set<AbortController>();
+  private outputAbortCtrls = new Map<string, AbortController>();
   private streams = new Map<string, TerminalEventSourceLike>();
   private streamConnected = new Set<string>();
   private reconnectEligible = new Set<string>();
+  private reconnectAttempts = new Map<string, number>();
+  private streamFailed = new Set<string>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private requestEpoch = 0;
   private pollingPaused = false;
   private selectTabSeq = 0;
   private floatingHandle: FloatingWindowHandle | null = null;
@@ -1322,7 +1443,9 @@ export class TerminalWorkbenchPanel {
     this.snippetsEl.hidden = on;
     this.breadcrumbEl.hidden = on;
     this.shellBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    this.renderAll();
+    if (!this.destroyed) {
+      this.renderAll();
+    }
   }
 
   getActiveSessionCount(): number {
@@ -1403,8 +1526,15 @@ export class TerminalWorkbenchPanel {
     if (this.destroyed || !this.enabled || !this.eventSourceFactory) return;
     const existing = this.streams.get(sessionId);
     if (existing) {
+      const prevAttempt = this.reconnectAttempts.get(sessionId);
+      const prevFailed = this.streamFailed.has(sessionId);
+      const prevEligible = this.reconnectEligible.has(sessionId);
       if (existing.readyState === 2) {
         this.disconnectSessionStream(sessionId);
+        if (prevAttempt === undefined) this.reconnectAttempts.delete(sessionId);
+        else this.reconnectAttempts.set(sessionId, prevAttempt);
+        if (!prevFailed) this.streamFailed.delete(sessionId);
+        if (prevEligible) this.reconnectEligible.add(sessionId);
       } else {
         return;
       }
@@ -1432,6 +1562,8 @@ export class TerminalWorkbenchPanel {
     es.addEventListener('snapshot', (ev) => {
       if (this.destroyed) return;
       this.streamConnected.add(sessionId);
+      this.reconnectAttempts.delete(sessionId);
+      this.streamFailed.delete(sessionId);
       const raw = (ev as MessageEvent).data;
       if (typeof raw !== 'string') return;
       try {
@@ -1441,7 +1573,9 @@ export class TerminalWorkbenchPanel {
         current.session.cwd = snap.cwd;
         current.session.active_env = snap.active_env;
         current.session.running = snap.running;
-        current.session.next_seq = Math.max(current.session.next_seq, snap.next_seq);
+        if (Number.isFinite(snap.next_seq)) {
+          current.session.next_seq = Math.max(current.session.next_seq, snap.next_seq);
+        }
         current.running = snap.running;
         if (this.activeTabId === sessionId) {
           this.renderAll();
@@ -1455,12 +1589,18 @@ export class TerminalWorkbenchPanel {
 
     es.addEventListener('chunk', (ev) => {
       if (this.destroyed) return;
+      const wasConnected = this.streamConnected.has(sessionId);
       this.streamConnected.add(sessionId);
+      this.reconnectAttempts.delete(sessionId);
+      this.streamFailed.delete(sessionId);
       const raw = (ev as MessageEvent).data;
       if (typeof raw !== 'string') return;
       try {
         const chunk = JSON.parse(raw) as TerminalOutputChunk;
         this.ingestStreamChunk(sessionId, chunk);
+        if (!wasConnected && this.activeTabId === sessionId) {
+          this.renderStatusPill();
+        }
       } catch {
         // Ignore malformed chunk frame
       }
@@ -1469,6 +1609,8 @@ export class TerminalWorkbenchPanel {
     es.addEventListener('status', (ev) => {
       if (this.destroyed) return;
       this.streamConnected.add(sessionId);
+      this.reconnectAttempts.delete(sessionId);
+      this.streamFailed.delete(sessionId);
       const raw = (ev as MessageEvent).data;
       if (typeof raw !== 'string') return;
       try {
@@ -1482,7 +1624,9 @@ export class TerminalWorkbenchPanel {
         if (typeof status.exit_code !== 'undefined') {
           current.session.last_exit_code = status.exit_code;
         }
-        current.session.next_seq = Math.max(current.session.next_seq, status.next_seq);
+        if (Number.isFinite(status.next_seq)) {
+          current.session.next_seq = Math.max(current.session.next_seq, status.next_seq);
+        }
         if (this.activeTabId === sessionId) {
           this.renderAll();
         } else {
@@ -1498,6 +1642,7 @@ export class TerminalWorkbenchPanel {
       if (this.destroyed) return;
       const current = this.tabs.get(sessionId);
       if (!current) return;
+      current.clearEpoch += 1;
       current.chunks = [];
       if (this.activeTabId === sessionId) {
         this.renderOutput();
@@ -1506,6 +1651,8 @@ export class TerminalWorkbenchPanel {
 
     es.addEventListener('closed', () => {
       this.reconnectEligible.delete(sessionId);
+      this.reconnectAttempts.delete(sessionId);
+      this.streamFailed.delete(sessionId);
       this.disconnectSessionStream(sessionId);
     });
 
@@ -1518,21 +1665,32 @@ export class TerminalWorkbenchPanel {
   private ingestStreamChunk(sessionId: string, chunk: TerminalOutputChunk): void {
     const tab = this.tabs.get(sessionId);
     if (!tab) return;
-    if (tab.chunks.some((c) => c.seq === chunk.seq && c.stream === chunk.stream && c.text === chunk.text)) {
+    const normalized = normalizeWorkbenchChunk(chunk);
+    if (
+      tab.chunks.some(
+        (c) =>
+          c.seq === normalized.seq &&
+          c.stream === normalized.stream &&
+          c.text === normalized.text,
+      )
+    ) {
       return;
     }
     const optIdx = tab.chunks.findIndex(
-      (c) => c.seq === chunk.seq && c.stream === 'command' && chunk.stream === 'command',
+      (c) =>
+        c.seq === normalized.seq &&
+        c.stream === 'command' &&
+        normalized.stream === 'command',
     );
     if (optIdx >= 0) {
-      tab.chunks[optIdx] = chunk;
+      tab.chunks[optIdx] = normalized;
     } else {
-      tab.chunks.push(chunk);
-      if (tab.chunks.length > MAX_UI_CHUNKS) {
-        tab.chunks.splice(0, tab.chunks.length - MAX_UI_CHUNKS);
-      }
+      tab.chunks.push(normalized);
     }
-    tab.session.next_seq = Math.max(tab.session.next_seq, chunk.seq + 1);
+    capTabChunks(tab);
+    if (Number.isFinite(normalized.seq)) {
+      tab.session.next_seq = Math.max(tab.session.next_seq, normalized.seq + 1);
+    }
     if (this.activeTabId === sessionId) {
       this.renderOutput();
       this.copyBtn.disabled = !this.enabled || tab.chunks.length === 0;
@@ -1540,6 +1698,10 @@ export class TerminalWorkbenchPanel {
   }
 
   private disconnectSessionStream(sessionId: string): void {
+    const wasDropped =
+      !this.destroyed &&
+      !this.pollingPaused &&
+      this.reconnectEligible.has(sessionId);
     const es = this.streams.get(sessionId);
     if (es) {
       try {
@@ -1550,12 +1712,37 @@ export class TerminalWorkbenchPanel {
       this.streams.delete(sessionId);
     }
     this.streamConnected.delete(sessionId);
+    if (wasDropped) {
+      const nextAttempt = (this.reconnectAttempts.get(sessionId) ?? 0) + 1;
+      this.reconnectAttempts.set(sessionId, nextAttempt);
+      this.streamFailed.add(sessionId);
+      if (nextAttempt >= MAX_SSE_RECONNECT_ATTEMPTS) {
+        this.reconnectEligible.delete(sessionId);
+      }
+    }
+    if (!this.destroyed && this.activeTabId === sessionId) {
+      this.renderStatusPill();
+    }
   }
 
   private disconnectAllStreams(): void {
     for (const id of [...this.streams.keys()]) {
       this.disconnectSessionStream(id);
     }
+  }
+
+  private abortPendingFetches(): void {
+    this.requestEpoch += 1;
+    this.refreshAbortCtrl?.abort();
+    this.refreshAbortCtrl = null;
+    for (const ctrl of this.createAbortCtrls) {
+      ctrl.abort();
+    }
+    this.createAbortCtrls.clear();
+    for (const ctrl of this.outputAbortCtrls.values()) {
+      ctrl.abort();
+    }
+    this.outputAbortCtrls.clear();
   }
 
   getActiveSession(): TerminalSessionSummary | null {
@@ -1576,17 +1763,23 @@ export class TerminalWorkbenchPanel {
   async refresh(opts?: { autoCreateIfEmpty?: boolean }): Promise<void> {
     if (this.destroyed) return;
     this.pollingPaused = false;
+    this.refreshAbortCtrl?.abort();
+    const controller = new AbortController();
+    this.refreshAbortCtrl = controller;
+    const epoch = this.requestEpoch;
     const autoCreateIfEmpty = (opts?.autoCreateIfEmpty ?? true) && !this.attachInFlight;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as ListTerminalSessionsPayload;
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return;
 
       this.enabled = Boolean(data.enabled);
       this.interruptSupported = data.interrupt_supported ?? true;
@@ -1596,6 +1789,9 @@ export class TerminalWorkbenchPanel {
       }
 
       if (!this.enabled) {
+        this.reconnectEligible.clear();
+        this.reconnectAttempts.clear();
+        this.streamFailed.clear();
         this.disconnectAllStreams();
       } else {
         const seen = new Set<string>();
@@ -1614,6 +1810,7 @@ export class TerminalWorkbenchPanel {
               historyDraft: '',
               running: sess.running,
               lastError: '',
+              clearEpoch: 0,
             });
             this.tabOrder.push(sess.id);
           }
@@ -1621,6 +1818,10 @@ export class TerminalWorkbenchPanel {
         for (const id of [...this.tabOrder]) {
           if (!seen.has(id)) {
             this.reconnectEligible.delete(id);
+            this.reconnectAttempts.delete(id);
+            this.streamFailed.delete(id);
+            this.outputAbortCtrls.get(id)?.abort();
+            this.outputAbortCtrls.delete(id);
             this.disconnectSessionStream(id);
             this.tabs.delete(id);
             this.tabOrder = this.tabOrder.filter((x) => x !== id);
@@ -1636,16 +1837,32 @@ export class TerminalWorkbenchPanel {
         }
         if (this.activeTabId) {
           const targetId = this.activeTabId;
+          this.reconnectAttempts.delete(targetId);
+          this.streamFailed.delete(targetId);
           await this.fetchSessionOutput(targetId);
-          if (this.destroyed || this.activeTabId !== targetId) return;
+          if (
+            this.destroyed ||
+            controller.signal.aborted ||
+            epoch !== this.requestEpoch ||
+            this.activeTabId !== targetId
+          ) {
+            return;
+          }
           this.connectSessionStream(targetId);
         }
       }
     } catch (err) {
-      if (this.destroyed) return;
+      if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return;
       this.enabled = false;
       this.disabledReason = `Unable to reach terminal workbench API (${err instanceof Error ? err.message : String(err)}).`;
+      this.reconnectEligible.clear();
+      this.reconnectAttempts.clear();
+      this.streamFailed.clear();
       this.disconnectAllStreams();
+    } finally {
+      if (this.refreshAbortCtrl === controller) {
+        this.refreshAbortCtrl = null;
+      }
     }
     this.renderSnippets();
     this.renderAll();
@@ -1741,6 +1958,9 @@ export class TerminalWorkbenchPanel {
   pausePolling(): void {
     this.pollingPaused = true;
     this.reconnectEligible.clear();
+    this.reconnectAttempts.clear();
+    this.streamFailed.clear();
+    this.abortPendingFetches();
     if (this.pollTimer !== null) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
@@ -1779,18 +1999,25 @@ export class TerminalWorkbenchPanel {
       this.reconnectTimer === null
     ) {
       const targetId = this.activeTabId;
-      this.reconnectTimer = setTimeout(() => {
-        this.reconnectTimer = null;
-        if (
-          !this.destroyed &&
-          this.enabled &&
-          !this.pollingPaused &&
-          this.activeTabId === targetId &&
-          this.reconnectEligible.has(targetId)
-        ) {
-          this.connectSessionStream(targetId);
-        }
-      }, 1500);
+      const attempt = this.reconnectAttempts.get(targetId) ?? 0;
+      if (attempt < MAX_SSE_RECONNECT_ATTEMPTS) {
+        const delayMs = Math.min(
+          SSE_RECONNECT_MAX_MS,
+          SSE_RECONNECT_BASE_MS * 2 ** Math.max(0, attempt - 1),
+        );
+        this.reconnectTimer = setTimeout(() => {
+          this.reconnectTimer = null;
+          if (
+            !this.destroyed &&
+            this.enabled &&
+            !this.pollingPaused &&
+            this.activeTabId === targetId &&
+            this.reconnectEligible.has(targetId)
+          ) {
+            this.connectSessionStream(targetId);
+          }
+        }, delayMs);
+      }
     }
 
     if (!this.hasUnstreamedRunningTab()) {
@@ -1851,20 +2078,31 @@ export class TerminalWorkbenchPanel {
     if (opts.cwd?.trim()) {
       bodyPayload.cwd = opts.cwd.trim();
     }
+    const controller = new AbortController();
+    this.createAbortCtrls.add(controller);
+    this.newTabBtn.disabled = true;
+    const epoch = this.requestEpoch;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(bodyPayload),
+        signal: controller.signal,
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      const rawData: unknown = await resp.json().catch(() => null);
+      if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return null;
+      const data = rawData && typeof rawData === 'object' ? (rawData as Record<string, unknown>) : null;
+      if (!resp.ok || !data) {
+        const msg =
+          typeof data?.error === 'string'
+            ? data.error
+            : resp.ok
+              ? 'Invalid JSON response from terminal server'
+              : `HTTP ${resp.status}`;
         this.onNotify?.('Terminal tab failed', msg);
         return null;
       }
-      if (this.destroyed) return null;
-      const summary = data as TerminalSessionSummary;
+      const summary = data as unknown as TerminalSessionSummary;
       this.tabs.set(summary.id, {
         session: summary,
         chunks: [],
@@ -1873,6 +2111,7 @@ export class TerminalWorkbenchPanel {
         historyDraft: '',
         running: summary.running,
         lastError: '',
+        clearEpoch: 0,
       });
       if (!this.tabOrder.includes(summary.id)) {
         this.tabOrder.push(summary.id);
@@ -1880,19 +2119,31 @@ export class TerminalWorkbenchPanel {
       this.pollingPaused = false;
       this.selectTabSeq += 1;
       this.activeTabId = summary.id;
+      this.createAbortCtrls.delete(controller);
       this.connectSessionStream(summary.id);
       this.renderAll();
       this.focusInput();
       return summary;
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return null;
       this.onNotify?.('Terminal tab failed', err instanceof Error ? err.message : String(err));
       return null;
+    } finally {
+      this.createAbortCtrls.delete(controller);
+      if (!this.destroyed) {
+        this.newTabBtn.disabled =
+          !this.enabled || this.isShellOpen() || this.createAbortCtrls.size > 0;
+      }
     }
   }
 
   async closeSession(sessionId: string): Promise<void> {
     if (this.destroyed) return;
     this.reconnectEligible.delete(sessionId);
+    this.reconnectAttempts.delete(sessionId);
+    this.streamFailed.delete(sessionId);
+    this.outputAbortCtrls.get(sessionId)?.abort();
+    this.outputAbortCtrls.delete(sessionId);
     this.disconnectSessionStream(sessionId);
     const ctrl = this.activeAbortCtrls.get(sessionId);
     if (ctrl) {
@@ -1927,7 +2178,10 @@ export class TerminalWorkbenchPanel {
   async selectTab(sessionId: string): Promise<void> {
     if (!this.tabs.has(sessionId) || this.activeTabId === sessionId) return;
     this.pollingPaused = false;
+    this.reconnectAttempts.delete(sessionId);
+    this.streamFailed.delete(sessionId);
     const seq = ++this.selectTabSeq;
+    const epoch = this.requestEpoch;
     this.activeTabId = sessionId;
     const tab = this.tabs.get(sessionId);
     if (tab) {
@@ -1936,7 +2190,14 @@ export class TerminalWorkbenchPanel {
     this.renderSnippets();
     this.renderAll();
     await this.fetchSessionOutput(sessionId);
-    if (this.destroyed || seq !== this.selectTabSeq || this.activeTabId !== sessionId) return;
+    if (
+      this.destroyed ||
+      epoch !== this.requestEpoch ||
+      seq !== this.selectTabSeq ||
+      this.activeTabId !== sessionId
+    ) {
+      return;
+    }
     this.connectSessionStream(sessionId);
     this.renderSnippets();
     this.renderAll();
@@ -1948,27 +2209,60 @@ export class TerminalWorkbenchPanel {
     if (this.destroyed || !this.enabled) return;
     const tab = this.tabs.get(sessionId);
     if (!tab) return;
+    this.outputAbortCtrls.get(sessionId)?.abort();
+    const controller = new AbortController();
+    this.outputAbortCtrls.set(sessionId, controller);
+    const epoch = this.requestEpoch;
+    const startSeq = tab.session.next_seq;
+    const startClearEpoch = tab.clearEpoch;
     try {
       const resp = await this.fetchImpl(
         `${this.apiBase}/api/terminal/sessions/${encodeURIComponent(sessionId)}/output`,
         {
           method: 'GET',
           headers: { Accept: 'application/json' },
+          signal: controller.signal,
         },
       );
       if (!resp.ok) return;
-      const payload = (await resp.json()) as SessionOutputPayload;
-      if (this.destroyed) return;
-      tab.session.cwd = payload.cwd;
-      tab.session.active_env = payload.active_env;
-      tab.session.running = payload.running;
-      tab.session.next_seq = payload.next_seq;
-      tab.running = payload.running;
-      if ((payload.chunks && payload.chunks.length > 0) || !payload.running) {
-        tab.chunks = payload.chunks ?? [];
+      const rawPayload: unknown = await resp.json().catch(() => null);
+      if (
+        this.destroyed ||
+        controller.signal.aborted ||
+        epoch !== this.requestEpoch ||
+        this.tabs.get(sessionId) !== tab ||
+        tab.clearEpoch !== startClearEpoch ||
+        !rawPayload ||
+        typeof rawPayload !== 'object'
+      ) {
+        return;
+      }
+      const payload = rawPayload as SessionOutputPayload;
+      const payloadNextSeq = Number.isFinite(payload.next_seq)
+        ? payload.next_seq
+        : tab.session.next_seq;
+      const hasNewerStreamChunk =
+        tab.session.next_seq > startSeq && payloadNextSeq < tab.session.next_seq;
+      if (!hasNewerStreamChunk) {
+        tab.session.cwd = payload.cwd;
+        tab.session.active_env = payload.active_env;
+        tab.session.running = payload.running;
+        tab.running = payload.running;
+        tab.session.next_seq = Math.max(
+          payloadNextSeq,
+          startSeq === tab.session.next_seq ? payloadNextSeq : tab.session.next_seq,
+        );
+        if ((payload.chunks && payload.chunks.length > 0) || !payload.running) {
+          tab.chunks = (payload.chunks ?? []).map(normalizeWorkbenchChunk);
+          capTabChunks(tab);
+        }
       }
     } catch {
-      // Ignore transient poll errors
+      // Ignore transient poll errors and aborts
+    } finally {
+      if (this.outputAbortCtrls.get(sessionId) === controller) {
+        this.outputAbortCtrls.delete(sessionId);
+      }
     }
   }
 
@@ -1986,8 +2280,11 @@ export class TerminalWorkbenchPanel {
     const tab = this.tabs.get(sessionId);
     if (!tab || tab.running) return;
 
-    if (tab.history[tab.history.length - 1] !== command) {
-      tab.history.push(command);
+    this.reconnectAttempts.delete(sessionId);
+    this.streamFailed.delete(sessionId);
+    const historyEntry = truncateWorkbenchText(command, MAX_WORKBENCH_COMMAND_CHARS);
+    if (tab.history[tab.history.length - 1] !== historyEntry) {
+      tab.history.push(historyEntry);
       if (tab.history.length > 200) {
         tab.history.shift();
       }
@@ -1999,13 +2296,16 @@ export class TerminalWorkbenchPanel {
     this.inputEl.value = '';
 
     const optimisticSeq = tab.session.next_seq;
-    tab.chunks.push({
-      seq: optimisticSeq,
-      command_id: tab.session.command_count + 1,
-      stream: 'command',
-      text: command,
-      timestamp_ms: Date.now(),
-    });
+    tab.chunks.push(
+      normalizeWorkbenchChunk({
+        seq: optimisticSeq,
+        command_id: tab.session.command_count + 1,
+        stream: 'command',
+        text: command,
+        timestamp_ms: Date.now(),
+      }),
+    );
+    capTabChunks(tab);
     this.connectSessionStream(sessionId);
     this.renderAll();
     this.syncPolling();
@@ -2029,7 +2329,7 @@ export class TerminalWorkbenchPanel {
       } catch {
         data = null;
       }
-      if (this.destroyed) return;
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!resp.ok || !data) {
         const msg =
           typeof data?.error === 'string'
@@ -2038,13 +2338,24 @@ export class TerminalWorkbenchPanel {
               ? 'Invalid JSON response from terminal server'
               : `HTTP ${resp.status}`;
         tab.lastError = msg;
-        tab.chunks.push({
-          seq: optimisticSeq + 1,
-          command_id: tab.session.command_count + 1,
-          stream: 'stderr',
-          text: msg,
-          timestamp_ms: Date.now(),
-        });
+        tab.chunks.push(
+          normalizeWorkbenchChunk({
+            seq: optimisticSeq + 1,
+            command_id: tab.session.command_count + 1,
+            stream: 'stderr',
+            text: msg,
+            timestamp_ms: Date.now(),
+          }),
+        );
+        capTabChunks(tab);
+        if (resp.status === 403) {
+          this.enabled = false;
+          this.disabledReason = msg;
+          this.reconnectEligible.clear();
+          this.reconnectAttempts.clear();
+          this.streamFailed.clear();
+          this.disconnectAllStreams();
+        }
       } else {
         const result = data as unknown as SessionExecPayload;
         tab.session.cwd = result.cwd;
@@ -2057,24 +2368,29 @@ export class TerminalWorkbenchPanel {
     } catch (err) {
       if (this.destroyed) return;
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      if (!isAbort) {
+      if (!isAbort && !ctrl.signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
         tab.lastError = msg;
-        tab.chunks.push({
-          seq: optimisticSeq + 1,
-          command_id: tab.session.command_count + 1,
-          stream: 'stderr',
-          text: msg,
-          timestamp_ms: Date.now(),
-        });
+        tab.chunks.push(
+          normalizeWorkbenchChunk({
+            seq: optimisticSeq + 1,
+            command_id: tab.session.command_count + 1,
+            stream: 'stderr',
+            text: msg,
+            timestamp_ms: Date.now(),
+          }),
+        );
+        capTabChunks(tab);
       }
     } finally {
-      this.activeAbortCtrls.delete(sessionId);
-      if (!this.destroyed) {
-        tab.running = false;
-        this.renderAll();
-        this.syncPolling();
-        this.focusInput();
+      if (this.activeAbortCtrls.get(sessionId) === ctrl) {
+        this.activeAbortCtrls.delete(sessionId);
+        if (!this.destroyed) {
+          tab.running = false;
+          this.renderAll();
+          this.syncPolling();
+          this.focusInput();
+        }
       }
     }
   }
@@ -2137,8 +2453,11 @@ export class TerminalWorkbenchPanel {
     const sessionId = this.activeTabId;
     const tab = this.tabs.get(sessionId);
     if (!tab) return;
+    tab.clearEpoch += 1;
     tab.chunks = [];
     tab.lastError = '';
+    this.outputAbortCtrls.get(sessionId)?.abort();
+    this.outputAbortCtrls.delete(sessionId);
     this.renderOutput();
     if (this.enabled) {
       try {
@@ -2473,21 +2792,30 @@ export class TerminalWorkbenchPanel {
 
     for (let i = prefix; i < chunks.length; i += 1) {
       const chunk = chunks[i];
+      const stream = sanitizeChunkStream(chunk.stream);
       const line = document.createElement('pre');
-      line.className = `tw-chunk tw-stream-${chunk.stream}`;
+      line.className = `tw-chunk tw-stream-${stream}`;
       const flush = !tab.running && i === chunks.length - 1;
-      if (chunk.stream === 'command') {
+      if (stream === 'command') {
         resetAnsiStyleState(stdoutState);
         stdoutState.pendingEscape = '';
         resetAnsiStyleState(stderrState);
         stderrState.pendingEscape = '';
-        line.innerHTML = `<span class="tw-chunk-prompt">$ </span>${escapeHtml(chunk.text)}`;
-      } else if (chunk.stream === 'stdout') {
-        line.innerHTML = renderAnsiToHtmlWithState(chunk.text, stdoutState, { flush });
-      } else if (chunk.stream === 'stderr') {
-        line.innerHTML = renderAnsiToHtmlWithState(chunk.text, stderrState, { flush });
+        const prompt = document.createElement('span');
+        prompt.className = 'tw-chunk-prompt';
+        prompt.textContent = '$ ';
+        line.append(
+          prompt,
+          typeof document.createTextNode === 'function'
+            ? document.createTextNode(chunk.text)
+            : chunk.text,
+        );
+      } else if (stream === 'stdout') {
+        appendAnsiSegments(line, parseAnsiSegmentsWithState(chunk.text, stdoutState, { flush }));
+      } else if (stream === 'stderr') {
+        appendAnsiSegments(line, parseAnsiSegmentsWithState(chunk.text, stderrState, { flush }));
       } else {
-        line.innerHTML = renderAnsiToHtml(chunk.text);
+        appendAnsiSegments(line, parseAnsiSegments(chunk.text));
       }
       this.outputEl.append(line);
       this.renderedChunkMeta.push({
@@ -2504,28 +2832,43 @@ export class TerminalWorkbenchPanel {
     this.outputEl.scrollTop = this.outputEl.scrollHeight;
   }
 
-  private renderAll(): void {
+  private renderStatusPill(): void {
     const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
-
     this.statusPillEl.className = this.enabled
       ? 'tw-status-pill is-enabled'
       : 'tw-status-pill is-disabled';
     const isLiveSse = this.activeTabId !== null && this.streamConnected.has(this.activeTabId);
+    const isReconnecting =
+      this.enabled &&
+      this.activeTabId !== null &&
+      !isLiveSse &&
+      this.streamFailed.has(this.activeTabId) &&
+      this.reconnectEligible.has(this.activeTabId);
     this.statusPillEl.textContent = this.enabled
       ? tab?.running
         ? 'Running'
         : isLiveSse
           ? 'Live SSE'
-          : 'Ready'
+          : isReconnecting
+            ? 'Reconnecting'
+            : 'Ready'
       : 'Disabled';
     this.statusPillEl.setAttribute(
       'data-tooltip',
       isLiveSse
         ? 'Real-time Server-Sent Events (SSE) output stream connected'
-        : this.enabled
-          ? 'Local terminal workbench ready'
-          : 'Local terminal workbench disabled',
+        : isReconnecting
+          ? 'SSE stream disconnected; retrying connection'
+          : this.enabled
+            ? 'Local terminal workbench ready'
+            : 'Local terminal workbench disabled',
     );
+  }
+
+  private renderAll(): void {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+
+    this.renderStatusPill();
 
     const envName = tab?.session.active_env;
     if (this.enabled && envName) {
@@ -2539,14 +2882,19 @@ export class TerminalWorkbenchPanel {
 
     if (!this.enabled && this.disabledReason) {
       this.bannerEl.hidden = false;
-      this.bannerEl.innerHTML = `<span>${escapeHtml(this.disabledReason)}</span> <code>${escapeHtml(WORKBENCH_OPT_IN_SNIPPET)}</code>`;
+      this.bannerEl.innerHTML = '';
+      const msg = document.createElement('span');
+      msg.textContent = `${this.disabledReason} `;
+      const code = document.createElement('code');
+      code.textContent = WORKBENCH_OPT_IN_SNIPPET;
+      this.bannerEl.append(msg, code);
     } else {
       this.bannerEl.hidden = true;
       this.bannerEl.innerHTML = '';
     }
 
     const shellOpen = this.isShellOpen();
-    this.newTabBtn.disabled = !this.enabled || shellOpen;
+    this.newTabBtn.disabled = !this.enabled || shellOpen || this.createAbortCtrls.size > 0;
     // The command tabs are hidden behind the shell, so their strip is greyed out and inert.
     this.tabListEl.inert = shellOpen;
     this.shellBtn.disabled = !this.enabled && !shellOpen;
@@ -2591,6 +2939,13 @@ export class TerminalWorkbenchPanel {
       ctrl.abort();
     }
     this.activeAbortCtrls.clear();
+    this.tabs.clear();
+    this.tabOrder = [];
+    this.activeTabId = null;
+    this.attachedContext = null;
+    this.attachedSessionId = null;
+    this.reconnectAttempts.clear();
+    this.streamFailed.clear();
     this.renderedChunkMeta = [];
     this.outputEmptyEl = null;
     this.el.remove();
@@ -2635,7 +2990,9 @@ export class TerminalWorkbenchDrawer {
 
     this.onKeydown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape' && this.openState) {
+        if (ev.isComposing || ev.keyCode === 229) return;
         if (isPtyShellTarget(ev.target)) return;
+        if (typeof document !== 'undefined' && isPtyShellTarget(document.activeElement)) return;
         consumeEscapeEvent(ev);
         this.close();
       }
