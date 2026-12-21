@@ -13,6 +13,14 @@ import {
 const json = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
+function stalledErrorResponse(status = 500): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() {},
+  });
+  return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+}
+
 describe('sedSpectraRealTools hardening', () => {
   it('filters non-finite, overflowing, and malformed rows when extracting photometry and spectra', () => {
     const dataset: UploadedToolkitDataset = {
@@ -34,16 +42,14 @@ describe('sedSpectraRealTools hardening', () => {
 
     const pts = extractPhotometryPointsFromDataset(dataset);
     assert.ok(pts);
-    assert.equal(pts.length, 2);
-    assert.equal(pts[0].label, 'INF_ERR');
-    assert.ok(Number.isFinite(pts[0].err_ujy) && pts[0].err_ujy > 0);
-    assert.equal(pts[1].label, 'OK');
-    assert.ok(Math.abs(pts[1].flux_ujy - 2.0) < 1e-9);
-    assert.ok(Number.isFinite(pts[1].err_ujy));
+    assert.equal(pts.length, 1);
+    assert.equal(pts[0].label, 'OK');
+    assert.ok(Math.abs(pts[0].flux_ujy - 2.0) < 1e-9);
+    assert.ok(Number.isFinite(pts[0].err_ujy));
 
     const spec = extractSpectrum1dFromDataset(dataset);
     assert.ok(spec);
-    assert.equal(spec.length, 2);
+    assert.equal(spec.length, 1);
     assert.equal(extractPhotometryPointsFromDataset({ ...dataset, rows: [] }), null);
   });
 
@@ -143,8 +149,8 @@ describe('sedSpectraRealTools hardening', () => {
     assert.equal(sentBody.n_walkers, 16);
     assert.equal(sentBody.n_steps, 80);
     assert.equal(sentBody.seed, 42);
-    assert.equal(okRes.chi2, 0);
-    assert.equal(okRes.reduced_chi2, 0);
+    assert.ok(Number.isNaN(okRes.chi2));
+    assert.equal(okRes.reduced_chi2, Number.POSITIVE_INFINITY);
     assert.equal(okRes.best_fit?.av_mag, null);
     assert.equal(okRes.sed_curve.length, 1);
     assert.equal(okRes.obs_residuals.length, 1);
@@ -207,6 +213,28 @@ describe('sedSpectraRealTools hardening', () => {
     });
     assert.equal(timedOut.ok, false);
     assert.match(timedOut.error ?? '', /timed out/i);
+
+    const stalledSedTimeout = await runUpstreamSedEngine({
+      engine: 'bagpipes',
+      points: [],
+      priors: {},
+      timeoutMs: 25,
+      fetchImpl: (async () => stalledErrorResponse(500)) as typeof fetch,
+    });
+    assert.equal(stalledSedTimeout.ok, false);
+    assert.match(stalledSedTimeout.error ?? '', /timed out/i);
+
+    const sedAbortCtrl = new AbortController();
+    setTimeout(() => sedAbortCtrl.abort(), 15);
+    const stalledSedAbort = await runUpstreamSedEngine({
+      engine: 'bagpipes',
+      points: [],
+      priors: {},
+      signal: sedAbortCtrl.signal,
+      fetchImpl: (async () => stalledErrorResponse(500)) as typeof fetch,
+    });
+    assert.equal(stalledSedAbort.ok, false);
+    assert.equal(stalledSedAbort.error, 'Aborted');
   });
 
   it('hardens runUpstreamPianistpyProfile job ids, poll errors, redaction, NaN gamma, and abort sleep cleanup', async () => {
@@ -280,5 +308,51 @@ describe('sedSpectraRealTools hardening', () => {
     assert.equal(abortedRes.ok, false);
     assert.equal(abortedRes.error, 'Aborted');
     assert.ok(Date.now() - startMs < 200);
+
+    const stalledStartTimeout = await runUpstreamPianistpyProfile({
+      profile: 'nfw',
+      apiBase: 'http://localhost:8080',
+      timeoutMs: 25,
+      fetchImpl: (async () => stalledErrorResponse(500)) as typeof fetch,
+    });
+    assert.equal(stalledStartTimeout.ok, false);
+    assert.match(stalledStartTimeout.error ?? '', /Timed out/);
+
+    const startAbortCtrl = new AbortController();
+    setTimeout(() => startAbortCtrl.abort(), 15);
+    const stalledStartAbort = await runUpstreamPianistpyProfile({
+      profile: 'nfw',
+      apiBase: 'http://localhost:8080',
+      signal: startAbortCtrl.signal,
+      fetchImpl: (async () => stalledErrorResponse(500)) as typeof fetch,
+    });
+    assert.equal(stalledStartAbort.ok, false);
+    assert.equal(stalledStartAbort.error, 'Aborted');
+
+    const stalledPollTimeout = await runUpstreamPianistpyProfile({
+      profile: 'nfw',
+      apiBase: 'http://localhost:8080',
+      timeoutMs: 25,
+      fetchImpl: (async (url: string | URL) => {
+        if (String(url).endsWith('/api/upstream/run')) return json({ job_id: 'job-5' });
+        return stalledErrorResponse(500);
+      }) as typeof fetch,
+    });
+    assert.equal(stalledPollTimeout.ok, false);
+    assert.match(stalledPollTimeout.error ?? '', /Timed out/);
+
+    const pollAbortCtrl = new AbortController();
+    setTimeout(() => pollAbortCtrl.abort(), 15);
+    const stalledPollAbort = await runUpstreamPianistpyProfile({
+      profile: 'nfw',
+      apiBase: 'http://localhost:8080',
+      signal: pollAbortCtrl.signal,
+      fetchImpl: (async (url: string | URL) => {
+        if (String(url).endsWith('/api/upstream/run')) return json({ job_id: 'job-6' });
+        return stalledErrorResponse(500);
+      }) as typeof fetch,
+    });
+    assert.equal(stalledPollAbort.ok, false);
+    assert.equal(stalledPollAbort.error, 'Aborted');
   });
 });

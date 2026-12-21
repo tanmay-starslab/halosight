@@ -163,13 +163,15 @@ function normalizeShape(value: unknown): number[] | null {
   if (!Array.isArray(value)) return null;
   const out: number[] = [];
   for (const dim of value) {
-    if (typeof dim === 'number' && Number.isFinite(dim) && dim >= 0) {
+    if (typeof dim === 'number') {
+      if (!Number.isFinite(dim) || dim < 0) return null;
       out.push(dim);
     } else if (typeof dim === 'string' && dim.trim() !== '') {
       const parsed = Number(dim);
-      if (Number.isFinite(parsed) && parsed >= 0) {
-        out.push(parsed);
-      }
+      if (!Number.isFinite(parsed) || parsed < 0) return null;
+      out.push(parsed);
+    } else {
+      return null;
     }
   }
   return out;
@@ -274,11 +276,11 @@ export function normalizeUpstreamRunResponse(payload: unknown): UpstreamRunRespo
   if (!isPlainRecord(payload)) {
     throw new Error('Upstream run: Malformed response payload');
   }
-  const upstreamAvailable = payload.upstream_available === true;
   const engineMode: EngineProvenanceMode =
     payload.engine_mode === 'upstream' && payload.upstream_available !== false
       ? 'upstream'
       : 'analytical_preview';
+  const upstreamAvailable = payload.upstream_available === true || engineMode === 'upstream';
   return {
     engine_mode: engineMode,
     upstream_available: upstreamAvailable,
@@ -305,9 +307,9 @@ export function validateUploadExtension(
   allowedExts: readonly string[],
 ): string | null {
   if (typeof filename !== 'string') return 'Filename cannot be empty.';
+  if (hasControlChars(filename)) return 'Filename contains invalid control characters.';
   const trimmed = filename.trim();
   if (!trimmed) return 'Filename cannot be empty.';
-  if (hasControlChars(trimmed)) return 'Filename contains invalid control characters.';
   const normalized = Array.isArray(allowedExts)
     ? allowedExts
         .filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
@@ -425,6 +427,42 @@ export function buildProvenanceJsonPayload(opts: {
   );
 }
 
+/** @internal */
+export function assertValidUploadFileSize(file: Pick<File, 'name' | 'size'>): void {
+  if (!Number.isFinite(file.size) || file.size < 0) {
+    throw new Error(`File "${file.name}" has an invalid size.`);
+  }
+  if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+    throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
+  }
+}
+
+/** @internal */
+export async function readRealToolsErrorMessage(
+  resp: Response,
+  fallback: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const raw = await raceWithAbort(
+    readApiErrorMessage(resp, {
+      jsonOnly: true,
+      fields: ['error', 'detail', 'message'],
+      fallback,
+      signal,
+    }),
+    signal,
+  );
+  if (signal?.aborted) {
+    if (signal.reason instanceof Error) throw signal.reason;
+    const msg = typeof signal.reason === 'string' && signal.reason.trim() ? signal.reason.trim() : 'Aborted';
+    if (typeof DOMException !== 'undefined') throw new DOMException(msg, 'AbortError');
+    const err = new Error(msg);
+    err.name = 'AbortError';
+    throw err;
+  }
+  return sanitizeRealToolsError(raw) || fallback;
+}
+
 export async function inspectUploadedFile(
   toolkit: McmcSimToolkitId,
   file: File,
@@ -433,9 +471,7 @@ export async function inspectUploadedFile(
   signal?: AbortSignal,
   timeoutMs?: number,
 ): Promise<UploadedDatasetInspection> {
-  if (!Number.isFinite(file.size) || file.size < 0 || file.size > MAX_CLIENT_UPLOAD_BYTES) {
-    throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
-  }
+  assertValidUploadFileSize(file);
   const scoped = createScopedAbort(signal, timeoutMs);
   try {
     const buf = new Uint8Array(await raceWithAbort(file.arrayBuffer(), scoped.signal));
@@ -457,13 +493,7 @@ export async function inspectUploadedFile(
     if (!resp.ok) {
       const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
       const fallback = status > 0 ? `Upload inspect failed (HTTP ${status})` : 'Upload inspect failed';
-      const errMsg = await readApiErrorMessage(resp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
-      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+      throw new Error(await readRealToolsErrorMessage(resp, fallback, scoped.signal));
     }
     const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upload inspect'), scoped.signal);
     return normalizeUploadedInspection(payload, file, contentBase64);
@@ -502,13 +532,7 @@ export async function runUpstreamMcmcSim(
     if (!resp.ok) {
       const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
       const fallback = status > 0 ? `Upstream run failed (HTTP ${status})` : 'Upstream run failed';
-      const errMsg = await readApiErrorMessage(resp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
-      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+      throw new Error(await readRealToolsErrorMessage(resp, fallback, scoped.signal));
     }
     const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upstream run'), scoped.signal);
     return normalizeUpstreamRunResponse(payload);
@@ -718,13 +742,17 @@ export class McmcSimRealToolsBar {
     const controller = new AbortController();
     this.abortController = controller;
     try {
-      const status = await fetchEnvs(false, { signal: controller.signal });
+      const status = await fetchEnvs(this.activeOpId !== null, { signal: controller.signal });
       if (this.disposed || controller.signal.aborted) return;
       this.uvAvailable = envsUvAvailable(status);
       const groups = Array.isArray(status?.groups) ? status.groups : [];
       this.envGroupState = groups.find((g) => g.id === this.cfg.envGroup) ?? null;
-      if (this.envGroupState?.op && typeof this.envGroupState.op.id === 'string' && this.envGroupState.op.id && !this.activeOpId) {
-        this.activeOpId = this.envGroupState.op.id;
+      if (this.envGroupState?.op && typeof this.envGroupState.op.id === 'string' && this.envGroupState.op.id) {
+        if (!this.activeOpId) {
+          this.activeOpId = this.envGroupState.op.id;
+        }
+      } else if (this.envGroupState && !this.envOpAbortController) {
+        this.activeOpId = null;
       }
     } catch {
       if (this.disposed || controller.signal.aborted) return;
@@ -1090,9 +1118,10 @@ export class McmcSimRealToolsBar {
     } else {
       this.envMetaEl.textContent = `Managed ${this.cfg.envGroup} env: installable via HaloSight server`;
       this.installBtn.hidden = false;
-      this.installBtn.disabled = false;
+      this.installBtn.disabled = this.activeOpId !== null;
       this.installBtn.textContent = `Install ${this.cfg.envGroup} env`;
     }
+    this.cancelBtn.hidden = this.activeOpId === null;
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {

@@ -21,6 +21,14 @@ import {
   type Wave3dToolkitId,
 } from '../wave3dRealTools';
 
+function stalledErrorResponse(status = 500): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() {},
+  });
+  return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+}
+
 describe('wave3dRealTools pure helpers', () => {
   it('validates allowed extensions and rejects unsafe ones', () => {
     const exts = ['.csv', '.tsv', '.fits', '.hdf5', '.json'];
@@ -216,7 +224,7 @@ describe('wave3dRealTools network helpers', () => {
         format: 'csv',
         byte_size: Number.POSITIVE_INFINITY,
         row_count: Number.NaN,
-        shape: [8, Number.NaN, 4],
+        shape: [8, '4'],
         header_cards: ['bad'],
         preview_rows: [null, { r_kpc: 8.2 }],
         warnings: [`Warn ${fakeBearer}`],
@@ -230,6 +238,16 @@ describe('wave3dRealTools network helpers', () => {
     assert.deepEqual(norm.preview_rows, [{ r_kpc: '8.2' }]);
     assert.doesNotMatch(norm.warnings[0] ?? '', /demo_tok_w3d1/);
 
+    const invalidSizeFile = {
+      name: 'bad.csv',
+      size: -5,
+      arrayBuffer: async () => new Uint8Array(0).buffer,
+    } as unknown as File;
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', invalidSizeFile, 'http://localhost:8080', badNorm),
+      /invalid size/,
+    );
+
     const hanging = ((_url: string | URL, init?: RequestInit) =>
       new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
@@ -237,6 +255,30 @@ describe('wave3dRealTools network helpers', () => {
     await assert.rejects(
       () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', hanging, undefined, 25),
       (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const stalledFetch = (async () => stalledErrorResponse(500)) as typeof fetch;
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+    await assert.rejects(
+      () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const inspectAbort = new AbortController();
+    setTimeout(() => inspectAbort.abort(), 15);
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080', stalledFetch, inspectAbort.signal),
+      (err: Error) => err.name === 'AbortError',
+    );
+
+    const runAbort = new AbortController();
+    setTimeout(() => runAbort.abort(), 15);
+    await assert.rejects(
+      () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', stalledFetch, runAbort.signal),
+      (err: Error) => err.name === 'AbortError',
     );
   });
 });
@@ -343,10 +385,26 @@ describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
     await withDom(async ({ document }) => {
       const origFetch = globalThis.fetch;
       let aborted = 0;
-      let phase: 'upstream-nan' | 'secret-err' | 'hang' = 'upstream-nan';
+      let phase: 'upstream-nan' | 'secret-err' | 'upload-preview' | 'hang' = 'upstream-nan';
       const fakeBearer = ['Bea', 'rer ', 'demo_tok_w3d3'].join('');
 
-      globalThis.fetch = ((_url: string | URL, init?: RequestInit) => {
+      globalThis.fetch = ((url: string | URL, init?: RequestInit) => {
+        if (String(url).endsWith('/api/wave3d/inspect-upload')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                filename: 'preview.csv',
+                format: 'csv',
+                byte_size: 16,
+                columns: ['val', 'toString'],
+                row_count: 2,
+                preview_rows: [['not', 'a', 'record'], { val: '1.25' }],
+                warnings: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
         if (phase === 'upstream-nan') {
           return Promise.resolve({
             ok: true,
@@ -417,6 +475,14 @@ describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
         await new Promise((r) => setTimeout(r, 20));
         assert.doesNotMatch(summaryEl.textContent ?? '', /demo_tok_w3d3/);
         assert.match(summaryEl.textContent ?? '', /\[redacted\]/);
+
+        const fileInput = bar.el.querySelector('[data-rt-file]') as HTMLInputElement;
+        const previewFile = new File(['val\n1.25\n'], 'preview.csv', { type: 'text/csv' });
+        Object.defineProperty(fileInput, 'files', { value: [previewFile], configurable: true });
+        fileInput.dispatchEvent(new Event('change'));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(resultsEl.textContent?.includes('1.25'));
+        assert.ok(!resultsEl.textContent?.includes('function toString'));
 
         phase = 'hang';
         const refreshPromise = bar.refreshEnvStatus();

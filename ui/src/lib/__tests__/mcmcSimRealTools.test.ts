@@ -16,11 +16,20 @@ import {
   formatEngineProvenanceLabel,
   formatUploadSummary,
   inspectUploadedFile,
+  normalizeUpstreamRunResponse,
   rowsToCsv,
   runUpstreamMcmcSim,
   validateUploadExtension,
   type UploadedDatasetInspection,
 } from '../mcmcSimRealTools';
+
+function stalledErrorResponse(status = 500): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() {},
+  });
+  return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+}
 
 describe('mcmcSimRealTools shared real-tools helpers', () => {
   it('encodes Uint8Array bytes to RFC 4648 base64 accurately', () => {
@@ -190,6 +199,7 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     const allowed = ['.csv', '.fits'];
     assert.match(validateUploadExtension('dir.csv/noext', allowed) ?? '', /supported extensions/);
     assert.match(validateUploadExtension('bad\nfile.csv', allowed) ?? '', /control characters/);
+    assert.match(validateUploadExtension('bad.csv\n', allowed) ?? '', /control characters/);
     assert.match(validateUploadExtension('trailing.', allowed) ?? '', /supported extensions/);
     assert.equal(encodeBytesToBase64(new Uint8Array(0)), '');
 
@@ -217,7 +227,7 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     });
     assert.ok(!summary.includes('NaN'));
     assert.ok(!summary.includes('Infinity'));
-    assert.ok(summary.includes('shape 64x32'));
+    assert.ok(!summary.includes('shape'));
     assert.ok(!summary.includes('rows'));
 
     const json = JSON.parse(
@@ -249,7 +259,7 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     );
     assert.equal(json.input_dataset.byte_size, 0);
     assert.equal(json.input_dataset.row_count, 0);
-    assert.deepEqual(json.input_dataset.shape, [128, 64]);
+    assert.equal(json.input_dataset.shape, null);
     assert.equal(json.analytical_preview.chi2, null);
 
     const csv = rowsToCsv(['k', 'v'], [['ok', 1], null as unknown as string[], ['bad', Number.POSITIVE_INFINITY]]);
@@ -327,7 +337,7 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
           format: 'csv',
           byte_size: Number.NaN,
           row_count: -5,
-          shape: [10, Number.POSITIVE_INFINITY, '20'],
+          shape: [10, '20'],
           header_cards: ['not-a-map'],
           preview_rows: [null, { x: 1, bad: {}, ['__proto__']: 'ignored' }],
           warnings: [`Warn ${fakeBearer}`],
@@ -341,6 +351,33 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     assert.deepEqual(norm.header_cards, {});
     assert.deepEqual(norm.preview_rows, [{ x: '1' }]);
     assert.doesNotMatch(norm.warnings[0] ?? '', /demo_tok_alpha1/);
+
+    const consistentUpstream = normalizeUpstreamRunResponse({
+      engine_mode: 'upstream',
+      result: { x: 1 },
+    });
+    assert.equal(consistentUpstream.engine_mode, 'upstream');
+    assert.equal(consistentUpstream.upstream_available, true);
+    assert.deepEqual(consistentUpstream.result, { x: 1 });
+
+    const invalidSizeFile = {
+      name: 'bad-size.csv',
+      size: -1,
+      arrayBuffer: async () => new Uint8Array(0).buffer,
+    } as unknown as File;
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', invalidSizeFile, 'http://localhost:0', normalizedFetch),
+      /invalid size/,
+    );
+    const nanSizeFile = {
+      name: 'nan-size.csv',
+      size: Number.NaN,
+      arrayBuffer: async () => new Uint8Array(0).buffer,
+    } as unknown as File;
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', nanSizeFile, 'http://localhost:0', normalizedFetch),
+      /invalid size/,
+    );
 
     const dishonestUpstream = (async () =>
       new Response(
@@ -377,6 +414,30 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     await assert.rejects(
       () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', hangingFetch, undefined, 25),
       (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const stalledFetch = (async () => stalledErrorResponse(500)) as typeof fetch;
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', file, 'http://localhost:0', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+    await assert.rejects(
+      () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const inspectAbort = new AbortController();
+    setTimeout(() => inspectAbort.abort(), 15);
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', file, 'http://localhost:0', stalledFetch, inspectAbort.signal),
+      (err: Error) => err.name === 'AbortError',
+    );
+
+    const runAbort = new AbortController();
+    setTimeout(() => runAbort.abort(), 15);
+    await assert.rejects(
+      () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', stalledFetch, runAbort.signal),
+      (err: Error) => err.name === 'AbortError',
     );
   });
 
@@ -473,6 +534,57 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
         bar.dispose();
         await refreshPromise;
         assert.ok(abortedCount >= 2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('McmcSimRealToolsBar clears stale activeOpId when refreshEnvStatus receives op: null', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let opActive = true;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            uv: '0.5',
+            groups: [
+              {
+                id: 'cgm',
+                state: 'absent',
+                download_estimate_bytes: 100,
+                op: opActive ? { id: 'op-1', kind: 'install' } : null,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      try {
+        const bar = new McmcSimRealToolsBar({
+          toolkit: 'emcee-dynesty',
+          envGroup: 'cgm',
+          upstreamLabel: 'emcee + dynesty',
+          acceptExtensions: ['.csv'],
+          uploadHint: 'CSV',
+          getParams: () => ({}),
+          getScriptExport: () => null,
+          getJsonExport: () => null,
+          getCsvExport: () => null,
+        });
+        document.body.appendChild(bar.el);
+        const installBtn = bar.el.querySelector('[data-rt-install]') as HTMLButtonElement;
+        const cancelBtn = bar.el.querySelector('[data-rt-cancel]') as HTMLButtonElement;
+
+        await bar.refreshEnvStatus();
+        assert.equal(installBtn.disabled, true);
+        assert.equal(cancelBtn.hidden, false);
+
+        opActive = false;
+        await bar.refreshEnvStatus();
+        assert.equal(installBtn.disabled, false);
+        assert.equal(cancelBtn.hidden, true);
+        bar.dispose();
       } finally {
         globalThis.fetch = origFetch;
       }

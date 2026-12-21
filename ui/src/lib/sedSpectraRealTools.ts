@@ -5,7 +5,6 @@
 
 import {
   isAbortError,
-  readApiErrorMessage,
   readJsonPayload,
   sanitizeApiErrorText,
 } from '../api/client';
@@ -18,6 +17,7 @@ import {
   rethrowScopedAbort,
 } from './backendInstall';
 import { fetchEnvs } from './managedEnvs';
+import { readRealToolsErrorMessage } from './mcmcSimRealTools';
 import {
   findMatchingColumn,
   type EngineProvenanceMode,
@@ -127,7 +127,11 @@ function sanitizeSedError(raw: string): string {
 
 function redactMultiLineLog(raw: unknown): string {
   if (typeof raw !== 'string' || !raw) return '';
-  const lines = raw.split(/\r?\n/).map((line) => redactInstallLogLine(line));
+  const bounded =
+    raw.length > MAX_STDOUT_TAIL_CHARS * 2
+      ? raw.slice(0, MAX_STDOUT_TAIL_CHARS * 2)
+      : raw;
+  const lines = bounded.split(/\r?\n/).map((line) => redactInstallLogLine(line));
   const joined = lines.join('\n');
   return joined.length > MAX_STDOUT_TAIL_CHARS
     ? `${joined.slice(0, MAX_STDOUT_TAIL_CHARS - 3)}...`
@@ -233,8 +237,8 @@ function makeSedFailure(engine: string, errMsg: string): UpstreamSedExecutionRes
     provenance_note: clean,
     fallback_reason: clean,
     env_group: null,
-    chi2: 0,
-    reduced_chi2: 0,
+    chi2: Number.NaN,
+    reduced_chi2: Number.NaN,
     best_fit: null,
     sed_curve: [],
     obs_residuals: [],
@@ -344,12 +348,11 @@ export function extractPhotometryPointsFromDataset(
     const fluxUjy = fRaw * fluxScale;
     if (!Number.isFinite(fluxUjy)) continue;
     const eRaw = errCol ? row[errCol] : null;
-    const scaledErr =
-      typeof eRaw === 'number' && Number.isFinite(eRaw) && eRaw > 0
-        ? eRaw * fluxScale
-        : NaN;
+    const hasExplicitPosErr = typeof eRaw === 'number' && Number.isFinite(eRaw) && eRaw > 0;
+    const scaledErr = hasExplicitPosErr ? eRaw * fluxScale : NaN;
+    if (hasExplicitPosErr && (!Number.isFinite(scaledErr) || scaledErr <= 0)) continue;
     const fallbackErr = Math.max(Math.abs(fluxUjy) * 0.1, 1e-3);
-    const errUjy = Number.isFinite(scaledErr) && scaledErr > 0 ? scaledErr : fallbackErr;
+    const errUjy = hasExplicitPosErr ? scaledErr : fallbackErr;
     if (!Number.isFinite(errUjy) || errUjy <= 0) continue;
 
     const lblRaw = labelCol ? row[labelCol] : null;
@@ -517,12 +520,7 @@ export async function runUpstreamSedEngine(opts: {
     if (!resp.ok) {
       const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
       const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
-      const errMsg = await readApiErrorMessage(resp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
+      const errMsg = await readRealToolsErrorMessage(resp, fallback, scoped.signal);
       return makeSedFailure(opts.engine, errMsg);
     }
 
@@ -552,8 +550,8 @@ export async function runUpstreamSedEngine(opts: {
       provenance_note: typeof raw.provenance_note === 'string' ? sanitizeSedError(raw.provenance_note) : '',
       fallback_reason: typeof raw.fallback_reason === 'string' ? sanitizeSedError(raw.fallback_reason) : null,
       env_group: typeof raw.env_group === 'string' ? raw.env_group : null,
-      chi2: typeof raw.chi2 === 'number' && Number.isFinite(raw.chi2) ? raw.chi2 : 0,
-      reduced_chi2: typeof raw.reduced_chi2 === 'number' && Number.isFinite(raw.reduced_chi2) ? raw.reduced_chi2 : 0,
+      chi2: typeof raw.chi2 === 'number' ? raw.chi2 : Number.NaN,
+      reduced_chi2: typeof raw.reduced_chi2 === 'number' ? raw.reduced_chi2 : Number.NaN,
       best_fit: normalizeSedBestFit(raw.best_fit),
       sed_curve: normalizeSedCurve(raw.sed_curve),
       obs_residuals: normalizeObsResiduals(raw.obs_residuals),
@@ -629,19 +627,14 @@ export async function runUpstreamPianistpyProfile(opts: {
     if (!startResp.ok) {
       const status = typeof startResp.status === 'number' && Number.isFinite(startResp.status) ? startResp.status : 0;
       const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
-      const errMsg = await readApiErrorMessage(startResp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
+      const errMsg = await readRealToolsErrorMessage(startResp, fallback, scoped.signal);
       return {
         ok: false,
         engine_mode: 'analytical_preview',
         job_id: null,
         stdout_tail: '',
         elapsed_ms: null,
-        error: sanitizeSedError(errMsg) || fallback,
+        error: errMsg,
       };
     }
     const startJson = await raceWithAbort(
@@ -678,19 +671,14 @@ export async function runUpstreamPianistpyProfile(opts: {
       if (!pollResp.ok) {
         const status = typeof pollResp.status === 'number' && Number.isFinite(pollResp.status) ? pollResp.status : 0;
         const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
-        const pollErr = await readApiErrorMessage(pollResp, {
-          jsonOnly: true,
-          fields: ['error', 'detail', 'message'],
-          fallback,
-          signal: scoped.signal,
-        });
+        const pollErr = await readRealToolsErrorMessage(pollResp, fallback, scoped.signal);
         return {
           ok: false,
           engine_mode: 'analytical_preview',
           job_id: jobId,
           stdout_tail: '',
           elapsed_ms: null,
-          error: sanitizeSedError(pollErr) || fallback,
+          error: pollErr,
         };
       }
       const job = await raceWithAbort(

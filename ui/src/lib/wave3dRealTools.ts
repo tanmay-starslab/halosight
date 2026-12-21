@@ -1,7 +1,6 @@
 import {
   API_BASE,
   isAbortError,
-  readApiErrorMessage,
   readJsonPayload,
 } from '../api/client';
 import {
@@ -24,12 +23,14 @@ import {
 } from './managedEnvs';
 import {
   MAX_CLIENT_UPLOAD_BYTES,
+  assertValidUploadFileSize,
   encodeBytesToBase64,
   formatEngineProvenanceLabel,
   formatUploadSummary,
   normalizeUploadMetadata,
   normalizeUploadedInspection,
   normalizeUpstreamRunResponse,
+  readRealToolsErrorMessage,
   rowsToCsv,
   sanitizeRealToolsError,
   sanitizeScriptCommentValue,
@@ -151,9 +152,7 @@ export async function inspectWave3dUploadedFile(
   signal?: AbortSignal,
   timeoutMs?: number,
 ): Promise<UploadedDatasetInspection> {
-  if (!Number.isFinite(file.size) || file.size < 0 || file.size > MAX_CLIENT_UPLOAD_BYTES) {
-    throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
-  }
+  assertValidUploadFileSize(file);
   const scoped = createScopedAbort(signal, timeoutMs);
   try {
     const buf = new Uint8Array(await raceWithAbort(file.arrayBuffer(), scoped.signal));
@@ -175,13 +174,7 @@ export async function inspectWave3dUploadedFile(
     if (!resp.ok) {
       const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
       const fallback = status > 0 ? `Upload inspect failed (HTTP ${status})` : 'Upload inspect failed';
-      const errMsg = await readApiErrorMessage(resp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
-      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+      throw new Error(await readRealToolsErrorMessage(resp, fallback, scoped.signal));
     }
     const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upload inspect'), scoped.signal);
     return normalizeUploadedInspection(payload, file, contentBase64);
@@ -218,13 +211,7 @@ export async function runUpstreamWave3d(
     if (!resp.ok) {
       const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
       const fallback = status > 0 ? `Upstream run failed (HTTP ${status})` : 'Upstream run failed';
-      const errMsg = await readApiErrorMessage(resp, {
-        jsonOnly: true,
-        fields: ['error', 'detail', 'message'],
-        fallback,
-        signal: scoped.signal,
-      });
-      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+      throw new Error(await readRealToolsErrorMessage(resp, fallback, scoped.signal));
     }
     const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upstream run'), scoped.signal);
     return normalizeUpstreamRunResponse(payload);
@@ -511,7 +498,7 @@ export class Wave3dRealToolsBar {
     const controller = new AbortController();
     this.abortController = controller;
     try {
-      const status = await fetchEnvs(false, { signal: controller.signal });
+      const status = await fetchEnvs(this.activeOpId !== null, { signal: controller.signal });
       if (this.disposed || controller.signal.aborted) return;
       this.uvAvailable = envsUvAvailable(status);
       const groups = Array.isArray(status?.groups) ? status.groups : [];
@@ -519,10 +506,13 @@ export class Wave3dRealToolsBar {
       if (
         this.envGroupState?.op &&
         typeof this.envGroupState.op.id === 'string' &&
-        this.envGroupState.op.id &&
-        !this.activeOpId
+        this.envGroupState.op.id
       ) {
-        this.activeOpId = this.envGroupState.op.id;
+        if (!this.activeOpId) {
+          this.activeOpId = this.envGroupState.op.id;
+        }
+      } else if (this.envGroupState && !this.envOpAbortController) {
+        this.activeOpId = null;
       }
     } catch {
       if (this.disposed || controller.signal.aborted) return;
@@ -894,9 +884,10 @@ export class Wave3dRealToolsBar {
     } else {
       this.envMetaEl.textContent = `Managed ${this.cfg.envGroup} env: installable via HaloSight server`;
       this.installBtn.hidden = false;
-      this.installBtn.disabled = false;
+      this.installBtn.disabled = this.activeOpId !== null;
       this.installBtn.textContent = `Install ${this.cfg.envGroup} env`;
     }
+    this.cancelBtn.hidden = this.activeOpId === null;
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
@@ -1011,7 +1002,7 @@ export class Wave3dRealToolsBar {
             .slice(0, 6)
             .map(
               (r) =>
-                `<tr>${cols.map((c) => `<td>${escapeHtml(this.formatDisplayScalar(r[c]))}</td>`).join('')}</tr>`,
+                `<tr>${cols.map((c) => `<td>${escapeHtml(Object.hasOwn(r, c) ? this.formatDisplayScalar(r[c]) : '')}</td>`).join('')}</tr>`,
             )
             .join('')}</tbody></table>`,
         );
@@ -1029,10 +1020,10 @@ export class Wave3dRealToolsBar {
         `<div class="hs-rt-meta">Uploaded table preview: ${escapeHtml(upload.filename)} (${Math.floor(Number.isFinite(upload.row_count) && upload.row_count >= 0 ? upload.row_count : 0)} rows)</div>`,
         `<table class="hs-rt-table"><thead><tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead><tbody>${previewRows
           .slice(0, 5)
-          .filter((r) => r && typeof r === 'object')
+          .filter((r) => r !== null && typeof r === 'object' && !Array.isArray(r))
           .map(
             (r) =>
-              `<tr>${cols.map((c) => `<td>${escapeHtml(String(r[c] ?? ''))}</td>`).join('')}</tr>`,
+              `<tr>${cols.map((c) => `<td>${escapeHtml(Object.hasOwn(r, c) ? this.formatDisplayScalar(r[c]) : '')}</td>`).join('')}</tr>`,
           )
           .join('')}</tbody></table>`,
       );
