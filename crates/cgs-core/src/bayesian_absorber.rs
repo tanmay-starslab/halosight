@@ -1295,13 +1295,12 @@ impl ForwardModel {
                 let log_t = theta[2];
                 let log_n_hi = theta[3];
                 let lf_hi = self.lut.log10_ion_fraction_clamped(IonId::HI, log_nh, log_z, log_t);
-                let f_hi = if lf_hi.is_finite() {
-                    10.0_f64.powf(lf_hi).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let log_n_h = log_n_hi - lf_hi;
                 let log_u = log10_ionization_param(log_nh, self.redshift, self.cloudy_model);
+                if !lf_hi.is_finite() {
+                    return (log_u, f64::NAN, f64::NAN, f64::NAN);
+                }
+                let f_hi = 10.0_f64.powf(lf_hi).clamp(0.0, 1.0);
+                let log_n_h = log_n_hi - lf_hi;
                 let log_l_kpc = log_n_h - log_nh - LOG10_CM_PER_KPC;
                 let n_tot_factor = 1.1 + 1.2 * (1.0 - f_hi);
                 let log_p_kb = n_tot_factor.log10() + log_nh + log_t;
@@ -1748,7 +1747,7 @@ where
             }
         })
         .collect();
-    if raw_live_l.iter().all(|v| v.is_nan()) {
+    if raw_live_l.iter().any(|v| v.is_nan()) && !raw_live_l.iter().any(|v| v.is_finite()) {
         return (
             GenericNestedOutput {
                 ln_z: f64::NAN,
@@ -1760,22 +1759,13 @@ where
             Vec::new(),
         );
     }
+    // Continue into the replacement loop even if all initial draws evaluate to -Inf:
+    // narrow-support models can miss all initial live points and still be discovered
+    // during MCMC exploration from worst_l = -Inf.
     let mut live_l: Vec<f64> = raw_live_l
         .into_iter()
         .map(|v| if v.is_nan() { f64::NEG_INFINITY } else { v })
         .collect();
-    if live_l.iter().all(|&v| v == f64::NEG_INFINITY) {
-        return (
-            GenericNestedOutput {
-                ln_z: f64::NEG_INFINITY,
-                ln_z_err: 0.0,
-                information_h: 0.0,
-                log_l_max: f64::NEG_INFINITY,
-                n_iterations: 0,
-            },
-            live_x.chunks_exact(d).map(|c| c.to_vec()).collect(),
-        );
-    }
 
     let mut ln_z = f64::NEG_INFINITY;
     let mut h_info = 0.0_f64;
@@ -3162,7 +3152,7 @@ fn finalize_model_comparison(
         log_norm = ln_add(log_norm, m.ln_z);
     }
 
-    let mut best_idx = 0usize;
+    let mut best_idx: Option<usize> = None;
     let mut best_ln_z = f64::NEG_INFINITY;
     for (i, m) in models.iter_mut().enumerate() {
         m.delta_ln_z = m.ln_z - ref_ln_z;
@@ -3174,9 +3164,9 @@ fn finalize_model_comparison(
             f64::NAN
         };
         m.jeffreys_verdict = jeffreys_scale_label(m.delta_ln_z.abs()).to_string();
-        if m.ln_z.is_finite() && m.ln_z > best_ln_z {
+        if log_norm.is_finite() && m.ln_z.is_finite() && m.ln_z > best_ln_z {
             best_ln_z = m.ln_z;
-            best_idx = i;
+            best_idx = Some(i);
         }
     }
 
@@ -3203,19 +3193,26 @@ fn finalize_model_comparison(
             };
             (Some(dz), Some(err), dir)
         } else {
-            (
-                None,
-                None,
-                format!("Preferred model: {}", models[best_idx].model_label),
-            )
+            let summary = if let Some(bi) = best_idx {
+                format!("Preferred model: {}", models[bi].model_label)
+            } else {
+                "Inconclusive: non-finite marginal likelihood".to_string()
+            };
+            (None, None, summary)
         };
+
+    let (best_model_id, best_model_label) = if let Some(bi) = best_idx {
+        (models[bi].model_id.clone(), models[bi].model_label.clone())
+    } else {
+        (String::new(), String::new())
+    };
 
     ModelComparisonResult {
         system_name: system_name.to_string(),
         redshift,
         reference_model_id: ref_id,
-        best_model_id: models[best_idx].model_id.clone(),
-        best_model_label: models[best_idx].model_label.clone(),
+        best_model_id,
+        best_model_label,
         delta_ln_z_two_vs_one: delta_two_vs_one,
         delta_ln_z_two_vs_one_err: delta_two_vs_one_err,
         verdict_summary,
@@ -5074,13 +5071,47 @@ mod tests {
         assert_eq!(empty_dom.ln_z, f64::NEG_INFINITY);
         assert_eq!(empty_dom.n_iterations, 0);
 
-        // All-NaN likelihood yields NaN; all-NEG_INFINITY likelihood exits cleanly at -inf.
+        // All-NaN or mixed NaN/-Inf initial likelihoods yield NaN; all-NEG_INFINITY explores
+        // the prior and exits with -inf and non-zero uncertainty (not 0.0).
         let all_nan = nested_sample_box(&[(0.0, 1.0)], |_| true, |_| f64::NAN, 32, 50, 1e-2, 1);
         assert!(all_nan.ln_z.is_nan());
+        let mixed_nan_ninf = nested_sample_box(
+            &[(0.0, 1.0)],
+            |_| true,
+            |pt| if pt[0] < 0.5 { f64::NAN } else { f64::NEG_INFINITY },
+            32,
+            50,
+            1e-2,
+            1,
+        );
+        assert!(mixed_nan_ninf.ln_z.is_nan());
+        assert_eq!(mixed_nan_ninf.n_iterations, 0);
+
         let all_ninf =
             nested_sample_box(&[(0.0, 1.0)], |_| true, |_| f64::NEG_INFINITY, 32, 50, 1e-2, 1);
         assert_eq!(all_ninf.ln_z, f64::NEG_INFINITY);
-        assert_eq!(all_ninf.n_iterations, 0);
+        assert!(all_ninf.ln_z_err.is_finite() && all_ninf.ln_z_err > 0.0);
+        assert!(all_ninf.n_iterations > 0);
+
+        // Narrow-support likelihood that misses all 32 initial live points (seed 2) must
+        // continue exploring via the replacement loop and recover finite evidence.
+        let narrow = nested_sample_box(
+            &[(0.0, 1.0)],
+            |_| true,
+            |pt| {
+                if pt[0] >= 0.495 && pt[0] < 0.505 {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            },
+            32,
+            400,
+            1e-2,
+            2,
+        );
+        assert!(narrow.ln_z.is_finite(), "narrow-support ln_z was {}", narrow.ln_z);
+        assert!(narrow.n_iterations > 0);
 
         // Negative/NaN tolerance runs without NaN stopping comparison panics.
         let neg_tol = nested_sample_box(&[(0.0, 1.0)], |_| true, |_| -3.0, 32, 60, -1.0, 1);
@@ -5144,6 +5175,7 @@ mod tests {
         );
         assert!(nan_cmp.models.iter().all(|m| m.posterior_prob.is_nan()));
         assert!(nan_cmp.verdict_summary.contains("non-finite"));
+        assert!(nan_cmp.best_model_id.is_empty());
 
         // TwoPhasePieCie cool-phase upper bound must not expand past caller's priors.log_t[1].
         let obs = vec![ParsedObs::from_constraint(&IonConstraint {

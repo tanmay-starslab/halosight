@@ -478,7 +478,7 @@ pub struct SightlineDiagnostics {
 
 fn median_log10_of_positive(vals: &mut [f64]) -> Option<f64> {
     let n = vals.len();
-    if n == 0 {
+    if n == 0 || vals.iter().any(|v| !v.is_finite() || *v <= 0.0) {
         return None;
     }
     let mid = n / 2;
@@ -670,7 +670,8 @@ fn flag_anomalies_impl(
         let z_i = sample_redshifts
             .and_then(|zs| zs.get(i).copied())
             .unwrap_or(z_eval);
-        let dl_cm = if cell.dl_kpc.is_finite() && cell.dl_kpc > 0.0 {
+        let dl_finite_pos = cell.dl_kpc.is_finite() && cell.dl_kpc > 0.0;
+        let dl_cm = if dl_finite_pos {
             cell.dl_kpc * KPC_TO_CM
         } else {
             0.0
@@ -681,10 +682,14 @@ fn flag_anomalies_impl(
 
         if nh.is_finite() && nh > 0.0 {
             nh_vals.push(nh);
-            let cell_col = if dl_cm.is_finite() { nh * dl_cm } else { 0.0 };
+            let cell_col = if dl_finite_pos { nh * dl_cm } else { 0.0 };
             let cell_col_ok = cell_col.is_finite() && cell_col >= 0.0;
             if cell_col_ok {
                 total_nh_cm2 += cell_col;
+            } else if dl_finite_pos {
+                // Propagate finite-input product overflow as non-finite column rather than
+                // silently coercing to 0.0.
+                total_nh_cm2 = f64::INFINITY;
             }
 
             if format_uses_eeos {
@@ -866,7 +871,12 @@ fn flag_anomalies_impl(
 
         // 5. HighVelocityCloud & 6. MultiphaseKinematicOffset tracking
         let ew_ma = if sp.ew_angstrom.is_finite() {
-            sp.ew_angstrom * 1000.0
+            let scaled = sp.ew_angstrom * 1000.0;
+            if scaled.is_finite() {
+                scaled
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -877,11 +887,7 @@ fn flag_anomalies_impl(
             if abs_v >= 100.0 && strongest_hvc.is_none_or(|(_, v)| abs_v > v.abs()) {
                 strongest_hvc = Some((sp.name.as_str(), sp.v_centroid_kms));
             }
-            let weight = if ew_ma.is_finite() {
-                ew_ma.max(1.0)
-            } else {
-                1.0
-            };
+            let weight = ew_ma.max(1.0);
             if is_low_ion(sp.ion) {
                 low_v_weighted += sp.v_centroid_kms * weight;
                 low_w_sum += weight;
@@ -1705,11 +1711,28 @@ mod tests {
         assert!(diag.anomalies.iter().all(|a| a.kind != AnomalyKind::HighVelocityCloud));
         assert!(diag.anomalies.iter().all(|a| a.kind != AnomalyKind::MultiphaseKinematicOffset));
 
-        // Overflowing column sum must return None with explicit reason (never Some(inf)).
-        let overflow_samples = vec![mk(1, 1e290, 1e10, 1e5, 0.0), mk(2, 1e290, 1e10, 1e5, 0.0)];
-        let ov = flag_sightline_anomalies(&snap, &overflow_samples, &[], None, Some(0.2));
-        assert!(ov.provenance.log10_total_nh_cm2.is_none());
-        assert!(ov.provenance.log10_total_nh_reason.is_some());
+        // Overflowing finite-product sum (and single-cell finite-input overflow) must return None
+        // with explicit non-finite reason (never Some(inf) or silent zero).
+        let overflow_sum_samples =
+            vec![mk(1, 1e280, 5e6, 1e5, 0.0), mk(2, 1e280, 5e6, 1e5, 0.0)];
+        let ov_sum = flag_sightline_anomalies(&snap, &overflow_sum_samples, &[], None, Some(0.2));
+        assert!(ov_sum.provenance.log10_total_nh_cm2.is_none());
+        assert!(ov_sum
+            .provenance
+            .log10_total_nh_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("non-finite")));
+
+        let overflow_cell_samples =
+            vec![mk(1, 1e290, 1e10, 1e5, 0.0), mk(2, 1e290, 1e10, 1e5, 0.0)];
+        let ov_cell =
+            flag_sightline_anomalies(&snap, &overflow_cell_samples, &[], None, Some(0.2));
+        assert!(ov_cell.provenance.log10_total_nh_cm2.is_none());
+        assert!(ov_cell
+            .provenance
+            .log10_total_nh_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("non-finite")));
 
         // LutOutOfRangeAcc::finish with overflowing f64::MAX weights falls back cleanly to counts.
         let mut acc = LutOutOfRangeAcc::new();
@@ -1720,15 +1743,18 @@ mod tests {
         assert!((oor.frac_path_any - 0.5).abs() < 1e-6);
 
         // lut_boundary_anomaly sanitizes NaN and >1.0 fractions.
-        let mut bad_oor = LutOutOfRange::default();
-        bad_oor.frac_path_any = f32::NAN;
+        let bad_oor = LutOutOfRange {
+            frac_path_any: f32::NAN,
+            ..Default::default()
+        };
         assert!(lut_boundary_anomaly(&bad_oor, f32::NAN, IonizationModel::Cloudy23Fg20).is_none());
         let clamped_flag =
             lut_boundary_anomaly(&bad_oor, 1.8, IonizationModel::Cloudy23Fg20).unwrap();
         assert_eq!(clamped_flag.metric_value, Some(100.0));
 
-        // median_log10_of_positive rejects non-positive / non-finite elements.
+        // median_log10_of_positive rejects non-positive / non-finite elements (even & odd lengths).
         assert!(median_log10_of_positive(&mut [0.0, -1.0]).is_none());
         assert!(median_log10_of_positive(&mut [f64::NAN, 10.0]).is_none());
+        assert!(median_log10_of_positive(&mut [1.0, 10.0, f64::NAN]).is_none());
     }
 }

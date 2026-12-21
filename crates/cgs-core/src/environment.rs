@@ -317,7 +317,7 @@ pub fn eigenvalues_sym3x3(
         let app = a[p][p];
         let aqq = a[q][q];
         // Overflow-safe Jacobi rotation angle (Golub & Van Loan 2013, §8.5.1) using hypot.
-        let tau = (aqq - app) * 0.5 / apq;
+        let tau = (0.5 * aqq - 0.5 * app) / apq;
         let hypot_tau = tau.hypot(1.0);
         let t = if tau >= 0.0 {
             1.0 / (tau + hypot_tau)
@@ -1706,6 +1706,8 @@ mod tests {
         let big_ev = eigenvalues_sym3x3(1e200, 2e200, 3e200, 1e199, 0.0, 0.0);
         assert!(big_ev.iter().all(|v| v.is_finite()));
         assert!(tidal_shear_qr(1e200, 0.0, -1e200).is_finite());
+        let extreme_ev = eigenvalues_sym3x3(1e308, -1e308, 0.0, 1.0, 0.0, 0.0);
+        assert!(extreme_ev.iter().all(|v| v.is_finite()));
 
         // classify_tweb_from_grid rejects NaN, Inf, negative density, bad smoothing/lambda_th, tiny box.
         let ok_grid = vec![1.0_f64; 8 * 8 * 8];
@@ -1759,5 +1761,49 @@ mod tests {
         assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), Some(-0.5), None, None).is_err());
         assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), Some(f64::NAN), None, None).is_err());
         assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), None, Some(f64::NAN), None).is_err());
+
+        // lookup_disperse_from_catalog guards ragged columns, negative/non-finite d_skel, and bad optional cols.
+        let tables = crate::catalog::build_demo_tng50_bundle();
+        let mut joined =
+            JoinedCatalogStore::join_tables(tables, crate::catalog::JoinMode::Left).unwrap();
+        let target_sid = joined.row_ids[1];
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values.truncate(1); // ragged: row_idx 1 is out of bounds
+            }
+        }
+        assert!(lookup_disperse_from_catalog(Some(&joined), Some(target_sid)).is_none());
+
+        let row0_sid = joined.row_ids[0];
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values[0] = -0.25;
+            }
+        }
+        assert!(lookup_disperse_from_catalog(Some(&joined), Some(row0_sid)).is_none());
+
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values[0] = 0.4;
+            } else if col.meta.key.eq_ignore_ascii_case("d_node")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_node")
+            {
+                col.values[0] = -1.0;
+            } else if col.meta.key.eq_ignore_ascii_case("d_saddle_1")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_saddle_1")
+            {
+                col.values[0] = f64::NAN;
+            }
+        }
+        let compass = lookup_disperse_from_catalog(Some(&joined), Some(row0_sid)).unwrap();
+        assert!((compass.d_skel_mpc_h - 0.4).abs() < 1e-12);
+        assert!((compass.d_node_mpc_h - 0.4 * 2.4).abs() < 1e-12);
+        assert!((compass.d_saddle_1_mpc_h - 0.4 * 1.5).abs() < 1e-12);
     }
 }
