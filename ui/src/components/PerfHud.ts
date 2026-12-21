@@ -11,12 +11,53 @@ export interface GpuTelemetryData {
 type VisibilityListener = (visible: boolean) => void;
 
 const MAX_RENDERER_LEN = 30;
+const MAX_TOOLTIP_RENDERER_LEN = 256;
+const MAX_RENDERER_INPUT_CHARS = 4096;
 const IFRAME_TELEMETRY_TTL_MS = 2500;
 const RAF_SAMPLE_WINDOW = 24;
 const RAF_UPDATE_INTERVAL_MS = 220;
 
 export function trimRendererString(raw: string): string {
   return formatCompactGpuRenderer(raw, MAX_RENDERER_LEN);
+}
+
+function sanitizeRendererLabel(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = '';
+  let prevSpace = false;
+  const limit = Math.min(raw.length, MAX_RENDERER_INPUT_CHARS);
+  for (let i = 0; i < limit; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      if (!prevSpace && cleaned.length > 0) {
+        cleaned += ' ';
+        prevSpace = true;
+      }
+      continue;
+    }
+    const ch = raw[i];
+    if (ch === ' ' || ch === '\t') {
+      if (!prevSpace && cleaned.length > 0) {
+        cleaned += ' ';
+        prevSpace = true;
+      }
+      continue;
+    }
+    if (cleaned.length + 1 >= MAX_TOOLTIP_RENDERER_LEN && code >= 0xd800 && code <= 0xdbff) {
+      break;
+    }
+    cleaned += ch;
+    prevSpace = false;
+    if (cleaned.length >= MAX_TOOLTIP_RENDERER_LEN) break;
+  }
+  cleaned = cleaned.trim();
+  if (cleaned.length > 0) {
+    const lastCode = cleaned.charCodeAt(cleaned.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cleaned = cleaned.slice(0, -1).trim();
+    }
+  }
+  return cleaned;
 }
 
 function probeHostWebglRenderer(): string {
@@ -57,6 +98,10 @@ export class PerfHud {
   private rayEl!: HTMLElement;
   private voxEl!: HTMLElement;
   private memEl!: HTMLElement;
+  private closeBtn: HTMLButtonElement | null = null;
+  private readonly onCloseClick = (): void => {
+    this.setVisible(false);
+  };
 
   private visible = false;
   private fps = 60;
@@ -122,9 +167,8 @@ export class PerfHud {
     this.voxEl = this.el.querySelector('[data-slot="perf-vox"]')!;
     this.memEl = this.el.querySelector('[data-slot="perf-mem"]')!;
 
-    this.el.querySelector('[data-action="close-perf-hud"]')?.addEventListener('click', () => {
-      this.setVisible(false);
-    });
+    this.closeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="close-perf-hud"]');
+    this.closeBtn?.addEventListener('click', this.onCloseClick);
   }
 
   isVisible(): boolean {
@@ -170,18 +214,32 @@ export class PerfHud {
   }
 
   updateGpuTelemetry(data: GpuTelemetryData): void {
-    if (this.destroyed) return;
+    if (this.destroyed || !data || typeof data !== 'object') return;
     const hasFps = typeof data.fps === 'number' && Number.isFinite(data.fps) && data.fps >= 0;
-    const validFps = hasFps ? data.fps : null;
     const hasFrameMs =
       typeof data.frameMs === 'number' && Number.isFinite(data.frameMs) && data.frameMs >= 0;
-    const validFrameMs = hasFrameMs
-      ? data.frameMs
-      : validFps !== null
-        ? validFps > 0
-          ? 1000 / validFps
-          : 0
-        : null;
+
+    let validFps: number | null = null;
+    if (hasFps) {
+      validFps = data.fps === 0 ? 0 : data.fps;
+    } else if (hasFrameMs && data.frameMs > 0) {
+      const derivedFps = 1000 / data.frameMs;
+      if (Number.isFinite(derivedFps) && derivedFps >= 0) {
+        validFps = derivedFps === 0 ? 0 : derivedFps;
+      }
+    }
+
+    let validFrameMs: number | null = null;
+    if (hasFrameMs) {
+      validFrameMs = data.frameMs === 0 ? 0 : data.frameMs;
+    } else if (hasFps) {
+      if (data.fps > 0) {
+        const derivedFrameMs = 1000 / data.fps;
+        validFrameMs = Number.isFinite(derivedFrameMs) && derivedFrameMs >= 0 ? derivedFrameMs : Number.NaN;
+      } else {
+        validFrameMs = 0;
+      }
+    }
 
     if (validFps !== null) {
       this.fps = validFps;
@@ -189,35 +247,49 @@ export class PerfHud {
     if (validFrameMs !== null) {
       this.frameMs = validFrameMs;
     }
-    if (typeof data.renderer === 'string' && data.renderer.trim().length > 0) {
-      this.rawRenderer = data.renderer.trim();
+    const sanitizedRenderer = sanitizeRendererLabel(data.renderer);
+    const hasRenderer = sanitizedRenderer.length > 0;
+    if (hasRenderer) {
+      this.rawRenderer = sanitizedRenderer;
       this.hostRendererProbed = true;
     }
-    this.lastIframeUpdateMs = performance.now();
 
-    if (this.visible) {
-      this.stopFallbackRaf();
-      this.scheduleIframeExpiryCheck(IFRAME_TELEMETRY_TTL_MS);
+    const hasTiming = hasFps || hasFrameMs;
+    const now = performance.now();
+    if (hasTiming && Number.isFinite(now)) {
+      this.lastIframeUpdateMs = now;
+      if (this.visible) {
+        this.stopFallbackRaf();
+        this.scheduleIframeExpiryCheck(IFRAME_TELEMETRY_TTL_MS);
+        this.syncDisplay();
+      }
+      return;
+    }
+
+    if (hasRenderer && this.visible) {
       this.syncDisplay();
     }
   }
 
   updateMemoryMb(mb: number): void {
-    this.memoryMb = Number.isFinite(mb) && mb > 0 ? mb : 0;
+    if (this.destroyed) return;
+    this.memoryMb = typeof mb === 'number' && Number.isFinite(mb) && mb > 0 ? mb : 0;
     if (this.visible) {
       this.syncDisplay();
     }
   }
 
   updateServerLatencies(rayMs: number, voxMs: number): void {
-    this.rayLatencyMs = Number.isFinite(rayMs) && rayMs > 0 ? rayMs : 0;
-    this.voxelizeLatencyMs = Number.isFinite(voxMs) && voxMs > 0 ? voxMs : 0;
+    if (this.destroyed) return;
+    this.rayLatencyMs = typeof rayMs === 'number' && Number.isFinite(rayMs) && rayMs > 0 ? rayMs : 0;
+    this.voxelizeLatencyMs = typeof voxMs === 'number' && Number.isFinite(voxMs) && voxMs > 0 ? voxMs : 0;
     if (this.visible) {
       this.syncDisplay();
     }
   }
 
   onVisibilityChange(cb: VisibilityListener): () => void {
+    if (this.destroyed || typeof cb !== 'function') return () => {};
     this.visibilityListeners.add(cb);
     return () => {
       this.visibilityListeners.delete(cb);
@@ -230,12 +302,16 @@ export class PerfHud {
     this.visible = false;
     this.clearIframeExpiryTimer();
     this.stopFallbackRaf();
+    this.closeBtn?.removeEventListener('click', this.onCloseClick);
+    this.closeBtn = null;
     this.visibilityListeners.clear();
     this.el.remove();
   }
 
   private remainingIframeFreshMs(now = performance.now()): number {
-    if (this.lastIframeUpdateMs <= 0) return 0;
+    if (!Number.isFinite(now) || !Number.isFinite(this.lastIframeUpdateMs) || this.lastIframeUpdateMs <= 0) {
+      return 0;
+    }
     const elapsed = now - this.lastIframeUpdateMs;
     if (elapsed < 0) return 0;
     return elapsed < IFRAME_TELEMETRY_TTL_MS ? IFRAME_TELEMETRY_TTL_MS - elapsed : 0;
@@ -251,6 +327,9 @@ export class PerfHud {
   private scheduleIframeExpiryCheck(delayMs: number): void {
     this.clearIframeExpiryTimer();
     if (this.destroyed || !this.visible) return;
+    const safeDelay = Number.isFinite(delayMs)
+      ? Math.min(IFRAME_TELEMETRY_TTL_MS, Math.max(10, Math.ceil(delayMs)))
+      : IFRAME_TELEMETRY_TTL_MS;
     this.iframeExpiryTimer = setTimeout(() => {
       this.iframeExpiryTimer = null;
       if (this.destroyed || !this.visible) return;
@@ -260,19 +339,23 @@ export class PerfHud {
       } else {
         this.startFallbackRaf();
       }
-    }, Math.max(10, Math.ceil(delayMs)));
+    }, safeDelay);
   }
 
   private ensureRendererDetected(): void {
     if (this.rawRenderer || this.hostRendererProbed) return;
     this.hostRendererProbed = true;
-    this.rawRenderer = probeHostWebglRenderer();
+    this.rawRenderer = sanitizeRendererLabel(probeHostWebglRenderer()) || 'WebGL2';
   }
 
   private startFallbackRaf(): void {
     if (this.destroyed || this.rafId !== null) return;
-    if (this.remainingIframeFreshMs() > 0) {
-      this.scheduleIframeExpiryCheck(this.remainingIframeFreshMs());
+    const initialRemaining = this.remainingIframeFreshMs();
+    if (initialRemaining > 0) {
+      this.scheduleIframeExpiryCheck(initialRemaining);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
       return;
     }
     this.rafLastTs = 0;
@@ -280,42 +363,52 @@ export class PerfHud {
     this.rafDeltas = [];
 
     const tick = (now: number) => {
-      if (!this.visible) {
+      if (this.destroyed || !this.visible) {
         this.rafId = null;
         return;
       }
 
-      const remaining = this.remainingIframeFreshMs(now);
-      if (remaining > 0) {
-        this.stopFallbackRaf();
-        this.scheduleIframeExpiryCheck(remaining);
-        return;
-      }
+      if (typeof now === 'number' && Number.isFinite(now)) {
+        const remaining = this.remainingIframeFreshMs(now);
+        if (remaining > 0) {
+          this.stopFallbackRaf();
+          this.scheduleIframeExpiryCheck(remaining);
+          return;
+        }
 
-      if (this.rafLastTs > 0) {
-        const dt = now - this.rafLastTs;
-        if (dt > 0.5 && dt < 2000) {
-          this.rafDeltas.push(dt);
-          if (this.rafDeltas.length > RAF_SAMPLE_WINDOW) {
-            this.rafDeltas.shift();
+        if (this.rafLastTs > 0) {
+          const dt = now - this.rafLastTs;
+          if (dt > 0.5 && dt < 2000) {
+            this.rafDeltas.push(dt);
+            if (this.rafDeltas.length > RAF_SAMPLE_WINDOW) {
+              this.rafDeltas.shift();
+            }
+          }
+        }
+        this.rafLastTs = now;
+
+        if (
+          this.rafDeltas.length > 0 &&
+          (this.rafLastEmitTs === 0 || now - this.rafLastEmitTs >= RAF_UPDATE_INTERVAL_MS)
+        ) {
+          const avgMs = this.rafDeltas.reduce((acc, v) => acc + v, 0) / this.rafDeltas.length;
+          if (Number.isFinite(avgMs) && avgMs > 0) {
+            const measuredFps = Math.min(240, 1000 / avgMs);
+            if (Number.isFinite(measuredFps) && measuredFps >= 0) {
+              this.frameMs = avgMs;
+              this.fps = measuredFps;
+              this.rafLastEmitTs = now;
+              this.ensureRendererDetected();
+              this.syncDisplay();
+            }
           }
         }
       }
-      this.rafLastTs = now;
 
-      if (
-        this.rafDeltas.length > 0 &&
-        (this.rafLastEmitTs === 0 || now - this.rafLastEmitTs >= RAF_UPDATE_INTERVAL_MS)
-      ) {
-        const avgMs = this.rafDeltas.reduce((acc, v) => acc + v, 0) / this.rafDeltas.length;
-        const measuredFps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 60;
-        this.frameMs = avgMs;
-        this.fps = measuredFps;
-        this.rafLastEmitTs = now;
-        this.ensureRendererDetected();
-        this.syncDisplay();
+      if (this.destroyed || !this.visible || typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+        this.rafId = null;
+        return;
       }
-
       this.rafId = window.requestAnimationFrame(tick);
     };
 
@@ -324,7 +417,9 @@ export class PerfHud {
 
   private stopFallbackRaf(): void {
     if (this.rafId !== null) {
-      window.cancelAnimationFrame(this.rafId);
+      if (typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(this.rafId);
+      }
       this.rafId = null;
     }
     this.rafLastTs = 0;
@@ -339,10 +434,15 @@ export class PerfHud {
     this.fpsEl.classList.toggle('perf-fps-warn', roundedFps >= 20 && roundedFps < 45);
     this.fpsEl.classList.toggle('perf-fps-low', roundedFps < 20);
 
-    const frameText = this.frameMs >= 100 ? `${Math.round(this.frameMs)} ms` : `${this.frameMs.toFixed(1)} ms`;
+    const frameText =
+      Number.isFinite(this.frameMs) && this.frameMs >= 0
+        ? this.frameMs >= 100
+          ? `${Math.round(this.frameMs)} ms`
+          : `${this.frameMs.toFixed(1)} ms`
+        : '— ms';
     this.frameMsEl.textContent = frameText;
 
-    const fullRenderer = this.rawRenderer || 'WebGL2';
+    const fullRenderer = sanitizeRendererLabel(this.rawRenderer) || 'WebGL2';
     this.rendererEl.textContent = trimRendererString(fullRenderer);
     this.rendererEl.setAttribute('data-tooltip', `WebGL2 Renderer: ${fullRenderer}`);
 

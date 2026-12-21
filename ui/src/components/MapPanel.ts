@@ -17,7 +17,7 @@ import {
   type MapViewUi,
   type MapWeightUi,
 } from '../lib/mapRequest';
-import { formatSciUnicode } from '../utils/mathFormat';
+import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
 
@@ -51,6 +51,9 @@ export interface MapPanelUpdate {
 
 const FIELDS = buildMapFields(IONS_16.map((t) => t.ion));
 const CB_W = 72;
+const MAX_RASTER_DIM = 4096;
+const MAX_RASTER_PIXELS = 4_194_304;
+const STYLE_ID = 'cgs-map-panel-styles';
 
 const SUPERSCRIPT_MAP: Record<string, string> = {
   '-': '⁻',
@@ -68,6 +71,7 @@ const SUPERSCRIPT_MAP: Record<string, string> = {
 };
 
 function formatCanvasUnit(unit: string): string {
+  if (typeof unit !== 'string') return '';
   return unit
     .replace(/\blog10\b/g, 'log₁₀')
     .replace(/\^([+-]?\d+)/g, (_, exp: string) =>
@@ -80,14 +84,13 @@ function formatCanvasUnit(unit: string): string {
 
 const opts = (items: Array<[string, string]>, sel: string): string =>
   items
-    .map(([v, l]) => `<option value="${v}"${v === sel ? ' selected' : ''}>${l}</option>`)
+    .map(([v, l]) => `<option value="${escapeHtml(v)}"${v === sel ? ' selected' : ''}>${escapeHtml(l)}</option>`)
     .join('');
 
-let stylesMounted = false;
 function ensureStyles(): void {
-  if (stylesMounted) return;
-  stylesMounted = true;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
+  style.id = STYLE_ID;
   style.textContent = `
     .map-panel-root { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
     .map-panel-bar {
@@ -117,6 +120,8 @@ export class MapPanel {
   private isVisible = false;
   private last: MapPanelUpdate | null = null;
   private fetchKey = '';
+  private fetchGen = 0;
+  private fitsDownloadGen = 0;
   private data: FieldMapResponse | null = null;
   private error: string | null = null;
   private abort: AbortController | null = null;
@@ -124,10 +129,12 @@ export class MapPanel {
   private resizeObserver: ResizeObserver | null = null;
   private resizeRafId: number | null = null;
   private errorFlashTimer: number | null = null;
+  private revokeTimers = new Map<number, string>();
+  private cleanupFns: Array<() => void> = [];
   private destroyed = false;
   private image: HTMLCanvasElement | null = null;
   private canvas!: HTMLCanvasElement;
-  private ctx!: CanvasRenderingContext2D;
+  private ctx: CanvasRenderingContext2D | null = null;
   private weightSel!: HTMLSelectElement;
   private depositionSel!: HTMLSelectElement;
   private widthVal!: HTMLElement;
@@ -215,15 +222,21 @@ export class MapPanel {
       </div>
     `;
     this.canvas = this.el.querySelector('canvas')!;
-    this.ctx = this.canvas.getContext('2d')!;
+    this.ctx = this.canvas.getContext('2d');
     this.weightSel = this.el.querySelector('[data-map="weight"]')!;
     this.depositionSel = this.el.querySelector('[data-map="deposition"]')!;
     this.widthVal = this.el.querySelector('[data-map="width-val"]')!;
     this.syncControls();
 
+    const listen = (target: EventTarget, type: string, handler: EventListener): void => {
+      target.addEventListener(type, handler);
+      this.cleanupFns.push(() => target.removeEventListener(type, handler));
+    };
+
     const bindSelect = (key: 'field' | 'method' | 'weight' | 'view' | 'deposition') => {
       const sel = this.el.querySelector<HTMLSelectElement>(`[data-map="${key}"]`)!;
-      sel.addEventListener('change', () => {
+      listen(sel, 'change', () => {
+        if (this.destroyed) return;
         if (key === 'field') this.state.field = sel.value;
         if (key === 'method') this.state.method = sel.value as MapMethodUi;
         if (key === 'weight') this.state.weight = sel.value as MapWeightUi;
@@ -235,14 +248,22 @@ export class MapPanel {
     };
     (['field', 'method', 'weight', 'view', 'deposition'] as const).forEach(bindSelect);
     const width = this.el.querySelector<HTMLInputElement>('[data-map="width"]')!;
-    width.addEventListener('input', () => {
-      this.state.widthRvir = Number(width.value);
+    listen(width, 'input', () => {
+      if (this.destroyed) return;
+      const parsed = Number(width.value);
+      if (!Number.isFinite(parsed) || parsed <= 0) return;
+      this.state.widthRvir = parsed;
       this.syncControls();
     });
-    width.addEventListener('change', () => this.refresh());
-    this.el
-      .querySelector<HTMLButtonElement>('[data-map="fits"]')!
-      .addEventListener('click', () => void this.downloadFits());
+    listen(width, 'change', () => {
+      if (this.destroyed) return;
+      this.refresh();
+    });
+    const fitsBtn = this.el.querySelector<HTMLButtonElement>('[data-map="fits"]')!;
+    listen(fitsBtn, 'click', () => {
+      if (this.destroyed) return;
+      void this.downloadFits();
+    });
   }
 
   private body(): MapRenderBody {
@@ -253,25 +274,56 @@ export class MapPanel {
     const body = this.body();
     this.weightSel.disabled = !weightApplies(body);
     this.depositionSel.disabled = !depositionApplies(body);
-    this.widthVal.innerHTML = `${this.state.widthRvir.toFixed(2)} R<sub>vir</sub>`;
+    const safeWidth =
+      Number.isFinite(this.state.widthRvir) && this.state.widthRvir > 0
+        ? this.state.widthRvir
+        : DEFAULT_MAP_STATE.widthRvir;
+    this.state.widthRvir = safeWidth;
+    const sub = document.createElement('sub');
+    sub.textContent = 'vir';
+    this.widthVal.replaceChildren(`${safeWidth.toFixed(2)} R`, sub);
   }
 
   setVisible(visible: boolean): void {
-    this.isVisible = visible;
-    if (!visible || this.destroyed) return;
+    if (this.destroyed) return;
+    const next = Boolean(visible);
+    this.isVisible = next;
+    if (!next) {
+      if (this.resizeRafId !== null) {
+        if (typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.resizeRafId);
+        }
+        this.resizeRafId = null;
+      }
+      if (this.abort) {
+        this.fetchGen += 1;
+        this.abort.abort();
+        this.abort = null;
+        this.fetchKey = '';
+        this.el.classList.remove('is-loading');
+      }
+      return;
+    }
     this.refresh();
     if (this.resizeRafId !== null) {
-      cancelAnimationFrame(this.resizeRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRafId);
+      }
       this.resizeRafId = null;
     }
-    this.resizeRafId = requestAnimationFrame(() => {
-      this.resizeRafId = null;
-      if (this.destroyed) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = null;
+        if (this.destroyed || !this.isVisible) return;
+        this.resize();
+      });
+    } else {
       this.resize();
-    });
+    }
   }
 
   update(u: MapPanelUpdate): void {
+    if (this.destroyed || !u || typeof u !== 'object') return;
     const themeChanged = this.last?.theme !== u.theme;
     this.last = u;
     if (!this.isVisible) return;
@@ -279,40 +331,92 @@ export class MapPanel {
     if (themeChanged) this.draw();
   }
 
+  private clearErrorFlashTimer(): void {
+    if (this.errorFlashTimer !== null) {
+      window.clearTimeout(this.errorFlashTimer);
+      this.errorFlashTimer = null;
+    }
+  }
+
   private refresh(): void {
-    if (!this.isVisible) return;
+    if (this.destroyed || !this.isVisible) return;
     const body = this.body();
     const key = JSON.stringify([body, this.last?.objectId, this.last?.lastSource]);
     if (key === this.fetchKey) return;
     this.fetchKey = key;
+    this.clearErrorFlashTimer();
+    const gen = (this.fetchGen += 1);
     this.abort?.abort();
     const ctrl = new AbortController();
     this.abort = ctrl;
+    const isStale = (): boolean =>
+      this.destroyed || ctrl.signal.aborted || gen !== this.fetchGen || this.abort !== ctrl;
     this.el.classList.add('is-loading');
-    fetch(`${API_BASE}/api/maps/render`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    })
+    let req: Promise<Response>;
+    try {
+      req = fetch(`${API_BASE}/api/maps/render`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: BINARY_ACCEPT },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      if (!isStale()) {
+        this.error = mapErrorText(err);
+        this.fetchKey = '';
+        this.abort = null;
+        this.el.classList.remove('is-loading');
+        this.draw();
+      }
+      return;
+    }
+    req
       .then(async (res) => {
-        const json = await readPayload<FieldMapResponse & { error?: string }>(res);
-        if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
-        return json as FieldMapResponse;
+        if (isStale()) return null;
+        if (!res || typeof res !== 'object') throw new Error('Empty map response');
+        if (!res.ok) {
+          let serverMsg: string | undefined;
+          try {
+            const errJson = await readPayload<{ error?: unknown }>(res);
+            if (typeof errJson?.error === 'string' && errJson.error.trim()) {
+              serverMsg = errJson.error.trim();
+            }
+          } catch {
+            // non-JSON HTTP error body falls through to HTTP status
+          }
+          throw new Error(serverMsg ?? `HTTP ${res.status}`);
+        }
+        const json = await readPayload<FieldMapResponse>(res);
+        if (isStale()) return null;
+        return json;
       })
       .then((map) => {
-        if (ctrl.signal.aborted) return;
+        if (isStale()) return;
+        if (!map || typeof map !== 'object') {
+          this.data = null;
+          this.image = null;
+          this.error = 'Empty map';
+          return;
+        }
+        const image = this.rasterize(map);
+        if (!image) {
+          this.data = null;
+          this.image = null;
+          this.error = 'Empty map';
+          return;
+        }
         this.data = map;
         this.error = null;
-        this.image = this.rasterize(map);
+        this.image = image;
       })
       .catch((err: unknown) => {
-        if (ctrl.signal.aborted) return;
+        if (isStale()) return;
         this.error = mapErrorText(err);
         this.fetchKey = '';
       })
       .finally(() => {
-        if (ctrl.signal.aborted) return;
+        if (isStale()) return;
+        this.abort = null;
         this.el.classList.remove('is-loading');
         this.draw();
       });
@@ -322,7 +426,26 @@ export class MapPanel {
     return FIELDS.find((f) => f.value === this.state.field)?.signed === true;
   }
 
+  private widenDegenerateRange(value: number): [number, number] {
+    if (!Number.isFinite(value)) return [0, 1];
+    const loUnit = value - 1;
+    const hiUnit = value + 1;
+    if (Number.isFinite(loUnit) && Number.isFinite(hiUnit) && hiUnit > loUnit) {
+      return [loUnit, hiUnit];
+    }
+    const scaled = Math.abs(value) * 1e-3;
+    const loScaled = value - scaled;
+    const hiScaled = value + scaled;
+    if (Number.isFinite(loScaled) && Number.isFinite(hiScaled) && hiScaled > loScaled) {
+      return [loScaled, hiScaled];
+    }
+    if (value > 0) return [value * 0.999, value];
+    if (value < 0) return [value, value * 0.999];
+    return [0, 1];
+  }
+
   private range(map: FieldMapResponse): [number, number] {
+    if (!map || typeof map !== 'object') return this.signed() ? [-1, 1] : [0, 1];
     const p5Ok = typeof map.p5 === 'number' && Number.isFinite(map.p5);
     const p99Ok = typeof map.p99 === 'number' && Number.isFinite(map.p99);
     if (this.signed()) {
@@ -330,32 +453,54 @@ export class MapPanel {
       const a5 = p5Ok ? Math.abs(map.p5) : 0;
       const a99 = p99Ok ? Math.abs(map.p99) : 0;
       const m = Math.max(a5, a99, 1e-6);
-      return [-m, m];
+      return Number.isFinite(m) && m > 0 ? [-m, m] : [-1, 1];
     }
     if (!p5Ok && !p99Ok) return [0, 1];
-    if (!p5Ok) return [map.p99 - 1, map.p99];
-    if (!p99Ok) return [map.p5, map.p5 + 1];
-    return map.p99 > map.p5 ? [map.p5, map.p99] : [map.p5 - 1, map.p5 + 1];
+    if (!p5Ok) {
+      const lo = map.p99 - 1;
+      return Number.isFinite(lo) && map.p99 > lo ? [lo, map.p99] : this.widenDegenerateRange(map.p99);
+    }
+    if (!p99Ok) {
+      const hi = map.p5 + 1;
+      return Number.isFinite(hi) && hi > map.p5 ? [map.p5, hi] : this.widenDegenerateRange(map.p5);
+    }
+    return map.p99 > map.p5 ? [map.p5, map.p99] : this.widenDegenerateRange(map.p5);
   }
 
   private rasterize(map: FieldMapResponse): HTMLCanvasElement | null {
-    const { width: w, height: h } = map;
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    if (!map || typeof map !== 'object') return null;
+    const { width: w, height: h, values } = map;
+    if (!Number.isInteger(w) || !Number.isInteger(h) || w <= 0 || h <= 0) {
+      return null;
+    }
+    if (w > MAX_RASTER_DIM || h > MAX_RASTER_DIM || w * h > MAX_RASTER_PIXELS) {
+      return null;
+    }
+    if (
+      !values ||
+      typeof values !== 'object' ||
+      typeof values.length !== 'number' ||
+      !Number.isFinite(values.length) ||
+      values.length < w * h
+    ) {
       return null;
     }
     const off = document.createElement('canvas');
     off.width = w;
     off.height = h;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return null;
     const img = octx.createImageData(w, h);
     const table = lut(this.signed() ? 'coolwarm' : 'inferno');
     const [lo, hi] = this.range(map);
+    let finiteCount = 0;
     for (let y = 0; y < h; y++) {
       // map row 0 is the bottom edge (-half along the up axis)
       const dst = (h - 1 - y) * w;
       for (let x = 0; x < w; x++) {
-        const v = map.values[y * w + x];
-        if (v == null || !Number.isFinite(v)) continue;
+        const v = values[y * w + x];
+        if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        finiteCount += 1;
         const idx = lutOffset(v, lo, hi);
         const o = (dst + x) * 4;
         img.data[o] = table[idx];
@@ -364,16 +509,18 @@ export class MapPanel {
         img.data[o + 3] = 255;
       }
     }
+    if (finiteCount === 0) return null;
     octx.putImageData(img, 0, 0);
     return off;
   }
 
   resize(): void {
-    if (!this.isVisible) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.destroyed || !this.isVisible || !this.ctx) return;
+    const rawDpr = window.devicePixelRatio;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
-    if (w > 0 && h > 0) {
+    if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -382,10 +529,10 @@ export class MapPanel {
   }
 
   private draw(): void {
-    if (!this.isVisible) return;
+    if (this.destroyed || !this.isVisible || !this.ctx) return;
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
-    if (w <= 0 || h <= 0) return;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     this.drawToContext(this.ctx, w, h, undefined, false);
   }
 
@@ -396,6 +543,7 @@ export class MapPanel {
     themeOverride?: 'light' | 'dark',
     fillBackground = false,
   ): void {
+    if (!ctx || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     const domIsLight =
       typeof document !== 'undefined' &&
       document.documentElement.getAttribute('data-theme') === 'light';
@@ -440,14 +588,16 @@ export class MapPanel {
     // physical width label under the image
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
+    const extent = 2 * this.data.half_extent_kpc;
     const extentLabel =
-      typeof this.data.half_extent_kpc === 'number' && Number.isFinite(this.data.half_extent_kpc)
-        ? `${Math.round(2 * this.data.half_extent_kpc)} kpc`
+      typeof this.data.half_extent_kpc === 'number' && Number.isFinite(extent) && extent >= 0
+        ? `${Math.round(extent)} kpc`
         : '— kpc';
     ctx.fillText(extentLabel, x0, y0 + side + 3);
     ctx.textAlign = 'right';
+    const snapName = typeof this.data.snapshot_name === 'string' ? this.data.snapshot_name : '';
     ctx.fillText(
-      [this.data.snapshot_name, ionSourceTag(this.data)].filter(Boolean).join('  '),
+      [snapName, ionSourceTag(this.data)].filter(Boolean).join('  '),
       x0 + side,
       y0 + side + 3,
     );
@@ -466,9 +616,10 @@ export class MapPanel {
     const [lo, hi] = this.range(this.data);
     const fmt = (v: number): string => {
       if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
-      return Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
-        ? formatSciUnicode(v, 1)
-        : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+      const safeV = v === 0 ? 0 : v;
+      return Math.abs(safeV) >= 1e4 || (Math.abs(safeV) < 1e-2 && safeV !== 0)
+        ? formatSciUnicode(safeV, 1)
+        : safeV.toFixed(Math.abs(safeV) >= 100 ? 0 : 1);
     };
     ctx.fillStyle = text;
     ctx.textAlign = 'left';
@@ -493,61 +644,102 @@ export class MapPanel {
     h: number,
     themeOverride?: 'light' | 'dark',
   ): void {
-    if (w <= 0 || h <= 0) return;
+    if (!ctx || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     this.drawToContext(ctx, w, h, themeOverride, true);
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
+    this.isVisible = false;
+    this.fetchGen += 1;
+    this.fitsDownloadGen += 1;
     if (this.resizeRafId !== null) {
-      cancelAnimationFrame(this.resizeRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRafId);
+      }
       this.resizeRafId = null;
     }
     if (this.errorFlashTimer !== null) {
       window.clearTimeout(this.errorFlashTimer);
       this.errorFlashTimer = null;
     }
+    for (const [timerId, url] of this.revokeTimers) {
+      window.clearTimeout(timerId);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore revoke failures during teardown
+      }
+    }
+    this.revokeTimers.clear();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.abort?.abort();
     this.abort = null;
     this.fitsDownloadAbort?.abort();
     this.fitsDownloadAbort = null;
+    for (const fn of this.cleanupFns) {
+      fn();
+    }
+    this.cleanupFns = [];
+    this.el.classList.remove('is-loading');
+    this.data = null;
+    this.image = null;
   }
 
   private async downloadFits(): Promise<void> {
     if (this.destroyed) return;
+    const gen = (this.fitsDownloadGen += 1);
     this.fitsDownloadAbort?.abort();
     const ctrl = new AbortController();
     this.fitsDownloadAbort = ctrl;
+    const isStale = (): boolean =>
+      this.destroyed || ctrl.signal.aborted || gen !== this.fitsDownloadGen || this.fitsDownloadAbort !== ctrl;
+    const body = this.body();
     try {
       const res = await fetch(`${API_BASE}/api/maps/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.body()),
+        body: JSON.stringify(body),
         signal: ctrl.signal,
       });
-      if (this.destroyed || ctrl.signal.aborted) return;
+      if (isStale()) return;
+      if (!res || typeof res !== 'object') throw new Error('Empty FITS response');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
-      if (this.destroyed || ctrl.signal.aborted) return;
+      if (isStale()) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `halosight_map_${this.state.field}_${this.state.method}.fits`;
+      a.download = `halosight_map_${body.field}_${body.method}.fits`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      if (this.destroyed || typeof window === 'undefined') {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore revoke errors
+        }
+        return;
+      }
+      const timerId = window.setTimeout(() => {
+        this.revokeTimers.delete(timerId);
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore revoke errors
+        }
+      }, 4000);
+      this.revokeTimers.set(timerId, url);
     } catch (err) {
-      if (this.destroyed || ctrl.signal.aborted) return;
+      if (isStale()) return;
       // a failed download only flashes its error; the map stays usable
       const msg = mapErrorText(err);
       this.error = msg;
       this.draw();
-      if (this.errorFlashTimer !== null) {
-        window.clearTimeout(this.errorFlashTimer);
-      }
+      this.clearErrorFlashTimer();
       this.errorFlashTimer = window.setTimeout(() => {
         this.errorFlashTimer = null;
         if (this.destroyed) return;
