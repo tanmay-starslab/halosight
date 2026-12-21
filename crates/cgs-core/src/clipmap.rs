@@ -64,17 +64,40 @@ impl ClipmapHysteresis {
         new_center: [f64; 3],
         new_half_size: f64,
     ) -> bool {
+        if !self.pan_threshold_frac.is_finite()
+            || !self.zoom_ratio_threshold.is_finite()
+            || !cur_half_size.is_finite()
+            || !new_half_size.is_finite()
+            || !cur_center.iter().all(|v| v.is_finite())
+            || !new_center.iter().all(|v| v.is_finite())
+        {
+            return true;
+        }
         let cur_h = cur_half_size.max(1e-9);
         let new_h = new_half_size.max(1e-9);
         let dx = new_center[0] - cur_center[0];
         let dy = new_center[1] - cur_center[1];
         let dz = new_center[2] - cur_center[2];
+        if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+            return true;
+        }
         let drift_thresh = self.pan_threshold_frac * cur_h;
-        if drift_thresh < 0.0 || dx * dx + dy * dy + dz * dz > drift_thresh * drift_thresh {
+        if drift_thresh < 0.0 || !drift_thresh.is_finite() {
+            return true;
+        }
+        let drift_sq = dx * dx + dy * dy + dz * dz;
+        let thresh_sq = drift_thresh * drift_thresh;
+        let pan_exceeded = if drift_sq.is_finite() && thresh_sq.is_finite() {
+            drift_sq > thresh_sq
+        } else {
+            let drift = dx.hypot(dy).hypot(dz);
+            !drift.is_finite() || drift > drift_thresh
+        };
+        if pan_exceeded {
             return true;
         }
         let ratio = (new_h / cur_h).max(cur_h / new_h);
-        ratio > self.zoom_ratio_threshold
+        !ratio.is_finite() || ratio > self.zoom_ratio_threshold
     }
 }
 
@@ -122,6 +145,34 @@ impl AdaptiveClipmapBrick {
     /// are shared linearly between both grids, so deep zooms stay volume-filling and continuous.
     /// Each voxel is the kernel-normalised mean (volume-weighted for densities, mass-weighted
     /// otherwise). With `meta.periodic`, cells are placed at their image nearest the centre.
+    fn empty_brick(
+        center_kpc: [f64; 3],
+        half_size_kpc: f64,
+        resolution: usize,
+        voxel_size_kpc: f64,
+        field: VolumeField,
+        t0: Instant,
+    ) -> Self {
+        let total_voxels = resolution
+            .checked_mul(resolution)
+            .and_then(|n2| n2.checked_mul(resolution))
+            .unwrap_or(0);
+        Self {
+            center_kpc,
+            half_size_kpc,
+            resolution,
+            voxel_size_kpc,
+            field,
+            active_cells_used: 0,
+            non_empty_voxels: 0,
+            min_val: 0.0,
+            max_val: 1.0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            values: vec![f32::NAN; total_voxels],
+            quantized_u8: vec![0; total_voxels],
+        }
+    }
+
     pub fn build(
         snapshot: &GasSnapshot,
         index: Option<&SpatialIndex>,
@@ -133,16 +184,52 @@ impl AdaptiveClipmapBrick {
     ) -> Self {
         let t0 = Instant::now();
         let n = resolution.clamp(16, 256);
-        let n2 = n * n;
-        let total_voxels = n * n2;
+        let Some(n2) = n.checked_mul(n) else {
+            return Self::empty_brick(center_kpc, 0.0, 0, 0.0, field, t0);
+        };
+        let Some(total_voxels) = n.checked_mul(n2) else {
+            return Self::empty_brick(center_kpc, 0.0, 0, 0.0, field, t0);
+        };
+        if !half_size_kpc.is_finite() || half_size_kpc <= 0.0 {
+            return Self::empty_brick(center_kpc, 0.0, n, 0.0, field, t0);
+        }
         let hw = half_size_kpc.max(MIN_HALF_SIZE_KPC);
-        let voxel_size_kpc = (2.0 * hw) / (n as f64);
+        let span_kpc = 2.0 * hw;
+        let voxel_size_kpc = span_kpc / (n as f64);
         let inv_dx = 1.0 / voxel_size_kpc;
-        let z_red = redshift.unwrap_or(snapshot.meta.redshift);
+        let raw_z_red = redshift.unwrap_or(snapshot.meta.redshift);
+        let z_red = if raw_z_red.is_finite() {
+            raw_z_red.max(0.0)
+        } else {
+            0.0
+        };
 
         let min_x = center_kpc[0] - hw;
         let min_y = center_kpc[1] - hw;
         let min_z = center_kpc[2] - hw;
+        let max_x = center_kpc[0] + hw;
+        let max_y = center_kpc[1] + hw;
+        let max_z = center_kpc[2] + hw;
+        if !center_kpc.iter().all(|v| v.is_finite())
+            || !span_kpc.is_finite()
+            || !voxel_size_kpc.is_finite()
+            || voxel_size_kpc <= 0.0
+            || !inv_dx.is_finite()
+            || inv_dx <= 0.0
+            || !min_x.is_finite()
+            || !min_y.is_finite()
+            || !min_z.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || !max_z.is_finite()
+        {
+            return Self::empty_brick(center_kpc, hw, n, 0.0, field, t0);
+        }
+
+        let n_snap = snapshot_cell_count(snapshot);
+        if n_snap == 0 {
+            return Self::empty_brick(center_kpc, hw, n, voxel_size_kpc, field, t0);
+        }
 
         let is_extensive = field.is_extensive_density();
         let is_vel = field.is_linear_velocity();
@@ -168,9 +255,15 @@ impl AdaptiveClipmapBrick {
         let classify_cell = |fine: &mut Vec<ActiveBrickCell>,
                              coarse: &mut Vec<ActiveBrickCell>,
                              cid: usize| {
+            if cid >= n_snap {
+                return;
+            }
             let gx = ((image(snapshot.x_kpc[cid], center_kpc[0]) - min_x) * inv_dx) as f32;
             let gy = ((image(snapshot.y_kpc[cid], center_kpc[1]) - min_y) * inv_dx) as f32;
             let gz = ((image(snapshot.z_kpc[cid], center_kpc[2]) - min_z) * inv_dx) as f32;
+            if !gx.is_finite() || !gy.is_finite() || !gz.is_finite() {
+                return;
+            }
 
             let (vol_opt, h_kpc) = cell_volume_and_hsml_kpc(
                 snapshot.mass_msun[cid],
@@ -179,6 +272,9 @@ impl AdaptiveClipmapBrick {
                 snapshot.cell_x_h(cid),
             );
             let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
+            if !raw_rad_vox.is_finite() || raw_rad_vox <= 0.0 {
+                return;
+            }
 
             if !(gx + raw_rad_vox >= 0.0
                 && gx - raw_rad_vox < n_f32
@@ -209,13 +305,21 @@ impl AdaptiveClipmapBrick {
             // sum ripples by about 0.2 dex with the ~8 neighbours of h = 2 r_eq.
             let (num, den) = if is_extensive {
                 let vol = vol_opt.unwrap_or_else(|| {
-                    let r = (snapshot.hsml_kpc[cid] as f64 * 0.5).max(1e-4);
+                    let h_raw = snapshot.hsml_kpc[cid] as f64;
+                    let r = if h_raw.is_finite() && h_raw > 0.0 {
+                        (h_raw * 0.5).max(1e-4)
+                    } else {
+                        1e-4
+                    };
                     (4.0 / 3.0) * std::f64::consts::PI * r * r * r
                 });
                 (val_lin * vol, vol)
             } else {
                 (m * val_lin, m)
             };
+            if !num.is_finite() || !den.is_finite() || den <= 0.0 {
+                return;
+            }
 
             // Share of the cell on the coarse grid: 0 below BLEND_LO_VOX, 1 above BLEND_HI_VOX.
             let t = ((raw_rad_vox - BLEND_LO_VOX) / (BLEND_HI_VOX - BLEND_LO_VOX)).clamp(0.0, 1.0)
@@ -223,13 +327,14 @@ impl AdaptiveClipmapBrick {
             let mut in_fine = false;
             if t < 1.0 {
                 let r_f64 = raw_rad_vox as f64;
+                let weight_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
                 let ix0 = ((gx - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
                 let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
                 let iy0 = ((gy - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
                 let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
                 let iz0 = ((gz - raw_rad_vox).floor() as isize).clamp(0, n_max) as usize;
                 let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-                if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
+                if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 && weight_scale.is_finite() {
                     in_fine = true;
                     fine.push(ActiveBrickCell {
                         cid,
@@ -240,7 +345,7 @@ impl AdaptiveClipmapBrick {
                         rad_vox: raw_rad_vox,
                         num: num * (1.0 - t),
                         den: den * (1.0 - t),
-                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        weight_scale,
                         ix0,
                         ix1,
                         iy0,
@@ -255,7 +360,12 @@ impl AdaptiveClipmapBrick {
                 let cgy = (gy as f64 * coarse_scale) as f32;
                 let cgz = (gz as f64 * coarse_scale) as f32;
                 let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).max(1.5);
-                if cgx + crad >= 0.0
+                if cgx.is_finite()
+                    && cgy.is_finite()
+                    && cgz.is_finite()
+                    && crad.is_finite()
+                    && crad > 0.0
+                    && cgx + crad >= 0.0
                     && cgx - crad < nc_f32
                     && cgy + crad >= 0.0
                     && cgy - crad < nc_f32
@@ -263,13 +373,14 @@ impl AdaptiveClipmapBrick {
                     && cgz - crad < nc_f32
                 {
                     let r_f64 = crad as f64;
+                    let weight_scale = M4_3D_NORM / (r_f64 * r_f64 * r_f64);
                     let ix0 = ((cgx - crad).floor() as isize).clamp(0, nc_max) as usize;
                     let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
                     let iy0 = ((cgy - crad).floor() as isize).clamp(0, nc_max) as usize;
                     let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
                     let iz0 = ((cgz - crad).floor() as isize).clamp(0, nc_max) as usize;
                     let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
-                    if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 {
+                    if ix0 <= ix1 && iy0 <= iy1 && iz0 <= iz1 && weight_scale.is_finite() {
                         coarse.push(ActiveBrickCell {
                             cid,
                             blended: in_fine,
@@ -279,7 +390,7 @@ impl AdaptiveClipmapBrick {
                             rad_vox: crad,
                             num: num * t,
                             den: den * t,
-                            weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                            weight_scale,
                             ix0,
                             ix1,
                             iy0,
@@ -309,7 +420,10 @@ impl AdaptiveClipmapBrick {
         // otherwise fuse culling and classification into a single parallel pass (zero candidate_ids
         // Vec allocation and zero duplicate cbrt() calls).
         let (mut fine_cells, mut coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
-            if let Some(idx) = index {
+            if let Some(idx) = index.filter(|idx| {
+                idx.max_kernel_kpc.is_finite()
+                    && idx.center_kpc.iter().all(|v| v.is_finite())
+            }) {
                 // classify_cell accepts a cell whose centre lies in the brick grown by its deposit
                 // radius max(h, GAS_H_MIN_VOX voxels) on every axis, i.e. within sqrt(3)(hw + rad)
                 // of the centre; one extra voxel absorbs f32 rounding. Over-inclusion is harmless
@@ -340,46 +454,62 @@ impl AdaptiveClipmapBrick {
                 let cull_r = (3.0_f64.sqrt() * (hw + max_rad + c_abs * f32::EPSILON as f64)
                     * (1.0 + 1e-5)
                     + voxel_size_kpc) as f32;
-                let query = |shift: [f64; 3]| {
-                    idx.within_radius(
-                        [
-                            (query_center[0] + shift[0]) as f32,
-                            (query_center[1] + shift[1]) as f32,
-                            (query_center[2] + shift[2]) as f32,
-                        ],
-                        cull_r,
-                    )
-                };
-                let candidate_ids = if periodic {
-                    // A cell reaches the brick through image p + kL iff p lies within cull_r of
-                    // centre - kL; the 27 shifts cover cells stored within one period of the centre.
-                    let mut ids = Vec::new();
-                    for kx in [-1.0, 0.0, 1.0] {
-                        for ky in [-1.0, 0.0, 1.0] {
-                            for kz in [-1.0, 0.0, 1.0] {
-                                let l = period_kpc;
-                                ids.extend(query([kx * l, ky * l, kz * l]));
+                let query_ok = query_center.iter().all(|v| v.is_finite())
+                    && cull_r.is_finite()
+                    && cull_r >= 0.0;
+                if query_ok {
+                    let query = |shift: [f64; 3]| -> Vec<usize> {
+                        let qx = (query_center[0] + shift[0]) as f32;
+                        let qy = (query_center[1] + shift[1]) as f32;
+                        let qz = (query_center[2] + shift[2]) as f32;
+                        if qx.is_finite() && qy.is_finite() && qz.is_finite() {
+                            idx.within_radius([qx, qy, qz], cull_r)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    let candidate_ids = if periodic {
+                        // A cell reaches the brick through image p + kL iff p lies within cull_r of
+                        // centre - kL; the 27 shifts cover cells stored within one period of the centre.
+                        let mut ids = Vec::new();
+                        for kx in [-1.0, 0.0, 1.0] {
+                            for ky in [-1.0, 0.0, 1.0] {
+                                for kz in [-1.0, 0.0, 1.0] {
+                                    let l = period_kpc;
+                                    ids.extend(query([kx * l, ky * l, kz * l]));
+                                }
                             }
                         }
-                    }
-                    ids.sort_unstable();
-                    ids.dedup();
-                    ids
+                        ids.sort_unstable();
+                        ids.dedup();
+                        ids
+                    } else {
+                        query([0.0; 3])
+                    };
+                    candidate_ids
+                        .par_iter()
+                        .fold(
+                            || (Vec::new(), Vec::new()),
+                            |(mut fine, mut coarse), &cid| {
+                                classify_cell(&mut fine, &mut coarse, cid);
+                                (fine, coarse)
+                            },
+                        )
+                        .reduce(|| (Vec::new(), Vec::new()), merge_pair)
                 } else {
-                    query([0.0; 3])
-                };
-                candidate_ids
-                    .par_iter()
-                    .fold(
-                        || (Vec::new(), Vec::new()),
-                        |(mut fine, mut coarse), &cid| {
-                            classify_cell(&mut fine, &mut coarse, cid);
-                            (fine, coarse)
-                        },
-                    )
-                    .reduce(|| (Vec::new(), Vec::new()), merge_pair)
+                    (0..n_snap)
+                        .into_par_iter()
+                        .fold(
+                            || (Vec::new(), Vec::new()),
+                            |(mut fine, mut coarse), cid| {
+                                classify_cell(&mut fine, &mut coarse, cid);
+                                (fine, coarse)
+                            },
+                        )
+                        .reduce(|| (Vec::new(), Vec::new()), merge_pair)
+                }
             } else {
-                (0..snapshot.len())
+                (0..n_snap)
                     .into_par_iter()
                     .fold(
                         || (Vec::new(), Vec::new()),
@@ -400,10 +530,15 @@ impl AdaptiveClipmapBrick {
 
         // 1. Deposit large-kernel cells onto the coarse nc^3 lattice (if any)
         let (coarse_num, coarse_den) = if !coarse_cells.is_empty() {
-            let nc2 = nc * nc;
+            let Some(nc2) = nc.checked_mul(nc) else {
+                return Self::empty_brick(center_kpc, hw, n, voxel_size_kpc, field, t0);
+            };
+            let Some(nc3) = nc.checked_mul(nc2) else {
+                return Self::empty_brick(center_kpc, hw, n, voxel_size_kpc, field, t0);
+            };
             let (c_offsets, c_indices) = build_z_buckets_csr(&coarse_cells, nc);
-            let mut c_num = vec![0.0_f64; nc * nc2];
-            let mut c_den = vec![0.0_f64; nc * nc2];
+            let mut c_num = vec![0.0_f64; nc3];
+            let mut c_den = vec![0.0_f64; nc3];
             c_num
                 .par_chunks_mut(nc2)
                 .zip(c_den.par_chunks_mut(nc2))
@@ -511,7 +646,7 @@ impl AdaptiveClipmapBrick {
                 || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
                 |(mn1, mx1, c1), (mn2, mx2, c2)| (mn1.min(mn2), mx1.max(mx2), c1 + c2),
             );
-        if !min_val.is_finite() {
+        if !min_val.is_finite() || !max_val.is_finite() {
             min_val = 0.0;
             max_val = 1.0;
         }
@@ -574,6 +709,12 @@ impl AdaptiveClipmapBrick {
         hysteresis: &ClipmapHysteresis,
         redshift: Option<f64>,
     ) -> bool {
+        if !new_center_kpc.iter().all(|v| v.is_finite())
+            || !new_half_size_kpc.is_finite()
+            || new_half_size_kpc <= 0.0
+        {
+            return false;
+        }
         if !self.needs_rebuild(new_center_kpc, new_half_size_kpc, hysteresis) {
             return false;
         }
@@ -590,10 +731,22 @@ impl AdaptiveClipmapBrick {
     }
 
     /// Read a voxel `(ix, iy, iz)` in WebGL2 x-fastest order.
+    /// Returns `NaN` if any coordinate is out of bounds or indexing overflows.
     #[inline]
     pub fn sample_voxel(&self, ix: usize, iy: usize, iz: usize) -> f32 {
         let n = self.resolution;
-        self.values[ix + n * (iy + n * iz)]
+        if ix >= n || iy >= n || iz >= n {
+            return f32::NAN;
+        }
+        let Some(idx) = iz
+            .checked_mul(n)
+            .and_then(|v| v.checked_add(iy))
+            .and_then(|v| v.checked_mul(n))
+            .and_then(|v| v.checked_add(ix))
+        else {
+            return f32::NAN;
+        };
+        self.values.get(idx).copied().unwrap_or(f32::NAN)
     }
 
     /// GPU 3D texture VRAM footprint in bytes (`N^3` bytes for scalar `R8` texture).
@@ -605,7 +758,10 @@ impl AdaptiveClipmapBrick {
     /// Total host memory footprint of this brick's `f32` + `u8` voxel buffers in bytes.
     #[inline]
     pub fn memory_bytes(&self) -> usize {
-        self.values.len() * std::mem::size_of::<f32>() + self.quantized_u8.len()
+        self.values
+            .len()
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(self.quantized_u8.len())
     }
 }
 
@@ -629,9 +785,30 @@ impl AdaptiveClipmapCascade {
         cam_dist_kpc: f64,
         fov_deg: f64,
     ) -> [f64; 3] {
-        let tan_half = (0.5 * fov_deg.clamp(1.0, 175.0).to_radians()).tan();
-        let max_h2 = (0.25 * global_half_width_kpc).max(1e-4);
-        let h2 = (1.2 * cam_dist_kpc.max(1e-4) * tan_half).clamp(1e-4, max_h2);
+        let fov = if fov_deg.is_finite() {
+            fov_deg.clamp(1.0, 175.0)
+        } else {
+            45.0
+        };
+        let tan_half = (0.5 * fov).to_radians().tan();
+        let max_h2 = if global_half_width_kpc.is_finite() {
+            (0.25 * global_half_width_kpc).max(1e-4)
+        } else {
+            1e-4
+        };
+        let dist = if cam_dist_kpc.is_finite() {
+            cam_dist_kpc.max(1e-4)
+        } else if cam_dist_kpc.is_infinite() && cam_dist_kpc.is_sign_positive() {
+            max_h2
+        } else {
+            1e-4
+        };
+        let h2_raw = 1.2 * dist * tan_half;
+        let h2 = if h2_raw.is_finite() {
+            h2_raw.clamp(1e-4, max_h2)
+        } else {
+            max_h2
+        };
         [h2, 0.25 * h2, 0.0625 * h2]
     }
 
@@ -673,6 +850,13 @@ impl AdaptiveClipmapCascade {
         fov_deg: f64,
         redshift: Option<f64>,
     ) -> bool {
+        if !new_focus_kpc.iter().all(|v| v.is_finite())
+            || !global_half_width_kpc.is_finite()
+            || !new_cam_dist_kpc.is_finite()
+            || !fov_deg.is_finite()
+        {
+            return false;
+        }
         let halves =
             Self::compute_level_half_sizes(global_half_width_kpc, new_cam_dist_kpc, fov_deg);
         let hysteresis = self.hysteresis;
@@ -719,18 +903,39 @@ fn splat_slab(
     num_slab: &mut [f64],
     den_slab: &mut [f64],
 ) {
+    let Some(slab_len) = n.checked_mul(n) else {
+        return;
+    };
+    if iz >= n || num_slab.len() < slab_len || den_slab.len() < slab_len {
+        return;
+    }
     let fz = iz as f32 + 0.5;
     for &a_idx in bucket {
-        let c = &cells[a_idx as usize];
+        let Some(c) = cells.get(a_idx as usize) else {
+            continue;
+        };
+        if !c.gx.is_finite()
+            || !c.gy.is_finite()
+            || !c.gz.is_finite()
+            || !c.rad_vox.is_finite()
+            || c.rad_vox <= 0.0
+            || c.iy1 >= n
+            || c.ix1 >= n
+        {
+            continue;
+        }
         let dz = fz - c.gz;
         let dz2 = dz * dz;
         let r2 = c.rad_vox * c.rad_vox;
-        if dz2 >= r2 {
+        if !r2.is_finite() || dz2 >= r2 {
             continue;
         }
         let inv_r = 1.0 / c.rad_vox;
         let num_w = c.num * c.weight_scale;
         let den_w = c.den * c.weight_scale;
+        if !inv_r.is_finite() || !num_w.is_finite() || !den_w.is_finite() {
+            continue;
+        }
         let ix0_i = c.ix0 as isize;
         let ix1_i = c.ix1 as isize;
         for iy in c.iy0..=c.iy1 {
@@ -763,14 +968,19 @@ fn splat_slab(
 /// Build a flat pre-sized CSR/prefix-sum `u32` z-bucket index `(offsets, indices)` for `cells`
 /// spanning `0..num_slices`, avoiding per-bucket Vec reallocations and halving bucket RAM vs `usize`.
 fn build_z_buckets_csr(cells: &[ActiveBrickCell], num_slices: usize) -> (Vec<usize>, Vec<u32>) {
+    if num_slices == 0 || cells.is_empty() || u32::try_from(cells.len() - 1).is_err() {
+        return (vec![0usize; num_slices.saturating_add(1)], Vec::new());
+    }
     let counts = if cells.len() >= 16_384 {
         cells
             .par_chunks(8_192)
             .map(|chunk| {
                 let mut local = vec![0usize; num_slices];
                 for c in chunk {
-                    for slot in &mut local[c.iz0..=c.iz1] {
-                        *slot += 1;
+                    if c.iz0 <= c.iz1 && c.iz1 < num_slices {
+                        for slot in &mut local[c.iz0..=c.iz1] {
+                            *slot += 1;
+                        }
                     }
                 }
                 local
@@ -787,31 +997,55 @@ fn build_z_buckets_csr(cells: &[ActiveBrickCell], num_slices: usize) -> (Vec<usi
     } else {
         let mut local = vec![0usize; num_slices];
         for c in cells {
-            for slot in &mut local[c.iz0..=c.iz1] {
-                *slot += 1;
+            if c.iz0 <= c.iz1 && c.iz1 < num_slices {
+                for slot in &mut local[c.iz0..=c.iz1] {
+                    *slot += 1;
+                }
             }
         }
         local
     };
 
-    let mut offsets = Vec::with_capacity(num_slices + 1);
+    let mut offsets = Vec::with_capacity(num_slices.saturating_add(1));
     let mut total = 0usize;
     offsets.push(0);
     for &cnt in &counts {
-        total += cnt;
+        let Some(next) = total.checked_add(cnt) else {
+            return (vec![0usize; num_slices.saturating_add(1)], Vec::new());
+        };
+        total = next;
         offsets.push(total);
     }
 
     let mut indices = vec![0u32; total];
     let mut cursor = offsets[..num_slices].to_vec();
     for (idx, c) in cells.iter().enumerate() {
-        let idx_u32 = idx as u32;
-        for pos in &mut cursor[c.iz0..=c.iz1] {
-            indices[*pos] = idx_u32;
-            *pos += 1;
+        if c.iz0 <= c.iz1 && c.iz1 < num_slices {
+            let idx_u32 = idx as u32;
+            for pos in &mut cursor[c.iz0..=c.iz1] {
+                indices[*pos] = idx_u32;
+                *pos += 1;
+            }
         }
     }
     (offsets, indices)
+}
+
+#[inline]
+fn snapshot_cell_count(snapshot: &GasSnapshot) -> usize {
+    snapshot
+        .x_kpc
+        .len()
+        .min(snapshot.y_kpc.len())
+        .min(snapshot.z_kpc.len())
+        .min(snapshot.nh_cm3.len())
+        .min(snapshot.temp_k.len())
+        .min(snapshot.metallicity_zsun.len())
+        .min(snapshot.vx_kms.len())
+        .min(snapshot.vy_kms.len())
+        .min(snapshot.vz_kms.len())
+        .min(snapshot.mass_msun.len())
+        .min(snapshot.hsml_kpc.len())
 }
 
 #[inline]
@@ -824,7 +1058,12 @@ fn cell_volume_and_hsml_kpc(
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
-    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
+    let valid_hsml = if hsml.is_finite() && hsml > 0.0 {
+        hsml
+    } else {
+        0.0
+    };
+    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() && x_h.is_finite() && x_h > 0.0 {
         let rho_cgs = (nh * PROTON_MASS_G / x_h).max(1e-40);
         let vol_kpc3 = (m * MSUN_OVER_KPC3) / rho_cgs;
         let vol_opt = if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
@@ -834,16 +1073,11 @@ fn cell_volume_and_hsml_kpc(
         };
         let h_gas = gas_kernel_kpc(vol_kpc3);
         if h_gas.is_finite() && h_gas > 0.0 {
-            let h = if hsml.is_finite() && hsml > 0.0 {
-                h_gas.max(hsml)
-            } else {
-                h_gas
-            };
-            return (vol_opt, h);
+            return (vol_opt, h_gas.max(valid_hsml));
         }
-        return (vol_opt, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 });
+        return (vol_opt, valid_hsml);
     }
-    (None, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 })
+    (None, valid_hsml)
 }
 
 /// Cell volume `m / rho` [kpc^3] using per-cell hydrogen mass fraction `x_h`, evaluated exactly
@@ -854,7 +1088,7 @@ fn cell_volume_and_hsml_kpc(
 pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32, x_h: f64) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
-    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
+    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() && x_h.is_finite() && x_h > 0.0 {
         let vol_kpc3 = (m * MSUN_OVER_KPC3) / (nh * PROTON_MASS_G / x_h).max(1e-40);
         if vol_kpc3.is_finite() {
             return vol_kpc3;
@@ -866,6 +1100,9 @@ pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32, x_h: f64) -> f64
 /// Gas kernel radius `2 r_eq` [kpc] of a cell with volume `vol_kpc3`; monotone in its argument.
 #[inline]
 pub(crate) fn gas_kernel_kpc(vol_kpc3: f64) -> f64 {
+    if !vol_kpc3.is_finite() || vol_kpc3 <= 0.0 {
+        return 0.0;
+    }
     2.0 * (vol_kpc3 * THREE_OVER_FOUR_PI).cbrt()
 }
 
@@ -888,7 +1125,7 @@ fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64
 
 #[inline]
 fn sph_cubic_spline(q: f64) -> f64 {
-    if q >= 1.0 {
+    if !q.is_finite() || q < 0.0 || q >= 1.0 {
         0.0
     } else if q <= 0.5 {
         1.0 - 6.0 * q * q + 6.0 * q * q * q
@@ -1923,5 +2160,266 @@ mod tests {
         assert_eq!(cascade.levels[2].center_kpc, pan);
         // A second identical update is a no-op.
         assert!(!cascade.update_if_needed(&snap, None, pan, global_hw, cam, fov, None));
+    }
+
+    #[test]
+    fn r8_clipmap_invalid_resolution_bounds_and_zero_size() {
+        let snap = make_mixed_fine_coarse_snapshot();
+
+        // resolution 0 clamps to 16; oversized resolution clamps to 256 (fast empty-snapshot path).
+        let low = AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 20.0, 0, VolumeField::NH, None);
+        assert_eq!(low.resolution, 16);
+        assert_eq!(low.values.len(), 16 * 16 * 16);
+        assert_eq!(low.quantized_u8.len(), 16 * 16 * 16);
+
+        let mut empty_snap = uniform_snapshot(1);
+        empty_snap.x_kpc.clear();
+        empty_snap.y_kpc.clear();
+        empty_snap.z_kpc.clear();
+        let high = AdaptiveClipmapBrick::build(
+            &empty_snap,
+            None,
+            [0.0; 3],
+            20.0,
+            512,
+            VolumeField::NH,
+            None,
+        );
+        assert_eq!(high.resolution, 256);
+        assert_eq!(high.active_cells_used, 0);
+        assert_eq!(high.non_empty_voxels, 0);
+        assert_eq!(high.values.len(), 256 * 256 * 256);
+        assert_eq!(high.quantized_u8.len(), 256 * 256 * 256);
+        assert_eq!((high.min_val, high.max_val), (0.0, 1.0));
+
+        // Truncated/mismatched snapshot columns do not panic.
+        let mut trunc = uniform_snapshot(4);
+        trunc.temp_k.truncate(2);
+        let trunc_brick =
+            AdaptiveClipmapBrick::build(&trunc, None, [0.0; 3], 5.0, 16, VolumeField::T, None);
+        assert!(trunc_brick.active_cells_used <= 2);
+
+        // Zero, negative, non-finite, and overflowing clip bounds return empty bricks safely.
+        for bad_hw in [
+            0.0,
+            -0.0,
+            -10.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e308,
+        ] {
+            let b = AdaptiveClipmapBrick::build(
+                &snap,
+                None,
+                [0.0; 3],
+                bad_hw,
+                16,
+                VolumeField::NH,
+                None,
+            );
+            assert_eq!(b.active_cells_used, 0, "bad_hw={bad_hw}");
+            assert_eq!(b.non_empty_voxels, 0, "bad_hw={bad_hw}");
+            assert!(b.values.iter().all(|v| v.is_nan()), "bad_hw={bad_hw}");
+            assert!(b.quantized_u8.iter().all(|&q| q == 0), "bad_hw={bad_hw}");
+            assert!(b.half_size_kpc.is_finite(), "bad_hw={bad_hw}");
+            assert!(b.voxel_size_kpc.is_finite(), "bad_hw={bad_hw}");
+            assert_eq!((b.min_val, b.max_val), (0.0, 1.0), "bad_hw={bad_hw}");
+        }
+
+        // Out-of-range sample_voxel returns NaN without panicking or aliasing rows.
+        assert!(low.sample_voxel(16, 0, 0).is_nan());
+        assert!(low.sample_voxel(0, 16, 0).is_nan());
+        assert!(low.sample_voxel(0, 0, 16).is_nan());
+        assert!(low.sample_voxel(usize::MAX, usize::MAX, usize::MAX).is_nan());
+        assert_eq!(low.memory_bytes(), low.values.len() * 4 + low.quantized_u8.len());
+    }
+
+    #[test]
+    fn r8_clipmap_nonfinite_camera_origin_and_hysteresis() {
+        let snap = make_mixed_fine_coarse_snapshot();
+        let hyst = ClipmapHysteresis::default();
+
+        // Non-finite centers and center ± half_size overflow return empty bricks.
+        for (center, hw) in [
+            ([f64::NAN, 0.0, 0.0], 20.0),
+            ([0.0, f64::INFINITY, 0.0], 20.0),
+            ([0.0, 0.0, f64::NEG_INFINITY], 20.0),
+            ([-1e308, 0.0, 0.0], 1e308),
+        ] {
+            let b =
+                AdaptiveClipmapBrick::build(&snap, None, center, hw, 16, VolumeField::NH, None);
+            assert_eq!(b.active_cells_used, 0);
+            assert_eq!(b.non_empty_voxels, 0);
+            assert!(b.values.iter().all(|v| v.is_nan()));
+            assert!(b.quantized_u8.iter().all(|&q| q == 0));
+        }
+
+        // Non-finite redshift sanitizes cleanly without poisoning voxel values.
+        let z_nan = AdaptiveClipmapBrick::build(
+            &snap,
+            None,
+            [0.0; 3],
+            25.0,
+            16,
+            VolumeField::NH,
+            Some(f64::NAN),
+        );
+        let z_inf = AdaptiveClipmapBrick::build(
+            &snap,
+            None,
+            [0.0; 3],
+            25.0,
+            16,
+            VolumeField::NH,
+            Some(f64::INFINITY),
+        );
+        assert!(z_nan.non_empty_voxels > 0);
+        assert_eq!(z_nan.non_empty_voxels, z_inf.non_empty_voxels);
+
+        // Hysteresis returns true for non-finite inputs and handles extreme finite half-size.
+        assert!(hyst.needs_rebuild([f64::NAN, 0.0, 0.0], 10.0, [0.0; 3], 10.0));
+        assert!(hyst.needs_rebuild([0.0; 3], 10.0, [0.0, f64::INFINITY, 0.0], 10.0));
+        assert!(hyst.needs_rebuild([0.0; 3], f64::NAN, [0.0; 3], 10.0));
+        assert!(hyst.needs_rebuild([0.0; 3], 10.0, [0.0; 3], f64::INFINITY));
+        assert!(!hyst.needs_rebuild([0.0; 3], 1e200, [0.0; 3], 1e200));
+        let nan_hyst = ClipmapHysteresis {
+            pan_threshold_frac: f64::NAN,
+            zoom_ratio_threshold: f64::NAN,
+        };
+        assert!(nan_hyst.needs_rebuild([0.0; 3], 10.0, [0.0; 3], 10.0));
+
+        // update_if_needed refuses to overwrite cached bricks/cascades with invalid requests.
+        let mut brick =
+            AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 25.0, 16, VolumeField::NH, None);
+        let before = brick.values.clone();
+        assert!(!brick.update_if_needed(&snap, None, [f64::NAN, 0.0, 0.0], 25.0, &hyst, None));
+        assert!(!brick.update_if_needed(&snap, None, [0.0; 3], 0.0, &hyst, None));
+        assert!(!brick.update_if_needed(&snap, None, [0.0; 3], f64::INFINITY, &hyst, None));
+        assert!(brick
+            .values
+            .iter()
+            .zip(&before)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let mut cascade = AdaptiveClipmapCascade::build(
+            &snap,
+            None,
+            [0.0; 3],
+            200.0,
+            60.0,
+            45.0,
+            16,
+            VolumeField::NH,
+            hyst,
+            None,
+        );
+        assert!(!cascade.update_if_needed(&snap, None, [f64::NAN, 0.0, 0.0], 200.0, 60.0, 45.0, None));
+        assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], f64::INFINITY, 60.0, 45.0, None));
+        assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], 200.0, f64::NAN, 45.0, None));
+        assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], 200.0, 60.0, f64::NAN, None));
+
+        // compute_level_half_sizes always returns ordered finite positive bounds.
+        for (gw, dist, fov) in [
+            (f64::NAN, 80.0, 45.0),
+            (f64::INFINITY, 80.0, 45.0),
+            (-10.0, -5.0, f64::NAN),
+            (400.0, f64::INFINITY, f64::INFINITY),
+            (400.0, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (0.0, 0.0, 0.0),
+        ] {
+            let [h2, h3, h4] = AdaptiveClipmapCascade::compute_level_half_sizes(gw, dist, fov);
+            assert!(h2.is_finite() && h3.is_finite() && h4.is_finite());
+            assert!(h2 > 0.0 && h2 >= h3 && h3 >= h4);
+        }
+    }
+
+    #[test]
+    fn r8_clipmap_malformed_cells_and_helpers() {
+        // Invalid x_h, mass, nh, hsml, vol, q never yield NaN/Inf.
+        for bad_xh in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(cell_gas_volume_kpc3(1e5, 1e-2, bad_xh), 0.0);
+            let (vol, h) = cell_volume_and_hsml_kpc(1e5, 1e-2, 2.0, bad_xh);
+            assert!(vol.is_none());
+            assert_eq!(h, 2.0);
+        }
+        assert_eq!(cell_volume_and_hsml_kpc(f32::NAN, 1e-2, f32::INFINITY, 0.76), (None, 0.0));
+        assert_eq!(cell_volume_and_hsml_kpc(1e5, -1.0, -5.0, 0.76), (None, 0.0));
+        assert_eq!(gas_kernel_kpc(0.0), 0.0);
+        assert_eq!(gas_kernel_kpc(-1.0), 0.0);
+        assert_eq!(gas_kernel_kpc(f64::NAN), 0.0);
+        assert_eq!(gas_kernel_kpc(f64::INFINITY), 0.0);
+        for bad_q in [-0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0, 2.0] {
+            assert_eq!(sph_cubic_spline(bad_q), 0.0);
+        }
+
+        // Empty / zero-slice CSR buckets and invalid splat_slab calls are safe no-ops.
+        let (off, idx) = build_z_buckets_csr(&[], 0);
+        assert_eq!(off, vec![0]);
+        assert!(idx.is_empty());
+        let mut num_slab = vec![0.0_f64; 16];
+        let mut den_slab = vec![0.0_f64; 16];
+        let bad_cell = ActiveBrickCell {
+            cid: 0,
+            blended: false,
+            gx: f32::NAN,
+            gy: 0.0,
+            gz: 0.0,
+            rad_vox: f32::INFINITY,
+            num: f64::INFINITY,
+            den: 1.0,
+            weight_scale: 1.0,
+            ix0: 0,
+            ix1: 3,
+            iy0: 0,
+            iy1: 3,
+            iz0: 0,
+            iz1: 3,
+        };
+        splat_slab(&[bad_cell], &[0, 99], 0, 4, &mut num_slab, &mut den_slab);
+        splat_slab(&[], &[], 4, 4, &mut num_slab, &mut den_slab);
+        assert!(num_slab.iter().all(|&v| v == 0.0));
+        assert!(den_slab.iter().all(|&v| v == 0.0));
+
+        // Pathological cell with hsml = 1e30 (f32::MAX-scale) and Inf/NaN fields must not poison valid gas.
+        let mut snap = uniform_snapshot(4);
+        snap.nh_cm3[0] = 1e-2;
+        snap.hsml_kpc[0] = 8.0;
+        snap.x_kpc[1] = f32::INFINITY;
+        snap.hsml_kpc[1] = f32::MAX;
+        snap.nh_cm3[2] = f32::INFINITY;
+        snap.hsml_kpc[2] = f32::MAX;
+        snap.mass_msun[3] = f32::MAX;
+        snap.nh_cm3[3] = f32::MIN_POSITIVE;
+        snap.hsml_kpc[3] = f32::INFINITY;
+        let b = AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 4.0, 16, VolumeField::NH, None);
+        assert!(b.non_empty_voxels > 0);
+        assert!(b.min_val.is_finite() && b.max_val.is_finite());
+        assert!(b.values.iter().all(|v| v.is_nan() || v.is_finite()));
+
+        // Corrupted SpatialIndex bounds fall back cleanly to full scan.
+        let baseline = AdaptiveClipmapBrick::build(
+            &make_mixed_fine_coarse_snapshot(),
+            None,
+            [0.0; 3],
+            25.0,
+            16,
+            VolumeField::NH,
+            None,
+        );
+        let clean_snap = make_mixed_fine_coarse_snapshot();
+        let mut bad_idx = SpatialIndex::build(&clean_snap);
+        bad_idx.max_kernel_kpc = f64::INFINITY;
+        let with_bad_idx = AdaptiveClipmapBrick::build(
+            &clean_snap,
+            Some(&bad_idx),
+            [0.0; 3],
+            25.0,
+            16,
+            VolumeField::NH,
+            None,
+        );
+        assert_eq!(with_bad_idx.active_cells_used, baseline.active_cells_used);
+        assert_eq!(with_bad_idx.non_empty_voxels, baseline.non_empty_voxels);
     }
 }
