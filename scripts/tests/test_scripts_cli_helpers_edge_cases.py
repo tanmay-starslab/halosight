@@ -425,16 +425,26 @@ def test_gen_toolkit_matrix_helpers_and_fetch_errors() -> None:
         def __exit__(self, *args):
             return None
 
-    with mock.patch.object(gtm.urllib.request, "urlopen", return_value=_Resp(b"{not-json")):
+    class _FakeOpener:
+        def __init__(self, *, return_value=None, side_effect=None):
+            self._return_value = return_value
+            self._side_effect = side_effect
+
+        def open(self, *_args, **_kwargs):
+            if self._side_effect is not None:
+                raise self._side_effect
+            return self._return_value
+
+    with mock.patch.object(gtm.urllib.request, "build_opener", return_value=_FakeOpener(return_value=_Resp(b"{not-json"))):
         with pytest.raises(ValueError, match="Malformed JSON"):
             gtm.fetch("http://127.0.0.1:1/bad")
 
     err_500_json = urllib.error.HTTPError("http://x", 500, "err", {}, io.BytesIO(b'{"error":"boom"}'))
-    with mock.patch.object(gtm.urllib.request, "urlopen", side_effect=err_500_json):
+    with mock.patch.object(gtm.urllib.request, "build_opener", return_value=_FakeOpener(side_effect=err_500_json)):
         assert gtm.fetch("http://127.0.0.1:1/fail") == (500, {"error": "boom"})
 
     err_500_text = urllib.error.HTTPError("http://x", 500, "err", {}, io.BytesIO(b"plain text"))
-    with mock.patch.object(gtm.urllib.request, "urlopen", side_effect=err_500_text):
+    with mock.patch.object(gtm.urllib.request, "build_opener", return_value=_FakeOpener(side_effect=err_500_text)):
         assert gtm.fetch("http://127.0.0.1:1/fail") == (500, {})
 
 
