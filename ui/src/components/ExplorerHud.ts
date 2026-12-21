@@ -808,6 +808,7 @@ export class ExplorerHud {
     const cameraRowEl = this.el.querySelector<HTMLElement>('.exp-camera-row');
     cameraRowEl?.addEventListener('keydown', (ev) => {
       if (this.destroyed) return;
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
       if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'Home' && ev.key !== 'End') return;
       const enabled = Array.from(cameraRowEl.querySelectorAll<HTMLButtonElement>('button')).filter((b) => !b.disabled);
       if (enabled.length === 0) return;

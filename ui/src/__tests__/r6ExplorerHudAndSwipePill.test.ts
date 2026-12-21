@@ -57,12 +57,15 @@ function makeCast(over: Partial<SpectraCastDetail>): SpectraCastDetail {
 function keyEv(
   win: HappyWindow,
   key: string,
-  opts?: { bubbles?: boolean; cancelable?: boolean },
+  opts?: { bubbles?: boolean; cancelable?: boolean; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean },
 ): Event & { defaultPrevented: boolean } {
   return new win.KeyboardEvent('keydown', {
     key,
     bubbles: opts?.bubbles ?? true,
     cancelable: opts?.cancelable ?? true,
+    altKey: opts?.altKey ?? false,
+    ctrlKey: opts?.ctrlKey ?? false,
+    metaKey: opts?.metaKey ?? false,
   }) as unknown as Event & { defaultPrevented: boolean };
 }
 
@@ -231,6 +234,12 @@ describe('R6 Track 7 PR A — ExplorerHud keyboard, mode-switch, stale-cast & cl
         faceOn.dispatchEvent(keyEv(window, 'ArrowLeft'));
         assert.equal(document.activeElement, orbitBtn);
 
+        // Modified shortcuts (Alt/Ctrl/Meta) are not swallowed by the camera row handler.
+        const altRight = keyEv(window, 'ArrowRight', { altKey: true });
+        orbitBtn.dispatchEvent(altRight);
+        assert.equal(altRight.defaultPrevented, false);
+        assert.equal(document.activeElement, orbitBtn);
+
         // Gate all halo camera presets: only orbitBtn stays enabled and reachable.
         publishView3dRules({
           rules: { halo: 'Halo view unavailable' },
@@ -242,13 +251,17 @@ describe('R6 Track 7 PR A — ExplorerHud keyboard, mode-switch, stale-cast & cl
         orbitBtn.dispatchEvent(keyEv(window, 'Home'));
         assert.equal(document.activeElement, orbitBtn);
 
-        // Clear gating so global latestView3dRules does not pollute subsequent tests.
         publishView3dRules({
           rules: { halo: null },
           view: {},
         });
         assert.equal(faceOn.disabled, false);
       } finally {
+        // Clear gating so global latestView3dRules does not pollute subsequent tests.
+        publishView3dRules({
+          rules: { halo: null },
+          view: {},
+        });
         hud.destroy();
         restoreStoreSnapshot(snap);
         globalThis.fetch = origFetch;
@@ -256,7 +269,7 @@ describe('R6 Track 7 PR A — ExplorerHud keyboard, mode-switch, stale-cast & cl
     });
   });
 
-  it('closes open picker and stops intercepting Escape or polling when leaving Explorer mode, and syncs entry layer on re-entry', async () => {
+  it('closes open picker and stops intercepting Escape when leaving Explorer mode, and syncs entry layer on re-entry', async () => {
     await withDom(async ({ window, document }) => {
       const snap = saveStoreSnapshot();
       const origFetch = globalThis.fetch;
@@ -479,11 +492,13 @@ describe('R6 Track 7 PR A — ExplorerHud keyboard, mode-switch, stale-cast & cl
         assert.equal(beamCalls, 0);
         assert.equal(clearSpy.cleared, clearSpy.created);
 
-        // Reset activityStore snapshot so subsequent tests see 0 active jobs.
         pollJobs = false;
         await activityStore.pollNow();
         assert.equal(activityStore.get().totalActiveCount, 0);
       } finally {
+        // Reset activityStore snapshot so subsequent tests see 0 active jobs even on assertion failure.
+        pollJobs = false;
+        await activityStore.pollNow();
         w.addEventListener = origAdd;
         w.removeEventListener = origRemove;
         w.setInterval = origSetInterval;
@@ -591,6 +606,27 @@ describe('R6 Track 7 PR A — swipePill ResizeObserver positioning & guards (hap
         container.remove();
         observers[2].cb();
         assert.equal(observers[2].disconnected, 1);
+
+        // Synchronous ResizeObserver.observe() callback does not trip the stale-observer guard.
+        disconnectSwipePillIndicator(container);
+        document.body.appendChild(container);
+        let syncCbDisconnected = false;
+        globalThis.ResizeObserver = class SyncMockRO {
+          cb: () => void;
+          constructor(cb: () => void) {
+            this.cb = cb;
+          }
+          observe(): void {
+            this.cb();
+          }
+          unobserve(): void {}
+          disconnect(): void {
+            syncCbDisconnected = true;
+          }
+        } as unknown as typeof ResizeObserver;
+        syncSwipePillIndicator(container, btnB);
+        assert.equal(syncCbDisconnected, false);
+        assert.equal(indicator.style.transform, 'translate3d(80px, 3px, 0)');
       } finally {
         disconnectSwipePillIndicator(container);
         globalThis.ResizeObserver = OrigRO;

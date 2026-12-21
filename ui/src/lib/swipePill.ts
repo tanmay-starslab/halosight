@@ -92,8 +92,8 @@ export function syncSwipePillIndicator(
           positionIndicator(container, state.activeEl);
         }),
       };
-      state.ro.observe(container);
       trackObservers.set(container, state);
+      state.ro.observe(container);
     }
   }
 }
