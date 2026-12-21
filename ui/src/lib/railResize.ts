@@ -33,6 +33,9 @@ function writeRailWidth(w: number | null): void {
 }
 
 export function installRailResize(rail: HTMLElement): () => void {
+  if (!rail || typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return () => {};
+  }
   const handle = document.createElement('div');
   handle.className = 'rail-resize-handle';
   handle.setAttribute('role', 'separator');
@@ -46,11 +49,23 @@ export function installRailResize(rail: HTMLElement): () => void {
   let width: number | null = readRailWidth();
   const current = () => {
     if (width !== null) return width;
-    const rectW = rail.getBoundingClientRect().width;
+    const rectW = rail.getBoundingClientRect?.()?.width;
     return Number.isFinite(rectW) && rectW > 0 ? Math.round(rectW) : RAIL_DEFAULT;
   };
   let dragging = false;
   let disposed = false;
+  let activePointerId: number | null = null;
+  let hasCapture = false;
+  let dragListenersAttached = false;
+
+  const isMatchingPointer = (ev?: PointerEvent): boolean => {
+    if (!ev || activePointerId === null) return true;
+    return (
+      typeof ev.pointerId !== 'number' ||
+      !Number.isFinite(ev.pointerId) ||
+      ev.pointerId === activePointerId
+    );
+  };
 
   const vw = () =>
     typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
@@ -75,22 +90,69 @@ export function installRailResize(rail: HTMLElement): () => void {
   };
   const save = () => writeRailWidth(width);
   const reset = () => {
-    if (disposed) return;
+    if (disposed || !enabled() || rail.classList.contains('collapsed')) return;
     width = null;
     apply();
     writeRailWidth(null);
   };
 
+  const onWindowBlur = () => end();
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.hidden) end();
+  };
+  const onWindowKeyDown = (ev: KeyboardEvent) => {
+    if (ev?.key === 'Escape') end();
+  };
+  const onWindowPointerUp = (ev: PointerEvent) => end(ev);
+  const onWindowPointerMove = (ev: PointerEvent) => {
+    if (!hasCapture && ev?.target !== handle) onMove(ev);
+  };
+
+  const attachDragListeners = () => {
+    if (dragListenersAttached) return;
+    dragListenersAttached = true;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerUp);
+      window.addEventListener('keydown', onWindowKeyDown, true);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+  };
+
+  const detachDragListeners = () => {
+    if (!dragListenersAttached) return;
+    dragListenersAttached = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('pointermove', onWindowPointerMove);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerUp);
+      window.removeEventListener('keydown', onWindowKeyDown, true);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+  };
+
   const end = (ev?: PointerEvent) => {
-    if (!dragging) return;
+    if (!dragging || !isMatchingPointer(ev)) return;
+    const pid = activePointerId;
+    const shouldRelease = hasCapture && pid !== null;
     dragging = false;
+    activePointerId = null;
+    hasCapture = false;
+    detachDragListeners();
     rail.classList.remove('is-resizing');
     if (typeof document !== 'undefined' && document.body) {
       document.body.classList.remove('rail-resizing');
     }
-    if (ev) {
+    if (shouldRelease && typeof handle.releasePointerCapture === 'function') {
       try {
-        handle.releasePointerCapture(ev.pointerId);
+        handle.releasePointerCapture(pid);
       } catch {
         // capture already gone
       }
@@ -98,25 +160,53 @@ export function installRailResize(rail: HTMLElement): () => void {
     save(); // once per drag, not per move
   };
   const onDown = (ev: PointerEvent) => {
-    if (disposed || ev.button !== 0 || !enabled() || rail.classList.contains('collapsed')) return;
+    if (
+      !ev ||
+      disposed ||
+      dragging ||
+      ev.button !== 0 ||
+      !enabled() ||
+      rail.classList.contains('collapsed')
+    ) {
+      return;
+    }
     dragging = true;
+    activePointerId =
+      typeof ev.pointerId === 'number' && Number.isFinite(ev.pointerId) ? ev.pointerId : null;
+    hasCapture = false;
+    attachDragListeners();
     rail.classList.add('is-resizing');
     if (typeof document !== 'undefined' && document.body) {
       document.body.classList.add('rail-resizing');
     }
-    try {
-      handle.setPointerCapture(ev.pointerId);
-    } catch {
-      // synthetic pointers may not be capturable
+    if (activePointerId !== null && typeof handle.setPointerCapture === 'function') {
+      try {
+        handle.setPointerCapture(activePointerId);
+        hasCapture = true;
+      } catch {
+        // synthetic pointers may not be capturable; window listeners cover release/move
+        hasCapture = false;
+      }
     }
-    ev.preventDefault();
+    ev.preventDefault?.();
   };
   const onMove = (ev: PointerEvent) => {
-    if (dragging && !disposed) set(ev.clientX - rail.getBoundingClientRect().left);
+    if (!ev || !dragging || disposed || !isMatchingPointer(ev)) return;
+    if (!enabled() || rail.classList.contains('collapsed')) {
+      end();
+      return;
+    }
+    const left = rail.getBoundingClientRect?.()?.left;
+    if (!Number.isFinite(ev.clientX) || !Number.isFinite(left)) return;
+    set(ev.clientX - left);
   };
-  const onLostCapture = () => end();
+  const onLostCapture = (ev: Event) => {
+    if (!isMatchingPointer(ev as PointerEvent)) return;
+    hasCapture = false;
+    end();
+  };
   const onKey = (ev: KeyboardEvent) => {
-    if (disposed) return;
+    if (!ev || disposed || !enabled() || rail.classList.contains('collapsed')) return;
     const step = ev.shiftKey ? STEP_BIG : STEP;
     const cur = clampRailWidth(current(), vw());
     if (ev.key === 'ArrowLeft') set(cur - step);
@@ -129,7 +219,11 @@ export function installRailResize(rail: HTMLElement): () => void {
     save();
   };
   const onResize = () => {
-    if (!disposed) apply();
+    if (disposed) return;
+    if (dragging && (!enabled() || rail.classList.contains('collapsed'))) {
+      end();
+    }
+    apply();
   };
 
   handle.addEventListener('pointerdown', onDown);
@@ -162,6 +256,7 @@ export function installRailResize(rail: HTMLElement): () => void {
   return () => {
     if (disposed) return;
     end();
+    detachDragListeners();
     disposed = true;
     handle.removeEventListener('pointerdown', onDown);
     handle.removeEventListener('pointermove', onMove);
