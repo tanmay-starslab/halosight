@@ -311,7 +311,12 @@ export function formatSubsetBadgeLabel(input: SubsetBadgeLabelInput): string {
         ? Math.max(0, Math.min(1, match.contribution_frac))
         : 0;
       const pct = Math.round(safeFrac * 100);
-      const ionDisp = brushIon || match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
+      const matchIonKey = canonicalIonKey(match.ion);
+      const brushIonKey = brushIon ? canonicalIonKey(brushIon) : '';
+      const ionDisp =
+        brushIon && brushIonKey && matchIonKey === brushIonKey
+          ? brushIon
+          : match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
       const subStr =
         Number.isFinite(match.subset_log_n) && match.subset_log_n > 0
           ? match.subset_log_n.toFixed(2)

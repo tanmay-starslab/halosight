@@ -689,8 +689,9 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
 
   for (const bin of stats.bins) {
     const bRange = `$${fmtBinEdgeKpc(bin.bMinKpc)}\\text{--}${fmtBinEdgeKpc(bin.bMaxKpc)}$`;
+    const nRays = Number.isFinite(bin.nRays) && bin.nRays > 0 ? bin.nRays : 0;
     if (
-      bin.nRays === 0 ||
+      nRays === 0 ||
       bin.medianLogN === null ||
       !Number.isFinite(bin.medianLogN) ||
       bin.p25LogN === null ||
@@ -698,18 +699,19 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
       bin.p75LogN === null ||
       !Number.isFinite(bin.p75LogN)
     ) {
-      lines.push(`${bRange} & 0 & \\nodata & \\nodata & \\nodata \\\\`);
+      lines.push(`${bRange} & ${nRays} & \\nodata & \\nodata & \\nodata \\\\`);
     } else {
       const fcStr = fmtWilsonLatex(bin.coveringFraction, bin.fcCi68Lo, bin.fcCi68Hi);
       lines.push(
-        `${bRange} & ${bin.nRays} & $${bin.medianLogN.toFixed(2)}$ & $[${bin.p25LogN.toFixed(2)},\\,${bin.p75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+        `${bRange} & ${nRays} & $${bin.medianLogN.toFixed(2)}$ & $[${bin.p25LogN.toFixed(2)},\\,${bin.p75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
       );
     }
   }
 
   lines.push('\\hline');
+  const totalRays = Number.isFinite(stats.totalRays) && stats.totalRays > 0 ? stats.totalRays : 0;
   if (
-    stats.totalRays === 0 ||
+    totalRays === 0 ||
     stats.overallMedianLogN === null ||
     !Number.isFinite(stats.overallMedianLogN) ||
     stats.overallP25LogN === null ||
@@ -717,7 +719,7 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
     stats.overallP75LogN === null ||
     !Number.isFinite(stats.overallP75LogN)
   ) {
-    lines.push('All & 0 & \\nodata & \\nodata & \\nodata \\\\');
+    lines.push(`All & ${totalRays} & \\nodata & \\nodata & \\nodata \\\\`);
   } else {
     const fcStr = fmtWilsonLatex(
       stats.overallCoveringFraction,
@@ -725,7 +727,7 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
       stats.overallFcCi68Hi,
     );
     lines.push(
-      `All & ${stats.totalRays} & $${stats.overallMedianLogN.toFixed(2)}$ & $[${stats.overallP25LogN.toFixed(2)},\\,${stats.overallP75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+      `All & ${totalRays} & $${stats.overallMedianLogN.toFixed(2)}$ & $[${stats.overallP25LogN.toFixed(2)},\\,${stats.overallP75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
     );
   }
 

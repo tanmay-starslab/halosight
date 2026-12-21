@@ -443,7 +443,34 @@ describe('velocityBrush edge-case hardening', () => {
       hasExplicitLos: true,
     });
     assert.doesNotMatch(label, /NaN|Infinity/);
-    assert.equal(label, 'Brushed: O VI 40% of log N (15.00 / 15.50)');
+    assert.equal(label, 'Brushed: H I 40% of log N (15.00 / 15.50)');
+
+    // When the brushed ion itself has positive finite contribution, preserve brushIonLabel formatting
+    const matchingLabel = formatSubsetBadgeLabel({
+      activeSubsetName: 'Custom',
+      brushIonLabel: 'O VI 1031.9',
+      velocityWindow: [-50, 50],
+      selectedIonId: 'OVI_1032',
+      ionContributions: [
+        {
+          ion: 'OVI',
+          label: 'O VI 1031.9',
+          subset_log_n: 14.1,
+          total_log_n: 14.5,
+          contribution_frac: 0.4,
+        },
+        {
+          ion: 'HI',
+          label: 'H I 1215.7',
+          subset_log_n: 15.0,
+          total_log_n: 15.5,
+          contribution_frac: 0.6,
+        },
+      ],
+      massFraction: 0.25,
+      hasExplicitLos: true,
+    });
+    assert.equal(matchingLabel, 'Brushed: O VI 1031.9 40% of log N (14.10 / 14.50)');
 
     const hostedBadWin = formatSubsetBadgeLabel({
       activeSubsetName: 'Fallback Subset',

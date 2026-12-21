@@ -215,11 +215,21 @@ describe('kinematics edge-case hardening', () => {
     const swapped = decomposeThermalTurbulent(15, 1, 15.999, 30, 2, 1.00794);
     assert.deepEqual(swapped, normal);
 
-    // Upper-limit thermal branch stays finite even with extreme error
+    // Upper-limit thermal branch stays finite even with extreme error; huge finite error overflows errLogT -> null
     const upperLim = decomposeThermalTurbulent(20, Number.POSITIVE_INFINITY, 1, 1, 1, 16);
     assert.equal(upperLim.regime, 'upper_limit_thermal');
     assert.equal(upperLim.isUpperLimitT, true);
     assert.equal(upperLim.errLogT, 0);
+
+    const upperLimOverflow = decomposeThermalTurbulent(1e-1, 1e308, 1, 1e-2, 1, 16);
+    assert.equal(upperLimOverflow.regime, 'upper_limit_thermal');
+    assert.equal(upperLimOverflow.errLogT, null);
+
+    // Normal decomposition branch exercises errLogT and errBNt overflow guards (-> null)
+    const normalErrOverflow = decomposeThermalTurbulent(10, 1e308, 1, 9, 1e308, 16);
+    assert.equal(normalErrOverflow.regime, 'turbulence_dominated');
+    assert.equal(normalErrOverflow.errLogT, null);
+    assert.equal(normalErrOverflow.errBNtKms, null);
 
     // matchAndDecomposeComponents guards empty lists, non-finite/equal/negative masses, invalid maxDvKms, and NaN/Inf vCenter
     assert.deepEqual(matchAndDecomposeComponents([], 1, [], 16), []);
@@ -322,8 +332,42 @@ describe('kinematics edge-case hardening', () => {
         },
       ],
     };
-    assert.doesNotMatch(formatRadialEnsembleLatex(badStats), /NaN|Infinity/);
+    const radialBadTex = formatRadialEnsembleLatex(badStats);
+    assert.doesNotMatch(radialBadTex, /NaN|Infinity/);
+    assert.ok(radialBadTex.includes('All & 1 & \\nodata & \\nodata & \\nodata \\\\'));
     assert.doesNotMatch(formatRadialEnsembleCsv(badStats), /NaN|Infinity/);
+
+    // Preserves actual positive nRays / totalRays when quantiles are null (e.g. censored)
+    const censoredRadialTex = formatRadialEnsembleLatex({
+      haloName: 'Censored',
+      ion: 'OVI',
+      logNThreshold: 14.0,
+      totalRays: 7,
+      totalDetected: 1,
+      overallMedianLogN: null,
+      overallP25LogN: null,
+      overallP75LogN: null,
+      overallCoveringFraction: 1 / 7,
+      overallFcCi68Lo: 0.05,
+      overallFcCi68Hi: 0.3,
+      bins: [
+        {
+          bMinKpc: 0,
+          bMaxKpc: 50,
+          nRays: 7,
+          nDetected: 1,
+          medianLogN: null,
+          p25LogN: null,
+          p75LogN: null,
+          iqrLogN: null,
+          coveringFraction: 1 / 7,
+          fcCi68Lo: 0.05,
+          fcCi68Hi: 0.3,
+        },
+      ],
+    });
+    assert.ok(censoredRadialTex.includes('$0\\text{--}50$ & 7 & \\nodata & \\nodata & \\nodata \\\\'));
+    assert.ok(censoredRadialTex.includes('All & 7 & \\nodata & \\nodata & \\nodata \\\\'));
 
     const thermalTex = formatThermalDecompLatex(
       { haloLabel: 'Bad', suite: 'Sim', bKpc: -4 },
