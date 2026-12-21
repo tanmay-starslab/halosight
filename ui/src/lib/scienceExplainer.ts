@@ -276,7 +276,7 @@ export function writeShowExplanationsPreference(enabled: ShowExplanationsOverrid
   } catch {
     // Ignore storage access errors in restricted contexts
   }
-  for (const listener of [...showExplanationsListeners]) {
+  for (const listener of Array.from(showExplanationsListeners)) {
     try {
       listener(next);
     } catch {

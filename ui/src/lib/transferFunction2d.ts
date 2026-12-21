@@ -767,28 +767,37 @@ const EMPTY_LUT_STATS: TransferFunction2DLutStats = {
   boundaryContrastRatio: 1,
 };
 
-function getValidLutDims(
-  lutData: TransferFunction2DLut | null | undefined,
+function normalizeLutDims(
+  rgba: unknown,
+  valueBinsRaw: number,
+  gradientBinsRaw: number,
 ): [number, number] | null {
   if (
-    !lutData ||
-    typeof lutData !== 'object' ||
-    !(lutData.rgba instanceof Uint8Array) ||
-    !Number.isFinite(lutData.valueBins) ||
-    !Number.isFinite(lutData.gradientBins)
+    !(rgba instanceof Uint8Array) ||
+    !Number.isFinite(valueBinsRaw) ||
+    !Number.isFinite(gradientBinsRaw)
   ) {
     return null;
   }
-  const valueBins = Math.floor(lutData.valueBins);
-  const gradientBins = Math.floor(lutData.gradientBins);
+  const valueBins = Math.floor(valueBinsRaw);
+  const gradientBins = Math.floor(gradientBinsRaw);
   if (valueBins < 1 || gradientBins < 1) {
     return null;
   }
   const requiredBytes = valueBins * gradientBins * 4;
-  if (!Number.isSafeInteger(requiredBytes) || lutData.rgba.length < requiredBytes) {
+  if (!Number.isSafeInteger(requiredBytes) || rgba.length < requiredBytes) {
     return null;
   }
   return [valueBins, gradientBins];
+}
+
+function getValidLutDims(
+  lutData: TransferFunction2DLut | null | undefined,
+): [number, number] | null {
+  if (!lutData || typeof lutData !== 'object') {
+    return null;
+  }
+  return normalizeLutDims(lutData.rgba, lutData.valueBins, lutData.gradientBins);
 }
 
 function computeLutStats(
@@ -796,20 +805,11 @@ function computeLutStats(
   valueBins: number,
   gradientBins: number,
 ): TransferFunction2DLutStats {
-  if (
-    !Number.isFinite(valueBins) ||
-    !Number.isFinite(gradientBins) ||
-    valueBins < 1 ||
-    gradientBins < 1
-  ) {
+  const dims = normalizeLutDims(rgba, valueBins, gradientBins);
+  if (!dims) {
     return { ...EMPTY_LUT_STATS };
   }
-  const vBins = Math.floor(valueBins);
-  const gBins = Math.floor(gradientBins);
-  const requiredBytes = vBins * gBins * 4;
-  if (!Number.isSafeInteger(requiredBytes) || rgba.length < requiredBytes) {
-    return { ...EMPTY_LUT_STATS };
-  }
+  const [vBins, gBins] = dims;
 
   let minAlpha = 255;
   let maxAlpha = 0;
