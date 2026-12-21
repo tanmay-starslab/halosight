@@ -104,25 +104,42 @@ export const DEFAULT_OBSERVATORY_ID = 'hst-cos';
 export const OBSERVATORY_PRESETS_BY_ID: Readonly<Record<string, ObservatoryPreset>> =
   Object.fromEntries(OBSERVATORY_PRESETS.map((preset) => [preset.id, preset]));
 
+const OBSERVATORY_PRESETS_MAP = new Map<string, ObservatoryPreset>(
+  OBSERVATORY_PRESETS.map((preset) => [preset.id, preset]),
+);
+
 /** Look up a preset by id, falling back cleanly to the default HST/COS preset. */
 export function getObservatoryPreset(id: string): ObservatoryPreset {
-  return OBSERVATORY_PRESETS_BY_ID[id] ?? OBSERVATORY_PRESETS[0];
+  if (typeof id === 'string') {
+    const preset = OBSERVATORY_PRESETS_MAP.get(id);
+    if (preset) return preset;
+  }
+  return OBSERVATORY_PRESETS[0];
 }
 
 /** Cosmologically redshifted observed wavelength: λ_obs = λ_0 * (1 + z_obs) [Å]. */
 export function observedWavelengthA(lambda0A: number, zObs: number): number {
   const lam = Number.isFinite(lambda0A) && lambda0A > 0 ? lambda0A : 0;
   const z = Number.isFinite(zObs) ? Math.max(0, zObs) : 0;
-  return lam * (1 + z);
+  const obs = lam * (1 + z);
+  return Number.isFinite(obs) && obs > 0 ? obs : 0;
 }
 
 /** True when λ_obs falls within the inclusive wavelength coverage of `preset`. */
 export function isInObservatoryBand(lambdaObsA: number, preset: ObservatoryPreset): boolean {
-  return (
-    Number.isFinite(lambdaObsA) &&
-    lambdaObsA >= preset.lambdaMinA &&
-    lambdaObsA <= preset.lambdaMaxA
-  );
+  if (!preset || typeof preset !== 'object') return false;
+  const { lambdaMinA, lambdaMaxA } = preset;
+  if (
+    !Number.isFinite(lambdaObsA) ||
+    lambdaObsA <= 0 ||
+    !Number.isFinite(lambdaMinA) ||
+    !Number.isFinite(lambdaMaxA) ||
+    lambdaMinA <= 0 ||
+    lambdaMaxA < lambdaMinA
+  ) {
+    return false;
+  }
+  return lambdaObsA >= lambdaMinA && lambdaObsA <= lambdaMaxA;
 }
 
 /** Return all observatory presets whose wavelength window covers `lambdaObsA`. */
@@ -141,9 +158,22 @@ export function formatObservedWavelengthA(lambdaA: number): string {
 
 /** Format the active observatory window summary, e.g. `1135–1795 Å, R 18,000`. */
 export function formatObservatoryWindow(preset: ObservatoryPreset, includeR = true): string {
+  if (
+    !preset ||
+    typeof preset !== 'object' ||
+    !Number.isFinite(preset.lambdaMinA) ||
+    !Number.isFinite(preset.lambdaMaxA) ||
+    preset.lambdaMinA <= 0 ||
+    preset.lambdaMaxA < preset.lambdaMinA
+  ) {
+    return '—';
+  }
   const fmtBound = (v: number) => (v < 100 ? v.toFixed(1) : String(Math.round(v)));
   const span = `${fmtBound(preset.lambdaMinA)}–${fmtBound(preset.lambdaMaxA)} Å`;
-  return includeR ? `${span}, R ${preset.R.toLocaleString('en-US')}` : span;
+  if (!includeR || !Number.isFinite(preset.R) || preset.R <= 0) {
+    return span;
+  }
+  return `${span}, R ${preset.R.toLocaleString('en-US')}`;
 }
 
 export interface ObservatoryState {
@@ -180,7 +210,8 @@ export function getObservatoryState(): ObservatoryState {
 
 /** Select an observatory preset by ID and notify all subscribers. */
 export function setObservatoryPreset(id: string): ObservatoryState {
-  const preset = OBSERVATORY_PRESETS_BY_ID[id];
+  if (typeof id !== 'string') return getObservatoryState();
+  const preset = OBSERVATORY_PRESETS_MAP.get(id);
   if (!preset) return getObservatoryState();
   if (activeState.presetId === preset.id) return getObservatoryState();
   activeState = {
@@ -195,7 +226,8 @@ export function setObservatoryPreset(id: string): ObservatoryState {
 /** Update the observed cosmological redshift z_obs and notify all subscribers. */
 export function setObservedRedshift(z: number): ObservatoryState {
   const raw = Number.isFinite(z) ? Math.max(0, Math.min(10, z)) : 0;
-  const clamped = Math.round(raw * 10000) / 10000;
+  const rounded = Math.round(raw * 10000) / 10000;
+  const clamped = rounded === 0 ? 0 : rounded;
   if (Math.abs(activeState.zObs - clamped) < 1e-6) return getObservatoryState();
   activeState = {
     ...activeState,
@@ -207,6 +239,7 @@ export function setObservedRedshift(z: number): ObservatoryState {
 
 /** Subscribe to synchronized observatory preset & z_obs updates. */
 export function subscribeObservatory(fn: ObservatoryListener): () => void {
+  if (typeof fn !== 'function') return () => {};
   listeners.add(fn);
   return () => {
     listeners.delete(fn);

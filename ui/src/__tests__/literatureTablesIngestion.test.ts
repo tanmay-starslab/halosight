@@ -460,4 +460,120 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
     assert.ok(upload.csvText.includes('x,y,y_err_lo,y_err_hi,limit,ion,sub_sample,label'));
     assert.ok(upload.csvText.includes('0.15,14.84,0.09,0.08,=,OVI,,'));
   });
+
+  it('hardens DOI, provenance, JSON measurement errors, non-finite table cells, and prototype lookups', () => {
+    assert.equal(isValidDoi(null as unknown as string), false);
+    assert.equal(isValidDoi(undefined as unknown as string), false);
+    assert.equal(isValidDoi(12345 as unknown as string), false);
+    assert.equal(sanitizeTableText('abcdef', -5), '');
+    assert.equal(sanitizeTableText('abcdef', Number.NaN), 'abcdef');
+
+    // Non-string provenance overrides and invalid/fractional (< 1) limits fall back safely
+    const parsedBadProv = parseLiteratureTable('x,y\n1,2\n', {
+      maxBytes: Number.NaN,
+      maxRows: -1,
+      maxColumns: 0,
+      provenance: {
+        bibcode: 12345 as unknown as string,
+        doi: {} as unknown as string,
+        secondaryBibcodes: ['2014ApJ...792....8W', null as unknown as string, 99 as unknown as string],
+      },
+    });
+    assert.equal(parsedBadProv.provenance.bibcode, undefined);
+    assert.equal(parsedBadProv.provenance.doi, undefined);
+    assert.deepEqual(parsedBadProv.provenance.secondaryBibcodes, ['2014ApJ...792....8W']);
+
+    const parsedFractionalLimits = parseLiteratureTable('x,y\n1,2\n', {
+      maxBytes: 0.5,
+      maxRows: 0.5,
+      maxColumns: 0.5,
+    });
+    assert.equal(parsedFractionalLimits.rows.length, 1);
+
+    // Prototype keys in curated table lookup return undefined safely
+    for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
+      assert.equal(getCuratedLiteratureTableById(key), undefined);
+    }
+
+    // Overflowing numeric strings return null instead of Infinity
+    assert.equal(parseMeasurementCell('1e500'), null);
+    assert.equal(parseMeasurementCell('< 1e500'), null);
+    assert.equal(parseMeasurementCell('14.2 +/- 1e500'), null);
+
+    // Structured JSON cells with null/non-finite error fields retain finite value and valid one-sided errors
+    // (Note: JSON.stringify serializes Number.NaN as null.)
+    const nonFiniteErrJson = JSON.stringify({
+      columns: ['x', 'y'],
+      rows: [
+        [1, { value: 14.2, err_hi: Number.NaN, err_lo: 0.1 }],
+        [2, { value: 14.5, err_hi: 0.15, err_lo: null }],
+        [3, { value: 13.8, err: 'bad' }],
+      ],
+    });
+    const parsedJson = parseLiteratureTable(nonFiniteErrJson);
+    assert.equal(parsedJson.rows[0].y.measurement?.value, 14.2);
+    assert.equal(parsedJson.rows[0].y.measurement?.errHi, 0);
+    assert.equal(parsedJson.rows[0].y.measurement?.errLo, 0.1);
+    assert.equal(parsedJson.rows[1].y.measurement?.value, 14.5);
+    assert.equal(parsedJson.rows[1].y.measurement?.errHi, 0.15);
+    assert.equal(parsedJson.rows[1].y.measurement?.errLo, 0);
+    assert.equal(parsedJson.rows[2].y.measurement?.value, 13.8);
+    assert.equal(parsedJson.rows[2].y.measurement?.errHi, 0);
+    assert.equal(parsedJson.rows[2].y.measurement?.errLo, 0);
+
+    // Manually constructed table with plain row objects and NaN/Inf cells never leaks prototype props or NaN points
+    const manualTable = {
+      id: 'manual',
+      title: 'Manual',
+      format: 'json' as const,
+      provenance: {},
+      columns: [
+        { key: 'x', label: 'x', kind: 'numeric' as const, hasErrors: false, hasLimits: false },
+        { key: 'y', label: 'y', kind: 'numeric' as const, hasErrors: true, hasLimits: false },
+        { key: 'toString', label: 'toString', kind: 'string' as const, hasErrors: false, hasLimits: false },
+      ],
+      rows: [
+        {
+          x: { raw: '1', measurement: { value: 1, errLo: 0, errHi: 0, limitFlag: 'detection' as const, isAsymmetric: false, raw: '1' } },
+          y: { raw: '14', measurement: { value: 14, errLo: Number.NaN, errHi: -2, limitFlag: 'detection' as const, isAsymmetric: false, raw: '14' } },
+        },
+        {
+          x: { raw: 'NaN', measurement: { value: Number.NaN, errLo: 0, errHi: 0, limitFlag: 'detection' as const, isAsymmetric: false, raw: 'NaN' } },
+          y: { raw: '15', measurement: { value: 15, errLo: 0, errHi: 0, limitFlag: 'detection' as const, isAsymmetric: false, raw: '15' } },
+        },
+        {
+          x: { raw: '2', measurement: { value: 2, errLo: 0, errHi: 0, limitFlag: 'detection' as const, isAsymmetric: false, raw: '2' } },
+          y: { raw: 'Inf', measurement: { value: Number.POSITIVE_INFINITY, errLo: 0, errHi: 0, limitFlag: 'detection' as const, isAsymmetric: false, raw: 'Inf' } },
+        },
+      ],
+      warnings: [],
+    };
+    const series = toHaloSightOverlaySeries(manualTable, {
+      xColumn: 'x',
+      yColumn: 'y',
+      labelColumn: 'toString',
+    });
+    assert.equal(series.stats.nTotal, 1);
+    assert.equal(series.stats.nSkipped, 2);
+    assert.equal(series.points[0].y_err_lo, 0);
+    assert.equal(series.points[0].y_err_hi, 0);
+    assert.equal(series.points[0].label, null);
+
+    const csvOut = exportLiteratureTableToCsv(manualTable);
+    assert.ok(!csvOut.includes('function toString'));
+    assert.ok(!csvOut.includes('NaN'));
+    assert.ok(!csvOut.includes('Infinity'));
+
+    const texOut = exportLiteratureTableToLatex(manualTable, { maxRows: Number.NaN });
+    assert.ok(texOut.includes('14'));
+    assert.ok(!texOut.includes('function toString'));
+    assert.ok(!texOut.includes('NaN'));
+    assert.ok(!texOut.includes('Infinity'));
+
+    // Non-string column lookup fails cleanly with LiteratureTableError('MISSING_COLUMN')
+    assert.throws(
+      () => toHaloSightOverlaySeries(manualTable, { xColumn: null as unknown as string, yColumn: 'y' }),
+      (err: unknown) => err instanceof LiteratureTableError && err.code === 'MISSING_COLUMN',
+    );
+  });
 });

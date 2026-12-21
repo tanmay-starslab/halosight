@@ -201,6 +201,7 @@ const MISSING_SENTINELS = new Set([
 ]);
 
 export function isValidDoi(doi: string): boolean {
+  if (typeof doi !== 'string') return false;
   return DOI_RE.test(doi.trim());
 }
 
@@ -218,6 +219,7 @@ export function buildDoiUrl(doi: string): string {
  */
 export function sanitizeTableText(raw: string, maxLen: number = LITERATURE_TABLE_LIMITS.maxCellChars): string {
   if (typeof raw !== 'string') return '';
+  const cap = Number.isFinite(maxLen) ? Math.max(0, Math.floor(maxLen)) : LITERATURE_TABLE_LIMITS.maxCellChars;
   let text = raw
     // Strip control chars except tab/newline/carriage-return/space
     // eslint-disable-next-line no-control-regex
@@ -239,8 +241,8 @@ export function sanitizeTableText(raw: string, maxLen: number = LITERATURE_TABLE
   }
 
   text = text.trim();
-  if (text.length > maxLen) {
-    text = text.slice(0, maxLen).trim();
+  if (text.length > cap) {
+    text = text.slice(0, cap).trim();
   }
   return text;
 }
@@ -267,15 +269,20 @@ function measureUtf8Bytes(input: string): number {
   return input.length * 2;
 }
 
+function resolvePositiveLimit(val: number | undefined, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) && val >= 1 ? Math.floor(val) : fallback;
+}
+
 function assertBoundedInput(input: string, maxBytes: number): void {
   if (typeof input !== 'string' || input.trim().length === 0) {
     throw new LiteratureTableError('EMPTY_INPUT', 'Literature table input is empty.');
   }
+  const limit = resolvePositiveLimit(maxBytes, LITERATURE_TABLE_LIMITS.maxBytes);
   const bytes = measureUtf8Bytes(input);
-  if (bytes > maxBytes) {
+  if (bytes > limit) {
     throw new LiteratureTableError(
       'INPUT_TOO_LARGE',
-      `Literature table input (${bytes} bytes) exceeds maximum allowed size of ${maxBytes} bytes.`,
+      `Literature table input (${bytes} bytes) exceeds maximum allowed size of ${limit} bytes.`,
     );
   }
 }
@@ -487,7 +494,7 @@ function normalizeProvenance(
   const merged: Partial<LiteratureProvenance> = { ...extracted, ...override };
   const out: LiteratureProvenance = {};
 
-  if (merged.bibcode) {
+  if (typeof merged.bibcode === 'string' && merged.bibcode.trim()) {
     const candidate = merged.bibcode.trim();
     if (isValidAdsBibcode(candidate)) {
       out.bibcode = candidate;
@@ -497,10 +504,11 @@ function normalizeProvenance(
     }
   }
 
-  if (merged.secondaryBibcodes && merged.secondaryBibcodes.length > 0) {
+  if (Array.isArray(merged.secondaryBibcodes) && merged.secondaryBibcodes.length > 0) {
     const validSecondary = Array.from(
       new Set(
         merged.secondaryBibcodes
+          .filter((b): b is string => typeof b === 'string')
           .map((b) => b.trim())
           .filter((b) => isValidAdsBibcode(b) && b !== out.bibcode),
       ),
@@ -510,7 +518,7 @@ function normalizeProvenance(
     }
   }
 
-  if (merged.doi) {
+  if (typeof merged.doi === 'string' && merged.doi.trim()) {
     const candidate = merged.doi.trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '');
     if (isValidDoi(candidate)) {
       out.doi = candidate;
@@ -634,8 +642,8 @@ function buildLiteratureTableFromGrid(params: {
   };
   options?: ParseLiteratureTableOptions;
 }): LiteratureTable {
-  const maxRows = params.options?.maxRows ?? LITERATURE_TABLE_LIMITS.maxRows;
-  const maxColumns = params.options?.maxColumns ?? LITERATURE_TABLE_LIMITS.maxColumns;
+  const maxRows = resolvePositiveLimit(params.options?.maxRows, LITERATURE_TABLE_LIMITS.maxRows);
+  const maxColumns = resolvePositiveLimit(params.options?.maxColumns, LITERATURE_TABLE_LIMITS.maxColumns);
 
   if (params.rawHeaders.length === 0) {
     throw new LiteratureTableError('MALFORMED_TABLE', 'Table has no header columns.');
@@ -961,8 +969,18 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function readOptionalString(obj: Record<string, unknown>, keys: readonly string[]): string | undefined {
   for (const k of keys) {
+    if (!Object.hasOwn(obj, k)) continue;
     const v = obj[k];
     if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
+}
+
+function readOptionalFiniteNumber(obj: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const k of keys) {
+    if (!Object.hasOwn(obj, k)) continue;
+    const v = obj[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
   }
   return undefined;
 }
@@ -972,10 +990,12 @@ function extractJsonProvenance(obj: Record<string, unknown>): {
   description?: string;
   provenance: Partial<LiteratureProvenance>;
 } {
-  const metaObj = isPlainRecord(obj.meta)
-    ? obj.meta
-    : isPlainRecord(obj.provenance)
-      ? obj.provenance
+  const metaField = Object.hasOwn(obj, 'meta') ? obj.meta : undefined;
+  const provField = Object.hasOwn(obj, 'provenance') ? obj.provenance : undefined;
+  const metaObj = isPlainRecord(metaField)
+    ? metaField
+    : isPlainRecord(provField)
+      ? provField
       : obj;
 
   const provenance: Partial<LiteratureProvenance> = {
@@ -998,21 +1018,22 @@ function stringifyJsonCell(value: unknown): string | number | null {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'string') return value;
   if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (isPlainRecord(value) && typeof value.value === 'number' && Number.isFinite(value.value)) {
+  const ownVal = isPlainRecord(value) && Object.hasOwn(value, 'value') ? value.value : undefined;
+  if (isPlainRecord(value) && typeof ownVal === 'number' && Number.isFinite(ownVal)) {
     // Support structured JSON measurement cells like `{ value: 14.2, err_lo: 0.1, err_hi: 0.15, limit: 'upper_limit' }`
-    const limit = typeof value.limit === 'string' ? value.limit : typeof value.limit_flag === 'string' ? value.limit_flag : '';
-    if (limit === 'upper_limit' || limit === '<') return `< ${value.value}`;
-    if (limit === 'lower_limit' || limit === '>') return `> ${value.value}`;
-    const errHi = typeof value.err_hi === 'number' ? value.err_hi : typeof value.errHi === 'number' ? value.errHi : undefined;
-    const errLo = typeof value.err_lo === 'number' ? value.err_lo : typeof value.errLo === 'number' ? value.errLo : undefined;
-    const err = typeof value.err === 'number' ? value.err : typeof value.error === 'number' ? value.error : undefined;
-    if (errHi !== undefined && errLo !== undefined) {
-      return `${value.value} +${Math.abs(errHi)} -${Math.abs(errLo)}`;
+    const limit = readOptionalString(value, ['limit', 'limit_flag']) ?? '';
+    if (limit === 'upper_limit' || limit === '<') return `< ${ownVal}`;
+    if (limit === 'lower_limit' || limit === '>') return `> ${ownVal}`;
+    const errHi = readOptionalFiniteNumber(value, ['err_hi', 'errHi']);
+    const errLo = readOptionalFiniteNumber(value, ['err_lo', 'errLo']);
+    const err = readOptionalFiniteNumber(value, ['err', 'error']);
+    if (errHi !== undefined || errLo !== undefined) {
+      return `${ownVal} +${Math.abs(errHi ?? 0)} -${Math.abs(errLo ?? 0)}`;
     }
     if (err !== undefined) {
-      return `${value.value} +/- ${Math.abs(err)}`;
+      return `${ownVal} +/- ${Math.abs(err)}`;
     }
-    return value.value;
+    return ownVal;
   }
   return String(value);
 }
@@ -1168,6 +1189,7 @@ export function parseJsonLiteratureTable(
 // ============================================================================
 
 export function detectLiteratureTableFormat(input: string): LiteratureTableFormat {
+  if (typeof input !== 'string') return 'csv';
   const trimmed = input.trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     return 'json';
@@ -1224,33 +1246,39 @@ export function parseLiteratureTable(
 // ============================================================================
 
 function formatMeasurementPlain(m: ParsedMeasurement): string {
+  if (!Number.isFinite(m.value)) return '';
   if (m.limitFlag === 'upper_limit') {
     return `< ${m.value}`;
   }
   if (m.limitFlag === 'lower_limit') {
     return `> ${m.value}`;
   }
-  if (m.errLo > 0 || m.errHi > 0) {
-    if (m.isAsymmetric) {
-      return `${m.value} +${m.errHi} -${m.errLo}`;
+  const errLo = Number.isFinite(m.errLo) && m.errLo > 0 ? m.errLo : 0;
+  const errHi = Number.isFinite(m.errHi) && m.errHi > 0 ? m.errHi : 0;
+  if (errLo > 0 || errHi > 0) {
+    if (m.isAsymmetric || Math.abs(errHi - errLo) > 1e-12) {
+      return `${m.value} +${errHi} -${errLo}`;
     }
-    return `${m.value} +/- ${m.errHi}`;
+    return `${m.value} +/- ${errHi}`;
   }
   return String(m.value);
 }
 
 function formatMeasurementLatex(m: ParsedMeasurement): string {
+  if (!Number.isFinite(m.value)) return '--';
   if (m.limitFlag === 'upper_limit') {
     return `$< ${m.value}$`;
   }
   if (m.limitFlag === 'lower_limit') {
     return `$> ${m.value}$`;
   }
-  if (m.errLo > 0 || m.errHi > 0) {
-    if (m.isAsymmetric) {
-      return `$${m.value}^{+${m.errHi}}_{-${m.errLo}}$`;
+  const errLo = Number.isFinite(m.errLo) && m.errLo > 0 ? m.errLo : 0;
+  const errHi = Number.isFinite(m.errHi) && m.errHi > 0 ? m.errHi : 0;
+  if (errLo > 0 || errHi > 0) {
+    if (m.isAsymmetric || Math.abs(errHi - errLo) > 1e-12) {
+      return `$${m.value}^{+${errHi}}_{-${errLo}}$`;
     }
-    return `$${m.value} \\pm ${m.errHi}$`;
+    return `$${m.value} \\pm ${errHi}$`;
   }
   return `$${m.value}$`;
 }
@@ -1280,7 +1308,7 @@ export function exportLiteratureTableToCsv(
 
   for (const row of table.rows) {
     const cells = table.columns.map((col) => {
-      const cell = row[col.key];
+      const cell = row && Object.hasOwn(row, col.key) ? row[col.key] : undefined;
       if (!cell) return '';
       if (cell.measurement) {
         return escapeCsvCell(formatMeasurementPlain(cell.measurement));
@@ -1303,7 +1331,10 @@ export function exportLiteratureTableToLatex(
   options?: LatexExportOptions,
 ): string {
   const includeWrapper = options?.includeTableWrapper ?? true;
-  const maxRows = options?.maxRows ?? table.rows.length;
+  const maxRows =
+    typeof options?.maxRows === 'number' && Number.isFinite(options.maxRows)
+      ? Math.max(0, Math.floor(options.maxRows))
+      : table.rows.length;
   const colSpec = table.columns.map((col) => (col.kind === 'numeric' ? 'r' : 'l')).join('');
 
   const headerCells = table.columns.map((col) => {
@@ -1316,7 +1347,7 @@ export function exportLiteratureTableToLatex(
   for (let i = 0; i < rowLimit; i += 1) {
     const row = table.rows[i];
     const formatted = table.columns.map((col) => {
-      const cell = row[col.key];
+      const cell = row && Object.hasOwn(row, col.key) ? row[col.key] : undefined;
       if (!cell || (!cell.measurement && !cell.raw)) return '--';
       if (cell.measurement) {
         return formatMeasurementLatex(cell.measurement);
@@ -1361,6 +1392,12 @@ export function exportLiteratureTableToLatex(
 }
 
 function findColumnByKeyOrLabel(table: LiteratureTable, ref: string): LiteratureColumn {
+  if (typeof ref !== 'string' || !ref.trim()) {
+    throw new LiteratureTableError(
+      'MISSING_COLUMN',
+      `Column "${sanitizeTableText(String(ref ?? ''), 64)}" not found in table "${table.title}".`,
+    );
+  }
   const exact = table.columns.find((c) => c.key === ref);
   if (exact) return exact;
   const lower = ref.trim().toLowerCase();
@@ -1382,6 +1419,12 @@ export function toHaloSightOverlaySeries(
   table: LiteratureTable,
   mapping: OverlaySeriesMapping,
 ): LiteratureOverlaySeries {
+  if (!table || !Array.isArray(table.columns) || !Array.isArray(table.rows)) {
+    throw new LiteratureTableError('MALFORMED_TABLE', 'Invalid literature table object.');
+  }
+  if (!mapping || typeof mapping !== 'object') {
+    throw new LiteratureTableError('MISSING_COLUMN', 'Missing overlay series column mapping.');
+  }
   const xCol = findColumnByKeyOrLabel(table, mapping.xColumn);
   const yCol = findColumnByKeyOrLabel(table, mapping.yColumn);
   const xAltCol = mapping.xAltColumn ? findColumnByKeyOrLabel(table, mapping.xAltColumn) : undefined;
@@ -1400,18 +1443,27 @@ export function toHaloSightOverlaySeries(
   let nSkipped = 0;
 
   for (const row of table.rows) {
-    const xMeas = row[xCol.key]?.measurement ?? null;
-    const yMeas = row[yCol.key]?.measurement ?? null;
-    if (!xMeas || !yMeas) {
+    if (!row || typeof row !== 'object') {
+      nSkipped += 1;
+      continue;
+    }
+    const xMeas = Object.hasOwn(row, xCol.key) ? (row[xCol.key]?.measurement ?? null) : null;
+    const yMeas = Object.hasOwn(row, yCol.key) ? (row[yCol.key]?.measurement ?? null) : null;
+    if (!xMeas || !yMeas || !Number.isFinite(xMeas.value) || !Number.isFinite(yMeas.value)) {
       nSkipped += 1;
       continue;
     }
 
-    const xAltMeas = xAltCol ? row[xAltCol.key]?.measurement ?? null : null;
-    const labelVal = labelCol ? row[labelCol.key]?.raw || null : null;
-    const ionVal = (ionCol ? row[ionCol.key]?.raw : undefined) || mapping.defaultIon || null;
+    const xAltMeas = xAltCol && Object.hasOwn(row, xAltCol.key) ? (row[xAltCol.key]?.measurement ?? null) : null;
+    const labelVal = labelCol && Object.hasOwn(row, labelCol.key) ? row[labelCol.key]?.raw || null : null;
+    const ionVal =
+      (ionCol && Object.hasOwn(row, ionCol.key) ? row[ionCol.key]?.raw : undefined) ||
+      mapping.defaultIon ||
+      null;
     const subSampleVal =
-      (subSampleCol ? row[subSampleCol.key]?.raw : undefined) || mapping.defaultSubSample || null;
+      (subSampleCol && Object.hasOwn(row, subSampleCol.key) ? row[subSampleCol.key]?.raw : undefined) ||
+      mapping.defaultSubSample ||
+      null;
 
     if (ionVal) ionSet.add(ionVal);
     if (subSampleVal) subSampleSet.add(subSampleVal);
@@ -1422,10 +1474,10 @@ export function toHaloSightOverlaySeries(
 
     points.push({
       x: xMeas.value,
-      x_alt: xAltMeas ? xAltMeas.value : null,
+      x_alt: xAltMeas && Number.isFinite(xAltMeas.value) ? xAltMeas.value : null,
       y: yMeas.value,
-      y_err_lo: yMeas.errLo,
-      y_err_hi: yMeas.errHi,
+      y_err_lo: Number.isFinite(yMeas.errLo) && yMeas.errLo >= 0 ? yMeas.errLo : 0,
+      y_err_hi: Number.isFinite(yMeas.errHi) && yMeas.errHi >= 0 ? yMeas.errHi : 0,
       limit_flag: yMeas.limitFlag,
       ion: ionVal,
       sub_sample: subSampleVal,
@@ -1833,6 +1885,7 @@ let cachedCuratedTables: readonly (LiteratureTable & {
   regime: LiteratureRegime;
   defaultMapping: OverlaySeriesMapping;
 })[] | null = null;
+let cachedCuratedTablesById: Map<string, CuratedLiteratureTable> | null = null;
 
 export interface CuratedLiteratureTable extends LiteratureTable {
   regime: LiteratureRegime;
@@ -1879,7 +1932,10 @@ export function getCuratedLiteratureTables(): readonly CuratedLiteratureTable[] 
 
 export function getCuratedLiteratureTableById(id: string): CuratedLiteratureTable | undefined {
   if (typeof id !== 'string' || !id) return undefined;
-  return getCuratedLiteratureTables().find((t) => t.id === id);
+  if (!cachedCuratedTablesById) {
+    cachedCuratedTablesById = new Map(getCuratedLiteratureTables().map((t) => [t.id, t]));
+  }
+  return cachedCuratedTablesById.get(id);
 }
 
 export function filterCuratedLiteratureTables(filter?: {
