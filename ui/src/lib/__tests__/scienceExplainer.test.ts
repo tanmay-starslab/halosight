@@ -8,12 +8,15 @@ import {
   getScienceExplainer,
   getScienceExplainerForIon,
   listScienceExplainers,
+  readExplainerCollapsed,
   readShowExplanationsOverride,
   readShowExplanationsPreference,
   shouldDisplayPhysicalIntuition,
   subscribeShowExplanations,
   toggleShowExplanationsPreference,
+  writeExplainerCollapsed,
   writeShowExplanationsPreference,
+  type ExplainerCategory,
   type ShowExplanationsOverride,
 } from '../scienceExplainer';
 import { FIRST_60_SECONDS_MISSIONS } from '../../components/LabsHubModal';
@@ -258,5 +261,139 @@ describe('Show Explanations follows Guided / Advanced when no override is set', 
     assert.equal(shouldDisplayPhysicalIntuition('explorer', null, 'advanced'), true);
     assert.equal(shouldDisplayPhysicalIntuition('research', false, 'guided'), false);
     assert.equal(shouldDisplayPhysicalIntuition('research', true, 'advanced'), true);
+  });
+});
+
+describe('scienceExplainer hardening: prototype keys, missing/non-string inputs, XSS safety, and storage guards', () => {
+  it('handles prototype keys, punctuation-only strings, and non-string runtime queries safely', () => {
+    const protoKeys = ['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'];
+    for (const key of protoKeys) {
+      assert.equal(getScienceExplainer(key), null);
+      assert.equal(getScienceExplainer(`${key}_1234`), null);
+      assert.equal(getScienceExplainerForIon(key).id, 'voigt-b-logn');
+      assert.deepEqual(listScienceExplainers(key as ExplainerCategory), []);
+    }
+
+    assert.deepEqual(listScienceExplainers('' as ExplainerCategory), []);
+    assert.deepEqual(listScienceExplainers('unknown-category' as ExplainerCategory), []);
+    assert.equal(listScienceExplainers(null as unknown as ExplainerCategory).length, SCIENCE_EXPLAINER_CARDS.length);
+
+    for (const emptyOrPunct of ['', '   ', '!!!', '---', '...', '___', '/ /']) {
+      assert.equal(getScienceExplainer(emptyOrPunct), null);
+    }
+
+    const nonStrings: unknown[] = [
+      undefined,
+      null,
+      0,
+      1216,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      true,
+      false,
+      {},
+      [],
+      ['HI'],
+      Symbol('hi'),
+      { toString: () => 'HI 1216' },
+    ];
+    for (const val of nonStrings) {
+      assert.equal(getScienceExplainer(val as string), null);
+      assert.equal(getScienceExplainerForIon(val as string).id, 'voigt-b-logn');
+    }
+  });
+
+  it('keeps card content free of HTML/script markup and never reflects untrusted XSS payloads', () => {
+    const htmlTagRe = /[<>]/;
+    const xssUrlRe = /javascript:|data:text\/html|onerror=|onload=/i;
+    for (const card of SCIENCE_EXPLAINER_CARDS) {
+      assert.equal(Object.isFrozen(card), true);
+      assert.equal(Object.isFrozen(card.aliases), true);
+      for (const field of [card.id, card.observable, card.category, card.regime, card.intuition, ...card.aliases]) {
+        assert.ok(!htmlTagRe.test(field), `Unexpected HTML angle bracket in "${field}"`);
+        assert.ok(!xssUrlRe.test(field), `Unexpected XSS pattern in "${field}"`);
+      }
+    }
+    assert.equal(Object.isFrozen(SCIENCE_EXPLAINER_CARDS), true);
+
+    const payloads = [
+      '<script>alert(1)</script>',
+      '<img src=x onerror=alert(1)>',
+      'javascript:alert(1)',
+      '"><svg onload=alert(1)>',
+      '<script>hi</script>',
+    ];
+    for (const payload of payloads) {
+      assert.equal(getScienceExplainer(payload), null);
+      assert.equal(getScienceExplainerForIon(payload).id, 'voigt-b-logn');
+    }
+
+    // Even when a leading ion token matches, only the static trusted card is returned.
+    const mixed = getScienceExplainer('HI <img src=x onerror=alert(1)>');
+    assert.equal(mixed?.id, 'hi-1216');
+    assert.ok(!mixed?.observable.includes('<') && !mixed?.intuition.includes('<'));
+  });
+
+  it('has unique normalized and compact keys across all cards and aliases', () => {
+    const normKeys = new Map<string, string>();
+    const compactKeys = new Map<string, string>();
+    for (const card of SCIENCE_EXPLAINER_CARDS) {
+      for (const raw of [card.observable, ...card.aliases]) {
+        const norm = raw.trim().toLowerCase().replace(/\s+/g, ' ');
+        const compact = norm.replace(/[^a-z0-9.]+/g, '');
+        if (normKeys.has(norm)) {
+          assert.equal(normKeys.get(norm), card.id, `Duplicate normalized key "${norm}"`);
+        }
+        normKeys.set(norm, card.id);
+        if (compact) {
+          if (compactKeys.has(compact)) {
+            assert.equal(compactKeys.get(compact), card.id, `Duplicate compact key "${compact}"`);
+          }
+          compactKeys.set(compact, card.id);
+        }
+      }
+    }
+  });
+
+  it('guards collapsed scopes, non-boolean overrides, undefined writes, and throwing listeners', () => {
+    // Unknown / prototype scopes never read or write storage state
+    writeExplainerCollapsed('__proto__' as 'spectra', true);
+    assert.equal(readExplainerCollapsed('__proto__' as 'spectra'), false);
+    writeExplainerCollapsed('../evil' as 'spectra', true);
+    assert.equal(readExplainerCollapsed('../evil' as 'spectra'), false);
+
+    // Valid scopes round-trip via memory fallback when localStorage is unavailable
+    writeExplainerCollapsed('spectra', true);
+    writeExplainerCollapsed('labs-hub', false);
+    assert.equal(readExplainerCollapsed('spectra'), true);
+    assert.equal(readExplainerCollapsed('labs-hub'), false);
+    writeExplainerCollapsed('spectra', false);
+    assert.equal(readExplainerCollapsed('spectra'), false);
+
+    // Non-boolean runtime overrides fall back to mode map instead of coercing truthy strings
+    assert.equal(shouldDisplayPhysicalIntuition('research', 'false' as unknown as ShowExplanationsOverride, 'advanced'), false);
+    assert.equal(shouldDisplayPhysicalIntuition('research', 'true' as unknown as ShowExplanationsOverride, 'guided'), true);
+    assert.equal(shouldDisplayPhysicalIntuition('research', Number.NaN as unknown as ShowExplanationsOverride, 'advanced'), false);
+    assert.equal(shouldDisplayPhysicalIntuition('explorer', {} as unknown as ShowExplanationsOverride, 'advanced'), true);
+
+    // Throwing listeners are isolated and non-function subscribers are ignored
+    const seen: ShowExplanationsOverride[] = [];
+    const badUnsub = subscribeShowExplanations(null as unknown as (o: ShowExplanationsOverride) => void);
+    const throwingUnsub = subscribeShowExplanations(() => {
+      throw new Error('listener boom');
+    });
+    const okUnsub = subscribeShowExplanations((override) => seen.push(override));
+    try {
+      writeShowExplanationsPreference(true);
+      assert.equal(readShowExplanationsOverride(), true);
+      writeShowExplanationsPreference(undefined as unknown as ShowExplanationsOverride);
+      assert.equal(readShowExplanationsOverride(), null);
+      assert.deepEqual(seen, [true, null]);
+    } finally {
+      badUnsub();
+      throwingUnsub();
+      okUnsub();
+      writeShowExplanationsPreference(null);
+    }
   });
 });

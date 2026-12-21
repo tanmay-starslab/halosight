@@ -21,7 +21,7 @@ export interface ScienceExplainerCard {
   readonly aliases: readonly string[];
 }
 
-export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = [
+export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = Object.freeze([
   {
     id: 'hi-1216',
     observable: 'HI 1216',
@@ -120,7 +120,12 @@ export const SCIENCE_EXPLAINER_CARDS: readonly ScienceExplainerCard[] = [
       'A corner plot displays 1D marginalized posteriors and 2D parameter contours from MCMC sampling so you can read uncertainties and spot degeneracies like density versus metallicity.',
     aliases: ['corner', 'corner plot', 'bayesian corner plot', 'bayesian', 'mcmc', 'posterior'],
   },
-] as const;
+].map((card) =>
+  Object.freeze({
+    ...card,
+    aliases: Object.freeze([...card.aliases]),
+  }),
+)) as readonly ScienceExplainerCard[];
 
 export const SPECTRA_INTUITION_CARD_IDS: readonly string[] = [
   'hi-1216',
@@ -143,37 +148,54 @@ const CARD_BY_ID = new Map<string, ScienceExplainerCard>(
   SCIENCE_EXPLAINER_CARDS.map((card) => [card.id, card]),
 );
 
+const CARD_BY_KEY = new Map<string, ScienceExplainerCard>();
+const CARD_BY_COMPACT = new Map<string, ScienceExplainerCard>();
+const CARD_BY_COMPACT_ALIAS = new Map<string, ScienceExplainerCard>();
+
+for (const card of SCIENCE_EXPLAINER_CARDS) {
+  const obsNorm = normalizeKey(card.observable);
+  if (obsNorm && !CARD_BY_KEY.has(obsNorm)) CARD_BY_KEY.set(obsNorm, card);
+  const obsCompact = compactAlphaNum(obsNorm);
+  if (obsCompact && !CARD_BY_COMPACT.has(obsCompact)) CARD_BY_COMPACT.set(obsCompact, card);
+  for (const alias of card.aliases) {
+    const aliasNorm = normalizeKey(alias);
+    if (aliasNorm && !CARD_BY_KEY.has(aliasNorm)) CARD_BY_KEY.set(aliasNorm, card);
+    const aliasCompact = compactAlphaNum(aliasNorm);
+    if (aliasCompact) {
+      if (!CARD_BY_COMPACT.has(aliasCompact)) CARD_BY_COMPACT.set(aliasCompact, card);
+      if (!CARD_BY_COMPACT_ALIAS.has(aliasCompact)) CARD_BY_COMPACT_ALIAS.set(aliasCompact, card);
+    }
+  }
+}
+
 /**
  * Look up a physical intuition card by id, observable title, or alias
  * (for example, "OVI", "O VI 1032", "HI 1216", "voigt", or "bpt").
  */
 export function getScienceExplainer(query: string | null | undefined): ScienceExplainerCard | null {
-  if (!query) return null;
+  if (typeof query !== 'string') return null;
   const norm = normalizeKey(query);
   if (!norm) return null;
 
   const byId = CARD_BY_ID.get(norm);
   if (byId) return byId;
 
+  const byKey = CARD_BY_KEY.get(norm);
+  if (byKey) return byKey;
+
   const compact = compactAlphaNum(norm);
-  for (const card of SCIENCE_EXPLAINER_CARDS) {
-    if (normalizeKey(card.observable) === norm || compactAlphaNum(card.observable) === compact) {
-      return card;
-    }
-    for (const alias of card.aliases) {
-      if (normalizeKey(alias) === norm || compactAlphaNum(alias) === compact) {
-        return card;
-      }
-    }
+  if (compact) {
+    const byCompact = CARD_BY_COMPACT.get(compact);
+    if (byCompact) return byCompact;
   }
 
   // Handle ion IDs with wavelength suffixes such as "HI_1215" or "MgII_2803"
   const leadingToken = norm.split(/[\s_/-]+/)[0];
   if (leadingToken && leadingToken !== norm) {
-    for (const card of SCIENCE_EXPLAINER_CARDS) {
-      if (card.aliases.some((alias) => compactAlphaNum(alias) === compactAlphaNum(leadingToken))) {
-        return card;
-      }
+    const leadingCompact = compactAlphaNum(leadingToken);
+    if (leadingCompact) {
+      const byLeading = CARD_BY_COMPACT_ALIAS.get(leadingCompact);
+      if (byLeading) return byLeading;
     }
   }
 
@@ -194,7 +216,7 @@ export function getScienceExplainerForIon(ionId: string | null | undefined): Sci
  * Return all physical intuition cards, optionally filtered by category.
  */
 export function listScienceExplainers(category?: ExplainerCategory): readonly ScienceExplainerCard[] {
-  if (!category) return SCIENCE_EXPLAINER_CARDS;
+  if (category === undefined || category === null) return SCIENCE_EXPLAINER_CARDS;
   return SCIENCE_EXPLAINER_CARDS.filter((card) => card.category === category);
 }
 
@@ -206,6 +228,12 @@ export type ShowExplanationsOverride = boolean | null;
 type ShowExplanationsListener = (override: ShowExplanationsOverride) => void;
 const showExplanationsListeners = new Set<ShowExplanationsListener>();
 let showExplanationsMemoryFallback: ShowExplanationsOverride = null;
+const EXPLAINER_SCOPES = new Set<'spectra' | 'labs-hub'>(['spectra', 'labs-hub']);
+const explainerCollapsedMemoryFallback = new Map<'spectra' | 'labs-hub', boolean>();
+
+function isValidExplainerScope(scope: unknown): scope is 'spectra' | 'labs-hub' {
+  return typeof scope === 'string' && EXPLAINER_SCOPES.has(scope as 'spectra' | 'labs-hub');
+}
 
 /**
  * Read the explicit user override for "Show Explanations":
@@ -235,7 +263,7 @@ export function readShowExplanationsPreference(
 }
 
 export function writeShowExplanationsPreference(enabled: ShowExplanationsOverride): void {
-  const next: ShowExplanationsOverride = enabled === null ? null : Boolean(enabled);
+  const next: ShowExplanationsOverride = enabled == null ? null : Boolean(enabled);
   showExplanationsMemoryFallback = next;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -248,8 +276,12 @@ export function writeShowExplanationsPreference(enabled: ShowExplanationsOverrid
   } catch {
     // Ignore storage access errors in restricted contexts
   }
-  for (const listener of showExplanationsListeners) {
-    listener(next);
+  for (const listener of [...showExplanationsListeners]) {
+    try {
+      listener(next);
+    } catch {
+      // Isolate subscriber errors so remaining listeners still receive updates
+    }
   }
 }
 
@@ -268,6 +300,9 @@ export function toggleShowExplanationsPreference(
 }
 
 export function subscribeShowExplanations(listener: ShowExplanationsListener): () => void {
+  if (typeof listener !== 'function') {
+    return () => {};
+  }
   showExplanationsListeners.add(listener);
   return () => {
     showExplanationsListeners.delete(listener);
@@ -275,6 +310,7 @@ export function subscribeShowExplanations(listener: ShowExplanationsListener): (
 }
 
 export function readExplainerCollapsed(scope: 'spectra' | 'labs-hub'): boolean {
+  if (!isValidExplainerScope(scope)) return false;
   try {
     if (typeof localStorage !== 'undefined') {
       return localStorage.getItem(`${EXPLAINER_COLLAPSED_STORAGE_KEY}.${scope}`) === '1';
@@ -282,13 +318,16 @@ export function readExplainerCollapsed(scope: 'spectra' | 'labs-hub'): boolean {
   } catch {
     // Ignore storage access errors
   }
-  return false;
+  return explainerCollapsedMemoryFallback.get(scope) ?? false;
 }
 
 export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed: boolean): void {
+  if (!isValidExplainerScope(scope)) return;
+  const next = Boolean(collapsed);
+  explainerCollapsedMemoryFallback.set(scope, next);
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(`${EXPLAINER_COLLAPSED_STORAGE_KEY}.${scope}`, collapsed ? '1' : '0');
+      localStorage.setItem(`${EXPLAINER_COLLAPSED_STORAGE_KEY}.${scope}`, next ? '1' : '0');
     }
   } catch {
     // Ignore storage access errors
@@ -311,10 +350,10 @@ export function writeExplainerCollapsed(scope: 'spectra' | 'labs-hub', collapsed
  * The Show/Hide Explanations button sets an override that wins over this table
  * until the next Guided/Advanced change clears it.
  */
-export const PHYSICAL_INTUITION_SURFACES = [
-  { id: 'spectra', component: 'SpectraPane.ts', where: 'Spectra workspace, or the spectra half of a split layout' },
-  { id: 'labs-hub', component: 'LabsHubModal.ts', where: 'Labs Hub, from any workspace' },
-] as const;
+export const PHYSICAL_INTUITION_SURFACES = Object.freeze([
+  Object.freeze({ id: 'spectra', component: 'SpectraPane.ts', where: 'Spectra workspace, or the spectra half of a split layout' }),
+  Object.freeze({ id: 'labs-hub', component: 'LabsHubModal.ts', where: 'Labs Hub, from any workspace' }),
+] as const);
 
 /**
  * Whether the Physical Intuition strip is shown: an explicit override wins,
@@ -325,8 +364,8 @@ export function shouldDisplayPhysicalIntuition(
   showExplanationsOverride: ShowExplanationsOverride = null,
   experienceMode: 'guided' | 'advanced' = 'advanced',
 ): boolean {
-  if (showExplanationsOverride !== null) {
-    return Boolean(showExplanationsOverride);
+  if (typeof showExplanationsOverride === 'boolean') {
+    return showExplanationsOverride;
   }
   // Guided turns every explanation surface on; Explorer always explains.
   return uiMode === 'explorer' || experienceMode === 'guided';
