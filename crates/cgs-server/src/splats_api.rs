@@ -280,12 +280,14 @@ pub fn validate_splat_filename(filename: &str) -> Result<(), &'static str> {
     if filename.is_empty() || filename.len() > MAX_SPLAT_FILENAME_BYTES {
         return Err("splat pack filename must be 1..=255 bytes");
     }
-    if filename.contains('\0')
+    if filename.chars().any(char::is_control)
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
     {
-        return Err("splat pack filename must not contain path separators or traversal sequences");
+        return Err(
+            "splat pack filename must not contain control characters, path separators, or traversal sequences",
+        );
     }
     if !filename.ends_with(SPLAT_PACK_EXTENSION) || filename.len() == SPLAT_PACK_EXTENSION.len() {
         return Err("splat pack filename must end with .cgs-splat");
@@ -334,7 +336,7 @@ fn open_file_nofollow(path: &Path) -> Result<File, OpenNoFollowError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
 
     let file = opts.open(path).map_err(|err| {
@@ -471,19 +473,19 @@ fn scan_splat_dir(
         let Ok(mut file) = open_file_nofollow(&candidate) else {
             continue;
         };
-        let meta = file.metadata().ok();
-        let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let stamp = meta.as_ref().map(SplatFileStamp::from_metadata);
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        let size_bytes = meta.len();
+        let stamp = SplatFileStamp::from_metadata(&meta);
         total_size_bytes = total_size_bytes.saturating_add(size_bytes);
 
-        if let Some(ref file_stamp) = stamp {
-            if let Some(cached) = cache.get(&candidate, file_stamp) {
-                if cached.valid {
-                    total_splats = total_splats.saturating_add(cached.splat_count as u64);
-                }
-                files.push(cached);
-                continue;
+        if let Some(cached) = cache.get(&candidate, &stamp) {
+            if cached.valid {
+                total_splats = total_splats.saturating_add(cached.splat_count as u64);
             }
+            files.push(cached);
+            continue;
         }
 
         let info = match read_splat_pack_header(&mut file, SplatPackLimits::default()) {
@@ -539,9 +541,7 @@ fn scan_splat_dir(
         if info.valid {
             total_splats = total_splats.saturating_add(info.splat_count as u64);
         }
-        if let Some(file_stamp) = stamp {
-            cache.insert(candidate, file_stamp, info.clone());
-        }
+        cache.insert(candidate, stamp, info.clone());
         files.push(info);
     }
 
@@ -645,6 +645,7 @@ fn open_validated_pack(
     splat_dir: Option<PathBuf>,
     filename: &str,
 ) -> Result<(File, SplatPackHeader, [u8; SPLAT_PACK_HEADER_SIZE]), PrefixReadError> {
+    validate_splat_filename(filename).map_err(|_| PrefixReadError::TraversalRejected)?;
     let Some(dir) = splat_dir else {
         return Err(PrefixReadError::NotFound(
             "splat pack directory (CGS_SPLAT_DIR) is not configured".to_string(),
@@ -698,6 +699,8 @@ fn read_splat_prefix_blocking(
     filename: String,
     fraction: f64,
 ) -> Result<PrefixStreamOutcome, PrefixReadError> {
+    let fraction = validate_prefix_fraction(fraction)
+        .map_err(|msg| PrefixReadError::BadRange(msg.to_string()))?;
     let (mut file, header, _) = open_validated_pack(splat_dir, &filename)?;
 
     let total = header.splat_count as usize;
@@ -754,6 +757,11 @@ fn read_splat_prefix_blocking(
             PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 record in prefix: {err}"))
         })?;
         prefix_total_weight += s.weight;
+        if !prefix_total_weight.is_finite() {
+            return Err(PrefixReadError::CorruptOrIo(
+                "CGSSPLT1 prefix total_weight overflowed to non-finite value".to_string(),
+            ));
+        }
         let r = ((s.position_kpc[0] as f64).powi(2)
             + (s.position_kpc[1] as f64).powi(2)
             + (s.position_kpc[2] as f64).powi(2))
@@ -893,29 +901,53 @@ fn read_splat_range_blocking(
     let (start, end) = range_bounds(total, start, count)?;
     let records = (end - start) as usize;
 
-    let mut out = vec![0u8; SPLAT_PACK_HEADER_SIZE + records * SPLAT_RECORD_BYTES as usize];
+    let payload_bytes_len = records
+        .checked_mul(SPLAT_RECORD_BYTES as usize)
+        .ok_or_else(|| PrefixReadError::CorruptOrIo("range payload size overflow".to_string()))?;
+    let total_response_bytes = SPLAT_PACK_HEADER_SIZE
+        .checked_add(payload_bytes_len)
+        .ok_or_else(|| PrefixReadError::CorruptOrIo("range response size overflow".to_string()))?;
+    if total_response_bytes > MAX_PREFIX_RESPONSE_BYTES {
+        return Err(PrefixReadError::PayloadTooLarge(format!(
+            "requested range ({records} splats, {total_response_bytes} bytes) exceeds maximum response size of {MAX_PREFIX_RESPONSE_BYTES} bytes"
+        )));
+    }
+    let seek_offset = start
+        .checked_mul(u64::from(SPLAT_RECORD_BYTES))
+        .and_then(|off| off.checked_add(SPLAT_PACK_HEADER_SIZE as u64))
+        .ok_or_else(|| PrefixReadError::CorruptOrIo("range seek offset overflow".to_string()))?;
+
+    let mut out = vec![0u8; total_response_bytes];
     out[..SPLAT_PACK_HEADER_SIZE].copy_from_slice(&header_bytes);
-    file.seek(SeekFrom::Start(
-        SPLAT_PACK_HEADER_SIZE as u64 + start * u64::from(SPLAT_RECORD_BYTES),
-    ))
-    .and_then(|_| file.read_exact(&mut out[SPLAT_PACK_HEADER_SIZE..]))
-    .map_err(|err| PrefixReadError::CorruptOrIo(format!("truncated CGSSPLT1 range payload: {err}")))?;
+    file.seek(SeekFrom::Start(seek_offset))
+        .and_then(|_| file.read_exact(&mut out[SPLAT_PACK_HEADER_SIZE..]))
+        .map_err(|err| {
+            PrefixReadError::CorruptOrIo(format!("truncated CGSSPLT1 range payload: {err}"))
+        })?;
 
     let payload = &out[SPLAT_PACK_HEADER_SIZE..];
-    let (record_chunks, _) = payload.as_chunks::<{ SPLAT_RECORD_BYTES as usize }>();
+    let (record_chunks, remainder) = payload.as_chunks::<{ SPLAT_RECORD_BYTES as usize }>();
+    if !remainder.is_empty() {
+        return Err(PrefixReadError::CorruptOrIo(
+            "misaligned CGSSPLT1 record slice".to_string(),
+        ));
+    }
     for rec_bytes in record_chunks {
         decode_splat_record_bytes(rec_bytes).map_err(|err| {
             PrefixReadError::CorruptOrIo(format!("invalid CGSSPLT1 record in range: {err}"))
         })?;
     }
-    if start == 0 && end == total && crc32_ieee(payload) != header.payload_crc32 {
-        return Err(PrefixReadError::CorruptOrIo(
-            SplatError::PayloadCrcMismatch {
-                expected: header.payload_crc32,
-                actual: crc32_ieee(payload),
-            }
-            .to_string(),
-        ));
+    if start == 0 && end == total {
+        let actual_crc = crc32_ieee(payload);
+        if actual_crc != header.payload_crc32 {
+            return Err(PrefixReadError::CorruptOrIo(
+                SplatError::PayloadCrcMismatch {
+                    expected: header.payload_crc32,
+                    actual: actual_crc,
+                }
+                .to_string(),
+            ));
+        }
     }
 
     Ok(RangeOutcome {
@@ -1070,5 +1102,244 @@ mod tests {
                 max_splats: 250,
             }
         );
+    }
+
+    struct LocalTempDir(PathBuf);
+
+    impl LocalTempDir {
+        fn new(label: &str) -> Self {
+            let path = crate::test_temp::unique_test_dir(label);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for LocalTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn valid_test_pack(count: usize) -> Vec<u8> {
+        use cgs_core::gaussian_splat::{write_splat_pack_to_bytes, AstroGaussianSplat, SplatPhase};
+        let splats: Vec<_> = (0..count)
+            .map(|i| {
+                AstroGaussianSplat::isotropic(
+                    [i as f32, 0.0, 0.0],
+                    0.5,
+                    10.0 + i as f64,
+                    1.0e4,
+                    0.3,
+                    0.0,
+                    SplatPhase::Gas,
+                )
+            })
+            .collect();
+        write_splat_pack_to_bytes(&splats).unwrap()
+    }
+
+    #[test]
+    fn validate_splat_filename_rejects_control_chars_traversal_and_bad_extensions() {
+        assert!(validate_splat_filename("halo_099.cgs-splat").is_ok());
+        assert!(validate_splat_filename("a.cgs-splat").is_ok());
+        let max_ok = format!("{}.cgs-splat", "a".repeat(255 - SPLAT_PACK_EXTENSION.len()));
+        assert_eq!(max_ok.len(), 255);
+        assert!(validate_splat_filename(&max_ok).is_ok());
+
+        let too_long = format!("{}.cgs-splat", "a".repeat(256 - SPLAT_PACK_EXTENSION.len()));
+        for bad in [
+            "",
+            ".cgs-splat",
+            "../halo.cgs-splat",
+            "sub/halo.cgs-splat",
+            "sub\\halo.cgs-splat",
+            "halo..v1.cgs-splat",
+            "halo\0.cgs-splat",
+            "halo\n.cgs-splat",
+            "halo\r.cgs-splat",
+            "halo\t.cgs-splat",
+            "halo\x7f.cgs-splat",
+            "halo.cgs-splat.txt",
+            "halo.cgs-splat ",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_splat_filename(bad).is_err(),
+                "expected rejection for filename {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_prefix_fraction_rejects_nan_inf_and_out_of_range() {
+        assert_eq!(validate_prefix_fraction(0.05).unwrap(), 0.05);
+        assert_eq!(validate_prefix_fraction(0.5).unwrap(), 0.5);
+        assert_eq!(validate_prefix_fraction(1.0).unwrap(), 1.0);
+        for bad in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -1.0,
+            0.0,
+            0.049_999,
+            1.000_001,
+        ] {
+            assert!(
+                validate_prefix_fraction(bad).is_err(),
+                "expected rejection for fraction={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_splat_prefix_and_range_blocking_enforce_confinement_and_corruption_checks() {
+        let dir = LocalTempDir::new("cgs-splats-unit-hardening");
+        let base_bytes = valid_test_pack(4);
+
+        // 1. Direct calls reject invalid fraction / traversal filename even bypassing HTTP layer.
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "ok.cgs-splat".into(), f64::NAN),
+            Err(PrefixReadError::BadRange(_))
+        ));
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "ok.cgs-splat".into(), f64::INFINITY),
+            Err(PrefixReadError::BadRange(_))
+        ));
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "../ok.cgs-splat".into(), 0.5),
+            Err(PrefixReadError::TraversalRejected)
+        ));
+        assert!(matches!(
+            read_splat_range_blocking(Some(dir.0.clone()), "a\nb.cgs-splat".into(), 0, 1),
+            Err(PrefixReadError::TraversalRejected)
+        ));
+        assert!(matches!(
+            read_splat_range_blocking(None, "ok.cgs-splat".into(), 0, 1),
+            Err(PrefixReadError::NotFound(_))
+        ));
+
+        // 2. Trailing byte pack rejected cleanly.
+        let mut trailing = base_bytes.clone();
+        trailing.push(0xAA);
+        std::fs::write(dir.0.join("trailing.cgs-splat"), trailing).unwrap();
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "trailing.cgs-splat".into(), 0.5),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+
+        // 3. Corrupt record (non-zero reserved byte) inside partial prefix and sub-range rejected.
+        let mut bad_rec = base_bytes.clone();
+        bad_rec[SPLAT_PACK_HEADER_SIZE + 63] = 0x01;
+        std::fs::write(dir.0.join("bad_reserved.cgs-splat"), &bad_rec).unwrap();
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "bad_reserved.cgs-splat".into(), 0.25),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+        assert!(matches!(
+            read_splat_range_blocking(Some(dir.0.clone()), "bad_reserved.cgs-splat".into(), 0, 1),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+
+        // 4. Corrupt invalid phase discriminant inside record 2 rejected by range read.
+        let mut bad_phase = base_bytes.clone();
+        bad_phase[SPLAT_PACK_HEADER_SIZE + 2 * SPLAT_RECORD_BYTES as usize + 60] = 0xFE;
+        std::fs::write(dir.0.join("bad_phase.cgs-splat"), &bad_phase).unwrap();
+        assert!(matches!(
+            read_splat_range_blocking(Some(dir.0.clone()), "bad_phase.cgs-splat".into(), 2, 1),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+
+        // 5. Full-range CRC mismatch on valid records returns CorruptOrIo.
+        let mut bad_crc = base_bytes;
+        let bad_hdr = encode_splat_pack_header(4, 0xDEAD_BEEF, 46.0, 5.0).unwrap();
+        bad_crc[..SPLAT_PACK_HEADER_SIZE].copy_from_slice(&bad_hdr);
+        std::fs::write(dir.0.join("bad_crc.cgs-splat"), &bad_crc).unwrap();
+        assert!(matches!(
+            read_splat_range_blocking(Some(dir.0.clone()), "bad_crc.cgs-splat".into(), 0, 4),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+
+        // 6. Zero-splat pack with non-zero payload CRC32 rejected by both prefix and range.
+        let bad_empty = encode_splat_pack_header(0, 0x1234_5678, 0.0, 0.0).unwrap();
+        std::fs::write(dir.0.join("bad_empty.cgs-splat"), bad_empty).unwrap();
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "bad_empty.cgs-splat".into(), 1.0),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+        assert!(matches!(
+            read_splat_range_blocking(Some(dir.0.clone()), "bad_empty.cgs-splat".into(), 0, 0),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+
+        // 7. Prefix total_weight overflow to f64::INFINITY rejected cleanly (no panic/NaN).
+        let mut rec = [0u8; SPLAT_RECORD_BYTES as usize];
+        rec[12..16].copy_from_slice(&1.0_f32.to_le_bytes()); // scale x
+        rec[16..20].copy_from_slice(&1.0_f32.to_le_bytes()); // scale y
+        rec[20..24].copy_from_slice(&1.0_f32.to_le_bytes()); // scale z
+        rec[36..40].copy_from_slice(&1.0_f32.to_le_bytes()); // quat w
+        rec[40..48].copy_from_slice(&1.0e308_f64.to_le_bytes()); // weight
+        let mut overflow_pack = Vec::with_capacity(SPLAT_PACK_HEADER_SIZE + 2 * SPLAT_RECORD_BYTES as usize);
+        let mut payload = Vec::with_capacity(2 * SPLAT_RECORD_BYTES as usize);
+        payload.extend_from_slice(&rec);
+        payload.extend_from_slice(&rec);
+        let ov_hdr = encode_splat_pack_header(2, crc32_ieee(&payload), 1.0e308, 3.0).unwrap();
+        overflow_pack.extend_from_slice(&ov_hdr);
+        overflow_pack.extend_from_slice(&payload);
+        std::fs::write(dir.0.join("overflow.cgs-splat"), &overflow_pack).unwrap();
+        assert!(matches!(
+            read_splat_prefix_blocking(Some(dir.0.clone()), "overflow.cgs-splat".into(), 1.0),
+            Err(PrefixReadError::CorruptOrIo(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn splats_http_routes_reject_nan_inf_control_chars_and_handle_u64_max_count() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let dir = LocalTempDir::new("cgs-splats-http-hardening");
+        let pack_bytes = valid_test_pack(6);
+        std::fs::write(dir.0.join("valid.cgs-splat"), &pack_bytes).unwrap();
+        let state = crate::AppState::new(
+            dir.0.join("no-ui"),
+            dir.0.join("cache"),
+        )
+        .with_splat_dir(dir.0.clone());
+        let app = crate::build_router(state);
+
+        let long_pack = format!("{}.cgs-splat", "z".repeat(250));
+        for bad_uri in [
+            "/api/splats/prefix?pack=valid.cgs-splat&fraction=NaN".to_string(),
+            "/api/splats/prefix?pack=valid.cgs-splat&fraction=inf".to_string(),
+            "/api/splats/prefix?pack=valid.cgs-splat&fraction=-inf".to_string(),
+            "/api/splats/prefix?pack=valid.cgs-splat&fraction=1e400".to_string(),
+            "/api/splats/prefix?pack=bad%0Aname.cgs-splat&fraction=0.5".to_string(),
+            format!("/api/splats/prefix?pack={long_pack}&fraction=0.5"),
+            "/api/splats/range?pack=valid.cgs-splat&start=18446744073709551615&count=1".to_string(),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
+
+        // count=u64::MAX on a small pack clamps cleanly to the end of the file (HTTP 200).
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/splats/range?pack=valid.cgs-splat&start=2&count=18446744073709551615")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(HEADER_SPLAT_RETURNED).unwrap(), "4");
     }
 }
