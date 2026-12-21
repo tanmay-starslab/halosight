@@ -731,6 +731,20 @@ fn projected_pixel_bounds_inv(
     Some((ix_min, ix_max, iy_min, iy_max))
 }
 
+#[inline]
+fn saturating_finite_add(acc: &mut f64, delta: f64) {
+    if delta.is_finite() {
+        let sum = *acc + delta;
+        *acc = if sum.is_finite() {
+            sum
+        } else if sum.is_sign_positive() {
+            f64::MAX
+        } else {
+            f64::MIN
+        };
+    }
+}
+
 /// Render an exact order-independent additive optically thin column density / surface
 /// brightness map:
 ///
@@ -748,9 +762,7 @@ pub fn render_optically_thin_map(
     let Some(n_pix) = grid.nx.checked_mul(grid.ny) else {
         let mut input_total_weight = 0.0_f64;
         for s in splats {
-            if s.weight.is_finite() {
-                input_total_weight += s.weight;
-            }
+            saturating_finite_add(&mut input_total_weight, s.weight);
         }
         return OpticallyThinMapResult {
             nx: grid.nx,
@@ -777,9 +789,7 @@ pub fn render_optically_thin_map(
         || !view_rot.iter().flatten().all(|v| v.is_finite())
     {
         for s in splats {
-            if s.weight.is_finite() {
-                input_total_weight += s.weight;
-            }
+            saturating_finite_add(&mut input_total_weight, s.weight);
         }
         return OpticallyThinMapResult {
             nx: grid.nx,
@@ -824,7 +834,7 @@ pub fn render_optically_thin_map(
         if !w_norm.is_finite() {
             continue;
         }
-        input_total_weight += splat.weight;
+        saturating_finite_add(&mut input_total_weight, splat.weight);
         let Some((ix_min, ix_max, iy_min, iy_max)) =
             projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff)
         else {
@@ -848,9 +858,7 @@ pub fn render_optically_thin_map(
                 let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                 if q.is_finite() && q <= 100.0 {
                     let contrib = w_norm * (-0.5 * q.max(0.0)).exp();
-                    if contrib.is_finite() {
-                        *slot += contrib;
-                    }
+                    saturating_finite_add(slot, contrib);
                 }
                 dx_c += dx;
             }
@@ -858,7 +866,20 @@ pub fn render_optically_thin_map(
     }
 
     let pixel_area = dx * dy;
-    let integrated_weight = map.iter().sum::<f64>() * pixel_area;
+    let mut map_sum = 0.0_f64;
+    for &v in &map {
+        saturating_finite_add(&mut map_sum, v);
+    }
+    let raw_integrated = map_sum * pixel_area;
+    let integrated_weight = if raw_integrated.is_finite() {
+        raw_integrated
+    } else if !pixel_area.is_finite() || pixel_area == 0.0 || map_sum == 0.0 {
+        0.0
+    } else if raw_integrated.is_sign_positive() {
+        f64::MAX
+    } else {
+        f64::MIN
+    };
 
     OpticallyThinMapResult {
         nx: grid.nx,
@@ -1003,10 +1024,16 @@ pub fn render_beer_lambert_map(
                             kappa * (w_norm * e)
                         };
                         let tau = tau_raw.max(0.0);
-                        if tau.is_finite() && tau > 0.0 {
-                            let alpha = -(-tau).exp_m1();
-                            transmittance[p_idx] *= 1.0 - alpha;
-                            optical_depth[p_idx] += tau;
+                        if tau > 0.0 {
+                            if tau.is_finite() {
+                                let alpha = -(-tau).exp_m1();
+                                transmittance[p_idx] *= 1.0 - alpha;
+                                saturating_finite_add(&mut optical_depth[p_idx], tau);
+                            } else {
+                                // Finite kappa * sigma overflowed to +inf -> opaque slab limit.
+                                transmittance[p_idx] = 0.0;
+                                optical_depth[p_idx] = f64::MAX;
+                            }
                         }
                     }
                     dx_c += dx;
@@ -1027,9 +1054,7 @@ pub fn render_beer_lambert_map(
                         let sigma = w_norm * (-0.5 * q.max(0.0)).exp();
                         if sigma.is_finite() && sigma != 0.0 {
                             let contrib = transmittance[p_idx] * sigma;
-                            if contrib.is_finite() {
-                                intensity[p_idx] += contrib;
-                            }
+                            saturating_finite_add(&mut intensity[p_idx], contrib);
                         }
                     }
                     dx_c += dx;
@@ -1051,24 +1076,33 @@ pub fn render_beer_lambert_map(
                         if sigma.is_finite() && sigma != 0.0 {
                             let t_curr = transmittance[p_idx];
                             let tau = (kappa * sigma).max(0.0);
-                            if tau.is_finite() && tau > 0.0 {
-                                let alpha = -(-tau).exp_m1();
-                                let self_abs = if tau < 1.0e-7 {
-                                    1.0 - 0.5 * tau + (tau * tau) / 6.0
+                            if tau > 0.0 {
+                                if tau.is_finite() {
+                                    let alpha = -(-tau).exp_m1();
+                                    let self_abs = if tau < 1.0e-7 {
+                                        1.0 - 0.5 * tau + (tau * tau) / 6.0
+                                    } else {
+                                        alpha / tau
+                                    };
+                                    let contrib = t_curr * sigma * self_abs;
+                                    saturating_finite_add(&mut intensity[p_idx], contrib);
+                                    transmittance[p_idx] = t_curr * (1.0 - alpha);
+                                    saturating_finite_add(&mut optical_depth[p_idx], tau);
                                 } else {
-                                    alpha / tau
-                                };
-                                let contrib = t_curr * sigma * self_abs;
-                                if contrib.is_finite() {
-                                    intensity[p_idx] += contrib;
+                                    // Opaque-slab limit (tau -> +inf): sigma * (1 - exp(-tau)) / tau -> 1 / kappa.
+                                    let inv_kappa = 1.0 / kappa;
+                                    if inv_kappa.is_finite() {
+                                        saturating_finite_add(
+                                            &mut intensity[p_idx],
+                                            t_curr * inv_kappa,
+                                        );
+                                    }
+                                    transmittance[p_idx] = 0.0;
+                                    optical_depth[p_idx] = f64::MAX;
                                 }
-                                transmittance[p_idx] = t_curr * (1.0 - alpha);
-                                optical_depth[p_idx] += tau;
                             } else {
                                 let contrib = t_curr * sigma;
-                                if contrib.is_finite() {
-                                    intensity[p_idx] += contrib;
-                                }
+                                saturating_finite_add(&mut intensity[p_idx], contrib);
                             }
                         }
                     }
@@ -4208,6 +4242,49 @@ mod tests {
         assert!(bl.intensity.iter().all(|v| v.is_finite()));
         assert!(bl.transmittance.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
         assert!(bl.optical_depth.iter().all(|v| v.is_finite() && *v >= 0.0));
+        // Huge finite dust core (kappa * sigma == +inf) must saturate opaque rather than skip.
+        let center_idx = 7 * 16 + 7;
+        assert_eq!(bl.transmittance[center_idx], 0.0);
+        assert!(bl.optical_depth[center_idx] >= 1.0e300);
+
+        // Self-absorbing emitter with overflowing kappa * sigma must hit the opaque-slab limit
+        // (1 / kappa) and block background emission behind it, rather than acting optically thin.
+        let fg_opaque_emitter = AstroGaussianSplat::isotropic(
+            [0.0, 0.0, 0.0],
+            1.0,
+            1.0e300,
+            1.0e4,
+            0.5,
+            1.0e30,
+            SplatPhase::Gas,
+        );
+        let bg_emitter = AstroGaussianSplat::isotropic(
+            [0.0, 0.0, 5.0],
+            1.0,
+            1.0e50,
+            1.0e4,
+            0.5,
+            0.0,
+            SplatPhase::Gas,
+        );
+        let bl_emitter = render_beer_lambert_map(&[fg_opaque_emitter, bg_emitter], &identity_rot(), &grid);
+        assert!(bl_emitter.intensity.iter().all(|v| v.is_finite()));
+        assert!(bl_emitter.transmittance.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(bl_emitter.optical_depth.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert_eq!(bl_emitter.transmittance[center_idx], 0.0);
+        assert_eq!(bl_emitter.optical_depth[center_idx], f64::MAX);
+        let expected_opaque_intensity = 1.0 / (fg_opaque_emitter.opacity_kappa as f64);
+        assert!((bl_emitter.intensity[center_idx] - expected_opaque_intensity).abs() < 1.0e-42);
+
+        // Finite-plus-finite accumulation overflow guards in both Beer-Lambert and optically thin maps.
+        let huge_fg = AstroGaussianSplat::isotropic([0.0, 0.0, 0.0], 1.0, f64::MAX * 0.8, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let huge_bg = AstroGaussianSplat::isotropic([0.0, 0.0, 1.0], 1.0, f64::MAX * 0.8, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bl_sum_overflow = render_beer_lambert_map(&[huge_fg, huge_bg], &identity_rot(), &grid);
+        assert!(bl_sum_overflow.intensity.iter().all(|v| v.is_finite()));
+        let thin_sum_overflow = render_optically_thin_map(&[huge_fg, huge_bg], &identity_rot(), &grid);
+        assert!(thin_sum_overflow.input_total_weight.is_finite());
+        assert!(thin_sum_overflow.integrated_weight.is_finite());
+        assert!(thin_sum_overflow.map.iter().all(|v| v.is_finite()));
 
         // splats_from_snapshot must not emit Inf scale when hsml * hsml_to_sigma overflows f32.
         let mut snap = GasSnapshot::generate_synthetic_cgm(1, 5);

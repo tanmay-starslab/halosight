@@ -2383,10 +2383,11 @@ impl AdaptiveSvo {
             }
             let ds_target = (node.voxel_size_kpc / sub).max(1e-4);
             let raw_steps = (seg_len / ds_target).ceil();
-            if !raw_steps.is_finite() {
-                continue;
-            }
-            let n_steps = (raw_steps as usize).clamp(1, MAX_SVO_RAYMARCH_STEPS);
+            let n_steps = if raw_steps.is_finite() {
+                (raw_steps as usize).clamp(1, MAX_SVO_RAYMARCH_STEPS)
+            } else {
+                MAX_SVO_RAYMARCH_STEPS
+            };
             let ds = seg_len / (n_steps as f64);
             let ds_cm = ds * KPC_CM;
             let mut seg_val_sum = 0.0_f64;
@@ -2406,7 +2407,8 @@ impl AdaptiveSvo {
             voxel_samples += n_steps;
             let seg_col = seg_val_sum * ds_cm;
             if seg_col.is_finite() {
-                column_cm2 += seg_col;
+                let sum = column_cm2 + seg_col;
+                column_cm2 = if sum.is_finite() { sum } else { f64::MAX };
             }
         }
 
@@ -2415,7 +2417,7 @@ impl AdaptiveSvo {
             column_cm2 = 0.0;
         }
         let tau = if kappa > 0.0 && column_cm2 > 0.0 {
-            kappa * column_cm2
+            (kappa * column_cm2).min(f64::MAX)
         } else {
             0.0
         };
@@ -2525,7 +2527,13 @@ impl AdaptiveSvo {
         };
 
         let mut column_cm2 = val_sum * ds_cm;
-        if !column_cm2.is_finite() || column_cm2 < 0.0 {
+        if !column_cm2.is_finite() {
+            column_cm2 = if val_sum.is_finite() && val_sum > 0.0 && ds_cm > 0.0 {
+                f64::MAX
+            } else {
+                0.0
+            };
+        } else if column_cm2 < 0.0 {
             column_cm2 = 0.0;
         }
         let kappa = if kappa_cm2.is_finite() {
@@ -2534,7 +2542,7 @@ impl AdaptiveSvo {
             0.0
         };
         let tau = if kappa > 0.0 && column_cm2 > 0.0 {
-            kappa * column_cm2
+            (kappa * column_cm2).min(f64::MAX)
         } else {
             0.0
         };
@@ -3410,8 +3418,10 @@ fn build_node_recursive(
         let can_subdivide = geom_ok && child_half.is_finite() && child_half > 0.0;
 
         // Determine whether this node should subdivide
-        let (should_refine, refinement_reason) = if empty || !can_subdivide {
+        let (should_refine, refinement_reason) = if empty {
             (false, "empty".to_string())
+        } else if !can_subdivide {
+            (false, "min_scale".to_string())
         } else if depth >= max_depth {
             (false, "max_depth".to_string())
         } else {
