@@ -15,13 +15,14 @@ interface TrackState {
 const trackObservers = new WeakMap<HTMLElement, TrackState>();
 
 function positionIndicator(container: HTMLElement, activeEl: HTMLElement | null): void {
+  if (typeof container.querySelector !== 'function') return;
   let indicator = container.querySelector<HTMLElement>(':scope > .cgs-swipe-pill-indicator');
   if (!indicator) {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
     indicator = document.createElement('span');
     indicator.className = 'cgs-swipe-pill-indicator';
     indicator.setAttribute('aria-hidden', 'true');
-    container.prepend(indicator);
+    if (typeof container.prepend === 'function') container.prepend(indicator);
   }
 
   if (!activeEl || activeEl === indicator || !container.contains(activeEl)) {
@@ -56,9 +57,13 @@ export function disconnectSwipePillIndicator(container: HTMLElement | null | und
   if (!container) return;
   const existing = trackObservers.get(container);
   if (existing) {
-    existing.ro.disconnect();
     existing.activeEl = null;
     trackObservers.delete(container);
+    try {
+      existing.ro.disconnect();
+    } catch {
+      // ignore observer cleanup errors
+    }
   }
 }
 
@@ -70,30 +75,51 @@ export function syncSwipePillIndicator(
   const target = activeEl ?? null;
   positionIndicator(container, target);
 
-  if (typeof ResizeObserver !== 'undefined') {
-    const existing = trackObservers.get(container);
-    if (existing) {
-      existing.activeEl = target;
-    } else {
-      const state: TrackState = {
-        activeEl: target,
-        ro: new ResizeObserver(() => {
-          if (trackObservers.get(container) !== state) {
+  const existing = trackObservers.get(container);
+  if (existing) {
+    existing.activeEl = target;
+    return;
+  }
+
+  if (typeof ResizeObserver === 'function') {
+    let state: TrackState | null = null;
+    try {
+      const ro = new ResizeObserver(() => {
+        if (!state) return;
+        if (trackObservers.get(container) !== state) {
+          state.activeEl = null;
+          try {
             state.ro.disconnect();
-            state.activeEl = null;
-            return;
+          } catch {
+            // ignore observer cleanup errors
           }
-          if (!container.isConnected) {
+          return;
+        }
+        if (!container.isConnected) {
+          state.activeEl = null;
+          trackObservers.delete(container);
+          try {
             state.ro.disconnect();
-            state.activeEl = null;
-            trackObservers.delete(container);
-            return;
+          } catch {
+            // ignore observer cleanup errors
           }
-          positionIndicator(container, state.activeEl);
-        }),
-      };
+          return;
+        }
+        positionIndicator(container, state.activeEl);
+      });
+      state = { activeEl: target, ro };
       trackObservers.set(container, state);
-      state.ro.observe(container);
+      ro.observe(container);
+    } catch {
+      if (state && trackObservers.get(container) === state) {
+        trackObservers.delete(container);
+        state.activeEl = null;
+      }
+      try {
+        state?.ro.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
     }
   }
 }

@@ -71,6 +71,10 @@ export function shouldResetOverlayOnDragLeave(
     const winW = win?.innerWidth ?? 0;
     const winH = win?.innerHeight ?? 0;
     const insideViewport =
+      Number.isFinite(winW) &&
+      Number.isFinite(winH) &&
+      Number.isFinite(e.clientX) &&
+      Number.isFinite(e.clientY) &&
       winW > 0 &&
       winH > 0 &&
       e.clientX > 0 &&

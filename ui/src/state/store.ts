@@ -66,7 +66,12 @@ export function isValidExperienceMode(v: unknown): v is ExperienceMode {
 
 /** Matches the `max-width: 820px` block in studio.css where the rail drawer becomes an overlay sheet. */
 export function isNarrowViewport(): boolean {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return Boolean(window.matchMedia('(max-width: 820px)')?.matches);
+  } catch {
+    return false;
+  }
 }
 
 function parseBoolFlag(raw: string | null): boolean | undefined {
