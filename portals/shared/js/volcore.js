@@ -27,15 +27,55 @@ import {VEL_COMP_KEYS} from "./vizdata.js?v=20261124c";
 export const LEVELS = ["L0", "L1", "L2"];
 export const SLICES_DEFAULT = 16, BUDGET_MS_DEFAULT = 4;
 
+const validDim = n => Number.isInteger(n) && n >= 1;
+const isUint8Array = data => data instanceof Uint8Array || Object.prototype.toString.call(data) === "[object Uint8Array]";
+function validateCubeBuffer(n, data, rgba, label) {
+  if (!validDim(n)) throw new RangeError(`volcore: invalid ${label} dimension ${n}`);
+  if (!isUint8Array(data)) throw new TypeError(`volcore: ${label} buffer must be a Uint8Array`);
+  const expected = n * n * n * (rgba ? 4 : 1);
+  if (!Number.isSafeInteger(expected) || expected < 1) throw new RangeError(`volcore: ${label} byte size overflow for n=${n}`);
+  if (data.length !== expected) throw new RangeError(`volcore: ${label} buffer length ${data.length} !== expected ${expected} (n=${n})`);
+}
+function sanitizeRange(vmin, vmax, fallbackMin = 0, fallbackMax = 1) {
+  const loOk = Number.isFinite(vmin), hiOk = Number.isFinite(vmax);
+  let lo = loOk ? vmin : fallbackMin;
+  let hi = hiOk ? vmax : fallbackMax;
+  if (!loOk && hiOk) lo = hi - 1;
+  else if (loOk && !hiOk) hi = lo + 1;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = fallbackMin; hi = fallbackMax; }
+  if (hi < lo) { const tmp = lo; lo = hi; hi = tmp; }
+  if (!(hi > lo)) {
+    const eps = Math.max(1e-6, Math.abs(lo) * 1e-6);
+    hi = lo + eps;
+    if (!Number.isFinite(hi) || !(hi > lo)) {
+      hi = lo;
+      lo = hi - eps;
+      if (!Number.isFinite(lo) || !(hi > lo)) { lo = fallbackMin; hi = fallbackMax; }
+    }
+  }
+  return {vmin: lo, vmax: hi};
+}
+
 export function createVolCore({T, renderer, manifest, base = "", fallbackBase = null, cache = true, budgetBytes = 448e6,
   slices = SLICES_DEFAULT, budgetMs = BUDGET_MS_DEFAULT, loader = null, pool = null, diag = false, fence = false, onQueued = null} = {}) {
+  const safeSlices = Number.isFinite(slices) && slices >= 1 ? Math.floor(slices) : SLICES_DEFAULT;
+  const safeBudgetMs = Number.isFinite(budgetMs) && budgetMs >= 0 ? budgetMs : BUDGET_MS_DEFAULT;
+  const safeBudgetBytes = typeof budgetBytes === "number" && !Number.isNaN(budgetBytes) && budgetBytes >= 0 ? budgetBytes : 448e6;
   const ld = loader || (manifest ? makeLoader({manifest, base, fallbackBase, cache}) : null);
   const E = new Map();               // key "field|L" -> entry
   const stats = {loads: [], uploads: [], maxPumpMs: 0, maxSliceMs: 0};
   const key = (f, L) => `${f}|${L}`;
-  const field = k => (k === "vel" ? {vmin: -(manifest?.gas?.vectors?.v?.V || 600), vmax: manifest?.gas?.vectors?.v?.V || 600}
-    : manifest?.gas?.fields?.[k] || E.get(key(k, "L0"))?.meta || E.get(key(k, "L1"))?.meta || null);
-  const nOf = L => manifest?.levels?.[L]?.n || 256;
+  const velScale = () => { const v = manifest?.gas?.vectors?.v?.V; return Number.isFinite(v) && v > 0 ? v : 600; };
+  const field = k => {
+    if (k === "vel") { const v = velScale(); return {vmin: -v, vmax: v}; }
+    const raw = manifest?.gas?.fields?.[k] || E.get(key(k, "L0"))?.meta || E.get(key(k, "L1"))?.meta || E.get(key(k, "L2"))?.meta || null;
+    if (!raw) return null;
+    if (!Number.isFinite(raw.vmin) || !Number.isFinite(raw.vmax) || !(raw.vmax > raw.vmin)) {
+      return {...raw, ...sanitizeRange(raw.vmin, raw.vmax)};
+    }
+    return raw;
+  };
+  const nOf = L => { const n = manifest?.levels?.[L]?.n; return validDim(n) ? n : 256; };
   let uploadQ = [];                  // entries in state "uploading", ordered by prio then request time
   let seq = 0;
   let disposed = false;
@@ -47,6 +87,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
      is allocated (and pays the first touch). */
   const free = {r8: [], rgba: []}; let poolN = 0;
   function newTex(n, rgba) {
+    if (!validDim(n)) throw new RangeError(`volcore: invalid texture dimension ${n}`);
     const dst = new T.Data3DTexture(null, n, n, n);
     dst.format = rgba ? T.RGBAFormat : T.RedFormat; dst.type = T.UnsignedByteType; dst.minFilter = dst.magFilter = T.LinearFilter;
     dst.wrapS = dst.wrapT = dst.wrapR = T.ClampToEdgeWrapping; dst.unpackAlignment = 1; dst.generateMipmaps = false;
@@ -57,16 +98,32 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
   /* write slices z0..z1 of data (n³·c bytes) into tex: raw texSubImage3D on a subarray, bound through three's state tracker;
      the stub renderers of the unit tests (no properties) use copyTextureToTexture3D */
   function putSlices(tex, data, n, c, z0, z1, src) {
+    if (!validDim(n) || (c !== 1 && c !== 4) || !Number.isInteger(z0) || !Number.isInteger(z1) || z0 < 0 || z1 > n) {
+      throw new RangeError(`volcore: invalid slice upload bounds z=[${z0},${z1}) n=${n} c=${c}`);
+    }
+    if (z1 <= z0) return;
+    if (!isUint8Array(data)) throw new TypeError("volcore: slice buffer must be a Uint8Array");
+    const start = z0 * n * n * c, end = z1 * n * n * c;
+    if (!Number.isSafeInteger(end) || data.length < end) {
+      throw new RangeError(`volcore: truncated slice buffer (${data.length} < ${end} bytes)`);
+    }
     const gl = renderer.getContext?.(), wt = gl && renderer.properties?.get(tex).__webglTexture;
     if (!wt) { renderer.copyTextureToTexture3D(src, tex, new T.Box3(new T.Vector3(0, 0, z0), new T.Vector3(n, n, z1)), new T.Vector3(0, 0, z0), 0); return; }
     renderer.state.bindTexture(gl.TEXTURE_3D, wt); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, z0, n, n, z1 - z0, c === 4 ? gl.RGBA : gl.RED, gl.UNSIGNED_BYTE, data.subarray(z0 * n * n * c, z1 * n * n * c));
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, z0, n, n, z1 - z0, c === 4 ? gl.RGBA : gl.RED, gl.UNSIGNED_BYTE, data.subarray(start, end));
     renderer.state.unbindTexture();
   }
   /* allocate + touch k R8 and m RGBA slots of size n, one per animation frame (yield) */
   async function prewarm({r8 = 0, rgba = 0, n = nOf("L0"), yieldFn = null} = {}) {
-    const t0 = now(), zero = {r8: new Uint8Array(n * n), rgba: new Uint8Array(4 * n * n)};
-    for (const [kind, k] of [["r8", r8], ["rgba", rgba]]) for (let i = 0; i < k; i++) {
+    if (!validDim(n)) throw new RangeError(`volcore: invalid prewarm dimension ${n}`);
+    const nr8 = Number.isFinite(r8) && r8 > 0 ? Math.floor(r8) : 0;
+    const nrgba = Number.isFinite(rgba) && rgba > 0 ? Math.floor(rgba) : 0;
+    const t0 = now();
+    const zero = {
+      r8: nr8 > 0 ? new Uint8Array(n * n) : null,
+      rgba: nrgba > 0 ? new Uint8Array(4 * n * n) : null,
+    };
+    for (const [kind, k] of [["r8", nr8], ["rgba", nrgba]]) for (let i = 0; i < k; i++) {
       if (disposed) return;
       const tex = newTex(n, kind === "rgba"), src = new T.Data3DTexture(zero[kind], n, n, 1); src.format = tex.format; src.unpackAlignment = 1;
       putSlices(tex, zero[kind], n, kind === "rgba" ? 4 : 1, 0, 1, src); src.dispose?.(); tex.userData = {pool: kind, n}; free[kind].push(tex); poolN++;
@@ -75,6 +132,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     stats.prewarmMs = Math.round(now() - t0); stats.pool = {r8: free.r8.length, rgba: free.rgba.length};
   }
   function allocate(e, n, data, rgba) {
+    validateCubeBuffer(n, data, rgba, key(e.field, e.level));
     const kind = rgba ? "rgba" : "r8", fit = t => t.userData?.pool === kind && t.userData.n === n;
     if (!free[kind].some(fit) && poolN) {            // pool exhausted: recycle the least recently used unpinned level of this kind
       const v = [...E.values()].filter(x => x.state === "ready" && x.tex && fit(x.tex) && !pinned.has(key(x.field, x.level))).sort((a, b) => a.used - b.used)[0];
@@ -91,35 +149,72 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
 
   function request(f, L, prio = 1) {
     if (disposed) return Promise.reject(new Error("volcore disposed"));
+    if (typeof f !== "string" || !f || typeof L !== "string" || !L) {
+      return Promise.reject(new TypeError("volcore: field and level must be non-empty strings"));
+    }
+    const safePrio = Number.isFinite(prio) ? prio : 1;
     const k = key(f, L); let e = E.get(k);
-    if (e) { if (prio < e.prio) { e.prio = prio; uploadQ.sort((a, b) => a.prio - b.prio || a.seq - b.seq); } e.used = now(); return e.promise; }
-    e = {field: f, level: L, prio, seq: seq++, state: "loading", used: now(), meta: null};
+    if (e) { if (safePrio < e.prio) { e.prio = safePrio; uploadQ.sort((a, b) => a.prio - b.prio || a.seq - b.seq); } e.used = now(); return e.promise; }
+    e = {field: f, level: L, prio: safePrio, seq: seq++, state: "loading", used: now(), meta: null};
     E.set(k, e);
     e.promise = (async () => {
       if (!ld) throw new Error("volcore: no manifest/loader");
       const t0 = now();
+      let waitReady;
       if (f === "vel") {
-        const rs = await Promise.all(VEL_COMP_KEYS.map(c => ld.load("gas", c, L, {prio})));
+        const rs = await Promise.all(VEL_COMP_KEYS.map(c => ld.load("gas", c, L, {prio: safePrio})));
         if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
+        if (!Array.isArray(rs) || rs.length !== 3 || rs.some(x => !x)) throw new Error("volcore: incomplete velocity component load");
+        const n0 = rs[0].n;
+        for (let i = 0; i < rs.length; i++) {
+          if (rs[i].n !== n0) throw new RangeError(`volcore: velocity component dimension mismatch (${rs[i].n} !== ${n0})`);
+          validateCubeBuffer(n0, rs[i].data, false, `${k}.${VEL_COMP_KEYS[i]}`);
+        }
         const t1 = now(), packed = await packVelocityOffThread(rs[0].data, rs[1].data, rs[2].data);
         if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
+        validateCubeBuffer(n0, packed, true, `${k}.packed`);
         stats.loads.push({key: k, ms: Math.round(now() - t0), packMs: Math.round(now() - t1), format: rs.map(r => r.format).join(",")});
-        allocate(e, rs[0].n, packed, true);
+        waitReady = new Promise((res, rej) => { e.done = res; e.fail = rej; });
+        allocate(e, n0, packed, true);
       } else {
-        const r = await ld.load("gas", f, L, {prio});
+        const r = await ld.load("gas", f, L, {prio: safePrio});
         if (disposed || E.get(k) !== e) throw new Error("volcore cancelled");
+        if (!r) throw new Error(`volcore: empty loader result for ${k}`);
+        validateCubeBuffer(r.n, r.data, false, k);
         stats.loads.push({key: k, ms: Math.round(r.ms), fetchMs: Math.round(r.fetchMs || 0), decodeMs: Math.round(r.decodeMs || 0), format: r.format});
+        waitReady = new Promise((res, rej) => { e.done = res; e.fail = rej; });
         allocate(e, r.n, r.data, false);
       }
-      return new Promise((res, rej) => { e.done = res; e.fail = rej; });
+      return waitReady;
     })().catch(x => { e.state = "failed"; e.error = x; throw x; });
     e.promise.catch(() => {});
     return e.promise;
   }
 
   function setSynthetic(f, L, data, meta = {}) {
-    const n = Math.round(Math.cbrt(data.length)), k = key(f, L), e = {field: f, level: L, prio: 0, seq: seq++, used: now(), meta: {vmin: 0, vmax: 1, ...meta}};
-    E.set(k, e); e.promise = new Promise((res, rej) => { e.done = res; e.fail = rej; }); allocate(e, n, data, false);
+    if (disposed) return Promise.reject(new Error("volcore disposed"));
+    if (typeof f !== "string" || !f || typeof L !== "string" || !L) {
+      return Promise.reject(new TypeError("volcore: field and level must be non-empty strings"));
+    }
+    if (!isUint8Array(data)) return Promise.reject(new TypeError("volcore: synthetic buffer must be a Uint8Array"));
+    if (data.length < 1) return Promise.reject(new RangeError("volcore: synthetic buffer is empty"));
+    const n = Math.round(Math.cbrt(data.length));
+    if (!validDim(n) || n * n * n !== data.length) {
+      return Promise.reject(new RangeError(`volcore: synthetic buffer length ${data.length} is not a cube (n^3)`));
+    }
+    const k = key(f, L);
+    if (E.has(k)) drop(f, L);
+    const mergedMeta = {vmin: 0, vmax: 1, ...(meta && typeof meta === "object" ? meta : {})};
+    const safeMeta = {...mergedMeta, ...sanitizeRange(mergedMeta.vmin, mergedMeta.vmax)};
+    const e = {field: f, level: L, prio: 0, seq: seq++, used: now(), meta: safeMeta};
+    E.set(k, e);
+    e.promise = new Promise((res, rej) => { e.done = res; e.fail = rej; });
+    e.promise.catch(() => {});
+    try {
+      allocate(e, n, data, false);
+    } catch (x) {
+      e.state = "failed"; e.error = x; e.fail?.(x);
+    }
     return e.promise;
   }
 
@@ -142,10 +237,19 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     const gl0 = fence ? renderer.getContext?.() : null;
     if (uploadQ.length && !fenceOpen(gl0)) return {uploadedSlices: 0, ms: now() - t0, pending: uploadQ.length, gated: true};
     while (uploadQ.length) {
-      const e = uploadQ[0], z1 = Math.min(e.n, e.z + slices);
+      const e = uploadQ[0], z1 = Math.min(e.n, e.z + safeSlices);
       let tf = 0; if (diag) { const g = renderer.getContext?.(), t = now(); g?.finish(); tf = now() - t; }   // diag: drain the GPU queue first
       const ts = now();
-      putSlices(e.tex, e.src.image.data, e.n, e.bytes / e.n ** 3, e.z, z1, e.src);
+      try {
+        putSlices(e.tex, e.src?.image?.data, e.n, e.bytes / e.n ** 3, e.z, z1, e.src);
+      } catch (err) {
+        uploadQ.shift();
+        e.src?.dispose?.(); if (e.src) e.src.image = null; e.src = null;
+        release(e);
+        e.state = "failed"; e.error = err; stats.uploadErrors = (stats.uploadErrors || 0) + 1;
+        e.fail?.(err);
+        continue;
+      }
       const dt = now() - ts; stats.maxSliceMs = Math.max(stats.maxSliceMs, dt);
       if (dt > 20 || tf > 20) (stats.slow ||= []).push({key: key(e.field, e.level), z: e.z, ms: Math.round(dt), finishMs: Math.round(tf), pooled: !!e.pooled, at: Math.round(ts)});
       up += z1 - e.z; e.z = z1;
@@ -154,30 +258,34 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
         stats.uploads.push({key: key(e.field, e.level), at: Math.round(t0)}); evict(); e.done?.(e);
       }
       if (fence && gl0?.fenceSync) break;                              // one batch per signalled fence
-      if (now() - t0 >= budgetMs) break;
+      if (now() - t0 >= safeBudgetMs) break;
     }
     if (fence && gl0?.fenceSync && up > 0) { upFence = gl0.fenceSync(gl0.SYNC_GPU_COMMANDS_COMPLETE, 0); gl0.flush(); }
     const ms = now() - t0; stats.maxPumpMs = Math.max(stats.maxPumpMs, ms);
     return {uploadedSlices: up, ms, pending: uploadQ.length};
   }
 
-  const gpuBytes = () => [...E.values()].reduce((a, e) => a + (e.tex ? e.bytes : 0), 0) + free.r8.reduce((a, t) => a + t.userData.n ** 3, 0) + free.rgba.reduce((a, t) => a + 4 * t.userData.n ** 3, 0);
+  const gpuBytes = () =>
+    [...E.values()].reduce((a, e) => a + (e.tex && Number.isFinite(e.bytes) ? e.bytes : 0), 0) +
+    free.r8.reduce((a, t) => a + (validDim(t.userData?.n) ? t.userData.n ** 3 : 0), 0) +
+    free.rgba.reduce((a, t) => a + (validDim(t.userData?.n) ? 4 * t.userData.n ** 3 : 0), 0);
   const pinned = new Set();
   function evict() {
-    let total = gpuBytes(); if (total <= budgetBytes) return;
+    let total = gpuBytes(); if (total <= safeBudgetBytes) return;
     for (const [kind, bpp] of [["rgba", 4], ["r8", 1]]) {
-      while (total > budgetBytes && free[kind].length > 0) {
-        const t = free[kind].pop(), n = t.userData?.n || nOf("L0");
-        t.dispose?.(); poolN = Math.max(0, poolN - 1); total -= bpp * n * n * n;
+      while (total > safeBudgetBytes && free[kind].length > 0) {
+        const t = free[kind].pop();
+        t.dispose?.(); poolN = Math.max(0, poolN - 1);
+        total -= validDim(t.userData?.n) ? bpp * t.userData.n ** 3 : 0;
       }
     }
-    if (total <= budgetBytes) return;
+    if (total <= safeBudgetBytes) return;
     const cand = [...E.values()].filter(e => e.state === "ready" && !pinned.has(key(e.field, e.level))).sort((a, b) => a.used - b.used);
     for (const e of cand) {
-      if (total <= budgetBytes) break;
+      if (total <= safeBudgetBytes) break;
       if (e.tex) {
         if (e.tex.userData?.pool) poolN = Math.max(0, poolN - 1);
-        e.tex.dispose?.(); e.tex = null; total -= e.bytes;
+        e.tex.dispose?.(); e.tex = null; total -= Number.isFinite(e.bytes) ? e.bytes : 0;
       }
       E.delete(key(e.field, e.level));
     }
@@ -210,7 +318,7 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     const fc = color && field(color), fw = weight && field(weight);
     if (fc && !vel) U.uGasRange.value.set(fc.vmin, fc.vmax);
     if (fw) U.uWRange.value.set(fw.vmin, fw.vmax);
-    if (vel) U.uVelV.value = manifest?.gas?.vectors?.v?.V || 600;
+    if (vel) U.uVelV.value = velScale();
     /* every level of one manifest has the same n; a synthetic (test) level sets its own */
     const any = [...E.values()].find(e => e.state === "ready" && (e.field === (vel ? "vel" : color) || e.field === weight));
     U.uN.value = any ? any.n : nOf("L0");
@@ -236,6 +344,9 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     release(e); E.delete(key(f, L));
     if (e.state !== "ready") e.fail?.(new Error("dropped"));
   }
-  return {request, has, state, pump, bind, field, gpuBytes, stats, setSynthetic, dispose, drop, prewarm, pool: free, entries: E, levelHalf: L => manifest?.levels?.[L]?.half_kpc ?? {L0: 400, L1: 100, L2: 25}[L]};
+  return {request, has, state, pump, bind, field, gpuBytes, stats, setSynthetic, dispose, drop, prewarm, pool: free, entries: E, levelHalf: L => {
+    const h = manifest?.levels?.[L]?.half_kpc;
+    return Number.isFinite(h) && h > 0 ? h : {L0: 400, L1: 100, L2: 25}[L];
+  }};
 }
 const now = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
