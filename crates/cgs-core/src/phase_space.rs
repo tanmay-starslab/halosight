@@ -93,6 +93,9 @@ impl RheeZone {
         const INV_1_5: f64 = 1.0 / 1.5;
         const INV_1_4: f64 = 1.0 / 1.4;
         const INV_3_0: f64 = 1.0 / 3.0;
+        if !r_over_r200.is_finite() || !abs_v_over_sigma.is_finite() {
+            return Self::ZoneA;
+        }
         let x = r_over_r200.max(0.0);
         let y = abs_v_over_sigma.abs();
         if (x * 2.0) + (y * INV_1_5) < 1.0 {
@@ -263,7 +266,9 @@ pub fn nfw_escape_velocity_kms(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64, c200
         || !m200c_msun.is_finite()
         || !r200c_kpc.is_finite()
         || !c200c.is_finite()
+        || r_kpc < 0.0
         || m200c_msun <= 0.0
+        || r200c_kpc <= 0.0
     {
         return 0.0;
     }
@@ -275,7 +280,8 @@ pub fn nfw_escape_velocity_kms(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64, c200
     let phi_abs = (G_KPC_KMS2_PER_MSUN * m200c_msun / (r200_safe * f_c))
         * (1.0 + c * x).ln()
         / x;
-    (2.0 * phi_abs.max(0.0)).sqrt()
+    let v_esc = (2.0 * phi_abs.max(0.0)).sqrt();
+    if v_esc.is_finite() { v_esc } else { 0.0 }
 }
 
 /// Compute the Oman+13 / Noble+13 escape-velocity caustic curve over $r/R_{200c} \in [0.04, 3.0]$.
@@ -312,21 +318,37 @@ pub fn build_nfw_caustic_curve(
         0.0
     };
     let f_c = (1.0 + c).ln() - c / (1.0 + c);
-    let two_phi0 = 2.0 * G_KPC_KMS2_PER_MSUN * m_safe / (r200_safe * f_c);
+    let two_phi0 = if r200c_kpc.is_finite() && r200c_kpc > 0.0 {
+        let v = 2.0 * G_KPC_KMS2_PER_MSUN * m_safe / (r200_safe * f_c);
+        if v.is_finite() { v } else { 0.0 }
+    } else {
+        0.0
+    };
     let mut pts = Vec::with_capacity(n);
     for i in 0..n {
         let t = (i as f64) * inv_n_minus_1;
         let r_over_r200 = 0.04 + t * (3.0 - 0.04);
         let r_kpc = r_over_r200 * r200_safe;
         let x = (r_kpc * inv_r200_safe).max(1.0e-4);
-        let v_esc_kms = (two_phi0 * (1.0 + c * x).ln() / x).max(0.0).sqrt();
-        let v_esc_over_sigma = v_esc_kms * inv_sig;
+        let v_esc_raw = (two_phi0 * (1.0 + c * x).ln() / x).max(0.0).sqrt();
+        let v_esc_kms = if v_esc_raw.is_finite() { v_esc_raw } else { 0.0 };
+        let v_esc_over_sigma_raw = v_esc_kms * inv_sig;
+        let v_esc_over_sigma = if v_esc_over_sigma_raw.is_finite() {
+            v_esc_over_sigma_raw
+        } else {
+            0.0
+        };
+        let v_esc_los_raw = v_esc_over_sigma * inv_sqrt3;
         pts.push(CausticPoint {
             r_over_r200,
             r_kpc,
             v_esc_kms,
             v_esc_over_sigma,
-            v_esc_los_over_sigma: v_esc_over_sigma * inv_sqrt3,
+            v_esc_los_over_sigma: if v_esc_los_raw.is_finite() {
+                v_esc_los_raw
+            } else {
+                0.0
+            },
         });
     }
     pts
@@ -385,7 +407,7 @@ fn wilson_68(k: usize, n: usize) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let nf = n as f64;
-    let p = (k as f64) / nf;
+    let p = (k.min(n) as f64) / nf;
     let denom = 1.0 + 1.0 / nf;
     let center = (p + 0.5 / nf) / denom;
     let half = ((p * (1.0 - p) + 0.25 / nf) / nf).sqrt() / denom;
@@ -393,12 +415,24 @@ fn wilson_68(k: usize, n: usize) -> (f64, f64) {
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
-    let len = values.len();
+    // Partition finite values to the front in-place (zero allocation, leaving
+    // all-finite slices untouched in their original order).
+    let mut valid = 0usize;
+    for i in 0..values.len() {
+        if values[i].is_finite() {
+            if i != valid {
+                values.swap(i, valid);
+            }
+            valid += 1;
+        }
+    }
+    let vals = &mut values[..valid];
+    let len = vals.len();
     if len == 0 {
         return 0.0;
     }
     let mid = len / 2;
-    let (lower, &mut hi, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
+    let (lower, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
     if len % 2 == 1 {
         hi
     } else {
@@ -407,7 +441,12 @@ fn median_f64(values: &mut [f64]) -> f64 {
             .copied()
             .max_by(f64::total_cmp)
             .unwrap_or(hi);
-        0.5 * (lo + hi)
+        let avg = 0.5 * (lo + hi);
+        if avg.is_finite() {
+            avg
+        } else {
+            0.5 * lo + 0.5 * hi
+        }
     }
 }
 
@@ -588,12 +627,19 @@ fn dutton_maccio_c200c(
     z: f64,
     cosmo: crate::cosmology::FlatLcdmCosmology,
 ) -> f64 {
+    if !m200c_msun.is_finite() || !z.is_finite() {
+        return 5.0;
+    }
     let h = cosmo.h0_kms_mpc / 100.0;
     let m12_h = (m200c_msun.max(1e9) * h) / 1.0e12;
     let log_c0 = 0.905 - 0.101 * m12_h.log10();
     let c0 = 10.0_f64.powf(log_c0);
     let c_z = c0 * (1.0 + z.max(0.0)).powf(-0.5);
-    c_z.clamp(2.5, 18.0)
+    if c_z.is_finite() {
+        c_z.clamp(2.5, 18.0)
+    } else {
+        5.0
+    }
 }
 
 /// Attempt to extract real satellite phase-space entries from the active joined session catalog.
@@ -688,8 +734,9 @@ fn extract_from_session_catalog(
             .and_then(|(name, c)| {
                 let med = finite_median(c)?;
                 if name.starts_with("log_") || (6.0..=18.0).contains(&med) {
-                    Some(10.0_f64.powf(med))
-                } else if med > 0.0 {
+                    let m = 10.0_f64.powf(med);
+                    (m.is_finite() && m > 0.0).then_some(m)
+                } else if med.is_finite() && med > 0.0 {
                     Some(med)
                 } else {
                     None
@@ -774,7 +821,11 @@ fn extract_from_session_catalog(
                 } else {
                     100.0 * 100.0
                 };
-                let s = var_v.sqrt().max(15.0);
+                let s = if var_v.is_finite() && var_v >= 0.0 {
+                    var_v.sqrt().max(15.0)
+                } else {
+                    100.0
+                };
                 let v200 = s * std::f64::consts::SQRT_2;
                 let r = (v200 / (10.0 * hz_kpc)).max(20.0);
                 let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
@@ -811,6 +862,15 @@ fn extract_from_session_catalog(
             }
         }
     };
+    if !m200c_msun.is_finite()
+        || !r200c_kpc.is_finite()
+        || !sigma_v_kms.is_finite()
+        || m200c_msun <= 0.0
+        || r200c_kpc <= 0.0
+        || sigma_v_kms <= 0.0
+    {
+        return None;
+    }
     let c200c = c200c_opt.unwrap_or_else(|| dutton_maccio_c200c(m200c_msun, redshift, cosmo));
 
     let inv_r200c = 1.0 / r200c_kpc;
@@ -1188,10 +1248,15 @@ pub fn format_phase_space_apj_latex(
 ) -> String {
     let mut out = String::with_capacity(1024);
     let _ = writeln!(out, "\\begin{{deluxetable}}{{lccccc}}");
+    let log_m200 = if m200c_msun.is_finite() && m200c_msun > 0.0 {
+        m200c_msun.log10()
+    } else {
+        0.0
+    };
     let _ = writeln!(
         out,
         "\\tablecaption{{Rhee et al. (2017) Projected Phase-Space Infall Diagnostics: {source_label} ($\\log_{{10}} M_{{200c}}/M_\\odot = {:.2}$, $R_{{200c}} = {:.0}$ kpc, $\\sigma_v = {:.0}\\,\\mathrm{{km\\,s}}^{{-1}}$)}}",
-        m200c_msun.log10(),
+        log_m200,
         r200c_kpc,
         sigma_v_kms
     );
@@ -1613,5 +1678,209 @@ mod tests {
         assert_eq!(res.n_satellites, n);
         assert!((res.global_f_quenched - 0.5).abs() < 1e-12);
         assert!((res.global_f_hi_poor - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn phase_space_non_finite_and_non_positive_guards() {
+        // RheeZone::classify must not map NaN radius to 0.0 (Zone E core)
+        assert_eq!(RheeZone::classify(f64::NAN, 0.1), RheeZone::ZoneA);
+        assert_eq!(RheeZone::classify(0.1, f64::NAN), RheeZone::ZoneA);
+        assert_eq!(RheeZone::classify(f64::INFINITY, 0.1), RheeZone::ZoneA);
+        assert_eq!(RheeZone::classify(0.1, f64::NEG_INFINITY), RheeZone::ZoneA);
+        assert_eq!(RheeZone::classify(0.0, 0.0), RheeZone::ZoneE);
+
+        // nfw_escape_velocity_kms and build_nfw_caustic_curve reject non-positive/overflow inputs
+        assert_eq!(nfw_escape_velocity_kms(-5.0, 1.0e14, 1000.0, 5.0), 0.0);
+        assert_eq!(nfw_escape_velocity_kms(100.0, 1.0e14, 0.0, 5.0), 0.0);
+        assert_eq!(nfw_escape_velocity_kms(100.0, 1.0e14, -500.0, 5.0), 0.0);
+        assert_eq!(nfw_escape_velocity_kms(100.0, 0.0, 1000.0, 5.0), 0.0);
+        assert!(nfw_escape_velocity_kms(100.0, f64::MAX, 1.0, 5.0).is_finite());
+        for &(m, r, c, sig) in &[
+            (1.0e14, 0.0, 5.0, 500.0),
+            (1.0e14, -100.0, 5.0, 500.0),
+            (f64::MAX, 1.0, 5.0, 1.0e-300),
+            (f64::NAN, f64::NAN, f64::NAN, f64::NAN),
+        ] {
+            let curve = build_nfw_caustic_curve(m, r, c, sig, 0);
+            assert_eq!(curve.len(), 12);
+            for pt in &curve {
+                assert!(pt.r_kpc.is_finite() && pt.r_kpc > 0.0);
+                assert!(pt.v_esc_kms.is_finite() && pt.v_esc_kms >= 0.0);
+                assert!(pt.v_esc_over_sigma.is_finite());
+                assert!(pt.v_esc_los_over_sigma.is_finite());
+                if r <= 0.0 || !r.is_finite() {
+                    assert_eq!(pt.v_esc_kms, 0.0);
+                }
+            }
+        }
+
+        // wilson_68 edge cases (including defensive k > n clamp)
+        assert_eq!(wilson_68(0, 0), (0.0, 0.0));
+        let (lo0, hi0) = wilson_68(0, 10);
+        assert!((0.0..=hi0).contains(&lo0) && hi0 <= 1.0);
+        let (lo1, hi1) = wilson_68(10, 10);
+        assert!((0.0..=hi1).contains(&lo1) && hi1 <= 1.0);
+        let (lo_over, hi_over) = wilson_68(5, 3);
+        assert!(lo_over.is_finite() && hi_over.is_finite() && (0.0..=1.0).contains(&hi_over));
+
+        // median_f64 edge cases: empty, single, identical, NaN/Inf, overflow midpoint
+        assert_eq!(median_f64(&mut []), 0.0);
+        assert_eq!(median_f64(&mut [3.25]), 3.25);
+        assert_eq!(median_f64(&mut [f64::NAN]), 0.0);
+        assert_eq!(median_f64(&mut [f64::INFINITY, f64::NEG_INFINITY]), 0.0);
+        assert_eq!(median_f64(&mut [2.5, 2.5, 2.5, 2.5]), 2.5);
+        assert_eq!(median_f64(&mut [f64::NAN, 10.0, f64::INFINITY, 2.0]), 6.0);
+        assert_eq!(median_f64(&mut [f64::MAX, f64::MAX]), f64::MAX);
+        assert_eq!(median_f64(&mut [-f64::MAX, f64::MAX]), 0.0);
+
+        // dutton_maccio_c200c non-finite guards
+        for &bad in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let c = dutton_maccio_c200c(bad, 0.0, crate::cosmology::FlatLcdmCosmology::PLANCK18);
+            assert!(c.is_finite() && c > 0.0);
+            let cz = dutton_maccio_c200c(1.0e14, bad, crate::cosmology::FlatLcdmCosmology::PLANCK18);
+            assert!(cz.is_finite() && cz > 0.0);
+        }
+
+        // format_phase_space_apj_latex guards non-positive/NaN m200c_msun
+        for &bad_m in &[0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let tex = format_phase_space_apj_latex("test", bad_m, 1000.0, 500.0, &[]);
+            assert!(
+                tex.contains("M_{200c}/M_\\odot = 0.00$"),
+                "expected guarded log10(M200c) = 0.00 for m={bad_m}, got: {tex}"
+            );
+            assert!(!tex.contains("NaN") && !tex.contains("= inf") && !tex.contains("= -inf"));
+        }
+    }
+
+    #[test]
+    fn session_catalog_edge_cases_identical_empty_zones_and_corrupt_columns() {
+        use crate::catalog::{CatalogColumn, CatalogFamily, CatalogTable, JoinMode};
+
+        // 1. Fewer than 12 finite rows after filtering NaN/Inf falls back cleanly
+        let n_bad = 14usize;
+        let bad_table = CatalogTable {
+            id: "ps_bad".into(),
+            name: "bad_sats".into(),
+            path: "/test".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: (1..=n_bad as i64).collect(),
+            row_count: n_bad,
+            columns: vec![
+                CatalogColumn::from_f64(
+                    "r_over_r200",
+                    CatalogFamily::GenericTabular,
+                    (0..n_bad).map(|i| if i < 6 { 0.5 } else { f64::NAN }).collect(),
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "v_los_over_sigma",
+                    CatalogFamily::GenericTabular,
+                    (0..n_bad).map(|i| if i < 4 { f64::INFINITY } else { 0.3 }).collect(),
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let bad_store = JoinedCatalogStore::join_tables(vec![bad_table], JoinMode::Left).unwrap();
+        let fallback = analyze_phase_space(
+            Some(&bad_store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                quench_log_ssfr: f64::NAN,
+                hi_poor_threshold: f64::INFINITY,
+                ..Default::default()
+            },
+        );
+        assert!(!fallback.from_catalog);
+        assert!(fallback.quench_log_ssfr.is_finite());
+        assert!(fallback.hi_poor_threshold.is_finite());
+
+        // 2. All-identical physical radii & velocities, huge log_m200c=400, NaN optional columns,
+        //    all satellites in Zone E leaving Zones A-D empty.
+        let n = 12usize;
+        let ident_table = CatalogTable {
+            id: "ps_ident".into(),
+            name: "ident_sats".into(),
+            path: "/test".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: (1..=n as i64).collect(),
+            row_count: n,
+            columns: vec![
+                CatalogColumn::from_f64("r_proj_kpc", CatalogFamily::GenericTabular, vec![50.0; n], None, None),
+                CatalogColumn::from_f64("v_los_kms", CatalogFamily::GenericTabular, vec![100.0; n], None, None),
+                CatalogColumn::from_f64("log_m200c", CatalogFamily::GenericTabular, vec![400.0; n], None, None),
+                CatalogColumn::from_f64("mstar", CatalogFamily::GenericTabular, vec![f64::NAN; n], None, None),
+                CatalogColumn::from_f64("ssfr", CatalogFamily::GenericTabular, vec![f64::INFINITY; n], None, None),
+                CatalogColumn::from_f64("sfr", CatalogFamily::GenericTabular, vec![f64::NAN; n], None, None),
+                CatalogColumn::from_f64("f_hi", CatalogFamily::GenericTabular, vec![f64::NAN; n], None, None),
+                CatalogColumn::from_f64("redshift", CatalogFamily::GenericTabular, vec![f64::NAN; n], None, None),
+            ],
+        };
+        let ident_store = JoinedCatalogStore::join_tables(vec![ident_table], JoinMode::Left).unwrap();
+        let res = analyze_phase_space(
+            Some(&ident_store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                r200c_kpc: Some(1000.0),
+                ..Default::default()
+            },
+        );
+        assert!(res.from_catalog);
+        assert!(res.m200c_msun.is_finite() && res.m200c_msun > 0.0);
+        assert!(res.sigma_v_kms.is_finite() && res.sigma_v_kms > 0.0);
+        assert!(res.redshift.is_finite() && res.redshift == 0.0);
+        // Empty zones (A-D) must report zero counts and finite zeroed statistics
+        for z in &res.zone_stats {
+            assert!(z.f_quenched.is_finite() && z.f_hi_poor.is_finite());
+            assert!(z.median_t_infall_gyr.is_finite() && z.median_log_mstar.is_finite());
+            assert!(z.f_quenched_lo.is_finite() && z.f_quenched_hi.is_finite());
+            if z.count == 0 {
+                assert_eq!(z.f_quenched, 0.0);
+                assert_eq!(z.f_hi_poor, 0.0);
+                assert_eq!(z.median_t_infall_gyr, 0.0);
+                assert_eq!(z.median_log_mstar, 0.0);
+                assert_eq!((z.f_quenched_lo, z.f_quenched_hi), (0.0, 0.0));
+            }
+        }
+        assert_eq!(res.zone_stats.iter().map(|z| z.count).sum::<usize>(), n);
+
+        // 3. Extreme finite velocity (1e200 km/s) must not overflow sigma_v dispersion to Inf
+        let ext_v_table = CatalogTable {
+            id: "ps_extv".into(),
+            name: "extv_sats".into(),
+            path: "/test".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: (1..=n as i64).collect(),
+            row_count: n,
+            columns: vec![
+                CatalogColumn::from_f64("r_over_r200", CatalogFamily::GenericTabular, vec![0.4; n], None, None),
+                CatalogColumn::from_f64(
+                    "v_los_kms",
+                    CatalogFamily::GenericTabular,
+                    (0..n).map(|i| if i % 2 == 0 { 1.0e200 } else { -1.0e200 }).collect(),
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let ext_v_store = JoinedCatalogStore::join_tables(vec![ext_v_table], JoinMode::Left).unwrap();
+        let ext_res = analyze_phase_space(
+            Some(&ext_v_store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(ext_res.from_catalog);
+        assert!(ext_res.sigma_v_kms.is_finite() && ext_res.sigma_v_kms > 0.0);
+        assert!(ext_res.m200c_msun.is_finite() && ext_res.r200c_kpc.is_finite());
+        assert!(ext_res.caustic_curve.iter().all(|p| p.v_esc_kms.is_finite() && p.v_esc_over_sigma.is_finite()));
     }
 }
