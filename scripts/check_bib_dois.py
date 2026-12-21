@@ -87,7 +87,11 @@ def _validate_doi(doi: str) -> str:
 
 
 class _TagTextExtractor(HTMLParser):
-    """Linear-time HTML extractor for the first matching element's text content."""
+    """HTMLParser-based extractor for the first matching element's text content.
+
+    Avoids DOTALL regex backtracking on unclosed tags (note: stdlib HTMLParser
+    itself can be quadratic on malformed unclosed attribute quotes).
+    """
 
     def __init__(self, tag: str, css_class: str | None = None) -> None:
         super().__init__(convert_charrefs=True)
@@ -131,7 +135,7 @@ class _TagTextExtractor(HTMLParser):
 
 
 class _MetaContentExtractor(HTMLParser):
-    """Linear-time HTML extractor for <meta name=... content=...> values."""
+    """HTMLParser-based extractor for <meta name=... content=...> values."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -264,7 +268,8 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: float = 30.0) -> t
     valid_timeout = _validate_timeout(timeout)
     for attempt in range(6):
         try:
-            with urllib.request.urlopen(req, timeout=valid_timeout) as resp:
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=valid_timeout) as resp:  # nosec B310
                 status = getattr(resp, "status", 200)
                 headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
                 return status, headers, resp.read()
@@ -272,7 +277,7 @@ def _urlopen_with_retry(req: urllib.request.Request, timeout: float = 30.0) -> t
             # doi.org/Crossref rate-limit shared CI runner IPs (429); back off instead of failing the check.
             if exc.code not in (429, 500, 502, 503, 504) or attempt == 5:
                 raise
-            retry_after = (exc.headers.get("Retry-After", "") if exc.headers else "").strip()
+            retry_after = str((exc.headers.get("Retry-After") if exc.headers else None) or "").strip()
             exc.close()
             is_int = retry_after.isascii() and retry_after.isdigit()
             time.sleep(min(float(retry_after), 60.0) if is_int else 2.0 * 2**attempt)
@@ -333,7 +338,7 @@ def _fetch_aspbooks_record(bibcode: str, timeout: float = 30.0) -> dict | None:
         headers={"User-Agent": "halosight-bibcheck/1.0"},
     )
     _, _, body = _urlopen_with_retry(req, timeout=timeout)
-    txt = html.unescape(re.sub(r"<[^>]+>", "\n", body.decode("utf-8", errors="replace")))
+    txt = html.unescape(re.sub(r"<[^<>]+>", "\n", body.decode("utf-8", errors="replace")))
     title_m = re.search(r"^[ \t]*Paper:[ \t]*(.+)$", txt, re.MULTILINE)
     authors_m = re.search(r"^[ \t]*Authors?:[ \t]*(.+)$", txt, re.MULTILINE)
     if not title_m:

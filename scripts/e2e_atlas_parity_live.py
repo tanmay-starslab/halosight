@@ -119,6 +119,7 @@ def hf_fetch(url: str, cache: Path) -> tuple[Path, str]:
     """Download url once into cache (shared by every process); retry 429 and 5xx with backoff. Returns (file, content type)."""
     clean_url = _validate_http_url(url)
     cache.mkdir(parents=True, exist_ok=True)
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
     f = cache / hashlib.sha1(clean_url.encode(), usedforsecurity=False).hexdigest()
     ct_path = f.with_suffix(".ct")
     if f.exists() and ct_path.exists():
@@ -129,13 +130,14 @@ def hf_fetch(url: str, cache: Path) -> tuple[Path, str]:
         ct_tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.ct.tmp")
         try:
             req = urllib.request.Request(clean_url, headers={"User-Agent": "halosight-atlas-parity"})
-            with urllib.request.urlopen(req, timeout=180) as r:
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=180) as r:  # nosec B310
                 with open(tmp, "wb") as o:
                     shutil.copyfileobj(r, o, 1 << 20)
                 ct = (r.headers.get("Content-Type") if r.headers else None) or "application/octet-stream"
             ct_tmp.write_text(ct, encoding="utf-8")
-            os.replace(ct_tmp, ct_path)
             os.replace(tmp, f)
+            os.replace(ct_tmp, ct_path)
             return f, ct
         except urllib.error.HTTPError as e:
             last = e
@@ -358,7 +360,9 @@ def hf_head(url: str):
     clean_url = _validate_http_url(url)
     for k in range(6):
         try:
-            with urllib.request.urlopen(urllib.request.Request(clean_url, method="HEAD", headers={"User-Agent": "halosight-atlas-parity"}), timeout=60):
+            req = urllib.request.Request(clean_url, method="HEAD", headers={"User-Agent": "halosight-atlas-parity"})
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=60):  # nosec B310
                 return
         except urllib.error.HTTPError as e:
             if e.code != 429 and e.code < 500:

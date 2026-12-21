@@ -284,7 +284,8 @@ def probe_http(
     error_msg: str | None = None
 
     try:
-        with urllib.request.urlopen(req, timeout=valid_timeout) as resp:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(req, timeout=valid_timeout) as resp:  # nosec B310
             status_code = int(resp.status)
             resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
             raw_bytes = resp.read()
@@ -458,6 +459,7 @@ def run_verification(
 ) -> dict[str, Any]:
     """Run the full live verification and benchmark matrix against ``base_url``."""
     base_url = _validate_http_url(base_url, allow_query_fragment=False).rstrip("/")
+    hosted_base_url = _validate_http_url(hosted_base_url, allow_query_fragment=False)
     timeout = _validate_timeout(timeout)
     started_at = datetime.now(timezone.utc).isoformat()
 
@@ -594,7 +596,10 @@ def run_verification(
         },
         "raycast_ssrf_reject": {
             **_strip_json_payload(hosted_raycast_ssrf_res),
-            "rejected_400": hosted_raycast_ssrf_res["status_code"] == 400,
+            "rejected_400": (
+                hosted_raycast_ssrf_res["status_code"] == 400
+                and hosted_raycast_ssrf_res["error"] is None
+            ),
         },
     }
 
@@ -616,6 +621,7 @@ def run_verification(
                 "env_group": payload.get("env_group"),
                 "provenance": prov,
                 "status_code": res["status_code"],
+                "error": res["error"],
                 "latency_ms": res["latency_ms"],
                 "cache_status": res["cache_status"],
                 "gzip_enabled": res["gzip_enabled"],
@@ -623,6 +629,7 @@ def run_verification(
                 "decoded_bytes": res["decoded_bytes"],
                 "gzip_savings_pct": res["gzip_savings_pct"],
                 "warm_status_code": warm_res["status_code"],
+                "warm_error": warm_res["error"],
                 "warm_latency_ms": warm_res["latency_ms"],
                 "warm_cache_status": warm_res["cache_status"],
                 "warm_gzip_enabled": warm_res["gzip_enabled"],
@@ -652,6 +659,7 @@ def run_verification(
                 "engine_mode": payload.get("engine_mode") or payload.get("mode"),
                 "provenance": prov,
                 "status_code": res["status_code"],
+                "error": res["error"],
                 "latency_ms": res["latency_ms"],
                 "gzip_enabled": res["gzip_enabled"],
                 "wire_bytes": res["wire_bytes"],
@@ -679,6 +687,7 @@ def run_verification(
                 "engine_mode": up_json.get("engine_mode"),
                 "provenance": classify_run_provenance(up_json),
                 "status_code": up_res["status_code"],
+                "error": up_res["error"],
                 "latency_ms": up_res["latency_ms"],
                 "gzip_enabled": up_res["gzip_enabled"],
                 "wire_bytes": up_res["wire_bytes"],
@@ -688,8 +697,12 @@ def run_verification(
         )
 
     # Aggregate summary
-    status_ok = sum(1 for r in toolkit_status_rows if r["status_code"] == 200)
-    status_warm_ok = sum(1 for r in toolkit_status_rows if r["warm_status_code"] == 200)
+    status_ok = sum(
+        1 for r in toolkit_status_rows if r["status_code"] == 200 and r["error"] is None
+    )
+    status_warm_ok = sum(
+        1 for r in toolkit_status_rows if r["warm_status_code"] == 200 and r["warm_error"] is None
+    )
     status_cold_miss = sum(1 for r in toolkit_status_rows if r["cache_status"] == "MISS")
     status_warm_hit = sum(1 for r in toolkit_status_rows if r["warm_cache_status"] == "HIT")
     status_cache_header_present = any(
@@ -700,7 +713,9 @@ def run_verification(
     status_real_upstream = sum(1 for r in toolkit_status_rows if r["provenance"] == "real_upstream")
     uv_status_rows = [r for r in toolkit_status_rows if r["uv_managed"]]
     bin_status_rows = [r for r in toolkit_status_rows if r["compiled_binary"]]
-    run_ok = sum(1 for r in toolkit_run_rows if r["status_code"] == 200)
+    run_ok = sum(
+        1 for r in toolkit_run_rows if r["status_code"] == 200 and r["error"] is None
+    )
 
     status_cold_summary = _summarize_latencies([r["latency_ms"] for r in toolkit_status_rows])
     status_warm_summary = _summarize_latencies([r["warm_latency_ms"] for r in toolkit_status_rows])
@@ -737,32 +752,48 @@ def run_verification(
         )
     )
 
-    hosted_live_ok = (
-        hosted_raycast_live_res["status_code"] == 200 and live_rc_json.get("available") is True
-    ) or (
-        hosted_raycast_live_res["status_code"] == 404
-        and live_rc_json.get("source") == "hosted_option_b_unavailable"
+    hosted_live_ok = hosted_raycast_live_res["error"] is None and (
+        (
+            hosted_raycast_live_res["status_code"] == 200
+            and live_rc_json.get("available") is True
+        )
+        or (
+            hosted_raycast_live_res["status_code"] == 404
+            and live_rc_json.get("source") == "hosted_option_b_unavailable"
+        )
     )
     local_rc_json = (
         hosted_raycast_local_res["json"]
         if isinstance(hosted_raycast_local_res["json"], dict)
         else {}
     )
-    hosted_local_ok = hosted_raycast_local_res["status_code"] == 200 or (
-        hosted_raycast_local_res["status_code"] == 404
-        and local_rc_json.get("source") == "hosted_option_b_unavailable"
+    hosted_local_ok = hosted_raycast_local_res["error"] is None and (
+        hosted_raycast_local_res["status_code"] == 200
+        or (
+            hosted_raycast_local_res["status_code"] == 404
+            and local_rc_json.get("source") == "hosted_option_b_unavailable"
+        )
     )
-    upstream_exec_ok = all(r["status_code"] == 200 for r in upstream_exec_rows)
+    upstream_exec_ok = all(
+        r["status_code"] == 200 and r["error"] is None for r in upstream_exec_rows
+    )
 
     overall_ok = (
         health_res["status_code"] == 200
+        and health_res["error"] is None
         and backends_res["status_code"] == 200
+        and backends_res["error"] is None
         and backends_warm_res["status_code"] == 200
+        and backends_warm_res["error"] is None
         and backends_refresh_res["status_code"] == 200
+        and backends_refresh_res["error"] is None
         and backends_cache_ok
         and envs_res["status_code"] == 200
+        and envs_res["error"] is None
         and hosted_catalog_res["status_code"] == 200
+        and hosted_catalog_res["error"] is None
         and hosted_spectrum_res["status_code"] == 200
+        and hosted_spectrum_res["error"] is None
         and hosted_live_ok
         and hosted_local_ok
         and hosted_section["raycast_ssrf_reject"]["rejected_400"]

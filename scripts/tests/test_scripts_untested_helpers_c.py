@@ -114,18 +114,26 @@ def test_check_bib_dois_retry_after_unicode_digits_and_error_close() -> None:
     err_spaced = urllib.error.HTTPError(
         "https://doi.org/10.1/x", 429, "Too Many Requests", {"Retry-After": " 3 "}, None
     )
+    err_none_retry = urllib.error.HTTPError(
+        "https://doi.org/10.1/x", 429, "Too Many Requests", {"Retry-After": None}, None  # type: ignore[arg-type]
+    )
     payload = json.dumps({"title": "Ok Paper", "author": [{"family": "Doe"}]}).encode("utf-8")
     with (
         mock.patch.object(err_unicode, "close") as close_u,
         mock.patch.object(err_spaced, "close") as close_s,
-        mock.patch("urllib.request.urlopen", side_effect=[err_unicode, err_spaced, _FakeResp(payload)]),
+        mock.patch.object(err_none_retry, "close") as close_n,
+        mock.patch(
+            "urllib.request.urlopen",
+            side_effect=[err_unicode, err_spaced, err_none_retry, _FakeResp(payload)],
+        ),
         mock.patch("time.sleep") as sleep_mock,
     ):
         rec = cbd.fetch_record("10.1/x")
     assert rec == {"title": "Ok Paper", "first_author": "Doe"}
-    assert [c.args[0] for c in sleep_mock.call_args_list] == [2.0, 3.0]
+    assert [c.args[0] for c in sleep_mock.call_args_list] == [2.0, 3.0, 8.0]
     close_u.assert_called_once()
     close_s.assert_called_once()
+    close_n.assert_called_once()
 
 
 def test_check_bib_dois_rejects_bad_identifiers_and_malformed_json_payloads() -> None:
@@ -202,7 +210,7 @@ def test_check_bib_dois_html_parser_linear_time_and_entity_handling() -> None:
         problems = cbd.verify_non_doi_entry(gh_entry)
     assert len(problems) == 2
 
-    # Unrelated URL returning HTTP 300/400 status (simulated 418 via direct response).
+    # Unrelated URL returning non-2xx/3xx status (404 via direct response).
     other_entry = {
         "key": "Other",
         "doi": None,
@@ -368,6 +376,7 @@ def test_atlas_parity_live_hf_head_and_star_gz_gaps_traversal(tmp_path: Path) ->
 
     # star_gz_gaps flags traversal paths and ignores non-dict manifests and non-string gz.path.
     man_url = mod.HF_PREFIX + "demo/resolve/main/manifest_v2.json"
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
     digest = hashlib.sha1(man_url.encode(), usedforsecurity=False).hexdigest()
     (tmp_path / digest).write_text(
         json.dumps(
@@ -507,3 +516,151 @@ def test_verify_live_upstream_matrix_handles_corrupt_gzip_bomb_and_none_headers(
     assert res_err["cache_status"] is None
     close_mock.assert_called_once()
     assert math.isfinite(res_err["latency_ms"])
+
+
+def test_verify_live_upstream_matrix_rejects_bad_hosted_base_url() -> None:
+    mod = _load("verify_live_upstream_matrix")
+    with mock.patch("urllib.request.urlopen") as m_open:
+        with pytest.raises(ValueError):
+            mod.run_verification("http://127.0.0.1:8790", hosted_base_url="file:///etc/passwd")
+    m_open.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "corrupt_target",
+    [
+        "health",
+        "backends_warm",
+        "envs",
+        "hosted_catalog",
+        "hosted_raycast_live",
+        "hosted_raycast_ssrf",
+        "toolkit_status_cold",
+        "toolkit_status_warm",
+        "toolkit_run",
+        "upstream_exec",
+    ],
+)
+def test_verify_live_upstream_matrix_fails_overall_ok_on_decompression_error(corrupt_target: str) -> None:
+    mod = _load("verify_live_upstream_matrix")
+    corrupt_gz = b"\x1f\x8b\x08\x00corrupt-bytes"
+
+    def _router(req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+        url = req.full_url
+        path_q = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        path, _, query = path_q.partition("?")
+        if path == "/api/health":
+            if corrupt_target == "health":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(json.dumps({"status": "ok"}).encode("utf-8"))
+        if path == "/api/backends/status":
+            is_refresh = "refresh=true" in query
+            if not is_refresh and corrupt_target == "backends_warm":
+                return _FakeResp(
+                    corrupt_gz,
+                    status=200,
+                    headers={"Content-Encoding": "gzip", "x-cgs-cache": "HIT"},
+                )
+            return _FakeResp(
+                json.dumps({"packages": []}).encode("utf-8"),
+                headers={"x-cgs-cache": "MISS" if is_refresh else "HIT"},
+            )
+        if path == "/api/envs":
+            if corrupt_target == "envs":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(json.dumps({"groups": [], "free_bytes": 1000}).encode("utf-8"))
+        if path == "/api/hosted/catalog":
+            if corrupt_target == "hosted_catalog":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(b"{}")
+        if path == "/api/hosted/spectrum":
+            return _FakeResp(b"{}")
+        if path == "/api/hosted/raycast":
+            payload = json.loads((req.data or b"{}").decode("utf-8"))
+            if payload.get("bundle_url"):
+                if corrupt_target == "hosted_raycast_ssrf":
+                    return _FakeResp(corrupt_gz, status=400, headers={"Content-Encoding": "gzip"})
+                return _FakeResp(b"{}", status=400)
+            if not payload.get("prefer_local") and corrupt_target == "hosted_raycast_live":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(
+                json.dumps({"available": False, "source": "hosted_option_b_unavailable"}).encode("utf-8"),
+                status=404,
+            )
+        if path == "/api/toolkits/trident-yt/status":
+            is_refresh = "refresh=true" in query
+            if is_refresh and corrupt_target == "toolkit_status_cold":
+                return _FakeResp(
+                    corrupt_gz,
+                    status=200,
+                    headers={"Content-Encoding": "gzip", "x-cgs-cache": "MISS"},
+                )
+            if not is_refresh and corrupt_target == "toolkit_status_warm":
+                return _FakeResp(
+                    corrupt_gz,
+                    status=200,
+                    headers={"Content-Encoding": "gzip", "x-cgs-cache": "HIT"},
+                )
+            return _FakeResp(b"{}", headers={"x-cgs-cache": "MISS" if is_refresh else "HIT"})
+        if path == "/api/toolkits/trident-yt/run":
+            if corrupt_target == "toolkit_run":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(b"{}")
+        if path == "/api/toolkits/trident-yt/upstream":
+            if corrupt_target == "upstream_exec":
+                return _FakeResp(corrupt_gz, status=200, headers={"Content-Encoding": "gzip"})
+            return _FakeResp(json.dumps({"upstream_executed": True}).encode("utf-8"))
+        return _FakeResp(b"{}", status=404)
+
+    with mock.patch("urllib.request.urlopen", side_effect=_router):
+        report = mod.run_verification(
+            "http://127.0.0.1:8790",
+            toolkits=("trident-yt",),
+            run_sample_toolkits=("trident-yt",),
+            skip_upstream_exec=False,
+        )
+    assert report["overall_ok"] is False
+
+
+def test_verify_live_upstream_matrix_passes_when_all_endpoints_clean() -> None:
+    mod = _load("verify_live_upstream_matrix")
+
+    def _router(req: urllib.request.Request, timeout: float = 30.0) -> _FakeResp:
+        url = req.full_url
+        path_q = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        path, _, query = path_q.partition("?")
+        if path == "/api/health":
+            return _FakeResp(json.dumps({"status": "ok"}).encode("utf-8"))
+        if path == "/api/backends/status":
+            return _FakeResp(
+                json.dumps({"packages": []}).encode("utf-8"),
+                headers={"x-cgs-cache": "MISS" if "refresh=true" in query else "HIT"},
+            )
+        if path == "/api/envs":
+            return _FakeResp(json.dumps({"groups": [], "free_bytes": 1000}).encode("utf-8"))
+        if path in ("/api/hosted/catalog", "/api/hosted/spectrum"):
+            return _FakeResp(b"{}")
+        if path == "/api/hosted/raycast":
+            payload = json.loads((req.data or b"{}").decode("utf-8"))
+            if payload.get("bundle_url"):
+                return _FakeResp(b"{}", status=400)
+            return _FakeResp(
+                json.dumps({"available": False, "source": "hosted_option_b_unavailable"}).encode("utf-8"),
+                status=404,
+            )
+        if path == "/api/toolkits/trident-yt/status":
+            return _FakeResp(b"{}", headers={"x-cgs-cache": "MISS" if "refresh=true" in query else "HIT"})
+        if path == "/api/toolkits/trident-yt/run":
+            return _FakeResp(b"{}")
+        if path == "/api/toolkits/trident-yt/upstream":
+            return _FakeResp(json.dumps({"upstream_executed": True}).encode("utf-8"))
+        return _FakeResp(b"{}", status=404)
+
+    with mock.patch("urllib.request.urlopen", side_effect=_router):
+        report = mod.run_verification(
+            "http://127.0.0.1:8790",
+            toolkits=("trident-yt",),
+            run_sample_toolkits=("trident-yt",),
+            skip_upstream_exec=False,
+        )
+    assert report["overall_ok"] is True
