@@ -92,7 +92,7 @@ def _is_within(child: Path, root: Path) -> bool:
 
 
 def _enforce_data_roots(path: Path, label: str) -> None:
-    """If CGS_DATA_ROOTS is configured, require an existing resolved path to stay inside it."""
+    """If CGS_DATA_ROOTS is configured, require a resolved path to stay inside it."""
     env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
     if not env_roots:
         return
@@ -109,7 +109,7 @@ def _enforce_data_roots(path: Path, label: str) -> None:
             continue
     if not roots:
         raise ValueError(f"Invalid {label}: no valid CGS_DATA_ROOTS directories configured")
-    canonical = path.resolve(strict=True)
+    canonical = path.resolve(strict=False)
     if not any(_is_within(canonical, root) for root in roots):
         raise ValueError(f"Invalid {label}: '{path.name}' is outside allowed data roots")
 
@@ -129,8 +129,9 @@ def _validate_file_path(raw_path: Any, *, allow_dir: bool = False) -> Path | Non
     p = Path(trimmed)
     if ".." in p.parts:
         raise ValueError("Invalid 'file_path': path traversal ('..') is not permitted")
-    if p.exists():
-        _enforce_data_roots(p, "file_path")
+    _enforce_data_roots(p, "file_path")
+    if not allow_dir and p.is_dir():
+        raise ValueError("Invalid 'file_path': directory path is not permitted")
     return p
 
 
@@ -165,10 +166,11 @@ def _param_float(
     none_default: float | None = None,
 ) -> float:
     if key not in params:
-        return default
+        return max(lo, min(hi, default))
     raw = params[key]
     if raw is None:
-        return default if none_default is None else none_default
+        fallback = default if none_default is None else none_default
+        return max(lo, min(hi, fallback))
     if isinstance(raw, bool):
         raise ValueError(f"Parameter '{key}' must be a finite number, not bool")
     try:
@@ -190,10 +192,11 @@ def _param_int(
     none_default: int | None = None,
 ) -> int:
     if key not in params:
-        return default
+        return max(lo, min(hi, default))
     raw = params[key]
     if raw is None:
-        return default if none_default is None else none_default
+        fallback = default if none_default is None else none_default
+        return max(lo, min(hi, fallback))
     if isinstance(raw, bool):
         raise ValueError(f"Parameter '{key}' must be an integer, not bool")
     if isinstance(raw, int):
@@ -908,7 +911,7 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
 
     import numpy as np  # type: ignore
 
-    seed = _param_int(params, "seed", 42, -(2**31), 2**31 - 1)
+    seed = _param_int(params, "seed", 42, 0, 2**32 - 1)
     rng = np.random.default_rng(seed)
     n_walkers = _param_int(params, "n_walkers", 24, 12, 64)
     if n_walkers % 2 == 1:
@@ -1332,18 +1335,18 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
                     ],
                     "result": None,
                 }
-            if any(isinstance(v, bool) for v in inline_img):
+            if any(v is None or isinstance(v, bool) for v in inline_img):
                 return {
                     "engine_mode": "analytical_preview",
                     "upstream_available": True,
                     "env_group": "sed",
                     "packages": probe["packages"],
-                    "warnings": ["Invalid inline_image element: booleans are not valid pixel values."],
+                    "warnings": ["Invalid inline_image element: booleans and null values are not valid pixel values."],
                     "result": None,
                 }
             try:
                 img = np.asarray(inline_img, dtype=float).reshape((h, w))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return {
                     "engine_mode": "analytical_preview",
                     "upstream_available": True,
@@ -2274,6 +2277,9 @@ def _resolve_grackle_data_file(params: dict[str, Any], grackle_mod: Any) -> Path
 
     data_name = safe_name or "CloudyData_UVB=HM2012.h5"
 
+    # Operator-trusted environment configuration (GRACKLE_DATA_FILE / GRACKLE_INPUT_DATA_DIR)
+    # is intentionally not confined to user-upload CGS_DATA_ROOTS, while request-supplied
+    # direct paths above are confined via _enforce_data_roots.
     env_file = os.environ.get("GRACKLE_DATA_FILE", "").strip()
     if env_file and safe_name is None:
         if (

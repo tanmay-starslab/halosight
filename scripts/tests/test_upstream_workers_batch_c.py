@@ -743,9 +743,16 @@ def test_mcmc_sim_path_traversal_and_data_roots(
     escaped_link.symlink_to(bad_file)
 
     monkeypatch.setenv("CGS_DATA_ROOTS", str(allowed))
+    allowed_dir = allowed / "subdir"
+    allowed_dir.mkdir()
     assert mod._validate_file_path(str(ok_file)) == ok_file
+    assert mod._validate_file_path(str(allowed_dir), allow_dir=True) == allowed_dir
+    with pytest.raises(ValueError, match="directory path is not permitted"):
+        mod._validate_file_path(str(allowed_dir), allow_dir=False)
     with pytest.raises(ValueError, match="outside allowed data roots"):
         mod._validate_file_path(str(bad_file))
+    with pytest.raises(ValueError, match="outside allowed data roots"):
+        mod._validate_file_path(str(outside / "missing.csv"))
     with pytest.raises(ValueError, match="outside allowed data roots"):
         mod._validate_file_path(str(escaped_link))
     with pytest.raises(ValueError, match="outside allowed data roots"):
@@ -867,6 +874,12 @@ def test_mcmc_sim_galfit_inline_image_and_warning_redaction(
     bad_str = mod.run_galfit(None, None, {"width": 8, "height": 8, "inline_image": ["x"] * 64})
     assert bad_str["engine_mode"] == "analytical_preview" and bad_str["result"] is None
 
+    bad_overflow = mod.run_galfit(None, None, {"width": 8, "height": 8, "inline_image": [10**400] * 64})
+    assert bad_overflow["engine_mode"] == "analytical_preview" and bad_overflow["result"] is None
+
+    bad_none = mod.run_galfit(None, None, {"width": 8, "height": 8, "inline_image": [None] * 64})
+    assert bad_none["engine_mode"] == "analytical_preview" and bad_none["result"] is None
+
     # main() redacts secrets from caught runner exceptions
     secret = "mcmc_runner_secret_" + "990011"
     monkeypatch.setenv("HALOSIGHT_API_TOKEN", secret)
@@ -889,3 +902,104 @@ def test_mcmc_sim_galfit_inline_image_and_warning_redaction(
     data = json.loads(out_buf.getvalue())
     assert data["engine_mode"] == "analytical_preview"
     assert "[REDACTED]" in data["warnings"][0]
+
+
+def test_mcmc_sim_param_clamping_eazy_zmax_and_emcee_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    np = pytest.importorskip("numpy")
+    mod = _load_worker("upstream_mcmc_sim_worker.py", "mcmc_params_c")
+
+    # _param_float and _param_int clamp both default and none_default to [lo, hi]
+    assert mod._param_float({}, "z_max", 12.0, 13.5, 15.0) == 13.5
+    assert mod._param_float({"z_max": None}, "z_max", 12.0, 13.5, 15.0) == 13.5
+    assert mod._param_float({"x": None}, "x", 5.0, 1.0, 3.0, none_default=0.0) == 1.0
+    assert mod._param_int({}, "k", 1, 4, 10) == 4
+    assert mod._param_int({"k": None}, "k", 1, 4, 10, none_default=20) == 10
+
+    # _run_eazy_photoz_upstream clamps z_max >= z_min + 0.5 when z_min > 11.5 and z_max is omitted or None
+    eazy_dir = tmp_path / "eazy_data"
+    (eazy_dir / "templates").mkdir(parents=True)
+    (eazy_dir / "templates" / "corr_sfhz_13.param").write_text("# templates\n", encoding="utf-8")
+
+    seen_ez_params: list[dict[str, Any]] = []
+    fake_eazy = types.ModuleType("eazy")
+    fake_utils = types.ModuleType("eazy.utils")
+    fake_utils.path_to_eazy_data = lambda: str(eazy_dir)  # type: ignore[attr-defined]
+    fake_photoz = types.ModuleType("eazy.photoz")
+
+    class FakePhotoZ:
+        def __init__(self, *, params: dict[str, Any], **_kw: Any) -> None:
+            seen_ez_params.append(dict(params))
+            self.zgrid = np.linspace(params["Z_MIN"], params["Z_MAX"], 5)
+            self.lnp = np.zeros((1, 5), dtype=float)
+            self.chi2_best = np.array([1.0])
+            self.fmodel = np.ones((1, 2), dtype=float)
+            self.chi2_fit = np.ones((1, 5), dtype=float)
+
+        def fit_catalog(self, **_kw: Any) -> None:
+            return None
+
+    fake_photoz.PhotoZ = FakePhotoZ  # type: ignore[attr-defined]
+    fake_eazy.utils = fake_utils  # type: ignore[attr-defined]
+    fake_eazy.photoz = fake_photoz  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "eazy", fake_eazy)
+    monkeypatch.setitem(sys.modules, "eazy.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "eazy.photoz", fake_photoz)
+
+    bands = [
+        {"band": "F150W", "lambda_um": 1.5, "flux_ujy": 1.2, "flux_err_ujy": 0.1},
+        {"band": "F200W", "lambda_um": 2.0, "flux_ujy": 1.5, "flux_err_ujy": 0.1},
+    ]
+    for p_in in ({"z_min": 13}, {"z_min": 13, "z_max": None}):
+        res, errs = mod._run_eazy_photoz_upstream(bands, "phot.csv", p_in)
+        assert res is not None and not errs
+
+    assert len(seen_ez_params) == 2
+    for ezp in seen_ez_params:
+        assert ezp["Z_MIN"] == 13.0
+        assert ezp["Z_MAX"] == 13.5
+
+    # run_emcee_dynesty accepts uint32 seeds up to 2**32 - 1 and clamps negative seeds to 0
+    seen_rng_samples: list[float] = []
+    fake_emcee = types.ModuleType("emcee")
+
+    class FakeEnsembleSampler:
+        def __init__(self, nwalkers: int, ndim: int, _log_prob: Any, moves: Any = None) -> None:
+            self.nwalkers = nwalkers
+            self.ndim = ndim
+            self.acceptance_fraction = np.full(nwalkers, 0.4)
+
+        def run_mcmc(self, p0: Any, nsteps: int, progress: bool = False) -> None:
+            seen_rng_samples.append(float(p0[0, 0]))
+
+        def get_chain(self, discard: int = 0, flat: bool = True) -> Any:
+            return np.zeros((self.nwalkers * 4, self.ndim), dtype=float)
+
+    class FakeMoves:
+        StretchMove = staticmethod(lambda a=2.0: ("stretch", a))
+
+    fake_emcee.EnsembleSampler = FakeEnsembleSampler  # type: ignore[attr-defined]
+    fake_emcee.moves = FakeMoves  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "emcee", fake_emcee)
+    monkeypatch.setitem(sys.modules, "dynesty", None)
+    monkeypatch.setattr(
+        mod,
+        "probe_toolkit",
+        lambda tk: {
+            "toolkit": tk,
+            "env_group": "cgm",
+            "packages": [{"name": "emcee", "installed": True, "version": "3.1.4"}],
+            "upstream_available": True,
+        },
+    )
+
+    out_u32 = mod.run_emcee_dynesty(None, None, {"seed": 2**32 - 1, "n_walkers": 12, "n_steps": 80})
+    out_i32 = mod.run_emcee_dynesty(None, None, {"seed": 2**31 - 1, "n_walkers": 12, "n_steps": 80})
+    out_neg = mod.run_emcee_dynesty(None, None, {"seed": -5, "n_walkers": 12, "n_steps": 80})
+    assert out_u32["engine_mode"] == "upstream"
+    assert out_i32["engine_mode"] == "upstream"
+    assert out_neg["engine_mode"] == "upstream"
+    assert seen_rng_samples[0] != seen_rng_samples[1]
+
