@@ -1878,6 +1878,7 @@ export function getCuratedLiteratureTables(): readonly CuratedLiteratureTable[] 
 }
 
 export function getCuratedLiteratureTableById(id: string): CuratedLiteratureTable | undefined {
+  if (typeof id !== 'string' || !id) return undefined;
   return getCuratedLiteratureTables().find((t) => t.id === id);
 }
 
@@ -1886,19 +1887,20 @@ export function filterCuratedLiteratureTables(filter?: {
   query?: string;
 }): readonly CuratedLiteratureTable[] {
   const all = getCuratedLiteratureTables();
-  if (!filter) return all;
-  const q = filter.query?.trim().toLowerCase() ?? '';
+  if (!filter || typeof filter !== 'object') return all;
+  const regime = typeof filter.regime === 'string' && filter.regime.length > 0 ? filter.regime : undefined;
+  const q = typeof filter.query === 'string' ? filter.query.trim().toLowerCase() : '';
   return all.filter((table) => {
-    if (filter.regime && table.regime !== filter.regime) return false;
+    if (regime && table.regime !== regime) return false;
     if (!q) return true;
     const haystack = [
-      table.id,
-      table.title,
-      table.description ?? '',
-      table.provenance.bibcode ?? '',
-      table.provenance.citation ?? '',
-      table.regime,
-      ...table.columns.map((c) => c.label),
+      typeof table.id === 'string' ? table.id : '',
+      typeof table.title === 'string' ? table.title : '',
+      typeof table.description === 'string' ? table.description : '',
+      typeof table.provenance?.bibcode === 'string' ? table.provenance.bibcode : '',
+      typeof table.provenance?.citation === 'string' ? table.provenance.citation : '',
+      typeof table.regime === 'string' ? table.regime : '',
+      ...(Array.isArray(table.columns) ? table.columns.map((c) => (typeof c?.label === 'string' ? c.label : '')) : []),
     ]
       .join(' ')
       .toLowerCase();

@@ -1314,14 +1314,34 @@ export function filterLabsHubEntries(
   category: LabsHubCategoryId,
   query: string,
 ): LabHubEntry[] {
-  const normalizedQuery = query.trim().toLowerCase();
+  const pool = Array.isArray(entries) ? entries : [];
+  const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const tokens = normalizedQuery.length > 0 ? normalizedQuery.split(/\s+/).filter(Boolean) : [];
-  return entries.filter((entry) => {
-    if (category !== 'all' && entry.category !== category) return false;
-    if (tokens.length === 0) return true;
-    const haystack = `${entry.title} ${entry.description} ${entry.keywords.join(' ')}`.toLowerCase();
-    return tokens.every((tok) => haystack.includes(tok));
-  });
+  const seenIds = new Set<string>();
+  const out: LabHubEntry[] = [];
+  for (const entry of pool) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (rawId) {
+      if (seenIds.has(rawId)) continue;
+      seenIds.add(rawId);
+    }
+    if (category && category !== 'all' && entry.category !== category) continue;
+    if (tokens.length === 0) {
+      out.push(entry);
+      continue;
+    }
+    const title = typeof entry.title === 'string' ? entry.title : '';
+    const description = typeof entry.description === 'string' ? entry.description : '';
+    const keywords = Array.isArray(entry.keywords)
+      ? entry.keywords.filter((k: unknown): k is string => typeof k === 'string')
+      : [];
+    const haystack = `${title} ${description} ${keywords.join(' ')}`.toLowerCase();
+    if (tokens.every((tok) => haystack.includes(tok))) {
+      out.push(entry);
+    }
+  }
+  return out;
 }
 
 export const LABS_HUB_PANEL_ID = 'labs-hub-panel';
