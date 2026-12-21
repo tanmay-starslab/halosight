@@ -921,4 +921,216 @@ describe('createLazyModal + ModalManager', () => {
     assert.equal(rootFake.children.length, 0);
     assert.equal(errors.length, 0);
   });
+
+  it('preserves store-driven reopens when a cancelled first-load open() resolves', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    let storeOpen = false;
+    let resolveChunk!: () => void;
+    let createdInst!: StoreHelpModal;
+
+    class StoreHelpModal extends StubModal {
+      constructor() {
+        super();
+        if (storeOpen) {
+          super.open('store-init');
+        }
+      }
+
+      open(...args: unknown[]): void {
+        storeOpen = true;
+        super.open(...args);
+      }
+
+      close(opts?: { silent?: boolean }): void {
+        storeOpen = false;
+        super.close(opts);
+      }
+
+      isOpen(): boolean {
+        return storeOpen;
+      }
+    }
+
+    const helpModal = createLazyModal(
+      'helpStoreReopen',
+      async () => {
+        await new Promise<void>((res) => {
+          resolveChunk = res;
+        });
+        return { StoreHelpModal };
+      },
+      (m) => {
+        createdInst = new m.StoreHelpModal();
+        return createdInst;
+      },
+      {
+        modalManager: manager,
+        mountRoot,
+        isOpen: () => storeOpen,
+        isOpenWhenUnloaded: () => storeOpen,
+        onCloseWhenUnloaded: () => {
+          storeOpen = false;
+        },
+      },
+    );
+
+    // 1. First-load open() starts chunk fetch, then user cancels via close()/Escape
+    const pendingOpen = helpModal.open('credits');
+    assert.equal(helpModal.isOpen(), true);
+    helpModal.close({ silent: true });
+    assert.equal(helpModal.isOpen(), false);
+    assert.equal(storeOpen, false);
+
+    // 2. Before chunk resolves, user reopens via store (main.ts subscription calls ensureLoaded + noteOpened)
+    storeOpen = true;
+    const ensurePromise = helpModal.ensureLoaded();
+    manager.noteOpened('helpStoreReopen', { closeOthers: true });
+    assert.equal(helpModal.isOpen(), true);
+
+    // 3. Chunk resolves: stale open('credits') continuation must NOT close the store-driven reopen
+    resolveChunk();
+    const [openInst, ensuredInst] = await Promise.all([pendingOpen, ensurePromise]);
+    assert.equal(openInst, createdInst);
+    assert.equal(ensuredInst, createdInst);
+    assert.equal(storeOpen, true);
+    assert.equal(helpModal.isOpen(), true);
+    assert.deepEqual(createdInst.closeCalls, []);
+    assert.deepEqual(createdInst.openCalls, [['store-init']]);
+  });
+
+  it('preserves store-driven reopens when a cancelled async invoke() resolves later', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    let storeOpen = false;
+    const resolvers: Array<() => void> = [];
+
+    class AsyncStoreModal extends StubModal {
+      async open(...args: unknown[]): Promise<void> {
+        await new Promise<void>((res) => {
+          resolvers.push(res);
+        });
+        storeOpen = true;
+        super.open(...args);
+      }
+
+      close(opts?: { silent?: boolean }): void {
+        storeOpen = false;
+        super.close(opts);
+      }
+
+      isOpen(): boolean {
+        return storeOpen;
+      }
+    }
+
+    const modal = createLazyModal(
+      'asyncStoreReopen',
+      async () => ({ AsyncStoreModal }),
+      (m) => new m.AsyncStoreModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        isOpen: () => storeOpen,
+        isOpenWhenUnloaded: () => storeOpen,
+        onCloseWhenUnloaded: () => {
+          storeOpen = false;
+        },
+      },
+    );
+
+    const p1 = modal.open('initial');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resolvers.length, 1);
+
+    modal.close({ silent: true });
+    assert.equal(storeOpen, false);
+
+    // Store-driven reopen before stale async invoke() settles
+    storeOpen = true;
+    manager.noteOpened('asyncStoreReopen', { closeOthers: true });
+
+    resolvers[0]();
+    await p1;
+    assert.equal(storeOpen, true);
+    assert.equal(modal.isOpen(), true);
+    assert.deepEqual(modal.getInstance()?.closeCalls, []);
+  });
+
+  it('closes auto-opened instance before rethrowing when mountRoot.appendChild() throws', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let createdInst!: AutoOpenMountFailModal;
+
+    rootFake.appendChild = () => {
+      throw new Error('appendChild exploded');
+    };
+
+    class AutoOpenMountFailModal extends StubModal {
+      constructor() {
+        super();
+        super.open('auto-opened');
+      }
+    }
+
+    const modal = createLazyModal(
+      'autoOpenMountFail',
+      async () => ({ AutoOpenMountFailModal }),
+      (m) => {
+        createdInst = new m.AutoOpenMountFailModal();
+        return createdInst;
+      },
+      {
+        modalManager: manager,
+        mountRoot: rootFake as unknown as HTMLElement,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const res = await modal.open('req');
+    assert.equal(res, null);
+    assert.equal(modal.isLoaded(), false);
+    assert.equal(modal.isOpen(), false);
+    assert.equal(createdInst.isOpen(), false);
+    assert.deepEqual(createdInst.closeCalls, [{ silent: true }]);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0].err), /appendChild exploded/);
+  });
+
+  it('does not retain loadPromise or mount when loader() calls dispose() synchronously', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let initCalls = 0;
+
+    let ctrl!: ReturnType<typeof createLazyModal<StubModal, { StubModal: typeof StubModal }>>;
+    ctrl = createLazyModal(
+      'selfDisposeInLoader',
+      () => {
+        ctrl.dispose();
+        return new Promise<{ StubModal: typeof StubModal }>(() => {
+          // Intentionally never resolves; controller must not retain it after dispose().
+        });
+      },
+      (m) => {
+        initCalls += 1;
+        return new m.StubModal();
+      },
+      {
+        modalManager: manager,
+        mountRoot: rootFake as unknown as HTMLElement,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    // Calling open() triggers loader() which synchronously disposes ctrl.
+    void ctrl.open('go');
+    assert.equal(ctrl.isOpen(), false);
+    assert.equal(ctrl.isLoaded(), false);
+    assert.equal(initCalls, 0);
+    assert.equal(rootFake.children.length, 0);
+    assert.equal(errors.length, 0);
+    await assert.rejects(() => ctrl.ensureLoaded(), /disposed/);
+  });
 });

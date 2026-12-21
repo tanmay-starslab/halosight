@@ -84,6 +84,12 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
   let activeOpenToken: number | null = null;
   let disposed = false;
 
+  const closeIfOpen = (target: T): void => {
+    if (checkOpen(target)) {
+      target.close({ silent: true });
+    }
+  };
+
   const ensureLoaded = (): Promise<T> => {
     if (disposed) {
       return Promise.reject(new Error(`Lazy modal "${id}" is disposed`));
@@ -103,13 +109,20 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
           }
           const created = init(mod);
           if (disposed) {
-            if (checkOpen(created)) {
-              created.close({ silent: true });
-            }
+            closeIfOpen(created);
             throw new Error(`Lazy modal "${id}" was disposed before mounting completed`);
           }
           if (!created.el.isConnected) {
-            mountRoot.appendChild(created.el);
+            try {
+              mountRoot.appendChild(created.el);
+            } catch (err) {
+              closeIfOpen(created);
+              throw err;
+            }
+          }
+          if (disposed) {
+            closeIfOpen(created);
+            throw new Error(`Lazy modal "${id}" was disposed before mounting completed`);
           }
           instance = created;
           if (loadPromise === createdPromise) {
@@ -123,7 +136,10 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
           }
           throw err;
         });
-      loadPromise = createdPromise;
+      if (!disposed) {
+        loadPromise = createdPromise;
+      }
+      return createdPromise;
     }
     return loadPromise;
   };
@@ -171,8 +187,8 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
     pendingOpen = false;
     loadPromise = null;
     unregisterModal();
-    if (instance && checkOpen(instance)) {
-      instance.close({ silent: true });
+    if (instance) {
+      closeIfOpen(instance);
     }
   };
 
@@ -184,6 +200,11 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
     activeOpenToken = token;
     let resolvedPromise: Promise<T | null> = Promise.resolve(null);
 
+    const shouldCloseCancelledInstance = (target: T): boolean =>
+      activeOpenToken === null &&
+      (disposed || !opts.isOpenWhenUnloaded?.()) &&
+      checkOpen(target);
+
     const cleanupFailedOpen = (err: unknown): null => {
       if (!disposed && token === openToken) {
         // Ensure ModalManager pops `id`, closes any half-open instance, and restores trigger focus.
@@ -194,8 +215,8 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
           openToken += 1;
           activeOpenToken = null;
           pendingOpen = false;
-          if (instance && checkOpen(instance)) {
-            instance.close({ silent: true });
+          if (instance) {
+            closeIfOpen(instance);
           }
         }
         if (!disposed) {
@@ -215,7 +236,7 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
         try {
           resolvedPromise = Promise.resolve(invoke(cached))
             .then(() => {
-              if (activeOpenToken === null && checkOpen(cached)) {
+              if (shouldCloseCancelledInstance(cached)) {
                 cached.close({ silent: true });
               }
               return cached;
@@ -231,14 +252,14 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
       resolvedPromise = ensureLoaded()
         .then((loaded) => {
           if (disposed || token !== openToken) {
-            if (activeOpenToken === null && checkOpen(loaded)) {
+            if (shouldCloseCancelledInstance(loaded)) {
               loaded.close({ silent: true });
             }
             return loaded;
           }
           pendingOpen = false;
           return Promise.resolve(invoke(loaded)).then(() => {
-            if (activeOpenToken === null && checkOpen(loaded)) {
+            if (shouldCloseCancelledInstance(loaded)) {
               loaded.close({ silent: true });
             }
             return loaded;
