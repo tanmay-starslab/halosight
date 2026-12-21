@@ -18,6 +18,7 @@ import math
 import platform
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -88,13 +89,44 @@ _IC = None  # dynamics worker falls back to its default initial conditions
 _PHOT = {"data_kind": "photometry", "n_walkers": 10, "n_steps": 40, "seed": 42}
 
 
+def _validate_server_url(server: str) -> str:
+    """Validate an http(s) server base URL (no control chars, userinfo, query, or fragment)."""
+    if not isinstance(server, str):
+        raise ValueError(f"Invalid server URL {server!r}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in server):
+        raise ValueError("Invalid server URL: control characters are not allowed")
+    cleaned = server.strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid server URL {server!r}: only http:// and https:// URLs with a host are allowed")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Invalid server URL: embedded credentials are not allowed")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Invalid server URL: query strings and fragments are not allowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in server URL {server!r}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port} in server URL {server!r}: must be in 1..=65535")
+    return cleaned
+
+
 def _nirspec_g235m_points(z: float = 2.55, n: int = 1200) -> list:
     """Noise-free G235M-sampled spectrum: 1.1 uJy continuum plus H-beta, [OIII] and H-alpha at R = 1500."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 2:
+        raise ValueError(f"n must be an integer >= 2, got {n!r}")
+    if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(float(z)) or float(z) <= -1.0:
+        raise ValueError(f"z must be a finite number > -1, got {z!r}")
+    z_f = float(z)
     lines = ((0.486268, 3.0), (0.496030, 4.0), (0.500824, 12.0), (0.656461, 9.0))
     pts = []
     for i in range(n):
         w = 1.66 + (3.17 - 1.66) * i / (n - 1)
-        f = 1.1 + sum(a * math.exp(-0.5 * ((w - c * (1 + z)) / (c * (1 + z) / (2.3548 * 1500.0))) ** 2) for c, a in lines)
+        f = 1.1 + sum(
+            a * math.exp(-0.5 * ((w - c * (1 + z_f)) / (c * (1 + z_f) / (2.3548 * 1500.0))) ** 2)
+            for c, a in lines
+        )
         pts.append({"label": f"p{i}", "wave_um": w, "flux_ujy": f, "err_ujy": 0.05})
     return pts
 
@@ -168,22 +200,42 @@ def _synthetic_spectrum() -> dict:
     return {"wave_a": wave, "flux": flux, "err": [1.0 / 30.0] * len(wave), "continuum": [1.0] * len(wave)}
 
 
+def _format_warnings(raw_warnings: object) -> str:
+    if isinstance(raw_warnings, str):
+        return raw_warnings
+    if isinstance(raw_warnings, (list, tuple)):
+        return "; ".join(str(item) for item in raw_warnings if item is not None)
+    return ""
+
+
 def _run(worker: str, argv: list[str], payload: dict) -> dict:
-    proc = subprocess.run(
-        [sys.executable, str(SCRIPTS / worker), *argv],
-        input=json.dumps(payload), capture_output=True, text=True, timeout=TIMEOUT_S,
-    )
+    try:
+        body = json.dumps(payload, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        return {"error": f"invalid worker payload: {exc}"[:200]}
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / worker), *argv],
+            input=body, capture_output=True, text=True, timeout=TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"[:200]}
     if proc.returncode != 0:
         return {"error": (proc.stderr.strip().splitlines() or ["exit %d" % proc.returncode])[-1][:200]}
+    stdout = proc.stdout.strip()
+    if not stdout:
+        return {"error": "empty worker output"}
     try:
-        out = json.loads(proc.stdout)
+        out = json.loads(stdout)
     except json.JSONDecodeError:
         # Some upstream packages print banners on stdout; the worker's JSON is then the last line.
-        last = (proc.stdout.strip().splitlines() or [""])[-1]
+        last = stdout.splitlines()[-1]
         try:
             out = json.loads(last)
         except json.JSONDecodeError:
-            return {"error": "non-JSON worker output: " + proc.stdout.strip()[:160]}
+            return {"error": "non-JSON worker output: " + stdout[:160]}
+    if not isinstance(out, dict):
+        return {"error": f"non-object JSON worker output: {type(out).__name__}"}
     if worker == "upstream_sed_worker.py" and payload.get("sampler") in ("emcee", "dynesty"):
         # Samplers are upstream when sampler_used names them; the SED forward model is reported separately.
         used = str(out.get("sampler_used", ""))
@@ -193,7 +245,7 @@ def _run(worker: str, argv: list[str], payload: dict) -> dict:
         "engine_mode": out.get("engine_mode"),
         "version": out.get("upstream_version") or out.get("engine_version") or out.get("version"),
         "note": str(out.get("fallback_reason") or out.get("provenance_note") or out.get("note")
-                    or "; ".join(out.get("warnings") or []))[:200],
+                    or _format_warnings(out.get("warnings")))[:200],
     }
 
 
@@ -206,6 +258,7 @@ def _endpoints(server: str) -> dict:
     """
     import urllib.request
 
+    base_server = _validate_server_url(server)
     full = _synthetic_spectrum()
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
@@ -249,10 +302,18 @@ def _endpoints(server: str) -> dict:
     }
     out = {}
     for tid, body in bodies.items():
-        req = urllib.request.Request(f"{server}/api/toolkits/{tid}/run", data=json.dumps(body).encode(),
+        url = f"{base_server}/api/toolkits/{tid}/run"
+        if urllib.parse.urlparse(url).scheme not in ("https", "http"):
+            raise ValueError(f"Refusing non-http(s) URL scheme: {url!r}")
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:
-            res = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S))
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # nosec B310
+                res = json.load(resp)
+            if not isinstance(res, dict):
+                out[tid] = f"error: non-object JSON response ({type(res).__name__})"
+                continue
             if tid in ("camb-class", "ppxf", "grizli"):
                 out[tid] = res.get("engine_mode") or res.get("engine_used")
             elif tid == "rebound":
@@ -295,14 +356,32 @@ def _write_swift_matrix_fixture(path: Path) -> None:
 def observe(server: str = "") -> dict:
     import tempfile
 
-    probe = json.loads(subprocess.run(
-        [sys.executable, str(SCRIPTS / "cgs_backends_probe.py")], capture_output=True, text=True, timeout=TIMEOUT_S,
-    ).stdout)
+    base_server = _validate_server_url(server) if server else ""
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPTS / "cgs_backends_probe.py")],
+            capture_output=True, text=True, timeout=TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"cgs_backends_probe.py failed: {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+        raise RuntimeError(f"cgs_backends_probe.py failed: {detail}")
+    try:
+        probe = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"cgs_backends_probe.py emitted malformed JSON: {exc}") from exc
+    if not isinstance(probe, dict) or not isinstance(probe.get("packages"), list):
+        raise RuntimeError("cgs_backends_probe.py emitted unexpected schema (expected dict with 'packages' list)")
     installed: dict[str, list[str]] = {}
     for pkg in probe["packages"]:
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("toolkit_id"), str):
+            continue
         tid = PROBE_ALIAS.get(pkg["toolkit_id"], pkg["toolkit_id"])
         if pkg.get("installed"):
-            installed.setdefault(tid, []).append(f"{pkg['pip_package']} {pkg.get('version') or ''}".strip())
+            pip_name = str(pkg.get("pip_package") or "")
+            ver = str(pkg.get("version") or "")
+            installed.setdefault(tid, []).append(f"{pip_name} {ver}".strip())
     spec = _synthetic_spectrum()
     routes: dict[str, list[dict]] = {}
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -318,16 +397,21 @@ def observe(server: str = "") -> dict:
                 elif tid == "swift" and swift_fixture is not None and swift_fixture.is_file():
                     payload = {**payload, "file_path": str(swift_fixture), "filename": swift_fixture.name}
                 routes.setdefault(tid, []).append({"route": label, **_run(worker, argv, payload)})
-    endpoints = _endpoints(server) if server else {}
+    endpoints = _endpoints(base_server) if base_server else {}
     return {"python": platform.python_version(), "host": platform.node(), "installed": installed,
             "routes": routes, "endpoints": endpoints}
 
 
 def render(obs: dict, date: str) -> str:
+    host = obs.get("host") or "unknown"
+    py_ver = obs.get("python") or "unknown"
+    installed_map = obs.get("installed") if isinstance(obs.get("installed"), dict) else {}
+    routes_map = obs.get("routes") if isinstance(obs.get("routes"), dict) else {}
+    endpoints_map = obs.get("endpoints") if isinstance(obs.get("endpoints"), dict) else {}
     lines = [
         "# Toolkit upstream execution matrix",
         "",
-        f"Observed {date} on `{obs['host']}` (Python {obs['python']}) with `scripts/toolkit_upstream_matrix.py --write`,",
+        f"Observed {date} on `{host}` (Python {py_ver}) with `scripts/toolkit_upstream_matrix.py --write`,",
         "in a clean venv with every upstream package that pip could install. pip failed for agama (C++ build",
         "error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came from its GitHub repository.",
         "`scripts/tests/test_upstream_toolkit_contracts.py` checks this file against the code.",
@@ -357,22 +441,27 @@ def render(obs: dict, date: str) -> str:
     ]
     for stem in sorted(TOOLKITS):
         tid = TOOLKITS[stem]
-        inst = ", ".join(obs["installed"].get(tid, [])) or "not installed"
+        inst = ", ".join(str(x) for x in (installed_map.get(tid) or [])) or "not installed"
         endpoint = "native Rust"
         if tid in ENDPOINT_UPSTREAM:
-            seen = obs.get("endpoints", {}).get(tid)
+            seen = endpoints_map.get(tid)
             endpoint = f"native Rust or upstream (observed `{seen}`)" if seen else "native Rust or upstream (not run)"
-        routes = obs["routes"].get(tid) or [{"route": "none", "engine_mode": "-", "version": None}]
-        route_txt = "<br>".join(r["route"] for r in routes)
+        raw_routes = routes_map.get(tid)
+        routes = [r for r in raw_routes if isinstance(r, dict)] if isinstance(raw_routes, list) else []
+        if not routes:
+            routes = [{"route": "none", "engine_mode": "-", "version": None}]
+        route_txt = "<br>".join(str(r.get("route") or "none") for r in routes)
         mode_txt = "<br>".join(
-            (f"error: {r['error']}" if "error" in r else f"{r['engine_mode']}" + (f" ({r['version']})" if r.get("version") and r["engine_mode"] == "upstream" else ""))
+            (f"error: {r['error']}" if "error" in r else f"{r.get('engine_mode')}" + (f" ({r['version']})" if r.get("version") and r.get("engine_mode") == "upstream" else ""))
             for r in routes
         )
         lines.append(f"| {tid} | {inst} | {endpoint} | {route_txt} | {mode_txt} |")
     gaps = [
-        f"- {tid} ({r['route']}): {r.get('note') or r.get('error')}"
-        for tid, rs in sorted(obs["routes"].items()) for r in rs
-        if obs["installed"].get(tid) and r.get("engine_mode") != "upstream"
+        f"- {tid} ({r.get('route') or 'none'}): {r.get('note') or r.get('error')}"
+        for tid, rs in sorted(routes_map.items())
+        if isinstance(rs, list) and installed_map.get(tid)
+        for r in rs
+        if isinstance(r, dict) and r.get("engine_mode") != "upstream"
     ]
     lines += ["", "Installed here but the workbench route did not execute it:", "", *gaps]
     lines += ["", "Endpoint upstream conditions:", ""]
@@ -380,17 +469,32 @@ def render(obs: dict, date: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--write", action="store_true", help="rewrite docs/TOOLKIT_UPSTREAM_MATRIX.md")
     ap.add_argument("--date", default="", help="observation date for the Markdown header")
     ap.add_argument("--server", default="", help="running cgs-server URL, to check the pyneb/rbcodes endpoints")
-    args = ap.parse_args()
-    obs = observe(args.server.rstrip("/"))
-    print(json.dumps(obs, indent=1))
-    if args.write:
-        import datetime
-        DOC.write_text(render(obs, args.date or datetime.date.today().isoformat()), encoding="utf-8")
+    args = ap.parse_args(argv)
+    if args.date and ("\r" in args.date or "\n" in args.date):
+        print("toolkit_upstream_matrix: --date must not contain newlines", file=sys.stderr)
+        return 2
+    server = ""
+    if args.server:
+        try:
+            server = _validate_server_url(args.server)
+        except ValueError as exc:
+            print(f"toolkit_upstream_matrix: {exc}", file=sys.stderr)
+            return 2
+    try:
+        obs = observe(server)
+        rendered_json = json.dumps(obs, indent=1, allow_nan=False)
+        print(rendered_json)
+        if args.write:
+            import datetime
+            DOC.write_text(render(obs, args.date or datetime.date.today().isoformat()), encoding="utf-8")
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"toolkit_upstream_matrix: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
