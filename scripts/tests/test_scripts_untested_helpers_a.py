@@ -499,6 +499,26 @@ def test_toolkit_matrix_run_edge_cases() -> None:
         }
 
 
+def test_toolkit_matrix_endpoints_reject_non_http_schemes_without_network() -> None:
+    mod = _load("toolkit_upstream_matrix")
+
+    with mock.patch("urllib.request.urlopen") as mock_urlopen:
+        for bad in ("file:///etc/passwd", "ftp://example.org", "gopher://example.org", ""):
+            with pytest.raises(ValueError):
+                mod._endpoints(bad)
+        mock_urlopen.assert_not_called()
+
+    # Defense-in-depth: even if _validate_server_url were bypassed, the pre-urlopen scheme guard rejects it.
+    with (
+        mock.patch.object(mod, "_validate_server_url", side_effect=lambda s: s),
+        mock.patch("urllib.request.urlopen") as mock_urlopen,
+    ):
+        for bad in ("file:///etc/passwd", "ftp://example.org", "custom://host", "/relative"):
+            with pytest.raises(ValueError, match="non-http"):
+                mod._endpoints(bad)
+        mock_urlopen.assert_not_called()
+
+
 def test_toolkit_matrix_endpoints_observe_render_and_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

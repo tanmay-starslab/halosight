@@ -302,10 +302,14 @@ def _endpoints(server: str) -> dict:
     }
     out = {}
     for tid, body in bodies.items():
-        req = urllib.request.Request(f"{base_server}/api/toolkits/{tid}/run", data=json.dumps(body).encode(),
+        url = f"{base_server}/api/toolkits/{tid}/run"
+        if urllib.parse.urlparse(url).scheme not in ("https", "http"):
+            raise ValueError(f"Refusing non-http(s) URL scheme: {url!r}")
+        req = urllib.request.Request(url, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:  # nosec B310
                 res = json.load(resp)
             if not isinstance(res, dict):
                 out[tid] = f"error: non-object JSON response ({type(res).__name__})"
