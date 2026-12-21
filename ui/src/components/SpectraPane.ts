@@ -744,10 +744,13 @@ function interpolateFluxAtVelocity(
   ascending: boolean,
 ): number {
   const n = Math.min(vel.length, flux.length);
-  if (n === 0) return 1;
-  if (n === 1) return flux[0] ?? 1;
+  if (n === 0 || !Number.isFinite(vTarget)) return 1;
   const getV = (idx: number) => (ascending ? vel[idx] : vel[n - 1 - idx]);
-  const getF = (idx: number) => (ascending ? flux[idx] : flux[n - 1 - idx]);
+  const getF = (idx: number) => {
+    const val = ascending ? flux[idx] : flux[n - 1 - idx];
+    return Number.isFinite(val) ? val : 1;
+  };
+  if (n === 1) return getF(0);
 
   if (vTarget <= getV(0)) return getF(0);
   if (vTarget >= getV(n - 1)) return getF(n - 1);
@@ -919,23 +922,26 @@ function computeCaliperIonRatios(
 }
 
 function formatCompactR(r: number): string {
+  if (!Number.isFinite(r)) return '—';
   if (r >= 1000) {
     const k = r / 1000;
     return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
   }
-  return String(r);
+  return String(Math.round(r));
 }
 
 function logSliderToR(val: number): number {
+  const safeVal = Number.isFinite(val) ? Math.max(0, Math.min(1000, val)) : 0;
   const minLog = Math.log10(300);
   const maxLog = Math.log10(150000);
-  const r = Math.pow(10, minLog + (val / 1000) * (maxLog - minLog));
+  const r = Math.pow(10, minLog + (safeVal / 1000) * (maxLog - minLog));
   if (r < 1000) return Math.round(r / 50) * 50;
   if (r < 10000) return Math.round(r / 250) * 250;
   return Math.round(r / 1000) * 1000;
 }
 
 function rToLogSlider(r: number): number {
+  if (!Number.isFinite(r) || r <= 0) return 0;
   const minLog = Math.log10(300);
   const maxLog = Math.log10(150000);
   const clamped = Math.max(300, Math.min(150000, r));
@@ -1681,6 +1687,7 @@ export class SpectraPane {
   private zoomIonId: string | null = null;
   private prefetchedUrls = new Set<string>();
   private prefetchTimer: number | null = null;
+  private prefetchIdleId: number | null = null;
 
   // Slider refs
   private rUvInput!: HTMLInputElement;
@@ -1707,6 +1714,7 @@ export class SpectraPane {
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.onWindowClickBound = () => {
+      if (this.destroyed) return;
       if (this.controlsOpen) this.setControlsOpen(false);
       if (this.sightlineFinderOpen) this.closeSightlineFinder({ silent: true });
       if (this.xcorrPinned) {
@@ -1721,8 +1729,12 @@ export class SpectraPane {
         this.setLocalSurveyMenuOpen(false);
       }
     };
-    this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
+    this.onWindowKeyDownBound = (e: KeyboardEvent) => {
+      if (this.destroyed) return;
+      this.handleWindowKeyDown(e);
+    };
     this.onZoomStepIonBound = (ev: Event) => {
+      if (this.destroyed) return;
       const detail = (ev as CustomEvent<{ ionId?: string } | null>).detail;
       const ionId = detail?.ionId;
       if (!ionId) return;
@@ -1746,23 +1758,30 @@ export class SpectraPane {
     this.syncAnalysisView(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
     this.lastLsfKey = this.buildLsfKey(store.get());
-    this.unsubCellBrush = velocityBrushStore.subscribe(() => this.syncCellView());
+    this.unsubCellBrush = velocityBrushStore.subscribe(() => {
+      if (this.destroyed) return;
+      this.syncCellView();
+    });
     this.unsubSelection = selectionStore.subscribe(() => {
+      if (this.destroyed) return;
       this.syncSubsetContribBadge();
       this.draw();
     });
     this.unsubComparison = subscribePinnedRef((ref) => {
+      if (this.destroyed) return;
       this.pinnedRef = ref;
       this.syncComparisonUi();
       this.draw();
     });
     this.unsubCompareMode = subscribeCompareMode((mode, side) => {
+      if (this.destroyed) return;
       this.compareMode = mode;
       this.blinkSide = side;
       this.syncComparisonUi();
       this.draw();
     });
     this.unsubObservatory = subscribeObservatory((obsState) => {
+      if (this.destroyed) return;
       this.syncObservatoryUi(obsState);
       if (obsState.presetId !== this.lastAppliedObsPresetId) {
         this.lastAppliedObsPresetId = obsState.presetId;
@@ -1775,6 +1794,7 @@ export class SpectraPane {
       this.draw();
     });
     this.unsubShowExplanations = subscribeShowExplanations(() => {
+      if (this.destroyed) return;
       this.syncPhysicalIntuition(store.get().uiMode);
     });
     const initIonTable = settingsStore.get().ionizationTable;
@@ -1784,6 +1804,7 @@ export class SpectraPane {
       this.setSelectedCloudyModel('c17-fg11');
     }
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (this.destroyed) return;
       if (changed.has('lsfMode')) {
         const st = store.get();
         this.syncControls(st);
@@ -1837,6 +1858,7 @@ export class SpectraPane {
     }
 
     this.unsubWorkspace = workspaceRouter.subscribe((ws) => {
+      if (this.destroyed) return;
       const st = store.get();
       const effectiveLayout = resolveEffectiveSplitLayout(ws, st.layoutMode);
       const isLayoutVisible = effectiveLayout !== '3d' && st.uiMode !== 'explorer';
@@ -1847,6 +1869,7 @@ export class SpectraPane {
     });
 
     this.unsubStore = store.subscribe((state, changed) => {
+      if (this.destroyed) return;
       this.syncControls(state);
       if (changed.has('uiMode')) {
         this.syncPhysicalIntuition(state.uiMode);
@@ -2702,7 +2725,9 @@ export class SpectraPane {
       sightlines?: TngSightlineEntry[];
     },
   ): Promise<void> {
+    if (this.destroyed) return;
     const tng = this.tngClientMod ?? (this.tngClientMod = await import('../lib/tngSpectraClient'));
+    if (this.destroyed) return;
     const mode = opts?.mode ?? 'spectra_only';
     const sightlines = opts?.sightlines ?? [];
     const converted = tng.salsaPayloadToIonSpectra(payload);
@@ -2969,11 +2994,20 @@ export class SpectraPane {
     ctx.strokeStyle = strokeCol;
     ctx.lineWidth = isLight ? 1.85 : 1.7;
     ctx.beginPath();
+    let started = false;
     for (let i = 0; i < vels.length; i++) {
+      if (!Number.isFinite(vels[i]) || !Number.isFinite(flux[i])) {
+        started = false;
+        continue;
+      }
       const px = mapX(vels[i]);
       const py = mapY(flux[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     }
     ctx.stroke();
     ctx.restore();
@@ -3123,6 +3157,7 @@ export class SpectraPane {
   }
 
   private handleWindowMessage(ev: MessageEvent): void {
+    if (this.destroyed) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'cgs-ray-selected') return;
     if (
@@ -3159,6 +3194,7 @@ export class SpectraPane {
   }
 
   private handleSelectSightlineEvent(ev: Event): void {
+    if (this.destroyed) return;
     const detail = (ev as CustomEvent<Record<string, unknown> | null>).detail;
     if (!detail || typeof detail !== 'object') return;
     if (detail.source === 'spectra-scrubber') return;
@@ -3191,7 +3227,7 @@ export class SpectraPane {
   }
 
   private handleStepSightlineEvent(ev: Event): void {
-    if (this.zoomModal?.isOpen()) return;
+    if (this.destroyed || this.zoomModal?.isOpen()) return;
     const detail = (ev as CustomEvent<{ delta?: number } | null>).detail;
     const rawDelta = Number(detail?.delta);
     if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
@@ -3400,6 +3436,11 @@ export class SpectraPane {
       window.clearTimeout(this.prefetchTimer);
       this.prefetchTimer = null;
     }
+    if (this.prefetchIdleId !== null && typeof window !== 'undefined') {
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (typeof cic === 'function') cic(this.prefetchIdleId);
+      this.prefetchIdleId = null;
+    }
 
     let adjSids: string[] = [];
     if (this.isSightlineFilterActive() && this.finderMatches.length > 0) {
@@ -3427,6 +3468,8 @@ export class SpectraPane {
     if (adjSids.length === 0) return;
 
     const runPrefetch = () => {
+      this.prefetchIdleId = null;
+      if (this.destroyed) return;
       for (const sid of adjSids) {
         const urls = [toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`)];
         if (baseUrl.startsWith('/portals/cgm/')) {
@@ -3448,10 +3491,11 @@ export class SpectraPane {
 
     this.prefetchTimer = window.setTimeout(() => {
       this.prefetchTimer = null;
+      if (this.destroyed) return;
       const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
         .requestIdleCallback;
       if (typeof ric === 'function') {
-        ric(runPrefetch, { timeout: 600 });
+        this.prefetchIdleId = ric(runPrefetch, { timeout: 600 });
       } else {
         runPrefetch();
       }
@@ -3471,7 +3515,11 @@ export class SpectraPane {
       this.zoomModalPromise = import('./IonZoomModal')
         .then((mod) => {
           const inst = new mod.IonZoomModal();
-          this.zoomModal = inst;
+          if (this.destroyed) {
+            inst.destroy();
+          } else {
+            this.zoomModal = inst;
+          }
           return inst;
         })
         .catch((err) => {
@@ -3520,6 +3568,7 @@ export class SpectraPane {
     } else {
       void this.ensureZoomModal()
         .then((modal) => {
+          if (this.destroyed) return;
           modal.open(payload);
         })
         .catch((err) => {
@@ -3529,21 +3578,27 @@ export class SpectraPane {
   }
 
   private applyLiveVoigtRefit(ionId: string, updated: IonVoigtRefitPayload): void {
+    if (this.destroyed || !updated) return;
     const idx = this.spectra.findIndex((s) => s.ionId === ionId);
     if (idx < 0) return;
     const prev = this.spectra[idx];
+    const safeComps = Array.isArray(updated.components)
+      ? updated.components.filter(
+          (c) => Number.isFinite(c.vCenter) && Number.isFinite(c.logN) && Number.isFinite(c.bDoppler),
+        )
+      : [];
     this.spectra[idx] = {
       ...prev,
       voigtFit: new Float32Array(updated.voigtFit),
-      components: updated.components.map((c) => ({ ...c })),
-      logNTotal: updated.logNTotal,
-      ewMilliA: updated.ewMilliA,
+      components: safeComps.map((c) => ({ ...c })),
+      logNTotal: Number.isFinite(updated.logNTotal) ? updated.logNTotal : prev.logNTotal,
+      ewMilliA: Number.isFinite(updated.ewMilliA) ? updated.ewMilliA : prev.ewMilliA,
     };
 
     if (this.activeHosted) {
       const nextCompsByIon: Record<string, HostedComponentDetail[]> = {
         ...this.activeHosted.componentsByIonId,
-        [ionId]: updated.components.map((c) => ({
+        [ionId]: safeComps.map((c) => ({
           v: c.vCenter,
           dv: null,
           logN: c.logN,
@@ -3577,6 +3632,9 @@ export class SpectraPane {
   private buildCastKey(st: StudioState): string {
     const c = st.spectraControls;
     const r = st.ray;
+    const bTxt = Number.isFinite(r.impactB) ? r.impactB.toFixed(4) : '0.0000';
+    const azTxt = Number.isFinite(r.azimuthDeg) ? Math.round(r.azimuthDeg) : 0;
+    const incTxt = Number.isFinite(r.inclinationDeg) ? Math.round(r.inclinationDeg) : 0;
     return [
       st.engineMode,
       st.activeObject.id,
@@ -3585,9 +3643,9 @@ export class SpectraPane {
       store.getSelectedSightlineId() ?? '',
       store.isCustomRayActive() ? 'custom' : 'hosted',
       store.shouldMatchNearestSightline() ? 'nearest' : 'default',
-      r.impactB.toFixed(4),
-      Math.round(r.azimuthDeg),
-      Math.round(r.inclinationDeg),
+      bTxt,
+      azTxt,
+      incTxt,
       c.velWindow,
       c.uvLsf ?? '',
     ].join('|');
@@ -4542,6 +4600,7 @@ export class SpectraPane {
       if (this.xcorrHoverTimer !== null) window.clearTimeout(this.xcorrHoverTimer);
       this.xcorrHoverTimer = window.setTimeout(() => {
         this.xcorrHoverTimer = null;
+        if (this.destroyed) return;
         this.xcorrHovered = false;
         this.syncXcorrPopoverVisibility();
       }, 140);
@@ -5028,7 +5087,7 @@ export class SpectraPane {
 
     const reqId = ++this.emissionSbReqId;
     void fetchCloudyEmissivitiesCached(cond).then((res) => {
-      if (reqId !== this.emissionSbReqId || this.viewMode !== 'detectability') return;
+      if (this.destroyed || reqId !== this.emissionSbReqId || this.viewMode !== 'detectability') return;
       this.renderEmissionSbStrip(cond, res);
     });
   }
@@ -5153,7 +5212,7 @@ export class SpectraPane {
     } catch {
       return;
     }
-    if (!cat || store.get().activeObject.id !== obj.id) return;
+    if (!cat || this.destroyed || store.get().activeObject.id !== obj.id) return;
     this.finderCatalogObjectId = obj.id;
     this.finderCatalogEntries = cat.entries;
     this.recomputeSightlineFinder();
@@ -5613,7 +5672,7 @@ export class SpectraPane {
       : pair.targetSpec.intrinsic;
     const vArr = pair.refSpec.velocity;
     const midIdx = Math.floor(vArr.length * 0.5);
-    const sigKey = `${pair.refSpec.ionId}|${pair.targetSpec.ionId}|${vArr.length}|${useNoise ? 1 : 0}|${st.spectraControls.velWindow}|${(fluxA[midIdx] ?? 0).toFixed(4)}|${(fluxB[midIdx] ?? 0).toFixed(4)}|${pair.refSpec.ewMilliA.toFixed(2)}|${pair.targetSpec.ewMilliA.toFixed(2)}`;
+    const sigKey = `${pair.refSpec.ionId}|${pair.targetSpec.ionId}|${vArr.length}|${useNoise ? 1 : 0}|${st.spectraControls.velWindow}|${safeFixed(fluxA[midIdx], 4)}|${safeFixed(fluxB[midIdx], 4)}|${safeFixed(pair.refSpec.ewMilliA, 2)}|${safeFixed(pair.targetSpec.ewMilliA, 2)}`;
 
     if (sigKey === this.xcorrLastKey && this.xcorrResult) {
       this.applyXcorrReadout(this.xcorrResult);
@@ -5646,6 +5705,11 @@ export class SpectraPane {
       })
       .catch(() => {
         // Ignore aborted cross-correlation requests
+      })
+      .finally(() => {
+        if (this.xcorrAbort === xcorrCtrl) {
+          this.xcorrAbort = null;
+        }
       });
   }
 
@@ -5705,6 +5769,7 @@ export class SpectraPane {
       this.velocityStackPromise = import('./spectra/velocityStackRenderer')
         .then((mod) => {
           this.velocityStackMod = mod;
+          if (this.destroyed) return mod;
           if (this.staticLayer) this.staticLayer.key = '';
           if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack') {
             this.draw();
@@ -5725,6 +5790,7 @@ export class SpectraPane {
       this.detectabilityPromise = import('./spectra/detectabilityRenderer')
         .then((mod) => {
           this.detectabilityMod = mod;
+          if (this.destroyed) return mod;
           if (this.staticLayer) this.staticLayer.key = '';
           if (this.viewMode === 'detectability') {
             this.syncDetectabilityIonRail();
@@ -5751,7 +5817,7 @@ export class SpectraPane {
     }
     void this.ensureCaliperExportTools()
       .then((mod) => {
-        if (this.xcorrResult && this.xcorrCanvasEl) {
+        if (!this.destroyed && this.xcorrResult && this.xcorrCanvasEl) {
           mod.drawXcorrSparklineCanvas(
             this.xcorrCanvasEl,
             this.xcorrResult,
@@ -5967,7 +6033,7 @@ export class SpectraPane {
     if (!spectraInspectorCssReady) {
       this.inspectorEl.hidden = true;
       void ensureSpectraInspectorStyles().then((ok) => {
-        if (ok) this.syncInspector();
+        if (ok && !this.destroyed) this.syncInspector();
       });
       return;
     }
@@ -5985,8 +6051,10 @@ export class SpectraPane {
       obsState.zObs > 0.001
         ? `<span>λ<sub>obs</sub> <strong>${formatObservedWavelengthA(lamObsA)} Å</strong> <span style="opacity:0.78;">(z=${obsState.zObs.toFixed(2)}, ${inBand ? 'IN BAND' : 'OUT'})</span></span>`
         : '';
-    const ewStr = spec.ewMilliA >= 10 ? spec.ewMilliA.toFixed(1) : spec.ewMilliA.toFixed(2);
-    const vCenStr = `${m.vCen >= 0 ? '+' : ''}${m.vCen.toFixed(1)}`;
+    const ewStr = Number.isFinite(spec.ewMilliA)
+      ? spec.ewMilliA >= 10 ? spec.ewMilliA.toFixed(1) : spec.ewMilliA.toFixed(2)
+      : '—';
+    const vCenStr = Number.isFinite(m.vCen) ? `${m.vCen >= 0 ? '+' : ''}${m.vCen.toFixed(1)}` : '—';
     const sigColor = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
 
     const detailComps: HostedComponentDetail[] | undefined =
@@ -6079,11 +6147,11 @@ export class SpectraPane {
         <span class="mono inspector-metrics">
           <span>${formatMathHtml('λ')} <strong>${waveStr} Å</strong></span>
           ${obsWaveHtml}
-          <span>${formatMathHtml('log10 N')} <strong>${spec.logNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
+          <span>${formatMathHtml('log10 N')} <strong>${safeFixed(spec.logNTotal, 2)}</strong> ${formatMathHtml('cm^-2')}</span>
           <span>EW <strong>${ewStr}</strong> mÅ</span>
-          <span>${formatMathHtml('b_eff')} <strong>${m.bEff.toFixed(1)}</strong> ${formatMathHtml('km s^-1')}</span>
+          <span>${formatMathHtml('b_eff')} <strong>${safeFixed(m.bEff, 1)}</strong> ${formatMathHtml('km s^-1')}</span>
           <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
-          <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
+          <span style="color:${sigColor};font-weight:600;">${safeFixed(m.nSigma, 1)}σ</span>
         </span>
         ${compsHtml}
         ${fitHtml}
@@ -6891,6 +6959,7 @@ export class SpectraPane {
           if (e.detail >= 2) return;
           this.pendingStackClickTimer = window.setTimeout(() => {
             this.pendingStackClickTimer = null;
+            if (this.destroyed) return;
             this.openIonZoom(spec);
           }, 220);
         } else {
@@ -7423,6 +7492,7 @@ export class SpectraPane {
     ray: CustomRayRequest,
     onEntries?: (entries: HostedSightlineEntry[], activeId: string) => void,
   ): Promise<CustomRayResult> {
+    if (this.destroyed) return Promise.resolve({ ok: false, message: 'Spectra pane destroyed' });
     const obj = store.get().activeObject;
     const support = customRaySupport(obj);
     if (!support.ok) return Promise.resolve({ ok: false, message: support.text });
@@ -7512,7 +7582,7 @@ export class SpectraPane {
         model,
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted || store.get().activeObject.id !== obj.id) {
+      if (this.destroyed || ctrl.signal.aborted || store.get().activeObject.id !== obj.id) {
         return null;
       }
 
@@ -7575,7 +7645,7 @@ export class SpectraPane {
       this.syncAnalysisView(store.get());
       return res;
     } catch (err) {
-      if (ctrl.signal.aborted) return null;
+      if (this.destroyed || ctrl.signal.aborted) return null;
       this.localSurveyBusy = false;
       this.syncLocalSurveyUi(store.get());
       const msg = err instanceof Error ? err.message : 'Local survey ray-cast failed';
@@ -7585,6 +7655,10 @@ export class SpectraPane {
         }),
       );
       return null;
+    } finally {
+      if (this.localSurveyAbort === ctrl) {
+        this.localSurveyAbort = null;
+      }
     }
   }
 
@@ -7939,9 +8013,13 @@ export class SpectraPane {
         this.fitQueue.set(key, inp);
       }
     }
-    if (this.fitQueue.size === 0 || this.fitTimer) return;
+    if (this.fitQueue.size === 0 || this.fitTimer || this.destroyed) return;
     this.fitTimer = window.setTimeout(() => {
       this.fitTimer = 0;
+      if (this.destroyed) {
+        this.fitQueue.clear();
+        return;
+      }
       const batch = [...this.fitQueue];
       this.fitQueue.clear();
       void this.runFits(batch);
@@ -7949,6 +8027,7 @@ export class SpectraPane {
   }
 
   private async runFits(batch: Array<[string, FitInput]>): Promise<void> {
+    if (this.destroyed) return;
     // One controller per switch-on: turning the switch off aborts every batch in flight.
     const ctl = (this.fitAbort ??= new AbortController());
     const done = await Promise.allSettled(batch.map(([, inp]) => requestIonFit(inp, ctl.signal)));
@@ -7956,13 +8035,13 @@ export class SpectraPane {
       this.fitPending.delete(key);
       const r = done[i];
       if (r.status === 'fulfilled') this.fitCache.set(key, r.value);
-      else if (!ctl.signal.aborted) {
+      else if (!ctl.signal.aborted && !this.destroyed) {
         const msg = sanitizeErrorMessage(r.reason, 'Voigt fit request failed');
         this.fitFailed.set(key, `${msg}. Fits run in the HaloSight engine (desktop app or local server).`);
       }
     });
     if (this.fitCache.size > 256) this.fitCache = new Map([...this.fitCache].slice(-128));
-    if (ctl.signal.aborted) return;
+    if (this.destroyed || ctl.signal.aborted) return;
     this.draw();
     this.syncInspector();
   }
@@ -7980,11 +8059,22 @@ export class SpectraPane {
   ): void {
     const stroke = (flux: ArrayLike<number>): void => {
       ctx.beginPath();
+      let started = false;
       for (let i = 0; i < spec.velocity.length; i++) {
-        const px = mapX(spec.velocity[i]);
-        const py = mapY(flux[i]);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const v = spec.velocity[i];
+        const f = flux[i];
+        if (!Number.isFinite(v) || !Number.isFinite(f)) {
+          started = false;
+          continue;
+        }
+        const px = mapX(v);
+        const py = mapY(f);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       }
       ctx.stroke();
     };
@@ -8521,7 +8611,7 @@ export class SpectraPane {
         matchRayGeometry: store.shouldMatchNearestSightline(),
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted) return;
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
       this.lastServerSource = res.serverSource ?? null;
@@ -8605,7 +8695,7 @@ export class SpectraPane {
       this.emitSpectraCast(st.activeObject.id, res.error ?? null);
       this.syncCellView();
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {
         source: null,
         error: err instanceof Error ? err.message : String(err),
@@ -8626,6 +8716,10 @@ export class SpectraPane {
       }
       if (this.loadingEl) this.loadingEl.hidden = true;
       if (this.spectra.length === 0 && this.provenanceDetailEl) this.provenanceDetailEl.textContent = 'No spectra';
+    } finally {
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+      }
     }
   }
 
@@ -8683,12 +8777,13 @@ export class SpectraPane {
       mod.buildSpectraLatexTable(st, list, this.activeHosted, pixelSnrFor),
     );
 
-    if (this.copyLatexBtn) {
+    if (!this.destroyed && this.copyLatexBtn) {
       this.copyLatexBtn.textContent = copied ? 'Copied ✓' : 'Copy failed';
       this.copyLatexBtn.classList.toggle('active', copied);
       if (this.copyLatexTimer !== null) window.clearTimeout(this.copyLatexTimer);
       this.copyLatexTimer = window.setTimeout(() => {
         this.copyLatexTimer = null;
+        if (this.destroyed || !this.copyLatexBtn) return;
         this.copyLatexBtn.textContent = 'LaTeX';
         this.copyLatexBtn.classList.remove('active');
       }, 1800);
@@ -8716,7 +8811,7 @@ export class SpectraPane {
       ),
     );
 
-    if (this.caliperLatexBtn) {
+    if (!this.destroyed && this.caliperLatexBtn) {
       if (copied) {
         const nextCount = Number(this.caliperLatexBtn.dataset.copiedCount || '0') + 1;
         this.caliperLatexBtn.dataset.copiedCount = String(nextCount);
@@ -8726,6 +8821,7 @@ export class SpectraPane {
       if (this.caliperLatexTimer !== null) window.clearTimeout(this.caliperLatexTimer);
       this.caliperLatexTimer = window.setTimeout(() => {
         this.caliperLatexTimer = null;
+        if (this.destroyed || !this.caliperLatexBtn) return;
         this.caliperLatexBtn.textContent = 'LaTeX';
         this.caliperLatexBtn.classList.remove('active');
       }, 2800);
@@ -8744,7 +8840,9 @@ export class SpectraPane {
     }
     void this.ensureCaliperExportTools()
       .then((mod) => {
-        mod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+        if (!this.destroyed) {
+          mod.exportSpectraCsvDownload(st, visible, computeIonMetrics);
+        }
       })
       .catch(() => {});
   }
@@ -8758,13 +8856,14 @@ export class SpectraPane {
 
   resize(): void {
     if (this.destroyed) return;
+    if (!this.canvasWrap || !this.canvas || !this.ctx) return;
     if (this.viewMode === 'analysis') {
       this.analysisView?.resize();
       return;
     }
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
-    if (w <= 0 || h <= 0) return;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     this.canvasWrapCssW = w;
     this.canvasWrapCssH = h;
     const dpr = getCappedDpr();
@@ -8894,20 +8993,21 @@ export class SpectraPane {
   }
 
   draw(hoverOnly = false): void {
+    if (this.destroyed || !this.canvasWrap || !this.canvas || !this.ctx) return;
     // The retry bar carries the message when a cast failed, so the loading text steps aside.
     if (this.loadingEl) this.loadingEl.hidden = this.spectra.length > 0 || this.retryBarEl?.hidden === false;
     if (this.viewMode === 'analysis') return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
       const mh = this.canvasWrap.clientHeight;
-      if (mw > 0 && mh > 0) {
+      if (Number.isFinite(mw) && Number.isFinite(mh) && mw > 0 && mh > 0) {
         this.canvasWrapCssW = mw;
         this.canvasWrapCssH = mh;
       }
     }
     const w = this.canvasWrapCssW;
     const h = this.canvasWrapCssH;
-    if (w <= 0 || h <= 0) return;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
 
     const displayCtx = this.ctx;
     const st = store.get();
@@ -9234,12 +9334,24 @@ export class SpectraPane {
         ctx.strokeStyle = pal.voigtStroke;
         ctx.lineWidth = isSelected ? 1.85 : 1.5;
         ctx.beginPath();
+        let diffStarted = false;
         for (let i = 0; i < spec.velocity.length; i++) {
-          const df = actFlux[i] - sampleRef(spec.velocity[i]);
-          const px = mapX(spec.velocity[i]);
+          const v = spec.velocity[i];
+          const af = actFlux[i];
+          const rf = sampleRef(v);
+          if (!Number.isFinite(v) || !Number.isFinite(af) || !Number.isFinite(rf)) {
+            diffStarted = false;
+            continue;
+          }
+          const df = af - rf;
+          const px = mapX(v);
           const py = mapDiffY(df);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+          if (!diffStarted) {
+            ctx.moveTo(px, py);
+            diffStarted = true;
+          } else {
+            ctx.lineTo(px, py);
+          }
         }
         ctx.stroke();
 
@@ -9267,11 +9379,22 @@ export class SpectraPane {
         ctx.strokeStyle = pal.isLight ? '#0072B2' : '#56B4E9';
         ctx.lineWidth = 1.75;
         ctx.beginPath();
+        let refStarted = false;
         for (let i = 0; i < refSpec.velocity.length; i++) {
-          const px = mapX(refSpec.velocity[i]);
-          const py = mapY(refFlux[i]);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+          const rv = refSpec.velocity[i];
+          const rf = refFlux[i];
+          if (!Number.isFinite(rv) || !Number.isFinite(rf)) {
+            refStarted = false;
+            continue;
+          }
+          const px = mapX(rv);
+          const py = mapY(rf);
+          if (!refStarted) {
+            ctx.moveTo(px, py);
+            refStarted = true;
+          } else {
+            ctx.lineTo(px, py);
+          }
         }
         ctx.stroke();
         ctx.font = `600 9.5px ${UI_MONO}`;
@@ -9301,11 +9424,22 @@ export class SpectraPane {
             ctx.lineWidth = 1.2;
             ctx.setLineDash([4, 3]);
             ctx.beginPath();
+            let overlayStarted = false;
             for (let i = 0; i < refSpec.velocity.length; i++) {
-              const px = mapX(refSpec.velocity[i]);
-              const py = mapY(refFlux[i]);
-              if (i === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
+              const rv = refSpec.velocity[i];
+              const rf = refFlux[i];
+              if (!Number.isFinite(rv) || !Number.isFinite(rf)) {
+                overlayStarted = false;
+                continue;
+              }
+              const px = mapX(rv);
+              const py = mapY(rf);
+              if (!overlayStarted) {
+                ctx.moveTo(px, py);
+                overlayStarted = true;
+              } else {
+                ctx.lineTo(px, py);
+              }
             }
             ctx.stroke();
             ctx.setLineDash([]);
@@ -9321,12 +9455,24 @@ export class SpectraPane {
               : null;
           const xs = env ? env.x : velArr;
           const ys = env ? env.y : fluxArr;
+          const count = Math.min(xs.length, ys.length);
           ctx.beginPath();
-          for (let i = 0; i < xs.length; i++) {
-            const px = mapX(xs[i]);
-            const py = mapY(ys[i]);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
+          let started = false;
+          for (let i = 0; i < count; i++) {
+            const xv = xs[i];
+            const yv = ys[i];
+            if (!Number.isFinite(xv) || !Number.isFinite(yv)) {
+              started = false;
+              continue;
+            }
+            const px = mapX(xv);
+            const py = mapY(yv);
+            if (!started) {
+              ctx.moveTo(px, py);
+              started = true;
+            } else {
+              ctx.lineTo(px, py);
+            }
           }
           ctx.stroke();
         };
@@ -9661,6 +9807,7 @@ export class SpectraPane {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.pointerMoveScheduler?.cancel();
     this.pendingPointerEv = null;
@@ -9668,16 +9815,16 @@ export class SpectraPane {
     this.unsubStore = null;
     this.unsubWorkspace?.();
     this.unsubWorkspace = null;
-    this.unsubComparison();
-    this.unsubCompareMode();
-    this.unsubObservatory();
-    this.unsubShowExplanations();
+    this.unsubComparison?.();
+    this.unsubCompareMode?.();
+    this.unsubObservatory?.();
+    this.unsubShowExplanations?.();
     this.unsubSettings?.();
     this.unsubSettings = null;
-    this.unsubSelection();
+    this.unsubSelection?.();
     this.unsubCellBrush?.();
     this.unsubCellBrush = null;
-    this.cellView.destroy();
+    this.cellView?.destroy?.();
     if (this.pendingFrame) {
       cancelAnimationFrame(this.pendingFrame);
       this.pendingFrame = 0;
@@ -9707,6 +9854,19 @@ export class SpectraPane {
       cancelAnimationFrame(this.sfMouseMoveRafId);
       this.sfMouseMoveRafId = null;
     }
+    if (this.fitTimer) {
+      if (typeof window !== 'undefined') window.clearTimeout(this.fitTimer);
+      this.fitTimer = 0;
+    }
+    this.fitAbort?.abort();
+    this.fitAbort = null;
+    this.fitQueue.clear();
+    this.fitPending.clear();
+    if (this.pendingCustomRay) {
+      const pending = this.pendingCustomRay;
+      this.pendingCustomRay = null;
+      pending.resolve({ ok: false, message: 'Spectra pane destroyed' });
+    }
     disconnectSwipePillIndicator(this.viewTablistEl);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -9717,27 +9877,37 @@ export class SpectraPane {
     this.cancelHoverHighlight();
     this.cancelPendingStackClick();
     if (this.prefetchTimer !== null) {
-      window.clearTimeout(this.prefetchTimer);
+      if (typeof window !== 'undefined') window.clearTimeout(this.prefetchTimer);
       this.prefetchTimer = null;
     }
+    if (this.prefetchIdleId !== null && typeof window !== 'undefined') {
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (typeof cic === 'function') cic(this.prefetchIdleId);
+      this.prefetchIdleId = null;
+    }
     if (this.xcorrHoverTimer !== null) {
-      window.clearTimeout(this.xcorrHoverTimer);
+      if (typeof window !== 'undefined') window.clearTimeout(this.xcorrHoverTimer);
       this.xcorrHoverTimer = null;
     }
     if (this.copyLatexTimer !== null) {
-      window.clearTimeout(this.copyLatexTimer);
+      if (typeof window !== 'undefined') window.clearTimeout(this.copyLatexTimer);
       this.copyLatexTimer = null;
     }
     if (this.caliperLatexTimer !== null) {
-      window.clearTimeout(this.caliperLatexTimer);
+      if (typeof window !== 'undefined') window.clearTimeout(this.caliperLatexTimer);
       this.caliperLatexTimer = null;
     }
-    window.removeEventListener('message', this.onWindowMessageBound);
-    window.removeEventListener('cgs:select-sightline', this.onSelectSightlineBound);
-    window.removeEventListener('cgs:step-sightline', this.onStepSightlineBound);
-    window.removeEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
-    window.removeEventListener('click', this.onWindowClickBound);
-    window.removeEventListener('keydown', this.onWindowKeyDownBound);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('message', this.onWindowMessageBound);
+      window.removeEventListener('cgs:select-sightline', this.onSelectSightlineBound);
+      window.removeEventListener('cgs:step-sightline', this.onStepSightlineBound);
+      window.removeEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
+      window.removeEventListener('click', this.onWindowClickBound);
+      window.removeEventListener('keydown', this.onWindowKeyDownBound);
+    }
+    this.zoomModal?.destroy();
+    this.zoomModal = null;
+    this.zoomModalPromise = null;
     this.analysisView?.destroy();
     this.analysisView = null;
     this.analysisViewPromise = null;
