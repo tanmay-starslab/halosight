@@ -24,7 +24,7 @@ export function decimateMinMaxEnvelope(
   y: ArrayLike<number>,
   maxBuckets: number,
 ): DecimatedEnvelope {
-  const n = Math.min(x.length, y.length);
+  const n = x && y ? Math.min(x.length, y.length) : 0;
   if (n === 0) {
     return { x: [], y: [], originalCount: 0, decimated: false };
   }
@@ -95,10 +95,11 @@ export function decimateMinMaxPairs(
   pairs: ReadonlyArray<{ v: number; f: number }>,
   maxBuckets: number,
 ): Array<{ v: number; f: number }> {
+  if (!pairs || pairs.length === 0) return [];
   const n = pairs.length;
   const buckets = Math.floor(maxBuckets);
-  if (n === 0 || !Number.isFinite(buckets) || buckets <= 0 || n <= buckets * 2) {
-    return pairs.filter((pt) => Number.isFinite(pt.v) && Number.isFinite(pt.f));
+  if (!Number.isFinite(buckets) || buckets <= 0 || n <= buckets * 2) {
+    return pairs.filter((pt) => Boolean(pt) && Number.isFinite(pt.v) && Number.isFinite(pt.f));
   }
 
   const out: Array<{ v: number; f: number }> = [];
@@ -114,7 +115,7 @@ export function decimateMinMaxPairs(
 
     for (let i = start; i < end; i++) {
       const pt = pairs[i];
-      if (!Number.isFinite(pt.v) || !Number.isFinite(pt.f)) continue;
+      if (!pt || !Number.isFinite(pt.v) || !Number.isFinite(pt.f)) continue;
       if (pt.f < minVal) {
         minVal = pt.f;
         minIdx = i;

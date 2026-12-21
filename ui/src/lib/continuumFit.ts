@@ -60,10 +60,12 @@ export function resolveContinuumFluxErr(
   specFluxErr: ArrayLike<number> | undefined | null,
   pixelSnrVal: number,
 ): Float64Array {
-  const fallbackSigma = Number.isFinite(pixelSnrVal) && pixelSnrVal > 0 ? 1.0 / pixelSnrVal : 1.0 / 25;
-  const out = new Float64Array(n);
-  const hasSpecErr = Boolean(specFluxErr && specFluxErr.length === n);
-  for (let i = 0; i < n; i++) {
+  const len = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  const rawFallback = Number.isFinite(pixelSnrVal) && pixelSnrVal > 0 ? 1.0 / pixelSnrVal : NaN;
+  const fallbackSigma = Number.isFinite(rawFallback) && rawFallback > 0 ? rawFallback : 1.0 / 25;
+  const out = new Float64Array(len);
+  const hasSpecErr = Boolean(specFluxErr && specFluxErr.length === len);
+  for (let i = 0; i < len; i++) {
     const e = hasSpecErr ? Number(specFluxErr![i]) : NaN;
     out[i] = Number.isFinite(e) && e > 0 ? e : fallbackSigma;
   }
@@ -109,9 +111,12 @@ function solveAndInvertSpd(
   for (let i = 0; i < m; i++) {
     diagScale = Math.max(diagScale, Math.abs(aIn[i * 5 + i]));
     for (let j = 0; j < m; j++) {
-      mat[i * 5 + j] = aIn[i * 5 + j];
+      const aij = aIn[i * 5 + j];
+      if (!Number.isFinite(aij)) return null;
+      mat[i * 5 + j] = aij;
     }
     inv[i * 5 + i] = 1.0;
+    if (!Number.isFinite(bIn[i])) return null;
     rhs[i] = bIn[i];
   }
   if (!Number.isFinite(diagScale) || diagScale <= 0) return null;
@@ -145,6 +150,7 @@ function solveAndInvertSpd(
     }
 
     const invPiv = 1.0 / mat[col * 5 + col];
+    if (!Number.isFinite(invPiv)) return null;
     for (let j = 0; j < m; j++) {
       mat[col * 5 + j] *= invPiv;
       inv[col * 5 + j] *= invPiv;
@@ -164,8 +170,10 @@ function solveAndInvertSpd(
   }
 
   for (let i = 0; i < m; i++) {
+    if (!Number.isFinite(rhs[i]) || !Number.isFinite(inv[i * 5 + i])) return null;
     for (let j = i + 1; j < m; j++) {
       const avg = 0.5 * (inv[i * 5 + j] + inv[j * 5 + i]);
+      if (!Number.isFinite(avg)) return null;
       inv[i * 5 + j] = avg;
       inv[j * 5 + i] = avg;
     }
@@ -188,8 +196,8 @@ export function fitLegendreContinuum(
   sigmaClip = 3.0,
   maxIter = 5,
 ): ContinuumFitResult {
-  const n = Math.min(velKms.length, flux.length);
-  const reqDeg = Math.max(0, Math.min(4, Math.floor(degree)));
+  const n = velKms && flux ? Math.min(velKms.length, flux.length) : 0;
+  const reqDeg = Number.isFinite(degree) ? Math.max(0, Math.min(4, Math.floor(degree))) : 1;
   if (n === 0) {
     return {
       degree: reqDeg,
@@ -207,6 +215,9 @@ export function fitLegendreContinuum(
     };
   }
 
+  const safeFluxErr = fluxErr ?? [];
+  const safeWindows = Array.isArray(windows) ? windows : [];
+
   let vMin = Infinity;
   let vMax = -Infinity;
   for (let i = 0; i < n; i++) {
@@ -216,29 +227,44 @@ export function fitLegendreContinuum(
       if (v > vMax) vMax = v;
     }
   }
-  const vSpan = Number.isFinite(vMin) && Number.isFinite(vMax) && Math.abs(vMax - vMin) > 1e-12 ? vMax - vMin : 0;
+  const hasRange = Number.isFinite(vMin) && Number.isFinite(vMax);
+  const rawSpan = hasRange ? vMax - vMin : 0;
+  const overflowSpan = hasRange && (!Number.isFinite(rawSpan) || rawSpan > Number.MAX_VALUE / 2);
+  const vSpan = !overflowSpan && rawSpan > 1e-12 ? rawSpan : 0;
+  const vMid = overflowSpan ? 0.5 * vMin + 0.5 * vMax : 0;
+  const vHalfSpan = overflowSpan ? 0.5 * vMax - 0.5 * vMin : 0;
 
   const uGrid = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const v = Number(velKms[i]);
-    uGrid[i] = Number.isFinite(v) && vSpan > 0 ? (2 * (v - vMin)) / vSpan - 1 : 0;
+    if (!Number.isFinite(v)) {
+      uGrid[i] = 0;
+    } else if (vSpan > 0) {
+      uGrid[i] = (2 * (v - vMin)) / vSpan - 1;
+    } else if (overflowSpan && Number.isFinite(vHalfSpan) && vHalfSpan > 0) {
+      uGrid[i] = (v - vMid) / vHalfSpan;
+    } else {
+      uGrid[i] = 0;
+    }
   }
 
   const posErrs: number[] = [];
-  for (let i = 0; i < n && i < fluxErr.length; i++) {
-    const e = Number(fluxErr[i]);
+  for (let i = 0; i < n && i < safeFluxErr.length; i++) {
+    const e = Number(safeFluxErr[i]);
     if (Number.isFinite(e) && e > 0) posErrs.push(e);
   }
   const hasFormalErr = posErrs.length > 0;
   const fallbackErr = hasFormalErr ? medianSorted(posErrs) : 1.0;
   const sigmas = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    const e = i < fluxErr.length ? Number(fluxErr[i]) : NaN;
+    const e = i < safeFluxErr.length ? Number(safeFluxErr[i]) : NaN;
     sigmas[i] = Number.isFinite(e) && e > 0 ? e : fallbackErr;
   }
 
   const normWindows: ContinuumWindow[] = [];
-  for (const [a, b] of windows) {
+  for (const win of safeWindows) {
+    if (!win || win.length < 2) continue;
+    const [a, b] = win;
     if (Number.isFinite(a) && Number.isFinite(b)) {
       normWindows.push(a <= b ? [a, b] : [b, a]);
     }
@@ -300,6 +326,7 @@ export function fitLegendreContinuum(
       if (!activeMask[i]) continue;
       const w = 1.0 / (sigmas[i] * sigmas[i]);
       const wf = w * Number(flux[i]);
+      if (!Number.isFinite(w) || !Number.isFinite(wf)) return null;
       const off = i * 5;
       for (let r = 0; r < m; r++) {
         const pr = basis[off + r];
@@ -317,23 +344,37 @@ export function fitLegendreContinuum(
   if (!sol) {
     let sumW = 0;
     let sumWf = 0;
+    let sumF = 0;
+    let countF = 0;
+    let sawBadWeight = false;
     for (let i = 0; i < n; i++) {
       if (!mask[i]) continue;
+      const fi = Number(flux[i]);
+      sumF += fi;
+      countF++;
       const w = 1.0 / (sigmas[i] * sigmas[i]);
-      sumW += w;
-      sumWf += w * Number(flux[i]);
+      const wf = w * fi;
+      if (Number.isFinite(w) && w > 0 && Number.isFinite(wf)) {
+        sumW += w;
+        sumWf += wf;
+      } else {
+        sawBadWeight = true;
+      }
     }
-    const meanF = sumW > 0 ? sumWf / sumW : 1.0;
+    const useWeighted = !sawBadWeight && Number.isFinite(sumW) && sumW > 0 && Number.isFinite(sumWf);
+    const meanF = useWeighted ? sumWf / sumW : countF > 0 && Number.isFinite(sumF) ? sumF / countF : 1.0;
     const c = new Float64Array(5);
-    c[0] = meanF / Math.SQRT1_2;
+    c[0] = Number.isFinite(meanF) ? meanF / Math.SQRT1_2 : 1.0 / Math.SQRT1_2;
     const inv = new Float64Array(25);
-    inv[0] = sumW > 0 ? 2.0 / sumW : 0;
+    const var0 = useWeighted ? 2.0 / sumW : 0;
+    inv[0] = Number.isFinite(var0) ? var0 : 0;
     sol = { coeffs: c, inv };
   }
 
   let iterations = 0;
-  if (Number.isFinite(sigmaClip) && sigmaClip > 0 && maxIter > 0) {
-    for (let iter = 0; iter < maxIter; iter++) {
+  const iterCap = Number.isFinite(maxIter) && maxIter > 0 ? Math.floor(maxIter) : 0;
+  if (Number.isFinite(sigmaClip) && sigmaClip > 0 && iterCap > 0) {
+    for (let iter = 0; iter < iterCap; iter++) {
       const activeRes: number[] = [];
       for (let i = 0; i < n; i++) {
         if (!mask[i]) continue;
@@ -440,9 +481,12 @@ export function fitLegendreContinuum(
     if (Number.isFinite(cVal) && Math.abs(cVal) > 1e-12) {
       const absC = Math.abs(cVal);
       const fi = Number(flux[i]);
-      normalizedFlux[i] = Number.isFinite(fi) ? fi / cVal : 1.0;
-      normalizedErr[i] = sigmas[i] / absC;
-      continuumRelErr[i] = sigC / absC;
+      const normF = fi / cVal;
+      const normE = sigmas[i] / absC;
+      const relE = sigC / absC;
+      normalizedFlux[i] = Number.isFinite(fi) && Number.isFinite(normF) ? normF : 1.0;
+      normalizedErr[i] = Number.isFinite(normE) ? normE : sigmas[i];
+      continuumRelErr[i] = Number.isFinite(relE) ? relE : 0;
     } else {
       normalizedFlux[i] = 1.0;
       normalizedErr[i] = sigmas[i];
@@ -495,7 +539,7 @@ export function computeSembachSavageKinematics(
     saturated: false,
   };
 
-  const nRaw = Math.min(velKms.length, flux.length);
+  const nRaw = velKms && flux ? Math.min(velKms.length, flux.length) : 0;
   if (nRaw < 2 || !Number.isFinite(lambda0A) || lambda0A <= 0) return zero;
 
   // Filter non-finite velocity samples BEFORE detecting descending/non-monotonic order
@@ -522,7 +566,7 @@ export function computeSembachSavageKinematics(
     if (descending) {
       triples.reverse();
     } else {
-      triples.sort((a, b) => a[0] - b[0]);
+      triples.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     }
   }
 
@@ -590,7 +634,8 @@ export function computeSembachSavageKinematics(
     weights[i] = 0.5 * (Math.abs(vs[i + 1] - vs[i]) + Math.abs(vs[i] - vs[i - 1]));
   }
 
-  const sigmaF = Number.isFinite(snr) && snr > 0 ? 1.0 / snr : 0;
+  const rawSigmaF = Number.isFinite(snr) && snr > 0 ? 1.0 / snr : 0;
+  const sigmaF = Number.isFinite(rawSigmaF) ? rawSigmaF : 0;
   let saturated = false;
   let ewDv = 0;
   let sumW2 = 0;
@@ -706,7 +751,7 @@ export function suggestContinuumWindows(
   velKms: ArrayLike<number>,
   flux: ArrayLike<number>,
 ): ContinuumWindow[] {
-  const n = Math.min(velKms.length, flux.length);
+  const n = velKms && flux ? Math.min(velKms.length, flux.length) : 0;
   if (n < 4) return [];
 
   let vMin = Infinity;
@@ -721,8 +766,9 @@ export function suggestContinuumWindows(
     }
     if (Number.isFinite(f)) fVals.push(f);
   }
-  if (!Number.isFinite(vMin) || !Number.isFinite(vMax) || vMax <= vMin) return [];
+  if (!Number.isFinite(vMin) || !Number.isFinite(vMax) || vMax <= vMin || fVals.length === 0) return [];
   const span = vMax - vMin;
+  if (!Number.isFinite(span) || span <= 0) return [];
 
   // Estimate continuum level from upper 75th percentile and MAD scatter
   const sorted = fVals.slice().sort((a, b) => a - b);
@@ -794,6 +840,9 @@ export function drawContinuumOverlay(
   ctx: CanvasRenderingContext2D,
   p: ContinuumOverlayParams,
 ): void {
+  if (!ctx || !p || !p.vGrid || !p.fit || !p.fit.continuumCurve || !(p.plotW > 0) || !(p.topH > 0)) {
+    return;
+  }
   const n = Math.min(p.vGrid.length, p.fit.continuumCurve.length);
   if (n < 2) return;
 
@@ -808,11 +857,18 @@ export function drawContinuumOverlay(
   ctx.clip();
 
   // 1. Shade continuum anchor velocity windows
-  for (const [a, b] of p.windows) {
+  const safeWindows = Array.isArray(p.windows) ? p.windows : [];
+  for (const win of safeWindows) {
+    if (!win || win.length < 2) continue;
+    const [a, b] = win;
+    if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
     const lo = Math.min(a, b);
     const hi = Math.max(a, b);
-    const x0 = Math.max(p.plotX, p.vToX(lo));
-    const x1 = Math.min(p.plotX + p.plotW, p.vToX(hi));
+    const rawX0 = p.vToX(lo);
+    const rawX1 = p.vToX(hi);
+    if (!Number.isFinite(rawX0) || !Number.isFinite(rawX1)) continue;
+    const x0 = Math.max(p.plotX, rawX0);
+    const x1 = Math.min(p.plotX + p.plotW, rawX1);
     if (x1 <= x0 + 0.5) continue;
     ctx.fillStyle = anchorFill;
     ctx.fillRect(x0, p.topY, x1 - x0, p.topH);
@@ -829,35 +885,59 @@ export function drawContinuumOverlay(
   }
 
   // 2. Shaded +-1-sigma_C uncertainty band (around C(v) in raw mode, around 1.0 in normalized mode)
-  ctx.fillStyle = bandFill;
-  ctx.beginPath();
+  const errArr = p.showNormalized ? p.fit.continuumRelErr : p.fit.continuumErr;
+  const bandPts: Array<{ x: number; yHi: number; yLo: number }> = [];
   for (let i = 0; i < n; i++) {
-    const x = p.vToX(Number(p.vGrid[i]));
+    const v = Number(p.vGrid[i]);
     const center = p.showNormalized ? 1.0 : p.fit.continuumCurve[i];
-    const err = p.showNormalized ? p.fit.continuumRelErr[i] : p.fit.continuumErr[i];
-    const y = p.fToY(center + err);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+    if (!Number.isFinite(v) || !Number.isFinite(center)) continue;
+    const errRaw = errArr && i < errArr.length ? errArr[i] : 0;
+    const err = Number.isFinite(errRaw) && errRaw > 0 ? errRaw : 0;
+    const x = p.vToX(v);
+    const yHi = p.fToY(center + err);
+    const yLo = p.fToY(center - err);
+    if (!Number.isFinite(x) || !Number.isFinite(yHi) || !Number.isFinite(yLo)) continue;
+    bandPts.push({ x, yHi, yLo });
   }
-  for (let i = n - 1; i >= 0; i--) {
-    const x = p.vToX(Number(p.vGrid[i]));
-    const center = p.showNormalized ? 1.0 : p.fit.continuumCurve[i];
-    const err = p.showNormalized ? p.fit.continuumRelErr[i] : p.fit.continuumErr[i];
-    ctx.lineTo(x, p.fToY(center - err));
+  if (bandPts.length >= 2) {
+    ctx.fillStyle = bandFill;
+    ctx.beginPath();
+    for (let i = 0; i < bandPts.length; i++) {
+      if (i === 0) ctx.moveTo(bandPts[i].x, bandPts[i].yHi);
+      else ctx.lineTo(bandPts[i].x, bandPts[i].yHi);
+    }
+    for (let i = bandPts.length - 1; i >= 0; i--) {
+      ctx.lineTo(bandPts[i].x, bandPts[i].yLo);
+    }
+    ctx.closePath();
+    ctx.fill();
   }
-  ctx.closePath();
-  ctx.fill();
 
   // 3. Dashed Legendre continuum curve C(v) (or unity reference in normalized mode)
   ctx.strokeStyle = curveStroke;
   ctx.lineWidth = 1.8;
   ctx.setLineDash([6, 4]);
   ctx.beginPath();
+  let started = false;
   for (let i = 0; i < n; i++) {
-    const x = p.vToX(Number(p.vGrid[i]));
-    const y = p.fToY(p.showNormalized ? 1.0 : p.fit.continuumCurve[i]);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
+    const v = Number(p.vGrid[i]);
+    const center = p.showNormalized ? 1.0 : p.fit.continuumCurve[i];
+    if (!Number.isFinite(v) || !Number.isFinite(center)) {
+      started = false;
+      continue;
+    }
+    const x = p.vToX(v);
+    const y = p.fToY(center);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      started = false;
+      continue;
+    }
+    if (!started) {
+      ctx.moveTo(x, y);
+      started = true;
+    } else {
+      ctx.lineTo(x, y);
+    }
   }
   ctx.stroke();
   ctx.setLineDash([]);
