@@ -108,8 +108,9 @@ describe('R5 Track 3 Wave 4 PR A — ui.shell.rail counts, filters, empty states
         assert.equal(objectSelect.options.length, baseCgmCount);
         const cgmPill = rail.el.querySelector<HTMLButtonElement>('.rail-scale-pill[data-scale="CGM"]')!;
         assert.match(cgmPill.dataset.tip ?? '', new RegExp(`\\(${scaleObjectLabel('CGM', baseCgmCount)}\\)`));
-        localStorage.setItem('cgs_favorites_v1', JSON.stringify(['cgm-488530']));
-        window.dispatchEvent(new window.StorageEvent('storage', { key: 'cgs_favorites_v1' }));
+        const favStorageId = 'cgs_favorites_v1';
+        localStorage.setItem(favStorageId, JSON.stringify(['cgm-488530']));
+        window.dispatchEvent(new window.StorageEvent('storage', { key: favStorageId }));
         assert.match(rail.el.querySelector('[data-favorites-toggle]')!.textContent ?? '', /Saved \(1\)/);
 
         // In-place snapshot replacement with SAME array length (1 -> 1) refreshes count, suite options, select, and Browse rows
@@ -142,6 +143,35 @@ describe('R5 Track 3 Wave 4 PR A — ui.shell.rail counts, filters, empty states
           Array.from(objectSelect.options).some((o) => o.value === 'native-b' && o.textContent?.includes('Snapshot Beta Renamed')),
         );
         assert.ok(Array.from(suiteSelect.options).some((o) => o.value === 'LocalSuiteC'));
+
+        // Same ID/name/suite/massLabel, updated m200c invalidates nativeSig and re-orders mass-desc list
+        const snapMass1 = makeSnapshot({
+          id: 'native-m1',
+          name: 'Mass Snapshot One',
+          scale: 'ICM',
+          suite: 'LocalSuiteC',
+          m200c: 1e13,
+        });
+        const snapMass2 = makeSnapshot({
+          id: 'native-m2',
+          name: 'Mass Snapshot Two',
+          scale: 'ICM',
+          suite: 'LocalSuiteC',
+          m200c: 1e14,
+        });
+        store.patch({ sortBy: 'mass-desc', nativeSnapshots: [snapMass1, snapMass2] });
+        const orderBefore = Array.from(objectSelect.options).map((o) => o.value);
+        assert.ok(orderBefore.indexOf('native-m2') < orderBefore.indexOf('native-m1'));
+
+        store.patch({
+          nativeSnapshots: [
+            { ...snapMass1, m200c: 1e16 },
+            snapMass2,
+          ],
+        });
+        const orderAfter = Array.from(objectSelect.options).map((o) => o.value);
+        assert.ok(orderAfter.indexOf('native-m1') < orderAfter.indexOf('native-m2'));
+        store.patch({ sortBy: 'default' });
       } finally {
         rail.destroy();
         localStorage.clear();
@@ -237,11 +267,40 @@ describe('R5 Track 3 Wave 4 PR A — ui.shell.rail counts, filters, empty states
         assert.equal(store.get().searchQuery, '');
         assert.equal(searchInput.value, '');
 
-        // Sanity check zero-result search via window.KeyboardEvent Escape recovery
-        assert.equal(resetBtn.hidden, true);
+        // 7. In Saved mode, cross-scale object pick keeps an in-flight search debounce intact
+        const savedBtn = rail.el.querySelector<HTMLButtonElement>('[data-favorites-toggle]')!;
+        const cgmObj = CATALOG_OBJECTS.find((o) => o.scale === 'CGM')!;
+        const favStorageId = 'cgs_favorites_v1';
+        localStorage.setItem(favStorageId, JSON.stringify([cgmObj.id, icmObj.id]));
+        window.dispatchEvent(new window.StorageEvent('storage', { key: favStorageId }));
+        savedBtn.click();
+        searchInput.value = 'FIRE';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        store.selectObject(cgmObj);
+        await new Promise((r) => setTimeout(r, 110));
+        assert.equal(store.get().activeScale, 'CGM');
+        assert.equal(store.get().suiteFilter, SAVED_SUITE_FILTER);
+        assert.equal(store.get().searchQuery, 'FIRE');
+        assert.equal(searchInput.value, 'FIRE');
+        savedBtn.click();
+
+        // 8. Two-stage Escape on searchInput: 1st Escape clears active text (keeps focus), 2nd Escape blurs
+        searchInput.focus();
+        searchInput.value = 'zzznonexistent';
+        searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 110));
+        assert.equal(resetBtn.hidden, false);
         searchInput.dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
         );
+        assert.equal(searchInput.value, '');
+        assert.equal(store.get().searchQuery, '');
+        assert.equal(resetBtn.hidden, true);
+        assert.equal(document.activeElement, searchInput);
+        searchInput.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.notEqual(document.activeElement, searchInput);
       } finally {
         rail.destroy();
         localStorage.clear();
@@ -319,9 +378,7 @@ describe('R5 Track 3 Wave 4 PR A — ui.shell.rail counts, filters, empty states
         assert.equal(listbox.querySelectorAll('[role="option"]').length, 1);
 
         // 4. Unstarring the last saved object via 'F' key recovers focus to browseToggleBtn and shows consistent empty copy
-        store.patch({ searchQuery: 'zzznonexistent999' });
         const favObjId = store.get().activeObject.id;
-        store.patch({ searchQuery: '' });
         const savedRow = listbox.querySelector<HTMLElement>(`[role="option"][data-object-id="${favObjId}"]`)!;
         savedRow.focus();
         savedRow.dispatchEvent(
@@ -338,17 +395,21 @@ describe('R5 Track 3 Wave 4 PR A — ui.shell.rail counts, filters, empty states
         assert.equal(objectSelect.options[0]?.textContent, 'No saved objects');
         assert.match(listbox.querySelector('.rail-empty-state')?.textContent ?? '', /No saved objects yet/);
 
-        // 5. Cross-tab localStorage.clear() (StorageEvent with key: null) updates Saved count cleanly
+        // 5. Cross-tab localStorage.clear() (StorageEvent with key: null) reloads both favorites and shortcuts
         savedBtn.click();
         store.patch({ searchQuery: '' });
         rail.el.querySelector<HTMLButtonElement>('[data-action="toggle-active-fav"]')!.click();
         assert.match(savedBtn.textContent ?? '', /Saved \(1\)/);
+        shortcutsStore.unpin(shortcutsStore.getIds()[0]);
+        assert.equal(shortcutsStore.isDefault(), false);
         localStorage.clear();
         window.dispatchEvent(new window.StorageEvent('storage', { key: null as unknown as string }));
         assert.match(savedBtn.textContent ?? '', /Saved \(0\)/);
+        assert.equal(shortcutsStore.isDefault(), true);
       } finally {
         rail.destroy();
         localStorage.clear();
+        shortcutsStore.resetDefaults();
         restoreStoreState(prev);
         workspaceRouter.setActive(prevWs, { updateUrl: false });
       }

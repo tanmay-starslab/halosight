@@ -1280,15 +1280,15 @@ export class ScaleRail {
     this.syncThemeButton(state.theme);
     this.syncActivityHighlight(workspaceRouter.getActive(), state);
 
+    const isSavedMode = isFavoritesFilter(state.suiteFilter);
     const scaleChanged = this.lastScale !== null && this.lastScale !== state.activeScale;
-    if (scaleChanged && this.searchDebounceTimer !== null) {
+    if (scaleChanged && !isSavedMode && this.searchDebounceTimer !== null) {
       this.clearSearchDebounce();
     }
     if (this.searchDebounceTimer === null && this.searchInput.value !== state.searchQuery) {
       this.searchInput.value = state.searchQuery;
     }
 
-    const isSavedMode = isFavoritesFilter(state.suiteFilter);
     // Reset mass band when switching scale or toggling Saved mode
     if (
       scaleChanged ||
@@ -1300,9 +1300,20 @@ export class ScaleRail {
     this.lastSavedMode = isSavedMode;
 
     const allObjects = this.collectRailObjects(state);
-    const nativeSig = state.nativeSnapshots
-      .map((s) => `${s.id}:${s.scale}:${s.suite}:${s.name}:${s.redshift}:${s.massLabel}`)
-      .join(',');
+    const nativeSig = JSON.stringify(
+      state.nativeSnapshots.map((s) => [
+        s.id,
+        s.scale,
+        s.suite,
+        s.name,
+        s.redshift,
+        s.massLabel,
+        s.mstar ?? null,
+        s.m200c ?? null,
+        s.reader ?? null,
+        s.hdf5Path ?? null,
+      ]),
+    );
 
     // 4-column scale switcher: counts come from the loaded catalog plus Local HDF5 snapshots
     const scalesKey = `${state.activeScale}|${state.railCollapsed}|${isFullCatalogLoaded()}|${CATALOG_OBJECTS.length}|${nativeSig}`;
@@ -1591,7 +1602,7 @@ export class ScaleRail {
               ? 'nomatch'
               : 'empty'
           : '';
-      const browseListKey = `${isSavedMode}|${nativeSig}|fav:${this.favoritesVersion}|empty:${emptyStateKey || filtered.map((o) => o.id).join(',')}`;
+      const browseListKey = `${isSavedMode}|${nativeSig}|fav:${this.favoritesVersion}|${emptyStateKey ? `empty:${emptyStateKey}` : `ids:${filtered.map((o) => o.id).join(',')}`}`;
 
       if (browseListKey === this.lastBrowseListKey && filtered.length > 0 && this.vl) {
         const vl = this.vl;
