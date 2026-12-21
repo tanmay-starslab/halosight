@@ -15,8 +15,64 @@ import importlib.metadata
 import io
 import json
 import math
+import os
+import re
 import sys
 from typing import Any
+
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Iteratively reject non-finite floats (including overflowed literals like 1e500)."""
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("Non-finite JSON number not allowed")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _round_finite(val: float, ndigits: int) -> float | None:
+    return round(val, ndigits) if math.isfinite(val) else None
+
+
+def _sanitize_version(raw: Any, fallback: str = "installed") -> str:
+    ver = str(raw) if raw is not None else fallback
+    ver = ver.strip()
+    if not ver or len(ver) > 64 or "/" in ver or "\\" in ver:
+        return fallback
+    return ver
 
 
 def _galapy_version(galapy_mod: Any) -> str:
@@ -24,20 +80,22 @@ def _galapy_version(galapy_mod: Any) -> str:
         try:
             ver = importlib.metadata.version(dist_name)
             if ver:
-                return str(ver)
-        except Exception:
-            pass
-    ver_attr = getattr(galapy_mod, "__version__", None)
-    return str(ver_attr) if ver_attr else "installed"
+                return _sanitize_version(ver)
+        except (importlib.metadata.PackageNotFoundError, OSError, ValueError):
+            continue
+    return _sanitize_version(getattr(galapy_mod, "__version__", None))
 
 
-def _clamp_finite(val: Any, default: float, lo: float, hi: float) -> float:
+def _parse_clamped_float(payload: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    raw = payload[key] if key in payload else default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Parameter '{key}' must be a finite number")
     try:
-        num = float(val)
-    except (TypeError, ValueError):
-        return default
+        num = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{key}' must be a finite number") from exc
     if not math.isfinite(num):
-        return default
+        raise ValueError(f"Parameter '{key}' must be finite")
     return max(lo, min(hi, num))
 
 
@@ -52,6 +110,27 @@ def _map_sfh_model(sfh_kind: str) -> str:
 
 def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute real upstream `galapy` (`galapy-fit`) calculations."""
+    try:
+        redshift = _parse_clamped_float(payload, "redshift", 2.0, 1e-4, 15.0)
+        age_gyr = _parse_clamped_float(payload, "age_gyr", 0.5, 0.01, 13.5)
+        tau_star_gyr = _parse_clamped_float(payload, "tau_star_gyr", 0.3, 0.01, 10.0)
+        psi_max = _parse_clamped_float(payload, "psi_max_msun_yr", 50.0, 1e-3, 1e5)
+        if "tau_v_ism" in payload:
+            _parse_clamped_float(payload, "tau_v_ism", 0.0, 0.0, 100.0)
+        if "preset_id" in payload and payload["preset_id"] is not None and not isinstance(payload["preset_id"], str):
+            raise ValueError("Parameter 'preset_id' must be a string")
+        raw_sfh_kind = payload["sfh_kind"] if "sfh_kind" in payload else "in_situ"
+        if not isinstance(raw_sfh_kind, str):
+            raise ValueError("Parameter 'sfh_kind' must be a string")
+        sfh_model = _map_sfh_model(raw_sfh_kind)
+    except (TypeError, ValueError, OverflowError) as exc:
+        return {
+            "ok": False,
+            "toolkit": "galapy",
+            "engine_mode": "analytical_preview",
+            "error": f"Invalid parameter for galapy: {_redact_secrets(str(exc))}",
+        }
+
     quiet = io.StringIO()
     try:
         with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
@@ -61,16 +140,10 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             "ok": False,
             "toolkit": "galapy",
             "engine_mode": "analytical_preview",
-            "error": f"Upstream galapy-fit not available: {exc}",
+            "error": f"Upstream galapy-fit not available: {_redact_secrets(str(exc))}",
         }
 
     galapy_ver = _galapy_version(galapy)
-    redshift = _clamp_finite(payload.get("redshift", 2.0), 2.0, 1e-4, 15.0)
-    age_gyr = _clamp_finite(payload.get("age_gyr", 0.5), 0.5, 0.01, 13.5)
-    tau_star_gyr = _clamp_finite(payload.get("tau_star_gyr", 0.3), 0.3, 0.01, 10.0)
-    psi_max = _clamp_finite(payload.get("psi_max_msun_yr", 50.0), 50.0, 1e-3, 1e5)
-    sfh_kind = str(payload.get("sfh_kind", "in_situ"))
-    sfh_model = _map_sfh_model(sfh_kind)
     age_yr = age_gyr * 1.0e9
     tau_star_yr = tau_star_gyr * 1.0e9
 
@@ -96,6 +169,8 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             wl_obs_a = np.asarray(gxy.wl(obs=True), dtype=float)
             sed_mjy = np.asarray(gxy.get_SED(), dtype=float)
 
+        if wl_obs_a.ndim != 1 or sed_mjy.ndim != 1 or wl_obs_a.shape != sed_mjy.shape:
+            raise ValueError("galapy.Galaxy.GXY returned mismatched wavelength and SED arrays")
         mask = np.isfinite(wl_obs_a) & np.isfinite(sed_mjy) & (wl_obs_a > 0.0)
         wl_um = wl_obs_a[mask] / 1.0e4
         flux_mjy = np.maximum(sed_mjy[mask], 0.0)
@@ -112,8 +187,9 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             flux_mjy = flux_mjy[idx]
 
         sed_samples = [
-            {"lambda_obs_um": round(float(w), 5), "fnu_mjy": float(f"{float(f):.6e}")}
+            {"lambda_obs_um": _round_finite(float(w), 5), "fnu_mjy": float(f"{float(f):.6e}")}
             for w, f in zip(wl_um, flux_mjy, strict=True)
+            if math.isfinite(float(w)) and math.isfinite(float(f))
         ]
 
         d_l_mpc: float | None = None
@@ -149,7 +225,7 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             out["luminosity_distance_mpc"] = d_l_mpc
         return out
     except Exception as exc:
-        gxy_error = str(exc)
+        gxy_error = _redact_secrets(str(exc))
 
     # 2. If GXY SSP HDF5 tables are not downloaded locally, run real upstream
     #    galapy.Cosmology.CSM + galapy.StarFormationHistory.SFH directly.
@@ -178,8 +254,8 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             "sfh_model": sfh_model,
             "redshift": redshift,
             "age_gyr": age_gyr,
-            "luminosity_distance_mpc": round(d_l_mpc, 3),
-            "sfr_msun_yr": round(max(0.0, sfr_now), 6),
+            "luminosity_distance_mpc": _round_finite(d_l_mpc, 3),
+            "sfr_msun_yr": _round_finite(max(0.0, sfr_now), 6),
             "provenance_note": (
                 f"Executed upstream galapy-fit {galapy_ver} "
                 "(galapy.Cosmology.CSM + galapy.StarFormationHistory.SFH; "
@@ -191,7 +267,10 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
             "ok": False,
             "toolkit": "galapy",
             "engine_mode": "analytical_preview",
-            "error": f"Upstream galapy-fit execution failed (GXY: {gxy_error}; CSM/SFH: {exc})",
+            "error": (
+                f"Upstream galapy-fit execution failed (GXY: {gxy_error}; "
+                f"CSM/SFH: {_redact_secrets(str(exc))})"
+            ),
         }
 
 
@@ -214,9 +293,13 @@ def _sanitize_json(obj: Any) -> Any:
 
 def main() -> int:
     try:
-        raw = sys.stdin.read().strip()
-        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
-    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
+        raw_stripped = raw.strip()
+        payload = json.loads(raw_stripped, parse_constant=_reject_non_finite) if raw_stripped else {}
+        _assert_finite_json(payload)
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
         print(
             json.dumps(
                 _sanitize_json(
@@ -224,7 +307,7 @@ def main() -> int:
                         "ok": False,
                         "toolkit": "galapy",
                         "engine_mode": "analytical_preview",
-                        "error": f"Invalid JSON payload: {exc}",
+                        "error": f"Invalid JSON payload: {_redact_secrets(str(exc))}",
                     }
                 ),
                 allow_nan=False,
@@ -253,7 +336,7 @@ def main() -> int:
             "ok": False,
             "toolkit": "galapy",
             "engine_mode": "analytical_preview",
-            "error": f"Upstream galapy worker failed: {exc}",
+            "error": f"Upstream galapy worker failed: {_redact_secrets(str(exc))}",
         }
     print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
