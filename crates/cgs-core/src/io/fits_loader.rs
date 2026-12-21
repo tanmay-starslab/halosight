@@ -379,7 +379,10 @@ fn is_valid_fits_decimal_index(rest: &str) -> bool {
 
 fn image_hdu_element_count(ext: &RawHduHeader) -> Option<usize> {
     let naxis = ext.naxis?;
-    if naxis == 0 || naxis > MAX_FITS_NAXIS {
+    if naxis > MAX_FITS_NAXIS {
+        return None;
+    }
+    if naxis == 0 {
         return Some(0);
     }
     let mut elems = 1usize;
@@ -1368,7 +1371,7 @@ fn parse_fits_header_and_pre_exts<R: Read>(
                 let payload_bytes_opt = if is_image {
                     let ext_bpp = bitpix_bytes(ext.bitpix.unwrap_or(0)).unwrap_or(0);
                     image_hdu_element_count(&ext).and_then(|n| n.checked_mul(ext_bpp))
-                } else if ext.naxis.unwrap_or(0) >= 2 {
+                } else if ext.naxis == Some(2) {
                     let row_bytes = ext.axis_lens.first().copied().unwrap_or(0);
                     let n_rows = ext.axis_lens.get(1).copied().unwrap_or(0);
                     row_bytes
@@ -1699,7 +1702,7 @@ fn load_fits_cube_from_reader<R: Read>(
             } else if is_bintable
                 && is_wcstab
                 && wcs_tab_wave.is_none()
-                && ext.naxis.unwrap_or(0) >= 2
+                && ext.naxis == Some(2)
             {
                 let row_bytes = ext.axis_lens.first().copied().unwrap_or(0);
                 let n_rows = ext.axis_lens.get(1).copied().unwrap_or(0);

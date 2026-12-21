@@ -502,6 +502,58 @@ pub fn write_image_fits_2d(
     write_image_fits_2d_with_cards(data, width, height, meta, &[])
 }
 
+fn sanitize_fits_or_default(raw: &str, default: &str) -> String {
+    let clean = sanitize_fits_ascii(raw, 64);
+    if clean.is_empty() {
+        default.to_string()
+    } else {
+        clean
+    }
+}
+
+fn is_reserved_image_extra_keyword(kw: &str) -> bool {
+    const RESERVED_IMAGE_KEYWORDS: &[&str] = &[
+        "SIMPLE",
+        "BITPIX",
+        "NAXIS",
+        "EXTEND",
+        "END",
+        "CONTINUE",
+        "COMMENT",
+        "HISTORY",
+        "PCOUNT",
+        "GCOUNT",
+        "BSCALE",
+        "BZERO",
+        "BLANK",
+        "GROUPS",
+        "XTENSION",
+        // Primary WCS & metadata cards already emitted by write_image_fits_2d_with_cards.
+        "OBJECT",
+        "BUNIT",
+        "CTYPE1",
+        "CTYPE2",
+        "CRPIX1",
+        "CRPIX2",
+        "CRVAL1",
+        "CRVAL2",
+        "CDELT1",
+        "CDELT2",
+        "CUNIT1",
+        "CUNIT2",
+        "REDSHIFT",
+        "MAPKIND",
+        "VIEW",
+        "ORIGIN",
+        "DEPOSIT",
+    ];
+    if RESERVED_IMAGE_KEYWORDS.contains(&kw) {
+        return true;
+    }
+    kw.strip_prefix("NAXIS")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// [`write_image_fits_2d`] plus extra string cards `(keyword <= 8 chars, value)` before `END`
 /// (render settings, etc.). With no extras the bytes are identical.
 pub fn write_image_fits_2d_with_cards(
@@ -515,48 +567,20 @@ pub fn write_image_fits_2d_with_cards(
     let h = height.max(1);
     let n_pix = w.saturating_mul(h);
 
-    let object_str = if meta.object.trim().is_empty() {
-        "CGS-Projection"
-    } else {
-        meta.object.trim()
-    };
+    let object_str = sanitize_fits_or_default(&meta.object, "CGS-Projection");
     // An empty BUNIT is the FITS spelling of a dimensionless quantity; astropy rejects 'dimensionless'.
-    let bunit_trimmed = meta.bunit.trim();
-    let bunit_str = if bunit_trimmed.eq_ignore_ascii_case("dimensionless") {
-        ""
+    let bunit_clean = sanitize_fits_ascii(&meta.bunit, 64);
+    let bunit_str = if bunit_clean.eq_ignore_ascii_case("dimensionless") {
+        String::new()
     } else {
-        bunit_trimmed
+        bunit_clean
     };
-    let ctype1_str = if meta.ctype1.trim().is_empty() {
-        "OFFSET-X"
-    } else {
-        meta.ctype1.trim()
-    };
-    let ctype2_str = if meta.ctype2.trim().is_empty() {
-        "OFFSET-Y"
-    } else {
-        meta.ctype2.trim()
-    };
-    let cunit1_str = if meta.cunit1.trim().is_empty() {
-        "kpc"
-    } else {
-        meta.cunit1.trim()
-    };
-    let cunit2_str = if meta.cunit2.trim().is_empty() {
-        "kpc"
-    } else {
-        meta.cunit2.trim()
-    };
-    let map_kind_str = if meta.map_kind.trim().is_empty() {
-        "map"
-    } else {
-        meta.map_kind.trim()
-    };
-    let view_str = if meta.view.trim().is_empty() {
-        "face"
-    } else {
-        meta.view.trim()
-    };
+    let ctype1_str = sanitize_fits_or_default(&meta.ctype1, "OFFSET-X");
+    let ctype2_str = sanitize_fits_or_default(&meta.ctype2, "OFFSET-Y");
+    let cunit1_str = sanitize_fits_or_default(&meta.cunit1, "kpc");
+    let cunit2_str = sanitize_fits_or_default(&meta.cunit2, "kpc");
+    let map_kind_str = sanitize_fits_or_default(&meta.map_kind, "map");
+    let view_str = sanitize_fits_or_default(&meta.view, "face");
 
     let crpix1 = if meta.crpix1.is_finite() {
         meta.crpix1
@@ -601,38 +625,34 @@ pub fn write_image_fits_2d_with_cards(
         card_int("NAXIS1", w as i64, "Image width in pixels"),
         card_int("NAXIS2", h as i64, "Image height in pixels"),
         card_logical("EXTEND", true, "FITS dataset may contain extensions"),
-        card_string("BUNIT", bunit_str, "Physical pixel unit"),
-        card_string("CTYPE1", ctype1_str, "Axis 1 spatial coordinate type"),
-        card_string("CTYPE2", ctype2_str, "Axis 2 spatial coordinate type"),
+        card_string("BUNIT", &bunit_str, "Physical pixel unit"),
+        card_string("CTYPE1", &ctype1_str, "Axis 1 spatial coordinate type"),
+        card_string("CTYPE2", &ctype2_str, "Axis 2 spatial coordinate type"),
         card_float("CRPIX1", crpix1, "Axis 1 reference pixel (1-indexed)"),
         card_float("CRPIX2", crpix2, "Axis 2 reference pixel (1-indexed)"),
         card_float("CRVAL1", crval1, "Axis 1 coordinate at reference pixel"),
         card_float("CRVAL2", crval2, "Axis 2 coordinate at reference pixel"),
         card_float("CDELT1", cdelt1, "Axis 1 pixel scale"),
         card_float("CDELT2", cdelt2, "Axis 2 pixel scale"),
-        card_string("CUNIT1", cunit1_str, "Axis 1 physical unit"),
-        card_string("CUNIT2", cunit2_str, "Axis 2 physical unit"),
-        card_string("OBJECT", object_str, "Target object identifier"),
+        card_string("CUNIT1", &cunit1_str, "Axis 1 physical unit"),
+        card_string("CUNIT2", &cunit2_str, "Axis 2 physical unit"),
+        card_string("OBJECT", &object_str, "Target object identifier"),
         card_float("REDSHIFT", redshift, "System cosmological redshift"),
-        card_string("MAPKIND", map_kind_str, "Projected physical observable"),
-        card_string("VIEW", view_str, "Projection viewing orientation"),
+        card_string("MAPKIND", &map_kind_str, "Projected physical observable"),
+        card_string("VIEW", &view_str, "Projection viewing orientation"),
         card_string("ORIGIN", "HaloSight", "FITS file originator"),
     ];
     if let Some(dep) = meta
         .deposition
         .as_deref()
-        .map(str::trim)
+        .map(|s| sanitize_fits_ascii(s, 64))
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("fast"))
     {
-        cards.push(card_string("DEPOSIT", dep, "SPH kernel deposition method"));
+        cards.push(card_string("DEPOSIT", &dep, "SPH kernel deposition method"));
     }
-    const RESERVED_IMAGE_KEYWORDS: &[&str] = &[
-        "SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "EXTEND", "END", "CONTINUE", "COMMENT",
-        "HISTORY",
-    ];
     for (k, v) in extra {
         let sanitized = sanitize_fits_keyword(k);
-        if sanitized.is_empty() || RESERVED_IMAGE_KEYWORDS.contains(&sanitized.as_str()) {
+        if sanitized.is_empty() || is_reserved_image_extra_keyword(&sanitized) {
             continue;
         }
         cards.push(card_string(&sanitized, v, "render setting"));
@@ -1097,6 +1117,20 @@ mod tests {
             ("NAXIS".to_string(), "0".to_string()),
             ("NAXIS1".to_string(), "999".to_string()),
             ("NAXIS2".to_string(), "999".to_string()),
+            ("NAXIS3".to_string(), "1".to_string()),
+            ("NAXIS999".to_string(), "1".to_string()),
+            ("PCOUNT".to_string(), "0".to_string()),
+            ("GCOUNT".to_string(), "1".to_string()),
+            ("BSCALE".to_string(), "1.0".to_string()),
+            ("BZERO".to_string(), "0.0".to_string()),
+            ("BLANK".to_string(), "-1".to_string()),
+            ("GROUPS".to_string(), "F".to_string()),
+            ("XTENSION".to_string(), "IMAGE".to_string()),
+            ("OBJECT".to_string(), "Override".to_string()),
+            ("BUNIT".to_string(), "K".to_string()),
+            ("CTYPE1".to_string(), "RA---TAN".to_string()),
+            ("ORIGIN".to_string(), "Other".to_string()),
+            ("DEPOSIT".to_string(), "cic".to_string()),
             ("EXTEND".to_string(), "F".to_string()),
             ("COMMENT".to_string(), "skip".to_string()),
             ("HISTORY".to_string(), "skip".to_string()),
@@ -1108,14 +1142,19 @@ mod tests {
             &[1.0_f32, 2.0, 3.0, 4.0],
             2,
             2,
-            &ImageFitsMeta::default(),
+            &ImageFitsMeta {
+                object: "\n\t\u{00e9}".to_string(),
+                ..ImageFitsMeta::default()
+            },
             &extras,
         );
         assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
         let hdr = std::str::from_utf8(&bytes[..FITS_BLOCK_BYTES]).unwrap();
         let cards: Vec<&str> = hdr
             .as_bytes()
-            .chunks_exact(FITS_CARD_BYTES)
+            .as_chunks::<FITS_CARD_BYTES>()
+            .0
+            .iter()
             .map(|c| std::str::from_utf8(c).unwrap())
             .collect();
         assert_eq!(cards.iter().filter(|c| c.starts_with("SIMPLE  ")).count(), 1);
@@ -1123,10 +1162,25 @@ mod tests {
         assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS   ")).count(), 1);
         assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS1  ")).count(), 1);
         assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS2  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("OBJECT  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("BUNIT   ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("CTYPE1  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("ORIGIN  ")).count(), 1);
+        for dropped in [
+            "NAXIS3  ", "NAXIS999", "PCOUNT  ", "GCOUNT  ", "BSCALE  ", "BZERO   ",
+            "BLANK   ", "GROUPS  ", "XTENSION", "DEPOSIT ",
+        ] {
+            assert_eq!(
+                cards.iter().filter(|c| c.starts_with(dropped)).count(),
+                0,
+                "reserved extra keyword '{dropped}' should be dropped"
+            );
+        }
         assert_eq!(cards.iter().filter(|c| c.starts_with("END     ")).count(), 1);
         assert!(cards.iter().any(|c| c.starts_with("MYKEY   = 'ok''1   '")));
 
         let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert_eq!(cube.object, "CGS-Projection");
         assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
