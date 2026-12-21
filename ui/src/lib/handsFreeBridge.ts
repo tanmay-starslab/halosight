@@ -14,6 +14,29 @@ export const HANDS_FREE_SENS_MAX = 3.0;
 export const HANDS_FREE_SENS_STEP = 0.05;
 export const HANDS_FREE_SENS_DEFAULT = 1.0;
 
+const EMA_MAX_ANGLE_DEG = 360;
+const EMA_MIN_ZOOM = 0.05;
+const EMA_MAX_ZOOM = 20;
+const ONE_EURO_MAX_DX = 1e6;
+
+function sanitizePositive(raw: number | undefined, fallback: number, min = 1e-4): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0
+    ? Math.max(min, raw)
+    : fallback;
+}
+
+function sanitizeNonNegative(raw: number | undefined, fallback: number): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+}
+
+function clampEmaPose(pose: EmaPose): EmaPose {
+  return {
+    yaw: Math.min(EMA_MAX_ANGLE_DEG, Math.max(-EMA_MAX_ANGLE_DEG, pose.yaw)),
+    pitch: Math.min(EMA_MAX_ANGLE_DEG, Math.max(-EMA_MAX_ANGLE_DEG, pose.pitch)),
+    zoom: Math.min(EMA_MAX_ZOOM, Math.max(EMA_MIN_ZOOM, pose.zoom)),
+  };
+}
+
 export type HandsFreeMode = 'orbit' | 'window';
 
 export interface HandsFreeConfig {
@@ -45,16 +68,21 @@ export interface OneEuroFilter {
 }
 
 export function createOneEuroFilter(opts: OneEuroOptions = {}): OneEuroFilter {
-  const minCutoff = opts.minCutoff ?? 0.9;
-  const beta = opts.beta ?? 0.012;
-  const dCutoff = opts.dCutoff ?? 1.0;
-  const maxDtSec = opts.maxDtSec ?? 0.05;
+  const minCutoff = sanitizePositive(opts.minCutoff, 0.9);
+  const beta = sanitizeNonNegative(opts.beta, 0.012);
+  const dCutoff = sanitizePositive(opts.dCutoff, 1.0);
+  const maxDtSec = sanitizePositive(opts.maxDtSec, 0.05);
 
   let xPrev: number | null = null;
   let dxPrev = 0;
   let tPrev = 0;
 
-  const alpha = (fc: number, dt: number): number => 1 / (1 + 1 / (2 * Math.PI * fc * dt));
+  const alpha = (fc: number, dt: number): number => {
+    const denom = 2 * Math.PI * fc * dt;
+    if (!Number.isFinite(denom) || denom <= 0) return 0;
+    const a = 1 / (1 + 1 / denom);
+    return Number.isFinite(a) ? Math.min(1, Math.max(0, a)) : 0;
+  };
 
   return {
     filter(value: number, timeSec: number): number {
@@ -67,12 +95,19 @@ export function createOneEuroFilter(opts: OneEuroOptions = {}): OneEuroFilter {
         return xPrev;
       }
       const rawDt = timeSec - tPrev;
-      const dt = Math.min(maxDtSec, Math.max(1e-4, rawDt));
-      const dx = (value - xPrev) / dt;
+      const dt = Math.min(maxDtSec, Math.max(1e-4, Number.isFinite(rawDt) ? rawDt : maxDtSec));
+      const rawDx = (value - xPrev) / dt;
+      const dx = Number.isFinite(rawDx)
+        ? Math.min(ONE_EURO_MAX_DX, Math.max(-ONE_EURO_MAX_DX, rawDx))
+        : 0;
       const aD = alpha(dCutoff, dt);
-      dxPrev = aD * dx + (1 - aD) * dxPrev;
-      const a = alpha(minCutoff + beta * Math.abs(dxPrev), dt);
-      xPrev = a * value + (1 - a) * xPrev;
+      const nextDx = aD * dx + (1 - aD) * dxPrev;
+      dxPrev = Number.isFinite(nextDx) ? nextDx : 0;
+      const cutoff = minCutoff + beta * Math.abs(dxPrev);
+      const a = alpha(Number.isFinite(cutoff) ? cutoff : minCutoff, dt);
+      const nextX = a * value + (1 - a) * xPrev;
+      if (!Number.isFinite(nextX)) return xPrev;
+      xPrev = nextX;
       tPrev = timeSec;
       return xPrev;
     },
@@ -102,16 +137,16 @@ export interface EmaDamper {
 }
 
 export function createEmaDamper(opts: EmaDamperOptions = {}): EmaDamper {
-  const rawTau = opts.tauSec ?? 0.05;
-  const tauSec = Number.isFinite(rawTau) ? Math.max(1e-4, rawTau) : 0.05;
-  const snapThreshold = opts.snapThreshold ?? 0.02;
-  const maxDtSec = opts.maxDtSec ?? 0.05;
+  const tauSec = sanitizePositive(opts.tauSec, 0.05);
+  const snapThreshold = sanitizeNonNegative(opts.snapThreshold, 0.02);
+  const maxDtSec = sanitizePositive(opts.maxDtSec, 0.05);
 
   let current: EmaPose | null = null;
 
   return {
     step(target: EmaPose, dtSec: number): { value: EmaPose; moved: boolean } {
       if (
+        !target ||
         !Number.isFinite(target.yaw) ||
         !Number.isFinite(target.pitch) ||
         !Number.isFinite(target.zoom)
@@ -121,8 +156,9 @@ export function createEmaDamper(opts: EmaDamperOptions = {}): EmaDamper {
           moved: false,
         };
       }
+      const safeTarget = clampEmaPose(target);
       if (current === null) {
-        current = { yaw: target.yaw, pitch: target.pitch, zoom: target.zoom };
+        current = safeTarget;
         return { value: { ...current }, moved: true };
       }
       const dt = Math.min(maxDtSec, Math.max(0, Number.isFinite(dtSec) ? dtSec : 0));
@@ -133,32 +169,35 @@ export function createEmaDamper(opts: EmaDamperOptions = {}): EmaDamper {
       const next: EmaPose = { ...current };
       let moved = false;
 
-      const dYaw = target.yaw - current.yaw;
+      const dYaw = safeTarget.yaw - current.yaw;
       if (Math.abs(dYaw) > snapThreshold) {
         next.yaw = current.yaw + a * dYaw;
         moved = true;
       } else {
-        next.yaw = target.yaw;
+        next.yaw = safeTarget.yaw;
       }
 
-      const dPitch = target.pitch - current.pitch;
+      const dPitch = safeTarget.pitch - current.pitch;
       if (Math.abs(dPitch) > snapThreshold) {
         next.pitch = current.pitch + a * dPitch;
         moved = true;
       } else {
-        next.pitch = target.pitch;
+        next.pitch = safeTarget.pitch;
       }
 
       const zoomSnap = Math.max(1e-4, snapThreshold * 0.05);
-      const dZoom = target.zoom - current.zoom;
+      const dZoom = safeTarget.zoom - current.zoom;
       if (Math.abs(dZoom) > zoomSnap) {
         next.zoom = current.zoom + a * dZoom;
         moved = true;
       } else {
-        next.zoom = target.zoom;
+        next.zoom = safeTarget.zoom;
       }
 
-      current = next;
+      current =
+        Number.isFinite(next.yaw) && Number.isFinite(next.pitch) && Number.isFinite(next.zoom)
+          ? clampEmaPose(next)
+          : current;
       return { value: { ...current }, moved };
     },
     reset(): void {
@@ -180,7 +219,7 @@ export function sensitivityToPercent(value: number): string {
 }
 
 export function mapHandsFreeError(codeOrName: string | null | undefined): string {
-  const raw = (codeOrName ?? '').trim();
+  const raw = typeof codeOrName === 'string' ? codeOrName.trim() : '';
   if (!raw) return 'Hands-Free could not start. Check camera connection and permissions.';
   const lower = raw.toLowerCase();
   if (lower.includes('notallowed') || lower.includes('securityerror') || lower.includes('permission denied')) {
@@ -188,6 +227,9 @@ export function mapHandsFreeError(codeOrName: string | null | undefined): string
   }
   if (lower.includes('notfound') || lower.includes('overconstrained') || lower.includes('no camera') || lower.includes('no webcam')) {
     return 'No webcam detected. Connect a camera to enable Hands-Free head and hand tracking.';
+  }
+  if (lower.includes('notreadable') || lower.includes('trackstart') || lower.includes('aborterror') || lower.includes('could not start')) {
+    return 'Camera is busy or could not start. Close other apps using the webcam and retry.';
   }
   if (lower.includes('unsupported') || lower.includes('unavailable in this browser')) {
     return 'Webcam tracking is unavailable in this environment. Use mouse drag or keyboard shortcuts to orbit.';
@@ -239,10 +281,40 @@ export class HandsFreeBridgeController {
   private fallbackMsgEl: HTMLElement | null = null;
   private stopBtnEl: HTMLButtonElement | null = null;
   private chipButtons = new Map<'window' | 'invert' | 'hands' | 'preview', HTMLButtonElement>();
+  private listenerCleanups: Array<() => void> = [];
   private listeners = new Set<(state: HandsFreeBridgeState) => void>();
 
   constructor(host: HandsFreeBridgeHost) {
     this.host = host;
+  }
+
+  private safePostMessage(msg: Record<string, unknown>): boolean {
+    try {
+      this.host.postMessage(msg);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private safeActiveChange(active: boolean): void {
+    try {
+      this.host.onActiveChange?.(active);
+    } catch {
+      // Ignore host callback failures during state transitions/teardown
+    }
+  }
+
+  private listen<K extends keyof HTMLElementEventMap>(
+    el: HTMLElement | null | undefined,
+    type: K,
+    handler: (ev: HTMLElementEventMap[K]) => void,
+  ): void {
+    if (!el) return;
+    el.addEventListener(type, handler as EventListener);
+    this.listenerCleanups.push(() => {
+      el.removeEventListener(type, handler as EventListener);
+    });
   }
 
   getState(): HandsFreeBridgeState {
@@ -260,7 +332,11 @@ export class HandsFreeBridgeController {
     const snap = this.getState();
     this.syncDom();
     for (const fn of this.listeners) {
-      fn(snap);
+      try {
+        fn(snap);
+      } catch {
+        // Isolate subscriber errors so DOM sync and other listeners complete
+      }
     }
   }
 
@@ -270,24 +346,31 @@ export class HandsFreeBridgeController {
       this.state.starting = true;
       this.state.status = 'Starting camera...';
     }
-    this.host.postMessage({ type: 'cgs-toggle-handsfree' });
+    if (!this.safePostMessage({ type: 'cgs-toggle-handsfree' })) {
+      this.state.active = false;
+      this.state.starting = false;
+      this.state.status = '';
+      this.state.error = mapHandsFreeError('unsupported');
+      this.safeActiveChange(false);
+    }
     this.emit();
   }
 
   stop(): void {
-    if (this.state.active || this.state.starting) {
-      this.host.postMessage({ type: 'cgs-handsfree-stop' });
-    }
+    const wasRunning = this.state.active || this.state.starting;
     this.state.active = false;
     this.state.starting = false;
     this.state.error = null;
     this.state.status = '';
-    this.host.onActiveChange?.(false);
+    if (wasRunning) {
+      this.safePostMessage({ type: 'cgs-handsfree-stop' });
+    }
+    this.safeActiveChange(false);
     this.emit();
   }
 
   recenter(): void {
-    this.host.postMessage({ type: 'cgs-handsfree-recenter' });
+    this.safePostMessage({ type: 'cgs-handsfree-recenter' });
   }
 
   dismissError(): void {
@@ -298,6 +381,7 @@ export class HandsFreeBridgeController {
   }
 
   updateConfig(partial: Partial<HandsFreeConfig>): void {
+    if (!partial || typeof partial !== 'object') return;
     const next: Partial<HandsFreeConfig> = {};
     if (typeof partial.sensitivity === 'number') {
       const clamped = clampSensitivity(partial.sensitivity);
@@ -321,12 +405,13 @@ export class HandsFreeBridgeController {
       next.preview = partial.preview;
     }
     if (Object.keys(next).length > 0) {
-      this.host.postMessage({ type: 'cgs-handsfree-config', config: next });
+      this.safePostMessage({ type: 'cgs-handsfree-config', config: next });
       this.emit();
     }
   }
 
   handleIncomingState(msg: IncomingHandsFreeMessage): void {
+    if (!msg || typeof msg !== 'object') return;
     const prevActive = this.state.active;
     if (typeof msg.active === 'boolean') {
       this.state.active = msg.active;
@@ -366,7 +451,7 @@ export class HandsFreeBridgeController {
     }
 
     if (this.state.active !== prevActive) {
-      this.host.onActiveChange?.(this.state.active);
+      this.safeActiveChange(this.state.active);
     }
     this.emit();
   }
@@ -458,16 +543,16 @@ export class HandsFreeBridgeController {
     this.fallbackMsgEl = card.querySelector<HTMLElement>('[data-hf-fallback-msg]');
 
     const recenterBtn = card.querySelector<HTMLButtonElement>('[data-hf-recenter]');
-    recenterBtn?.addEventListener('click', () => this.recenter());
+    this.listen(recenterBtn, 'click', () => this.recenter());
 
     const stopBtn = card.querySelector<HTMLButtonElement>('[data-hf-stop]');
     this.stopBtnEl = stopBtn;
-    stopBtn?.addEventListener('click', () => {
+    this.listen(stopBtn, 'click', () => {
       if (this.state.active || this.state.starting) this.stop();
       else this.dismissError();
     });
 
-    card.addEventListener('keydown', (ev: KeyboardEvent) => {
+    this.listen(card, 'keydown', (ev: KeyboardEvent) => {
       if (ev.key !== 'Escape') return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -476,12 +561,12 @@ export class HandsFreeBridgeController {
     });
 
     const retryBtn = card.querySelector<HTMLButtonElement>('[data-hf-retry]');
-    retryBtn?.addEventListener('click', () => this.toggle());
+    this.listen(retryBtn, 'click', () => this.toggle());
 
     const dismissBtn = card.querySelector<HTMLButtonElement>('[data-hf-dismiss]');
-    dismissBtn?.addEventListener('click', () => this.dismissError());
+    this.listen(dismissBtn, 'click', () => this.dismissError());
 
-    this.sliderEl?.addEventListener('input', () => {
+    this.listen(this.sliderEl, 'input', () => {
       if (!this.sliderEl) return;
       const val = clampSensitivity(Number(this.sliderEl.value));
       this.updateConfig({ sensitivity: val });
@@ -491,7 +576,7 @@ export class HandsFreeBridgeController {
       const btn = card.querySelector<HTMLButtonElement>(`[data-hf-chip="${key}"]`);
       if (!btn) continue;
       this.chipButtons.set(key, btn);
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         if (key === 'window') {
           this.updateConfig({ mode: this.state.mode === 'window' ? 'orbit' : 'window' });
         } else if (key === 'invert') {
@@ -584,7 +669,20 @@ export class HandsFreeBridgeController {
     if (this.state.active || this.state.starting) {
       this.stop();
     }
-    this.cardEl?.remove();
+    const cleanups = this.listenerCleanups;
+    this.listenerCleanups = [];
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore teardown failures on detached or mocked nodes
+      }
+    }
+    try {
+      this.cardEl?.remove();
+    } catch {
+      // Ignore DOM removal errors during teardown
+    }
     this.cardEl = null;
     this.statusDotEl = null;
     this.ctrlLabelEl = null;
