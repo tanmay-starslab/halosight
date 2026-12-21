@@ -332,7 +332,10 @@ pub(crate) fn build_hosted_http_client() -> reqwest::Client {
 pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
     let base = base.trim_end_matches('/');
     let suffix = url.strip_prefix(base)?.strip_prefix('/')?;
-    if suffix.is_empty() || suffix.contains(['?', '#', '%', '\0', '\r', '\n']) {
+    if suffix.is_empty()
+        || suffix.contains(['?', '#', '%', '\0', '\r', '\n'])
+        || suffix.chars().any(char::is_control)
+    {
         return None;
     }
     let parsed = reqwest::Url::parse(url).ok()?;
@@ -719,6 +722,33 @@ fn validate_cache_path_no_symlink(
         }
     }
     Ok(target)
+}
+
+/// Verify that `path` is confined under `cache_root` with no symlink components inside it.
+pub(crate) fn ensure_confined_cache_file(
+    cache_root: &Path,
+    path: &Path,
+) -> std::io::Result<PathBuf> {
+    validate_cache_path_no_symlink(cache_root, path, false)
+}
+
+/// Return the regular-file byte length of `path` only when it is strictly confined under
+/// `cache_root` and neither `path` nor any parent beneath `cache_root` is a symlink.
+pub(crate) fn confined_file_len(cache_root: &Path, path: &Path) -> std::io::Result<Option<u64>> {
+    let confined = match validate_cache_path_no_symlink(cache_root, path, false) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match std::fs::symlink_metadata(&confined) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => Ok(Some(m.len())),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "HF cache target is not a regular file",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Open an existing cached file strictly confined inside `cache_root` without following
@@ -1206,9 +1236,13 @@ async fn stream_response_to_disk_cache_with_resume(
     let resp_meta_for_part = resp_meta.clone();
     let (confined_dest, tmp_path, part_meta_path, std_file) = tokio::task::spawn_blocking(move || {
         let opened = open_confined_stream_target(&root_for_write, &dest_for_write, resumable, resume_offset)?;
-        if resumable && !resp_meta_for_part.is_empty() {
+        if resumable {
             if let Some(ref pm_path) = opened.2 {
-                let _ = write_hf_meta_confined(&root_for_write, pm_path, &resp_meta_for_part);
+                if !resp_meta_for_part.is_empty() {
+                    let _ = write_hf_meta_confined(&root_for_write, pm_path, &resp_meta_for_part);
+                } else if resume_offset == 0 {
+                    remove_confined_if_exists(&root_for_write, pm_path);
+                }
             }
         }
         Ok::<_, std::io::Error>(opened)
@@ -3002,6 +3036,7 @@ pub fn parse_components_for_sightline(
 
 fn is_valid_sightline_id(sid: &str) -> bool {
     !sid.is_empty()
+        && sid != "."
         && sid.len() <= 128
         && !sid.contains("..")
         && !sid.contains('/')
@@ -3013,7 +3048,10 @@ fn is_valid_sightline_id(sid: &str) -> bool {
 
 pub(crate) fn normalize_hosted_base_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n', '?', '#']) {
+    if trimmed.is_empty()
+        || trimmed.contains(['\0', '\r', '\n', '?', '#'])
+        || trimmed.chars().any(char::is_control)
+    {
         return None;
     }
     let with_slash = if trimmed.ends_with('/') {
@@ -3043,7 +3081,11 @@ pub(crate) async fn fetch_hosted_asset_bytes(
     max_bytes: usize,
 ) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
     let rel_clean = rel_path.trim_start_matches('/');
-    if rel_clean.is_empty() || rel_clean.ends_with('/') {
+    if rel_clean.is_empty()
+        || rel_clean.ends_with('/')
+        || rel_clean.contains(['?', '#', '%', '\\', '\0', '\r', '\n'])
+        || rel_clean.chars().any(char::is_control)
+    {
         return Err((StatusCode::BAD_REQUEST, "Invalid hosted asset path".to_string()));
     }
     let reject_html = expects_non_html_fallback_asset(rel_clean);
@@ -3258,6 +3300,9 @@ fn derive_hosted_provenance(catalog: &HostedCatalog, base_url: &str) -> String {
     }
 }
 
+/// Maximum accepted normalized impact parameter `b / half_box` for hosted spectrum lookup.
+const MAX_HOSTED_SPECTRUM_IMPACT_B: f64 = 5.0;
+
 fn select_hosted_entry<'a>(
     catalog: &'a HostedCatalog,
     requested_sid: Option<&str>,
@@ -3317,6 +3362,12 @@ fn select_hosted_entry<'a>(
         let target_inc = inclination_deg.filter(|x| x.is_finite());
         return catalog.entries.iter().min_by(|a, b| {
             let score_of = |e: &HostedSightlineEntry| -> f64 {
+                if !e.b_kpc.is_finite()
+                    || !e.azimuth_deg.is_finite()
+                    || e.inclination_deg.is_some_and(|x| !x.is_finite())
+                {
+                    return f64::INFINITY;
+                }
                 let rho = e.b_kpc / half_box_kpc.max(1e-6);
                 let db = (rho - target_b).abs() / 0.05;
                 let daz = (((e.azimuth_deg - target_az + 540.0).rem_euclid(360.0)) - 180.0).abs() / 30.0;
@@ -3327,8 +3378,7 @@ fn select_hosted_entry<'a>(
                 db + daz + dinc
             };
             score_of(a)
-                .partial_cmp(&score_of(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .total_cmp(&score_of(b))
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
@@ -3360,6 +3410,48 @@ pub(crate) async fn hosted_spectrum_handler(
             .into_response();
     };
 
+    if let Some(raw_sid) = q.sid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_valid_sightline_id(raw_sid) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Invalid sightline ID parameter 'sid'" })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(b) = q.impact_b {
+        if !b.is_finite() || b < 0.0 || b > MAX_HOSTED_SPECTRUM_IMPACT_B {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("impact_b must be a finite number in [0, {MAX_HOSTED_SPECTRUM_IMPACT_B}], got {b}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(az) = q.azimuth_deg {
+        if !az.is_finite() || !(-360.0..=360.0).contains(&az) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("azimuth_deg must be a finite angle in [-360, 360], got {az}")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(inc) = q.inclination_deg {
+        if !inc.is_finite() || !(-180.0..=180.0).contains(&inc) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("inclination_deg must be a finite angle in [-180, 180], got {inc}")
+                })),
+            )
+                .into_response();
+        }
+    }
     if let Some(hb) = q.half_box_kpc {
         if !hb.is_finite() || hb <= 0.0 {
             return (
@@ -6561,5 +6653,115 @@ mod tests {
         assert_eq!(s6.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(s6.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
         assert!(s6.into_body().collect().await.unwrap().to_bytes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_spectrum_rejects_invalid_params_traversal_sid_and_base_url() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-hosted-spectrum");
+        let ui_dir = tmp.join("ui");
+        let data_dir = ui_dir.join("portals/cgm/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(data_dir.join("catalog.json"), r#"{"entries":[]}"#).unwrap();
+        let state = AppState::new(&ui_dir, tmp.join("cache"));
+        let app = crate::build_router(state.clone());
+
+        for uri in [
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&impact_b=-0.1",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&impact_b=NaN",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&impact_b=inf",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&impact_b=-inf",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&impact_b=50.0",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&azimuth_deg=NaN",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&azimuth_deg=inf",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&azimuth_deg=400",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&azimuth_deg=-400",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&inclination_deg=NaN",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&inclination_deg=-inf",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&inclination_deg=181",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&inclination_deg=-181",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&half_box_kpc=0",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&half_box_kpc=-1",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&half_box_kpc=NaN",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&sid=../etc/passwd",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&sid=a/b",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&sid=%2e%2e",
+            "/api/hosted/spectrum?base_url=/portals/cgm/data&sid=.",
+            "/api/hosted/spectrum?base_url=http://169.254.169.254/latest/meta-data/",
+            "/api/hosted/spectrum?base_url=https://evil.example/x",
+            "/api/hosted/spectrum?base_url=/portals/cgm/%2e%2e/",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("uri={uri} status={status} non-JSON: {e}"));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "uri={uri} json={json}");
+            assert!(json["error"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // Control chars rejected by confined_upstream_url / normalize_hosted_base_url
+        let base = "https://huggingface.co/datasets/tanmay-starslab";
+        assert_eq!(confined_upstream_url(&format!("{base}/a\u{0007}b"), base), None);
+        assert_eq!(normalize_hosted_base_url(&format!("{base}/cgm\u{001b}")), None);
+
+        // fetch_hosted_asset_bytes rejects query/fragment/encoded/backslash/control chars in rel_path
+        for rel in ["a?x=1", "a#frag", "%2e%2e/x", "a\\b", "a\u{0007}b"] {
+            let err = fetch_hosted_asset_bytes(&state, "/portals/cgm/data/", rel, 1024)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "rel={rel:?}");
+        }
+
+        // Non-finite catalog entry must never beat a finite sightline entry
+        let catalog = HostedCatalog {
+            galaxy: Some(serde_json::json!({ "half_box_kpc": 200.0 })),
+            entries: vec![
+                HostedSightlineEntry {
+                    id: "bad_nan".to_string(),
+                    b_kpc: f64::NAN,
+                    azimuth_deg: 0.0,
+                    ..Default::default()
+                },
+                HostedSightlineEntry {
+                    id: "good".to_string(),
+                    b_kpc: 50.0,
+                    azimuth_deg: 0.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let picked = select_hosted_entry(&catalog, None, Some(0.25), Some(0.0), None, None).unwrap();
+        assert_eq!(picked.id, "good");
+
+        // confined_file_len handles missing, regular, and escaping symlink paths
+        let root = state.cache.root();
+        assert_eq!(confined_file_len(root, &root.join("missing.cgs1")).unwrap(), None);
+        let ok_file = root.join("hf/ok/gas.cgs1");
+        std::fs::create_dir_all(ok_file.parent().unwrap()).unwrap();
+        std::fs::write(&ok_file, b"abcd").unwrap();
+        assert_eq!(confined_file_len(root, &ok_file).unwrap(), Some(4));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tmp.join("outside.cgs1");
+            std::fs::write(&outside, b"secret").unwrap();
+            let sym = root.join("hf/sym/gas.cgs1");
+            std::fs::create_dir_all(sym.parent().unwrap()).unwrap();
+            symlink(&outside, &sym).unwrap();
+            assert_eq!(
+                confined_file_len(root, &sym).unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
     }
 }

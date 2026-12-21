@@ -16542,16 +16542,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(untrusted_base_resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(untrusted_base_resp.status(), StatusCode::BAD_REQUEST);
         let untrusted_base_body = read_json(untrusted_base_resp).await;
-        let checked = untrusted_base_body["result"]["checked_urls"]
-            .as_array()
-            .expect("checked_urls");
+        let err_msg = untrusted_base_body["result"]["error"]
+            .as_str()
+            .or_else(|| untrusted_base_body["error"].as_str())
+            .expect("error message");
         assert!(
-            checked
-                .iter()
-                .all(|u| !u.as_str().unwrap_or("").contains("evil.example.com")),
-            "untrusted base_url must never enter checked_urls: {checked:?}"
+            err_msg.contains("Invalid base_url") && !err_msg.contains("evil.example.com"),
+            "untrusted base_url must be rejected cleanly without echoing host: {untrusted_base_body}"
         );
 
         // 5. hosted_raycast rejects missing object_id/galaxy_id
