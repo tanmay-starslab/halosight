@@ -253,6 +253,7 @@ pub fn compute_kinematics_with_continuum_err(
 
     // Saturation check, rest-frame EW integral, and statistical + Sembach-Savage continuum error terms
     let mut saturated = false;
+    let mut finite_flux_count = 0usize;
     let mut ew_dv_integral = 0.0_f64;
     let mut sum_w2 = 0.0_f64;
     let mut ew_cont_dv = 0.0_f64;
@@ -262,7 +263,12 @@ pub fn compute_kinematics_with_continuum_err(
 
     for i in 0..n {
         let f_raw = flux[i];
-        let f = if f_raw.is_finite() { f_raw } else { 1.0 };
+        let f = if f_raw.is_finite() {
+            finite_flux_count += 1;
+            f_raw
+        } else {
+            1.0
+        };
         if f < SATURATION_FLUX_THRESHOLD {
             saturated = true;
         }
@@ -294,6 +300,12 @@ pub fn compute_kinematics_with_continuum_err(
         // in the integrated AOD column density (Savage & Sembach 1991; matches voigt_fit.rs).
         let t = -(f.max(FLUX_TAU_FLOOR)).ln();
         tau_a.push(t);
+    }
+
+    // An all-NaN / all-Inf flux spectrum carries no valid observations; avoid emitting
+    // fabricated continuum-noise error bars.
+    if finite_flux_count == 0 {
+        return SpectrumKinematics::default();
     }
 
     // Rest-frame equivalent width W_r [mÅ] = 1000 * (lambda_0 / c) * integral (1 - F) dv
@@ -344,7 +356,12 @@ pub fn compute_kinematics_with_continuum_err(
         };
     }
 
-    let v_centroid_kms = weighted_v_sum / total_tau_dv;
+    let raw_v_centroid = weighted_v_sum / total_tau_dv;
+    let v_centroid_kms = if raw_v_centroid.is_finite() {
+        raw_v_centroid
+    } else {
+        0.0
+    };
 
     // Apparent optical depth column density N_AOD [cm^-2] and Sembach & Savage (1992) dex errors
     let (log_n_aod, log_n_aod_err, log_n_aod_err_stat, log_n_aod_err_cont) =
@@ -352,13 +369,31 @@ pub fn compute_kinematics_with_continuum_err(
             let k_aod = AOD_CONST / (f_osc * lambda0_a);
             let n_aod = k_aod * total_tau_dv;
             if n_aod > 1.0 && n_aod.is_finite() {
-                let ln10 = std::f64::consts::LN_10;
+                let denom = total_tau_dv * std::f64::consts::LN_10;
                 // sigma(log10 N_a) = sigma(N_a) / (N_a * ln 10) = sigma(int tau dv) / (int tau dv * ln 10)
-                let err_stat =
-                    (tau_stat_var.sqrt() / (total_tau_dv * ln10)).min(MAX_LOG_N_AOD_ERR_DEX);
-                let err_cont =
-                    (tau_cont_dv / (total_tau_dv * ln10)).min(MAX_LOG_N_AOD_ERR_DEX);
-                let err_tot = err_stat.hypot(err_cont).min(MAX_LOG_N_AOD_ERR_DEX);
+                let (err_stat, err_cont) = if denom.is_finite() && denom > 0.0 {
+                    let s_raw = tau_stat_var.sqrt() / denom;
+                    let c_raw = tau_cont_dv / denom;
+                    let es = if s_raw.is_nan() {
+                        0.0
+                    } else {
+                        s_raw.min(MAX_LOG_N_AOD_ERR_DEX)
+                    };
+                    let ec = if c_raw.is_nan() {
+                        0.0
+                    } else {
+                        c_raw.min(MAX_LOG_N_AOD_ERR_DEX)
+                    };
+                    (es, ec)
+                } else {
+                    (0.0, 0.0)
+                };
+                let et_raw = err_stat.hypot(err_cont);
+                let err_tot = if et_raw.is_finite() {
+                    et_raw.min(MAX_LOG_N_AOD_ERR_DEX)
+                } else {
+                    0.0
+                };
                 (n_aod.log10(), err_tot, err_stat, err_cont)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -402,15 +437,23 @@ pub fn compute_kinematics_with_continuum_err(
     let dv90_kms = (v95_kms - v05_kms).abs();
 
     SpectrumKinematics {
-        ew_ma,
-        ew_err_ma,
-        ew_err_stat_ma,
-        ew_err_cont_ma,
-        dv90_kms,
-        v05_kms,
-        v95_kms,
+        ew_ma: if ew_ma.is_finite() { ew_ma } else { 0.0 },
+        ew_err_ma: if ew_err_ma.is_finite() { ew_err_ma } else { 0.0 },
+        ew_err_stat_ma: if ew_err_stat_ma.is_finite() {
+            ew_err_stat_ma
+        } else {
+            0.0
+        },
+        ew_err_cont_ma: if ew_err_cont_ma.is_finite() {
+            ew_err_cont_ma
+        } else {
+            0.0
+        },
+        dv90_kms: if dv90_kms.is_finite() { dv90_kms } else { 0.0 },
+        v05_kms: if v05_kms.is_finite() { v05_kms } else { 0.0 },
+        v95_kms: if v95_kms.is_finite() { v95_kms } else { 0.0 },
         v_centroid_kms,
-        log_n_aod,
+        log_n_aod: if log_n_aod.is_finite() { log_n_aod } else { 0.0 },
         log_n_aod_err,
         log_n_aod_err_stat,
         log_n_aod_err_cont,
@@ -463,20 +506,21 @@ pub fn compute_windowed_kinematics(
 
     let has_cont_err = continuum_err.is_some();
 
-    // Collect finite (v, F, sigma_C/C) samples in ascending velocity order.
-    let mut pairs: Vec<(f64, f64, f64)> = Vec::with_capacity(n);
+    // Collect finite (v, F, sigma_C/C, f_was_finite) samples in ascending velocity order.
+    let mut pairs: Vec<(f64, f64, f64, bool)> = Vec::with_capacity(n);
     for i in 0..n {
         let v = v_kms[i];
         if !v.is_finite() {
             continue;
         }
         let f_raw = flux[i];
-        let f = if f_raw.is_finite() { f_raw } else { 1.0 };
+        let f_is_finite = f_raw.is_finite();
+        let f = if f_is_finite { f_raw } else { 1.0 };
         let ce = continuum_err
             .and_then(|arr| arr.get(i).copied())
             .filter(|x| x.is_finite() && *x > 0.0)
             .unwrap_or(0.0);
-        pairs.push((v, f, ce));
+        pairs.push((v, f, ce, f_is_finite));
     }
     if pairs.len() < 2 {
         return SpectrumKinematics::default();
@@ -499,8 +543,9 @@ pub fn compute_windowed_kinematics(
     let mut sub_v: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
     let mut sub_f: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
     let mut sub_ce: Vec<f64> = Vec::with_capacity(if has_cont_err { pairs.len() + 2 } else { 0 });
+    let mut any_finite_in_window = false;
 
-    let push_point = |sv: &mut Vec<f64>, sf: &mut Vec<f64>, sce: &mut Vec<f64>, v: f64, f: f64, ce: f64| {
+    let mut push_point = |sv: &mut Vec<f64>, sf: &mut Vec<f64>, sce: &mut Vec<f64>, v: f64, f: f64, ce: f64, fin: bool| {
         if sv.last().is_some_and(|&last_v| (v - last_v).abs() <= EPS) {
             return;
         }
@@ -509,28 +554,34 @@ pub fn compute_windowed_kinematics(
         if has_cont_err {
             sce.push(ce);
         }
+        any_finite_in_window |= fin;
     };
 
     // Exact linear boundary interpolation when `lo` lies strictly inside the velocity grid.
     if lo > grid_min + EPS {
         for w in pairs.windows(2) {
-            let (v0, f0, c0) = w[0];
-            let (v1, f1, c1) = w[1];
+            let (v0, f0, c0, fin0) = w[0];
+            let (v1, f1, c1, fin1) = w[1];
             if lo >= v0 - EPS && lo <= v1 + EPS {
                 if (lo - v0).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0, fin0);
                 } else if (lo - v1).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1);
-                } else if (v1 - v0).abs() > EPS {
-                    let t = ((lo - v0) / (v1 - v0)).clamp(0.0, 1.0);
-                    push_point(
-                        &mut sub_v,
-                        &mut sub_f,
-                        &mut sub_ce,
-                        lo,
-                        f0 + t * (f1 - f0),
-                        c0 + t * (c1 - c0),
-                    );
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1, fin1);
+                } else {
+                    let dv = v1 - v0;
+                    let num = lo - v0;
+                    if dv.is_finite() && dv.abs() > EPS && num.is_finite() {
+                        let t = (num / dv).clamp(0.0, 1.0);
+                        push_point(
+                            &mut sub_v,
+                            &mut sub_f,
+                            &mut sub_ce,
+                            lo,
+                            f0 + t * (f1 - f0),
+                            c0 + t * (c1 - c0),
+                            fin0 || fin1,
+                        );
+                    }
                 }
                 break;
             }
@@ -538,39 +589,44 @@ pub fn compute_windowed_kinematics(
     }
 
     // Interior grid samples strictly inside [lo, hi].
-    for &(v, f, ce) in &pairs {
+    for &(v, f, ce, fin) in &pairs {
         if v >= lo - EPS && v <= hi + EPS {
-            push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v, f, ce);
+            push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v, f, ce, fin);
         }
     }
 
     // Exact linear boundary interpolation when `hi` lies strictly inside the velocity grid.
     if hi < grid_max - EPS {
         for w in pairs.windows(2) {
-            let (v0, f0, c0) = w[0];
-            let (v1, f1, c1) = w[1];
+            let (v0, f0, c0, fin0) = w[0];
+            let (v1, f1, c1, fin1) = w[1];
             if hi >= v0 - EPS && hi <= v1 + EPS {
                 if (hi - v0).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0);
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v0, f0, c0, fin0);
                 } else if (hi - v1).abs() <= EPS {
-                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1);
-                } else if (v1 - v0).abs() > EPS {
-                    let t = ((hi - v0) / (v1 - v0)).clamp(0.0, 1.0);
-                    push_point(
-                        &mut sub_v,
-                        &mut sub_f,
-                        &mut sub_ce,
-                        hi,
-                        f0 + t * (f1 - f0),
-                        c0 + t * (c1 - c0),
-                    );
+                    push_point(&mut sub_v, &mut sub_f, &mut sub_ce, v1, f1, c1, fin1);
+                } else {
+                    let dv = v1 - v0;
+                    let num = hi - v0;
+                    if dv.is_finite() && dv.abs() > EPS && num.is_finite() {
+                        let t = (num / dv).clamp(0.0, 1.0);
+                        push_point(
+                            &mut sub_v,
+                            &mut sub_f,
+                            &mut sub_ce,
+                            hi,
+                            f0 + t * (f1 - f0),
+                            c0 + t * (c1 - c0),
+                            fin0 || fin1,
+                        );
+                    }
                 }
                 break;
             }
         }
     }
 
-    if sub_v.len() < 2 {
+    if sub_v.len() < 2 || !any_finite_in_window {
         return SpectrumKinematics::default();
     }
 
@@ -656,8 +712,14 @@ fn solve_and_invert_spd(
 
     let mut diag_scale = 0.0_f64;
     for i in 0..m {
+        if !b_in[i].is_finite() {
+            return None;
+        }
         diag_scale = diag_scale.max(a_in[i][i].abs());
         for j in 0..m {
+            if !a_in[i][j].is_finite() {
+                return None;
+            }
             mat[i][j] = a_in[i][j];
         }
         inv[i][i] = 1.0;
@@ -711,10 +773,16 @@ fn solve_and_invert_spd(
         }
     }
 
-    // Symmetrize inverse covariance numerically
+    // Symmetrize inverse covariance numerically and reject any non-finite solution
     for i in 0..m {
+        if !rhs[i].is_finite() || !inv[i][i].is_finite() {
+            return None;
+        }
         for j in (i + 1)..m {
             let avg = 0.5 * (inv[i][j] + inv[j][i]);
+            if !avg.is_finite() {
+                return None;
+            }
             inv[i][j] = avg;
             inv[j][i] = avg;
         }
@@ -1077,14 +1145,27 @@ pub fn fit_legendre_continuum(
         rss += r * r;
         chi2 += (r / sigmas[i]).powi(2);
     }
-    let reduced_chi2 = chi2 / dof;
+    let raw_reduced_chi2 = chi2 / dof;
+    let reduced_chi2 = if raw_reduced_chi2.is_finite() {
+        raw_reduced_chi2
+    } else {
+        0.0
+    };
 
     // If no formal flux_err was supplied, scale covariance by empirical residual variance s^2 = RSS / dof
     if !has_formal_err {
         let s2 = rss / dof;
-        for row in cov.iter_mut().take(m) {
-            for val in row.iter_mut().take(m) {
-                *val *= s2;
+        if s2.is_finite() {
+            for row in cov.iter_mut().take(m) {
+                for val in row.iter_mut().take(m) {
+                    *val *= s2;
+                }
+            }
+        } else {
+            for row in cov.iter_mut().take(m) {
+                for val in row.iter_mut().take(m) {
+                    *val = 0.0;
+                }
             }
         }
     }
@@ -1110,21 +1191,29 @@ pub fn fit_legendre_continuum(
             }
             var_c += p[r] * cov_p;
         }
-        let sig_c = var_c.max(0.0).sqrt();
+        let raw_sig_c = var_c.max(0.0).sqrt();
+        let sig_c = if raw_sig_c.is_finite() {
+            raw_sig_c
+        } else {
+            0.0
+        };
 
-        continuum_curve.push(c_val);
+        let c_valid = c_val.is_finite();
+        continuum_curve.push(if c_valid { c_val } else { 1.0 });
         continuum_err.push(sig_c);
 
-        if c_val.is_finite() && c_val.abs() > 1e-12 {
+        if c_valid && c_val.abs() > 1e-12 {
             let abs_c = c_val.abs();
             let f_norm = if flux[i].is_finite() {
                 flux[i] / c_val
             } else {
                 1.0
             };
-            normalized_flux.push(f_norm);
-            normalized_err.push(sigmas[i] / abs_c);
-            continuum_rel_err.push(sig_c / abs_c);
+            normalized_flux.push(if f_norm.is_finite() { f_norm } else { 1.0 });
+            let n_err = sigmas[i] / abs_c;
+            normalized_err.push(if n_err.is_finite() { n_err } else { sigmas[i] });
+            let rel_err = sig_c / abs_c;
+            continuum_rel_err.push(if rel_err.is_finite() { rel_err } else { 0.0 });
         } else {
             normalized_flux.push(1.0);
             normalized_err.push(sigmas[i]);
@@ -1474,10 +1563,11 @@ fn interp_sorted(xs: &[f64], ys: &[f64], x_target: f64) -> f64 {
     let x0 = xs[idx - 1];
     let x1 = xs[idx];
     let dx = x1 - x0;
-    if dx.abs() <= 1e-12 {
+    let num = x_target - x0;
+    if !dx.is_finite() || dx.abs() <= 1e-12 || !num.is_finite() {
         return ys[idx];
     }
-    let t = ((x_target - x0) / dx).clamp(0.0, 1.0);
+    let t = (num / dx).clamp(0.0, 1.0);
     ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
 }
 
@@ -1536,6 +1626,39 @@ pub fn compute_velocity_xcorr(
         return VelocityXcorrResult::default();
     }
 
+    // Pearson correlation is strictly invariant under positive rescaling; guard only when
+    // extreme magnitudes (> 1e100) could overflow squared deviations (xa * xa) to Inf.
+    let mut scale_a = 1.0_f64;
+    let mut scale_b = 1.0_f64;
+    if samples.iter().any(|s| s.1 > 1e100 || s.2 > 1e100) {
+        let max_a = samples.iter().map(|s| s.1).fold(0.0_f64, f64::max);
+        let max_b = samples.iter().map(|s| s.2).fold(0.0_f64, f64::max);
+        if max_a > 1e100 && max_a.is_finite() {
+            scale_a = max_a;
+            for s in &mut samples {
+                s.1 /= max_a;
+            }
+        }
+        if max_b > 1e100 && max_b.is_finite() {
+            scale_b = max_b;
+            for s in &mut samples {
+                s.2 /= max_b;
+            }
+        }
+    }
+    // Scale variance guards consistently with rescaling while retaining exact 1e-12
+    // semantics when unscaled and rejecting f64 roundoff noise when rescaled.
+    let var_guard_a = if scale_a > 1.0 {
+        ((1e-12 / scale_a) / scale_a).max(1e-26)
+    } else {
+        1e-12
+    };
+    let var_guard_b = if scale_b > 1.0 {
+        ((1e-12 / scale_b) / scale_b).max(1e-26)
+    } else {
+        1e-12
+    };
+
     let dv = span / ((n - 1) as f64);
 
     // Check grid uniformity; resample linearly onto a uniform grid if non-uniform.
@@ -1585,7 +1708,7 @@ pub fn compute_velocity_xcorr(
     let mean_b_all = db.iter().sum::<f64>() / (n as f64);
     let var_a_all = da.iter().map(|&x| (x - mean_a_all).powi(2)).sum::<f64>();
     let var_b_all = db.iter().map(|&x| (x - mean_b_all).powi(2)).sum::<f64>();
-    if var_a_all <= 1e-12 || var_b_all <= 1e-12 {
+    if var_a_all <= var_guard_a || var_b_all <= var_guard_b {
         for k in -max_lag_pix..=max_lag_pix {
             lags_kms.push((k as f64) * dv);
             xi.push(0.0);
@@ -1650,8 +1773,13 @@ pub fn compute_velocity_xcorr(
             den_b += xb * xb;
         }
 
-        let r = if den_a > 1e-12 && den_b > 1e-12 {
-            (num / (den_a.sqrt() * den_b.sqrt())).clamp(-1.0, 1.0)
+        let r = if den_a > var_guard_a && den_b > var_guard_b {
+            let raw = num / (den_a.sqrt() * den_b.sqrt());
+            if raw.is_finite() {
+                raw.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -1892,6 +2020,11 @@ pub fn compute_radial_ensemble_stats(
     bin_edges_kpc: &[f64],
     log_n_threshold: f64,
 ) -> RadialEnsembleStats {
+    let eff_threshold = if log_n_threshold.is_finite() {
+        log_n_threshold
+    } else {
+        0.0
+    };
     let valid_samples: Vec<EnsembleSightlineSample> = samples
         .iter()
         .copied()
@@ -1917,13 +2050,22 @@ pub fn compute_radial_ensemble_stats(
             .map(|s| s.b_kpc)
             .fold(0.0_f64, f64::max);
         let top = if max_b > 0.0 {
-            (max_b / 10.0).ceil() * 10.0
+            let rounded = (max_b / 10.0).ceil() * 10.0;
+            if rounded.is_finite() && rounded > 0.0 {
+                rounded
+            } else {
+                max_b
+            }
         } else {
             250.0
         };
         let n_auto = 5usize;
+        let step = top / (n_auto as f64);
         edges = (0..=n_auto)
-            .map(|i| (i as f64) * top / (n_auto as f64))
+            .map(|i| {
+                let e = (i as f64) * step;
+                if e.is_finite() { e } else { top }
+            })
             .collect();
     }
 
@@ -1953,7 +2095,7 @@ pub fn compute_radial_ensemble_stats(
             let ln = s.log_n;
             vals.push(ln);
             all_log_n.push(ln);
-            if ln >= log_n_threshold {
+            if ln >= eff_threshold {
                 n_det += 1;
             }
         }
@@ -2013,7 +2155,7 @@ pub fn compute_radial_ensemble_stats(
     RadialEnsembleStats {
         halo_name: halo_name.trim().to_string(),
         ion: ion.trim().to_string(),
-        log_n_threshold,
+        log_n_threshold: eff_threshold,
         total_rays,
         total_detected,
         overall_median_log_n,
@@ -4929,5 +5071,403 @@ mod tests {
             "identical 1e100-scale signals must yield r_max ~ 1.0, got {}",
             res_big.r_max
         );
+    }
+
+    #[test]
+    fn test_r7_kinematics_all_nan_empty_single_constant_and_extreme_flux() {
+        // Empty, single-point, mismatched lengths, duplicate velocities
+        assert_eq!(compute_kinematics(&[], &[], 1215.6701, 0.4164, 30.0), SpectrumKinematics::default());
+        assert_eq!(compute_kinematics(&[0.0], &[0.5], 1215.6701, 0.4164, 30.0), SpectrumKinematics::default());
+        assert_eq!(compute_kinematics(&[0.0], &[0.5, 0.2], 1215.6701, 0.4164, 30.0), SpectrumKinematics::default());
+        let dup = compute_kinematics(&[5.0, 5.0, 5.0], &[0.02, 0.02, 0.02], 1215.6701, 0.4164, 30.0);
+        assert_eq!(dup.ew_ma, 0.0);
+        assert_eq!(dup.dv90_kms, 0.0);
+        assert_eq!(dup.v_centroid_kms, 0.0);
+        assert_eq!(dup.log_n_aod, 0.0);
+        assert!(dup.saturated);
+
+        // All-NaN / all-+Inf / all--Inf flux must return exact default (zero fabricated error bars)
+        let v = uniform_grid(-50.0, 50.0, 10.0);
+        let ce = vec![0.02; v.len()];
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bad_flux = vec![bad_val; v.len()];
+            let k = compute_kinematics_with_continuum_err(&v, &bad_flux, 1031.9261, 0.1325, 30.0, Some(&ce));
+            assert_eq!(k, SpectrumKinematics::default(), "all-{bad_val} flux must return default");
+        }
+
+        // Partial NaN/Inf flux preserves exact parity with replacing isolated non-finite samples by 1.0
+        let mut f_part = vec![1.0, 0.8, 0.3, 0.8, 1.0];
+        let f_ref = f_part.clone();
+        f_part[0] = f64::NAN;
+        f_part[4] = f64::INFINITY;
+        let vp = [-20.0, -10.0, 0.0, 10.0, 20.0];
+        assert_eq!(
+            compute_kinematics(&vp, &f_part, 1031.9261, 0.1325, 25.0),
+            compute_kinematics(&vp, &f_ref, 1031.9261, 0.1325, 25.0)
+        );
+
+        // Constant zero, negative, unity, and overshoot flux
+        let k_zero = compute_kinematics(&vp, &[0.0; 5], 1031.9261, 0.1325, 25.0);
+        assert!(k_zero.saturated);
+        assert!(k_zero.ew_ma > 0.0 && k_zero.ew_ma.is_finite());
+        assert!((k_zero.dv90_kms - 36.0).abs() < 1e-12);
+        assert!((k_zero.v_centroid_kms).abs() < 1e-12);
+        assert!(k_zero.log_n_aod > 0.0 && k_zero.log_n_aod.is_finite());
+
+        let k_neg = compute_kinematics(&vp, &[-0.5; 5], 1031.9261, 0.1325, 25.0);
+        assert!(k_neg.saturated);
+        assert!(k_neg.ew_ma > k_zero.ew_ma && k_neg.ew_ma.is_finite());
+        assert_eq!(k_neg.log_n_aod, k_zero.log_n_aod);
+
+        let k_one = compute_kinematics(&vp, &[1.0; 5], 1031.9261, 0.1325, 25.0);
+        assert_eq!(k_one.ew_ma, 0.0);
+        assert_eq!(k_one.dv90_kms, 0.0);
+        assert_eq!(k_one.log_n_aod, 0.0);
+        assert!(!k_one.saturated);
+
+        let k_high = compute_kinematics(&vp, &[2.0; 5], 1031.9261, 0.1325, 25.0);
+        assert_eq!(k_high.ew_ma, 0.0);
+        assert_eq!(k_high.dv90_kms, 0.0);
+        assert_eq!(k_high.log_n_aod, 0.0);
+
+        // Zero / negative / non-finite atomic parameters and SNR
+        for bad_lam in [0.0, -100.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(compute_kinematics(&vp, &[0.5; 5], bad_lam, 0.1325, 25.0), SpectrumKinematics::default());
+        }
+        for bad_f in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let kf = compute_kinematics(&vp, &[0.5; 5], 1031.9261, bad_f, 25.0);
+            assert_eq!(kf.log_n_aod, 0.0);
+            assert_eq!(kf.log_n_aod_err, 0.0);
+            assert!(kf.ew_ma > 0.0 && kf.ew_ma.is_finite());
+        }
+        for bad_snr in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let ks = compute_kinematics(&vp, &[0.5; 5], 1031.9261, 0.1325, bad_snr);
+            assert_eq!(ks.ew_err_stat_ma, 0.0);
+            assert_eq!(ks.log_n_aod_err_stat, 0.0);
+        }
+
+        // Extreme negative flux and huge finite velocity grid must never leak NaN or Inf
+        let k_huge_neg = compute_kinematics_with_continuum_err(
+            &[0.0, 10.0],
+            &[-f64::MAX, -f64::MAX],
+            1031.9261,
+            0.1325,
+            10.0,
+            Some(&[1e308, 1e308]),
+        );
+        assert!(k_huge_neg.ew_ma.is_finite());
+        assert!(k_huge_neg.ew_err_ma.is_finite());
+        assert!(k_huge_neg.v_centroid_kms.is_finite());
+        assert!(k_huge_neg.log_n_aod.is_finite());
+        assert!(k_huge_neg.log_n_aod_err.is_finite());
+
+        let k_huge_v = compute_kinematics_with_continuum_err(
+            &[1.0e160, 2.0e160],
+            &[0.5, 0.5],
+            1031.9261,
+            0.1325,
+            10.0,
+            Some(&[1e200, 1e200]),
+        );
+        for val in [
+            k_huge_v.ew_ma,
+            k_huge_v.ew_err_ma,
+            k_huge_v.ew_err_stat_ma,
+            k_huge_v.ew_err_cont_ma,
+            k_huge_v.dv90_kms,
+            k_huge_v.v05_kms,
+            k_huge_v.v95_kms,
+            k_huge_v.v_centroid_kms,
+            k_huge_v.log_n_aod,
+            k_huge_v.log_n_aod_err,
+            k_huge_v.log_n_aod_err_stat,
+            k_huge_v.log_n_aod_err_cont,
+        ] {
+            assert!(val.is_finite(), "non-finite output leaked: {val}");
+        }
+
+        // total_tau_dv finite ~1e308 where total_tau_dv * LN_10 overflows to Inf while n_aod stays finite
+        let k_tau_ovf = compute_kinematics_with_continuum_err(
+            &[0.0, 1.0e307],
+            &[0.0, 0.0],
+            1.0e16,
+            1.0,
+            10.0,
+            Some(&[1.0, 1.0]),
+        );
+        assert!(k_tau_ovf.log_n_aod.is_finite() && k_tau_ovf.log_n_aod > 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err, 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err_stat, 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err_cont, 0.0);
+    }
+
+    #[test]
+    fn test_r7_windowed_kinematics_all_nan_window_and_extreme_edges() {
+        // Spectrum with finite data outside [-20, 20] but all-NaN inside [-20, 20]
+        let v = [-60.0, -40.0, -20.0, 0.0, 20.0, 40.0, 60.0];
+        let f = [0.5, 0.5, f64::NAN, f64::NAN, f64::NAN, 0.5, 0.5];
+        let w_nan = compute_windowed_kinematics(&v, &f, -20.0, 20.0, 1031.9261, 0.1325, 25.0, None);
+        assert_eq!(w_nan, SpectrumKinematics::default());
+
+        // Sub-pixel window entirely inside an all-NaN segment must also return default
+        let w_sub_nan = compute_windowed_kinematics(&v, &f, -15.0, 15.0, 1031.9261, 0.1325, 25.0, None);
+        assert_eq!(w_sub_nan, SpectrumKinematics::default());
+
+        // All-NaN spectrum and single-point spectrum
+        assert_eq!(
+            compute_windowed_kinematics(&v, &[f64::NAN; 7], -50.0, 50.0, 1031.9261, 0.1325, 25.0, None),
+            SpectrumKinematics::default()
+        );
+        assert_eq!(
+            compute_windowed_kinematics(&[0.0], &[0.5], -10.0, 10.0, 1031.9261, 0.1325, 25.0, None),
+            SpectrumKinematics::default()
+        );
+
+        // Extreme opposite-sign velocity bounds overflowing v1 - v0 must stay finite
+        let w_ext = compute_windowed_kinematics(
+            &[-1.0e308, 1.0e308],
+            &[0.5, 0.5],
+            -1.0e307,
+            1.0e307,
+            1031.9261,
+            0.1325,
+            25.0,
+            None,
+        );
+        assert!(w_ext.ew_ma.is_finite());
+        assert!(w_ext.v_centroid_kms.is_finite());
+        assert!(w_ext.log_n_aod.is_finite());
+    }
+
+    #[test]
+    fn test_r7_legendre_continuum_empty_single_constant_zero_negative_all_nan() {
+        // Empty
+        let empty = fit_legendre_continuum(&[], &[], &[], &[], 2, 3.0, 5);
+        assert_eq!(empty.n_anchor_pixels, 0);
+        assert!(empty.continuum_curve.is_empty());
+
+        // Single-point with and without formal error
+        let s_err = fit_legendre_continuum(&[0.0], &[2.5], &[0.1], &[], 3, 3.0, 5);
+        assert_eq!(s_err.degree, 0);
+        assert_eq!(s_err.n_anchor_pixels, 1);
+        assert!((s_err.continuum_curve[0] - 2.5).abs() < 1e-12);
+        assert!((s_err.continuum_err[0] - 0.1).abs() < 1e-12);
+        assert!((s_err.normalized_flux[0] - 1.0).abs() < 1e-12);
+
+        let s_noerr = fit_legendre_continuum(&[0.0], &[2.5], &[], &[], 2, 3.0, 5);
+        assert!((s_noerr.continuum_curve[0] - 2.5).abs() < 1e-12);
+        assert!(s_noerr.continuum_err[0] < 1e-14);
+
+        // All-NaN / all-Inf flux
+        let v = uniform_grid(-50.0, 50.0, 10.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let f_bad = vec![bad; v.len()];
+            let res = fit_legendre_continuum(&v, &f_bad, &[], &[], 1, 3.0, 5);
+            assert_eq!(res.n_anchor_pixels, 0);
+            assert!(res.continuum_curve.iter().all(|&x| x == 1.0));
+            assert!(res.normalized_flux.iter().all(|&x| x == 1.0));
+        }
+
+        // Zero continuum flux -> no division by zero
+        let f_zero = vec![0.0; v.len()];
+        let r_zero = fit_legendre_continuum(&v, &f_zero, &vec![0.05; v.len()], &[], 1, 3.0, 5);
+        assert!(r_zero.continuum_curve.iter().all(|x| x.is_finite() && x.abs() < 1e-12));
+        assert!(r_zero.normalized_flux.iter().all(|&x| x == 1.0));
+        assert!(r_zero.continuum_rel_err.iter().all(|&x| x == 0.0));
+        assert!(r_zero.reduced_chi2.is_finite());
+
+        // Negative continuum flux -> exact negative fit and finite normalized output
+        let f_neg: Vec<f64> = v.iter().map(|&vi| -2.0 - 0.001 * vi).collect();
+        let r_neg = fit_legendre_continuum(&v, &f_neg, &vec![0.05; v.len()], &[], 1, 3.0, 5);
+        for i in 0..v.len() {
+            assert!((r_neg.continuum_curve[i] - f_neg[i]).abs() < 1e-9);
+            assert!((r_neg.normalized_flux[i] - 1.0).abs() < 1e-9);
+            assert!(r_neg.normalized_err[i].is_finite() && r_neg.normalized_err[i] > 0.0);
+            assert!(r_neg.continuum_rel_err[i].is_finite() && r_neg.continuum_rel_err[i] >= 0.0);
+        }
+
+        // Extreme flux overflowing normal equations b_in and residual variance s2
+        let f_huge = vec![1.0e295; v.len()];
+        let r_huge_err = fit_legendre_continuum(&v, &f_huge, &vec![1.0e-12; v.len()], &[], 2, 3.0, 3);
+        assert!(r_huge_err.coeffs.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.continuum_curve.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.continuum_err.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.continuum_rel_err.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.normalized_flux.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.normalized_err.iter().all(|x| x.is_finite()));
+        assert!(r_huge_err.reduced_chi2.is_finite());
+
+        let r_huge_noerr = fit_legendre_continuum(&v, &f_huge, &[], &[], 2, 3.0, 3);
+        assert!(r_huge_noerr.continuum_err.iter().all(|x| x.is_finite()));
+        assert!(r_huge_noerr.reduced_chi2.is_finite());
+    }
+
+    #[test]
+    fn test_r7_velocity_xcorr_empty_single_constant_nan_and_overflow_scale() {
+        assert_eq!(compute_velocity_xcorr(&[], &[], &[], 100.0), VelocityXcorrResult::default());
+        assert_eq!(compute_velocity_xcorr(&[0.0], &[0.5], &[0.5], 100.0), VelocityXcorrResult::default());
+        assert_eq!(compute_velocity_xcorr(&[0.0, 10.0], &[0.5, 0.2], &[0.5, 0.2], 100.0), VelocityXcorrResult::default());
+
+        let v = [-100.0, -50.0, 0.0, 50.0, 100.0];
+        // Duplicate velocities -> span == 0 => default
+        assert_eq!(compute_velocity_xcorr(&[1.0; 5], &[0.5; 5], &[0.2; 5], 100.0), VelocityXcorrResult::default());
+
+        // All-NaN / constant zero / constant negative / constant unity
+        for f in [
+            [f64::NAN; 5],
+            [f64::INFINITY; 5],
+            [0.0; 5],
+            [-1.0; 5],
+            [1.0; 5],
+        ] {
+            let res = compute_velocity_xcorr(&v, &f, &f, 100.0);
+            assert_eq!(res.r_max, 0.0);
+            assert_eq!(res.fwhm_kms, 0.0);
+            assert!(!res.aligned);
+            assert!(res.xi.iter().all(|&x| x == 0.0));
+        }
+
+        // Extreme magnitude (> 1e154) signals must rescale safely without NaN/Inf overflow
+        for scale in [1.0e200_f64, 1.0e308_f64] {
+            let f_big = [1.0, 0.0, -scale, 0.0, 1.0];
+            let res = compute_velocity_xcorr(&v, &f_big, &f_big, 250.0);
+            assert!(res.aligned, "scale {scale:e} should align");
+            assert!((res.r_max - 1.0).abs() < 1e-9, "scale {scale:e}: r_max={}", res.r_max);
+            assert!(res.dv_peak_kms.is_finite() && res.dv_peak_kms.abs() < 1e-9);
+            assert!(res.fwhm_kms.is_finite() && res.fwhm_kms >= 0.0);
+            assert!(res.xi.iter().all(|x| x.is_finite()));
+        }
+
+        // Small relative variation at > 1e100 magnitude must preserve correlation (not trigger unscaled 1e-12 guard)
+        for (base, peak) in [
+            (-1.0e101_f64, -1.00000001e101_f64),
+            (-1.0e200_f64, -1.00000001e200_f64),
+            (-1.0e308_f64, -1.00000001e308_f64),
+        ] {
+            let f_small_rel = [base, base, peak, base, base];
+            let res = compute_velocity_xcorr(&v, &f_small_rel, &f_small_rel, 250.0);
+            assert!(res.aligned, "base {base:e} should align");
+            assert!((res.r_max - 1.0).abs() < 1e-9, "base {base:e}: r_max={}", res.r_max);
+            assert!(res.dv_peak_kms.is_finite() && res.dv_peak_kms.abs() < 1e-9);
+
+            // Mixed scaling: extreme-magnitude flux_a paired with normal-magnitude flux_b
+            let f_norm = [1.0, 1.0, 0.5, 1.0, 1.0];
+            let res_mixed = compute_velocity_xcorr(&v, &f_small_rel, &f_norm, 250.0);
+            assert!(res_mixed.aligned, "mixed scale {base:e} should align");
+            assert!((res_mixed.r_max - 1.0).abs() < 1e-9, "mixed r_max={}", res_mixed.r_max);
+        }
+
+        // Constant extreme-magnitude signal (and constant sub-window) must remain flat/zero
+        let v50: Vec<f64> = (0..50).map(|i| -250.0 + (i as f64) * 10.0).collect();
+        let f_const_big = vec![-1.0e200_f64; 50];
+        let res_const_big = compute_velocity_xcorr(&v50, &f_const_big, &f_const_big, 250.0);
+        assert!(!res_const_big.aligned);
+        assert_eq!(res_const_big.r_max, 0.0);
+        assert!(res_const_big.xi.iter().all(|&x| x == 0.0));
+
+        let mut f_sub_a = vec![-1.0e200_f64; 50];
+        f_sub_a[0] = 1.0;
+        let mut f_sub_b = vec![-1.0e200_f64; 50];
+        f_sub_b[49] = 1.0;
+        let res_sub = compute_velocity_xcorr(&v50, &f_sub_a, &f_sub_b, 250.0);
+        // Lag k = -1 pairs f_sub_a[1..50] with f_sub_b[0..49] (both constant -1e200) -> must be 0.0
+        let k_neg1_idx = res_sub
+            .lags_kms
+            .iter()
+            .position(|&lag| (lag + 10.0).abs() < 1e-6)
+            .expect("lag -10 km/s present");
+        assert_eq!(res_sub.xi[k_neg1_idx], 0.0);
+    }
+
+    #[test]
+    fn test_r7_radial_ensemble_azimuthal_cog_and_thermal_edge_cases() {
+        // Empty, single-point, all-NaN/+Inf, and all-zero-column (-Inf) radial ensembles
+        let empty = compute_radial_ensemble_stats("h", "OVI", &[], &[0.0, 100.0], 13.5);
+        assert_eq!(empty.total_rays, 0);
+        assert_eq!(empty.overall_median_log_n, None);
+        assert_eq!(empty.overall_covering_fraction, 0.0);
+
+        let all_bad = compute_radial_ensemble_stats(
+            "h",
+            "OVI",
+            &[
+                EnsembleSightlineSample { b_kpc: 10.0, log_n: f64::NAN },
+                EnsembleSightlineSample { b_kpc: 20.0, log_n: f64::INFINITY },
+                EnsembleSightlineSample { b_kpc: f64::NAN, log_n: 14.0 },
+                EnsembleSightlineSample { b_kpc: -5.0, log_n: 14.0 },
+            ],
+            &[0.0, 100.0],
+            13.5,
+        );
+        assert_eq!(all_bad.total_rays, 0);
+
+        let all_zero = compute_radial_ensemble_stats(
+            "h",
+            "OVI",
+            &[EnsembleSightlineSample { b_kpc: 10.0, log_n: f64::NEG_INFINITY }],
+            &[0.0, 100.0],
+            f64::NAN,
+        );
+        assert_eq!(all_zero.total_rays, 1);
+        assert_eq!(all_zero.total_detected, 0);
+        assert_eq!(all_zero.log_n_threshold, 0.0);
+        assert_eq!(all_zero.overall_median_log_n, None);
+        let json = serde_json::to_string(&all_zero).expect("serialize RadialEnsembleStats");
+        let _: RadialEnsembleStats = serde_json::from_str(&json).expect("deserialize");
+
+        let huge_b = compute_radial_ensemble_stats(
+            "h",
+            "OVI",
+            &[EnsembleSightlineSample { b_kpc: f64::MAX, log_n: 14.0 }],
+            &[],
+            13.5,
+        );
+        assert!(huge_b.bins.iter().all(|b| b.b_min_kpc.is_finite() && b.b_max_kpc.is_finite()));
+        assert_eq!(huge_b.total_rays, 1);
+
+        // Wilson CI boundaries including k > n
+        assert_eq!(wilson_ci68(0, 0), (0.0, 0.0));
+        let (lo, hi) = wilson_ci68(5, 3);
+        assert!(lo >= 0.0 && lo <= hi && hi == 1.0);
+
+        // Azimuthal profile: single-point, all--Inf, non-finite threshold and azimuth
+        let az_single = compute_azimuthal_profile(&[15.0], &[14.2], f64::NAN, 3);
+        assert_eq!(az_single.total_rays, 1);
+        assert_eq!(az_single.threshold, 0.0);
+        assert_eq!(az_single.major_median, Some(14.2));
+        assert_eq!(az_single.minor_median, None);
+        assert_eq!(az_single.p_value, 1.0);
+
+        let az_inf = compute_azimuthal_profile(
+            &[10.0, 80.0, f64::NAN],
+            &[f64::NEG_INFINITY, f64::NEG_INFINITY, 14.0],
+            13.5,
+            3,
+        );
+        assert_eq!(az_inf.total_rays, 2);
+        assert_eq!(az_inf.major_median, None);
+        assert_eq!(az_inf.minor_median, None);
+        assert_eq!(az_inf.delta_log_n, None);
+        assert_eq!(az_inf.p_value, 1.0);
+
+        // CoG and thermal decomposition degenerate / extreme inputs
+        assert_eq!(curve_of_growth_ew_ma(f64::NAN, 20.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(14.0, 0.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(14.0, -5.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(-400.0, 20.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        let ew_tiny = curve_of_growth_ew_ma(-300.0, 20.0, 1215.67, 0.4164, 6.265e8);
+        assert!(ew_tiny.is_finite() && ew_tiny >= 0.0);
+        assert!(curve_of_growth_ew_ma(300.0, 20.0, 1215.67, 0.4164, 6.265e8).is_finite());
+
+        for (bl, ml, bh, mh) in [
+            (0.0, 1.0, 10.0, 12.0),
+            (f64::NAN, 1.0, 10.0, 12.0),
+            (20.0, 12.0, 10.0, 12.0),
+            (10.0, 1.0, 15.0, 12.0),
+        ] {
+            let d = decompose_thermal_turbulent(bl, 1.0, ml, bh, 1.0, mh);
+            assert_eq!(d.regime, ThermalRegime::MultiphaseUnresolved);
+            assert_eq!(d.temperature_k, None);
+        }
     }
 }

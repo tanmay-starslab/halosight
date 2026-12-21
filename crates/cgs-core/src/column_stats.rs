@@ -86,7 +86,8 @@ pub fn absorption_path_per_kpc(h0_kms_mpc: f64, redshift: f64) -> f64 {
         return 0.0;
     }
     let a_inv = 1.0 + redshift.max(0.0);
-    h0_kms_mpc / C_KMS / KPC_PER_MPC * a_inv * a_inv * a_inv
+    let res = h0_kms_mpc / C_KMS / KPC_PER_MPC * a_inv * a_inv * a_inv;
+    if res.is_finite() { res } else { 0.0 }
 }
 
 /// Default `log10 N` thresholds: the COS-Halos covering-fraction limits for O VI
@@ -143,12 +144,14 @@ pub fn column_statistics(
     };
     let nb = cfg.n_radial_bins.clamp(1, MAX_RADIAL_BINS);
     let dr = r_max / nb as f64;
-    let do_radial = pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() && width > 0;
-    let scale = if do_radial {
-        pix_kpc / (rvir * dr)
+    let edge_dr = if dr.is_finite() && dr > 0.0 { dr } else { 0.0 };
+    let raw_scale = if edge_dr > 0.0 && pix_kpc > 0.0 && width > 0 {
+        pix_kpc / (rvir * edge_dr)
     } else {
         0.0
     };
+    let do_radial = raw_scale.is_finite() && raw_scale > 0.0;
+    let scale = if do_radial { raw_scale } else { 0.0 };
     let nb_f = nb as f64;
     let nb_sq = nb_f * nb_f;
 
@@ -313,7 +316,18 @@ pub fn column_statistics(
         cddf_log_n,
         cddf,
         cddf_count,
-        r_rvir_edges: (0..=nb).map(|i| i as f64 * dr).collect(),
+        r_rvir_edges: (0..=nb)
+            .map(|i| {
+                let e = i as f64 * edge_dr;
+                if e.is_finite() {
+                    e
+                } else if r_max.is_finite() {
+                    r_max
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
         pixels_per_bin: bins.iter().map(Vec::len).collect(),
         log_n_p16: bins.iter().map(|b| percentile_sorted(b, 0.16)).collect(),
         log_n_p50: bins.iter().map(|b| percentile_sorted(b, 0.50)).collect(),
@@ -714,5 +728,154 @@ mod tests {
         assert_eq!(empty.n_pixels, 0);
         assert!(empty.cddf.is_empty());
         assert!(empty.pixels_per_bin.iter().all(|&n| n == 0));
+    }
+
+    #[test]
+    fn test_r7_column_stats_empty_single_zero_negative_all_nan() {
+        let c = cfg(vec![13.5]);
+
+        // Zero width, zero height, and overflowing width*height with empty slice
+        for (vals, w, h) in [
+            (&[][..], 0, 0),
+            (&[][..], 4, 0),
+            (&[][..], 0, 4),
+            (&[][..], usize::MAX, 2),
+        ] {
+            let s = column_statistics(vals, w, h, &c);
+            assert_eq!(s.n_pixels, 0);
+            assert!(s.cddf.is_empty());
+            assert!(s.pixels_per_bin.iter().all(|&n| n == 0));
+            assert!(s.log_n_p50.iter().all(Option::is_none));
+            assert!(s.covering[0].f_c.iter().all(Option::is_none));
+            assert!(s.covering[0].f_c_cumulative.iter().all(Option::is_none));
+        }
+
+        // Overflowing width*height with non-empty slice clamps to values.len() without panic
+        let ovf_buf = column_statistics(&[1.0e14_f32], usize::MAX, 2, &c);
+        assert_eq!(ovf_buf.n_pixels, 1);
+        assert!(ovf_buf.r_rvir_edges.iter().all(|e| e.is_finite()));
+
+        // Truncated buffer with partial row
+        let trunc = column_statistics(&[1.0e14_f32; 5], 4, 3, &c);
+        assert_eq!(trunc.n_pixels, 5);
+        assert_eq!(trunc.cddf_count, vec![5]);
+
+        // Single-pixel map: finite detection, zero, negative, and non-finite
+        let s1 = column_statistics(&[1.0e14_f32], 1, 1, &c);
+        assert_eq!(s1.n_pixels, 1);
+        assert_eq!(s1.pixels_per_bin[0], 1);
+        assert_eq!(s1.pixels_per_bin[1..].iter().sum::<usize>(), 0);
+        assert!(s1.log_n_p50[0].is_some_and(|v| (v - 14.0).abs() < 1e-5));
+        assert_eq!(s1.log_n_p50[1], None);
+        assert_eq!(s1.covering[0].f_c[0], Some(1.0));
+        assert_eq!(s1.covering[0].f_c[1], None);
+        assert_eq!(s1.covering[0].f_c_cumulative[1], Some(1.0));
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let sb = column_statistics(&[bad], 1, 1, &c);
+            assert_eq!(sb.n_pixels, 0);
+            assert!(sb.cddf.is_empty());
+            assert!(sb.pixels_per_bin.iter().all(|&n| n == 0));
+            assert!(sb.log_n_p50.iter().all(Option::is_none));
+            assert!(sb.covering[0].f_c.iter().all(Option::is_none));
+            assert!(sb.covering[0].f_c_cumulative.iter().all(Option::is_none));
+        }
+
+        // All-zero (0.0, -0.0) and all-negative maps: zero-weight cells are censored, never fabricated 0.0
+        for zero_val in [0.0_f32, -0.0_f32, -1.0e5_f32] {
+            let mut cz = cfg(vec![-10.0, 13.5]);
+            cz.n_radial_bins = 2;
+            let sz = column_statistics(&[zero_val; 16], 4, 4, &cz);
+            assert_eq!(sz.n_pixels, 16);
+            assert!(sz.cddf.is_empty());
+            assert!(sz.log_n_p16.iter().all(Option::is_none));
+            assert!(sz.log_n_p50.iter().all(Option::is_none));
+            assert!(sz.log_n_p84.iter().all(Option::is_none));
+            for cov in &sz.covering {
+                assert!(cov.f_c.iter().all(|&v| v == Some(0.0)));
+                assert!(cov.f_c_cumulative.iter().all(|&v| v == Some(0.0)));
+            }
+        }
+
+        // All-NaN / all-Inf maps
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let sa = column_statistics(&[bad; 16], 4, 4, &c);
+            assert_eq!(sa.n_pixels, 0);
+            assert!(sa.cddf.is_empty());
+            assert!(sa.pixels_per_bin.iter().all(|&n| n == 0));
+            assert!(sa.log_n_p50.iter().all(Option::is_none));
+            assert!(sa.covering[0].f_c.iter().all(Option::is_none));
+            assert!(sa.covering[0].f_c_cumulative.iter().all(Option::is_none));
+            let json = serde_json::to_string(&sa).expect("serialize all-non-finite ColumnStats");
+            let _: ColumnStats = serde_json::from_str(&json).expect("deserialize");
+        }
+
+        // n_radial_bins clamping, non-finite threshold filtering, MAX_THRESHOLDS cap
+        let mut c0 = cfg(vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY]);
+        c0.n_radial_bins = 0;
+        let s0 = column_statistics(&[1.0e14_f32; 16], 4, 4, &c0);
+        assert_eq!(s0.r_rvir_edges.len(), 2);
+        assert!(s0.covering.is_empty());
+
+        let mut c_hi = cfg((0..20).map(|i| 10.0 + i as f64 * 0.5).collect());
+        c_hi.n_radial_bins = 500;
+        let s_hi = column_statistics(&[1.0e14_f32; 16], 4, 4, &c_hi);
+        assert_eq!(s_hi.r_rvir_edges.len(), MAX_RADIAL_BINS + 1);
+        assert_eq!(s_hi.covering.len(), MAX_THRESHOLDS);
+
+        // Out-of-histogram-range finite values count in path (n_pixels) but not in CDDF counts
+        let out_range = [f32::MIN_POSITIVE, 1.0e5_f32, 1.0e26_f32, f32::MAX];
+        let s_out = column_statistics(&out_range, 2, 2, &c);
+        assert_eq!(s_out.n_pixels, 4);
+        assert!(s_out.cddf.is_empty());
+    }
+
+    #[test]
+    fn test_r7_column_stats_extreme_geometry_and_redshift_overflow() {
+        // Overflowing redshift or H0 must return 0.0 rather than +Inf
+        assert_eq!(absorption_path_per_kpc(COSMO_H0_KMS_MPC, 1.0e150), 0.0);
+        assert_eq!(absorption_path_per_kpc(f64::MAX, 1.0e100), 0.0);
+        assert_eq!(
+            absorption_path_per_kpc(COSMO_H0_KMS_MPC, -5.0),
+            absorption_path_per_kpc(COSMO_H0_KMS_MPC, 0.0)
+        );
+
+        let vals = vec![1.0e14_f32; 16];
+
+        // Overflowing r_max = half * pix_kpc / rvir must not emit NaN (0 * Inf) or Inf edges
+        let mut c_ovf = cfg(vec![13.5]);
+        c_ovf.pix_kpc = 1.0e308;
+        c_ovf.rvir_kpc = 1.0e-10;
+        c_ovf.r_max_rvir = 0.0;
+        let s_ovf = column_statistics(&vals, 4, 4, &c_ovf);
+        assert!(s_ovf.r_rvir_edges.iter().all(|e| e.is_finite()));
+        assert!(s_ovf.pixels_per_bin.iter().all(|&n| n == 0));
+
+        // Underflowing rvir * dr (overflowing scale) must stay safe and finite
+        let mut c_sc = cfg(vec![13.5]);
+        c_sc.rvir_kpc = 1.0e-200;
+        c_sc.pix_kpc = 1.0;
+        c_sc.r_max_rvir = 1.0e-200;
+        let s_sc = column_statistics(&vals, 4, 4, &c_sc);
+        assert!(s_sc.r_rvir_edges.iter().all(|e| e.is_finite()));
+        assert!(s_sc.pixels_per_bin.iter().all(|&n| n == 0));
+
+        // r_max_rvir = f64::MAX must keep even the final edge finite
+        let mut c_max = cfg(vec![13.5]);
+        c_max.r_max_rvir = f64::MAX;
+        c_max.n_radial_bins = 10;
+        let s_max = column_statistics(&vals, 4, 4, &c_max);
+        assert!(s_max.r_rvir_edges.iter().all(|e| e.is_finite()));
+
+        // Overflowing depth_kpc * (dX/dl) -> dx_per_pixel = 0.0 and cddf = None
+        let mut c_dep = cfg(vec![13.5]);
+        c_dep.redshift = 1000.0;
+        c_dep.depth_kpc = f64::MAX;
+        let s_dep = column_statistics(&vals, 4, 4, &c_dep);
+        assert_eq!(s_dep.dx_per_pixel, 0.0);
+        assert!(s_dep.cddf.iter().all(Option::is_none));
+
+        let json = serde_json::to_string(&s_ovf).expect("serialize extreme ColumnStats");
+        let _: ColumnStats = serde_json::from_str(&json).expect("deserialize");
     }
 }
