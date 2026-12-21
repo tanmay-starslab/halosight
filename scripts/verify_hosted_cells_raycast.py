@@ -67,13 +67,17 @@ def _validate_timeout(timeout: float) -> float:
     return val
 
 
-def _validate_path_component(value: str, field_name: str) -> str:
+def _validate_path_component(value: str, field_name: str, *, allow_slash: bool = True) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Invalid {field_name}: must be a non-empty string")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         raise ValueError(f"Invalid {field_name}: control characters are not allowed")
     if "\\" in value or "?" in value or "#" in value:
         raise ValueError(f"Invalid {field_name}: unsafe URL characters are not allowed")
+    if not allow_slash and "/" in value:
+        raise ValueError(f"Invalid {field_name}: '/' is not allowed")
+    if allow_slash and (value.startswith("/") or "//" in value):
+        raise ValueError(f"Invalid {field_name}: leading or repeated '/' is not allowed")
     if ".." in value.split("/"):
         raise ValueError(f"Invalid {field_name}: path traversal segment '..' is not allowed")
     return value
@@ -189,7 +193,7 @@ def check_object(
 ) -> dict:
     if isinstance(nrays, bool) or not isinstance(nrays, int) or nrays < 0:
         raise ValueError(f"nrays must be a non-negative integer, got {nrays!r}")
-    repo = _validate_path_component(rec["repo"], "repo")
+    repo = _validate_path_component(rec["repo"], "repo", allow_slash=False)
     rec_path = _validate_path_component(rec["path"], "path")
     subpath = rec_path.rsplit("gas.cgs1", 1)[0]
     gal = json.loads(Path(rec["galaxy"]).read_text(encoding="utf-8"), parse_constant=_reject_json_constant)

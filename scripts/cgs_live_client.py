@@ -897,9 +897,15 @@ class HaloSightLiveClient:
                     not redeem.startswith("/")
                     or redeem.startswith("//")
                     or "\\" in redeem
+                    or "?" in redeem
+                    or "#" in redeem
                     or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in redeem)
                 ):
-                    raise ValueError(f"Invalid embed redeem_path returned by server: {redeem!r}")
+                    safe_redeem = _redact_secrets(
+                        _redact_path_query(redeem.split("#", 1)[0]) + ("#<redacted>" if "#" in redeem else ""),
+                        extra_secrets=(self.token, self.live_token),
+                    )
+                    raise ValueError(f"Invalid embed redeem_path returned by server: {safe_redeem!r}")
                 qs = urllib.parse.urlencode({"ticket": ticket.strip(), "next": next_path})
                 src = f"{self.base_url}{redeem}?{qs}"
 
@@ -1203,9 +1209,9 @@ class HaloSightLiveClient:
                     continue
                 if resp.status >= 400:
                     preview = _redact_secrets(
-                        raw[:_MAX_ERROR_BODY_PREVIEW].decode("utf-8", "replace"),
+                        raw[: _MAX_ERROR_BODY_PREVIEW * 4].decode("utf-8", "replace"),
                         extra_secrets=secrets,
-                    )
+                    )[:_MAX_ERROR_BODY_PREVIEW]
                     raise RuntimeError(f"{method} {safe_path} returned HTTP {resp.status}: {preview}")
                 ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
                 try:
@@ -1294,9 +1300,9 @@ class HaloSightLiveClient:
                     continue
                 if resp.status >= 400:
                     preview = _redact_secrets(
-                        raw[:_MAX_ERROR_BODY_PREVIEW].decode("utf-8", "replace"),
+                        raw[: _MAX_ERROR_BODY_PREVIEW * 4].decode("utf-8", "replace"),
                         extra_secrets=secrets,
-                    )
+                    )[:_MAX_ERROR_BODY_PREVIEW]
                     raise RuntimeError(f"{method} {safe_path} returned HTTP {resp.status}: {preview}")
                 return raw
             except (http.client.HTTPException, TimeoutError, OSError):

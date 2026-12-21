@@ -155,7 +155,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         redirected = super().redirect_request(req, fp, code, msg, headers, safe_url)
         if redirected is not None and _origin_tuple(req.full_url) != _origin_tuple(safe_url):
             for hdr_name in list(redirected.headers.keys()):
-                if hdr_name.lower() in {"authorization", "cookie", "x-tng-api-key", "x-api-key"}:
+                if hdr_name.lower() in {"authorization", "cookie", "x-tng-api-key", "x-api-key", "api-key"}:
                     del redirected.headers[hdr_name]
         return redirected
 

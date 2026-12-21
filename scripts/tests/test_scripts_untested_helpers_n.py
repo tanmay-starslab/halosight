@@ -196,14 +196,23 @@ def test_live_client_init_and_embed_edge_cases() -> None:
             live_client.CgsClient("http://127.0.0.1:8790", retry_backoff_s=bad_backoff)  # type: ignore[arg-type]
 
     client = live_client.CgsClient("http://127.0.0.1:8790", token="tok-abc")
-    for bad_redeem in ("https://evil.example/steal", "//evil.example/steal", "/bad\\path", "/bad\r\npath"):
+    for bad_redeem in (
+        "https://evil.example/steal",
+        "//evil.example/steal",
+        "/bad\\path",
+        "/bad\r\npath",
+        "/auth/embed?foo=1",
+        "/auth/embed#frag",
+        "/auth/embed?token=topsecret123",
+    ):
         with mock.patch.object(
             client,
             "create_embed_ticket",
             return_value={"ticket": "t1", "redeem_path": bad_redeem},
         ):
-            with pytest.raises(ValueError, match="redeem_path"):
+            with pytest.raises(ValueError, match="redeem_path") as redeem_exc:
                 client.embed()
+            assert "topsecret123" not in str(redeem_exc.value)
 
 
 def test_live_client_rpc_malformed_error_redaction_nan_and_timeout_no_retry() -> None:
@@ -302,6 +311,17 @@ def test_live_client_http_redacts_secrets_truncates_and_rejects_bad_headers_and_
     b_msg = str(b_exc.value)
     assert "secret-bearer-token" not in b_msg
     assert "qkey99" not in b_msg
+
+    # Token straddling byte 2048 is redacted before preview truncation
+    boundary_resp = mock.MagicMock()
+    boundary_resp.status = 500
+    boundary_resp.read.return_value = (b"A" * 2040) + b"secret-bearer-token" + (b"B" * 100)
+    fake_conn_boundary = mock.MagicMock()
+    fake_conn_boundary.getresponse.return_value = boundary_resp
+    with mock.patch("http.client.HTTPConnection", return_value=fake_conn_boundary):
+        with pytest.raises(RuntimeError) as boundary_exc:
+            c._http_json("GET", "/api/health")
+    assert "secret-b" not in str(boundary_exc.value)
 
     # Non-finite JSON (NaN) rejected cleanly
     nan_resp = mock.MagicMock()
@@ -427,9 +447,12 @@ def test_raycast_validation_clip_and_link_cache_edges(tmp_path: Path) -> None:
     for bad_t in (True, False, 0, -1.0, float("nan"), float("inf"), "abc"):
         with pytest.raises(ValueError):
             vr._validate_timeout(bad_t)
-    for bad_part in ("", 123, "../escape", "a/../b", "a\\b", "a?b", "a#b", "a\nb"):
+    for bad_part in ("", 123, "../escape", "a/../b", "a\\b", "a?b", "a#b", "a\nb", "/leading", "a//b"):
         with pytest.raises(ValueError):
-            vr._validate_path_component(bad_part, "repo")
+            vr._validate_path_component(bad_part, "path")
+    with pytest.raises(ValueError):
+        vr._validate_path_component("org/repo", "repo", allow_slash=False)
+    assert vr._validate_path_component("repo-1", "repo", allow_slash=False) == "repo-1"
     assert vr._validate_path_component("obj1/gas.cgs1", "path") == "obj1/gas.cgs1"
 
     assert vr.clip([0.0, 0.0, 0.0], [10.0, 0.0, 0.0], True) is None
@@ -667,6 +690,8 @@ def test_transport_assets_gzip_bomb_and_safe_redirect_handler() -> None:
             "Authorization": "Bearer supersecret",
             "Cookie": "sid=abc",
             "X-TNG-API-Key": "tngsecret",
+            "X-API-Key": "xapisecret",
+            "API-Key": "apisecret",
             "X-Custom": "keep",
         },
     )
@@ -690,6 +715,8 @@ def test_transport_assets_gzip_bomb_and_safe_redirect_handler() -> None:
     assert cross_origin.get_header("Authorization") is None
     assert cross_origin.get_header("Cookie") is None
     assert cross_origin.get_header("X-tng-api-key") is None
+    assert cross_origin.get_header("X-api-key") is None
+    assert cross_origin.get_header("Api-key") is None
     assert cross_origin.get_header("X-custom") == "keep"
 
 
