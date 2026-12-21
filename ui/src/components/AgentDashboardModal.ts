@@ -321,6 +321,41 @@ const AGENT_RUN_TIMEOUT_MS = 120_000;
 const PROXY_TIMEOUT_MS = 60_000;
 const TOOL_EXEC_TIMEOUT_MS = 60_000;
 const AUTOMATION_RUN_TIMEOUT_MS = 90_000;
+const TASK_EXEC_TIMEOUT_MS = 90_000;
+const MAX_TASKS = 200;
+const MAX_TASK_TRACE_ENTRIES = 50;
+const MAX_ARTIFACTS = 200;
+const MAX_SKILLS = 100;
+const MAX_AUTOMATIONS = 100;
+const MAX_MANIFEST_TOOLS = 200;
+const MAX_AGENT_STEPS = 20;
+const MAX_CONTENT_PREVIEW_CHARS = 16_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function escapeText(value: unknown): string {
+  return escapeHtml(typeof value === 'string' ? value : value == null ? '' : String(value));
+}
+
+function truncatePreview(text: string, maxChars = MAX_CONTENT_PREVIEW_CHARS): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... (truncated)`;
+}
+
+function safeStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {}, null, 2);
+  } catch {
+    return '[Unserializable output]';
+  }
+}
+
+async function safeParseJsonObject(res: Response): Promise<Record<string, unknown>> {
+  const raw = await res.json().catch(() => null);
+  return isRecord(raw) ? raw : {};
+}
 
 export interface GoalRunnerReadiness {
   mode: 'live_llm' | 'offline_planner' | 'missing_server_key';
@@ -411,8 +446,12 @@ export function validateAgentTaskExecution(
   }
   if (payload.skill_id && payload.skill_id.trim()) {
     const skill = skills.find((s) => s.id === payload.skill_id?.trim());
-    if (skill) {
-      requiredTools.push(...skill.tools.map(normalizeToolForAllowlist));
+    if (skill && Array.isArray(skill.tools)) {
+      requiredTools.push(
+        ...skill.tools
+          .filter((t): t is string => typeof t === 'string')
+          .map(normalizeToolForAllowlist),
+      );
     }
   }
   const blockedTools = findBlockedAiTools(requiredTools, allowlist);
@@ -524,13 +563,20 @@ export function validateAgentAutomationExecution(
     return { allowed: true };
   }
   const requiredTools: string[] = [];
-  for (const step of payload.steps) {
-    if (step.kind === 'tool' && step.target.trim()) {
-      requiredTools.push(normalizeToolForAllowlist(step.target));
-    } else if (step.kind === 'skill' && step.target.trim()) {
-      const skill = skills.find((s) => s.id === step.target.trim());
-      if (skill) {
-        requiredTools.push(...skill.tools.map(normalizeToolForAllowlist));
+  for (const step of Array.isArray(payload.steps) ? payload.steps : []) {
+    if (!isRecord(step) || typeof step.target !== 'string') continue;
+    const target = step.target.trim();
+    if (!target) continue;
+    if (step.kind === 'tool') {
+      requiredTools.push(normalizeToolForAllowlist(target));
+    } else if (step.kind === 'skill') {
+      const skill = skills.find((s) => s.id === target);
+      if (skill && Array.isArray(skill.tools)) {
+        requiredTools.push(
+          ...skill.tools
+            .filter((t): t is string => typeof t === 'string')
+            .map(normalizeToolForAllowlist),
+        );
       }
     }
   }
@@ -592,9 +638,10 @@ export function filterAgentManifest(
   manifest: AiToolsManifest,
   allowlist: Record<AiToolId, boolean>,
 ): AiToolsManifest {
+  const safeTools = Array.isArray(manifest.tools) ? manifest.tools : [];
   return {
     ...manifest,
-    tools: filterAllowedAiTools(manifest.tools, allowlist),
+    tools: filterAllowedAiTools(safeTools, allowlist),
   };
 }
 
@@ -971,6 +1018,8 @@ export class AgentDashboardModal {
   private proxyAbortCtrl: AbortController | null = null;
   private execAbortCtrl: AbortController | null = null;
   private activeExecTaskId: string | null = null;
+  private taskAbortCtrl: AbortController | null = null;
+  private mutationAborts = new Set<AbortController>();
   private refreshSeq = 0;
   private destroyed = false;
   private clusterPanel: ClusterWorkbenchPanel;
@@ -1045,6 +1094,7 @@ export class AgentDashboardModal {
 
     this.syncProxyConfigFromSettings(settingsStore.get());
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
+      if (this.destroyed) return;
       if (changed.has('aiToolPolicy')) {
         this.execPolicy = settings.aiToolPolicy;
         this.agentPolicy = settings.aiToolPolicy;
@@ -1269,6 +1319,7 @@ export class AgentDashboardModal {
   }
 
   private readonly onAiConfigChanged = (ev: Event): void => {
+    if (this.destroyed) return;
     const detail = (ev as CustomEvent<AiProviderRuntimeConfig | undefined>).detail;
     const nextAllowlist = detail?.toolAllowlist ?? this.getToolAllowlist();
     this.toolAllowlist = { ...nextAllowlist };
@@ -1386,11 +1437,10 @@ export class AgentDashboardModal {
         signal,
       });
       if (taskRes.ok) {
-        const taskData = (await taskRes.json().catch(() => null)) as {
-          task?: { id?: string };
-        } | null;
-        if (typeof taskData?.task?.id === 'string' && taskData.task.id.trim()) {
-          return taskData.task.id.trim();
+        const taskData = await safeParseJsonObject(taskRes);
+        const taskObj = isRecord(taskData.task) ? taskData.task : null;
+        if (taskObj && typeof taskObj.id === 'string' && taskObj.id.trim()) {
+          return taskObj.id.trim();
         }
       }
     } catch {
@@ -1416,6 +1466,16 @@ export class AgentDashboardModal {
     this.proxyAbortCtrl = null;
     this.execAbortCtrl?.abort();
     this.execAbortCtrl = null;
+    this.taskAbortCtrl?.abort();
+    this.taskAbortCtrl = null;
+    if (this.mutationAborts) {
+      for (const ctrl of this.mutationAborts) {
+        ctrl.abort();
+      }
+      this.mutationAborts.clear();
+    }
+    this.loading = false;
+    this.taskBusy = false;
     this.agentBusy = false;
     this.runningAutomationId = null;
     this.proxyBusy = false;
@@ -1636,7 +1696,12 @@ export class AgentDashboardModal {
           return null;
         }
         try {
-          return (await res.json()) as T;
+          const parsed = (await res.json()) as unknown;
+          if (!isRecord(parsed)) {
+            failedEndpoints.push(`${label} (invalid JSON)`);
+            return null;
+          }
+          return parsed as T;
         } catch {
           failedEndpoints.push(`${label} (invalid JSON)`);
           return null;
@@ -1663,22 +1728,36 @@ export class AgentDashboardModal {
         this.syncDefaultUseServerEnv();
       }
       if (tasksData) {
-        this.tasks = Array.isArray(tasksData.tasks) ? tasksData.tasks : [];
+        this.tasks = Array.isArray(tasksData.tasks)
+          ? (tasksData.tasks.filter(isRecord).slice(-MAX_TASKS) as unknown as AiTask[])
+          : [];
       }
       if (artData) {
-        this.artifacts = Array.isArray(artData.artifacts) ? artData.artifacts : [];
+        this.artifacts = Array.isArray(artData.artifacts)
+          ? (artData.artifacts.filter(isRecord).slice(-MAX_ARTIFACTS) as unknown as AiArtifact[])
+          : [];
       }
       if (skillsData) {
-        this.skills = Array.isArray(skillsData.skills) ? skillsData.skills : [];
+        this.skills = Array.isArray(skillsData.skills)
+          ? (skillsData.skills.filter(isRecord).slice(0, MAX_SKILLS) as unknown as AiSkill[])
+          : [];
         if (typeof skillsData.skills_dir === 'string' && skillsData.skills_dir) {
           this.skillsDir = skillsData.skills_dir;
         }
       }
       if (autoData) {
-        this.automations = Array.isArray(autoData.automations) ? autoData.automations : [];
+        this.automations = Array.isArray(autoData.automations)
+          ? (autoData.automations.filter(isRecord).slice(0, MAX_AUTOMATIONS) as unknown as AiAutomation[])
+          : [];
       }
       if (manifestData) {
-        this.manifest = manifestData;
+        const safeTools = Array.isArray(manifestData.tools)
+          ? (manifestData.tools.filter(isRecord).slice(0, MAX_MANIFEST_TOOLS) as unknown as AiToolSpec[])
+          : [];
+        this.manifest = {
+          ...manifestData,
+          tools: safeTools,
+        };
       }
 
       // Synchronize embedded Orchestrator & Cluster panels or refresh their lightweight badge counts.
@@ -1690,7 +1769,7 @@ export class AgentDashboardModal {
           abortableFetch(this.apiUrl('/api/orchestrator/dags'))
             .then(async (res) => {
               if (!res.ok || !isCurrent()) return;
-              const data = (await res.json()) as { dags?: unknown[] };
+              const data = await safeParseJsonObject(res);
               if (isCurrent() && Array.isArray(data.dags)) {
                 this.orcaDagCount = data.dags.length;
               }
@@ -1706,7 +1785,7 @@ export class AgentDashboardModal {
           abortableFetch(this.apiUrl('/api/cluster/status'))
             .then(async (res) => {
               if (!res.ok || !isCurrent()) return;
-              const data = (await res.json()) as { active_jobs?: unknown[] };
+              const data = await safeParseJsonObject(res);
               if (isCurrent() && Array.isArray(data.active_jobs)) {
                 this.clusterJobCount = data.active_jobs.length;
               }
@@ -1720,10 +1799,10 @@ export class AgentDashboardModal {
           abortableFetch(this.apiUrl('/api/workers'))
             .then(async (res) => {
               if (!res.ok || !isCurrent()) return;
-              const data = (await res.json()) as { workers?: WorkerRecord[] };
+              const data = await safeParseJsonObject(res);
               if (isCurrent() && Array.isArray(data.workers)) {
                 this.activeWorkerCount = data.workers.filter(
-                  (w) => w.status === 'running' || w.status === 'stalled',
+                  (w) => isRecord(w) && (w.status === 'running' || w.status === 'stalled'),
                 ).length;
               }
             })
@@ -1737,6 +1816,9 @@ export class AgentDashboardModal {
       if (!isCurrent()) return;
       this.errorBanner = 'Unable to reach workspace API. Showing cached state.';
     } finally {
+      if (this.refreshAbortCtrl === ctrl) {
+        this.refreshAbortCtrl = null;
+      }
       if (isCurrent()) {
         this.loading = false;
         this.hasLoadedOnce = true;
@@ -1768,7 +1850,7 @@ export class AgentDashboardModal {
       case 'automations':
         return this.automations.length;
       case 'tools':
-        return this.manifest
+        return this.manifest && Array.isArray(this.manifest.tools)
           ? filterAllowedAiTools(this.manifest.tools, this.toolAllowlist).length
           : 0;
       case 'cluster':
@@ -2015,17 +2097,19 @@ export class AgentDashboardModal {
       : '';
 
     const stepsHtml = res
-      ? res.steps
+      ? (Array.isArray(res.steps) ? res.steps : [])
+          .filter(isRecord)
+          .slice(0, MAX_AGENT_STEPS)
           .map(
             (st) => `
-              <div class="agent-ws-trace-row" data-agent-step="${st.step}">
-                <span class="agent-ws-badge">Step ${st.step}</span>
-                <code class="agent-ws-code">${escapeHtml(st.tool)}</code>
-                <span class="agent-ws-pill is-${escapeHtml(st.status)}">${escapeHtml(st.status)}</span>
-                <span class="agent-ws-muted">${escapeHtml(st.summary)} (${st.latency_ms} ms)</span>
+              <div class="agent-ws-trace-row" data-agent-step="${escapeText(st.step)}">
+                <span class="agent-ws-badge">Step ${escapeText(st.step)}</span>
+                <code class="agent-ws-code">${escapeText(st.tool)}</code>
+                <span class="agent-ws-pill is-${escapeText(st.status)}">${escapeText(st.status)}</span>
+                <span class="agent-ws-muted">${escapeText(st.summary)} (${typeof st.latency_ms === 'number' && Number.isFinite(st.latency_ms) ? st.latency_ms : 0} ms)</span>
                 ${
-                  st.artifact_id
-                    ? `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeHtml(st.artifact_id)}">${escapeHtml(st.artifact_name ?? st.artifact_id)}</button>`
+                  typeof st.artifact_id === 'string' && st.artifact_id
+                    ? `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeText(st.artifact_id)}">${escapeText(st.artifact_name ?? st.artifact_id)}</button>`
                     : ''
                 }
               </div>
@@ -2035,14 +2119,16 @@ export class AgentDashboardModal {
       : '';
 
     const artifactLinksHtml =
-      res && res.artifacts.length > 0
+      res && Array.isArray(res.artifacts) && res.artifacts.length > 0
         ? `
           <div class="agent-ws-goal-artifacts" data-agent-artifact-links>
             <span class="agent-ws-muted">Artifacts</span>
             ${res.artifacts
+              .filter(isRecord)
+              .slice(0, MAX_ARTIFACTS)
               .map(
                 (art) =>
-                  `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeHtml(art.id)}">${escapeHtml(art.name)} v${art.version}</button>`,
+                  `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeText(art.id)}">${escapeText(art.name)} v${escapeText(art.version)}</button>`,
               )
               .join('')}
           </div>
@@ -2111,11 +2197,11 @@ export class AgentDashboardModal {
           </div>
         </div>
       </form>
-      ${this.agentError ? `<div class="agent-ws-goal-error" role="alert">${escapeHtml(this.agentError)}</div>` : ''}
-      ${chainText ? `<div class="agent-ws-goal-chain" data-agent-step-chain>${escapeHtml(chainText)}</div>` : ''}
+      ${this.agentError ? `<div class="agent-ws-goal-error" role="alert">${escapeText(this.agentError)}</div>` : ''}
+      ${chainText ? `<div class="agent-ws-goal-chain" data-agent-step-chain>${escapeText(chainText)}</div>` : ''}
       ${confirmBannerHtml}
       ${stepsHtml ? `<div class="agent-ws-trace">${stepsHtml}</div>` : ''}
-      ${res?.synthesis ? `<pre class="agent-ws-pre" data-agent-synthesis>${escapeHtml(res.synthesis)}</pre>` : ''}
+      ${res?.synthesis ? `<pre class="agent-ws-pre" data-agent-synthesis>${escapeText(truncatePreview(res.synthesis))}</pre>` : ''}
       ${artifactLinksHtml}
     `;
 
@@ -2202,11 +2288,10 @@ export class AgentDashboardModal {
             signal: ctrl.signal,
           });
           if (taskRes.ok) {
-            const taskData = (await taskRes.json().catch(() => null)) as {
-              task?: { id?: string };
-            } | null;
-            if (typeof taskData?.task?.id === 'string' && taskData.task.id.trim()) {
-              resolvedTaskId = taskData.task.id.trim();
+            const taskData = await safeParseJsonObject(taskRes);
+            const taskObj = isRecord(taskData.task) ? taskData.task : null;
+            if (taskObj && typeof taskObj.id === 'string' && taskObj.id.trim()) {
+              resolvedTaskId = taskObj.id.trim();
             }
           }
         } catch {
@@ -2284,7 +2369,7 @@ export class AgentDashboardModal {
           signal: ctrl.signal,
         });
         if (this.destroyed || ctrl.signal.aborted) return;
-        data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+        data = (await safeParseJsonObject(res)) as Partial<AgentPlanAndRunResult>;
       } catch (err) {
         if (this.destroyed || ctrl.signal.aborted || timedOut) throw err;
         res = null;
@@ -2317,7 +2402,7 @@ export class AgentDashboardModal {
             signal: ctrl.signal,
           });
           if (this.destroyed || ctrl.signal.aborted) return;
-          data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+          data = (await safeParseJsonObject(res)) as Partial<AgentPlanAndRunResult>;
           if (this.destroyed || ctrl.signal.aborted) return;
         } else if (!res) {
           throw new Error('Failed to reach /api/ai/agent/plan-and-run');
@@ -2325,28 +2410,45 @@ export class AgentDashboardModal {
       }
 
       if (data && typeof data.status === 'string') {
+        const safeSteps = Array.isArray(data.steps)
+          ? (data.steps.filter(isRecord).slice(0, MAX_AGENT_STEPS) as unknown as AgentStepOutcome[])
+          : [];
+        const safeArtifacts = Array.isArray(data.artifacts)
+          ? (data.artifacts.filter(isRecord).slice(0, MAX_ARTIFACTS) as unknown as AiArtifact[])
+          : [];
+        const safeError = typeof data.error === 'string' ? data.error : undefined;
         this.agentResult = {
           ok: Boolean(data.ok),
           mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
           status: data.status,
-          goal: data.goal ?? this.agentGoal,
+          goal: typeof data.goal === 'string' ? data.goal : this.agentGoal,
           policy: data.policy ?? this.agentPolicy,
-          max_steps: data.max_steps ?? this.agentMaxSteps,
-          steps_executed: data.steps_executed ?? 0,
-          latency_ms: data.latency_ms ?? 0,
-          synthesis: data.synthesis ?? '',
-          task: data.task,
-          steps: Array.isArray(data.steps) ? data.steps : [],
-          artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
-          artifact: data.artifact ?? null,
-          requires_confirmation: data.requires_confirmation,
-          pending_step: data.pending_step,
-          blocked_tool: data.blocked_tool,
-          cancelled: data.cancelled,
-          error: data.error,
+          max_steps:
+            typeof data.max_steps === 'number' && Number.isFinite(data.max_steps)
+              ? data.max_steps
+              : this.agentMaxSteps,
+          steps_executed:
+            typeof data.steps_executed === 'number' && Number.isFinite(data.steps_executed)
+              ? data.steps_executed
+              : 0,
+          latency_ms:
+            typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms)
+              ? data.latency_ms
+              : 0,
+          synthesis:
+            typeof data.synthesis === 'string' ? truncatePreview(data.synthesis) : '',
+          task: isRecord(data.task) ? data.task : undefined,
+          steps: safeSteps,
+          artifacts: safeArtifacts,
+          artifact: isRecord(data.artifact) ? data.artifact : null,
+          requires_confirmation: Boolean(data.requires_confirmation),
+          pending_step: isRecord(data.pending_step) ? data.pending_step : undefined,
+          blocked_tool: typeof data.blocked_tool === 'string' ? data.blocked_tool : undefined,
+          cancelled: Boolean(data.cancelled),
+          error: safeError,
         };
-        if (!data.ok && !data.requires_confirmation && data.error) {
-          this.agentError = data.error;
+        if (!data.ok && !data.requires_confirmation && safeError) {
+          this.agentError = safeError;
         }
         if (data.ok) {
           this.onNotify?.(
@@ -2356,7 +2458,9 @@ export class AgentDashboardModal {
         }
       } else {
         this.agentError =
-          (data as { error?: string })?.error ?? `Goal runner failed (HTTP ${res?.status ?? 0})`;
+          typeof data.error === 'string'
+            ? data.error
+            : `Goal runner failed (HTTP ${res?.status ?? 0})`;
       }
 
       if (!this.destroyed && this.openState && this.agentAbortCtrl === ctrl) {
@@ -2499,13 +2603,20 @@ export class AgentDashboardModal {
         const card = document.createElement('article');
         card.className = 'agent-ws-card';
         const canCancel = task.status === 'queued' || task.status === 'running';
-        const traceHtml = task.tool_trace
+        const safeProgress =
+          typeof task.progress === 'number' && Number.isFinite(task.progress)
+            ? Math.min(100, Math.max(0, task.progress))
+            : 0;
+        const traceEntries = Array.isArray(task.tool_trace)
+          ? task.tool_trace.filter(isRecord).slice(-MAX_TASK_TRACE_ENTRIES)
+          : [];
+        const traceHtml = traceEntries
           .map(
             (t) => `
               <div class="agent-ws-trace-row">
-                <code class="agent-ws-code">${escapeHtml(t.tool)}</code>
-                <span class="agent-ws-badge">${escapeHtml(t.status)}</span>
-                <span class="agent-ws-muted">${escapeHtml(t.summary)}</span>
+                <code class="agent-ws-code">${escapeText(t.tool)}</code>
+                <span class="agent-ws-badge">${escapeText(t.status)}</span>
+                <span class="agent-ws-muted">${escapeText(t.summary)}</span>
               </div>
             `,
           )
@@ -2514,25 +2625,25 @@ export class AgentDashboardModal {
         card.innerHTML = `
           <div class="agent-ws-card-top">
             <div class="agent-ws-card-title-row">
-              <strong class="agent-ws-card-title">${escapeHtml(task.title)}</strong>
-              <span class="agent-ws-pill is-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>
-              <code class="agent-ws-code">${escapeHtml(task.id)}</code>
+              <strong class="agent-ws-card-title">${escapeText(task.title)}</strong>
+              <span class="agent-ws-pill is-${escapeText(task.status)}">${escapeText(task.status)}</span>
+              <code class="agent-ws-code">${escapeText(task.id)}</code>
             </div>
             <div class="agent-ws-card-actions">
               ${
                 canCancel
-                  ? `<button type="button" class="agent-ws-btn agent-ws-btn-danger" data-cancel-task="${escapeHtml(task.id)}">Cancel</button>`
+                  ? `<button type="button" class="agent-ws-btn agent-ws-btn-danger" data-cancel-task="${escapeText(task.id)}">Cancel</button>`
                   : ''
               }
             </div>
           </div>
-          <div class="agent-ws-progress-track" aria-label="Task progress ${task.progress}%">
-            <div class="agent-ws-progress-fill" style="width:${Math.min(100, Math.max(0, task.progress))}%"></div>
+          <div class="agent-ws-progress-track" aria-label="Task progress ${safeProgress}%">
+            <div class="agent-ws-progress-fill" style="width:${safeProgress}%"></div>
           </div>
           <div class="agent-ws-meta-row">
-            <span>Progress ${task.progress}%</span>
-            ${task.skill_id ? `<span>Skill ${escapeHtml(task.skill_id)}</span>` : ''}
-            ${task.automation_id ? `<span>Automation ${escapeHtml(task.automation_id)}</span>` : ''}
+            <span>Progress ${safeProgress}%</span>
+            ${task.skill_id ? `<span>Skill ${escapeText(task.skill_id)}</span>` : ''}
+            ${task.automation_id ? `<span>Automation ${escapeText(task.automation_id)}</span>` : ''}
           </div>
           ${traceHtml ? `<div class="agent-ws-trace">${traceHtml}</div>` : ''}
         `;
@@ -2624,23 +2735,26 @@ export class AgentDashboardModal {
     } else {
       for (const art of [...this.artifacts].reverse()) {
         const expanded = this.expandedArtifactId === art.id;
+        const formatLabel = typeof art.format === 'string' ? art.format.toUpperCase() : 'TEXT';
+        const contentPreview =
+          typeof art.content === 'string' ? truncatePreview(art.content) : '';
         const card = document.createElement('article');
         card.className = 'agent-ws-card';
         card.innerHTML = `
           <div class="agent-ws-card-top">
             <div class="agent-ws-card-title-row">
-              <strong class="agent-ws-card-title">${escapeHtml(art.name)}</strong>
-              <span class="agent-ws-badge">v${art.version}</span>
-              <span class="agent-ws-badge">${escapeHtml(art.format.toUpperCase())}</span>
-              <span class="agent-ws-muted">${escapeHtml(formatByteSize(art.size_bytes))}</span>
-              ${art.task_id ? `<code class="agent-ws-code">${escapeHtml(art.task_id)}</code>` : ''}
+              <strong class="agent-ws-card-title">${escapeText(art.name)}</strong>
+              <span class="agent-ws-badge">v${escapeText(art.version ?? 1)}</span>
+              <span class="agent-ws-badge">${escapeText(formatLabel)}</span>
+              <span class="agent-ws-muted">${escapeText(formatByteSize(art.size_bytes))}</span>
+              ${art.task_id ? `<code class="agent-ws-code">${escapeText(art.task_id)}</code>` : ''}
             </div>
             <div class="agent-ws-card-actions">
-              <button type="button" class="agent-ws-btn" data-preview-art="${escapeHtml(art.id)}">${expanded ? 'Hide' : 'Preview'}</button>
-              <button type="button" class="agent-ws-btn" data-download-art="${escapeHtml(art.id)}">Download</button>
+              <button type="button" class="agent-ws-btn" data-preview-art="${escapeText(art.id)}">${expanded ? 'Hide' : 'Preview'}</button>
+              <button type="button" class="agent-ws-btn" data-download-art="${escapeText(art.id)}">Download</button>
             </div>
           </div>
-          ${expanded ? `<pre class="agent-ws-pre">${escapeHtml(art.content)}</pre>` : ''}
+          ${expanded ? `<pre class="agent-ws-pre">${escapeText(contentPreview)}</pre>` : ''}
         `;
         card.querySelector<HTMLButtonElement>('[data-preview-art]')?.addEventListener('click', () => {
           this.expandedArtifactId = expanded ? null : art.id;
@@ -2683,34 +2797,39 @@ export class AgentDashboardModal {
 
     for (const skill of this.skills) {
       const expanded = this.expandedSkillId === skill.id;
+      const skillTools = Array.isArray(skill.tools)
+        ? skill.tools.filter((t): t is string => typeof t === 'string')
+        : [];
       const blockedTools = findBlockedAiTools(
-        skill.tools.map(normalizeToolForAllowlist),
+        skillTools.map(normalizeToolForAllowlist),
         this.toolAllowlist,
       );
       const isBlocked = blockedTools.length > 0;
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
-      const toolsHtml = skill.tools
+      const toolsHtml = skillTools
         .map((t) => {
           const allowed = isAiToolAllowed(normalizeToolForAllowlist(t), this.toolAllowlist);
-          return `<code class="agent-ws-code${allowed ? '' : ' is-blocked'}">${escapeHtml(allowed ? t : `${t} (blocked)`)}</code>`;
+          return `<code class="agent-ws-code${allowed ? '' : ' is-blocked'}">${escapeText(allowed ? t : `${t} (blocked)`)}</code>`;
         })
         .join('');
+      const skillBodyPreview =
+        typeof skill.body === 'string' ? truncatePreview(skill.body) : '';
       card.innerHTML = `
         <div class="agent-ws-card-top">
           <div class="agent-ws-card-title-row">
-            <strong class="agent-ws-card-title">${escapeHtml(skill.title)}</strong>
-            <span class="agent-ws-badge">${escapeHtml(skill.source)}</span>
-            <code class="agent-ws-code">${escapeHtml(skill.id)}</code>
+            <strong class="agent-ws-card-title">${escapeText(skill.title)}</strong>
+            <span class="agent-ws-badge">${escapeText(skill.source)}</span>
+            <code class="agent-ws-code">${escapeText(skill.id)}</code>
           </div>
           <div class="agent-ws-card-actions">
-            <button type="button" class="agent-ws-btn" data-view-skill="${escapeHtml(skill.id)}">${expanded ? 'Hide' : 'Inspect'}</button>
-            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeHtml(skill.id)}" ${isBlocked ? `disabled data-tooltip="${escapeHtml(`Blocked by AI tool allowlist: ${blockedTools.join(', ')}`)}"` : ''}>${isBlocked ? 'Blocked' : 'Run'}</button>
+            <button type="button" class="agent-ws-btn" data-view-skill="${escapeText(skill.id)}">${expanded ? 'Hide' : 'Inspect'}</button>
+            <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-run-skill="${escapeText(skill.id)}" ${isBlocked ? `disabled data-tooltip="${escapeText(`Blocked by AI tool allowlist: ${blockedTools.join(', ')}`)}"` : ''}>${isBlocked ? 'Blocked' : 'Run'}</button>
           </div>
         </div>
-        <p class="agent-ws-desc">${escapeHtml(skill.description)}</p>
+        <p class="agent-ws-desc">${escapeText(skill.description)}</p>
         ${toolsHtml ? `<div class="agent-ws-chip-row">${toolsHtml}</div>` : ''}
-        ${expanded ? `<pre class="agent-ws-pre">${escapeHtml(skill.body)}</pre>` : ''}
+        ${expanded ? `<pre class="agent-ws-pre">${escapeText(skillBodyPreview)}</pre>` : ''}
       `;
       card.querySelector<HTMLButtonElement>('[data-view-skill]')?.addEventListener('click', () => {
         this.expandedSkillId = expanded ? null : skill.id;
@@ -2720,7 +2839,7 @@ export class AgentDashboardModal {
         void this.createTask({
           title: `Skill: ${skill.title}`,
           skill_id: skill.id,
-          tool: skill.tools[0] ?? 'raycast',
+          tool: skillTools[0] ?? 'raycast',
         }).then((ran) => {
           if (ran || this.pendingConfirmTask) this.setTab('tasks');
         });
@@ -2806,10 +2925,11 @@ export class AgentDashboardModal {
           : needsConfirm
             ? 'Click to confirm and execute this automation'
             : `Run ${auto.name} now`;
-      const stepsHtml = auto.steps
+      const safeSteps = Array.isArray(auto.steps) ? auto.steps.filter(isRecord).slice(0, 50) : [];
+      const stepsHtml = safeSteps
         .map(
           (st) =>
-            `<span class="agent-ws-badge">${escapeHtml(st.kind)} ${escapeHtml(st.target)}</span>`,
+            `<span class="agent-ws-badge">${escapeText(st.kind)} ${escapeText(st.target)}</span>`,
         )
         .join('');
       const historyCount = Array.isArray(auto.run_history) ? auto.run_history.length : 0;
@@ -3262,21 +3382,21 @@ export class AgentDashboardModal {
         }),
       );
     }
-    for (const tool of this.manifest?.tools ?? []) {
+    for (const tool of Array.isArray(this.manifest?.tools) ? this.manifest.tools : []) {
       const allowed = isAiToolAllowed(tool.name, this.toolAllowlist);
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
       card.innerHTML = `
         <div class="agent-ws-card-top">
           <div class="agent-ws-card-title-row">
-            <strong class="agent-ws-card-title">${escapeHtml(tool.title)}</strong>
-            <code class="agent-ws-code">${escapeHtml(tool.name)}</code>
-            <span class="agent-ws-badge">${escapeHtml(tool.method)} ${escapeHtml(tool.endpoint)}</span>
+            <strong class="agent-ws-card-title">${escapeText(tool.title)}</strong>
+            <code class="agent-ws-code">${escapeText(tool.name)}</code>
+            <span class="agent-ws-badge">${escapeText(tool.method)} ${escapeText(tool.endpoint)}</span>
             <span class="agent-ws-badge">${tool.requires_confirmation ? 'Confirm first' : 'Read-safe'}</span>
             <span class="agent-ws-badge">${allowed ? 'Allowed' : 'Blocked in Settings'}</span>
           </div>
         </div>
-        <p class="agent-ws-desc">${escapeHtml(tool.description)}</p>
+        <p class="agent-ws-desc">${escapeText(tool.description)}</p>
       `;
       list.append(card);
     }
@@ -3304,8 +3424,21 @@ export class AgentDashboardModal {
     const skill = payload.skill_id
       ? this.skills.find((s) => s.id === payload.skill_id?.trim())
       : undefined;
-    const isMultiToolSkill = Boolean(skill && skill.tools.length > 1);
+    const skillTools =
+      skill && Array.isArray(skill.tools)
+        ? skill.tools.filter((t): t is string => typeof t === 'string')
+        : [];
+    const isMultiToolSkill = Boolean(skill && skillTools.length > 1);
     const confirmed = Boolean(payload.confirmed ?? this.execConfirmed);
+
+    this.taskAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.taskAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, TASK_EXEC_TIMEOUT_MS);
 
     this.taskBusy = true;
     this.errorBanner = '';
@@ -3317,7 +3450,7 @@ export class AgentDashboardModal {
 
     try {
       if (isMultiToolSkill && skill) {
-        const goal = `Execute skill "${skill.title}" (${skill.id}): ${skill.description}. Tools: ${skill.tools.join(', ')}. Task: ${payload.title}`;
+        const goal = `Execute skill "${skill.title}" (${skill.id}): ${skill.description}. Tools: ${skillTools.join(', ')}. Task: ${payload.title}`;
         const settings = settingsStore.get();
         const profile = settings.aiProfiles[this.provider as AiProviderId];
         const resolvedKey = this.resolveStoredSessionKey(this.provider);
@@ -3327,7 +3460,7 @@ export class AgentDashboardModal {
           confirmed,
           taskId: payload.taskId,
           confirmedTool: payload.confirmedTool,
-          maxSteps: Math.max(1, Math.min(5, skill.tools.length)),
+          maxSteps: Math.max(1, Math.min(5, skillTools.length)),
           allowlist: this.toolAllowlist,
           taskTitle: payload.title,
           skillId: skill.id,
@@ -3349,36 +3482,57 @@ export class AgentDashboardModal {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(planPayload),
+          signal: ctrl.signal,
         });
-        const data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+        if (this.destroyed || ctrl.signal.aborted) return false;
+        const data = (await safeParseJsonObject(res)) as Partial<AgentPlanAndRunResult>;
+        if (this.destroyed || ctrl.signal.aborted) return false;
         if (res.status === 409 && data.requires_confirmation) {
           this.pendingConfirmTask = {
             title: payload.title,
             skill_id: payload.skill_id,
             tool: payload.tool,
-            taskId: data.task?.id,
-            confirmedTool: data.pending_step?.tool,
+            taskId: isRecord(data.task) && typeof data.task.id === 'string' ? data.task.id : undefined,
+            confirmedTool:
+              isRecord(data.pending_step) && typeof data.pending_step.tool === 'string'
+                ? data.pending_step.tool
+                : undefined,
           };
           this.agentResult = {
             ok: false,
             mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
             status: 'awaiting_confirmation',
-            goal: data.goal ?? goal,
+            goal: typeof data.goal === 'string' ? data.goal : goal,
             policy: data.policy ?? this.execPolicy,
-            max_steps: data.max_steps ?? skill.tools.length,
-            steps_executed: data.steps_executed ?? 0,
-            latency_ms: data.latency_ms ?? 0,
-            synthesis: data.synthesis ?? '',
-            task: data.task,
-            steps: Array.isArray(data.steps) ? data.steps : [],
-            artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
-            artifact: data.artifact ?? null,
+            max_steps:
+              typeof data.max_steps === 'number' && Number.isFinite(data.max_steps)
+                ? data.max_steps
+                : skillTools.length,
+            steps_executed:
+              typeof data.steps_executed === 'number' && Number.isFinite(data.steps_executed)
+                ? data.steps_executed
+                : 0,
+            latency_ms:
+              typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms)
+                ? data.latency_ms
+                : 0,
+            synthesis: typeof data.synthesis === 'string' ? truncatePreview(data.synthesis) : '',
+            task: isRecord(data.task) ? data.task : undefined,
+            steps: Array.isArray(data.steps)
+              ? (data.steps.filter(isRecord).slice(0, MAX_AGENT_STEPS) as unknown as AgentStepOutcome[])
+              : [],
+            artifacts: Array.isArray(data.artifacts)
+              ? (data.artifacts.filter(isRecord).slice(0, MAX_ARTIFACTS) as unknown as AiArtifact[])
+              : [],
+            artifact: isRecord(data.artifact) ? data.artifact : null,
             requires_confirmation: true,
-            pending_step: data.pending_step,
-            error: data.error,
+            pending_step: isRecord(data.pending_step) ? data.pending_step : undefined,
+            error: typeof data.error === 'string' ? data.error : undefined,
           };
           this.errorBanner =
-            data.error ?? `Confirmation required to run ${payload.title}`;
+            typeof data.error === 'string'
+              ? data.error
+              : `Confirmation required to run ${payload.title}`;
           this.updateStatusBanner();
           if (this.openState && !this.destroyed) {
             this.renderBody();
@@ -3386,24 +3540,28 @@ export class AgentDashboardModal {
           return false;
         }
         if (!res.ok || data.ok === false) {
-          this.errorBanner = data.error ?? `Failed to execute skill task (HTTP ${res.status})`;
+          this.errorBanner =
+            typeof data.error === 'string'
+              ? data.error
+              : `Failed to execute skill task (HTTP ${res.status})`;
           this.updateStatusBanner();
           if (this.openState && !this.destroyed) {
             await this.refreshAll();
           }
           return false;
         }
+        const artObj = isRecord(data.artifact) ? data.artifact : null;
         this.onNotify?.(
           `Completed ${payload.title}`,
-          data.artifact
-            ? `Artifact ${data.artifact.name} v${data.artifact.version}`
-            : `${data.steps_executed ?? skill.tools.length} step(s) executed`,
+          artObj && typeof artObj.name === 'string'
+            ? `Artifact ${artObj.name} v${artObj.version ?? 1}`
+            : `${typeof data.steps_executed === 'number' ? data.steps_executed : skillTools.length} step(s) executed`,
         );
         await this.refreshAll();
         return true;
       }
 
-      const rawTool = payload.tool?.trim() || skill?.tools[0]?.trim() || 'raycast';
+      const rawTool = payload.tool?.trim() || skillTools[0]?.trim() || 'raycast';
       const resolved = resolveExecutableToolForTask(rawTool);
       if (!resolved) {
         this.errorBanner = `Tool '${rawTool}' is not directly executable in Tasks; use Orchestrator DAG or Cluster / Slurm for HPC jobs.`;
@@ -3423,14 +3581,11 @@ export class AgentDashboardModal {
           task_title: payload.title,
           ...(payload.skill_id ? { skill_id: payload.skill_id } : {}),
         }),
+        signal: ctrl.signal,
       });
-      const data = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        requires_confirmation?: boolean;
-        error?: string;
-        artifact?: AiArtifact;
-        task?: AiTask;
-      };
+      if (this.destroyed || ctrl.signal.aborted) return false;
+      const data = await safeParseJsonObject(res);
+      if (this.destroyed || ctrl.signal.aborted) return false;
       if (res.status === 409 && data.requires_confirmation) {
         this.pendingConfirmTask = {
           title: payload.title,
@@ -3438,7 +3593,9 @@ export class AgentDashboardModal {
           tool: resolved.tool,
         };
         this.errorBanner =
-          data.error ?? `Confirmation required to run ${resolved.tool}`;
+          typeof data.error === 'string'
+            ? data.error
+            : `Confirmation required to run ${resolved.tool}`;
         this.updateStatusBanner();
         if (this.openState && !this.destroyed) {
           this.renderBody();
@@ -3446,38 +3603,54 @@ export class AgentDashboardModal {
         return false;
       }
       if (!res.ok || data.ok === false) {
-        this.errorBanner = data.error ?? 'Failed to execute task';
+        this.errorBanner = typeof data.error === 'string' ? data.error : 'Failed to execute task';
         this.updateStatusBanner();
         if (this.openState && !this.destroyed) {
           await this.refreshAll();
         }
         return false;
       }
+      const artObj = isRecord(data.artifact) ? data.artifact : null;
       this.onNotify?.(
         `Completed ${payload.title}`,
-        data.artifact
-          ? `Artifact ${data.artifact.name} v${data.artifact.version}`
+        artObj && typeof artObj.name === 'string'
+          ? `Artifact ${artObj.name} v${artObj.version ?? 1}`
           : `Executed ${resolved.tool}`,
       );
       await this.refreshAll();
       return true;
     } catch {
-      this.errorBanner = 'Failed to execute task';
-      this.updateStatusBanner();
+      if (!this.destroyed && this.taskAbortCtrl === ctrl) {
+        this.errorBanner = timedOut
+          ? 'Task execution timed out'
+          : ctrl.signal.aborted
+            ? 'Task execution cancelled'
+            : 'Failed to execute task';
+        this.updateStatusBanner();
+      }
       return false;
     } finally {
-      this.taskBusy = false;
-      if (this.openState && !this.destroyed && this.activeTab === 'tasks') {
-        this.renderBody();
+      window.clearTimeout(timer);
+      if (this.taskAbortCtrl === ctrl) {
+        this.taskAbortCtrl = null;
+        this.taskBusy = false;
+        if (this.openState && !this.destroyed && this.activeTab === 'tasks') {
+          this.renderBody();
+        }
       }
     }
   }
 
   private async cancelTask(id: string): Promise<void> {
+    if (this.destroyed) return;
+    const ctrl = new AbortController();
+    this.mutationAborts?.add(ctrl);
     try {
       const res = await this.fetchImpl(this.apiUrl(`/api/ai/tasks/${encodeURIComponent(id)}/cancel`), {
         method: 'POST',
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) {
         this.errorBanner = 'Failed to cancel task';
         this.updateStatusBanner();
@@ -3485,8 +3658,11 @@ export class AgentDashboardModal {
       }
       await this.refreshAll();
     } catch {
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.errorBanner = 'Failed to cancel task';
       this.updateStatusBanner();
+    } finally {
+      this.mutationAborts?.delete(ctrl);
     }
   }
 
@@ -3496,47 +3672,67 @@ export class AgentDashboardModal {
     task_id?: string;
     content: string;
   }): Promise<void> {
+    if (this.destroyed) return;
+    const ctrl = new AbortController();
+    this.mutationAborts?.add(ctrl);
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/artifacts'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        this.errorBanner = err.error ?? 'Failed to save artifact';
+        const err = await safeParseJsonObject(res);
+        if (this.destroyed || ctrl.signal.aborted) return;
+        this.errorBanner = typeof err.error === 'string' ? err.error : 'Failed to save artifact';
         this.updateStatusBanner();
         return;
       }
       await this.refreshAll();
     } catch {
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.errorBanner = 'Failed to save artifact';
       this.updateStatusBanner();
+    } finally {
+      this.mutationAborts?.delete(ctrl);
     }
   }
 
   private downloadArtifact(art: AiArtifact): void {
-    const blob = new Blob([art.content], { type: art.mime_type || 'text/plain' });
+    const blob = new Blob([typeof art.content === 'string' ? art.content : ''], {
+      type: art.mime_type || 'text/plain',
+    });
     triggerBlobDownload(blob, art.name);
   }
 
   private async saveSkill(payload: { id: string; title: string; body: string }): Promise<void> {
+    if (this.destroyed) return;
+    const ctrl = new AbortController();
+    this.mutationAborts?.add(ctrl);
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/skills'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        this.errorBanner = err.error ?? 'Failed to save skill';
+        const err = await safeParseJsonObject(res);
+        if (this.destroyed || ctrl.signal.aborted) return;
+        this.errorBanner = typeof err.error === 'string' ? err.error : 'Failed to save skill';
         this.updateStatusBanner();
         return;
       }
       await this.refreshAll();
     } catch {
+      if (this.destroyed || ctrl.signal.aborted) return;
       this.errorBanner = 'Failed to save skill';
       this.updateStatusBanner();
+    } finally {
+      this.mutationAborts?.delete(ctrl);
     }
   }
 
@@ -3553,25 +3749,34 @@ export class AgentDashboardModal {
       this.onNotify?.('Blocked by AI tool allowlist', check.blockedTools.join(', '));
       return false;
     }
+    if (this.destroyed) return false;
+    const ctrl = new AbortController();
+    this.mutationAborts?.add(ctrl);
 
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/automations'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || ctrl.signal.aborted) return false;
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        this.errorBanner = err.error ?? 'Failed to save automation';
+        const err = await safeParseJsonObject(res);
+        if (this.destroyed || ctrl.signal.aborted) return false;
+        this.errorBanner = typeof err.error === 'string' ? err.error : 'Failed to save automation';
         this.updateStatusBanner();
         return false;
       }
       await this.refreshAll();
       return true;
     } catch {
+      if (this.destroyed || ctrl.signal.aborted) return false;
       this.errorBanner = 'Failed to save automation';
       this.updateStatusBanner();
       return false;
+    } finally {
+      this.mutationAborts?.delete(ctrl);
     }
   }
 
@@ -3641,7 +3846,7 @@ export class AgentDashboardModal {
         },
       );
       if (this.destroyed || ctrl.signal.aborted) return false;
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = (await safeParseJsonObject(res)) as {
         ok?: boolean;
         requires_confirmation?: boolean;
         error?: string;
@@ -3655,8 +3860,9 @@ export class AgentDashboardModal {
         this.pendingConfirmAutomationId = auto.id;
         restoreFocusToAutoId = auto.id;
         this.errorBanner =
-          data.error ??
-          `Confirmation required to run ${auto.name}. Click Confirm Run to proceed.`;
+          typeof data.error === 'string'
+            ? data.error
+            : `Confirmation required to run ${auto.name}. Click Confirm Run to proceed.`;
         this.onNotify?.('Confirmation required', auto.name);
         return false;
       }
@@ -3664,7 +3870,10 @@ export class AgentDashboardModal {
       this.pendingConfirmAutomationId = null;
 
       if (!res.ok || data.ok === false) {
-        const capturedError = data.error ?? `Failed to run automation (HTTP ${res.status})`;
+        const capturedError =
+          typeof data.error === 'string'
+            ? data.error
+            : `Failed to run automation (HTTP ${res.status})`;
         if (!this.destroyed && this.openState) {
           await this.refreshAll();
         }
@@ -3763,7 +3972,7 @@ export class AgentDashboardModal {
           signal: ctrl.signal,
         });
         if (this.destroyed || ctrl.signal.aborted) return;
-        data = (await res.json().catch(() => ({}))) as typeof data;
+        data = (await safeParseJsonObject(res)) as typeof data;
       } catch (err) {
         if (this.destroyed || ctrl.signal.aborted || timedOut) throw err;
         res = null;
@@ -3793,19 +4002,24 @@ export class AgentDashboardModal {
             signal: ctrl.signal,
           });
           if (this.destroyed || ctrl.signal.aborted) return;
-          data = (await res.json().catch(() => ({}))) as typeof data;
+          data = (await safeParseJsonObject(res)) as typeof data;
           if (this.destroyed || ctrl.signal.aborted) return;
         } else if (!res) {
           throw new Error('BYO-AI proxy request failed');
         }
       }
       if (!res.ok) {
-        this.errorBanner = data.error ?? 'BYO-AI proxy request failed';
+        this.errorBanner =
+          typeof data.error === 'string' ? data.error : 'BYO-AI proxy request failed';
         this.proxyReply = '';
         this.proxyLatencyMs = null;
       } else {
-        this.proxyReply = data.content ?? '';
-        this.proxyLatencyMs = typeof data.latency_ms === 'number' ? data.latency_ms : null;
+        this.proxyReply =
+          typeof data.content === 'string' ? truncatePreview(data.content) : '';
+        this.proxyLatencyMs =
+          typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms)
+            ? data.latency_ms
+            : null;
       }
     } catch {
       if (!this.destroyed && this.proxyAbortCtrl === ctrl) {
@@ -3906,7 +4120,7 @@ export class AgentDashboardModal {
         signal: ctrl.signal,
       });
       if (this.destroyed || ctrl.signal.aborted) return;
-      const data = (await res.json().catch(() => ({}))) as {
+      const data = (await safeParseJsonObject(res)) as {
         ok?: boolean;
         latency_ms?: number;
         error?: string;
@@ -3924,7 +4138,10 @@ export class AgentDashboardModal {
           policy: this.execPolicy,
           status: 'confirm_required',
           latencyMs: null,
-          summary: data.error ?? 'Explicit confirmation required under active policy',
+          summary:
+            typeof data.error === 'string'
+              ? data.error
+              : 'Explicit confirmation required under active policy',
           outputPreview: '',
           timestampMs: Date.now(),
         });
@@ -3934,28 +4151,45 @@ export class AgentDashboardModal {
           tool: this.execTool,
           policy: this.execPolicy,
           status: 'error',
-          latencyMs: typeof data.latency_ms === 'number' ? data.latency_ms : null,
-          summary: data.error ?? `Tool execution failed (HTTP ${res.status})`,
+          latencyMs:
+            typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms)
+              ? data.latency_ms
+              : null,
+          summary:
+            typeof data.error === 'string'
+              ? data.error
+              : `Tool execution failed (HTTP ${res.status})`,
           outputPreview: '',
           timestampMs: Date.now(),
         });
       } else {
-        const pretty = JSON.stringify(data.result ?? {}, null, 2);
+        const pretty = safeStringify(data.result ?? {});
         const preview = pretty.length > 900 ? `${pretty.slice(0, 900)}\n... (truncated)` : pretty;
+        const artObj = isRecord(data.artifact) ? data.artifact : null;
         this.execLog.unshift({
           id: entryId,
           tool: this.execTool,
           policy: this.execPolicy,
           status: 'completed',
-          latencyMs: typeof data.latency_ms === 'number' ? data.latency_ms : null,
-          summary: data.artifact
-            ? `Completed and saved artifact ${data.artifact.name} v${data.artifact.version}`
-            : `Completed ${this.execTool}`,
-          artifactName: data.artifact ? `${data.artifact.name} v${data.artifact.version}` : undefined,
+          latencyMs:
+            typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms)
+              ? data.latency_ms
+              : null,
+          summary:
+            artObj && typeof artObj.name === 'string'
+              ? `Completed and saved artifact ${artObj.name} v${artObj.version ?? 1}`
+              : `Completed ${this.execTool}`,
+          artifactName:
+            artObj && typeof artObj.name === 'string'
+              ? `${artObj.name} v${artObj.version ?? 1}`
+              : undefined,
           outputPreview: preview,
           timestampMs: Date.now(),
         });
-        this.onNotify?.(`Executed ${this.execTool}`, data.artifact ? `Artifact ${data.artifact.name}` : undefined);
+        this.onNotify?.(
+          `Executed ${this.execTool}`,
+          artObj && typeof artObj.name === 'string' ? `Artifact ${artObj.name}` : undefined,
+        );
         if (!this.destroyed && this.openState) {
           await this.refreshAll();
         }

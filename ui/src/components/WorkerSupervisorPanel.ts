@@ -330,6 +330,179 @@ export interface WorkerSupervisorPanelOptions {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 4000;
+const MAX_WORKERS_LIST = 200;
+const MAX_WORKER_LOG_LINES = 500;
+const MAX_WORKER_LOG_CHARS = 64_000;
+const MAX_WORKER_ARTIFACTS = 200;
+const MAX_WORKER_MESSAGES = 200;
+const MAX_STALLED_WORKERS = 100;
+const MAX_ERROR_TEXT_CHARS = 400;
+
+const VALID_WORKER_KINDS: ReadonlySet<WorkerKind> = new Set([
+  'python_science',
+  'slurm_job',
+  'cli_agent',
+]);
+const VALID_WORKER_STATUSES: ReadonlySet<WorkerSlotStatus> = new Set([
+  'idle',
+  'running',
+  'stalled',
+  'completed',
+  'failed',
+  'killed',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function toNonNegativeCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function boundLogLines(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const filtered = raw
+    .filter((entry): entry is string => typeof entry === 'string')
+    .slice(-MAX_WORKER_LOG_LINES);
+  const bounded: string[] = [];
+  let totalChars = 0;
+  for (let i = filtered.length - 1; i >= 0; i -= 1) {
+    const line = filtered[i];
+    const remaining = MAX_WORKER_LOG_CHARS - totalChars;
+    if (remaining <= 0) break;
+    if (line.length > remaining) {
+      bounded.push(line.slice(-remaining));
+      break;
+    }
+    bounded.push(line);
+    totalChars += line.length + 1;
+  }
+  bounded.reverse();
+  return bounded;
+}
+
+function normalizeWorkerArtifact(raw: unknown): WorkerArtifact | null {
+  if (!isRecord(raw) || typeof raw.name !== 'string' || !raw.name.trim()) return null;
+  return {
+    name: raw.name,
+    path: typeof raw.path === 'string' ? raw.path : '',
+    size_bytes: toNonNegativeCount(raw.size_bytes),
+    modified_at_ms: toFiniteNumber(raw.modified_at_ms),
+  };
+}
+
+function normalizeWorkerMessage(raw: unknown): WorkerMessage | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const body = typeof raw.body === 'string' ? raw.body : '';
+  if (!id && !body) return null;
+  return {
+    id,
+    sender: typeof raw.sender === 'string' && raw.sender.trim() ? raw.sender : 'unknown',
+    recipient: typeof raw.recipient === 'string' ? raw.recipient : '',
+    body,
+    timestamp_ms: toFiniteNumber(raw.timestamp_ms),
+    delivered: Boolean(raw.delivered),
+  };
+}
+
+function normalizeWorkerRecord(raw: unknown): WorkerRecord | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  const rawKind = typeof raw.kind === 'string' ? raw.kind : '';
+  const kind: WorkerKind = VALID_WORKER_KINDS.has(rawKind as WorkerKind)
+    ? (rawKind as WorkerKind)
+    : 'python_science';
+  const rawStatus = typeof raw.status === 'string' ? raw.status : '';
+  const status: WorkerSlotStatus = VALID_WORKER_STATUSES.has(rawStatus as WorkerSlotStatus)
+    ? (rawStatus as WorkerSlotStatus)
+    : 'idle';
+  const artifacts = Array.isArray(raw.artifacts)
+    ? raw.artifacts
+        .map(normalizeWorkerArtifact)
+        .filter((a): a is WorkerArtifact => a !== null)
+        .slice(0, MAX_WORKER_ARTIFACTS)
+    : [];
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages
+        .map(normalizeWorkerMessage)
+        .filter((m): m is WorkerMessage => m !== null)
+        .slice(-MAX_WORKER_MESSAGES)
+    : [];
+  return {
+    id: raw.id,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : raw.id,
+    role: typeof raw.role === 'string' ? raw.role : '',
+    kind,
+    workdir: typeof raw.workdir === 'string' ? raw.workdir : '',
+    status,
+    heartbeat_ms: toFiniteNumber(raw.heartbeat_ms),
+    heartbeat_age_ms: toNonNegativeCount(raw.heartbeat_age_ms),
+    created_at_ms: toFiniteNumber(raw.created_at_ms),
+    finished_at_ms:
+      typeof raw.finished_at_ms === 'number' && Number.isFinite(raw.finished_at_ms)
+        ? raw.finished_at_ms
+        : null,
+    exit_code:
+      typeof raw.exit_code === 'number' && Number.isFinite(raw.exit_code)
+        ? raw.exit_code
+        : null,
+    error: typeof raw.error === 'string' ? raw.error : null,
+    pid: typeof raw.pid === 'number' && Number.isFinite(raw.pid) ? raw.pid : null,
+    command_preview: typeof raw.command_preview === 'string' ? raw.command_preview : '',
+    stdout_tail: boundLogLines(raw.stdout_tail),
+    artifacts,
+    messages,
+  };
+}
+
+function normalizeWorkerHealth(raw: unknown): WorkerHealthResponse | null {
+  if (!isRecord(raw)) return null;
+  const stalledWorkers: StalledWorkerSummary[] = Array.isArray(raw.stalled_workers)
+    ? raw.stalled_workers
+        .filter(isRecord)
+        .filter((w) => typeof w.id === 'string' && w.id.trim().length > 0)
+        .slice(0, MAX_STALLED_WORKERS)
+        .map((w) => {
+          const rawKind = typeof w.kind === 'string' ? w.kind : '';
+          return {
+            id: w.id as string,
+            name: typeof w.name === 'string' && w.name.trim() ? w.name : (w.id as string),
+            role: typeof w.role === 'string' ? w.role : '',
+            kind: VALID_WORKER_KINDS.has(rawKind as WorkerKind)
+              ? (rawKind as WorkerKind)
+              : 'python_science',
+            heartbeat_ms: toFiniteNumber(w.heartbeat_ms),
+            heartbeat_age_ms: toNonNegativeCount(w.heartbeat_age_ms),
+          };
+        })
+    : [];
+  const stalled = toNonNegativeCount(raw.stalled);
+  return {
+    ok: typeof raw.ok === 'boolean' ? raw.ok : stalled === 0,
+    total: toNonNegativeCount(raw.total),
+    running: toNonNegativeCount(raw.running),
+    stalled,
+    idle: toNonNegativeCount(raw.idle),
+    completed: toNonNegativeCount(raw.completed),
+    failed: toNonNegativeCount(raw.failed),
+    killed: toNonNegativeCount(raw.killed),
+    stall_threshold_ms: toNonNegativeCount(raw.stall_threshold_ms),
+    stalled_workers: stalledWorkers,
+    checked_at_ms: toFiniteNumber(raw.checked_at_ms),
+  };
+}
 
 export class WorkerSupervisorPanel {
   private readonly apiBase: string;
@@ -408,6 +581,10 @@ export class WorkerSupervisorPanel {
     this.mounted = false;
     this.stopPolling();
     this.abortInFlight();
+    this.loading = false;
+    this.spawning = false;
+    this.sendingMessage = false;
+    this.killingIds.clear();
     this.container = null;
   }
 
@@ -465,11 +642,11 @@ export class WorkerSupervisorPanel {
 
   private startPolling(): void {
     this.stopPolling();
-    if (this.pollIntervalMs <= 0) {
+    if (!Number.isFinite(this.pollIntervalMs) || this.pollIntervalMs <= 0) {
       return;
     }
     this.pollTimer = setInterval(() => {
-      if (this.mounted && !this.destroyed) {
+      if (this.mounted && !this.destroyed && this.activeAbort === null) {
         void this.refreshAll(true);
       }
     }, this.pollIntervalMs);
@@ -482,11 +659,15 @@ export class WorkerSupervisorPanel {
     }
   }
 
-  private abortInFlight(): void {
+  private abortRefresh(): void {
     if (this.activeAbort) {
       this.activeAbort.abort();
       this.activeAbort = null;
     }
+  }
+
+  private abortInFlight(): void {
+    this.abortRefresh();
     for (const ctrl of this.mutationAborts) {
       ctrl.abort();
     }
@@ -497,9 +678,15 @@ export class WorkerSupervisorPanel {
     if (this.destroyed) {
       return;
     }
-    this.abortInFlight();
+    this.abortRefresh();
     const ctrl = new AbortController();
     this.activeAbort = ctrl;
+    const epoch = this.mountEpoch;
+    const isCurrent = (): boolean =>
+      !this.destroyed &&
+      !ctrl.signal.aborted &&
+      this.activeAbort === ctrl &&
+      epoch === this.mountEpoch;
 
     if (!silent) {
       this.loading = true;
@@ -512,22 +699,63 @@ export class WorkerSupervisorPanel {
         this.fetchFn(`${this.apiBase}/api/workers/health`, { signal: ctrl.signal }),
       ]);
 
-      if (ctrl.signal.aborted || this.destroyed) {
+      if (!isCurrent()) {
         return;
       }
 
       if (!listRes.ok) {
         const errText = await readErrorText(listRes);
+        if (!isCurrent()) {
+          return;
+        }
         this.errorBanner = `Failed to load workers (${listRes.status}): ${errText}`;
         return;
       }
 
-      const listData = (await listRes.json()) as WorkerListResponse;
-      this.workers = Array.isArray(listData.workers) ? listData.workers : [];
+      let rawList: unknown;
+      try {
+        rawList = await listRes.json();
+      } catch {
+        if (!isCurrent()) {
+          return;
+        }
+        this.errorBanner = 'Failed to parse worker roster response (invalid JSON).';
+        return;
+      }
+      if (!isCurrent()) {
+        return;
+      }
+      if (!isRecord(rawList)) {
+        this.errorBanner = 'Failed to parse worker roster response (unexpected payload).';
+        return;
+      }
+
+      const parsedWorkers = Array.isArray(rawList.workers)
+        ? rawList.workers
+            .map(normalizeWorkerRecord)
+            .filter((w): w is WorkerRecord => w !== null)
+            .slice(0, MAX_WORKERS_LIST)
+        : [];
+      this.workers = parsedWorkers;
       this.errorBanner = null;
 
       if (healthRes.ok) {
-        this.health = (await healthRes.json()) as WorkerHealthResponse;
+        try {
+          const rawHealth = await healthRes.json();
+          if (!isCurrent()) {
+            return;
+          }
+          const normalizedHealth = normalizeWorkerHealth(rawHealth);
+          if (normalizedHealth) {
+            this.health = normalizedHealth;
+          }
+        } catch {
+          // Keep previous or derived health summary when health endpoint returns malformed JSON.
+        }
+      }
+
+      if (!isCurrent()) {
+        return;
       }
 
       const activeCount = this.workers.filter(
@@ -558,20 +786,20 @@ export class WorkerSupervisorPanel {
         this.selectedDetail = null;
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+      if (isAbortError(err, ctrl.signal) || !isCurrent()) {
         return;
       }
       this.errorBanner = `Worker runtime unreachable: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
       if (this.activeAbort === ctrl) {
         this.activeAbort = null;
-      }
-      this.loading = false;
-      if (this.mounted && !this.destroyed) {
-        if (silent && this.isUserEditingInsidePanel()) {
-          this.patchLiveRegionsWithoutLosingFocus();
-        } else {
-          this.render();
+        this.loading = false;
+        if (this.mounted && !this.destroyed && epoch === this.mountEpoch) {
+          if (silent && this.isUserEditingInsidePanel()) {
+            this.patchLiveRegionsWithoutLosingFocus();
+          } else {
+            this.render();
+          }
         }
       }
     }
@@ -607,11 +835,19 @@ export class WorkerSupervisorPanel {
       }
       if (!res.ok) {
         const errText = await readErrorText(res);
+        if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+          return null;
+        }
         this.errorBanner = `Spawn failed (${res.status}): ${errText}`;
         return null;
       }
-      const created = (await res.json()) as WorkerRecord;
+      const rawCreated = await res.json().catch(() => null);
       if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return null;
+      }
+      const created = normalizeWorkerRecord(rawCreated);
+      if (!created) {
+        this.errorBanner = 'Spawn failed: server returned an invalid worker payload.';
         return null;
       }
       this.selectedWorkerId = created.id;
@@ -622,16 +858,18 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return created;
     } catch (err) {
-      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return null;
       }
       this.errorBanner = `Spawn error: ${err instanceof Error ? err.message : String(err)}`;
       return null;
     } finally {
       this.mutationAborts.delete(ctrl);
-      this.spawning = false;
-      if (this.mounted && !this.destroyed) {
-        this.render();
+      if (epoch === this.mountEpoch) {
+        this.spawning = false;
+        if (this.mounted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
@@ -657,11 +895,19 @@ export class WorkerSupervisorPanel {
       }
       if (!res.ok) {
         const errText = await readErrorText(res);
+        if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+          return false;
+        }
         this.errorBanner = `Kill failed (${res.status}): ${errText}`;
         return false;
       }
-      const updated = (await res.json()) as WorkerRecord;
+      const rawUpdated = await res.json().catch(() => null);
       if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+        return false;
+      }
+      const updated = normalizeWorkerRecord(rawUpdated);
+      if (!updated) {
+        this.errorBanner = 'Kill response returned an invalid worker payload.';
         return false;
       }
       if (this.selectedWorkerId === id) {
@@ -671,16 +917,18 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return true;
     } catch (err) {
-      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return false;
       }
       this.errorBanner = `Kill error: ${err instanceof Error ? err.message : String(err)}`;
       return false;
     } finally {
       this.mutationAborts.delete(ctrl);
-      this.killingIds.delete(id);
-      if (this.mounted && !this.destroyed) {
-        this.render();
+      if (epoch === this.mountEpoch) {
+        this.killingIds.delete(id);
+        if (this.mounted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
@@ -721,13 +969,18 @@ export class WorkerSupervisorPanel {
       }
       if (!res.ok) {
         const errText = await readErrorText(res);
+        if (ctrl.signal.aborted || this.destroyed || epoch !== this.mountEpoch) {
+          return false;
+        }
         this.errorBanner = `Message delivery failed (${res.status}): ${errText}`;
         return false;
       }
       let delivered = false;
       try {
-        const payload = (await res.json()) as { message?: { delivered?: boolean } };
-        delivered = Boolean(payload?.message?.delivered);
+        const payload = (await res.json()) as unknown;
+        if (isRecord(payload) && isRecord(payload.message)) {
+          delivered = Boolean(payload.message.delivered);
+        }
       } catch {
         // Ignore parse failures and default to buffered wording
       }
@@ -741,16 +994,18 @@ export class WorkerSupervisorPanel {
       await this.refreshAll(true);
       return true;
     } catch (err) {
-      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return false;
       }
       this.errorBanner = `Message error: ${err instanceof Error ? err.message : String(err)}`;
       return false;
     } finally {
       this.mutationAborts.delete(ctrl);
-      this.sendingMessage = false;
-      if (this.mounted && !this.destroyed) {
-        this.render();
+      if (epoch === this.mountEpoch) {
+        this.sendingMessage = false;
+        if (this.mounted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
@@ -1656,12 +1911,12 @@ function createLabeledInput(
 
 async function readErrorText(res: Response): Promise<string> {
   try {
-    const data = (await res.json()) as { error?: string };
-    if (data && typeof data.error === 'string' && data.error.trim()) {
-      return data.error;
+    const data = (await res.json()) as unknown;
+    if (isRecord(data) && typeof data.error === 'string' && data.error.trim()) {
+      return data.error.trim().slice(0, MAX_ERROR_TEXT_CHARS);
     }
   } catch {
     // Fallback to statusText
   }
-  return res.statusText || 'Unknown error';
+  return (res.statusText || 'Unknown error').slice(0, MAX_ERROR_TEXT_CHARS);
 }
