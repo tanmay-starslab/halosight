@@ -115,6 +115,104 @@ function resolveDefaultStorage(): Storage | null {
   return null;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function ownGet(obj: Record<string, unknown> | null, key: string): unknown {
+  return obj && hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function nonNegFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function nonNegIntOrNull(value: unknown): number | null {
+  const n = nonNegFiniteOrNull(value);
+  return n !== null ? Math.round(n) : null;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const PATH_TRAVERSAL_SEG_RE = /(?:^|[/\\])\.\.(?:$|[/\\])/;
+const ENCODED_PATH_TRAVERSAL_RE =
+  /(?:^|[/\\]|%2f|%5c)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:$|[/\\ ?#]|%2f|%5c)/i;
+const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[/\\]/;
+
+function hasTraversalSegment(path: string): boolean {
+  if (PATH_TRAVERSAL_SEG_RE.test(path) || ENCODED_PATH_TRAVERSAL_RE.test(path)) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(path);
+    if (decoded !== path) {
+      return PATH_TRAVERSAL_SEG_RE.test(decoded) || ENCODED_PATH_TRAVERSAL_RE.test(decoded);
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+function sanitizePackDir(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (hasControlChars(trimmed)) return null;
+  if (PATH_TRAVERSAL_SEG_RE.test(trimmed)) return null;
+  if (URI_SCHEME_RE.test(trimmed) && !WINDOWS_DRIVE_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function isSafePackFilename(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (hasControlChars(trimmed)) return false;
+  if (PATH_TRAVERSAL_SEG_RE.test(trimmed)) return false;
+  if (URI_SCHEME_RE.test(trimmed) && !WINDOWS_DRIVE_RE.test(trimmed)) return false;
+  return true;
+}
+
+function normalizePackApiBase(apiBase: string): string | null {
+  if (typeof apiBase !== 'string') return null;
+  const trimmed = apiBase.trim();
+  if (trimmed === '') return '';
+  if (hasControlChars(trimmed)) return null;
+  if (trimmed.includes('\\')) return null;
+  if (hasTraversalSegment(trimmed)) return null;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//')) return null;
+    if (trimmed.includes('?') || trimmed.includes('#')) return null;
+    return trimmed.replace(/\/+$/, '');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.search || parsed.hash) return null;
+    if (hasTraversalSegment(parsed.pathname)) return null;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+const MAX_STORAGE_SCAN_KEYS = 100_000;
+
 /**
  * Read the user's "Prefer Local Offline Packs" preference from localStorage.
  * Defaults to `true` (offline-first) when unset or unreadable.
@@ -125,7 +223,7 @@ export function getPreferLocalOfflinePacks(
   if (!storage) return true;
   try {
     const raw = storage.getItem(OFFLINE_PREFER_LOCAL_PACKS_KEY);
-    if (raw === null || raw === '') return true;
+    if (typeof raw !== 'string' || raw === '') return true;
     const normalized = raw.trim().toLowerCase();
     if (normalized === 'false' || normalized === '0' || normalized === 'off') return false;
     if (normalized === 'true' || normalized === '1' || normalized === 'on') return true;
@@ -167,10 +265,15 @@ export function clearBrowserDatasetMetadataCache(
 
   if (storage) {
     try {
+      const rawLen = storage.length;
+      const len =
+        typeof rawLen === 'number' && Number.isFinite(rawLen) && rawLen > 0
+          ? Math.min(Math.floor(rawLen), MAX_STORAGE_SCAN_KEYS)
+          : 0;
       const keysToRemove: string[] = [];
-      for (let i = 0; i < storage.length; i += 1) {
+      for (let i = 0; i < len; i += 1) {
         const key = storage.key(i);
-        if (!key || key === OFFLINE_PREFER_LOCAL_PACKS_KEY) continue;
+        if (typeof key !== 'string' || !key || key === OFFLINE_PREFER_LOCAL_PACKS_KEY) continue;
         if (DATASET_METADATA_CACHE_PREFIXES.some((prefix) => key.startsWith(prefix))) {
           keysToRemove.push(key);
         }
@@ -209,93 +312,112 @@ export function buildOfflinePacksStatusSummary(opts: {
   preferLocalPacks: boolean;
   browserMemoryCacheBytes?: number;
 }): OfflinePacksStatusSummary {
-  const serverReachable = opts.telemetry !== null || opts.packStatus !== null;
-  const cacheFiles =
-    typeof opts.telemetry?.cache_files === 'number' && Number.isFinite(opts.telemetry.cache_files)
-      ? Math.max(0, Math.round(opts.telemetry.cache_files))
-      : null;
+  const telemetry = isRecord(opts?.telemetry) ? opts.telemetry : null;
+  const packStatus = isRecord(opts?.packStatus) ? opts.packStatus : null;
+  const serverReachable = telemetry !== null || packStatus !== null;
+
+  const cacheFiles = nonNegIntOrNull(ownGet(telemetry, 'cache_files'));
+
+  const totalMbRaw = nonNegFiniteOrNull(ownGet(packStatus, 'total_mb'));
+  const totalBytesRaw = nonNegFiniteOrNull(ownGet(packStatus, 'total_bytes'));
+  const totalSizeBytesRaw = nonNegFiniteOrNull(ownGet(packStatus, 'total_size_bytes'));
   const packMb =
-    typeof opts.packStatus?.total_mb === 'number' && Number.isFinite(opts.packStatus.total_mb)
-      ? Math.max(0, opts.packStatus.total_mb)
-      : typeof opts.packStatus?.total_bytes === 'number' && Number.isFinite(opts.packStatus.total_bytes)
-        ? Math.max(0, opts.packStatus.total_bytes / (1024 * 1024))
-        : typeof opts.packStatus?.total_size_bytes === 'number' &&
-            Number.isFinite(opts.packStatus.total_size_bytes)
-          ? Math.max(0, opts.packStatus.total_size_bytes / (1024 * 1024))
+    totalMbRaw !== null
+      ? totalMbRaw
+      : totalBytesRaw !== null
+        ? totalBytesRaw / (1024 * 1024)
+        : totalSizeBytesRaw !== null
+          ? totalSizeBytesRaw / (1024 * 1024)
           : null;
 
-  const telemetryCacheMb =
-    typeof opts.telemetry?.cache_mb === 'number' && Number.isFinite(opts.telemetry.cache_mb)
-      ? Math.max(0, opts.telemetry.cache_mb)
-      : null;
+  const telemetryCacheMb = nonNegFiniteOrNull(ownGet(telemetry, 'cache_mb'));
 
   const cacheMb =
     telemetryCacheMb !== null || packMb !== null
       ? (telemetryCacheMb ?? 0) + (packMb ?? 0)
       : null;
 
+  const isValidPackEntry = (entry: unknown): boolean => {
+    if (typeof entry === 'string') return isSafePackFilename(entry);
+    if (!isRecord(entry)) return false;
+    const valid = ownGet(entry, 'valid');
+    if (valid === false) return false;
+    if (valid !== undefined && valid !== true) return false;
+    const filename = ownGet(entry, 'filename');
+    if (filename !== undefined && !isSafePackFilename(filename)) return false;
+    if (valid === true) return true;
+    if (isSafePackFilename(filename)) return true;
+    return Array.isArray(ownGet(entry, 'entries'));
+  };
+
+  const packCountRaw = nonNegIntOrNull(ownGet(packStatus, 'pack_count'));
+  const packsList = ownGet(packStatus, 'packs');
+  const filesList = ownGet(packStatus, 'files');
+  const fileCountRaw = nonNegIntOrNull(ownGet(packStatus, 'file_count'));
+
   let localPackCount: number | null = null;
-  if (typeof opts.packStatus?.pack_count === 'number' && Number.isFinite(opts.packStatus.pack_count)) {
-    localPackCount = Math.max(0, Math.round(opts.packStatus.pack_count));
-  } else if (Array.isArray(opts.packStatus?.packs)) {
-    localPackCount = opts.packStatus.packs.filter(
-      (entry) => !(entry && typeof entry === 'object' && (entry as { valid?: unknown }).valid === false),
-    ).length;
-  } else if (Array.isArray(opts.packStatus?.files)) {
-    localPackCount = opts.packStatus.files.filter(
-      (entry) => !(entry && typeof entry === 'object' && (entry as { valid?: unknown }).valid === false),
-    ).length;
-  } else if (typeof opts.packStatus?.file_count === 'number' && Number.isFinite(opts.packStatus.file_count)) {
-    localPackCount = Math.max(0, Math.round(opts.packStatus.file_count));
+  if (packCountRaw !== null) {
+    localPackCount = packCountRaw;
+  } else if (Array.isArray(packsList)) {
+    localPackCount = packsList.filter(isValidPackEntry).length;
+  } else if (Array.isArray(filesList)) {
+    localPackCount = filesList.filter(isValidPackEntry).length;
+  } else if (fileCountRaw !== null) {
+    localPackCount = fileCountRaw;
   }
 
-  const totalEntries =
-    typeof opts.packStatus?.total_entries === 'number' && Number.isFinite(opts.packStatus.total_entries)
-      ? Math.max(0, Math.round(opts.packStatus.total_entries))
-      : null;
+  const totalEntries = nonNegIntOrNull(ownGet(packStatus, 'total_entries'));
 
   const hasPreviewEntry = (entries: unknown): boolean => {
     if (!Array.isArray(entries)) return false;
     return entries.some((item) => {
-      if (!item || typeof item !== 'object') return false;
-      const e = item as { level?: unknown; dims?: unknown };
-      if (e.level !== 0 || !Array.isArray(e.dims) || e.dims.length !== 3) return false;
-      return e.dims.every((d) => typeof d === 'number' && Number.isFinite(d) && d > 0 && d <= 64);
+      if (!isRecord(item)) return false;
+      const level = ownGet(item, 'level');
+      const dims = ownGet(item, 'dims');
+      if (level !== 0 || !Array.isArray(dims) || dims.length !== 3) return false;
+      return dims.every(
+        (d) => typeof d === 'number' && Number.isInteger(d) && d > 0 && d <= 64,
+      );
     });
   };
 
+  const packDirConfigured = ownGet(packStatus, 'pack_dir_configured');
+  const scanTruncated = ownGet(packStatus, 'scan_truncated');
+
   const hasDetectedPreviewPack = ((): boolean | 'unknown' | null => {
-    if (opts.packStatus?.pack_dir_configured === false) return null;
-    const list = Array.isArray(opts.packStatus?.files)
-      ? opts.packStatus.files
-      : Array.isArray(opts.packStatus?.packs)
-        ? opts.packStatus.packs
+    if (packDirConfigured === false) return null;
+    const list = Array.isArray(filesList)
+      ? filesList
+      : Array.isArray(packsList)
+        ? packsList
         : null;
     if (!list) return null;
-    let sawTruncated = opts.packStatus?.scan_truncated === true;
+    let sawTruncated = scanTruncated === true;
     const found = list.some((entry) => {
-      if (typeof entry === 'string') return entry.toLowerCase().includes('preview');
-      if (entry && typeof entry === 'object') {
-        const rec = entry as {
-          filename?: unknown;
-          valid?: unknown;
-          entry_count?: unknown;
-          entries?: unknown;
-          entries_truncated?: unknown;
-        };
-        if (rec.valid === false || rec.entry_count === 0) return false;
+      if (typeof entry === 'string') {
+        return isSafePackFilename(entry) && entry.toLowerCase().includes('preview');
+      }
+      if (isRecord(entry)) {
+        const valid = ownGet(entry, 'valid');
+        const entryCountRaw = ownGet(entry, 'entry_count');
+        const entryCount = nonNegFiniteOrNull(entryCountRaw);
+        const entries = ownGet(entry, 'entries');
+        const entriesTruncated = ownGet(entry, 'entries_truncated');
+        const filename = ownGet(entry, 'filename');
+        if (valid === false || (valid !== undefined && valid !== true) || entryCount === 0) {
+          return false;
+        }
         const recTruncated =
-          rec.entries_truncated === true ||
-          (typeof rec.entry_count === 'number' &&
-            rec.entry_count > (Array.isArray(rec.entries) ? rec.entries.length : 0));
+          entriesTruncated === true ||
+          (entryCount !== null && entryCount > (Array.isArray(entries) ? entries.length : 0));
         if (recTruncated) {
           sawTruncated = true;
         }
-        if (Array.isArray(rec.entries) && rec.entries.length > 0) {
-          if (hasPreviewEntry(rec.entries)) return true;
+        if (Array.isArray(entries) && entries.length > 0) {
+          if (hasPreviewEntry(entries)) return true;
           return false;
         }
-        return typeof rec.filename === 'string' && rec.filename.toLowerCase().includes('preview');
+        return isSafePackFilename(filename) && filename.toLowerCase().includes('preview');
       }
       return false;
     });
@@ -303,23 +425,29 @@ export function buildOfflinePacksStatusSummary(opts: {
     return sawTruncated ? 'unknown' : false;
   })();
 
+  const previewPackReadyRaw = ownGet(packStatus, 'preview_pack_ready');
+  const offlineReadyRaw = ownGet(packStatus, 'offline_ready');
   const previewPackReady: boolean | null =
-    typeof opts.packStatus?.preview_pack_ready === 'boolean'
-      ? opts.packStatus.preview_pack_ready
-      : opts.packStatus?.pack_dir_configured === false
+    typeof previewPackReadyRaw === 'boolean'
+      ? previewPackReadyRaw
+      : packDirConfigured === false
         ? null
         : hasDetectedPreviewPack === 'unknown'
           ? null
           : hasDetectedPreviewPack !== null
             ? hasDetectedPreviewPack
-            : typeof opts.packStatus?.offline_ready === 'boolean'
-              ? opts.packStatus.offline_ready
+            : typeof offlineReadyRaw === 'boolean'
+              ? offlineReadyRaw
               : null;
 
-  const rawDir = opts.packStatus?.pack_dir ?? opts.packStatus?.cache_dir;
-  const cacheDir = typeof rawDir === 'string' && rawDir.trim().length > 0 ? rawDir.trim() : null;
+  const cacheDir =
+    sanitizePackDir(ownGet(packStatus, 'pack_dir')) ??
+    sanitizePackDir(ownGet(packStatus, 'cache_dir'));
 
-  const connectivity: OfflineConnectivityMode = !opts.browserOnline
+  const browserOnline = opts?.browserOnline !== false;
+  const preferLocalPacks = opts?.preferLocalPacks !== false;
+
+  const connectivity: OfflineConnectivityMode = !browserOnline
     ? 'offline-browser'
     : serverReachable
       ? 'online-local-server'
@@ -329,12 +457,16 @@ export function buildOfflinePacksStatusSummary(opts: {
     connectivity === 'offline-browser'
       ? 'Offline Mode (Local Ready)'
       : connectivity === 'online-local-server'
-        ? opts.preferLocalPacks
+        ? preferLocalPacks
           ? 'Local-First Ready'
           : 'Online (Archive Enabled)'
         : 'Standalone Offline Ready';
 
-  const browserMemoryCacheBytes = opts.browserMemoryCacheBytes ?? getClientCacheBytes();
+  const rawMemBytes = opts?.browserMemoryCacheBytes;
+  const browserMemoryCacheBytes =
+    typeof rawMemBytes === 'number' && Number.isFinite(rawMemBytes) && rawMemBytes >= 0
+      ? Math.round(rawMemBytes)
+      : Math.max(0, getClientCacheBytes());
 
   const parts: string[] = [];
   if (localPackCount !== null) {
@@ -349,7 +481,7 @@ export function buildOfflinePacksStatusSummary(opts: {
     parts.push(`${cacheMb.toFixed(1)} MB local cache`);
   }
   parts.push(
-    opts.preferLocalPacks
+    preferLocalPacks
       ? 'Remote Hugging Face fetch skipped when local pack exists'
       : 'Remote Hugging Face fetch permitted on demand',
   );
@@ -358,8 +490,8 @@ export function buildOfflinePacksStatusSummary(opts: {
     connectivity,
     connectivityLabel,
     serverReachable,
-    browserOnline: opts.browserOnline,
-    preferLocalPacks: opts.preferLocalPacks,
+    browserOnline,
+    preferLocalPacks,
     cacheFiles,
     cacheMb,
     packMb,
@@ -387,18 +519,23 @@ export async function probeOfflinePacksStatus(
       ? navigator.onLine
       : true;
   const preferLocalPacks = getPreferLocalOfflinePacks();
+  const normalizedBase = normalizePackApiBase(apiBase);
 
   const isAbortLikeError = (err: unknown): boolean =>
     Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
 
-  const safeFetchJson = async <T>(path: string): Promise<T | null> => {
+  const safeFetchJson = async (path: string): Promise<Record<string, unknown> | null> => {
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
     }
+    if (normalizedBase === null || typeof fetchImpl !== 'function') {
+      return null;
+    }
     try {
-      const res = await fetchImpl(`${apiBase}${path}`, { signal });
-      if (!res.ok) return null;
-      return (await res.json()) as T;
+      const res = await fetchImpl(`${normalizedBase}${path}`, { signal });
+      if (!res || !res.ok) return null;
+      const json: unknown = await res.json();
+      return isRecord(json) ? json : null;
     } catch (err) {
       if (signal?.aborted || isAbortLikeError(err)) {
         throw err;
@@ -407,16 +544,23 @@ export async function probeOfflinePacksStatus(
     }
   };
 
-  const [telemetry, packStatus] = await Promise.all([
+  const telemetryCandidate =
     existingTelemetry !== undefined
-      ? Promise.resolve(existingTelemetry)
-      : safeFetchJson<TelemetryLikePayload>('/api/telemetry'),
-    safeFetchJson<OptionalPackServerPayload>('/api/packfile/status'),
+      ? isRecord(existingTelemetry)
+        ? existingTelemetry
+        : null
+      : undefined;
+
+  const [telemetry, packStatus] = await Promise.all([
+    telemetryCandidate !== undefined
+      ? Promise.resolve(telemetryCandidate)
+      : safeFetchJson('/api/telemetry'),
+    safeFetchJson('/api/packfile/status'),
   ]);
 
   let summary = buildOfflinePacksStatusSummary({
-    telemetry,
-    packStatus,
+    telemetry: telemetry as TelemetryLikePayload | null,
+    packStatus: packStatus as OptionalPackServerPayload | null,
     browserOnline,
     preferLocalPacks,
     browserMemoryCacheBytes: getClientCacheBytes(),
@@ -425,65 +569,81 @@ export async function probeOfflinePacksStatus(
   // When a packfile's TOC summary was truncated at the default 128-entry cap and no
   // level=0 <=64^3 preview entry appeared in the prefix, paginate boundedly so
   // previewPackReady reflects entries sorted past index 128 accurately.
-  if (summary.previewPackReady === null && packStatus && Array.isArray(packStatus.files)) {
-    const hasTruncatedFile = packStatus.files.some((item) => {
-      if (!item || typeof item !== 'object') return false;
-      const rec = item as { valid?: unknown; entries_truncated?: unknown; entry_count?: unknown; entries?: unknown };
-      if (rec.valid === false) return false;
+  const initialFiles = ownGet(packStatus, 'files');
+  if (summary.previewPackReady === null && packStatus && Array.isArray(initialFiles)) {
+    const hasTruncatedFile = initialFiles.some((item) => {
+      if (!isRecord(item)) return false;
+      const valid = ownGet(item, 'valid');
+      if (valid === false || (valid !== undefined && valid !== true)) return false;
+      const entryCount = nonNegFiniteOrNull(ownGet(item, 'entry_count'));
+      const entries = ownGet(item, 'entries');
       return (
-        rec.entries_truncated === true ||
-        (typeof rec.entry_count === 'number' &&
-          rec.entry_count > (Array.isArray(rec.entries) ? rec.entries.length : 0))
+        ownGet(item, 'entries_truncated') === true ||
+        (entryCount !== null && entryCount > (Array.isArray(entries) ? entries.length : 0))
       );
     });
     if (hasTruncatedFile) {
       const PAGE_SIZE = 128;
       const MAX_PAGES = 8;
-      let mergedFiles = packStatus.files.map((item) =>
-        item && typeof item === 'object' ? { ...(item as Record<string, unknown>) } : item,
-      );
+      const mergedFiles: unknown[] = [];
+      const targetByFilename = new Map<string, Record<string, unknown>>();
+      for (const item of initialFiles) {
+        if (!isRecord(item)) {
+          mergedFiles.push(item);
+          continue;
+        }
+        const clone = Object.assign(Object.create(null) as Record<string, unknown>, item);
+        const existingEntries = ownGet(clone, 'entries');
+        if (Array.isArray(existingEntries)) {
+          clone.entries = existingEntries.slice();
+        }
+        const fname = ownGet(clone, 'filename');
+        if (isSafePackFilename(fname) && !targetByFilename.has(fname)) {
+          targetByFilename.set(fname, clone);
+        }
+        mergedFiles.push(clone);
+      }
+
       for (let page = 1; page <= MAX_PAGES; page++) {
         const offset = page * PAGE_SIZE;
-        const pagePayload = await safeFetchJson<OptionalPackServerPayload>(
+        const pagePayload = await safeFetchJson(
           `/api/packfile/status?offset=${offset}&limit=${PAGE_SIZE}`,
         );
-        if (!pagePayload || !Array.isArray(pagePayload.files) || pagePayload.files.length === 0) {
+        const pageFiles = ownGet(pagePayload, 'files');
+        if (!pagePayload || !Array.isArray(pageFiles) || pageFiles.length === 0) {
           break;
         }
         let anyMoreTruncated = false;
-        for (const pageItem of pagePayload.files) {
-          if (!pageItem || typeof pageItem !== 'object') continue;
-          const pRec = pageItem as {
-            filename?: unknown;
-            valid?: unknown;
-            entries?: unknown;
-            entries_truncated?: unknown;
-          };
-          if (pRec.valid === false) continue;
-          if (pRec.entries_truncated === true) anyMoreTruncated = true;
-          if (Array.isArray(pRec.entries) && pRec.entries.length > 0 && typeof pRec.filename === 'string') {
-            const target = mergedFiles.find(
-              (m) => m && typeof m === 'object' && (m as { filename?: unknown }).filename === pRec.filename,
-            ) as { entries?: unknown[]; entries_truncated?: boolean } | undefined;
+        let anyProgress = false;
+        for (const pageItem of pageFiles) {
+          if (!isRecord(pageItem)) continue;
+          const valid = ownGet(pageItem, 'valid');
+          if (valid === false || (valid !== undefined && valid !== true)) continue;
+          const pEntries = ownGet(pageItem, 'entries');
+          const pFilename = ownGet(pageItem, 'filename');
+          const pTruncated = ownGet(pageItem, 'entries_truncated') === true;
+          if (pTruncated) anyMoreTruncated = true;
+          if (Array.isArray(pEntries) && pEntries.length > 0 && isSafePackFilename(pFilename)) {
+            const target = targetByFilename.get(pFilename);
             if (target) {
               const existing = Array.isArray(target.entries) ? target.entries : [];
-              target.entries = existing.concat(pRec.entries);
-              target.entries_truncated = pRec.entries_truncated === true;
+              target.entries = existing.concat(pEntries);
+              target.entries_truncated = pTruncated;
+              anyProgress = true;
             }
           }
         }
-        const mergedStatus: OptionalPackServerPayload = {
-          ...packStatus,
+        const mergedStatus = Object.assign(Object.create(null) as Record<string, unknown>, packStatus, {
           files: mergedFiles,
-        };
+        });
         summary = buildOfflinePacksStatusSummary({
-          telemetry,
-          packStatus: mergedStatus,
+          telemetry: telemetry as TelemetryLikePayload | null,
+          packStatus: mergedStatus as OptionalPackServerPayload,
           browserOnline,
           preferLocalPacks,
           browserMemoryCacheBytes: getClientCacheBytes(),
         });
-        if (summary.previewPackReady !== null || !anyMoreTruncated) {
+        if (summary.previewPackReady !== null || !anyMoreTruncated || !anyProgress) {
           break;
         }
       }
@@ -498,6 +658,9 @@ export async function probeOfflinePacksStatus(
  * Enforces Calm Graphite rules: zero pill-button clutter, zero raw title=, zero middle dots/bullets, zero emojis.
  */
 export function renderOfflinePackTiersHtml(status?: OfflinePacksStatusSummary | null): string {
+  const localPackCount = nonNegIntOrNull(status?.localPackCount);
+  const cacheMb = nonNegFiniteOrNull(status?.cacheMb);
+
   return OFFLINE_PACK_TIERS.map((tier) => {
     let badgeText = tier.footprint;
     let badgeState: 'ready' | 'local' | 'optional' = 'optional';
@@ -514,11 +677,11 @@ export function renderOfflinePackTiersHtml(status?: OfflinePacksStatusSummary | 
         badgeState = 'local';
       }
     } else if (tier.id === 'tier2') {
-      if (status && status.localPackCount !== null) {
-        badgeText = `${status.localPackCount} pack${status.localPackCount === 1 ? '' : 's'} cached`;
-        badgeState = status.localPackCount > 0 ? 'ready' : 'local';
-      } else if (status && status.cacheMb !== null && status.cacheMb > 0) {
-        badgeText = `${status.cacheMb.toFixed(1)} MB cached`;
+      if (localPackCount !== null) {
+        badgeText = `${localPackCount} pack${localPackCount === 1 ? '' : 's'} cached`;
+        badgeState = localPackCount > 0 ? 'ready' : 'local';
+      } else if (cacheMb !== null && cacheMb > 0) {
+        badgeText = `${cacheMb.toFixed(1)} MB cached`;
         badgeState = 'ready';
       } else {
         badgeText = 'Local SSD pack';
