@@ -88,7 +88,7 @@ def _has_ctrl_or_space(text: str) -> bool:
 
 def _redact_secrets(text: str, auth_token: Optional[str] = None) -> str:
     out = str(text)
-    if auth_token:
+    if isinstance(auth_token, str) and auth_token:
         for candidate in (auth_token, auth_token.strip()):
             if len(candidate) >= 4:
                 out = out.replace(candidate, "***REDACTED***")
@@ -175,6 +175,10 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 req.full_url, code, "disallowed redirect URL characters", headers, fp
             )
         parsed_new = urllib.parse.urlsplit(new_req.full_url)
+        if parsed_new.username is not None or parsed_new.password is not None:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "disallowed redirect URL credentials", headers, fp
+            )
         if parsed_new.scheme.lower() not in ("http", "https") or not parsed_new.hostname:
             raise urllib.error.HTTPError(
                 req.full_url,
@@ -333,18 +337,22 @@ def validate_base_url(raw_url: str) -> str:
         or not parsed.hostname
     ):
         raise ValueError(
-            f"Invalid --base-url {raw_url!r}: expected http(s)://host[:port]"
+            _redact_secrets(f"Invalid --base-url {raw_url!r}: expected http(s)://host[:port]")
         )
     if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise ValueError(
-            f"Invalid --base-url {raw_url!r}: query and fragment components are not allowed"
+            _redact_secrets(
+                f"Invalid --base-url {raw_url!r}: query and fragment components are not allowed"
+            )
         )
     if any(seg == ".." for seg in parsed.path.split("/")):
-        raise ValueError(f"Invalid --base-url {raw_url!r}: path traversal is not allowed")
+        raise ValueError(
+            _redact_secrets(f"Invalid --base-url {raw_url!r}: path traversal is not allowed")
+        )
     try:
         _ = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid --base-url {raw_url!r}: {exc}") from exc
+        raise ValueError(_redact_secrets(f"Invalid --base-url {raw_url!r}: {exc}")) from exc
     return cleaned.rstrip("/")
 
 
@@ -625,14 +633,20 @@ def check_cgssplt1_moment_conservation(
 ) -> SmokeCheckResult:
     """Validate synthetic quick CGSSPLT1 moment conservation (<= 1e-12 f64) & binary wire round-trip."""
     t0 = time.perf_counter()
-    if isinstance(f64_tol, bool) or not math.isfinite(f64_tol) or f64_tol <= 0.0:
+    parsed_tol: Optional[float] = None
+    if isinstance(f64_tol, (int, float)) and not isinstance(f64_tol, bool):
+        try:
+            parsed_tol = float(f64_tol)
+        except OverflowError:
+            parsed_tol = None
+    if parsed_tol is None or not math.isfinite(parsed_tol) or parsed_tol <= 0.0:
         return SmokeCheckResult(
             name="cgssplt1_moment_conservation",
             category="offline",
             ok=False,
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             detail=f"Invalid f64_tol: {f64_tol!r}",
-            data={"tolerance_f64": _finite_or_none(float(f64_tol)) if not isinstance(f64_tol, bool) else None},
+            data={"tolerance_f64": _finite_or_none(parsed_tol) if parsed_tol is not None else None},
         )
     try:
         bench = _load_benchmark_module(root)

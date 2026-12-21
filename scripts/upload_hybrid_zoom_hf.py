@@ -198,8 +198,11 @@ def check_pack(pack: str) -> list[dict]:
     try:
         if pack_json.stat().st_size > MAX_PACK_JSON_BYTES:
             raise SystemExit(f"invalid pack.json: exceeds {MAX_PACK_JSON_BYTES} byte limit")
-        with open(pack_json, encoding="utf-8") as fh:
-            meta = json.loads(fh.read(), parse_constant=_reject_non_finite_json)
+        with open(pack_json, "rb") as fh:
+            raw_bytes = fh.read(MAX_PACK_JSON_BYTES + 1)
+        if len(raw_bytes) > MAX_PACK_JSON_BYTES:
+            raise SystemExit(f"invalid pack.json: exceeds {MAX_PACK_JSON_BYTES} byte limit")
+        meta = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite_json)
         _check_finite_json(meta, "pack.json")
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise SystemExit(f"invalid pack.json: {exc}")

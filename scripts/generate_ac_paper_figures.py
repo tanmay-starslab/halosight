@@ -184,11 +184,19 @@ def _require_positive_int(value: Any, label: str) -> int:
 def _require_finite_nonneg(value: Any, label: str, *, strict: bool = False) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Benchmark JSON {label} must be a finite number, got {value!r}")
-    fval = float(value)
+    kind = "positive" if strict else "non-negative"
+    try:
+        fval = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"Benchmark JSON {label} must be finite and {kind}, got {value!r}") from exc
     if not math.isfinite(fval) or (fval <= 0.0 if strict else fval < 0.0):
-        kind = "positive" if strict else "non-negative"
         raise ValueError(f"Benchmark JSON {label} must be finite and {kind}, got {value!r}")
     return fval
+
+
+def _cfg_float(cfg: dict[str, Any], key: str, default: float) -> float:
+    raw = cfg.get(key)
+    return float(raw) if raw is not None else default
 
 
 def validate_benchmark_report(report: dict[str, Any]) -> None:
@@ -201,8 +209,12 @@ def validate_benchmark_report(report: dict[str, Any]) -> None:
     cfg = report["config"]
     if not isinstance(cfg, dict):
         raise ValueError("Benchmark JSON 'config' must be a JSON object.")
-    if not isinstance(report["summary"], dict):
+    summary = report["summary"]
+    if not isinstance(summary, dict):
         raise ValueError("Benchmark JSON 'summary' must be a JSON object.")
+    for summary_key in ("max_moment_rel_err", "cgssplt1_max_f32_moment_rel_err"):
+        if summary.get(summary_key) is not None:
+            _require_finite_nonneg(summary[summary_key], f"summary.{summary_key}")
     for cfg_key in ("grid_256_f32_mb", "grid_256_u8_mb", "fov_kpc"):
         if cfg_key in cfg and cfg[cfg_key] is not None:
             _require_finite_nonneg(cfg[cfg_key], f"config.{cfg_key}", strict=True)
@@ -263,9 +275,19 @@ def validate_benchmark_report(report: dict[str, Any]) -> None:
         _require_finite_nonneg(proj["rel_l2"], f"results[{idx}].projection_2d.rel_l2")
         psnr = proj.get("psnr_db")
         if psnr is not None:
-            if isinstance(psnr, bool) or not isinstance(psnr, (int, float)) or math.isnan(float(psnr)):
+            if isinstance(psnr, bool) or not isinstance(psnr, (int, float)):
                 raise ValueError(
-                    f"Benchmark JSON results[{idx}].projection_2d.psnr_db must be null or non-NaN number, got {psnr!r}"
+                    f"Benchmark JSON results[{idx}].projection_2d.psnr_db must be null, finite number, or +inf, got {psnr!r}"
+                )
+            try:
+                psnr_f = float(psnr)
+            except OverflowError as exc:
+                raise ValueError(
+                    f"Benchmark JSON results[{idx}].projection_2d.psnr_db overflows float range: {psnr!r}"
+                ) from exc
+            if math.isnan(psnr_f) or (math.isinf(psnr_f) and psnr_f < 0.0):
+                raise ValueError(
+                    f"Benchmark JSON results[{idx}].projection_2d.psnr_db must be null, finite number, or +inf, got {psnr!r}"
                 )
 
         mem = row["memory"]
@@ -297,7 +319,11 @@ def load_or_run_benchmark(
         if bench_path.stat().st_size > MAX_BENCH_JSON_BYTES:
             raise ValueError(f"Benchmark JSON exceeds {MAX_BENCH_JSON_BYTES} byte limit: {bench_path}")
         try:
-            text = bench_path.read_text(encoding="utf-8")
+            with bench_path.open("rb") as fh:
+                raw_bytes = fh.read(MAX_BENCH_JSON_BYTES + 1)
+            if len(raw_bytes) > MAX_BENCH_JSON_BYTES:
+                raise ValueError(f"Benchmark JSON exceeds {MAX_BENCH_JSON_BYTES} byte limit: {bench_path}")
+            text = raw_bytes.decode("utf-8")
             report = json.loads(text, parse_constant=_reject_non_finite_json)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError(f"Invalid benchmark JSON in {bench_path}: {exc}") from exc
@@ -500,8 +526,8 @@ def generate_fig2_psnr_vs_prefix_budget(
     """Figure 2: 2D column-density PSNR (dB) and CGSSPLT1 payload (MB) across independent octree LOD splat budgets."""
     grouped = _group_by_count(report["results"])
     cfg = report["config"]
-    grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
-    grid_u8_mb = float(cfg.get("grid_256_u8_mb", 16.0))
+    grid_f32_mb = _cfg_float(cfg, "grid_256_f32_mb", 64.0)
+    grid_u8_mb = _cfg_float(cfg, "grid_256_u8_mb", 16.0)
 
     fig, (ax_psnr, ax_mb) = plt.subplots(1, 2, figsize=(DOUBLE_COL_IN, 3.25))
 
@@ -696,8 +722,8 @@ def generate_fig3_build_and_render_scaling(
     grouped = _group_by_count(report["results"])
     counts = sorted(grouped.keys())
     cfg = report["config"]
-    grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
-    grid_u8_mb = float(cfg.get("grid_256_u8_mb", 16.0))
+    grid_f32_mb = _cfg_float(cfg, "grid_256_f32_mb", 64.0)
+    grid_u8_mb = _cfg_float(cfg, "grid_256_u8_mb", 16.0)
 
     all_ratios = sorted({float(r["target_ratio"]) for r in report["results"]})
     build_ratios = [r for r in all_ratios if r > 1.0 + 1.0e-12] or all_ratios
@@ -929,8 +955,7 @@ def render_latex_table(report: dict[str, Any]) -> str:
         key=lambda r: (int(r["n_particles"]), float(r["target_ratio"])),
     )
 
-    raw_grid_f32 = cfg.get("grid_256_f32_mb")
-    grid_f32_mb = float(raw_grid_f32) if raw_grid_f32 is not None else 64.0
+    grid_f32_mb = _cfg_float(cfg, "grid_256_f32_mb", 64.0)
 
     raw_seed = cfg.get("seed")
     seed_val = int(raw_seed) if raw_seed is not None else QUICK_SEED
@@ -1044,7 +1069,7 @@ def render_latex_table(report: dict[str, Any]) -> str:
             if math.isnan(psnr_val):
                 psnr_tex = r"$\mathrm{NaN}$"
             elif math.isinf(psnr_val):
-                psnr_tex = r"$\infty$"
+                psnr_tex = r"$-\infty$" if psnr_val < 0.0 else r"$\infty$"
             else:
                 psnr_tex = f"{psnr_val:.2f}"
         splat_mb = float(row["memory"]["splat_mb"])

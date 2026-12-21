@@ -66,7 +66,7 @@ def _has_ctrl_or_space(text: str) -> bool:
 
 def _redact_secrets(text: str, auth_token: Optional[str] = None) -> str:
     out = str(text)
-    if auth_token:
+    if isinstance(auth_token, str) and auth_token:
         for candidate in (auth_token, auth_token.strip()):
             if len(candidate) >= 4:
                 out = out.replace(candidate, "***REDACTED***")
@@ -156,18 +156,24 @@ def validate_base_url(raw_url: str) -> str:
         or not parsed.hostname
     ):
         raise ValueError(
-            f"Invalid server URL {raw_url!r}: only http:// and https:// URLs with a host are allowed"
+            _redact_secrets(
+                f"Invalid server URL {raw_url!r}: only http:// and https:// URLs with a host are allowed"
+            )
         )
     if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise ValueError(
-            f"Invalid server URL {raw_url!r}: query and fragment components are not allowed"
+            _redact_secrets(
+                f"Invalid server URL {raw_url!r}: query and fragment components are not allowed"
+            )
         )
     if any(seg == ".." for seg in parsed.path.split("/")):
-        raise ValueError(f"Invalid server URL {raw_url!r}: path traversal is not allowed")
+        raise ValueError(
+            _redact_secrets(f"Invalid server URL {raw_url!r}: path traversal is not allowed")
+        )
     try:
         _ = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid server URL {raw_url!r}: {exc}") from exc
+        raise ValueError(_redact_secrets(f"Invalid server URL {raw_url!r}: {exc}")) from exc
     return cleaned.rstrip("/")
 
 
@@ -424,6 +430,14 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
                 fp,
             )
         parsed_new = urllib.parse.urlsplit(new_req.full_url)
+        if parsed_new.username is not None or parsed_new.password is not None:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "disallowed redirect URL credentials",
+                headers,
+                fp,
+            )
         if parsed_new.scheme.lower() not in ("http", "https") or not parsed_new.hostname:
             raise urllib.error.HTTPError(
                 req.full_url,

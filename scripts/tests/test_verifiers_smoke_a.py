@@ -275,7 +275,11 @@ def test_verify_live_e2e_url_token_timeout_and_path_guards() -> None:
         assert "bad" not in str(exc_info.value)
 
     for bad_path in ("api/health", "//evil.example/api", "/api/../secret", "/api\\bad", "/api/x y"):
-        res = verifier.run_check("http://127.0.0.1:8790", verifier.CheckSpec("bad", bad_path, "*/*", lambda _r: (True, "ok")))
+        res = verifier.run_check(
+            "http://127.0.0.1:8790",
+            verifier.CheckSpec("bad", bad_path, "*/*", lambda _r: (True, "ok")),
+            auth_token=123,  # type: ignore[arg-type]
+        )
         assert res.ok is False
         assert res.status_code is None
 
@@ -329,16 +333,18 @@ def test_verify_live_e2e_fetch_mocked_edge_cases(
     assert res_http_exc.error is not None
     assert res_http_exc.error.startswith("request failed:")
 
-    # Redirect handler blocks non-http scheme and strips sensitive headers cross-origin.
+    # Redirect handler blocks non-http scheme, embedded credentials, and strips sensitive headers cross-origin.
     redir = verifier._SafeRedirectHandler()
     orig_req = urllib.request.Request(
-        "http://127.0.0.1:8790/api/health",
+        "https://127.0.0.1:8790/api/health",
         headers={"Authorization": f"Bearer {secret_tok}", "Cookie": "sid=abc"},
     )
     with pytest.raises(urllib.error.HTTPError, match="disallowed redirect scheme"):
         redir.redirect_request(orig_req, io.BytesIO(b""), 302, "Found", {}, "file:///etc/passwd")
+    with pytest.raises(urllib.error.HTTPError, match="disallowed redirect URL credentials"):
+        redir.redirect_request(orig_req, io.BytesIO(b""), 302, "Found", {}, "https://u:pw@other.example/api/health")
 
-    cross_req = redir.redirect_request(orig_req, io.BytesIO(b""), 302, "Found", {}, "https://other.example/api/health")
+    cross_req = redir.redirect_request(orig_req, io.BytesIO(b""), 302, "Found", {}, "http://other.example/api/health")
     assert cross_req is not None
     assert "Authorization" not in cross_req.headers
     assert "Cookie" not in cross_req.headers
@@ -431,18 +437,26 @@ def test_run_v080_smoke_suite_hardened_guards_and_redirects(
     assert exc_probe.ok is False
     assert exc_probe.data["status_code"] is None
 
-    # Redirect handler blocks file:// and strips auth cross-origin.
+    # Redirect handler blocks file://, embedded credentials, and strips auth cross-origin.
     redir = smoke._SafeRedirectHandler()
     req = urllib.request.Request(
-        "http://127.0.0.1:8790/api/health",
+        "https://127.0.0.1:8790/api/health",
         headers={"Authorization": f"Bearer {smoke_tok}", "Cookie": "c=1"},
     )
     with pytest.raises(urllib.error.HTTPError, match="disallowed redirect scheme"):
         redir.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "file:///etc/passwd")
-    moved = redir.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://external.example/api/health")
+    with pytest.raises(urllib.error.HTTPError, match="disallowed redirect URL credentials"):
+        redir.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "https://u:pw@external.example/api/health")
+    moved = redir.redirect_request(req, io.BytesIO(b""), 302, "Found", {}, "http://external.example/api/health")
     assert moved is not None
     assert "Authorization" not in moved.headers
     assert "Cookie" not in moved.headers
+
+    # Non-numeric or overflowing f64_tol returns failed SmokeCheckResult cleanly.
+    for bad_tol in ("bad", None, True, 10**400):
+        bad_mom = smoke.check_cgssplt1_moment_conservation(tmp_path, f64_tol=bad_tol)  # type: ignore[arg-type]
+        assert bad_mom.ok is False
+        assert "Invalid f64_tol" in bad_mom.detail
 
     # Missing/non-finite summary metrics produce strict RFC-8259 JSON (null instead of inf/nan).
     fake_bench = types.SimpleNamespace(run_benchmark=lambda **_kw: {"schema_version": "test", "summary": {"max_moment_rel_err": math.inf}})
@@ -485,16 +499,29 @@ def test_generate_ac_paper_figures_validation_and_cli_errors(
     gen.validate_benchmark_report(report)
     report["results"][0]["projection_2d"]["psnr_db"] = float("inf")
     report["config"]["seed"] = None
+    report["config"]["grid_256_f32_mb"] = None
+    report["config"]["grid_256_u8_mb"] = None
     report["summary"]["max_moment_rel_err"] = None
     report["snapshot"] = {"path": "", "sim_code": ""}
     tex = gen.render_latex_table(report)
     assert r"$\infty$" in tex
     assert "snapshot.hdf5" in tex
+    artifacts = gen.generate_all_artifacts(report, tmp_path / "null_cfg_figs")
+    assert artifacts["table1_tex"].is_file()
+    assert artifacts["fig2_pdf"].is_file()
+    assert artifacts["fig3_pdf"].is_file()
 
-    # Malformed / non-finite / boolean / negative / zero report variants are rejected.
+    # Direct render_latex_table with -inf formats as $-\infty$, while validation rejects -inf.
+    neg_inf_report = _minimal_bench_report()
+    neg_inf_report["results"][0]["projection_2d"]["psnr_db"] = float("-inf")
+    assert r"$-\infty$" in gen.render_latex_table(neg_inf_report)
+
+    # Malformed / non-finite / boolean / negative / zero / overflowing report variants are rejected.
     bad_mutations = [
         lambda r: r.__setitem__("config", []),
         lambda r: r.__setitem__("summary", None),
+        lambda r: r["summary"].__setitem__("max_moment_rel_err", "bad"),
+        lambda r: r["summary"].__setitem__("cgssplt1_max_f32_moment_rel_err", True),
         lambda r: r["config"].__setitem__("grid_size", True),
         lambda r: r["config"].__setitem__("fov_kpc", float("nan")),
         lambda r: r["results"].__setitem__(0, "not-a-dict"),
@@ -503,9 +530,12 @@ def test_generate_ac_paper_figures_validation_and_cli_errors(
         lambda r: r["results"][0].__setitem__("target_ratio", 0.0),
         lambda r: r["results"][0].__setitem__("achieved_ratio", float("inf")),
         lambda r: r["results"][0].__setitem__("build_time_ms", -1.0),
+        lambda r: r["results"][0].__setitem__("build_time_ms", 10**400),
         lambda r: r["results"][0]["moments"].__setitem__("mass_rel_err", float("nan")),
         lambda r: r["results"][0]["cgssplt1_moments"].__setitem__("cov_rel_err", -0.1),
         lambda r: r["results"][0]["projection_2d"].__setitem__("psnr_db", float("nan")),
+        lambda r: r["results"][0]["projection_2d"].__setitem__("psnr_db", float("-inf")),
+        lambda r: r["results"][0]["projection_2d"].__setitem__("psnr_db", 10**400),
         lambda r: r["results"][0]["memory"].__setitem__("splat_mb", float("inf")),
     ]
     for mutate in bad_mutations:
@@ -513,6 +543,14 @@ def test_generate_ac_paper_figures_validation_and_cli_errors(
         mutate(bad)
         with pytest.raises(ValueError):
             gen.validate_benchmark_report(bad)
+
+    # Overflowing JSON integer returns CLI exit 2 without traceback.
+    huge_json = tmp_path / "huge_int.json"
+    huge_report = _minimal_bench_report()
+    huge_report["results"][0]["build_time_ms"] = 10**400
+    huge_json.write_text(json.dumps(huge_report), encoding="utf-8")
+    assert gen.main(["--bench-json", str(huge_json), "--out-dir", str(tmp_path / "out_huge")]) == 2
+    assert "ERROR:" in capsys.readouterr().err
 
     # Missing file -> CLI exit 2 without traceback.
     missing = tmp_path / "missing.json"
