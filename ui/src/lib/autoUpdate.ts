@@ -42,25 +42,56 @@ function defaultStore(): KV | null {
   }
 }
 
+const VERSION_MAX_CHARS = 64;
+const VERSION_RE = /^v?\d+(?:\.\d+){1,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function normalizeVersion(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > VERSION_MAX_CHARS) return null;
+  return VERSION_RE.test(trimmed) ? trimmed : null;
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function sanitizeDelayMs(raw: number | undefined, fallback: number): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+    ? Math.min(raw, MAX_TIMEOUT_MS)
+    : fallback;
+}
+
 /** Skip applies to exactly one version, so any newer release is offered again. */
 export function isSkipped(version: string, store: KV | null = defaultStore()): boolean {
+  if (typeof version !== 'string' || version.trim().length === 0) return false;
   try {
-    return store?.getItem(SKIPPED_KEY) === version;
+    return typeof store?.getItem === 'function' ? store.getItem(SKIPPED_KEY) === version : false;
   } catch {
     return false;
   }
 }
 
 export function setSkipped(version: string, store: KV | null = defaultStore()): void {
+  if (typeof version !== 'string' || version.trim().length === 0) return;
   try {
-    store?.setItem(SKIPPED_KEY, version);
+    if (typeof store?.setItem === 'function') store.setItem(SKIPPED_KEY, version);
   } catch {
     // storage refused: the card simply shows again next time
   }
 }
 
-function httpsOr(href: string | undefined, fallback: string): string {
-  return href && /^https:\/\//i.test(href) ? href : fallback;
+function httpsOr(href: unknown, fallback: string): string {
+  if (typeof href !== 'string') return fallback;
+  const trimmed = href.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
+      return fallback;
+    }
+    return parsed.href;
+  } catch {
+    return fallback;
+  }
 }
 
 export interface ReleaseCheck {
@@ -71,24 +102,77 @@ export interface ReleaseCheck {
 
 /** Signed install when the shell can do it, else the GitHub release lookup. */
 export async function checkRelease(): Promise<ReleaseCheck> {
-  const desk = await desktopUpdateCheckDetailed();
+  let desk: { status: { enabled?: unknown; available?: unknown; version?: unknown; notes?: unknown } | null; error: string | null };
+  try {
+    const rawDesk = await desktopUpdateCheckDetailed();
+    desk =
+      rawDesk && typeof rawDesk === 'object'
+        ? {
+            status: rawDesk.status && typeof rawDesk.status === 'object' && !Array.isArray(rawDesk.status) ? rawDesk.status : null,
+            error: typeof rawDesk.error === 'string' && rawDesk.error.length > 0 ? rawDesk.error : null,
+          }
+        : { status: null, error: 'Desktop updater check failed' };
+  } catch {
+    desk = { status: null, error: 'Desktop updater check failed' };
+  }
   const st = desk.status;
-  if (st?.enabled) {
-    if (!st.available || !st.version) return { offer: null, verified: true };
-    return { offer: { version: st.version, notes: st.notes ?? '', kind: 'install', href: '', label: 'Restart to update' }, verified: true };
+  if (st?.enabled === true) {
+    if (typeof st.available !== 'boolean') return { offer: null, verified: false };
+    if (!st.available) return { offer: null, verified: true };
+    const version = normalizeVersion(st.version);
+    if (!version) return { offer: null, verified: false };
+    const notes = typeof st.notes === 'string' ? st.notes : '';
+    return {
+      offer: { version, notes, kind: 'install', href: '', label: 'Restart to update' },
+      verified: true,
+    };
   }
-  const res = await checkForUpdates();
-  if (!res.update_available) {
-    return { offer: null, verified: !desk.error && res.status !== 'offline' && res.status !== 'releases_page' };
+  let res: Awaited<ReturnType<typeof checkForUpdates>> | null;
+  try {
+    const rawRes = await checkForUpdates();
+    res = rawRes && typeof rawRes === 'object' && !Array.isArray(rawRes) ? rawRes : null;
+  } catch {
+    return { offer: null, verified: false };
   }
-  const asset = isTauriRuntime() ? pickInstallerAsset(res.assets, res.platform, res.arch) : undefined;
+  if (!res) {
+    return { offer: null, verified: false };
+  }
+  if (res.update_available !== true) {
+    return {
+      offer: null,
+      verified:
+        !desk.error &&
+        res.status !== 'offline' &&
+        res.status !== 'releases_page' &&
+        res.status !== 'error',
+    };
+  }
+  const version = normalizeVersion(res.latest_version);
+  if (!version) {
+    return { offer: null, verified: false };
+  }
+  const safeAssets = Array.isArray(res.assets)
+    ? res.assets.flatMap((a) => {
+        if (!a || typeof a !== 'object') return [];
+        const name = (a as { name?: unknown }).name;
+        const url = httpsOr((a as { url?: unknown }).url, '');
+        return typeof name === 'string' && url ? [{ name, url }] : [];
+      })
+    : [];
+  const safePlatform = typeof res.platform === 'string' ? res.platform : '';
+  const safeArch = typeof res.arch === 'string' ? res.arch : '';
+  const asset =
+    isTauriRuntime() && safeAssets.length > 0 && safePlatform && safeArch
+      ? pickInstallerAsset(safeAssets, safePlatform, safeArch)
+      : undefined;
+  const safeAssetHref = asset ? httpsOr(asset.url, '') : '';
   return {
     offer: {
-      version: res.latest_version,
-      notes: res.notes,
+      version,
+      notes: typeof res.notes === 'string' ? res.notes : '',
       kind: 'download',
-      href: httpsOr(asset?.url, httpsOr(res.release_url, RELEASES_URL)),
-      label: asset ? 'Download' : 'Open Releases',
+      href: safeAssetHref || httpsOr(res.release_url, RELEASES_URL),
+      label: safeAssetHref ? 'Download' : 'Open Releases',
     },
     verified: true,
   };
@@ -110,34 +194,56 @@ export interface SchedulerOptions {
 export function createUpdateScheduler(o: SchedulerOptions): { start(): void; stop(): void } {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = true;
-  let running = false;
-  const arm = (ms: number) => {
-    timer = setTimeout(tick, ms);
+  let inFlight = 0;
+  let generation = 0;
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
   };
-  async function tick(): Promise<void> {
-    if (stopped) return;
-    if (!running && !o.busy?.()) {
-      running = true;
+  const arm = (ms: number, gen: number) => {
+    clearTimer();
+    if (stopped || gen !== generation) return;
+    timer = setTimeout(() => {
+      void tick(gen);
+    }, ms);
+  };
+  async function tick(gen: number): Promise<void> {
+    if (stopped || gen !== generation) return;
+    timer = null;
+    let isBusy = false;
+    try {
+      isBusy = Boolean(o.busy?.());
+    } catch (err) {
+      console.debug('update scheduler busy check failed', err);
+      isBusy = true;
+    }
+    if (inFlight === 0 && !isBusy) {
+      inFlight++;
       try {
         await o.run();
       } catch (err) {
         console.debug('update check failed', err);
       } finally {
-        running = false;
+        inFlight--;
       }
     }
-    if (!stopped) arm(o.intervalMs ?? CHECK_INTERVAL_MS);
+    if (!stopped && gen === generation) {
+      arm(sanitizeDelayMs(o.intervalMs, CHECK_INTERVAL_MS), gen);
+    }
   }
   return {
     start() {
       if (!stopped) return;
       stopped = false;
-      arm(o.firstDelayMs ?? FIRST_CHECK_DELAY_MS);
+      const gen = ++generation;
+      arm(sanitizeDelayMs(o.firstDelayMs, FIRST_CHECK_DELAY_MS), gen);
     },
     stop() {
       stopped = true;
-      if (timer !== null) clearTimeout(timer);
-      timer = null;
+      generation++;
+      clearTimer();
     },
   };
 }
@@ -146,14 +252,16 @@ export function createUpdateScheduler(o: SchedulerOptions): { start(): void; sto
 export function renderNotes(notes: string, maxLines = Infinity): HTMLElement {
   const box = document.createElement('div');
   box.className = 'cgs-update-notes';
+  const text = typeof notes === 'string' ? notes : '';
+  const limit = Number.isNaN(maxLines) ? Infinity : Math.max(0, maxLines);
   const clean = (s: string) =>
     s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim();
   let rows = 0;
-  let cut = notes.length > NOTES_MAX_CHARS;
-  for (const raw of notes.slice(0, NOTES_MAX_CHARS).split(/\r?\n/)) {
+  let cut = text.length > NOTES_MAX_CHARS;
+  for (const raw of text.slice(0, NOTES_MAX_CHARS).split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    if (rows >= maxLines) {
+    if (rows >= limit) {
       cut = true;
       break;
     }
@@ -183,10 +291,18 @@ export function renderNotes(notes: string, maxLines = Infinity): HTMLElement {
 
 /** Percent 0..100 while the size is known, else null. */
 export function progressPercent(p: DesktopUpdateProgress): number | null {
+  if (!p || typeof p !== 'object') return null;
   if (p.stage === 'downloaded') return 100;
-  return p.total_bytes && p.total_bytes > 0
-    ? Math.min(100, Math.round((p.downloaded_bytes / p.total_bytes) * 100))
-    : null;
+  if (
+    typeof p.total_bytes !== 'number' ||
+    !Number.isFinite(p.total_bytes) ||
+    p.total_bytes <= 0 ||
+    typeof p.downloaded_bytes !== 'number' ||
+    !Number.isFinite(p.downloaded_bytes)
+  ) {
+    return null;
+  }
+  return Math.min(100, Math.max(0, Math.round((p.downloaded_bytes / p.total_bytes) * 100)));
 }
 
 export type UpdateView =
@@ -304,7 +420,7 @@ export function createUpdateController(
             : 'Could not check for updates'
           : `HaloSight ${o?.version ?? ''}`;
     pop.append(title);
-    if (o?.notes.trim()) pop.append(renderNotes(o.notes, 5));
+    if (typeof o?.notes === 'string' && o.notes.trim()) pop.append(renderNotes(o.notes, 5));
 
     const line = document.createElement('div');
     line.className = 'cgs-update-line';
@@ -322,14 +438,24 @@ export function createUpdateController(
     const recheck = () => void api.check(true);
     if (view.s === 'available') {
       const { offer } = view;
-      row.append(button('Skip this version', 'mini-pill-btn', `Do not offer ${offer.version} again`, () => { deps.skip(offer.version); set({ s: 'idle' }); closePop(false); }));
+      row.append(
+        button('Skip this version', 'mini-pill-btn', `Do not offer ${offer.version} again`, () => {
+          try {
+            deps.skip(offer.version);
+          } catch (err) {
+            console.debug('skip update version failed', err);
+          }
+          set({ s: 'idle' });
+          closePop(false);
+        }),
+      );
       if (offer.kind === 'install') {
         row.append(button('Retry', 'primary-btn', 'Download the update again', () => void startDownload(offer)));
       } else {
         const a = document.createElement('a');
         a.className = 'primary-btn';
         a.textContent = offer.label;
-        a.href = offer.href;
+        a.href = httpsOr(offer.href, RELEASES_URL);
         a.target = '_blank';
         a.rel = 'noopener noreferrer';
         a.setAttribute('data-tooltip', 'Opens the installer download in your browser');
@@ -397,7 +523,9 @@ export function createUpdateController(
     set({ s: 'downloading', offer, pct: null });
     try {
       await deps.download(offer.version, (p) => {
-        if (view.s === 'downloading') set({ s: 'downloading', offer, pct: progressPercent(p) });
+        if (!disposed && view.s === 'downloading' && view.offer === offer) {
+          set({ s: 'downloading', offer, pct: progressPercent(p) });
+        }
       });
       set({ s: 'ready', offer });
     } catch (err) {
@@ -413,6 +541,12 @@ export function createUpdateController(
       set({ s: 'ready', offer, error: `Restart failed: ${errText(err)}` });
     }
   }
+
+  const onPillClick = () => {
+    if (disposed) return;
+    if (pop) closePop(true);
+    else openPop(true);
+  };
 
   const api: UpdateController = {
     busy: () => view.s === 'checking' || view.s === 'downloading' || view.s === 'ready',
@@ -431,7 +565,36 @@ export function createUpdateController(
       }
       let res: ReleaseCheck;
       try {
-        res = await deps.check();
+        const raw = await deps.check();
+        if (!raw || typeof raw !== 'object') {
+          res = { offer: null, verified: false };
+        } else if (raw.offer) {
+          const rawOffer =
+            typeof raw.offer === 'object' && !Array.isArray(raw.offer) ? raw.offer : null;
+          const version = rawOffer ? normalizeVersion(rawOffer.version) : null;
+          const kind =
+            rawOffer && (rawOffer.kind === 'install' || rawOffer.kind === 'download')
+              ? rawOffer.kind
+              : null;
+          if (!rawOffer || !version || !kind) {
+            res = { offer: null, verified: false };
+          } else {
+            const fallbackLabel = kind === 'install' ? 'Restart to update' : 'Download';
+            const rawLabel = typeof rawOffer.label === 'string' ? rawOffer.label.trim() : '';
+            res = {
+              offer: {
+                version,
+                notes: typeof rawOffer.notes === 'string' ? rawOffer.notes : '',
+                kind,
+                href: kind === 'download' ? httpsOr(rawOffer.href, RELEASES_URL) : '',
+                label: rawLabel.length > 0 ? rawLabel : fallbackLabel,
+              },
+              verified: Boolean(raw.verified),
+            };
+          }
+        } else {
+          res = { offer: null, verified: Boolean(raw.verified) };
+        }
       } catch (err) {
         console.debug('update check failed', err);
         res = { offer: null, verified: false };
@@ -443,12 +606,21 @@ export function createUpdateController(
           if (pop && (!document.activeElement || document.activeElement === document.body)) {
             pop.querySelector<HTMLElement>('.primary-btn, button')?.focus();
           }
+        } else if (res.verified) {
+          set({ s: 'idle' });
         }
-        else if (res.verified) set({ s: 'idle' });
         return;
       }
       // Manual checks ignore Skip; scheduled ones respect it.
-      if (!manual && deps.isSkipped(res.offer.version)) {
+      let skipped = false;
+      if (!manual) {
+        try {
+          skipped = Boolean(deps.isSkipped(res.offer.version));
+        } catch (err) {
+          console.debug('skip lookup failed', err);
+        }
+      }
+      if (skipped) {
         set({ s: 'idle' });
         return;
       }
@@ -460,12 +632,14 @@ export function createUpdateController(
       }
     },
     dispose() {
+      if (disposed) return;
       closePop(false);
       disposed = true;
+      pill.removeEventListener('click', onPillClick);
     },
   };
 
-  pill.addEventListener('click', () => (pop ? closePop(true) : openPop(true)));
+  pill.addEventListener('click', onPillClick);
   renderPill();
   return api;
 }
@@ -483,13 +657,19 @@ export function realDeps(): UpdateDeps {
 
 /** Mounts the pill controller. Scheduled checks run in the desktop main window only. Returns a disposer. */
 export function startAutoUpdate(
-  pill: HTMLElement | null = document.querySelector<HTMLElement>('[data-slot="update-pill"]'),
+  pill: HTMLElement | null =
+    typeof document !== 'undefined'
+      ? document.querySelector<HTMLElement>('[data-slot="update-pill"]')
+      : null,
   deps: UpdateDeps = realDeps(),
 ): () => void {
   if (!pill) return () => {};
   const ctl = createUpdateController(pill, deps);
   setManualUpdateCheck(() => void ctl.check(true));
-  const scheduled = isTauriRuntime() && document.documentElement.dataset.popout !== 'true';
+  const scheduled =
+    isTauriRuntime() &&
+    typeof document !== 'undefined' &&
+    document.documentElement?.dataset?.popout !== 'true';
   const sched = createUpdateScheduler({
     busy: () => ctl.busy(),
     run: async () => {
@@ -502,7 +682,10 @@ export function startAutoUpdate(
     },
   });
   if (scheduled) sched.start();
+  let stopped = false;
   return () => {
+    if (stopped) return;
+    stopped = true;
     sched.stop();
     setManualUpdateCheck(null);
     ctl.dispose();

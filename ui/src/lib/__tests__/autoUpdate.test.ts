@@ -6,6 +6,7 @@ import { withDom } from '../../test/domHarness';
 import {
   CHECK_INTERVAL_MS,
   FIRST_CHECK_DELAY_MS,
+  checkRelease,
   createUpdateScheduler,
   isSkipped,
   createUpdateController,
@@ -19,6 +20,7 @@ import {
   startAutoUpdate,
   type UpdateOffer,
 } from '../autoUpdate';
+import { requestUpdateCheck } from '../updateBus';
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const mem = () => {
@@ -584,5 +586,348 @@ describe('update pill colours', () => {
       assert.ok(ratio(txt, bg) >= 4.5, `${theme} neutral pill text ${ratio(txt, bg).toFixed(2)}`);
       assert.ok(ratio(rb, bg) >= 3, `${theme} ready pill vs header ${ratio(rb, bg).toFixed(2)}`);
     }
+  });
+});
+
+describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () => {
+  it('prevents duplicate timer loops on stop/start while run is in flight and survives throwing busy()', async () => {
+    let active = 0;
+    let peak = 0;
+    let runs = 0;
+    let releaseFirst!: () => void;
+    let busyThrows = true;
+    const s = createUpdateScheduler({
+      busy: () => {
+        if (busyThrows) {
+          busyThrows = false;
+          throw new Error('busy boom');
+        }
+        return false;
+      },
+      run: async () => {
+        active += 1;
+        peak = Math.max(peak, active);
+        runs += 1;
+        if (runs === 1) {
+          await new Promise<void>((r) => (releaseFirst = r));
+        }
+        active -= 1;
+      },
+      firstDelayMs: 5,
+      intervalMs: 15,
+    });
+    s.start();
+    s.start(); // idempotent
+    await tick(35); // first tick had busyThrows=true; second tick enters run() #1
+    assert.equal(runs, 1);
+    s.stop();
+    s.start();
+    releaseFirst();
+    await tick(55);
+    s.stop();
+    assert.equal(peak, 1);
+    assert.ok(runs >= 2);
+  });
+
+  it('sanitizes non-finite and negative scheduler delays instead of hot-spinning', async () => {
+    let runs = 0;
+    const s = createUpdateScheduler({
+      run: async () => void runs++,
+      firstDelayMs: Number.NaN,
+      intervalMs: -10,
+    });
+    s.start();
+    await tick(40);
+    s.stop();
+    assert.equal(runs, 0, 'NaN delay falls back to 25 s default instead of spinning at 0 ms');
+  });
+
+  it('checkRelease handles malformed shell and HTTP manifests without throwing', async () => {
+    // Shell returns available:true with malformed version -> unverified, no offer
+    await desktop(
+      async () => ({ enabled: true, available: true, version: '<img src=x>', notes: 123 }),
+      releaseJson(),
+      async () => {
+        const res = await checkRelease();
+        assert.deepEqual(res, { offer: null, verified: false });
+      },
+    );
+
+    // Shell returns enabled:true with non-boolean available -> unverified, no offer
+    await desktop(
+      async () => ({ enabled: true, available: 'true', version: '9.9.9', notes: null }),
+      releaseJson(),
+      async () => {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      },
+    );
+
+    // Shell returns valid version with non-string notes -> coerced to empty string
+    await desktop(
+      async () => ({ enabled: true, available: true, version: '9.9.9', notes: { bad: true } }),
+      releaseJson(),
+      async () => {
+        const res = await checkRelease();
+        assert.equal(res.verified, true);
+        assert.equal(res.offer?.version, '9.9.9');
+        assert.equal(res.offer?.notes, '');
+      },
+    );
+
+    // HTTP returns update_available:false with status:'error' -> unverified, no offer
+    // (Note: coreClient.ts coerces update_available via Boolean(), outside this PR's scope.)
+    await desktop(
+      async () => ({ enabled: false, available: false, version: null, notes: null }),
+      releaseJson({ update_available: false, status: 'error' }),
+      async () => {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      },
+    );
+
+    // HTTP returns malformed latest_version -> unverified, no offer
+    await desktop(
+      async () => ({ enabled: false, available: false, version: null, notes: null }),
+      releaseJson({ latest_version: 'not-a-semver!!!' }),
+      async () => {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      },
+    );
+
+    // HTTP returns null/incomplete asset items, invalid earlier asset URL before valid later match, and non-https/credentialed URLs
+    await desktop(
+      async () => ({ enabled: false, available: false, version: null, notes: null }),
+      releaseJson({
+        notes: 42,
+        assets: [
+          null,
+          { name: 123 },
+          { name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://user:pw@evil.test/app.AppImage' },
+          { name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://good.test/app\t.AppImage' },
+        ],
+        release_url: 'https://',
+      }),
+      async () => {
+        const res = await checkRelease();
+        assert.equal(res.verified, true);
+        assert.equal(res.offer?.notes, '');
+        assert.equal(res.offer?.href, 'https://good.test/app.AppImage');
+        assert.equal(res.offer?.label, 'Download');
+      },
+    );
+
+    await desktop(
+      async () => ({ enabled: false, available: false, version: null, notes: null }),
+      releaseJson({
+        notes: 42,
+        assets: [{ name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://user:pw@evil.test/app.AppImage' }],
+        release_url: 'https://',
+      }),
+      async () => {
+        const res = await checkRelease();
+        assert.equal(res.verified, true);
+        assert.equal(res.offer?.notes, '');
+        assert.equal(res.offer?.href, 'https://github.com/tanmay-starslab/halosight/releases');
+        assert.equal(res.offer?.label, 'Open Releases');
+      },
+    );
+  });
+
+  it('checkRelease handles non-object or rejecting fetch responses non-blockingly', async () => {
+    await withDom(async () => {
+      const real = globalThis.fetch;
+      globalThis.fetch = (async () => new Response('[]', { status: 200 })) as typeof fetch;
+      try {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      } finally {
+        globalThis.fetch = real;
+      }
+      globalThis.fetch = (async () => {
+        throw new Error('network down');
+      }) as typeof fetch;
+      try {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      } finally {
+        globalThis.fetch = real;
+      }
+    });
+  });
+
+  it('progressPercent, renderNotes, and skipped storage guard malformed inputs', async () => {
+    assert.equal(progressPercent(null as unknown as Parameters<typeof progressPercent>[0]), null);
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: Number.NaN, total_bytes: 100 }), null);
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 10, total_bytes: Number.POSITIVE_INFINITY }), null);
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 10, total_bytes: 0 }), null);
+    assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: -50, total_bytes: 100 }), 0);
+
+    assert.equal(isSkipped('', mem()), false);
+    assert.equal(isSkipped('   ', mem()), false);
+    const badStore = mem();
+    setSkipped('', badStore);
+    assert.equal(badStore.getItem('cgs.update.skipped'), null);
+    assert.equal(isSkipped('1.0.0', {} as unknown as Storage), false);
+
+    await withDom(({ document }) => {
+      const empty = renderNotes(null as unknown as string);
+      document.body.append(empty);
+      assert.equal(empty.textContent, '');
+      const nanLimit = renderNotes('a\nb\nc', Number.NaN);
+      assert.equal(nanLimit.querySelectorAll('div').length, 3);
+      const zeroLimit = renderNotes('a\nb', 0);
+      assert.equal(zeroLimit.textContent, '…');
+    });
+  });
+
+  it('createUpdateController cleans up pill click listener on dispose and sanitizes malformed deps output', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      const badDeps = fakeDeps({
+        res: {
+          offer: {
+            version: '9.9.9',
+            notes: 123 as unknown as string,
+            kind: 'download',
+            href: 'javascript:alert(1)',
+            label: 'Download',
+          },
+          verified: true,
+        },
+        isSkipped: () => {
+          throw new Error('storage down');
+        },
+        skip: () => {
+          throw new Error('storage down');
+        },
+      });
+      const ctl1 = createUpdateController(pill, badDeps.deps);
+      await ctl1.check(false);
+      pill.click();
+      const link = document.querySelector<HTMLAnchorElement>('.cgs-update-pop a.primary-btn')!;
+      assert.equal(link.getAttribute('href'), 'https://github.com/tanmay-starslab/halosight/releases');
+      // Skip throwing is isolated cleanly
+      document.querySelector<HTMLButtonElement>('.cgs-update-pop button')!.click();
+      assert.equal(pill.hidden, true);
+      ctl1.dispose();
+      ctl1.dispose(); // idempotent
+
+      // Re-mounting on the same pill must not have stacked click listeners
+      const ctl2 = createUpdateController(pill, fakeDeps({ res: { offer: DL, verified: true } }).deps);
+      await ctl2.check(false);
+      pill.click();
+      assert.ok(document.querySelector('.cgs-update-pop'), 'single click opens popover once');
+      ctl2.dispose();
+
+      // Malformed deps.check() payloads (null or invalid version) never crash or render bogus offers
+      const pill3 = mkPill(document);
+      const ctl3 = createUpdateController(
+        pill3,
+        fakeDeps({ check: async () => null as unknown as ReleaseCheck }).deps,
+      );
+      await ctl3.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
+      ctl3.dispose();
+
+      const pill4 = mkPill(document);
+      const ctl4 = createUpdateController(
+        pill4,
+        fakeDeps({
+          res: {
+            offer: { ...DL, version: 'bad version' },
+            verified: true,
+          },
+        }).deps,
+      );
+      await ctl4.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
+      ctl4.dispose();
+
+      // Invalid offer.kind fails closed; blank offer.label falls back cleanly
+      const pill5 = mkPill(document);
+      const ctl5 = createUpdateController(
+        pill5,
+        fakeDeps({
+          res: {
+            offer: { ...DL, kind: 'bogus' as unknown as 'download' },
+            verified: true,
+          },
+        }).deps,
+      );
+      await ctl5.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
+      ctl5.dispose();
+
+      const pill6 = mkPill(document);
+      const ctl6 = createUpdateController(
+        pill6,
+        fakeDeps({
+          res: {
+            offer: { ...DL, label: '   ' },
+            verified: true,
+          },
+        }).deps,
+      );
+      await ctl6.check(false);
+      pill6.click();
+      assert.equal(document.querySelector<HTMLAnchorElement>('.cgs-update-pop a.primary-btn')!.textContent, 'Download');
+      ctl6.dispose();
+    });
+  });
+
+  it('startAutoUpdate ignores late progress after dispose and disposer is idempotent', async () => {
+    await withDom(async ({ document }) => {
+      const pill = mkPill(document);
+      let emitProgress!: (p: { stage: 'downloading'; downloaded_bytes: number; total_bytes: number }) => void;
+      let finishDownload!: () => void;
+      const deps = fakeDeps({
+        res: { offer: INST, verified: true },
+        download: (_v, onProgress) => {
+          emitProgress = onProgress as typeof emitProgress;
+          return new Promise<void>((r) => (finishDownload = r));
+        },
+      }).deps;
+      const ctl = createUpdateController(pill, deps);
+      await ctl.check(false);
+      ctl.dispose();
+      emitProgress({ stage: 'downloading', downloaded_bytes: 99, total_bytes: 100 });
+      finishDownload();
+      await tick();
+      assert.equal(ctl.view().s, 'downloading', 'state does not advance after dispose');
+      assert.equal((ctl.view() as { pct: number | null }).pct, null);
+
+      const pill2 = mkPill(document);
+      let emitStartProgress!: (p: { stage: 'downloading'; downloaded_bytes: number; total_bytes: number }) => void;
+      let finishStartDownload!: () => void;
+      const stop = startAutoUpdate(
+        pill2,
+        fakeDeps({
+          res: { offer: INST, verified: true },
+          download: (_v, onProgress) => {
+            emitStartProgress = onProgress as typeof emitStartProgress;
+            return new Promise<void>((r) => (finishStartDownload = r));
+          },
+        }).deps,
+      );
+      requestUpdateCheck();
+      await tick();
+      assert.equal(label(pill2), 'Downloading');
+      stop();
+      stop();
+      emitStartProgress({ stage: 'downloading', downloaded_bytes: 99, total_bytes: 100 });
+      finishStartDownload();
+      await tick();
+      assert.equal(label(pill2), 'Downloading', 'disposer suppresses late progress and completion');
+    });
+  });
+
+  it('clamps huge scheduler delays to 32-bit setTimeout limit without spinning', async () => {
+    let runs = 0;
+    const s = createUpdateScheduler({
+      run: async () => void runs++,
+      firstDelayMs: 1e12,
+      intervalMs: 1e12,
+    });
+    s.start();
+    await tick(30);
+    s.stop();
+    assert.equal(runs, 0);
   });
 });

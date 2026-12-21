@@ -6,6 +6,8 @@ import {
   buildLive2DMapRequest,
   formatMapUnitAscii,
   formatMapUnitUnicode,
+  isIon2DField,
+  isMap2DFieldId,
   Live2DSyncController,
   MAP_2D_AXES,
   MAP_2D_FIELDS,
@@ -264,4 +266,162 @@ test('SpectraPane & Observatory2DInspector parity checks for audit37 fixes', () 
 test('hosted entropy K map is labelled in keV cm^2 (#1496: K = k_B T n_e^(-2/3) in keV cm^2, as the catalog)', async () => {
   const { MAP_2D_FIELD_BY_ID } = await import('../fitsFieldMeta');
   assert.equal(MAP_2D_FIELD_BY_ID.K.unit, 'log₁₀(keV cm²)');
+});
+
+test('fitsWorkspaceSync helpers handle null, missing, and non-finite inputs safely', () => {
+  assert.equal(formatMapUnitUnicode(null as unknown as string), '');
+  assert.equal(formatMapUnitUnicode(undefined as unknown as string), '');
+  assert.equal(formatMapUnitAscii(null as unknown as string), 'dimensionless');
+  assert.equal(formatMapUnitAscii(undefined as unknown as string), 'dimensionless');
+  assert.equal(mapIonToStoreField(null as unknown as string), null);
+  assert.equal(mapIonToStoreField(undefined as unknown as string), null);
+  assert.equal(isMap2DFieldId({ toString: null } as unknown as string), false);
+  assert.equal(isMap2DFieldId('__proto__'), false);
+  assert.equal(isIon2DField(null as unknown as string), false);
+  assert.equal(isIon2DField(undefined as unknown as string), false);
+
+  const req = buildLive2DMapRequest(
+    'bogus' as unknown as 'nH',
+    'zz' as unknown as 'xy',
+    undefined,
+    Number.NaN,
+    Number.NaN,
+    false,
+    undefined,
+    '   ',
+    undefined,
+    Number.NaN,
+  );
+  assert.equal(req.field, 'nH');
+  assert.equal(req.view, 'xy');
+  assert.equal(req.n_pix, 256);
+  assert.equal(req.width_rvir, 2.0);
+  assert.equal('model' in req, false);
+
+  const idNull = resolveBackendMapIdentity(
+    null as unknown as { id: string; name: string },
+    '   ',
+    false,
+  );
+  assert.equal(idNull.dataSource, 'backend-demo');
+  assert.equal(idNull.displayObjectName, 'Unknown Object (Backend Demo)');
+  assert.equal(idNull.snapshotName, null);
+
+  const rayNull = projectRayTo2DMap(null as unknown as { impactB: number; azimuthDeg: number; inclinationDeg: number }, 'xy');
+  assert.equal(rayNull.bNorm, 0);
+  assert.equal(rayNull.inBounds, true);
+  assert.ok(Number.isFinite(rayNull.nx) && Number.isFinite(rayNull.ny));
+
+  const rayOverflow = projectRayTo2DMap(
+    { impactB: 0.5, azimuthDeg: 90, inclinationDeg: 90 },
+    'xy',
+    1e308,
+    1e-308,
+  );
+  assert.equal(Number.isFinite(rayOverflow.bNorm), true);
+  assert.equal(rayOverflow.bNorm, 0.5);
+});
+
+test('Live2DSyncController stale async request guards, subscriptions, and dispose cleanup', () => {
+  const ctrl = new Live2DSyncController(null as unknown as 'OVI', 'bad' as unknown as 'xy');
+  assert.deepEqual(ctrl.getSnapshot(), {
+    syncWith3D: true,
+    axis: 'xy',
+    field: 'OVI',
+    loadedFitsPath: null,
+    dataSource: 'procedural-fallback',
+    unsyncedStoreField: null,
+  });
+
+  // Malformed mutations are safely ignored
+  ctrl.onFitsLoaded('   ');
+  assert.equal(ctrl.getSnapshot().loadedFitsPath, null);
+  assert.equal(ctrl.isLiveSynced(), true);
+  assert.deepEqual(ctrl.setAxis('invalid' as unknown as 'xy'), {
+    changed: false,
+    returnedFromFits: false,
+    shouldFetch: false,
+  });
+  assert.deepEqual(ctrl.setField('__proto__' as unknown as 'nH'), {
+    changed: false,
+    returnedFromFits: false,
+    shouldFetch: false,
+  });
+  ctrl.setDataSource('not-a-source' as unknown as 'live-backend');
+  assert.equal(ctrl.getSnapshot().dataSource, 'procedural-fallback');
+  assert.deepEqual(ctrl.onStoreFieldChanged(null as unknown as 'HI'), {
+    changed: false,
+    shouldFetch: false,
+  });
+
+  // Monotonic request tokens invalidate superseded async fetches
+  const t1 = ctrl.beginRequest();
+  assert.equal(ctrl.isRequestCurrent(t1), true);
+  const t2 = ctrl.beginRequest();
+  assert.equal(ctrl.isRequestCurrent(t1), false);
+  assert.equal(ctrl.isRequestCurrent(t2), true);
+
+  ctrl.setAxis('xz');
+  assert.equal(ctrl.isRequestCurrent(t2), false);
+
+  const t3 = ctrl.beginRequest();
+  ctrl.onFitsLoaded('obs.fits');
+  assert.equal(ctrl.isRequestCurrent(t3), false);
+
+  const t4 = ctrl.beginRequest();
+  ctrl.invalidateRequests();
+  assert.equal(ctrl.isRequestCurrent(t4), false);
+
+  // Subscriptions: idempotent unsubscribe, throwing listener isolation, unsubscribe-during-emit
+  const seen: string[] = [];
+  let unsubB: () => void = () => {};
+  const unsubA = ctrl.subscribe((snap) => {
+    seen.push(`A:${snap.field}`);
+    unsubB();
+  });
+  unsubB = ctrl.subscribe((snap) => {
+    seen.push(`B:${snap.field}`);
+  });
+  const unsubThrow = ctrl.subscribe(() => {
+    throw new Error('listener boom');
+  });
+
+  ctrl.toggleSyncWith3D('HI');
+  assert.deepEqual(seen, ['A:HI']);
+  unsubA();
+  unsubA(); // idempotent
+  unsubThrow();
+
+  const afterUnsub: string[] = [];
+  ctrl.subscribe((snap) => {
+    afterUnsub.push(`${snap.field}:${snap.unsyncedStoreField ?? 'synced'}`);
+  });
+  // Unsynced 3D field notifies subscribers without claiming a map field change / fetch
+  assert.deepEqual(ctrl.onStoreFieldChanged('EM'), { changed: false, shouldFetch: false });
+  assert.deepEqual(afterUnsub, ['HI:EM']);
+
+  const t5 = ctrl.beginRequest();
+  const disposedSnap = ctrl.getSnapshot();
+  ctrl.dispose();
+  assert.equal(ctrl.isRequestCurrent(t5), false);
+  assert.equal(ctrl.beginRequest(), 0);
+  assert.equal(ctrl.isRequestCurrent(0), false);
+  assert.deepEqual(ctrl.setField('T'), { changed: false, returnedFromFits: false, shouldFetch: false });
+  assert.deepEqual(ctrl.setAxis('yz'), { changed: false, returnedFromFits: false, shouldFetch: false });
+  ctrl.setDataSource('live-backend');
+  ctrl.onFitsLoaded('post-dispose.fits');
+  assert.deepEqual(ctrl.toggleSyncWith3D('OVI'), {
+    syncWith3D: disposedSnap.syncWith3D,
+    returnedFromFits: false,
+    shouldFetch: false,
+  });
+  assert.deepEqual(ctrl.onStoreFieldChanged('OVI'), { changed: false, shouldFetch: false });
+  assert.deepEqual(ctrl.getSnapshot(), disposedSnap);
+  assert.deepEqual(afterUnsub, ['HI:EM']);
+
+  const postDispose: string[] = [];
+  const noopUnsub = ctrl.subscribe(() => postDispose.push('should-not-fire'));
+  ctrl.setAxis('yz');
+  noopUnsub();
+  assert.deepEqual(postDispose, []);
 });
