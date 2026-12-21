@@ -54,6 +54,7 @@ function getCrc32Table() {
  * @returns {number} unsigned 32-bit CRC32
  */
 export function computeCrc32(bytes) {
+  if (!bytes || !bytes.length) return 0;
   const tbl = getCrc32Table();
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) {
@@ -96,9 +97,12 @@ function toUint8View(buffer) {
  * }}
  */
 export function computeSplatCov3D(scale, quat = [0, 0, 0, 1]) {
-  const sx = Math.max(MIN_SCALE, Number(scale?.[0]) || MIN_SCALE);
-  const sy = Math.max(MIN_SCALE, Number(scale?.[1]) || MIN_SCALE);
-  const sz = Math.max(MIN_SCALE, Number(scale?.[2]) || MIN_SCALE);
+  const rawSx = Number(scale?.[0]);
+  const rawSy = Number(scale?.[1]);
+  const rawSz = Number(scale?.[2]);
+  const sx = Number.isFinite(rawSx) ? Math.max(MIN_SCALE, rawSx) : MIN_SCALE;
+  const sy = Number.isFinite(rawSy) ? Math.max(MIN_SCALE, rawSy) : MIN_SCALE;
+  const sz = Number.isFinite(rawSz) ? Math.max(MIN_SCALE, rawSz) : MIN_SCALE;
 
   let qx = Number(quat?.[0] ?? 0);
   let qy = Number(quat?.[1] ?? 0);
@@ -243,6 +247,7 @@ function extractViewRotation3x3(viewMatrix) {
  * @param {number} [options.sigmaRadius=3.0] bounding quad radius in standard deviations
  */
 export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
   const [s00, s01, s02, s11, s12, s22] = extractCov3DComponents(cov3d);
   const [
     w00, w01, w02,
@@ -252,8 +257,11 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
 
   const fx = Number.isFinite(focalX) ? focalX : 1.0;
   const fy = Number.isFinite(focalY) ? focalY : 1.0;
-  const lowPass = Math.max(0.0, Number(options.lowPassVariance) || 0.0);
-  const sigmaRadius = Math.max(0.5, Number(options.sigmaRadius) || 3.0);
+  const rawLowPass = Number(opts.lowPassVariance);
+  const lowPass = Number.isFinite(rawLowPass) ? Math.max(0.0, rawLowPass) : 0.0;
+  const rawSigma = Number(opts.sigmaRadius);
+  // Non-positive or non-finite sigmaRadius falls back to the 3-sigma default rather than clamping to 0.5.
+  const sigmaRadius = Number.isFinite(rawSigma) && rawSigma > 0 ? Math.max(0.5, rawSigma) : 3.0;
 
   // Camera-space 3D covariance: Sigma_cam = W * Sigma_3D * W^T
   // First compute T = W * Sigma_3D (3x3)
@@ -278,23 +286,27 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
   const c22 = t20 * w20 + t21 * w21 + t22 * w22;
 
   const usePerspective =
-    options.perspective === true ||
-    (options.perspective !== false && (options.meanWorld != null || options.zCam != null));
+    opts.perspective === true ||
+    (opts.perspective !== false && (opts.meanWorld != null || opts.zCam != null));
 
   let cxx, cxy, cyy;
   if (usePerspective) {
     let tx = 0;
     let ty = 0;
     let tz = -1;
-    if (options.meanWorld && viewMatrix && viewMatrix.length === 16) {
-      const mx = Number(options.meanWorld[0]) || 0;
-      const my = Number(options.meanWorld[1]) || 0;
-      const mz = Number(options.meanWorld[2]) || 0;
+    if (opts.meanWorld && viewMatrix && viewMatrix.length === 16) {
+      const rawMx = Number(opts.meanWorld[0]);
+      const rawMy = Number(opts.meanWorld[1]);
+      const rawMz = Number(opts.meanWorld[2]);
+      const mx = Number.isFinite(rawMx) ? rawMx : 0;
+      const my = Number.isFinite(rawMy) ? rawMy : 0;
+      const mz = Number.isFinite(rawMz) ? rawMz : 0;
       tx = viewMatrix[0] * mx + viewMatrix[4] * my + viewMatrix[8] * mz + viewMatrix[12];
       ty = viewMatrix[1] * mx + viewMatrix[5] * my + viewMatrix[9] * mz + viewMatrix[13];
       tz = viewMatrix[2] * mx + viewMatrix[6] * my + viewMatrix[10] * mz + viewMatrix[14];
-    } else if (options.zCam != null) {
-      tz = -Math.abs(Number(options.zCam) || 1.0);
+    } else if (opts.zCam != null) {
+      const rawZ = Number(opts.zCam);
+      tz = Number.isFinite(rawZ) && rawZ !== 0 ? -Math.abs(rawZ) : -1.0;
     }
     const z = Math.max(1e-6, Math.abs(tz));
     const invZ = 1.0 / z;
@@ -329,17 +341,69 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
 
   // Numerically stable symmetric 2x2 eigen-decomposition
   // Avoids catastrophic cancellation for extreme aspect ratios (e.g. 10:1:1 filaments)
-  const mid = 0.5 * (cxx + cyy);
-  const halfDiff = 0.5 * (cxx - cyy);
-  const disc = Math.hypot(halfDiff, cxy);
+  const covFinite = Number.isFinite(cxx) && Number.isFinite(cyy) && Number.isFinite(cxy);
+  const scaleDown =
+    covFinite && (Math.abs(cxx) > 1e150 || Math.abs(cyy) > 1e150 || Math.abs(cxy) > 1e150)
+      ? 1e-160
+      : 1.0;
 
-  const lambda1 = Math.max(MIN_EIGENVALUE, mid + disc);
-  const lambda2 = Math.max(MIN_EIGENVALUE, mid - disc);
-  const det = Math.max(MIN_EIGENVALUE * MIN_EIGENVALUE, cxx * cyy - cxy * cxy);
+  let lambda1;
+  let lambda2;
+  let det;
+  let detOverflow = false;
+  if (!covFinite) {
+    const hasNaN = Number.isNaN(cxx) || Number.isNaN(cyy) || Number.isNaN(cxy);
+    const posInf = !hasNaN && (cxx === Number.POSITIVE_INFINITY || cyy === Number.POSITIVE_INFINITY);
+    if (posInf) {
+      detOverflow = true;
+      lambda1 = Number.MAX_VALUE;
+      lambda2 = Number.isFinite(cxx)
+        ? Math.max(MIN_EIGENVALUE, cxx)
+        : (Number.isFinite(cyy) ? Math.max(MIN_EIGENVALUE, cyy) : Number.MAX_VALUE);
+      det = Number.MAX_VALUE;
+    } else {
+      lambda1 = MIN_EIGENVALUE;
+      lambda2 = MIN_EIGENVALUE;
+      det = MIN_EIGENVALUE * MIN_EIGENVALUE;
+    }
+  } else {
+    const sCxx = cxx * scaleDown;
+    const sCyy = cyy * scaleDown;
+    const sCxy = cxy * scaleDown;
+    const mid = 0.5 * (sCxx + sCyy);
+    const halfDiff = 0.5 * (sCxx - sCyy);
+    const disc = Math.hypot(halfDiff, sCxy);
+
+    const rawLambda1 = (mid + disc) / scaleDown;
+    const rawLambda2 = (mid - disc) / scaleDown;
+    lambda1 = Number.isFinite(rawLambda1)
+      ? Math.max(MIN_EIGENVALUE, rawLambda1)
+      : (rawLambda1 > 0 ? Number.MAX_VALUE : MIN_EIGENVALUE);
+    lambda2 = Number.isFinite(rawLambda2)
+      ? Math.max(MIN_EIGENVALUE, rawLambda2)
+      : (rawLambda2 > 0 ? Number.MAX_VALUE : MIN_EIGENVALUE);
+
+    const rawDet = cxx * cyy - cxy * cxy;
+    if (Number.isFinite(rawDet)) {
+      det = Math.max(MIN_EIGENVALUE * MIN_EIGENVALUE, rawDet);
+    } else {
+      const scaledDet =
+        (cxx * 1e-160) * (cyy * 1e-160) - (cxy * 1e-160) * (cxy * 1e-160);
+      if (
+        rawDet === Number.POSITIVE_INFINITY ||
+        (Number.isNaN(rawDet) && Number.isFinite(scaledDet) && scaledDet > 0)
+      ) {
+        detOverflow = true;
+        det = Number.MAX_VALUE;
+      } else {
+        det = MIN_EIGENVALUE * MIN_EIGENVALUE;
+      }
+    }
+  }
 
   // Unit major eigenvector e1 corresponding to lambda1
   let e1x, e1y;
-  if (Math.abs(cxy) <= 1e-15 * lambda1) {
+  if (!covFinite || !Number.isFinite(cxy) || Math.abs(cxy) <= 1e-15 * lambda1) {
     if (cxx >= cyy) {
       e1x = 1.0;
       e1y = 0.0;
@@ -350,37 +414,66 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
   } else if (cxx >= cyy) {
     const vx = lambda1 - cyy;
     const vy = cxy;
-    const invLen = 1.0 / Math.hypot(vx, vy);
-    e1x = vx * invLen;
-    e1y = vy * invLen;
+    const len = Math.hypot(vx, vy);
+    if (Number.isFinite(len) && len > 0) {
+      e1x = vx / len;
+      e1y = vy / len;
+    } else {
+      e1x = 1.0;
+      e1y = 0.0;
+    }
   } else {
     const vx = cxy;
     const vy = lambda1 - cxx;
-    const invLen = 1.0 / Math.hypot(vx, vy);
-    e1x = vx * invLen;
-    e1y = vy * invLen;
+    const len = Math.hypot(vx, vy);
+    if (Number.isFinite(len) && len > 0) {
+      e1x = vx / len;
+      e1y = vy / len;
+    } else {
+      e1x = 0.0;
+      e1y = 1.0;
+    }
   }
   const e2x = -e1y;
   const e2y = e1x;
 
   // 3-sigma (or sigmaRadius) bounding quad half-axes
-  const r1 = sigmaRadius * Math.sqrt(lambda1);
-  const r2 = sigmaRadius * Math.sqrt(lambda2);
+  const rawR1 = sigmaRadius * Math.sqrt(lambda1);
+  const rawR2 = sigmaRadius * Math.sqrt(lambda2);
+  const r1 = Number.isFinite(rawR1) ? rawR1 : Number.MAX_VALUE;
+  const r2 = Number.isFinite(rawR2) ? rawR2 : Number.MAX_VALUE;
   const majorAxis = [e1x * r1, e1y * r1];
   const minorAxis = [e2x * r2, e2y * r2];
 
   // Inverse 2x2 covariance (conic), exact infinite-support 2D Gaussian normalization
   // 1 / (2*pi*sqrt(det)), and retained-mass renormalization for truncation at sigmaRadius
-  const invDet = 1.0 / det;
-  const conic = [cyy * invDet, -cxy * invDet, cxx * invDet];
-  const norm2D = 1.0 / (TWO_PI * Math.sqrt(det));
   const retainedMass = Math.max(1e-6, 1.0 - Math.exp(-0.5 * sigmaRadius * sigmaRadius));
-  const truncatedNorm2D = norm2D / retainedMass;
+  let conic;
+  let norm2D;
+  let truncatedNorm2D;
+  if (!covFinite || detOverflow) {
+    conic = [0, 0, 0];
+    norm2D = 0;
+    truncatedNorm2D = 0;
+  } else {
+    const invDet = 1.0 / det;
+    const cInv00 = cyy * invDet;
+    const cInv01 = -cxy * invDet;
+    const cInv11 = cxx * invDet;
+    conic =
+      Number.isFinite(cInv00) && Number.isFinite(cInv01) && Number.isFinite(cInv11)
+        ? [cInv00, cInv01, cInv11]
+        : [0, 0, 0];
+    const rawNorm2D = 1.0 / (TWO_PI * Math.sqrt(det));
+    norm2D = Number.isFinite(rawNorm2D) ? rawNorm2D : 0;
+    const rawTruncNorm2D = norm2D / retainedMass;
+    truncatedNorm2D = Number.isFinite(rawTruncNorm2D) ? rawTruncNorm2D : 0;
+  }
 
   return {
-    cxx,
-    cxy,
-    cyy,
+    cxx: Number.isFinite(cxx) ? cxx : (cxx > 0 ? Number.MAX_VALUE : 0),
+    cxy: Number.isFinite(cxy) ? cxy : 0,
+    cyy: Number.isFinite(cyy) ? cyy : (cyy > 0 ? Number.MAX_VALUE : 0),
     det,
     conic,
     lambda1,
@@ -724,10 +817,12 @@ function canonicalSplatImportance(weight, sx, sy, sz) {
  * @returns {Uint8Array}
  */
 export function packCgsSplats(splats, metadata = {}) {
+  const meta = metadata && typeof metadata === "object" ? metadata : {};
   const list = Array.isArray(splats) ? splats.slice() : [];
-  const sortByImportance = metadata.sortByImportance !== false;
+  const sortByImportance = meta.sortByImportance !== false;
 
-  const normalized = list.map((s) => {
+  const normalized = list.map((rawItem) => {
+    const s = rawItem && typeof rawItem === "object" ? rawItem : {};
     const pos = s.position || s.position_kpc || [0, 0, 0];
     const rawSc = s.scale || s.scale_kpc || [1, 1, 1];
     const sc = [
@@ -816,13 +911,13 @@ export function packCgsSplats(splats, metadata = {}) {
   for (let i = 0; i < 8; i++) {
     out[i] = CGS_SPLAT_MAGIC.charCodeAt(i);
   }
-  const explicitRadius = metadata.boundingRadiusKpc ?? metadata.boxHalfKpc;
+  const explicitRadius = meta.boundingRadiusKpc ?? meta.boxHalfKpc;
   const headerBoundingRadius =
     Number.isFinite(explicitRadius) && explicitRadius >= 0
       ? explicitRadius
       : boundingRadiusKpc;
-  const headerTotalWeight = Number.isFinite(metadata.totalWeight)
-    ? metadata.totalWeight
+  const headerTotalWeight = Number.isFinite(meta.totalWeight)
+    ? meta.totalWeight
     : totalWeight;
 
   const payloadCrc32 = computeCrc32(out.subarray(CGS_SPLAT_HEADER_BYTES));
@@ -931,6 +1026,7 @@ export function parseCgsSplatHeader(buffer) {
  * @param {boolean} [options.verifyPayloadCrc=true] validate payload CRC32 when full pack is decoded
  */
 export function decodeProgressiveSplatPrefix(buffer, fraction = 1.0, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
   const header = parseCgsSplatHeader(buffer);
   const fracNum = Number(fraction);
   if (!Number.isFinite(fracNum) || fracNum < 0) {
@@ -958,7 +1054,7 @@ export function decodeProgressiveSplatPrefix(buffer, fraction = 1.0, options = {
   const count = Math.min(requestedCount, availableCount);
   const isComplete = count === header.splatCount && bytes.byteLength >= header.expectedByteLength;
 
-  if (isComplete && options.verifyPayloadCrc !== false) {
+  if (isComplete && opts.verifyPayloadCrc !== false) {
     const computedPayloadCrc = computeCrc32(
       bytes.subarray(CGS_SPLAT_HEADER_BYTES, header.expectedByteLength),
     );
@@ -1361,12 +1457,13 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   if (!gl) {
     throw new Error("createAstroSplatWebGL2Renderer requires a valid WebGL2RenderingContext");
   }
+  const opts = options && typeof options === "object" ? options : {};
 
-  let mode = options.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
+  let mode = opts.mode === ASTRO_SPLAT_MODE_BEER_LAMBERT
     ? ASTRO_SPLAT_MODE_BEER_LAMBERT
     : ASTRO_SPLAT_MODE_OPTICALLY_THIN;
-  let sigmaRadius = Math.max(0.5, Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0);
-  let lowPassVar = Math.max(0.0, Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3);
+  let sigmaRadius = Math.max(0.5, Number.isFinite(opts.sigmaRadius) ? opts.sigmaRadius : 3.0);
+  let lowPassVar = Math.max(0.0, Number.isFinite(opts.lowPassVar) ? opts.lowPassVar : 0.3);
   let disposed = false;
   let contextLost = false;
 
@@ -1612,9 +1709,11 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     }
   }
 
+  let listenersAttached = false;
   if (canvas) {
     canvas.addEventListener("webglcontextlost", onContextLost);
     canvas.addEventListener("webglcontextrestored", onContextRestored);
+    listenersAttached = true;
   }
 
   /**
@@ -1684,16 +1783,26 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
 
     hostData = { positions, scales, quaternions, colors, weights, opacityKappas, phases };
     sortedScratch = null;
-    const uploaded = uploadBuffersToGpu(
-      positions,
-      scales,
-      quaternions,
-      colors,
-      weights,
-      opacityKappas,
-      phases,
-      splatCount,
-    );
+    let uploaded;
+    try {
+      uploaded = uploadBuffersToGpu(
+        positions,
+        scales,
+        quaternions,
+        colors,
+        weights,
+        opacityKappas,
+        phases,
+        splatCount,
+      );
+    } catch (err) {
+      splatCount = 0;
+      hostData = null;
+      sortedScratch = null;
+      gpuAllocatedCount = 0;
+      lastSortState = null;
+      throw err;
+    }
     return uploaded
       ? { count: splatCount, preserveViewState: true }
       : { count: splatCount, preserveViewState: true, contextLost: true };
@@ -1852,12 +1961,20 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
       sortCached = sortRes.sortCached;
     }
 
-    const viewMat = frame.viewMatrix instanceof Float32Array
-      ? frame.viewMatrix
-      : new Float32Array(frame.viewMatrix);
-    const projMat = frame.projMatrix instanceof Float32Array
-      ? frame.projMatrix
-      : new Float32Array(frame.projMatrix);
+    let viewMat;
+    if (frame.viewMatrix instanceof Float32Array) {
+      viewMat = frame.viewMatrix.length === 16 ? frame.viewMatrix : frame.viewMatrix.subarray(0, 16);
+    } else {
+      viewMat = new Float32Array(16);
+      for (let i = 0; i < 16; i += 1) viewMat[i] = Number(frame.viewMatrix[i]);
+    }
+    let projMat;
+    if (frame.projMatrix instanceof Float32Array) {
+      projMat = frame.projMatrix.length === 16 ? frame.projMatrix : frame.projMatrix.subarray(0, 16);
+    } else {
+      projMat = new Float32Array(16);
+      for (let i = 0; i < 16; i += 1) projMat[i] = Number(frame.projMatrix[i]);
+    }
     const vpX = Number.isFinite(Number(frame?.viewport?.[0])) ? Math.max(1.0, Number(frame.viewport[0])) : 1.0;
     const vpY = Number.isFinite(Number(frame?.viewport?.[1])) ? Math.max(1.0, Number(frame.viewport[1])) : 1.0;
     const focalX = Number.isFinite(Number(frame?.focal?.[0])) ? Math.max(1.0, Number(frame.focal[0])) : 1.0;
@@ -1886,14 +2003,14 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
         gl.blendFunc(gl.ONE, gl.ONE);
       }
 
-      gl.uniformMatrix4fv(uniforms.uViewMatrix, false, viewMat);
-      gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
-      gl.uniform2f(uniforms.uViewport, vpX, vpY);
-      gl.uniform2f(uniforms.uFocal, focalX, focalY);
-      gl.uniform1f(uniforms.uSigmaRadius, activeSigmaRadius);
-      gl.uniform1f(uniforms.uLowPassVar, activeLowPassVar);
-      gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
-      gl.uniform1f(uniforms.uDimmingFactor, activeDimmingFactor);
+      if (uniforms.uViewMatrix != null) gl.uniformMatrix4fv(uniforms.uViewMatrix, false, viewMat);
+      if (uniforms.uProjMatrix != null) gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
+      if (uniforms.uViewport != null) gl.uniform2f(uniforms.uViewport, vpX, vpY);
+      if (uniforms.uFocal != null) gl.uniform2f(uniforms.uFocal, focalX, focalY);
+      if (uniforms.uSigmaRadius != null) gl.uniform1f(uniforms.uSigmaRadius, activeSigmaRadius);
+      if (uniforms.uLowPassVar != null) gl.uniform1f(uniforms.uLowPassVar, activeLowPassVar);
+      if (uniforms.uMode != null) gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
+      if (uniforms.uDimmingFactor != null) gl.uniform1f(uniforms.uDimmingFactor, activeDimmingFactor);
 
       gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
     } finally {
@@ -1919,9 +2036,10 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    if (canvas && typeof canvas.removeEventListener === "function") {
+    if (listenersAttached && canvas && typeof canvas.removeEventListener === "function") {
       safeGlCall(() => canvas.removeEventListener("webglcontextlost", onContextLost));
       safeGlCall(() => canvas.removeEventListener("webglcontextrestored", onContextRestored));
+      listenersAttached = false;
     }
     const lost = contextLost || isGlContextLost();
     releaseGpuResources({ callGl: !lost });

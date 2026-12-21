@@ -631,6 +631,8 @@ fn fs_tonemap(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
  * @param {number} n
  * @returns {number}
  */
+const MAX_BITONIC_COUNT = 0x80000000; // 2^31 max u32 power-of-two sort size
+
 export function nextPowerOfTwo(n) {
   const raw = Number(n);
   if (!Number.isFinite(raw) || raw <= 0) return 0;
@@ -640,6 +642,7 @@ export function nextPowerOfTwo(n) {
   let p = 1;
   while (p < count) {
     p *= 2;
+    if (!Number.isFinite(p)) return 0;
   }
   return p;
 }
@@ -664,10 +667,10 @@ export function computeBitonicSortSchedule(splatCount, workgroupSize = ASTRO_SPL
   const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
   const rawWg = Number(workgroupSize);
   const wg = Number.isFinite(rawWg) && rawWg >= 1 ? Math.floor(rawWg) : ASTRO_SPLAT_WORKGROUP_SIZE;
-  if (count <= 1) {
+  if (count <= 1 || count > MAX_BITONIC_COUNT) {
     return {
-      splatCount: count,
-      paddedCount: count,
+      splatCount: count > MAX_BITONIC_COUNT ? 0 : count,
+      paddedCount: count > MAX_BITONIC_COUNT ? 0 : count,
       workgroupSize: wg,
       dispatchCount: count === 1 ? 1 : 0,
       passCount: 0,
@@ -727,7 +730,7 @@ export function computeCalibratedDimmingFactor(totalWeight, splatCount) {
  */
 export function validateWebGPUSplatLimits(deviceLimits, splatCount) {
   const rawCount = splatCount == null ? 0 : Number(splatCount);
-  if (!Number.isFinite(rawCount)) {
+  if (!Number.isFinite(rawCount) || rawCount < 0 || rawCount > MAX_BITONIC_COUNT) {
     return {
       ok: false,
       reason: `Invalid WebGPU splatCount: ${splatCount}`,
@@ -1209,11 +1212,11 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
         // ignore listener removal failure during init rollback
       }
     }
-    for (const buf of Array.from(activeBuffers)) {
+    for (const buf of activeBuffers) {
       releaseBuffer(buf);
     }
     activeBuffers.clear();
-    for (const tex of Array.from(activeTextures)) {
+    for (const tex of activeTextures) {
       releaseTexture(tex);
     }
     activeTextures.clear();
@@ -1530,28 +1533,56 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
    * (Beer-Lambert only; completely bypassed in optically-thin mode), and
    * instanced EWA Gaussian render pass.
    */
+  function sanitizeClearValue(cv) {
+    if (Array.isArray(cv)) {
+      return {
+        r: Number.isFinite(Number(cv[0])) ? Number(cv[0]) : 0,
+        g: Number.isFinite(Number(cv[1])) ? Number(cv[1]) : 0,
+        b: Number.isFinite(Number(cv[2])) ? Number(cv[2]) : 0,
+        a: Number.isFinite(Number(cv[3])) ? Number(cv[3]) : 0,
+      };
+    }
+    return {
+      r: Number.isFinite(Number(cv?.r)) ? Number(cv.r) : 0,
+      g: Number.isFinite(Number(cv?.g)) ? Number(cv.g) : 0,
+      b: Number.isFinite(Number(cv?.b)) ? Number(cv.b) : 0,
+      a: Number.isFinite(Number(cv?.a)) ? Number(cv.a) : 0,
+    };
+  }
+
+  function isFiniteMat4(mat) {
+    for (let i = 0; i < 16; i += 1) {
+      if (!Number.isFinite(Number(mat[i]))) return false;
+    }
+    return true;
+  }
+
   function render(frame) {
     ensureUsable();
     const activeMode = frame?.mode || mode;
     const isBeerLambert = activeMode === ASTRO_SPLAT_MODE_BEER_LAMBERT;
-    const colorView =
-      frame?.textureView ||
-      (canvasContext && typeof canvasContext.getCurrentTexture === "function"
-        ? canvasContext.getCurrentTexture().createView()
-        : null);
+    let colorView = frame?.textureView || null;
+    if (!colorView && canvasContext && typeof canvasContext.getCurrentTexture === "function") {
+      const currentTex = canvasContext.getCurrentTexture();
+      if (currentTex && typeof currentTex.createView === "function") {
+        colorView = currentTex.createView();
+      }
+    }
+    const loadOp = frame?.loadOp === "load" ? "load" : "clear";
+    const clearColor = sanitizeClearValue(frame?.clearValue);
 
     if (splatCount === 0 || !projectBindGroup) {
       // Clear stale pixels on empty upload so previous splats never linger on screen
-      if (colorView && frame?.loadOp !== "load") {
+      if (colorView && loadOp !== "load") {
         const encoder = device.createCommandEncoder({ label: "astro-3dgs-clear-encoder" });
         const clearPass = encoder.beginRenderPass({
           label: "astro-3dgs-clear-pass",
           colorAttachments: [
             {
               view: colorView,
-              loadOp: frame?.loadOp || "clear",
+              loadOp,
               storeOp: "store",
-              clearValue: frame?.clearValue || { r: 0, g: 0, b: 0, a: 0 },
+              clearValue: clearColor,
             },
           ],
         });
@@ -1577,10 +1608,24 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     if (!frame.viewport || frame.viewport.length < 2 || !frame.focal || frame.focal.length < 2) {
       throw new Error("render() requires 2-element viewport and focal");
     }
+    if (!isFiniteMat4(frame.viewMatrix) || !isFiniteMat4(frame.projMatrix)) {
+      return {
+        backend: "webgpu",
+        mode: activeMode,
+        splatCount: 0,
+        sorted: false,
+        sortCached: false,
+        bitonicPasses: 0,
+      };
+    }
     const rawVpW = Number(frame.viewport[0]);
     const rawVpH = Number(frame.viewport[1]);
     const vpW = Number.isFinite(rawVpW) && rawVpW > 0 ? rawVpW : 1.0;
     const vpH = Number.isFinite(rawVpH) && rawVpH > 0 ? rawVpH : 1.0;
+    const rawFocalX = Number(frame.focal[0]);
+    const rawFocalY = Number(frame.focal[1]);
+    const focalX = Number.isFinite(rawFocalX) ? rawFocalX : 1.0;
+    const focalY = Number.isFinite(rawFocalY) ? rawFocalY : 1.0;
 
     const activeSigmaRadius = Math.max(
       0.5,
@@ -1603,10 +1648,14 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       ? computeBitonicSortSchedule(splatCount)
       : { passCount: 0, dispatchCount: 0, passes: [], paddedCount: paddedSortCount };
     const useSortedIndices = isBeerLambert && schedule.passCount > 0 ? 1 : 0;
-    const m2 = frame.viewMatrix ? Number(frame.viewMatrix[2]) || 0 : 0;
-    const m6 = frame.viewMatrix ? Number(frame.viewMatrix[6]) || 0 : 0;
-    const m10 = frame.viewMatrix ? Number(frame.viewMatrix[10]) || 0 : 1;
-    const m14 = frame.viewMatrix ? Number(frame.viewMatrix[14]) || 0 : 0;
+    const rawM2 = Number(frame.viewMatrix[2]);
+    const rawM6 = Number(frame.viewMatrix[6]);
+    const rawM10 = Number(frame.viewMatrix[10]);
+    const rawM14 = Number(frame.viewMatrix[14]);
+    const m2 = Number.isFinite(rawM2) ? rawM2 : 0;
+    const m6 = Number.isFinite(rawM6) ? rawM6 : 0;
+    const m10 = Number.isFinite(rawM10) ? rawM10 : 0;
+    const m14 = Number.isFinite(rawM14) ? rawM14 : 0;
     const sortCached =
       useSortedIndices === 1 &&
       lastSortState !== null &&
@@ -1623,8 +1672,8 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     projectUniformF32.set(frame.projMatrix, 16);
     projectUniformF32[32] = vpW;
     projectUniformF32[33] = vpH;
-    projectUniformF32[34] = frame.focal[0];
-    projectUniformF32[35] = frame.focal[1];
+    projectUniformF32[34] = focalX;
+    projectUniformF32[35] = focalY;
     projectUniformF32[36] = activeSigmaRadius;
     projectUniformF32[37] = activeLowPassVar;
     projectUniformU32[38] = splatCount >>> 0;
@@ -1674,7 +1723,6 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     // Pass 3 (+ Pass 4 HDR asinh tone-map for optically-thin when rgba16float target is available)
     let hdrToneMapped = false;
     if (colorView) {
-      const clearColor = frame.clearValue || { r: 0, g: 0, b: 0, a: 0 };
       if (!isBeerLambert && hasHdrTarget && toneMapPipeline) {
         const hdr = ensureHdrTexture(vpW, vpH);
         if (hdr) {
@@ -1713,7 +1761,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
             colorAttachments: [
               {
                 view: colorView,
-                loadOp: frame.loadOp || "clear",
+                loadOp,
                 storeOp: "store",
                 clearValue: clearColor,
               },
@@ -1733,7 +1781,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
           colorAttachments: [
             {
               view: colorView,
-              loadOp: frame.loadOp || "clear",
+              loadOp,
               storeOp: "store",
               clearValue: clearColor,
             },
@@ -1785,11 +1833,11 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       }
       uncapturedListenerAttached = false;
     }
-    for (const buf of Array.from(activeBuffers)) {
+    for (const buf of activeBuffers) {
       releaseBuffer(buf);
     }
     activeBuffers.clear();
-    for (const tex of Array.from(activeTextures)) {
+    for (const tex of activeTextures) {
       releaseTexture(tex);
     }
     activeTextures.clear();
@@ -1944,7 +1992,11 @@ export async function createAstroSplatBackend(options = {}) {
           activeCanvas.parentNode &&
           typeof activeCanvas.parentNode.replaceChild === "function"
         ) {
-          activeCanvas.parentNode.replaceChild(candidate, activeCanvas);
+          try {
+            activeCanvas.parentNode.replaceChild(candidate, activeCanvas);
+          } catch {
+            // keep acquired fallback canvas even if DOM swap fails
+          }
         }
         activeCanvas = candidate;
         return fallbackGl;
@@ -2039,7 +2091,11 @@ export async function createAstroSplatBackend(options = {}) {
       }
     }
     if (typeof opts.onFallback === "function") {
-      opts.onFallback(fallbackReason);
+      try {
+        opts.onFallback(fallbackReason);
+      } catch {
+        // isolate fallback listener errors so healthy WebGL2 fallback stays active
+      }
     }
   }
 
@@ -2213,6 +2269,7 @@ export async function createAstroSplatBackend(options = {}) {
         lastUploadedSplats = decoded;
         return { count: decoded.count, preserveViewState: true };
       }
+      const prevUploaded = lastUploadedSplats;
       lastUploadedSplats = splatData;
       try {
         return activeBackend.uploadSplats(splatData);
@@ -2228,6 +2285,7 @@ export async function createAstroSplatBackend(options = {}) {
             };
           }
         }
+        lastUploadedSplats = prevUploaded;
         throw err;
       }
     },
