@@ -172,7 +172,7 @@ class Quat {
 }
 
 class Mat4 {
-  elements: number[] = new Array<number>(16).fill(0).map((_, i) => (i % 5 === 0 ? 1 : 0));
+  elements: number[] = Array.from({ length: 16 }, (_, i) => (i % 5 === 0 ? 1 : 0));
   fromArray(arr: number[]) {
     this.elements = arr.slice(0, 16);
     return this;
@@ -449,6 +449,7 @@ describe('R8 Track 7 Hands-Free Audit & Hardening', () => {
         s.calT = performance.now() - 1000;
         T.calibrate(s);
         assert.ok(s.ref && Object.values(s.ref as Record<string, number>).every(Number.isFinite));
+        assert.ok((s.ref as Record<string, number>).yaw < 20);
 
         // drawPose in orbit mode ignores NaN/Inf/non-positive zoom and clamps extreme finite values
         s.mode = 'orbit';
@@ -472,7 +473,7 @@ describe('R8 Track 7 Hands-Free Audit & Hardening', () => {
         T.drawPose(s, { ex: 500, ey: -500, ez: 500 });
         assert.ok(viewer.camera.projectionMatrix.elements.every(Number.isFinite));
         const prevElements = viewer.camera.projectionMatrix.elements.slice();
-        T.setProj(s, [Number.NaN, ...new Array(15).fill(0)]);
+        T.setProj(s, [Number.NaN, ...Array.from({ length: 15 }, () => 0)]);
         assert.deepEqual(viewer.camera.projectionMatrix.elements, prevElements);
         T.setProj(s, [1, 2, 3]);
         assert.deepEqual(viewer.camera.projectionMatrix.elements, prevElements);
@@ -482,9 +483,16 @@ describe('R8 Track 7 Hands-Free Audit & Hardening', () => {
         assert.ok(Number.isFinite(viewer.camera.position.x));
         T.restoreProj(s);
 
-        // handMove & stepHandBase ignore NaN/Inf/negative zoom and collinear pole axes
+        // handMove & stepHandBase ignore NaN/Inf/negative zoom and collinear pole axes (drawPose orbit too)
         s.mode = 'orbit';
         s.base = { pos: new Vec3(0, 100, 0), up: new Vec3(0, 1, 0), q: new Quat(), target: new Vec3(0, 0, 0) };
+        s.last = null;
+        T.drawPose(s, { yaw: 10, pitch: 20, zoom: 1 });
+        assert.ok(
+          Number.isFinite(viewer.camera.position.x) &&
+            Number.isFinite(viewer.camera.position.y) &&
+            Number.isFinite(viewer.camera.position.z),
+        );
         s.handRem = null;
         T.handMove(s, { yaw: Number.NaN, pitch: Number.POSITIVE_INFINITY, zoom: -1 });
         assert.equal(s.handRem, null);

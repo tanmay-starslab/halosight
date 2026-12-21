@@ -245,7 +245,8 @@ async function start(viewer, btn, tilt, slow = false, handsOn = !tilt) {
   if (bg) { bg.pause("handsfree"); s.offs.push(() => bg.resume("handsfree")); }
   S = s; s.starting = true; ui(s); watch(s); emitState();   // watched while it loads too: leaving the tab mid-start still turns the camera off
   try {
-    tilt ? await startTilt(s) : await startCam(s);
+    if (tilt) await startTilt(s);
+    else await startCam(s);
     if (S !== s) { release(s); return; }
     s.starting = false;
     if (s.video) { s.video.hidden = !s.preview; box.querySelector(".hc-cam")?.appendChild(s.video); }
@@ -326,7 +327,8 @@ async function startCam(s) {
       settled = true;
       if (s.initTimer) { clearTimeout(s.initTimer); s.initTimer = 0; }
       s.abortInit = null;
-      ok ? res(val) : rej(val);
+      if (ok) res(val);
+      else rej(val);
     };
     s.initTimer = setTimeout(() => finish(false, {hc: MSG.load}), 120000);
     s.abortInit = () => finish(false, {hc: ""});
@@ -351,7 +353,8 @@ async function startCam(s) {
     const tMs = Number.isFinite(d.t) ? d.t : performance.now();
     if ("m" in d) {
       const p = d.m ? sanitizePose(poseFromMatrix(d.m)) : null;
-      p ? onPose(s, p, tMs) : idle(s);
+      if (p) onPose(s, p, tMs);
+      else idle(s);
     }
     if ("hand" in d && !s.fed && s.T.hands) onHand(s, d.hand, tMs);
   };
@@ -600,7 +603,9 @@ function drawPose(s, v) {
     if (s.last && Math.abs(sv.yaw - s.last.yaw) < 0.03 && Math.abs(sv.pitch - s.last.pitch) < 0.03 && Math.abs(sv.zoom / s.last.zoom - 1) < 0.0008) return;
     const off = B.pos.clone().sub(B.target), offLen = off.length();
     if (!Number.isFinite(offLen) || offLen <= 0) return;
-    const right = new T.Vector3().crossVectors(off.clone().negate(), B.up).normalize();
+    const right = new T.Vector3().crossVectors(off.clone().negate(), B.up);
+    if (right.length() > 1e-6) right.normalize();
+    else right.crossVectors(Math.abs(B.up.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1), B.up).normalize();
     const qy = new T.Quaternion().setFromAxisAngle(B.up, sv.yaw * D2R), qp = new T.Quaternion().setFromAxisAngle(right, -sv.pitch * D2R), q = qy.multiply(qp);
     const minD = Number.isFinite(controls.minDistance) && controls.minDistance > 0 ? controls.minDistance : 1e-4;
     const maxD = Number.isFinite(controls.maxDistance) && controls.maxDistance >= minD ? controls.maxDistance : Math.max(minD, offLen * 100);
