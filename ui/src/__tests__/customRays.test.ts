@@ -64,6 +64,105 @@ describe('two-point custom rays', () => {
     const v = validateCustomRay({ id: ID, p0_kpc: [0, 0, -50], p1_kpc: [0, 0, 1e4] });
     assert.equal(v.ok, false);
     if (!v.ok) assert.match(v.error, /exceeds 395 kpc/);
+    // zero-length ray, ±Infinity, sparse array, non-object messages, and extreme finite values
+    assert.equal(validateCustomRay({ id: ID, p0_kpc: [10, 20, 30], p1_kpc: [10, 20, 30] }).ok, false);
+    assert.equal(validateCustomRay({ id: ID, p0_kpc: [0, 0, Number.POSITIVE_INFINITY], p1_kpc: [0, 0, 50] }).ok, false);
+    assert.equal(validateCustomRay({ id: ID, p0_kpc: [0, 0, -50], p1_kpc: [0, Number.NEGATIVE_INFINITY, 50] }).ok, false);
+    const sparse = [0, 0, 50];
+    delete (sparse as unknown[])[1];
+    assert.equal(validateCustomRay({ id: ID, p0_kpc: sparse, p1_kpc: [0, 0, -50] }).ok, false);
+    assert.equal(validateCustomRay('cust_0123456789').ok, false);
+    assert.equal(validateCustomRay(42).ok, false);
+    assert.equal(validateCustomRay([ID, [0, 0, -50], [0, 0, 50]]).ok, false);
+    assert.equal(validateCustomRay({ id: ID, p0_kpc: [-1e308, 0, 0], p1_kpc: [1e308, 0, 0] }).ok, false);
+    const negZero = validateCustomRay({ id: ID, p0_kpc: [-0, 0, -10], p1_kpc: [0, -0, 10] });
+    assert.equal(negZero.ok, true);
+    if (negZero.ok) {
+      assert.equal(Object.is(negZero.ray.p0[0], 0), true);
+      assert.equal(Object.is(negZero.ray.p1[1], 0), true);
+    }
+  });
+
+  test('customRayEntry hardens zero-length, non-finite, degenerate-b, and extreme rays', () => {
+    const zeroLen = customRayEntry({ id: ID, p0: [30, 40, 0], p1: [30, 40, 0] });
+    assert.equal(Number.isFinite(zeroLen.b_kpc), true);
+    assert.ok(Math.abs(zeroLen.b_kpc - 50) < 1e-12);
+    assert.equal(Number.isFinite(zeroLen.azimuth_deg), true);
+    assert.equal(zeroLen.inclination_deg, 90);
+
+    const zeroOrigin = customRayEntry({ id: ID, p0: [0, 0, 0], p1: [0, 0, 0] });
+    assert.equal(zeroOrigin.b_kpc, 0);
+    assert.equal(zeroOrigin.azimuth_deg, 0);
+    assert.equal(zeroOrigin.inclination_deg, 90);
+
+    const nonFinite = customRayEntry({ id: ID, p0: [NaN, 0, 0], p1: [Infinity, 0, 0] });
+    assert.deepEqual(nonFinite.p0, [0, 0, 0]);
+    assert.deepEqual(nonFinite.p1, [0, 0, 0]);
+    assert.equal(nonFinite.b_kpc, 0);
+    assert.equal(nonFinite.azimuth_deg, 0);
+    assert.equal(nonFinite.inclination_deg, 90);
+
+    const thruOriginZ = customRayEntry({ id: ID, p0: [0, 0, -100], p1: [0, 0, 100] });
+    assert.equal(thruOriginZ.b_kpc, 0);
+    assert.equal(thruOriginZ.azimuth_deg, 0);
+    assert.equal(thruOriginZ.inclination_deg, 5);
+
+    const thruOriginDiag = customRayEntry({ id: ID, p0: [-100, -100, 0], p1: [100, 100, 0] });
+    assert.ok(thruOriginDiag.b_kpc < 1e-12);
+    assert.ok((thruOriginDiag.azimuth_deg ?? -1) >= 0 && (thruOriginDiag.azimuth_deg ?? 360) < 360);
+
+    const extreme = customRayEntry({ id: ID, p0: [-1e308, 0, 0], p1: [1e308, 0, 0] });
+    assert.equal(extreme.b_kpc, 0);
+    assert.equal(extreme.inclination_deg, 90);
+    assert.equal(Number.isFinite(extreme.azimuth_deg), true);
+    const extremeDiag = customRayEntry({ id: ID, p0: [-1.5e308, -1.5e308, 0], p1: [1.5e308, 1.5e308, 0] });
+    assert.equal(Number.isFinite(extremeDiag.b_kpc), true);
+    assert.ok(extremeDiag.b_kpc < 1e295);
+    assert.equal(extremeDiag.inclination_deg, 90);
+    assert.equal(Number.isFinite(extremeDiag.azimuth_deg), true);
+    const hugeDiag = projectEndpointsTo2DMap([-1.5e308, -1.5e308, 0], [1.5e308, 1.5e308, 0], 'xy', 1e308);
+    assert.equal(hugeDiag.inBounds, true);
+    assert.ok(Math.abs(hugeDiag.nx) < 1e-14 && Math.abs(hugeDiag.ny) < 1e-14);
+    assert.ok(Math.abs(hugeDiag.dirX - Math.SQRT1_2) < 1e-12 && Math.abs(hugeDiag.dirY - Math.SQRT1_2) < 1e-12);
+    assert.equal(Object.is(customRayEntry({ id: ID, p0: [-0, 0, -10], p1: [0, -0, 10] }).p0?.[0], 0), true);
+
+    const tinyNegY = customRayEntry({ id: ID, p0: [100, -1e-20, -10], p1: [100, -1e-20, 10] });
+    assert.ok((tinyNegY.azimuth_deg ?? -1) >= 0 && (tinyNegY.azimuth_deg ?? 360) < 360);
+  });
+
+  test('deduplicates and ignores corrupt entries in ownership checks and cache lookups', () => {
+    const surveyA = { ...customRayEntry({ id: 'cust_aaaaaaaaaa', p0: [10, -50, 0], p1: [10, 50, 0] }), source: 'local-survey' };
+    const surveyB = { ...surveyA, id: 'cust_bbbbbbbbbb' };
+    const customA = customRayEntry({ id: ID, p0: [10, -50, 0], p1: [10, 50, 0] });
+    assert.equal(localSurveyOwnsImpact([surveyA, surveyA]), false);
+    assert.equal(localSurveyOwnsImpact([surveyA, surveyB]), true);
+    assert.equal(localSurveyOwnsImpact([customA, customA]), true);
+    assert.equal(localSurveyOwnsImpact([null as any, undefined as any, [] as any]), false);
+    assert.equal(localSurveyOwnsImpact(null as any), false);
+
+    assert.equal(customRayProvenanceLabel(NaN), 'Custom two-point ray on local cells');
+    assert.equal(customRayProvenanceLabel(Infinity), 'Custom two-point ray on local cells');
+    assert.equal(customRayProvenanceLabel(-2), 'Custom two-point ray on local cells');
+    assert.equal(customRayProvenanceLabel(1.9), 'Custom two-point ray on local cells');
+    assert.equal(customRayProvenanceLabel(2.7), 'Custom two-point ray on local cells (2 rays this session)');
+    assert.equal(hostedCustomRayMeta('simulation', NaN).provenanceLabel, 'Hosted Option B (HF) custom ray');
+    assert.equal(hostedCustomRayMeta('simulation', 2.9).provenanceLabel, 'Hosted Option B (HF) custom ray (2 rays this session)');
+
+    // delimiter collision resistance (`a|b` + `c` vs `a` + `b|c`)
+    const e1 = { ...customA, id: 'c', b_kpc: 11 };
+    const e2 = { ...customA, id: 'b|c', b_kpc: 22 };
+    rememberCustomRay('a|b', e1);
+    rememberCustomRay('a', e2);
+    assert.equal(customRayFor('a|b', 'c'), e1);
+    assert.equal(customRayFor('a', 'b|c'), e2);
+    // corrupt entries are rejected and do not overwrite valid cached rays
+    rememberCustomRay('a|b', { ...e1, b_kpc: NaN });
+    rememberCustomRay('a|b', { ...e1, p0: [Infinity, 0, 0] });
+    rememberCustomRay('a|b', { ...e1, azimuth_deg: NaN });
+    rememberCustomRay('', e1);
+    assert.equal(customRayFor('a|b', 'c'), e1);
+    assert.equal(customRayFor('', 'c'), null);
+    assert.equal(customRayFor('a|b', ''), null);
   });
 
   test('entry keeps the exact endpoints and derives b, azimuth and inclination from them', () => {
@@ -148,8 +247,18 @@ describe('two-point custom rays', () => {
       customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng'), dataProvenance: 'hosted_precomputed_spectra' }).ok,
       false,
     );
+    assert.equal(
+      customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng'), dataProvenance: '   ' }).ok,
+      false,
+    );
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('Synthetic') }).ok, false);
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: null }).ok, false);
+    assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('   ') }).ok, false);
+    assert.equal(
+      customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule(123 as unknown as string) }).ok,
+      false,
+    );
+    assert.equal(customRayOutcome(null as unknown as Parameters<typeof customRayOutcome>[0]).ok, false);
     assert.equal(customRayOutcome({ source: 'synthetic', provenanceCapsule: capsule('ArepoTng') }).ok, false);
     assert.equal(customRayOutcome({ source: 'hosted-real' }).ok, false);
     assert.equal(customRayProvenanceLabel(1), 'Custom two-point ray on local cells');
@@ -179,6 +288,28 @@ describe('two-point custom rays', () => {
     assert.ok(Math.abs(p.nx - 0.15) < 1e-12 && Math.abs(p.ny) < 1e-12);
     const q = projectEndpointsTo2DMap([30, -100, 5], [30, 100, 5], 'xz', 200);
     assert.ok(Math.abs(q.startNx - q.endNx) < 1e-12 && Math.abs(q.ny - 0.025) < 1e-12, 'edge-on collapses to a point');
+    const zeroSeg = projectEndpointsTo2DMap([10, 20, 0], [10, 20, 0], 'xy', 100);
+    assert.equal(zeroSeg.dirX, 0);
+    assert.equal(zeroSeg.dirY, 0);
+    assert.ok(Math.abs(zeroSeg.nx - 0.1) < 1e-12 && Math.abs(zeroSeg.ny - 0.2) < 1e-12);
+    const badPts = projectEndpointsTo2DMap([NaN, 0, 0], [0, Infinity, 0], 'xy', 100);
+    assert.equal(badPts.inBounds, false);
+    assert.equal(badPts.nx, 0);
+    assert.equal(badPts.ny, 0);
+    const badExtent = projectEndpointsTo2DMap([0.5, 0, 0], [0.5, 1, 0], 'xy', Infinity);
+    assert.equal(badExtent.nx, 0.5);
+    assert.equal(projectEndpointsTo2DMap([0.5, 0, 0], [0.5, 1, 0], 'xy', NaN).nx, 0.5);
+    assert.equal(projectEndpointsTo2DMap([0.5, 0, 0], [0.5, 1, 0], 'xy', -50).nx, 0.5);
+    const huge = projectEndpointsTo2DMap([-1e308, 0, 0], [1e308, 0, 0], 'xy', 1e308);
+    assert.equal(huge.nx, 0);
+    assert.equal(huge.ny, 0);
+    assert.equal(huge.bNorm, 0);
+    assert.equal(huge.dirX, 1);
+    assert.equal(huge.dirY, 0);
+    const tinyExtent = projectEndpointsTo2DMap([10, 0, 0], [20, 0, 0], 'xy', 1e-308);
+    assert.equal(tinyExtent.inBounds, false);
+    assert.equal(Number.isFinite(tinyExtent.nx), true);
+    assert.equal(Number.isFinite(tinyExtent.bNorm), true);
   });
 
   test('unified3d mounts the shared picker and bridges it to the app', () => {
