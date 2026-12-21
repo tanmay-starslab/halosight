@@ -1608,12 +1608,19 @@ async fn r4_maps_hosted_candidate_urls_ignores_unconfined_resolved_entry() {
     let mock = Mock::start().await;
     let state = mock.state("maps-r4-confined-resolved");
     let raw_id = "919903";
+    let key = resolved_key(&state, raw_id);
     lock(resolved()).insert(
-        raw_id.to_string(),
+        key.clone(),
         "https://evil.example/datasets/tanmay-starslab/919903/gas.cgs1".to_string(),
     );
     let urls = candidate_urls(&state, "cgm-919903", raw_id).unwrap();
-    lock(resolved()).remove(raw_id);
+    let sel = Selection {
+        object_id: "cgm-919903".to_string(),
+        raw_id: raw_id.to_string(),
+        requested: "hosted_cells",
+    };
+    assert!(peek_cached(&state, &sel).await.is_none());
+    lock(resolved()).remove(&key);
     assert!(
         urls.iter().all(|u| u.starts_with(&mock.prefix)),
         "unconfined URL leaked into candidates: {urls:?}"

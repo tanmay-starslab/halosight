@@ -3375,7 +3375,8 @@ fn select_hosted_entry<'a>(
                     (Some(ti), Some(ei)) => (ti - ei).abs() / 30.0 * 0.6,
                     _ => 0.0,
                 };
-                db + daz + dinc
+                let score = db + daz + dinc;
+                if score.is_finite() { score } else { f64::INFINITY }
             };
             score_of(a)
                 .total_cmp(&score_of(b))

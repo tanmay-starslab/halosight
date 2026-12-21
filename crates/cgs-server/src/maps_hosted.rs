@@ -542,6 +542,9 @@ fn infos() -> &'static Mutex<HashMap<String, Arc<Info>>> {
 fn resolved() -> &'static Mutex<HashMap<String, String>> {
     RESOLVED.get_or_init(Default::default)
 }
+fn resolved_key(state: &AppState, raw_id: &str) -> String {
+    format!("{}\0{raw_id}", hosted_raycast::allowed_hf_prefix(state))
+}
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -578,7 +581,7 @@ pub(crate) fn candidate_urls(state: &AppState, object_id: &str, raw_id: &str) ->
             }
         }
     }
-    if let Some(known) = lock(resolved()).get(raw_id).cloned() {
+    if let Some(known) = lock(resolved()).get(&resolved_key(state, raw_id)).cloned() {
         if confined_upstream_url(&known, &prefix).is_some() {
             v.retain(|u| *u != known);
             v.insert(0, known);
@@ -852,7 +855,7 @@ async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> Fli
         }
         match load_one(&state, &selection.object_id, url, &prog).await {
             Ok(Some(b)) => {
-                lock(resolved()).insert(selection.raw_id.clone(), url.clone());
+                lock(resolved()).insert(resolved_key(&state, &selection.raw_id), url.clone());
                 return Ok(b);
             }
             Ok(None) => {}
@@ -870,7 +873,8 @@ async fn run_load(state: AppState, selection: Selection, prog: Arc<Prog>) -> Fli
 
 /// A bundle already parsed in memory, with its info, without touching the network.
 pub(crate) async fn peek_cached(state: &AppState, selection: &Selection) -> Option<Bundle> {
-    let known = lock(resolved()).get(&selection.raw_id).cloned()?;
+    let known = lock(resolved()).get(&resolved_key(state, &selection.raw_id)).cloned()?;
+    confined_upstream_url(&known, hosted_raycast::allowed_hf_prefix(state))?;
     let loaded = mem_get(state, &known)?;
     let info = lock(infos()).get(&known).cloned()?;
     Some(Bundle { loaded, info, cache_hit: true, download_ms: 0, parse_ms: 0 })

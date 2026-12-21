@@ -482,6 +482,39 @@ fn catalog_hf_entries(
     })
 }
 
+/// Legacy `data/gal` placeholder and normalized `/portals/{cgm|icm|igm|ism}/...` local-portal
+/// paths emitted by `ui/src/data/catalog.ts` act as fallback-only hints so `resolve_option_b_candidate_urls`
+/// falls through to allowlisted HF candidates without treating them as remote candidate URLs.
+fn is_local_portal_base_url_hint(raw_base: &str) -> bool {
+    if raw_base.trim_end_matches('/') == "data/gal" {
+        return true;
+    }
+    if raw_base.contains(['\r', '\n', '\0', '?', '#', '%', '\\'])
+        || raw_base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = raw_base.strip_prefix("/portals/") else {
+        return false;
+    };
+    let trimmed = rest.trim_end_matches('/');
+    let mut parts = trimmed.split('/');
+    let Some(portal) = parts.next() else {
+        return false;
+    };
+    if !matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+        return false;
+    }
+    let mut has_subpath = false;
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        has_subpath = true;
+    }
+    has_subpath && safe_join_relative(std::path::Path::new("/"), trimmed).is_some()
+}
+
 /// Resolve ordered, deduplicated Option B CGS1 bundle candidate URLs strictly under `allowed_prefix`.
 pub(crate) fn resolve_option_b_candidate_urls(
     state: &AppState,
@@ -538,9 +571,10 @@ pub(crate) fn resolve_option_b_candidate_urls(
     .then(|| format!("{prefix}ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1"));
 
     if let Some(raw_base) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
-        // Legacy relative placeholder stored in catalog_901.json for the 13 local-portal entries
-        // (including cgm-488530); fall through to the allowlisted HF catalog/registry candidates.
-        if raw_base.trim_end_matches('/') != "data/gal" {
+        // Legacy `data/gal` placeholder and normalized `/portals/{cgm|icm|igm|ism}/...`
+        // local-portal paths produced by `ui/src/data/catalog.ts` act as fallback-only hints;
+        // fall through to the allowlisted HF catalog/registry candidates without adding them.
+        if !is_local_portal_base_url_hint(raw_base) {
             let trimmed_base = raw_base.trim_end_matches('/');
             let confined_ok = !raw_base.contains(['\r', '\n', '\0', '?', '#', '%', '\\'])
                 && !raw_base.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -934,8 +968,8 @@ async fn load_or_fetch_hosted_bundle(
     let prefix = allowed_hf_prefix(state);
     let hf_cache_root = state.cache.root().join("hf");
     let mut checked = Vec::with_capacity(candidates.len());
-    let mut saw_network_or_5xx = false;
-    let mut saw_corrupt = false;
+    let mut network_err: Option<String> = None;
+    let mut corrupt_err: Option<String> = None;
     let mut too_large: Option<String> = None;
     let mut last_err = String::new();
     let limits = hosted_limits(state.cache.max_bytes());
@@ -1001,7 +1035,7 @@ async fn load_or_fetch_hosted_bundle(
                     || status == StatusCode::GATEWAY_TIMEOUT
                     || status.is_server_error()
                 {
-                    saw_network_or_5xx = true;
+                    network_err.get_or_insert_with(|| format!("{url}: HTTP {} ({msg})", status.as_u16()));
                 }
                 last_err = format!("{url}: HTTP {} ({msg})", status.as_u16());
                 continue;
@@ -1028,16 +1062,18 @@ async fn load_or_fetch_hosted_bundle(
         let est = match probe {
             Ok(Ok((len, h))) => resident_estimate(h.num_cells, h.num_stars, len),
             Ok(Err((is_corrupt, e))) => {
+                let msg = format!("{url}: {e}");
                 if is_corrupt {
                     evict_corrupt(&cache_path);
-                    saw_corrupt = true;
+                    corrupt_err.get_or_insert_with(|| msg.clone());
                 }
-                last_err = format!("{url}: {e}");
+                last_err = msg;
                 continue;
             }
             Err(e) => {
-                saw_network_or_5xx = true;
-                last_err = format!("{url}: CGS1 header worker panicked: {e}");
+                let msg = format!("{url}: CGS1 header worker panicked: {e}");
+                network_err.get_or_insert_with(|| msg.clone());
+                last_err = msg;
                 continue;
             }
         };
@@ -1096,28 +1132,32 @@ async fn load_or_fetch_hosted_bundle(
                 return Ok((loaded, url.clone(), cache_header));
             }
             Ok(Err((is_corrupt, e))) => {
+                let msg = format!("{url}: {e}");
                 if is_corrupt {
                     evict_corrupt(&cache_path);
-                    saw_corrupt = true;
+                    corrupt_err.get_or_insert_with(|| msg.clone());
                 }
-                last_err = format!("{url}: {e}");
+                last_err = msg;
                 continue;
             }
             Err(e) => {
-                saw_network_or_5xx = true;
-                last_err = format!("{url}: CGS1 load worker panicked: {e}");
+                let msg = format!("{url}: CGS1 load worker panicked: {e}");
+                network_err.get_or_insert_with(|| msg.clone());
+                last_err = msg;
                 continue;
             }
         }
     }
 
-    // The size refusal is the actionable message; later candidates just were not cached.
+    // Preserve higher-priority failure details when later fallback candidates 404/miss.
     let status = if let Some(msg) = too_large {
         last_err = msg;
         StatusCode::PAYLOAD_TOO_LARGE
-    } else if saw_network_or_5xx {
+    } else if let Some(msg) = network_err {
+        last_err = msg;
         StatusCode::SERVICE_UNAVAILABLE
-    } else if saw_corrupt {
+    } else if let Some(msg) = corrupt_err {
+        last_err = msg;
         StatusCode::BAD_GATEWAY
     } else {
         StatusCode::NOT_FOUND
@@ -3092,6 +3132,16 @@ mod tests {
             "https://huggingface.co/datasets/tanmay-starslab/repo\\..\\evil",
             "../../../etc/passwd",
             "data/gal/../evil",
+            "/portals/cgm/../evil",
+            "/portals/evil/",
+            "/portals/evil/data/",
+            "/portals/cgm/%2e%2e/evil",
+            "/portals/cgm/data?q=1",
+            "/portals/cgm/data#frag",
+            "/portals/cgm/data\\..\\evil",
+            "/portals/cgm/data evil",
+            "/portals/cgm/",
+            "/portals/cgm/./data/",
         ] {
             let (st, body) = post_json(
                 &app,
@@ -3172,8 +3222,73 @@ mod tests {
                     .contains("corrupt or invalid"),
                 "case={label} body={body}"
             );
+            assert!(
+                !body["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("not in local SSD cache"),
+                "case={label} should preserve corrupt detail instead of fallback miss: body={body}"
+            );
             assert!(!cached_file.exists(), "case={label}: corrupt gas.cgs1 must be evicted");
             assert!(!sidecar.exists(), "case={label}: sidecar must be evicted with corrupt bundle");
         }
+    }
+
+    #[tokio::test]
+    async fn r4_hosted_raycast_accepts_normalized_local_portal_base_url_hints() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-local-portal-hints");
+        let cache_dir = tmp.join("cache");
+        let cached_488530 = cache_dir
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_488530.parent().unwrap()).unwrap();
+        std::fs::write(&cached_488530, make_real_arepo_cgs1_bytes()).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), cache_dir);
+        let prefix = allowed_hf_prefix(&state);
+        for (obj_id, raw_id, scale, portal_base) in [
+            ("cgm-488530", "488530", "CGM", "/portals/cgm/data/"),
+            ("cgm-342447", "342447", "CGM", "/portals/cgm/data/gal/342447/"),
+            ("ism-RTML_50pc", "RTML_50pc", "ISM", "/portals/ism/data/"),
+            ("icm-tngc_h14258311", "tngc_h14258311", "ICM", "/portals/icm/data/"),
+            ("icm-tngc_h0", "tngc_h0", "ICM", "/portals/icm/data/gal/tngc_h0/"),
+            ("igm-simba100_cosmic_web", "simba100_cosmic_web", "IGM", "/portals/igm/data/"),
+        ] {
+            let urls = resolve_option_b_candidate_urls(
+                &state,
+                obj_id,
+                raw_id,
+                Some(scale),
+                Some(portal_base),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{obj_id} ({portal_base}) failed: {e}"));
+            assert!(!urls.is_empty(), "{obj_id} ({portal_base}) resolved empty candidates");
+            assert!(
+                urls.iter().all(|u| u.starts_with(prefix)),
+                "{obj_id} ({portal_base}) leaked non-HF candidate: {urls:?}"
+            );
+        }
+
+        let app = crate::build_router(state);
+        let (st, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "base_url": "/portals/cgm/data/",
+                "scale": "CGM",
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "prefer_local": true
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["source"], "hosted_option_b", "body={body}");
+        assert_eq!(body["synthetic"], false, "body={body}");
     }
 }
