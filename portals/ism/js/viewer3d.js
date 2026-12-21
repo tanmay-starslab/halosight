@@ -37,7 +37,7 @@
 // ------------------------------------------------------------------------------------------------------------------------
 import {initLiquidSeg} from "./liquidtabs.js?v=20261124c";   /* CSS-only liquid drop behind the Field and Render mode rows */
 import {lut, cssGradient, NAMES as CMAPS, VEL_NAMES} from "./colormaps.js?v=20261124c";
-import {VOL_KEYS, ION_KEYS, DERIVED_KEYS, derivedList, derivedFieldSpec, computeDerivedCube, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, speciesList, MU_ZERO,
+import {VOL_KEYS, ION_KEYS, DERIVED_KEYS, derivedList, derivedFieldSpec, computeDerivedCube, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, speciesList, multiMessengerList, MU_ZERO,
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
 import {makeMaterial, applyEmissionMode, lodWindow, strictPatch} from "./raymarch.js?v=20261124c";
@@ -321,6 +321,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3c-row[hidden]{display:none}
 .v3c-seg.vel,.v3c-seg.thermo{grid-template-columns:repeat(5,minmax(0,1fr))}.v3c-seg.vel span,.v3c-seg.thermo span{padding:0 2px}
 .v3c-seg.vel span,.v3c-seg.thermo span{display:block;text-align:center;line-height:26px}.v3c-seg.vel sub,.v3c-seg.thermo sub{font-size:.8em;line-height:0;vertical-align:-.3em}
+.v3c-seg.mm{grid-template-columns:minmax(0,.65fr) minmax(0,1.3fr) minmax(0,1.4fr) minmax(0,.75fr)}.v3c-seg.mm span{padding:0 3px;font-size:10.5px;display:block;text-align:center;line-height:26px;overflow:hidden;text-overflow:ellipsis}
 .v3c-row{display:grid;grid-template-columns:62px minmax(0,1fr) 44px;align-items:center;gap:8px;min-height:26px}
 .v3c-row>label,.v3c-row>.lab{font:500 11px var(--mono,ui-monospace,monospace);color:var(--muted,#98a0b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v3c-row>.lab:only-child{grid-column:1/-1}
@@ -441,7 +442,7 @@ body.v3d-noscroll{overflow:hidden}
   .v3d .v3c{background:#0c1016;backdrop-filter:none;-webkit-backdrop-filter:none}.v3d-tt span{background:rgba(8,10,18,.9);backdrop-filter:none;-webkit-backdrop-filter:none}}
 @media (prefers-contrast:more){.v3d{--s-edge:rgba(220,230,250,.5)}.v3c{--cg-edge:var(--mat-edge-hc,var(--muted,#98a0b8))}}`;
 
-const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5", "cm⁻⁵").replace("cm^-3", "cm⁻³").replace("cm^-2", "cm⁻²").replace("cm^2", "cm²").replace("K^1/2", "K¹ᐟ²").replace("Zsun", "Z☉");
+const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5", "cm⁻⁵").replace("cm^-3", "cm⁻³").replace("cm^-2", "cm⁻²").replace("cm^2", "cm²").replace("kpc^-1", "kpc⁻¹").replace("K^1/2", "K¹ᐟ²").replace("uG", "μG").replace("Zsun", "Z☉");
 /* "mobile" = the constrained GPU profile (192 MB texture budget, pixel ratio 1, no stars, serial loads). Width alone missed
    large tablets (Galaxy Tab S8 Ultra, iPad Pro: desktop-width screens, mobile-browser GPU memory limits), which then lost the
    WebGL context. A touch-only device, a mobile/tablet browser, a reported device memory <= 4 GB, or a context loss earlier
@@ -526,7 +527,8 @@ async function create(app, opts = {}) {
   const mobile = isMobile(), lowTier = mobile && pageTier() === "low", deviceMemory = navigator.deviceMemory ?? 8;
 
   /* ---- DOM: the stage (el, moved between the full host and the thumbnail) and the control column (ctlBox) ---- */
-  const SPEC = [...speciesList(cfg.ions, manifest), ...derivedList(manifest), ...velocityList(manifest)], specOf = k => SPEC.find(x => x.key === k);
+  const MM_SPEC = multiMessengerList(manifest);
+  const SPEC = [...speciesList(cfg.ions, manifest), ...derivedList(manifest), ...MM_SPEC, ...velocityList(manifest)], specOf = k => SPEC.find(x => x.key === k);
   const VELI = velocityInfo(manifest);   // vel3d: null with an old manifest (the Velocity buttons are then disabled)
   { const vc = document.getElementById("methods-vcap"); if (vc && VELI?.V) vc.textContent = `±${Math.round(VELI.V)} km/s`; }   // the methods text names the clip from the manifest
   const el = document.createElement("div"); el.className = "v3d";
@@ -582,8 +584,13 @@ async function create(app, opts = {}) {
     vphi: "Rotation about the disk normal; positive co-rotates with the disk",
     vmag: "Speed of the mean gas velocity in each voxel",
     sigmalos: "Velocity spread between voxels along the ray, no thermal motion"};
+  const MM_TIP = {Bmag: "Magnetic field magnitude |B| in microgauss",
+    PlasmaBeta: "Thermal-to-magnetic pressure ratio β = Pth / PB",
+    ComptonY: "Thermal Sunyaev-Zel'dovich Compton-y rate dy/dl",
+    Ksz: "Kinetic Sunyaev-Zel'dovich electron momentum density n_e v_los"};
   const fieldTip = (x, m, u) => { if (!x.available) return x.reason || "not available";
     if (x.group === "vel") return VEL_TIP[x.key] || x.long;
+    if (x.group === "mm") { const base = MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
     const gas = x.group === "gas" || x.group === "thermo";
     if (!u && m !== "emission") return gas ? GAS_TIP[x.key] || x.long : `${x.label} ions`;
     if (m === "emission") return `${x.label} surface brightness integral, ${pretty(u || "cm^-5")}`;
@@ -606,7 +613,8 @@ async function create(app, opts = {}) {
     <div class="v3c-body"><div class="v3c-col" data-col="a"><section class="v3c-card" data-group="field" data-tab="field"><h2>Field</h2>
       <div id="v3-species" role="radiogroup" aria-label="Field"><span class="k">Gas</span><div class="v3c-seg">${SPEC.filter(x => x.group === "gas").map(x => radio(x, "v3-species")).join("")}</div>
         <span class="k">Thermo</span><div class="v3c-seg thermo">${SPEC.filter(x => x.group === "thermo").map(x => radio(x, "v3-species")).join("")}</div>
-        <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div>
+        <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div>${MM_SPEC.length ? `
+        <span class="k">Multi-Messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}
         <span class="k">Velocity</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "vel").map(x => radio(x, "v3-species")).join("")}</div></div>
       <div class="v3c-row" id="v3-lo-row"><label for="v3-lo">low</label><input id="v3-lo" type="range" step="0.1" data-tip="Bottom of the colour scale, log10 of the field"><output id="v3-lo-o" for="v3-lo"></output></div>
       <div class="v3c-row" id="v3-hi-row"><label for="v3-hi">high</label><input id="v3-hi" type="range" step="0.1" data-tip="Top of the colour scale, log10 of the field"><output id="v3-hi-o" for="v3-hi"></output></div>
@@ -1136,7 +1144,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (kind === "vel") { const n = manifest.levels?.[L]?.n; return n ? 4 * n ** 3 : BYTES.vel; }
     const c = kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]; return c?.raw_bytes ?? BYTES[kind]; }
   /* vel3d / derived: the download size of a key (component cubes for "vel||L" or derived fields) */
-  const dlBytes = key => { const [kind, kk, L] = key.split("|"), sum = c => c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? 0;
+  const dlBytes = key => { const [kind, kk, L] = key.split("|"), sum = c => c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0;
     if (kind === "vel") return VEL_COMP_KEYS.reduce((a, c) => a + sum(fld(c)?.cubes?.[L]), 0);
     if (kind === "gas" && isDerived(kk)) return (fld(kk)?.deps || []).reduce((a, d) => a + sum(fld(d)?.cubes?.[L]), 0);
     return sum(kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]); };
@@ -1188,7 +1196,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (!PEND.has(key)) { const pend = (async () => { const [kind, k, L] = key.split("|");
       if (kind === "vel") return velTex(key, L, prio);
       if (kind === "gas" && isDerived(k)) return derivedTex(key, k, L, prio);
-      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c.webp.bytes.reduce((a, b) => a + b, 0)}; PROG.set(key, pr);
+      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0}; PROG.set(key, pr);
       const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;
