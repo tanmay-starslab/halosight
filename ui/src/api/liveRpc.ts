@@ -3,7 +3,14 @@
  * between external Python / Jupyter / MCP controllers and the open HaloSight UI.
  */
 
-import { API_BASE, getDesktopAuthToken, getDesktopBackendError, isTauriRuntime } from './client';
+import {
+  API_BASE,
+  getDesktopAuthToken,
+  getDesktopBackendError,
+  isTauriRuntime,
+  sanitizeApiErrorText,
+  scheduleManagedTimeout,
+} from './client';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { store } from '../state/store';
@@ -77,6 +84,45 @@ type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 const scrubbedLiveTokens = new WeakMap<object, string>();
 const MAX_CONSECUTIVE_HANDSHAKE_FAILURES = 5;
+const RPC_SENSITIVE_DATA_KEY_RE =
+  /^(?:token|secret|password|api[-_]?key|auth(?:orization)?|credential|session|cookie)$/i;
+
+/** Recursively sanitize JSON-RPC `error.data` values so nested objects/arrays cannot echo secrets. */
+function sanitizeRpcErrorData(
+  value: unknown,
+  secrets: readonly string[],
+  depth = 0,
+): unknown {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'boolean' ||
+    typeof value === 'number'
+  ) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return sanitizeApiErrorText(value, secrets);
+  }
+  if (depth >= 4) {
+    return '[truncated]';
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map((item) => sanitizeRpcErrorData(item, secrets, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 32)) {
+      if (RPC_SENSITIVE_DATA_KEY_RE.test(k)) {
+        out[k] = '[redacted]';
+      } else {
+        out[k] = sanitizeRpcErrorData(v, secrets, depth + 1);
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
 
 function clearStaleStoredLiveTokens(): void {
   if (typeof window === 'undefined') return;
@@ -160,7 +206,7 @@ export class LiveRpcClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private reconnectDelayMs = 1500;
-  private reconnectTimer: number | null = null;
+  private clearReconnectTimer: (() => void) | null = null;
   private stopped = true;
   private token?: string;
   private isReconnectAttempt = false;
@@ -173,9 +219,17 @@ export class LiveRpcClient {
     {
       resolve: (value: unknown) => void;
       reject: (reason: unknown) => void;
-      timer: number;
+      clearTimer: () => void;
     }
   >();
+
+  private cancelReconnectTimer(): void {
+    if (this.clearReconnectTimer !== null) {
+      const cancel = this.clearReconnectTimer;
+      this.clearReconnectTimer = null;
+      cancel();
+    }
+  }
 
   connect(token?: string): void {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
@@ -187,6 +241,7 @@ export class LiveRpcClient {
       const trimmed = token.trim();
       this.token = trimmed || undefined;
     }
+    this.cancelReconnectTimer();
     this.stopped = false;
     this.isReconnectAttempt = false;
     this.consecutiveHandshakeFailures = 0;
@@ -199,17 +254,15 @@ export class LiveRpcClient {
 
   disconnect(): void {
     this.stopped = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.cancelReconnectTimer();
     if (this.ws) {
+      const activeSock = this.ws;
+      this.ws = null;
       try {
-        this.ws.close(1000, 'client_disconnect');
+        activeSock.close(1000, 'client_disconnect');
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.rejectAllPending(new Error('LiveRpcClient disconnected'));
   }
@@ -249,22 +302,28 @@ export class LiveRpcClient {
       params,
     });
 
+    const safeTimeoutMs =
+      typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs >= 0
+        ? Math.min(Math.floor(timeoutMs), 2_147_483_647)
+        : 10000;
+
     return new Promise<T>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
+      const clearTimer = scheduleManagedTimeout(() => {
+        if (!this.pending.has(id)) return;
         this.pending.delete(id);
-        reject(new Error(`JSON-RPC timeout after ${timeoutMs}ms (${method})`));
-      }, timeoutMs);
+        reject(new Error(`JSON-RPC timeout after ${safeTimeoutMs}ms (${method})`));
+      }, safeTimeoutMs);
 
       this.pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
-        timer,
+        clearTimer,
       });
 
       try {
         this.ws!.send(payload);
       } catch (err) {
-        window.clearTimeout(timer);
+        clearTimer();
         this.pending.delete(id);
         reject(err);
       }
@@ -362,6 +421,7 @@ export class LiveRpcClient {
     let opened = false;
 
     sock.addEventListener('open', () => {
+      if (this.ws !== sock) return;
       opened = true;
       this.consecutiveHandshakeFailures = 0;
       this.reconnectDelayMs = 1500;
@@ -375,14 +435,14 @@ export class LiveRpcClient {
     });
 
     sock.addEventListener('message', (ev) => {
+      if (this.ws !== sock) return;
       if (typeof ev.data !== 'string') return;
       this.handleMessage(ev.data);
     });
 
     sock.addEventListener('close', () => {
-      if (this.ws === sock) {
-        this.ws = null;
-      }
+      if (this.ws !== sock) return;
+      this.ws = null;
       this.rejectAllPending(new Error('LiveRpcClient socket closed'));
       if (this.stopped) return;
       if (!opened) {
@@ -417,11 +477,11 @@ export class LiveRpcClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.stopped || this.reconnectTimer !== null) return;
+    if (this.stopped || this.clearReconnectTimer !== null) return;
     const delay = this.reconnectDelayMs;
     this.reconnectDelayMs = Math.min(15000, Math.round(this.reconnectDelayMs * 1.6));
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
+    this.clearReconnectTimer = scheduleManagedTimeout(() => {
+      this.clearReconnectTimer = null;
       if (!this.stopped) {
         this.isReconnectAttempt = true;
         this.openSocket();
@@ -431,7 +491,7 @@ export class LiveRpcClient {
 
   private rejectAllPending(err: Error): void {
     for (const [, entry] of this.pending) {
-      window.clearTimeout(entry.timer);
+      entry.clearTimer();
       entry.reject(err);
     }
     this.pending.clear();
@@ -453,9 +513,20 @@ export class LiveRpcClient {
     if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
       const entry = this.pending.get(msg.id)!;
       this.pending.delete(msg.id);
-      window.clearTimeout(entry.timer);
-      if (msg.error && typeof msg.error === 'object') {
-        entry.reject(new LiveRpcError(msg.error as LiveRpcErrorData));
+      entry.clearTimer();
+      if (msg.error !== undefined && msg.error !== null) {
+        if (typeof msg.error === 'object' && !Array.isArray(msg.error)) {
+          const rawErr = msg.error as Record<string, unknown>;
+          const secrets = this.token ? [this.token] : [];
+          const code =
+            typeof rawErr.code === 'number' && Number.isFinite(rawErr.code) ? rawErr.code : -32603;
+          const rawMessage = typeof rawErr.message === 'string' ? rawErr.message : 'JSON-RPC error';
+          const message = sanitizeApiErrorText(rawMessage, secrets) || 'JSON-RPC error';
+          const data = sanitizeRpcErrorData(rawErr.data, secrets);
+          entry.reject(new LiveRpcError({ code, message, data }));
+        } else {
+          entry.reject(new LiveRpcError({ code: -32603, message: 'JSON-RPC error' }));
+        }
       } else {
         entry.resolve(msg.result);
       }

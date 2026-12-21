@@ -233,6 +233,411 @@ export function getDesktopBackendError(): string | null {
   return desktopBackendError;
 }
 
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const MAX_API_ERROR_MESSAGE_LEN = 280;
+
+const API_SECRET_LITERAL_RE =
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{6,}|[Bb][Aa][Ss][Ii][Cc]\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
+
+const API_SECRET_QUERY_RE =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|secret|token|key|code|state)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#\x22\x27,])+/gi;
+
+const API_SECRET_KV_RE =
+  /(\\\x22|[\x22\x27]?)\b(x-tng-api-key|authorization|set-cookie|cookie|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|api[_-]?key|secret)\1\s*([:=])\s*(?:\\\x22(?:[^\x22\\]|\\.)*\\\x22|\x22(?:[^\x22\\]|\\.)*\x22|\x27(?:[^\x27\\]|\\.)*\x27|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]]+)/gi;
+
+const HTML_OR_XML_BODY_RE =
+  /^<(?:!doctype|html|head|body|title|h[1-6]|div|p|section|main|script|style|\?xml|error)\b/i;
+
+function makeAbortError(reason?: unknown, fallbackMessage = 'Aborted'): Error {
+  if (reason instanceof Error) return reason;
+  const msg = typeof reason === 'string' && reason.trim() ? reason.trim() : fallbackMessage;
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(msg, 'AbortError');
+  }
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+function makeTimeoutError(message: string): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'TimeoutError');
+  }
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+function awaitWithCallerSignal<T>(task: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return task;
+  if (signal.aborted) {
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    task.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function stripAsciiControlChars(text: string): string {
+  let out = '';
+  let last = 0;
+  let inRun = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isControl = code < 0x20 || code === 0x7f;
+    if (isControl) {
+      if (!inRun) {
+        if (i > last) out += text.slice(last, i);
+        out += ' ';
+        inRun = true;
+      }
+      last = i + 1;
+    } else {
+      inRun = false;
+    }
+  }
+  if (last === 0) return text;
+  if (last < text.length) out += text.slice(last);
+  return out;
+}
+
+/**
+ * Schedule a timeout bound to `window` (when available) or `globalThis`, returning
+ * an idempotent cancel callback that always clears on the exact host that scheduled it.
+ * @internal
+ */
+export function scheduleManagedTimeout(callback: () => void, delayMs: number): () => void {
+  const safeDelay =
+    Number.isFinite(delayMs) && delayMs >= 0
+      ? Math.min(Math.floor(delayMs), MAX_TIMER_DELAY_MS)
+      : 0;
+  const win =
+    typeof window !== 'undefined' && typeof window.setTimeout === 'function' ? window : null;
+  if (win) {
+    const clearFn =
+      typeof win.clearTimeout === 'function'
+        ? win.clearTimeout.bind(win)
+        : globalThis.clearTimeout.bind(globalThis);
+    const id = win.setTimeout(callback, safeDelay);
+    let cleared = false;
+    return () => {
+      if (cleared) return;
+      cleared = true;
+      clearFn(id);
+    };
+  }
+  const id = globalThis.setTimeout(callback, safeDelay);
+  let cleared = false;
+  return () => {
+    if (cleared) return;
+    cleared = true;
+    globalThis.clearTimeout(id);
+  };
+}
+
+/**
+ * Strip control characters, redact tokens/API keys/credentials (including the active
+ * desktop launch token and any caller-supplied secrets), and bound length for safe UI errors.
+ * @internal
+ */
+export function sanitizeApiErrorText(
+  raw: string,
+  extraSecrets: readonly string[] = [],
+): string {
+  if (typeof raw !== 'string') return '';
+  let out = stripAsciiControlChars(raw)
+    .replace(API_SECRET_LITERAL_RE, '[redacted]')
+    .replace(API_SECRET_QUERY_RE, '$1$2[redacted]')
+    .replace(API_SECRET_KV_RE, '$1$2$1$3[redacted]');
+  const secretsToScrub = desktopAuthToken ? [desktopAuthToken, ...extraSecrets] : extraSecrets;
+  for (const secret of secretsToScrub) {
+    if (typeof secret !== 'string') continue;
+    const trimmed = secret.trim();
+    if (trimmed.length < 6) continue;
+    out = out.split(trimmed).join('[redacted]');
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) {
+      out = out.split(encoded).join('[redacted]');
+    }
+  }
+  out = out.replace(/\s+/g, ' ').trim();
+  if (out.length > MAX_API_ERROR_MESSAGE_LEN) {
+    return `${out.slice(0, MAX_API_ERROR_MESSAGE_LEN - 3).trimEnd()}...`;
+  }
+  return out;
+}
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes = MAX_ERROR_BODY_BYTES,
+): Promise<{ text: string; truncated: boolean; readFailed: boolean }> {
+  if (!res || res.bodyUsed) {
+    return { text: '', truncated: false, readFailed: false };
+  }
+  const body = res.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - total;
+        if (remaining <= 0) {
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        if (value.byteLength > remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+    }
+    if (total === 0) {
+      return { text: '', truncated, readFailed: false };
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      text: new TextDecoder('utf-8', { fatal: false }).decode(merged),
+      truncated,
+      readFailed: false,
+    };
+  }
+  if (typeof res.text === 'function') {
+    try {
+      const full = await res.text();
+      if (full.length > maxBytes) {
+        return { text: full.slice(0, maxBytes), truncated: true, readFailed: false };
+      }
+      return { text: full, truncated: false, readFailed: false };
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const val = await res.json();
+      if (val === null || val === undefined) {
+        return { text: '', truncated: false, readFailed: false };
+      }
+      const serialized = JSON.stringify(val);
+      if (typeof serialized !== 'string') {
+        return { text: '', truncated: false, readFailed: false };
+      }
+      if (serialized.length > maxBytes) {
+        return { text: serialized.slice(0, maxBytes), truncated: true, readFailed: false };
+      }
+      return { text: serialized, truncated: false, readFailed: false };
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    }
+  }
+  return { text: '', truncated: false, readFailed: false };
+}
+
+export interface ReadApiErrorOptions {
+  extraSecrets?: readonly string[];
+  /** Ordered JSON fields to inspect for error text (defaults to `['error', 'detail', 'message']`). */
+  fields?: readonly string[];
+  /** Prefix extracted detail with `HTTP <status>: ` when not already prefixed. */
+  includeStatusPrefix?: boolean;
+  /** Custom fallback when the body has no usable detail (defaults to `HTTP <status>`). */
+  fallback?: string;
+  /** When true, only accept JSON error fields and ignore plain-text/HTML bodies. */
+  jsonOnly?: boolean;
+}
+
+/**
+ * Parse a non-2xx HTTP response body into an honest, secret-redacted, length-bounded
+ * message without crashing on empty, non-JSON, HTML, binary, or truncated bodies.
+ * @internal
+ */
+export async function readApiErrorMessage(
+  res: Response,
+  options: ReadApiErrorOptions = {},
+): Promise<string> {
+  const status = typeof res.status === 'number' && Number.isFinite(res.status) ? res.status : 0;
+  const baseStatus = status > 0 ? `HTTP ${status}` : 'HTTP error';
+  const rawStatusText = sanitizeApiErrorText(res.statusText || '', options.extraSecrets);
+  const statusText = rawStatusText && rawStatusText !== String(status) ? rawStatusText : '';
+  const hasExplicitFallback = options.fallback !== undefined;
+  const fallback = hasExplicitFallback
+    ? options.fallback!
+    : statusText
+      ? options.includeStatusPrefix
+        ? `${baseStatus}: ${statusText}`
+        : `${baseStatus} ${statusText}`
+      : baseStatus;
+  const withPrefix = (msg: string): string =>
+    options.includeStatusPrefix && !msg.startsWith(baseStatus) ? `${baseStatus}: ${msg}` : msg;
+
+  const contentType = (res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  const { text, truncated, readFailed } = await readBoundedResponseText(res);
+  if (readFailed) {
+    return fallback;
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return fallback;
+  }
+
+  const looksJson = contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[');
+  if (looksJson) {
+    if (truncated) {
+      if (options.jsonOnly) return fallback;
+      const base = hasExplicitFallback && fallback ? fallback : baseStatus;
+      return options.includeStatusPrefix && base === baseStatus
+        ? `${baseStatus}: truncated error response`
+        : `${base} (truncated error response)`;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      if (options.jsonOnly) return fallback;
+      const base = hasExplicitFallback && fallback ? fallback : baseStatus;
+      return options.includeStatusPrefix && base === baseStatus
+        ? `${baseStatus}: invalid JSON error response`
+        : `${base} (invalid JSON error response)`;
+    }
+    if (typeof parsed === 'string') {
+      const clean = sanitizeApiErrorText(parsed, options.extraSecrets);
+      return clean ? withPrefix(clean) : fallback;
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>;
+      const fields = options.fields ?? ['error', 'detail', 'message'];
+      for (const field of fields) {
+        const val = rec[field];
+        if (typeof val === 'string') {
+          const clean = sanitizeApiErrorText(val, options.extraSecrets);
+          if (clean) return withPrefix(clean);
+        } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+          const nested = (val as Record<string, unknown>).message;
+          if (typeof nested === 'string') {
+            const clean = sanitizeApiErrorText(nested, options.extraSecrets);
+            if (clean) return withPrefix(clean);
+          }
+        }
+      }
+    }
+    return fallback;
+  }
+
+  if (options.jsonOnly) {
+    return fallback;
+  }
+
+  if (
+    contentType.includes('html') ||
+    contentType.includes('xml') ||
+    HTML_OR_XML_BODY_RE.test(trimmed)
+  ) {
+    return fallback;
+  }
+
+  if (
+    contentType.startsWith('image/') ||
+    contentType.startsWith('audio/') ||
+    contentType.startsWith('video/') ||
+    contentType === 'application/octet-stream' ||
+    contentType === 'application/fits' ||
+    contentType === 'application/x-cgs-bin'
+  ) {
+    return fallback;
+  }
+
+  const clean = sanitizeApiErrorText(trimmed, options.extraSecrets);
+  if (!clean) {
+    return fallback;
+  }
+  const suffix = truncated && !clean.endsWith('...') ? '...' : '';
+  return `${baseStatus}: ${clean}${suffix}`;
+}
+
+/**
+ * Safely parse a 2xx JSON response body, turning empty, HTML, or malformed/truncated
+ * JSON payloads into honest sanitized errors without leaking raw response bodies.
+ * @internal
+ */
+export async function readJsonPayload<T>(res: Response, context?: string): Promise<T> {
+  const status = typeof res.status === 'number' && Number.isFinite(res.status) ? res.status : 0;
+  const statusTag = status > 0 ? `HTTP ${status}` : 'HTTP error';
+  const prefix = context ? `${context}: ` : '';
+  const contentType = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw new Error(`${prefix}Expected JSON but received HTML (${statusTag})`);
+  }
+  if (typeof res.text !== 'function' && typeof res.json === 'function') {
+    let parsedFallback: unknown;
+    try {
+      parsedFallback = await res.json();
+    } catch {
+      throw new Error(`${prefix}Malformed JSON response (${statusTag})`);
+    }
+    if (parsedFallback === null || parsedFallback === undefined) {
+      throw new Error(`${prefix}Unexpected empty JSON payload (${statusTag})`);
+    }
+    return parsedFallback as T;
+  }
+  let rawText: string;
+  try {
+    rawText = await res.text();
+  } catch {
+    throw new Error(`${prefix}Failed to read JSON response body (${statusTag})`);
+  }
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error(`${prefix}Empty JSON response body (${statusTag})`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    throw new Error(`${prefix}Malformed JSON response (${statusTag})`);
+  }
+  if (parsed === null || parsed === undefined) {
+    throw new Error(`${prefix}Unexpected empty JSON payload (${statusTag})`);
+  }
+  return parsed as T;
+}
+
 function installDesktopFetchAuth(): void {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') {
     return;
@@ -448,28 +853,33 @@ function mulberry32(seed: number): () => number {
  */
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 5000);
+  const clearTimer = scheduleManagedTimeout(
+    () => controller.abort(makeTimeoutError('Update check timed out')),
+    5000,
+  );
   try {
     const res = await fetch(`${API_BASE}/api/check-update`, { signal: controller.signal });
     if (res.ok) {
-      const json = (await res.json()) as Partial<UpdateCheckResult>;
-      return {
-        current_version: json.current_version || APP_VERSION,
-        latest_version: json.latest_version || APP_VERSION,
-        update_available: Boolean(json.update_available),
-        release_url:
-          json.release_url || 'https://github.com/tanmay-starslab/halosight/releases',
-        notes: json.notes || '',
-        assets: Array.isArray(json.assets) ? json.assets : [],
-        platform: json.platform || 'desktop',
-        arch: json.arch || 'universal',
-        status: json.status || 'up_to_date',
-      };
+      const json = await readJsonPayload<Partial<UpdateCheckResult>>(res);
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        return {
+          current_version: json.current_version || APP_VERSION,
+          latest_version: json.latest_version || APP_VERSION,
+          update_available: Boolean(json.update_available),
+          release_url:
+            json.release_url || 'https://github.com/tanmay-starslab/halosight/releases',
+          notes: json.notes || '',
+          assets: Array.isArray(json.assets) ? json.assets : [],
+          platform: json.platform || 'desktop',
+          arch: json.arch || 'universal',
+          status: json.status || 'up_to_date',
+        };
+      }
     }
   } catch {
     // fallback below
   } finally {
-    window.clearTimeout(timer);
+    clearTimer();
   }
   return {
     current_version: APP_VERSION,
@@ -726,21 +1136,25 @@ export function pickInstallerAsset(
  */
 export async function checkBackendHealth(): Promise<HealthResponse | null> {
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 1400);
+  const clearTimer = scheduleManagedTimeout(
+    () => controller.abort(makeTimeoutError('Backend health check timed out')),
+    1400,
+  );
   try {
     const res = await fetch(`${API_BASE}/api/telemetry`, { signal: controller.signal });
     if (!res.ok) return null;
-    const tel = await res.json();
+    const tel = await readJsonPayload<Record<string, unknown>>(res);
+    if (!tel || typeof tel !== 'object' || Array.isArray(tel)) return null;
     return {
       status: 'ok',
-      cores: tel.cpu_cores,
-      memory_mb: tel.ram_used_mb,
-      version: tel.version,
+      cores: tel.cpu_cores as number | undefined,
+      memory_mb: tel.ram_used_mb as number | undefined,
+      version: tel.version as string | undefined,
     };
   } catch {
     return null;
   } finally {
-    window.clearTimeout(timer);
+    clearTimer();
   }
 }
 
@@ -782,10 +1196,9 @@ export interface LocalTextFileReadResponse {
 export async function readLocalTextFile(filePath: string): Promise<LocalTextFileReadResponse> {
   const res = await fetch(`${API_BASE}/api/fs/read?path=${encodeURIComponent(filePath)}`);
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+    throw new Error(await readApiErrorMessage(res));
   }
-  return (await res.json()) as LocalTextFileReadResponse;
+  return readJsonPayload<LocalTextFileReadResponse>(res);
 }
 
 /**
@@ -838,13 +1251,16 @@ export async function openNativeSnapshot(
     }
   } catch (err) {
     // Without cgs-server nothing can be opened: report it instead of inventing a load.
-    throw new Error(`cgs-server not reachable (${err instanceof Error ? err.message : String(err)})`);
+    const detail = sanitizeApiErrorText(err instanceof Error ? err.message : String(err));
+    throw new Error(`cgs-server not reachable (${detail})`);
   }
   if (!res.ok) {
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(body.error ?? `HTTP ${res.status}`);
+    throw new Error(await readApiErrorMessage(res));
   }
-  const data = await res.json();
+  const data = await readJsonPayload<Record<string, any>>(res);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Malformed snapshot open response');
+  }
   const meta = data.meta ?? {};
   const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
   const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
@@ -957,15 +1373,7 @@ export interface StatusFetchOptions extends CoalesceOptions {
 }
 
 async function readStatusErrorMessage(resp: Response): Promise<string> {
-  try {
-    const body = (await resp.json()) as { error?: unknown };
-    if (typeof body?.error === 'string' && body.error.trim().length > 0) {
-      return body.error;
-    }
-  } catch {
-    // Response body was not JSON
-  }
-  return `HTTP ${resp.status}`;
+  return readApiErrorMessage(resp);
 }
 
 /**
@@ -993,7 +1401,7 @@ export function fetchCoalescedStatusJson<T>(
       if (!resp.ok) {
         throw new Error(await readStatusErrorMessage(resp));
       }
-      return (await resp.json()) as T;
+      return readJsonPayload<T>(resp);
     },
     {
       refresh: opts.refresh,
@@ -2724,28 +3132,7 @@ async function fetchHostedCatalogCached(
     hostedCatalogInFlight.set(baseUrl, task);
   }
 
-  if (!signal) return task;
-
-  return new Promise<{ catalog: HostedCatalog; cacheStatus: string } | null>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
-    };
-    if (signal.aborted) {
-      onAbort();
-      return;
-    }
-    signal.addEventListener('abort', onAbort, { once: true });
-    task.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
+  return awaitWithCallerSignal(task, signal);
 }
 
 export async function fetchHostedCatalog(
@@ -2764,102 +3151,109 @@ async function fetchHostedBinCached(
   registryKeys?: readonly string[],
   signal?: AbortSignal,
 ): Promise<{ decoded: DecodedTngs; cacheStatus: string } | null> {
+  if (signal?.aborted) {
+    throw makeAbortError(signal.reason);
+  }
   const key = `${baseUrl}|${sid}`;
   const hit = hostedBinCache.get(key);
   if (hit) {
     lruSet(hostedBinCache, key, hit, activeClientCacheLimits.binMax);
     return hit;
   }
-  const existing = hostedBinInFlight.get(key);
-  if (existing) return existing;
-
-  const cacheGen = clientDatasetCacheGeneration;
-  const url = toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`);
-  const task = (async () => {
-    try {
-      const res = await fetch(url, { signal });
-      if (!res.ok) return null;
-      const buf = await res.arrayBuffer();
-      const decoded = await decodeTngsBinary(buf, registryKeys);
-      const cacheStatus =
-        res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
-      const val = { decoded, cacheStatus };
-      if (cacheGen === clientDatasetCacheGeneration) {
-        lruSet(hostedBinCache, key, val, activeClientCacheLimits.binMax);
+  let task = hostedBinInFlight.get(key);
+  if (!task) {
+    const cacheGen = clientDatasetCacheGeneration;
+    const url = toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`);
+    task = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) return null;
+        const buf = await res.arrayBuffer();
+        const decoded = await decodeTngsBinary(buf, registryKeys);
+        const cacheStatus =
+          res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
+        const val = { decoded, cacheStatus };
+        if (cacheGen === clientDatasetCacheGeneration) {
+          lruSet(hostedBinCache, key, val, activeClientCacheLimits.binMax);
+        }
+        return val;
+      } catch {
+        return null;
+      } finally {
+        if (cacheGen === clientDatasetCacheGeneration) {
+          hostedBinInFlight.delete(key);
+        }
       }
-      return val;
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      return null;
-    } finally {
-      if (cacheGen === clientDatasetCacheGeneration) {
-        hostedBinInFlight.delete(key);
-      }
-    }
-  })();
+    })();
+    hostedBinInFlight.set(key, task);
+  }
 
-  hostedBinInFlight.set(key, task);
-  return task;
+  return awaitWithCallerSignal(task, signal);
 }
 
 async function fetchHostedComponentsBundleCached(
   baseUrl: string,
   signal?: AbortSignal,
 ): Promise<ParsedComponentsBundle | null> {
+  if (signal?.aborted) {
+    throw makeAbortError(signal.reason);
+  }
   if (hostedCompsBundleCache.has(baseUrl)) {
     const val = hostedCompsBundleCache.get(baseUrl) ?? null;
     lruSet(hostedCompsBundleCache, baseUrl, val, activeClientCacheLimits.compsBundleMax);
     return val;
   }
-  const existing = hostedCompsBundleInFlight.get(baseUrl);
-  if (existing) return existing;
-
-  const cacheGen = clientDatasetCacheGeneration;
-  const url = toServerAssetUrl(`${baseUrl}components.json`);
-  const task = (async () => {
-    try {
-      const res = await fetch(url, { signal });
-      if (!res.ok) {
-        if (cacheGen === clientDatasetCacheGeneration) {
-          lruSet(hostedCompsBundleCache, baseUrl, null, activeClientCacheLimits.compsBundleMax);
+  let task = hostedCompsBundleInFlight.get(baseUrl);
+  if (!task) {
+    const cacheGen = clientDatasetCacheGeneration;
+    const url = toServerAssetUrl(`${baseUrl}components.json`);
+    task = (async () => {
+      try {
+        const res = await fetch(url);
+        if (!res.ok) {
+          if (cacheGen === clientDatasetCacheGeneration) {
+            lruSet(hostedCompsBundleCache, baseUrl, null, activeClientCacheLimits.compsBundleMax);
+          }
+          return null;
         }
+        const raw = await readJsonPayload<Record<string, unknown>>(res);
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          return null;
+        }
+        const compKeys =
+          Array.isArray(raw.comp_keys) && raw.comp_keys.length > 0
+            ? raw.comp_keys.map(String)
+            : [...DEFAULT_COMP_KEYS];
+        const bundle: ParsedComponentsBundle = {
+          compKeys,
+          paramsTag: typeof raw.params_tag === 'string' ? raw.params_tag : null,
+          fitter: typeof raw.fitter === 'string' ? raw.fitter : null,
+          atomic: parseAtomicMap(raw.params),
+          entries:
+            raw.entries && typeof raw.entries === 'object'
+              ? (raw.entries as Record<string, Record<string, unknown>>)
+              : {},
+          aod:
+            raw.aod && typeof raw.aod === 'object'
+              ? (raw.aod as Record<string, Record<string, unknown>>)
+              : {},
+        };
+        if (cacheGen === clientDatasetCacheGeneration) {
+          lruSet(hostedCompsBundleCache, baseUrl, bundle, activeClientCacheLimits.compsBundleMax);
+        }
+        return bundle;
+      } catch {
         return null;
+      } finally {
+        if (cacheGen === clientDatasetCacheGeneration) {
+          hostedCompsBundleInFlight.delete(baseUrl);
+        }
       }
-      const raw = (await res.json()) as Record<string, unknown>;
-      const compKeys =
-        Array.isArray(raw.comp_keys) && raw.comp_keys.length > 0
-          ? raw.comp_keys.map(String)
-          : [...DEFAULT_COMP_KEYS];
-      const bundle: ParsedComponentsBundle = {
-        compKeys,
-        paramsTag: typeof raw.params_tag === 'string' ? raw.params_tag : null,
-        fitter: typeof raw.fitter === 'string' ? raw.fitter : null,
-        atomic: parseAtomicMap(raw.params),
-        entries:
-          raw.entries && typeof raw.entries === 'object'
-            ? (raw.entries as Record<string, Record<string, unknown>>)
-            : {},
-        aod:
-          raw.aod && typeof raw.aod === 'object'
-            ? (raw.aod as Record<string, Record<string, unknown>>)
-            : {},
-      };
-      if (cacheGen === clientDatasetCacheGeneration) {
-        lruSet(hostedCompsBundleCache, baseUrl, bundle, activeClientCacheLimits.compsBundleMax);
-      }
-      return bundle;
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      return null;
-    } finally {
-      if (cacheGen === clientDatasetCacheGeneration) {
-        hostedCompsBundleInFlight.delete(baseUrl);
-      }
-    }
-  })();
+    })();
+    hostedCompsBundleInFlight.set(baseUrl, task);
+  }
 
-  hostedCompsBundleInFlight.set(baseUrl, task);
-  return task;
+  return awaitWithCallerSignal(task, signal);
 }
 
 async function fetchHostedSightlineComponents(
@@ -3480,16 +3874,9 @@ export async function castLocalSimulationSurvey(
         signal,
       });
       if (!res.ok) {
-        let detail = `HTTP ${res.status}`;
-        try {
-          const errJson = (await res.json()) as { error?: string };
-          if (errJson.error) detail = errJson.error;
-        } catch {
-          // ignore parse failure
-        }
-        throw new Error(detail);
+        throw new Error(await readApiErrorMessage(res));
       }
-      return (await res.json()) as CastLocalSurveyResponse;
+      return readJsonPayload<CastLocalSurveyResponse>(res);
     },
   );
 }
@@ -3611,10 +3998,23 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
     },
   );
   if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(`HTTP ${res.status}: ${err.error ?? res.statusText}`);
+    throw new Error(await readApiErrorMessage(res, { includeStatusPrefix: true }));
   }
-  const json = await readPayload<any>(res);
+  let json: any;
+  try {
+    json = await readPayload<any>(res);
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Malformed JSON response (HTTP ${res.status})`);
+    }
+    throw new Error(
+      sanitizeApiErrorText(err instanceof Error ? err.message : String(err)) ||
+        `Malformed response (HTTP ${res.status})`,
+    );
+  }
+  if (!json || typeof json !== 'object') {
+    throw new Error(`Malformed response (HTTP ${res.status})`);
+  }
   if (json.synthetic === true || (!isLocalSnapshot && json.source !== 'hosted_option_b')) {
     throw new Error('Not simulation cells');
   }
@@ -3805,13 +4205,13 @@ async function castSightlineRayInternal(params: {
           return parseRustRayCastResponse(json, t0, undefined);
         }
       } else {
-        const body = (await hostedRaycastRes.json().catch(() => ({}))) as {
-          fallback_reason?: string;
-          error?: string;
-        };
-        const reason = body.fallback_reason || body.error;
-        if (typeof reason === 'string' && reason.trim()) {
-          hostedFallbackReason = reason.trim();
+        const reason = await readApiErrorMessage(hostedRaycastRes, {
+          fields: ['fallback_reason', 'error'],
+          fallback: '',
+          jsonOnly: true,
+        });
+        if (reason) {
+          hostedFallbackReason = reason;
         }
       }
     } catch (err) {
@@ -3849,12 +4249,11 @@ async function castSightlineRayInternal(params: {
       }
       lastError = 'Server returned no spectra';
     } else {
-      const body = (await res.json().catch(() => ({}))) as { error?: string };
-      lastError = `HTTP ${res.status}: ${body.error ?? res.statusText}`;
+      lastError = await readApiErrorMessage(res, { includeStatusPrefix: true });
     }
   } catch (err) {
     if (signal?.aborted) throw err;
-    lastError = err instanceof Error ? err.message : String(err);
+    lastError = sanitizeApiErrorText(err instanceof Error ? err.message : String(err)) || 'Request failed';
   }
 
   const spectra = synthesize16IonSpectra(object, ray, controls, bypassLsf);
@@ -4477,10 +4876,16 @@ export async function castCompoundRay(params: {
         signal: params.signal,
       });
       if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || `Compound raycast failed (${res.status})`);
+        throw new Error(
+          await readApiErrorMessage(res, {
+            fallback: `Compound raycast failed (${res.status})`,
+          }),
+        );
       }
-      const json = (await res.json()) as Record<string, unknown>;
+      const json = await readJsonPayload<Record<string, unknown>>(res);
+      if (!json || typeof json !== 'object' || Array.isArray(json)) {
+        throw new Error(`Malformed compound raycast response (HTTP ${res.status})`);
+      }
       const provenanceCapsule =
         json.provenance && typeof json.provenance === 'object'
           ? (json.provenance as SightlineProvenanceCapsule)
