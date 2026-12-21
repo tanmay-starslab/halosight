@@ -191,7 +191,7 @@ fn circular_weighted_mean_all(pos: &[[f64; 3]], mass: &[f64], l_box: f64) -> Opt
             .zip(mass.iter())
             .fold((0.0_f64, [0.0_f64; 3], [0.0_f64; 3]), accum)
     };
-    (w > 0.0).then(|| {
+    (w.is_finite() && w > 0.0 && cos_s.iter().all(|v| v.is_finite()) && sin_s.iter().all(|v| v.is_finite())).then(|| {
         let inv_k = l_box / std::f64::consts::TAU;
         std::array::from_fn(|k| {
             let ang = sin_s[k].atan2(cos_s[k]);
@@ -236,10 +236,13 @@ fn weighted_mean_all(vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
         }
         (w, s)
     };
-    (w > 0.0).then(|| {
+    if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
-        [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
-    })
+        let out = [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w];
+        out.iter().all(|v| v.is_finite()).then_some(out)
+    } else {
+        None
+    }
 }
 
 /// Mass-weighted centroid of `vals` over tracer indices `idx` around reference `c`
@@ -288,23 +291,28 @@ fn weighted_mean_periodic(
         }
         (w, s)
     };
-    (w > 0.0).then(|| {
+    if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
         let raw = [
             c[0] + s[0] * inv_w,
             c[1] + s[1] * inv_w,
             c[2] + s[2] * inv_w,
         ];
+        if !raw.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         if let Some(l) = period {
-            [
+            Some([
                 raw[0].rem_euclid(l),
                 raw[1].rem_euclid(l),
                 raw[2].rem_euclid(l),
-            ]
+            ])
         } else {
-            raw
+            Some(raw)
         }
-    })
+    } else {
+        None
+    }
 }
 
 fn within_all(pos: &[[f64; 3]], c: [f64; 3], r: f64, period: Option<f64>) -> Vec<usize> {
@@ -387,9 +395,14 @@ fn within_all_and_vsys(
         }
         (ids, w, s)
     };
-    let vsys = if w > 0.0 {
+    let vsys = if w.is_finite() && w > 0.0 {
         let inv_w = 1.0 / w;
-        [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
+        let out = [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w];
+        if out.iter().all(|v| v.is_finite()) {
+            out
+        } else {
+            [0.0; 3]
+        }
     } else {
         [0.0; 3]
     };
@@ -1177,5 +1190,290 @@ mod tests {
             "explicit radius_kpc=0.4 must not be overridden by 10 kpc floor: lhat={:?}",
             f.lhat
         );
+    }
+
+    fn assert_right_handed_orthonormal(basis: [[f64; 3]; 3], label: &str) {
+        use crate::math_util::{cross3, dot3, norm3};
+        let [x, y, l] = basis;
+        for (name, v) in [("xhat", x), ("yhat", y), ("lhat", l)] {
+            assert!(
+                v.iter().all(|c| c.is_finite()),
+                "{label}: {name} non-finite: {v:?}"
+            );
+            assert!(
+                (norm3(v) - 1.0).abs() < 1.0e-14,
+                "{label}: {name} not unit length: norm={} ({v:?})",
+                norm3(v)
+            );
+        }
+        assert!(dot3(x, y).abs() < 1.0e-14, "{label}: x.y = {}", dot3(x, y));
+        assert!(dot3(y, l).abs() < 1.0e-14, "{label}: y.l = {}", dot3(y, l));
+        assert!(dot3(l, x).abs() < 1.0e-14, "{label}: l.x = {}", dot3(l, x));
+        let det = dot3(cross3(x, y), l);
+        assert!(
+            (det - 1.0).abs() < 1.0e-14,
+            "{label}: basis not right-handed: det={det}"
+        );
+
+        // Verify exact orthogonal round-trip inverse: R^T (R v) == v and |R v| == |v|.
+        for vec in [
+            [1.0, 0.0, 0.0],
+            [-3.25, 7.5, -1.125],
+            [123.4, -56.7, 89.0],
+        ] {
+            let rot = [dot3(vec, x), dot3(vec, y), dot3(vec, l)];
+            assert!((norm3(rot) - norm3(vec)).abs() <= 1.0e-13 * norm3(vec).max(1.0));
+            let back: [f64; 3] =
+                std::array::from_fn(|k| rot[0] * x[k] + rot[1] * y[k] + rot[2] * l[k]);
+            for k in 0..3 {
+                assert!(
+                    (back[k] - vec[k]).abs() <= 1.0e-13 * norm3(vec).max(1.0),
+                    "{label}: round-trip mismatch at [{k}]: got={back:?}, exp={vec:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn r6_t1w5_orthonormal_basis_degenerate_and_collinear_axes() {
+        type BasisCase = (&'static str, [f64; 3], Option<[f64; 3]>);
+        let tilted = [1.0_f64, 2.0, 3.0];
+        let perp = [-2.0_f64, 1.0, 0.0];
+        let near_collinear = [
+            tilted[0] + 1.0e-11 * perp[0],
+            tilted[1] + 1.0e-11 * perp[1],
+            tilted[2] + 1.0e-11 * perp[2],
+        ];
+        let cases: &[BasisCase] = &[
+            ("zero_l_none", [0.0, 0.0, 0.0], None),
+            ("tiny_l_none", [1.0e-15, 0.0, 0.0], None),
+            ("nan_l_none", [f64::NAN, 0.0, 0.0], None),
+            ("inf_l_none", [f64::INFINITY, f64::NEG_INFINITY, 0.0], None),
+            ("huge_l_x", [1.0e200, 0.0, 0.0], None),
+            ("huge_l_diag", [f64::MAX, -f64::MAX, f64::MAX], None),
+            ("pos_z_collinear_hint", [0.0, 0.0, 1.0], Some([0.0, 0.0, 1.0])),
+            ("neg_z_antiparallel_hint", [0.0, 0.0, -1.0], Some([0.0, 0.0, 1.0])),
+            ("tilted_parallel_hint", tilted, Some(tilted)),
+            ("tilted_antiparallel_hint", tilted, Some([-1.0, -2.0, -3.0])),
+            ("tilted_near_collinear_hint", tilted, Some(near_collinear)),
+            ("tilted_zero_hint", tilted, Some([0.0, 0.0, 0.0])),
+            ("tilted_nan_hint", tilted, Some([f64::NAN, 1.0, 0.0])),
+            ("tilted_inf_hint", tilted, Some([f64::INFINITY, 0.0, 0.0])),
+            ("nan_l_valid_hint", [f64::NAN, 0.0, 0.0], Some([1.0, 0.0, 0.0])),
+        ];
+        for &(label, l_vec, x_hint) in cases {
+            assert_right_handed_orthonormal(build_orthonormal_frame(l_vec, x_hint), label);
+        }
+        // Huge finite spin axis must still align with +x rather than collapsing to [0, 0, 1] fallback.
+        let huge_basis = build_orthonormal_frame([1.0e200, 0.0, 0.0], None);
+        assert_eq!(huge_basis[2], [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn r6_t1w5_solve_frame_degenerate_nan_and_overflow_guards() {
+        // 1. Empty snapshot returns None.
+        let empty = GasSnapshot::load_preset("demo-cgm", Some(0)).unwrap_or_else(|| {
+            let mut s = GasSnapshot::load_preset("demo-cgm", Some(8)).unwrap();
+            s.x_kpc.clear();
+            s.y_kpc.clear();
+            s.z_kpc.clear();
+            s.vx_kms.clear();
+            s.vy_kms.clear();
+            s.vz_kms.clear();
+            s.mass_msun.clear();
+            s.nh_cm3.clear();
+            s.stars = None;
+            s.black_holes = None;
+            s
+        });
+        assert!(solve_galaxy_frame(&empty, &FrameOpts::default()).is_none());
+
+        // 2. All-NaN positions (non-periodic and periodic) and zero/negative/NaN masses return None.
+        let mut all_nan = GasSnapshot::load_preset("demo-cgm", Some(32)).unwrap();
+        all_nan.stars = None;
+        all_nan.x_kpc.fill(f32::NAN);
+        assert!(solve_galaxy_frame(&all_nan, &FrameOpts::default()).is_none());
+        all_nan.meta.periodic = true;
+        all_nan.meta.box_size_kpc = 100.0;
+        assert!(solve_galaxy_frame(&all_nan, &FrameOpts::default()).is_none());
+
+        let mut bad_mass = GasSnapshot::load_preset("demo-cgm", Some(32)).unwrap();
+        bad_mass.stars = None;
+        for (i, m) in bad_mass.mass_msun.iter_mut().enumerate() {
+            *m = match i % 3 {
+                0 => 0.0,
+                1 => -1.0e5,
+                _ => f32::NAN,
+            };
+        }
+        assert!(solve_galaxy_frame(&bad_mass, &FrameOpts::default()).is_none());
+
+        // 3. Exact counter-rotating paired ring (L == 0) with NaN/collinear/zero meta.xhat.
+        let mut zero_l = GasSnapshot::load_preset("demo-cgm", Some(128)).unwrap();
+        zero_l.stars = None;
+        for i in 0..zero_l.len() {
+            let pair = i / 2;
+            let phi = std::f64::consts::TAU * (pair as f64) / 64.0;
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            zero_l.x_kpc[i] = (5.0 * phi.cos()) as f32;
+            zero_l.y_kpc[i] = (5.0 * phi.sin()) as f32;
+            zero_l.z_kpc[i] = 0.0;
+            zero_l.vx_kms[i] = (sign * (-150.0 * phi.sin())) as f32;
+            zero_l.vy_kms[i] = (sign * (150.0 * phi.cos())) as f32;
+            zero_l.vz_kms[i] = 0.0;
+            zero_l.mass_msun[i] = 1.0e5;
+            zero_l.nh_cm3[i] = 1.0;
+        }
+        for bad_hint in [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [f64::NAN, 0.0, 0.0],
+            [f64::INFINITY, 1.0, 0.0],
+        ] {
+            zero_l.meta.xhat = bad_hint;
+            let f = solve_galaxy_frame(&zero_l, &FrameOpts::default()).unwrap();
+            assert!(f.center_kpc.iter().all(|c| c.abs() < 1.0e-5));
+            assert!(f.vsys_kms.iter().all(|v| v.abs() < 1.0e-5));
+            assert!(f.inclination_deg.is_finite() && (0.0..=180.0).contains(&f.inclination_deg));
+            assert_right_handed_orthonormal([f.xhat, f.yhat, f.lhat], "zero_l_counter_rotating");
+        }
+
+        // 4. Mixed finite + NaN/Inf positions, velocities, masses + invalid FrameOpts fallbacks.
+        let mut mixed = tilted_disk([10.0, -5.0, 3.0], [0.0, 0.6, 0.8], [40.0, -20.0, 10.0]);
+        for i in (0..mixed.len()).step_by(17) {
+            mixed.x_kpc[i] = f32::NAN;
+            mixed.vy_kms[i] = f32::INFINITY;
+            mixed.mass_msun[i] = f32::NAN;
+        }
+        let f_mixed = solve_galaxy_frame(
+            &mixed,
+            &FrameOpts {
+                center_kpc: Some([f64::NAN, 0.0, 0.0]),
+                radius_kpc: Some(-5.0),
+                tracer: FrameTracer::ColdGas,
+            },
+        )
+        .unwrap();
+        assert!(f_mixed.center_kpc.iter().all(|v| v.is_finite()));
+        assert!(f_mixed.vsys_kms.iter().all(|v| v.is_finite()));
+        assert_right_handed_orthonormal([f_mixed.xhat, f_mixed.yhat, f_mixed.lhat], "mixed_nan");
+
+        // 5. All particles coincident with non-finite velocities.
+        let mut coincident = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        coincident.stars = None;
+        coincident.x_kpc.fill(5.0);
+        coincident.y_kpc.fill(-3.0);
+        coincident.z_kpc.fill(2.0);
+        coincident.vx_kms.fill(f32::NAN);
+        coincident.vy_kms.fill(f32::INFINITY);
+        coincident.vz_kms.fill(f32::NEG_INFINITY);
+        coincident.mass_msun.fill(1.0e4);
+        let f_coin = solve_galaxy_frame(&coincident, &FrameOpts::default()).unwrap();
+        assert_eq!(f_coin.center_kpc, [5.0, -3.0, 2.0]);
+        assert_eq!(f_coin.vsys_kms, [0.0, 0.0, 0.0]);
+        assert_right_handed_orthonormal([f_coin.xhat, f_coin.yhat, f_coin.lhat], "coincident_nan_vel");
+
+        // 6. Direct overflow guards on internal weighted-mean helpers (mass sum -> +Inf).
+        let huge_pos = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]];
+        let huge_vel = [[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]];
+        let huge_mass = [1.0e308, 1.0e308];
+        assert_eq!(weighted_mean_all(&huge_pos, &huge_mass), None);
+        assert_eq!(
+            weighted_mean_periodic(&[0, 1], &huge_pos, &huge_mass, [0.0; 3], None),
+            None
+        );
+        assert_eq!(circular_weighted_mean_all(&huge_pos, &huge_mass, 100.0), None);
+        let (_, vsys_ovf) =
+            within_all_and_vsys(&huge_pos, &huge_vel, &huge_mass, [0.0; 3], 100.0, None);
+        assert_eq!(vsys_ovf, [0.0; 3]);
+    }
+
+    #[test]
+    fn r6_t1w5_apply_frame_round_trip_inverse_all_species() {
+        let c0 = [37.5, -19.25, 64.0];
+        let l0 = [0.3, -0.4, 0.866_025_403_784_438_6];
+        let v0 = [125.0, -60.0, 35.0];
+        let mut s = tilted_disk(c0, l0, v0);
+        s.stars = Some(crate::snapshot::StarParticles {
+            x_kpc: vec![38.0, 36.5],
+            y_kpc: vec![-18.0, -20.0],
+            z_kpc: vec![64.5, 63.0],
+            vx_kms: vec![130.0, 120.0],
+            vy_kms: vec![-50.0, -70.0],
+            vz_kms: vec![30.0, 40.0],
+            mass_msun: vec![1.0e5, 1.0e5],
+            ..Default::default()
+        });
+        s.black_holes = Some(crate::snapshot::BlackHoleParticles {
+            x_kpc: vec![37.5],
+            y_kpc: vec![-19.25],
+            z_kpc: vec![64.0],
+            vx_kms: vec![125.0],
+            vy_kms: vec![-60.0],
+            vz_kms: vec![35.0],
+            mass_msun: vec![1.0e7],
+            ..Default::default()
+        });
+        let orig_x = s.x_kpc.clone();
+        let orig_y = s.y_kpc.clone();
+        let orig_z = s.z_kpc.clone();
+        let orig_vx = s.vx_kms.clone();
+        let orig_vy = s.vy_kms.clone();
+        let orig_vz = s.vz_kms.clone();
+        let st0 = s.stars.as_ref().unwrap().clone();
+        let bh0 = s.black_holes.as_ref().unwrap().clone();
+
+        let f = solve_galaxy_frame(&s, &FrameOpts::default()).unwrap();
+        assert_right_handed_orthonormal([f.xhat, f.yhat, f.lhat], "tilted_disk_frame");
+
+        s.apply_frame(&f);
+        let inv = GalaxyFrame {
+            center_kpc: [-f.center_kpc[0], -f.center_kpc[1], -f.center_kpc[2]],
+            vsys_kms: [-f.vsys_kms[0], -f.vsys_kms[1], -f.vsys_kms[2]],
+            ..f.clone()
+        };
+        s.apply_frame(&inv);
+
+        for i in 0..s.len() {
+            for (comp, got, exp) in [
+                ("x", s.x_kpc[i], orig_x[i]),
+                ("y", s.y_kpc[i], orig_y[i]),
+                ("z", s.z_kpc[i], orig_z[i]),
+                ("vx", s.vx_kms[i], orig_vx[i]),
+                ("vy", s.vy_kms[i], orig_vy[i]),
+                ("vz", s.vz_kms[i], orig_vz[i]),
+            ] {
+                assert!(
+                    (got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0),
+                    "gas {comp} round-trip mismatch at {i}: got={got}, exp={exp}"
+                );
+            }
+        }
+        let st = s.stars.as_ref().unwrap();
+        for i in 0..st.len() {
+            for (got, exp) in [
+                (st.x_kpc[i], st0.x_kpc[i]),
+                (st.y_kpc[i], st0.y_kpc[i]),
+                (st.z_kpc[i], st0.z_kpc[i]),
+                (st.vx_kms[i], st0.vx_kms[i]),
+                (st.vy_kms[i], st0.vy_kms[i]),
+                (st.vz_kms[i], st0.vz_kms[i]),
+            ] {
+                assert!((got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0));
+            }
+        }
+        let bh = s.black_holes.as_ref().unwrap();
+        for i in 0..bh.len() {
+            for (got, exp) in [
+                (bh.x_kpc[i], bh0.x_kpc[i]),
+                (bh.y_kpc[i], bh0.y_kpc[i]),
+                (bh.z_kpc[i], bh0.z_kpc[i]),
+                (bh.vx_kms[i], bh0.vx_kms[i]),
+                (bh.vy_kms[i], bh0.vy_kms[i]),
+                (bh.vz_kms[i], bh0.vz_kms[i]),
+            ] {
+                assert!((got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0));
+            }
+        }
     }
 }

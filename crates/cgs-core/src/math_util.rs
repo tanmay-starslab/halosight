@@ -84,10 +84,22 @@ pub fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
         return None;
     }
     let n = norm3(v);
-    if n > 1.0e-12 {
-        Some([v[0] / n, v[1] / n, v[2] / n])
+    if n.is_finite() {
+        if n > 1.0e-12 {
+            Some([v[0] / n, v[1] / n, v[2] / n])
+        } else {
+            None
+        }
     } else {
-        None
+        // Rescale by the largest component so vectors with |v| > sqrt(f64::MAX) do not
+        // overflow `dot3(v, v)` to +Inf and silently normalize to [0.0, 0.0, 0.0].
+        let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+        if m <= 0.0 || !m.is_finite() {
+            return None;
+        }
+        let s = [v[0] / m, v[1] / m, v[2] / m];
+        let sn = norm3(s);
+        (sn.is_finite() && sn > 0.0).then_some([s[0] / sn, s[1] / sn, s[2] / sn])
     }
 }
 
@@ -406,6 +418,13 @@ mod tests {
         assert_eq!(normalize3_or([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
         let n = normalize3([3.0, 4.0, 0.0]).unwrap();
         assert!((n[0] - 0.6).abs() < 1e-12 && (n[1] - 0.8).abs() < 1e-12);
+        // Huge finite vectors must rescale rather than overflowing norm^2 to +Inf and returning [0,0,0].
+        let huge = normalize3([1.0e200, 0.0, 0.0]).unwrap();
+        assert_eq!(huge, [1.0, 0.0, 0.0]);
+        let diag = normalize3([f64::MAX, f64::MAX, f64::MAX]).unwrap();
+        let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+        assert!(diag.iter().all(|&c| (c - inv_sqrt3).abs() < 1e-15));
+        assert_eq!(normalize3([f64::INFINITY, 0.0, 0.0]), None);
     }
 
     #[test]
