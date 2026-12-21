@@ -37,12 +37,29 @@ export const MODEL_RECORD = Object.freeze({
 /* Hosts the local model downloads from (shown to the user before anything is fetched). */
 export const LOCAL_HOSTS = ["cdn.jsdelivr.net", "raw.githubusercontent.com", "huggingface.co"];
 
+const SECRET_KEY_RE = /([?&]|\b)(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|password|passwd|secret|token|authorization)(["']?[ \t]*[=:][ \t]*)(["']?)([^\s&"'<>(),;{}]{6,})\4/gi;
+const AUTH_HDR_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const URL_USERINFO_RE = /(https?:\/\/)[^\s/@:]+:[^\s/@]+@/gi;
+const KNOWN_PREFIX_RE = /\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16})\b/g;
+function redactSecrets(text) {
+  return String(text ?? "")
+    .replace(URL_USERINFO_RE, "$1[redacted]@")
+    .replace(AUTH_HDR_RE, "$1 [redacted]")
+    .replace(SECRET_KEY_RE, "$1$2$3$4[redacted]$4")
+    .replace(KNOWN_PREFIX_RE, "[redacted]");
+}
+
 /* import() of a self-contained ES module whose bytes must match `integrity` (fetch rejects on a mismatch). */
-export async function importVerified(url, integrity, {fetchImpl = (...a) => fetch(...a), importer = u => import(u)} = {}) {
-  const r = await fetchImpl(url, {integrity, mode: "cors", credentials: "omit", cache: "force-cache"});
-  if (!r.ok) throw new Error(`${new URL(url).host}: HTTP ${r.status}`);
+export async function importVerified(url, integrity, {fetchImpl = (...a) => fetch(...a), importer = u => import(u), signal} = {}) {
+  if (typeof integrity !== "string" || !integrity.trim()) throw new Error("missing integrity hash");
+  const parsed = new URL(url);
+  const init = {integrity, mode: "cors", credentials: "omit", cache: "force-cache"};
+  if (signal) init.signal = signal;
+  const r = await fetchImpl(url, init);
+  if (!r || !r.ok) throw new Error(`${parsed.host}: HTTP ${r ? r.status : "error"}`);
+  if (typeof r.arrayBuffer !== "function") throw new Error(`${parsed.host}: invalid response body`);
   const blob = new Blob([await r.arrayBuffer()], {type: "text/javascript"}), u = URL.createObjectURL(blob);
-  try { return await importer(u); } finally { URL.revokeObjectURL(u); }
+  try { return await importer(u); } finally { try { URL.revokeObjectURL(u); } catch { /* already revoked */ } }
 }
 export const MAX_TOOL_CALLS = 8;          // a galaxy switch, a search, a selection and the view fit easily
 export const LOCAL_CONTEXT = 10;          // messages after the system prompt
@@ -70,8 +87,11 @@ export const ID_RE = new RegExp(`^(${ID_SRC})$`);
 
 /* §2 number formatting: round half away from zero, exactly d decimals. */
 export function fmt(x, d) {
-  const p = 10 ** d, v = Math.sign(x) * Math.floor(Math.abs(x) * p + 0.5) / p;
-  return (Object.is(v, -0) ? 0 : v).toFixed(d);
+  const dd = Number.isInteger(d) ? Math.min(20, Math.max(0, d)) : 0;
+  const n = Number(x);
+  if (!Number.isFinite(n)) return String(x);
+  const p = 10 ** dd, v = Math.sign(n) * Math.floor(Math.abs(n) * p + 0.5) / p;
+  return (Object.is(v, -0) ? 0 : v).toFixed(dd);
 }
 
 /* ------------------------------------------------------------------ JSON-schema subset validator
@@ -79,7 +99,13 @@ export function fmt(x, d) {
    items, minItems, maxItems, anyOf. Returns null when valid, else "<path>: <reason>". */
 const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
 const RX = new Map();
-const show = v => { const s = typeof v === "number" && !Number.isFinite(v) ? String(v) : JSON.stringify(v); return s === undefined ? String(v) : s.length > 40 ? s.slice(0, 37) + "…" : s; };
+const RX_MAX = 128;
+const show = v => {
+  let s;
+  try { s = typeof v === "number" && !Number.isFinite(v) ? String(v) : JSON.stringify(v); }
+  catch { s = "[unserializable]"; }
+  return s === undefined ? String(v) : s.length > 40 ? s.slice(0, 37) + "…" : s;
+};
 const TYPE_OK = {
   object: isObj, array: Array.isArray, string: v => typeof v === "string", boolean: v => typeof v === "boolean",
   number: v => typeof v === "number" && Number.isFinite(v), integer: v => typeof v === "number" && Number.isInteger(v),
@@ -87,12 +113,13 @@ const TYPE_OK = {
 };
 
 export function validate(schema, v, path = "args") {
+  if (!isObj(schema)) return `${path}: invalid schema`;
   if (schema.anyOf) {
     const errs = [];
     for (const s of schema.anyOf) { const e = validate(s, v, path); if (!e) return null; errs.push(e); }
     return errs.length === 1 ? errs[0] : `${path}: matches none of the allowed forms (${errs.map(e => e.slice(e.indexOf(": ") + 2)).join("; ")})`;
   }
-  if (schema.type && !TYPE_OK[schema.type](v)) return `${path}: expected ${schema.type}, got ${show(v)}`;
+  if (schema.type && (!Object.hasOwn(TYPE_OK, schema.type) || !TYPE_OK[schema.type](v))) return `${path}: expected ${schema.type}, got ${show(v)}`;
   if (schema.enum && !schema.enum.includes(v)) return `${path}: must be one of ${schema.enum.map(show).join(", ")}`;
   if (typeof v === "number") {
     if (schema.minimum != null && v < schema.minimum) return `${path}: must be >= ${schema.minimum}`;
@@ -102,7 +129,12 @@ export function validate(schema, v, path = "args") {
   }
   if (typeof v === "string" && schema.maxLength != null && v.length > schema.maxLength) return `${path}: allows at most ${schema.maxLength} characters`;
   if (typeof v === "string" && schema.pattern) {
-    let rx = RX.get(schema.pattern); if (!rx) RX.set(schema.pattern, rx = new RegExp(schema.pattern));
+    let rx = RX.get(schema.pattern);
+    if (!rx) {
+      try { rx = new RegExp(schema.pattern); } catch { return `${path}: invalid pattern`; }
+      if (RX.size >= RX_MAX) RX.clear();
+      RX.set(schema.pattern, rx);
+    }
     if (!rx.test(v)) return `${path}: ${show(v)} does not match the required pattern`;
   }
   if (Array.isArray(v)) {
@@ -130,6 +162,7 @@ export function validateToolCall(name, args) {
 /* ------------------------------------------------------------------ local JSON protocol */
 /* Strip code fences, return the first balanced {...} (string- and escape-aware), or null. */
 export function extractJsonObject(text) {
+  if (text == null) return null;
   const s = String(text).replace(/```[A-Za-z0-9_-]*[ \t]*\r?\n?/g, "");
   const i = s.indexOf("{"); if (i < 0) return null;
   let depth = 0, inStr = false, escp = false;
@@ -200,16 +233,22 @@ export function localSystemPrompt() {
 
 /* JSON of `obj` in at most `max` chars: drops the tail of the longest list first (marks "truncated":true). */
 export function capJson(obj, max) {
-  let s = JSON.stringify(obj); if (s.length <= max) return s;
+  const cap = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
+  if (!cap) return "";
+  let s;
+  try { s = JSON.stringify(obj); }
+  catch { return JSON.stringify({ok: false, truncated: true, error: "unserializable result"}).slice(0, cap); }
+  if (s === undefined) return "null".slice(0, cap);
+  if (s.length <= cap) return s;
   const o = JSON.parse(s);
   const lists = (x, out = []) => { if (Array.isArray(x)) { out.push(x); x.forEach(y => lists(y, out)); } else if (isObj(x)) Object.values(x).forEach(y => lists(y, out)); return out; };
   if (isObj(o)) o.truncated = true;
   for (let guard = 0; guard < 10000; guard++) {
-    s = JSON.stringify(o); if (s.length <= max) return s;
+    s = JSON.stringify(o); if (s.length <= cap) return s;
     const ls = lists(o).filter(a => a.length); if (!ls.length) break;
     ls.sort((a, b) => JSON.stringify(b).length - JSON.stringify(a).length)[0].pop();
   }
-  return JSON.stringify({ok: isObj(obj) ? obj.ok ?? true : true, truncated: true, error: "result too large"}).slice(0, max);
+  return JSON.stringify({ok: isObj(obj) ? obj.ok ?? true : true, truncated: true, error: "result too large"}).slice(0, cap);
 }
 
 export function toolResultMessage(name, result) { return `TOOL_RESULT ${name}: ${capJson(result, LOCAL_RESULT_MAX)}`; }
@@ -230,8 +269,8 @@ export function pagePrefix(p) {
   else parts.push("s=none");
   if (p.tab) parts.push(`tab=${p.tab}`);
   if (v && v.species) parts.push(["3d=" + v.species, v.mode, v.mode === "volume" && v.tf].filter(Boolean).join(" "));
-  if (ins) parts.push(["R " + Object.entries(ins.R || {}).map(([b, r]) => `${b}=${joinR(r)}`).join(" "), `S/N=${joinR(ins.sn)}`, `layout=${ins.layout}`,
-    `ions=${(ins.ions || []).join(",")}`, `vc=${ins.vc} vhw=${ins.vhw}`, ins.fit ? "fit" : ""].filter(Boolean).join(" "));
+  if (ins) parts.push(["R " + Object.entries(isObj(ins.R) ? ins.R : {}).map(([b, r]) => `${b}=${joinR(r)}`).join(" "), `S/N=${joinR(ins.sn)}`, `layout=${ins.layout}`,
+    `ions=${(Array.isArray(ins.ions) ? ins.ions : []).join(",")}`, `vc=${ins.vc} vhw=${ins.vhw}`, ins.fit ? "fit" : ""].filter(Boolean).join(" "));
   if (p.job && p.job.id) parts.push(`generating=${p.job.id}`);
   let out = `[page ${parts.join("; ")}]`;
   if (out.length > PAGE_MAX) out = out.slice(0, PAGE_MAX - 2) + "…]";
@@ -295,7 +334,8 @@ export function historySources(messages) {
 
 export function groundedSet(sources) {
   const set = new Set();
-  for (const src of sources) for (const m of norm(String(src)).match(SRC_NUM) || []) {
+  if (!Array.isArray(sources)) return set;
+  for (const src of sources) for (const m of norm(String(src ?? "")).match(SRC_NUM) || []) {
     const v = parseFloat(m); if (!Number.isFinite(v)) continue;
     for (let d = 0; d <= 3; d++) { set.add(fmt(v, d)); set.add(fmt(Math.abs(v), d)); }
   }
@@ -303,8 +343,10 @@ export function groundedSet(sources) {
 }
 
 export function groundingCheck(answer, sources, knownId = null) {
-  const out = [], text = norm(String(answer || "")), set = groundedSet([...sources, FIXED_FACTS]);
-  for (const id of text.match(ID_ANY) || []) if (knownId && !knownId(id) && !sources.some(s => String(s).includes(id)) && !out.includes(id)) out.push(id);
+  const srcs = Array.isArray(sources) ? sources : [];
+  const hasId = typeof knownId === "function" ? knownId : null;
+  const out = [], text = norm(String(answer || "")), set = groundedSet(srcs.concat(FIXED_FACTS));
+  for (const id of text.match(ID_ANY) || []) if (hasId && !hasId(id) && !srcs.some(s => String(s ?? "").includes(id)) && !out.includes(id)) out.push(id);
   const stripped = text.replace(ID_ANY, m => " ".repeat(m.length));
   for (const sent of stripped.split(/(?<=[.!?])\s+|\n+/)) {
     if (GENERAL.test(sent)) continue;
@@ -322,8 +364,8 @@ export function groundingCheck(answer, sources, knownId = null) {
 /*__GEN:IONS__*/
 const ION_KEYS = ["HI","MgII","SiII","CII","SiIII","CIII","SiIV","CIV","NV","OVI","NeVIII","OVII"];
 /*__END__*/
-const pick = (o, ks) => Object.fromEntries(ks.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
-const errMsg = e => String(e && e.message || e || "error").slice(0, 300);
+const pick = (o, ks) => Object.fromEntries(ks.filter(k => o && o[k] !== undefined).map(k => [k, o[k]]));
+const errMsg = e => redactSecrets(String((e && e.message) || e || "error")).slice(0, 300);
 
 export function chipLabel(name, args) {
   const parts = [];
@@ -336,20 +378,21 @@ export function chipLabel(name, args) {
 
 /* `app` = window.tngApp (§7.1). `opts.loadSearch()` -> search.js module (default: dynamic import). */
 export function createToolExecutor(app, opts = {}) {
+  if (!app || typeof app !== "object") return async () => ({ok: false, error: "page bridge unavailable"});
   const loadSearch = opts.loadSearch || (() => import("./search.js?v=20261124c"));
-  const submitted = opts.onSubmitted || (() => {});
+  const submitted = typeof opts.onSubmitted === "function" ? opts.onSubmitted : (() => {});
   const H = {
     async set_instrument(a) {
       /* the v3 arguments go straight to tngApp.setInstrument v3 (design 6.5); the schema check ignores uniqueItems, so
          the ions are deduplicated here. A RangeError from the bridge becomes {ok: false, error} via the caller. */
       const st = {};
       for (const k of ["R", "snr", "layout", "vhw", "vc", "fit"]) if (a[k] !== undefined) st[k] = a[k];
-      if (Array.isArray(a.ions)) st.ions = [...new Set(a.ions)];
+      if (Array.isArray(a.ions)) st.ions = Array.from(new Set(a.ions));
       const s = await app.setInstrument(st);
       return {ok: true, ...pick(s || {}, ["ions", "layout", "R", "sn", "vc", "vhw", "fit"])};
     },
     async select_sightline(a) {
-      const e = app.entry(a.id);
+      const e = app.entry ? app.entry(a.id) : null;
       if (!e) return {ok: false, error: "unknown sightline id"};
       const okSel = await app.select(a.id, {source: "chat"});
       if (okSel === false) return {ok: false, error: "unknown sightline id"};
@@ -358,20 +401,22 @@ export function createToolExecutor(app, opts = {}) {
         const c = app.components ? await app.components(a.id) : null;
         /* C2 (owner decision 2): a saturated or degenerate component goes out as logN_lower (its lower limit, the page's
            min of the fit and its region's AOD share, state.js annotateLimits), never as logN */
-        if (c) comps = Object.fromEntries(ION_KEYS.map(k => [k, (c[k] || []).slice(0, 8).map(x => isLowerLimit(x)
-          ? {v: x.v, logN_lower: +fmt(limitLogN(x), 2), b: x.b, flag: x.flag} : pick(x, ["v", "logN", "b", "flag"]))]));
+        if (c && typeof c === "object") comps = Object.fromEntries(ION_KEYS.map(k => [k, (Array.isArray(c[k]) ? c[k] : []).slice(0, 8).map(x => isLowerLimit(x)
+          ? {v: x.v, logN_lower: Number.isFinite(limitLogN(x)) ? +fmt(limitLogN(x), 2) : null, b: x.b, flag: x.flag} : pick(x, ["v", "logN", "b", "flag"]))]));
       } catch { comps = null; }
       return {ok: true, id: e.id, orientation: e.orientation, b_kpc: e.b_kpc, azimuth_deg: e.azimuth_deg,
-        v_sys: e.v_sys != null ? +fmt(+e.v_sys, 2) : null,
+        v_sys: e.v_sys != null && Number.isFinite(+e.v_sys) ? +fmt(+e.v_sys, 2) : null,
         logN: Object.fromEntries(ION_KEYS.filter(k => e.logN && Number.isFinite(+e.logN[k])).map(k => [k, +fmt(+e.logN[k], 2)])),
         components: comps};
     },
     async search_sightlines(a) {
       const mod = await loadSearch();
+      if (!mod || typeof mod.validateQuery !== "function" || typeof mod.runQuery !== "function") return {ok: false, error: "search unavailable"};
       const q = a.query, bad = mod.validateQuery(q);
       if (bad && bad.error) return {ok: false, error: bad.error};
-      const idx = await app.componentsIndex();
-      const res = mod.runQuery(q, app.entries(), (idx && idx.entries) || {});
+      const idx = app.componentsIndex ? await app.componentsIndex() : null;
+      const entries = app.entries ? app.entries() : [];
+      const res = mod.runQuery(q, Array.isArray(entries) ? entries : [], (idx && idx.entries) || {});
       if (!Array.isArray(res)) return {ok: false, error: (res && res.error) || "search failed"};
       return {ok: true, n_total: res.length,
         results: res.slice(0, 10).map(r => ({id: r.id, score: r.score, n: r.n, b_kpc: r.b_kpc, orientation: r.orientation, reason: r.reason}))};
@@ -392,7 +437,8 @@ export function createToolExecutor(app, opts = {}) {
       return s ? {ok: true, ...s} : {ok: false, error: "the page state is not available"};
     },
     async list_galaxies(a) {
-      const all = app.galaxies ? app.galaxies() : [];
+      const raw = app.galaxies ? app.galaxies() : [];
+      const all = Array.isArray(raw) ? raw.filter(e => e && typeof e === "object") : [];
       if (!all.length) return {ok: false, error: "this page shows one galaxy only"};
       const lg = x => (Number.isFinite(+x) && +x > 0 ? Math.log10(+x) : NaN);
       const inR = (x, lo, hi) => (lo === undefined || x >= lo) && (hi === undefined || x <= hi);
@@ -409,18 +455,21 @@ export function createToolExecutor(app, opts = {}) {
         results: sortGalaxies(L, a.sort || "Mstar", a.order === "asc" ? 1 : -1).slice(0, a.limit || 10).map(galaxySummary)};
     },
     async select_galaxy(a) {
-      const all = app.galaxies ? app.galaxies() : [];
+      const raw = app.galaxies ? app.galaxies() : [];
+      const all = Array.isArray(raw) ? raw.filter(g => g && typeof g === "object" && g.id != null) : [];
       const qid = String(a.id).trim().toLowerCase();
-      const e = all.find(g => g.id === a.id || +g.id === +a.id || String(g.id).toLowerCase() === qid);
+      const e = all.find(g => g.id === a.id || (Number.isFinite(+a.id) && +g.id === +a.id) || String(g.id).toLowerCase() === qid);
       if (!e) return {ok: false, error: all.length ? `galaxy ${a.id} is not in this sample; list_galaxies shows the ${all.length} galaxies` : "this page shows one galaxy only"};
       const targetId = e.id;
-      const st = app.getState ? app.getState() : {};
-      if (st.job && app.galaxy() !== targetId) return {ok: false, error: "a sightline is being generated; switch galaxies when it is done"};
-      const was = app.galaxy();
+      const st = app.getState ? app.getState() || {} : {};
+      const curGal = app.galaxy ? app.galaxy() : null;
+      if (st.job && curGal !== targetId) return {ok: false, error: "a sightline is being generated; switch galaxies when it is done"};
+      const was = curGal;
       const okSw = await app.selectGalaxy(targetId, {source: "chat"});
-      if (!okSw || app.galaxy() !== targetId) return {ok: false, error: `could not open galaxy ${targetId}: its data did not load`};
-      const s = app.getState(), cur = s.id && app.entry ? app.entry(s.id) : null;
-      return {ok: true, ...(was === targetId ? {note: "already open"} : {}), galaxy: {...galaxySummary(e), n_sightlines: app.entries().length},
+      if (!okSw || (app.galaxy ? app.galaxy() : null) !== targetId) return {ok: false, error: `could not open galaxy ${targetId}: its data did not load`};
+      const s = (app.getState ? app.getState() : null) || {}, cur = s.id && app.entry ? app.entry(s.id) : null;
+      const entries = app.entries ? app.entries() : [];
+      return {ok: true, ...(was === targetId ? {note: "already open"} : {}), galaxy: {...galaxySummary(e), n_sightlines: Array.isArray(entries) ? entries.length : 0},
         sightline: cur ? pick(cur, ["id", "orientation", "b_kpc", "azimuth_deg"]) : null};
     },
     async set_view(a) {
@@ -428,7 +477,7 @@ export function createToolExecutor(app, opts = {}) {
         const r = await app.show3d({});
         if (!r || !r.ok) return {ok: false, error: (r && r.message) || "the 3D view is not available"};
       } else app.showTab(a.tab);
-      return {ok: true, tab: app.getState().tab};
+      return {ok: true, tab: app.getState ? app.getState()?.tab : a.tab};
     },
   };
   async function submitResult(r, kind) {
@@ -459,11 +508,12 @@ const withPage = (page, userText) => (page ? `${page}\n${userText}` : userText);
 /* the local model's context: the last LOCAL_CONTEXT messages with only the newest page snapshot kept, then the oldest
    dropped until the system prompt and the context fit LOCAL_CHARS (the newest message always stays) */
 export function localContext(messages, systemLen = 0) {
-  const ctx = messages.slice(-LOCAL_CONTEXT);
+  if (!Array.isArray(messages)) return [];
+  const ctx = messages.slice(-LOCAL_CONTEXT).filter(m => m && typeof m === "object");
   let last = -1; ctx.forEach((m, i) => { if (m.role === "user" && typeof m.content === "string" && PAGE_RE.test(m.content)) last = i; });
   const out = ctx.map((m, i) => (i !== last && m.role === "user" && typeof m.content === "string" && PAGE_RE.test(m.content) ? {...m, content: m.content.replace(PAGE_RE, "")} : m));
-  let n = systemLen + out.reduce((s, m) => s + String(m.content).length, 0);
-  while (out.length > 1 && n > LOCAL_CHARS) n -= String(out.shift().content).length;
+  let n = systemLen + out.reduce((s, m) => s + String(m.content ?? "").length, 0);
+  while (out.length > 1 && n > LOCAL_CHARS) n -= String(out.shift().content ?? "").length;
   return out;
 }
 
@@ -512,9 +562,13 @@ export async function runClaudeTurn({post, state, userText, exec, onEvent = () =
       return finish(null, calls, state, knownId, {error: errMsg(e)});
     }
     const content = Array.isArray(r && r.content) ? r.content : [];
+    if (!r || typeof r !== "object") {
+      if (req === 0) state.messages.length = start;
+      return finish(null, calls, state, knownId, {error: "Invalid response from the model service."});
+    }
     state.messages.push({role: "assistant", content: r.content});      // verbatim, never edited
-    const uses = content.filter(b => b && b.type === "tool_use");
-    const text = content.filter(b => b && b.type === "text").map(b => b.text).join("\n").trim() || null;
+    const uses = content.filter(b => b && b.type === "tool_use" && typeof b.id === "string");
+    const text = content.filter(b => b && b.type === "text" && typeof b.text === "string").map(b => b.text).join("\n").trim() || null;
     if (r.stop_reason === "refusal") { closeOpen(uses, "refused"); return finish(null, calls, state, knownId, {error: "The model declined this request."}); }
     if (r.stop_reason === "max_tokens") { closeOpen(uses, "reply was cut off"); return finish(text, calls, state, knownId, {note: "The reply was cut off at the length limit."}); }
     if (!uses.length) return finish(text, calls, state, knownId);
@@ -529,7 +583,7 @@ export async function runClaudeTurn({post, state, userText, exec, onEvent = () =
         calls.push({name: b.name, args: b.input, result}); onEvent({type: "result", name: b.name, args: b.input, result});
       }
       const s = capJson(result, RESULT_MAX);
-      results.push({type: "tool_result", tool_use_id: b.id, content: s, ...(result.ok === false ? {is_error: true} : {})});
+      results.push({type: "tool_result", tool_use_id: b.id, content: s, ...(result && result.ok === false ? {is_error: true} : {})});
     }
     state.messages.push({role: "user", content: results});        // ALL results in ONE user message
   }
@@ -538,13 +592,20 @@ export async function runClaudeTurn({post, state, userText, exec, onEvent = () =
 
 /* ------------------------------------------------------------------ backends */
 export function createClaudePost(apiBase, fetchImpl = (...a) => fetch(...a)) {
-  return async function post(body) {
+  const base = normApi(apiBase);
+  return async function post(body, opts = {}) {
+    if (!base) throw new Error("Sightline server URL is not configured.");
+    if (/^[a-z][a-z0-9+.-]*:/i.test(base) && !/^https?:/i.test(base)) throw new Error("Unsupported sightline server URL scheme.");
     let r;
-    try { r = await fetchImpl(`${apiBase}/api/chat`, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); }
-    catch { throw new Error("Could not reach the sightline server."); }
-    const j = await r.json().catch(() => ({}));
+    const init = {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)};
+    if (opts && opts.signal) init.signal = opts.signal;
+    try { r = await fetchImpl(`${base}/api/chat`, init); }
+    catch (e) { if (e && e.name === "AbortError") throw e; throw new Error("Could not reach the sightline server."); }
+    if (!r || typeof r !== "object") throw new Error("Could not reach the sightline server.");
+    const j = (typeof r.json === "function" ? await r.json().catch(() => ({})) : {}) || {};
     if (r.ok) return j;
-    const d = typeof j.detail === "string" ? j.detail : `HTTP ${r.status}`, ra = +(r.headers.get("Retry-After") || 0);
+    const d = typeof j.detail === "string" ? redactSecrets(j.detail).slice(0, 200) : `HTTP ${r.status}`;
+    const raRaw = +(r.headers?.get?.("Retry-After") || 0), ra = Number.isFinite(raRaw) && raRaw > 0 ? Math.ceil(raRaw) : 0;
     const wait = ra ? ` Try again in ${ra < 120 ? ra + " s" : Math.ceil(ra / 60) + " min"}.` : "";
     if (r.status === 404) throw new Error("Claude chat is disabled on this server.");
     if (r.status === 429) throw new Error(`${d === "daily chat budget exhausted" ? "The daily chat budget is used up." : "Chat rate limit reached."}${wait}`);
@@ -555,10 +616,10 @@ export function createClaudePost(apiBase, fetchImpl = (...a) => fetch(...a)) {
 
 /* WebGPU + shader-f16 are required for the q4f16 model. -> {ok, reason?} */
 export async function webgpuStatus(nav = globalThis.navigator) {
-  if (!nav || !nav.gpu) return {ok: false, reason: "This browser does not provide WebGPU, which the local model needs."};
+  if (!nav || !nav.gpu || typeof nav.gpu.requestAdapter !== "function") return {ok: false, reason: "This browser does not provide WebGPU, which the local model needs."};
   let ad = null; try { ad = await nav.gpu.requestAdapter(); } catch { ad = null; }
   if (!ad) return {ok: false, reason: "WebGPU is present but no GPU adapter is available."};
-  if (!ad.features || !ad.features.has("shader-f16")) return {ok: false, reason: "This GPU does not support 16-bit float shaders (shader-f16), which the local model needs."};
+  if (!ad.features || typeof ad.features.has !== "function" || !ad.features.has("shader-f16")) return {ok: false, reason: "This GPU does not support 16-bit float shaders (shader-f16), which the local model needs."};
   return {ok: true};
 }
 
@@ -567,25 +628,46 @@ export async function webgpuStatus(nav = globalThis.navigator) {
 export const APP_CONFIG = Object.freeze({model_list: [MODEL_RECORD]});
 export async function createLocalGenerate(onProgress = () => {}, importer = (url, sri) => importVerified(url, sri)) {
   const webllm = await importer(WEBLLM_URL, WEBLLM_SRI);
-  const cfg = {initProgressCallback: r => onProgress(r), appConfig: APP_CONFIG};
+  if (!webllm || typeof webllm.CreateWebWorkerMLCEngine !== "function") throw new Error("WebLLM module is missing CreateWebWorkerMLCEngine");
+  const cfg = {initProgressCallback: r => { try { onProgress(r); } catch { /* ignore observer errors */ } }, appConfig: APP_CONFIG};
   const w = new Worker(new URL("./chat_worker.js", import.meta.url), {type: "module"});
-  const failed = new Promise((_, rej) => w.addEventListener("error", ev => { ev.preventDefault?.();
-    rej(new Error(`the model worker failed to start${ev.message ? " (" + ev.message + ")" : ""}`)); }, {once: true}));
+  let onErr;
+  const failed = new Promise((_, rej) => {
+    onErr = ev => { ev?.preventDefault?.(); rej(new Error(`the model worker failed to start${ev?.message ? " (" + redactSecrets(ev.message) + ")" : ""}`)); };
+    w.addEventListener("error", onErr, {once: true});
+  });
   let engine;
   try { engine = await Promise.race([webllm.CreateWebWorkerMLCEngine(w, WEBLLM_MODEL, cfg), failed]); }
-  catch (e) { w.terminate(); throw e; }
-  return async messages => {
+  catch (e) { try { w.removeEventListener("error", onErr); } catch { /* gone */ } try { w.terminate(); } catch { /* gone */ } throw e; }
+  try { w.removeEventListener("error", onErr); } catch { /* gone */ }
+  const generate = async messages => {
     const r = await engine.chat.completions.create({messages, temperature: 0, top_p: 1, seed: 0, max_tokens: 384,
       response_format: {type: "json_object"}});
-    return r.choices[0].message.content;
+    const content = r?.choices?.[0]?.message?.content;
+    if (typeof content !== "string") throw new Error("local model returned an empty completion");
+    return content;
   };
+  generate.dispose = () => {
+    try { Promise.resolve(engine?.unload?.()).catch(() => {}); } catch { /* ignore */ }
+    try { w.terminate(); } catch { /* gone */ }
+  };
+  return generate;
 }
 
 /* Consent text for the Claude backend, worded by who runs the server. `defaults` = this build's configured
    sightline servers (app.config.backends); anything else came from ?api= or a stored override. */
 const normApi = u => String(u || "").trim().replace(/\/+$/, "");
-const hostOf = u => { try { return new URL(u).host; } catch { return String(u || "?"); } };
-export function isOverrideApi(api, defaults = []) { return !!api && !defaults.map(normApi).includes(normApi(api)); }
+const hostOf = u => {
+  try { return new URL(u).host || "?"; }
+  catch {
+    const s = redactSecrets(String(u || "?")).replace(/^[^/]*\/\/[^/@]*@/, "").split(/[?#]/)[0];
+    return s.length > 64 ? s.slice(0, 61) + "…" : s || "?";
+  }
+};
+export function isOverrideApi(api, defaults = []) {
+  const list = Array.isArray(defaults) ? defaults : [];
+  return !!normApi(api) && !list.map(normApi).includes(normApi(api));
+}
 export function claudeNote(api, defaults = []) {
   if (isOverrideApi(api, defaults))
     return `Using Claude via ${hostOf(api)}, an override server that this site does not operate: your messages and the tool results ` +
@@ -665,9 +747,13 @@ const STYLE = `
 
 function el(tag, props = {}, ...kids) {
   const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(props)) {
-    if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
-    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else if (v === true) e.setAttribute(k, ""); else if (v !== false && v != null) e.setAttribute(k, v);
+  if (props && typeof props === "object") {
+    for (const [k, v] of Object.entries(props)) {
+      if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+      else if (k === "innerHTML" || k === "outerHTML") continue;
+      else if (k.startsWith("on") && typeof v === "function") e.addEventListener(k.slice(2), v);
+      else if (v === true) e.setAttribute(k, ""); else if (v !== false && v != null) e.setAttribute(k, v);
+    }
   }
   for (const c of kids) if (c != null) e.append(c);
   return e;
@@ -675,12 +761,15 @@ function el(tag, props = {}, ...kids) {
 
 /* Text with sightline ids as buttons (textContent only, never innerHTML). */
 export function renderAnswer(node, text, app) {
-  const s = String(text); let last = 0;
+  if (!node) return node;
+  const s = redactSecrets(text == null ? "" : String(text)); let last = 0;
   for (const m of s.matchAll(ID_ANY)) {
     if (m.index > last) node.append(document.createTextNode(s.slice(last, m.index)));
     const id = m[0];
-    if (app.entry && app.entry(id)) node.append(el("button", {type: "button", class: "chat-idbtn", title: `show ${id}`,
-      onclick: () => app.select(id, {source: "chat"})}, id));
+    let known = false;
+    try { known = !!(app && app.entry && app.entry(id)); } catch { known = false; }
+    if (known) node.append(el("button", {type: "button", class: "chat-idbtn", title: `show ${id}`,
+      onclick: () => app.select?.(id, {source: "chat"})}, id));
     else node.append(document.createTextNode(id));
     last = m.index + id.length;
   }
@@ -689,16 +778,23 @@ export function renderAnswer(node, text, app) {
 }
 
 const ICON = {
-  chat: '<path d="M2.5 3h11v7.5H8l-3.2 2.7v-2.7H2.5z"/>',
-  close: '<path d="m4 4 8 8M12 4l-8 8"/>',
-  reset: '<path d="M3 8a5 5 0 1 0 1.6-3.7"/><path d="M3 2.5v3h3"/>',
-  send: '<path d="M8 13V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
-  busy: '<path d="M8 2.5a5.5 5.5 0 1 1-5.5 5.5"/>'};
+  chat: ["M2.5 3h11v7.5H8l-3.2 2.7v-2.7H2.5z"],
+  close: ["m4 4 8 8M12 4l-8 8"],
+  reset: ["M3 8a5 5 0 1 0 1.6-3.7", "M3 2.5v3h3"],
+  send: ["M8 13V3.5M3.8 7.6 8 3.4l4.2 4.2"],
+  busy: ["M8 2.5a5.5 5.5 0 1 1-5.5 5.5"]};
 function svg(name) {
   const s = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   s.setAttribute("viewBox", "0 0 16 16"); s.setAttribute("fill", "none"); s.setAttribute("stroke", "currentColor");
   s.setAttribute("stroke-width", "1.7"); s.setAttribute("stroke-linecap", "round"); s.setAttribute("stroke-linejoin", "round");
-  s.setAttribute("aria-hidden", "true"); s.innerHTML = ICON[name]; return s;      // fixed markup from ICON only
+  s.setAttribute("aria-hidden", "true");
+  const paths = Object.hasOwn(ICON, name) ? ICON[name] : [];
+  for (const d of paths) {
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", d);
+    s.appendChild(p);
+  }
+  return s;
 }
 /* Example questions on the empty chat; each maps onto the page's tools. */
 export const SUGGESTIONS = [
@@ -714,8 +810,6 @@ export function noticeShort(backend, api, defaults = []) {
   return isOverrideApi(api, defaults) ? `Messages go to ${hostOf(api)}, a server this site does not run.`
     : "Messages go through this site's server to Claude (Anthropic); the text is not logged.";
 }
-const LOCAL_DETAIL = "The local model needs WebGPU and about 2 GB of GPU memory. Nothing is downloaded until you start it. The files come from " +
-  LOCAL_HOSTS.join(", ") + " (WebLLM, the model library and the Qwen2.5-1.5B-Instruct weights), each pinned to a fixed version and hash-checked where the files are code.";
 
 /* Built-in browser assistant fallback when the Claude sightline server is offline: maps natural-language commands and
    questions onto the 10 verified page tools (exec) and returns a grounded summary of the tool results. */
@@ -734,7 +828,8 @@ const ION_ALIASES = [
   ["HI", /\b(h\s*i|h1|ly-?a|lyman|1216)\b/i],
 ];
 export async function runBrowserAssistantTurn({userText, exec, app, onEvent = () => {}}) {
-  const q = String(userText || "").trim(), ql = q.toLowerCase(), calls = [];
+  const safeApp = app && typeof app === "object" ? app : {};
+  const q = String(userText || "").trim(), calls = [];
   const call = async (name, args) => {
     onEvent({type: "tool", name, args});
     const result = await exec(name, args);
@@ -743,17 +838,19 @@ export async function runBrowserAssistantTurn({userText, exec, app, onEvent = ()
     return result;
   };
   const ionsFound = ION_ALIASES.filter(([, rx]) => rx.test(q)).map(([k]) => k);
-  const allGals = app.galaxies ? app.galaxies() : [];
+  const rawGals = safeApp.galaxies ? safeApp.galaxies() : [];
+  const allGals = Array.isArray(rawGals) ? rawGals : [];
   let switchedGal = null;
   for (const g of allGals) {
+    if (!g || g.id == null) continue;
     const idStr = String(g.id);
     const rx = new RegExp(`(?:^|[^A-Za-z0-9_])(?:subhalo\\s+|halo\\s+|galaxy\\s+)?(${idStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})(?:$|[^A-Za-z0-9_])`, "i");
     if (rx.test(q) && (/\b(switch|open|show|go to|select|load|halo|subhalo|galaxy|fire)\b/i.test(q) || /^[A-Za-z]/.test(idStr))) {
-      if (String(app.galaxy?.()) !== idStr) {
+      if (String(safeApp.galaxy?.()) !== idStr) {
         const r = await call("select_galaxy", {id: g.id});
         if (r && r.ok) switchedGal = r.galaxy;
       } else {
-        switchedGal = {id: g.id, sim: g.sim || "TNG50-1", n_sightlines: app.entries?.().length};
+        switchedGal = {id: g.id, sim: g.sim || "TNG50-1", n_sightlines: safeApp.entries?.()?.length};
       }
       break;
     }
@@ -773,7 +870,7 @@ export async function runBrowserAssistantTurn({userText, exec, app, onEvent = ()
     || (switchedGal && /\b(face-on|edge-on)\b/i.test(q));
   if (wants3d) {
     const tf = /\bthor|gas phases\b/i.test(q) ? "thor" : /\bnelson|shells\b/i.test(q) ? "nelson16" : /\biso\b/i.test(q) ? "iso" : /\bclouds\b/i.test(q) ? "clouds" : undefined;
-    const preset = /\bface-?on\b/i.test(q) ? "face-on" : /\bedge-?on\b/i.test(q) ? "edge-on" : /\yalong.*sightline\b/i.test(q) ? "sightline" : undefined;
+    const preset = /\bface-?on\b/i.test(q) ? "face-on" : /\bedge-?on\b/i.test(q) ? "edge-on" : /\balong.*sightline\b/i.test(q) ? "sightline" : undefined;
     const mode = tf || /\bvolume\b/i.test(q) ? "volume" : /\bintegral|column|projected\b/i.test(q) ? "integral" : undefined;
     let species = ionsFound[0];
     if (!species) {
@@ -797,13 +894,16 @@ export async function runBrowserAssistantTurn({userText, exec, app, onEvent = ()
     else if (/\bface-?on\b/i.test(q)) query.orientation = "face-on";
     else if (/\brandom\b/i.test(q)) query.orientation = "random";
     const sepM = q.match(/(\d+(?:\.\d+)?)\s*(?:–|-|to)\s*(\d+(?:\.\d+)?)\s*km\/s/i);
-    if (sepM) { query.sep_kms = [+sepM[1], +sepM[2]]; query.n_min = 2; }
+    if (sepM) {
+      const a = +sepM[1], b = +sepM[2];
+      if (Number.isFinite(a) && Number.isFinite(b)) { query.sep_kms = [Math.min(a, b), Math.max(a, b)]; query.n_min = 2; }
+    }
     if (/\btwo\b|\b2\s+comp/i.test(q)) query.n_min = Math.max(query.n_min || 0, 2);
     if (/\bthree\b|\b3\s+comp/i.test(q)) query.n_min = Math.max(query.n_min || 0, 3);
     const logNM = q.match(/(?:above|>=|>|at least|log\s*n[^0-9]*)\s*(1\d(?:\.\d+)?|2[0-2](?:\.\d+)?)/i);
-    if (logNM) query.logN_min = +logNM[1];
+    if (logNM) { const lv = +logNM[1]; if (Number.isFinite(lv) && lv >= 10 && lv <= 22.5) query.logN_min = lv; }
     const bKpcM = q.match(/(?:within|<=|<|under|inside)\s*(\d+(?:\.\d+)?)\s*kpc/i);
-    if (bKpcM) query.b_kpc = [0, +bKpcM[1]];
+    if (bKpcM) { const bv = +bKpcM[1]; if (Number.isFinite(bv) && bv >= 0 && bv <= 400) query.b_kpc = [0, bv]; }
     const r = await call("search_sightlines", {query});
     if (r && r.ok && r.results && r.results.length) {
       const top = r.results[0];
@@ -811,17 +911,17 @@ export async function runBrowserAssistantTurn({userText, exec, app, onEvent = ()
       const list = r.results.slice(0, 4).map(x => `${x.id} (b = ${x.b_kpc} kpc, ${x.reason})`).join("; ");
       return {answer: `Found ${r.n_total} matching sightlines and opened ${top.id}: ${list}.`, calls, unverified: []};
     }
-    return {answer: `No sightlines in galaxy ${app.galaxy?.() ?? ""} matched ${JSON.stringify(query)}. Try relaxing the filter or switching galaxies.`, calls, unverified: []};
+    return {answer: `No sightlines in galaxy ${safeApp.galaxy?.() ?? ""} matched ${JSON.stringify(query)}. Try relaxing the filter or switching galaxies.`, calls, unverified: []};
   }
   const rMatch = q.match(/\bR\s*=?\s*([\d,]{3,7})/i), snMatch = q.match(/\bS\/?N\s*=?\s*(\d{1,3})/i);
   if (rMatch || snMatch || (ionsFound.length && /\b(show|plot|set|compare|fit)\b/i.test(q))) {
     const args = {};
-    if (ionsFound.length) args.ions = [...new Set(ionsFound)];
-    if (rMatch) { const rv = +rMatch[1].replace(/,/g, ""); if (rv >= 5000 && rv <= 150000) args.R = {uv: rv}; }
-    if (snMatch) { const sv = +snMatch[1]; if (sv >= 2 && sv <= 100) args.snr = sv; }
+    if (ionsFound.length) args.ions = Array.from(new Set(ionsFound));
+    if (rMatch) { const rv = +rMatch[1].replace(/,/g, ""); if (Number.isFinite(rv) && rv >= 5000 && rv <= 150000) args.R = {uv: rv}; }
+    if (snMatch) { const sv = +snMatch[1]; if (Number.isFinite(sv) && sv >= 2 && sv <= 100) args.snr = sv; }
     if (/\bfit\b/i.test(q)) args.fit = !/\bno fit|hide fit|off\b/i.test(q);
     const r = await call("set_instrument", args);
-    if (r && r.ok) return {answer: `Updated the spectrograph view: ions ${(r.ions || []).join(", ")}, UV R = ${(r.R?.uv || [])[0]}, S/N = ${(r.sn || [])[0]}${r.fit ? ", with Voigt fits shown" : ""}.`, calls, unverified: []};
+    if (r && r.ok) return {answer: `Updated the spectrograph view: ions ${(r.ions || []).join(", ")}, UV R = ${r.R?.uv?.[0] ?? "–"}, S/N = ${r.sn?.[0] ?? "–"}${r.fit ? ", with Voigt fits shown" : ""}.`, calls, unverified: []};
   }
   if (switchedGal) {
     return {answer: `Opened ${switchedGal.sim || "TNG50-1"} galaxy ${switchedGal.id} (${switchedGal.n_sightlines ?? 120} sightlines, log M* ${switchedGal.logMstar ?? "–"}, log M200c ${switchedGal.logM200c ?? "–"}, R200c ${switchedGal.R200c_kpc ?? "–"} kpc).`, calls, unverified: []};
@@ -834,12 +934,16 @@ export async function runBrowserAssistantTurn({userText, exec, app, onEvent = ()
 /* mount(root, app, opts) -> {open(), close(), destroy()}.  `app` = window.tngApp. Opens immediately unless
    opts.open === false. opts: {opener, fetch, loadSearch}. Uses Claude via the sightline server (no model download). */
 export async function mount(root, app, opts = {}) {
-  if (!document.getElementById("chat-style")) document.head.append(el("style", {id: "chat-style"}, STYLE));
-  const fetchImpl = opts.fetch || ((...a) => fetch(...a));
-  const myJobs = new Set();
-  const exec = createToolExecutor(app, {loadSearch: opts.loadSearch, onSubmitted: j => j.job_id && myJobs.add(j.job_id)});
-  const knownId = id => !!(app.entry && app.entry(id));
   const backend = "claude";
+  if (!root || typeof document === "undefined") return {open: async () => {}, close: () => {}, destroy: () => {}, get backend() { return backend; }};
+  const safeApp = app && typeof app === "object" ? app : {};
+  if (document.head && !document.getElementById("chat-style")) document.head.append(el("style", {id: "chat-style"}, STYLE));
+  const fetchImpl = opts.fetch || ((...a) => fetch(...a));
+  const ac = new AbortController(), {signal} = ac;
+  let destroyed = false, healthAc = null, reqAc = null, healthSeq = 0;
+  const myJobs = new Set();
+  const exec = createToolExecutor(safeApp, {loadSearch: opts.loadSearch, onSubmitted: j => { if (!destroyed && j && j.job_id != null) myJobs.add(j.job_id); }});
+  const knownId = id => { try { return !!(safeApp.entry && safeApp.entry(id)); } catch { return false; } };
   let busy = false, opener = opts.opener || null, claudeOk = false;
   const hist = {messages: []};
 
@@ -863,21 +967,36 @@ export async function mount(root, app, opts = {}) {
   root.replaceChildren(drawer);
   log.append(empty);
 
-  const add = (cls, text) => { empty.remove(); const n = el("div", {class: "chat-msg " + cls}); if (text != null) n.textContent = text;
-    log.insertBefore(n, typing.isConnected ? typing : null); log.scrollTop = log.scrollHeight; return n; };
-  const toolNode = (name, args) => { empty.remove(); const pre = el("pre"); const d = el("details", {class: "chat-tool"}, el("summary", {text: chipLabel(name, args)}), pre);
-    log.insertBefore(d, typing.isConnected ? typing : null); log.scrollTop = log.scrollHeight; return {d, pre}; };
+  const safeResultText = res => {
+    try { return redactSecrets(JSON.stringify(res, null, 1)); }
+    catch { return '{"ok":false,"error":"unserializable result"}'; }
+  };
+  const add = (cls, text) => {
+    if (destroyed) return null;
+    empty.remove();
+    const n = el("div", {class: "chat-msg " + cls});
+    if (text != null) n.textContent = cls === "chat-err" || cls === "chat-note" ? redactSecrets(text) : String(text);
+    log.insertBefore(n, typing.isConnected ? typing : null); log.scrollTop = log.scrollHeight; return n;
+  };
+  const toolNode = (name, args) => {
+    empty.remove();
+    const pre = el("pre");
+    const d = el("details", {class: "chat-tool"}, el("summary", {text: chipLabel(name, args)}), pre);
+    log.insertBefore(d, typing.isConnected ? typing : null); log.scrollTop = log.scrollHeight; return {d, pre};
+  };
   const pending = [];
   const onEvent = ev => {
+    if (destroyed || !ev) return;
     if (ev.type === "tool") pending.push(toolNode(ev.name, ev.args));
-    else if (ev.type === "result") { const t = pending.shift(); if (t) { t.pre.textContent = JSON.stringify(ev.result, null, 1); if (ev.result && ev.result.ok === false) t.d.classList.add("bad"); } }
+    else if (ev.type === "result") { const t = pending.shift(); if (t) { t.pre.textContent = safeResultText(ev.result); if (ev.result && ev.result.ok === false) t.d.classList.add("bad"); } }
     else if (ev.type === "repair") add("chat-note", "The model's reply was not valid JSON; asking it once to correct itself…");
-    else if (ev.type === "text") renderAnswer(add("chat-bot"), ev.text, app);
+    else if (ev.type === "text") renderAnswer(add("chat-bot"), ev.text, safeApp);
   };
-  const defaults = () => { try { return (app.config && app.config.backends) || []; } catch { return []; } };
-  const curApi = () => { try { return app.getState().api; } catch { return null; } };
+  const defaults = () => { try { return (safeApp.config && safeApp.config.backends) || []; } catch { return []; } };
+  const curApi = () => { try { return safeApp.getState ? safeApp.getState()?.api : null; } catch { return null; } };
   const ready = () => true;
   function refresh() {
+    if (destroyed) return;
     noticeText.textContent = claudeOk ? noticeShort("claude", curApi(), defaults()) : "Browser assistant active: drives the page directly on this device.";
     noticeMore.textContent = claudeOk ? claudeNote(curApi(), defaults())
       : "The external sightline server is offline, so Ask uses the built-in browser assistant to search sightlines, switch between TNG50 and FIRE-2 galaxies, configure R and S/N, and control the 3D view locally on your device.";
@@ -889,9 +1008,25 @@ export async function mount(root, app, opts = {}) {
   }
   let claudeApi = null;          // the server the Claude backend was consented to; a different one needs a new note
   async function checkClaude() {
+    if (destroyed) return null;
+    if (healthAc) { healthAc.abort(); healthAc = null; }
+    const myAc = new AbortController(); healthAc = myAc;
+    const mySeq = ++healthSeq;
     const api = curApi();
-    claudeOk = false;
-    if (api) try { const r = await fetchImpl(api + "/api/health", {cache: "no-store"}); if (r.ok) { const h = await r.json(); claudeOk = !!(h.chat && h.chat.claude === true); } } catch { claudeOk = false; }
+    const base = normApi(api);
+    let ok = false;
+    if (base && (!/^[a-z][a-z0-9+.-]*:/i.test(base) || /^https?:/i.test(base))) {
+      try {
+        const r = await fetchImpl(`${base}/api/health`, {cache: "no-store", signal: myAc.signal});
+        if (r && r.ok && typeof r.json === "function") {
+          const h = await r.json();
+          ok = !!(h && typeof h === "object" && h.chat && h.chat.claude === true);
+        }
+      } catch { ok = false; }
+    }
+    if (healthAc === myAc) healthAc = null;
+    if (destroyed || mySeq !== healthSeq) return null;
+    claudeOk = ok;
     if (!claudeOk) {
       claudeApi = null;
     } else if (claudeApi && normApi(api) !== normApi(claudeApi)) {      // the server changed under us: say so before anything is sent
@@ -903,40 +1038,48 @@ export async function mount(root, app, opts = {}) {
     return claudeOk ? api : null;
   }
   function ask(q) {
-    if (busy) return;
+    if (destroyed || busy) return;
     ta.value = q; grow();
-    if (ready()) form.requestSubmit(); else ta.focus();
+    if (!ready()) { ta.focus?.(); return; }
+    if (typeof form.requestSubmit === "function") form.requestSubmit();
+    else form.dispatchEvent(new Event("submit", {cancelable: true}));
   }
   form.addEventListener("submit", async ev => {
-    ev.preventDefault(); const q = ta.value.trim(); if (!q || busy || !ready()) return;
+    ev.preventDefault(); if (destroyed) return;
+    const q = ta.value.trim(); if (!q || busy || !ready()) return;
     if (q.length > 2000) { add("chat-err", "Please keep questions under 2000 characters."); return; }
     ta.value = ""; grow(); add("chat-user", q); busy = true; refresh();
     let res;
-    const page = pagePrefix(pageSnapshot(app));
+    const page = pagePrefix(pageSnapshot(safeApp));
+    const myReqAc = new AbortController(); reqAc = myReqAc;
     try {
       if (claudeOk) {
         const api = curApi();
         if (normApi(api) !== normApi(claudeApi)) { await checkClaude(); throw new Error("The sightline server changed; read the note above and send again."); }
-        res = await runClaudeTurn({post: createClaudePost(api, fetchImpl), state: hist, userText: q, exec, onEvent, knownId, page});
+        const basePost = createClaudePost(api, fetchImpl);
+        res = await runClaudeTurn({post: body => basePost(body, {signal: myReqAc.signal}), state: hist, userText: q, exec, onEvent, knownId, page});
       } else {
-        res = await runBrowserAssistantTurn({userText: q, exec, app, onEvent});
+        res = await runBrowserAssistantTurn({userText: q, exec, app: safeApp, onEvent});
       }
-    } catch (e) { res = {answer: null, error: errMsg(e), unverified: []}; }
+    } catch (e) { res = {answer: null, error: e?.name === "AbortError" ? null : errMsg(e), unverified: []}; }
+    if (reqAc === myReqAc) reqAc = null;
     pending.length = 0;
-    busy = false; refresh();
-    if (res.answer) {
-      const n = renderAnswer(add("chat-bot"), res.answer, app); sfx("receive");
-      if (res.unverified.length) n.append(el("span", {class: "chat-badge", text: "unverified: " + res.unverified.join(", ")}));
+    busy = false;
+    if (destroyed) return;
+    refresh();
+    if (res && res.answer) {
+      const n = renderAnswer(add("chat-bot"), res.answer, safeApp); sfx("receive");
+      if (n && Array.isArray(res.unverified) && res.unverified.length) n.append(el("span", {class: "chat-badge", text: "unverified: " + res.unverified.join(", ")}));
     }
-    if (res.note) add("chat-note", res.note);
-    if (res.error) add("chat-err", res.error);
-    log.scrollTop = log.scrollHeight; ta.focus();
-  });
+    if (res && res.note) add("chat-note", res.note);
+    if (res && res.error) add("chat-err", res.error);
+    log.scrollTop = log.scrollHeight; ta.focus?.();
+  }, {signal});
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(ta.scrollHeight, 140) + "px"; };
-  ta.addEventListener("input", grow);
-  ta.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); form.requestSubmit(); } });
-  closeBtn.addEventListener("click", () => ctl.close());
-  clearBtn.addEventListener("click", () => { if (busy) return; hist.messages = []; log.replaceChildren(empty); (ready() ? ta : closeBtn).focus(); });
+  ta.addEventListener("input", grow, {signal});
+  ta.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (typeof form.requestSubmit === "function") form.requestSubmit(); else form.dispatchEvent(new Event("submit", {cancelable: true})); } }, {signal});
+  closeBtn.addEventListener("click", () => ctl.close(), {signal});
+  clearBtn.addEventListener("click", () => { if (destroyed || busy) return; hist.messages = []; log.replaceChildren(empty); (ready() ? ta : closeBtn).focus?.(); }, {signal});
   const focusables = () => [...drawer.querySelectorAll("button,select,textarea,summary,[href],input")].filter(e => !e.disabled && e.offsetParent !== null);
   drawer.addEventListener("keydown", ev => {
     if (ev.key === "Escape") { ev.preventDefault(); ctl.close(); return; }
@@ -945,20 +1088,29 @@ export async function mount(root, app, opts = {}) {
     const first = f[0], lastF = f[f.length - 1];
     if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); lastF.focus(); }
     else if (!ev.shiftKey && document.activeElement === lastF) { ev.preventDefault(); first.focus(); }
-  });
-  const onDone = ev => { const d = ev.detail || {}; if (myJobs.has(d.job_id)) { myJobs.delete(d.job_id); add("chat-note", `Sightline ${d.id} is ready and shown in the Spectra tab.`); } };
-  const onErr = ev => { const d = ev.detail || {}; if (myJobs.has(d.job_id)) { myJobs.delete(d.job_id); add("chat-err", `Generating ${d.id || "the sightline"} failed: ${d.message || "error"}`); } };
-  const onBackend = () => { checkClaude(); };
-  window.addEventListener("tng:done", onDone); window.addEventListener("tng:error", onErr); window.addEventListener("tng:backend", onBackend);
+  }, {signal});
+  const onDone = ev => { if (destroyed) return; const d = ev?.detail || {}; if (d.job_id != null && myJobs.has(d.job_id)) { myJobs.delete(d.job_id); add("chat-note", `Sightline ${d.id} is ready and shown in the Spectra tab.`); } };
+  const onErr = ev => { if (destroyed) return; const d = ev?.detail || {}; if (d.job_id != null && myJobs.has(d.job_id)) { myJobs.delete(d.job_id); add("chat-err", `Generating ${d.id || "the sightline"} failed: ${redactSecrets(d.message || "error")}`); } };
+  const onBackend = () => { if (!destroyed) checkClaude(); };
+  window.addEventListener("tng:done", onDone, {signal}); window.addEventListener("tng:error", onErr, {signal}); window.addEventListener("tng:backend", onBackend, {signal});
 
   const ctl = {
     async open() {
-      opener = opener || document.activeElement; root.hidden = false; document.body.classList.add("chat-on");
-      refresh(); drawer.focus(); await checkClaude();
-      if (!root.hidden) (ready() ? ta : closeBtn).focus();
+      if (destroyed) return;
+      opener = opener || document.activeElement; root.hidden = false; document.body?.classList?.add("chat-on");
+      refresh(); drawer.focus?.(); await checkClaude();
+      if (!destroyed && !root.hidden) (ready() ? ta : closeBtn).focus?.();
     },
-    close() { root.hidden = true; document.body.classList.remove("chat-on"); if (opener && opener.focus) opener.focus(); },
-    destroy() { window.removeEventListener("tng:done", onDone); window.removeEventListener("tng:error", onErr); window.removeEventListener("tng:backend", onBackend); root.replaceChildren(); root.hidden = true; document.body.classList.remove("chat-on"); },
+    close() { root.hidden = true; document.body?.classList?.remove("chat-on"); if (opener && typeof opener.focus === "function") try { opener.focus(); } catch { /* detached */ } },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      ac.abort();
+      if (healthAc) { healthAc.abort(); healthAc = null; }
+      if (reqAc) { reqAc.abort(); reqAc = null; }
+      pending.length = 0; myJobs.clear(); busy = false;
+      root.replaceChildren(); root.hidden = true; document.body?.classList?.remove("chat-on");
+    },
     get backend() { return backend; },
   };
   refresh();
