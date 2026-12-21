@@ -818,6 +818,35 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         )
     }
 
+    fn push_sanitized_chars(out: &mut String, out_chars: &mut usize, text: &str) {
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if *out_chars >= 400 {
+                break;
+            }
+            out.push(ch);
+            *out_chars += 1;
+        }
+    }
+
+    fn is_http_scheme_before(candidate: &str, idx: usize) -> bool {
+        let bytes = candidate.as_bytes();
+        let scheme_len = if idx >= 6 && bytes[idx - 6..idx].eq_ignore_ascii_case(b"https:") {
+            6
+        } else if idx >= 5 && bytes[idx - 5..idx].eq_ignore_ascii_case(b"http:") {
+            5
+        } else {
+            return false;
+        };
+        idx == scheme_len
+            || !matches!(
+                bytes[idx - scheme_len - 1],
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'+' | b'-' | b'.'
+            )
+    }
+
     /// Sanitize Python worker stderr so raw host filesystem paths, URL credentials/query
     /// secrets, bearer/API tokens, and control characters are never returned in HTTP payloads.
     pub(crate) fn sanitize_worker_stderr(raw: &str) -> String {
@@ -836,7 +865,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         } else {
             trimmed
         };
-        let redacted = crate::bounded_http::redact_transport_message(candidate_raw, None);
+        // Preserve token boundaries across newlines/tabs before path scanning; strip remaining
+        // control characters only while emitting output.
+        let normalized: String = candidate_raw
+            .chars()
+            .map(|c| if c.is_control() && c.is_whitespace() { ' ' } else { c })
+            .collect();
+        let no_url_secrets = crate::bounded_http::redact_url_substrings(&normalized);
+        let redacted = crate::bounded_http::redact_secret_tokens(&no_url_secrets);
         let candidate = redacted.as_str();
         let mut out = String::with_capacity(candidate.len().min(400));
         let mut out_chars = 0usize;
@@ -847,25 +883,22 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 break;
             };
             let prev_is_delim = i == 0
+                || bytes[i - 1].is_ascii_control()
                 || matches!(
                     bytes[i - 1],
                     b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'=' | b':' | b',' | b';'
                 );
-            let is_file_scheme = i >= 5
-                && candidate.as_bytes()[i - 5..i].eq_ignore_ascii_case(b"file:");
-            if !is_file_scheme && i > 0 && bytes[i - 1] == b':' && candidate[i..].starts_with("//") {
+            if i > 0
+                && bytes[i - 1] == b':'
+                && candidate[i..].starts_with("//")
+                && is_http_scheme_before(candidate, i)
+            {
                 let end = candidate[i..]
                     .find(|c: char| {
                         c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
                     })
                     .map_or(candidate.len(), |off| i + off);
-                for uc in candidate[i..end].chars() {
-                    if out_chars >= 400 {
-                        break;
-                    }
-                    out.push(uc);
-                    out_chars += 1;
-                }
+                push_sanitized_chars(&mut out, &mut out_chars, &candidate[i..end]);
                 i = end;
                 continue;
             }
@@ -876,15 +909,12 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                     })
                     .map_or(candidate.len(), |off| i + off);
                 let token = &candidate[i..end];
-                if token.matches('/').count() >= 2 {
-                    let base = token.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
-                    for bc in base.chars() {
-                        if out_chars >= 400 {
-                            break;
-                        }
-                        out.push(bc);
-                        out_chars += 1;
-                    }
+                if token.matches(['/', '\\']).count() >= 2 {
+                    let base = token
+                        .rsplit(['/', '\\'])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or("file");
+                    push_sanitized_chars(&mut out, &mut out_chars, base);
                     i = end;
                     continue;
                 }
@@ -903,18 +933,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                     .rsplit(['\\', '/'])
                     .find(|s| !s.is_empty())
                     .unwrap_or("file");
-                for bc in base.chars() {
-                    if out_chars >= 400 {
-                        break;
-                    }
-                    out.push(bc);
-                    out_chars += 1;
-                }
+                push_sanitized_chars(&mut out, &mut out_chars, base);
                 i = end;
                 continue;
             }
-            out.push(ch);
-            out_chars += 1;
+            if !ch.is_control() {
+                out.push(ch);
+                out_chars += 1;
+            }
             i += ch.len_utf8();
         }
         out
@@ -1789,27 +1815,44 @@ pub mod toolkit_guard {
 
             let raw = concat!(
                 "Error reading [C:\\Users\\alice\\data.hdf5] and ",
-                "C:/Users/bob/config.toml and file:///home/carol/private.dat via ",
+                "C:/Users/bob/config.toml and file:///home/carol/private.dat and ",
+                "file://C:\\Users\\alice\\win_file.dat via ",
                 "https://u:pw@api.example.org/x?api_key=K99&token=T88 ",
-                "Authorization: Bearer SECRETJWT\npassword=hunter2"
+                "Authorization: Bearer SECRETJWT\npassword=hunter2 ",
+                "Authorization: Basic dXNlcjpwYXNz\n",
+                "Worker failed\n/home/alice/private/newline.toml\terror\tC:\\Users\\alice\\tab.toml ",
+                "err\x00/home/alice/nul.toml ",
+                "postgres://admin:DBSECRET@db.internal/prod redis://:REDISSEC@cache:6379/0 ",
+                "hdf5:///home/alice/secret.hdf5"
             );
             let clean = sanitize_worker_stderr(raw);
             for secret in [
                 "Users\\alice",
                 "Users/bob",
                 "/home/carol",
+                "/home/alice",
                 "u:pw",
                 "K99",
                 "T88",
                 "SECRETJWT",
                 "hunter2",
+                "dXNlcjpwYXNz",
+                "DBSECRET",
+                "REDISSEC",
                 "\n",
+                "\t",
+                "\x00",
             ] {
                 assert!(!clean.contains(secret), "leaked {secret:?} in {clean:?}");
             }
             assert!(clean.contains("data.hdf5"));
             assert!(clean.contains("config.toml"));
             assert!(clean.contains("private.dat"));
+            assert!(clean.contains("win_file.dat"));
+            assert!(clean.contains("newline.toml"));
+            assert!(clean.contains("tab.toml"));
+            assert!(clean.contains("nul.toml"));
+            assert!(clean.contains("secret.hdf5"));
             assert!(clean.contains("https://api.example.org/x"));
 
             let long_utf8 = "δ".repeat(500);

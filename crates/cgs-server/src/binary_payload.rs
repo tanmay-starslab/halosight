@@ -66,6 +66,18 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+fn is_valid_nonzero_qvalue(raw: &str) -> bool {
+    let s = raw.trim();
+    match s.as_bytes() {
+        [b'0', b'.', rest @ ..] if (1..=3).contains(&rest.len()) => {
+            rest.iter().all(u8::is_ascii_digit) && rest.iter().any(|&b| b != b'0')
+        }
+        [b'1'] => true,
+        [b'1', b'.', rest @ ..] if rest.len() <= 3 => rest.iter().all(|&b| b == b'0'),
+        _ => false,
+    }
+}
+
 pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
@@ -75,14 +87,10 @@ pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
         .any(|m| {
             let mut parts = m.split(';');
             parts.next().unwrap_or("").trim().eq_ignore_ascii_case(MIME)
-                // RFC 9110 §12.4.2: qvalue must be a finite number in (0.0, 1.0].
+                // RFC 9110 §12.4.2: qvalue = ("0" [ "." 0*3DIGIT ]) / ("1" [ "." 0*3("0") ]).
                 && !parts.any(|p| {
                     p.split_once('=').is_some_and(|(k, v)| {
-                        k.trim().eq_ignore_ascii_case("q")
-                            && !v
-                                .trim()
-                                .parse::<f32>()
-                                .is_ok_and(|q| q.is_finite() && q > 0.0 && q <= 1.0)
+                        k.trim().eq_ignore_ascii_case("q") && !is_valid_nonzero_qvalue(v)
                     })
                 })
         })
@@ -706,7 +714,7 @@ impl<'a> SeqSerializer<'a> {
             let data_start = state.data.len();
             if let Some(n) = len {
                 // Speculatively reserve for f32 blocks (capped to avoid over-reserving on struct vecs).
-                state.data.reserve(n.min(1 << 20) * 4);
+                let _ = state.data.try_reserve(n.min(1 << 20) * 4);
             }
             Self {
                 state,
@@ -731,6 +739,10 @@ impl<'a> SeqSerializer<'a> {
         let new_len = data_start
             .checked_add(new_bytes)
             .ok_or_else(|| EncodeError("binary sequence offset overflow".into()))?;
+        self.state
+            .data
+            .try_reserve(new_len.saturating_sub(self.state.data.len()))
+            .map_err(|_| EncodeError("binary sequence allocation failed".into()))?;
         self.state.data.resize(new_len, 0);
         for i in (0..count).rev() {
             let src = data_start
@@ -1423,6 +1435,9 @@ pub(crate) mod tests {
         for bad in [
             "application/x-cgs-bin; q=0.000",
             "application/x-cgs-bin; q=-0.5",
+            "application/x-cgs-bin; q=+0.5",
+            "application/x-cgs-bin; q=1e-1",
+            "application/x-cgs-bin; q=1.00000001",
             "application/x-cgs-bin; q=1.5",
             "application/x-cgs-bin; q=NaN",
             "application/x-cgs-bin; q=inf",
