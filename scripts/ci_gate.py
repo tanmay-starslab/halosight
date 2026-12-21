@@ -33,13 +33,24 @@ JOB_FLAGS: dict[str, tuple[str, ...]] = {
 
 def evaluate(needs: dict) -> list[str]:
     """Return gate failures for the `needs` context of ci-gate (empty list = pass)."""
-    changes = needs.get("changes") or {}
+    if not isinstance(needs, dict):
+        return ["needs: expected a JSON object"]
+    changes = needs.get("changes")
+    if not isinstance(changes, dict):
+        return ["changes: missing or invalid job entry"]
     if changes.get("result") != "success":
         return [f"changes: {changes.get('result')} (path filter did not succeed)"]
-    flags = changes.get("outputs") or {}
+    flags = changes.get("outputs")
+    if flags is None:
+        flags = {}
+    elif not isinstance(flags, dict):
+        return ["changes.outputs: expected a JSON object"]
     errors = []
     for job, info in sorted(needs.items()):
         if job == "changes":
+            continue
+        if not isinstance(info, dict):
+            errors.append(f"{job}: invalid job entry (expected object)")
             continue
         result = info.get("result")
         # Unknown jobs are fail-safe: they must succeed.
@@ -54,11 +65,24 @@ def evaluate(needs: dict) -> list[str]:
 
 
 def main() -> int:
-    needs = json.loads(os.environ["NEEDS_JSON"])
-    flags = (needs.get("changes") or {}).get("outputs") or {}
-    print(f"  path flags: {flags}")
+    raw = os.environ.get("NEEDS_JSON", "")
+    if not raw.strip():
+        print("FAIL: CI gate failed:\n  NEEDS_JSON is missing or empty", file=sys.stderr)
+        return 1
+    try:
+        needs = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"FAIL: CI gate failed:\n  invalid NEEDS_JSON: {exc}", file=sys.stderr)
+        return 1
+    if not isinstance(needs, dict):
+        print("FAIL: CI gate failed:\n  NEEDS_JSON must be a JSON object", file=sys.stderr)
+        return 1
+    changes = needs.get("changes")
+    flags = changes.get("outputs") if isinstance(changes, dict) else {}
+    print(f"  path flags: {flags if isinstance(flags, dict) else {}}")
     for job, info in sorted(needs.items()):
-        print(f"  {job}: {info.get('result')}")
+        result = info.get("result") if isinstance(info, dict) else "<invalid>"
+        print(f"  {job}: {result}")
     errors = evaluate(needs)
     if errors:
         print("FAIL: CI gate failed:\n  " + "\n  ".join(errors), file=sys.stderr)

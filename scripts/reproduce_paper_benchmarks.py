@@ -247,7 +247,13 @@ def run_rust_benchmarks() -> list[dict[str, Any]]:
     for line in proc.stdout.splitlines():
         if prefix in line:
             payload = line.split(prefix, 1)[1].strip()
-            results.append(json.loads(payload))
+            try:
+                rec = json.loads(payload)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed {prefix} record: {exc}") from exc
+            if not isinstance(rec, dict) or "id" not in rec:
+                raise ValueError(f"{prefix} record must be a JSON object with an 'id' key")
+            results.append(rec)
 
     if not results:
         raise RuntimeError("No PAPER_BENCHMARK_JSON records parsed from cargo test output.")
@@ -264,14 +270,21 @@ SUMMARY_KEYS = {
 
 def validate_summary_schema(summary: dict[str, Any]) -> None:
     """Check the recorded summary has every key the paper and tests read, with a stamped SHA."""
+    if not isinstance(summary, dict):
+        raise ValueError("benchmark summary must be a JSON object")
     missing = SUMMARY_KEYS - set(summary)
     if missing:
         raise ValueError(f"benchmark summary missing keys: {sorted(missing)}")
     if not re.fullmatch(r"[0-9a-f]{40}", str(summary["git_sha"])):
         raise ValueError(f"benchmark summary git_sha is not a 40-char SHA: {summary['git_sha']!r}")
-    if len(summary["benchmarks"]) != summary["benchmark_count"]:
+    benchmarks = summary["benchmarks"]
+    if not isinstance(benchmarks, list):
+        raise ValueError("benchmark summary 'benchmarks' must be a list")
+    if len(benchmarks) != summary["benchmark_count"]:
         raise ValueError("benchmark_count does not match the number of records")
-    for rec in summary["benchmarks"]:
+    for rec in benchmarks:
+        if not isinstance(rec, dict):
+            raise ValueError("each benchmark record must be a JSON object")
         gap = RECORD_KEYS - set(rec)
         if gap:
             raise ValueError(f"benchmark record {rec.get('id')!r} missing keys: {sorted(gap)}")

@@ -32,6 +32,10 @@ def is_upstream(engine_used: str | None) -> bool:
 
 
 def render(snap: dict, meas: dict) -> str:
+    if not isinstance(snap, dict) or not isinstance(snap.get("toolkits"), list):
+        raise ValueError("snapshot JSON must be an object with a 'toolkits' list")
+    if not isinstance(meas, dict) or not isinstance(meas.get("toolkits"), dict):
+        raise ValueError("measured JSON must be an object with a 'toolkits' map")
     rows = sorted(snap["toolkits"], key=lambda r: r["slug"])
     m = meas["toolkits"]
     d_up = [r["slug"] for r in rows if is_upstream(m.get(r["slug"], {}).get("default"))]
@@ -80,7 +84,11 @@ def fetch(url: str, body: dict | None = None, timeout: int = 300):
                                  headers={"content-type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as f:
-            return f.status, json.loads(f.read())
+            raw = f.read()
+            try:
+                return f.status, json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed JSON from {url}: {exc}") from exc
     except urllib.error.HTTPError as e:
         try:
             return e.code, json.loads(e.read())
@@ -88,7 +96,7 @@ def fetch(url: str, body: dict | None = None, timeout: int = 300):
             return e.code, {}
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")
@@ -97,13 +105,27 @@ def main() -> int:
     ap.add_argument("--date", default="")
     ap.add_argument("--host", default="")
     ap.add_argument("--envs", default="")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     if args.snapshot:
         base = args.snapshot.rstrip("/")
-        _, snap = fetch(base + "/api/toolkit-engines")
-        SNAP.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n")
+        try:
+            code, snap = fetch(base + "/api/toolkit-engines")
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            print(f"ERROR: failed to fetch /api/toolkit-engines: {exc}", file=sys.stderr)
+            return 1
+        if code != 200 or not isinstance(snap, dict) or not isinstance(snap.get("toolkits"), list):
+            print(f"ERROR: invalid /api/toolkit-engines response (HTTP {code})", file=sys.stderr)
+            return 1
+        SNAP.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         if args.measure:
-            _, health = fetch(base + "/api/health")
+            try:
+                health_code, health = fetch(base + "/api/health")
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                print(f"ERROR: failed to fetch /api/health: {exc}", file=sys.stderr)
+                return 1
+            if health_code != 200 or not isinstance(health, dict):
+                print(f"ERROR: invalid /api/health response (HTTP {health_code})", file=sys.stderr)
+                return 1
             tk = {}
             # Two passes, the second kept: a cold first import can exceed the worker timeout and fall
             # back to the built-in engine, which would read as "no upstream".
@@ -117,15 +139,27 @@ def main() -> int:
                         row[k] = str(j.get("engine_used")) if code == 200 else f"HTTP {code}"
                     tk[s] = row
             # Re-read the snapshot warm: the first read can precede the env probe and say "not importable".
-            _, snap = fetch(base + "/api/toolkit-engines")
-            SNAP.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n")
+            try:
+                warm_code, warm_snap = fetch(base + "/api/toolkit-engines")
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+                print(f"ERROR: failed to refresh /api/toolkit-engines: {exc}", file=sys.stderr)
+                return 1
+            if warm_code != 200 or not isinstance(warm_snap, dict) or not isinstance(warm_snap.get("toolkits"), list):
+                print(f"ERROR: invalid warm /api/toolkit-engines response (HTTP {warm_code})", file=sys.stderr)
+                return 1
+            snap = warm_snap
+            SNAP.write_text(json.dumps(snap, indent=1, sort_keys=True) + "\n", encoding="utf-8")
             MEAS.write_text(json.dumps({"date": args.date, "host": args.host, "server_version": health.get("version", "?"),
                                         "envs_installed": args.envs.split(",") if args.envs else [], "toolkits": tk},
-                                       indent=1, sort_keys=True) + "\n")
-    text = render(json.loads(SNAP.read_text()), json.loads(MEAS.read_text()))
+                                       indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        text = render(json.loads(SNAP.read_text(encoding="utf-8")), json.loads(MEAS.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if args.write:
-        OUT.write_text(text)
-    if args.check and (not OUT.exists() or OUT.read_text() != text):
+        OUT.write_text(text, encoding="utf-8")
+    if args.check and (not OUT.exists() or OUT.read_text(encoding="utf-8") != text):
         print("docs/TOOLKIT_ENGINE_STATUS.md is out of date: run scripts/gen_toolkit_matrix.py --write", file=sys.stderr)
         return 1
     return 0
