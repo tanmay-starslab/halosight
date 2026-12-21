@@ -63,6 +63,9 @@ export function auditToolArgs(
   input: Record<string, unknown>,
   spec: AskToolArgSpec,
 ): { ignored: string[]; unsupported: string[] } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { ignored: [], unsupported: [] };
+  }
   const ignored: string[] = [];
   const unsupported: string[] = [];
   for (const key of Object.keys(input)) {
@@ -126,7 +129,8 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     const obj = st.activeObject;
     const toKpc = unitToKpcFactor(obj.unit);
     const halfBoxPhys = obj.boxSize * 0.5;
-    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    const rawBKpc = st.ray.impactB * halfBoxPhys * toKpc;
+    const bKpc = Number.isFinite(rawBKpc) ? Math.max(0, rawBKpc) : 0;
     const activeTab = host.getActiveRightTab(host.spectra.el);
     const topIons = host.spectra
       .getActiveSpectra()
@@ -349,7 +353,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const applied: Record<string, unknown> = {};
       if (typeof input.emission_line === 'string') {
         const lineId = input.emission_line.trim() as EmissionLineId;
-        if (lineId in EMISSION_LINE_MAP) {
+        if (Object.hasOwn(EMISSION_LINE_MAP, lineId)) {
           store.patch({ renderMode: 'emission', activeEmissionLine: lineId });
           applied.emission_line = lineId;
           applied.mode = 'emission';
@@ -395,7 +399,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           'edge-on': 'edge-on',
           sightline: 'iso',
         };
-        const mapped = presetMap[input.preset];
+        const mapped = Object.hasOwn(presetMap, input.preset) ? presetMap[input.preset] : undefined;
         if (mapped) {
           host.viewport.setCameraPreset(mapped);
           applied.preset = input.preset;
@@ -431,26 +435,27 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       if (typeof input.central === 'boolean') {
         rows = rows.filter((o) => o.central === input.central);
       }
-      if (typeof input.logMstar_min === 'number') {
-        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar >= (input.logMstar_min as number));
-      }
-      if (typeof input.logMstar_max === 'number') {
-        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar <= (input.logMstar_max as number));
-      }
-      if (typeof input.logM200c_min === 'number') {
-        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c >= (input.logM200c_min as number));
-      }
-      if (typeof input.logM200c_max === 'number') {
-        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c <= (input.logM200c_max as number));
-      }
-      if (typeof input.sfr_min === 'number') {
-        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr >= (input.sfr_min as number));
-      }
-      if (typeof input.sfr_max === 'number') {
-        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr <= (input.sfr_max as number));
+      for (const [key, getter] of [
+        ['logMstar_min', (o: (typeof all)[number]) => o.mstar],
+        ['logMstar_max', (o: (typeof all)[number]) => o.mstar],
+        ['logM200c_min', (o: (typeof all)[number]) => o.m200c],
+        ['logM200c_max', (o: (typeof all)[number]) => o.m200c],
+        ['sfr_min', (o: (typeof all)[number]) => o.sfr],
+        ['sfr_max', (o: (typeof all)[number]) => o.sfr],
+      ] as const) {
+        const raw = input[key];
+        if (typeof raw !== 'number') continue;
+        if (!Number.isFinite(raw)) {
+          return { ok: false, error: `Invalid non-finite numeric filter '${key}'` };
+        }
+        const isMin = key.endsWith('_min');
+        rows = rows.filter((o) => {
+          const val = getter(o);
+          return typeof val === 'number' && Number.isFinite(val) && (isMin ? val >= raw : val <= raw);
+        });
       }
       if (typeof input.query === 'string' && input.query.trim()) {
-        const tokens = input.query.trim().toLowerCase().split(/\s+/);
+        const tokens = input.query.trim().slice(0, 200).toLowerCase().split(/\s+/).slice(0, 16);
         rows = rows.filter((o) => {
           const hay = `${o.id} ${o.rawId ?? ''} ${o.name} ${o.suite} ${o.scale}`.toLowerCase();
           return tokens.every((tok) => hay.includes(tok));
@@ -546,8 +551,11 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     }
 
     if (name === 'search_sightlines') {
+      if (input.query != null && (typeof input.query !== 'object' || Array.isArray(input.query))) {
+        return { ok: false, error: 'search_sightlines query must be an object' };
+      }
       const q = (input.query ?? {}) as Record<string, unknown>;
-      const ion = typeof q.ion === 'string' ? q.ion.trim() : 'OVI';
+      const ion = typeof q.ion === 'string' && q.ion.trim() ? q.ion.trim() : 'OVI';
       const entries = host.spectra.getActiveAnalysisCatalogEntries();
       if (entries.length === 0) {
         return {
@@ -557,15 +565,35 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
           note: 'No hosted sightline catalog is loaded for the current object yet.',
         };
       }
+      for (const key of ['n_min', 'n_max', 'logN_min', 'logN_max'] as const) {
+        if (typeof q[key] === 'number' && !Number.isFinite(q[key])) {
+          return { ok: false, ion, error: `Invalid non-finite numeric filter 'query.${key}'` };
+        }
+      }
+      let bRange: [number, number] | null = null;
+      if (q.b_kpc != null) {
+        if (!Array.isArray(q.b_kpc) || q.b_kpc.length !== 2) {
+          return { ok: false, ion, error: 'query.b_kpc must be a [min, max] pair' };
+        }
+        const bLo = Number(q.b_kpc[0]);
+        const bHi = Number(q.b_kpc[1]);
+        if (!Number.isFinite(bLo) || !Number.isFinite(bHi) || bLo > bHi) {
+          return { ok: false, ion, error: 'query.b_kpc must contain finite numbers with min <= max' };
+        }
+        bRange = [bLo, bHi];
+      }
+      const ownVal = <T>(obj: Record<string, T> | undefined, key: string): T | undefined =>
+        obj && typeof obj === 'object' && Object.hasOwn(obj, key) ? obj[key] : undefined;
       let filtered = entries.map((e) => {
+        const logNVal = ownVal(e.logN, ion);
+        const logNAodVal = ownVal(e.logN_aod, ion);
         const logN =
-          (typeof e.logN?.[ion] === 'number' && Number.isFinite(e.logN[ion])
-            ? e.logN[ion]
-            : undefined) ??
-          (typeof e.logN_aod?.[ion] === 'number' && Number.isFinite(e.logN_aod[ion])
-            ? e.logN_aod[ion]
-            : undefined);
-        const nRaw = e.ions?.[ion]?.n_comp ?? e.n_fit?.[ion];
+          (typeof logNVal === 'number' && Number.isFinite(logNVal) ? logNVal : undefined) ??
+          (typeof logNAodVal === 'number' && Number.isFinite(logNAodVal) ? logNAodVal : undefined);
+        const ionEntry = ownVal(e.ions, ion);
+        const nRaw =
+          (ionEntry && typeof ionEntry === 'object' ? ionEntry.n_comp : undefined) ??
+          ownVal(e.n_fit, ion);
         return {
           id: e.id,
           b_kpc: e.b_kpc,
@@ -604,8 +632,8 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       if (typeof q.logN_max === 'number') {
         filtered = filtered.filter((r) => r.logN !== null && r.logN <= (q.logN_max as number));
       }
-      if (Array.isArray(q.b_kpc) && q.b_kpc.length === 2) {
-        const [bLo, bHi] = q.b_kpc.map(Number);
+      if (bRange) {
+        const [bLo, bHi] = bRange;
         filtered = filtered.filter((r) => r.b_kpc >= bLo && r.b_kpc <= bHi);
       }
       if (typeof q.orientation === 'string' && q.orientation.trim()) {
@@ -713,7 +741,8 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const st = store.get();
       const obj = st.activeObject;
       const toKpc = unitToKpcFactor(obj.unit);
-      const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * toKpc);
+      const rawHalfBox = obj.boxSize * 0.5 * toKpc;
+      const halfBoxKpc = Number.isFinite(rawHalfBox) ? Math.max(1e-3, rawHalfBox) : 100;
       const bKpc = typeof input.b_kpc === 'number' && Number.isFinite(input.b_kpc) ? input.b_kpc : 50;
       const az =
         typeof input.azimuth_deg === 'number' && Number.isFinite(input.azimuth_deg)
@@ -740,13 +769,18 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     name: string,
     input: Record<string, unknown>,
   ): Promise<Record<string, unknown>> => {
+    if (input != null && (typeof input !== 'object' || Array.isArray(input))) {
+      return { ok: false, error: 'Tool input must be an object' };
+    }
+    const safeInput = input ?? {};
     if (Object.hasOwn(ASK_UNSUPPORTED_TOOLS, name)) {
       return { ok: false, error: ASK_UNSUPPORTED_TOOLS[name] };
     }
     const spec = Object.hasOwn(ASK_TOOL_ARGS, name) ? ASK_TOOL_ARGS[name] : undefined;
-    const audit = spec ? auditToolArgs(input, spec) : { ignored: [], unsupported: [] };
-    const query = input.query;
-    const querySpec = ASK_TOOL_ARGS[`${name}.query`];
+    const audit = spec ? auditToolArgs(safeInput, spec) : { ignored: [], unsupported: [] };
+    const query = safeInput.query;
+    const querySpecKey = `${name}.query`;
+    const querySpec = Object.hasOwn(ASK_TOOL_ARGS, querySpecKey) ? ASK_TOOL_ARGS[querySpecKey] : undefined;
     if (querySpec && query && typeof query === 'object' && !Array.isArray(query)) {
       const q = auditToolArgs(query as Record<string, unknown>, querySpec);
       audit.ignored.push(...q.ignored.map((k) => `query.${k}`));
@@ -764,7 +798,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         unsupported: audit.unsupported,
       };
     }
-    const result = await runAskTool(name, input);
+    const result = await runAskTool(name, safeInput);
     const branchIgnored = Array.isArray(result.ignored) ? (result.ignored as string[]) : [];
     const ignored = [...audit.ignored, ...branchIgnored];
     if (ignored.length === 0) return result;

@@ -151,6 +151,21 @@ const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
 /** Byte budget for the messages of one request; the server rejects more than 49,152 (chat.rs max_bytes). */
 export const REMOTE_REQUEST_BYTES = 45_000;
+/** Hard cap on a single remote JSON or SSE response body so runaway payloads cannot stall the UI. */
+export const MAX_REMOTE_RESPONSE_BYTES = 512 * 1024;
+/** Hard cap on a single buffered SSE event frame before dropping/aborting the stream. */
+export const MAX_SSE_EVENT_BYTES = 128 * 1024;
+/** Hard cap on rendered assistant message characters. */
+export const MAX_ASSISTANT_MESSAGE_CHARS = 32_000;
+/** Hard cap on DOM message bubbles retained in the drawer log. */
+export const MAX_LOG_MESSAGES = 120;
+const MAX_CONTENT_BLOCKS = 64;
+const MAX_TOOL_CALLS_PER_ROUND = 16;
+const MAX_MARKDOWN_LINES = 500;
+const MAX_TABLE_ROWS = 200;
+const MAX_TABLE_COLS = 24;
+const MAX_RETRY_AFTER_SEC = 3600;
+const MAX_PROBE_RESPONSE_BYTES = 64 * 1024;
 const TRUNCATED_TOOL_RESULT = '{"truncated":true,"note":"older tool result removed to fit the request size limit"}';
 export const MAX_COMPOSER_HEIGHT_PX = 120;
 export const ASK_DRAWER_MIN_WIDTH_PX = 320;
@@ -615,6 +630,7 @@ export function resolveConfiguredApiBase(explicit?: string): string | null {
 }
 
 export function safeSerializeToolResult(value: unknown, maxChars = 7800): string {
+  const safeMax = Number.isFinite(maxChars) && maxChars > 0 ? Math.trunc(maxChars) : 7800;
   // Objects on the path from the root: only these make a cycle; repeated shared objects are fine.
   const ancestors: object[] = [];
   try {
@@ -632,7 +648,7 @@ export function safeSerializeToolResult(value: unknown, maxChars = 7800): string
       return val;
     });
     if (typeof raw === 'string') {
-      return raw.length <= maxChars ? raw : truncateJson(JSON.parse(raw) as unknown, maxChars);
+      return raw.length <= safeMax ? raw : truncateJson(JSON.parse(raw) as unknown, safeMax);
     }
   } catch {
     // Fall through to safe fallback payload.
@@ -640,14 +656,18 @@ export function safeSerializeToolResult(value: unknown, maxChars = 7800): string
   return JSON.stringify({ ok: false, error: 'Tool result could not be serialized' });
 }
 
-/** Shorten arrays and strings until the JSON fits, so the model always gets valid JSON marked truncated. */
+/** Shorten arrays, object key counts, and strings until the JSON fits, so the model always gets valid JSON marked truncated. */
 function truncateJson(value: unknown, maxChars: number): string {
   const shrink = (v: unknown, items: number, chars: number, depth: number): unknown => {
     if (typeof v === 'string') return v.length > chars ? `${v.slice(0, chars)}…` : v;
     if (Array.isArray(v)) return v.slice(0, items).map((x) => shrink(x, items, chars, depth + 1));
     if (v !== null && typeof v === 'object') {
       if (depth > 6) return '[…]';
-      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shrink(x, items, chars, depth + 1)]));
+      return Object.fromEntries(
+        Object.entries(v)
+          .slice(0, items)
+          .map(([k, x]) => [k, shrink(x, items, chars, depth + 1)]),
+      );
     }
     return v;
   };
@@ -661,6 +681,417 @@ function truncateJson(value: unknown, maxChars: number): string {
   }
   const ok = isPlainObject ? (value as Record<string, unknown>).ok : undefined;
   return JSON.stringify({ ...(typeof ok === 'boolean' ? { ok } : {}), truncated: true, note: 'tool result too large to return' });
+}
+
+export type ParsedChatPayloadResult =
+  | { ok: true; payload: unknown }
+  | { ok: false; error: 'aborted' | 'too_large' | 'invalid_json' | 'stream_error'; detail?: string };
+
+interface SseAccumulator {
+  blocks: Array<Record<string, unknown>>;
+  stopReason: string | null;
+  quota?: unknown;
+  usage?: unknown;
+  answer?: string;
+  sawValidFrame: boolean;
+  errorDetail?: string;
+  totalBytes: number;
+  maxBytes: number;
+}
+
+function createSseAccumulator(maxBytes: number): SseAccumulator {
+  return {
+    blocks: [],
+    stopReason: null,
+    sawValidFrame: false,
+    totalBytes: 0,
+    maxBytes,
+  };
+}
+
+function applySseFrame(acc: SseAccumulator, eventName: string, dataLines: string[]): 'ok' | 'error' | 'too_large' {
+  if (dataLines.length === 0) return 'ok';
+  const rawData = dataLines.join('\n').trim();
+  if (!rawData || rawData === '[DONE]') return 'ok';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawData);
+  } catch {
+    return 'ok';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'ok';
+  }
+  const obj = parsed as Record<string, unknown>;
+  const effectiveEvent = eventName || (typeof obj.type === 'string' ? obj.type : '');
+
+  if (effectiveEvent === 'error') {
+    const detail =
+      typeof obj.detail === 'string'
+        ? obj.detail
+        : typeof obj.error === 'string'
+          ? obj.error
+          : obj.error && typeof obj.error === 'object' && typeof (obj.error as Record<string, unknown>).message === 'string'
+            ? String((obj.error as Record<string, unknown>).message)
+            : 'Stream error';
+    acc.errorDetail = detail.slice(0, 400);
+    return 'error';
+  }
+
+  if (effectiveEvent === 'message_start') {
+    acc.sawValidFrame = true;
+    return 'ok';
+  }
+
+  if (effectiveEvent === 'content_block') {
+    acc.sawValidFrame = true;
+    const rawBlock =
+      obj.block && typeof obj.block === 'object' && !Array.isArray(obj.block)
+        ? (obj.block as Record<string, unknown>)
+        : typeof obj.type === 'string'
+          ? obj
+          : null;
+    if (!rawBlock) return 'ok';
+    const rawIdx = typeof obj.index === 'number' && Number.isInteger(obj.index) && obj.index >= 0 ? obj.index : acc.blocks.length;
+    if (rawIdx >= MAX_CONTENT_BLOCKS) return 'ok';
+    acc.blocks[rawIdx] = rawBlock;
+    return 'ok';
+  }
+
+  if (effectiveEvent === 'content_block_start') {
+    acc.sawValidFrame = true;
+    const rawBlock =
+      obj.content_block && typeof obj.content_block === 'object' && !Array.isArray(obj.content_block)
+        ? (obj.content_block as Record<string, unknown>)
+        : null;
+    const rawIdx = typeof obj.index === 'number' && Number.isInteger(obj.index) && obj.index >= 0 ? obj.index : acc.blocks.length;
+    if (rawBlock && rawIdx < MAX_CONTENT_BLOCKS) {
+      acc.blocks[rawIdx] = { ...rawBlock };
+    }
+    return 'ok';
+  }
+
+  if (effectiveEvent === 'content_block_delta') {
+    acc.sawValidFrame = true;
+    const delta = obj.delta && typeof obj.delta === 'object' && !Array.isArray(obj.delta)
+      ? (obj.delta as Record<string, unknown>)
+      : null;
+    const rawIdx = typeof obj.index === 'number' && Number.isInteger(obj.index) && obj.index >= 0 ? obj.index : 0;
+    if (delta && delta.type === 'text_delta' && typeof delta.text === 'string' && rawIdx < MAX_CONTENT_BLOCKS) {
+      const existing = acc.blocks[rawIdx];
+      const prevText = existing && existing.type === 'text' && typeof existing.text === 'string' ? existing.text : '';
+      const combined = prevText + delta.text;
+      if (combined.length > MAX_ASSISTANT_MESSAGE_CHARS + 1024) {
+        acc.blocks[rawIdx] = { type: 'text', text: combined.slice(0, MAX_ASSISTANT_MESSAGE_CHARS + 1024) };
+        return 'too_large';
+      }
+      acc.blocks[rawIdx] = { type: 'text', text: combined };
+    }
+    return 'ok';
+  }
+
+  if (effectiveEvent === 'message_stop' || effectiveEvent === 'message_delta') {
+    acc.sawValidFrame = true;
+    const stopCandidate =
+      typeof obj.stop_reason === 'string'
+        ? obj.stop_reason
+        : obj.delta && typeof obj.delta === 'object' && typeof (obj.delta as Record<string, unknown>).stop_reason === 'string'
+          ? String((obj.delta as Record<string, unknown>).stop_reason)
+          : null;
+    if (stopCandidate !== null) {
+      acc.stopReason = stopCandidate;
+    }
+    if (obj.quota && typeof obj.quota === 'object' && !Array.isArray(obj.quota)) {
+      acc.quota = obj.quota;
+    }
+    if (obj.usage && typeof obj.usage === 'object' && !Array.isArray(obj.usage)) {
+      acc.usage = obj.usage;
+    }
+    if (typeof obj.answer === 'string') {
+      acc.answer = obj.answer;
+    }
+    return 'ok';
+  }
+
+  return 'ok';
+}
+
+function finalizeSseAccumulator(acc: SseAccumulator): ParsedChatPayloadResult {
+  if (acc.errorDetail && acc.blocks.filter(Boolean).length === 0 && !acc.answer) {
+    return { ok: false, error: 'stream_error', detail: acc.errorDetail };
+  }
+  const content = acc.blocks.filter((b): b is Record<string, unknown> => Boolean(b));
+  if (!acc.sawValidFrame && content.length === 0 && !acc.answer) {
+    return { ok: false, error: 'invalid_json' };
+  }
+  return {
+    ok: true,
+    payload: {
+      content,
+      stop_reason: acc.stopReason,
+      ...(acc.quota !== undefined ? { quota: acc.quota } : {}),
+      ...(acc.usage !== undefined ? { usage: acc.usage } : {}),
+      ...(acc.answer !== undefined ? { answer: acc.answer } : {}),
+    },
+  };
+}
+
+function consumeSseLines(
+  state: { eventName: string; dataLines: string[]; eventBytes: number },
+  acc: SseAccumulator,
+  lines: string[],
+  flushTrailing: boolean,
+): 'ok' | 'error' | 'too_large' {
+  const flushEvent = (): 'ok' | 'error' | 'too_large' => {
+    const status = applySseFrame(acc, state.eventName, state.dataLines);
+    state.eventName = '';
+    state.dataLines = [];
+    state.eventBytes = 0;
+    return status;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') {
+      const status = flushEvent();
+      if (status !== 'ok') return status;
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    const colonIdx = line.indexOf(':');
+    const field = colonIdx >= 0 ? line.slice(0, colonIdx) : line;
+    let value = colonIdx >= 0 ? line.slice(colonIdx + 1) : '';
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') {
+      state.eventName = value.trim().slice(0, 64);
+    } else if (field === 'data') {
+      state.eventBytes += value.length;
+      if (state.eventBytes > MAX_SSE_EVENT_BYTES) {
+        return 'too_large';
+      }
+      state.dataLines.push(value);
+    }
+  }
+
+  if (flushTrailing && (state.dataLines.length > 0 || state.eventName)) {
+    return flushEvent();
+  }
+  return 'ok';
+}
+
+/**
+ * Parses an SSE text payload (matching `crates/cgs-server/src/chat.rs` events) into the
+ * same normalized object shape as a JSON `/api/chat` response. Never throws on malformed frames.
+ */
+export function parseSseChatPayload(
+  rawSse: string,
+  maxBytes = MAX_REMOTE_RESPONSE_BYTES,
+): ParsedChatPayloadResult {
+  const encoder = new TextEncoder();
+  const safeMax = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : MAX_REMOTE_RESPONSE_BYTES;
+  if (encoder.encode(rawSse).byteLength > safeMax) {
+    return { ok: false, error: 'too_large' };
+  }
+  const acc = createSseAccumulator(safeMax);
+  const state = { eventName: '', dataLines: [] as string[], eventBytes: 0 };
+  const lines = rawSse.replace(/\r\n?/g, '\n').split('\n');
+  const status = consumeSseLines(state, acc, lines, true);
+  if (status === 'too_large') return { ok: false, error: 'too_large' };
+  if (status === 'error') return { ok: false, error: 'stream_error', detail: acc.errorDetail };
+  return finalizeSseAccumulator(acc);
+}
+
+function safeCancelReader(reader: ReadableStreamDefaultReader<Uint8Array> | null): void {
+  if (!reader) return;
+  try {
+    void Promise.resolve(reader.cancel()).catch(() => {});
+  } catch {
+    // Ignore stream cancellation failures
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<{ aborted: true } | { aborted: false; value: T }> {
+  if (signal?.aborted) {
+    return Promise.resolve({ aborted: true });
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      resolve({ aborted: true });
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        resolve({ aborted: false, value });
+      },
+      (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+    );
+  });
+}
+
+function parseJsonSafe(rawText: string): ParsedChatPayloadResult {
+  try {
+    return { ok: true, payload: JSON.parse(rawText) };
+  } catch {
+    return { ok: false, error: 'invalid_json' };
+  }
+}
+
+/**
+ * Reads a `/api/chat` (or status) HTTP response as bounded JSON or SSE stream.
+ * Cancels the underlying reader on abort or oversize payload and always releases locks/listeners.
+ */
+export async function readChatResponsePayload(
+  res: Response,
+  signal?: AbortSignal,
+  maxBytes = MAX_REMOTE_RESPONSE_BYTES,
+): Promise<ParsedChatPayloadResult> {
+  if (signal?.aborted) {
+    return { ok: false, error: 'aborted' };
+  }
+  const safeMax = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : MAX_REMOTE_RESPONSE_BYTES;
+  const contentLengthRaw = res.headers?.get?.('content-length');
+  if (contentLengthRaw) {
+    const contentLength = Number.parseInt(contentLengthRaw, 10);
+    if (Number.isFinite(contentLength) && contentLength > safeMax) {
+      try {
+        void Promise.resolve(res.body?.cancel?.()).catch(() => {});
+      } catch {
+        // Ignore cancel failures
+      }
+      return { ok: false, error: 'too_large' };
+    }
+  }
+
+  const contentType = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+  const isSse = contentType.includes('text/event-stream');
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    const onAbort = () => safeCancelReader(reader);
+    try {
+      reader = res.body.getReader();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const decoder = new TextDecoder('utf-8', { fatal: false });
+      let totalBytes = 0;
+
+      if (isSse) {
+        const acc = createSseAccumulator(safeMax);
+        const state = { eventName: '', dataLines: [] as string[], eventBytes: 0 };
+        let carry = '';
+        while (true) {
+          const step = await raceWithAbort(reader.read(), signal);
+          if (step.aborted) {
+            safeCancelReader(reader);
+            return { ok: false, error: 'aborted' };
+          }
+          const { done, value } = step.value;
+          if (done) break;
+          if (value) {
+            totalBytes += value.byteLength;
+            if (totalBytes > safeMax) {
+              safeCancelReader(reader);
+              return { ok: false, error: 'too_large' };
+            }
+            carry += decoder.decode(value, { stream: true });
+            // Keep a trailing CR in carry so a CRLF split across chunks never creates a spurious blank line.
+            const normalized = carry.replace(/\r\n/g, '\n').replace(/\r(?!$)/g, '\n');
+            const parts = normalized.split('\n');
+            carry = parts.pop() ?? '';
+            if (carry.length > MAX_SSE_EVENT_BYTES) {
+              safeCancelReader(reader);
+              return { ok: false, error: 'too_large' };
+            }
+            const status = consumeSseLines(state, acc, parts, false);
+            if (status === 'too_large') {
+              safeCancelReader(reader);
+              return { ok: false, error: 'too_large' };
+            }
+            if (status === 'error') {
+              safeCancelReader(reader);
+              return { ok: false, error: 'stream_error', detail: acc.errorDetail };
+            }
+          }
+        }
+        carry += decoder.decode();
+        const tailLines = carry ? carry.replace(/\r\n?/g, '\n').split('\n') : [];
+        const tailStatus = consumeSseLines(state, acc, tailLines, true);
+        if (tailStatus === 'too_large') return { ok: false, error: 'too_large' };
+        if (tailStatus === 'error') return { ok: false, error: 'stream_error', detail: acc.errorDetail };
+        return finalizeSseAccumulator(acc);
+      }
+
+      const chunks: string[] = [];
+      while (true) {
+        const step = await raceWithAbort(reader.read(), signal);
+        if (step.aborted) {
+          safeCancelReader(reader);
+          return { ok: false, error: 'aborted' };
+        }
+        const { done, value } = step.value;
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > safeMax) {
+            safeCancelReader(reader);
+            return { ok: false, error: 'too_large' };
+          }
+          chunks.push(decoder.decode(value, { stream: true }));
+        }
+      }
+      chunks.push(decoder.decode());
+      return parseJsonSafe(chunks.join(''));
+    } catch {
+      if (signal?.aborted) {
+        safeCancelReader(reader);
+        return { ok: false, error: 'aborted' };
+      }
+      return { ok: false, error: 'invalid_json' };
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      try {
+        reader?.releaseLock();
+      } catch {
+        // Ignore release errors after cancel/error
+      }
+    }
+  }
+
+  if (typeof res.text === 'function') {
+    try {
+      const step = await raceWithAbort(res.text(), signal);
+      if (step.aborted) return { ok: false, error: 'aborted' };
+      const rawText = step.value;
+      if (new TextEncoder().encode(rawText).byteLength > safeMax) {
+        return { ok: false, error: 'too_large' };
+      }
+      return isSse ? parseSseChatPayload(rawText, safeMax) : parseJsonSafe(rawText);
+    } catch {
+      return signal?.aborted ? { ok: false, error: 'aborted' } : { ok: false, error: 'invalid_json' };
+    }
+  }
+
+  if (typeof res.json === 'function') {
+    try {
+      const step = await raceWithAbort(res.json(), signal);
+      if (step.aborted) return { ok: false, error: 'aborted' };
+      return { ok: true, payload: step.value };
+    } catch {
+      return signal?.aborted ? { ok: false, error: 'aborted' } : { ok: false, error: 'invalid_json' };
+    }
+  }
+
+  return { ok: false, error: 'invalid_json' };
 }
 
 function utf8Bytes(value: unknown): number {
@@ -759,7 +1190,7 @@ function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
   table.className = 'ask-msg-table';
   const addRow = (parent: HTMLElement, cells: string[], tag: 'th' | 'td') => {
     const tr = document.createElement('tr');
-    for (const cell of cells) {
+    for (const cell of cells.slice(0, MAX_TABLE_COLS)) {
       const el = document.createElement(tag);
       appendInlineFormatted(el, cell);
       tr.appendChild(el);
@@ -769,7 +1200,7 @@ function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
   const thead = document.createElement('thead');
   addRow(thead, header, 'th');
   const tbody = document.createElement('tbody');
-  for (const r of rows) addRow(tbody, r, 'td');
+  for (const r of rows.slice(0, MAX_TABLE_ROWS)) addRow(tbody, r, 'td');
   table.appendChild(thead);
   table.appendChild(tbody);
   wrap.appendChild(table);
@@ -777,7 +1208,9 @@ function buildMarkdownTable(header: string[], rows: string[][]): HTMLElement {
 }
 
 export function appendMarkdownParagraph(container: HTMLElement, block: string): void {
-  const rawLines = block.replace(/\r\n?/g, '\n').split('\n');
+  const allLines = block.replace(/\r\n?/g, '\n').split('\n');
+  const truncatedLines = allLines.length > MAX_MARKDOWN_LINES;
+  const rawLines = truncatedLines ? allLines.slice(0, MAX_MARKDOWN_LINES) : allLines;
   if (rawLines.every((l) => l.trim() === '')) return;
 
   let curList: HTMLUListElement | HTMLOListElement | null = null;
@@ -912,28 +1345,38 @@ export function appendMarkdownParagraph(container: HTMLElement, block: string): 
   }
   flushPara();
   flushList();
+  if (truncatedLines) {
+    const note = document.createElement('p');
+    note.className = 'ask-msg-note';
+    note.textContent = '[Output truncated at display limit]';
+    container.appendChild(note);
+  }
+}
+
+function clipText(value: string, maxLen: number): string {
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
 }
 
 function buildContextSnapshotPrefix(ctx: AskStudioContext): string {
   const parts: string[] = [
-    `scale=${ctx.scale}`,
-    `g=${ctx.galaxyName}`,
-    `suite=${ctx.suite}`,
+    `scale=${clipText(ctx.scale, 24)}`,
+    `g=${clipText(ctx.galaxyName, 120)}`,
+    `suite=${clipText(ctx.suite, 64)}`,
     `z=${formatRedshift(ctx.redshift)}`,
     `b=${Number.isFinite(ctx.bKpc) ? ctx.bKpc.toFixed(1) : '0'}kpc`,
   ];
   if (ctx.sightlineId) {
-    parts.push(`s=${ctx.sightlineId}`);
+    parts.push(`s=${clipText(String(ctx.sightlineId), 120)}`);
   }
   if (typeof ctx.azimuthDeg === 'number' && Number.isFinite(ctx.azimuthDeg)) {
     parts.push(`az=${Math.round(ctx.azimuthDeg)}deg`);
   }
-  parts.push(`tab=${ctx.activeTab}`);
+  parts.push(`tab=${clipText(ctx.activeTab, 32)}`);
   if (ctx.activeField) {
-    parts.push(`field=${ctx.activeField}`);
+    parts.push(`field=${clipText(String(ctx.activeField), 40)}`);
   }
   if (ctx.renderMode) {
-    parts.push(`mode=${ctx.renderMode}`);
+    parts.push(`mode=${clipText(String(ctx.renderMode), 40)}`);
   }
   if (typeof ctx.mstar === 'number' && Number.isFinite(ctx.mstar)) {
     parts.push(`logMstar=${ctx.mstar.toFixed(2)}`);
@@ -962,26 +1405,27 @@ function buildContextSnapshotPrefix(ctx: AskStudioContext): string {
 }
 
 function describeToolAction(name: string, input: Record<string, unknown>): string {
-  switch (name) {
+  const safeName = clipText(String(name ?? ''), 60);
+  switch (safeName) {
     case 'show_3d': {
-      const species = typeof input.species === 'string' ? input.species : null;
-      const preset = typeof input.preset === 'string' ? input.preset : null;
+      const species = typeof input.species === 'string' ? clipText(input.species, 40) : null;
+      const preset = typeof input.preset === 'string' ? clipText(input.preset, 40) : null;
       const bits = ['3D View', species, preset].filter(Boolean);
       return bits.join(' ');
     }
     case 'set_view': {
-      const tab = typeof input.tab === 'string' ? input.tab : 'spectra';
+      const tab = typeof input.tab === 'string' ? clipText(input.tab, 40) : 'spectra';
       return `Switched view to ${tab}`;
     }
     case 'select_galaxy': {
-      return `Selected ${String(input.id ?? 'target')}`;
+      return `Selected ${clipText(String(input.id ?? 'target'), 80)}`;
     }
     case 'select_sightline': {
-      return `Loaded sightline ${String(input.id ?? '')}`.trim();
+      return `Loaded sightline ${clipText(String(input.id ?? ''), 80)}`.trim();
     }
     case 'search_sightlines': {
-      const q = input.query as Record<string, unknown> | undefined;
-      const ion = typeof q?.ion === 'string' ? q.ion : 'sightlines';
+      const q = input.query && typeof input.query === 'object' ? (input.query as Record<string, unknown>) : undefined;
+      const ion = typeof q?.ion === 'string' ? clipText(q.ion, 24) : 'sightlines';
       return `Searched ${ion} sightlines`;
     }
     case 'set_instrument':
@@ -993,7 +1437,7 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
     case 'get_page_state':
       return 'Read live studio state';
     case 'open_lab': {
-      const lab = typeof input.lab === 'string' ? input.lab : '';
+      const lab = typeof input.lab === 'string' ? clipText(input.lab, 60) : '';
       const labLabels: Record<string, string> = {
         disk_ism: 'Disk & ISM HI/H2 Lab',
         multi_messenger: 'Multi-Messenger X-ray/SZ/FRB Lab',
@@ -1013,10 +1457,13 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
         scaling_explorer: 'Catalog Scaling Explorer',
         merger_history: 'Merger History & SMBH Timeline',
       };
-      return `Opened ${labLabels[lab] ?? (lab.replace(/_/g, ' ') || 'Studio Lab')}`;
+      const label = Object.hasOwn(labLabels, lab)
+        ? labLabels[lab]
+        : lab.replace(/_/g, ' ') || 'Studio Lab';
+      return `Opened ${label}`;
     }
     default:
-      return name.replace(/_/g, ' ');
+      return safeName.replace(/_/g, ' ') || 'tool';
   }
 }
 
@@ -2656,6 +3103,12 @@ export class AskChatDrawer {
   private skeletonPhaseEl!: HTMLElement;
   private chipButtons: HTMLButtonElement[] = [];
   private phaseTimers: number[] = [];
+  private feedbackTimers = new Set<number>();
+  private btnFeedbackTimers = new WeakMap<HTMLElement, number>();
+  private openRafId: number | null = null;
+  private probeController: AbortController | null = null;
+  private probeTimer: number | null = null;
+  private destroyed = false;
 
   private opened = false;
   private busy = false;
@@ -2717,12 +3170,12 @@ export class AskChatDrawer {
       if (ctx && typeof ctx === 'object') {
         return {
           ...ctx,
-          scale: ctx.scale || 'CGM',
-          galaxyName: ctx.galaxyName || 'Active Target',
-          suite: ctx.suite || 'TNG50-1',
+          scale: typeof ctx.scale === 'string' && ctx.scale.trim() ? ctx.scale : 'CGM',
+          galaxyName: typeof ctx.galaxyName === 'string' && ctx.galaxyName.trim() ? ctx.galaxyName : 'Active Target',
+          suite: typeof ctx.suite === 'string' && ctx.suite.trim() ? ctx.suite : 'TNG50-1',
           redshift: Number.isFinite(ctx.redshift) ? ctx.redshift : 0,
           bKpc: Number.isFinite(ctx.bKpc) ? ctx.bKpc : 0,
-          activeTab: ctx.activeTab || 'spectra',
+          activeTab: typeof ctx.activeTab === 'string' && ctx.activeTab.trim() ? ctx.activeTab : 'spectra',
           topIons: Array.isArray(ctx.topIons) ? ctx.topIons : [],
         };
       }
@@ -2995,12 +3448,14 @@ export class AskChatDrawer {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', finish);
         window.removeEventListener('pointercancel', finish);
+        window.removeEventListener('blur', finish);
       };
 
       this.activeResizeCleanup = finish;
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', finish);
       window.addEventListener('pointercancel', finish);
+      window.addEventListener('blur', finish);
     });
 
     this.resizeHandleEl?.addEventListener('keydown', (e) => {
@@ -3176,28 +3631,94 @@ export class AskChatDrawer {
     this.skeletonPhaseEl.textContent = label;
   }
 
-  private clearPhaseTimers(): void {
-    for (const id of this.phaseTimers) {
+  private scheduleTimer(fn: () => void, ms: number): number | null {
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      return window.setTimeout(fn, ms);
+    }
+    if (typeof setTimeout === 'function') {
+      return Number(setTimeout(fn, ms));
+    }
+    return null;
+  }
+
+  private cancelTimer(id: number): void {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
       window.clearTimeout(id);
+    } else if (typeof clearTimeout === 'function') {
+      clearTimeout(id);
+    }
+  }
+
+  private scheduleButtonFeedback(btn: HTMLElement, onReset: () => void, ms = 1500): void {
+    const prev = this.btnFeedbackTimers?.get(btn);
+    if (prev !== undefined) {
+      this.cancelTimer(prev);
+      this.feedbackTimers?.delete(prev);
+    }
+    let timerId: number | null = null;
+    timerId = this.scheduleTimer(() => {
+      if (timerId !== null) {
+        this.feedbackTimers?.delete(timerId);
+        if (this.btnFeedbackTimers?.get(btn) === timerId) {
+          this.btnFeedbackTimers.delete(btn);
+        }
+      }
+      if (!this.destroyed) {
+        onReset();
+      }
+    }, ms);
+    if (timerId !== null) {
+      this.feedbackTimers?.add(timerId);
+      this.btnFeedbackTimers?.set(btn, timerId);
+    }
+  }
+
+  private clearFeedbackTimers(): void {
+    if (!this.feedbackTimers) return;
+    for (const id of this.feedbackTimers) {
+      this.cancelTimer(id);
+    }
+    this.feedbackTimers.clear();
+  }
+
+  private clearPhaseTimers(): void {
+    if (!this.phaseTimers) return;
+    for (const id of this.phaseTimers) {
+      this.cancelTimer(id);
     }
     this.phaseTimers = [];
+  }
+
+  private cancelOpenRaf(): void {
+    if (this.openRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.openRafId);
+      }
+      this.openRafId = null;
+    }
+  }
+
+  private abortProbe(): void {
+    if (this.probeTimer !== null) {
+      this.cancelTimer(this.probeTimer);
+      this.probeTimer = null;
+    }
+    const ctrl = this.probeController;
+    this.probeController = null;
+    ctrl?.abort();
   }
 
   private startLoadingPhases(): void {
     this.clearPhaseTimers();
     this.setLoadingPhase(ASK_LOADING_PHASES[0]);
-    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
-      this.phaseTimers.push(
-        window.setTimeout(() => {
-          if (this.busy) this.setLoadingPhase(ASK_LOADING_PHASES[1]);
-        }, 900),
-      );
-      this.phaseTimers.push(
-        window.setTimeout(() => {
-          if (this.busy) this.setLoadingPhase(ASK_LOADING_PHASES[2]);
-        }, 2200),
-      );
-    }
+    const t1 = this.scheduleTimer(() => {
+      if (this.busy && !this.destroyed) this.setLoadingPhase(ASK_LOADING_PHASES[1]);
+    }, 900);
+    const t2 = this.scheduleTimer(() => {
+      if (this.busy && !this.destroyed) this.setLoadingPhase(ASK_LOADING_PHASES[2]);
+    }, 2200);
+    if (t1 !== null) this.phaseTimers.push(t1);
+    if (t2 !== null) this.phaseTimers.push(t2);
   }
 
   private setBusy(next: boolean): void {
@@ -3224,6 +3745,15 @@ export class AskChatDrawer {
     }
   }
 
+  private pruneLogMessages(): void {
+    if (typeof this.logEl.querySelectorAll !== 'function') return;
+    const nodes = Array.from(this.logEl.querySelectorAll('.ask-msg'));
+    const overflow = nodes.length - MAX_LOG_MESSAGES;
+    for (let i = 0; i < overflow; i++) {
+      nodes[i]?.remove();
+    }
+  }
+
   private appendUserMessage(text: string): void {
     this.emptyEl.remove();
     const bubble = document.createElement('div');
@@ -3231,6 +3761,7 @@ export class AskChatDrawer {
     bubble.setAttribute('data-ask-msg', 'user');
     bubble.textContent = text;
     this.logEl.insertBefore(bubble, this.skeletonEl.isConnected ? this.skeletonEl : null);
+    this.pruneLogMessages();
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
@@ -3355,13 +3886,13 @@ export class AskChatDrawer {
           bibBtn.addEventListener('click', () => {
             uisfx.play('click');
             void copyTextToClipboard(entry.bibtex).then((ok) => {
-              if (!ok) return;
+              if (!ok || this.destroyed) return;
               bibBtn.classList.add('is-copied');
               bibBtn.textContent = 'Copied';
-              window.setTimeout(() => {
+              this.scheduleButtonFeedback(bibBtn, () => {
                 bibBtn.classList.remove('is-copied');
                 bibBtn.textContent = 'BibTeX';
-              }, 1500);
+              });
             });
           });
 
@@ -3440,12 +3971,13 @@ export class AskChatDrawer {
       uisfx.play('click');
       // Clipboard API is missing on plain-http LAN origins; report what really happened.
       void copyTextToClipboard(plain).then((ok) => {
+        if (this.destroyed) return;
         copyBtn.classList.toggle('is-copied', ok);
         copyLabel.textContent = ok ? 'Copied' : 'Copy failed';
-        window.setTimeout(() => {
+        this.scheduleButtonFeedback(copyBtn, () => {
           copyBtn.classList.remove('is-copied');
           copyLabel.textContent = 'Copy';
-        }, 1500);
+        });
       });
     });
     tools.appendChild(copyBtn);
@@ -3497,10 +4029,12 @@ export class AskChatDrawer {
     bubble.appendChild(metaRow);
 
     this.logEl.insertBefore(bubble, this.skeletonEl.isConnected ? this.skeletonEl : null);
+    this.pruneLogMessages();
     this.logEl.scrollTop = this.logEl.scrollHeight;
   }
 
   private clearConversation(): void {
+    this.clearFeedbackTimers();
     this.history = [];
     this.remoteHistory = [];
     this.undoBtnEl = null;
@@ -3510,31 +4044,28 @@ export class AskChatDrawer {
   }
 
   private applyQuotaPayload(raw: unknown): void {
-    if (!raw || typeof raw !== 'object') return;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
     const q = raw as Record<string, unknown>;
-    const used = Number(q.client_daily_used);
-    const limit = Number(q.client_daily_limit);
-    if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return;
+    const used = q.client_daily_used;
+    const limit = q.client_daily_limit;
+    if (typeof used !== 'number' || !Number.isFinite(used)) return;
+    if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0) return;
+    const optNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
     this.quota = {
       clientDailyUsed: Math.max(0, Math.trunc(used)),
       clientDailyLimit: Math.max(1, Math.trunc(limit)),
-      globalDailyUsed: Number.isFinite(Number(q.global_daily_used))
-        ? Number(q.global_daily_used)
-        : undefined,
-      globalDailyLimit: Number.isFinite(Number(q.global_daily_limit))
-        ? Number(q.global_daily_limit)
-        : undefined,
-      burstRemaining: Number.isFinite(Number(q.burst_remaining))
-        ? Number(q.burst_remaining)
-        : undefined,
-      burstLimit: Number.isFinite(Number(q.burst_limit)) ? Number(q.burst_limit) : undefined,
-      perHourLimit: Number.isFinite(Number(q.per_hour_limit))
-        ? Number(q.per_hour_limit)
-        : undefined,
+      globalDailyUsed: optNum(q.global_daily_used),
+      globalDailyLimit: optNum(q.global_daily_limit),
+      burstRemaining: optNum(q.burst_remaining),
+      burstLimit: optNum(q.burst_limit),
+      perHourLimit: optNum(q.per_hour_limit),
     };
   }
 
-  private async probeRemoteEndpoint(force = false): Promise<boolean> {
+  private async probeRemoteEndpoint(force = false, turnSignal?: AbortSignal): Promise<boolean> {
+    if (this.destroyed || turnSignal?.aborted) {
+      return false;
+    }
     if (this.apiBase === null) {
       this.remoteAvailable = false;
       this.remoteChecked = true;
@@ -3542,16 +4073,38 @@ export class AskChatDrawer {
       return false;
     }
     if (this.remoteChecked && !force) return this.remoteAvailable;
+    this.abortProbe();
     this.remoteChecked = true;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3000);
+    this.probeController = controller;
+    const timer = this.scheduleTimer(() => controller.abort(), 3000);
+    this.probeTimer = timer;
+    const onTurnAbort = () => {
+      if (this.probeTimer === timer && timer !== null) {
+        this.probeTimer = null;
+      }
+      if (timer !== null) this.cancelTimer(timer);
+      controller.abort();
+    };
+    if (turnSignal) {
+      if (turnSignal.aborted) {
+        onTurnAbort();
+      } else {
+        turnSignal.addEventListener('abort', onTurnAbort, { once: true });
+      }
+    }
     try {
       const statusRes = await this.fetchImpl(`${this.apiBase}/api/chat/status`, {
         cache: 'no-store',
         signal: controller.signal,
       });
+      if (controller.signal.aborted || this.destroyed) return false;
       if (statusRes.ok) {
-        const data = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
+        const parsed = await readChatResponsePayload(statusRes, controller.signal, MAX_PROBE_RESPONSE_BYTES);
+        if (controller.signal.aborted || this.destroyed || this.probeController !== controller) return false;
+        const data = parsed.ok && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)
+          ? (parsed.payload as Record<string, unknown>)
+          : {};
         this.remoteAvailable = Boolean(data.enabled);
         this.applyQuotaPayload(data);
         return this.remoteAvailable;
@@ -3561,17 +4114,31 @@ export class AskChatDrawer {
         cache: 'no-store',
         signal: controller.signal,
       });
+      if (controller.signal.aborted || this.destroyed) return false;
       if (healthRes.ok) {
-        const data = (await healthRes.json().catch(() => ({}))) as { chat?: { claude?: boolean } };
+        const parsed = await readChatResponsePayload(healthRes, controller.signal, MAX_PROBE_RESPONSE_BYTES);
+        if (controller.signal.aborted || this.destroyed || this.probeController !== controller) return false;
+        const data = parsed.ok && parsed.payload && typeof parsed.payload === 'object' && !Array.isArray(parsed.payload)
+          ? (parsed.payload as { chat?: { claude?: boolean } })
+          : {};
         this.remoteAvailable = Boolean(data?.chat?.claude);
       } else {
         this.remoteAvailable = false;
       }
     } catch {
-      this.remoteAvailable = false;
+      if (this.probeController === controller && !this.destroyed) {
+        this.remoteAvailable = false;
+      }
     } finally {
-      window.clearTimeout(timer);
-      this.syncModeIndicator();
+      if (timer !== null) this.cancelTimer(timer);
+      if (this.probeTimer === timer) this.probeTimer = null;
+      turnSignal?.removeEventListener('abort', onTurnAbort);
+      if (this.probeController === controller) {
+        this.probeController = null;
+        if (!this.destroyed) {
+          this.syncModeIndicator();
+        }
+      }
     }
     return this.remoteAvailable;
   }
@@ -3579,19 +4146,27 @@ export class AskChatDrawer {
   private async postChatTurn(
     messages: RemoteMessage[],
     turnSignal: AbortSignal,
-  ): Promise<{ res: Response; payload: unknown }> {
+  ): Promise<{
+    res: Response;
+    payload: unknown;
+    readError?: 'aborted' | 'too_large' | 'invalid_json' | 'stream_error';
+    readDetail?: string;
+  }> {
     const controller = new AbortController();
     let timedOut = false;
-    const onTurnAbort = () => controller.abort();
-    if (turnSignal.aborted) {
-      controller.abort();
-    } else {
-      turnSignal.addEventListener('abort', onTurnAbort, { once: true });
-    }
-    const timer = window.setTimeout(() => {
+    const timer = this.scheduleTimer(() => {
       timedOut = true;
       controller.abort();
     }, REMOTE_TIMEOUT_MS);
+    const onTurnAbort = () => {
+      if (timer !== null) this.cancelTimer(timer);
+      controller.abort();
+    };
+    if (turnSignal.aborted) {
+      onTurnAbort();
+    } else {
+      turnSignal.addEventListener('abort', onTurnAbort, { once: true });
+    }
     try {
       const res = await this.fetchImpl(`${this.apiBase}/api/chat`, {
         method: 'POST',
@@ -3600,22 +4175,21 @@ export class AskChatDrawer {
         signal: controller.signal,
       });
       // Read the body while the timer and turn abort are still armed; a stalled body must not hang the turn.
-      const payload = await new Promise<unknown>((resolve) => {
-        if (controller.signal.aborted) return resolve(null);
-        controller.signal.addEventListener('abort', () => resolve(null), { once: true });
-        res.json().then(resolve, () => resolve(null));
-      });
+      const parsed = await readChatResponsePayload(res, controller.signal, MAX_REMOTE_RESPONSE_BYTES);
       if (timedOut && !turnSignal.aborted) {
         throw Object.assign(new Error('Request timed out'), { isTimeout: true });
       }
-      return { res, payload };
+      if (parsed.ok) {
+        return { res, payload: parsed.payload };
+      }
+      return { res, payload: null, readError: parsed.error, readDetail: parsed.detail };
     } catch (err) {
       if (timedOut && !turnSignal.aborted) {
         throw Object.assign(new Error('Request timed out'), { isTimeout: true });
       }
       throw err;
     } finally {
-      window.clearTimeout(timer);
+      if (timer !== null) this.cancelTimer(timer);
       turnSignal.removeEventListener('abort', onTurnAbort);
     }
   }
@@ -3645,18 +4219,18 @@ export class AskChatDrawer {
       for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
         if (turnSignal.aborted) return { kind: 'aborted' };
         working.splice(0, working.length, ...fitRemoteMessages(working));
-        const { res, payload: body } = await this.postChatTurn(working, turnSignal);
-        if (turnSignal.aborted) return { kind: 'aborted' };
+        const { res, payload: body, readError, readDetail } = await this.postChatTurn(working, turnSignal);
+        if (turnSignal.aborted || readError === 'aborted') return { kind: 'aborted' };
         if (res.status === 429 || res.status === 503) {
-          const retryHeader = res.headers.get('retry-after');
+          const retryHeader = res.headers?.get?.('retry-after');
           const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : NaN;
           const retryAfterSec =
             Number.isFinite(parsedRetry) && parsedRetry > 0
-              ? parsedRetry
+              ? Math.min(MAX_RETRY_AFTER_SEC, parsedRetry)
               : res.status === 429
                 ? 30
                 : 5;
-          const errJson = body as { detail?: string } | null;
+          const errJson = body && typeof body === 'object' && !Array.isArray(body) ? (body as { detail?: string }) : null;
           return {
             kind: 'rate_limited',
             status: res.status,
@@ -3665,10 +4239,9 @@ export class AskChatDrawer {
           };
         }
         if (!res.ok) {
-          const errJson = body as {
-            detail?: string;
-            error?: string;
-          } | null;
+          const errJson = body && typeof body === 'object' && !Array.isArray(body)
+            ? (body as { detail?: string; error?: string })
+            : null;
           const detail =
             typeof errJson?.detail === 'string'
               ? errJson.detail
@@ -3676,8 +4249,9 @@ export class AskChatDrawer {
                 ? errJson.error
                 : '';
           const turnStart = working.findIndex(isPlainUserTurn);
-          const lastQuestion = working.length - 1 - [...working].reverse().findIndex(isPlainUserTurn);
-          if (!droppedHistory && isRemoteSizeError(res.status, detail) && lastQuestion > turnStart) {
+          const revIdx = [...working].reverse().findIndex(isPlainUserTurn);
+          const lastQuestion = revIdx >= 0 ? working.length - 1 - revIdx : -1;
+          if (!droppedHistory && isRemoteSizeError(res.status, detail) && turnStart >= 0 && lastQuestion > turnStart) {
             // Too much history: forget earlier turns and resend this one; tools that ran are not re-run.
             droppedHistory = true;
             this.remoteHistory = [];
@@ -3687,17 +4261,32 @@ export class AskChatDrawer {
           }
           return {
             kind: 'error',
-            reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail}` : ''}).`,
+            reason: `Claude AI request failed (HTTP ${res.status}${detail ? `: ${detail.slice(0, 240)}` : ''}).`,
             markUnavailable: res.status === 401 || res.status === 403 || res.status >= 500,
           };
         }
 
-        const payload = body as {
-          content?: Array<Record<string, unknown>>;
-          stop_reason?: string | null;
-          answer?: string;
-          quota?: Record<string, unknown>;
-        } | null;
+        if (readError === 'too_large') {
+          return {
+            kind: 'error',
+            reason: 'Claude AI response exceeded the size limit.',
+          };
+        }
+        if (readError === 'stream_error') {
+          return {
+            kind: 'error',
+            reason: readDetail ? `Claude AI stream failed: ${readDetail.slice(0, 240)}.` : 'Claude AI stream failed.',
+          };
+        }
+
+        const payload = body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as {
+              content?: Array<Record<string, unknown>>;
+              stop_reason?: string | null;
+              answer?: string;
+              quota?: Record<string, unknown>;
+            })
+          : null;
         if (turnSignal.aborted) return { kind: 'aborted' };
         if (!payload) {
           return {
@@ -3712,20 +4301,27 @@ export class AskChatDrawer {
         }
 
         const blocks: RemoteContentBlock[] = [];
+        let toolUseCount = 0;
         if (Array.isArray(payload.content)) {
-          for (const rawBlock of payload.content) {
-            if (!rawBlock || typeof rawBlock !== 'object') continue;
+          for (const rawBlock of payload.content.slice(0, MAX_CONTENT_BLOCKS)) {
+            if (!rawBlock || typeof rawBlock !== 'object' || Array.isArray(rawBlock)) continue;
             const bType = rawBlock.type;
             if (bType === 'text' && typeof rawBlock.text === 'string') {
               blocks.push({ type: 'text', text: rawBlock.text });
             } else if (
               bType === 'tool_use' &&
+              toolUseCount < MAX_TOOL_CALLS_PER_ROUND &&
               typeof rawBlock.id === 'string' &&
+              rawBlock.id.trim().length > 0 &&
+              rawBlock.id.length <= 256 &&
               typeof rawBlock.name === 'string' &&
+              rawBlock.name.trim().length > 0 &&
+              rawBlock.name.length <= 128 &&
               rawBlock.input &&
               typeof rawBlock.input === 'object' &&
               !Array.isArray(rawBlock.input)
             ) {
+              toolUseCount += 1;
               blocks.push({
                 type: 'tool_use',
                 id: rawBlock.id,
@@ -3806,8 +4402,13 @@ export class AskChatDrawer {
           };
         }
 
+        const wasTextTruncated = text.length > MAX_ASSISTANT_MESSAGE_CHARS;
+        if (wasTextTruncated) {
+          text = `${text.slice(0, MAX_ASSISTANT_MESSAGE_CHARS).trimEnd()}\n\n[Response truncated at size limit]`;
+        }
+
         const finalAssistantContent: string | RemoteContentBlock[] =
-          blocks.length > 0 && toolUseBlocks.length === 0 ? blocks : text;
+          !wasTextTruncated && blocks.length > 0 && toolUseBlocks.length === 0 ? blocks : text;
         working.push({ role: 'assistant', content: finalAssistantContent });
 
         const wantsExplainerAction =
@@ -3870,6 +4471,7 @@ export class AskChatDrawer {
   };
 
   open(): void {
+    if (this.destroyed) return;
     if (this.opened) {
       this.refreshContextBanner();
       this.inputEl.focus();
@@ -3889,15 +4491,21 @@ export class AskChatDrawer {
     if (this.apiBase !== null) {
       void this.probeRemoteEndpoint(true);
     }
-    requestAnimationFrame(() => {
-      if (this.opened) {
-        this.inputEl.focus({ preventScroll: true });
-      }
-    });
+    this.cancelOpenRaf();
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.opened && !this.destroyed) {
+          this.inputEl.focus({ preventScroll: true });
+        }
+      });
+    }
   }
 
   close(): void {
     this.activeResizeCleanup?.();
+    this.cancelOpenRaf();
+    this.abortProbe();
     if (!this.opened) return;
     document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.focusTrap?.deactivate({ restoreFocus: false });
@@ -3906,6 +4514,8 @@ export class AskChatDrawer {
     this.activeTurnController = null;
     if (this.busy) {
       this.setBusy(false);
+    } else {
+      this.clearPhaseTimers();
     }
     this.el.classList.remove('open');
     this.el.hidden = true;
@@ -3931,11 +4541,20 @@ export class AskChatDrawer {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.activeResizeCleanup?.();
+    this.cancelOpenRaf();
+    this.abortProbe();
+    this.clearFeedbackTimers();
     document.removeEventListener('keydown', this.onDocumentKeyDown);
     this.close();
     this.activeTurnController?.abort();
     this.activeTurnController = null;
+    if (this.busy) {
+      this.setBusy(false);
+    } else {
+      this.clearPhaseTimers();
+    }
     this.focusTrap?.destroy();
     this.focusTrap = null;
     this.el.remove();
@@ -3943,7 +4562,7 @@ export class AskChatDrawer {
 
   async askQuestion(q: string): Promise<void> {
     const clean = String(q ?? '').trim();
-    if (!clean || this.busy) return;
+    if (!clean || this.busy || this.destroyed) return;
     if (!this.opened) {
       this.open();
     }
@@ -3973,12 +4592,12 @@ export class AskChatDrawer {
     let aborted = false;
     try {
       if (this.apiBase !== null) {
-        await this.probeRemoteEndpoint();
-        if (turnController.signal.aborted) {
+        await this.probeRemoteEndpoint(false, turnController.signal);
+        if (turnController.signal.aborted || this.destroyed) {
           aborted = true;
         } else if (this.remoteAvailable) {
           const outcome = await this.queryRemoteEndpoint(clean, ctx, turnController.signal, turn);
-          if (outcome.kind === 'aborted' || turnController.signal.aborted) {
+          if (outcome.kind === 'aborted' || turnController.signal.aborted || this.destroyed) {
             aborted = true;
           } else if (outcome.kind === 'ok') {
             reply = outcome.reply;
@@ -4006,7 +4625,7 @@ export class AskChatDrawer {
           }
         }
       }
-      if (!aborted && !reply) {
+      if (!aborted && !reply && !this.destroyed) {
         const localReply = answerLocally(clean, ctx);
         if (!this.localConfigHintShown && !localReply.notice) {
           this.localConfigHintShown = true;
@@ -4026,7 +4645,16 @@ export class AskChatDrawer {
       }
     }
 
-    const undo = turn.snapshot?.changed() ? turn.snapshot : undefined;
+    if (this.destroyed) {
+      return;
+    }
+
+    let undo: AskUndoSnapshot | undefined;
+    try {
+      undo = turn.snapshot?.changed() ? turn.snapshot : undefined;
+    } catch {
+      undo = undefined;
+    }
     if (aborted || turnController.signal.aborted || !reply) {
       // Tools may already have changed the app before the stop; say so instead of leaving no trace.
       if (turn.tools.length > 0) {
@@ -4043,7 +4671,7 @@ export class AskChatDrawer {
       { role: 'user', content: clean },
       {
         role: 'assistant',
-        content: [reply.heading, ...reply.paragraphs].filter(Boolean).join('\n'),
+        content: [reply.heading, ...reply.paragraphs].filter(Boolean).join('\n').slice(0, MAX_ASSISTANT_MESSAGE_CHARS),
       },
     );
     if (this.history.length > 24) {
@@ -4052,7 +4680,7 @@ export class AskChatDrawer {
 
     this.appendBotMessage(reply, clean);
     uisfx.play('select');
-    if (this.opened) {
+    if (this.opened && !this.destroyed) {
       this.inputEl.focus({ preventScroll: true });
     }
   }
