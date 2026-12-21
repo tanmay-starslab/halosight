@@ -57,15 +57,25 @@ function readRecentStudioLabIds(): string[] {
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim();
+      if (!clean || clean.length > 128 || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= STUDIO_RECENT_LIMIT) break;
+    }
+    return out;
   } catch {
     return [];
   }
 }
 
 function recordRecentStudioLabId(id: string): void {
-  const clean = id.trim();
-  if (!clean) return;
+  const clean = typeof id === 'string' ? id.trim() : '';
+  if (!clean || clean.length > 128) return;
   const next = [clean, ...readRecentStudioLabIds().filter((x) => x !== clean)].slice(
     0,
     STUDIO_RECENT_LIMIT,
@@ -373,6 +383,7 @@ export class StudioWorkspace {
   private readonly actions: LabsHubActions;
   private readonly onOpenLabsHub?: () => void;
   private active = false;
+  private destroyed = false;
   private category: LabsHubCategoryId = 'all';
   private starredOnly = false;
   private query = '';
@@ -381,6 +392,7 @@ export class StudioWorkspace {
   private starredBtnEl!: HTMLButtonElement;
   private searchEl!: HTMLInputElement;
   private unsubFavorites: (() => void) | null = null;
+  private syncPillsRafId: number | null = null;
 
   constructor(opts: StudioWorkspaceOptions) {
     ensureStudioWorkspaceStyles();
@@ -396,9 +408,19 @@ export class StudioWorkspace {
     this.render();
     this.renderCards();
     this.unsubFavorites = subscribeLabFavorites(() => {
+      if (this.destroyed) return;
       this.syncStarredPill();
       this.renderCards();
     });
+  }
+
+  private invokeAction(key: string | undefined): void {
+    if (this.destroyed || !key || !this.actions) return;
+    if (!Object.prototype.hasOwnProperty.call(this.actions, key)) return;
+    const fn = this.actions[key as keyof LabsHubActions];
+    if (typeof fn !== 'function') return;
+    uisfx.play('popover-open');
+    fn();
   }
 
   private render(): void {
@@ -407,7 +429,7 @@ export class StudioWorkspace {
         <button
           type="button"
           class="cgs-studio-cat-btn"
-          data-cat="${c.id}"
+          data-cat="${escapeHtml(c.id)}"
           aria-pressed="${c.id === this.category && !this.starredOnly ? 'true' : 'false'}"
           data-tooltip="Show ${escapeHtml(c.label)} labs"
         >${escapeHtml(c.label)}</button>
@@ -495,20 +517,18 @@ export class StudioWorkspace {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-studio-action]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const key = btn.dataset.studioAction as keyof LabsHubActions | undefined;
-        if (key && this.actions[key]) {
-          uisfx.play('popover-open');
-          this.actions[key]?.();
-        }
+        this.invokeAction(btn.dataset.studioAction);
       });
     });
 
     this.el.querySelector('[data-action="browse-all-labs"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('popover-open');
       this.onOpenLabsHub?.();
     });
 
     this.starredBtnEl.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.starredOnly = !this.starredOnly;
       uisfx.play('select');
       this.syncCategoryPills();
@@ -518,7 +538,9 @@ export class StudioWorkspace {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-cat]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextCat = btn.dataset.cat as LabsHubCategoryId;
+        if (this.destroyed) return;
+        const nextCat = btn.dataset.cat as LabsHubCategoryId | undefined;
+        if (!nextCat || !LABS_HUB_CATEGORIES.some((c) => c.id === nextCat)) return;
         this.category = nextCat;
         this.starredOnly = false;
         this.syncCategoryPills();
@@ -529,7 +551,9 @@ export class StudioWorkspace {
     });
 
     this.gridEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
       const clearBtn = target.closest<HTMLButtonElement>('[data-action="clear-studio-filter"]');
       if (clearBtn) {
         this.starredOnly = false;
@@ -548,14 +572,14 @@ export class StudioWorkspace {
         e.stopPropagation();
         const favId = starBtn.dataset.favoriteId;
         if (!favId) return;
-        const wasFocused = document.activeElement === starBtn;
+        const wasFocused = typeof document !== 'undefined' && document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
-        if (wasFocused) {
+        if (wasFocused && !this.destroyed) {
           const nextBtn = Array.from(
             this.gridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
           ).find((b) => b.dataset.favoriteId === favId);
-          (nextBtn ?? this.starredBtnEl).focus();
+          (nextBtn ?? this.starredBtnEl)?.focus?.();
         }
         return;
       }
@@ -566,16 +590,21 @@ export class StudioWorkspace {
           recordRecentStudioLabId(labId);
           this.renderCards();
         }
-        const key = cardBtn.dataset.labAction as keyof LabsHubActions | undefined;
-        if (key && this.actions[key]) {
-          uisfx.play('popover-open');
-          this.actions[key]?.();
-        }
+        this.invokeAction(cardBtn.dataset.labAction);
       }
     });
 
     this.searchEl.addEventListener('input', () => {
+      if (this.destroyed) return;
       this.query = this.searchEl.value;
+      this.renderCards();
+    });
+    this.searchEl.addEventListener('keydown', (e) => {
+      if (this.destroyed || e.key !== 'Escape') return;
+      if (!this.searchEl.value && !this.query) return;
+      e.stopPropagation();
+      this.query = '';
+      this.searchEl.value = '';
       this.renderCards();
     });
 
@@ -584,6 +613,7 @@ export class StudioWorkspace {
   }
 
   private syncStarredPill(): void {
+    if (this.destroyed || !this.starredBtnEl) return;
     const favorites = getLabFavorites();
     const starredCount = LABS_HUB_CATALOG.filter((e) => favorites.has(favoriteKeyForLab(e.id))).length;
     this.starredBtnEl.dataset.tooltip = `Show only your starred labs (${starredCount} starred; standalone toolkits are starred in Labs Hub)`;
@@ -591,6 +621,7 @@ export class StudioWorkspace {
   }
 
   private syncCategoryPills(): void {
+    if (this.destroyed || !this.catsEl) return;
     let activeBtn: HTMLButtonElement | null = null;
     this.catsEl.querySelectorAll<HTMLButtonElement>('[data-cat]').forEach((b) => {
       const isSelected = !this.starredOnly && b.dataset.cat === this.category;
@@ -652,6 +683,7 @@ export class StudioWorkspace {
   }
 
   private renderCards(): void {
+    if (this.destroyed || !this.gridEl) return;
     const favorites = getLabFavorites();
     const filtered = this.getVisibleEntries();
 
@@ -680,7 +712,7 @@ export class StudioWorkspace {
           : `<span class="cgs-studio-card-icon${labGlassIcon ? ' is-glass' : ''}" aria-hidden="true">${labGlassIcon ?? iconSvg(entry.icon, 20)}</span>`;
         return `
           <div class="cgs-studio-card-shell${starred ? ' is-starred' : ''}" data-lab-id="${escapeHtml(entry.id)}">
-            <button type="button" class="cgs-studio-card" data-lab-action="${entry.actionKey}" data-lab-id="${escapeHtml(entry.id)}">
+            <button type="button" class="cgs-studio-card" data-lab-action="${escapeHtml(entry.actionKey)}" data-lab-id="${escapeHtml(entry.id)}">
               <span class="cgs-studio-card-head">
                 ${iconMarkup}
                 <span>${escapeHtml(entry.title)}</span>
@@ -705,13 +737,32 @@ export class StudioWorkspace {
       .join('');
   }
 
+  private cancelSyncPillsRaf(): void {
+    if (this.syncPillsRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.syncPillsRafId);
+    }
+    this.syncPillsRafId = null;
+  }
+
   setActive(next: boolean): void {
-    if (this.active === next) return;
+    if (this.destroyed || this.active === next) return;
     this.active = next;
     this.el.classList.toggle('active', next);
     if (next) {
       this.renderCards();
-      requestAnimationFrame(() => this.syncCategoryPills());
+      this.cancelSyncPillsRaf();
+      if (typeof requestAnimationFrame === 'function') {
+        this.syncPillsRafId = requestAnimationFrame(() => {
+          this.syncPillsRafId = null;
+          if (!this.destroyed && this.active) {
+            this.syncCategoryPills();
+          }
+        });
+      } else {
+        this.syncCategoryPills();
+      }
+    } else {
+      this.cancelSyncPillsRaf();
     }
   }
 
@@ -720,9 +771,15 @@ export class StudioWorkspace {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.active = false;
+    this.cancelSyncPillsRaf();
     this.unsubFavorites?.();
     this.unsubFavorites = null;
-    disconnectSwipePillIndicator(this.catsEl);
-    this.el.remove();
+    if (this.catsEl) {
+      disconnectSwipePillIndicator(this.catsEl);
+    }
+    this.el?.remove();
   }
 }
