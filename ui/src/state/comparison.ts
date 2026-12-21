@@ -71,9 +71,14 @@ function stopBlinkTimer(): void {
 function syncBlinkTimer(): void {
   stopBlinkTimer();
   if (compareMode !== 'blink' || !pinnedRef || typeof window === 'undefined') return;
-  const reduced =
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let reduced = false;
+  if (typeof window.matchMedia === 'function') {
+    try {
+      reduced = Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches);
+    } catch {
+      reduced = false;
+    }
+  }
   if (reduced) return; // Manual-first when user prefers reduced motion
   blinkTimer = window.setInterval(() => {
     blinkSide = blinkSide === 'active' ? 'ref' : 'active';

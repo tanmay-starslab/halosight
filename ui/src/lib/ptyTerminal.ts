@@ -93,9 +93,19 @@ export async function openPtyTerminal(
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
+  let exited = false;
+  let disposed = false;
   const safeFit = () => {
+    if (disposed) return;
     // Fitting a hidden (zero-size) host would shrink the PTY to the 2x10 minimum.
-    if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
+    if (
+      Number.isFinite(host.clientWidth) &&
+      Number.isFinite(host.clientHeight) &&
+      host.clientWidth > 0 &&
+      host.clientHeight > 0
+    ) {
+      fit.fit();
+    }
   };
   safeFit();
 
@@ -104,14 +114,14 @@ export async function openPtyTerminal(
   );
   socket.binaryType = 'arraybuffer';
   const send = (frame: object) => {
-    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
+    if (!disposed && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(frame));
   };
   socket.onmessage = (ev) => {
+    if (disposed) return;
     term.write(typeof ev.data === 'string' ? ev.data : new Uint8Array(ev.data as ArrayBuffer));
   };
-  let exited = false;
   socket.onclose = () => {
-    if (exited) return;
+    if (exited || disposed) return;
     exited = true;
     opts.onExit?.('Shell closed');
   };
@@ -120,25 +130,69 @@ export async function openPtyTerminal(
     for (let i = 0; i < d.length; i += 8192) send({ t: 'i', d: d.slice(i, i + 8192) });
   });
   // Window capture runs before the document-level focus traps. Shift+Tab is left to the browser.
-  const onTabCapture = (ev: KeyboardEvent) => routeShellTab(ev, host, (d) => send({ t: 'i', d }));
-  window.addEventListener('keydown', onTabCapture, true);
+  const onTabCapture = (ev: KeyboardEvent) => {
+    if (!disposed) routeShellTab(ev, host, (d) => send({ t: 'i', d }));
+  };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', onTabCapture, true);
+  }
   term.attachCustomKeyEventHandler((ev) => !(ev.key === 'Tab' && ev.shiftKey));
   const resizeSub = term.onResize(({ cols, rows }) => send({ t: 'r', c: cols, r: rows }));
 
-  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => safeFit()) : null;
-  ro?.observe(host);
-  const themeObs = new MutationObserver(() => {
-    term.options.theme = currentTheme();
-  });
-  themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+  let ro: ResizeObserver | null = null;
+  if (typeof ResizeObserver === 'function') {
+    try {
+      ro = new ResizeObserver(() => safeFit());
+      ro.observe(host);
+    } catch {
+      try {
+        ro?.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      ro = null;
+    }
+  }
+  let themeObs: MutationObserver | null = null;
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+    try {
+      themeObs = new MutationObserver(() => {
+        if (!disposed) term.options.theme = currentTheme();
+      });
+      themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    } catch {
+      try {
+        themeObs?.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      themeObs = null;
+    }
+  }
 
   return {
-    focus: () => term.focus(),
+    focus: () => {
+      if (!disposed) term.focus();
+    },
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       exited = true;
-      window.removeEventListener('keydown', onTabCapture, true);
-      ro?.disconnect();
-      themeObs.disconnect();
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('keydown', onTabCapture, true);
+      }
+      try {
+        ro?.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      ro = null;
+      try {
+        themeObs?.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      themeObs = null;
       inputSub.dispose();
       resizeSub.dispose();
       try {

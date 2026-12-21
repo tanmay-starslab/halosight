@@ -2191,6 +2191,7 @@ export class SettingsStore {
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private mediaQueryList: MediaQueryList | null = null;
   private mediaQueryHandler: (() => void) | null = null;
+  private mediaQueryLegacy = false;
   private domContentLoadedHandler: (() => void) | null = null;
   private lastPersistError: string | null = null;
 
@@ -2269,18 +2270,26 @@ export class SettingsStore {
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       try {
         const mq = window.matchMedia('(prefers-color-scheme: light)');
-        const onSchemeChange = () => {
-          if (this.state.themePreference === 'system') {
-            const nextTheme = resolveSystemTheme();
-            if (nextTheme !== this.state.theme) {
-              this.applyInternalPatch({ theme: nextTheme });
+        if (mq) {
+          const onSchemeChange = () => {
+            if (this.state.themePreference === 'system') {
+              const nextTheme = resolveSystemTheme();
+              if (nextTheme !== this.state.theme) {
+                this.applyInternalPatch({ theme: nextTheme });
+              }
             }
+          };
+          if (typeof mq.addEventListener === 'function') {
+            this.mediaQueryList = mq;
+            this.mediaQueryHandler = onSchemeChange;
+            this.mediaQueryLegacy = false;
+            mq.addEventListener('change', onSchemeChange);
+          } else if (typeof mq.addListener === 'function') {
+            this.mediaQueryList = mq;
+            this.mediaQueryHandler = onSchemeChange;
+            this.mediaQueryLegacy = true;
+            mq.addListener(onSchemeChange);
           }
-        };
-        if (typeof mq.addEventListener === 'function') {
-          this.mediaQueryList = mq;
-          this.mediaQueryHandler = onSchemeChange;
-          mq.addEventListener('change', onSchemeChange);
         }
       } catch {
         // ignore matchMedia errors in headless environments
@@ -2458,15 +2467,20 @@ export class SettingsStore {
           window.removeEventListener('storage', this.storageHandler);
         }
         this.storageHandler = null;
-        if (
-          this.mediaQueryList &&
-          this.mediaQueryHandler &&
-          typeof this.mediaQueryList.removeEventListener === 'function'
-        ) {
-          this.mediaQueryList.removeEventListener('change', this.mediaQueryHandler);
+        if (this.mediaQueryList && this.mediaQueryHandler) {
+          try {
+            if (this.mediaQueryLegacy && typeof this.mediaQueryList.removeListener === 'function') {
+              this.mediaQueryList.removeListener(this.mediaQueryHandler);
+            } else if (typeof this.mediaQueryList.removeEventListener === 'function') {
+              this.mediaQueryList.removeEventListener('change', this.mediaQueryHandler);
+            }
+          } catch {
+            // ignore matchMedia teardown errors in headless environments
+          }
         }
         this.mediaQueryList = null;
         this.mediaQueryHandler = null;
+        this.mediaQueryLegacy = false;
         if (
           this.domContentLoadedHandler &&
           typeof window !== 'undefined' &&

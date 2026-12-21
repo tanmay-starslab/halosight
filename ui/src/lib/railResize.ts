@@ -9,7 +9,8 @@ const STEP = 16;
 const STEP_BIG = 48;
 
 export function clampRailWidth(w: number, viewportWidth: number): number {
-  const max = Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewportWidth - MAIN_MIN));
+  const safeViewport = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 0;
+  const max = Math.max(RAIL_MIN, Math.min(RAIL_MAX, safeViewport - MAIN_MIN));
   return Math.max(RAIL_MIN, Math.min(max, Math.round(Number.isFinite(w) ? w : RAIL_DEFAULT)));
 }
 
@@ -43,12 +44,21 @@ export function installRailResize(rail: HTMLElement): () => void {
 
   // null = never dragged: the stylesheet default applies (296 px, 238 px on laptops), so no inline width is set.
   let width: number | null = readRailWidth();
-  const current = () => width ?? (Math.round(rail.getBoundingClientRect().width) || RAIL_DEFAULT);
+  const current = () => {
+    if (width !== null) return width;
+    const rectW = rail.getBoundingClientRect().width;
+    return Number.isFinite(rectW) && rectW > 0 ? Math.round(rectW) : RAIL_DEFAULT;
+  };
   let dragging = false;
+  let disposed = false;
 
-  const vw = () => window.innerWidth;
+  const vw = () =>
+    typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+      ? window.innerWidth
+      : 0;
   const enabled = () => vw() >= RAIL_RESIZE_MIN_VIEWPORT;
   const apply = () => {
+    if (disposed) return;
     const on = enabled();
     handle.hidden = !on;
     if (!on || width === null) rail.style.removeProperty('--cgs-rail-w');
@@ -59,11 +69,13 @@ export function installRailResize(rail: HTMLElement): () => void {
     handle.setAttribute('aria-valuenow', String(w));
   };
   const set = (w: number) => {
+    if (disposed) return;
     width = clampRailWidth(w, vw());
     apply();
   };
   const save = () => writeRailWidth(width);
   const reset = () => {
+    if (disposed) return;
     width = null;
     apply();
     writeRailWidth(null);
@@ -73,7 +85,9 @@ export function installRailResize(rail: HTMLElement): () => void {
     if (!dragging) return;
     dragging = false;
     rail.classList.remove('is-resizing');
-    document.body.classList.remove('rail-resizing');
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.remove('rail-resizing');
+    }
     if (ev) {
       try {
         handle.releasePointerCapture(ev.pointerId);
@@ -84,10 +98,12 @@ export function installRailResize(rail: HTMLElement): () => void {
     save(); // once per drag, not per move
   };
   const onDown = (ev: PointerEvent) => {
-    if (ev.button !== 0 || !enabled() || rail.classList.contains('collapsed')) return;
+    if (disposed || ev.button !== 0 || !enabled() || rail.classList.contains('collapsed')) return;
     dragging = true;
     rail.classList.add('is-resizing');
-    document.body.classList.add('rail-resizing');
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.classList.add('rail-resizing');
+    }
     try {
       handle.setPointerCapture(ev.pointerId);
     } catch {
@@ -96,9 +112,11 @@ export function installRailResize(rail: HTMLElement): () => void {
     ev.preventDefault();
   };
   const onMove = (ev: PointerEvent) => {
-    if (dragging) set(ev.clientX - rail.getBoundingClientRect().left);
+    if (dragging && !disposed) set(ev.clientX - rail.getBoundingClientRect().left);
   };
+  const onLostCapture = () => end();
   const onKey = (ev: KeyboardEvent) => {
+    if (disposed) return;
     const step = ev.shiftKey ? STEP_BIG : STEP;
     const cur = clampRailWidth(current(), vw());
     if (ev.key === 'ArrowLeft') set(cur - step);
@@ -110,25 +128,59 @@ export function installRailResize(rail: HTMLElement): () => void {
     ev.preventDefault();
     save();
   };
-  const onResize = () => apply();
+  const onResize = () => {
+    if (!disposed) apply();
+  };
 
   handle.addEventListener('pointerdown', onDown);
   handle.addEventListener('pointermove', onMove);
   handle.addEventListener('pointerup', end);
   handle.addEventListener('pointercancel', end);
-  handle.addEventListener('lostpointercapture', () => end());
+  handle.addEventListener('lostpointercapture', onLostCapture);
   handle.addEventListener('dblclick', reset);
   handle.addEventListener('keydown', onKey);
-  window.addEventListener('resize', onResize);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('resize', onResize);
+  }
   // The default width comes from CSS and changes with the window and the collapse state: keep aria-valuenow true.
-  const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(onResize);
-  ro?.observe(rail);
+  let ro: ResizeObserver | null = null;
+  if (typeof ResizeObserver === 'function') {
+    try {
+      ro = new ResizeObserver(onResize);
+      ro.observe(rail);
+    } catch {
+      try {
+        ro?.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      ro = null;
+    }
+  }
   apply();
 
   return () => {
+    if (disposed) return;
     end();
-    window.removeEventListener('resize', onResize);
-    ro?.disconnect();
+    disposed = true;
+    handle.removeEventListener('pointerdown', onDown);
+    handle.removeEventListener('pointermove', onMove);
+    handle.removeEventListener('pointerup', end);
+    handle.removeEventListener('pointercancel', end);
+    handle.removeEventListener('lostpointercapture', onLostCapture);
+    handle.removeEventListener('dblclick', reset);
+    handle.removeEventListener('keydown', onKey);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', onResize);
+    }
+    if (ro) {
+      try {
+        ro.disconnect();
+      } catch {
+        // ignore observer cleanup errors
+      }
+      ro = null;
+    }
     handle.remove();
     rail.style.removeProperty('--cgs-rail-w');
   };
