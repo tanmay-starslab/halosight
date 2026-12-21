@@ -10,6 +10,7 @@
 //!   fallback bricks first, then fine leaf bricks) with sightline priority boost, strict
 //!   LRU VRAM budget accounting, Beer-Lambert step scales, and packed `(B + 2)^3` ghost-apron stats.
 
+use crate::api_helpers::{bad_request, internal_error, truncate_error_value};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -24,13 +25,181 @@ use cgs_core::adaptive_svo::{
 };
 use cgs_core::volume::VolumeField;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const SVO_CACHE_MAX_ENTRIES: usize = 8;
+const MAX_SVO_OBJECT_ID_BYTES: usize = 128;
+const MAX_SVO_TAG_BYTES: usize = 64;
+const MAX_SVO_BOX_SIZE_KPC: f64 = 1.0e7;
+const MAX_SVO_COORD_ABS_KPC: f64 = 1.0e8;
+const MAX_SVO_CLIP_KPC: f64 = 1.0e9;
+const MIN_DIRECTION_NORM_SQ: f64 = 1.0e-24;
+
+#[inline]
+fn finite_or(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val
+    } else {
+        fallback
+    }
+}
+
+fn validate_optional_identifier(
+    name: &str,
+    raw: Option<&str>,
+    max_bytes: usize,
+) -> Result<(), String> {
+    let Some(s) = raw else {
+        return Ok(());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.len() > max_bytes {
+        return Err(format!("{name} must be at most {max_bytes} bytes"));
+    }
+    if trimmed.chars().any(char::is_control)
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('|')
+    {
+        return Err(format!(
+            "{name} must not contain control characters, path separators, traversal sequences, or '|'"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_box_size_kpc(box_size_kpc: Option<f64>) -> Result<(), String> {
+    if let Some(b) = box_size_kpc {
+        if !b.is_finite() || b <= 0.0 || b > MAX_SVO_BOX_SIZE_KPC {
+            return Err(format!(
+                "box_size_kpc must be a finite number in (0, {MAX_SVO_BOX_SIZE_KPC}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot_params(
+    object_id: Option<&str>,
+    scale: Option<&str>,
+    suite: Option<&str>,
+    box_size_kpc: Option<f64>,
+) -> Result<(), String> {
+    validate_optional_identifier("object_id", object_id, MAX_SVO_OBJECT_ID_BYTES)?;
+    validate_optional_identifier("scale", scale, MAX_SVO_TAG_BYTES)?;
+    validate_optional_identifier("suite", suite, MAX_SVO_TAG_BYTES)?;
+    validate_box_size_kpc(box_size_kpc)
+}
+
+fn validate_refinement_mode(raw: &str) -> Result<RefinementMode, String> {
+    if raw.len() > MAX_SVO_TAG_BYTES || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "refinement_mode must be at most {MAX_SVO_TAG_BYTES} bytes without control characters"
+        ));
+    }
+    Ok(RefinementMode::from_str_loose(raw))
+}
+
+fn validate_finite_clamped(name: &str, value: f64, min: f64, max: f64) -> Result<f64, String> {
+    if !value.is_finite() {
+        return Err(format!("{name} must be a finite number"));
+    }
+    Ok(value.clamp(min, max))
+}
+
+fn validate_slice_axis(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x" => Ok("x"),
+        "y" => Ok("y"),
+        "z" => Ok("z"),
+        _ => Err(format!(
+            "Unknown slice_axis '{}'; expected x, y, or z",
+            truncate_error_value(raw, 32)
+        )),
+    }
+}
+
+fn validate_unit_vector(name: &str, v: [f64; 3]) -> Result<(), String> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return Err(format!("{name} components must be finite"));
+    }
+    let norm_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if !norm_sq.is_finite() || norm_sq <= MIN_DIRECTION_NORM_SQ {
+        return Err(format!("{name} must be a non-zero finite vector"));
+    }
+    Ok(())
+}
+
+fn validate_camera_frustum(cam: &CameraFrustum) -> Result<(), String> {
+    if !cam
+        .position_kpc
+        .iter()
+        .all(|c| c.is_finite() && c.abs() <= MAX_SVO_COORD_ABS_KPC)
+    {
+        return Err(format!(
+            "camera.position_kpc must be finite with |x| <= {MAX_SVO_COORD_ABS_KPC} kpc"
+        ));
+    }
+    validate_unit_vector("camera.forward", cam.forward)?;
+    validate_unit_vector("camera.up", cam.up)?;
+    if !cam.fov_y_deg.is_finite() || !(cam.fov_y_deg > 0.0 && cam.fov_y_deg < 180.0) {
+        return Err("camera.fov_y_deg must be a finite number in (0, 180)".to_string());
+    }
+    if !cam.aspect.is_finite() || cam.aspect <= 0.0 {
+        return Err("camera.aspect must be a finite positive number".to_string());
+    }
+    if !cam.near_kpc.is_finite() || cam.near_kpc <= 0.0 || cam.near_kpc > MAX_SVO_CLIP_KPC {
+        return Err(format!(
+            "camera.near_kpc must be a finite number in (0, {MAX_SVO_CLIP_KPC}]"
+        ));
+    }
+    if !cam.far_kpc.is_finite() || cam.far_kpc <= cam.near_kpc || cam.far_kpc > MAX_SVO_CLIP_KPC {
+        return Err(format!(
+            "camera.far_kpc must be finite with near_kpc < far_kpc <= {MAX_SVO_CLIP_KPC}"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sightline_ray(ray: Option<SightlineRay>) -> Result<(), String> {
+    let Some(r) = ray else {
+        return Ok(());
+    };
+    if !r
+        .origin_kpc
+        .iter()
+        .all(|c| c.is_finite() && c.abs() <= MAX_SVO_COORD_ABS_KPC)
+    {
+        return Err(format!(
+            "sightline.origin_kpc must be finite with |x| <= {MAX_SVO_COORD_ABS_KPC} kpc"
+        ));
+    }
+    validate_unit_vector("sightline.direction", r.direction)
+}
+
+fn parse_svo_scalar_field(
+    raw: &str,
+    context: &str,
+    stars_error: &str,
+) -> Result<VolumeField, String> {
+    let Some(field) = VolumeField::from_name(raw) else {
+        return Err(format!(
+            "Unknown {context} field '{}'",
+            truncate_error_value(raw, 64)
+        ));
+    };
+    if matches!(field, VolumeField::StarsGri) {
+        return Err(stars_error.to_string());
+    }
+    Ok(field)
+}
 
 /// Single-flight map coalescing concurrent cold-cache `AdaptiveSvo::build` calls for the same key.
 pub type SvoInflightMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>;
@@ -428,31 +597,58 @@ pub async fn svo_manifest_handler(
     Json(req): Json<SvoManifestRequest>,
 ) -> Response {
     let t0 = Instant::now();
-    let Some(field) = VolumeField::from_name(&req.field) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("Unknown SVO volume field '{}'", req.field) })),
-        )
-            .into_response();
+    let field = match parse_svo_scalar_field(
+        &req.field,
+        "SVO volume",
+        "SVO adaptive octree expects a scalar gas field (e.g., nH, T, Z, Pth, K, EM, Mach, OVI)",
+    ) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
     };
-    if matches!(field, VolumeField::StarsGri) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "SVO adaptive octree expects a scalar gas field (e.g., nH, T, Z, Pth, K, EM, Mach, OVI)" })),
-        )
-            .into_response();
+    if let Err(msg) = validate_snapshot_params(
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    ) {
+        return bad_request(msg);
     }
+    let mode = match validate_refinement_mode(&req.refinement_mode) {
+        Ok(m) => m,
+        Err(msg) => return bad_request(msg),
+    };
+    let slice_axis = match validate_slice_axis(&req.slice_axis) {
+        Ok(ax) => ax,
+        Err(msg) => return bad_request(msg),
+    };
+    let h_alpha = match validate_finite_clamped("h_alpha", req.h_alpha, 0.1, 4.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let grad_threshold = match validate_finite_clamped("grad_threshold", req.grad_threshold, 0.05, 3.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let vram_budget_mb =
+        match validate_finite_clamped("vram_budget_mb", req.vram_budget_mb, 16.0, 2048.0) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
+    let sightline_boost =
+        match validate_finite_clamped("sightline_boost", req.sightline_boost, 1.0, 20.0) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
 
-    let mode = RefinementMode::from_str_loose(&req.refinement_mode);
     let cfg = AdaptiveSvoConfig {
         field,
         refinement_mode: mode,
         max_depth: req.max_depth.clamp(1, 5),
         brick_size: if req.brick_size <= 8 { 8 } else { 16 },
-        h_alpha: req.h_alpha.clamp(0.1, 4.0),
-        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
-        vram_budget_mb: req.vram_budget_mb.clamp(16.0, 2048.0),
-        sightline_boost: req.sightline_boost.clamp(1.0, 20.0),
+        h_alpha,
+        grad_threshold,
+        vram_budget_mb,
+        sightline_boost,
         ..Default::default()
     };
 
@@ -468,13 +664,7 @@ pub async fn svo_manifest_handler(
     let (svo, cache_hit) =
         match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg.clone()).await {
             Ok(pair) => pair,
-            Err(msg) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": msg })),
-                )
-                    .into_response();
-            }
+            Err(msg) => return internal_error(msg),
         };
 
     // Optionally build/fetch the Origin-Pinned baseline on the same snapshot for direct comparison
@@ -489,17 +679,16 @@ pub async fn svo_manifest_handler(
         None
     };
 
-    let slice_axis = req.slice_axis.clone();
     let slice_res = req.slice_res.clamp(32, 160);
     let svo_for_slice = Arc::clone(&svo);
     let origin_for_slice = origin_svo.clone();
 
     let computed = tokio::task::spawn_blocking(move || {
-        let midplane_slice = svo_for_slice.render_midplane_slice(&slice_axis, slice_res);
+        let midplane_slice = svo_for_slice.render_midplane_slice(slice_axis, slice_res);
         let wireframe_bricks = svo_for_slice.wireframe_bricks_3d(220);
 
         let origin_pinned_baseline = origin_for_slice.map(|base| {
-            let base_slice = base.render_midplane_slice(&slice_axis, 32);
+            let base_slice = base.render_midplane_slice(slice_axis, 32);
             // Measure off-center resolution advantage at the primary off-center hotspot
             let off_spot = svo_for_slice
                 .hotspots
@@ -508,12 +697,19 @@ pub async fn svo_manifest_handler(
                 .or_else(|| svo_for_slice.hotspots.first());
 
             let (r_kpc, adapt_dx, base_dx, gain) = if let Some(h) = off_spot {
+                let fallback_dx = finite_or(base.domain_half_size_kpc / 8.0, 1.0).max(1e-6);
                 let base_leaf = base.find_leaf_at(h.center_kpc);
                 let b_dx = base_leaf
                     .map(|n| n.voxel_size_kpc)
-                    .unwrap_or(base.domain_half_size_kpc / 8.0);
-                let a_dx = h.voxel_size_kpc.max(1e-6);
-                (h.radius_kpc, a_dx, b_dx, (b_dx / a_dx).max(1.0))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(fallback_dx);
+                let a_dx = finite_or(h.voxel_size_kpc, 1.0).max(1e-6);
+                (
+                    finite_or(h.radius_kpc, 0.0),
+                    a_dx,
+                    b_dx,
+                    finite_or(b_dx / a_dx, 1.0).max(1.0),
+                )
             } else {
                 (0.0, 1.0, 1.0, 1.0)
             };
@@ -538,13 +734,7 @@ pub async fn svo_manifest_handler(
 
     let (midplane_slice, wireframe_bricks, origin_pinned_baseline) = match computed {
         Ok(tuple) => tuple,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("SVO slice generation failed: {e}") })),
-            )
-                .into_response();
-        }
+        Err(e) => return internal_error(format!("SVO slice generation failed: {e}")),
     };
 
     let b = svo.config.normalized_brick_size();
@@ -586,7 +776,7 @@ pub async fn svo_manifest_handler(
         non_empty_leaf_nodes: svo.non_empty_leaf_nodes,
         empty_leaf_nodes: svo.empty_leaf_nodes,
         empty_space_skip_pct: svo.empty_space_skip_pct,
-        vram_budget_mb: svo.config.vram_budget_mb,
+        vram_budget_mb: cfg.vram_budget_mb,
         total_bricks_vram_mb: svo.total_bricks_vram_mb,
         uniform_equiv_vram_mb: svo.uniform_equiv_vram_mb,
         uniform_512_vram_mb,
@@ -611,31 +801,58 @@ pub async fn svo_bricks_handler(
     Json(req): Json<SvoBricksRequest>,
 ) -> Response {
     let t0 = Instant::now();
-    let Some(field) = VolumeField::from_name(&req.field) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("Unknown SVO volume field '{}'", req.field) })),
-        )
-            .into_response();
+    let field = match parse_svo_scalar_field(
+        &req.field,
+        "SVO volume",
+        "SVO brick streaming requires a scalar gas field",
+    ) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
     };
-    if matches!(field, VolumeField::StarsGri) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "SVO brick streaming requires a scalar gas field" })),
-        )
-            .into_response();
+    if let Err(msg) = validate_snapshot_params(
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    ) {
+        return bad_request(msg);
+    }
+    let mode = match validate_refinement_mode(&req.refinement_mode) {
+        Ok(m) => m,
+        Err(msg) => return bad_request(msg),
+    };
+    let h_alpha = match validate_finite_clamped("h_alpha", req.h_alpha, 0.1, 4.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let grad_threshold = match validate_finite_clamped("grad_threshold", req.grad_threshold, 0.05, 3.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let vram_budget_mb =
+        match validate_finite_clamped("vram_budget_mb", req.vram_budget_mb, 0.05, 2048.0) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
+    let sightline_boost =
+        match validate_finite_clamped("sightline_boost", req.sightline_boost, 1.0, 20.0) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
+    if let Err(msg) = validate_camera_frustum(&req.camera) {
+        return bad_request(msg);
+    }
+    if let Err(msg) = validate_sightline_ray(req.sightline) {
+        return bad_request(msg);
     }
 
-    let mode = RefinementMode::from_str_loose(&req.refinement_mode);
-    let vram_budget_mb = req.vram_budget_mb.clamp(0.05, 2048.0);
-    let sightline_boost = req.sightline_boost.clamp(1.0, 20.0);
     let cfg = AdaptiveSvoConfig {
         field,
         refinement_mode: mode,
         max_depth: req.max_depth.clamp(1, 5),
         brick_size: if req.brick_size <= 8 { 8 } else { 16 },
-        h_alpha: req.h_alpha.clamp(0.1, 4.0),
-        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
+        h_alpha,
+        grad_threshold,
         vram_budget_mb,
         sightline_boost,
         ..Default::default()
@@ -652,13 +869,7 @@ pub async fn svo_bricks_handler(
 
     let (svo, _) = match get_or_build_svo(&state, Arc::clone(&loaded), &snap_key, cfg).await {
         Ok(pair) => pair,
-        Err(msg) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": msg })),
-            )
-                .into_response();
-        }
+        Err(msg) => return internal_error(msg),
     };
 
     let camera = req.camera.clone();
@@ -726,13 +937,7 @@ pub async fn svo_bricks_handler(
 
     let (plan, bricks) = match streamed {
         Ok(pair) => pair,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("SVO brick streaming task failed: {e}") })),
-            )
-                .into_response();
-        }
+        Err(e) => return internal_error(format!("SVO brick streaming task failed: {e}")),
     };
 
     let resp = SvoBricksResponse {
@@ -802,20 +1007,30 @@ pub async fn svo_benchmark_handler(
     State(state): State<AppState>,
     Json(req): Json<SvoBenchmarkRequest>,
 ) -> Response {
-    let Some(field) = VolumeField::from_name(&req.field) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("Unknown SVO benchmark field '{}'", req.field) })),
-        )
-            .into_response();
+    let field = match parse_svo_scalar_field(
+        &req.field,
+        "SVO benchmark",
+        "SVO benchmark requires a scalar gas field (e.g., nH, T, Z, OVI)",
+    ) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
     };
-    if matches!(field, VolumeField::StarsGri) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "SVO benchmark requires a scalar gas field (e.g., nH, T, Z, OVI)" })),
-        )
-            .into_response();
+    if let Err(msg) = validate_snapshot_params(
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    ) {
+        return bad_request(msg);
     }
+    let h_alpha = match validate_finite_clamped("h_alpha", req.h_alpha, 0.1, 4.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let grad_threshold = match validate_finite_clamped("grad_threshold", req.grad_threshold, 0.05, 3.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
 
     let (loaded, _snap_key) = resolve_svo_snapshot(
         &state,
@@ -832,19 +1047,15 @@ pub async fn svo_benchmark_handler(
         brick_size: if req.brick_size <= 8 { 8 } else { 16 },
         brick_count: req.brick_count.clamp(1, 32),
         ray_count: req.ray_count.clamp(4, 64),
-        h_alpha: req.h_alpha.clamp(0.1, 4.0),
-        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
+        h_alpha,
+        grad_threshold,
     };
 
     let result =
         tokio::task::spawn_blocking(move || run_svo_benchmark(&loaded.snapshot, cfg)).await;
     match result {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("SVO benchmark task failed: {e}") })),
-        )
-            .into_response(),
+        Err(e) => internal_error(format!("SVO benchmark task failed: {e}")),
     }
 }
 
@@ -973,19 +1184,32 @@ pub async fn svo_zoom_plan_handler(
     State(state): State<AppState>,
     Json(req): Json<SvoZoomPlanRequest>,
 ) -> Response {
-    use crate::api_helpers::{bad_request, internal_error};
     use cgs_core::adaptive_svo::IgmZoomRequest;
     use cgs_core::io::multifile::{
         plan_brick_index_culling, resolve_snapshot_shards, SubvolumeFilter,
     };
 
     let t0 = Instant::now();
-    let Some(field) = VolumeField::from_name(&req.field) else {
-        return bad_request(format!("Unknown SVO volume field '{}'", req.field));
+    let field = match parse_svo_scalar_field(
+        &req.field,
+        "SVO volume",
+        "SVO zoom planning requires a scalar gas field",
+    ) {
+        Ok(f) => f,
+        Err(msg) => return bad_request(msg),
     };
-    if matches!(field, VolumeField::StarsGri) {
-        return bad_request("SVO zoom planning requires a scalar gas field");
+    if let Err(msg) = validate_snapshot_params(
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+        req.box_size_kpc,
+    ) {
+        return bad_request(msg);
     }
+    let refinement_mode = match validate_refinement_mode(&req.refinement_mode) {
+        Ok(m) => m,
+        Err(msg) => return bad_request(msg),
+    };
     if let Some(t) = req.target_kpc {
         if !t
             .iter()
@@ -1014,14 +1238,26 @@ pub async fn svo_zoom_plan_handler(
         return bad_request(format!("steps must be in 2..={MAX_ZOOM_PLAN_STEPS}"));
     }
 
-    let vram_budget_mb = req.vram_budget_mb.clamp(0.05, 2048.0);
+    let h_alpha = match validate_finite_clamped("h_alpha", req.h_alpha, 0.1, 4.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let grad_threshold = match validate_finite_clamped("grad_threshold", req.grad_threshold, 0.05, 3.0) {
+        Ok(v) => v,
+        Err(msg) => return bad_request(msg),
+    };
+    let vram_budget_mb =
+        match validate_finite_clamped("vram_budget_mb", req.vram_budget_mb, 0.05, 2048.0) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
     let cfg = AdaptiveSvoConfig {
         field,
-        refinement_mode: RefinementMode::from_str_loose(&req.refinement_mode),
+        refinement_mode,
         max_depth: req.max_depth.clamp(1, 5),
         brick_size: if req.brick_size <= 8 { 8 } else { 16 },
-        h_alpha: req.h_alpha.clamp(0.1, 4.0),
-        grad_threshold: req.grad_threshold.clamp(0.05, 3.0),
+        h_alpha,
+        grad_threshold,
         vram_budget_mb,
         ..Default::default()
     };
@@ -1056,9 +1292,12 @@ pub async fn svo_zoom_plan_handler(
     let scales: Vec<f64> = match req.zoom_scales_kpc {
         Some(s) => s,
         None => {
-            let start = svo
-                .domain_half_size_kpc
-                .clamp(ZOOM_SCALE_MIN_KPC, ZOOM_SCALE_MAX_KPC);
+            let start = if svo.domain_half_size_kpc.is_finite() {
+                svo.domain_half_size_kpc
+                    .clamp(ZOOM_SCALE_MIN_KPC, ZOOM_SCALE_MAX_KPC)
+            } else {
+                ZOOM_SCALE_MIN_KPC
+            };
             let end = ZOOM_LADDER_END_KPC.min(0.5 * start).max(ZOOM_SCALE_MIN_KPC);
             let n = req.steps;
             (0..n)
@@ -1075,6 +1314,15 @@ pub async fn svo_zoom_plan_handler(
         let source = loaded_worker.source.clone();
         // Only disk-backed sources (same confinement as /api/simulation/open) get shard hints.
         let shard_set = crate::tng_api::resolve_logical_tng_cutout_path(&cache_root, &source)
+            .and_then(|p| {
+                let canon_cache = std::fs::canonicalize(&cache_root).ok()?;
+                crate::security::validate_confined_local_path(
+                    &p.to_string_lossy(),
+                    &[canon_cache],
+                    true,
+                )
+                .ok()
+            })
             .or_else(|| {
                 let roots = crate::security::allowed_data_roots(Some(&cache_root), true);
                 crate::security::validate_confined_local_path(&source, &roots, true).ok()
@@ -1962,6 +2210,429 @@ mod tests {
                     resp.status(),
                     StatusCode::BAD_REQUEST,
                     "expected 400 for {uri} with field={bad_field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn svo_validation_helpers_reject_non_finite_overflow_traversal_and_control_chars() {
+        use super::*;
+
+        assert!(validate_optional_identifier("object_id", None, 128).is_ok());
+        assert!(validate_optional_identifier("object_id", Some("   "), 128).is_ok());
+        assert!(validate_optional_identifier("object_id", Some("native-tng50-472"), 128).is_ok());
+        for bad in [
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "a..b",
+            "a|CGM",
+            "bad\nid",
+            "bad\0id",
+        ] {
+            assert!(
+                validate_optional_identifier("object_id", Some(bad), 128).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let too_long = "x".repeat(129);
+        assert!(validate_optional_identifier("object_id", Some(&too_long), 128).is_err());
+
+        assert!(validate_box_size_kpc(None).is_ok());
+        assert!(validate_box_size_kpc(Some(320.0)).is_ok());
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0e8] {
+            assert!(
+                validate_box_size_kpc(Some(bad)).is_err(),
+                "expected rejection for box_size_kpc={bad}"
+            );
+        }
+
+        assert_eq!(validate_finite_clamped("h_alpha", 0.01, 0.1, 4.0).unwrap(), 0.1);
+        assert_eq!(validate_finite_clamped("h_alpha", 99.0, 0.1, 4.0).unwrap(), 4.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(validate_finite_clamped("h_alpha", bad, 0.1, 4.0).is_err());
+        }
+
+        assert_eq!(validate_slice_axis(" X ").unwrap(), "x");
+        assert_eq!(validate_slice_axis("y").unwrap(), "y");
+        assert_eq!(validate_slice_axis("Z").unwrap(), "z");
+        assert!(validate_slice_axis("w").is_err());
+        assert!(validate_slice_axis("../z").is_err());
+
+        assert!(validate_refinement_mode("origin_pinned").is_ok());
+        assert!(validate_refinement_mode("bad\nmode").is_err());
+        assert!(validate_refinement_mode(&"m".repeat(65)).is_err());
+
+        let field_err = parse_svo_scalar_field(&"f".repeat(200), "SVO volume", "no stars")
+            .unwrap_err();
+        assert!(field_err.len() < 120, "oversize field must be truncated in error: {field_err}");
+        assert!(field_err.ends_with("...'"));
+
+        let mut cam = cgs_core::adaptive_svo::CameraFrustum::default();
+        assert!(validate_camera_frustum(&cam).is_ok());
+        cam.position_kpc = [f64::NAN, 0.0, 0.0];
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.position_kpc = [1.0e9, 0.0, 0.0];
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        let mut cam = cgs_core::adaptive_svo::CameraFrustum {
+            forward: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.forward = [1.0e200, 0.0, 0.0];
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        let cam = cgs_core::adaptive_svo::CameraFrustum {
+            up: [0.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        let mut cam = cgs_core::adaptive_svo::CameraFrustum {
+            fov_y_deg: 0.0,
+            ..Default::default()
+        };
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.fov_y_deg = 180.0;
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.fov_y_deg = f64::NAN;
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        let mut cam = cgs_core::adaptive_svo::CameraFrustum {
+            aspect: 0.0,
+            ..Default::default()
+        };
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.aspect = f64::INFINITY;
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        let mut cam = cgs_core::adaptive_svo::CameraFrustum {
+            near_kpc: 0.0,
+            ..Default::default()
+        };
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.near_kpc = 500.0;
+        cam.far_kpc = 500.0;
+        assert!(validate_camera_frustum(&cam).is_err());
+        cam.far_kpc = 1.0e10;
+        assert!(validate_camera_frustum(&cam).is_err());
+
+        assert!(validate_sightline_ray(None).is_ok());
+        assert!(validate_sightline_ray(Some(cgs_core::adaptive_svo::SightlineRay {
+            origin_kpc: [1.0e9, 0.0, 0.0],
+            direction: [0.0, 0.0, 1.0],
+        }))
+        .is_err());
+        assert!(validate_sightline_ray(Some(cgs_core::adaptive_svo::SightlineRay {
+            origin_kpc: [0.0, 0.0, 0.0],
+            direction: [0.0, 0.0, 0.0],
+        }))
+        .is_err());
+        assert!(validate_sightline_ray(Some(cgs_core::adaptive_svo::SightlineRay {
+            origin_kpc: [0.0, 0.0, 0.0],
+            direction: [f64::INFINITY, 0.0, 0.0],
+        }))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn svo_manifest_and_bricks_reject_malformed_inputs_and_echo_request_budget() {
+        let app = build_router(test_state());
+
+        let bad_manifest_cases = vec![
+            json!({ "object_id": "../secret" }),
+            json!({ "object_id": "a|IGM" }),
+            json!({ "object_id": "bad\nid" }),
+            json!({ "object_id": "x".repeat(129) }),
+            json!({ "scale": "CGM|TNG" }),
+            json!({ "suite": "TNG/50" }),
+            json!({ "box_size_kpc": 0.0 }),
+            json!({ "box_size_kpc": -50.0 }),
+            json!({ "box_size_kpc": 1.0e20 }),
+            json!({ "slice_axis": "w" }),
+            json!({ "refinement_mode": "bad\rmode" }),
+            json!({ "refinement_mode": "m".repeat(65) }),
+            json!({ "field": "x".repeat(300) }),
+        ];
+        for body in bad_manifest_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/svo-manifest")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body={body} resp={val}");
+            let err = val["error"].as_str().unwrap();
+            assert!(err.len() < 160, "error message must be bounded: {err}");
+        }
+
+        // Finite extremes clamp cleanly and cache hits echo the caller's vram_budget_mb.
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/svo-manifest")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "object_id": "native-tng50-472",
+                            "max_depth": 0,
+                            "brick_size": 0,
+                            "slice_res": 1,
+                            "h_alpha": 0.0,
+                            "grad_threshold": 99.0,
+                            "vram_budget_mb": 1.0,
+                            "sightline_boost": 0.0,
+                            "compare_origin_pinned": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let v1: Value = serde_json::from_slice(
+            &resp1.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_no_nan_or_inf(&v1);
+        let m1: SvoManifestResponse = serde_json::from_value(v1).unwrap();
+        assert!(!m1.cache_hit);
+        assert_eq!(m1.max_depth, 1);
+        assert_eq!(m1.brick_size, 8);
+        assert_eq!(m1.midplane_slice.resolution, 32);
+        assert_eq!(m1.vram_budget_mb, 16.0);
+
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/svo-manifest")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "object_id": "native-tng50-472",
+                            "max_depth": 0,
+                            "brick_size": 0,
+                            "slice_res": 9999,
+                            "h_alpha": 0.0,
+                            "grad_threshold": 99.0,
+                            "vram_budget_mb": 512.0,
+                            "compare_origin_pinned": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let m2: SvoManifestResponse = serde_json::from_slice(
+            &resp2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(m2.cache_hit);
+        assert_eq!(m2.midplane_slice.resolution, 160);
+        assert_eq!(m2.vram_budget_mb, 512.0);
+
+        // Malformed camera / sightline in svo-bricks -> 400
+        let bad_bricks_cases = vec![
+            json!({ "camera": { "position_kpc": [1.0e20, 0.0, 0.0] } }),
+            json!({ "camera": { "forward": [0.0, 0.0, 0.0] } }),
+            json!({ "camera": { "up": [0.0, 0.0, 0.0] } }),
+            json!({ "camera": { "fov_y_deg": 0.0 } }),
+            json!({ "camera": { "fov_y_deg": 180.0 } }),
+            json!({ "camera": { "aspect": -1.0 } }),
+            json!({ "camera": { "near_kpc": 0.0 } }),
+            json!({ "camera": { "near_kpc": 100.0, "far_kpc": 50.0 } }),
+            json!({ "camera": { "far_kpc": 1.0e20 } }),
+            json!({ "sightline": { "origin_kpc": [1.0e20, 0.0, 0.0], "direction": [0.0, 0.0, 1.0] } }),
+            json!({ "sightline": { "origin_kpc": [0.0, 0.0, 0.0], "direction": [0.0, 0.0, 0.0] } }),
+        ];
+        for body in bad_bricks_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/svo-bricks")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={body}");
+        }
+
+        // Extreme brick count caps cleanly to 1..=64
+        let resp_ok = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/svo-bricks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "max_depth": 255,
+                            "brick_size": 9999,
+                            "max_bricks_returned": 0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        let b_val: Value = serde_json::from_slice(
+            &resp_ok.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_no_nan_or_inf(&b_val);
+    }
+
+    #[tokio::test]
+    async fn svo_handlers_reject_nan_and_inf_parameters_directly_with_400() {
+        use super::{
+            svo_benchmark_handler, svo_bricks_handler, svo_manifest_handler, svo_zoom_plan_handler,
+            SvoBenchmarkRequest, SvoBricksRequest, SvoManifestRequest, SvoZoomPlanRequest,
+        };
+        use axum::{extract::State, Json};
+
+        let state = test_state();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let manifest_req = SvoManifestRequest {
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size_kpc: None,
+                field: "nH".to_string(),
+                refinement_mode: "simulation_driven".to_string(),
+                compare_origin_pinned: false,
+                max_depth: 3,
+                brick_size: 8,
+                h_alpha: bad,
+                grad_threshold: 0.35,
+                vram_budget_mb: 64.0,
+                sightline_boost: 4.0,
+                slice_axis: "z".to_string(),
+                slice_res: 32,
+            };
+            assert_eq!(
+                svo_manifest_handler(State(state.clone()), Json(manifest_req))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+
+            let bricks_req = SvoBricksRequest {
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size_kpc: None,
+                field: "nH".to_string(),
+                refinement_mode: "simulation_driven".to_string(),
+                max_depth: 3,
+                brick_size: 8,
+                h_alpha: 1.0,
+                grad_threshold: 0.35,
+                camera: Default::default(),
+                sightline: None,
+                vram_budget_mb: bad,
+                sightline_boost: 4.0,
+                max_bricks_returned: 4,
+                include_voxels_u8: false,
+            };
+            assert_eq!(
+                svo_bricks_handler(State(state.clone()), Json(bricks_req))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+
+            let bench_req = SvoBenchmarkRequest {
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size_kpc: None,
+                field: "nH".to_string(),
+                max_depth: 3,
+                brick_size: 8,
+                brick_count: 2,
+                ray_count: 4,
+                h_alpha: 1.0,
+                grad_threshold: bad,
+            };
+            assert_eq!(
+                svo_benchmark_handler(State(state.clone()), Json(bench_req))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+
+            let zoom_req = SvoZoomPlanRequest {
+                object_id: None,
+                scale: None,
+                suite: None,
+                box_size_kpc: None,
+                field: "nH".to_string(),
+                refinement_mode: "simulation_driven".to_string(),
+                max_depth: 3,
+                brick_size: 8,
+                h_alpha: 1.0,
+                grad_threshold: 0.35,
+                vram_budget_mb: bad,
+                target_kpc: None,
+                zoom_scales_kpc: None,
+                steps: 3,
+            };
+            assert_eq!(
+                svo_zoom_plan_handler(State(state.clone()), Json(zoom_req))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        // Also confirm benchmark and zoom-plan reject traversal identifiers & invalid box_size_kpc via HTTP.
+        let app = build_router(state);
+        for uri in ["/api/svo/benchmark", "/api/volume/svo-zoom-plan"] {
+            for bad_body in [
+                json!({ "object_id": "../bad" }),
+                json!({ "box_size_kpc": -1.0 }),
+                json!({ "box_size_kpc": 1.0e9 }),
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(bad_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{uri} body={bad_body}"
                 );
             }
         }
