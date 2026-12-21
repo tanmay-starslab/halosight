@@ -1358,20 +1358,23 @@ impl SpatialIndex {
         let rem_tol = (1e-12 * length_kpc).min(1e-12);
 
         let mut out: Vec<(usize, f64, f64)> = Vec::new();
-        let mut s_cum = 0.0_f64;
+        let mut s_sum = 0.0_f64;
+        let mut s_comp = 0.0_f64;
 
         for _ in 0..max_wraps {
-            let remaining = length_kpc - s_cum;
+            let remaining = (length_kpc - s_sum) - s_comp;
             if remaining <= rem_tol {
                 break;
             }
+            let pos_before = pos;
             let Some((seg_origin, seg_len, _seg_exit)) =
                 step_periodic_slab(&mut pos, dir, box_origin, l_box, remaining)
             else {
                 break;
             };
-            let s_end = s_cum + seg_len;
-            if s_end <= s_cum {
+            let s_comp_before = s_comp;
+            let (s_start, s_end) = neumaier_add(&mut s_sum, &mut s_comp, seg_len);
+            if s_end <= s_start && pos == pos_before {
                 break;
             }
             let mut seg_cells =
@@ -1385,9 +1388,8 @@ impl SpatialIndex {
                 }
             }
             for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
-                out.push((cell_idx, s_cum + local_s_mid, dl_kpc));
+                out.push((cell_idx, s_start + (s_comp_before + local_s_mid), dl_kpc));
             }
-            s_cum = s_end;
         }
         out
     }
@@ -2214,6 +2216,22 @@ pub struct CompoundRayResult {
     pub elapsed_ms: f64,
 }
 
+/// Neumaier compensated summation step: adds `delta` to `sum + comp` without losing sub-ULP
+/// increments, returning `(prev_sum, next_sum)`.
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, delta: f64) -> (f64, f64) {
+    let prev = *sum;
+    let y = delta + *comp;
+    let next = prev + y;
+    *comp = if prev.abs() >= y.abs() {
+        (prev - next) + y
+    } else {
+        (y - next) + prev
+    };
+    *sum = next;
+    (prev, next)
+}
+
 /// Coordinate tolerance for snapping a periodic ray coordinate to a cubic box face
 /// `[box_origin_a, box_origin_a + l_box)`. Scales with IEEE 754 `f64` rounding at the
 /// boundary coordinates (so 100–300 Mpc or shifted-origin boxes never emit phantom sub-ULP
@@ -2593,7 +2611,8 @@ pub fn cast_compound_periodic_ray_cancellable(
     }
 
     let mut wrap_specs: Vec<WrapSpec> = Vec::new();
-    let mut s_cum = 0.0_f64;
+    let mut s_sum = 0.0_f64;
+    let mut s_comp = 0.0_f64;
 
     if !periodic {
         // Crops, cutouts and synthetic halos have no periodic images: trace only the one chord of
@@ -2609,24 +2628,25 @@ pub fn cast_compound_periodic_ray_cancellable(
                 s_end_kpc: t1 - t0,
                 length_kpc: t1 - t0,
             });
-            s_cum = t1 - t0;
+            s_sum = t1 - t0;
         }
     }
 
     for wrap_idx in 0..max_wraps {
-        let remaining = effective_length_kpc - s_cum;
+        let remaining = (effective_length_kpc - s_sum) - s_comp;
         if remaining <= rem_tol {
             break;
         }
 
         // Exact slab intersection with periodic cube [box_origin, box_origin + l_box)
+        let pos_before = pos;
         let Some((seg_origin, seg_len, seg_exit)) =
             step_periodic_slab(&mut pos, dir, box_origin, l_box, remaining)
         else {
             break;
         };
-        let s_end = s_cum + seg_len;
-        if s_end <= s_cum {
+        let (s_start, s_end) = neumaier_add(&mut s_sum, &mut s_comp, seg_len);
+        if s_end <= s_start && pos == pos_before {
             break;
         }
 
@@ -2634,23 +2654,22 @@ pub fn cast_compound_periodic_ray_cancellable(
             wrap_index: wrap_idx,
             origin_kpc: seg_origin,
             exit_kpc: seg_exit,
-            s_start_kpc: s_cum,
+            s_start_kpc: s_start,
             s_end_kpc: s_end,
             length_kpc: seg_len,
         });
-
-        s_cum = s_end;
     }
 
-    // Use the actual traced cumulative length `s_cum` for cosmology and summary metrics so that
+    // Use the actual traced cumulative length `s_sum` for cosmology and summary metrics so that
     // if `MAX_COMPOUND_RAY_SLAB_SEGMENTS` caps a direct core call, `total_length_kpc`, `z_end`,
     // `delta_z`, `delta_x`, and `multi_messenger.path_length_kpc` stay consistent with the
     // segments and column densities actually integrated.
-    let actual_length_kpc = s_cum;
+    let actual_length_kpc = s_sum;
     if periodic && actual_length_kpc < effective_length_kpc - 1e-9 * effective_length_kpc.max(1.0) {
         truncated = true;
         warnings.push(format!(
-            "Ray stopped after {MAX_COMPOUND_RAY_SLAB_SEGMENTS} box segments: {actual_length_kpc:.1} of {effective_length_kpc:.1} kpc"
+            "Ray stopped after {} box segments: {actual_length_kpc:.1} of {effective_length_kpc:.1} kpc",
+            wrap_specs.len()
         ));
     }
 
@@ -6225,7 +6244,7 @@ mod tests {
 
     #[test]
     fn test_compound_periodic_ray_degenerate_direction_overflow_and_negative_box_size() {
-        let mut snap = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        let snap = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
         let index = SpatialIndex::build(&snap);
 
         // Zero, signed-zero, sub-threshold, overflow, NaN, and Inf directions
@@ -6258,22 +6277,26 @@ mod tests {
             assert!(res.segments.is_empty(), "len={bad_len}");
         }
 
-        // Origin subtraction overflow: origin - box_origin overflows to +Inf -> rem_euclid yields NaN
-        snap.meta.periodic_origin_kpc = Some([-1e308, 0.0, 0.0]);
+        // Origin subtraction overflow: box passes verified_periodic_box, then origin - box_origin
+        // overflows to +Inf -> rem_euclid yields NaN -> wrap_overflow rejects the ray.
+        let mut ovf_snap = snap.clone();
+        ovf_snap.meta.box_size_kpc = 1.7e308;
+        ovf_snap.meta.periodic_origin_kpc = Some([-1e307, 0.0, 0.0]);
+        assert!(verified_periodic_box(&ovf_snap, &index).is_some());
         let res_ovf = cast_compound_periodic_ray(
-            &snap,
+            &ovf_snap,
             &index,
-            [1e308, 25.0, 25.0],
+            [1.7e308, 25.0, 25.0],
             [0.6, 0.8, 0.0],
             500.0,
             0.0,
             false,
         );
+        assert!(res_ovf.periodic);
         assert_eq!(res_ovf.n_wraps, 0);
         assert!(res_ovf.segments.is_empty());
         assert!(res_ovf.ray.samples.is_empty());
         assert_eq!(res_ovf.covered_length_kpc, 0.0);
-        snap.meta.periodic_origin_kpc = None;
 
         // Negative, zero, NaN, Inf, and overflow box_size_kpc never wrap/tile
         for bad_box in [-100.0, -0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
@@ -6331,5 +6354,65 @@ mod tests {
         );
         assert!(tiny_res.periodic && tiny_res.n_wraps == 4);
         assert!((tiny_res.covered_length_kpc - 3.5 * tiny_l).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_sub_ulp_grazing_slab_continues() {
+        // Regression for sub-ULP corner/edge slabs rounding away in s_cum + seg_len:
+        // both cast_compound_periodic_ray and trace_voronoi_bisector_periodic must continue
+        // wrapping across the periodic box instead of truncating prematurely.
+        let l_100 = 100.0_f64;
+        let snap_100 = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        let idx_100 = SpatialIndex::build(&snap_100);
+        let origin_100 = [0.0, 3.0000000000000003e-13, 50.0];
+        let dir_raw: [f64; 3] = [1.0, 0.2, 0.0];
+        let norm = (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1]).sqrt();
+        let dir_unit = [dir_raw[0] / norm, dir_raw[1] / norm, 0.0];
+        let len_100 = 25_600.0_f64;
+
+        let res_100 = cast_compound_periodic_ray(
+            &snap_100,
+            &idx_100,
+            origin_100,
+            dir_raw,
+            len_100,
+            0.0,
+            false,
+        );
+        assert!(res_100.periodic && !res_100.truncated);
+        assert!((res_100.total_length_kpc - len_100).abs() < 1e-9);
+        assert!((res_100.covered_length_kpc - len_100).abs() < 1e-6);
+
+        let vor_100 = idx_100.trace_voronoi_bisector_periodic(
+            &snap_100,
+            origin_100,
+            dir_unit,
+            len_100,
+            Some(([0.0; 3], l_100)),
+        );
+        let vor_100_len: f64 = vor_100.iter().map(|c| c.2).sum();
+        assert!(
+            (vor_100_len - len_100).abs() < 1e-6,
+            "100 kpc Voronoi grazing ray truncated: {vor_100_len} vs {len_100}"
+        );
+
+        // Large 300 Mpc box case where sub-ULP slab occurs around 67.3 Mpc.
+        let l_300m = 300_000.0_f64;
+        let snap_300m = lattice_snapshot(2, (l_300m * 0.5) as f32, 1.0e-6, |_| true);
+        let idx_300m = SpatialIndex::build(&snap_300m);
+        let origin_300m = [0.0, 1e-9, 150_000.0];
+        let len_300m = 76_800_000.0_f64;
+        let vor_300m = idx_300m.trace_voronoi_bisector_periodic(
+            &snap_300m,
+            origin_300m,
+            dir_unit,
+            len_300m,
+            Some(([0.0; 3], l_300m)),
+        );
+        let vor_300m_len: f64 = vor_300m.iter().map(|c| c.2).sum();
+        assert!(
+            (vor_300m_len - len_300m).abs() < 1e-2,
+            "300 Mpc Voronoi grazing ray truncated: {vor_300m_len} vs {len_300m}"
+        );
     }
 }
