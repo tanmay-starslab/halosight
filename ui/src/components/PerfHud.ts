@@ -74,6 +74,7 @@ export class PerfHud {
   private rafLastEmitTs = 0;
   private rafDeltas: number[] = [];
   private iframeExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private destroyed = false;
 
   private visibilityListeners = new Set<VisibilityListener>();
 
@@ -136,6 +137,7 @@ export class PerfHud {
   }
 
   setVisible(visible: boolean): void {
+    if (this.destroyed) return;
     const next = Boolean(visible);
     if (this.visible === next) return;
     this.visible = next;
@@ -168,6 +170,7 @@ export class PerfHud {
   }
 
   updateGpuTelemetry(data: GpuTelemetryData): void {
+    if (this.destroyed) return;
     const hasFps = typeof data.fps === 'number' && Number.isFinite(data.fps) && data.fps >= 0;
     const validFps = hasFps ? data.fps : null;
     const hasFrameMs =
@@ -222,6 +225,9 @@ export class PerfHud {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.visible = false;
     this.clearIframeExpiryTimer();
     this.stopFallbackRaf();
     this.visibilityListeners.clear();
@@ -231,6 +237,7 @@ export class PerfHud {
   private remainingIframeFreshMs(now = performance.now()): number {
     if (this.lastIframeUpdateMs <= 0) return 0;
     const elapsed = now - this.lastIframeUpdateMs;
+    if (elapsed < 0) return 0;
     return elapsed < IFRAME_TELEMETRY_TTL_MS ? IFRAME_TELEMETRY_TTL_MS - elapsed : 0;
   }
 
@@ -243,10 +250,10 @@ export class PerfHud {
 
   private scheduleIframeExpiryCheck(delayMs: number): void {
     this.clearIframeExpiryTimer();
-    if (!this.visible) return;
+    if (this.destroyed || !this.visible) return;
     this.iframeExpiryTimer = setTimeout(() => {
       this.iframeExpiryTimer = null;
-      if (!this.visible) return;
+      if (this.destroyed || !this.visible) return;
       const remaining = this.remainingIframeFreshMs();
       if (remaining > 0) {
         this.scheduleIframeExpiryCheck(remaining);
@@ -263,7 +270,7 @@ export class PerfHud {
   }
 
   private startFallbackRaf(): void {
-    if (this.rafId !== null) return;
+    if (this.destroyed || this.rafId !== null) return;
     if (this.remainingIframeFreshMs() > 0) {
       this.scheduleIframeExpiryCheck(this.remainingIframeFreshMs());
       return;
