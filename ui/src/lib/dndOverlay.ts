@@ -5,10 +5,18 @@ import '../styles/dnd-overlay.css';
  * DOM subtree and stylesheet (`dnd-overlay.css`) stay off the critical startup path.
  */
 export function mountWindowDndOverlay(root: HTMLElement): HTMLElement {
+  if (!root || typeof root.querySelector !== 'function' || typeof root.appendChild !== 'function') {
+    throw new TypeError('mountWindowDndOverlay requires a valid root HTMLElement');
+  }
   const existing = root.querySelector<HTMLElement>('[data-slot="window-dnd-overlay"]');
   if (existing) return existing;
 
-  const overlay = document.createElement('div');
+  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (!doc || typeof doc.createElement !== 'function') {
+    throw new Error('mountWindowDndOverlay requires an active document');
+  }
+
+  const overlay = doc.createElement('div');
   overlay.className = 'cgs-dnd-overlay';
   overlay.dataset.slot = 'window-dnd-overlay';
   overlay.setAttribute('role', 'region');

@@ -8,6 +8,7 @@ import {
   RAIL_WIDTH_KEY,
   clampRailWidth,
   installRailResize,
+  readRailWidth,
 } from '../railResize';
 
 function mount(opts?: { width?: number; stored?: string }) {
@@ -143,6 +144,171 @@ describe('railResize', () => {
     Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { throw new Error('blocked'); } });
     assert.doesNotThrow(() => m.key('ArrowRight'));
     assert.equal(m.width(), '312px');
+    m.done();
+  });
+
+  it('readRailWidth ignores non-finite, whitespace, zero, and negative stored values', () => {
+    const dom = setupDom({ width: 1440 });
+    try {
+      for (const bad of ['Infinity', '-Infinity', 'NaN', '   ', '0', '-12', 'abc']) {
+        localStorage.setItem(RAIL_WIDTH_KEY, bad);
+        assert.equal(readRailWidth(), null, `bad=${JSON.stringify(bad)}`);
+      }
+      localStorage.setItem(RAIL_WIDTH_KEY, '333');
+      assert.equal(readRailWidth(), 333);
+    } finally {
+      dom.teardown();
+    }
+  });
+
+  it('installRailResize safely no-ops for null rail targets', () => {
+    const dispose = installRailResize(null as unknown as HTMLElement);
+    assert.doesNotThrow(() => dispose());
+  });
+
+  it('ends drag cleanly on window blur, hidden visibilitychange, and Escape without leaking drag listeners', () => {
+    const dom = setupDom({ width: 1440 });
+    const winAdded = new Map<string, number>();
+    const docAdded = new Map<string, number>();
+    const origWinAdd = window.addEventListener.bind(window);
+    const origWinRem = window.removeEventListener.bind(window);
+    const origDocAdd = document.addEventListener.bind(document);
+    const origDocRem = document.removeEventListener.bind(document);
+    window.addEventListener = ((t: string, fn: EventListenerOrEventListenerObject, o?: unknown) => {
+      winAdded.set(t, (winAdded.get(t) ?? 0) + 1);
+      return origWinAdd(t, fn, o as AddEventListenerOptions);
+    }) as typeof window.addEventListener;
+    window.removeEventListener = ((t: string, fn: EventListenerOrEventListenerObject, o?: unknown) => {
+      winAdded.set(t, (winAdded.get(t) ?? 0) - 1);
+      return origWinRem(t, fn, o as AddEventListenerOptions);
+    }) as typeof window.removeEventListener;
+    document.addEventListener = ((t: string, fn: EventListenerOrEventListenerObject, o?: unknown) => {
+      docAdded.set(t, (docAdded.get(t) ?? 0) + 1);
+      return origDocAdd(t, fn, o as AddEventListenerOptions);
+    }) as typeof document.addEventListener;
+    document.removeEventListener = ((t: string, fn: EventListenerOrEventListenerObject, o?: unknown) => {
+      docAdded.set(t, (docAdded.get(t) ?? 0) - 1);
+      return origDocRem(t, fn, o as AddEventListenerOptions);
+    }) as typeof document.removeEventListener;
+
+    try {
+      const rail = document.createElement('aside');
+      rail.className = 'scale-rail';
+      document.body.append(rail);
+      rail.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() {} });
+      const dispose = installRailResize(rail);
+      const handle = rail.querySelector<HTMLElement>('.rail-resize-handle')!;
+      const ptr = (type: string, clientX = 0) =>
+        handle.dispatchEvent(new PointerEvent(type, { clientX, button: 0, bubbles: true, pointerId: 1 }));
+
+      // 1. blur ends drag
+      ptr('pointerdown', 296);
+      assert.ok(rail.classList.contains('is-resizing'));
+      assert.ok(document.body.classList.contains('rail-resizing'));
+      window.dispatchEvent(new Event('blur'));
+      assert.ok(!rail.classList.contains('is-resizing'));
+      assert.ok(!document.body.classList.contains('rail-resizing'));
+
+      // 2. visibilitychange when hidden ends drag (visible does not)
+      ptr('pointerdown', 296);
+      Object.defineProperty(document, 'hidden', { configurable: true, value: false });
+      document.dispatchEvent(new Event('visibilitychange'));
+      assert.ok(rail.classList.contains('is-resizing'));
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      assert.ok(!rail.classList.contains('is-resizing'));
+      assert.ok(!document.body.classList.contains('rail-resizing'));
+
+      // 3. Escape ends drag
+      ptr('pointerdown', 296);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.ok(!rail.classList.contains('is-resizing'));
+      assert.ok(!document.body.classList.contains('rail-resizing'));
+
+      // 4. Only the persistent window resize listener remains after drag ends
+      for (const [ev, count] of winAdded.entries()) {
+        assert.equal(count, ev === 'resize' ? 1 : 0, `unexpected window listener count for ${ev}`);
+      }
+      for (const [ev, count] of docAdded.entries()) {
+        assert.equal(count, 0, `leaked document listener for ${ev}`);
+      }
+
+      // 5. dispose mid-drag releases active pointer capture and clears classes + all listeners
+      const released: number[] = [];
+      handle.setPointerCapture = () => {};
+      handle.releasePointerCapture = (id: number) => {
+        released.push(id);
+      };
+      ptr('pointerdown', 296);
+      dispose();
+      assert.deepEqual(released, [1]);
+      assert.ok(!rail.classList.contains('is-resizing'));
+      assert.ok(!document.body.classList.contains('rail-resizing'));
+      for (const [ev, count] of winAdded.entries()) {
+        assert.equal(count, 0, `leaked window listener after mid-drag dispose for ${ev}`);
+      }
+      for (const [ev, count] of docAdded.entries()) {
+        assert.equal(count, 0, `leaked document listener after mid-drag dispose for ${ev}`);
+      }
+    } finally {
+      window.addEventListener = origWinAdd;
+      window.removeEventListener = origWinRem;
+      document.addEventListener = origDocAdd;
+      document.removeEventListener = origDocRem;
+      dom.teardown();
+    }
+  });
+
+  it('falls back to window pointermove/pointerup when setPointerCapture throws and ignores secondary pointers and non-finite coords', () => {
+    const m = mount();
+    m.handle.setPointerCapture = () => {
+      throw new Error('not capturable');
+    };
+    m.handle.dispatchEvent(new PointerEvent('pointerdown', { clientX: 296, button: 0, bubbles: true, pointerId: 1 }));
+    // Secondary pointer events must be ignored
+    m.handle.dispatchEvent(new PointerEvent('pointerdown', { clientX: 420, button: 0, bubbles: true, pointerId: 2 }));
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: 450, bubbles: true, pointerId: 2 }));
+    window.dispatchEvent(new PointerEvent('pointerup', { clientX: 450, bubbles: true, pointerId: 2 }));
+    assert.ok(m.rail.classList.contains('is-resizing'));
+    assert.equal(m.width(), '');
+
+    // Matching pointer move on window works even without capture
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: 360, bubbles: true, pointerId: 1 }));
+    assert.equal(m.width(), '360px');
+
+    // Non-finite clientX and rect.left are ignored (do not snap to RAIL_DEFAULT)
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: Number.NaN, bubbles: true, pointerId: 1 }));
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: Number.POSITIVE_INFINITY, bubbles: true, pointerId: 1 }));
+    assert.equal(m.width(), '360px');
+    m.rail.getBoundingClientRect = () => ({ left: Number.NaN, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() {} });
+    window.dispatchEvent(new PointerEvent('pointermove', { clientX: 400, bubbles: true, pointerId: 1 }));
+    assert.equal(m.width(), '360px');
+
+    // Matching pointerup on window ends drag cleanly
+    window.dispatchEvent(new PointerEvent('pointerup', { clientX: 360, bubbles: true, pointerId: 1 }));
+    assert.ok(!m.rail.classList.contains('is-resizing'));
+    assert.ok(!document.body.classList.contains('rail-resizing'));
+
+    // Shrinking viewport below 900px mid-drag ends drag cleanly
+    m.rail.getBoundingClientRect = () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0, toJSON() {} });
+    m.ptr('pointerdown', 360);
+    assert.ok(m.rail.classList.contains('is-resizing'));
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 800 });
+    window.dispatchEvent(new Event('resize'));
+    assert.ok(!m.rail.classList.contains('is-resizing'));
+    assert.ok(!document.body.classList.contains('rail-resizing'));
+    assert.equal(m.handle.hidden, true);
+    // Keyboard and dblclick are ignored while disabled or collapsed
+    m.key('ArrowRight');
+    m.handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    assert.equal(localStorage.getItem(RAIL_WIDTH_KEY), '360');
+
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+    window.dispatchEvent(new Event('resize'));
+    m.rail.classList.add('collapsed');
+    m.key('Home');
+    m.handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    assert.equal(localStorage.getItem(RAIL_WIDTH_KEY), '360');
     m.done();
   });
 });

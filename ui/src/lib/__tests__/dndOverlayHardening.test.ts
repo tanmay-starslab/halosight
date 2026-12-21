@@ -14,7 +14,12 @@ import {
   pickPrimaryDroppedFile,
   planMultiFileDrop,
 } from '../fileDropRouter';
-import { createWindowDndController, type GlobalDropRouteHandlers } from '../windowDndController';
+import {
+  createWindowDndController,
+  isModalDropzoneTarget,
+  shouldResetOverlayOnDragLeave,
+  type GlobalDropRouteHandlers,
+} from '../windowDndController';
 
 const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 
@@ -130,6 +135,32 @@ describe('dndOverlay HappyDOM mounting and UI invariant checks', () => {
       assert.equal(first.classList.contains('visible'), false);
       assert.equal(first.querySelector('[title]'), null, 'no native title attributes allowed');
       assert.doesNotMatch(first.textContent ?? '', /[\u00b7\u2022|]/, 'no middle dots or pipe separators');
+    });
+  });
+
+  it('rejects null or non-element roots and mounts via root.ownerDocument', async () => {
+    assert.throws(
+      () => mountWindowDndOverlay(null as unknown as HTMLElement),
+      TypeError,
+    );
+    assert.throws(
+      () => mountWindowDndOverlay({} as unknown as HTMLElement),
+      TypeError,
+    );
+
+    await withDom(({ document }) => {
+      const root = document.createElement('div');
+      let createdInOwner = false;
+      const fakeDoc = {
+        createElement: (tag: string) => {
+          createdInOwner = true;
+          return document.createElement(tag);
+        },
+      };
+      Object.defineProperty(root, 'ownerDocument', { value: fakeDoc, configurable: true });
+      const overlay = mountWindowDndOverlay(root);
+      assert.equal(createdInOwner, true);
+      assert.equal(overlay.dataset.slot, 'window-dnd-overlay');
     });
   });
 });
@@ -275,6 +306,194 @@ describe('windowDndController stuck-overlay hardening in HappyDOM', () => {
       resolveMount(lateEl);
       await tick(10);
       assert.equal(racingRoot.querySelector('[data-slot="window-dnd-overlay"]'), null);
+    });
+  });
+
+  it('guards dragDepth underflow, non-finite inputs, cross-origin proxies, and post-dispose routing', async () => {
+    // shouldResetOverlayOnDragLeave with NaN / Infinity / negative / fractional depth and undefined relatedTarget
+    const insideEv = { relatedTarget: null, clientX: 200, clientY: 200 };
+    const bounds = { innerWidth: 1280, innerHeight: 800 };
+    assert.equal(shouldResetOverlayOnDragLeave(insideEv, Number.NaN, true, bounds), 'reset');
+    assert.equal(shouldResetOverlayOnDragLeave(insideEv, Number.POSITIVE_INFINITY, true, bounds), 'reset');
+    assert.equal(shouldResetOverlayOnDragLeave(insideEv, -3, true, bounds), 'reset');
+    assert.equal(shouldResetOverlayOnDragLeave(insideEv, 0, true, bounds), 'reset');
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: undefined as unknown as EventTarget | null, clientX: 200, clientY: 200 },
+        1,
+        true,
+        bounds,
+      ),
+      'keep-iframe',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: undefined as unknown as EventTarget | null, clientX: -10, clientY: 200 },
+        2,
+        true,
+        bounds,
+      ),
+      'reset',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: {} as EventTarget, clientX: 200, clientY: 200 },
+        Number.NaN,
+        true,
+        bounds,
+      ),
+      'reset',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: {} as EventTarget, clientX: 200, clientY: 200 },
+        Number.POSITIVE_INFINITY,
+        true,
+        bounds,
+      ),
+      'reset',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: {} as EventTarget, clientX: 200, clientY: 200 },
+        2.9,
+        true,
+        bounds,
+      ),
+      'decrement',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(
+        { relatedTarget: {} as EventTarget, clientX: 200, clientY: 200 },
+        1.2,
+        true,
+        bounds,
+      ),
+      'reset',
+    );
+    assert.equal(
+      shouldResetOverlayOnDragLeave(null as unknown as DragEvent, 2, true, bounds),
+      'reset',
+    );
+
+    // Cross-origin proxy target throwing on `in` checks
+    const throwingProxy = new Proxy(
+      {},
+      {
+        has() {
+          throw new Error('Blocked a frame with origin');
+        },
+      },
+    );
+    assert.equal(isModalDropzoneTarget(throwingProxy as unknown as EventTarget), false);
+
+    await withDom(async ({ document, window }) => {
+      const root = document.createElement('div');
+      document.body.appendChild(root);
+      const { controller, calls } = createControllerHarness(root);
+
+      // Null events and repeated dragleave never underflow dragDepth
+      assert.doesNotThrow(() => controller.onDragEnter(null as unknown as DragEvent));
+      assert.doesNotThrow(() => controller.onDragOver(null as unknown as DragEvent));
+      assert.doesNotThrow(() => controller.onDragLeave(null as unknown as DragEvent));
+      assert.doesNotThrow(() => controller.onDrop(null as unknown as DragEvent));
+      assert.doesNotThrow(() => controller.onKeyDown(null as unknown as KeyboardEvent));
+      controller.onDragLeave(makeDragEvent(window as unknown as Window, 'dragleave', { relatedTarget: root }));
+      controller.onDragLeave(makeDragEvent(window as unknown as Window, 'dragleave', { relatedTarget: root }));
+      assert.equal(controller.getDragDepth(), 0);
+      assert.equal(controller.isVisible(), false);
+
+      // Cross-origin relatedTarget does not throw during dragleave
+      controller.onDragEnter(makeDragEvent(window as unknown as Window, 'dragenter', { target: root }));
+      controller.onDragEnter(makeDragEvent(window as unknown as Window, 'dragenter', { target: root }));
+      assert.equal(controller.getDragDepth(), 2);
+      assert.doesNotThrow(() =>
+        controller.onDragLeave(
+          makeDragEvent(window as unknown as Window, 'dragleave', {
+            relatedTarget: throwingProxy as unknown as EventTarget,
+            clientX: 200,
+            clientY: 200,
+          }),
+        ),
+      );
+      assert.equal(controller.getDragDepth(), 1);
+
+      // resetOverlay clears stale DOM classes even if visible was already false
+      controller.resetOverlay();
+      await tick(10);
+      const overlay = root.querySelector<HTMLElement>('[data-slot="window-dnd-overlay"]')!;
+      root.classList.add('cgs-dnd-active');
+      overlay.classList.add('visible');
+      overlay.setAttribute('aria-hidden', 'false');
+      controller.resetOverlay();
+      assert.equal(root.classList.contains('cgs-dnd-active'), false);
+      assert.equal(overlay.classList.contains('visible'), false);
+      assert.equal(overlay.getAttribute('aria-hidden'), 'true');
+
+      // handleNativePaths safely guards non-array / null entries
+      await assert.doesNotReject(() => controller.handleNativePaths(null as unknown as string[]));
+      await assert.doesNotReject(() => controller.handleNativePaths(['', '   ']));
+
+      // Sparse/null entry inside DataTransfer.files does not throw or break valid companions
+      await controller.onDrop(
+        makeDragEvent(window as unknown as Window, 'drop', {
+          target: root,
+          files: [null as unknown as File, makeFakeFile('valid.fits', 1024)],
+        }),
+      );
+      assert.deepEqual(calls.fits, ['valid.fits']);
+
+      // Modal dropzone opening while visible clears both visible and dragDepth
+      controller.onDragEnter(makeDragEvent(window as unknown as Window, 'dragenter', { target: root }));
+      assert.equal(controller.getDragDepth(), 1);
+      const backdrop = document.createElement('div');
+      backdrop.className = 'modal-backdrop open';
+      const zone = document.createElement('div');
+      zone.dataset.slot = 'dropzone';
+      backdrop.appendChild(zone);
+      root.appendChild(backdrop);
+      controller.onDragOver(makeDragEvent(window as unknown as Window, 'dragover', { target: zone }));
+      assert.equal(controller.isVisible(), false);
+      assert.equal(controller.getDragDepth(), 0);
+      controller.dispose();
+
+      // Post-dispose async resolveNativePaths must not route or toast
+      let releasePaths!: (p: string[] | null) => void;
+      const postRoot = document.createElement('div');
+      document.body.appendChild(postRoot);
+      const postActivated: string[] = [];
+      const postController = createWindowDndController({
+        root: postRoot,
+        showToast: () => postActivated.push('toast'),
+        handlers: {
+          onActivateWorkspace: (ws) => postActivated.push(ws),
+          onRouteFitsFile: async () => true,
+          onRouteDs9RegionFile: async () => true,
+          onRouteSpectrumTableFile: async () => {},
+          onRouteUniversalImporterFile: () => {},
+          onRouteNativeFitsPath: () => {},
+          onRouteNativeUniversalImporterPath: () => {},
+          onLoadParsedSpectrumTable: () => {},
+          onLoadNativeDs9RegionText: async () => true,
+        },
+        loadNativeSimulationPath: async () => {},
+        openHdf5ModalPrefilled: () => {},
+        readNativeTextFile: async () => ({ filename: '', content: '' }),
+        resolveBrowserNativePaths: () =>
+          new Promise<string[] | null>((res) => {
+            releasePaths = res;
+          }),
+      });
+      const pending = postController.onDrop(
+        makeDragEvent(window as unknown as Window, 'drop', {
+          target: postRoot,
+          files: [makeFakeFile('late.fits', 1024)],
+        }),
+      );
+      postController.dispose();
+      releasePaths(['/tmp/late.fits']);
+      await pending;
+      assert.deepEqual(postActivated, []);
     });
   });
 });

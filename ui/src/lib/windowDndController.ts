@@ -42,13 +42,36 @@ export interface WindowDndControllerDeps {
 
 function asElement(target: EventTarget | null): Element | null {
   if (!target || typeof target !== 'object') return null;
-  if ('closest' in target && typeof (target as Element).closest === 'function') {
-    return target as Element;
-  }
-  if ('parentElement' in target) {
-    return (target as Node).parentElement;
+  try {
+    if ('closest' in target && typeof (target as Element).closest === 'function') {
+      return target as Element;
+    }
+    if ('parentElement' in target) {
+      return (target as Node).parentElement ?? null;
+    }
+  } catch {
+    return null;
   }
   return null;
+}
+
+function isRelatedTargetOutsideRoot(
+  root: HTMLElement | null | undefined,
+  relatedTarget: EventTarget | null | undefined,
+): boolean {
+  if (
+    !root ||
+    typeof root.contains !== 'function' ||
+    !relatedTarget ||
+    typeof relatedTarget !== 'object'
+  ) {
+    return false;
+  }
+  try {
+    return 'nodeType' in relatedTarget && !root.contains(relatedTarget as Node);
+  } catch {
+    return false;
+  }
 }
 
 export function isModalDropzoneTarget(target: EventTarget | null): boolean {
@@ -67,7 +90,10 @@ export function shouldResetOverlayOnDragLeave(
   visible: boolean,
   win?: { innerWidth?: number; innerHeight?: number },
 ): 'keep-iframe' | 'decrement' | 'reset' {
-  if (e.relatedTarget === null && visible) {
+  if (!e) return 'reset';
+  const safeDepth = Number.isFinite(dragDepth) && dragDepth > 0 ? Math.floor(dragDepth) : 0;
+  const noRelatedTarget = e.relatedTarget == null;
+  if (noRelatedTarget && visible) {
     const winW = win?.innerWidth ?? 0;
     const winH = win?.innerHeight ?? 0;
     const insideViewport =
@@ -81,13 +107,13 @@ export function shouldResetOverlayOnDragLeave(
       e.clientY > 0 &&
       e.clientX < winW &&
       e.clientY < winH;
-    if (insideViewport && dragDepth > 0) {
+    if (insideViewport && safeDepth > 0) {
       return 'keep-iframe';
     }
     return 'reset';
   }
-  const nextDepth = Math.max(0, dragDepth - 1);
-  if (nextDepth === 0 || e.relatedTarget === null) {
+  const nextDepth = Math.max(0, safeDepth - 1);
+  if (nextDepth === 0 || noRelatedTarget) {
     return 'reset';
   }
   return 'decrement';
@@ -148,7 +174,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     visible = next;
     // Sync pointer-events on any 3D portal <iframe> immediately on dragenter/dragleave
     // so dragging across the viewport iframe never triggers spurious dragleave resets.
-    root.classList?.toggle?.('cgs-dnd-active', next);
+    root?.classList?.toggle?.('cgs-dnd-active', next);
     if (overlay) {
       overlay.classList.toggle('visible', next);
       overlay.setAttribute('aria-hidden', String(!next));
@@ -159,6 +185,14 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
 
   const resetOverlay = (): void => {
     dragDepth = 0;
+    if (!visible) {
+      root?.classList?.toggle?.('cgs-dnd-active', false);
+      if (overlay) {
+        overlay.classList.toggle('visible', false);
+        overlay.setAttribute('aria-hidden', 'true');
+      }
+      return;
+    }
     setVisible(false);
   };
 
@@ -213,6 +247,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     if (cleaned.length === 0) return;
 
     const router = await getRouter();
+    if (disposed) return;
     const plan = router.planMultiFileDrop(cleaned, (p) => p);
     if (plan.routes.length === 0) {
       playSound('click');
@@ -277,10 +312,12 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
 
   const routeBrowserFiles = async (files: File[], items: Array<import('./fileDropRouter').BrowserDropItemLike | null>): Promise<void> => {
     const router = await getRouter();
+    if (disposed) return;
     const regularFiles: File[] = [];
     const folderNames: string[] = [];
 
     files.forEach((file, idx) => {
+      if (!file) return;
       if (router.isBrowserDirectoryEntry(file, items[idx] ?? null)) {
         folderNames.push(file.name);
       } else {
@@ -386,20 +423,20 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   const resolveNativePaths = deps.resolveBrowserNativePaths ?? defaultResolveBrowserNativePaths;
 
   const onDragEnter = (e: DragEvent): void => {
-    if (disposed || !hasDraggedFiles(e)) return;
+    if (disposed || !e || !hasDraggedFiles(e)) return;
     if (isModalDropzoneTarget(e.target) || hasOpenModalDropzone(root)) {
-      if (visible) resetOverlay();
+      if (visible || dragDepth > 0 || !Number.isFinite(dragDepth)) resetOverlay();
       return;
     }
     e.preventDefault();
-    dragDepth += 1;
+    dragDepth = Number.isFinite(dragDepth) && dragDepth > 0 ? dragDepth + 1 : 1;
     setVisible(true);
   };
 
   const onDragOver = (e: DragEvent): void => {
-    if (disposed || !hasDraggedFiles(e)) return;
+    if (disposed || !e || !hasDraggedFiles(e)) return;
     if (isModalDropzoneTarget(e.target) || hasOpenModalDropzone(root)) {
-      if (visible) resetOverlay();
+      if (visible || dragDepth > 0 || !Number.isFinite(dragDepth)) resetOverlay();
       return;
     }
     e.preventDefault();
@@ -407,24 +444,22 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
       e.dataTransfer.dropEffect = 'copy';
     }
     if (!visible) {
-      dragDepth = Math.max(1, dragDepth);
+      dragDepth = Number.isFinite(dragDepth) && dragDepth > 0 ? dragDepth : 1;
       setVisible(true);
     }
   };
 
   const onDragLeave = (e: DragEvent): void => {
-    if (disposed || (!visible && dragDepth === 0)) return;
-    if (overlay !== null && e.target === overlay && e.relatedTarget === null) {
+    if (disposed || !e) return;
+    if (!visible && (!Number.isFinite(dragDepth) || dragDepth <= 0)) {
+      dragDepth = 0;
+      return;
+    }
+    if (overlay !== null && e.target === overlay && e.relatedTarget == null) {
       resetOverlay();
       return;
     }
-    if (
-      e.relatedTarget &&
-      typeof e.relatedTarget === 'object' &&
-      'nodeType' in (e.relatedTarget as object) &&
-      typeof root.contains === 'function' &&
-      !root.contains(e.relatedTarget as Node)
-    ) {
+    if (isRelatedTargetOutsideRoot(root, e.relatedTarget)) {
       resetOverlay();
       return;
     }
@@ -438,12 +473,19 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     if (action === 'reset') {
       resetOverlay();
     } else {
-      dragDepth = Math.max(0, dragDepth - 1);
+      dragDepth = Number.isFinite(dragDepth) && dragDepth > 0 ? Math.max(0, dragDepth - 1) : 0;
+      if (dragDepth === 0) {
+        resetOverlay();
+      }
     }
   };
 
   const onDrop = (e: DragEvent): Promise<void> | void => {
     if (disposed) return;
+    if (!e) {
+      resetOverlay();
+      return;
+    }
     // Never hijack drops aimed at an active modal dropzone (UniversalImporterModal,
     // ProjectBundleModal, Hdf5Modal, VoInteropModal): let bubble listeners handle them.
     if (isModalDropzoneTarget(e.target)) {
@@ -452,8 +494,15 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     }
 
     const dt = e.dataTransfer;
-    const files = Array.from(dt?.files ?? []);
-    const dtItems = Array.from(dt?.items ?? []) as import('./fileDropRouter').BrowserDropItemLike[];
+    const rawFiles = Array.from(dt?.files ?? []);
+    const rawItems = Array.from(dt?.items ?? []) as import('./fileDropRouter').BrowserDropItemLike[];
+    const files: File[] = [];
+    const dtItems: Array<import('./fileDropRouter').BrowserDropItemLike | null> = [];
+    rawFiles.forEach((file, idx) => {
+      if (!file) return;
+      files.push(file);
+      dtItems.push(rawItems[idx] ?? null);
+    });
     const dtNativePath = extractNativePathFromDrop(null, dt);
     const isFileDrop = hasDraggedFiles(e) || files.length > 0 || dtNativePath !== null;
     resetOverlay();
@@ -476,17 +525,18 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     }
 
     return guardRoute(files[0]?.name ?? 'dropped files', () =>
-      resolveNativePaths(files, dt, dtNativePath).then((nativePaths) =>
-        nativePaths && nativePaths.length > 0
+      resolveNativePaths(files, dt, dtNativePath).then((nativePaths) => {
+        if (disposed) return;
+        return nativePaths && nativePaths.length > 0
           ? handleNativePaths(nativePaths)
-          : routeBrowserFiles(files, dtItems),
-      ),
+          : routeBrowserFiles(files, dtItems);
+      }),
     );
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (disposed) return;
-    if (e.key === 'Escape' && (visible || dragDepth > 0)) {
+    if (disposed || !e) return;
+    if (e.key === 'Escape' && (visible || dragDepth > 0 || !Number.isFinite(dragDepth))) {
       resetOverlay();
     }
   };
@@ -506,7 +556,14 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     onDrop,
     onDragEnd: resetOverlay,
     onKeyDown,
-    handleNativePaths: (paths: string[]) => guardRoute(paths[0] ? basenameOf(paths[0]) : 'dropped files', () => handleNativePaths(paths)),
+    handleNativePaths: (paths: string[]) => {
+      const safePaths = Array.isArray(paths) ? paths : [];
+      const firstValid =
+        typeof safePaths[0] === 'string' && safePaths[0].trim().length > 0
+          ? basenameOf(safePaths[0])
+          : 'dropped files';
+      return guardRoute(firstValid, () => handleNativePaths(safePaths));
+    },
     resetOverlay,
     setVisible,
     isVisible: () => visible,
