@@ -35,6 +35,193 @@ from typing import Any
 MAX_PREVIEW_ROWS = 8
 MAX_FIT_POINTS = 4096
 MAX_FITS_PIXELS = 2_000_000
+_MAX_STDIN_CHARS = 64 * 1024 * 1024
+_MAX_TEXT_READ_BYTES = 16 * 1024 * 1024
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _is_within(child: Path, root: Path) -> bool:
+    try:
+        return child.is_relative_to(root)
+    except AttributeError:
+        try:
+            child.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+
+def _enforce_data_roots(path: Path, label: str) -> None:
+    """If CGS_DATA_ROOTS is configured, require a resolved path to stay inside it."""
+    env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+    if not env_roots:
+        return
+    roots: list[Path] = []
+    for entry in env_roots.split(os.pathsep):
+        entry = entry.strip()
+        if not entry or "\x00" in entry:
+            continue
+        try:
+            rc = Path(os.path.expanduser(entry)).resolve(strict=True)
+            if rc.is_dir():
+                roots.append(rc)
+        except OSError:
+            continue
+    if not roots:
+        raise ValueError(f"Invalid {label}: no valid CGS_DATA_ROOTS directories configured")
+    canonical = path.resolve(strict=False)
+    if not any(_is_within(canonical, root) for root in roots):
+        raise ValueError(f"Invalid {label}: '{path.name}' is outside allowed data roots")
+
+
+def _validate_file_path(raw_path: Any, *, allow_dir: bool = False) -> Path | None:
+    if raw_path is None or raw_path == "":
+        return None
+    if not isinstance(raw_path, str):
+        raise ValueError("Parameter 'file_path' must be a string path")
+    trimmed = raw_path.strip()
+    if not trimmed:
+        return None
+    if "\x00" in trimmed:
+        raise ValueError("Invalid 'file_path': contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid 'file_path': leading '-' is not permitted")
+    p = Path(trimmed)
+    if ".." in p.parts:
+        raise ValueError("Invalid 'file_path': path traversal ('..') is not permitted")
+    _enforce_data_roots(p, "file_path")
+    if not allow_dir and p.is_dir():
+        raise ValueError("Invalid 'file_path': directory path is not permitted")
+    return p
+
+
+def _validate_filename(raw_name: Any) -> str | None:
+    if raw_name is None:
+        return None
+    if not isinstance(raw_name, str):
+        raise ValueError("Parameter 'filename' must be a string")
+    if _CTRL_CHARS_RE.search(raw_name):
+        raise ValueError("Invalid 'filename': contains control characters")
+    if ".." in Path(raw_name).parts:
+        raise ValueError("Invalid 'filename': path traversal ('..') is not permitted")
+    return raw_name
+
+
+def _read_text_bounded(path: Path, max_bytes: int = _MAX_TEXT_READ_BYTES) -> str:
+    """Read at most `max_bytes` from a text file to avoid unbounded RAM use."""
+    with path.open("rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"Text file '{path.name}' exceeds {max_bytes} byte limit")
+    return data.decode("utf-8", errors="replace")
+
+
+def _param_float(
+    params: dict[str, Any],
+    key: str,
+    default: float,
+    lo: float,
+    hi: float,
+    *,
+    none_default: float | None = None,
+) -> float:
+    if key not in params:
+        return max(lo, min(hi, default))
+    raw = params[key]
+    if raw is None:
+        fallback = default if none_default is None else none_default
+        return max(lo, min(hi, fallback))
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a finite number, not bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{key}' must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{key}' must be finite")
+    return max(lo, min(hi, val))
+
+
+def _param_int(
+    params: dict[str, Any],
+    key: str,
+    default: int,
+    lo: int,
+    hi: int,
+    *,
+    none_default: int | None = None,
+) -> int:
+    if key not in params:
+        return max(lo, min(hi, default))
+    raw = params[key]
+    if raw is None:
+        fallback = default if none_default is None else none_default
+        return max(lo, min(hi, fallback))
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be an integer, not bool")
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        val = int(raw)
+    elif isinstance(raw, str):
+        try:
+            val = int(raw.strip())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    else:
+        raise ValueError(f"Parameter '{key}' must be an integer")
+    return max(lo, min(hi, val))
+
+
+def _param_bool(params: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in params or params[key] is None:
+        return default
+    raw = params[key]
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a boolean")
+    return raw
 
 TOOLKIT_ENV_GROUPS: dict[str, str | None] = {
     "emcee-dynesty": "cgm",
@@ -80,10 +267,12 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
 
 
 def _safe_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
     try:
         f = float(val)
         return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -145,7 +334,7 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
 
 
 def _inspect_tabular_text(path: Path, max_rows: int) -> dict[str, Any]:
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = _read_text_bounded(path)
     lines = [ln for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     if not lines:
         return {
@@ -313,7 +502,7 @@ def _inspect_hdf5(path: Path) -> dict[str, Any]:
 
 
 def _inspect_enzo_param(path: Path, max_rows: int) -> dict[str, Any]:
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = _read_text_bounded(path)
     header_cards: dict[str, str] = {}
     warnings: list[str] = []
     for line in raw.splitlines():
@@ -364,7 +553,7 @@ def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) ->
     elif ext == ".param":
         info = _inspect_enzo_param(path, max_rows)
     elif ext == ".json":
-        obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        obj = json.loads(_read_text_bounded(path))
         keys = list(obj.keys())[:32] if isinstance(obj, dict) else []
         info = {
             "format": "json",
@@ -519,7 +708,7 @@ def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float],
 
     if ext == ".json":
         try:
-            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            obj = json.loads(_read_text_bounded(path))
         except Exception:
             return [], [], [], []
         if isinstance(obj, dict):
@@ -722,15 +911,15 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
 
     import numpy as np  # type: ignore
 
-    seed = int(params.get("seed", 42))
+    seed = _param_int(params, "seed", 42, 0, 2**32 - 1)
     rng = np.random.default_rng(seed)
-    n_walkers = max(12, min(64, int(params.get("n_walkers", 24))))
+    n_walkers = _param_int(params, "n_walkers", 24, 12, 64)
     if n_walkers % 2 == 1:
         n_walkers += 1
-    n_steps = max(80, min(600, int(params.get("n_steps", 200))))
-    burn_frac = max(0.1, min(0.6, float(params.get("burn_in_frac", 0.3))))
-    stretch_a = max(1.1, min(4.0, float(params.get("stretch_a", 2.0))))
-    dynamic_nested = bool(params.get("dynamic_nested", False))
+    n_steps = _param_int(params, "n_steps", 200, 80, 600)
+    burn_frac = _param_float(params, "burn_in_frac", 0.3, 0.1, 0.6)
+    stretch_a = _param_float(params, "stretch_a", 2.0, 1.1, 4.0)
+    dynamic_nested = _param_bool(params, "dynamic_nested", False)
 
     requested_model = _normalize_astro_model(params.get("model") or params.get("preset"))
 
@@ -761,8 +950,8 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
     else:
         active_model = requested_model or "exoplanet_rv"
         spec = _ASTRO_MODEL_SPECS[active_model]
-        n_data = max(8, min(120, int(params.get("n_data", spec["default_n_data"]))))
-        noise_scale = max(0.1, min(5.0, float(params.get("noise_scale", 1.0))))
+        n_data = _param_int(params, "n_data", spec["default_n_data"], 8, 120)
+        noise_scale = _param_float(params, "noise_scale", 1.0, 0.1, 5.0)
         x_min, x_max = spec["x_range"]
         x = np.linspace(x_min, x_max, n_data)
         y_true = _eval_astro_model(active_model, x, spec["truth"])
@@ -866,8 +1055,8 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
     if has_dynesty:
         import dynesty  # type: ignore
 
-        n_live = max(25, min(150, int(params.get("n_live", 50))))
-        dlogz = max(0.05, min(2.0, float(params.get("dlogz_tol", 0.25))))
+        n_live = _param_int(params, "n_live", 50, 25, 150)
+        dlogz = _param_float(params, "dlogz_tol", 0.25, 0.05, 2.0)
 
         def prior_transform(u: Any) -> Any:
             return np.array([lo + u[i] * (hi - lo) for i, (lo, hi) in enumerate(bounds)], dtype=float)
@@ -939,7 +1128,7 @@ def _load_2d_ascii_grid(path: Path) -> Any | None:
     """Attempt to parse a rectangular 2D numeric grid from CSV/TSV/TXT/DAT/ECSV."""
     import numpy as np  # type: ignore
 
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = _read_text_bounded(path)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     if not lines:
         return None
@@ -987,8 +1176,11 @@ def _synthesize_galfit_preset_image(params: dict[str, Any]) -> tuple[Any, str]:
     """Synthesize a 64x64 2D cutout matching the requested GALFIT preset for upstream statmorph."""
     import numpy as np  # type: ignore
 
-    preset = str(params.get("preset") or "exp_disk_n1").strip() or "exp_disk_n1"
-    include_exp_disk = bool(params.get("include_exp_disk", preset == "bulge_disk_spiral"))
+    preset_raw = params.get("preset")
+    if preset_raw is not None and not isinstance(preset_raw, str):
+        raise ValueError("Parameter 'preset' must be a string")
+    preset = (preset_raw or "exp_disk_n1").strip() or "exp_disk_n1"
+    include_exp_disk = _param_bool(params, "include_exp_disk", preset == "bulge_disk_spiral")
     psf_fwhm_px = _safe_float(params.get("psf_fwhm_px"))
     if psf_fwhm_px is None:
         psf_fwhm_px = 2.2
@@ -1128,9 +1320,9 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
         inline_img = params.get("inline_image")
         if isinstance(inline_img, list) and inline_img:
             try:
-                w = int(params.get("width") or 0)
-                h = int(params.get("height") or 0)
-            except (TypeError, ValueError):
+                w = _param_int(params, "width", 0, 0, MAX_FITS_PIXELS, none_default=0)
+                h = _param_int(params, "height", 0, 0, MAX_FITS_PIXELS, none_default=0)
+            except ValueError:
                 w, h = 0, 0
             if w < 8 or h < 8 or w * h != len(inline_img) or len(inline_img) > MAX_FITS_PIXELS:
                 return {
@@ -1143,8 +1335,27 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
                     ],
                     "result": None,
                 }
+            if any(v is None or isinstance(v, bool) for v in inline_img):
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": ["Invalid inline_image element: booleans and null values are not valid pixel values."],
+                    "result": None,
+                }
+            try:
+                img = np.asarray(inline_img, dtype=float).reshape((h, w))
+            except (TypeError, ValueError, OverflowError):
+                return {
+                    "engine_mode": "analytical_preview",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": ["Invalid inline_image element: expected numeric pixel values."],
+                    "result": None,
+                }
             source_kind = "inline_image"
-            img = np.asarray(inline_img, dtype=float).reshape((h, w))
             display_name = "inline_image"
         else:
             source_kind = "preset"
@@ -1313,7 +1524,7 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
 
 def _parse_photometry_bands(file_path: Path) -> list[dict[str, Any]]:
     """Parse a photometry table (CSV/TSV/DAT/ECSV/CAT) into EAZY PhotometryBand rows."""
-    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    raw = _read_text_bounded(file_path)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
     if len(lines) < 2:
         return []
@@ -1398,11 +1609,11 @@ def _run_eazy_photoz_upstream(
     if len(bands) < 2:
         return None, ["Need at least 2 valid photometric bands (lambda_um, flux_ujy) to run upstream eazy."]
 
-    z_min = max(0.0, min(14.0, float(params.get("z_min", 0.0))))
-    z_max = max(z_min + 0.5, min(15.0, float(params.get("z_max", 12.0))))
-    z_step = max(0.01, min(0.25, float(params.get("z_step", 0.05))))
-    sys_err = max(0.0, min(0.5, float(params.get("sys_err", 0.03))))
-    apply_prior = bool(params.get("apply_prior", False))
+    z_min = _param_float(params, "z_min", 0.0, 0.0, 14.0)
+    z_max = _param_float(params, "z_max", 12.0, z_min + 0.5, 15.0)
+    z_step = _param_float(params, "z_step", 0.05, 0.01, 0.25)
+    sys_err = _param_float(params, "sys_err", 0.03, 0.0, 0.5)
+    apply_prior = _param_bool(params, "apply_prior", False)
 
     # Locate bundled eazy data directory (templates/FILTER.RES)
     data_path_fn = getattr(eazy, "utils", None)
@@ -1490,6 +1701,8 @@ def _run_eazy_photoz_upstream(
                 pz.fit_catalog(idx=np.array([0]), verbose=False)
                 zgrid = np.asarray(pz.zgrid, dtype=np.float64)
                 lnp = np.asarray(pz.lnp[0], dtype=np.float64)
+                if zgrid.size == 0 or lnp.size == 0:
+                    raise ValueError("Upstream eazy returned empty redshift grid")
                 lnp = lnp - np.nanmax(lnp)
                 prob = np.exp(np.clip(lnp, -700.0, 0.0))
                 area = float(np.trapezoid(prob, zgrid)) if hasattr(np, "trapezoid") else float(np.trapz(prob, zgrid))
@@ -1656,15 +1869,15 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
         }
 
     img = np.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
-    bw = max(8, min(128, int(params.get("back_size", 32))))
-    fw = max(1, min(7, int(params.get("back_filtersize", 3))))
-    thresh = max(0.5, min(25.0, float(params.get("detect_thresh", 2.5))))
-    minarea = max(1, min(200, int(params.get("min_area", 5))))
-    deblend_mincont = max(0.0, min(1.0, float(params.get("deblend_mincont", 0.005))))
-    kron_k = max(1.0, min(5.0, float(params.get("kron_k", 2.5))))
-    kron_min_radius = max(1.0, min(6.0, float(params.get("kron_min_radius", 3.5))))
-    mag_zeropoint = max(-50.0, min(50.0, float(params.get("mag_zeropoint", 28.08))))
-    gain = max(0.01, min(1e6, float(params.get("gain", 2.0))))
+    bw = _param_int(params, "back_size", 32, 8, 128)
+    fw = _param_int(params, "back_filtersize", 3, 1, 7)
+    thresh = _param_float(params, "detect_thresh", 2.5, 0.5, 25.0)
+    minarea = _param_int(params, "min_area", 5, 1, 200)
+    deblend_mincont = _param_float(params, "deblend_mincont", 0.005, 0.0, 1.0)
+    kron_k = _param_float(params, "kron_k", 2.5, 1.0, 5.0)
+    kron_min_radius = _param_float(params, "kron_min_radius", 3.5, 1.0, 6.0)
+    mag_zeropoint = _param_float(params, "mag_zeropoint", 28.08, -50.0, 50.0)
+    gain = _param_float(params, "gain", 2.0, 0.01, 1e6)
 
     bkg = sep.Background(img, bw=bw, bh=bw, fw=fw, fh=fw)
     rms_2d = bkg.rms()
@@ -2038,7 +2251,10 @@ def _sanitize_grackle_data_filename(raw: str) -> str | None:
 
 
 def _resolve_grackle_data_file(params: dict[str, Any], grackle_mod: Any) -> Path | None:
-    raw_requested = str(params.get("grackle_data_file") or "").strip().strip('"').strip("'")
+    raw_val = params.get("grackle_data_file")
+    if raw_val is not None and not isinstance(raw_val, str):
+        return None
+    raw_requested = (raw_val or "").strip().strip('"').strip("'")
     safe_name = _sanitize_grackle_data_filename(raw_requested) if raw_requested else None
 
     if raw_requested and safe_name is None:
@@ -2053,21 +2269,31 @@ def _resolve_grackle_data_file(params: dict[str, Any], grackle_mod: Any) -> Path
             try:
                 direct = Path(raw_requested)
                 if direct.is_absolute() and direct.is_file():
+                    _enforce_data_roots(direct, "grackle_data_file")
                     return direct
-            except OSError:
+            except (OSError, ValueError):
                 pass
         return None
 
     data_name = safe_name or "CloudyData_UVB=HM2012.h5"
 
+    # Operator-trusted environment configuration (GRACKLE_DATA_FILE / GRACKLE_INPUT_DATA_DIR)
+    # is intentionally not confined to user-upload CGS_DATA_ROOTS, while request-supplied
+    # direct paths above are confined via _enforce_data_roots.
     env_file = os.environ.get("GRACKLE_DATA_FILE", "").strip()
     if env_file and safe_name is None:
-        try:
-            env_path = Path(env_file)
-            if env_path.is_file():
-                return env_path
-        except OSError:
-            pass
+        if (
+            "\x00" not in env_file
+            and not env_file.startswith("-")
+            and ".." not in Path(env_file).parts
+            and Path(env_file).suffix.lower() in (".h5", ".hdf5")
+        ):
+            try:
+                env_path = Path(env_file)
+                if env_path.is_file():
+                    return env_path
+            except OSError:
+                pass
 
     allowed_dirs: list[Path] = []
     env_dir = os.environ.get("GRACKLE_INPUT_DATA_DIR", "").strip()
@@ -2195,13 +2421,15 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             chem = chemistry_data()
             chem.use_grackle = 1
             chem.with_radiative_cooling = 1
-            chem_mode = int(effective_params.get("primordial_chemistry", 2))
+            chem_mode = _param_int(effective_params, "primordial_chemistry", 2, 0, 3)
             if chem_mode not in (1, 2, 3):
                 chem_mode = 2
             chem.primordial_chemistry = chem_mode
-            chem.metal_cooling = 1 if effective_params.get("metal_cooling", False) else 0
-            chem.UVbackground = 1 if effective_params.get("uv_background", False) else 0
-            chem.LWbackground_intensity = float(effective_params.get("j21_lw", 0.0) or 0.0)
+            chem.metal_cooling = 1 if _param_bool(effective_params, "metal_cooling", False) else 0
+            chem.UVbackground = 1 if _param_bool(effective_params, "uv_background", False) else 0
+            chem.LWbackground_intensity = _param_float(
+                effective_params, "j21_lw", 0.0, -1e12, 1e12, none_default=0.0
+            )
             chem.H2_self_shielding = 3
 
             data_file = _resolve_grackle_data_file(effective_params, grackle_mod)
@@ -2212,7 +2440,7 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
                     "CloudyData_UVB=HM2012.h5 data file not found; set GRACKLE_DATA_FILE or GRACKLE_INPUT_DATA_DIR."
                 )
 
-            redshift = max(0.0, float(effective_params.get("redshift", 20.0) or 0.0))
+            redshift = _param_float(effective_params, "redshift", 20.0, 0.0, 1e6, none_default=0.0)
             chem.comoving_coordinates = 0
             chem.a_units = 1.0
             chem.a_value = 1.0 / (1.0 + redshift)
@@ -2224,9 +2452,9 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             if init_rc is not None and int(init_rc) == 0:
                 raise RuntimeError(f"{pkg_name} chemistry_data.initialize() returned 0")
 
-            log10_nh = float(effective_params.get("log10_nh_cm3", 3.0) or 0.0)
-            nh_ref = 10.0 ** max(-6.0, min(8.0, log10_nh))
-            log10_z = float(effective_params.get("log10_z_solar", -6.0) or -6.0)
+            log10_nh = _param_float(effective_params, "log10_nh_cm3", 3.0, -6.0, 8.0, none_default=0.0)
+            nh_ref = 10.0 ** log10_nh
+            log10_z = _param_float(effective_params, "log10_z_solar", -6.0, -20.0, 10.0, none_default=-6.0)
             z_solar = 10.0 ** log10_z if (chem.metal_cooling and log10_z > -5.9) else 0.0
             solar_z_frac = float(getattr(chem, "SolarMetalFractionByMass", 0.01295))
 
@@ -2401,8 +2629,7 @@ def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[st
     n_gas = int(p_nums[0]) if p_nums is not None and len(p_nums) > 0 else 0
     n_star = int(p_nums[4]) if p_nums is not None and len(p_nums) > 4 else 0
 
-    r_vir_kpc = float(params.get("r_vir_kpc") or 200.0)
-    r_vir_kpc = max(10.0, min(1000.0, r_vir_kpc))
+    r_vir_kpc = _param_float(params, "r_vir_kpc", 200.0, 10.0, 1000.0, none_default=200.0)
 
     # Compute center from star median position (else gas median position)
     center = np.zeros(3, dtype=np.float64)
@@ -2539,7 +2766,7 @@ def run_arepo_sublink(file_path: Path | None, filename: str | None, params: dict
     import numpy as np  # type: ignore
     import illustris_python as il  # type: ignore
 
-    snap_num = int(params.get("snap_num") or 99)
+    snap_num = _param_int(params, "snap_num", 99, 0, 99999, none_default=99)
     with h5py.File(file_path, "r") as h5:
         top_keys = set(h5.keys())
         is_groupcat = "Subhalo" in top_keys or "Group" in top_keys
@@ -2795,6 +3022,8 @@ def run_ramses(file_path: Path | None, filename: str | None, params: dict[str, A
 
 
 def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, bool):
+        return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
@@ -2804,21 +3033,31 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _redact_warnings(out: Any) -> Any:
+    if isinstance(out, dict) and isinstance(out.get("warnings"), list):
+        out = dict(out)
+        out["warnings"] = [
+            _redact_secrets(w) if isinstance(w, str) else w for w in out["warnings"]
+        ]
+    return out
+
+
 def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
+        safe_msg = _redact_secrets(message)
         err = {
             "ok": False,
             "engine_mode": "analytical_preview",
             "upstream_available": False,
-            "error": message,
+            "error": safe_msg,
             "error_code": "ArgumentError",
         }
         print(json.dumps(_sanitize_json(err), allow_nan=False))
-        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        sys.stderr.write(f"{self.prog}: error: {safe_msg}\n")
         raise SystemExit(2)
 
 
@@ -2842,22 +3081,25 @@ def main() -> int:
                 "engine_mode": "analytical_preview",
                 "upstream_available": False,
                 "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
-                "error": f"Probe failed: {exc}",
+                "error": f"Probe failed: {_redact_secrets(str(exc))}",
             }
             print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
             return 1
 
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
         payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
-    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        _assert_finite_json(payload)
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
         err = {
             "ok": False,
             "toolkit": args.toolkit,
             "engine_mode": "analytical_preview",
             "upstream_available": False,
             "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
-            "error": f"Invalid JSON payload: {exc}",
+            "error": f"Invalid JSON payload: {_redact_secrets(str(exc))}",
         }
         print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
         return 2
@@ -2873,10 +3115,27 @@ def main() -> int:
         print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
         return 2
 
-    file_path_str = payload.get("file_path")
-    filename = payload.get("filename")
-    file_path = Path(file_path_str) if isinstance(file_path_str, str) and file_path_str else None
-    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    try:
+        file_path = _validate_file_path(payload.get("file_path"), allow_dir=(args.toolkit == "ramses"))
+        filename = _validate_filename(payload.get("filename"))
+        raw_params = payload.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            raise ValueError("Parameter 'params' must be a JSON object")
+    except ValueError as exc:
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
+            "error": _redact_secrets(str(exc)),
+        }
+        print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
+        return 2
 
     if args.mode == "inspect":
         if file_path is None or not file_path.is_file():
@@ -2890,16 +3149,22 @@ def main() -> int:
             if not math.isfinite(max_rows_val):
                 raise ValueError("max_rows must be finite")
             max_rows = max(1, min(32, int(max_rows_val)))
-        except (TypeError, ValueError) as exc:
-            print(json.dumps({"error": f"Invalid max_rows: {exc}"}, allow_nan=False), file=real_stdout)
+        except (TypeError, ValueError, OverflowError) as exc:
+            print(
+                json.dumps({"error": f"Invalid max_rows: {_redact_secrets(str(exc))}"}, allow_nan=False),
+                file=real_stdout,
+            )
             return 2
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 out = inspect_file(file_path, str(filename or file_path.name), max_rows=max_rows)
-            print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
+            print(json.dumps(_sanitize_json(_redact_warnings(out)), allow_nan=False), file=real_stdout)
             return 0
         except Exception as exc:
-            print(json.dumps({"error": f"Inspection failed: {exc}"}, allow_nan=False), file=real_stdout)
+            print(
+                json.dumps({"error": f"Inspection failed: {_redact_secrets(str(exc))}"}, allow_nan=False),
+                file=real_stdout,
+            )
             return 1
 
     runners = {
@@ -2923,10 +3188,10 @@ def main() -> int:
             "upstream_available": False,
             "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
             "packages": pkgs,
-            "warnings": [f"Upstream {args.toolkit} execution failed: {exc}"],
+            "warnings": [f"Upstream {args.toolkit} execution failed: {_redact_secrets(str(exc))}"],
             "result": None,
         }
-    print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
+    print(json.dumps(_sanitize_json(_redact_warnings(out)), allow_nan=False), file=real_stdout)
     return 0
 
 

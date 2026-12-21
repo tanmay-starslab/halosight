@@ -18,6 +18,7 @@ import importlib.metadata
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 from typing import Any
@@ -25,13 +26,68 @@ from typing import Any
 LOG_T_EFF_SUN = 3.7613263
 LOG_G_SUN_CGS = 4.438068
 Z_SUN = 0.0142
+_MAX_STDIN_CHARS = 32 * 1024 * 1024
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _clean_display_filename(raw: Any) -> str:
+    if raw is None:
+        return "history.data"
+    if not isinstance(raw, str):
+        raise ValueError("Parameter 'filename' must be a string")
+    if "\x00" in raw:
+        raise ValueError("Parameter 'filename' must not contain NUL bytes")
+    cleaned = _CTRL_CHARS_RE.sub("", raw).strip()
+    return cleaned[:255] if cleaned else "history.data"
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -72,10 +128,9 @@ def _col(h: Any, names: list[str], n: int, default: float) -> list[float]:
     for name in names:
         if name in avail:
             arr = h.data(name)
-            out: list[float] = []
-            for v in arr:
-                fv = float(v)
-                out.append(fv if math.isfinite(fv) else default)
+            out = [_finite_float(v, default) for v in arr]
+            if len(out) != n:
+                raise ValueError(f"MESA column '{name}' length {len(out)} does not match log_L length {n}")
             return out
     return [default] * n
 
@@ -146,10 +201,12 @@ def _reject_non_finite(token: str) -> Any:
 
 
 def _emit_error(real_stdout: Any, message: str, error_code: str, stderr_line: str) -> int:
-    err = {"ok": False, "error": message, "error_code": error_code}
+    safe_msg = _redact_secrets(message)
+    safe_stderr = _redact_secrets(stderr_line)
+    err = {"ok": False, "error": safe_msg, "error_code": error_code}
     real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
     real_stdout.flush()
-    sys.stderr.write(f"{stderr_line}\n")
+    sys.stderr.write(f"{safe_stderr}\n")
     return 1
 
 
@@ -164,10 +221,13 @@ def main() -> int:
                 real_stdout.flush()
                 return 2
 
-            raw = sys.stdin.read()
             try:
+                raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+                if len(raw) > _MAX_STDIN_CHARS:
+                    raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
                 req = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
-            except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+                _assert_finite_json(req)
+            except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
                 msg = f"Invalid JSON input: {exc}"
                 return _emit_error(real_stdout, msg, "ValueError", msg)
             if not isinstance(req, dict):
@@ -178,8 +238,23 @@ def main() -> int:
                     "Invalid JSON input: Input JSON must be an object",
                 )
 
-            filename = str(req.get("filename") or "history.data")
-            content = str(req.get("content") or "")
+            try:
+                filename = _clean_display_filename(req.get("filename"))
+            except ValueError as exc:
+                msg = str(exc)
+                return _emit_error(real_stdout, msg, "ValueError", msg)
+
+            raw_content = req.get("content")
+            if raw_content is None:
+                content = ""
+            elif isinstance(raw_content, str):
+                if "\x00" in raw_content:
+                    msg = "MESA history.data content must not contain NUL bytes"
+                    return _emit_error(real_stdout, msg, "ValueError", msg)
+                content = raw_content
+            else:
+                msg = "Parameter 'content' must be a string"
+                return _emit_error(real_stdout, msg, "ValueError", msg)
             if not content.strip():
                 return _emit_error(
                     real_stdout,
