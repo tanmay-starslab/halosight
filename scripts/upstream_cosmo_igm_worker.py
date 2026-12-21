@@ -2591,8 +2591,27 @@ def run_cigale(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {
+            "ok": False,
+            "toolkit": "unknown",
+            "engine_mode": "analytical_preview",
+            "error": message,
+            "error_code": "ArgumentError",
+        }
+        _REAL_STDOUT.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        _REAL_STDOUT.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="HaloSight real upstream worker")
+    parser = _JsonArgumentParser(description="HaloSight real upstream worker")
     parser.add_argument(
         "--toolkit",
         required=True,
@@ -2600,8 +2619,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    raw = sys.stdin.read().strip()
-    req = json.loads(raw) if raw else {}
+    try:
+        raw = sys.stdin.read().strip()
+        req = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        fail(args.toolkit, f"Invalid JSON payload: {exc}")
     if not isinstance(req, dict):
         fail(args.toolkit, "Request payload must be a JSON object")
 
@@ -2612,8 +2634,11 @@ def main() -> None:
         "camb-class": run_camb_class,
         "cigale": run_cigale,
     }
-    with contextlib.redirect_stdout(sys.stderr):
-        result = dispatch[args.toolkit](req)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            result = dispatch[args.toolkit](req)
+    except Exception as exc:
+        fail(args.toolkit, f"Upstream {args.toolkit} worker failed: {exc}", code=1)
     _REAL_STDOUT.write(json.dumps(_sanitize_json(result), allow_nan=False) + "\n")
     _REAL_STDOUT.flush()
 

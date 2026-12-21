@@ -2086,31 +2086,87 @@ def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {
+            "ok": False,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "error": message,
+            "error_code": "ArgumentError",
+        }
+        sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HaloSight Wave 3d upstream worker")
+    parser = _JsonArgumentParser(description="HaloSight Wave 3d upstream worker")
     parser.add_argument("--mode", choices=["inspect", "run", "probe"], required=True)
     parser.add_argument("--toolkit", choices=sorted(TOOLKIT_SPECS.keys()), required=True)
     args = parser.parse_args()
 
     real_stdout = sys.stdout
-    raw = sys.stdin.read().strip()
-    payload = json.loads(raw) if raw else {}
+    env_group = TOOLKIT_SPECS[args.toolkit]["env_group"]
+    try:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "env_group": env_group,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "error": f"Invalid JSON payload: {exc}",
+        }
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        real_stdout.flush()
+        return 2
     if not isinstance(payload, dict):
-        payload = {}
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "env_group": env_group,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "error": "Request payload must be a JSON object",
+        }
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        real_stdout.flush()
+        return 2
 
-    with contextlib.redirect_stdout(sys.stderr):
-        if args.mode == "probe":
-            env_group, probes, available = probe_toolkit(args.toolkit)
-            out = {
-                "toolkit": args.toolkit,
-                "env_group": env_group,
-                "upstream_available": available,
-                "packages": probes,
-            }
-        elif args.mode == "inspect":
-            out = inspect_upload(payload)
-        else:
-            out = run_upstream(args.toolkit, payload)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.mode == "probe":
+                env_group, probes, available = probe_toolkit(args.toolkit)
+                out = {
+                    "toolkit": args.toolkit,
+                    "env_group": env_group,
+                    "upstream_available": available,
+                    "packages": probes,
+                }
+            elif args.mode == "inspect":
+                out = inspect_upload(payload)
+            else:
+                out = run_upstream(args.toolkit, payload)
+    except Exception as exc:
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "env_group": env_group,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "error": f"Upstream {args.toolkit} worker failed: {exc}",
+        }
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        real_stdout.flush()
+        return 1
 
     real_stdout.write(json.dumps(_sanitize_json(out), allow_nan=False))
     real_stdout.flush()

@@ -195,36 +195,67 @@ def run_upstream_galapy(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main() -> int:
-    raw = sys.stdin.read().strip()
     try:
-        payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError as exc:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "galapy",
-                    "engine_mode": "analytical_preview",
-                    "error": f"Invalid JSON payload: {exc}",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "galapy",
+                        "engine_mode": "analytical_preview",
+                        "error": f"Invalid JSON payload: {exc}",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
     if not isinstance(payload, dict):
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "galapy",
-                    "engine_mode": "analytical_preview",
-                    "error": "Upstream request body must be a JSON object",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "galapy",
+                        "engine_mode": "analytical_preview",
+                        "error": "Upstream request body must be a JSON object",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
-    out = run_upstream_galapy(payload)
-    print(json.dumps(out))
+    try:
+        out = run_upstream_galapy(payload)
+    except Exception as exc:
+        out = {
+            "ok": False,
+            "toolkit": "galapy",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream galapy worker failed: {exc}",
+        }
+    print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
 
 

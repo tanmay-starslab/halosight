@@ -472,23 +472,59 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {
+            "ok": False,
+            "toolkit": "bagpipes",
+            "engine_mode": "analytical_preview",
+            "error": message,
+            "error_code": "ArgumentError",
+        }
+        sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="HaloSight upstream BAGPIPES & Prospector worker")
+    parser = _JsonArgumentParser(description="HaloSight upstream BAGPIPES & Prospector worker")
     parser.add_argument("--toolkit", choices=("bagpipes", "prospector"), default=None)
     args = parser.parse_args(argv)
 
-    raw = sys.stdin.read().strip()
+    fallback_toolkit = args.toolkit or "bagpipes"
     try:
-        payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError as exc:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": args.toolkit or "bagpipes",
-                    "engine_mode": "analytical_preview",
-                    "error": f"Invalid JSON payload: {exc}",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": fallback_toolkit,
+                        "engine_mode": "analytical_preview",
+                        "error": f"Invalid JSON payload: {exc}",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
@@ -496,30 +532,41 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(payload, dict):
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": args.toolkit or "bagpipes",
-                    "engine_mode": "analytical_preview",
-                    "error": "Upstream request body must be a JSON object",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": fallback_toolkit,
+                        "engine_mode": "analytical_preview",
+                        "error": "Upstream request body must be a JSON object",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
 
     toolkit = (args.toolkit or str(payload.get("toolkit", "bagpipes"))).strip().lower()
-    if toolkit == "bagpipes":
-        out = run_upstream_bagpipes(payload)
-    elif toolkit == "prospector":
-        out = run_upstream_prospector(payload)
-    else:
+    try:
+        if toolkit == "bagpipes":
+            out = run_upstream_bagpipes(payload)
+        elif toolkit == "prospector":
+            out = run_upstream_prospector(payload)
+        else:
+            out = {
+                "ok": False,
+                "toolkit": toolkit,
+                "engine_mode": "analytical_preview",
+                "error": f"Unsupported toolkit '{toolkit}'; expected 'bagpipes' or 'prospector'",
+            }
+    except Exception as exc:
         out = {
             "ok": False,
-            "toolkit": toolkit,
+            "toolkit": toolkit or fallback_toolkit,
             "engine_mode": "analytical_preview",
-            "error": f"Unsupported toolkit '{toolkit}'; expected 'bagpipes' or 'prospector'",
+            "error": f"Upstream {toolkit or fallback_toolkit} worker failed: {exc}",
         }
 
-    print(json.dumps(out))
+    print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
 
 

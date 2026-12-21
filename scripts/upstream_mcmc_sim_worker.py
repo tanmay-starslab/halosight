@@ -2804,35 +2804,103 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {
+            "ok": False,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "error": message,
+            "error_code": "ArgumentError",
+        }
+        print(json.dumps(_sanitize_json(err), allow_nan=False))
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HaloSight Wave 3c upstream toolkit worker")
+    parser = _JsonArgumentParser(description="HaloSight Wave 3c upstream toolkit worker")
     parser.add_argument("--mode", choices=("probe", "inspect", "run"), required=True)
     parser.add_argument("--toolkit", choices=tuple(TOOLKIT_ENV_GROUPS.keys()), required=True)
     args = parser.parse_args()
     real_stdout = sys.stdout
 
     if args.mode == "probe":
-        with contextlib.redirect_stdout(sys.stderr):
-            out = probe_toolkit(args.toolkit)
-        print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
-        return 0
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                out = probe_toolkit(args.toolkit)
+            print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
+            return 0
+        except Exception as exc:
+            err = {
+                "ok": False,
+                "toolkit": args.toolkit,
+                "engine_mode": "analytical_preview",
+                "upstream_available": False,
+                "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
+                "error": f"Probe failed: {exc}",
+            }
+            print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
+            return 1
 
-    raw = sys.stdin.read()
-    payload = json.loads(raw) if raw.strip() else {}
+    try:
+        raw = sys.stdin.read()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
+            "error": f"Invalid JSON payload: {exc}",
+        }
+        print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
+        return 2
+    if not isinstance(payload, dict):
+        err = {
+            "ok": False,
+            "toolkit": args.toolkit,
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": TOOLKIT_ENV_GROUPS.get(args.toolkit),
+            "error": "Request payload must be a JSON object.",
+        }
+        print(json.dumps(_sanitize_json(err), allow_nan=False), file=real_stdout)
+        return 2
+
     file_path_str = payload.get("file_path")
     filename = payload.get("filename")
-    file_path = Path(file_path_str) if file_path_str else None
+    file_path = Path(file_path_str) if isinstance(file_path_str, str) and file_path_str else None
     params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
 
     if args.mode == "inspect":
         if file_path is None or not file_path.is_file():
             print(json.dumps({"error": "Input file not found for inspection."}, allow_nan=False), file=real_stdout)
             return 2
-        max_rows = max(1, min(32, int(payload.get("max_rows", MAX_PREVIEW_ROWS))))
-        with contextlib.redirect_stdout(sys.stderr):
-            out = inspect_file(file_path, str(filename or file_path.name), max_rows=max_rows)
-        print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
-        return 0
+        try:
+            max_rows_raw = payload.get("max_rows", MAX_PREVIEW_ROWS)
+            if isinstance(max_rows_raw, bool):
+                raise ValueError("max_rows must be an integer")
+            max_rows_val = float(max_rows_raw)
+            if not math.isfinite(max_rows_val):
+                raise ValueError("max_rows must be finite")
+            max_rows = max(1, min(32, int(max_rows_val)))
+        except (TypeError, ValueError) as exc:
+            print(json.dumps({"error": f"Invalid max_rows: {exc}"}, allow_nan=False), file=real_stdout)
+            return 2
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                out = inspect_file(file_path, str(filename or file_path.name), max_rows=max_rows)
+            print(json.dumps(_sanitize_json(out), allow_nan=False), file=real_stdout)
+            return 0
+        except Exception as exc:
+            print(json.dumps({"error": f"Inspection failed: {exc}"}, allow_nan=False), file=real_stdout)
+            return 1
 
     runners = {
         "emcee-dynesty": run_emcee_dynesty,

@@ -757,6 +757,8 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError("JSON must be an array of observed images or an object with an 'images' array")
         parsed_imgs = []
         for idx, row in enumerate(imgs):
+            if not isinstance(row, dict):
+                raise ValueError(f"Observed image entry at index {idx} must be a JSON object")
             x = float(row.get("x_arcsec", row.get("x", row.get("ra"))))
             y = float(row.get("y_arcsec", row.get("y", row.get("dec"))))
             if not (math.isfinite(x) and math.isfinite(y)):
@@ -856,8 +858,21 @@ def probe_status() -> Dict[str, Any]:
         return {"installed": False, "version": None}
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HaloSight upstream lenstronomy worker")
+    parser = _JsonArgumentParser(description="HaloSight upstream lenstronomy worker")
     parser.add_argument("--mode", choices=["run", "status", "load-data"], default="run")
     args = parser.parse_args()
 
@@ -868,7 +883,9 @@ def main() -> int:
                 res = probe_status()
             else:
                 raw = sys.stdin.read()
-                payload = json.loads(raw) if raw.strip() else {}
+                payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Input JSON must be an object")
                 if args.mode == "load-data":
                     res = load_observed_data(payload)
                 else:
@@ -877,6 +894,9 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        real_stdout.flush()
         sys.stderr.write(f"upstream_lenstronomy_worker error: {exc}\n")
         return 1
 
