@@ -19,6 +19,43 @@ import {
 import { BUILTIN_TOOLKIT_IDS, TOOLKIT_ID_ALIASES } from './toolkitIds';
 
 const BUILTIN_TOOLKIT_SET = new Set<string>(BUILTIN_TOOLKIT_IDS);
+const PROTOTYPE_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function sanitizeVersion(raw: string): string {
+  // Strip ASCII control characters and angle brackets so a malformed backend
+  // version string can never inject newlines or markup into text/tooltips.
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    const ch = raw[i];
+    out += code < 0x20 || code === 0x7f || ch === '<' || ch === '>' ? ' ' : ch;
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function isValidPackageItem(v: unknown): v is BackendPackageStatusItem {
+  return (
+    isRecord(v) &&
+    Object.hasOwn(v, 'id') &&
+    typeof v.id === 'string' &&
+    v.id.trim().length > 0
+  );
+}
+
+function isUpstreamExecutable(pkg: BackendPackageStatusItem): boolean {
+  if (!Object.hasOwn(pkg, 'upstream_exec')) {
+    return true;
+  }
+  return (
+    pkg.upstream_exec === undefined ||
+    pkg.upstream_exec === null ||
+    pkg.upstream_exec === true
+  );
+}
 
 export type BackendProvenanceKind = 'native' | 'preview';
 
@@ -77,9 +114,14 @@ function emitStatusChange(): void {
  * Normalize a toolkit or backend package slug to its canonical registry ID.
  */
 export function normalizeBackendToolkitKey(rawId: string): string {
+  if (typeof rawId !== 'string') return '';
   const key = rawId.trim().toLowerCase();
   if (!key) return '';
-  return TOOLKIT_ID_ALIASES[key] ?? key;
+  if (Object.hasOwn(TOOLKIT_ID_ALIASES, key) && !PROTOTYPE_KEYS.has(key)) {
+    const mapped = TOOLKIT_ID_ALIASES[key];
+    return typeof mapped === 'string' ? mapped : key;
+  }
+  return key;
 }
 
 /**
@@ -89,21 +131,26 @@ export function matchPackagesForToolkit(
   toolkitId: string,
   packages: readonly BackendPackageStatusItem[],
 ): BackendPackageStatusItem[] {
+  if (typeof toolkitId !== 'string' || !Array.isArray(packages)) return [];
   const rawKey = toolkitId.trim().toLowerCase();
   const canonicalKey = normalizeBackendToolkitKey(rawKey);
   if (!canonicalKey) return [];
 
   return packages.filter((pkg) => {
+    if (!isValidPackageItem(pkg)) return false;
     const pkgId = pkg.id.trim().toLowerCase();
-    const pkgToolkit = pkg.toolkit_id.trim().toLowerCase();
+    const pkgToolkit =
+      Object.hasOwn(pkg, 'toolkit_id') && typeof pkg.toolkit_id === 'string'
+        ? pkg.toolkit_id.trim().toLowerCase()
+        : '';
     const pkgCanonical = normalizeBackendToolkitKey(pkgId);
     if (pkgId === rawKey || pkgCanonical === canonicalKey) {
       return true;
     }
-    if (pkgToolkit === rawKey) {
+    if (pkgToolkit && pkgToolkit === rawKey) {
       return true;
     }
-    if (normalizeBackendToolkitKey(pkgToolkit) === canonicalKey) {
+    if (pkgToolkit && normalizeBackendToolkitKey(pkgToolkit) === canonicalKey) {
       return !BUILTIN_TOOLKIT_SET.has(pkgCanonical) || pkgCanonical === canonicalKey;
     }
     return false;
@@ -114,16 +161,34 @@ function isValidMode(v: unknown): v is BackendExecutionMode {
   return v === 'auto' || v === 'upstream' || v === 'preview';
 }
 
+function readOwnMode(map: unknown, key: string): BackendExecutionMode | undefined {
+  if (!key || PROTOTYPE_KEYS.has(key) || !isRecord(map) || !Object.hasOwn(map, key)) {
+    return undefined;
+  }
+  const value = map[key];
+  return isValidMode(value) ? value : undefined;
+}
+
 function cloneBackendsStatusPayload(
   payload: BackendsStatusPayload | null,
 ): BackendsStatusPayload | null {
-  if (!payload) return null;
+  if (!isRecord(payload)) return null;
+  const modes: Record<string, BackendExecutionMode> = {};
+  if (Object.hasOwn(payload, 'modes') && isRecord(payload.modes)) {
+    for (const [key, value] of Object.entries(payload.modes)) {
+      if (!PROTOTYPE_KEYS.has(key) && isValidMode(value)) {
+        modes[key] = value;
+      }
+    }
+  }
+  const packages: BackendPackageStatusItem[] =
+    Object.hasOwn(payload, 'packages') && Array.isArray(payload.packages)
+      ? payload.packages.filter(isValidPackageItem).map((pkg) => ({ ...pkg }))
+      : [];
   return {
-    ...payload,
-    modes: payload.modes && typeof payload.modes === 'object' ? { ...payload.modes } : {},
-    packages: Array.isArray(payload.packages)
-      ? payload.packages.map((pkg) => ({ ...pkg }))
-      : [],
+    ...(payload as unknown as BackendsStatusPayload),
+    modes,
+    packages,
   };
 }
 
@@ -135,8 +200,11 @@ function resolveModeForPackage(
   payload: BackendsStatusPayload | null,
   localModes: Record<string, BackendExecutionMode>,
 ): BackendExecutionMode {
-  const pkgId = pkg.id.trim().toLowerCase();
-  const pkgTk = pkg.toolkit_id.trim().toLowerCase();
+  const pkgId = Object.hasOwn(pkg, 'id') && typeof pkg.id === 'string' ? pkg.id.trim().toLowerCase() : '';
+  const pkgTk =
+    Object.hasOwn(pkg, 'toolkit_id') && typeof pkg.toolkit_id === 'string'
+      ? pkg.toolkit_id.trim().toLowerCase()
+      : '';
 
   // Check package-specific override first, then toolkit-level keys that do not
   // belong to a sibling package in the same multi-package toolkit.
@@ -152,18 +220,16 @@ function resolveModeForPackage(
   }
 
   for (const key of orderedKeys) {
-    const local = localModes[key];
-    if (isValidMode(local)) return local;
+    const local = readOwnMode(localModes, key);
+    if (local) return local;
   }
 
-  if (payload?.modes && typeof payload.modes === 'object') {
-    for (const key of orderedKeys) {
-      const serverMode = payload.modes[key];
-      if (isValidMode(serverMode)) return serverMode;
-    }
+  for (const key of orderedKeys) {
+    const serverMode = readOwnMode(payload?.modes, key);
+    if (serverMode) return serverMode;
   }
 
-  if (isValidMode(pkg.mode)) {
+  if (Object.hasOwn(pkg, 'mode') && isValidMode(pkg.mode)) {
     return pkg.mode;
   }
 
@@ -178,16 +244,12 @@ function resolveFallbackMode(
 ): BackendExecutionMode {
   const keys = rawKey && rawKey !== canonicalKey ? [rawKey, canonicalKey] : [canonicalKey || rawKey];
   for (const key of keys) {
-    if (!key) continue;
-    const local = localModes[key];
-    if (isValidMode(local)) return local;
+    const local = readOwnMode(localModes, key);
+    if (local) return local;
   }
-  if (payload?.modes && typeof payload.modes === 'object') {
-    for (const key of keys) {
-      if (!key) continue;
-      const serverMode = payload.modes[key];
-      if (isValidMode(serverMode)) return serverMode;
-    }
+  for (const key of keys) {
+    const serverMode = readOwnMode(payload?.modes, key);
+    if (serverMode) return serverMode;
   }
   return 'auto';
 }
@@ -200,31 +262,50 @@ export function resolveToolkitBackendProvenance(
   payload: BackendsStatusPayload | null,
   localModes: Record<string, BackendExecutionMode> = settingsStore.get().backendModeByToolkit,
 ): BackendProvenanceSummary {
-  const rawKey = toolkitId.trim().toLowerCase();
+  const safeToolkitId = typeof toolkitId === 'string' ? toolkitId : '';
+  const rawKey = safeToolkitId.trim().toLowerCase();
   const canonicalKey = normalizeBackendToolkitKey(rawKey);
-  const matchedPkgs = payload ? matchPackagesForToolkit(toolkitId, payload.packages) : [];
-  const probed = payload !== null;
+  const validPayload =
+    isRecord(payload) && Object.hasOwn(payload, 'packages') && Array.isArray(payload.packages)
+      ? (payload as unknown as BackendsStatusPayload)
+      : null;
+  const matchedPkgs = validPayload ? matchPackagesForToolkit(safeToolkitId, validPayload.packages) : [];
   const packageIds = matchedPkgs.map((p) => p.id);
 
   const pkgStates = matchedPkgs.map((pkg) => {
     const otherPkgIds = new Set(
-      matchedPkgs.filter((p) => p !== pkg).map((p) => p.id.trim().toLowerCase()),
+      matchedPkgs
+        .filter((p) => p !== pkg)
+        .map((p) => p.id.trim().toLowerCase())
+        .filter(Boolean),
     );
-    const mode = resolveModeForPackage(pkg, rawKey, canonicalKey, otherPkgIds, payload, localModes);
+    const mode = resolveModeForPackage(pkg, rawKey, canonicalKey, otherPkgIds, validPayload, localModes);
+    const isInstalled = Object.hasOwn(pkg, 'installed') && pkg.installed === true;
     return {
       pkg,
       mode,
-      isNative: pkg.installed && mode !== 'preview' && pkg.upstream_exec !== false,
+      isInstalled,
+      isNative: isInstalled && mode !== 'preview' && isUpstreamExecutable(pkg),
     };
   });
 
-  const installedStates = pkgStates.filter((s) => s.pkg.installed);
+  const installedStates = pkgStates.filter((s) => s.isInstalled);
   const nativeStates = pkgStates.filter((s) => s.isNative);
   const installed = installedStates.length > 0;
+  const probeFailed =
+    validPayload !== null &&
+    Object.hasOwn(validPayload, 'ok') &&
+    validPayload.ok === false &&
+    !installed;
+  const probed = validPayload !== null && !probeFailed;
 
   const pickVersion = (states: typeof pkgStates): string | null => {
     for (const s of states) {
-      const v = s.pkg.version && s.pkg.version !== 'installed' ? s.pkg.version.trim() : '';
+      const clean =
+        Object.hasOwn(s.pkg, 'version') && typeof s.pkg.version === 'string'
+          ? sanitizeVersion(s.pkg.version)
+          : '';
+      const v = clean && clean.toLowerCase() !== 'installed' ? clean : '';
       if (v.length > 0) return v;
     }
     return null;
@@ -238,7 +319,7 @@ export function resolveToolkitBackendProvenance(
     const verLabel = version ? ` (v${version})` : '';
     const modeNote = mode === 'upstream' ? 'Real Upstream mode' : 'Auto mode';
     return {
-      toolkitId,
+      toolkitId: safeToolkitId,
       kind: 'native',
       label: 'Native Upstream',
       mode,
@@ -259,7 +340,7 @@ export function resolveToolkitBackendProvenance(
         ? 'upstream'
         : 'auto';
     return {
-      toolkitId,
+      toolkitId: safeToolkitId,
       kind: 'preview',
       label: 'Built-in Preview',
       mode,
@@ -267,7 +348,7 @@ export function resolveToolkitBackendProvenance(
       probed,
       version,
       packageIds,
-      tooltip: installedStates.some((s) => s.mode !== 'preview' && s.pkg.upstream_exec === false)
+      tooltip: installedStates.some((s) => s.mode !== 'preview' && !isUpstreamExecutable(s.pkg))
         ? 'Upstream package installed, but this toolkit still runs the built-in engine. Click to open Settings > Scientific Backends.'
         : 'Built-in Preview forced in Settings (upstream package is installed). Click to open Settings > Scientific Backends.',
     };
@@ -280,11 +361,11 @@ export function resolveToolkitBackendProvenance(
         : pkgStates.some((s) => s.mode === 'upstream')
           ? 'upstream'
           : 'auto'
-      : resolveFallbackMode(rawKey, canonicalKey, payload, localModes);
+      : resolveFallbackMode(rawKey, canonicalKey, validPayload, localModes);
 
   if (mode === 'preview') {
     return {
-      toolkitId,
+      toolkitId: safeToolkitId,
       kind: 'preview',
       label: 'Built-in Preview',
       mode: 'preview',
@@ -296,14 +377,16 @@ export function resolveToolkitBackendProvenance(
     };
   }
 
-  const tooltip = !probed
-    ? 'Built-in Preview active while probing local Python environment. Click to open Settings > Scientific Backends.'
-    : mode === 'upstream'
-      ? 'Real Upstream requested, but package is not installed yet (falling back to Built-in Preview). Click to install in Settings > Scientific Backends.'
-      : 'Built-in Preview active (upstream package not installed). Click to install or configure in Settings > Scientific Backends.';
+  const tooltip = probeFailed
+    ? 'Built-in Preview active (backend status probe failed). Click to open Settings > Scientific Backends.'
+    : !probed
+      ? 'Built-in Preview active while probing local Python environment. Click to open Settings > Scientific Backends.'
+      : mode === 'upstream'
+        ? 'Real Upstream requested, but package is not installed yet (falling back to Built-in Preview). Click to install in Settings > Scientific Backends.'
+        : 'Built-in Preview active (upstream package not installed). Click to install or configure in Settings > Scientific Backends.';
 
   return {
-    toolkitId,
+    toolkitId: safeToolkitId,
     kind: 'preview',
     label: 'Built-in Preview',
     mode,
@@ -320,6 +403,8 @@ export function getCachedBackendsStatus(): BackendsStatusPayload | null {
 }
 
 export function setCachedBackendsStatus(payload: BackendsStatusPayload | null): void {
+  cacheGeneration += 1;
+  inflightFetch = null;
   cachedPayload = cloneBackendsStatusPayload(payload);
   cachedAtMs = cachedPayload ? Date.now() : 0;
   emitStatusChange();
@@ -360,9 +445,12 @@ export async function fetchBackendsStatus(
 
   const base = opts.apiBase ?? API_BASE;
   const url = force ? `${base}/api/backends/status?refresh=1` : `${base}/api/backends/status`;
-  const startGen = cacheGeneration;
+  const startGen = (cacheGeneration += 1);
 
   const markUnreachable = (): BackendsStatusPayload | null => {
+    if (cacheGeneration !== startGen) {
+      return cachedPayload;
+    }
     const changed = lastProbeReachable !== false;
     lastProbeReachable = false;
     if (changed) emitStatusChange();
@@ -373,11 +461,14 @@ export async function fetchBackendsStatus(
   req = (async (): Promise<BackendsStatusPayload | null> => {
     try {
       const resp = await fetcher(url);
-      if (!resp.ok) return markUnreachable();
-      const data = (await resp.json()) as BackendsStatusPayload;
-      if (!data || !Array.isArray(data.packages)) return markUnreachable();
-      cachedPayload = cloneBackendsStatusPayload(data);
-      cachedAtMs = cacheGeneration === startGen ? Date.now() : 0;
+      if (!resp || !resp.ok || typeof resp.json !== 'function') return markUnreachable();
+      const data: unknown = await resp.json();
+      if (!isRecord(data) || !Array.isArray(data.packages)) return markUnreachable();
+      if (cacheGeneration !== startGen) {
+        return cachedPayload;
+      }
+      cachedPayload = cloneBackendsStatusPayload(data as unknown as BackendsStatusPayload);
+      cachedAtMs = Date.now();
       lastProbeReachable = true;
       emitStatusChange();
       return cachedPayload;
@@ -398,6 +489,7 @@ export async function fetchBackendsStatus(
  * Test helper to clear cached status and listeners cleanly between unit tests.
  */
 export function resetBackendsStatusCacheForTests(): void {
+  cacheGeneration += 1;
   cachedPayload = null;
   cachedAtMs = 0;
   lastProbeReachable = null;

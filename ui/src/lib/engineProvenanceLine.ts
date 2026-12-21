@@ -20,59 +20,143 @@ export interface EngineProvenanceRecord {
 
 export const PROVENANCE_LINE_CLASS = 'hs-prov-line';
 
-const JOB_URL = /\/api\/labs\/jobs\/([A-Za-z0-9_-]+)(?:[?#]|$)/;
-const RUN_URL = /\/api\/toolkits\/([a-z0-9][a-z0-9_-]*)\/run(?:[?#]|$)/;
+const JOB_URL = /\/api\/labs\/jobs\/([A-Za-z0-9_-]+)$/;
+const RUN_URL = /\/api\/toolkits\/([a-z0-9][a-z0-9_-]*)\/run$/;
+const INSTALL_GROUP_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function sanitizeInline(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    out += code < 0x20 || code === 0x7f ? ' ' : raw[i];
+  }
+  return out.replace(/[\s\u00a0]+/g, ' ').trim();
+}
+
+function hasOptionalNullableString(r: Record<string, unknown>, key: string): boolean {
+  if (!Object.hasOwn(r, key)) return true;
+  const val = r[key];
+  return val === null || val === undefined || typeof val === 'string';
+}
+
+function isSafeInstallGroup(v: unknown): v is string {
+  return typeof v === 'string' && INSTALL_GROUP_RE.test(v);
+}
 
 /** Record for a finished lab-framework job (`GET /api/labs/jobs/<id>`): upstream only with an engine step. */
 export function recordFromLabJob(view: unknown): EngineProvenanceRecord | null {
-  const v = view as {
-    job?: { toolkit?: string; status?: string; created_ms?: number; finished_ms?: number | null };
-    engines?: { step?: string; package?: string; version?: string }[];
-  } | null;
-  if (!v?.job || v.job.status !== 'succeeded' || typeof v.job.toolkit !== 'string') return null;
-  const toolkit = v.job.toolkit;
-  const run_ms = Math.max(0, (v.job.finished_ms ?? 0) - (v.job.created_ms ?? 0));
-  const e = v.engines?.[0];
-  if (e?.package) {
+  if (!isRecord(view) || !Object.hasOwn(view, 'job') || !isRecord(view.job)) return null;
+  const job = view.job;
+  if (
+    !Object.hasOwn(job, 'status') ||
+    job.status !== 'succeeded' ||
+    !Object.hasOwn(job, 'toolkit') ||
+    typeof job.toolkit !== 'string'
+  ) {
+    return null;
+  }
+  const toolkit = sanitizeInline(job.toolkit);
+  if (!toolkit) return null;
+  const createdMs =
+    Object.hasOwn(job, 'created_ms') && typeof job.created_ms === 'number' && Number.isFinite(job.created_ms)
+      ? job.created_ms
+      : null;
+  const finishedMs =
+    Object.hasOwn(job, 'finished_ms') && typeof job.finished_ms === 'number' && Number.isFinite(job.finished_ms)
+      ? job.finished_ms
+      : null;
+  const run_ms = createdMs !== null && finishedMs !== null ? Math.max(0, finishedMs - createdMs) : 0;
+
+  const engines = Object.hasOwn(view, 'engines') && Array.isArray(view.engines) ? view.engines : [];
+  for (const item of engines) {
+    if (!isRecord(item) || !Object.hasOwn(item, 'package') || typeof item.package !== 'string') continue;
+    const pkg = sanitizeInline(item.package);
+    if (!pkg) continue;
+    const rawVersion = Object.hasOwn(item, 'version') && typeof item.version === 'string' ? sanitizeInline(item.version) : '';
+    const version = rawVersion || null;
     return {
-      kind: 'upstream', toolkit, package: e.package, version: e.version || null,
-      call: `${e.package} ${e.version ?? ''}`.trim(), run_ms, reason: null, install_group: null,
+      kind: 'upstream',
+      toolkit,
+      package: pkg,
+      version,
+      call: `${pkg} ${version ?? ''}`.trim(),
+      run_ms,
+      reason: null,
+      install_group: null,
     };
   }
   return {
-    kind: 'preview', toolkit, package: null, version: null, call: 'built-in preview', run_ms,
-    reason: 'the job recorded no upstream engine', install_group: null,
+    kind: 'preview',
+    toolkit,
+    package: null,
+    version: null,
+    call: 'built-in preview',
+    run_ms,
+    reason: 'the job recorded no upstream engine',
+    install_group: null,
   };
 }
 
 export function isEngineProvenanceRecord(v: unknown): v is EngineProvenanceRecord {
-  if (!v || typeof v !== 'object') return false;
-  const r = v as Record<string, unknown>;
+  if (!isRecord(v)) return false;
+  if (
+    !Object.hasOwn(v, 'kind') ||
+    !Object.hasOwn(v, 'toolkit') ||
+    !Object.hasOwn(v, 'call') ||
+    !Object.hasOwn(v, 'run_ms')
+  ) {
+    return false;
+  }
   return (
-    (r.kind === 'upstream' || r.kind === 'preview') &&
-    typeof r.toolkit === 'string' &&
-    typeof r.call === 'string' &&
-    typeof r.run_ms === 'number'
+    (v.kind === 'upstream' || v.kind === 'preview') &&
+    typeof v.toolkit === 'string' &&
+    v.toolkit.trim().length > 0 &&
+    typeof v.call === 'string' &&
+    typeof v.run_ms === 'number' &&
+    Number.isFinite(v.run_ms) &&
+    hasOptionalNullableString(v, 'package') &&
+    hasOptionalNullableString(v, 'version') &&
+    hasOptionalNullableString(v, 'reason') &&
+    hasOptionalNullableString(v, 'install_group')
   );
 }
 
 function seconds(ms: number): string {
-  return `${(Math.max(0, ms) / 1000).toFixed(ms < 9950 ? 1 : 0)} s`;
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return `${(safeMs / 1000).toFixed(safeMs < 9950 ? 1 : 0)} s`;
+}
+
+function sanitizeField(raw: string): string {
+  return sanitizeInline(raw.replace(/[|\u00b7\u2022]+/g, ' '));
 }
 
 function plainReason(reason: string): string {
-  return reason.replace(/\s+/g, ' ').replace(/[.\s]+$/, '').trim();
+  if (typeof reason !== 'string') return '';
+  return sanitizeField(reason)
+    .replace(/[.\s]+$/, '')
+    .trim();
 }
 
 /** The sentence for a record. Never says upstream for a preview. */
 export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
+  if (!isRecord(rec)) {
+    return 'Preview: built-in approximation, not the upstream package. Reason: no reason given';
+  }
+  const safeToolkit = typeof rec.toolkit === 'string' ? sanitizeField(rec.toolkit) : '';
   if (rec.kind === 'upstream') {
-    const name = rec.package || getToolkitById(rec.toolkit)?.upstreamPackage || rec.toolkit;
-    const ver = rec.version ? ` ${rec.version}` : '';
+    const pkg = typeof rec.package === 'string' ? sanitizeField(rec.package) : '';
+    const fallbackPkg = safeToolkit ? sanitizeField(getToolkitById(safeToolkit)?.upstreamPackage ?? '') : '';
+    const name = pkg || fallbackPkg || safeToolkit || 'unknown package';
+    const verText = typeof rec.version === 'string' ? sanitizeField(rec.version) : '';
+    const ver = verText ? ` ${verText}` : '';
     return `Ran ${name}${ver}, upstream code, ${seconds(rec.run_ms)}`;
   }
-  const why = rec.reason ? plainReason(rec.reason) : 'no reason given';
-  return `Preview: built-in approximation, not the upstream package. Reason: ${why}`;
+  const why = typeof rec.reason === 'string' ? plainReason(rec.reason) : '';
+  return `Preview: built-in approximation, not the upstream package. Reason: ${why || 'no reason given'}`;
 }
 
 const HOST_SELECTOR = '[role="dialog"], .modal-overlay, .modal-backdrop, [class*="-backdrop"], [data-toolkit-id]';
@@ -107,29 +191,43 @@ export function mountProvenanceLine(host: HTMLElement, rec: EngineProvenanceReco
       'border-top:1px solid var(--border, rgba(148,163,184,.25));overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
     panel.appendChild(line);
   }
+  const safeToolkit = typeof rec.toolkit === 'string' ? sanitizeInline(rec.toolkit) : '';
+  const safeCall = typeof rec.call === 'string' ? sanitizeInline(rec.call) : '';
   line.textContent = buildProvenanceLine(rec);
   line.dataset.kind = rec.kind;
-  line.dataset.toolkit = rec.toolkit;
-  line.dataset.tooltip = rec.kind === 'upstream' ? `Upstream call: ${rec.call}` : 'Built-in preview';
-  if (rec.kind === 'preview' && rec.install_group) {
+  line.dataset.toolkit = safeToolkit;
+  line.dataset.tooltip =
+    rec.kind === 'upstream'
+      ? `Upstream call: ${safeCall || safeToolkit || 'unknown'}`
+      : 'Built-in preview';
+  if (rec.kind === 'preview' && isSafeInstallGroup(rec.install_group)) {
+    const envGroup = rec.install_group;
     const btn = doc.createElement('button');
     btn.type = 'button';
     btn.className = 'hs-prov-install';
     btn.dataset.action = 'install-env';
     btn.dataset.cursor = 'pointer';
     btn.style.cssText = 'margin-left:10px;font-size:12px;';
-    btn.textContent = `Install ${rec.install_group} env`;
+    btn.textContent = `Install ${envGroup} env`;
     btn.addEventListener('click', () => {
       btn.disabled = true;
       void triggerToolkitEnvInstall({
-        envGroup: rec.install_group,
+        envGroup,
         onProgress: (t) => {
-          btn.textContent = t.slice(0, 60);
+          btn.textContent = typeof t === 'string' ? sanitizeInline(t).slice(0, 60) : '';
         },
-      }).then((res) => {
-        btn.textContent = res.ok ? 'Installed, run again' : `Install failed: ${res.error ?? 'unknown'}`.slice(0, 80);
-        btn.disabled = res.ok;
-      });
+      })
+        .then((res) => {
+          const errText =
+            typeof res.error === 'string' ? sanitizeInline(res.error) || 'unknown' : 'unknown';
+          btn.textContent = res.ok ? 'Installed, run again' : `Install failed: ${errText}`.slice(0, 80);
+          btn.disabled = res.ok;
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? sanitizeInline(err.message) : 'unknown';
+          btn.textContent = `Install failed: ${msg || 'unknown'}`.slice(0, 80);
+          btn.disabled = false;
+        });
     });
     line.appendChild(btn);
   }
@@ -141,22 +239,35 @@ export function mountProvenanceLine(host: HTMLElement, rec: EngineProvenanceReco
  * in the modal that was focused when the request started. Wrapping is transparent to callers.
  */
 export function installProvenanceLineHook(win: Window & typeof globalThis = window): void {
+  if (!win || typeof win.fetch !== 'function') return;
   const w = win as Window & { __hsProvHook?: boolean };
   if (w.__hsProvHook) return;
   w.__hsProvHook = true;
   const inner = win.fetch.bind(win);
   win.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const m = RUN_URL.exec(url) ?? JOB_URL.exec(url);
-    const isJob = !!m && url.includes('/api/labs/jobs/');
-    const host = m ? findHost(win.document) : null;
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input && typeof (input as Request).url === 'string'
+            ? (input as Request).url
+            : '';
+    const pathname = url.split(/[?#]/, 1)[0];
+    const runMatch = RUN_URL.exec(pathname);
+    const jobMatch = runMatch ? null : JOB_URL.exec(pathname);
+    const m = runMatch ?? jobMatch;
+    const isJob = jobMatch !== null;
+    const host = m && win.document ? findHost(win.document) : null;
     const resp = await inner(input, init);
-    if (m && host && resp.ok) {
+    if (m && host && resp?.ok) {
       try {
         const body: unknown = await resp.clone().json();
         const rec = isJob
           ? recordFromLabJob(body)
-          : (body as { engine_provenance?: unknown } | null)?.engine_provenance;
+          : isRecord(body) && Object.hasOwn(body, 'engine_provenance')
+            ? body.engine_provenance
+            : null;
         if (isEngineProvenanceRecord(rec) && host.isConnected) mountProvenanceLine(host, rec);
       } catch {
         // Not JSON: the modal shows its own error.

@@ -4,6 +4,8 @@ import { withDom } from '../../test/domHarness';
 import {
   buildProvenanceLine,
   installProvenanceLineHook,
+  isEngineProvenanceRecord,
+  mountProvenanceLine,
   recordFromLabJob,
   type EngineProvenanceRecord,
 } from '../engineProvenanceLine';
@@ -73,6 +75,212 @@ describe('engine provenance line', () => {
           dlg.remove();
         }
       }
+    });
+  });
+
+  it('hardens recordFromLabJob against missing, malformed, non-finite, and whitespace fields', () => {
+    assert.equal(recordFromLabJob(null), null);
+    assert.equal(recordFromLabJob([]), null);
+    assert.equal(recordFromLabJob({ job: { status: 'succeeded', toolkit: '   ' } }), null);
+    assert.equal(recordFromLabJob(Object.create({ job: { status: 'succeeded', toolkit: 'pyneb' } })), null);
+
+    // Non-finite or missing timestamps become 0 ms instead of NaN
+    const nanTimes = recordFromLabJob({
+      job: { toolkit: 'pyneb', status: 'succeeded', created_ms: Number.NaN, finished_ms: 4000 },
+      engines: [{ package: '   ' }, { step: 'diag', package: 'PyNeb\r\n', version: '  1.1.32  ' }],
+    });
+    assert.ok(nanTimes);
+    assert.equal(nanTimes.kind, 'upstream');
+    assert.equal(nanTimes.package, 'PyNeb');
+    assert.equal(nanTimes.version, '1.1.32');
+    assert.equal(nanTimes.run_ms, 0);
+    assert.equal(buildProvenanceLine(nanTimes), 'Ran PyNeb 1.1.32, upstream code, 0.0 s');
+
+    // Non-array engines or non-string package stay preview
+    const nonArray = recordFromLabJob({
+      job: { toolkit: 'pyneb', status: 'succeeded', created_ms: 100, finished_ms: 600 },
+      engines: 'PyNeb',
+    });
+    assert.equal(nonArray?.kind, 'preview');
+    assert.equal(nonArray?.run_ms, 500);
+
+    const nonStringPkg = recordFromLabJob({
+      job: { toolkit: 'pyneb', status: 'succeeded', created_ms: 100, finished_ms: 600 },
+      engines: [{ package: 123 }],
+    });
+    assert.equal(nonStringPkg?.kind, 'preview');
+  });
+
+  it('validates isEngineProvenanceRecord prototype-safely and rejects non-finite run_ms', () => {
+    const base = { kind: 'upstream', toolkit: 'pyneb', package: 'PyNeb', version: '1.1.32', call: 'pyneb', run_ms: 10, reason: null, install_group: null };
+    assert.equal(isEngineProvenanceRecord(base), true);
+    assert.equal(isEngineProvenanceRecord({ kind: 'preview', toolkit: 'pyneb', call: 'built-in', run_ms: 0 }), true);
+    assert.equal(isEngineProvenanceRecord(Object.create(base)), false);
+    assert.equal(isEngineProvenanceRecord([]), false);
+    assert.equal(isEngineProvenanceRecord({ ...base, run_ms: Number.NaN }), false);
+    assert.equal(isEngineProvenanceRecord({ ...base, run_ms: Number.POSITIVE_INFINITY }), false);
+    assert.equal(isEngineProvenanceRecord({ ...base, toolkit: '   ' }), false);
+    assert.equal(isEngineProvenanceRecord({ ...base, package: 42 }), false);
+    assert.equal(isEngineProvenanceRecord({ ...base, install_group: {} }), false);
+  });
+
+  it('sanitizes control chars, separators, blank reasons, and non-finite durations in buildProvenanceLine', () => {
+    const upstreamBlankPkg: EngineProvenanceRecord = {
+      kind: 'upstream', toolkit: 'pyneb', package: '   ', version: '  ', call: 'x', run_ms: Number.NaN, reason: null, install_group: null,
+    };
+    assert.equal(buildProvenanceLine(upstreamBlankPkg), 'Ran PyNeb, upstream code, 0.0 s');
+
+    const longRun: EngineProvenanceRecord = {
+      kind: 'upstream', toolkit: 'pyneb', package: 'PyNeb', version: '1.1', call: 'x', run_ms: 12345, reason: null, install_group: null,
+    };
+    assert.equal(buildProvenanceLine(longRun), 'Ran PyNeb 1.1, upstream code, 12 s');
+
+    const blankReason: EngineProvenanceRecord = {
+      kind: 'preview', toolkit: 'cloudy', package: null, version: null, call: 'built-in preview', run_ms: 0, reason: '  ...  ', install_group: null,
+    };
+    assert.equal(
+      buildProvenanceLine(blankReason),
+      'Preview: built-in approximation, not the upstream package. Reason: no reason given',
+    );
+
+    const noisyReason: EngineProvenanceRecord = {
+      kind: 'preview', toolkit: 'cloudy', package: null, version: null, call: 'built-in preview', run_ms: 0,
+      reason: 'line1\r\nline2 | extra \u00b7 dot \u2022 bullet...', install_group: null,
+    };
+    const rendered = buildProvenanceLine(noisyReason);
+    assert.equal(
+      rendered,
+      'Preview: built-in approximation, not the upstream package. Reason: line1 line2 extra dot bullet',
+    );
+    assert.ok(!/[|\u00b7\u2022\r\n]/.test(rendered));
+  });
+
+  it('prevents HTML injection, validates install_group, and handles rejected env installs in mountProvenanceLine', async () => {
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      document.body.appendChild(dlg);
+
+      const xssRec: EngineProvenanceRecord = {
+        kind: 'preview',
+        toolkit: 'pyneb',
+        package: null,
+        version: null,
+        call: 'built-in preview',
+        run_ms: 10,
+        reason: '<script>alert(1)</script><img src=x onerror=alert(2)>',
+        install_group: '../bad<script>',
+      };
+      const line = mountProvenanceLine(dlg, xssRec);
+      assert.equal(line.querySelector('script'), null);
+      assert.equal(line.querySelector('img'), null);
+      assert.equal(line.querySelector('button'), null, 'unsafe install_group must not render install button');
+
+      // Valid install_group renders button and recovers cleanly when install fetch rejects
+      w.fetch = (async () => {
+        throw new Error('offline');
+      }) as typeof fetch;
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = w.fetch;
+      try {
+        const installRec: EngineProvenanceRecord = {
+          kind: 'preview',
+          toolkit: 'pyneb',
+          package: null,
+          version: null,
+          call: 'built-in preview',
+          run_ms: 10,
+          reason: 'missing env',
+          install_group: 'cgm',
+        };
+        const mounted = mountProvenanceLine(dlg, installRec);
+        const btn = mounted.querySelector('button')!;
+        assert.ok(btn);
+        btn.click();
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(btn.disabled, false);
+        assert.ok(btn.textContent?.startsWith('Install failed:'));
+      } finally {
+        globalThis.fetch = prevFetch;
+        dlg.remove();
+      }
+    });
+  });
+
+  it('distinguishes toolkit /run URLs containing job query strings and ignores inherited engine_provenance', async () => {
+    await withDom(async ({ window, document }) => {
+      const w = window as unknown as Window & typeof globalThis;
+      let nextBody: unknown = null;
+      let nextStatus = 200;
+      w.fetch = (async () =>
+        new Response(JSON.stringify(nextBody), {
+          status: nextStatus,
+          headers: { 'content-type': 'application/json' },
+        })) as typeof fetch;
+      installProvenanceLineHook(w);
+
+      const dlg = document.createElement('div');
+      dlg.setAttribute('role', 'dialog');
+      const focusTarget = document.createElement('button');
+      dlg.appendChild(focusTarget);
+      document.body.appendChild(dlg);
+      focusTarget.focus();
+
+      // Inherited/non-own engine_provenance must be ignored
+      const protoWin = {
+        document,
+        fetch: async () => ({
+          ok: true,
+          clone: () => ({
+            json: async () => Object.create({ engine_provenance: up('pyneb') }),
+          }),
+        }),
+      } as unknown as Window & typeof globalThis;
+      installProvenanceLineHook(protoWin);
+      await protoWin.fetch('/api/toolkits/pyneb/run', { method: 'POST', body: '{}' });
+      assert.equal(dlg.querySelector('.hs-prov-line'), null);
+
+      // Non-2xx response must not mount
+      nextStatus = 500;
+      nextBody = { engine_provenance: up('pyneb') };
+      await w.fetch('/api/toolkits/pyneb/run', { method: 'POST', body: '{}' });
+      assert.equal(dlg.querySelector('.hs-prov-line'), null);
+
+      // Toolkit /run URL with /api/labs/jobs/ inside query string must still parse engine_provenance
+      nextStatus = 200;
+      nextBody = { engine_provenance: up('pyneb') };
+      await w.fetch('/api/toolkits/pyneb/run?next=/api/labs/jobs/abc123', { method: 'POST', body: '{}' });
+      const line = dlg.querySelector('.hs-prov-line');
+      assert.ok(line);
+      assert.equal(line?.getAttribute('data-kind'), 'upstream');
+
+      // Lab job URL via URL object mounts preview when engines is empty
+      nextBody = { job: { toolkit: 'cloudy', status: 'succeeded', created_ms: 100, finished_ms: 200 }, engines: [] };
+      await w.fetch(new URL('http://localhost/api/labs/jobs/job_1'));
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'preview');
+
+      // Lab job URL whose query string mentions a toolkit /run URL must still match JOB_URL
+      nextBody = { job: { toolkit: 'pyneb', status: 'succeeded', created_ms: 100, finished_ms: 200 }, engines: [{ package: 'PyNeb', version: '1.1.32' }] };
+      await w.fetch('/api/labs/jobs/job_1?ref=/api/toolkits/pyneb/run');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'upstream');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-toolkit'), 'pyneb');
+
+      // Lab job URL whose fragment mentions a toolkit /run URL must still match JOB_URL
+      nextBody = { job: { toolkit: 'cloudy', status: 'succeeded', created_ms: 100, finished_ms: 300 }, engines: [] };
+      await w.fetch('/api/labs/jobs/job_2#/api/toolkits/cloudy/run');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'preview');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-toolkit'), 'cloudy');
+
+      // Unrelated endpoint with /api/toolkits/.../run in query string must NOT mount provenance
+      dlg.querySelector('.hs-prov-line')?.remove();
+      nextBody = { engine_provenance: up('pyneb') };
+      await w.fetch('/api/other?next=/api/toolkits/pyneb/run', { method: 'POST', body: '{}' });
+      assert.equal(dlg.querySelector('.hs-prov-line'), null);
+
+      // Calling installProvenanceLineHook with no fetch is a safe no-op
+      assert.doesNotThrow(() => installProvenanceLineHook({} as Window & typeof globalThis));
+      dlg.remove();
     });
   });
 });
