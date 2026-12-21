@@ -251,7 +251,12 @@ fn cell_columns_and_densities(
             non_finite_count += 1;
         }
         non_finite.push(is_nf);
-        col.push(if !is_nf && c > 0.0 { c } else { 0.0 });
+        // Require both factors positive so negative density * negative dl cannot yield a bogus column.
+        col.push(if !is_nf && d > 0.0 && s.dl_kpc > 0.0 && c > 0.0 {
+            c
+        } else {
+            0.0
+        });
         dens.push(d);
     }
     (col, dens, non_finite, non_finite_count)
@@ -274,9 +279,15 @@ fn segment(samples: &[RayCellSample], col: &[f64], a: usize, b: usize) -> Segmen
     (a, b, n, nv, nw)
 }
 
-/// Column-weighted mean velocity of a segment; `None` when no cell has a finite v_los.
+/// Column-weighted mean velocity of a segment; `None` when no cell has a finite v_los
+/// or when the weighted sum overflows.
 fn mean_v(s: &Segment) -> Option<f64> {
-    (s.4 > 0.0).then(|| s.3 / s.4)
+    if s.4 > 0.0 && s.4.is_finite() && s.3.is_finite() {
+        let v = s.3 / s.4;
+        v.is_finite().then_some(v)
+    } else {
+        None
+    }
 }
 
 /// One SALSA `_sensible_combination` step. `old` (earlier absorbers) and `new` (this
@@ -322,15 +333,23 @@ fn combine(old: &[Segment], new: &[Segment], dv: f64, bridgeable: &[bool]) -> Ve
 
 /// Absorber summary; a non-finite input drops out of that quantity's mean.
 /// Single static-dispatch pass over `a..b`, reusing precomputed `(n, nv, nw)` from `seg`.
+/// Falls back to `max_c`-rescaled weights if any sum overflows `f64`.
 fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) -> Absorber {
     let &(a, b, n, _, _) = seg;
+    let slice_s = &samples[a..b];
+    let slice_c = &col[a..b];
     // No finite v_los at all: report 0 rather than NaN (JSON has no NaN).
-    let v = mean_v(seg).unwrap_or(0.0);
+    let mut v = mean_v(seg).unwrap_or(0.0);
+    let mut log_n = if n > 0.0 && n.is_finite() {
+        n.log10()
+    } else {
+        f64::NAN
+    };
     let (mut sum_var, mut w_var) = (0.0_f64, 0.0_f64);
     let (mut sum_t, mut w_t) = (0.0_f64, 0.0_f64);
     let (mut sum_nh, mut w_nh) = (0.0_f64, 0.0_f64);
     let (mut sum_z, mut w_z) = (0.0_f64, 0.0_f64);
-    for (s, &c) in samples[a..b].iter().zip(&col[a..b]) {
+    for (s, &c) in slice_s.iter().zip(slice_c) {
         if s.v_los_kms.is_finite() {
             let dv = s.v_los_kms - v;
             sum_var += c * dv * dv;
@@ -349,25 +368,116 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
             w_z += c;
         }
     }
-    let var = if w_var > 0.0 { sum_var / w_var } else { 0.0 };
+    let needs_rescale = !log_n.is_finite()
+        || !seg.3.is_finite()
+        || !seg.4.is_finite()
+        || !sum_var.is_finite()
+        || !w_var.is_finite()
+        || !sum_t.is_finite()
+        || !w_t.is_finite()
+        || !sum_nh.is_finite()
+        || !w_nh.is_finite()
+        || !sum_z.is_finite()
+        || !w_z.is_finite();
+    if needs_rescale {
+        let max_c = slice_c.iter().copied().fold(0.0_f64, f64::max);
+        if max_c > 0.0 && max_c.is_finite() {
+            let mut n_scaled = 0.0_f64;
+            let (mut nv, mut nw) = (0.0_f64, 0.0_f64);
+            (sum_t, w_t) = (0.0, 0.0);
+            (sum_nh, w_nh) = (0.0, 0.0);
+            (sum_z, w_z) = (0.0, 0.0);
+            for (s, &c) in slice_s.iter().zip(slice_c) {
+                let cs = c / max_c;
+                n_scaled += cs;
+                if s.v_los_kms.is_finite() {
+                    nv += cs * s.v_los_kms;
+                    nw += cs;
+                }
+                if s.temp_k.is_finite() {
+                    sum_t += cs * s.temp_k.max(1.0).log10();
+                    w_t += cs;
+                }
+                if s.nh_cm3.is_finite() {
+                    sum_nh += cs * s.nh_cm3.max(1e-30).log10();
+                    w_nh += cs;
+                }
+                if s.z_zsun.is_finite() {
+                    sum_z += cs * s.z_zsun.max(1e-10).log10();
+                    w_z += cs;
+                }
+            }
+            log_n = if n_scaled > 0.0 && n_scaled.is_finite() {
+                max_c.log10() + n_scaled.log10()
+            } else {
+                0.0
+            };
+            v = if nw > 0.0 && nw.is_finite() && nv.is_finite() {
+                let mv = nv / nw;
+                if mv.is_finite() { mv } else { 0.0 }
+            } else {
+                0.0
+            };
+            (sum_var, w_var) = (0.0, 0.0);
+            for (s, &c) in slice_s.iter().zip(slice_c) {
+                if s.v_los_kms.is_finite() {
+                    let cs = c / max_c;
+                    let dv = s.v_los_kms - v;
+                    let term = cs * dv * dv;
+                    if term.is_finite() {
+                        sum_var += term;
+                        w_var += cs;
+                    }
+                }
+            }
+        }
+    }
+    let var = if w_var > 0.0 && w_var.is_finite() && sum_var.is_finite() {
+        let q = sum_var / w_var;
+        if q.is_finite() { q } else { 0.0 }
+    } else {
+        0.0
+    };
+    let s_start_raw = samples[a].s_kpc - 0.5 * samples[a].dl_kpc;
+    let s_end_raw = samples[b - 1].s_kpc + 0.5 * samples[b - 1].dl_kpc;
+    let finite_or = |num: f64, den: f64, fallback: f64| {
+        if den > 0.0 && den.is_finite() && num.is_finite() {
+            let q = num / den;
+            if q.is_finite() { q } else { fallback }
+        } else {
+            fallback
+        }
+    };
     Absorber {
         ion: ion.spec().name.to_string(),
         sample_start: a,
         sample_end: b,
-        s_start_kpc: samples[a].s_kpc - 0.5 * samples[a].dl_kpc,
-        s_end_kpc: samples[b - 1].s_kpc + 0.5 * samples[b - 1].dl_kpc,
-        log_n: n.log10(),
-        v_los_kms: v,
+        s_start_kpc: if s_start_raw.is_finite() {
+            s_start_raw
+        } else {
+            0.0
+        },
+        s_end_kpc: if s_end_raw.is_finite() {
+            s_end_raw
+        } else {
+            0.0
+        },
+        log_n: if log_n.is_finite() { log_n } else { 0.0 },
+        v_los_kms: if v.is_finite() { v } else { 0.0 },
         sigma_v_kms: var.max(0.0).sqrt(),
-        log_t: if w_t > 0.0 { sum_t / w_t } else { 0.0 },
-        log_nh: if w_nh > 0.0 { sum_nh / w_nh } else { -30.0 },
-        log_z: if w_z > 0.0 { sum_z / w_z } else { -10.0 },
+        log_t: finite_or(sum_t, w_t, 0.0),
+        log_nh: finite_or(sum_nh, w_nh, -30.0),
+        log_z: finite_or(sum_z, w_z, -10.0),
     }
 }
 
 /// SALSA `_cloud_method`: step `cut` from 0.999 down by 0.001 until the unmasked
 /// ion number density sum above `cut * max(n)` reaches `frac` of the remaining sum.
 fn salsa_cloud_method(dens: &[f64], masked: &[bool], frac: f64) -> Option<f64> {
+    if !(frac > 0.0 && frac.is_finite()) {
+        return None;
+    }
+    let eff_frac = frac.min(1.0);
     let mut total = 0.0_f64;
     let mut max_n = 0.0_f64;
     for (&d, &m) in dens.iter().zip(masked) {
@@ -378,29 +488,53 @@ fn salsa_cloud_method(dens: &[f64], masked: &[bool], frac: f64) -> Option<f64> {
             }
         }
     }
-    if total <= 0.0 || max_n <= 0.0 {
+    if total <= 0.0 || max_n <= 0.0 || !max_n.is_finite() {
+        return None;
+    }
+    // Avoid `Inf / Inf = NaN` when huge finite densities sum past `f64::MAX`.
+    let scale = if total.is_finite() { 1.0 } else { 1.0 / max_n };
+    let eff_total = if total.is_finite() {
+        total
+    } else {
+        dens.iter()
+            .zip(masked)
+            .filter(|&(&d, &m)| !m && d.is_finite() && d > 0.0)
+            .map(|(&d, _)| d * scale)
+            .sum()
+    };
+    if !(eff_total > 0.0 && eff_total.is_finite()) {
         return None;
     }
     let mut cut = 0.999_f64;
     let mut ratio = 0.001_f64;
-    while ratio < frac && cut > -0.001 {
+    while ratio < eff_frac && cut > -0.001 {
         let level = cut * max_n;
         let part: f64 = dens
             .iter()
             .zip(masked)
             .filter(|&(&d, &m)| !m && d.is_finite() && d > level)
-            .map(|(&d, _)| d)
+            .map(|(&d, _)| d * scale)
             .sum();
-        ratio = part / total;
+        ratio = part / eff_total;
         cut -= 0.001;
     }
-    Some(cut * max_n)
+    // Clamp strictly positive so `frac = 1.0` (where the post-loop decrement drives `cut`
+    // to `-0.001`) never sweeps zero or non-finite vacuum cells into an absorber.
+    let thresh = cut * max_n;
+    Some(if thresh > 0.0 && thresh.is_finite() {
+        thresh
+    } else {
+        f64::MIN_POSITIVE
+    })
 }
 
 /// SALSA `_identify_intervals`: contiguous runs of cells with `dens[i] >= cutoff`.
 /// Does not bridge `dl == 0` cells (matching SALSA); cleanly includes the final ray cell
 /// if an absorber touches the ray boundary.
 fn salsa_identify_intervals(dens: &[f64], cutoff: f64) -> Vec<(usize, usize)> {
+    if !cutoff.is_finite() || cutoff <= 0.0 {
+        return Vec::new();
+    }
     let mut intervals = Vec::new();
     let mut in_absorber = false;
     let mut start = 0usize;
@@ -506,7 +640,11 @@ fn spice_extract_salsa_compat(
         .iter()
         .map(|s| {
             let g = s.nh_cm3 * s.dl_kpc;
-            if g.is_finite() && g > 0.0 { g } else { 0.0 }
+            if s.nh_cm3 > 0.0 && s.dl_kpc > 0.0 && g.is_finite() && g > 0.0 {
+                g
+            } else {
+                0.0
+            }
         })
         .collect();
 
@@ -577,7 +715,12 @@ pub fn spice_extract_with_report(
     cfg: &SpiceConfig,
 ) -> SpiceExtractReport {
     let n = samples.len();
-    if n == 0 {
+    let log_n_min = cfg.log_n_min_for(ion);
+    if n == 0
+        || !(cfg.frac > 0.0 && cfg.frac.is_finite())
+        || !(cfg.velocity_res_kms >= 0.0 && cfg.velocity_res_kms.is_finite())
+        || !log_n_min.is_finite()
+    {
         return SpiceExtractReport::default();
     }
     if cfg.salsa_compat {
@@ -585,7 +728,7 @@ pub fn spice_extract_with_report(
     }
     let k = ion.index();
     let (col, dens, non_finite, non_finite_cells_skipped) = cell_columns_and_densities(samples, k);
-    let n_min = 10f64.powf(cfg.log_n_min_for(ion));
+    let n_min = 10f64.powf(log_n_min);
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
     let bridge_non_finite = cfg.non_finite_cells == NonFiniteCellPolicy::Bridge;
@@ -651,7 +794,7 @@ pub fn spice_extract_with_report(
 
     let absorbers = absorbers
         .iter()
-        .filter(|m| m.2 >= n_min)
+        .filter(|m| m.2 > 0.0 && m.2 >= n_min)
         .map(|m| summarize(samples, &col, ion, m))
         .collect();
     SpiceExtractReport {
@@ -1576,5 +1719,77 @@ mod tests {
         assert_eq!(v["salsa_compat"], true);
         let roundtrip: SpiceConfig = serde_json::from_value(v).unwrap();
         assert_eq!(roundtrip, on);
+    }
+
+    #[test]
+    fn double_negative_column_invalid_config_nonfinite_s_and_overflow_stay_finite() {
+        // 1. Negative density * negative dl must NOT fabricate a positive column.
+        let mut neg = ray(&[(40, 46, -1e-8, 10.0)]);
+        for c in &mut neg[40..46] {
+            c.dl_kpc = -1.0;
+            c.nh_cm3 = -1e-3;
+        }
+        let rep = spice_extract_with_report(&neg, IonId::HI, &SpiceConfig::default());
+        assert!(rep.absorbers.is_empty());
+        assert_eq!(rep.non_finite_cells_skipped, 0);
+        let compat = SpiceConfig {
+            salsa_compat: true,
+            ..Default::default()
+        };
+        assert!(spice_extract_with_report(&neg, IonId::HI, &compat).absorbers.is_empty());
+
+        // 2. Direct calls with invalid non-finite/negative config return empty without panicking.
+        let valid = ray(&[(40, 46, 1e-8, 10.0)]);
+        for bad_cfg in [
+            SpiceConfig { frac: f64::NAN, ..Default::default() },
+            SpiceConfig { frac: 0.0, ..Default::default() },
+            SpiceConfig { frac: -0.5, ..Default::default() },
+            SpiceConfig { frac: f64::INFINITY, ..Default::default() },
+            SpiceConfig { velocity_res_kms: -1.0, ..Default::default() },
+            SpiceConfig { velocity_res_kms: f64::NAN, ..Default::default() },
+            SpiceConfig { log_n_min: Some(LogNMin::All(f64::NAN)), ..Default::default() },
+            SpiceConfig { log_n_min: Some(LogNMin::All(f64::NEG_INFINITY)), ..Default::default() },
+        ] {
+            let r = spice_extract_with_report(&valid, IonId::HI, &bad_cfg);
+            assert!(r.absorbers.is_empty());
+        }
+
+        // 3. Non-finite s_kpc produces finite s_start_kpc / s_end_kpc.
+        let mut bad_s = ray(&[(40, 46, 1e-8, 15.0)]);
+        bad_s[40].s_kpc = f64::NAN;
+        bad_s[45].s_kpc = f64::INFINITY;
+        let abs = spice_extract(&bad_s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0].s_start_kpc, 0.0);
+        assert_eq!(abs[0].s_end_kpc, 0.0);
+
+        // 4. Huge finite columns whose sum overflows f64::MAX still produce finite summaries.
+        let big_d = 1e307 / KPC_TO_CM;
+        let mut huge = ray(&[(40, 44, big_d, 25.0)]);
+        huge[41].v_los_kms = 30.0;
+        let rep = spice_extract_with_report(&huge, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.absorbers.len(), 1);
+        let a = &rep.absorbers[0];
+        let want_log_n = (1e307_f64).log10() + 4.0_f64.log10();
+        assert!(a.log_n.is_finite() && (a.log_n - want_log_n).abs() < 1e-12);
+        assert!(a.v_los_kms.is_finite() && (a.v_los_kms - 26.25).abs() < 1e-12);
+        assert!(a.sigma_v_kms.is_finite() && a.log_t.is_finite());
+        assert!(a.log_nh.is_finite() && a.log_z.is_finite());
+
+        // 5. salsa_compat with frac = 1.0 never sweeps zero/vacuum cells into the absorber,
+        //    and huge finite densities in salsa_cloud_method never produce NaN.
+        let compat_one = SpiceConfig {
+            frac: 1.0,
+            salsa_compat: true,
+            ..Default::default()
+        };
+        let slab = ray(&[(40, 45, 1e-8, 0.0)]);
+        assert_eq!(ranges(&spice_extract(&slab, IonId::HI, &compat_one)), vec![(40, 45)]);
+        let huge_dens = [1e308_f64, 1e308_f64, 0.0];
+        let thresh = salsa_cloud_method(&huge_dens, &[false, false, false], 0.8);
+        assert!(thresh.is_some_and(|t| t.is_finite() && t > 0.0));
+        assert!(salsa_cloud_method(&huge_dens, &[false, false, false], f64::NAN).is_none());
+        assert!(salsa_identify_intervals(&huge_dens, 0.0).is_empty());
+        assert!(salsa_identify_intervals(&huge_dens, f64::NAN).is_empty());
     }
 }

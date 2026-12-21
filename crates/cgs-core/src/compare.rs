@@ -245,7 +245,7 @@ fn median_in_place(vals: &mut [f32]) -> f32 {
         hi
     } else {
         let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, cmp);
-        0.5 * (lo + hi)
+        (0.5_f64 * ((lo as f64) + (hi as f64))) as f32
     }
 }
 
@@ -335,12 +335,13 @@ pub fn filter_foreground_voxels(
 
     // 2. Strip constant sentinel floor plateaus (e.g. empty voxels pre-filled with `min_val` or `0.0`).
     let (v_min, v_max) = minmax_limits(&clean);
-    if v_max - v_min > 1e-4 {
-        let eps = 1e-5_f32.max((v_max - v_min) * 1e-5);
-        let floor_thresh = v_min + eps;
-        let floor_count = clean.iter().filter(|&&v| v <= floor_thresh).count();
+    let v_span = (v_max as f64) - (v_min as f64);
+    if v_span > 1e-4 {
+        let eps = 1e-5_f64.max(v_span * 1e-5);
+        let floor_thresh = (v_min as f64) + eps;
+        let floor_count = clean.iter().filter(|&&v| (v as f64) <= floor_thresh).count();
         if floor_count * 50 >= clean.len() && clean.len() - floor_count >= 8 {
-            clean.retain(|&v| v > floor_thresh);
+            clean.retain(|&v| (v as f64) > floor_thresh);
         }
     }
 
@@ -556,7 +557,10 @@ fn compare_cubes_internal(
         match (va.is_finite(), vb.is_finite()) {
             (true, true) => {
                 overlap_voxels += 1;
-                valid_diffs.push(vb - va);
+                let d = vb - va;
+                if d.is_finite() {
+                    valid_diffs.push(d);
+                }
             }
             (true, false) | (false, true) => {
                 non_overlap_voxels += 1;
@@ -567,19 +571,59 @@ fn compare_cubes_internal(
         }
     }
 
-    let (delta_median, delta_mad, sigma_mad) = if valid_diffs.is_empty() {
-        (0.0_f32, 0.0_f32, 0.0_f32)
+    let (delta_median, delta_mad, sigma_mad, sigma_f64) = if valid_diffs.is_empty() {
+        (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f64)
     } else {
         let med = median_in_place(&mut valid_diffs);
-        let mut abs_dev: Vec<f32> = valid_diffs.iter().map(|&d| (d - med).abs()).collect();
-        let mad = median_in_place(&mut abs_dev);
-        let sigma = (1.4826_f64 * (mad as f64)) as f32;
-        (med, mad, sigma)
+        let med64 = med as f64;
+        let mut dev_overflow = false;
+        let mut abs_dev: Vec<f32> = valid_diffs
+            .iter()
+            .map(|&d| {
+                let a = ((d as f64) - med64).abs();
+                if a > f32::MAX as f64 {
+                    dev_overflow = true;
+                    f32::MAX
+                } else {
+                    a as f32
+                }
+            })
+            .collect();
+        let mad_f64 = if dev_overflow {
+            let mut abs_dev64: Vec<f64> = valid_diffs
+                .iter()
+                .map(|&d| ((d as f64) - med64).abs())
+                .collect();
+            let mid = abs_dev64.len() / 2;
+            let (_, &mut hi, _) =
+                abs_dev64.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+            if abs_dev64.len() % 2 == 1 {
+                hi
+            } else {
+                let (_, &mut lo, _) =
+                    abs_dev64[..mid].select_nth_unstable_by(mid - 1, |a, b| a.total_cmp(b));
+                0.5 * (lo + hi)
+            }
+        } else {
+            median_in_place(&mut abs_dev) as f64
+        };
+        let sig64 = 1.4826_f64 * mad_f64;
+        let mad_f32 = if mad_f64.is_finite() {
+            mad_f64.min(f32::MAX as f64) as f32
+        } else {
+            0.0
+        };
+        let sig_f32 = if sig64.is_finite() {
+            sig64.min(f32::MAX as f64) as f32
+        } else {
+            0.0
+        };
+        (med, mad_f32, sig_f32, sig64)
     };
 
     // Fallback robust scale if MAD == 0 (e.g. piecewise constant region) so RobustSignificance never divides by 0
-    let robust_denom = if sigma_mad > 1e-12 {
-        sigma_mad as f64
+    let robust_denom = if sigma_f64.is_finite() && sigma_f64 > 1e-12 {
+        sigma_f64
     } else if !valid_diffs.is_empty() {
         let inv_n = 1.0 / (valid_diffs.len() as f64);
         let mean = valid_diffs.iter().map(|&v| v as f64).sum::<f64>() * inv_n;
@@ -592,7 +636,7 @@ fn compare_cubes_internal(
             .sum::<f64>()
             * inv_n;
         let std_dev = var.sqrt();
-        if std_dev > 1e-12 {
+        if std_dev.is_finite() && std_dev > 1e-12 {
             std_dev
         } else {
             1.0
@@ -623,7 +667,9 @@ fn compare_cubes_internal(
                     f32::NAN
                 }
             }
-            CompareMode::RobustSignificance => (((vb - va) as f64) * inv_robust_denom) as f32,
+            CompareMode::RobustSignificance => {
+                (((vb as f64) - (va as f64)) * inv_robust_denom) as f32
+            }
         };
         if val.is_finite() {
             data[i] = val;
@@ -666,8 +712,8 @@ fn compare_cubes_internal(
     } else {
         let lo_a64 = lo_a as f64;
         let lo_b64 = lo_b as f64;
-        let inv_span_a = 1.0 / ((hi_a - lo_a) as f64).max(1e-12);
-        let inv_span_b = 1.0 / ((hi_b - lo_b) as f64).max(1e-12);
+        let inv_span_a = 1.0 / ((hi_a as f64) - lo_a64).max(1e-12);
+        let inv_span_b = 1.0 / ((hi_b as f64) - lo_b64).max(1e-12);
         disp_a
             .iter()
             .zip(disp_b.iter())
@@ -1116,7 +1162,11 @@ pub fn estimate_subpixel_shift_2d(
     width: usize,
     height: usize,
 ) -> Result<SubpixelShift2D, String> {
-    let expected = width.saturating_mul(height);
+    let Some(expected) = width.checked_mul(height) else {
+        return Err(format!(
+            "Invalid 2D image dimensions ({width}x{height}): pixel count overflow"
+        ));
+    };
     if width < 4 || height < 4 || img_a.len() != expected || img_b.len() != expected {
         return Err(format!(
             "Invalid 2D image dimensions ({width}x{height}): len_a={}, len_b={}",
@@ -1182,7 +1232,7 @@ pub fn estimate_subpixel_shift_2d(
         }
     }
 
-    if max_mag <= 1e-18 {
+    if !max_mag.is_finite() || max_mag <= 1e-18 {
         return Ok(SubpixelShift2D {
             dx: 0.0,
             dy: 0.0,
@@ -1214,6 +1264,15 @@ pub fn estimate_subpixel_shift_2d(
                 best_y = y;
             }
         }
+    }
+    if !best_val.is_finite() {
+        return Ok(SubpixelShift2D {
+            dx: 0.0,
+            dy: 0.0,
+            peak_correlation: 0.0,
+            width,
+            height,
+        });
     }
 
     // 3-point parabolic sub-pixel refinement along x and y (with periodic wrap)
@@ -1732,5 +1791,95 @@ mod tests {
             locked_joint_bounds(&a, &b, StretchMode::MinMax),
             minmax_limits(&concat)
         );
+    }
+
+    #[test]
+    fn compare_edge_cases_mismatch_empty_nonfinite_and_f32_overflow() {
+        // 1. Mismatched lengths return honest Err instead of panicking.
+        let err = compare_cubes(&[1.0, 2.0], &[1.0], 2, CompareMode::Diff, StretchMode::MinMax, false)
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+        assert!(compare_cubes_with_units(
+            &[1.0, 2.0],
+            &[1.0],
+            2,
+            CompareMode::Diff,
+            StretchMode::ZScale,
+            CompareUnitFamily::LogDensity,
+            CompareUnitFamily::LogTemperature,
+        )
+        .is_err());
+        assert!(estimate_subpixel_shift_2d(&[0.0; 16], &[0.0; 15], 4, 4).is_err());
+        assert!(estimate_subpixel_shift_2d(&[0.0; 9], &[0.0; 9], 3, 3).is_err());
+        assert!(estimate_subpixel_shift_2d(&[0.0; 16], &[0.0; 16], usize::MAX, 4).is_err());
+
+        // 2. Empty cubes return finite empty results.
+        let empty = compare_cubes(&[], &[], 0, CompareMode::RobustSignificance, StretchMode::ZScale, true)
+            .expect("empty cubes should succeed");
+        assert!(empty.data.is_empty());
+        assert!(empty.lo_shared.is_finite() && empty.hi_shared.is_finite());
+        assert_eq!((empty.delta_median, empty.delta_mad, empty.sigma_mad), (0.0, 0.0, 0.0));
+
+        // 3. All-NaN / Inf cubes and non-positive linear LogRatio stay finite in summaries.
+        let nf_a = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0];
+        let nf_b = [f32::NAN, 1.0, 0.0, 0.0];
+        let res = compare_cubes(&nf_a, &nf_b, 2, CompareMode::LogRatio, StretchMode::ZScale, false)
+            .expect("non-finite compare");
+        assert!(res.lo_shared.is_finite() && res.hi_shared.is_finite());
+        assert!(res.delta_min.is_finite() && res.delta_max.is_finite());
+        assert!(res.delta_abs_max.is_finite() && res.delta_abs_max > 0.0);
+        assert!(res.delta_median.is_finite() && res.delta_mad.is_finite() && res.sigma_mad.is_finite());
+        assert!(res.data.iter().all(|v| v.is_nan()));
+        assert!(res.quantized_delta.iter().all(|&q| q == 0));
+
+        // 4. Extreme finite f32 values where vb - va, lo + hi, hi - lo, and 1.4826 * mad overflow f32.
+        let big_a = [-3.0e38_f32, -2.0e38, -3.0e38, 3.0e38, -1.0e38, 2.0e38, -3.0e38, 3.0e38];
+        let big_b = [3.0e38_f32, 2.0e38, 1.0e38, -3.0e38, 1.0e38, -2.0e38, -3.0e38, 3.0e38];
+        let sig = compare_cubes_with_units(
+            &big_a,
+            &big_b,
+            2,
+            CompareMode::RobustSignificance,
+            StretchMode::MinMax,
+            CompareUnitFamily::Velocity,
+            CompareUnitFamily::Dimensionless,
+        )
+        .expect("extreme f32 compare");
+        assert!(sig.delta_median.is_finite());
+        assert!(sig.delta_mad.is_finite());
+        assert!(sig.sigma_mad.is_finite());
+        assert!(sig.data.iter().all(|v| v.is_finite()));
+        assert!(sig.quantized_delta.iter().any(|&q| q != 0 && q != 128));
+
+        // 4b. Finite diffs where |d - median| and 1.4826 * MAD exceed f32::MAX stay finite and accurate.
+        let mad_a = [3.0e38_f32, 3.0e38, -3.0e38, -3.0e38];
+        let mad_b = [0.0_f32, 0.0, 0.0, 0.0];
+        let mad_sig = compare_cubes(
+            &mad_a,
+            &mad_b,
+            2,
+            CompareMode::RobustSignificance,
+            StretchMode::MinMax,
+            false,
+        )
+        .expect("mad overflow compare");
+        assert!(mad_sig.delta_mad.is_finite() && mad_sig.sigma_mad.is_finite());
+        assert!(
+            mad_sig.data.iter().all(|v| v.is_finite() && (v.abs() - (1.0 / 1.4826)).abs() < 1e-4),
+            "expected finite +-1/1.4826 significance, got {:?}",
+            mad_sig.data
+        );
+
+        // 5. median_in_place avoids f32 overflow on even-length extreme inputs.
+        let mut two = [3.0e38_f32, 3.0e38_f32];
+        assert!(median_in_place(&mut two).is_finite());
+
+        // 6. All-NaN / constant 2D images return finite zero shift.
+        let nan_img = vec![f32::NAN; 16];
+        let s = estimate_subpixel_shift_2d(&nan_img, &nan_img, 4, 4).expect("all-nan shift");
+        assert_eq!((s.dx, s.dy, s.peak_correlation), (0.0, 0.0, 0.0));
+        let const_img = vec![2.5_f32; 16];
+        let s2 = estimate_subpixel_shift_2d(&const_img, &const_img, 4, 4).expect("const shift");
+        assert_eq!((s2.dx, s2.dy, s2.peak_correlation), (0.0, 0.0, 0.0));
     }
 }
