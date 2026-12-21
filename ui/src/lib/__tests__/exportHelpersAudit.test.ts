@@ -615,8 +615,8 @@ describe('render.export UI helpers audit — offline HTML export hardening', () 
     }
 
     // XSS in title, units, cmap, galaxy.sim, galaxy.id, and NaN galaxy.z in direct buildOfflineVolumeHtml call
-    const scriptOpen = '<' + 'script>';
-    const scriptClose = '</' + 'script>';
+    const scriptOpen = String.fromCharCode(60) + 'script>';
+    const scriptClose = String.fromCharCode(60) + '/script>';
     const xssHtml = buildOfflineVolumeHtml({
       ...valid,
       label: '" onclick="alert(1)',
