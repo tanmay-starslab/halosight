@@ -60,6 +60,61 @@ describe('header menu dropdown placement', () => {
     assert.match(css, /max-width:\s*calc\(100vw\s*-\s*16px\)/);
     assert.match(css, /\.menu-option\s*>\s*span:first-child\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
   });
+
+  it('clamps negative, off-screen, tiny-viewport, and fractional bounds safely', () => {
+    const dd = fakeDropdown(244);
+    pinDropdown(dd, trigger(10, -50), 800, 600);
+    assert.equal(dd.style.top, '8px');
+    assert.equal(dd.style.maxHeight, '584px');
+
+    pinDropdown(dd, trigger(10, -50), 800, Number.NaN);
+    assert.equal(dd.style.top, '8px');
+    assert.equal(dd.style.maxHeight, '');
+
+    pinDropdown(dd, trigger(10, 900), 800, 600);
+    assert.equal(dd.style.top, '512px');
+    assert.equal(dd.style.maxHeight, '80px');
+
+    pinDropdown(dd, trigger(10, 6), 800, 50);
+    assert.equal(dd.style.top, '8px');
+    assert.equal(dd.style.maxHeight, '34px');
+
+    pinDropdown(dd, trigger(10, 6), 800, 10);
+    assert.equal(dd.style.top, '8px');
+    assert.equal(dd.style.maxHeight, '0px');
+
+    const fractional = fakeDropdown(244.6);
+    pinDropdown(fractional, trigger(300, 6), 390.2, 600);
+    const leftPx = Number.parseFloat(fractional.style.left);
+    assert.ok(leftPx + 244.6 + 8 <= 390.2, `left=${leftPx} overflowed viewport`);
+  });
+
+  it('guards missing targets, null rects, and throwing window.innerHeight getters', () => {
+    const dd = fakeDropdown(200);
+    assert.doesNotThrow(() => pinDropdown(null as unknown as typeof dd, trigger(10), 800, 600));
+    assert.doesNotThrow(() => pinDropdown({ offsetWidth: 200 } as unknown as typeof dd, trigger(10), 800, 600));
+    assert.doesNotThrow(() => pinDropdown(dd, null as unknown as ReturnType<typeof trigger>, 800, 600));
+    assert.doesNotThrow(() => unpinDropdown(null as unknown as typeof dd));
+
+    pinDropdown(dd, { getBoundingClientRect: () => null as unknown as DOMRect }, 800, 600);
+    assert.equal(dd.style.left, '8px');
+    assert.equal(dd.style.top, '34px');
+
+    const g = globalThis as Record<string, unknown>;
+    const prevWin = g.window;
+    try {
+      g.window = {
+        get innerHeight() {
+          throw new Error('restricted');
+        },
+      };
+      pinDropdown(dd, trigger(20, 6), 800);
+      assert.equal(dd.style.top, '40px');
+      assert.equal(dd.style.maxHeight, '');
+    } finally {
+      g.window = prevWin;
+    }
+  });
 });
 
 describe('header sideways wheel scroll', () => {
@@ -88,5 +143,32 @@ describe('header sideways wheel scroll', () => {
     scrollSidewaysOnWheel(over, e2);
     assert.equal(over.scrollLeft, 0);
     assert.equal(e2.prevented, false);
+  });
+
+  it('clamps scrollLeft to [0, scrollWidth - clientWidth] and guards invalid targets', () => {
+    const el = { scrollWidth: 1100, clientWidth: 800, scrollLeft: 20 };
+    const neg = wheel(0, -100);
+    scrollSidewaysOnWheel(el, neg);
+    assert.equal(el.scrollLeft, 0);
+    assert.equal(neg.prevented, true);
+
+    const far = wheel(0, 900);
+    scrollSidewaysOnWheel(el, far);
+    assert.equal(el.scrollLeft, 300);
+    assert.equal(far.prevented, true);
+
+    for (const cw of [0, -100]) {
+      const collapsed = { scrollWidth: 400, clientWidth: cw, scrollLeft: 0 };
+      const ev = wheel(0, 80);
+      scrollSidewaysOnWheel(collapsed, ev);
+      assert.equal(collapsed.scrollLeft, 0);
+      assert.equal(ev.prevented, false);
+    }
+
+    assert.doesNotThrow(() => scrollSidewaysOnWheel(null as unknown as typeof el, wheel(0, 80)));
+    assert.doesNotThrow(() => scrollSidewaysOnWheel(el, null as unknown as ReturnType<typeof wheel>));
+    assert.doesNotThrow(() =>
+      scrollSidewaysOnWheel(el, { deltaX: 0, deltaY: 80, preventDefault: undefined as unknown as () => void }),
+    );
   });
 });
