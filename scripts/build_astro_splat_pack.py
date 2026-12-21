@@ -35,13 +35,18 @@ Pure-stdlib + NumPy CLI and library implementing:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import enum
 import io
 import json
 import math
+import os
+import stat
 import struct
 import sys
+import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 from typing import BinaryIO, Sequence
@@ -71,9 +76,12 @@ _F64_STRUCT = struct.Struct("<d")
 #         opacity(f), phase(B), reserved(3s)
 _RECORD_STRUCT = struct.Struct("<3f3f4fdfffB3s")  # 64 bytes
 
-assert _HEADER_BODY_STRUCT.size == 36
-assert _HEADER_FULL_STRUCT.size == SPLAT_PACK_HEADER_SIZE
-assert _RECORD_STRUCT.size == SPLAT_RECORD_BYTES
+if _HEADER_BODY_STRUCT.size != 36:
+    raise RuntimeError(f"unexpected header body size: {_HEADER_BODY_STRUCT.size}")
+if _HEADER_FULL_STRUCT.size != SPLAT_PACK_HEADER_SIZE:
+    raise RuntimeError(f"unexpected header size: {_HEADER_FULL_STRUCT.size}")
+if _RECORD_STRUCT.size != SPLAT_RECORD_BYTES:
+    raise RuntimeError(f"unexpected record size: {_RECORD_STRUCT.size}")
 
 # Exact IAU 2015 / CODATA 2018 astrophysical constants for N_H conversion
 MSUN_G: float = 1.988409870698051e33
@@ -166,6 +174,8 @@ class AstroGaussianSplat:
         opacity_kappa: float = 0.0,
         phase: SplatPhase = SplatPhase.GAS,
     ) -> AstroGaussianSplat:
+        if len(position_kpc) != 3:
+            raise SplatFormatError("position_kpc must contain 3 finite values")
         return cls(
             position_kpc=(
                 float(position_kpc[0]),
@@ -178,7 +188,7 @@ class AstroGaussianSplat:
             temperature_k=float(temperature_k),
             metallicity_zsun=float(metallicity_zsun),
             opacity_kappa=float(opacity_kappa),
-            phase=SplatPhase(phase),
+            phase=_parse_phase(phase),
         )
 
     def validate(self) -> None:
@@ -220,10 +230,7 @@ class AstroGaussianSplat:
         if kappa_f32 < 0.0:
             raise SplatFormatError("opacity_kappa must be finite and non-negative")
 
-        try:
-            SplatPhase(self.phase)
-        except ValueError as exc:
-            raise SplatFormatError(f"invalid SplatPhase: {self.phase}") from exc
+        _parse_phase(self.phase)
 
     def importance_score(self) -> float:
         """Rotation-invariant physical importance ``|w| * (sx * sy * sz)^(2/3)``."""
@@ -244,8 +251,37 @@ class AstroGaussianSplat:
 # ---------------------------------------------------------------------------
 
 
+def _parse_phase(phase: object) -> SplatPhase:
+    if isinstance(phase, (bool, np.bool_)):
+        raise SplatFormatError(f"invalid SplatPhase: {phase!r}")
+    try:
+        return SplatPhase(phase)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"invalid SplatPhase: {phase!r}") from exc
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, int) or value < 0:
+        raise SplatFormatError(f"{name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _require_finite_scalar(value: object, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise SplatFormatError(f"{name} must be a finite number, got {value!r}")
+    try:
+        fval = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(fval):
+        raise SplatFormatError(f"{name} must be finite")
+    return fval
+
+
 def normalize_quat(q: Sequence[float]) -> tuple[float, float, float, float]:
     """Normalize a scalar-last quaternion ``[x, y, z, w]`` in float64."""
+    if len(q) != 4:
+        raise SplatFormatError(f"quat must have length 4, got {len(q)}")
     x, y, z, w = float(q[0]), float(q[1]), float(q[2]), float(q[3])
     norm_sq = x * x + y * y + z * z + w * w
     if not math.isfinite(norm_sq) or norm_sq <= 1.0e-30:
@@ -258,11 +294,14 @@ def quat_from_axis_angle(
     axis: Sequence[float], angle_rad: float
 ) -> tuple[float, float, float, float]:
     """Build a unit scalar-last quaternion ``[x, y, z, w]`` from axis & angle."""
+    if len(axis) != 3:
+        raise SplatFormatError(f"axis must have length 3, got {len(axis)}")
     ax, ay, az = float(axis[0]), float(axis[1]), float(axis[2])
+    ang = float(angle_rad)
     length = math.sqrt(ax * ax + ay * ay + az * az)
-    if not math.isfinite(length) or length <= 1.0e-30 or not math.isfinite(angle_rad):
+    if not math.isfinite(length) or length <= 1.0e-30 or not math.isfinite(ang):
         return (0.0, 0.0, 0.0, 1.0)
-    half = 0.5 * float(angle_rad)
+    half = 0.5 * ang
     s = math.sin(half) / length
     c = math.cos(half)
     return normalize_quat((ax * s, ay * s, az * s, c))
@@ -270,6 +309,8 @@ def quat_from_axis_angle(
 
 def quat_align_x_to_dir(direction: Sequence[float]) -> tuple[float, float, float, float]:
     """Build a unit quaternion rotating local ``+x`` onto ``direction``."""
+    if len(direction) != 3:
+        raise SplatFormatError(f"direction must have length 3, got {len(direction)}")
     dx, dy, dz = float(direction[0]), float(direction[1]), float(direction[2])
     length = math.sqrt(dx * dx + dy * dy + dz * dz)
     if not math.isfinite(length) or length <= 1.0e-12:
@@ -305,6 +346,8 @@ def rotation_matrix_to_quat(r: np.ndarray) -> tuple[float, float, float, float]:
     m = np.asarray(r, dtype=np.float64)
     if m.shape != (3, 3):
         raise SplatFormatError(f"Expected 3x3 rotation matrix, got shape {m.shape}")
+    if not np.all(np.isfinite(m)):
+        raise SplatFormatError("Rotation matrix must contain only finite values")
     # Ensure det(R) = +1
     if np.linalg.det(m) < 0.0:
         m = m.copy()
@@ -340,13 +383,20 @@ def rotation_matrix_to_quat(r: np.ndarray) -> tuple[float, float, float, float]:
 
 def quats_to_rotation_matrices_batch(quats: np.ndarray) -> np.ndarray:
     """Vectorized conversion of ``(N, 4)`` scalar-last quaternions to ``(N, 3, 3)``."""
-    q = np.asarray(quats, dtype=np.float64)
-    norms = np.linalg.norm(q, axis=1, keepdims=True)
+    try:
+        q = np.asarray(quats, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"quats must be convertible to float64 array: {exc}") from exc
+    if q.ndim != 2 or q.shape[1] != 4:
+        raise SplatFormatError(f"quats must have shape (N, 4), got {q.shape}")
+    if q.shape[0] == 0:
+        return np.empty((0, 3, 3), dtype=np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(q, axis=1, keepdims=True)
     bad = (~np.isfinite(norms[:, 0])) | (norms[:, 0] <= 1.0e-15)
+    safe_q = np.where(bad[:, np.newaxis], np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64), q)
     safe_norms = np.where(bad[:, np.newaxis], 1.0, norms)
-    qn = q / safe_norms
-    if np.any(bad):
-        qn[bad] = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    qn = safe_q / safe_norms
 
     x, y, z, w = qn[:, 0], qn[:, 1], qn[:, 2], qn[:, 3]
     xx, yy, zz = x * x, y * y, z * z
@@ -370,19 +420,33 @@ def covariance_to_scale_and_quat(
     cov: np.ndarray, min_scale_kpc: float = MIN_SCALE_KPC
 ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
     """Decompose a 3x3 symmetric covariance matrix into ``(scale_kpc, quat)``."""
-    c = np.asarray(cov, dtype=np.float64)
+    min_s_arg = _require_finite_scalar(min_scale_kpc, "min_scale_kpc")
+    if min_s_arg < 0.0:
+        raise SplatFormatError("min_scale_kpc must be finite and non-negative")
+    try:
+        c = np.asarray(cov, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"Covariance matrix must be numeric: {exc}") from exc
     if c.shape != (3, 3) or not np.all(np.isfinite(c)):
         raise SplatFormatError("Covariance matrix must be finite with shape (3, 3)")
-    c_sym = 0.5 * (c + c.T)
-    eigvals, eigvecs = np.linalg.eigh(c_sym)
+    with np.errstate(over="ignore"):
+        c_sym = 0.5 * (c + c.T)
+    if not np.all(np.isfinite(c_sym)):
+        raise SplatFormatError("Symmetrized covariance matrix overflowed to non-finite values")
+    try:
+        eigvals, eigvecs = np.linalg.eigh(c_sym)
+    except np.linalg.LinAlgError as exc:
+        raise SplatFormatError(f"Covariance eigendecomposition failed: {exc}") from exc
     # Sort eigenvalues descending so local +x is the major principal axis
     order = np.argsort(eigvals)[::-1]
     eigvals = eigvals[order]
     eigvecs = eigvecs[:, order]
     if np.linalg.det(eigvecs) < 0.0:
         eigvecs[:, 2] *= -1.0
-    min_var = max(float(min_scale_kpc), MIN_SCALE_KPC) ** 2
+    min_var = max(min_s_arg, MIN_SCALE_KPC) ** 2
     scales = np.sqrt(np.maximum(eigvals, min_var))
+    if not np.all(np.isfinite(scales)):
+        raise SplatFormatError("Covariance principal scales must be finite")
     quat = rotation_matrix_to_quat(eigvecs)
     return (float(scales[0]), float(scales[1]), float(scales[2])), quat
 
@@ -395,7 +459,10 @@ def covariance_to_scale_and_quat(
 def _broadcast_1d(
     values: np.ndarray | Sequence[float] | float, n: int, name: str
 ) -> np.ndarray:
-    arr = np.asarray(values, dtype=np.float64)
+    try:
+        arr = np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"{name} must be convertible to float64 array: {exc}") from exc
     if arr.ndim == 0:
         return np.full(n, float(arr), dtype=np.float64)
     if arr.shape != (n,):
@@ -428,12 +495,26 @@ def splats_from_particles(
     splats are volume-preservingly elongated along local bulk velocity
     (matching ``cgs-core`` Wave 91A).
     """
-    pos = np.asarray(positions_kpc, dtype=np.float64)
+    try:
+        pos = np.asarray(positions_kpc, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"positions_kpc must be convertible to float64 array: {exc}") from exc
     if pos.ndim != 2 or pos.shape[1] != 3:
         raise SplatFormatError(f"positions_kpc must have shape (N, 3), got {pos.shape}")
     n = pos.shape[0]
-    if n == 0:
-        return []
+
+    min_s_arg = _require_finite_scalar(min_scale_kpc, "min_scale_kpc")
+    if min_s_arg <= 0.0:
+        raise SplatFormatError("min_scale_kpc must be finite and strictly positive")
+    ratio_max = _require_finite_scalar(max_anisotropy, "max_anisotropy")
+    if ratio_max < 1.0:
+        raise SplatFormatError("max_anisotropy must be finite and >= 1.0")
+    v_scale = _require_finite_scalar(shear_v_scale_kms, "shear_v_scale_kms")
+    if v_scale <= 0.0:
+        raise SplatFormatError("shear_v_scale_kms must be finite and strictly positive")
+    h_factor = _require_finite_scalar(hsml_to_sigma, "hsml_to_sigma")
+    if h_factor <= 0.0:
+        raise SplatFormatError("hsml_to_sigma must be finite and strictly positive")
 
     hsml = _broadcast_1d(smoothing_h_kpc, n, "smoothing_h_kpc")
     masses = _broadcast_1d(masses_msun, n, "masses_msun")
@@ -441,6 +522,8 @@ def splats_from_particles(
     metals = _broadcast_1d(metallicities_zsun, n, "metallicities_zsun")
     kappas = _broadcast_1d(opacity_kappa, n, "opacity_kappa")
 
+    if isinstance(phases, (bool, np.bool_)):
+        raise SplatFormatError("phases must contain integer SplatPhase values, got bool")
     phase_arr = np.asarray(phases)
     if np.issubdtype(phase_arr.dtype, np.bool_):
         raise SplatFormatError("phases must contain integer SplatPhase values, got bool")
@@ -451,7 +534,7 @@ def splats_from_particles(
         raise SplatFormatError(f"phases must have integer dtype, got {phase_arr.dtype}")
 
     if phase_arr.ndim == 0:
-        phase_ints = np.full(n, int(SplatPhase(int(phase_arr))), dtype=np.int64)
+        phase_ints = np.full(n, int(_parse_phase(int(phase_arr))), dtype=np.int64)
     elif phase_arr.shape == (n,):
         phase_ints = phase_arr.astype(np.int64)
     else:
@@ -460,7 +543,10 @@ def splats_from_particles(
         )
 
     if covariances_kpc2 is not None:
-        covs = np.asarray(covariances_kpc2, dtype=np.float64)
+        try:
+            covs = np.asarray(covariances_kpc2, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SplatFormatError(f"covariances_kpc2 must be convertible to float64 array: {exc}") from exc
         if covs.shape != (n, 3, 3):
             raise SplatFormatError(
                 f"covariances_kpc2 must have shape ({n}, 3, 3), got {covs.shape}"
@@ -469,7 +555,10 @@ def splats_from_particles(
         covs = None
 
     if velocities_kms is not None:
-        vels = np.asarray(velocities_kms, dtype=np.float64)
+        try:
+            vels = np.asarray(velocities_kms, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SplatFormatError(f"velocities_kms must be convertible to float64 array: {exc}") from exc
         if vels.shape != (n, 3):
             raise SplatFormatError(
                 f"velocities_kms must have shape ({n}, 3), got {vels.shape}"
@@ -477,18 +566,10 @@ def splats_from_particles(
     else:
         vels = None
 
-    if not math.isfinite(float(min_scale_kpc)) or float(min_scale_kpc) <= 0.0:
-        raise SplatFormatError("min_scale_kpc must be finite and strictly positive")
-    if not math.isfinite(float(max_anisotropy)) or float(max_anisotropy) < 1.0:
-        raise SplatFormatError("max_anisotropy must be finite and >= 1.0")
-    if not math.isfinite(float(shear_v_scale_kms)) or float(shear_v_scale_kms) <= 0.0:
-        raise SplatFormatError("shear_v_scale_kms must be finite and strictly positive")
-    min_s = max(float(min_scale_kpc), MIN_SCALE_KPC)
-    ratio_max = float(max_anisotropy)
-    v_scale = float(shear_v_scale_kms)
-    h_factor = float(hsml_to_sigma)
-    if not math.isfinite(h_factor) or h_factor <= 0.0:
-        raise SplatFormatError("hsml_to_sigma must be finite and strictly positive")
+    if n == 0:
+        return []
+
+    min_s = max(min_s_arg, MIN_SCALE_KPC)
 
     splats: list[AstroGaussianSplat] = []
     for i in range(n):
@@ -553,73 +634,93 @@ def splats_from_cube(
     the exact cube volume integral. Set ``density_is_mass=True`` if the input
     cube already stores mass per voxel in ``Msun``.
     """
-    dens = np.asarray(density_cube, dtype=np.float64)
+    try:
+        dens = np.asarray(density_cube, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"density_cube must be convertible to float64 array: {exc}") from exc
     if dens.ndim != 3:
         raise SplatFormatError(f"density_cube must be 3D, got shape {dens.shape}")
     if not np.all(np.isfinite(dens)):
         raise SplatFormatError("density_cube must contain only finite values")
-    if not math.isfinite(float(density_threshold)):
-        raise SplatFormatError("density_threshold must be finite")
-    if isinstance(box_size_kpc, bool):
+    threshold = _require_finite_scalar(density_threshold, "density_threshold")
+    sigma_factor = _require_finite_scalar(voxel_sigma_factor, "voxel_sigma_factor")
+    if sigma_factor <= 0.0:
+        raise SplatFormatError("voxel_sigma_factor must be finite and positive")
+    kappa = _require_finite_scalar(opacity_kappa, "opacity_kappa")
+    if kappa < 0.0:
+        raise SplatFormatError("opacity_kappa must be finite and non-negative")
+    ph = _parse_phase(phase)
+    if isinstance(box_size_kpc, (bool, np.bool_, str, bytes)):
         raise SplatFormatError("box_size_kpc must be a float or 3-tuple")
     nx, ny, nz = dens.shape
-    if nx == 0 or ny == 0 or nz == 0:
-        return []
 
     if np.ndim(temp_cube) == 0:
-        temps = np.full(dens.shape, float(temp_cube), dtype=np.float64)
+        temps = np.full(dens.shape, _require_finite_scalar(temp_cube, "temp_cube"), dtype=np.float64)
     else:
-        temps = np.asarray(temp_cube, dtype=np.float64)
+        try:
+            temps = np.asarray(temp_cube, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SplatFormatError(f"temp_cube must be convertible to float64 array: {exc}") from exc
         if temps.shape != dens.shape:
             raise SplatFormatError(
                 f"temp_cube shape {temps.shape} != density_cube shape {dens.shape}"
             )
 
     if np.ndim(metallicity_cube) == 0:
-        metals = np.full(dens.shape, float(metallicity_cube), dtype=np.float64)
+        metals = np.full(
+            dens.shape,
+            _require_finite_scalar(metallicity_cube, "metallicity_cube"),
+            dtype=np.float64,
+        )
     else:
-        metals = np.asarray(metallicity_cube, dtype=np.float64)
+        try:
+            metals = np.asarray(metallicity_cube, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise SplatFormatError(
+                f"metallicity_cube must be convertible to float64 array: {exc}"
+            ) from exc
         if metals.shape != dens.shape:
             raise SplatFormatError(
                 f"metallicity_cube shape {metals.shape} != density_cube shape {dens.shape}"
             )
 
-    if isinstance(box_size_kpc, (int, float)):
-        box = (float(box_size_kpc), float(box_size_kpc), float(box_size_kpc))
+    if np.ndim(box_size_kpc) == 0:
+        bval = _require_finite_scalar(box_size_kpc, "box_size_kpc")
+        box = (bval, bval, bval)
     else:
         if len(box_size_kpc) != 3:
             raise SplatFormatError("box_size_kpc must be a float or 3-tuple")
-        box = (float(box_size_kpc[0]), float(box_size_kpc[1]), float(box_size_kpc[2]))
-    if not all(math.isfinite(b) and b > 0.0 for b in box):
+        box = (
+            _require_finite_scalar(box_size_kpc[0], "box_size_kpc"),
+            _require_finite_scalar(box_size_kpc[1], "box_size_kpc"),
+            _require_finite_scalar(box_size_kpc[2], "box_size_kpc"),
+        )
+    if not all(b > 0.0 for b in box):
         raise SplatFormatError("box_size_kpc components must be finite and positive")
 
     if origin_kpc is None:
         orig = (-0.5 * box[0], -0.5 * box[1], -0.5 * box[2])
     else:
-        if len(origin_kpc) != 3:
+        if isinstance(origin_kpc, (str, bytes)) or len(origin_kpc) != 3:
             raise SplatFormatError("origin_kpc must have length 3")
-        orig = (float(origin_kpc[0]), float(origin_kpc[1]), float(origin_kpc[2]))
-        if not all(math.isfinite(o) for o in orig):
-            raise SplatFormatError("origin_kpc components must be finite")
+        orig = (
+            _require_finite_scalar(origin_kpc[0], "origin_kpc"),
+            _require_finite_scalar(origin_kpc[1], "origin_kpc"),
+            _require_finite_scalar(origin_kpc[2], "origin_kpc"),
+        )
+
+    if nx == 0 or ny == 0 or nz == 0:
+        return []
 
     dx, dy, dz = box[0] / nx, box[1] / ny, box[2] / nz
     voxel_vol = dx * dy * dz
-    if not math.isfinite(voxel_sigma_factor) or voxel_sigma_factor <= 0.0:
-        raise SplatFormatError("voxel_sigma_factor must be finite and positive")
-    kappa = float(opacity_kappa)
-    if not math.isfinite(kappa) or kappa < 0.0:
-        raise SplatFormatError("opacity_kappa must be finite and non-negative")
-    try:
-        ph = SplatPhase(phase)
-    except ValueError as exc:
-        raise SplatFormatError(f"invalid SplatPhase: {phase}") from exc
     scale = (
-        max(dx * voxel_sigma_factor, MIN_SCALE_KPC),
-        max(dy * voxel_sigma_factor, MIN_SCALE_KPC),
-        max(dz * voxel_sigma_factor, MIN_SCALE_KPC),
+        max(dx * sigma_factor, MIN_SCALE_KPC),
+        max(dy * sigma_factor, MIN_SCALE_KPC),
+        max(dz * sigma_factor, MIN_SCALE_KPC),
     )
 
-    mask = dens > float(density_threshold)
+    mask = dens > threshold
     ix, iy, iz = np.nonzero(mask)
     if ix.size == 0:
         return []
@@ -662,7 +763,10 @@ def crc32_ieee(data: bytes | bytearray | memoryview) -> int:
 
 def _to_f32(value: float, field_name: str) -> float:
     """Convert ``value`` to a finite IEEE-754 ``f32`` or raise ``SplatFormatError``."""
-    fval = float(value)
+    try:
+        fval = float(value)
+    except (TypeError, ValueError) as exc:
+        raise SplatFormatError(f"{field_name} must be finite") from exc
     if not math.isfinite(fval):
         raise SplatFormatError(f"{field_name} must be finite")
     try:
@@ -721,7 +825,7 @@ def _splat_sort_key(splat: AstroGaussianSplat) -> tuple[int, ...]:
         _f32_total_key(splat.position_kpc[0], "position_kpc"),
         _f32_total_key(splat.position_kpc[1], "position_kpc"),
         _f32_total_key(splat.position_kpc[2], "position_kpc"),
-        int(SplatPhase(splat.phase)),
+        int(_parse_phase(splat.phase)),
         _f32_total_key(sx, "scale_kpc"),
         _f32_total_key(sy, "scale_kpc"),
         _f32_total_key(sz, "scale_kpc"),
@@ -768,7 +872,7 @@ def encode_splat_record(splat: AstroGaussianSplat) -> bytes:
             _to_f32(splat.temperature_k, "temperature_k"),
             _to_f32(splat.metallicity_zsun, "metallicity_zsun"),
             _to_f32(splat.opacity_kappa, "opacity_kappa"),
-            int(SplatPhase(splat.phase)),
+            int(_parse_phase(splat.phase)),
             b"\x00\x00\x00",
         )
     except (OverflowError, struct.error) as exc:
@@ -825,6 +929,7 @@ def write_splat_pack_bytes(
     max_splats: int = DEFAULT_MAX_SPLAT_COUNT,
 ) -> tuple[SplatPackHeader, bytes]:
     """Encode splats into an importance-sorted ``CGSSPLT1`` binary pack in memory."""
+    max_splats = _require_non_negative_int(max_splats, "max_splats")
     if len(splats) > max_splats:
         raise SplatFormatError(
             f"Splat count {len(splats)} exceeds limit {max_splats}"
@@ -854,9 +959,9 @@ def write_splat_pack_bytes(
 
     payload_bytes = bytes(payload)
     payload_crc32 = crc32_ieee(payload_bytes)
-    bounding_radius_f32 = float(np.float32(bounding_radius_kpc))
-    if not math.isfinite(total_weight) or not math.isfinite(bounding_radius_f32):
+    if not math.isfinite(total_weight):
         raise SplatFormatError("Summary metadata overflowed to non-finite value")
+    bounding_radius_f32 = _to_f32(bounding_radius_kpc, "bounding_radius_kpc")
 
     header_body = _HEADER_BODY_STRUCT.pack(
         SPLAT_PACK_MAGIC,
@@ -894,8 +999,28 @@ def write_splat_pack(
     header, raw = write_splat_pack_bytes(splats, max_splats=max_splats)
     if isinstance(target, (str, Path)):
         path = Path(target)
+        if not str(target):
+            raise SplatFormatError("output path must not be empty")
+        if path.exists() and path.is_dir():
+            raise IsADirectoryError(f"output path is a directory: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=path.parent,
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = tmp.name
+                tmp.write(raw)
+                tmp.flush()
+            os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
     else:
         target.write(raw)
     return header
@@ -904,6 +1029,7 @@ def write_splat_pack(
 def _parse_header_bytes(
     hdr_bytes: bytes, *, max_splats: int = DEFAULT_MAX_SPLAT_COUNT
 ) -> SplatPackHeader:
+    max_splats = _require_non_negative_int(max_splats, "max_splats")
     if len(hdr_bytes) < SPLAT_PACK_HEADER_SIZE:
         raise SplatFormatError(
             f"Truncated CGSSPLT1 header: expected {SPLAT_PACK_HEADER_SIZE} bytes, got {len(hdr_bytes)}"
@@ -982,6 +1108,19 @@ def read_splat_pack_header(
             stream.close()
 
 
+def _remaining_regular_file_bytes(stream: BinaryIO) -> int | None:
+    """Return remaining bytes if ``stream`` is backed by a regular seekable file."""
+    try:
+        fd = stream.fileno()
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        pos = stream.tell()
+    except (AttributeError, OSError, io.UnsupportedOperation, ValueError):
+        return None
+    return max(0, st.st_size - pos)
+
+
 def read_splat_pack(
     source: str | Path | bytes | bytearray | BinaryIO,
     *,
@@ -993,6 +1132,11 @@ def read_splat_pack(
         hdr_bytes = stream.read(SPLAT_PACK_HEADER_SIZE)
         header = _parse_header_bytes(hdr_bytes, max_splats=max_splats)
         expected_bytes = header.splat_count * SPLAT_RECORD_BYTES
+        remaining = _remaining_regular_file_bytes(stream)
+        if remaining is not None and expected_bytes > remaining:
+            raise SplatFormatError(
+                f"Truncated CGSSPLT1 payload: expected {expected_bytes} bytes, got {remaining}"
+            )
         payload = stream.read(expected_bytes)
         if len(payload) < expected_bytes:
             raise SplatFormatError(
@@ -1026,14 +1170,18 @@ def read_splat_pack_prefix(
     max_splats: int = DEFAULT_MAX_SPLAT_COUNT,
 ) -> tuple[SplatPackHeader, list[AstroGaussianSplat]]:
     """Stream only the first ``prefix_splats`` highest-importance splats in ``O(k)`` I/O."""
-    if prefix_splats < 0:
-        raise SplatFormatError("prefix_splats must be non-negative")
+    prefix_splats = _require_non_negative_int(prefix_splats, "prefix_splats")
     stream, should_close = _open_binary_source(source)
     try:
         hdr_bytes = stream.read(SPLAT_PACK_HEADER_SIZE)
         header = _parse_header_bytes(hdr_bytes, max_splats=max_splats)
-        to_read = min(int(prefix_splats), header.splat_count)
+        to_read = min(prefix_splats, header.splat_count)
         prefix_bytes = to_read * SPLAT_RECORD_BYTES
+        remaining = _remaining_regular_file_bytes(stream)
+        if remaining is not None and prefix_bytes > remaining:
+            raise SplatFormatError(
+                f"Truncated CGSSPLT1 prefix: requested {to_read} splats ({prefix_bytes} bytes), got {remaining} bytes"
+            )
         buf = stream.read(prefix_bytes)
         if len(buf) < prefix_bytes:
             raise SplatFormatError(
@@ -1069,8 +1217,7 @@ def build_demo_halo_splats(
 ) -> list[AstroGaussianSplat]:
     """Generate a deterministic synthetic multi-phase CGM halo for testing/demos."""
     for name, val in (("n_gas", n_gas), ("n_filaments", n_filaments), ("n_dust", n_dust)):
-        if isinstance(val, bool) or val < 0:
-            raise SplatFormatError(f"{name} must be a non-negative integer, got {val!r}")
+        _require_non_negative_int(val, name)
     rng = np.random.default_rng(seed)
 
     # 1. Warm-hot CGM + cool disk gas
@@ -1143,8 +1290,18 @@ def build_demo_halo_splats(
 # ---------------------------------------------------------------------------
 
 
+def _load_npz_archive(path: Path) -> np.lib.npyio.NpzFile:
+    try:
+        loaded = np.load(path, allow_pickle=False)
+    except (zipfile.BadZipFile, EOFError, struct.error) as exc:
+        raise SplatFormatError(f"invalid .npz archive {path}: {exc}") from exc
+    if not isinstance(loaded, np.lib.npyio.NpzFile):
+        raise SplatFormatError(f"expected .npz archive, got non-archive NumPy file: {path}")
+    return loaded
+
+
 def _cmd_particles(args: argparse.Namespace) -> int:
-    with np.load(args.input, allow_pickle=False) as data:
+    with _load_npz_archive(args.input) as data:
         required = ("positions_kpc", "smoothing_h_kpc", "masses_msun", "temps_k", "metallicities_zsun")
         missing = [k for k in required if k not in data]
         if missing:
@@ -1174,7 +1331,7 @@ def _cmd_particles(args: argparse.Namespace) -> int:
 
 
 def _cmd_cube(args: argparse.Namespace) -> int:
-    with np.load(args.input, allow_pickle=False) as data:
+    with _load_npz_archive(args.input) as data:
         if "density_cube" not in data:
             raise SplatFormatError("cube .npz missing required array 'density_cube'")
         density = data["density_cube"]
@@ -1226,18 +1383,25 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     scores = [s.importance_score() for s in splats]
     monotone = all(scores[i] >= scores[i + 1] - 1.0e-12 * max(1.0, scores[i]) for i in range(len(scores) - 1))
     total_mass = sum(s.weight for s in splats)
+    if not math.isfinite(total_mass):
+        raise SplatFormatError("total_mass overflowed to non-finite value")
     prefix_10 = max(1, len(splats) // 10) if splats else 0
     _, pref_splats = read_splat_pack_prefix(args.input, prefix_10)
     prefix_mass_fraction = (
         sum(s.weight for s in pref_splats) / total_mass if total_mass > 0.0 else 1.0
     )
+    if not math.isfinite(prefix_mass_fraction):
+        raise SplatFormatError("prefix_mass_fraction overflowed to non-finite value")
+    rel_err = abs(total_mass - header.total_weight) / max(abs(header.total_weight), 1.0)
+    if not math.isfinite(rel_err):
+        raise SplatFormatError("header_weight_rel_err overflowed to non-finite value")
     summary = {
         "status": "ok",
         "input": str(args.input),
         "header": header.to_dict(),
         "importance_monotone_descending": monotone,
         "sum_weight": total_mass,
-        "header_weight_rel_err": abs(total_mass - header.total_weight) / max(abs(header.total_weight), 1.0),
+        "header_weight_rel_err": rel_err,
         "prefix_10pct_count": len(pref_splats),
         "prefix_10pct_mass_fraction": prefix_mass_fraction,
     }
@@ -1292,7 +1456,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (SplatPackError, OSError, ValueError, KeyError, TypeError) as exc:
+    except (
+        SplatPackError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        zipfile.BadZipFile,
+        EOFError,
+        struct.error,
+    ) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
