@@ -36,6 +36,85 @@ KM_S_TO_CM_S = 1.0e5
 GAUSS_PROFILE_FACTOR = 1.0644670194312262
 EINSTEIN_A_PREFACTOR = 64.0 * (math.pi**4) / (3.0 * H_PLANCK_CGS * (C_LIGHT_CGS**3))
 GHZ_TO_CM_INV = 1.0e9 / C_LIGHT_CGS
+_MAX_STDIN_CHARS = 48 * 1024 * 1024
+_MAX_UPLOAD_DECODED_BYTES = 16 * 1024 * 1024
+_MAX_LAMDA_LEVELS = 5000
+_MAX_LAMDA_TRANSITIONS = 100_000
+_MAX_TABLE_ROWS = 50_000
+_MAX_HDF5_KEYS = 64
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _parse_finite_float(mapping: dict[str, Any], key: str, default: float) -> float:
+    raw = mapping.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a finite number, not bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{key}' must be finite") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{key}' must be finite")
+    return val
+
+
+def _sanitize_filename(raw_name: Any, default: str = "upload.dat") -> str:
+    if raw_name is None:
+        return default
+    if not isinstance(raw_name, str):
+        raise ValueError("Parameter 'filename' must be a string")
+    if _CTRL_CHARS_RE.search(raw_name):
+        raise ValueError("Invalid 'filename': contains control characters")
+    normalized = raw_name.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    if ".." in parts:
+        raise ValueError("Invalid 'filename': path traversal ('..') is not permitted")
+    base = parts[-1] if parts else default
+    if base in (".", ".."):
+        raise ValueError("Invalid 'filename': path traversal is not permitted")
+    return base
 
 MOLECULE_SPECS: dict[str, dict[str, Any]] = {
     "co": {
@@ -257,44 +336,70 @@ def _compute_observed_comparison(
 ) -> dict[str, Any] | None:
     if not observed or not transitions:
         return None
+    if not isinstance(observed, list):
+        raise ValueError("Parameter 'observed_sled' must be a list of objects")
     by_j = {int(t["j_upper"]): t for t in transitions}
     residuals = []
-    sum_sq = 0.0
     chi2_sum = 0.0
     chi2_count = 0
     quantity = "surface_flux_cgs"
 
+    def _opt_obs_float(obs_dict: dict[str, Any], key: str) -> float | None:
+        raw = obs_dict.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return val if math.isfinite(val) else None
+
     for obs in observed:
-        j_up = int(obs.get("j_upper", 0))
+        if not isinstance(obs, dict):
+            raise ValueError("observed_sled entries must be JSON objects")
+        j_raw = obs.get("j_upper", 0)
+        if isinstance(j_raw, bool):
+            continue
+        try:
+            j_f = float(j_raw)
+            if not math.isfinite(j_f) or not j_f.is_integer():
+                continue
+            j_up = int(j_f)
+        except (TypeError, ValueError, OverflowError):
+            continue
         tr = by_j.get(j_up)
         if tr is None:
             continue
         obs_val = None
         mod_val = None
-        if obs.get("flux_cgs") is not None and math.isfinite(float(obs["flux_cgs"])):
-            obs_val = float(obs["flux_cgs"])
+        flux_v = _opt_obs_float(obs, "flux_cgs")
+        w_v = _opt_obs_float(obs, "integrated_intensity_k_kms")
+        tr_v = _opt_obs_float(obs, "t_r_k")
+        if flux_v is not None:
+            obs_val = flux_v
             mod_val = float(tr["surface_flux_cgs"])
             quantity = "surface_flux_cgs"
-        elif obs.get("integrated_intensity_k_kms") is not None and math.isfinite(
-            float(obs["integrated_intensity_k_kms"])
-        ):
-            obs_val = float(obs["integrated_intensity_k_kms"])
+        elif w_v is not None:
+            obs_val = w_v
             mod_val = float(tr["integrated_intensity_k_kms"])
             quantity = "integrated_intensity_k_kms"
-        elif obs.get("t_r_k") is not None and math.isfinite(float(obs["t_r_k"])):
-            obs_val = float(obs["t_r_k"])
+        elif tr_v is not None:
+            obs_val = tr_v
             mod_val = float(tr["t_r_k"])
             quantity = "t_r_k"
         else:
             continue
 
         diff = obs_val - mod_val
-        sum_sq += diff * diff
-        unc_raw = obs.get("uncertainty")
-        unc = float(unc_raw) if unc_raw is not None and math.isfinite(float(unc_raw)) and float(unc_raw) > 0 else None
+        if not math.isfinite(diff):
+            continue
+        unc_v = _opt_obs_float(obs, "uncertainty")
+        unc = unc_v if unc_v is not None and unc_v > 0 else None
         if unc is not None:
-            chi2_sum += (diff / unc) ** 2
-            chi2_count += 1
+            term = (diff / unc) ** 2
+            if math.isfinite(term):
+                chi2_sum += term
+                chi2_count += 1
         residuals.append({
             "j_upper": j_up,
             "label": str(obs.get("label") or tr["label"]),
@@ -306,20 +411,29 @@ def _compute_observed_comparison(
 
     if not residuals:
         return None
+    max_abs = max(abs(float(r["residual"])) for r in residuals)
+    if max_abs > 0.0:
+        scaled_sq = sum((float(r["residual"]) / max_abs) ** 2 for r in residuals)
+        rms_res = max_abs * math.sqrt(scaled_sq / len(residuals))
+    else:
+        rms_res = 0.0
+    red_chi2 = (chi2_sum / chi2_count) if chi2_count > 0 and math.isfinite(chi2_sum) else None
     return {
         "matched_lines": len(residuals),
         "quantity": quantity,
-        "rms_residual": math.sqrt(sum_sq / len(residuals)),
-        "reduced_chi2": (chi2_sum / chi2_count) if chi2_count > 0 else None,
+        "rms_residual": rms_res,
+        "reduced_chi2": red_chi2,
         "residuals": residuals,
     }
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -361,29 +475,64 @@ def run_upstream_pythonradex(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
-    import pythonradex
-    from pythonradex import helpers as pr_helpers
-    from pythonradex.radiative_transfer import Source
+    if not isinstance(req, dict):
+        raise ValueError("Input JSON must be an object")
+
+    try:
+        import pythonradex
+        from pythonradex import helpers as pr_helpers
+        from pythonradex.radiative_transfer import Source
+    except Exception as exc:
+        raise RuntimeError(f"pythonradex package is not importable: {_redact_secrets(str(exc))}") from exc
 
     version = str(getattr(pythonradex, "__version__", "unknown"))
-    mol_key = str(req.get("molecule", "co")).strip().lower()
+    mol_raw = req.get("molecule", "co")
+    if mol_raw is None:
+        mol_key = "co"
+    elif isinstance(mol_raw, str):
+        mol_key = mol_raw.strip().lower()
+    else:
+        raise ValueError("Parameter 'molecule' must be a string")
     if mol_key not in MOLECULE_SPECS:
         mol_key = "co"
-    geom_key = str(req.get("geometry", "lvg")).strip().lower()
+
+    geom_raw = req.get("geometry", "lvg")
+    if geom_raw is None:
+        geom_key = "lvg"
+    elif isinstance(geom_raw, str):
+        geom_key = geom_raw.strip().lower()
+    else:
+        raise ValueError("Parameter 'geometry' must be a string")
     if geom_key not in GEOMETRY_LABELS:
         geom_key = "lvg"
 
-    t_kin_k = float(req.get("t_kin_k", 15.0))
-    log_n_h2 = float(req.get("log_n_h2", 2.7))
-    log_col_density = float(req.get("log_col_density", 17.5))
-    line_width_kms = float(req.get("line_width_kms", 2.5))
-    t_bg_k = float(req.get("t_bg_k", 2.7255))
-    if not all(math.isfinite(x) for x in (t_kin_k, log_n_h2, log_col_density, line_width_kms, t_bg_k)):
-        raise ValueError("RADEX numeric parameters must be finite")
+    t_kin_k = _parse_finite_float(req, "t_kin_k", 15.0)
+    log_n_h2 = _parse_finite_float(req, "log_n_h2", 2.7)
+    log_col_density = _parse_finite_float(req, "log_col_density", 17.5)
+    line_width_kms = _parse_finite_float(req, "line_width_kms", 2.5)
+    t_bg_k = _parse_finite_float(req, "t_bg_k", 2.7255)
     if t_kin_k <= 0.0 or line_width_kms <= 0.0 or t_bg_k <= 0.0:
         raise ValueError("t_kin_k, line_width_kms, and t_bg_k must be positive")
+    if not (-20.0 <= log_n_h2 <= 40.0) or not (-20.0 <= log_col_density <= 40.0):
+        raise ValueError("log_n_h2 and log_col_density must be within [-20, 40]")
+
     custom_lamda = req.get("lamda_dat_content")
-    custom_lamda_name = req.get("lamda_filename")
+    if custom_lamda is not None:
+        if not isinstance(custom_lamda, str):
+            raise ValueError("Parameter 'lamda_dat_content' must be a string")
+        if "\x00" in custom_lamda:
+            raise ValueError("Invalid 'lamda_dat_content': contains NUL byte")
+        if len(custom_lamda.encode("utf-8", errors="replace")) > _MAX_UPLOAD_DECODED_BYTES:
+            raise ValueError(f"lamda_dat_content exceeds {_MAX_UPLOAD_DECODED_BYTES} byte limit")
+    custom_lamda_name_raw = req.get("lamda_filename")
+    custom_lamda_name = (
+        _sanitize_filename(custom_lamda_name_raw, "Custom_LAMDA")
+        if custom_lamda_name_raw is not None
+        else None
+    )
+    observed_sled = req.get("observed_sled")
+    if observed_sled is not None and not isinstance(observed_sled, list):
+        raise ValueError("Parameter 'observed_sled' must be a list of objects")
 
     if geom_key == "lvg":
         pr_geom = "LVG sphere RADEX"
@@ -410,10 +559,11 @@ def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
         if isinstance(custom_lamda, str) and custom_lamda.strip():
             dat_path.write_text(custom_lamda, encoding="utf-8")
             collision_model = "uploaded_lamda_table"
-            mol_label = str(custom_lamda_name or "Custom_LAMDA")
-            for idx, line in enumerate(custom_lamda.splitlines()):
-                if "!MOLECULE" in line.upper() and idx + 1 < len(custom_lamda.splitlines()):
-                    cand = custom_lamda.splitlines()[idx + 1].strip()
+            mol_label = custom_lamda_name or "Custom_LAMDA"
+            custom_lines = custom_lamda.splitlines()
+            for idx, line in enumerate(custom_lines):
+                if "!MOLECULE" in line.upper() and idx + 1 < len(custom_lines):
+                    cand = _CTRL_CHARS_RE.sub("", custom_lines[idx + 1]).strip()[:128]
                     if cand:
                         mol_label = cand
                     break
@@ -550,6 +700,8 @@ def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
                 "pop_lower": pop_l,
             })
 
+        if not transitions:
+            raise RuntimeError("pythonradex returned no radiative transitions")
         j10 = transitions[0]
         r21_ratio = _finite_float(
             transitions[1]["integrated_intensity_k_kms"] / j10["integrated_intensity_k_kms"]
@@ -565,7 +717,7 @@ def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
         )
         pop_sum = _finite_float(sum(level_pop), 0.0)
         eff_z = max(0.0, _finite_float((t_bg_k / 2.7255) - 1.0, 0.0))
-        obs_comp = _compute_observed_comparison(transitions, req.get("observed_sled"))
+        obs_comp = _compute_observed_comparison(transitions, observed_sled)
 
         return {
             "engine_mode": "upstream",
@@ -608,6 +760,11 @@ def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
 
 def parse_lamda_dat(text: str, filename: str) -> dict[str, Any]:
     """Validate and summarize a LAMDA molecular datafile (.dat)."""
+    if not isinstance(text, str):
+        raise ValueError("LAMDA datafile content must be text")
+    if "\x00" in text:
+        raise ValueError("Invalid LAMDA .dat file: contains NUL byte")
+    clean_filename = _sanitize_filename(filename, "upload.dat")
     raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     molecule = "Unknown"
     n_levels = 0
@@ -619,15 +776,23 @@ def parse_lamda_dat(text: str, filename: str) -> dict[str, Any]:
     while i < len(raw_lines):
         up = raw_lines[i].upper()
         if up.startswith("!MOLECULE") and i + 1 < len(raw_lines):
-            molecule = raw_lines[i + 1]
+            molecule = _CTRL_CHARS_RE.sub("", raw_lines[i + 1]).strip()[:128] or "Unknown"
             i += 2
             continue
         if up.startswith("!NUMBER OF ENERGY LEVELS") and i + 1 < len(raw_lines):
-            n_levels = int(raw_lines[i + 1].split()[0])
+            parts = raw_lines[i + 1].split()
+            try:
+                n_levels = int(parts[0])
+            except (IndexError, ValueError, OverflowError) as exc:
+                raise ValueError("Invalid LAMDA .dat file: malformed !NUMBER OF ENERGY LEVELS") from exc
             i += 2
             continue
         if up.startswith("!NUMBER OF RADIATIVE TRANSITIONS") and i + 1 < len(raw_lines):
-            n_transitions = int(raw_lines[i + 1].split()[0])
+            parts = raw_lines[i + 1].split()
+            try:
+                n_transitions = int(parts[0])
+            except (IndexError, ValueError, OverflowError) as exc:
+                raise ValueError("Invalid LAMDA .dat file: malformed !NUMBER OF RADIATIVE TRANSITIONS") from exc
             i += 2
             continue
         if up.startswith("!TRANS + UP + LOW + EINSTEIN"):
@@ -637,24 +802,28 @@ def parse_lamda_dat(text: str, filename: str) -> dict[str, Any]:
                 parts = raw_lines[i].split()
                 if len(parts) >= 5:
                     try:
-                        freqs.append(float(parts[4]))
-                    except ValueError:
+                        freq_val = float(parts[4])
+                        if math.isfinite(freq_val):
+                            freqs.append(freq_val)
+                    except (ValueError, OverflowError):
                         pass
                 count += 1
                 i += 1
             continue
         if up.startswith("!COLLISIONS BETWEEN") and i + 1 < len(raw_lines):
-            colliders.append(raw_lines[i + 1])
+            colliders.append(_CTRL_CHARS_RE.sub("", raw_lines[i + 1]).strip()[:200])
             i += 2
             continue
         i += 1
 
     if n_levels <= 0 or n_transitions <= 0:
         raise ValueError("Invalid LAMDA .dat file: missing !NUMBER OF ENERGY LEVELS or !NUMBER OF RADIATIVE TRANSITIONS.")
+    if n_levels > _MAX_LAMDA_LEVELS or n_transitions > _MAX_LAMDA_TRANSITIONS:
+        raise ValueError("LAMDA .dat file exceeds maximum supported energy levels or transitions.")
 
     return {
         "kind": "lamda_dat",
-        "filename": filename,
+        "filename": clean_filename,
         "molecule_name": molecule,
         "n_levels": n_levels,
         "n_transitions": n_transitions,
@@ -675,24 +844,29 @@ def _extract_observed_points_from_rows(rows: list[dict[str, Any]]) -> list[dict[
 
     points: list[dict[str, Any]] = []
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         j_raw = _pick(row, ("j_upper", "j_up", "j", "jup"))
-        if j_raw is None:
+        if j_raw is None or isinstance(j_raw, bool):
             continue
         try:
-            j_up = int(float(str(j_raw).strip()))
-        except ValueError:
+            j_f = float(str(j_raw).strip())
+            if not math.isfinite(j_f) or not j_f.is_integer():
+                continue
+            j_up = int(j_f)
+        except (TypeError, ValueError, OverflowError):
             continue
         if j_up <= 0:
             continue
 
         def _opt_float(keys: tuple[str, ...]) -> float | None:
             val = _pick(row, keys)
-            if val is None:
+            if val is None or isinstance(val, bool):
                 return None
             try:
                 f = float(val)
                 return f if math.isfinite(f) else None
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
 
         pt = {
@@ -713,11 +887,19 @@ def _extract_observed_points_from_rows(rows: list[dict[str, Any]]) -> list[dict[
 
 def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
     """Parse an uploaded LAMDA .dat file or observed SLED file (.csv/.json/.fits/.hdf5)."""
-    filename = os.path.basename(str(payload.get("filename", "upload.dat")))
-    content_b64 = payload.get("content_base64", "")
-    if not isinstance(content_b64, str):
-        raise ValueError("content_base64 must be a string")
+    if not isinstance(payload, dict):
+        raise ValueError("Input JSON must be an object")
+    filename = _sanitize_filename(payload.get("filename"), "upload.dat")
+    content_b64 = payload.get("content_base64")
+    if not isinstance(content_b64, str) or not content_b64.strip():
+        raise ValueError("content_base64 must be a non-empty string")
+    if len(content_b64) > (_MAX_UPLOAD_DECODED_BYTES * 4 // 3) + 16:
+        raise ValueError(f"Uploaded file exceeds {_MAX_UPLOAD_DECODED_BYTES} byte limit")
     raw = base64.b64decode(content_b64, validate=True)
+    if not raw:
+        raise ValueError("Uploaded file is empty.")
+    if len(raw) > _MAX_UPLOAD_DECODED_BYTES:
+        raise ValueError(f"Uploaded file exceeds {_MAX_UPLOAD_DECODED_BYTES} byte limit")
     ext = Path(filename).suffix.lower().lstrip(".")
 
     if ext == "dat":
@@ -732,6 +914,8 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
         non_comment = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
         if not non_comment:
             raise ValueError("Uploaded table is empty.")
+        if len(non_comment) - 1 > _MAX_TABLE_ROWS:
+            raise ValueError(f"Uploaded table exceeds {_MAX_TABLE_ROWS} row limit.")
         delim = "\t" if ext == "tsv" else ("," if "," in non_comment[0] else None)
         if delim is not None:
             reader = csv.DictReader(io.StringIO("\n".join(non_comment)), delimiter=delim)
@@ -747,7 +931,11 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
         return {"kind": "observed_sled", "filename": filename, "row_count": len(points), "observed_sled": points}
 
     if ext == "json":
-        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
+        try:
+            obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
+            _assert_finite_json(obj)
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSON upload: {exc}") from exc
         if isinstance(obj, list):
             rows = obj
         elif isinstance(obj, dict):
@@ -756,33 +944,52 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("JSON upload must be an array or object containing transitions/observed_sled.")
         if not isinstance(rows, list):
             raise ValueError("JSON upload rows must be an array.")
+        if len(rows) > _MAX_TABLE_ROWS:
+            raise ValueError(f"JSON upload exceeds {_MAX_TABLE_ROWS} row limit.")
+        if not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Each JSON upload row must be a JSON object.")
         points = _extract_observed_points_from_rows(rows)
         if not points:
             raise ValueError("JSON upload contains no valid observed SLED points.")
         return {"kind": "observed_sled", "filename": filename, "row_count": len(points), "observed_sled": points}
 
     if ext in ("fits", "fit"):
-        from astropy.io import fits
+        try:
+            from astropy.io import fits
+        except ImportError as exc:
+            raise RuntimeError(f"astropy is required to parse FITS uploads: {_redact_secrets(str(exc))}") from exc
 
-        with fits.open(io.BytesIO(raw)) as hdul:
+        with fits.open(io.BytesIO(raw), memmap=False) as hdul:
             table_hdu = next((h for h in hdul if getattr(h, "columns", None) is not None), None)
             if table_hdu is None:
                 raise ValueError("FITS file contains no binary/ASCII table HDU.")
-            col_names = list(table_hdu.columns.names)
-            rows = [{c: table_hdu.data[c][i].item() if hasattr(table_hdu.data[c][i], "item") else table_hdu.data[c][i] for c in col_names} for i in range(len(table_hdu.data))]
+            col_names = list(table_hdu.columns.names or [])
+            if not col_names:
+                raise ValueError("FITS table contains no columns.")
+            n_rows = len(table_hdu.data)
+            if n_rows > _MAX_TABLE_ROWS:
+                raise ValueError(f"FITS table exceeds {_MAX_TABLE_ROWS} row limit.")
+            rows = [{c: table_hdu.data[c][i].item() if hasattr(table_hdu.data[c][i], "item") else table_hdu.data[c][i] for c in col_names} for i in range(n_rows)]
         points = _extract_observed_points_from_rows(rows)
         if not points:
             raise ValueError("FITS table contains no recognized SLED columns (j_upper + flux_cgs/w_k_kms/t_r_k).")
         return {"kind": "observed_sled", "filename": filename, "row_count": len(points), "observed_sled": points}
 
     if ext in ("hdf5", "h5"):
-        import h5py
+        try:
+            import h5py
+        except ImportError as exc:
+            raise RuntimeError(f"h5py is required to parse HDF5 uploads: {_redact_secrets(str(exc))}") from exc
 
         with h5py.File(io.BytesIO(raw), "r") as hf:
             cols: dict[str, list[Any]] = {}
-            for key in hf.keys():
+            for idx, key in enumerate(hf.keys()):
+                if idx >= _MAX_HDF5_KEYS:
+                    break
                 ds = hf[key]
                 if hasattr(ds, "shape") and len(ds.shape) == 1:
+                    if ds.shape[0] > _MAX_TABLE_ROWS:
+                        raise ValueError(f"HDF5 dataset '{key}' exceeds {_MAX_TABLE_ROWS} row limit.")
                     cols[key] = [v.item() if hasattr(v, "item") else v for v in ds[:]]
             if not cols:
                 raise ValueError("HDF5 file contains no 1D SLED datasets.")
@@ -802,10 +1009,11 @@ def _reject_non_finite(token: str) -> Any:
 
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
-        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        safe_msg = _redact_secrets(message)
+        err = {"ok": False, "error": safe_msg, "error_code": "ArgumentError"}
         sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         sys.stdout.flush()
-        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        sys.stderr.write(f"{self.prog}: error: {safe_msg}\n")
         raise SystemExit(2)
 
 
@@ -816,8 +1024,17 @@ def main() -> int:
 
     real_stdout = sys.stdout
     try:
-        raw = sys.stdin.read().strip()
-        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
+        raw_stripped = raw.strip()
+        if not raw_stripped:
+            raise ValueError("Empty stdin payload")
+        try:
+            payload = json.loads(raw_stripped, parse_constant=_reject_non_finite)
+            _assert_finite_json(payload)
+        except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(f"Invalid JSON payload: {exc}") from exc
         if not isinstance(payload, dict):
             raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
@@ -829,10 +1046,11 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        safe_err = _redact_secrets(str(exc))
+        err = {"ok": False, "error": safe_err, "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
         real_stdout.flush()
-        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        sys.stderr.write(f"{type(exc).__name__}: {safe_err}\n")
         return 1
 
 
