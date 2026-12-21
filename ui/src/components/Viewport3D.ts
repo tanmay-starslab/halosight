@@ -81,7 +81,7 @@ const RENDER_STUDIO_TOGGLE_STYLE_ID = 'cgs-render-studio-toggle-styles';
 const LOD_HUD_STYLE_ID = 'cgs-viewport-lod-hud-styles';
 
 function ensureLodHudStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(LOD_HUD_STYLE_ID)) {
+  if (typeof document === 'undefined' || !document.head || document.getElementById(LOD_HUD_STYLE_ID)) {
     return;
   }
   const style = document.createElement('style');
@@ -178,7 +178,7 @@ function ensureLodHudStyles(): void {
 }
 
 function ensureRenderStudioToggleStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(RENDER_STUDIO_TOGGLE_STYLE_ID)) {
+  if (typeof document === 'undefined' || !document.head || document.getElementById(RENDER_STUDIO_TOGGLE_STYLE_ID)) {
     return;
   }
   const style = document.createElement('style');
@@ -362,6 +362,20 @@ export interface ViewportCameraPoseInput {
   autoOrbit?: boolean;
 }
 
+function toFiniteNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim().length > 0) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  const n = toFiniteNumber(v);
+  return n !== null ? n : fallback;
+}
+
 export function sanitizeViewportCameraState(raw: unknown): ViewportCameraState | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
@@ -371,10 +385,12 @@ export function sanitizeViewportCameraState(raw: unknown): ViewportCameraState |
   const dx = r.position[0] - r.target[0];
   const dy = r.position[1] - r.target[1];
   const dz = r.position[2] - r.target[2];
-  if (Math.hypot(dx, dy, dz) <= 1e-9) return null;
-  if (Math.hypot(r.up[0], r.up[1], r.up[2]) <= 1e-9) return null;
-  const rawFov = Number(r.fov);
-  const fov = Number.isFinite(rawFov) ? Math.max(15, Math.min(90, rawFov)) : 22;
+  const dist = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(dist) || dist <= 1e-9) return null;
+  const upNorm = Math.hypot(r.up[0], r.up[1], r.up[2]);
+  if (!Number.isFinite(upNorm) || upNorm <= 1e-9) return null;
+  const rawFov = toFiniteNumber(r.fov);
+  const fov = rawFov !== null ? Math.max(15, Math.min(90, rawFov)) : 22;
   const projection: ProjectionMode = r.projection === 'ortho' ? 'ortho' : 'persp';
   const out: ViewportCameraState = {
     position: [r.position[0], r.position[1], r.position[2]],
@@ -525,7 +541,7 @@ export interface AdaptiveLodViewportState {
 }
 
 function ensureCameraPresetStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(CAM_PRESET_STYLE_ID)) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(CAM_PRESET_STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = CAM_PRESET_STYLE_ID;
   style.textContent = `
@@ -1070,7 +1086,14 @@ export class Viewport3D {
     );
 
     this.onViewportKeyDownBound = (ev: KeyboardEvent) => {
-      if (ev.isComposing || isEditableKeyboardTarget(ev.target)) return;
+      if (this.disposed || this.destroyed || ev.isComposing || isEditableKeyboardTarget(ev.target)) return;
+      if (ev.key === 'Escape' && this.brightnessPopoverOpen && !ev.defaultPrevented) {
+        consumeEscapeEvent(ev);
+        ev.stopPropagation();
+        this.setBrightnessPopoverOpen(false);
+        this.brightnessBtnEl?.focus({ preventScroll: true });
+        return;
+      }
       const historyAction = resolveCameraHistoryShortcut(ev);
       if (historyAction) {
         ev.preventDefault();
@@ -1133,8 +1156,8 @@ export class Viewport3D {
     this.onDepthBoundsEventBound = (ev: Event) => {
       const d = (ev as CustomEvent<{ startFrac?: number; endFrac?: number; near?: number; far?: number } | null>).detail;
       if (!d) return;
-      const s = Number.isFinite(Number(d.startFrac)) ? Number(d.startFrac) : Number(d.near ?? 0);
-      const e = Number.isFinite(Number(d.endFrac)) ? Number(d.endFrac) : Number(d.far ?? 1);
+      const s = toFiniteNumber(d.startFrac) ?? toFiniteNumber(d.near) ?? 0;
+      const e = toFiniteNumber(d.endFrac) ?? toFiniteNumber(d.far) ?? 1;
       this.setDepthBounds(s, e);
     };
     window.addEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
@@ -1143,13 +1166,15 @@ export class Viewport3D {
       const d = (ev as CustomEvent<{ mode?: string; fov?: number } | null>).detail;
       if (!d || typeof d.mode !== 'string') return;
       const mode: ProjectionMode = d.mode === 'ortho' || d.mode === 'orthographic' ? 'ortho' : 'persp';
-      this.setProjection(mode, Number.isFinite(Number(d.fov)) ? Number(d.fov) : undefined);
+      const parsedFov = toFiniteNumber(d.fov);
+      this.setProjection(mode, parsedFov ?? undefined);
     };
     window.addEventListener('cgs:set-projection', this.onProjectionEventBound);
 
     this.onFovEventBound = (ev: Event) => {
       const d = (ev as CustomEvent<{ fov?: number } | null>).detail;
-      if (d && Number.isFinite(Number(d.fov))) this.setFov(Number(d.fov));
+      const parsedFov = d ? toFiniteNumber(d.fov) : null;
+      if (parsedFov !== null) this.setFov(parsedFov);
     };
     window.addEventListener('cgs:set-fov', this.onFovEventBound);
 
@@ -1765,12 +1790,14 @@ export class Viewport3D {
 
     const expInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="viewportExposure"]');
     expInput?.addEventListener('input', () => {
-      settingsStore.update({ viewportExposure: Number(expInput.value) });
+      const v = toFiniteNumber(expInput.value);
+      if (v !== null) settingsStore.update({ viewportExposure: v });
     });
 
     const uiInput = pop.querySelector<HTMLInputElement>('[data-brightness-range="uiBrightness"]');
     uiInput?.addEventListener('input', () => {
-      settingsStore.update({ uiBrightness: Number(uiInput.value) / 100 });
+      const v = toFiniteNumber(uiInput.value);
+      if (v !== null) settingsStore.update({ uiBrightness: v / 100 });
     });
 
     pop.querySelector<HTMLButtonElement>('[data-brightness-reset]')?.addEventListener('click', () => {
@@ -1805,6 +1832,7 @@ export class Viewport3D {
   }
 
   private setBrightnessPopoverOpen(open: boolean): void {
+    if (open && (this.disposed || this.destroyed)) return;
     this.brightnessPopoverOpen = open;
     if (this.brightnessPopoverEl) {
       this.brightnessPopoverEl.hidden = !open;
@@ -1823,16 +1851,18 @@ export class Viewport3D {
 
   private syncBrightnessPopoverUI(): void {
     const s = settingsStore.get();
+    const exposure = Number.isFinite(s.viewportExposure) ? s.viewportExposure : 1;
+    const uiBrightness = Number.isFinite(s.uiBrightness) ? s.uiBrightness : 1;
     const expInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
       '[data-brightness-range="viewportExposure"]',
     );
-    if (expInput) expInput.value = String(s.viewportExposure);
+    if (expInput) expInput.value = String(exposure);
     const expVal = this.brightnessPopoverEl?.querySelector<HTMLElement>(
       '[data-slot="v3d-exposure-val"]',
     );
-    if (expVal) expVal.textContent = `${s.viewportExposure.toFixed(2)}x`;
+    if (expVal) expVal.textContent = `${exposure.toFixed(2)}x`;
 
-    const pct = Math.round(s.uiBrightness * 100);
+    const pct = Math.round(uiBrightness * 100);
     const uiInput = this.brightnessPopoverEl?.querySelector<HTMLInputElement>(
       '[data-brightness-range="uiBrightness"]',
     );
@@ -1842,7 +1872,7 @@ export class Viewport3D {
     );
     if (uiVal) uiVal.textContent = `${pct}%`;
 
-    const isCustom = Math.abs(s.viewportExposure - 1) > 0.01 || Math.abs(s.uiBrightness - 1) > 0.01;
+    const isCustom = Math.abs(exposure - 1) > 0.01 || Math.abs(uiBrightness - 1) > 0.01;
     this.brightnessBtnEl?.classList.toggle('active', this.brightnessPopoverOpen || isCustom);
   }
 
@@ -1950,14 +1980,7 @@ export class Viewport3D {
       delete this.el.dataset.interactiveDpr;
     }
     if (this.iframeReady) {
-      if (this.interactiveDpr.isActive()) {
       this.postAdaptiveQuality();
-    } else {
-      this.post({
-        type: 'cgs:set-adaptive-quality',
-        ...this.fpsGovernor.getDirective(),
-      });
-    }
     }
   }
 
@@ -1974,6 +1997,9 @@ export class Viewport3D {
     // Left-docked camera rail (left: 12px, top: 374px, width: 44px, height: ~135px) clears #v3d-left-rail
     // (y=52..366px) and bottom-left .v3d-scale (bottom: 14px, height: ~30px); hide when height < 564px.
     const hideForTinyHeight = height > 0 && height < 564;
+    if (hideForTinyHeight && this.brightnessPopoverOpen) {
+      this.setBrightnessPopoverOpen(false);
+    }
     this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
@@ -1983,6 +2009,7 @@ export class Viewport3D {
   }
 
   setEmptyState(reason: 'no-webgl' | 'no-data' | 'dependency-error' | null, detail?: string): void {
+    if (this.disposed || this.destroyed) return;
     this.emptyStateReason = reason;
     if (!reason) {
       if (this.emptyStateEl) this.emptyStateEl.hidden = true;
@@ -2026,7 +2053,10 @@ export class Viewport3D {
       card.append(title, body, actions);
       wrap.appendChild(card);
       wrap.addEventListener('click', (ev) => {
-        const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-action]');
+        if (this.disposed || this.destroyed) return;
+        const target = ev.target as { closest?: (sel: string) => Element | null } | null;
+        if (!target || typeof target.closest !== 'function') return;
+        const btn = target.closest('[data-action]') as HTMLButtonElement | null;
         if (!btn) return;
         const action = btn.dataset.action;
         if (action === 'empty-open-spectra') {
@@ -2042,35 +2072,37 @@ export class Viewport3D {
     }
 
     this.emptyStateEl.dataset.emptyReason = reason;
-    const titleEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-title"]')!;
-    const bodyEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-body"]')!;
-    const actionsEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-actions"]')!;
+    const titleEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-title"]');
+    const bodyEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-body"]');
+    const actionsEl = this.emptyStateEl.querySelector<HTMLElement>('[data-slot="v3d-empty-actions"]');
 
     if (reason === 'no-webgl') {
-      titleEl.textContent = '3D View needs WebGL2';
-      bodyEl.textContent = detail || 'This browser does not provide WebGL2. Spectra and 2D Maps still work.';
+      if (titleEl) titleEl.textContent = '3D View needs WebGL2';
+      if (bodyEl) bodyEl.textContent = detail || 'This browser does not provide WebGL2. Spectra and 2D Maps still work.';
     } else if (reason === 'dependency-error') {
-      titleEl.textContent = '3D View failed to load';
-      bodyEl.textContent = detail || 'Could not load 3D dependencies. Spectra and 2D Maps still work.';
+      if (titleEl) titleEl.textContent = '3D View failed to load';
+      if (bodyEl) bodyEl.textContent = detail || 'Could not load 3D dependencies. Spectra and 2D Maps still work.';
     } else {
-      titleEl.textContent = 'No 3D volume data';
-      bodyEl.textContent = detail || '3D volume data is unavailable for this object. Spectra and 2D Maps still work.';
+      if (titleEl) titleEl.textContent = 'No 3D volume data';
+      if (bodyEl) bodyEl.textContent = detail || '3D volume data is unavailable for this object. Spectra and 2D Maps still work.';
     }
 
-    actionsEl.innerHTML = '';
-    const addBtn = (action: string, label: string) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'cgs-v3d-empty-btn';
-      b.dataset.action = action;
-      b.textContent = label;
-      actionsEl.appendChild(b);
-    };
-    if (reason === 'no-data' && this.onOpenLocalSnapshot) {
-      addBtn('empty-open-snapshot', 'Open Snapshot…');
+    if (actionsEl) {
+      actionsEl.replaceChildren();
+      const addBtn = (action: string, label: string) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'cgs-v3d-empty-btn';
+        b.dataset.action = action;
+        b.textContent = label;
+        actionsEl.appendChild(b);
+      };
+      if (reason === 'no-data' && this.onOpenLocalSnapshot) {
+        addBtn('empty-open-snapshot', 'Open Snapshot…');
+      }
+      addBtn('empty-open-spectra', 'Open Spectra');
+      addBtn('empty-open-2d-maps', 'Open 2D Maps');
     }
-    addBtn('empty-open-spectra', 'Open Spectra');
-    addBtn('empty-open-2d-maps', 'Open 2D Maps');
     this.emptyStateEl.hidden = false;
   }
 
@@ -2090,12 +2122,16 @@ export class Viewport3D {
 
   /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes when c23.01 FG20 is active. */
   private syncCloudyGridBadge(state: StudioState): void {
-    if (this.destroyed) return;
+    if (this.disposed || this.destroyed) return;
     if (this.emptyStateReason !== null) {
       if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
       return;
     }
     const obj = state.activeObject;
+    if (!obj) {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
     const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
     const isIon = state.renderMode !== 'emission' && isIon2DField(state.activeField);
     if (!isIon) {
@@ -2205,31 +2241,36 @@ export class Viewport3D {
     const currentSettings = settingsStore.get();
     void probeWebGpuAdapter({
       powerSaveMode: currentSettings.powerSaveMode,
-    }).then((probed) => {
-      if (this.disposed || seq !== this.webGpuProbeSeq) return;
-      const patch: {
-        hasWebGpu: boolean;
-        webGpuAdapterAvailable: boolean;
-        webGpuDeviceLost?: boolean;
-        rendererString?: string;
-      } = {
-        hasWebGpu: probed.hasWebGpu,
-        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
-      };
-      if (opts?.resetDeviceLoss) {
-        patch.webGpuDeviceLost = false;
-      }
-      if (probed.rendererString && !this.lastTelemetryRenderer) {
-        patch.rendererString = probed.rendererString;
-      }
-      const res = this.fpsGovernor.updateProbe(patch);
-      if (res.changed && this.iframeReady) {
-        this.postAdaptiveQuality(res.directive);
-      }
-    });
+    })
+      .then((probed) => {
+        if (this.disposed || this.destroyed || seq !== this.webGpuProbeSeq) return;
+        const patch: {
+          hasWebGpu: boolean;
+          webGpuAdapterAvailable: boolean;
+          webGpuDeviceLost?: boolean;
+          rendererString?: string;
+        } = {
+          hasWebGpu: probed.hasWebGpu,
+          webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
+        };
+        if (opts?.resetDeviceLoss) {
+          patch.webGpuDeviceLost = false;
+        }
+        if (probed.rendererString && !this.lastTelemetryRenderer) {
+          patch.rendererString = probed.rendererString;
+        }
+        const res = this.fpsGovernor.updateProbe(patch);
+        if (res.changed && this.iframeReady) {
+          this.postAdaptiveQuality(res.directive);
+        }
+      })
+      .catch(() => {
+        // Ignore transient WebGPU probe rejections
+      });
   }
 
   private scheduleReload(): void {
+    if (this.disposed || this.destroyed || !this.iframe) return;
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
     const wasReady = this.iframeReady;
@@ -2288,12 +2329,12 @@ export class Viewport3D {
     // Coalesce rapid scale/object switches so only the final target mounts
     this.reloadTimer = window.setTimeout(() => {
       this.reloadTimer = null;
-      if (targetLoadId !== this.activeLoadId || !this.iframe) return;
+      if (this.disposed || this.destroyed || targetLoadId !== this.activeLoadId || !this.iframe) return;
       const latest = store.get();
       this.mountedKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
       const url = new URL(
         this.buildIframeUrl(latest, targetLoadId),
-        window.location.href || 'http://localhost/',
+        window.location?.href || 'http://localhost/',
       );
       url.searchParams.set('_v', String(Date.now()));
       // drop the old object's "Refining N%" pill; the new stage reports its own
@@ -2489,7 +2530,7 @@ export class Viewport3D {
       };
       this.pendingRenderStudio = syncedStudio;
       // A new iframe starts from its own drawer defaults: replay only the Studio sections the user changed.
-      const touched = Object.fromEntries([...this.studioTouched].map((k) => [k, syncedStudio[k]]));
+      const touched = Object.fromEntries(Array.from(this.studioTouched, (k) => [k, syncedStudio[k]]));
       if (Object.keys(touched).length > 0) this.post({ type: 'cgs:renderStudio', state: touched });
     }
     const userExposure = settingsStore.get().viewportExposure;
@@ -2651,6 +2692,7 @@ export class Viewport3D {
   }
 
   async ensureRenderStudioPanel(openOnMount = false): Promise<RenderStudioPanel | null> {
+    if (this.disposed || this.destroyed) return null;
     if (this.renderStudioPanel) {
       if (openOnMount) this.renderStudioPanel.setOpen(true);
       return this.renderStudioPanel;
@@ -2939,7 +2981,8 @@ export class Viewport3D {
           ? raw.label.trim()
           : '';
     const vRaw = raw?.v_kms ?? raw?.vKms ?? raw?.velocity;
-    const hasV = vRaw !== null && vRaw !== undefined && Number.isFinite(Number(vRaw));
+    const vNum = toFiniteNumber(vRaw);
+    const hasV = vNum !== null;
 
     const isClear =
       !raw ||
@@ -2960,27 +3003,27 @@ export class Viewport3D {
       return;
     }
 
-    const logNRaw = raw.logN ?? raw.logNTotal;
-    const ewRaw = raw.ew_mA ?? raw.ewMilliA;
-    const winRaw = raw.velWindow ?? raw.vMax;
-    const tRaw = raw.t ?? raw.s;
+    const logNNum = toFiniteNumber(raw.logN ?? raw.logNTotal);
+    const ewNum = toFiniteNumber(raw.ew_mA ?? raw.ewMilliA);
+    const winNum = toFiniteNumber(raw.velWindow ?? raw.vMax);
+    const tNum = toFiniteNumber(raw.t ?? raw.s);
 
     const payload: Record<string, unknown> = {
       type: 'cgs-highlight-velocity',
       active: true,
-      v_kms: hasV ? Number(vRaw) : 0,
+      v_kms: hasV ? vNum : 0,
       ion: rawIon || null,
-      logN: logNRaw !== null && logNRaw !== undefined && Number.isFinite(Number(logNRaw)) ? Number(logNRaw) : null,
-      ew_mA: ewRaw !== null && ewRaw !== undefined && Number.isFinite(Number(ewRaw)) ? Number(ewRaw) : null,
+      logN: logNNum,
+      ew_mA: ewNum,
       pinned: Boolean(raw.pinned),
       band: typeof raw.band === 'string' ? raw.band : null,
       velWindow:
-        winRaw !== null && winRaw !== undefined && Number.isFinite(Number(winRaw)) && Number(winRaw) > 0
-          ? Number(winRaw)
+        winNum !== null && winNum > 0
+          ? winNum
           : store.get().spectraControls.velWindow,
     };
-    if (tRaw !== null && tRaw !== undefined && Number.isFinite(Number(tRaw))) {
-      payload.t = Number(tRaw);
+    if (tNum !== null) {
+      payload.t = tNum;
     }
 
     this.pendingVelocityHighlight = payload;
@@ -3022,7 +3065,7 @@ export class Viewport3D {
   }
 
   private handleMessage(ev: MessageEvent): void {
-    if (!this.isTrustedIframeMessage(ev)) return;
+    if (this.disposed || this.destroyed || !this.isTrustedIframeMessage(ev)) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
 
@@ -3232,18 +3275,18 @@ export class Viewport3D {
         if (step.changed) qualityChanged = true;
       }
       if (qualityChanged) {
-        if (this.interactiveDpr.isActive()) {
-      this.postAdaptiveQuality();
-    } else {
-      this.post({
-        type: 'cgs:set-adaptive-quality',
-        ...this.fpsGovernor.getDirective(),
-      });
-    }
+        this.postAdaptiveQuality();
       }
+      const safeFps = Number.isFinite(fps) && fps >= 0 ? fps : 0;
+      const safeFrameMs =
+        Number.isFinite(frameMs) && frameMs > 0
+          ? frameMs
+          : Number.isFinite(sampleMs) && sampleMs > 0
+            ? sampleMs
+            : 0;
       for (const cb of this.telemetryListeners) {
         try {
-          cb({ fps, frameMs: Number.isFinite(frameMs) && frameMs > 0 ? frameMs : sampleMs, renderer });
+          cb({ fps: safeFps, frameMs: safeFrameMs, renderer });
         } catch {
           // isolate telemetry listeners
         }
@@ -3363,21 +3406,21 @@ export class Viewport3D {
       const ny1 = Number(msg.ny1);
       if (Number.isFinite(nx0) && Number.isFinite(ny0) && Number.isFinite(nx1) && Number.isFinite(ny1)) {
         const roi: RoiSelectionResult = {
-          x0: Number(msg.x0) || 0,
-          y0: Number(msg.y0) || 0,
-          x1: Number(msg.x1) || 0,
-          y1: Number(msg.y1) || 0,
+          x0: finiteOr(msg.x0, 0),
+          y0: finiteOr(msg.y0, 0),
+          x1: finiteOr(msg.x1, 0),
+          y1: finiteOr(msg.y1, 0),
           nx0,
           ny0,
           nx1,
           ny1,
-          widthKpc: Number.isFinite(Number(msg.widthKpc)) ? Number(msg.widthKpc) : undefined,
-          heightKpc: Number.isFinite(Number(msg.heightKpc)) ? Number(msg.heightKpc) : undefined,
+          widthKpc: toFiniteNumber(msg.widthKpc) ?? undefined,
+          heightKpc: toFiniteNumber(msg.heightKpc) ?? undefined,
           depthBounds: Array.isArray(msg.depthBounds) && msg.depthBounds.length === 2
-            ? [Number(msg.depthBounds[0]) || 0, Number(msg.depthBounds[1]) || 1]
+            ? [finiteOr(msg.depthBounds[0], 0), finiteOr(msg.depthBounds[1], 1)]
             : undefined,
           projection: msg.projection === 'ortho' ? 'ortho' : 'persp',
-          fov: Number.isFinite(Number(msg.fov)) ? Number(msg.fov) : undefined,
+          fov: toFiniteNumber(msg.fov) ?? undefined,
           field: typeof msg.field === 'string' ? msg.field : undefined,
           mode: typeof msg.mode === 'string' ? msg.mode : undefined,
           stats: msg.stats && typeof msg.stats === 'object' ? (msg.stats as RoiPixelStats) : undefined,
@@ -3468,7 +3511,8 @@ export class Viewport3D {
         typeof msg.tooltip === 'string'
           ? msg.tooltip
           : 'Progressive 3D volume resolution status';
-      const progress = Math.max(0, Math.min(1, Number(msg.progress ?? 0)));
+      const rawProgress = toFiniteNumber(msg.progress) ?? 0;
+      const progress = Math.max(0, Math.min(1, rawProgress));
       const settled = Boolean(msg.settled);
       this.updateLodHud({ stage, label, tooltip, progress, settled });
       window.dispatchEvent(new CustomEvent('cgs:lod-stage', { detail: msg }));
@@ -3535,7 +3579,8 @@ export class Viewport3D {
       this.lodHudLabelEl.textContent = info.label;
     }
     if (this.lodHudBarFillEl) {
-      this.lodHudBarFillEl.style.width = `${Math.max(8, Math.round(info.progress * 100))}%`;
+      const clampedProgress = Number.isFinite(info.progress) ? Math.max(0, Math.min(1, info.progress)) : 0;
+      this.lodHudBarFillEl.style.width = `${Math.max(8, Math.round(clampedProgress * 100))}%`;
     }
     if (info.stage === 'full_256' && info.settled) {
       this.lodHudSettleTimer = window.setTimeout(() => {
@@ -3570,6 +3615,7 @@ export class Viewport3D {
   }
 
   setLocalResolution(n: 128 | 256): void {
+    if (n !== 128 && n !== 256) return;
     this.localVizN = n;
     if (this.iframeReady) {
       this.post({ type: 'cgs:set-local-resolution', n });
@@ -3618,12 +3664,17 @@ export class Viewport3D {
     targetPose: ViewportCameraState,
     opts?: { durationMs?: number; recordHistory?: boolean },
   ): void {
+    if (this.disposed || this.destroyed) return;
     const cleanTarget = sanitizeViewportCameraState(targetPose);
     if (!cleanTarget) return;
     this.cancelCameraFlyTo();
 
     const recordHistory = opts?.recordHistory ?? true;
-    const requestedMs = opts?.durationMs ?? CAMERA_FLY_TO_DURATION_MS;
+    const rawRequestedMs = opts?.durationMs;
+    const requestedMs =
+      typeof rawRequestedMs === 'number' && Number.isFinite(rawRequestedMs)
+        ? rawRequestedMs
+        : CAMERA_FLY_TO_DURATION_MS;
     const durationMs = prefersReducedMotion() ? 0 : Math.max(0, requestedMs);
     const startPose = this.lastKnownCameraPose;
 
@@ -3747,14 +3798,7 @@ export class Viewport3D {
     if (!Number.isFinite(cap)) return;
     this.interactiveDprCap = Math.max(0.5, Math.min(2.0, cap));
     if (this.interactiveDpr.isActive() && this.iframeReady) {
-      if (this.interactiveDpr.isActive()) {
       this.postAdaptiveQuality();
-    } else {
-      this.post({
-        type: 'cgs:set-adaptive-quality',
-        ...this.fpsGovernor.getDirective(),
-      });
-    }
     }
   }
 
@@ -4002,6 +4046,14 @@ export class Viewport3D {
   }
 
   selectRoi(nx0: number, ny0: number, nx1: number, ny1: number): void {
+    if (
+      !Number.isFinite(nx0) ||
+      !Number.isFinite(ny0) ||
+      !Number.isFinite(nx1) ||
+      !Number.isFinite(ny1)
+    ) {
+      return;
+    }
     this.post({ type: 'cgs:select-roi', nx0, ny0, nx1, ny1 });
   }
 
@@ -4078,6 +4130,7 @@ export class Viewport3D {
     if (this.disposed || this.destroyed || !this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
     }
+    const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(50, Math.min(120_000, Math.round(timeoutMs))) : 5000;
     const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
     return new Promise<string | null>((resolve) => {
       const timer = window.setTimeout(() => {
@@ -4086,7 +4139,7 @@ export class Viewport3D {
           this.pendingCaptures.delete(requestId);
           pending.resolve(null);
         }
-      }, timeoutMs);
+      }, safeTimeoutMs);
       this.pendingCaptures.set(requestId, { resolve, timer });
       // Always send immediately so live WebGL2 frames can be captured as soon as L0 renders
       // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
@@ -4105,6 +4158,7 @@ export class Viewport3D {
   ): Promise<Record<string, unknown> | null> {
     const win = this.iframe?.contentWindow;
     if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
+    const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(50, Math.min(120_000, Math.round(timeoutMs))) : 8000;
     const requestId = `${prefix}-${++this.captureSeq}-${Date.now()}`;
     return new Promise((resolve) => {
       let settled = false;
@@ -4129,7 +4183,7 @@ export class Viewport3D {
         }
         done(extract(d));
       };
-      const timer = window.setTimeout(abort, timeoutMs);
+      const timer = window.setTimeout(abort, safeTimeoutMs);
       this.pendingRequests.add(abort);
       window.addEventListener('message', onMsg);
       this.postRaw({ ...payload, type, requestId });
@@ -4154,6 +4208,7 @@ export class Viewport3D {
   }
 
   setPaneVisible(visible: boolean): void {
+    if (this.disposed || this.destroyed) return;
     const next = Boolean(visible);
     if (this.paneVisible === next) return;
     this.paneVisible = next;
@@ -4190,6 +4245,7 @@ export class Viewport3D {
   }
 
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
+    if (this.disposed || this.destroyed) return;
     if (enabled) {
       this.telemetryConsumerKeys.add(consumerKey);
     } else {
@@ -4215,6 +4271,7 @@ export class Viewport3D {
   }
 
   private ensureHandsFreeBridge(): Promise<HandsFreeBridgeController | null> {
+    if (this.disposed || this.destroyed) return Promise.resolve(null);
     if (this.handsFreeBridge) return Promise.resolve(this.handsFreeBridge);
     if (this.handsFreeBridgeLoading) return this.handsFreeBridgeLoading;
     this.handsFreeBridgeLoading = import('../lib/handsFreeBridge')
@@ -4302,7 +4359,9 @@ export class Viewport3D {
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    this.webGpuProbeSeq += 1;
     if (this.reloadTimer !== null) {
       window.clearTimeout(this.reloadTimer);
       this.reloadTimer = null;
@@ -4375,15 +4434,27 @@ export class Viewport3D {
       entry.resolve(null);
     }
     this.pendingCaptures.clear();
-    for (const abort of [...this.pendingRequests]) {
+    for (const abort of Array.from(this.pendingRequests)) {
       abort();
     }
     this.pendingRequests.clear();
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
+    this.customRayListeners.clear();
     this.roiListeners.clear();
     this.telemetryConsumerKeys.clear();
     this.telemetrySubscribed = false;
+    this.lastTelemetryRenderer = '';
+    this.lastKnownCameraPose = null;
+    this.lastColorbarRange = null;
+    this.pendingLocalSurvey = null;
+    this.view3dRules = null;
+    this.studioBaseline = null;
+    this.studioTouched.clear();
+    this.lastSentLayers = null;
+    this.emptyStateReason = null;
+    this.emptyStateEl?.remove();
+    this.emptyStateEl = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.presetButtons.clear();
@@ -4447,6 +4518,7 @@ export class Viewport3D {
   waitForReady(timeoutMs = 8000, signal?: AbortSignal): Promise<boolean> {
     if (this.disposed || this.destroyed || signal?.aborted) return Promise.resolve(false);
     if (this.iframeReady && this.reloadTimer === null) return Promise.resolve(true);
+    const safeTimeoutMs = Number.isFinite(timeoutMs) ? Math.max(100, timeoutMs) : 8000;
     return new Promise((resolve) => {
       let settled = false;
       const done = (ok: boolean) => {
@@ -4459,7 +4531,7 @@ export class Viewport3D {
       };
       const onReady = (ok: boolean) => done(ok);
       const onAbort = () => done(false);
-      const timer = window.setTimeout(() => done(false), Math.max(100, timeoutMs));
+      const timer = window.setTimeout(() => done(false), safeTimeoutMs);
       this.readyWaiters.add(onReady);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
