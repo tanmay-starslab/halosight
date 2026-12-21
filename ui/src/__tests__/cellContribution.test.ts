@@ -7,10 +7,12 @@ import {
   CELL_CSV_HEADERS,
   cellCsvRows,
   cellDataUnavailableReason,
+  cellRampColor,
   parseCellAttribution,
   pathFraction,
   topShare,
   windowFromComponent,
+  type AttributedCell,
   type CellAttribution,
 } from '../lib/cellContribution';
 import { store } from '../state/store';
@@ -72,6 +74,123 @@ describe('cell contribution helpers', () => {
     assert.match(cellDataUnavailableReason({ ...base, source: 'hf-cloud' }) ?? '', /Precomputed/);
     assert.match(cellDataUnavailableReason({ ...base, isCompound: true }) ?? '', /Compound/);
     assert.ok(cellDataUnavailableReason({ ...base, serverSource: 'rust-object-local' }));
+  });
+
+  it('normalizes inverted ranges, clamps negative/out-of-range fields, drops length mismatches, and guards non-finite math', () => {
+    const weird = parseCellAttribution(
+      {
+        v_lo_kms: 80,
+        v_hi_kms: -40,
+        velocity_kms: [-40, Number.NaN, 80],
+        tau: [-1, 0.5, Number.POSITIVE_INFINITY],
+        tau_total: -3,
+        num_contributing: -10,
+        cells: [
+          null,
+          'bad',
+          {
+            cell_index: -5,
+            s_kpc: -12,
+            v_los_kms: Number.NaN,
+            log_t: Number.POSITIVE_INFINITY,
+            log_nh: -3.5,
+            log_z: -0.5,
+            tau_sum: -2,
+            fraction: 1.4,
+            profile: [-0.2, 0.4, 0.6],
+          },
+          {
+            cell_index: 2.5,
+            s_kpc: 50,
+            v_los_kms: 10,
+            tau_sum: 0.3,
+            fraction: -0.25,
+            profile: [0.1, 0.2], // mismatched length vs velocity_kms (3)
+          },
+          {
+            s_kpc: Number.NaN,
+            fraction: 0.2,
+          },
+        ],
+      },
+      Number.NaN,
+    );
+    assert.ok(weird);
+    assert.equal(weird.vLoKms, -40);
+    assert.equal(weird.vHiKms, 80);
+    assert.equal(weird.tauTotal, 0);
+    assert.equal(weird.rayLengthKpc, 0);
+    assert.deepEqual(weird.velocityKms, [-40, 0, 80]);
+    assert.deepEqual(weird.tau, [0, 0.5, 0]);
+    assert.equal(weird.cells.length, 2);
+    assert.equal(weird.numContributing, 2);
+    assert.equal(weird.cells[0].cellIndex, -1);
+    assert.equal(weird.cells[0].sKpc, 0);
+    assert.equal(weird.cells[0].vLosKms, 0);
+    assert.ok(Number.isNaN(weird.cells[0].logT));
+    assert.equal(weird.cells[0].tauSum, 0);
+    assert.equal(weird.cells[0].fraction, 1);
+    assert.deepEqual(weird.cells[0].profile, [0, 0.4, 0.6]);
+    assert.equal(weird.cells[1].cellIndex, -1);
+    assert.equal(weird.cells[1].fraction, 0);
+    assert.deepEqual(weird.cells[1].profile, []);
+
+    const tauMismatch = parseCellAttribution({ ...wire, tau: [0.1, 0.2] }, 200);
+    assert.ok(tauMismatch);
+    assert.deepEqual(tauMismatch.tau, []);
+
+    assert.equal(parseCellAttribution({ ...wire, v_lo_kms: Number.NaN }, 200), null);
+    assert.equal(parseCellAttribution({ ...wire, cells: 'not-an-array' }, 200), null);
+
+    // topShare guards empty, non-positive/NaN n, negative/NaN/Inf fractions, and clamps <= 1
+    assert.equal(topShare([], 5), 0);
+    const badCells: AttributedCell[] = [
+      { cellIndex: 0, sKpc: 0, vLosKms: 0, logT: 5, logNh: -3, logZ: 0, tauSum: 1, fraction: Number.NaN, profile: [] },
+      { cellIndex: 1, sKpc: 1, vLosKms: 0, logT: 5, logNh: -3, logZ: 0, tauSum: 1, fraction: 0.7, profile: [] },
+      { cellIndex: 2, sKpc: 2, vLosKms: 0, logT: 5, logNh: -3, logZ: 0, tauSum: 1, fraction: -0.2, profile: [] },
+      { cellIndex: 3, sKpc: 3, vLosKms: 0, logT: 5, logNh: -3, logZ: 0, tauSum: 1, fraction: 0.8, profile: [] },
+    ];
+    assert.equal(topShare(badCells, Number.NaN), 0);
+    assert.equal(topShare(badCells, 0), 0);
+    assert.equal(topShare(badCells, -2), 0);
+    assert.equal(topShare(badCells, 1.9), 0);
+    assert.equal(topShare(badCells, 2), 0.7);
+    assert.equal(topShare(badCells, 4), 1);
+
+    // pathFraction guards negative/zero/NaN/Inf rayLengthKpc and sKpc
+    assert.equal(pathFraction(50, 0), 0.5);
+    assert.equal(pathFraction(50, -200), 0.5);
+    assert.equal(pathFraction(50, Number.NaN), 0.5);
+    assert.equal(pathFraction(50, Number.POSITIVE_INFINITY), 0.5);
+    assert.equal(pathFraction(Number.NaN, 200), 0.5);
+    assert.equal(pathFraction(-10, 200), 0);
+    assert.equal(pathFraction(Number.POSITIVE_INFINITY, 200), 1);
+
+    // cellRampColor guards non-finite values
+    assert.equal(cellRampColor(Number.NaN, 'logT'), 'rgb(128,128,128)');
+    assert.equal(cellRampColor(Number.POSITIVE_INFINITY, 'logNh'), 'rgb(128,128,128)');
+
+    // windowFromComponent guards non-finite v, non-finite b, and finite overflow
+    assert.equal(windowFromComponent(Number.NaN, 10), null);
+    assert.deepEqual(windowFromComponent(5, Number.NaN), [-5, 15]);
+    assert.deepEqual(windowFromComponent(5, -20), [-35, 45]);
+    assert.equal(windowFromComponent(0, 1e308), null);
+
+    // cellCsvRows never emits NaN or Infinity strings
+    const badCsv = cellCsvRows([
+      {
+        cellIndex: Number.NaN,
+        sKpc: Number.POSITIVE_INFINITY,
+        vLosKms: Number.NEGATIVE_INFINITY,
+        logT: Number.NaN,
+        logNh: Number.POSITIVE_INFINITY,
+        logZ: Number.NEGATIVE_INFINITY,
+        tauSum: Number.NaN,
+        fraction: Number.POSITIVE_INFINITY,
+        profile: [],
+      },
+    ]);
+    assert.deepEqual(badCsv, [[-1, '', '', '', '', '', '', '']]);
   });
 });
 

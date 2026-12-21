@@ -46,9 +46,12 @@ export function pixelXToVelocity(
   plotW: number,
   velWindowKms: number,
 ): number {
-  const safeW = Math.max(1, plotW);
-  const safeWin = Math.max(1, Math.abs(velWindowKms));
-  const frac = Math.max(0, Math.min(1, (xPx - plotX) / safeW));
+  const safeW = Number.isFinite(plotW) ? Math.max(1, plotW) : 1;
+  const safeWin = Number.isFinite(velWindowKms) ? Math.max(1, Math.abs(velWindowKms)) : 1;
+  if (!Number.isFinite(plotX) || Number.isNaN(xPx)) return 0;
+  const rawFrac = (xPx - plotX) / safeW;
+  if (Number.isNaN(rawFrac)) return 0;
+  const frac = Math.max(0, Math.min(1, rawFrac));
   return (frac * 2 - 1) * safeWin;
 }
 
@@ -59,10 +62,16 @@ export function velocityToPixelX(
   plotW: number,
   velWindowKms: number,
 ): number {
-  const safeW = Math.max(1, plotW);
-  const safeWin = Math.max(1, Math.abs(velWindowKms));
+  const safeX = Number.isFinite(plotX) ? plotX : 0;
+  const safeW = Number.isFinite(plotW) ? Math.max(1, plotW) : 1;
+  const safeWin = Number.isFinite(velWindowKms) ? Math.max(1, Math.abs(velWindowKms)) : 1;
+  if (Number.isNaN(vKms)) return safeX + 0.5 * safeW;
   const clampedV = Math.max(-safeWin, Math.min(safeWin, vKms));
-  return plotX + ((clampedV + safeWin) / (2 * safeWin)) * safeW;
+  const twoWin = 2 * safeWin;
+  const frac = Number.isFinite(twoWin)
+    ? (clampedV + safeWin) / twoWin
+    : 0.5 * (clampedV / safeWin + 1);
+  return safeX + frac * safeW;
 }
 
 /** Normalize, clamp, and enforce a minimum width on a dragged velocity window `[vA, vB]`. */
@@ -75,10 +84,11 @@ export function normalizeVelocityWindow(
   if (!Number.isFinite(vA) || !Number.isFinite(vB) || !Number.isFinite(velWindowKms)) {
     return null;
   }
+  const safeMin = Number.isNaN(minWidthKms) ? 2 : Math.max(0, minWidthKms);
   const safeWin = Math.max(1, Math.abs(velWindowKms));
   const lo = Math.max(-safeWin, Math.min(safeWin, Math.min(vA, vB)));
   const hi = Math.max(-safeWin, Math.min(safeWin, Math.max(vA, vB)));
-  if (hi - lo < minWidthKms) return null;
+  if (hi - lo < safeMin) return null;
   return [lo, hi];
 }
 
@@ -89,6 +99,7 @@ export function extractActiveVelocityRange(
   const enabled = subsets.filter((s) => s.enabled);
   for (let i = enabled.length - 1; i >= 0; i--) {
     const sub = enabled[i];
+    if (!Array.isArray(sub.predicates)) continue;
     for (const pred of sub.predicates) {
       if (pred.kind === 'range1d' && pred.field === 'vlos_kms') {
         const lo = Math.min(pred.min, pred.max);
@@ -153,22 +164,25 @@ export function buildLocalSubsetFluxFallback(
   const n = spec.velocity.length;
   const velocity_kms = new Array<number>(n);
   const flux_subset = new Array<number>(n);
-  const safeTaper = Math.max(1e-3, taperKms);
+  const safeTaper = Number.isFinite(taperKms) ? Math.max(1e-3, taperKms) : 8;
+  const windowValid = !Number.isNaN(lo) && !Number.isNaN(hi);
 
   for (let i = 0; i < n; i++) {
     const v = spec.velocity[i];
     velocity_kms[i] = v;
     const f = srcFlux[i] ?? 1.0;
     let w = 0.0;
-    if (v >= lo && v <= hi) {
-      w = 1.0;
-    } else {
-      const dist = v < lo ? lo - v : v - hi;
-      if (dist < safeTaper) {
-        w = 0.5 * (1.0 + Math.cos((Math.PI * dist) / safeTaper));
+    if (windowValid && Number.isFinite(v)) {
+      if (v >= lo && v <= hi) {
+        w = 1.0;
+      } else {
+        const dist = v < lo ? lo - v : v - hi;
+        if (dist < safeTaper) {
+          w = 0.5 * (1.0 + Math.cos((Math.PI * dist) / safeTaper));
+        }
       }
     }
-    const clampedF = Math.max(0.0, Math.min(1.0, f));
+    const clampedF = Number.isFinite(f) ? Math.max(0.0, Math.min(1.0, f)) : 1.0;
     flux_subset[i] = w >= 1.0 ? clampedF : w <= 0.0 ? 1.0 : 1.0 - w * (1.0 - clampedF);
   }
   return { velocity_kms, flux_subset };
@@ -195,9 +209,12 @@ export function resolveSubsetOverlaySeries(
   losIsReference = false,
 ): SubsetFluxOverlaySeries | null {
   const enabled = subsets.filter((s) => s.enabled);
-  const activeColor = enabled[enabled.length - 1]?.color ?? '#38bdf8';
+  const activeColor = enabled[enabled.length - 1]?.color || '#38bdf8';
 
   if (liveDragWindow) {
+    if (!Number.isFinite(liveDragWindow[0]) || !Number.isFinite(liveDragWindow[1])) {
+      return null;
+    }
     const local = buildLocalSubsetFluxFallback(spec, liveDragWindow[0], liveDragWindow[1]);
     return {
       velocity_kms: local.velocity_kms,
@@ -214,7 +231,9 @@ export function resolveSubsetOverlaySeries(
     if (
       backendMatch &&
       backendMatch.velocity_kms.length > 1 &&
-      backendMatch.flux_subset.length === backendMatch.velocity_kms.length
+      backendMatch.flux_subset.length === backendMatch.velocity_kms.length &&
+      backendMatch.velocity_kms.every(Number.isFinite) &&
+      backendMatch.flux_subset.every(Number.isFinite)
     ) {
       return {
         velocity_kms: backendMatch.velocity_kms,
@@ -231,7 +250,7 @@ export function resolveSubsetOverlaySeries(
     return {
       velocity_kms: local.velocity_kms,
       flux_subset: local.flux_subset,
-      color: velWin.color,
+      color: velWin.color || activeColor,
       isExactBackend: false,
     };
   }
@@ -274,22 +293,38 @@ export function formatSubsetBadgeLabel(input: SubsetBadgeLabelInput): string {
       input.ionContributions[0] ??
       null;
 
-    if (match && match.contribution_frac <= 0) {
+    if (match && (!Number.isFinite(match.contribution_frac) || match.contribution_frac <= 0)) {
       const topActive = input.ionContributions
-        .filter((c) => c.contribution_frac > 0 && c.total_log_n > 10)
+        .filter(
+          (c) =>
+            Number.isFinite(c.contribution_frac) &&
+            c.contribution_frac > 0 &&
+            Number.isFinite(c.total_log_n) &&
+            c.total_log_n > 10,
+        )
         .sort((a, b) => b.contribution_frac - a.contribution_frac)[0];
       if (topActive) match = topActive;
     }
 
-    if (match && match.total_log_n > 0) {
-      const pct = Math.round(match.contribution_frac * 100);
+    if (match && Number.isFinite(match.total_log_n) && match.total_log_n > 0) {
+      const safeFrac = Number.isFinite(match.contribution_frac)
+        ? Math.max(0, Math.min(1, match.contribution_frac))
+        : 0;
+      const pct = Math.round(safeFrac * 100);
       const ionDisp = brushIon || match.ion.replace(/^([A-Z][a-z]?)([IVX]+)$/, '$1 $2');
-      const subStr = match.subset_log_n > 0 ? match.subset_log_n.toFixed(2) : '<10';
+      const subStr =
+        Number.isFinite(match.subset_log_n) && match.subset_log_n > 0
+          ? match.subset_log_n.toFixed(2)
+          : '<10';
       return `Brushed: ${ionDisp} ${pct}% of log N (${subStr} / ${match.total_log_n.toFixed(2)})`;
     }
   }
 
-  if (input.velocityWindow) {
+  if (
+    input.velocityWindow &&
+    Number.isFinite(input.velocityWindow[0]) &&
+    Number.isFinite(input.velocityWindow[1])
+  ) {
     const lo = Math.min(input.velocityWindow[0], input.velocityWindow[1]);
     const hi = Math.max(input.velocityWindow[0], input.velocityWindow[1]);
     const winStr = `[${fmtSignedVel(lo)}, ${fmtSignedVel(hi)}] km/s`;
@@ -308,20 +343,35 @@ export function buildLosParcelsFromProfile(
   boxSizeKpc: number,
 ): LosParcelPayload[] | undefined {
   if (!losProfile || losProfile.length === 0) return undefined;
+  const safeBox = Number.isFinite(boxSizeKpc) && boxSizeKpc > 0 ? boxSizeKpc : 0;
   const n = Math.min(losProfile.length, 256);
-  const defaultDl = Math.max(0.5, boxSizeKpc / Math.max(16, n));
-  const out: LosParcelPayload[] = new Array(n);
-  for (let i = 0; i < n; i++) {
+  const defaultDl = Math.max(0.5, safeBox / Math.max(16, n));
+  const out: LosParcelPayload[] = [];
+  for (let i = 0; i < losProfile.length && out.length < 256; i++) {
     const p = losProfile[i];
+    if (
+      !p ||
+      !Number.isFinite(p.log_nh) ||
+      !Number.isFinite(p.log_t) ||
+      !Number.isFinite(p.log_z) ||
+      !Number.isFinite(p.v_los_kms)
+    ) {
+      continue;
+    }
+    const nextDiff =
+      i + 1 < losProfile.length &&
+      losProfile[i + 1] &&
+      Number.isFinite(losProfile[i + 1].s_kpc) &&
+      Number.isFinite(p.s_kpc)
+        ? Math.abs(losProfile[i + 1].s_kpc - p.s_kpc)
+        : Number.NaN;
     const nextDl =
       typeof p.dl_kpc === 'number' && Number.isFinite(p.dl_kpc) && p.dl_kpc > 0
         ? p.dl_kpc
-        : i + 1 < losProfile.length &&
-            Number.isFinite(losProfile[i + 1].s_kpc) &&
-            Number.isFinite(p.s_kpc)
-          ? Math.max(0.25, Math.abs(losProfile[i + 1].s_kpc - p.s_kpc))
+        : Number.isFinite(nextDiff)
+          ? Math.max(0.25, nextDiff)
           : defaultDl;
-    out[i] = {
+    out.push({
       log_nh: p.log_nh,
       log_t: p.log_t,
       log_z: p.log_z,
@@ -329,8 +379,8 @@ export function buildLosParcelsFromProfile(
       v_los_kms: p.v_los_kms,
       v_r_kms: p.v_los_kms,
       b_mag_ug: 0.5,
-      radius_kpc: Math.abs(p.s_kpc),
-    };
+      radius_kpc: Number.isFinite(p.s_kpc) ? Math.abs(p.s_kpc) : 0,
+    });
   }
-  return out;
+  return out.length > 0 ? out : undefined;
 }
