@@ -61,7 +61,7 @@ _DRAIN_CHUNK_CHARS = 65536
 _MAX_ID_BIT_LENGTH = 13000  # Safely below Python's 4300-digit int->str conversion limit
 _MAX_REDACT_DEPTH = 32
 
-_URL_USERINFO_RE = re.compile(r"(?i)(https?://)([^/\s@?#]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#\"'<>]+)@")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)([^\s\"',;}\]]+)"
 )
@@ -71,9 +71,9 @@ _BASIC_TOKEN_RE = re.compile(
 )
 _SECRET_KV_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])([\"']?)"
-    r"(cgs_auth_token|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|x-api-key"
+    r"((?:proxy-)?authorization|cgs_auth_token|auth[_-]?token|access[_-]?token|refresh[_-]?token|api[_-]?key|x-api-key"
     r"|client[_-]?secret|password|passwd|secret[_-]?key|secret|token)"
-    r"\1(\s*[=:]\s*)(?:([\"'])([^\r\n]+?)\4|([^\"'\s&;,}\]]+))"
+    r"\1(\s*[=:]\s*)(?:([\"'])((?:\\[^\r\n]|(?!\4)[^\\\r\n])+)\4|([^\"'\s&;,}\]]+))"
 )
 _KNOWN_TOKEN_PREFIX_RE = re.compile(
     r"\b(?:"
@@ -185,6 +185,13 @@ def redact_secrets(
     redacted = _BASIC_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", redacted)
     def _sub_kv(m: re.Match[str]) -> str:
         quote = m.group(4) or ""
+        if (
+            not quote
+            and m.group(2).lower() in ("authorization", "proxy-authorization")
+            and m.group(6).lower() in ("bearer", "basic", "token", "digest")
+            and m.string[m.end() :].lstrip().startswith(_REDACTED)
+        ):
+            return m.group(0)
         return f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{quote}{_REDACTED}{quote}"
 
     redacted = _SECRET_KV_RE.sub(_sub_kv, redacted)
@@ -335,19 +342,22 @@ def _readline_bounded(stream: Any, max_bytes: int) -> Tuple[Optional[str], bool]
     if not raw:
         return None, False
     if isinstance(raw, bytes):
-        if len(raw) > max_bytes and not raw.endswith(b"\n"):
-            _drain_oversized_line(stream)
-            return "", True
-        if len(raw) > max_bytes and raw.endswith(b"\n"):
+        has_nl = raw.endswith(b"\n")
+        payload = raw[:-1] if has_nl else raw
+        if len(payload) > max_bytes:
+            if not has_nl:
+                _drain_oversized_line(stream)
             return "", True
         return raw.decode("utf-8"), False
-    if len(raw) > max_bytes:
-        if not raw.endswith("\n"):
+    has_nl = raw.endswith("\n")
+    payload_str = raw[:-1] if has_nl else raw
+    if len(payload_str) > max_bytes:
+        if not has_nl:
             _drain_oversized_line(stream)
         return "", True
     # Guard multi-byte UTF-8 payloads whose byte length exceeds max_bytes even if char count does not.
-    if len(raw) > max_bytes // 4 and len(raw.encode("utf-8", errors="surrogatepass")) > max_bytes:
-        if not raw.endswith("\n"):
+    if len(payload_str) > max_bytes // 4 and len(payload_str.encode("utf-8", errors="surrogatepass")) > max_bytes:
+        if not has_nl:
             _drain_oversized_line(stream)
         return "", True
     return raw, False
@@ -472,17 +482,23 @@ class CgsMcpServer(_SdkCgsMcpServer):
             return {"jsonrpc": "2.0", "id": req_id if _is_valid_jsonrpc_id(req_id) else None, "error": err_obj}
 
         result = resp.get("result")
-        if isinstance(result, dict) and result.get("isError") is True and "structuredContent" in result:
-            redacted_sc = _redact_error_value(result["structuredContent"], secrets, truncate_strings=True)
-            try:
-                text = _json_dumps_strict(redacted_sc, indent=2, sort_keys=False)
-            except (TypeError, ValueError, RecursionError) as exc:
-                return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Response serialization error: {exc}")
-            new_result = dict(result)
-            new_result["structuredContent"] = redacted_sc
-            new_result["content"] = [{"type": "text", "text": text}]
-            resp = {"jsonrpc": "2.0", "id": resp.get("id"), "result": new_result}
-            result = new_result
+        if isinstance(result, dict) and result.get("isError") is True:
+            if "structuredContent" in result:
+                redacted_sc = _redact_error_value(result["structuredContent"], secrets, truncate_strings=True)
+                try:
+                    text = _json_dumps_strict(redacted_sc, indent=2, sort_keys=False)
+                except (TypeError, ValueError, RecursionError) as exc:
+                    return self._err(req_id, JSONRPC_INTERNAL_ERROR, f"Response serialization error: {exc}")
+                new_result = dict(result)
+                new_result["structuredContent"] = redacted_sc
+                new_result["content"] = [{"type": "text", "text": text}]
+                resp = {"jsonrpc": "2.0", "id": resp.get("id"), "result": new_result}
+                result = new_result
+            elif isinstance(result.get("content"), list):
+                new_result = dict(result)
+                new_result["content"] = _redact_error_value(result["content"], secrets, truncate_strings=True)
+                resp = {"jsonrpc": "2.0", "id": resp.get("id"), "result": new_result}
+                result = new_result
 
         if isinstance(result, dict):
             content = result.get("content")
@@ -585,10 +601,7 @@ class CgsMcpServer(_SdkCgsMcpServer):
             return _json_dumps_strict(
                 self._err(safe_id, JSONRPC_INTERNAL_ERROR, f"Response serialization error: {exc}")
             )
-        if (
-            len(encoded) > MAX_RESPONSE_BYTES
-            and len(encoded.encode("utf-8", errors="surrogatepass")) > MAX_RESPONSE_BYTES
-        ):
+        if len(encoded) > MAX_RESPONSE_BYTES:
             safe_id = raw_id if _is_valid_jsonrpc_id(raw_id) else None
             return _json_dumps_strict(
                 self._err(
@@ -615,17 +628,20 @@ class CgsMcpServer(_SdkCgsMcpServer):
                 else:
                     nxt = next(iterator)  # type: ignore[arg-type]
                     if isinstance(nxt, bytes):
-                        if len(nxt) > MAX_REQUEST_LINE_BYTES:
+                        payload_b = nxt[:-1] if nxt.endswith(b"\n") else nxt
+                        if len(payload_b) > MAX_REQUEST_LINE_BYTES:
                             raw_line, oversized = "", True
                         else:
                             raw_line, oversized = nxt.decode("utf-8"), False
-                    elif len(nxt) > MAX_REQUEST_LINE_BYTES or (
-                        len(nxt) > MAX_REQUEST_LINE_BYTES // 4
-                        and len(nxt.encode("utf-8", errors="surrogatepass")) > MAX_REQUEST_LINE_BYTES
-                    ):
-                        raw_line, oversized = "", True
                     else:
-                        raw_line = nxt
+                        payload_s = nxt[:-1] if nxt.endswith("\n") else nxt
+                        if len(payload_s) > MAX_REQUEST_LINE_BYTES or (
+                            len(payload_s) > MAX_REQUEST_LINE_BYTES // 4
+                            and len(payload_s.encode("utf-8", errors="surrogatepass")) > MAX_REQUEST_LINE_BYTES
+                        ):
+                            raw_line, oversized = "", True
+                        else:
+                            raw_line = nxt
             except StopIteration:
                 break
             except UnicodeDecodeError as exc:
