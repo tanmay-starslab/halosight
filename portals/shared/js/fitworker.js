@@ -188,7 +188,7 @@ function validateFitRequest(req) {
   return null;
 }
 
-function reply(reqId, key, result, cached) {
+function normalizeFitResult(result) {
   if (!isPlainObject(result) || !Array.isArray(result.comps) || !Array.isArray(result.windows)) {
     throw new Error("fit returned invalid result");
   }
@@ -205,20 +205,27 @@ function reply(reqId, key, result, cached) {
   const comps = result.comps.map(c => (isPlainObject(c) ? {...c} : (() => { throw new Error("invalid component entry"); })()));
   const windows = result.windows.map(w => (Array.isArray(w) ? w.slice() : (() => { throw new Error("invalid window entry"); })()));
   const out = {...result, comps, windows, model, profiles};
-  const transfer = [model.buffer];
-  for (const p of profiles) transfer.push(p.buffer);
   if (modelFull) {
     out.modelFull = modelFull;
     out.profilesFull = profilesFull;
-    transfer.push(modelFull.buffer);
-    for (const p of profilesFull) transfer.push(p.buffer);
+  }
+  return out;
+}
+
+function reply(reqId, key, result, cached) {
+  const out = normalizeFitResult(result);
+  const transfer = [out.model.buffer];
+  for (const p of out.profiles) transfer.push(p.buffer);
+  if (out.modelFull) {
+    transfer.push(out.modelFull.buffer);
+    for (const p of out.profilesFull) transfer.push(p.buffer);
   }
   send({type: "result", reqId, key, result: out, cached}, transfer, false);
 }
 
 /* story dock answer: compact result, no per-component profiles */
 function replyStory(reqId, key, result, cached) {
-  if (!isPlainObject(result) || !Array.isArray(result.comps)) {
+  if (!isPlainObject(result) || !Array.isArray(result.comps) || !Array.isArray(result.windows)) {
     throw new Error("fit returned invalid result");
   }
   const model = cloneFloat32(result.model, "model");
@@ -230,24 +237,34 @@ function replyStory(reqId, key, result, cached) {
 const answer = (job, key, result, cached) => (job.story ? replyStory : reply)(job.reqId, key, result, cached);
 const fail = (job, key, message) => send({type: job.story ? "story-error" : "error", reqId: job.reqId, key: safeKey(key), message}, [], job.story);
 
+function answerHit(job, key, hit) {
+  try {
+    answer(job, key, hit, true);
+  } catch (e) {
+    cache.delete(key);
+    fail(job, key, errMessage(e));
+  }
+}
+
 function runOne(job) {
   let key = job.key ?? null;
   try {
     key = cacheKey(job.req);
     const hit = cacheGet(key);
     if (hit) {
-      answer(job, key, hit, true);
+      answerHit(job, key, hit);
       return;
     }
-    const result = fitPanel(job.req);
-    if (!isPlainObject(result)) {
+    const rawResult = fitPanel(job.req);
+    if (!isPlainObject(rawResult)) {
       fail(job, key, "fit returned invalid result");
       return;
     }
-    if (result.status === "error") {
-      fail(job, key, typeof result.message === "string" && result.message ? result.message : "fit failed");
+    if (rawResult.status === "error") {
+      fail(job, key, typeof rawResult.message === "string" && rawResult.message ? rawResult.message : "fit failed");
       return;
     }
+    const result = normalizeFitResult(rawResult);
     cachePut(key, result);
     answer(job, key, result, false);
   } catch (e) {
@@ -278,6 +295,7 @@ function pump() {
 self.onmessage = (e) => {
   let reqId = null;
   let story = false;
+  let key = null;
   try {
     const m = e && typeof e === "object" ? e.data : null;
     if (!isPlainObject(m)) {
@@ -294,7 +312,6 @@ self.onmessage = (e) => {
         fail(job, null, invalid);
         return;
       }
-      let key = null;
       try {
         key = cacheKey(job.req);
       } catch (keyErr) {
@@ -302,13 +319,14 @@ self.onmessage = (e) => {
         return;
       }
       if (!safeKey(key)) {
+        key = null;
         fail(job, null, "invalid fit cache key");
         return;
       }
       job.key = key;
       const hit = cacheGet(key);
       if (hit) {
-        answer(job, key, hit, true);   // cache hits skip the queue
+        answerHit(job, key, hit);   // cache hits skip the queue
         return;
       }
       if (queue.length >= MAX_QUEUE) {
@@ -336,6 +354,6 @@ self.onmessage = (e) => {
       send({type: "error", reqId, key: null, message: `unknown message type ${describeType(type)}`});
     }
   } catch (err) {
-    fail({reqId, story}, null, errMessage(err));
+    fail({reqId, story}, key, errMessage(err));
   }
 };

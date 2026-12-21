@@ -52,46 +52,53 @@ function returnError(id, message, q) {
 }
 
 function validateSmoothMessage(data) {
-  if (!isPlainObject(data)) return {id: null, q: null, error: "invalid smooth message"};
-  const id = safeId(ownProp(data, "id"));
-  const q = ownProp(data, "q");
-  if (!(q instanceof Uint8Array) || !isTransferableBuffer(q.buffer)) {
-    return {id, q: null, error: "invalid cube buffer q"};
+  let id = null;
+  let q = null;
+  try {
+    if (!isPlainObject(data)) return {id: null, q: null, error: "invalid smooth message"};
+    id = safeId(ownProp(data, "id"));
+    const rawQ = ownProp(data, "q");
+    if (!(rawQ instanceof Uint8Array) || !isTransferableBuffer(rawQ.buffer)) {
+      return {id, q: null, error: "invalid cube buffer q"};
+    }
+    q = rawQ;
+    const n = ownProp(data, "n");
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 2 || n > MAX_N) {
+      return {id, q, error: `invalid cube dimension n (expected integer 2..${MAX_N})`};
+    }
+    const rawCh = ownProp(data, "ch");
+    const ch = rawCh === undefined ? 1 : rawCh;
+    if (typeof ch !== "number" || !Number.isInteger(ch) || ch < 1 || ch > MAX_CHANNELS) {
+      return {id, q, error: `invalid channel count ch (expected integer 1..${MAX_CHANNELS})`};
+    }
+    const expectedBytes = n * n * n * ch;
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > MAX_CUBE_BYTES) {
+      return {id, q, error: "cube byte length exceeds bounds"};
+    }
+    if (q.byteLength !== expectedBytes) {
+      return {id, q, error: `cube length mismatch (${q.byteLength} != ${expectedBytes})`};
+    }
+    const vmin = ownProp(data, "vmin");
+    const vmax = ownProp(data, "vmax");
+    if (typeof vmin !== "number" || !Number.isFinite(vmin) || typeof vmax !== "number" || !Number.isFinite(vmax)) {
+      return {id, q, error: "vmin and vmax must be finite numbers"};
+    }
+    const span = vmax - vmin;
+    if (!(span > 0) || !Number.isFinite(span)) {
+      return {id, q, error: "vmax must be greater than vmin with finite span"};
+    }
+    if (!(Math.fround(10 ** (-span)) > 0) || !Number.isFinite(254 / span)) {
+      return {id, q, error: "value span exceeds float32 dynamic range"};
+    }
+    const rawPasses = ownProp(data, "passes");
+    const passes = rawPasses === undefined ? 2 : rawPasses;
+    if (typeof passes !== "number" || !Number.isInteger(passes) || passes < 0 || passes > MAX_PASSES) {
+      return {id, q, error: `invalid passes (expected integer 0..${MAX_PASSES})`};
+    }
+    return {id, q, n, vmin, vmax, passes, ch, expectedBytes};
+  } catch (err) {
+    return {id, q, error: errMessage(err)};
   }
-  const n = ownProp(data, "n");
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 2 || n > MAX_N) {
-    return {id, q, error: `invalid cube dimension n (expected integer 2..${MAX_N})`};
-  }
-  const rawCh = ownProp(data, "ch");
-  const ch = rawCh === undefined ? 1 : rawCh;
-  if (typeof ch !== "number" || !Number.isInteger(ch) || ch < 1 || ch > MAX_CHANNELS) {
-    return {id, q, error: `invalid channel count ch (expected integer 1..${MAX_CHANNELS})`};
-  }
-  const expectedBytes = n * n * n * ch;
-  if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > MAX_CUBE_BYTES) {
-    return {id, q, error: "cube byte length exceeds bounds"};
-  }
-  if (q.byteLength !== expectedBytes) {
-    return {id, q, error: `cube length mismatch (${q.byteLength} != ${expectedBytes})`};
-  }
-  const vmin = ownProp(data, "vmin");
-  const vmax = ownProp(data, "vmax");
-  if (typeof vmin !== "number" || !Number.isFinite(vmin) || typeof vmax !== "number" || !Number.isFinite(vmax)) {
-    return {id, q, error: "vmin and vmax must be finite numbers"};
-  }
-  const span = vmax - vmin;
-  if (!(span > 0) || !Number.isFinite(span)) {
-    return {id, q, error: "vmax must be greater than vmin with finite span"};
-  }
-  if (!(Math.fround(10 ** (-span)) > 0)) {
-    return {id, q, error: "value span exceeds float32 dynamic range"};
-  }
-  const rawPasses = ownProp(data, "passes");
-  const passes = rawPasses === undefined ? 2 : rawPasses;
-  if (typeof passes !== "number" || !Number.isInteger(passes) || passes < 0 || passes > MAX_PASSES) {
-    return {id, q, error: `invalid passes (expected integer 0..${MAX_PASSES})`};
-  }
-  return {id, q, n, vmin, vmax, passes, ch, expectedBytes};
 }
 
 self.onmessage = ev => {

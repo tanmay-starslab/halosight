@@ -44,43 +44,48 @@ function post(msg, transfer) {
 }
 
 function validateDecodeMessage(ev) {
-  const data = ev && typeof ev === "object" ? ev.data : null;
-  if (!isPlainObject(data)) return {id: null, error: "invalid decode message"};
-  const id = safeId(ownProp(data, "id"));
-  const kind = ownProp(data, "kind");
-  if (typeof kind !== "string" || !VALID_KINDS.has(kind)) return {id, error: "invalid decode kind"};
-  const n = ownProp(data, "n");
-  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_N) {
-    return {id, error: `invalid cube dimension n (expected integer 1..${MAX_N})`};
-  }
-  const channels = kind === "stars" ? 4 : 1;
-  const expectedBytes = channels * n * n * n;
-  if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > MAX_RAW_BYTES) {
-    return {id, error: "decoded cube size exceeds bounds"};
-  }
-  const blobs = ownProp(data, "blobs");
-  if (!Array.isArray(blobs) || blobs.length !== MAX_PARTS) {
-    return {id, error: `expected ${MAX_PARTS} atlas blobs`};
-  }
-  const jobBlobs = [];
-  let totalBytes = 0;
-  for (let i = 0; i < MAX_PARTS; i++) {
-    const b = blobs[i];
-    if (!isBlobLike(b)) return {id, error: `atlas blob ${i} is invalid`};
-    const isRealBlob = typeof Blob !== "undefined" && b instanceof Blob;
-    if (isRealBlob || "size" in b) {
-      const sz = b.size;
-      if (typeof sz !== "number" || !Number.isFinite(sz) || sz <= 0 || sz > MAX_BLOB_BYTES) {
-        return {id, error: `atlas blob ${i} size out of bounds`};
-      }
-      totalBytes += sz;
-      if (totalBytes > MAX_TOTAL_BLOB_BYTES) {
-        return {id, error: "total atlas blob size exceeds bounds"};
-      }
+  let id = null;
+  try {
+    const data = ev && typeof ev === "object" ? ev.data : null;
+    if (!isPlainObject(data)) return {id: null, error: "invalid decode message"};
+    id = safeId(ownProp(data, "id"));
+    const kind = ownProp(data, "kind");
+    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) return {id, error: "invalid decode kind"};
+    const n = ownProp(data, "n");
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > MAX_N) {
+      return {id, error: `invalid cube dimension n (expected integer 1..${MAX_N})`};
     }
-    jobBlobs.push(b);
+    const channels = kind === "stars" ? 4 : 1;
+    const expectedBytes = channels * n * n * n;
+    if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > MAX_RAW_BYTES) {
+      return {id, error: "decoded cube size exceeds bounds"};
+    }
+    const blobs = ownProp(data, "blobs");
+    if (!Array.isArray(blobs) || blobs.length !== MAX_PARTS) {
+      return {id, error: `expected ${MAX_PARTS} atlas blobs`};
+    }
+    const jobBlobs = [];
+    let totalBytes = 0;
+    for (let i = 0; i < MAX_PARTS; i++) {
+      const b = blobs[i];
+      if (!isBlobLike(b)) return {id, error: `atlas blob ${i} is invalid`};
+      const isRealBlob = typeof Blob !== "undefined" && b instanceof Blob;
+      if (isRealBlob || "size" in b) {
+        const sz = b.size;
+        if (typeof sz !== "number" || !Number.isFinite(sz) || sz <= 0 || sz > MAX_BLOB_BYTES) {
+          return {id, error: `atlas blob ${i} size out of bounds`};
+        }
+        totalBytes += sz;
+        if (totalBytes > MAX_TOTAL_BLOB_BYTES) {
+          return {id, error: "total atlas blob size exceeds bounds"};
+        }
+      }
+      jobBlobs.push(b);
+    }
+    return {id, blobs: jobBlobs, n, kind, expectedBytes};
+  } catch (err) {
+    return {id, error: errMessage(err)};
   }
-  return {id, blobs: jobBlobs, n, kind, expectedBytes};
 }
 
 let q = Promise.resolve();

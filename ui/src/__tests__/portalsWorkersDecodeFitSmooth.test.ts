@@ -267,6 +267,16 @@ describe('portals/shared/js/decode_worker.js', () => {
       { data: { id: Number.NaN, blobs: null, n: 2, kind: 'gas' } },
       { data: { id: Symbol('x'), blobs: null, n: 2, kind: 'gas' } },
       { data: { id: SCRIPT_TAG_PAYLOAD, blobs: null, n: 2, kind: 'gas' } },
+      {
+        data: {
+          id: 'getter-preserve-id',
+          get kind() {
+            throw new Error('kind getter boom');
+          },
+          blobs,
+          n: 2,
+        },
+      },
     ];
 
     for (const ev of badEvents) {
@@ -284,6 +294,8 @@ describe('portals/shared/js/decode_worker.js', () => {
     assert.equal(posted[21].msg.id, null);
     assert.equal(posted[22].msg.id, null);
     assert.equal(posted[23].msg.id, SCRIPT_TAG_PAYLOAD);
+    assert.equal(posted[24].msg.id, 'getter-preserve-id');
+    assert.match(String(posted[24].msg.error), /kind getter boom/);
   });
 
   it('handles decodeAtlas failures, invalid outputs, queue backpressure, and postMessage transfer throws without poisoning the queue', async () => {
@@ -411,6 +423,22 @@ describe('portals/shared/js/smooth_worker.js', () => {
       { ev: { data: { id: 16, q: q8.slice(), n: 2, vmin: 0, vmax: 1, passes: -1, ch: 1 } }, expectQBack: true, expectId: 16 },
       { ev: { data: { id: 17, q: q8.slice(), n: 2, vmin: 0, vmax: 1, passes: 1.5, ch: 1 } }, expectQBack: true, expectId: 17 },
       { ev: { data: { id: 18, q: q8.slice(), n: 2, vmin: 0, vmax: 1, passes: 17, ch: 1 } }, expectQBack: true, expectId: 18 },
+      { ev: { data: { id: 'denorm-span', q: q8.slice(), n: 2, vmin: 0, vmax: 1e-320, passes: 1, ch: 1 } }, expectQBack: true, expectId: 'denorm-span' },
+      {
+        ev: {
+          data: {
+            id: 'getter-preserve-q',
+            q: q8.slice(),
+            get n() {
+              throw new Error('n getter boom');
+            },
+            vmin: 0,
+            vmax: 1,
+          },
+        },
+        expectQBack: true,
+        expectId: 'getter-preserve-q',
+      },
       { ev: { data: { id: Number.POSITIVE_INFINITY, q: null, n: 2, vmin: 0, vmax: 1 } }, expectQBack: false, expectId: null },
     ];
     if (sab) {
@@ -737,5 +765,106 @@ describe('portals/shared/js/fitworker.js', () => {
     assert.equal(posted.find((p) => p.msg.reqId === 'a2')?.msg.cached, true);
     assert.equal(posted.find((p) => p.msg.reqId === 'a3')?.msg.cached, true);
     assert.equal(posted.find((p) => p.msg.reqId === 'b2')?.msg.cached, false);
+  });
+
+  it('does not poison LRU cache or evict valid entries on invalid fitPanel returns, and ensures story-fit -> fit cache compatibility', async () => {
+    let calls = 0;
+    let mode: 'valid' | 'bad-comps' | 'missing-windows' = 'valid';
+    const { fakeSelf, posted } = installFakeSelf();
+    await loadFitWorker({
+      FIT_PARAMS: { cacheSize: 1 },
+      cacheKey: (req: unknown) => `fit/1|${String((req as Record<string, unknown>).id)}`,
+      fitPanel() {
+        calls++;
+        if (mode === 'bad-comps') {
+          return { status: 'ok', comps: 'nope', windows: [] };
+        }
+        if (mode === 'missing-windows') {
+          return { status: 'ok', comps: [], model: new Float32Array([1]) };
+        }
+        return {
+          status: 'ok',
+          comps: [{ v: 0, logN: 13.5, b: 15 }],
+          windows: [[-10, 10]],
+          model: new Float32Array([1, 0.5]),
+          profiles: [new Float32Array([1, 0.5])],
+          chi2: 1.2,
+        };
+      },
+    });
+
+    const req = (id: string) => makeValidFitReq({ id });
+
+    // Seed valid entry in size-1 cache.
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'seed-1', req: req('seed') } });
+    await flush(20);
+    assert.equal(posted.find((p) => p.msg.reqId === 'seed-1')?.msg.type, 'result');
+    assert.equal(calls, 1);
+
+    // Invalid fitPanel return must fail with key intact and must NOT cache or evict 'seed'.
+    mode = 'bad-comps';
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'poison-1', req: req('poison') } });
+    await flush(20);
+    const p1 = posted.find((p) => p.msg.reqId === 'poison-1')?.msg;
+    assert.equal(p1?.type, 'error');
+    assert.equal(p1?.key, 'fit/1|poison');
+
+    // 'seed' must still be cached (was not evicted by invalid 'poison').
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'seed-hit', req: req('seed') } });
+    const seedHit = posted.find((p) => p.msg.reqId === 'seed-hit')?.msg;
+    assert.equal(seedHit?.type, 'result');
+    assert.equal(seedHit?.cached, true);
+    assert.equal(calls, 2);
+
+    // Re-requesting 'poison' must retry fitPanel (not serve poisoned cache) and preserve key on error or succeed once valid.
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'poison-2', req: req('poison') } });
+    await flush(20);
+    const p2 = posted.find((p) => p.msg.reqId === 'poison-2')?.msg;
+    assert.equal(p2?.type, 'error');
+    assert.equal(p2?.key, 'fit/1|poison');
+    assert.equal(calls, 3);
+
+    mode = 'valid';
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'poison-3', req: req('poison') } });
+    await flush(20);
+    const p3 = posted.find((p) => p.msg.reqId === 'poison-3')?.msg;
+    assert.equal(p3?.type, 'result');
+    assert.equal(p3?.cached, false);
+    assert.equal(p3?.key, 'fit/1|poison');
+    assert.equal(calls, 4);
+
+    // story-fit returning a result missing windows must fail without poisoning the shared cache for fit.
+    mode = 'missing-windows';
+    fakeSelf.onmessage!({ data: { type: 'story-fit', reqId: 'sf-bad', req: req('cross') } });
+    await flush(20);
+    const sfBad = posted.find((p) => p.msg.reqId === 'sf-bad')?.msg;
+    assert.equal(sfBad?.type, 'story-error');
+    assert.equal(sfBad?.key, 'fit/1|cross');
+    assert.equal(calls, 5);
+
+    mode = 'valid';
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'f-after-bad-sf', req: req('cross') } });
+    await flush(20);
+    const fAfterBad = posted.find((p) => p.msg.reqId === 'f-after-bad-sf')?.msg;
+    assert.equal(fAfterBad?.type, 'result');
+    assert.equal(fAfterBad?.cached, false);
+    assert.equal(calls, 6);
+
+    // Valid story-fit caches normalized entry that serves subsequent fit cache hits cleanly.
+    fakeSelf.onmessage!({ data: { type: 'story-fit', reqId: 'sf-ok', req: req('shared-ok') } });
+    await flush(20);
+    const sfOk = posted.find((p) => p.msg.reqId === 'sf-ok')?.msg;
+    assert.equal(sfOk?.type, 'story-result');
+    assert.equal(sfOk?.cached, false);
+    assert.equal(calls, 7);
+
+    fakeSelf.onmessage!({ data: { type: 'fit', reqId: 'f-hit-from-sf', req: req('shared-ok') } });
+    const fHitFromSf = posted.find((p) => p.msg.reqId === 'f-hit-from-sf')?.msg;
+    assert.equal(fHitFromSf?.type, 'result');
+    assert.equal(fHitFromSf?.cached, true);
+    assert.equal(fHitFromSf?.key, 'fit/1|shared-ok');
+    assert.ok(fHitFromSf?.result && typeof fHitFromSf.result === 'object');
+    assert.deepEqual((fHitFromSf.result as Record<string, unknown>).windows, [[-10, 10]]);
+    assert.equal(calls, 7);
   });
 });
