@@ -3,10 +3,13 @@ import { afterEach, describe, it } from 'node:test';
 import { FitsWorkspace } from '../components/FitsWorkspace';
 import { clearHostedVizManifestCache } from '../lib/hostedVizCube';
 import {
+  cellWarning,
   downloadLine,
   errorCodeOf,
   HOSTED_GAS_ONLY_LIMIT,
   hostedErrorInfo,
+  megabytes,
+  parseHostedCellsLimits,
   parsePreflight,
   parseProvenance,
   previewLabel,
@@ -158,6 +161,122 @@ describe('hosted cell maps: pure helpers', () => {
       assert.equal(old.hostedCells, null);
       assert.equal(hostedMapLimits(old).maxPix, 2048);
     });
+  });
+
+  it('hardens limits, preflight, provenance, and formatting against corrupt/non-finite/synthetic inputs', () => {
+    // parseHostedCellsLimits
+    assert.equal(parseHostedCellsLimits(null, null), null);
+    assert.equal(parseHostedCellsLimits([], {}), null);
+    assert.equal(parseHostedCellsLimits({ max_pix: Number.NaN }, {}), null);
+    assert.equal(parseHostedCellsLimits({ max_pix: Number.POSITIVE_INFINITY }, {}), null);
+    assert.equal(parseHostedCellsLimits({ max_pix: 0 }, {}), null);
+    assert.equal(parseHostedCellsLimits({ max_pix: 15 }, {}), null);
+    assert.equal(parseHostedCellsLimits({ max_pix: 1e30 }, {}), null);
+    assert.deepEqual(
+      parseHostedCellsLimits(
+        { max_pix: 2048.9, sync_max_download_bytes: -10, exact_budget_pixel_cells: 0 },
+        { hosted_always_async: 'true' },
+      ),
+      { maxPix: 2048, syncMaxDownloadBytes: 16 * 1024 * 1024, exactBudgetPixelCells: 4e7, alwaysAsync: false },
+    );
+    assert.equal(parseHostedCellsLimits({ max_pix: 512, sync_max_download_bytes: 0 }, {})?.syncMaxDownloadBytes, 0);
+    assert.equal(
+      parseHostedCellsLimits({ max_pix: 512, exact_budget_pixel_cells: Number.POSITIVE_INFINITY }, {})?.exactBudgetPixelCells,
+      4e7,
+    );
+
+    // parsePreflight
+    assert.equal(parsePreflight({ available: true, object_id: '', bytes: 100 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: '   ', bytes: 100 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj\n1', bytes: 100 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: 0 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: -1 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: Number.NaN }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: Number.POSITIVE_INFINITY }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: 1e30 }), null);
+    assert.equal(parsePreflight({ available: true, object_id: 'obj', bytes: 50, route: 'bogus' }), null);
+    const pfSanitized = parsePreflight({
+      available: true,
+      object_id: 'obj-1',
+      bytes: 1024,
+      n_cells: -5,
+      est_download_s: Number.NaN,
+      est_render_s: -2,
+    });
+    assert.deepEqual(pfSanitized, {
+      objectId: 'obj-1',
+      bytes: 1024,
+      cached: false,
+      nCells: 0,
+      fitsInMemory: true,
+      route: 'cells',
+      estDownloadS: 0,
+      estRenderS: 0,
+    });
+    const nullProtoPf = Object.assign(Object.create(null), { available: true, object_id: 'obj-np', bytes: 5 });
+    assert.equal(parsePreflight(nullProtoPf)?.objectId, 'obj-np');
+    const inheritedPf = Object.create({ available: true, object_id: 'bad', bytes: 10 });
+    assert.equal(parsePreflight(inheritedPf), null);
+
+    // parseProvenance: honest synthetic=false preservation & corrupt field guards
+    assert.ok(parseProvenance(contractProvenance({ synthetic: false })));
+    assert.equal(parseProvenance(contractProvenance({ synthetic: true })), null);
+    assert.equal(parseProvenance(contractProvenance({ synthetic: 'false' })), null);
+    assert.equal(parseProvenance(contractProvenance({ synthetic: 1 })), null);
+    assert.equal(parseProvenance(contractProvenance({ object_id: '' })), null);
+    assert.equal(parseProvenance(contractProvenance({ object_id: 'id\0bad' })), null);
+    const badProv = parseProvenance(
+      contractProvenance({
+        n_cells_in_view: -10,
+        pixel_kpc: Number.NaN,
+        support_capped_cells: Number.POSITIVE_INFINITY,
+        cell_support_kpc: { p10: 0.9, p50: 0.3, p90: 0.7 },
+      }),
+    )!;
+    assert.equal(badProv.nCellsInView, 0);
+    assert.equal(badProv.pixelKpc, 0);
+    assert.equal(badProv.supportCappedCells, 0);
+    assert.equal(badProv.cellSupport, null);
+    assert.equal(
+      parseProvenance(contractProvenance({ cell_support_kpc: { p10: 0, p50: 0.3, p90: 0.7 } }))?.cellSupport,
+      null,
+    );
+    assert.equal(
+      parseProvenance(contractProvenance({ cell_support_kpc: { p10: 0.2, p50: Number.NaN, p90: 0.7 } }))?.cellSupport,
+      null,
+    );
+
+    // formatting and error helpers
+    assert.equal(sig2(Number.NaN), '');
+    assert.equal(sig2(Number.POSITIVE_INFINITY), '');
+    assert.equal(sig2(0), '0.0');
+    assert.equal(sig2(-0), '0.0');
+    assert.equal(sig2(1e-7), '0.00000010');
+    assert.equal(sig2(1e-20), '1.0e-20');
+    assert.equal(megabytes(Number.NaN), '');
+    assert.equal(megabytes(Number.POSITIVE_INFINITY), '');
+    assert.equal(megabytes(-5e6), '');
+    assert.equal(megabytes(0), '0.0');
+    assert.equal(downloadLine(0), 'Download real cells, once');
+    assert.equal(downloadLine(Number.NaN), 'Download real cells, once');
+    assert.equal(downloadLine(-100), 'Download real cells, once');
+    assert.equal(previewLabel(Number.NaN, Number.POSITIVE_INFINITY), 'Preview from cube');
+    assert.equal(previewLabel(0, 0.5), 'Preview from cube, voxel 0.50 kpc');
+    assert.equal(previewLabel(256, Number.POSITIVE_INFINITY), 'Preview from 256 cube');
+    assert.equal(cellWarning({ ...badProv, finerThanCells: false, supportCappedCells: Number.POSITIVE_INFINITY }), '');
+    assert.equal(
+      provenanceLine({ ...badProv, cellSupport: { p10: Number.NaN, p50: 0.3, p90: 0.7 }, pixelKpc: Number.NaN }),
+      'Real gas cells, no cells in this view.',
+    );
+    assert.equal(hostedErrorInfo('invalid_fov', { reason: '   \n\t  ' })?.text, 'Field of view refused');
+    assert.equal(hostedErrorInfo('invalid_fov', { reason: 'rvir\nmissing' })?.text, 'Field of view refused, rvir missing');
+    assert.equal(hostedErrorInfo('invalid_fov', Object.create({ reason: 'inherited' }))?.text, 'Field of view refused');
+    assert.equal(errorCodeOf({ code: '   ', detail: {} }), null);
+    assert.equal(errorCodeOf({ code: 'bad\0code', detail: {} }), null);
+    assert.equal(errorCodeOf({ error_code: '' }), null);
+    assert.equal(stageText('download', [{ name: 'download', progress: Number.NaN }]), 'Downloading');
+    assert.equal(stageText('download', [{ name: 'download', progress: 1.8 }]), 'Downloading 100%');
+    assert.equal(stageText('download', [{ name: 'download', progress: -0.5 }]), 'Downloading 0%');
   });
 });
 

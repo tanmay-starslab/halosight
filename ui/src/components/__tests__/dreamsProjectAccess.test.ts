@@ -18,6 +18,9 @@ import {
   DREAMS_SIMULATION_CODES,
   DREAMS_SUITES,
   buildOfflineGlobusPlan,
+  normalizeCode,
+  normalizeDmModel,
+  normalizeSuite,
   requestDreamsGlobusPlan,
   sanitizeLocalDestinationPath,
 } from '../../lib/dreamsProject';
@@ -157,6 +160,126 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
     const wrongShape = await requestDreamsGlobusPlan(req, (async () => new Response('{}', { status: 200 })) as typeof fetch);
     assert.equal(wrongShape.source, 'offline');
     assert.ok(wrongShape.notice);
+  });
+
+  it('handles null/missing metadata, blocks dash-prefixed traversal and bad remote paths, and never leaks tokens or fake public URLs', async () => {
+    // Normalizers handle null/undefined/unknown/non-string values safely
+    assert.equal(normalizeDmModel(null as unknown as string), 'cdm');
+    assert.equal(normalizeDmModel('unknown'), 'cdm');
+    assert.equal(normalizeSuite(undefined as unknown as string), 'mass_varied');
+    assert.equal(normalizeCode(undefined, 'dwarf_zoom'), 'illustristng_arepo');
+    assert.equal(normalizeCode({} as unknown as string, 'mass_varied'), 'illustristng_arepo');
+
+    // Non-string, root-only, dash-prefixed traversal, and >256-char destination paths
+    assert.deepEqual(sanitizeLocalDestinationPath(null as unknown as string), {
+      sanitized: '',
+      modified: false,
+      warnings: [],
+    });
+    assert.equal(sanitizeLocalDestinationPath(123 as unknown as string).sanitized, '');
+    assert.equal(sanitizeLocalDestinationPath('/').sanitized, '');
+    const dashTraversal = sanitizeLocalDestinationPath('/data/-../etc');
+    assert.equal(dashTraversal.sanitized, '/data/etc/');
+    assert.ok(dashTraversal.warnings.length > 0);
+    const dashSeg = sanitizeLocalDestinationPath('/-rf/dreams');
+    assert.equal(dashSeg.sanitized, '/rf/dreams/');
+    assert.ok(dashSeg.warnings.some((w) => /leading dashes/i.test(w)));
+    const tooLong = sanitizeLocalDestinationPath(`/scratch/${'a'.repeat(260)}`);
+    assert.equal(tooLong.sanitized, '');
+    assert.ok(tooLong.warnings.some((w) => /256/.test(w)));
+    // Repeated sanitization does not suffer from stateful /g regex lastIndex bugs
+    assert.equal(sanitizeLocalDestinationPath('/a b/c').sanitized, '/a_b/c/');
+    assert.equal(sanitizeLocalDestinationPath('/x y/z').sanitized, '/x_y/z/');
+
+    // Null/missing request metadata and unsafe remote paths/URLs
+    const nullPlan = buildOfflineGlobusPlan(null as unknown as Parameters<typeof buildOfflineGlobusPlan>[0]);
+    assert.equal(nullPlan.source, 'offline');
+    assert.equal(nullPlan.globus_command, '');
+    assert.equal(nullPlan.data_access_url, DREAMS_DATA_ACCESS_URL);
+    assert.equal(nullPlan.missing.length, 4);
+
+    for (const badRemote of [
+      'https://public.example/dreams/?token=abc',
+      '/',
+      '/a/../b/',
+      '/a/./b/',
+      '/--delete/dreams/',
+      `/${'x'.repeat(520)}`,
+    ]) {
+      const p = buildOfflineGlobusPlan({
+        dm_model: 'cdm',
+        suite: 'mass_varied',
+        code: 'illustristng_arepo',
+        local_destination: '/scratch/me/dreams',
+        source_endpoint: 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb',
+        source_path: badRemote,
+        local_endpoint: 'cccccccc-1111-2222-3333-dddddddddddd',
+      });
+      assert.equal(p.globus_command, '', `bad remote path refused: ${badRemote}`);
+      assert.ok(p.missing.includes('Collection path'));
+    }
+
+    const req = {
+      dm_model: 'cdm' as const,
+      suite: 'mass_varied' as const,
+      code: 'illustristng_arepo' as const,
+      local_destination: '/scratch/me/dreams',
+      source_endpoint: 'aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb',
+      source_path: '/from/the/docs/',
+      local_endpoint: 'cccccccc-1111-2222-3333-dddddddddddd',
+    };
+
+    // Server error containing tokens/control chars is redacted and sanitized
+    const secretErr = await requestDreamsGlobusPlan(req, (async () =>
+      new Response(
+        JSON.stringify({
+          error: 'auth failed\nBearer supersecret.jwt.value hf_1234567890abcdef token=tokval999',
+        }),
+        { status: 401 },
+      )) as typeof fetch);
+    assert.equal(secretErr.source, 'offline');
+    assert.ok(!secretErr.notice?.includes('supersecret.jwt.value'));
+    assert.ok(!secretErr.notice?.includes('hf_1234567890abcdef'));
+    assert.ok(!secretErr.notice?.includes('tokval999'));
+    assert.ok(secretErr.notice?.includes('[redacted]'));
+
+    // Non-object 200 JSON, undefined fetch response, and unsafe echoed local_path
+    const arrReply = await requestDreamsGlobusPlan(req, (async () => new Response('[]', { status: 200 })) as typeof fetch);
+    assert.equal(arrReply.source, 'offline');
+    assert.ok(arrReply.notice);
+
+    const undefRes = await requestDreamsGlobusPlan(req, (async () => undefined as unknown as Response) as typeof fetch);
+    assert.equal(undefRes.source, 'offline');
+    assert.ok(undefRes.notice);
+
+    const badEcho = await requestDreamsGlobusPlan(req, (async () =>
+      new Response(
+        JSON.stringify({
+          local_path: 'relative/escape',
+          data_access_url: 'https://evil.example/public',
+          expected_files: ['snap_090.hdf5', 'bad\nfile', '', 42],
+          commands: { transfer: 'globus transfer ...' },
+        }),
+        { status: 200 },
+      )) as typeof fetch);
+    assert.equal(badEcho.source, 'offline');
+    assert.equal(badEcho.data_access_url, DREAMS_DATA_ACCESS_URL);
+    assert.match(badEcho.notice ?? '', /invalid local folder/i);
+
+    const filteredFiles = await requestDreamsGlobusPlan(req, (async () =>
+      new Response(
+        JSON.stringify({
+          local_path: '/scratch/me/dreams/',
+          data_access_url: 'https://evil.example/public',
+          expected_files: ['snap_090.hdf5', 'bad\nfile', '   ', 42],
+          commands: { transfer: 'globus transfer fake:/public/' },
+        }),
+        { status: 200 },
+      )) as typeof fetch);
+    assert.equal(filteredFiles.source, 'api');
+    assert.equal(filteredFiles.data_access_url, DREAMS_DATA_ACCESS_URL);
+    assert.deepEqual(filteredFiles.expected_files, ['snap_090.hdf5']);
+    assert.ok(!filteredFiles.globus_command.includes('fake:/public/'));
   });
 
   it('mounted DREAMS tab: official links, private access notice, Open Local DREAMS Folder, tooltips, copy failure reported, no title= or separators', async () => {
