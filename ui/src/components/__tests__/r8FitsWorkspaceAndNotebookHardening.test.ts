@@ -140,7 +140,7 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
   });
 
   it('FitsWorkspace safely handles empty/null/malformed FITS files and NaN/Inf/vmin==vmax maps', async () => {
-    await withDom(async ({ document }) => {
+    await withDom(async ({ document, window }) => {
       const restoreCanvas = stubCanvas2d(document);
       const notices: Array<[string, string | undefined]> = [];
       const fw = new FitsWorkspace({ onNotify: (m, s) => notices.push([m, s]) });
@@ -225,7 +225,7 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
         assert.ok(!(histHi?.style.left ?? '').includes('NaN'));
         assert.doesNotThrow(() => fw.redrawCanvas());
 
-        // Extreme finite bounds (-1e308..1e308) do not produce NaN/Infinity in histogram handle movement
+        // Extreme finite bounds (-1e308..1e308) do not produce NaN/Infinity in histogram handle drag/keydown or colorbar sliders
         const extremeBuf = makeFitsBuffer([
           'SIMPLE  =                    T',
           'BITPIX  =                  -64',
@@ -248,6 +248,83 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
         assert.doesNotThrow(() => fw.redrawCanvas());
         assert.ok(!(histLo?.style.left ?? '').includes('NaN'));
         assert.ok(!(histHi?.style.left ?? '').includes('NaN'));
+
+        // Direct Float64Array([-1e308, 1e308]) map exercises true IEEE-754 span overflow in handle drag/keydown and colorbar sliders
+        const fwMapInternal = fw as unknown as {
+          setActiveMap: (desc: {
+            width: number;
+            height: number;
+            values: Float64Array;
+            yUp: boolean;
+            unit: string;
+            label: string;
+            halfExtentKpc: number;
+            redshift: number;
+            diverging?: boolean;
+          }) => void;
+        };
+        fwMapInternal.setActiveMap({
+          width: 2,
+          height: 1,
+          values: new Float64Array([-1e308, 1e308]),
+          yUp: true,
+          unit: 'K',
+          label: 'Extreme Float64',
+          halfExtentKpc: 10,
+          redshift: 0,
+          diverging: true,
+        });
+        fw.applyQuickScale('minmax');
+        assert.doesNotThrow(() => fw.redrawCanvas());
+        assert.ok(!(histLo?.style.left ?? '').includes('NaN'));
+        assert.ok(!(histHi?.style.left ?? '').includes('NaN'));
+
+        // Keyboard ArrowRight on hist-lo and ArrowLeft on hist-hi over [-1e308, 1e308]
+        assert.ok(histLo && histHi);
+        const beforeArrow = fw.getVminVmax()!;
+        assert.equal(beforeArrow[0], -1e308);
+        assert.equal(beforeArrow[1], 1e308);
+        histLo.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event);
+        const afterLoArrow = fw.getVminVmax()!;
+        assert.ok(Number.isFinite(afterLoArrow[0]) && afterLoArrow[0] > beforeArrow[0], 'ArrowRight on hist-lo must advance extreme bound');
+        assert.ok(afterLoArrow[1] > afterLoArrow[0]);
+
+        histHi.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }) as unknown as Event);
+        const afterHiArrow = fw.getVminVmax()!;
+        assert.ok(Number.isFinite(afterHiArrow[1]) && afterHiArrow[1] < afterLoArrow[1], 'ArrowLeft on hist-hi must decrease extreme bound');
+        assert.ok(afterHiArrow[1] > afterHiArrow[0]);
+
+        // Pointer drag on hist-lo over [-1e308, 1e308]
+        const histCanvas = fw.el.querySelector<HTMLCanvasElement>('[data-slot="hist-canvas"]')!;
+        histCanvas.getBoundingClientRect = () => ({
+          left: 0,
+          top: 0,
+          right: 200,
+          bottom: 40,
+          width: 200,
+          height: 40,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        });
+        histLo.dispatchEvent(new window.PointerEvent('pointerdown', { pointerId: 1, bubbles: true, cancelable: true }) as unknown as Event);
+        histLo.dispatchEvent(new window.PointerEvent('pointermove', { pointerId: 1, clientX: 50, bubbles: true }) as unknown as Event);
+        histLo.dispatchEvent(new window.PointerEvent('pointerup', { pointerId: 1, bubbles: true }) as unknown as Event);
+        const afterDrag = fw.getVminVmax()!;
+        assert.ok(Number.isFinite(afterDrag[0]) && Number.isFinite(afterDrag[1]) && afterDrag[1] > afterDrag[0]);
+        assert.ok(afterDrag[0] < 0 && afterDrag[0] > -9e307, `expected dragged lo near -5e307, got ${afterDrag[0]}`);
+        assert.ok(!(histLo.style.left ?? '').includes('NaN') && !(histHi.style.left ?? '').includes('NaN'));
+
+        // Colorbar vmin/vmax sliders over [-1e308, 1e308]
+        const vminSlider = fw.el.querySelector<HTMLInputElement>('[data-slot="vmin-slider"]')!;
+        const vmaxSlider = fw.el.querySelector<HTMLInputElement>('[data-slot="vmax-slider"]')!;
+        vminSlider.value = '250';
+        vminSlider.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        vmaxSlider.value = '750';
+        vmaxSlider.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        const afterSliders = fw.getVminVmax()!;
+        assert.ok(Number.isFinite(afterSliders[0]) && Number.isFinite(afterSliders[1]) && afterSliders[1] > afterSliders[0]);
+        assert.ok(afterSliders[0] < 0 && afterSliders[1] > 0, `expected symmetric slider bounds around 0, got [${afterSliders[0]}, ${afterSliders[1]}]`);
       } finally {
         fw.destroy();
         restoreCanvas();
@@ -483,7 +560,7 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
         assert.ok(hist.length < 11, 'oldest history entries must be evicted once buffer cap is exceeded');
         assert.ok(hist.length >= 1, 'newest entry must always be retained');
 
-        // 3. Only unsafe image in a cell -> history entry must NOT display PNG badge
+        // 3. Only unsafe image in a cell -> history entry must NOT display PNG badge or false 256 KB truncation
         editor.value = 'only_unsafe_svg()';
         nextPayload = {
           ok: true,
@@ -501,6 +578,32 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
         const newestHistBtn = drawer.el.querySelector('.nb-history-item');
         assert.equal(newestHistBtn?.querySelector('.nb-hist-png'), null);
         assert.equal(hist[0].result.images.length, 0);
+        assert.ok(!(statusEl.textContent ?? '').includes('Truncated 256 KB'));
+        assert.match(statusEl.textContent ?? '', /Plots filtered/);
+
+        // 4. Cumulative per-result image base64 cap bounds 16 x 3 MB payload instead of holding ~48-64 MB
+        const bigB64 = 'A'.repeat(3 * 1024 * 1024);
+        editor.value = 'huge_plots()';
+        nextPayload = {
+          ok: true,
+          exit_code: 0,
+          timed_out: false,
+          stdout: 'ok',
+          stderr: '',
+          truncated: false,
+          images: Array.from({ length: 4 }, (_, i) => ({
+            mime: 'image/png',
+            data_base64: bigB64,
+            filename: `big_${i}.png`,
+            bytes: bigB64.length,
+          })),
+          elapsed_ms: 3,
+          python_version: '3.12',
+          security_mode: 'loopback-local-redacted',
+        };
+        await drawer.executeCurrentCell();
+        assert.equal(hist[0].result.images.length, 1);
+        assert.match(statusEl.textContent ?? '', /Plots filtered/);
       } finally {
         drawer.destroy();
         globalThis.fetch = origFetch;
@@ -618,13 +721,29 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
     });
   });
 
-  it('NotebookConsoleDrawer does not leave Run locked when getContext throws', async () => {
+  it('NotebookConsoleDrawer does not leave Run locked when getContext throws and only calls getContext once per execution', async () => {
     await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let getContextCalls = 0;
       let shouldThrow = true;
+      globalThis.fetch = (async () =>
+        makeJsonResponse({
+          ok: true,
+          exit_code: 0,
+          timed_out: false,
+          stdout: 'ok',
+          stderr: '',
+          truncated: false,
+          images: [],
+          elapsed_ms: 1,
+          python_version: '3.12',
+          security_mode: 'loopback-local-redacted',
+        })) as typeof fetch;
       const drawer = new NotebookConsoleDrawer({
         apiBase: 'http://127.0.0.1:8790',
         getContext: () => {
-          if (shouldThrow) throw new Error('context boom');
+          getContextCalls += 1;
+          if (shouldThrow || getContextCalls > 2) throw new Error('context boom');
           return DEFAULT_CTX;
         },
       });
@@ -636,9 +755,15 @@ describe('R8 FitsWorkspace & NotebookConsoleDrawer hardening', () => {
         await assert.rejects(() => drawer.executeCurrentCell(), /context boom/);
         assert.equal(runBtn.disabled, false);
         assert.equal(runBtn.textContent, 'Run Cell (Shift+Enter)');
+
         shouldThrow = false;
+        getContextCalls = 0;
+        await drawer.executeCurrentCell();
+        assert.equal(getContextCalls, 1, 'executeCurrentCell must reuse ctx instead of calling getContext() twice');
+        assert.equal(runBtn.disabled, false);
       } finally {
         drawer.destroy();
+        globalThis.fetch = origFetch;
       }
     });
   });

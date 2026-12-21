@@ -69,6 +69,7 @@ interface NotebookExecuteResponse {
   stdout: string;
   stderr: string;
   truncated: boolean;
+  images_dropped?: boolean;
   images: CapturedPlotImage[];
   elapsed_ms: number;
   python_version: string | null;
@@ -187,10 +188,12 @@ async function copyToClipboard(text: string): Promise<boolean> {
 const MAX_RENDERED_STREAM_CHARS = 256 * 1024;
 const MAX_IMAGES_PER_RESULT = 16;
 const MAX_IMAGE_BASE64_CHARS = 4 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BASE64_CHARS = 4 * 1024 * 1024;
 const MAX_HISTORY_ENTRIES = 20;
 const MAX_HISTORY_BUFFER_CHARS = 2 * 1024 * 1024;
 const SAFE_IMAGE_MIME_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
 const SAFE_BASE64_RE = /^[A-Za-z0-9+/=]+$/;
+const normalizedResults = new WeakSet<NotebookExecuteResponse>();
 
 function capStreamText(raw: string): { text: string; truncated: boolean } {
   const str = typeof raw === 'string' ? raw : String(raw ?? '');
@@ -221,6 +224,7 @@ function sanitizeImages(rawImages: unknown): { images: CapturedPlotImage[]; drop
   if (!Array.isArray(rawImages)) return { images: [], dropped: false };
   const out: CapturedPlotImage[] = [];
   let dropped = false;
+  let totalB64Chars = 0;
   for (const img of rawImages) {
     if (out.length >= MAX_IMAGES_PER_RESULT) {
       dropped = true;
@@ -237,11 +241,13 @@ function sanitizeImages(rawImages: unknown): { images: CapturedPlotImage[]; drop
       !SAFE_IMAGE_MIME_RE.test(mime) ||
       !b64 ||
       b64.length > MAX_IMAGE_BASE64_CHARS ||
+      totalB64Chars + b64.length > MAX_TOTAL_IMAGE_BASE64_CHARS ||
       !SAFE_BASE64_RE.test(b64)
     ) {
       dropped = true;
       continue;
     }
+    totalB64Chars += b64.length;
     const fallbackName = `plot_${out.length + 1}.png`;
     out.push({
       mime,
@@ -257,6 +263,7 @@ function sanitizeImages(rawImages: unknown): { images: CapturedPlotImage[]; drop
 }
 
 function normalizeExecuteResult(raw: NotebookExecuteResponse): NotebookExecuteResponse {
+  if (normalizedResults.has(raw)) return raw;
   const stdoutCap = capStreamText(typeof raw.stdout === 'string' ? raw.stdout : '');
   const stderrCap = capStreamText(typeof raw.stderr === 'string' ? raw.stderr : '');
   const errorCap =
@@ -264,7 +271,7 @@ function normalizeExecuteResult(raw: NotebookExecuteResponse): NotebookExecuteRe
       ? capStreamText(raw.error)
       : { text: '', truncated: false };
   const { images, dropped } = sanitizeImages(raw.images);
-  return {
+  const normalized: NotebookExecuteResponse = {
     ok: Boolean(raw.ok),
     exit_code:
       typeof raw.exit_code === 'number' && Number.isFinite(raw.exit_code)
@@ -274,8 +281,9 @@ function normalizeExecuteResult(raw: NotebookExecuteResponse): NotebookExecuteRe
     stdout: stdoutCap.text,
     stderr: stderrCap.text,
     truncated: Boolean(
-      raw.truncated || stdoutCap.truncated || stderrCap.truncated || errorCap.truncated || dropped,
+      raw.truncated || stdoutCap.truncated || stderrCap.truncated || errorCap.truncated,
     ),
+    images_dropped: Boolean(raw.images_dropped || dropped),
     images,
     elapsed_ms:
       typeof raw.elapsed_ms === 'number' && Number.isFinite(raw.elapsed_ms) && raw.elapsed_ms >= 0
@@ -285,6 +293,8 @@ function normalizeExecuteResult(raw: NotebookExecuteResponse): NotebookExecuteRe
     security_mode: typeof raw.security_mode === 'string' ? raw.security_mode : 'loopback-local-redacted',
     error: errorCap.text.length > 0 ? errorCap.text : undefined,
   };
+  normalizedResults.add(normalized);
+  return normalized;
 }
 
 function estimateResultChars(res: NotebookExecuteResponse): number {
@@ -729,8 +739,8 @@ export class NotebookConsoleDrawer {
     }, { signal: sig });
   }
 
-  private syncContextBadge(): void {
-    const ctx = this.options.getContext() ?? ({} as Partial<NotebookStudioContext>);
+  private syncContextBadge(providedCtx?: Partial<NotebookStudioContext>): void {
+    const ctx = providedCtx ?? this.options.getContext() ?? ({} as Partial<NotebookStudioContext>);
     const scale = typeof ctx.scale === 'string' ? ctx.scale : '';
     const objectName = typeof ctx.object_name === 'string' ? ctx.object_name : '';
     const bLabel =
@@ -940,7 +950,7 @@ export class NotebookConsoleDrawer {
     this.syncExecutionButtons(true);
     this.outputStatusEl.textContent = `Running In [${runIdx}], Loopback Local Python...`;
     this.outputStatusEl.className = 'nb-output-status mono is-running';
-    this.syncContextBadge();
+    this.syncContextBadge(ctx);
     uisfx.play('click');
 
     this.execAbortController?.abort();
@@ -1114,7 +1124,8 @@ export class NotebookConsoleDrawer {
     uisfx.play(bounded.ok ? 'select' : 'click');
   }
 
-  private renderOutput(index: number, res: NotebookExecuteResponse): void {
+  private renderOutput(index: number, rawRes: NotebookExecuteResponse): void {
+    const res = normalizeExecuteResult(rawRes);
     const elapsedMs =
       typeof res.elapsed_ms === 'number' && Number.isFinite(res.elapsed_ms) && res.elapsed_ms >= 0
         ? Math.round(res.elapsed_ms)
@@ -1125,48 +1136,42 @@ export class NotebookConsoleDrawer {
       : typeof res.exit_code === 'number' && Number.isFinite(res.exit_code)
         ? `Exit ${res.exit_code}`
         : 'Error';
-    const stdoutCap = res.stdout ? capStreamText(res.stdout) : { text: '', truncated: false };
-    const stderrCap = res.stderr ? capStreamText(res.stderr) : { text: '', truncated: false };
-    const errorCap = res.error ? capStreamText(res.error) : { text: '', truncated: false };
-    const { images: safeImages, dropped: imagesDropped } = sanitizeImages(res.images);
-    const wasTruncated = Boolean(
-      res.truncated ||
-        stdoutCap.truncated ||
-        stderrCap.truncated ||
-        errorCap.truncated ||
-        imagesDropped,
-    );
+    const stdoutText = res.stdout;
+    const stderrText = res.stderr;
+    const errorText = res.error ?? '';
+    const safeImages = res.images;
 
     const imgStr = safeImages.length > 0 ? `, ${safeImages.length} PNG` : '';
-    const truncStr = wasTruncated ? ', Truncated 256 KB' : '';
-    this.outputStatusEl.textContent = `Out [${index}], ${exitStr}, ${msStr}${imgStr}${truncStr}`;
+    const truncStr = res.truncated ? ', Truncated 256 KB' : '';
+    const droppedStr = res.images_dropped ? ', Plots filtered' : '';
+    this.outputStatusEl.textContent = `Out [${index}], ${exitStr}, ${msStr}${imgStr}${truncStr}${droppedStr}`;
     this.outputStatusEl.className = `nb-output-status mono ${res.ok ? 'is-ok' : 'is-err'}`;
 
     const parts: string[] = [];
 
-    if (stdoutCap.text.length > 0) {
+    if (stdoutText.length > 0) {
       parts.push(`
         <div class="nb-stream-block nb-stdout-block">
           <div class="nb-stream-label mono">stdout</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(stdoutCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(stdoutText)}</pre>
         </div>
       `);
     }
 
-    if (stderrCap.text.length > 0) {
+    if (stderrText.length > 0) {
       parts.push(`
         <div class="nb-stream-block nb-stderr-block">
           <div class="nb-stream-label mono">stderr</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(stderrCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(stderrText)}</pre>
         </div>
       `);
     }
 
-    if (errorCap.text.trim().length > 0 && errorCap.text.trim() !== stderrCap.text.trim()) {
+    if (errorText.trim().length > 0 && errorText.trim() !== stderrText.trim()) {
       parts.push(`
         <div class="nb-stream-block nb-stderr-block">
           <div class="nb-stream-label mono">error</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(errorCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(errorText)}</pre>
         </div>
       `);
     }

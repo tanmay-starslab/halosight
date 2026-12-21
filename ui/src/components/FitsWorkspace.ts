@@ -350,6 +350,39 @@ export function computeViewMapRect(
   return { x, y, w, h };
 }
 
+function scaledSpanStep(lo: number, hi: number, divisor: number): number {
+  const span = hi - lo;
+  if (Number.isFinite(span) && span > 0) return span / divisor;
+  const halfStep = (hi * 0.5 - lo * 0.5) / divisor;
+  return Number.isFinite(halfStep) && halfStep > 0 ? halfStep * 2 : NaN;
+}
+
+function lerpRange(lo: number, hi: number, t: number): number {
+  const clampedT = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
+  const span = hi - lo;
+  if (Number.isFinite(span) && span > 0) {
+    return lo + clampedT * span;
+  }
+  const halfLo = lo * 0.5;
+  const halfSpan = hi * 0.5 - halfLo;
+  if (!Number.isFinite(halfSpan) || halfSpan <= 0) return lo;
+  const val = (halfLo + clampedT * halfSpan) * 2;
+  return Number.isFinite(val) ? Math.max(lo, Math.min(hi, val)) : (clampedT >= 0.5 ? hi : lo);
+}
+
+function rangeFraction(v: number, lo: number, hi: number): number {
+  const span = hi - lo;
+  if (Number.isFinite(span) && span > 0) {
+    const frac = (v - lo) / span;
+    return Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+  }
+  const halfLo = lo * 0.5;
+  const halfSpan = hi * 0.5 - halfLo;
+  if (!Number.isFinite(halfSpan) || halfSpan <= 0) return 0;
+  const frac = (v * 0.5 - halfLo) / halfSpan;
+  return Number.isFinite(frac) ? Math.max(0, Math.min(1, frac)) : 0;
+}
+
 /**
  * Zoom `vp` by `factor` anchored at canvas CSS pixel `(cursorX, cursorY)` so the map point
  * under the cursor remains stationary.
@@ -2661,12 +2694,14 @@ export class FitsWorkspace {
 
   private exportCanvasPng(): void {
     const desc = this.currentMap;
+    if (!desc || this.mapRules().export) {
+      this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
+      return;
+    }
     if (
-      !desc ||
       !isValidImageDataDimensions(desc.width, desc.height) ||
       !desc.values ||
-      !Number.isFinite(desc.values.length) ||
-      this.mapRules().export
+      !Number.isFinite(desc.values.length)
     ) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
       return;
@@ -3051,6 +3086,7 @@ export class FitsWorkspace {
   }
 
   private syncLoading(): void {
+    if (this.destroyed) return;
     this.setLoading(this.fetching || this.projInFlight > 0);
   }
 
@@ -3619,7 +3655,7 @@ export class FitsWorkspace {
         return;
       } finally {
         this.projInFlight--;
-        if (!this.destroyed) this.syncLoading();
+        this.syncLoading();
       }
     }
 
@@ -3973,7 +4009,7 @@ export class FitsWorkspace {
         );
       } finally {
         this.projInFlight--;
-        if (!this.destroyed) this.syncLoading();
+        this.syncLoading();
       }
     }
     // Drop a result the user has already moved past (another field, axis, mode, object or a FITS file).
@@ -4873,9 +4909,13 @@ export class FitsWorkspace {
   }
 
   private drawNoMap(text: string): void {
-    const rect = this.canvasEl.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(Number.isFinite(rect.width) ? rect.width : 1));
-    const cssH = Math.max(1, Math.floor(Number.isFinite(rect.height) ? rect.height : 1));
+    const rawRect = this.canvasEl.getBoundingClientRect();
+    const rect = {
+      width: Number.isFinite(rawRect.width) ? rawRect.width : 1,
+      height: Number.isFinite(rawRect.height) ? rawRect.height : 1,
+    };
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
     const dpr = getCappedDpr();
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -6190,7 +6230,7 @@ export class FitsWorkspace {
         if (r.width <= 0) return;
         const t = Math.min(1, Math.max(0, (clientX - r.left) / r.width));
         const [a, b] = this.histRange;
-        this.moveRangeHandle(which, a + t * (b - a));
+        this.moveRangeHandle(which, lerpRange(a, b, t));
       };
       h.addEventListener('pointerdown', (ev) => {
         ev.preventDefault();
@@ -6215,16 +6255,16 @@ export class FitsWorkspace {
       h.addEventListener('pointerup', end, { signal: sig });
       h.addEventListener('pointercancel', end, { signal: sig });
       h.addEventListener('keydown', (ev) => {
-        const span = this.histRange[1] - this.histRange[0];
-        const step = Number.isFinite(span) && span > 0 ? span / 64 : NaN;
+        const [hLo, hHi] = this.histRange;
+        const step = scaledSpanStep(hLo, hHi, 64);
         const cur = this.getVminVmax();
         if (!cur || !Number.isFinite(step) || !(step > 0)) return;
         const v = which === 'lo' ? cur[0] : cur[1];
         let next: number | null = null;
-        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') next = v - step * (ev.shiftKey ? 8 : 1);
-        else if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') next = v + step * (ev.shiftKey ? 8 : 1);
-        else if (ev.key === 'Home') next = this.histRange[0];
-        else if (ev.key === 'End') next = this.histRange[1];
+        if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') next = Math.max(hLo, v - step * (ev.shiftKey ? 8 : 1));
+        else if (ev.key === 'ArrowRight' || ev.key === 'ArrowUp') next = Math.min(hHi, v + step * (ev.shiftKey ? 8 : 1));
+        else if (ev.key === 'Home') next = hLo;
+        else if (ev.key === 'End') next = hHi;
         if (next === null) return;
         ev.preventDefault();
         this.moveRangeHandle(which, next);
@@ -6236,14 +6276,11 @@ export class FitsWorkspace {
   private moveRangeHandle(which: 'lo' | 'hi', value: number): void {
     const cur = this.getVminVmax();
     if (!cur || !Number.isFinite(value)) return;
-    const rawSpan = this.histRange[1] - this.histRange[0];
-    const safeSpan =
-      Number.isFinite(rawSpan) && rawSpan > 0
-        ? rawSpan
-        : Math.abs(this.histRange[1] * 0.5 - this.histRange[0] * 0.5) * 2;
-    const gap = Number.isFinite(safeSpan) && safeSpan > 0 ? Math.max(safeSpan / 256, 1e-12) : 1e-12;
-    if (which === 'lo') this.setVminVmax(Math.min(value, cur[1] - gap), cur[1]);
-    else this.setVminVmax(cur[0], Math.max(value, cur[0] + gap));
+    const [hLo, hHi] = this.histRange;
+    const step = scaledSpanStep(hLo, hHi, 256);
+    const gap = Number.isFinite(step) && step > 0 ? Math.max(step, 1e-12) : 1e-12;
+    if (which === 'lo') this.setVminVmax(Math.min(value, Math.max(cur[0], cur[1] - gap)), cur[1]);
+    else this.setVminVmax(cur[0], Math.max(value, Math.min(cur[1], cur[0] + gap)));
   }
 
   private drawHistogram(desc: Map2DDescriptor, lo: number, hi: number): void {
@@ -6278,7 +6315,7 @@ export class FitsWorkspace {
     for (const [which, v, real] of [['lo', lo, rawLo], ['hi', hi, rawHi]] as const) {
       const h = this.valuesEl?.querySelector<HTMLElement>(`[data-slot="hist-${which}"]`);
       if (!h) continue;
-      h.style.left = `${hasRange ? ((v - a) / (b - a)) * 100 : which === 'lo' ? 0 : 100}%`;
+      h.style.left = `${hasRange ? rangeFraction(v, a, b) * 100 : which === 'lo' ? 0 : 100}%`;
       h.setAttribute('aria-valuemin', String(a));
       h.setAttribute('aria-valuemax', String(b));
       h.setAttribute('aria-valuenow', String(real));
@@ -6575,16 +6612,16 @@ export class FitsWorkspace {
 
     const onSliderChange = (which: 'vmin' | 'vmax'): void => {
       const [sLo, sHi] = this.sliderBounds;
-      const rawSpan = sHi - sLo;
-      const span = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : 1e-38;
-      let loVal = sLo + (Number(this.vminSliderEl.value) / 1000) * span;
-      let hiVal = sLo + (Number(this.vmaxSliderEl.value) / 1000) * span;
+      let loVal = lerpRange(sLo, sHi, Number(this.vminSliderEl.value) / 1000);
+      let hiVal = lerpRange(sLo, sHi, Number(this.vmaxSliderEl.value) / 1000);
+      const minGapRaw = scaledSpanStep(sLo, sHi, 500);
+      const minGap = Number.isFinite(minGapRaw) && minGapRaw > 0 ? minGapRaw : 1e-38;
       if (which === 'vmin' && loVal >= hiVal) {
-        hiVal = Math.min(sHi, loVal + span * 0.002);
-        if (loVal >= hiVal) loVal = Math.max(sLo, hiVal - span * 0.002);
+        hiVal = Math.min(sHi, loVal + minGap);
+        if (loVal >= hiVal) loVal = Math.max(sLo, hiVal - minGap);
       } else if (which === 'vmax' && hiVal <= loVal) {
-        loVal = Math.max(sLo, hiVal - span * 0.002);
-        if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + span * 0.002);
+        loVal = Math.max(sLo, hiVal - minGap);
+        if (hiVal <= loVal) hiVal = Math.min(sHi, loVal + minGap);
       }
       this.customLimits = clampVminVmax(loVal, hiVal, sLo, sHi);
       this.manualLimits.set(this.limitKey(), this.customLimits);
@@ -6803,9 +6840,13 @@ export class FitsWorkspace {
       if (this.noMapText) this.drawNoMap(this.noMapText);
       return;
     }
-    const rect = this.canvasEl.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(Number.isFinite(rect.width) ? rect.width : 1));
-    const cssH = Math.max(1, Math.floor(Number.isFinite(rect.height) ? rect.height : 1));
+    const rawRect = this.canvasEl.getBoundingClientRect();
+    const rect = {
+      width: Number.isFinite(rawRect.width) ? rawRect.width : 1,
+      height: Number.isFinite(rawRect.height) ? rawRect.height : 1,
+    };
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
     const dpr = getCappedDpr();
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -6825,12 +6866,8 @@ export class FitsWorkspace {
       ctx.fillRect(0, 0, cssW, cssH);
 
       const { width, height, values } = desc;
-      if (
-        !isValidImageDataDimensions(width, height) ||
-        !values ||
-        !Number.isFinite(values.length) ||
-        values.length < width * height
-      ) {
+      if (!isValidImageDataDimensions(width, height)) return;
+      if (!values || !Number.isFinite(values.length) || values.length < width * height) {
         return;
       }
       const hudLayout = computeFitsCanvasHudLayout(cssW, cssH, width / Math.max(1, height));
