@@ -52,6 +52,15 @@ interface InflightEntry {
   promise: Promise<unknown>;
   controller: AbortController;
   activeCallers: number;
+  stale: boolean;
+}
+
+function abortQuietly(controller: AbortController, reason: unknown): void {
+  try {
+    controller.abort(reason);
+  } catch {
+    // Never let a throwing abort listener crash callers or hang awaiting promises
+  }
 }
 
 function createAbortError(signal: AbortSignal): Error {
@@ -78,7 +87,7 @@ function attachCallerSignal<T>(
       if (inflight.get(key) === entry) {
         inflight.delete(key);
       }
-      entry.controller.abort(signal.reason);
+      abortQuietly(entry.controller, signal.reason);
     }
     return Promise.reject(createAbortError(signal));
   }
@@ -92,7 +101,7 @@ function attachCallerSignal<T>(
         if (inflight.get(key) === entry) {
           inflight.delete(key);
         }
-        entry.controller.abort(signal.reason);
+        abortQuietly(entry.controller, signal.reason);
       }
       reject(createAbortError(signal));
     };
@@ -132,9 +141,12 @@ export function appendRefreshQueryParam(url: string): string {
   if (!query) {
     return `${path}?refresh=true${hash}`;
   }
-  if (/(?:^|&)refresh=[^&]*/.test(query)) {
-    const updated = query.replace(/(^|&)refresh=[^&]*/g, '$1refresh=true');
+  if (/(?:^|&)refresh(?:=[^&]*)?(?=&|$)/.test(query)) {
+    const updated = query.replace(/(^|&)refresh(?:=[^&]*)?(?=&|$)/g, '$1refresh=true');
     return `${path}?${updated}${hash}`;
+  }
+  if (base.endsWith('&')) {
+    return `${base}refresh=true${hash}`;
   }
   return `${base}&refresh=true${hash}`;
 }
@@ -166,13 +178,20 @@ export class RequestCoalescer {
   private readonly now: () => number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, InflightEntry>();
-  private readonly keyGenerations = new Map<string, number>();
   private readonly invalidationListeners = new Set<InvalidationListener>();
   private globalGeneration = 0;
 
   constructor(opts: RequestCoalescerOptions = {}) {
-    this.defaultTtlMs = Math.max(0, opts.defaultTtlMs ?? DEFAULT_COALESCER_TTL_MS);
-    this.maxEntries = Math.max(1, opts.maxEntries ?? DEFAULT_COALESCER_MAX_ENTRIES);
+    const rawTtl = opts.defaultTtlMs;
+    this.defaultTtlMs =
+      rawTtl !== undefined && Number.isFinite(rawTtl)
+        ? Math.max(0, rawTtl)
+        : DEFAULT_COALESCER_TTL_MS;
+    const rawMax = opts.maxEntries;
+    this.maxEntries =
+      rawMax !== undefined && Number.isFinite(rawMax)
+        ? Math.max(1, Math.floor(rawMax))
+        : DEFAULT_COALESCER_MAX_ENTRIES;
     this.now = opts.now ?? (() => Date.now());
   }
 
@@ -191,7 +210,12 @@ export class RequestCoalescer {
       return Promise.reject(createAbortError(opts.signal));
     }
 
-    const ttlMs = opts.ttlMs !== undefined ? Math.max(0, opts.ttlMs) : this.defaultTtlMs;
+    const ttlMs =
+      opts.ttlMs !== undefined
+        ? Number.isFinite(opts.ttlMs)
+          ? Math.max(0, opts.ttlMs)
+          : 0
+        : this.defaultTtlMs;
     const refresh = opts.refresh === true;
     const nowMs = this.now();
 
@@ -211,10 +235,13 @@ export class RequestCoalescer {
     }
 
     if (refresh) {
-      this.keyGenerations.set(key, (this.keyGenerations.get(key) ?? 0) + 1);
+      const superseded = this.inflight.get(key);
+      if (superseded) {
+        superseded.stale = true;
+        this.inflight.delete(key);
+      }
     }
     const startGlobalGen = this.globalGeneration;
-    const startKeyGen = this.keyGenerations.get(key) ?? 0;
     const requestKey = refresh ? appendRefreshQueryParam(key) : key;
     const sharedController = new AbortController();
 
@@ -222,22 +249,25 @@ export class RequestCoalescer {
     try {
       rawPromise = Promise.resolve(fetcher(requestKey, sharedController.signal));
     } catch (syncErr) {
-      rawPromise = Promise.reject(syncErr);
+      return Promise.reject(syncErr);
     }
 
     const entry: InflightEntry = {
       promise: undefined as unknown as Promise<unknown>,
       controller: sharedController,
       activeCallers: 0,
+      stale: false,
     };
 
     const sharedPromise = rawPromise
       .then((value) => {
-        const unchanged =
-          this.globalGeneration === startGlobalGen &&
-          (this.keyGenerations.get(key) ?? 0) === startKeyGen;
-        if (unchanged && ttlMs > 0 && !sharedController.signal.aborted) {
-          this.storeEntry(key, value, this.now() + ttlMs);
+        const unchanged = this.globalGeneration === startGlobalGen && !entry.stale;
+        if (unchanged && !sharedController.signal.aborted) {
+          if (ttlMs > 0) {
+            this.storeEntry(key, value, this.now() + ttlMs);
+          } else if (refresh) {
+            this.cache.delete(key);
+          }
         }
         return value;
       })
@@ -261,31 +291,31 @@ export class RequestCoalescer {
    * all entries matching `keyOrPrefix` (by full key or URL path prefix).
    */
   invalidate(keyOrPrefix?: string): void {
-    if (!keyOrPrefix) {
+    if (keyOrPrefix === undefined) {
       this.globalGeneration += 1;
       this.cache.clear();
+      for (const entry of this.inflight.values()) {
+        entry.stale = true;
+      }
       this.inflight.clear();
-      this.keyGenerations.clear();
+    } else if (keyOrPrefix.length === 0) {
+      return;
     } else {
-      const touchedKeys = new Set<string>([keyOrPrefix]);
       for (const k of this.cache.keys()) {
         if (matchesKeyOrPrefix(k, keyOrPrefix)) {
           this.cache.delete(k);
-          touchedKeys.add(k);
         }
       }
-      for (const k of this.inflight.keys()) {
+      for (const [k, entry] of this.inflight.entries()) {
         if (matchesKeyOrPrefix(k, keyOrPrefix)) {
+          entry.stale = true;
           this.inflight.delete(k);
-          touchedKeys.add(k);
         }
-      }
-      for (const k of touchedKeys) {
-        this.keyGenerations.set(k, (this.keyGenerations.get(k) ?? 0) + 1);
       }
     }
 
-    for (const listener of this.invalidationListeners) {
+    for (const listener of [...this.invalidationListeners]) {
+      if (!this.invalidationListeners.has(listener)) continue;
       try {
         listener(keyOrPrefix);
       } catch {
