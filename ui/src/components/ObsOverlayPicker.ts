@@ -521,14 +521,23 @@ function normalizeObsSurvey(raw: unknown): ObsSurvey | null {
       )
     : [];
   const points = Array.isArray(rec.points)
-    ? rec.points.filter(
-        (p): p is ObsPoint =>
-          Boolean(p) &&
-          typeof p === 'object' &&
-          !Array.isArray(p) &&
-          Number.isFinite((p as ObsPoint).x) &&
-          Number.isFinite((p as ObsPoint).y),
-      )
+    ? rec.points
+        .filter(
+          (p): p is ObsPoint =>
+            Boolean(p) &&
+            typeof p === 'object' &&
+            !Array.isArray(p) &&
+            Number.isFinite((p as ObsPoint).x) &&
+            Number.isFinite((p as ObsPoint).y),
+        )
+        .map((p) => {
+          const lf = p.limit_flag;
+          const limit_flag: ObsPoint['limit_flag'] =
+            lf === 'detection' || lf === 'upper_limit' || lf === 'lower_limit'
+              ? lf
+              : 'detection';
+          return lf === limit_flag ? p : { ...p, limit_flag };
+        })
     : [];
   const bands = Array.isArray(rec.bands)
     ? rec.bands.filter(
@@ -976,7 +985,9 @@ export class ObsOverlayPicker {
         this.syncButtonLabel();
         this.opts.onChange(this.getSelection());
         this.close();
-        this.btnEl.focus({ preventScroll: true });
+        if (!this.disposed) {
+          this.btnEl.focus({ preventScroll: true });
+        }
       });
     });
 
@@ -1528,7 +1539,7 @@ export function drawObsPoints(
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-    } else {
+    } else if (pt.limit_flag === 'lower_limit') {
       // Lower limit: horizontal bar + upward arrow stem + upward triangle (↑)
       const arrowLen = 13;
       ctx.strokeStyle = strokeCol;
@@ -1574,14 +1585,18 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
   const { pt, survey } = hit;
   const limPrefix =
     pt.limit_flag === 'upper_limit' ? '< ' : pt.limit_flag === 'lower_limit' ? '> ' : '';
-  const errHi = Number.isFinite(pt.y_err_hi) ? pt.y_err_hi : 0;
-  const errLo = Number.isFinite(pt.y_err_lo) ? pt.y_err_lo : 0;
+  const hasErrHi = Number.isFinite(pt.y_err_hi);
+  const hasErrLo = Number.isFinite(pt.y_err_lo);
   const errStr =
     pt.limit_flag === 'detection'
-      ? ` (+${errHi.toFixed(2)}/-${errLo.toFixed(2)})`
+      ? hasErrHi || hasErrLo
+        ? ` (+${hasErrHi ? pt.y_err_hi.toFixed(2) : 'N/A'}/-${hasErrLo ? pt.y_err_lo.toFixed(2) : 'N/A'})`
+        : ''
       : pt.limit_flag === 'upper_limit'
         ? ' (Upper Limit)'
-        : ' (Lower Limit)';
+        : pt.limit_flag === 'lower_limit'
+          ? ' (Lower Limit)'
+          : '';
   const nameTag = pt.label ? `${pt.label}, ` : '';
   const subTag = pt.sub_sample && pt.sub_sample !== 'All' ? ` [${pt.sub_sample}]` : '';
   const ionTag = pt.ion ? `${pt.ion} ` : '';
@@ -1605,37 +1620,53 @@ export function renderScorecardIntoElement(
   result: ObsCrossmatchResult | null,
   unitSuffix = 'dex',
 ): void {
-  if (!result || (result.n_det === 0 && result.n_limits === 0)) {
+  if (
+    !result ||
+    !Number.isFinite(result.n_det) ||
+    !Number.isFinite(result.n_limits) ||
+    (result.n_det <= 0 && result.n_limits <= 0)
+  ) {
     el.hidden = true;
     el.innerHTML = '';
     return;
   }
-  const ksD = Number.isFinite(result.ks_d) ? result.ks_d : 0;
-  const ksP = Number.isFinite(result.ks_p) ? result.ks_p : 1;
-  const chi2Red = Number.isFinite(result.chi2_red) ? result.chi2_red : 0;
-  const medOffset = Number.isFinite(result.median_offset) ? result.median_offset : 0;
-  const madScatter = Number.isFinite(result.mad_scatter) ? result.mad_scatter : 0;
-  const dof = Number.isFinite(result.dof) ? result.dof : 0;
-  const limFrac = Number.isFinite(result.limit_satisfaction_frac) ? result.limit_satisfaction_frac : 0;
-  const pStr = ksP < 0.001 ? '<0.001' : ksP.toFixed(2);
-  const sign = medOffset >= 0 ? '+' : '';
-  const offStr = `${sign}${medOffset.toFixed(2)}${unitSuffix ? ` ${unitSuffix}` : ''}`;
+  const ksDStr = Number.isFinite(result.ks_d) ? result.ks_d.toFixed(2) : 'N/A';
+  const ksDDetailStr = Number.isFinite(result.ks_d) ? result.ks_d.toFixed(3) : 'N/A';
+  const pStr = Number.isFinite(result.ks_p)
+    ? result.ks_p < 0.001
+      ? '<0.001'
+      : result.ks_p.toFixed(2)
+    : 'N/A';
+  const pDetailStr = Number.isFinite(result.ks_p) ? result.ks_p.toExponential(2) : 'N/A';
+  const chi2Str = Number.isFinite(result.chi2_red) ? result.chi2_red.toFixed(2) : 'N/A';
+  const safeUnit = unitSuffix ? ` ${unitSuffix}` : '';
+  const offStr = Number.isFinite(result.median_offset)
+    ? `${result.median_offset >= 0 ? '+' : ''}${result.median_offset.toFixed(2)}${safeUnit}`
+    : 'N/A';
+  const madStr = Number.isFinite(result.mad_scatter)
+    ? `${result.mad_scatter.toFixed(2)}${safeUnit}`
+    : 'N/A';
+  const dofStr = Number.isFinite(result.dof) ? String(result.dof) : 'N/A';
+  const nSimStr = Number.isFinite(result.n_sim) ? String(result.n_sim) : 'N/A';
+  const limFracStr = Number.isFinite(result.limit_satisfaction_frac)
+    ? `${(result.limit_satisfaction_frac * 100).toFixed(0)}%`
+    : 'N/A';
   el.hidden = false;
   el.setAttribute(
     'data-tooltip',
     [
       `${result.survey_name ?? ''} (${result.survey_citation ?? ''})`,
-      `2-Sample KS: D = ${ksD.toFixed(3)}, p = ${ksP.toExponential(2)} (N_sim=${result.n_sim}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
-      `Survival-Aware Chi2_nu = ${chi2Red.toFixed(2)} (dof=${dof}, limits satisfied ${(limFrac * 100).toFixed(0)}%)`,
-      `Median Offset = ${offStr}, MAD Scatter = ${madScatter.toFixed(2)} ${unitSuffix}`,
+      `2-Sample KS: D = ${ksDDetailStr}, p = ${pDetailStr} (N_sim=${nSimStr}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
+      `Survival-Aware Chi2_nu = ${chi2Str} (dof=${dofStr}, limits satisfied ${limFracStr})`,
+      `Median Offset = ${offStr}, MAD Scatter = ${madStr}`,
       `ApJ LaTeX: ${result.latex_row ?? ''}`,
     ].join('\n'),
   );
 
   el.innerHTML = `
-    <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${ksD.toFixed(2)} <var class="cgs-var">p</var>=${escapeHtml(pStr)}</span></span>
+    <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${ksDStr} <var class="cgs-var">p</var>=${escapeHtml(pStr)}</span></span>
     <span class="obs-scorecard-sep">|</span>
-    <span>${formatMathHtml('chi^2_nu')}=<span class="obs-scorecard-val">${chi2Red.toFixed(2)}</span></span>
+    <span>${formatMathHtml('chi^2_nu')}=<span class="obs-scorecard-val">${chi2Str}</span></span>
     <span class="obs-scorecard-sep">|</span>
     <span>Δ=<span class="obs-scorecard-val">${escapeHtml(offStr)}</span></span>
     <span class="obs-scorecard-sep">|</span>

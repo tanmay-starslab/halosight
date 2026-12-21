@@ -981,9 +981,12 @@ export class SubsetPillTray {
       btn.setAttribute('aria-pressed', String(act));
     });
 
-    const hasAny = st.subsets.length > 0;
+    const validSubsets = st.subsets.filter((sub): sub is SelectionSubset =>
+      Boolean(sub && typeof sub.id === 'string'),
+    );
+    const hasAny = validSubsets.length > 0;
     this.clearBtn.disabled = !hasAny;
-    this.exportBtn.disabled = !st.subsets.some((s) => s.enabled);
+    this.exportBtn.disabled = !validSubsets.some((s) => Boolean(s.enabled));
 
     if (!hasAny) {
       this.chipsRowEl.hidden = true;
@@ -992,15 +995,22 @@ export class SubsetPillTray {
     }
 
     this.chipsRowEl.hidden = false;
-    const perMap = new Map(st.evaluation?.per_subset.map((p) => [p.id, p.summary]) ?? []);
-    const chipsHtml = st.subsets
-      .filter((sub): sub is SelectionSubset => Boolean(sub && typeof sub.id === 'string'))
+    const rawPerSubset = st.evaluation?.per_subset;
+    const perMap = new Map(
+      Array.isArray(rawPerSubset)
+        ? rawPerSubset
+            .filter((p): p is NonNullable<typeof p> => Boolean(p && typeof p.id === 'string'))
+            .map((p) => [p.id, p.summary])
+        : [],
+    );
+    const chipsHtml = validSubsets
       .map((sub, idx) => {
         const sum = perMap.get(sub.id);
         const opSym = idx > 0 || sub.combine_op === 'invert' ? SUBSET_OP_SYMBOLS[sub.combine_op] : '';
-        const count = sum && Number.isFinite(sum.cell_count) ? sum.cell_count : 0;
+        const countStr =
+          sum && Number.isFinite(sum.cell_count) ? sum.cell_count.toLocaleString('en-US') : 'N/A';
         const kpi = sum
-          ? `${count.toLocaleString('en-US')} cells\u2003f_M ${fmtPct(sum.mass_fraction)}\u2003f_V ${fmtPct(sum.volume_fraction)}`
+          ? `${countStr} cells\u2003f_M ${fmtPct(sum.mass_fraction)}\u2003f_V ${fmtPct(sum.volume_fraction)}`
           : st.evaluating
             ? 'evaluating…'
             : 'active';
@@ -1020,12 +1030,14 @@ export class SubsetPillTray {
       .join('');
 
     const comb = st.evaluation?.combined;
-    const enabledCount = st.subsets.filter((s) => Boolean(s && s.enabled)).length;
-    const combCellCount = comb && Number.isFinite(comb.cell_count) ? comb.cell_count : 0;
-    const combTotalCells = comb && Number.isFinite(comb.total_cells) ? comb.total_cells : 0;
+    const enabledCount = validSubsets.filter((s) => Boolean(s.enabled)).length;
+    const combCellStr =
+      comb && Number.isFinite(comb.cell_count) ? comb.cell_count.toLocaleString('en-US') : 'N/A';
+    const combTotalStr =
+      comb && Number.isFinite(comb.total_cells) ? comb.total_cells.toLocaleString('en-US') : 'N/A';
     const combHtml =
       comb && enabledCount >= 2
-        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${combCellCount.toLocaleString('en-US')} / ${combTotalCells.toLocaleString('en-US')}\u2003f_M ${fmtPct(comb.mass_fraction)}\u2003f_V ${fmtPct(comb.volume_fraction)}</span>`
+        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${combCellStr} / ${combTotalStr}\u2003f_M ${fmtPct(comb.mass_fraction)}\u2003f_V ${fmtPct(comb.volume_fraction)}</span>`
         : '';
 
     this.chipsRowEl.innerHTML = `${chipsHtml}${combHtml}`;

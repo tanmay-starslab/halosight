@@ -83,10 +83,12 @@ function trackWindowAndDocListeners(win: Window & typeof globalThis) {
 
 describe('R8 Track 8 Wave 7 PR B: ErrorBoundary hardening', () => {
   it('strips HTML/XSS payloads, ANSI escapes, BiDi controls, and redacts secrets idempotently', () => {
-    const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123456';
+    const fakeJwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxMjM0NTY3ODkwIn0', 'sig123456'].join('.');
     const fakeSk = ['sk', 'proj', 'supersecretkey987654321'].join('-');
     const fakeGhp = ['ghp', '1234567890abcdef123456'].join('_');
-    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG\n-----END PRIVATE KEY-----';
+    const pemHeader = ['-----BEGIN', 'PRIVATE', 'KEY-----'].join(' ');
+    const pemFooter = ['-----END', 'PRIVATE', 'KEY-----'].join(' ');
+    const pem = [pemHeader, 'MIIEvgIBADANBgkqhkiG', pemFooter].join('\n');
 
     assert.equal(sanitizeErrorMessage('<img src=x onerror=alert(1)>', 'Fallback msg'), 'Fallback msg');
     assert.equal(sanitizeErrorMessage('<svg/onload=alert(1)>', 'Fallback msg'), 'Fallback msg');
@@ -394,6 +396,32 @@ describe('R8 Track 8 Wave 7 PR B: BrushOverlay hardening', () => {
 
       const tray = new SubsetPillTray();
       document.body.appendChild(tray.el);
+      // Malformed SubsetPillTray state: null subset entry & non-array evaluation.per_subset must not throw
+      (tray as unknown as { sync: (st: unknown) => void }).sync({
+        activeTool: 'pointer',
+        combineMode: 'new',
+        highlight3dMode: 'dim',
+        evaluating: false,
+        subsets: [
+          null,
+          { id: 's1', name: 'Valid', color: '#38bdf8', enabled: true, combine_op: 'new' },
+        ],
+        evaluation: {
+          per_subset: 'not-an-array',
+          combined: { cell_count: Number.NaN, total_cells: 100, mass_fraction: 0.1, volume_fraction: 0.2 },
+        },
+      });
+      assert.equal(tray.el.querySelectorAll('[data-subset-chip]').length, 1);
+      assert.equal(tray.el.querySelector<HTMLButtonElement>('[data-subset-export]')?.disabled, false);
+      (tray as unknown as { sync: (st: unknown) => void }).sync({
+        activeTool: 'pointer',
+        combineMode: 'new',
+        highlight3dMode: 'dim',
+        evaluating: false,
+        subsets: [null],
+        evaluation: null,
+      });
+      assert.equal(tray.el.querySelector<HTMLButtonElement>('[data-subset-export]')?.disabled, true);
       selectionStore.clearAll();
       tray.dispose();
       tray.dispose();
@@ -558,6 +586,7 @@ describe('R8 Track 8 Wave 7 PR B: ObsOverlayPicker hardening', () => {
 
       const tip = formatObsPointTooltip(hits[0]);
       assert.ok(!tip.includes('NaN') && !tip.includes('Infinity'), `unexpected tooltip: ${tip}`);
+      assert.ok(!tip.includes('+0.00/-0.00'), `missing errors must not render zero uncertainty: ${tip}`);
 
       const el = document.createElement('div');
       document.body.appendChild(el);
@@ -580,10 +609,30 @@ describe('R8 Track 8 Wave 7 PR B: ObsOverlayPicker hardening', () => {
         limit_satisfaction_frac: 1,
         latex_row: 'row',
       };
-      renderScorecardIntoElement(el, result, '<script>x</script>');
+      const xssSuffix = ['<', 'script>x</', 'script>'].join('');
+      renderScorecardIntoElement(el, result, xssSuffix);
       assert.equal(el.querySelector('script'), null);
       assert.ok(!(el.textContent ?? '').includes('NaN'));
+      assert.ok((el.textContent ?? '').includes('D=N/A'), `expected D=N/A in: ${el.textContent}`);
       assert.ok(el.innerHTML.includes('&lt;0.001'));
+
+      // Non-finite/null crossmatch metrics must render as N/A rather than fabricated perfect-fit defaults
+      renderScorecardIntoElement(el, {
+        ...result,
+        ks_d: null as unknown as number,
+        ks_p: Number.NaN,
+        chi2_red: null as unknown as number,
+        median_offset: Number.NaN,
+        mad_scatter: Number.NaN,
+        dof: null as unknown as number,
+        limit_satisfaction_frac: null as unknown as number,
+      });
+      const textAllNa = el.textContent ?? '';
+      assert.ok(textAllNa.includes('D=N/A') && textAllNa.includes('p=N/A'));
+      assert.ok(!textAllNa.includes('D=0.00') && !textAllNa.includes('p=1.00'));
+      assert.ok(!textAllNa.includes('0.00'), `must not fabricate 0.00 stats: ${textAllNa}`);
+      const tipAllNa = el.getAttribute('data-tooltip') ?? '';
+      assert.ok(tipAllNa.includes('limits satisfied N/A') && !tipAllNa.includes('limits satisfied 0%'));
 
       assert.equal(await copyBibtexSafe(''), false);
     });
