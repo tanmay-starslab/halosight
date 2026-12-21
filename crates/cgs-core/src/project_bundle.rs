@@ -2434,21 +2434,23 @@ mod tests {
 
     #[test]
     fn test_oversized_bundle_fields_and_errors_bounded() {
-        let mut b = CgsProjectBundle::default();
-        b.schema_version = "x".repeat(500);
-        b.app_version = "1".repeat(500);
-        b.created_utc = "2".repeat(500);
-        b.ui_mode = "m".repeat(500);
-        b.theme = "t".repeat(500);
+        let mut b = CgsProjectBundle {
+            schema_version: "x".repeat(500),
+            app_version: "1".repeat(500),
+            created_utc: "2".repeat(500),
+            ui_mode: "m".repeat(500),
+            theme: "t".repeat(500),
+            fingerprint: "F".repeat(5000),
+            tags: (0..250).map(|i| format!("tag_{i}")).collect(),
+            ..Default::default()
+        };
         b.dataset.id = "d".repeat(500);
         b.dataset.simulation_code = "s".repeat(500);
         b.dataset.halo_id = "h".repeat(500);
         b.viewport.layer = "l".repeat(500);
         b.viewport.palette = "p".repeat(500);
         b.viewport.stretch = "r".repeat(500);
-        b.fingerprint = "F".repeat(5000);
         b.sightline.ions = (0..100).map(|i| format!("ION{i}")).collect();
-        b.tags = (0..250).map(|i| format!("tag_{i}")).collect();
 
         let rep = validate_and_normalize_bundle(b);
         assert!(!rep.valid);
@@ -2460,8 +2462,10 @@ mod tests {
         assert!(rep.errors.iter().all(|e| e.len() < 256));
         assert!(rep.warnings.iter().all(|w| w.len() < 256));
 
-        let mut fp_ctrl = CgsProjectBundle::default();
-        fp_ctrl.fingerprint = "\x1b[31m\n\rdeadbeef\0cafe".to_string();
+        let fp_ctrl = CgsProjectBundle {
+            fingerprint: "\x1b[31m\n\rdeadbeef\0cafe".to_string(),
+            ..Default::default()
+        };
         let rep_fp_ctrl = validate_and_normalize_bundle(fp_ctrl);
         assert!(!rep_fp_ctrl.valid);
         assert!(rep_fp_ctrl.tamper_detected);
