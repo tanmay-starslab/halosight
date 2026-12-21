@@ -68,11 +68,31 @@ export const MAX_MAP_PIX = 512;
 export const ANGLE_FOV_UNITS: readonly string[] = ['arcsec', 'arcmin'];
 
 const ION_RE = /^([A-Z][a-z]?)([IVX]+)$/;
+const FIELD_ID_RE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAP_METHODS: readonly MapMethodUi[] = ['proj', 'slice', 'maxip', 'minip'];
+const MAP_WEIGHTS: readonly MapWeightUi[] = ['mass', 'volume', 'none'];
+const MAP_VIEWS: readonly MapViewUi[] = ['face', 'edge', 'xy', 'xz', 'yz'];
+const MAP_DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
+const BUILTIN_FIELD_IDS = new Set(['nH', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los']);
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
+
+const isSafeFieldId = (value: unknown): value is string =>
+  typeof value === 'string' && FIELD_ID_RE.test(value) && !FORBIDDEN_KEYS.has(value);
+
+const pickAllowed = <T extends string>(value: unknown, allowed: readonly T[], fallback: T): T =>
+  typeof value === 'string' && allowed.includes(value as T) ? (value as T) : fallback;
+
+const clampFinite = (value: unknown, lo: number, hi: number, fallback: number): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const clamped = Math.min(hi, Math.max(lo, value));
+  return clamped === 0 ? 0 : clamped;
+};
 
 /** Ionization source of an ion map: the snapshot's x(H I) for H I when present, else the CLOUDY grid. */
 export function ionSourceTag(map: { field: string; model?: string; hi_source?: string }): string {
-  if (!ION_RE.test(map.field)) return '';
+  if (!map || typeof map.field !== 'string' || !ION_RE.test(map.field)) return '';
   if (map.field === 'HI' && map.hi_source === 'snapshot_x_HI') return 'snapshot x(H I)';
   if (map.field === 'HI' && map.hi_source === 'eeos_sh03_br06') return 'SH03 eEOS x(H I)';
   if (map.model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
@@ -80,10 +100,20 @@ export function ionSourceTag(map: { field: string; model?: string; hi_source?: s
 }
 
 export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
-  const unique = Array.from(new Set(ions));
+  const seen = new Set<string>(BUILTIN_FIELD_IDS);
+  const ionOptions: MapFieldOption[] = [];
+  if (ions && typeof ions[Symbol.iterator] === 'function') {
+    for (const raw of ions) {
+      if (typeof raw !== 'string') continue;
+      const trimmed = raw.trim();
+      if (!isSafeFieldId(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      ionOptions.push({ value: trimmed, label: ionLabel(trimmed), extensive: true });
+    }
+  }
   return [
     { value: 'nH', label: 'Hydrogen', extensive: true },
-    ...unique.map((ion) => ({ value: ion, label: ionLabel(ion), extensive: true })),
+    ...ionOptions,
     { value: 'T', label: 'Temperature', extensive: false },
     { value: 'Z', label: 'Metallicity', extensive: false },
     { value: 'K', label: 'Entropy', extensive: false },
@@ -110,37 +140,57 @@ export function buildMapRequest(
   fields: readonly MapFieldOption[],
   scale?: string,
 ): MapRenderBody {
-  const opt = fields.find((f) => f.value === s.field);
+  const state = s ?? DEFAULT_MAP_STATE;
+  const fieldCandidate = typeof state.field === 'string' ? state.field.trim() : '';
+  const field = isSafeFieldId(fieldCandidate) ? fieldCandidate : DEFAULT_MAP_STATE.field;
+  const opt = Array.isArray(fields) ? fields.find((f) => f && f.value === field) : undefined;
   const extensive = opt?.extensive ?? false;
+  const uiMethod = pickAllowed(state.method, MAP_METHODS, DEFAULT_MAP_STATE.method);
+  const weight = pickAllowed(state.weight, MAP_WEIGHTS, DEFAULT_MAP_STATE.weight);
+  const view = pickAllowed(state.view, MAP_VIEWS, DEFAULT_MAP_STATE.view);
+  const deposition = pickAllowed(state.deposition, MAP_DEPOSITIONS, 'fast');
   let method: MapRenderBody['method'] =
-    s.method === 'proj' ? (extensive ? 'column' : 'weighted') : s.method;
+    uiMethod === 'proj' ? (extensive ? 'column' : 'weighted') : uiMethod;
   // Extreme-value projections of a dispersion are undefined; fall back to the weighted map.
-  if (s.field === 'velsigma_los' && (method === 'maxip' || method === 'minip')) method = 'weighted';
-  return {
-    field: s.field,
+  if (field === 'velsigma_los' && (method === 'maxip' || method === 'minip')) method = 'weighted';
+  const body: MapRenderBody = {
+    field,
     method,
-    weight: s.weight,
-    view: s.view,
-    width_rvir: Math.min(20, Math.max(0.05, s.widthRvir)),
-    n_pix: Math.min(MAX_MAP_PIX, Math.max(16, Math.round(s.nPix))),
-    ...(s.deposition && s.deposition !== 'fast' ? { deposition: s.deposition } : {}),
-    ...(scale ? { scale } : {}),
+    weight,
+    view,
+    width_rvir: clampFinite(state.widthRvir, 0.05, 20, DEFAULT_MAP_STATE.widthRvir),
+    n_pix: Math.round(clampFinite(state.nPix, 16, MAX_MAP_PIX, DEFAULT_MAP_STATE.nPix)),
   };
+  if (deposition !== 'fast' && depositionApplies(body)) {
+    body.deposition = deposition;
+  }
+  const cleanScale = typeof scale === 'string' ? scale.trim() : '';
+  if (cleanScale && !CONTROL_CHAR_RE.test(cleanScale)) {
+    body.scale = cleanScale;
+  }
+  return body;
 }
 
 /** Kernel deposition applies to column, weighted and slice maps (not maxip/minip). */
 export function depositionApplies(body: MapRenderBody): boolean {
-  return !['maxip', 'minip', 'histo', 'voronoi_slice'].includes(body.method);
+  if (!body || typeof body.method !== 'string') return false;
+  return body.method === 'column' || body.method === 'weighted' || body.method === 'slice';
 }
 
 /** Network failures and non-JSON replies (static hosting) mean there is no map server. */
 export function mapErrorText(err: unknown): string {
   if (err instanceof TypeError || err instanceof SyntaxError) return 'Maps need the local server';
-  return err instanceof Error ? err.message : String(err);
+  if (err instanceof Error) return err.message;
+  try {
+    return String(err);
+  } catch {
+    return 'Map request failed';
+  }
 }
 
 /** Weight only changes weighted, slice and dispersion maps. */
 export function weightApplies(body: MapRenderBody): boolean {
+  if (!body || typeof body.method !== 'string') return false;
   return body.method === 'weighted' || body.method === 'slice';
 }
 

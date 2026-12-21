@@ -201,6 +201,38 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
     assert.equal(cosInSegmentGap('cos_g160m_lp4', 1600), true);
     assert.equal(cosInSegmentGap('cos_g160m_lp4', 1548.2), false);
   });
+
+  it('guards invalid grating keys, non-finite redshifts/resolutions, and missing facts', () => {
+    const badLsf = 'toString' as unknown as 'cos_g130m_lp4';
+    assert.equal(cosTableCovers(badLsf, 1215.67), false);
+    assert.equal(cosTableCovers('cos_g130m_lp4', Number.NaN), false);
+    assert.equal(cosInSegmentGap(badLsf, 1300), false);
+    assert.equal(cosInSegmentGap('cos_g130m_lp4', Number.POSITIVE_INFINITY), false);
+    assert.match(cosGratingReason(badLsf, 0.1, FUV) ?? '', /Unknown COS grating/);
+    assert.match(cosGratingReason('cos_g130m_lp4', Number.NaN, [Number.NaN, -12, Number.POSITIVE_INFINITY]) ?? '', /at z = 0\.00/);
+    assert.equal(cosGratingReason('cos_g130m_lp4', -1, []), null);
+
+    // Invalid/missing pvSource disables PV slit safely, whitespace pvNoneReason falls back.
+    assert.equal(maps2DControlRules({ ...realMap, pvSource: undefined as unknown as 'none', pvNoneReason: '   ' }).pvSlit, PV_NONE_REASON);
+    assert.equal(maps2DControlRules({ ...realMap, pvSource: 'bogus' as unknown as 'none' }).pvSlit, PV_NONE_REASON);
+    assert.equal(axisPlaneLabel('zz' as unknown as 'xy', 'CGM'), 'ZZ plane');
+
+    // Non-finite or negative zObs never leaks NaN/Infinity into frame or band tooltips.
+    for (const badZ of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -0.5]) {
+      const r = spectraControlRules(spectra({ zObs: badZ, presetName: '  ', bandObservable: { UV: false } }));
+      assert.equal(r.frame, FRAME_REST_ONLY_REASON);
+      assert.equal(r['band:UV'], 'No UV line falls in the observatory window at z = 0.00');
+    }
+
+    // Invalid stored LSF id never slips through effectiveUvLsf or spectraLsfLabel.
+    assert.equal(effectiveUvLsf(badLsf, 'hst-cos', spectra()), undefined);
+    assert.equal(effectiveUvLsf('unknown' as unknown as 'cos_g130m_lp4', 'hst-cos', spectra()), undefined);
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: badLsf, bandFilter: 'UV', rActive: 18000 }), 'R 18k');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: Number.NaN }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: Number.POSITIVE_INFINITY }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: -100 }), 'R —');
+    assert.equal(spectraLsfLabel({ lsfMode: 'instrument', uvLsf: undefined, bandFilter: 'ALL', rActive: 18000, salsa: { instrument: '   ', resolutionR: Number.POSITIVE_INFINITY } }), 'SALSA');
+  });
 });
 
 // Source-level on purpose (SpectraPane and FitsWorkspace lines only): they need a live ray cast and a loaded FITS pipeline that the happy-dom stubs do not run; real behaviour covered by the Playwright smoke job. StatusBar and Observatory2DInspector below are mounted.

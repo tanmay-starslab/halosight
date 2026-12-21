@@ -4,15 +4,32 @@ import path from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { FitsWorkspace } from '../components/FitsWorkspace';
 import {
+  applyMapOptions,
+  autoRangeBounds,
+  bodyMegapixels,
+  buildExportBody,
   DEFAULT_MAPS2D_PREFS,
+  describeMapHttpError,
   fetchMapsMaxPix,
+  formatEstimate,
+  hasCap,
   histogramCounts,
+  hostedMapLimits,
   loadMaps2DPrefs,
+  localEstimate,
   MAPS2D_PREFS_KEY,
+  matchCanvasPixels,
+  optionApplicability,
+  parseAngle,
+  parseEstimate,
+  parseMapsLimits,
   parseNPix,
+  parseRange,
   parseWidthRvir,
   pixelMismatchNote,
+  requestedPixels,
   sanitizeMaps2DPrefs,
+  shouldUseJob,
 } from '../lib/maps2dControls';
 import { buildLive2DMapRequest } from '../lib/fitsWorkspaceSync';
 import { store } from '../state/store';
@@ -99,6 +116,129 @@ describe('2D maps controls: pure helpers', () => {
     assert.equal(buildLive2DMapRequest('nH', 'xy', undefined, 4, 2, true).n_pix, 16);
     assert.equal(buildLive2DMapRequest('nH', 'xy', undefined, 256, 2, true, 'max', undefined, 'exact_cubic').deposition, undefined);
     assert.equal(buildLive2DMapRequest('nH', 'xy', undefined, 256, 2, true).deposition, undefined);
+  });
+  it('hardens limits, bounds, estimates, options, and histograms against NaN/Inf/degenerate inputs', () => {
+    // Non-numeric max_pix values that Number() coerces to 0/1 must stay legacy.
+    for (const bad of [{ max_pix: null }, { max_pix: '' }, { max_pix: false }, { max_pix: true }, { max_pix: [] }, { max_pix: Number.POSITIVE_INFINITY }]) {
+      assert.equal(parseMapsLimits(bad).legacy, true);
+    }
+    const weirdLim = parseMapsLimits({
+      min_pix: 1024,
+      max_pix: 512,
+      methods: ['column', ''],
+      ranges: { inclination_deg: [360, -360] },
+      capabilities: { __proto__: true, rectangular_pixels: true, hsml_fac: true, smooth_fwhm: true, fov_units: true, depth: true, inclination_azimuth: true, center_shift: true, async_jobs: true },
+      async_jobs: { threshold_mpix: true },
+      particle_types: [{ id: 'star', label: '  ', available: false, count: -5, fields: ['mass', 42], reason: '  ' }],
+    });
+    assert.equal(weirdLim.minPix, 512);
+    assert.equal(weirdLim.maxPix, 512);
+    assert.deepEqual(weirdLim.angleRange, [-360, 360]);
+    assert.equal(weirdLim.asyncThresholdMpix, Infinity);
+    assert.equal(weirdLim.methods.length, 5);
+    assert.equal(hasCap(weirdLim, '__proto__'), false);
+    assert.equal(hasCap(weirdLim, 'toString'), false);
+    assert.equal(weirdLim.particleTypes[0].count, 0);
+    assert.equal(weirdLim.particleTypes[0].reason, null);
+    assert.equal(hostedMapLimits({ ...weirdLim, hostedCells: { maxPix: Number.NaN, syncMaxDownloadBytes: 1, exactBudgetPixelCells: 1, alwaysAsync: false } }).maxPix, 512);
+
+    // parseNPix / parseAngle / parseRange guard bad bounds and normalize -0.
+    assert.equal(parseNPix('256', Number.NaN), 256);
+    assert.equal(parseNPix('256', 0), 256);
+    assert.equal(parseNPix('999', Number.POSITIVE_INFINITY), 512);
+    assert.equal(parseAngle('45', [90, -90]), 45);
+    assert.equal(parseAngle('45', [Number.NaN, 90]), 45);
+    assert.equal(Object.is(parseAngle('-0'), 0), true);
+    assert.deepEqual(parseRange('-0', '1'), [0, 1]);
+    assert.equal(parseRange(null as unknown as string, '1'), null);
+
+    // applyMapOptions never emits NaN, Infinity, or non-positive numbers.
+    const fullLim = parseMapsLimits({
+      min_pix: 16,
+      max_pix: 2048,
+      methods: ['column', 'weighted', 'slice'],
+      depositions: ['fast', 'exact_cubic', 'exact_wendland'],
+      projections: ['ortho', 'mollweide'],
+      fov_units: ['rvir', 'kpc'],
+      capabilities: { rectangular_pixels: true, hsml_fac: true, smooth_fwhm: true, fov_units: true, depth: true, inclination_azimuth: true, center_shift: true, async_jobs: true },
+      async_jobs: { threshold_mpix: 4 },
+    });
+    const baseBody = buildLive2DMapRequest('nH', 'xy', 'CGM', 256, 2, true, 'column', undefined, 'fast', 2048);
+    const badPrefs = {
+      ...DEFAULT_MAPS2D_PREFS,
+      rect: true,
+      nPix: Number.NaN,
+      nPixX: Number.POSITIVE_INFINITY,
+      nPixY: -50,
+      hsmlFac: Number.NaN,
+      smoothFwhmKpc: Number.POSITIVE_INFINITY,
+      fovUnit: 'kpc' as const,
+      fovWidth: 0,
+      depthKpc: Number.POSITIVE_INFINITY,
+      inclinationDeg: Number.NaN,
+      azimuthDeg: Number.POSITIVE_INFINITY,
+      shiftX: Number.NaN,
+      shiftY: Number.POSITIVE_INFINITY,
+      shiftZ: 0,
+      weight: '__proto__',
+      method: 'weighted' as const,
+      deposition: 'bogus' as unknown as typeof DEFAULT_MAPS2D_PREFS.deposition,
+    };
+    const out = applyMapOptions(baseBody, badPrefs, fullLim);
+    assert.equal(out.n_pix, 256);
+    assert.equal(out.n_pix_x, 512);
+    assert.equal(out.n_pix_y, 16);
+    assert.equal(out.width_rvir, 2);
+    assert.equal('fov_width' in out, false);
+    assert.equal('hsml_fac' in out, false);
+    assert.equal('smooth_fwhm_kpc' in out, false);
+    assert.equal('depth_kpc' in out, false);
+    assert.equal('inclination_deg' in out, false);
+    assert.equal('azimuth_deg' in out, false);
+    assert.equal('center_shift_kpc' in out, false);
+    assert.equal('deposition' in out, false);
+    assert.equal(out.weight, 'mass');
+    assert.equal(optionApplicability('column', 'invalid' as unknown as 'ortho').smooth, true);
+
+    // Export, mismatch, requestedPixels, matchCanvasPixels, estimates, shouldUseJob.
+    const exp = buildExportBody(baseBody, { ...DEFAULT_MAPS2D_PREFS, rasterW: Number.POSITIVE_INFINITY, rasterH: 100 }, fullLim, 5, 5, 'viridis');
+    assert.equal('vmin' in exp, false);
+    assert.equal('raster_width' in exp, false);
+    assert.equal(pixelMismatchNote(256, Number.NaN, 256), 'Server returned unknown size');
+    assert.deepEqual(requestedPixels({ ...baseBody, n_pix_x: Number.POSITIVE_INFINITY, n_pix_y: 128, n_pix: 256 }), [256, 256]);
+    assert.equal(matchCanvasPixels(Number.NaN, -10, Number.POSITIVE_INFINITY, { minPix: 100, maxPix: 50, legacy: false, caps: { rectangular_pixels: true } }).nPixX, 50);
+    assert.equal(describeMapHttpError(413, { max: null, requested: null }), 'Map too large');
+    assert.equal(describeMapHttpError(503, {}, '   '), 'Server busy with other large maps');
+    assert.equal(parseEstimate({ megapixels: 2, memory_mb: null, time_s: null })?.memoryMb, null);
+    assert.equal(parseEstimate({ megapixels: 2, memory_mb: null, time_s: null })?.timeS, null);
+    assert.equal(formatEstimate({ megapixels: Number.NaN, memoryMb: -1, timeS: Number.POSITIVE_INFINITY, timeBasis: '', asyncRecommended: false }), '0 MPix');
+    assert.equal(localEstimate(-100, -100, { asyncThresholdMpix: 0 }).megapixels, 0);
+    assert.equal(bodyMegapixels({ n_pix: 256, n_pix_x: Number.NaN }), 0);
+    assert.equal(bodyMegapixels({ n_pix: -10 }), 0);
+    assert.equal(shouldUseJob(Number.POSITIVE_INFINITY, fullLim), false);
+    assert.equal(shouldUseJob(1, { ...fullLim, asyncThresholdMpix: 0 }), false);
+
+    // histogramCounts guards invalid bins, non-finite bounds, overflowed spans, and subnormals.
+    assert.deepEqual(histogramCounts([1, 2, 3], 0, 4, 0), []);
+    assert.deepEqual(histogramCounts([1, 2, 3], 0, 4, -5), []);
+    const nanBins = histogramCounts([1, 2, 3], 0, 4, Number.NaN);
+    assert.equal(nanBins.length, 64);
+    assert.equal(nanBins[16], 1);
+    assert.equal(nanBins[32], 1);
+    assert.equal(nanBins[48], 1);
+    assert.equal(nanBins.reduce((a, b) => a + b, 0), 3);
+    assert.deepEqual(histogramCounts([0, 1], Number.NEGATIVE_INFINITY, 1, 4), [0, 0, 0, 0]);
+    assert.deepEqual(histogramCounts([-1e308, 0, 1e308], -1e308, 1e308, 4), [1, 0, 1, 1]);
+    assert.deepEqual(histogramCounts([0, 1e-323, 2e-323], 0, 2e-323, 4), [1, 0, 1, 1]);
+
+    // autoRangeBounds always yields finite strictly increasing bounds even for extreme constants.
+    for (const vals of [[], [Number.NaN, null], [5, 5, 5], [1e20, 1e20], [Number.MAX_VALUE, Number.MAX_VALUE], [-Number.MAX_VALUE, -Number.MAX_VALUE]]) {
+      for (const mode of ['minmax', 'p1_99', 'temet'] as const) {
+        const [lo, hi] = autoRangeBounds(vals, mode);
+        assert.equal(Number.isFinite(lo) && Number.isFinite(hi) && hi > lo, true, `${mode} ${String(vals)}`);
+      }
+    }
+    assert.deepEqual(autoRangeBounds([5, 5, 5], 'minmax'), [5, 6]);
   });
 });
 

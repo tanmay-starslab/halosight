@@ -145,17 +145,25 @@ export interface ParticleTypeInfo {
   reason: string | null;
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Why `id` cannot be mapped now, or null when it can; the words come from the server when it gave any. */
 export function particleDisabledReason(lim: MapsLimits, id: MapParticle): string | null {
   if (id === 'gas') return null;
-  const info = lim.particleTypes.find((t) => t.id === id);
+  const types = Array.isArray(lim?.particleTypes) ? lim.particleTypes : [];
+  const info = types.find((t) => t && t.id === id);
   if (!info) return 'This server maps gas only';
-  return info.available ? null : info.reason ?? 'This snapshot has none';
+  if (info.available) return null;
+  return typeof info.reason === 'string' && info.reason.trim().length > 0
+    ? info.reason
+    : 'This snapshot has none';
 }
 
 /** Star fields to offer: those the server advertises, in menu order. */
 export function starFieldChoices(lim: MapsLimits) {
-  const have = lim.particleTypes.find((t) => t.id === 'star')?.fields ?? [];
+  const types = Array.isArray(lim?.particleTypes) ? lim.particleTypes : [];
+  const rawFields = types.find((t) => t && t.id === 'star')?.fields;
+  const have = Array.isArray(rawFields) ? rawFields : [];
   return STAR_MAP_FIELDS.filter((f) => have.includes(f.id));
 }
 
@@ -163,14 +171,14 @@ function parseParticleTypes(raw: unknown): ParticleTypeInfo[] {
   if (!Array.isArray(raw)) return [];
   const out: ParticleTypeInfo[] = [];
   for (const t of raw as Record<string, unknown>[]) {
-    if (!t || typeof t !== 'object' || !PARTICLES.includes(t.id as MapParticle)) continue;
+    if (!t || typeof t !== 'object' || Array.isArray(t) || !PARTICLES.includes(t.id as MapParticle)) continue;
     out.push({
       id: t.id as MapParticle,
-      label: typeof t.label === 'string' ? t.label : String(t.id),
+      label: typeof t.label === 'string' && t.label.trim().length > 0 ? t.label : String(t.id),
       available: t.available === true,
-      count: Number.isFinite(Number(t.count)) ? Number(t.count) : 0,
+      count: typeof t.count === 'number' && Number.isFinite(t.count) && t.count >= 0 ? Math.floor(t.count) : 0,
       fields: Array.isArray(t.fields) ? t.fields.filter((f): f is string => typeof f === 'string') : [],
-      reason: typeof t.reason === 'string' ? t.reason : null,
+      reason: typeof t.reason === 'string' && t.reason.trim().length > 0 ? t.reason : null,
     });
   }
   return out;
@@ -194,31 +202,77 @@ export const LEGACY_MAP_LIMITS: MapsLimits = {
 };
 
 const strList = (v: unknown, fallback: string[]): string[] =>
-  Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string') ? (v as string[]) : fallback;
+  Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === 'string' && x.length > 0) ? (v as string[]) : fallback;
+
+const safeAngleRange = (range: unknown): [number, number] =>
+  Array.isArray(range) &&
+  range.length === 2 &&
+  typeof range[0] === 'number' &&
+  typeof range[1] === 'number' &&
+  Number.isFinite(range[0]) &&
+  Number.isFinite(range[1]) &&
+  range[0] < range[1]
+    ? [range[0], range[1]]
+    : LEGACY_MAP_LIMITS.angleRange;
+
+const safePixBounds = (lim: Pick<MapsLimits, 'minPix' | 'maxPix'>): [number, number] => {
+  const maxPix =
+    typeof lim?.maxPix === 'number' && Number.isFinite(lim.maxPix) && lim.maxPix >= MAPS2D_MIN_PIX
+      ? Math.floor(lim.maxPix)
+      : MAPS2D_DEFAULT_MAX_PIX;
+  const minPix =
+    typeof lim?.minPix === 'number' && Number.isFinite(lim.minPix) && lim.minPix >= 1
+      ? Math.min(Math.floor(lim.minPix), maxPix)
+      : Math.min(MAPS2D_MIN_PIX, maxPix);
+  return [minPix, maxPix];
+};
+
+const safeClampPix = (
+  n: number,
+  lim: Pick<MapsLimits, 'minPix' | 'maxPix'>,
+  fallback: number,
+): number => {
+  const [minPix, maxPix] = safePixBounds(lim);
+  const v = typeof n === 'number' && Number.isFinite(n) ? Math.round(n) : fallback;
+  return Math.min(maxPix, Math.max(minPix, v));
+};
+
+const normalizeZero = (n: number): number => (n === 0 ? 0 : n);
 
 /** Limits from untrusted JSON; anything malformed falls back to the legacy value for that key. */
 export function parseMapsLimits(raw: unknown): MapsLimits {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return LEGACY_MAP_LIMITS;
   const r = raw as Record<string, unknown>;
-  // An object without a pixel limit is not this endpoint's answer.
-  if (!Number.isFinite(Number(r.max_pix))) return LEGACY_MAP_LIMITS;
+  // An object without a numeric pixel limit is not this endpoint's answer.
+  if (typeof r.max_pix !== 'number' || !Number.isFinite(r.max_pix)) return LEGACY_MAP_LIMITS;
   const L = LEGACY_MAP_LIMITS;
-  const mx = Number(r.max_pix);
-  const mn = Number(r.min_pix);
+  const mx = r.max_pix;
+  const mn = r.min_pix;
   const caps: Record<string, boolean> = {};
-  if (r.capabilities && typeof r.capabilities === 'object') {
-    for (const [k, v] of Object.entries(r.capabilities as Record<string, unknown>)) caps[k] = v === true;
+  if (r.capabilities && typeof r.capabilities === 'object' && !Array.isArray(r.capabilities)) {
+    for (const [k, v] of Object.entries(r.capabilities as Record<string, unknown>)) {
+      if (!FORBIDDEN_KEYS.has(k)) caps[k] = v === true;
+    }
   }
-  const ranges = (r.ranges ?? {}) as Record<string, unknown>;
-  const incl = ranges.inclination_deg;
-  const angle: [number, number] =
-    Array.isArray(incl) && incl.length === 2 && incl.every((x) => Number.isFinite(x)) ? [Number(incl[0]), Number(incl[1])] : L.angleRange;
-  const jobs = (r.async_jobs ?? {}) as Record<string, unknown>;
-  const asyncThreshold = Number(jobs.threshold_mpix) > 0 ? Number(jobs.threshold_mpix) : Infinity;
+  const ranges =
+    r.ranges && typeof r.ranges === 'object' && !Array.isArray(r.ranges)
+      ? (r.ranges as Record<string, unknown>)
+      : {};
+  const angle = safeAngleRange(ranges.inclination_deg);
+  const jobs =
+    r.async_jobs && typeof r.async_jobs === 'object' && !Array.isArray(r.async_jobs)
+      ? (r.async_jobs as Record<string, unknown>)
+      : {};
+  const asyncThreshold =
+    typeof jobs.threshold_mpix === 'number' && Number.isFinite(jobs.threshold_mpix) && jobs.threshold_mpix > 0
+      ? jobs.threshold_mpix
+      : Infinity;
+  const maxPix = Number.isSafeInteger(mx) && mx >= MAPS2D_MIN_PIX ? mx : L.maxPix;
+  const rawMinPix = typeof mn === 'number' && Number.isSafeInteger(mn) && mn >= 1 ? mn : L.minPix;
   return {
     legacy: false,
-    minPix: Number.isInteger(mn) && mn >= 1 ? mn : L.minPix,
-    maxPix: Number.isInteger(mx) && mx >= MAPS2D_MIN_PIX ? mx : L.maxPix,
+    minPix: Math.min(rawMinPix, maxPix),
+    maxPix,
     methods: strList(r.methods, L.methods),
     depositions: strList(r.depositions, L.depositions),
     projections: strList(r.projections, L.projections),
@@ -234,11 +288,25 @@ export function parseMapsLimits(raw: unknown): MapsLimits {
 
 /** Limits for a map of the real cells of a hosted object: `hosted_cells.max_pix` is the cap the server advertises for those maps. */
 export function hostedMapLimits(lim: MapsLimits): MapsLimits {
-  return lim.hostedCells ? { ...lim, maxPix: lim.hostedCells.maxPix } : lim;
+  const hostedMax = lim?.hostedCells?.maxPix;
+  if (typeof hostedMax === 'number' && Number.isFinite(hostedMax) && hostedMax >= MAPS2D_MIN_PIX) {
+    const maxPix = Math.floor(hostedMax);
+    return { ...lim, minPix: Math.min(lim.minPix, maxPix), maxPix };
+  }
+  return lim;
 }
 
 /** True when this server advertises the capability (never true on a legacy server). */
-export const hasCap = (lim: MapsLimits, cap: string): boolean => !lim.legacy && lim.caps[cap] === true;
+export const hasCap = (lim: Pick<MapsLimits, 'legacy' | 'caps'>, cap: string): boolean =>
+  Boolean(
+    lim &&
+      !lim.legacy &&
+      lim.caps &&
+      typeof cap === 'string' &&
+      !FORBIDDEN_KEYS.has(cap) &&
+      Object.prototype.hasOwnProperty.call(lim.caps, cap) &&
+      lim.caps[cap] === true,
+  );
 
 export async function fetchMapsLimits(apiBase: string, signal?: AbortSignal): Promise<MapsLimits> {
   try {
@@ -256,16 +324,19 @@ export async function fetchMapsMaxPix(apiBase: string, signal?: AbortSignal): Pr
 }
 
 const num = (text: string): number | null => {
+  if (typeof text !== 'string') return null;
   const t = text.trim();
   if (t === '') return null;
   const n = Number(t);
-  return Number.isFinite(n) ? n : null;
+  return Number.isFinite(n) ? normalizeZero(n) : null;
 };
 
 /** Integer pixel count within `[16, maxPix]`, or null when the text is not a usable number. */
 export function parseNPix(text: string, maxPix = MAPS2D_DEFAULT_MAX_PIX): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(maxPix, Math.max(MAPS2D_MIN_PIX, Math.round(n)));
+  if (n === null) return null;
+  const safeMax = Number.isFinite(maxPix) && maxPix >= MAPS2D_MIN_PIX ? Math.floor(maxPix) : MAPS2D_DEFAULT_MAX_PIX;
+  return Math.min(safeMax, Math.max(MAPS2D_MIN_PIX, Math.round(n)));
 }
 
 export function parseWidthRvir(text: string): number | null {
@@ -289,39 +360,44 @@ export function parseHsmlFac(text: string): number | null {
 /** Gaussian smoothing FWHM in kpc, 0 or more. */
 export function parseSmoothFwhm(text: string): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(1e4, Math.max(0, n));
+  return n === null ? null : normalizeZero(Math.min(1e4, Math.max(0, n)));
 }
 
 /** Depth in kpc; 0 means the server default. */
 export function parseDepthKpc(text: string): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(1e6, Math.max(0, n));
+  return n === null ? null : normalizeZero(Math.min(1e6, Math.max(0, n)));
 }
 
 export function parseAngle(text: string, range: readonly [number, number] = [-360, 360]): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(range[1], Math.max(range[0], n));
+  if (n === null) return null;
+  const [lo, hi] = safeAngleRange(range);
+  return normalizeZero(Math.min(hi, Math.max(lo, n)));
 }
 
 export function parseShift(text: string): number | null {
   const n = num(text);
-  return n === null ? null : Math.min(1e6, Math.max(-1e6, n));
+  return n === null ? null : normalizeZero(Math.min(1e6, Math.max(-1e6, n)));
 }
 
 const clampNum = (v: unknown, lo: number, hi: number, d: number): number =>
-  typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d;
-const pick = <T extends string>(v: unknown, allowed: readonly T[], d: T): T => (allowed.includes(v as T) ? (v as T) : d);
+  typeof v === 'number' && Number.isFinite(v) ? normalizeZero(Math.min(hi, Math.max(lo, v))) : d;
+const pick = <T extends string>(v: unknown, allowed: readonly T[], d: T): T =>
+  typeof v === 'string' && allowed.includes(v as T) ? (v as T) : d;
+const isSafeWeight = (v: unknown): v is string =>
+  typeof v === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(v) && !FORBIDDEN_KEYS.has(v);
 
 /** Validated prefs from untrusted JSON; unknown or out-of-range keys fall back to defaults. */
 export function sanitizeMaps2DPrefs(raw: unknown): Maps2DPrefs {
   const d = DEFAULT_MAPS2D_PREFS;
-  if (!raw || typeof raw !== 'object') return { ...d };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...d };
   const r = raw as Record<string, unknown>;
   const fovUnit = pick(r.fovUnit, FOV_UNITS, d.fovUnit);
   // Version 1 stored the width in Rvir as `widthRvir`.
   const fovRaw = typeof r.fovWidth === 'number' ? r.fovWidth : typeof r.widthRvir === 'number' ? r.widthRvir : d.fovWidth;
   const fovWidth = fovUnit === 'rvir' ? clampNum(fovRaw, MAPS2D_WIDTH_MIN, MAPS2D_WIDTH_MAX, d.fovWidth) : clampNum(fovRaw, 1e-6, 1e9, d.fovWidth);
-  const weight = typeof r.weight === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(r.weight) ? r.weight : d.weight;
+  const weight = isSafeWeight(r.weight) ? r.weight : d.weight;
   return {
     nPix: Math.round(clampNum(r.nPix, MAPS2D_MIN_PIX, 16384, d.nPix)),
     rect: r.rect === true,
@@ -386,7 +462,7 @@ export function optionApplicability(method: string, projection: MapProjectionUi)
   depth: boolean;
   methodChoices: boolean;
 } {
-  const sky = projection !== 'ortho';
+  const sky = projection === 'equirectangular' || projection === 'mollweide' || projection === 'azimuthal';
   return {
     weight: method === 'weighted' || (!sky && method === 'slice'),
     kernel: !KERNEL_FREE.includes(method),
@@ -409,47 +485,104 @@ export function applyMapOptions(
   mode?: 'column' | 'density_weighted' | 'slice' | 'max',
 ): MapRenderBody {
   const out: MapRenderBody = { ...body };
-  const maxPix = lim.maxPix;
-  const clampPix = (n: number): number => Math.min(maxPix, Math.max(lim.minPix, Math.round(n)));
+  const bodyNPix =
+    typeof body?.n_pix === 'number' && Number.isFinite(body.n_pix)
+      ? Math.round(body.n_pix)
+      : DEFAULT_MAPS2D_PREFS.nPix;
   if (hasCap(lim, 'rectangular_pixels') && p.rect) {
-    out.n_pix_x = clampPix(p.nPixX);
-    out.n_pix_y = clampPix(p.nPixY);
+    out.n_pix_x = safeClampPix(p.nPixX, lim, DEFAULT_MAPS2D_PREFS.nPixX);
+    out.n_pix_y = safeClampPix(p.nPixY, lim, DEFAULT_MAPS2D_PREFS.nPixY);
   }
-  out.n_pix = clampPix(p.nPix);
-  if (lim.legacy) return out;
+  out.n_pix = safeClampPix(p.nPix, lim, bodyNPix);
+  if (!lim || lim.legacy) return out;
 
-  const sky = p.projection !== 'ortho' && lim.projections.includes(p.projection);
+  const proj = pick(p.projection, PROJECTIONS, 'ortho');
+  const sky = proj !== 'ortho' && Array.isArray(lim.projections) && lim.projections.includes(proj);
   if (sky) {
-    out.projection = p.projection;
+    out.projection = proj;
     // Sky maps are column or weighted only.
     if (out.method !== 'column' && out.method !== 'weighted') out.method = 'weighted';
     if (p.method === 'column' || p.method === 'weighted') out.method = p.method;
-  } else if (p.method !== 'auto' && lim.methods.includes(p.method)) {
+  } else if (
+    p.method !== 'auto' &&
+    METHODS.includes(p.method) &&
+    Array.isArray(lim.methods) &&
+    lim.methods.includes(p.method)
+  ) {
     out.method = p.method as MapRenderBody['method'];
   }
   const m = out.method;
-  if (m === 'weighted' || m === 'slice') out.weight = p.weight;
+  if (m === 'weighted' || m === 'slice') out.weight = isSafeWeight(p.weight) ? p.weight : 'mass';
   if (KERNEL_FREE.includes(m)) delete out.deposition;
-  else if (p.deposition !== 'fast') out.deposition = p.deposition;
+  else if (DEPOSITIONS.includes(p.deposition) && p.deposition !== 'fast') out.deposition = p.deposition;
   else delete out.deposition;
-  if (hasCap(lim, 'hsml_fac') && p.hsmlFac !== 1 && m !== 'voronoi_slice' && m !== 'histo') out.hsml_fac = p.hsmlFac;
-  if (hasCap(lim, 'smooth_fwhm') && p.smoothFwhmKpc > 0 && !sky) out.smooth_fwhm_kpc = p.smoothFwhmKpc;
+  if (
+    hasCap(lim, 'hsml_fac') &&
+    typeof p.hsmlFac === 'number' &&
+    Number.isFinite(p.hsmlFac) &&
+    p.hsmlFac > 0 &&
+    m !== 'voronoi_slice' &&
+    m !== 'histo'
+  ) {
+    const hsml = Math.min(100, Math.max(0.01, p.hsmlFac));
+    if (hsml !== 1) out.hsml_fac = hsml;
+  }
+  if (
+    hasCap(lim, 'smooth_fwhm') &&
+    typeof p.smoothFwhmKpc === 'number' &&
+    Number.isFinite(p.smoothFwhmKpc) &&
+    p.smoothFwhmKpc > 0 &&
+    !sky
+  ) {
+    out.smooth_fwhm_kpc = Math.min(1e4, p.smoothFwhmKpc);
+  }
   if (!sky) {
-    if (hasCap(lim, 'fov_units') && p.fovUnit !== 'rvir' && lim.fovUnits.includes(p.fovUnit)) {
-      out.fov_width = p.fovWidth;
-      out.fov_unit = p.fovUnit;
+    const fovUnit = pick(p.fovUnit, FOV_UNITS, DEFAULT_MAPS2D_PREFS.fovUnit);
+    if (
+      hasCap(lim, 'fov_units') &&
+      fovUnit !== 'rvir' &&
+      Array.isArray(lim.fovUnits) &&
+      lim.fovUnits.includes(fovUnit) &&
+      typeof p.fovWidth === 'number' &&
+      Number.isFinite(p.fovWidth) &&
+      p.fovWidth > 0
+    ) {
+      out.fov_width = Math.min(1e9, Math.max(1e-6, p.fovWidth));
+      out.fov_unit = fovUnit;
       delete (out as Partial<MapRenderBody>).width_rvir;
     } else {
-      out.width_rvir = Math.min(MAPS2D_WIDTH_MAX, Math.max(MAPS2D_WIDTH_MIN, p.fovUnit === 'rvir' ? p.fovWidth : body.width_rvir));
+      const fallbackWidth = clampNum(body?.width_rvir, MAPS2D_WIDTH_MIN, MAPS2D_WIDTH_MAX, DEFAULT_MAPS2D_PREFS.fovWidth);
+      const rawWidth = fovUnit === 'rvir' ? p.fovWidth : body?.width_rvir;
+      out.width_rvir = clampNum(rawWidth, MAPS2D_WIDTH_MIN, MAPS2D_WIDTH_MAX, fallbackWidth);
     }
   }
-  if (hasCap(lim, 'depth') && p.depthKpc > 0 && m !== 'voronoi_slice') out.depth_kpc = p.depthKpc;
-  if (hasCap(lim, 'inclination_azimuth')) {
-    if (p.inclinationDeg !== 0) out.inclination_deg = p.inclinationDeg;
-    if (p.azimuthDeg !== 0) out.azimuth_deg = p.azimuthDeg;
+  if (
+    hasCap(lim, 'depth') &&
+    typeof p.depthKpc === 'number' &&
+    Number.isFinite(p.depthKpc) &&
+    p.depthKpc > 0 &&
+    m !== 'voronoi_slice'
+  ) {
+    out.depth_kpc = Math.min(1e6, p.depthKpc);
   }
-  if (hasCap(lim, 'center_shift') && (p.shiftX !== 0 || p.shiftY !== 0 || p.shiftZ !== 0)) {
-    out.center_shift_kpc = p.shiftZ !== 0 ? [p.shiftX, p.shiftY, p.shiftZ] : [p.shiftX, p.shiftY];
+  if (hasCap(lim, 'inclination_azimuth')) {
+    const [aLo, aHi] = safeAngleRange(lim.angleRange);
+    if (typeof p.inclinationDeg === 'number' && Number.isFinite(p.inclinationDeg) && p.inclinationDeg !== 0) {
+      const incl = normalizeZero(Math.min(aHi, Math.max(aLo, p.inclinationDeg)));
+      if (incl !== 0) out.inclination_deg = incl;
+    }
+    if (typeof p.azimuthDeg === 'number' && Number.isFinite(p.azimuthDeg) && p.azimuthDeg !== 0) {
+      const azim = normalizeZero(Math.min(aHi, Math.max(aLo, p.azimuthDeg)));
+      if (azim !== 0) out.azimuth_deg = azim;
+    }
+  }
+  if (hasCap(lim, 'center_shift')) {
+    const sx = clampNum(p.shiftX, -1e6, 1e6, 0);
+    const sy = clampNum(p.shiftY, -1e6, 1e6, 0);
+    const sz = clampNum(p.shiftZ, -1e6, 1e6, 0);
+    if (sx !== 0 || sy !== 0 || sz !== 0) {
+      out.center_shift_kpc = sz !== 0 ? [sx, sy, sz] : [sx, sy];
+    }
   }
   return applyParticle(out, p, lim, mode);
 }
@@ -482,15 +615,20 @@ export function describeMapHttpError(status: number, body: unknown, retryAfter?:
   const coded = errorCodeOf(body);
   const known = coded ? hostedErrorInfo(coded.code, coded.detail) : null;
   if (known) return known.text;
-  const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
-  const msg = typeof b.error === 'string' ? b.error : '';
+  const b = (body && typeof body === 'object' && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+  const msg = typeof b.error === 'string' && b.error.trim().length > 0 ? b.error.trim() : '';
   if (status === 413) {
-    const detail = Number.isFinite(Number(b.max)) ? ` (limit ${b.max}${Number.isFinite(Number(b.requested)) ? `, asked ${b.requested}` : ''})` : '';
+    const hasMax = typeof b.max === 'number' && Number.isFinite(b.max);
+    const hasReq = typeof b.requested === 'number' && Number.isFinite(b.requested);
+    const detail = hasMax ? ` (limit ${b.max}${hasReq ? `, asked ${b.requested}` : ''})` : '';
     return `Map too large${detail}${msg && !detail ? `: ${msg}` : ''}`;
   }
   if (status === 422) return msg || 'The server refused these numbers';
   if (status === 400) return msg || 'The server refused this option';
-  if (status === 503) return `Server busy with other large maps${retryAfter ? `, retry in ${retryAfter} s` : ''}`;
+  if (status === 503) {
+    const retry = typeof retryAfter === 'string' ? retryAfter.trim() : '';
+    return `Server busy with other large maps${retry ? `, retry in ${retry} s` : ''}`;
+  }
   if (status === 404) return 'Maps need a newer server';
   return msg || `HTTP ${status}`;
 }
@@ -504,17 +642,31 @@ export function buildExportBody(
   vmax: number | null,
   cmap: string,
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = { ...render, format: p.exportFormat };
-  if (p.exportFormat !== 'png') return body;
-  if (vmin !== null && vmax !== null && Number.isFinite(vmin) && Number.isFinite(vmax) && vmin < vmax) {
+  const format = pick(p.exportFormat, EXPORT_FORMATS, DEFAULT_MAPS2D_PREFS.exportFormat);
+  const body: Record<string, unknown> = { ...render, format };
+  if (format !== 'png') return body;
+  if (
+    typeof vmin === 'number' &&
+    typeof vmax === 'number' &&
+    Number.isFinite(vmin) &&
+    Number.isFinite(vmax) &&
+    vmin < vmax
+  ) {
     body.vmin = vmin;
     body.vmax = vmax;
   }
-  body.colormap = MAPS2D_SERVER_CMAPS.includes(cmap) ? cmap : 'inferno';
-  const clampPix = (n: number): number => Math.min(lim.maxPix, Math.max(lim.minPix, Math.round(n)));
-  if (p.rasterW > 0 && p.rasterH > 0) {
-    body.raster_width = clampPix(p.rasterW);
-    body.raster_height = clampPix(p.rasterH);
+  body.colormap = typeof cmap === 'string' && MAPS2D_SERVER_CMAPS.includes(cmap) ? cmap : 'inferno';
+  const [minPix] = safePixBounds(lim);
+  if (
+    typeof p.rasterW === 'number' &&
+    typeof p.rasterH === 'number' &&
+    Number.isFinite(p.rasterW) &&
+    Number.isFinite(p.rasterH) &&
+    p.rasterW > 0 &&
+    p.rasterH > 0
+  ) {
+    body.raster_width = safeClampPix(p.rasterW, lim, minPix);
+    body.raster_height = safeClampPix(p.rasterH, lim, minPix);
   }
   if (p.resample === 'bilinear') body.resample = 'bilinear';
   return body;
@@ -522,24 +674,41 @@ export function buildExportBody(
 
 /** Note shown when the server returned a different size than asked, never silent. */
 export function pixelMismatchNote(requested: number, w: number, h: number, requestedH: number = requested): string {
+  if (!Number.isFinite(w) || !Number.isFinite(h)) return 'Server returned unknown size';
   return w === requested && h === requestedH ? '' : `Server returned ${w} by ${h}`;
 }
 
 /** Pixel size the request asks for; sky maps pick their own height, so it is null there. */
 export function requestedPixels(b: MapRenderBody): [number, number | null] {
-  if (b.n_pix_x && b.n_pix_y) return [b.n_pix_x, b.n_pix_y];
-  return [b.n_pix, b.projection && b.projection !== 'ortho' ? null : b.n_pix];
+  const posFin = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  if (posFin(b?.n_pix_x) && posFin(b?.n_pix_y)) return [b.n_pix_x, b.n_pix_y];
+  const nPix = posFin(b?.n_pix) ? b.n_pix : DEFAULT_MAPS2D_PREFS.nPix;
+  const isSky = b?.projection === 'equirectangular' || b?.projection === 'mollweide' || b?.projection === 'azimuthal';
+  return [nPix, isSky ? null : nPix];
 }
 
 /** Histogram of finite values on `[lo, hi]` (log counts are drawn by the caller). */
 export function histogramCounts(values: ArrayLike<number | null>, lo: number, hi: number, bins = 64): number[] {
-  const out = new Array<number>(bins).fill(0);
-  if (!(hi > lo)) return out;
-  const k = bins / (hi - lo);
+  const safeBins = typeof bins === 'number' && Number.isFinite(bins) ? Math.max(0, Math.floor(bins)) : 64;
+  if (safeBins === 0) return [];
+  const out = new Array<number>(safeBins).fill(0);
+  if (!values || !Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return out;
+  const span = hi - lo;
+  const useHalfSpan = !Number.isFinite(span) || span <= 0;
+  const k = useHalfSpan ? 0 : safeBins / span;
+  const useDiv = !useHalfSpan && !Number.isFinite(k);
+  const halfLo = lo / 2;
+  const halfSpan = useHalfSpan ? hi / 2 - halfLo : 0;
   for (let i = 0; i < values.length; i++) {
     const v = values[i];
-    if (v === null || !Number.isFinite(v) || v < lo || v > hi) continue;
-    out[Math.min(bins - 1, Math.floor((v - lo) * k))]++;
+    if (v === null || typeof v !== 'number' || !Number.isFinite(v) || v < lo || v > hi) continue;
+    const rawIdx = useHalfSpan
+      ? ((v / 2 - halfLo) / halfSpan) * safeBins
+      : useDiv
+        ? ((v - lo) / span) * safeBins
+        : (v - lo) * k;
+    const idx = Number.isFinite(rawIdx) ? Math.max(0, Math.min(safeBins - 1, Math.floor(rawIdx))) : 0;
+    out[idx]++;
   }
   return out;
 }
@@ -553,6 +722,7 @@ export const VIEW_PRESETS: Record<'face' | 'edge' | 'oblique', { inclinationDeg:
 
 /** Which preset the angles match, or null for custom angles. */
 export function activeViewPreset(p: Pick<Maps2DPrefs, 'inclinationDeg' | 'azimuthDeg'>): keyof typeof VIEW_PRESETS | null {
+  if (!p) return null;
   for (const [k, v] of Object.entries(VIEW_PRESETS)) {
     if (v.inclinationDeg === p.inclinationDeg && v.azimuthDeg === p.azimuthDeg) return k as keyof typeof VIEW_PRESETS;
   }
@@ -566,11 +736,13 @@ export function matchCanvasPixels(
   dpr: number,
   lim: Pick<MapsLimits, 'minPix' | 'maxPix' | 'legacy' | 'caps'>,
 ): Pick<Maps2DPrefs, 'rect' | 'nPix' | 'nPixX' | 'nPixY'> {
-  const r = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
-  const clamp = (n: number): number => Math.min(lim.maxPix, Math.max(lim.minPix, Number.isFinite(n) ? Math.ceil(n * r) : lim.minPix));
+  const r = typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const [minPix, maxPix] = safePixBounds(lim);
+  const clamp = (n: number): number =>
+    Math.min(maxPix, Math.max(minPix, typeof n === 'number' && Number.isFinite(n) ? Math.ceil(n * r) : minPix));
   const x = clamp(cssW);
   const y = clamp(cssH);
-  const canRect = !lim.legacy && lim.caps.rectangular_pixels === true;
+  const canRect = hasCap(lim, 'rectangular_pixels');
   return canRect ? { rect: true, nPix: Math.min(x, y), nPixX: x, nPixY: y } : { rect: false, nPix: Math.min(x, y), nPixX: x, nPixY: y };
 }
 
@@ -585,61 +757,115 @@ export interface MapEstimate {
 
 /** Estimate from the pixel count alone, used when the server has no estimate endpoint. */
 export function localEstimate(w: number, h: number, lim: Pick<MapsLimits, 'asyncThresholdMpix'>): MapEstimate {
-  const mp = (w * h) / 1e6;
-  return { megapixels: mp, memoryMb: null, timeS: null, timeBasis: 'Size only, this server gives no time estimate', asyncRecommended: mp >= lim.asyncThresholdMpix };
+  const safeW = typeof w === 'number' && Number.isFinite(w) && w > 0 ? w : 0;
+  const safeH = typeof h === 'number' && Number.isFinite(h) && h > 0 ? h : 0;
+  const rawMp = (safeW * safeH) / 1e6;
+  const mp = Number.isFinite(rawMp) ? rawMp : 0;
+  const threshold =
+    typeof lim?.asyncThresholdMpix === 'number' && Number.isFinite(lim.asyncThresholdMpix) && lim.asyncThresholdMpix > 0
+      ? lim.asyncThresholdMpix
+      : Infinity;
+  return { megapixels: mp, memoryMb: null, timeS: null, timeBasis: 'Size only, this server gives no time estimate', asyncRecommended: mp >= threshold };
 }
 
 /** Estimate from `GET /api/maps/estimate`; null when the answer is not the expected shape. */
 export function parseEstimate(raw: unknown): MapEstimate | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  const mp = Number(r.megapixels);
-  if (!Number.isFinite(mp) || mp <= 0) return null;
-  const mb = Number(r.memory_mb);
-  const t = Number(r.time_s);
+  const mp = r.megapixels;
+  if (typeof mp !== 'number' || !Number.isFinite(mp) || mp <= 0) return null;
+  const mb = r.memory_mb;
+  const t = r.time_s;
   return {
     megapixels: mp,
-    memoryMb: Number.isFinite(mb) ? mb : null,
-    timeS: Number.isFinite(t) ? t : null,
+    memoryMb: typeof mb === 'number' && Number.isFinite(mb) && mb >= 0 ? mb : null,
+    timeS: typeof t === 'number' && Number.isFinite(t) && t >= 0 ? t : null,
     timeBasis: typeof r.time_basis === 'string' ? r.time_basis : '',
     asyncRecommended: r.async_recommended === true,
   };
 }
 
-const sig = (n: number): string => (n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2));
+const sig = (n: number): string => {
+  if (!Number.isFinite(n) || n < 0) return '0';
+  return n >= 100 ? String(Math.round(n)) : n >= 10 ? n.toFixed(0) : n >= 1 ? n.toFixed(1) : n.toFixed(2);
+};
 
 /** One line: size, memory, time, and whether it runs as a job. */
 export function formatEstimate(e: MapEstimate): string {
-  const parts = [`${sig(e.megapixels)} MPix`];
-  if (e.memoryMb !== null) parts.push(`${sig(e.memoryMb)} MB memory`);
-  if (e.timeS !== null) parts.push(`about ${sig(e.timeS)} s`);
-  if (e.asyncRecommended) parts.push('runs as a job');
+  const parts = [`${sig(e?.megapixels)} MPix`];
+  if (typeof e?.memoryMb === 'number' && Number.isFinite(e.memoryMb) && e.memoryMb >= 0) {
+    parts.push(`${sig(e.memoryMb)} MB memory`);
+  }
+  if (typeof e?.timeS === 'number' && Number.isFinite(e.timeS) && e.timeS >= 0) {
+    parts.push(`about ${sig(e.timeS)} s`);
+  }
+  if (e?.asyncRecommended) parts.push('runs as a job');
   return parts.join(', ');
 }
 
 /** Pixel size a body asks for, null when a sky map picks its own height. */
 export function bodyMegapixels(b: { n_pix: number; n_pix_x?: number; n_pix_y?: number }): number {
-  return ((b.n_pix_x ?? b.n_pix) * (b.n_pix_y ?? b.n_pix)) / 1e6;
+  const rawW = b?.n_pix_x !== undefined ? b.n_pix_x : b?.n_pix;
+  const rawH = b?.n_pix_y !== undefined ? b.n_pix_y : b?.n_pix;
+  if (
+    typeof rawW !== 'number' ||
+    typeof rawH !== 'number' ||
+    !Number.isFinite(rawW) ||
+    !Number.isFinite(rawH) ||
+    rawW <= 0 ||
+    rawH <= 0
+  ) {
+    return 0;
+  }
+  const mp = (rawW * rawH) / 1e6;
+  return Number.isFinite(mp) ? mp : 0;
 }
 
 /** True when a map of this size should go through the job endpoint. */
 export function shouldUseJob(megapixels: number, lim: MapsLimits): boolean {
-  return hasCap(lim, 'async_jobs') && megapixels >= lim.asyncThresholdMpix;
+  return (
+    hasCap(lim, 'async_jobs') &&
+    typeof megapixels === 'number' &&
+    Number.isFinite(megapixels) &&
+    megapixels > 0 &&
+    typeof lim?.asyncThresholdMpix === 'number' &&
+    Number.isFinite(lim.asyncThresholdMpix) &&
+    lim.asyncThresholdMpix > 0 &&
+    megapixels >= lim.asyncThresholdMpix
+  );
+}
+
+function ensureNonDegenerateRange(lo: number, hi: number): [number, number] {
+  if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo) {
+    return [normalizeZero(lo), normalizeZero(hi)];
+  }
+  const base = Number.isFinite(lo) ? lo : Number.isFinite(hi) ? hi : 0;
+  const bumped = base + 1;
+  if (Number.isFinite(bumped) && bumped > base) return [normalizeZero(base), normalizeZero(bumped)];
+  const eps = Math.abs(base) * 1e-6;
+  const up = base + eps;
+  if (Number.isFinite(up) && up > base) return [normalizeZero(base), normalizeZero(up)];
+  const down = base - eps;
+  if (Number.isFinite(down) && down < base) return [normalizeZero(down), normalizeZero(base)];
+  return [0, 1];
 }
 
 /** vmin and vmax for an auto mode; temet uses 15 to 99.5 percent, 5 to 99.5 for signed maps. */
 export function autoRangeBounds(values: ArrayLike<number | null>, mode: AutoRangeMode, signed = false): [number, number] {
+  if (!values) return [0, 1];
   if (mode === 'minmax') {
     const r = computeDataRange(values);
-    return r.max > r.min ? [r.min, r.max] : [r.min, r.min + 1];
+    return ensureNonDegenerateRange(r.min, r.max);
   }
-  return mode === 'temet' ? computePercentileRange(values, signed ? 5 : 15, 99.5) : computePercentileRange(values, 1, 99);
+  const [lo, hi] = mode === 'temet' ? computePercentileRange(values, signed ? 5 : 15, 99.5) : computePercentileRange(values, 1, 99);
+  return ensureNonDegenerateRange(lo, hi);
 }
 
 /** Typed vmin and vmax: both finite and vmin below vmax, else null. */
 export function parseRange(loText: string, hiText: string): [number, number] | null {
+  if (typeof loText !== 'string' || typeof hiText !== 'string') return null;
   if (loText.trim() === '' || hiText.trim() === '') return null;
   const lo = Number(loText);
   const hi = Number(hiText);
-  return Number.isFinite(lo) && Number.isFinite(hi) && lo < hi ? [lo, hi] : null;
+  return Number.isFinite(lo) && Number.isFinite(hi) && lo < hi ? [normalizeZero(lo), normalizeZero(hi)] : null;
 }
