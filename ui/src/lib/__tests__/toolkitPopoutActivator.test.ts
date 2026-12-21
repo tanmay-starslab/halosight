@@ -306,4 +306,49 @@ describe('createToolkitPopoutActivator hardening', () => {
     assert.deepEqual(h.datasetHistory, [null]);
     assert.deepEqual(h.shellHistory, [true]);
   });
+
+  it('does not leak an unhandledRejection when loadRegistry rejects and ensurePopoutView throws synchronously', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const h = makeHarness({
+        loadRegistry: () => Promise.reject(new Error('chunk load failed')),
+        ensurePopoutView: () => {
+          throw new Error('sync view init failed');
+        },
+      });
+      await h.activate('cloudy');
+      await new Promise((r) => setTimeout(r, 0));
+
+      assert.equal(unhandled.length, 0);
+      assert.equal(h.errors.length, 1);
+      assert.deepEqual(h.shellHistory, [true]);
+      assert.equal(h.getShowShellCount(), 1);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('suppresses setToolkit when setFitsPath disposes or re-enters synchronously', async () => {
+    let setToolkitCalls = 0;
+    const h = makeHarness({
+      ensurePopoutView: () =>
+        Promise.resolve({
+          setFitsPath: () => {
+            h.activate.dispose();
+          },
+          setToolkit: () => {
+            setToolkitCalls += 1;
+            return true;
+          },
+        }),
+    });
+    await h.activate('cloudy');
+    assert.equal(setToolkitCalls, 0);
+    assert.deepEqual(h.activeHistory, []);
+    assert.deepEqual(h.shellHistory, []);
+  });
 });

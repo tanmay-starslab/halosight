@@ -110,30 +110,36 @@ export function createToolkitPopoutActivator(
   ): Promise<void> => {
     if (disposed) return Promise.resolve();
 
+    const safeOpts = opts
+      ? { updateUrl: opts.updateUrl, pushState: opts.pushState }
+      : undefined;
+
     const normalizedInput = typeof toolkitId === 'string' ? toolkitId.trim() : '';
     if (!normalizedInput) {
       activeSeq += 1;
       inFlight = null;
-      restoreShell(opts);
+      restoreShell(safeOpts);
       return Promise.resolve();
     }
 
-    const safeOpts = opts
-      ? { updateUrl: opts.updateUrl, pushState: opts.pushState }
-      : undefined;
     const key = normalizedInput.toLowerCase();
     if (inFlight && inFlight.key === key && sameActivateOptions(inFlight.opts, safeOpts)) {
       return inFlight.promise;
     }
 
     const seq = ++activeSeq;
-    let loadPromise: Promise<{ getToolkitById: (id: string) => ExternalToolkitSpec | null }>;
-    let viewPromise: Promise<ToolkitPopoutTargetView | null | undefined>;
+    let loadPromise:
+      | Promise<{ getToolkitById: (id: string) => ExternalToolkitSpec | null }>
+      | undefined;
+    let viewPromise:
+      | Promise<ToolkitPopoutTargetView | null | undefined>
+      | undefined;
     try {
       loadPromise = Promise.resolve(deps.loadRegistry());
       viewPromise = Promise.resolve(deps.ensurePopoutView());
     } catch (err) {
-      if (inFlight?.seq === seq) inFlight = null;
+      loadPromise?.catch(() => {});
+      viewPromise?.catch(() => {});
       if (!disposed && seq === activeSeq) {
         inFlight = null;
         restoreShell(safeOpts);
@@ -161,7 +167,10 @@ export function createToolkitPopoutActivator(
           restoreShell(safeOpts, popoutView);
           return;
         }
-        popoutView.setFitsPath(deps.getActiveFitsPath());
+        const fitsPath = deps.getActiveFitsPath();
+        if (disposed || seq !== activeSeq) return;
+        popoutView.setFitsPath(fitsPath);
+        if (disposed || seq !== activeSeq) return;
         const activated = popoutView.setToolkit(spec.id);
         if (disposed || seq !== activeSeq) return;
         if (activated) {

@@ -14,6 +14,7 @@ import {
 import {
   BUILTIN_TOOLKIT_IDS,
   TOOLKIT_ID_ALIASES,
+  hasControlChars,
   normalizeToolkitId as normalizeKnownToolkitId,
   registerKnownToolkitId,
   unregisterKnownToolkitId,
@@ -590,8 +591,12 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
     assert.throws(() => registerToolkitSpec(arrSpec), /Invalid toolkit spec/);
 
     // Non-string/control/prototype unregister calls are safe no-ops
+    assert.equal(hasControlChars('cloudy'), false);
+    assert.equal(hasControlChars('cloudy\n'), true);
+    assert.equal(hasControlChars('cloudy\x7f'), true);
     unregisterKnownToolkitId(null as unknown as string);
     unregisterKnownToolkitId('bad\nid');
+    unregisterKnownToolkitId('constructor');
     assert.equal(unregisterToolkitSpec('constructor'), false);
     assert.equal(unregisterToolkitSpec('cloudy\n'), false);
 

@@ -193,10 +193,9 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'yt-workbench-toolkit': 'yt-workbench',
 };
 
-const MAX_TOOLKIT_ID_LENGTH = 128;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const VALID_TOOLKIT_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
-const FORBIDDEN_TOOLKIT_KEYS: ReadonlySet<string> = new Set([
+export const MAX_TOOLKIT_ID_LENGTH = 128;
+export const VALID_TOOLKIT_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
+export const FORBIDDEN_TOOLKIT_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
   'prototype',
@@ -208,7 +207,17 @@ const FORBIDDEN_TOOLKIT_KEYS: ReadonlySet<string> = new Set([
   'propertyisenumerable',
 ]);
 
-function isValidToolkitKey(id: string): boolean {
+export function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isValidToolkitKey(id: string): boolean {
   return (
     id.length > 0 &&
     id.length <= MAX_TOOLKIT_ID_LENGTH &&
@@ -220,16 +229,18 @@ function isValidToolkitKey(id: string): boolean {
 const knownToolkitIds = new Set<string>(BUILTIN_TOOLKIT_IDS);
 
 export function registerKnownToolkitId(id: string): void {
-  if (typeof id !== 'string' || CONTROL_CHAR_RE.test(id)) return;
+  if (typeof id !== 'string' || hasControlChars(id)) return;
   const cleaned = id.trim().toLowerCase();
   if (!isValidToolkitKey(cleaned)) return;
   knownToolkitIds.add(cleaned);
 }
 
 export function unregisterKnownToolkitId(id: string): void {
-  if (typeof id !== 'string' || CONTROL_CHAR_RE.test(id)) return;
+  if (typeof id !== 'string' || hasControlChars(id)) return;
   const cleaned = id.trim().toLowerCase();
-  if (!cleaned || cleaned.length > MAX_TOOLKIT_ID_LENGTH) return;
+  if (!cleaned || cleaned.length > MAX_TOOLKIT_ID_LENGTH || FORBIDDEN_TOOLKIT_KEYS.has(cleaned)) {
+    return;
+  }
   knownToolkitIds.delete(cleaned);
 }
 
@@ -241,13 +252,13 @@ export function resetKnownToolkitIds(): void {
 }
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
-  if (typeof raw !== 'string' || CONTROL_CHAR_RE.test(raw)) return null;
+  if (typeof raw !== 'string' || hasControlChars(raw)) return null;
   const cleaned = raw.trim().toLowerCase();
   if (!isValidToolkitKey(cleaned)) return null;
   let canonical = cleaned;
   if (Object.hasOwn(TOOLKIT_ID_ALIASES, cleaned)) {
     const mapped = TOOLKIT_ID_ALIASES[cleaned];
-    if (typeof mapped !== 'string' || CONTROL_CHAR_RE.test(mapped)) return null;
+    if (typeof mapped !== 'string' || hasControlChars(mapped)) return null;
     const normalizedTarget = mapped.trim().toLowerCase();
     if (!isValidToolkitKey(normalizedTarget)) return null;
     canonical = normalizedTarget;

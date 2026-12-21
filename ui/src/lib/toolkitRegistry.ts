@@ -9,6 +9,10 @@
  */
 
 import {
+  FORBIDDEN_TOOLKIT_KEYS,
+  MAX_TOOLKIT_ID_LENGTH,
+  VALID_TOOLKIT_ID_RE,
+  hasControlChars,
   normalizeToolkitId as normalizeKnownToolkitId,
   registerKnownToolkitId,
   resetKnownToolkitIds,
@@ -1721,22 +1725,6 @@ export function getToolkitById(id: string | null | undefined): ExternalToolkitSp
   return registryMap.get(normalized) ?? null;
 }
 
-const MAX_TOOLKIT_ID_LENGTH = 128;
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const VALID_TOOLKIT_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
-const FORBIDDEN_TOOLKIT_KEYS: ReadonlySet<string> = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-  'tostring',
-  'valueof',
-  'hasownproperty',
-  'isprototypeof',
-  'tolocalestring',
-  'propertyisenumerable',
-]);
-
 export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitSpec {
   if (
     !spec ||
@@ -1747,7 +1735,7 @@ export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitS
   ) {
     throw new Error('Invalid toolkit spec: expected an object with a string id');
   }
-  if (CONTROL_CHAR_RE.test(spec.id)) {
+  if (hasControlChars(spec.id)) {
     throw new Error(`Invalid toolkit id "${spec.id}": must match /^[a-z0-9][a-z0-9_-]*$/`);
   }
   const cleanedId = spec.id.trim().toLowerCase();
@@ -1767,7 +1755,7 @@ export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitS
 }
 
 export function unregisterToolkitSpec(id: string): boolean {
-  if (typeof id !== 'string' || CONTROL_CHAR_RE.test(id)) return false;
+  if (typeof id !== 'string' || hasControlChars(id)) return false;
   const cleaned = id.trim().toLowerCase();
   if (!cleaned || cleaned.length > MAX_TOOLKIT_ID_LENGTH || FORBIDDEN_TOOLKIT_KEYS.has(cleaned)) {
     return false;
