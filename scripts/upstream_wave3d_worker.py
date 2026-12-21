@@ -70,7 +70,10 @@ def probe_package(import_name: str, dist_name: str) -> dict[str, Any]:
 
     if import_name == "trident":
         # Avoid triggering interactive ion-table download prompts during probe.
-        spec = importlib.util.find_spec("trident")
+        try:
+            spec = importlib.util.find_spec("trident")
+        except (ModuleNotFoundError, ValueError, ImportError):
+            spec = None
         installed = spec is not None or version is not None
         return {"name": import_name, "installed": installed, "version": version}
 
@@ -98,10 +101,12 @@ def probe_toolkit(toolkit: str) -> tuple[str | None, list[dict[str, Any]], bool]
 
 
 def _safe_float(val: Any, default: float) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -119,18 +124,108 @@ def _sanitize_json(obj: Any) -> Any:
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool):
+        return default
+    if isinstance(val, float) and (not math.isfinite(val) or not val.is_integer()):
+        return default
     try:
         n = int(val)
         return max(lo, min(hi, n))
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _require_bounded_int(val: Any, key: str, default: int, lo: int, hi: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"Parameter '{key}' must be an integer, not boolean")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        n = int(val)
+    else:
+        try:
+            n = int(val)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    return max(lo, min(hi, n))
+
+
+def _validate_confined_path(raw_path: Any, allowed_roots: Any = None) -> Path:
+    """Validate and confine a local upload path against allowed_roots or CGS_DATA_ROOTS."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("File path cannot be empty")
+    trimmed = raw_path.strip()
+    if "\x00" in trimmed:
+        raise ValueError("Invalid path: contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid path: leading '-' is not permitted")
+    expanded = os.path.expanduser(trimmed)
+    if ".." in Path(expanded).parts:
+        raise ValueError("Path traversal ('..') is not permitted")
+    p = Path(expanded)
+    label = p.name or "file"
+    if not p.is_file():
+        raise FileNotFoundError(f"File '{label}' not found")
+    canonical = p.resolve(strict=True)
+
+    roots: list[Path] = []
+    confinement_requested = False
+    if allowed_roots is not None:
+        if not isinstance(allowed_roots, (list, tuple)):
+            raise ValueError("Parameter 'allowed_roots' must be a list of directory paths")
+        confinement_requested = True
+        for r in allowed_roots:
+            if not isinstance(r, str) or not r.strip() or "\x00" in r:
+                continue
+            try:
+                rc = Path(os.path.expanduser(r)).resolve(strict=True)
+                if rc.is_dir():
+                    roots.append(rc)
+            except OSError:
+                continue
+    else:
+        env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+        if env_roots:
+            confinement_requested = True
+            for r in env_roots.split(os.pathsep):
+                r = r.strip()
+                if not r:
+                    continue
+                try:
+                    rc = Path(os.path.expanduser(r)).resolve(strict=True)
+                    if rc.is_dir():
+                        roots.append(rc)
+                except OSError:
+                    continue
+
+    if confinement_requested and not roots:
+        raise ValueError("No valid allowed data roots configured")
+
+    if roots:
+        inside = False
+        for root in roots:
+            try:
+                canonical.relative_to(root)
+                inside = True
+                break
+            except ValueError:
+                continue
+        if not inside:
+            raise ValueError(f"File '{label}' is outside allowed data roots")
+
+    return canonical
 
 
 def _read_tabular_rows(file_path: str, max_rows: int = 2048) -> tuple[list[str], list[dict[str, str]], str]:
     ext = Path(file_path).suffix.lower()
     if ext == ".json":
         with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
+            try:
+                data = json.load(fh, parse_constant=_reject_non_finite)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"Invalid JSON upload '{Path(file_path).name}': {exc}") from exc
         if isinstance(data, list) and data and isinstance(data[0], dict):
             cols = list(data[0].keys())[:64]
             rows = [
@@ -205,10 +300,25 @@ def _is_number(s: str) -> bool:
 
 
 def inspect_upload(payload: dict[str, Any]) -> dict[str, Any]:
-    file_path = str(payload.get("file_path") or "")
-    filename = str(payload.get("filename") or os.path.basename(file_path) or "upload")
-    max_rows = _safe_int(payload.get("max_rows"), 8, 1, 32)
-    byte_size = os.path.getsize(file_path) if os.path.isfile(file_path) else 0
+    raw_file_path = payload.get("file_path")
+    if raw_file_path is None or (isinstance(raw_file_path, str) and not raw_file_path.strip()):
+        raise ValueError("Missing 'file_path' in inspect request")
+    canonical = _validate_confined_path(raw_file_path, payload.get("allowed_roots"))
+    file_path = str(canonical)
+
+    raw_filename = payload.get("filename")
+    if raw_filename is None or (isinstance(raw_filename, str) and not raw_filename.strip()):
+        filename = canonical.name or "upload"
+    elif not isinstance(raw_filename, str):
+        raise ValueError("Parameter 'filename' must be a string")
+    else:
+        cleaned_name = "".join(ch for ch in raw_filename if ord(ch) >= 32 and ord(ch) != 127)
+        filename = Path(cleaned_name).name or canonical.name or "upload"
+        if filename in (".", ".."):
+            filename = canonical.name or "upload"
+
+    max_rows = _require_bounded_int(payload.get("max_rows"), "max_rows", 8, 1, 32)
+    byte_size = os.path.getsize(file_path)
     ext = Path(filename).suffix.lower()
     warnings: list[str] = []
 
@@ -249,7 +359,8 @@ def inspect_upload(payload: dict[str, Any]) -> dict[str, Any]:
                     "warnings": warnings,
                 }
         except Exception as exc:
-            warnings.append(f"FITS inspection via astropy failed ({exc}); returning raw metadata.")
+            err_msg = str(exc).replace(file_path, canonical.name)
+            warnings.append(f"FITS inspection via astropy failed ({err_msg}); returning raw metadata.")
             return {
                 "format": "fits",
                 "filename": filename,
@@ -292,7 +403,8 @@ def inspect_upload(payload: dict[str, Any]) -> dict[str, Any]:
                 "warnings": warnings,
             }
         except Exception as exc:
-            warnings.append(f"HDF5 inspection via h5py failed ({exc}); returning raw metadata.")
+            err_msg = str(exc).replace(file_path, canonical.name)
+            warnings.append(f"HDF5 inspection via h5py failed ({err_msg}); returning raw metadata.")
             return {
                 "format": "hdf5",
                 "filename": filename,
@@ -386,6 +498,10 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
 
     ro = _safe_float(params.get("ro_kpc"), 8.0)
     vo = _safe_float(params.get("vo_kms"), 220.0)
+    if ro <= 0.0:
+        raise ValueError("Parameter 'ro_kpc' must be positive")
+    if vo <= 0.0:
+        raise ValueError("Parameter 'vo_kms' must be positive")
     t_max_gyr = max(0.05, min(10.0, _safe_float(params.get("t_max_gyr"), 1.0)))
     n_steps = _safe_int(params.get("n_steps"), 256, 32, 2000)
     pot_cfg = params.get("potential") if isinstance(params.get("potential"), dict) else {}
@@ -1488,10 +1604,11 @@ def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any
             mstar_0 = 10.0 ** log_ms_0
 
             with tempfile.TemporaryDirectory() as tmpdir:
+                tangos_key = preset_id if preset_id in _PYNBODY_PRESETS else "nihao_mw"
                 db_path = Path(tmpdir) / "halosight_tangos.db"
                 tangos.init_db(f"sqlite:///{db_path}")
                 session = tcore.get_default_session()
-                sim = tcore.Simulation(f"halosight_{preset_id}")
+                sim = tcore.Simulation(f"halosight_{tangos_key}")
                 session.add(sim)
                 dict_m200 = tcore.get_or_create_dictionary_item(session, "M200")
                 dict_mstar = tcore.get_or_create_dictionary_item(session, "Mstar")
@@ -1514,7 +1631,7 @@ def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any
                     session.add(tcore.HaloLink(halos_chain[idx], halos_chain[idx + 1], dict_next, 1.0))
                 session.commit()
 
-                z_h = tangos.get_halo(f"halosight_{preset_id}/step_{n_tree_steps - 1:03d}/halo_{halo_id}")
+                z_h = tangos.get_halo(f"halosight_{tangos_key}/step_{n_tree_steps - 1:03d}/halo_{halo_id}")
                 z_arr, m2_arr, ms_arr = z_h.calculate_for_progenitors("z()", "M200", "Mstar")
                 for zi, m2, ms in zip(z_arr, m2_arr, ms_arr):
                     tangos_track.append({
@@ -2042,6 +2159,10 @@ RUNNERS = {
 
 
 def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if toolkit not in TOOLKIT_SPECS:
+        raise ValueError(f"Unsupported toolkit '{toolkit}'")
+    if not isinstance(payload, dict):
+        raise ValueError("Request payload must be a JSON object")
     env_group, probes, available = probe_toolkit(toolkit)
     if not available:
         req = TOOLKIT_SPECS[toolkit]["required"]
@@ -2057,9 +2178,18 @@ def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
             "result": None,
         }
 
-    params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
-    file_path = payload.get("file_path")
-    file_path_str = str(file_path) if isinstance(file_path, str) and file_path else None
+    raw_params = payload.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        raise ValueError("Parameter 'params' must be a JSON object")
+    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+
+    raw_file_path = payload.get("file_path")
+    file_path_str: str | None = None
+    if raw_file_path is not None:
+        if not isinstance(raw_file_path, str):
+            raise ValueError("Parameter 'file_path' must be a string")
+        if raw_file_path.strip():
+            file_path_str = str(_validate_confined_path(raw_file_path, payload.get("allowed_roots")))
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
