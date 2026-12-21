@@ -360,7 +360,7 @@ export function isDagLiveCompatible(
   if (!dagOrTpl) return false;
   if (dagOrTpl.live_compatible === true) return true;
   if (dagOrTpl.live_compatible === false) return false;
-  if (dagOrTpl.nodes.length === 0) return false;
+  if (!Array.isArray(dagOrTpl.nodes) || dagOrTpl.nodes.length === 0) return false;
   return dagOrTpl.nodes.every(
     (node) =>
       isSlurmTargetedNode(node) ||
@@ -487,17 +487,20 @@ export function formatElapsedTime(
  * for rendering an interactive DAG graph with SVG Bezier dependency edges.
  */
 export function computeDagLayers(dag: WorkflowDag): DagLayoutResult {
+  const dagNodes = Array.isArray(dag.nodes) ? dag.nodes : [];
+  const dagEdges = Array.isArray(dag.edges) ? dag.edges : [];
+  const topoOrder = Array.isArray(dag.topological_order) ? dag.topological_order : [];
   const depth = new Map<string, number>();
   const order =
-    dag.topological_order.length === dag.nodes.length
-      ? dag.topological_order
-      : dag.nodes.map((n) => n.id);
+    topoOrder.length === dagNodes.length
+      ? topoOrder
+      : dagNodes.map((n) => n.id);
 
   for (const id of order) {
     depth.set(id, 0);
   }
   for (const id of order) {
-    const incoming = dag.edges.filter((e) => e.to === id);
+    const incoming = dagEdges.filter((e) => e.to === id);
     let maxParent = -1;
     for (const edge of incoming) {
       const parentDepth = depth.get(edge.from) ?? 0;
@@ -507,7 +510,7 @@ export function computeDagLayers(dag: WorkflowDag): DagLayoutResult {
   }
 
   const nodeMap = new Map<string, DagNode>();
-  for (const node of dag.nodes) {
+  for (const node of dagNodes) {
     nodeMap.set(node.id, node);
   }
 
@@ -919,6 +922,301 @@ export interface DagNodeHandoffTarget {
   node: DagNode;
 }
 
+const MAX_DAG_TEMPLATES = 100;
+const MAX_DAGS_LIST = 100;
+const MAX_DAG_LOG_ENTRIES = 200;
+const MAX_NODE_ARTIFACTS = 100;
+const MAX_ARTIFACT_PREVIEW_CHARS = 16_000;
+const MAX_SBATCH_PREVIEW_CHARS = 16_000;
+const MAX_SLURM_LOG_CHARS = 16_000;
+const MAX_SLURM_WARNINGS = 50;
+
+const VALID_WORKER_STATES: ReadonlySet<WorkerState> = new Set([
+  'idle',
+  'running',
+  'waiting_approval',
+  'completed',
+  'failed',
+  'cancelled',
+]);
+const VALID_NODE_STATUSES: ReadonlySet<NodeStatus> = new Set([
+  'pending',
+  'ready',
+  'running',
+  'pending_approval',
+  'completed',
+  'failed',
+  'rejected',
+  'cancelled',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function truncateHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... (truncated)`;
+}
+
+function truncateTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `... (truncated)\n${text.slice(-maxChars)}`;
+}
+
+function safePrettyJson(value: unknown, maxChars: number): string {
+  try {
+    const formatted = JSON.stringify(value ?? {}, null, 2);
+    return truncateHead(formatted, maxChars);
+  } catch {
+    return '[Unserializable payload]';
+  }
+}
+
+function normalizeNodeArtifact(raw: unknown): NodeArtifact | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === 'string' ? raw.id : '';
+  const name = typeof raw.name === 'string' ? raw.name : id;
+  if (!id && !name) return null;
+  return {
+    id,
+    node_id: typeof raw.node_id === 'string' ? raw.node_id : '',
+    name,
+    kind: typeof raw.kind === 'string' ? raw.kind : 'artifact',
+    mime_type: typeof raw.mime_type === 'string' ? raw.mime_type : 'application/octet-stream',
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    payload: isRecord(raw.payload) ? raw.payload : {},
+    produced_at_ms:
+      typeof raw.produced_at_ms === 'number' && Number.isFinite(raw.produced_at_ms)
+        ? raw.produced_at_ms
+        : 0,
+  };
+}
+
+function normalizeDagNode(raw: unknown): DagNode | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  const rawStatus = typeof raw.status === 'string' ? raw.status : '';
+  const status: NodeStatus = VALID_NODE_STATUSES.has(rawStatus as NodeStatus)
+    ? (rawStatus as NodeStatus)
+    : 'pending';
+  const rawWorkerState = typeof raw.worker_state === 'string' ? raw.worker_state : '';
+  const workerState: WorkerState = VALID_WORKER_STATES.has(rawWorkerState as WorkerState)
+    ? (rawWorkerState as WorkerState)
+    : 'idle';
+  const gate = isRecord(raw.approval_gate)
+    ? {
+        required: Boolean(raw.approval_gate.required),
+        prompt: typeof raw.approval_gate.prompt === 'string' ? raw.approval_gate.prompt : '',
+        status:
+          raw.approval_gate.status === 'approved' || raw.approval_gate.status === 'rejected'
+            ? raw.approval_gate.status
+            : ('pending' as ApprovalDecision),
+        decided_by:
+          typeof raw.approval_gate.decided_by === 'string'
+            ? raw.approval_gate.decided_by
+            : null,
+        decided_at_ms:
+          typeof raw.approval_gate.decided_at_ms === 'number' &&
+          Number.isFinite(raw.approval_gate.decided_at_ms)
+            ? raw.approval_gate.decided_at_ms
+            : null,
+        note: typeof raw.approval_gate.note === 'string' ? raw.approval_gate.note : null,
+      }
+    : null;
+  const inputArtifacts = Array.isArray(raw.input_artifacts)
+    ? raw.input_artifacts
+        .map(normalizeNodeArtifact)
+        .filter((a): a is NodeArtifact => a !== null)
+        .slice(0, MAX_NODE_ARTIFACTS)
+    : [];
+  const executionTarget: ExecutionTarget | undefined =
+    raw.execution_target === 'slurm'
+      ? 'slurm'
+      : raw.execution_target === 'local'
+        ? 'local'
+        : undefined;
+  return {
+    id: raw.id,
+    label: typeof raw.label === 'string' && raw.label.trim() ? raw.label : raw.id,
+    tool: typeof raw.tool === 'string' ? raw.tool : '',
+    role: typeof raw.role === 'string' ? raw.role : '',
+    description: typeof raw.description === 'string' ? raw.description : '',
+    params: isRecord(raw.params) ? raw.params : {},
+    ...(executionTarget ? { execution_target: executionTarget } : {}),
+    slurm_spec: isRecord(raw.slurm_spec) ? (raw.slurm_spec as unknown as SlurmJobSpec) : null,
+    slurm_job_id: typeof raw.slurm_job_id === 'string' ? raw.slurm_job_id : null,
+    slurm_status: typeof raw.slurm_status === 'string' ? raw.slurm_status : null,
+    slurm_script_path: typeof raw.slurm_script_path === 'string' ? raw.slurm_script_path : null,
+    status,
+    worker_state: workerState,
+    approval_gate: gate,
+    input_artifacts: inputArtifacts,
+    output_artifact: normalizeNodeArtifact(raw.output_artifact),
+    started_at_ms:
+      typeof raw.started_at_ms === 'number' && Number.isFinite(raw.started_at_ms)
+        ? raw.started_at_ms
+        : null,
+    completed_at_ms:
+      typeof raw.completed_at_ms === 'number' && Number.isFinite(raw.completed_at_ms)
+        ? raw.completed_at_ms
+        : null,
+    error: typeof raw.error === 'string' ? raw.error : null,
+  };
+}
+
+function normalizeDagEdge(raw: unknown): DagEdge | null {
+  if (!isRecord(raw) || typeof raw.from !== 'string' || typeof raw.to !== 'string') return null;
+  return {
+    from: raw.from,
+    to: raw.to,
+    artifact_key: typeof raw.artifact_key === 'string' ? raw.artifact_key : null,
+  };
+}
+
+function normalizeWorkflowDag(raw: unknown): WorkflowDag | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  const rawStatus = typeof raw.status === 'string' ? raw.status : '';
+  const status: WorkerState = VALID_WORKER_STATES.has(rawStatus as WorkerState)
+    ? (rawStatus as WorkerState)
+    : 'idle';
+  const rawWorkerState = typeof raw.worker_state === 'string' ? raw.worker_state : '';
+  const workerState: WorkerState = VALID_WORKER_STATES.has(rawWorkerState as WorkerState)
+    ? (rawWorkerState as WorkerState)
+    : status;
+  const nodes = Array.isArray(raw.nodes)
+    ? raw.nodes.map(normalizeDagNode).filter((n): n is DagNode => n !== null)
+    : [];
+  const edges = Array.isArray(raw.edges)
+    ? raw.edges.map(normalizeDagEdge).filter((e): e is DagEdge => e !== null)
+    : [];
+  const executionLog: ExecutionLogEntry[] = Array.isArray(raw.execution_log)
+    ? raw.execution_log
+        .filter(isRecord)
+        .slice(-MAX_DAG_LOG_ENTRIES)
+        .map((entry) => ({
+          timestamp_ms:
+            typeof entry.timestamp_ms === 'number' && Number.isFinite(entry.timestamp_ms)
+              ? entry.timestamp_ms
+              : 0,
+          node_id: typeof entry.node_id === 'string' ? entry.node_id : null,
+          event: typeof entry.event === 'string' ? entry.event : '',
+          message: typeof entry.message === 'string' ? entry.message : '',
+        }))
+    : [];
+  const executionMode: ExecutionMode | undefined =
+    raw.execution_mode === 'live'
+      ? 'live'
+      : raw.execution_mode === 'simulated'
+        ? 'simulated'
+        : undefined;
+  return {
+    id: raw.id,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : raw.id,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    template_id: typeof raw.template_id === 'string' ? raw.template_id : null,
+    ...(executionMode ? { execution_mode: executionMode } : {}),
+    status,
+    worker_state: workerState,
+    nodes,
+    edges,
+    topological_order: Array.isArray(raw.topological_order)
+      ? raw.topological_order.filter((id): id is string => typeof id === 'string')
+      : [],
+    ready_nodes: Array.isArray(raw.ready_nodes)
+      ? raw.ready_nodes.filter((id): id is string => typeof id === 'string')
+      : [],
+    execution_log: executionLog,
+    created_at_ms:
+      typeof raw.created_at_ms === 'number' && Number.isFinite(raw.created_at_ms)
+        ? raw.created_at_ms
+        : 0,
+    updated_at_ms:
+      typeof raw.updated_at_ms === 'number' && Number.isFinite(raw.updated_at_ms)
+        ? raw.updated_at_ms
+        : 0,
+  };
+}
+
+function normalizeDagTemplate(raw: unknown): DagTemplate | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return null;
+  const nodes = Array.isArray(raw.nodes)
+    ? raw.nodes.filter(isRecord).map((n) => n as unknown as DagTemplateNodeSpec)
+    : [];
+  const edges = Array.isArray(raw.edges)
+    ? raw.edges.map(normalizeDagEdge).filter((e): e is DagEdge => e !== null)
+    : [];
+  return {
+    id: raw.id,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name : raw.id,
+    domain: typeof raw.domain === 'string' ? raw.domain : 'General',
+    description: typeof raw.description === 'string' ? raw.description : '',
+    execution_mode:
+      raw.execution_mode === 'live' || raw.execution_mode === 'simulated'
+        ? raw.execution_mode
+        : undefined,
+    default_execution_mode:
+      raw.default_execution_mode === 'live' || raw.default_execution_mode === 'simulated'
+        ? raw.default_execution_mode
+        : undefined,
+    live_compatible: typeof raw.live_compatible === 'boolean' ? raw.live_compatible : undefined,
+    nodes,
+    edges,
+  };
+}
+
+function normalizeNodeSlurmStatus(
+  raw: unknown,
+  fallbackDagId: string,
+  fallbackNodeId: string,
+): NodeSlurmStatusResponse | null {
+  if (!isRecord(raw)) return null;
+  const rawNodeStatus = typeof raw.node_status === 'string' ? raw.node_status : '';
+  if (!VALID_NODE_STATUSES.has(rawNodeStatus as NodeStatus)) return null;
+  if (typeof raw.slurm_status !== 'string' || !raw.slurm_status.trim()) return null;
+  const nodeStatus = rawNodeStatus as NodeStatus;
+  const rawDagStatus = typeof raw.dag_status === 'string' ? raw.dag_status : '';
+  const dagStatus = VALID_WORKER_STATES.has(rawDagStatus as WorkerState)
+    ? (rawDagStatus as WorkerState)
+    : undefined;
+  return {
+    dag_id: typeof raw.dag_id === 'string' && raw.dag_id ? raw.dag_id : fallbackDagId,
+    node_id: typeof raw.node_id === 'string' && raw.node_id ? raw.node_id : fallbackNodeId,
+    ...(dagStatus ? { dag_status: dagStatus } : {}),
+    node_status: nodeStatus,
+    execution_target: raw.execution_target === 'local' ? 'local' : 'slurm',
+    slurm_available: Boolean(raw.slurm_available),
+    slurm_status: raw.slurm_status,
+    slurm_job_id: typeof raw.slurm_job_id === 'string' ? raw.slurm_job_id : null,
+    slurm_spec: isRecord(raw.slurm_spec) ? (raw.slurm_spec as unknown as SlurmJobSpec) : null,
+    script_path: typeof raw.script_path === 'string' ? raw.script_path : null,
+    script: typeof raw.script === 'string' ? truncateHead(raw.script, MAX_SBATCH_PREVIEW_CHARS) : null,
+    queue_job: isRecord(raw.queue_job)
+      ? (raw.queue_job as unknown as NodeSlurmStatusResponse['queue_job'])
+      : null,
+    log_available: Boolean(raw.log_available),
+    stdout_path: typeof raw.stdout_path === 'string' ? raw.stdout_path : null,
+    stderr_path: typeof raw.stderr_path === 'string' ? raw.stderr_path : null,
+    stdout_tail:
+      typeof raw.stdout_tail === 'string'
+        ? truncateTail(raw.stdout_tail, MAX_SLURM_LOG_CHARS)
+        : '',
+    stderr_tail:
+      typeof raw.stderr_tail === 'string'
+        ? truncateTail(raw.stderr_tail, MAX_SLURM_LOG_CHARS)
+        : '',
+    warnings: Array.isArray(raw.warnings)
+      ? raw.warnings
+          .filter((w): w is string => typeof w === 'string')
+          .slice(0, MAX_SLURM_WARNINGS)
+      : [],
+  };
+}
+
 export interface AstroOrcaPanelOptions {
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -1007,34 +1305,42 @@ export class AstroOrcaPanel {
     signal: AbortSignal,
   ): Promise<T> {
     const res = await this.fetchImpl(this.apiUrl(path), { ...init, signal });
-    let parsed: Record<string, unknown> = {};
+    let parsed: unknown = null;
+    let invalidJson = false;
+    let textFallbackError = '';
     if (typeof res.text === 'function') {
       const text = await res.text();
       if (text.trim()) {
         try {
-          const val = JSON.parse(text);
-          parsed = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+          parsed = JSON.parse(text);
         } catch {
-          parsed = { error: text.trim().slice(0, 240) };
+          invalidJson = true;
+          textFallbackError = text.trim().slice(0, 240);
         }
+      } else {
+        invalidJson = true;
       }
     } else if (typeof res.json === 'function') {
-      const val = await res.json().catch(() => null);
-      if (val && typeof val === 'object') {
-        parsed = val as Record<string, unknown>;
+      try {
+        parsed = await res.json();
+      } catch {
+        invalidJson = true;
       }
     }
     if (!res.ok) {
       const detail =
-        typeof parsed.error === 'string' && parsed.error.trim()
+        isRecord(parsed) && typeof parsed.error === 'string' && parsed.error.trim()
           ? parsed.error.trim()
-          : '';
+          : textFallbackError;
       const msg = detail
         ? detail.includes(`HTTP ${res.status}`)
           ? detail
           : `HTTP ${res.status}: ${detail}`
         : `Request failed with HTTP ${res.status}.`;
       throw new Error(msg);
+    }
+    if (invalidJson || !isRecord(parsed)) {
+      throw new Error('Received invalid JSON payload.');
     }
     return parsed as T;
   }
@@ -1051,12 +1357,17 @@ export class AstroOrcaPanel {
     this.render();
     let shouldRefreshDag = false;
     try {
-      const data = await this.fetchJson<NodeSlurmStatusResponse>(
+      const rawData = await this.fetchJson<unknown>(
         `/api/orchestrator/dags/${encodeURIComponent(dagId)}/nodes/${encodeURIComponent(nodeId)}/slurm-status`,
         undefined,
         ctrl.signal,
       );
-      if (ctrl.signal.aborted || this.destroyed) return null;
+      if (ctrl.signal.aborted || this.destroyed || this.slurmStatusAbort !== ctrl) return null;
+      const data = normalizeNodeSlurmStatus(rawData, dagId, nodeId);
+      if (!data) {
+        this.errorMessage = 'Received invalid Slurm status payload.';
+        return null;
+      }
       this.nodeSlurmStatus.set(`${dagId}:${nodeId}`, data);
 
       const localDag = this.dags.find((d) => d.id === dagId) ?? null;
@@ -1083,15 +1394,20 @@ export class AstroOrcaPanel {
       }
       return data;
     } catch (err) {
-      if (ctrl.signal.aborted || this.destroyed) return null;
+      if (isAbortError(err, ctrl.signal) || this.destroyed || this.slurmStatusAbort !== ctrl) {
+        return null;
+      }
       this.errorMessage = err instanceof Error ? err.message : 'Unable to query node Slurm status.';
       return null;
     } finally {
-      if (!ctrl.signal.aborted && !this.destroyed) {
+      if (this.slurmStatusAbort === ctrl) {
+        this.slurmStatusAbort = null;
         this.loadingSlurmStatus = false;
-        this.render();
-        if (shouldRefreshDag) {
-          void this.refresh();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+          if (shouldRefreshDag) {
+            void this.refresh();
+          }
         }
       }
     }
@@ -1191,8 +1507,8 @@ export class AstroOrcaPanel {
     this.runningDagId = null;
     this.cancelling = false;
     this.loadingSlurmStatus = false;
-    this.dockStudio();
     this.containerEl = null;
+    this.dockStudio();
   }
 
   /**
@@ -1225,6 +1541,12 @@ export class AstroOrcaPanel {
         if (this.floatingHandle === null && this.floatingHostEl === null) return;
         this.floatingHandle = null;
         this.floatingHostEl = null;
+        if (!this.containerEl) {
+          this.clearSlurmPollTimer();
+          this.slurmStatusAbort?.abort();
+          this.slurmStatusAbort = null;
+          this.loadingSlurmStatus = false;
+        }
         this.onFloatChange?.(false);
         this.render();
       },
@@ -1281,11 +1603,18 @@ export class AstroOrcaPanel {
       let dagOk = false;
 
       if (tplRes.ok) {
-        this.templates = Array.isArray(tplRes.data.templates) ? tplRes.data.templates : [];
-        if (!this.selectedTemplateId && this.templates.length > 0) {
-          this.selectedTemplateId = this.templates[0].id;
+        if (!isRecord(tplRes.data) || !Array.isArray(tplRes.data.templates)) {
+          errors.push('Failed to load starter templates: unexpected response payload.');
+        } else {
+          this.templates = tplRes.data.templates
+            .map(normalizeDagTemplate)
+            .filter((t): t is DagTemplate => t !== null)
+            .slice(0, MAX_DAG_TEMPLATES);
+          if (!this.selectedTemplateId && this.templates.length > 0) {
+            this.selectedTemplateId = this.templates[0].id;
+          }
+          tplOk = true;
         }
-        tplOk = true;
       } else {
         errors.push(
           tplRes.err instanceof Error
@@ -1295,19 +1624,41 @@ export class AstroOrcaPanel {
       }
 
       if (dagRes.ok) {
-        this.dags = Array.isArray(dagRes.data.dags) ? dagRes.data.dags : [];
-        this.onDagCountChange?.(this.dags.length);
-        if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
-          this.activeDagId = this.dags[0]?.id ?? null;
-        } else if (!this.activeDagId && this.dags.length > 0) {
-          this.activeDagId = this.dags[0].id;
+        if (!isRecord(dagRes.data) || !Array.isArray(dagRes.data.dags)) {
+          errors.push('Failed to load workflow DAGs: unexpected response payload.');
+        } else {
+          this.dags = dagRes.data.dags
+            .map(normalizeWorkflowDag)
+            .filter((d): d is WorkflowDag => d !== null)
+            .slice(0, MAX_DAGS_LIST);
+          const liveDagIds = new Set(this.dags.map((d) => d.id));
+          for (const key of Array.from(this.nodeSlurmStatus.keys())) {
+            const sep = key.indexOf(':');
+            const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
+            if (!liveDagIds.has(keyDagId)) {
+              this.nodeSlurmStatus.delete(key);
+            }
+          }
+          for (const key of Array.from(this.gateNotes.keys())) {
+            const sep = key.indexOf(':');
+            const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
+            if (!liveDagIds.has(keyDagId)) {
+              this.gateNotes.delete(key);
+            }
+          }
+          this.onDagCountChange?.(this.dags.length);
+          if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
+            this.activeDagId = this.dags[0]?.id ?? null;
+          } else if (!this.activeDagId && this.dags.length > 0) {
+            this.activeDagId = this.dags[0].id;
+          }
+          const active = this.getActiveDag();
+          if (active && (!this.selectedNodeId || !active.nodes.some((n) => n.id === this.selectedNodeId))) {
+            const pending = active.nodes.find((n) => n.status === 'pending_approval');
+            this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
+          }
+          dagOk = true;
         }
-        const active = this.getActiveDag();
-        if (active && (!this.selectedNodeId || !active.nodes.some((n) => n.id === this.selectedNodeId))) {
-          const pending = active.nodes.find((n) => n.status === 'pending_approval');
-          this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
-        }
-        dagOk = true;
       } else {
         errors.push(
           dagRes.err instanceof Error
@@ -1345,6 +1696,9 @@ export class AstroOrcaPanel {
       this.dags[idx] = dag;
     } else {
       this.dags.unshift(dag);
+      if (this.dags.length > MAX_DAGS_LIST) {
+        this.dags = this.dags.slice(0, MAX_DAGS_LIST);
+      }
     }
     this.activeDagId = dag.id;
     if (preferredNodeId && dag.nodes.some((n) => n.id === preferredNodeId)) {
@@ -1381,12 +1735,13 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const dag = normalizeWorkflowDag(body.dag);
+      if (!dag) {
         this.errorMessage = 'Failed to create DAG (missing dag payload).';
       } else {
-        this.upsertDag(body.dag);
+        this.upsertDag(dag);
         this.drawerOpen = true;
-        this.onNotify?.('Workflow DAG Created', body.dag.name);
+        this.onNotify?.('Workflow DAG Created', dag.name);
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
@@ -1435,12 +1790,13 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const dag = normalizeWorkflowDag(body.dag);
+      if (!dag) {
         this.errorMessage = 'Failed to fork DAG from node (missing dag payload).';
       } else {
-        this.upsertDag(body.dag, nodeId);
+        this.upsertDag(dag, nodeId);
         this.drawerOpen = true;
-        this.onNotify?.('DAG Forked from Node', body.dag.name);
+        this.onNotify?.('DAG Forked from Node', dag.name);
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
@@ -1489,13 +1845,14 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const nextDag = normalizeWorkflowDag(body.dag);
+      if (!nextDag) {
         this.errorMessage = 'Failed to clone DAG in requested execution mode.';
       } else {
-        this.upsertDag(body.dag);
+        this.upsertDag(nextDag);
         this.onNotify?.(
           `DAG Switched to ${targetMode === 'live' ? 'Live' : 'Simulated'}`,
-          body.dag.name,
+          nextDag.name,
         );
       }
     } catch (err) {
@@ -1530,23 +1887,24 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const nextDag = normalizeWorkflowDag(body.dag);
+      if (!nextDag) {
         this.errorMessage = 'Failed to run DAG (missing dag payload).';
       } else {
         const firstPending =
-          body.dag.status === 'waiting_approval'
-            ? body.dag.nodes.find((n) => n.status === 'pending_approval')?.id ?? null
+          nextDag.status === 'waiting_approval'
+            ? nextDag.nodes.find((n) => n.status === 'pending_approval')?.id ?? null
             : null;
-        this.upsertDag(body.dag, firstPending);
-        const pendingCount = countPendingApprovals(body.dag);
+        this.upsertDag(nextDag, firstPending);
+        const pendingCount = countPendingApprovals(nextDag);
         if (pendingCount > 0) {
           this.drawerOpen = true;
           this.onNotify?.(
             'Approval Gate Reached',
-            `${body.dag.name} paused for human review`,
+            `${nextDag.name} paused for human review`,
           );
         } else {
-          this.onNotify?.('Workflow DAG Updated', formatWorkerStateLabel(body.dag.status));
+          this.onNotify?.('Workflow DAG Updated', formatWorkerStateLabel(nextDag.status));
         }
       }
     } catch (err) {
@@ -1595,14 +1953,15 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const nextDag = normalizeWorkflowDag(body.dag);
+      if (!nextDag) {
         this.errorMessage = 'Approval decision failed (missing dag payload).';
       } else {
         this.gateNotes.delete(`${dagId}:${nodeId}`);
-        this.upsertDag(body.dag, nodeId);
+        this.upsertDag(nextDag, nodeId);
         this.onNotify?.(
           approved ? 'Gate Approved' : 'Gate Rejected',
-          `${nodeId} (${formatWorkerStateLabel(body.dag.status)})`,
+          `${nodeId} (${formatWorkerStateLabel(nextDag.status)})`,
         );
       }
     } catch (err) {
@@ -1646,11 +2005,12 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const nextDag = normalizeWorkflowDag(body.dag);
+      if (!nextDag) {
         this.errorMessage = 'Node retry failed (missing dag payload).';
       } else {
-        this.upsertDag(body.dag, nodeId);
-        this.onNotify?.('Node Retried', `${nodeId} (${formatWorkerStateLabel(body.dag.status)})`);
+        this.upsertDag(nextDag, nodeId);
+        this.onNotify?.('Node Retried', `${nodeId} (${formatWorkerStateLabel(nextDag.status)})`);
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
@@ -1685,11 +2045,12 @@ export class AstroOrcaPanel {
         ctrl.signal,
       );
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      if (!body.dag) {
+      const nextDag = normalizeWorkflowDag(body.dag);
+      if (!nextDag) {
         this.errorMessage = 'Cancel failed (missing dag payload).';
       } else {
-        this.upsertDag(body.dag);
-        this.onNotify?.('Workflow DAG Cancelled', body.dag.name);
+        this.upsertDag(nextDag);
+        this.onNotify?.('Workflow DAG Cancelled', nextDag.name);
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
@@ -1729,6 +2090,7 @@ export class AstroOrcaPanel {
   }
 
   render(): void {
+    if (this.destroyed) return;
     const isFloated = this.isFloated();
 
     if (isFloated && this.floatingHostEl) {
@@ -2851,7 +3213,7 @@ export class AstroOrcaPanel {
           if (live.stdout_tail) {
             const logPre = document.createElement('pre');
             logPre.className = 'astro-orca-artifact-pre';
-            logPre.textContent = live.stdout_tail;
+            logPre.textContent = truncateTail(live.stdout_tail, MAX_SLURM_LOG_CHARS);
             liveBox.append(logPre);
           }
           drawer.append(liveBox);
@@ -2905,7 +3267,7 @@ export class AstroOrcaPanel {
             const pre = document.createElement('pre');
             pre.className = 'astro-orca-artifact-pre astro-orca-sbatch-pre';
             pre.setAttribute('data-orca-gate-sbatch-preview', selected.id);
-            pre.textContent = sbatchPreview;
+            pre.textContent = truncateHead(sbatchPreview, MAX_SBATCH_PREVIEW_CHARS);
             gateBox.append(preLabel, pre);
           }
         }
@@ -3043,7 +3405,7 @@ export class AstroOrcaPanel {
         const pre = document.createElement('pre');
         pre.className = 'astro-orca-artifact-pre';
         pre.setAttribute('data-orca-artifact-preview', selected.output_artifact.id);
-        pre.textContent = JSON.stringify(selected.output_artifact.payload, null, 2);
+        pre.textContent = safePrettyJson(selected.output_artifact.payload, MAX_ARTIFACT_PREVIEW_CHARS);
         drawer.append(artModeBadge, summary, pre);
       } else {
         const pendingOut = document.createElement('p');
