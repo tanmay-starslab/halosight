@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { Window } from 'happy-dom';
 
 import {
@@ -553,6 +554,21 @@ describe('portals/shared/js/export3d.js hardening', () => {
       };
       await assert.rejects(() => renderHighDPI(viewer, { scale: 1 }), /simulated geometry failure/);
       assert.equal(disposedCount, 3); // rt + readRT + blitMt disposed
+
+      // Also verify PlaneGeometry is disposed if Mesh construction throws after PlaneGeometry succeeds
+      disposedCount = 0;
+      T.PlaneGeometry = class {
+        dispose() {
+          disposedCount++;
+        }
+      };
+      T.Mesh = class {
+        constructor() {
+          throw new Error('simulated mesh failure');
+        }
+      };
+      await assert.rejects(() => renderHighDPI(viewer, { scale: 1 }), /simulated mesh failure/);
+      assert.equal(disposedCount, 4); // rt + readRT + blitMt + quadGeom disposed
     } finally {
       (globalThis as { document?: unknown }).document = prevDoc;
     }
@@ -597,19 +613,37 @@ describe('portals/shared/js/export3d.js hardening', () => {
       assert.equal(pngRes.dpi, 400);
       assert.ok(pngRes.blob instanceof Blob);
 
-      // exportSVG escapes hostile dataUrl and strips illegal XML control chars
+      // exportSVG sanitizes hostile dataUrl and escapes/strips illegal XML control chars in metadata
       mockDataUrl = `data:image/png;base64,AAA"${GT}${makeScriptTag()}`;
       const svgRes = await exportSVG(viewer, { download: false });
       assert.equal(svgRes.svg.includes(`${LT}script`), false);
       assert.equal(svgRes.svg.includes('\x00'), false);
+      assert.ok(svgRes.svg.includes('href=""'));
       assert.ok(svgRes.svg.includes('&lt;script'));
 
-      // exportHTML blocks javascript: href, strips non-PNG img src, escapes JSON script content
+      // exportHTML blocks javascript: and protocol-relative // hrefs, strips non-PNG img src, escapes JSON script content
       const htmlRes = await exportHTML(viewer, { download: false });
       assert.equal(htmlRes.html.includes('javascript:alert'), false);
       assert.ok(htmlRes.html.includes('href="#"'));
       assert.ok(htmlRes.html.includes('img src=""'));
       assert.equal(htmlRes.html.includes(makeScriptTag('xss')), false);
+      const protoRelHtml = await exportHTML(
+        {
+          ...viewer,
+          getDeepLink: () => '//evil.example/phish',
+        },
+        { download: false },
+      );
+      assert.equal(protoRelHtml.html.includes('//evil.example/phish'), false);
+      assert.ok(protoRelHtml.html.includes('href="#"'));
+      const sameOriginHtml = await exportHTML(
+        {
+          ...viewer,
+          getDeepLink: () => '/portal?tab=3d',
+        },
+        { download: false },
+      );
+      assert.ok(sameOriginHtml.html.includes('href="/portal?tab=3d"'));
       const stateMatch = htmlRes.html.match(new RegExp(`${LT}script id="scene-state" type="application/json"${GT}([\\s\\S]*?)${LT}/script${GT}`));
       assert.ok(stateMatch);
       const parsedState = JSON.parse(stateMatch[1]) as { note: string };
@@ -645,7 +679,7 @@ describe('portals/shared/js/export3d.js hardening', () => {
 });
 
 describe('portals/shared/js/unifiedTooltip.js & source hardening', () => {
-  it('keeps standalone unifiedTooltip.js exports intact and byte-synced with source', () => {
+  it('keeps standalone unifiedTooltip.js exports intact and byte-synced with source', async () => {
     const requiredExports = [
       'UnifiedTooltipController',
       'unifiedTooltip',
@@ -672,6 +706,12 @@ describe('portals/shared/js/unifiedTooltip.js & source hardening', () => {
     const standaloneSrc = readFileSync(resolve(repoRoot, 'portals/shared/js/unifiedTooltip.js'), 'utf8');
     assert.equal(standaloneSrc.includes('\u00b7'), false);
     assert.equal(standaloneSrc.includes('\u2022'), false);
+    const generatorUrl = pathToFileURL(resolve(repoRoot, 'ui/scripts/build-standalone-tooltip.mjs')).href;
+    const { generateStandaloneTooltipJs } = (await import(generatorUrl)) as {
+      generateStandaloneTooltipJs: () => Promise<string>;
+    };
+    const generated = await generateStandaloneTooltipJs();
+    assert.equal(standaloneSrc, generated);
   });
 
   it('guards null and non-element inputs across exported tooltip helpers', () => {

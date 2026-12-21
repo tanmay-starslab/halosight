@@ -19,14 +19,37 @@ const SUB = Array.from({length: ACC_N}, (_, i) =>
 );
 
 const hasOwn = (obj, key) => typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
-const escXml = s => String(s ?? "")
-  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+function stripControlChars(str, keepXmlWhitespace = false) {
+  const s = String(str ?? "");
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (keepXmlWhitespace) {
+      if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) continue;
+    } else if (code < 0x20 || code === 0x7f) {
+      continue;
+    }
+    out += s[i];
+  }
+  return out;
+}
+function sanitizeDownloadFilename(filename) {
+  const raw = String(filename || "export");
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const code = raw.charCodeAt(i);
+    out += (code === 0 || code === 10 || code === 13 || ch === "/" || ch === "\\") ? "_" : ch;
+  }
+  return out;
+}
+const escXml = s => stripControlChars(s, true)
   .replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"})[c]);
 const escHtml = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 function sanitizeSafeHref(url) {
-  const raw = String(url ?? "").replace(/[\x00-\x1f\x7f]/g, "").trim();
+  const raw = stripControlChars(url, false).trim();
   if (!raw) return "#";
-  if (/^(?:\/|\.\.?\/|\?|#)/.test(raw)) return raw;
+  if (/^(?:\/(?![/\\])|\.\.?\/|\?|#)/.test(raw)) return raw;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") return raw;
@@ -113,7 +136,7 @@ function triggerDownload(blob, filename) {
   const a = document.createElement("a");
   const url = URL.createObjectURL(blob);
   a.href = url;
-  a.download = String(filename || "export").replace(/[\r\n\x00/\\]/g, "_");
+  a.download = sanitizeDownloadFilename(filename);
   document.body.appendChild(a);
   try {
     a.click();
@@ -1254,6 +1277,7 @@ export async function renderHighDPI(viewer, opts = {}) {
     let rt = null;
     let readRT = null;
     let blitMt = null;
+    let quadGeom = null;
     let quad = null;
     let useViewerBlit = false;
     let prevBlitTex = null;
@@ -1278,7 +1302,8 @@ export async function renderHighDPI(viewer, opts = {}) {
       prevBlitTex = useViewerBlit ? blitMt.uniforms.uTex.value : null;
       prevBlitTexelX = useViewerBlit ? blitMt.uniforms.uTexel?.value?.x : undefined;
       prevBlitTexelY = useViewerBlit ? blitMt.uniforms.uTexel?.value?.y : undefined;
-      quad = new T.Mesh(new T.PlaneGeometry(2, 2), blitMt);
+      quadGeom = new T.PlaneGeometry(2, 2);
+      quad = new T.Mesh(quadGeom, blitMt);
       blitSc.add(quad);
 
       U.uBg.value.set(bgVec[0], bgVec[1], bgVec[2]);
@@ -1344,7 +1369,7 @@ export async function renderHighDPI(viewer, opts = {}) {
       } else {
         blitMt?.dispose?.();
       }
-      quad?.geometry?.dispose?.();
+      (quad?.geometry ?? quadGeom)?.dispose?.();
       readRT?.dispose?.();
       rt?.dispose?.();
     }
@@ -1840,7 +1865,7 @@ export async function exportSVG(viewer, opts = {}) {
   ${stampSvg}
   <g clip-path="url(#stage-clip)">
     ${transparent ? "" : `<rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" fill="${stageBg.hex}"/>`}
-    <image href="${escXml(pngDataUrl)}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid meet"/>
+    <image href="${sanitizePngDataUrl(pngDataUrl)}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid meet"/>
     ${guideSvg}
     ${linesSvg}
     ${scaleSvg}
