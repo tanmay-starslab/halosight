@@ -89,10 +89,12 @@ import math
 import os
 import re
 import signal
+import stat
 import statistics
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -118,6 +120,87 @@ DEFAULT_HF_URL = (
     "ism-atlas-3d/resolve/main/RTML_50pc/viz/manifest_v2.json"
 )
 HDF5_FILENAME = "cutout_slim_R400_sub488530.hdf5"
+MAX_CACHE_BENCH_BYTES = 64 * 1024 * 1024
+MAX_API_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _validate_port(port: int) -> int:
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        raise ValueError(f"port must be an integer in [1, 65535], got {port!r}")
+    return port
+
+
+def _validate_http_url(url: str, *, allowed_schemes: tuple[str, ...] = ("http", "https")) -> str:
+    if not isinstance(url, str) or not url:
+        raise ValueError("URL must be a non-empty string")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError(f"URL contains invalid control or whitespace characters: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in allowed_schemes:
+        raise ValueError(
+            f"Unsupported URL scheme {parsed.scheme!r}; allowed: {', '.join(allowed_schemes)}"
+        )
+    if not parsed.hostname:
+        raise ValueError(f"URL must include a hostname: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain embedded credentials")
+    return url
+
+
+def _urlopen_http(url: str, *, timeout: float) -> Any:
+    safe_url = _validate_http_url(url)
+    return urllib.request.urlopen(safe_url, timeout=timeout)  # nosec B310
+
+
+def _read_bounded(resp: Any, max_bytes: int = MAX_API_RESPONSE_BYTES) -> bytes:
+    data = resp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise AssertionError(f"HTTP response exceeded {max_bytes} byte limit")
+    return data
+
+
+def _safe_gallery_href(name: str) -> str | None:
+    if not isinstance(name, str) or not name:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return None
+    if name.startswith(("/", "\\")) or "\\" in name or ":" in name:
+        return None
+    parts = Path(name).parts
+    if any(part in ("", "..", ".") for part in parts):
+        return None
+    return urllib.parse.quote(name, safe="/-_.")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `path`, preserving existing file mode when present."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        existing_mode = None
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        else:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            os.chmod(tmp_path, 0o666 & ~current_umask)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -170,17 +253,25 @@ class ServerManager:
         self._cleaned = False
 
     def start(self) -> None:
-        if not self.binary.exists():
+        _validate_port(self.port)
+        if (
+            isinstance(self.startup_timeout_s, bool)
+            or not math.isfinite(self.startup_timeout_s)
+            or self.startup_timeout_s <= 0.0
+        ):
+            raise ValueError(f"startup_timeout_s must be finite and > 0, got {self.startup_timeout_s!r}")
+        if not self.binary.is_file():
             raise FileNotFoundError(
                 f"cgs-server binary not found at {self.binary}. "
                 "Build it with `cargo build --release -p cgs-server`."
             )
-        if not (self.ui_dir / "index.html").exists():
+        if not (self.ui_dir / "index.html").is_file():
             raise FileNotFoundError(
                 f"Frontend bundle missing at {self.ui_dir / 'index.html'}. "
                 "Build it with `cd ui && npm run build`."
             )
 
+        self._cleaned = False
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log_file = open(self.log_path, "wb")
 
@@ -195,15 +286,23 @@ class ServerManager:
         env.pop("CGS_AUTH_TOKEN", None)
         env.pop("CGS_LIVE_TOKEN", None)
 
-        self.proc = subprocess.Popen(
-            [str(self.binary)],
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdout=self._log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            preexec_fn=_linux_set_pdeathsig if os.name == "posix" else None,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                [str(self.binary)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdout=self._log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                preexec_fn=_linux_set_pdeathsig if os.name == "posix" else None,
+            )
+        except Exception:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+            self._log_file = None
+            raise
         atexit.register(self.stop)
 
         deadline = time.monotonic() + self.startup_timeout_s
@@ -216,7 +315,7 @@ class ServerManager:
                     f"See {self.log_path}"
                 )
             try:
-                with urllib.request.urlopen(health_url, timeout=1.5) as resp:
+                with _urlopen_http(health_url, timeout=1.5) as resp:
                     if resp.status == 200:
                         return
             except Exception as exc:  # noqa: BLE001
@@ -296,7 +395,7 @@ def resolve_server_binary(explicit: str | None) -> Path:
 def discover_hdf5_path(explicit: str | None) -> Path | None:
     if explicit:
         p = Path(explicit).expanduser().resolve()
-        return p if p.exists() else None
+        return p if p.is_file() else None
     env_p = os.environ.get("CGS_QA_HDF5")
     candidates = [
         Path(env_p).expanduser() if env_p else None,
@@ -305,21 +404,21 @@ def discover_hdf5_path(explicit: str | None) -> Path | None:
         Path.home() / "data" / HDF5_FILENAME,
     ]
     for cand in candidates:
-        if cand is not None and cand.exists():
+        if cand is not None and cand.is_file():
             return cand.resolve()
     return None
 
 
 def resolve_hf_benchmark_url(explicit: str | None, cache_dir: Path | None) -> str:
     if explicit:
-        return explicit
+        return _validate_http_url(explicit)
     # Prefer an already-cached manifest in the SSD cache so offline CI works seamlessly,
     # falling back to the canonical ISM RTML_50pc manifest URL.
     hf_root = (cache_dir or (Path.home() / ".cache" / "cosmic-gas-studio")) / "hf"
     if hf_root.exists():
         for manifest in sorted(hf_root.glob("*/resolve/main/*/viz/manifest_v2.json")):
             rel = manifest.relative_to(hf_root).as_posix()
-            return f"https://huggingface.co/datasets/tanmay-starslab/{rel}"
+            return f"https://huggingface.co/datasets/tanmay-starslab/{urllib.parse.quote(rel, safe='/')}"
     return DEFAULT_HF_URL
 
 
@@ -330,7 +429,13 @@ def benchmark_ssd_cache(
     repeats: int = 5,
 ) -> dict[str, Any]:
     """Benchmark repeat-hit latency of GET /api/hf-cache?url=... on localhost."""
-    encoded = urllib.parse.quote(hf_url, safe="")
+    _validate_port(port)
+    safe_hf_url = _validate_http_url(hf_url)
+    if isinstance(limit_ms, bool) or not math.isfinite(limit_ms) or limit_ms <= 0.0:
+        raise ValueError(f"limit_ms must be finite and > 0, got {limit_ms!r}")
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise ValueError(f"repeats must be an integer >= 1, got {repeats!r}")
+    encoded = urllib.parse.quote(safe_hf_url, safe="")
     path = f"/api/hf-cache?url={encoded}"
 
     # Warmup fetch (populates local SSD cache on miss, or hits immediately if already cached)
@@ -339,13 +444,13 @@ def benchmark_ssd_cache(
         t_warm0 = time.perf_counter()
         conn.request("GET", path)
         resp = conn.getresponse()
-        body = resp.read()
+        body = _read_bounded(resp, MAX_CACHE_BENCH_BYTES)
         warm_ms = (time.perf_counter() - t_warm0) * 1000.0
         warm_status = resp.status
         warm_cache_hdr = resp.getheader("x-cgs-cache", "")
         if warm_status != 200 or len(body) == 0:
             raise AssertionError(
-                f"SSD cache warmup failed: HTTP {warm_status}, bytes={len(body)}, url={hf_url}"
+                f"SSD cache warmup failed: HTTP {warm_status}, bytes={len(body)}, url={safe_hf_url}"
             )
 
         latencies_ms: list[float] = []
@@ -355,7 +460,7 @@ def benchmark_ssd_cache(
             t0 = time.perf_counter()
             conn.request("GET", path)
             r = conn.getresponse()
-            payload = r.read()
+            payload = _read_bounded(r, MAX_CACHE_BENCH_BYTES)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             hdr = (r.getheader("x-cgs-cache") or "").upper()
             if r.status != 200:
@@ -376,7 +481,7 @@ def benchmark_ssd_cache(
     max_ms = round(max(latencies_ms), 3)
     passed = median_ms < limit_ms
     metrics = {
-        "hf_url": hf_url,
+        "hf_url": safe_hf_url,
         "bytes": byte_len,
         "warmup_ms": round(warm_ms, 3),
         "warmup_cache_header": warm_cache_hdr,
@@ -1365,22 +1470,23 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
     for step in report["steps"]:
         st = step["status"]
         col = "#15803d" if st == "passed" else ("#b45309" if st == "skipped" else "#b91c1c")
+        safe_shot = _safe_gallery_href(step["screenshot"]) if step.get("screenshot") else None
         img_html = (
-            f'<a href="{html.escape(step["screenshot"])}" target="_blank">'
-            f'<img src="{html.escape(step["screenshot"])}" alt="{html.escape(step["name"])}"></a>'
-            if step.get("screenshot")
+            f'<a href="{html.escape(safe_shot)}" target="_blank">'
+            f'<img src="{html.escape(safe_shot)}" alt="{html.escape(str(step["name"]))}"></a>'
+            if safe_shot
             else '<div class="no-img">No screenshot captured</div>'
         )
         err_html = (
-            f'<pre class="err">{html.escape(step["error"])}</pre>' if step.get("error") else ""
+            f'<pre class="err">{html.escape(str(step["error"]))}</pre>' if step.get("error") else ""
         )
-        details_json = html.escape(json.dumps(step.get("details", {}), indent=2))
+        details_json = html.escape(json.dumps(step.get("details", {}), indent=2, default=str))
         cards.append(
             f"""
             <article class="card">
               <div class="card-head">
-                <span class="name">{html.escape(step["name"])}</span>
-                <span class="pill" style="background:{col}">{html.escape(st.upper())} · {step["duration_ms"]:.0f} ms</span>
+                <span class="name">{html.escape(str(step["name"]))}</span>
+                <span class="pill" style="background:{col}">{html.escape(str(st).upper())} · {step["duration_ms"]:.0f} ms</span>
               </div>
               {img_html}
               {err_html}
@@ -1391,10 +1497,12 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
 
     ssd = report.get("ssd_cache", {})
     ssd_line = (
-        f"SSD repeat-hit median: <b>{ssd.get('median_ms', 'n/a')} ms</b> "
-        f"(limit &lt; {ssd.get('limit_ms', 10)} ms, samples={ssd.get('repeat_latencies_ms', [])})"
+        f"SSD repeat-hit median: <b>{html.escape(str(ssd.get('median_ms', 'n/a')))} ms</b> "
+        f"(limit &lt; {html.escape(str(ssd.get('limit_ms', 10)))} ms, "
+        f"samples={html.escape(str(ssd.get('repeat_latencies_ms', [])))})"
     )
 
+    summary = report["summary"]
     page_html = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -1426,12 +1534,12 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
     <span class="badge">{badge_text}</span>
   </header>
   <div class="metrics">
-    <span>Console errors: <b>{report["summary"]["console_errors"]}</b></span>
-    <span>Page errors: <b>{report["summary"]["page_errors"]}</b></span>
-    <span>HTTP &gt;= 400: <b>{report["summary"]["http_errors"]}</b></span>
-    <span>Bounding-box overlaps: <b>{report["summary"]["overlap_violations"]}</b></span>
-    <span>Steps passed: <b>{report["summary"]["steps_passed"]}/{report["summary"]["steps_total"]}</b></span>
-    <span>Skipped: <b>{report["summary"]["steps_skipped"]}</b></span>
+    <span>Console errors: <b>{html.escape(str(summary["console_errors"]))}</b></span>
+    <span>Page errors: <b>{html.escape(str(summary["page_errors"]))}</b></span>
+    <span>HTTP &gt;= 400: <b>{html.escape(str(summary["http_errors"]))}</b></span>
+    <span>Bounding-box overlaps: <b>{html.escape(str(summary["overlap_violations"]))}</b></span>
+    <span>Steps passed: <b>{html.escape(str(summary["steps_passed"]))}/{html.escape(str(summary["steps_total"]))}</b></span>
+    <span>Skipped: <b>{html.escape(str(summary["steps_skipped"]))}</b></span>
   </div>
   <section class="grid">
     {''.join(cards)}
@@ -1439,14 +1547,18 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
 </body>
 </html>
 """
-    (out_dir / "index.html").write_text(page_html, encoding="utf-8")
+    _atomic_write_text(out_dir / "index.html", page_html)
 
 
 def parse_viewport(spec: str) -> dict[str, int]:
     parts = spec.lower().split("x")
-    if len(parts) != 2:
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
         raise argparse.ArgumentTypeError("Viewport must be WxH, e.g. 1440x900")
-    return {"width": int(parts[0]), "height": int(parts[1])}
+    width = int(parts[0])
+    height = int(parts[1])
+    if width < 1 or height < 1:
+        raise argparse.ArgumentTypeError("Viewport dimensions must be positive integers, e.g. 1440x900")
+    return {"width": width, "height": height}
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1522,6 +1634,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run_suite(args: argparse.Namespace) -> int:
+    _validate_port(args.port)
+    if not math.isfinite(args.ssd_limit_ms) or args.ssd_limit_ms <= 0.0:
+        raise ValueError(f"--ssd-limit-ms must be finite and > 0, got {args.ssd_limit_ms!r}")
+    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
+        raise ValueError(f"--timeout must be finite and > 0, got {args.timeout!r}")
+    if not math.isfinite(args.render_wait) or args.render_wait < 0.0:
+        raise ValueError(f"--render-wait must be finite and >= 0, got {args.render_wait!r}")
+    if isinstance(args.suite_timeout, bool) or args.suite_timeout < 1:
+        raise ValueError(f"--suite-timeout must be >= 1, got {args.suite_timeout!r}")
     out_dir = Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4235,9 +4356,9 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Verify GET /api/stats returns HTTP 200 JSON with cache_files & core_version
                         stats_url = f"http://127.0.0.1:{args.port}/api/stats"
-                        with urllib.request.urlopen(stats_url, timeout=10.0) as resp:
+                        with _urlopen_http(stats_url, timeout=10.0) as resp:
                             stats_status = resp.status
-                            stats_payload = json.loads(resp.read().decode("utf-8"))
+                            stats_payload = json.loads(_read_bounded(resp).decode("utf-8"))
                         if stats_status != 200:
                             raise AssertionError(f"GET /api/stats returned HTTP {stats_status}")
                         if not isinstance(stats_payload.get("cache_files"), int) or stats_payload["cache_files"] < 0:
@@ -4363,9 +4484,9 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Verify GET /api/cloudy/ion-locus?ion=OVI&z=0.0 returns exact CLOUDY c17.03 O VI slice
                         locus_url = f"http://127.0.0.1:{args.port}/api/cloudy/ion-locus?ion=OVI&z=0.0"
-                        with urllib.request.urlopen(locus_url, timeout=10.0) as resp:
+                        with _urlopen_http(locus_url, timeout=10.0) as resp:
                             locus_status = resp.status
-                            locus = json.loads(resp.read().decode("utf-8"))
+                            locus = json.loads(_read_bounded(resp).decode("utf-8"))
                         if locus_status != 200:
                             raise AssertionError(
                                 f"GET /api/cloudy/ion-locus?ion=OVI&z=0.0 returned HTTP {locus_status}"
@@ -5710,9 +5831,9 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Verify GET /api/kinematics/cog?ion=HI&b=10,25,50 returns HTTP 200 JSON with 3 valid curves
                         cog_url = f"http://127.0.0.1:{args.port}/api/kinematics/cog?ion=HI&b=10,25,50"
-                        with urllib.request.urlopen(cog_url, timeout=10.0) as resp:
+                        with _urlopen_http(cog_url, timeout=10.0) as resp:
                             cog_status = resp.status
-                            cog_payload = json.loads(resp.read().decode("utf-8"))
+                            cog_payload = json.loads(_read_bounded(resp).decode("utf-8"))
                         if cog_status != 200:
                             raise AssertionError(f"GET /api/kinematics/cog returned HTTP {cog_status}")
                         if cog_payload.get("ion") != "HI":
@@ -6071,9 +6192,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             f"http://127.0.0.1:{args.port}"
                             "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0"
                         )
-                        with urllib.request.urlopen(ratio_url, timeout=10.0) as resp:
+                        with _urlopen_http(ratio_url, timeout=10.0) as resp:
                             ratio_status = resp.status
-                            ratio_payload = json.loads(resp.read().decode("utf-8"))
+                            ratio_payload = json.loads(_read_bounded(resp).decode("utf-8"))
                         if ratio_status != 200:
                             raise AssertionError(
                                 f"GET /api/cloudy/ion-ratio returned HTTP {ratio_status}"
@@ -7880,9 +8001,9 @@ def run_suite(args: argparse.Namespace) -> int:
                         for ep in core_endpoints:
                             url = f"http://127.0.0.1:{args.port}{ep}"
                             t0 = time.perf_counter()
-                            with urllib.request.urlopen(url, timeout=15.0) as resp:
+                            with _urlopen_http(url, timeout=15.0) as resp:
                                 status = resp.status
-                                raw = resp.read().decode("utf-8")
+                                raw = _read_bounded(resp).decode("utf-8")
                             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                             if status != 200:
                                 raise AssertionError(f"Core Rust API {ep} returned HTTP {status}")
@@ -9870,9 +9991,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0"
                         )
                         t0 = time.perf_counter()
-                        with urllib.request.urlopen(frac_url, timeout=10.0) as resp:
+                        with _urlopen_http(frac_url, timeout=10.0) as resp:
                             frac_status = resp.status
-                            frac_payload = json.loads(resp.read().decode("utf-8"))
+                            frac_payload = json.loads(_read_bounded(resp).decode("utf-8"))
                         frac_ms = round((time.perf_counter() - t0) * 1000.0, 3)
 
                         if frac_status != 200:
@@ -10035,9 +10156,9 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Verify GET /api/cloudy/models HTTP 200 JSON
                         models_url = f"http://127.0.0.1:{args.port}/api/cloudy/models"
-                        with urllib.request.urlopen(models_url, timeout=10.0) as resp:
+                        with _urlopen_http(models_url, timeout=10.0) as resp:
                             models_status = resp.status
-                            models_payload = json.loads(resp.read().decode("utf-8"))
+                            models_payload = json.loads(_read_bounded(resp).decode("utf-8"))
                         if models_status != 200:
                             raise AssertionError(
                                 f"GET /api/cloudy/models returned HTTP {models_status}"
@@ -10403,9 +10524,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 f"?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc={path_kpc:.1f}"
                             )
                             t0 = time.perf_counter()
-                            with urllib.request.urlopen(url, timeout=10.0) as resp:
+                            with _urlopen_http(url, timeout=10.0) as resp:
                                 status = resp.status
-                                payload = json.loads(resp.read().decode("utf-8"))
+                                payload = json.loads(_read_bounded(resp).decode("utf-8"))
                             dt_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                             return status, dt_ms, payload
 
@@ -10847,7 +10968,7 @@ def run_suite(args: argparse.Namespace) -> int:
         "overlap_violations": overlap_violations,
     }
 
-    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_dir / "report.json", json.dumps(report, indent=2, default=str) + "\n")
     write_gallery_html(out_dir, report)
 
     print("\n=== QA Visual Suite Summary ===")
