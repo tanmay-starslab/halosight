@@ -498,6 +498,9 @@ export class SettingsModal {
     this.el.className = 'modal-backdrop settings-modal-backdrop';
     this.el.setAttribute('data-settings-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap = new ModalFocusTrap(this.el, {
+      onEscape: () => this.handleEscape(),
+    });
     this.render();
     this.bindEvents();
     this.syncUI(settingsStore.get());
@@ -563,16 +566,12 @@ export class SettingsModal {
       this.openState = true;
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
-      (this._focusTrap ??= new ModalFocusTrap(this.el, {
-        onEscape: () => this.handleEscape(),
-      })).activate();
+      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
       uisfx.play('popover-open');
       const card = this.el.querySelector<HTMLElement>('.settings-card');
       card?.focus();
     } else {
-      (this._focusTrap ??= new ModalFocusTrap(this.el, {
-        onEscape: () => this.handleEscape(),
-      })).activate();
+      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     }
     this.syncUI(settingsStore.get());
     if (!wasOpen || !tab) {
@@ -4388,10 +4387,12 @@ export class SettingsModal {
     this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
-    for (const cleanup of this.listenerCleanups) {
-      cleanup();
+    if (Array.isArray(this.listenerCleanups)) {
+      for (const cleanup of this.listenerCleanups) {
+        cleanup();
+      }
+      this.listenerCleanups.length = 0;
     }
-    this.listenerCleanups.length = 0;
     if (this.backendModeAborts) {
       for (const ctrl of this.backendModeAborts.values()) {
         ctrl.abort();
