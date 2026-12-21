@@ -3,6 +3,9 @@ import {
   API_BASE,
   cleanTngApiKey,
   getTngSessionApiKey,
+  readJsonPayload,
+  sanitizeApiErrorText,
+  scheduleManagedTimeout,
   type HostedSightlineEntry,
 } from '../api/client';
 import type { PinnedComparisonRef } from '../state/comparison';
@@ -430,6 +433,10 @@ export interface TngSpectraClientOptions {
   maxRetries?: number;
   /** Base backoff delay in ms for client-side retries (default 250). */
   retryDelayMs?: number;
+  /** Optional caller abort signal wired into fetches and retry backoff waits. */
+  signal?: AbortSignal;
+  /** Optional per-request timeout in ms (0 or omitted disables timeout). */
+  timeoutMs?: number;
 }
 
 // ============================================================================
@@ -590,16 +597,461 @@ export const FALLBACK_SALSA_CATALOG: TngSpectraCatalog = {
 // HTTP Helpers
 // ============================================================================
 
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
+const MAX_NOT_FOUND_JSON_BYTES = 256 * 1024;
+const HTML_OR_XML_BODY_RE =
+  /^<(?:!doctype|html|head|body|title|h[1-6]|div|p|section|main|script|style|\?xml|error)\b/i;
+
+function resolveEffectiveApiKey(apiKey?: string): string {
+  return cleanTngApiKey(apiKey ?? getTngSessionApiKey() ?? '');
+}
+
+function extraSecretsForKey(apiKey?: string): readonly string[] | undefined {
+  const key = resolveEffectiveApiKey(apiKey);
+  return key.length > 0 ? [key] : undefined;
+}
+
 function resolveHeaders(apiKey?: string, includeJson = false): Record<string, string> {
   const headers: Record<string, string> = {};
   if (includeJson) {
     headers['Content-Type'] = 'application/json';
   }
-  const key = cleanTngApiKey(apiKey ?? getTngSessionApiKey() ?? '');
+  const key = resolveEffectiveApiKey(apiKey);
   if (key.length > 0) {
     headers['x-tng-api-key'] = key;
   }
   return headers;
+}
+
+function makeAbortError(reason?: unknown, fallbackMessage = 'Aborted'): Error {
+  if (reason instanceof Error) return reason;
+  const msg = typeof reason === 'string' && reason.trim() ? reason.trim() : fallbackMessage;
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(msg, 'AbortError');
+  }
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+function makeTimeoutError(message: string): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'TimeoutError');
+  }
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+function hasAsciiControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function linkAbortAndTimeout(
+  signals: readonly (AbortSignal | null | undefined)[],
+  timeoutMs: number,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const activeSignals = signals.filter((s): s is AbortSignal => Boolean(s));
+  const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : 0;
+  if (activeSignals.length === 0 && safeTimeout === 0) {
+    return { signal: undefined, cleanup: () => {} };
+  }
+  if (activeSignals.length === 1 && safeTimeout === 0) {
+    return { signal: activeSignals[0], cleanup: () => {} };
+  }
+  const ctrl = new AbortController();
+  const listeners: Array<{ src: AbortSignal; fn: () => void }> = [];
+  for (const src of activeSignals) {
+    if (src.aborted) {
+      for (const { src: prev, fn: prevFn } of listeners) {
+        prev.removeEventListener('abort', prevFn);
+      }
+      ctrl.abort(src.reason);
+      return { signal: ctrl.signal, cleanup: () => {} };
+    }
+    const fn = () => {
+      ctrl.abort(src.reason);
+    };
+    src.addEventListener('abort', fn, { once: true });
+    listeners.push({ src, fn });
+  }
+  const cancelTimer =
+    safeTimeout > 0
+      ? scheduleManagedTimeout(() => {
+          ctrl.abort(makeTimeoutError(`TNG/SALSA request timed out after ${safeTimeout} ms`));
+        }, safeTimeout)
+      : () => {};
+  let cleaned = false;
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      if (cleaned) return;
+      cleaned = true;
+      cancelTimer();
+      for (const { src, fn } of listeners) {
+        src.removeEventListener('abort', fn);
+      }
+    },
+  };
+}
+
+function raceBodyWithAbort<T>(
+  promise: Promise<T>,
+  res: Response,
+  signal: AbortSignal | undefined,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void res.body?.cancel?.().catch(() => undefined);
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      void res.body?.cancel?.().catch(() => undefined);
+      reject(makeAbortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+    );
+  });
+}
+
+function attachSignalCleanupToResponse(
+  res: Response,
+  signal: AbortSignal | undefined,
+  cleanup: () => void,
+): Response {
+  if (!signal) {
+    cleanup();
+    return res;
+  }
+  if (signal.aborted) {
+    void res.body?.cancel?.().catch(() => undefined);
+    cleanup();
+    throw makeAbortError(signal.reason);
+  }
+  if (res.body === null) {
+    cleanup();
+    return res;
+  }
+
+  let finished = false;
+  const onAbort = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+  };
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    signal.removeEventListener('abort', onAbort);
+    cleanup();
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  if (!Object.isFrozen(res)) {
+    for (const method of ['json', 'text', 'arrayBuffer', 'blob', 'bytes', 'formData'] as const) {
+      const orig = (res as unknown as Record<string, unknown>)[method];
+      if (typeof orig === 'function') {
+        Object.defineProperty(res, method, {
+          configurable: true,
+          value: (...args: unknown[]) =>
+            raceBodyWithAbort(
+              Promise.resolve((orig as (...a: unknown[]) => Promise<unknown>).apply(res, args)),
+              res,
+              signal,
+            ).finally(finish),
+        });
+      }
+    }
+  }
+
+  const rawBody = res.body;
+  if (rawBody && typeof rawBody.getReader === 'function' && !Object.isFrozen(rawBody)) {
+    if (typeof rawBody.cancel === 'function') {
+      const origCancel = rawBody.cancel.bind(rawBody);
+      Object.defineProperty(rawBody, 'cancel', {
+        configurable: true,
+        value: (reason?: unknown) => Promise.resolve(origCancel(reason)).finally(finish),
+      });
+    }
+    const origGetReader = rawBody.getReader.bind(rawBody);
+    Object.defineProperty(rawBody, 'getReader', {
+      configurable: true,
+      value: (...args: unknown[]) => {
+        const reader = origGetReader(...(args as []));
+        if (reader && typeof reader.read === 'function' && !Object.isFrozen(reader)) {
+          const origRead = reader.read.bind(reader);
+          Object.defineProperty(reader, 'read', {
+            configurable: true,
+            value: () =>
+              raceBodyWithAbort(origRead(), res, signal).then(
+                (chunk) => {
+                  if (chunk?.done) finish();
+                  return chunk;
+                },
+                (err) => {
+                  finish();
+                  throw err;
+                },
+              ),
+          });
+          if (typeof reader.cancel === 'function') {
+            const origReaderCancel = reader.cancel.bind(reader);
+            Object.defineProperty(reader, 'cancel', {
+              configurable: true,
+              value: (reason?: unknown) => Promise.resolve(origReaderCancel(reason)).finally(finish),
+            });
+          }
+        }
+        return reader;
+      },
+    });
+  }
+
+  return res;
+}
+
+function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal.reason));
+  }
+  if (!(delayMs > 0)) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let cancelTimer = () => {};
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cancelTimer();
+      reject(makeAbortError(signal?.reason));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    cancelTimer = scheduleManagedTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
+      resolve();
+    }, delayMs);
+  });
+}
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+): Promise<{ text: string; truncated: boolean; readFailed: boolean }> {
+  if (!res || res.bodyUsed) {
+    return { text: '', truncated: false, readFailed: false };
+  }
+  const body = res.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let truncated = false;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - total;
+        if (remaining <= 0) {
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        if (value.byteLength > remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already released
+      }
+    }
+    if (total === 0) {
+      return { text: '', truncated, readFailed: false };
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return {
+      text: new TextDecoder('utf-8', { fatal: false }).decode(merged),
+      truncated,
+      readFailed: false,
+    };
+  }
+  if (typeof res.text === 'function') {
+    try {
+      const full = await res.text();
+      if (full.length > maxBytes) {
+        return { text: full.slice(0, maxBytes), truncated: true, readFailed: false };
+      }
+      return { text: full, truncated: false, readFailed: false };
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const val = await res.json();
+      if (val === null || val === undefined) {
+        return { text: '', truncated: false, readFailed: false };
+      }
+      const serialized = JSON.stringify(val);
+      if (typeof serialized !== 'string') {
+        return { text: '', truncated: false, readFailed: false };
+      }
+      if (serialized.length > maxBytes) {
+        return { text: serialized.slice(0, maxBytes), truncated: true, readFailed: false };
+      }
+      return { text: serialized, truncated: false, readFailed: false };
+    } catch {
+      return { text: '', truncated: false, readFailed: true };
+    }
+  }
+  return { text: '', truncated: false, readFailed: false };
+}
+
+interface ParsedTngErrorBody {
+  detail: string;
+  diagnosticHint: string;
+  requestedFilename: string | null;
+  availableFiles: TngSpectraFileEntry[];
+}
+
+async function parseErrorResponseBody(
+  res: Response,
+  extraSecrets?: readonly string[],
+): Promise<ParsedTngErrorBody> {
+  const contentType = (res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  const isJson404 = res.status === 404 && contentType.includes('json');
+  const maxBytes = isJson404 ? MAX_NOT_FOUND_JSON_BYTES : MAX_ERROR_BODY_BYTES;
+  const { text, truncated, readFailed } = await readBoundedResponseText(res, maxBytes);
+  if (readFailed) {
+    return { detail: '', diagnosticHint: '', requestedFilename: null, availableFiles: [] };
+  }
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { detail: '', diagnosticHint: '', requestedFilename: null, availableFiles: [] };
+  }
+
+  const looksJson = contentType.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[');
+  if (looksJson) {
+    if (truncated) {
+      return {
+        detail: '',
+        diagnosticHint: '',
+        requestedFilename: null,
+        availableFiles: [],
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { detail: '', diagnosticHint: '', requestedFilename: null, availableFiles: [] };
+    }
+    if (typeof parsed === 'string') {
+      return {
+        detail: sanitizeApiErrorText(parsed, extraSecrets),
+        diagnosticHint: '',
+        requestedFilename: null,
+        availableFiles: [],
+      };
+    }
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const body = parsed as {
+        error?: unknown;
+        message?: unknown;
+        detail?: unknown;
+        diagnostic_hint?: unknown;
+        requested_filename?: unknown;
+        available_files?: unknown;
+      };
+      let detail = '';
+      if (typeof body.error === 'string') {
+        detail = sanitizeApiErrorText(body.error, extraSecrets);
+      } else if (typeof body.message === 'string') {
+        detail = sanitizeApiErrorText(body.message, extraSecrets);
+      } else if (typeof body.detail === 'string') {
+        detail = sanitizeApiErrorText(body.detail, extraSecrets);
+      }
+      const diagnosticHint =
+        typeof body.diagnostic_hint === 'string'
+          ? sanitizeApiErrorText(body.diagnostic_hint, extraSecrets)
+          : '';
+      const requestedFilename =
+        typeof body.requested_filename === 'string'
+          ? sanitizeApiErrorText(body.requested_filename, extraSecrets) || null
+          : null;
+      const availableFiles = Array.isArray(body.available_files)
+        ? (body.available_files as TngSpectraFileEntry[])
+        : [];
+      return { detail, diagnosticHint, requestedFilename, availableFiles };
+    }
+    return { detail: '', diagnosticHint: '', requestedFilename: null, availableFiles: [] };
+  }
+
+  if (
+    contentType.includes('html') ||
+    contentType.includes('xml') ||
+    HTML_OR_XML_BODY_RE.test(trimmed) ||
+    contentType.startsWith('image/') ||
+    contentType.startsWith('audio/') ||
+    contentType.startsWith('video/') ||
+    contentType === 'application/octet-stream' ||
+    contentType === 'application/fits' ||
+    contentType === 'application/x-cgs-bin'
+  ) {
+    return { detail: '', diagnosticHint: '', requestedFilename: null, availableFiles: [] };
+  }
+
+  const clean = sanitizeApiErrorText(trimmed, extraSecrets);
+  return {
+    detail: clean && truncated && !clean.endsWith('...') ? `${clean}...` : clean,
+    diagnosticHint: '',
+    requestedFilename: null,
+    availableFiles: [],
+  };
 }
 
 export class TngSpectraNotFoundError extends Error {
@@ -634,9 +1086,10 @@ export function classifyTngHttpError(
   status: number,
   serverDetail?: string,
   diagnosticHint?: string,
+  extraSecrets?: readonly string[],
 ): TngHttpErrorInfo {
-  const detail = serverDetail?.trim() ?? '';
-  const customHint = diagnosticHint?.trim() ?? '';
+  const detail = serverDetail ? sanitizeApiErrorText(serverDetail, extraSecrets) : '';
+  const customHint = diagnosticHint ? sanitizeApiErrorText(diagnosticHint, extraSecrets) : '';
 
   if (status === 401) {
     const hint =
@@ -758,12 +1211,85 @@ export function classifyTngHttpError(
   };
 }
 
-function parseRetryAfterMs(headers: Headers): number {
-  const raw = headers.get('Retry-After')?.trim();
+function parseRetryAfterMs(headers: Headers | undefined | null): number {
+  const raw = headers?.get?.('Retry-After')?.trim();
   if (!raw) return 0;
   const secs = Number(raw);
-  if (!Number.isFinite(secs) || secs < 0) return 0;
-  return Math.min(10_000, Math.round(secs * 1000));
+  if (Number.isFinite(secs)) {
+    if (secs < 0) return 0;
+    return Math.min(10_000, Math.round(secs * 1000));
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? Math.min(10_000, Math.round(delta)) : 0;
+  }
+  return 0;
+}
+
+async function fetchWithRetryBackoffCore<T>(
+  url: string,
+  init: RequestInit,
+  opts: TngSpectraClientOptions | undefined,
+  consume?: (res: Response, signal: AbortSignal | undefined) => Promise<T>,
+): Promise<T | Response> {
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const rawRetries = Number(opts?.maxRetries ?? 0);
+  const maxRetries = Number.isFinite(rawRetries)
+    ? Math.max(0, Math.min(4, Math.floor(rawRetries)))
+    : 0;
+  const rawDelay = Number(opts?.retryDelayMs ?? 250);
+  const baseDelayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(30_000, rawDelay)) : 250;
+  const timeoutMs = Number(opts?.timeoutMs ?? 0);
+
+  const external = linkAbortAndTimeout([init.signal, opts?.signal], 0);
+  let transferredCleanup = false;
+  try {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      if (external.signal?.aborted) {
+        throw makeAbortError(external.signal.reason);
+      }
+      const attemptAbort = linkAbortAndTimeout([external.signal], timeoutMs);
+      try {
+        const attemptInit = attemptAbort.signal ? { ...init, signal: attemptAbort.signal } : init;
+        const res = await doFetch(url, attemptInit);
+        const isTransient =
+          res.status === 429 ||
+          res.status === 500 ||
+          res.status === 502 ||
+          res.status === 503 ||
+          res.status === 504;
+        if (!isTransient || attempt === maxRetries) {
+          if (consume) {
+            return await consume(res, attemptAbort.signal);
+          }
+          const wrapped = attachSignalCleanupToResponse(res, attemptAbort.signal, () => {
+            attemptAbort.cleanup();
+            external.cleanup();
+          });
+          transferredCleanup = true;
+          return wrapped;
+        }
+        await res.body?.cancel?.().catch(() => undefined);
+        const retryAfterMs =
+          res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
+        const delayMs = Math.max(baseDelayMs * Math.pow(2, attempt), retryAfterMs);
+        if (delayMs > 0) {
+          attemptAbort.cleanup();
+          await sleepWithAbort(delayMs, external.signal);
+        }
+      } finally {
+        if (!transferredCleanup) {
+          attemptAbort.cleanup();
+        }
+      }
+    }
+    throw new Error('Request failed before receiving a response');
+  } finally {
+    if (!transferredCleanup) {
+      external.cleanup();
+    }
+  }
 }
 
 /**
@@ -774,64 +1300,48 @@ export async function fetchWithRetryBackoff(
   init: RequestInit,
   opts?: TngSpectraClientOptions,
 ): Promise<Response> {
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const maxRetries = Math.max(0, Math.min(4, Math.floor(opts?.maxRetries ?? 0)));
-  const baseDelayMs = Math.max(0, opts?.retryDelayMs ?? 250);
-
-  let lastRes: Response | null = null;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    const res = await doFetch(url, init);
-    lastRes = res;
-    const isTransient =
-      res.status === 429 ||
-      res.status === 500 ||
-      res.status === 502 ||
-      res.status === 503 ||
-      res.status === 504;
-    if (!isTransient || attempt === maxRetries) {
-      return res;
-    }
-    const retryAfterMs =
-      res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers) : 0;
-    const delayMs = Math.max(baseDelayMs * Math.pow(2, attempt), retryAfterMs);
-    if (delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-  return lastRes!;
+  return (await fetchWithRetryBackoffCore(url, init, opts)) as Response;
 }
 
-async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promise<T> {
-  if (!res.ok) {
-    let detail = '';
-    let diagnosticHint = '';
-    let requestedFilename: string | null = null;
-    let availableFiles: TngSpectraFileEntry[] = [];
-    try {
-      const body = (await res.json()) as {
-        error?: string;
-        message?: string;
-        diagnostic_hint?: string;
-        requested_filename?: string;
-        available_files?: TngSpectraFileEntry[];
-      };
-      if (typeof body.error === 'string' && body.error.trim()) {
-        detail = body.error.trim();
-      } else if (typeof body.message === 'string' && body.message.trim()) {
-        detail = body.message.trim();
-      }
-      if (typeof body.diagnostic_hint === 'string' && body.diagnostic_hint.trim()) {
-        diagnosticHint = body.diagnostic_hint.trim();
-      }
-      if (typeof body.requested_filename === 'string' && body.requested_filename.trim()) {
-        requestedFilename = body.requested_filename.trim();
-      }
-      if (Array.isArray(body.available_files)) {
-        availableFiles = body.available_files;
-      }
-    } catch {
-      // keep HTTP status message
+async function fetchWithRetryBackoffAndConsume<T>(
+  url: string,
+  init: RequestInit,
+  opts: TngSpectraClientOptions | undefined,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
+  return (await fetchWithRetryBackoffCore(url, init, opts, (res, signal) =>
+    raceBodyWithAbort(consume(res), res, signal),
+  )) as T;
+}
+
+async function fetchSingleWithSignal<T>(
+  url: string,
+  init: RequestInit,
+  opts: TngSpectraClientOptions | undefined,
+  consume: (res: Response) => Promise<T>,
+): Promise<T> {
+  const doFetch = opts?.fetchImpl ?? fetch;
+  const timeoutMs = Number(opts?.timeoutMs ?? 0);
+  const linked = linkAbortAndTimeout([init.signal, opts?.signal], timeoutMs);
+  try {
+    if (linked.signal?.aborted) {
+      throw makeAbortError(linked.signal.reason);
     }
+    const res = await doFetch(url, linked.signal ? { ...init, signal: linked.signal } : init);
+    return await raceBodyWithAbort(consume(res), res, linked.signal);
+  } finally {
+    linked.cleanup();
+  }
+}
+
+async function parseJsonOrThrow<T>(
+  res: Response,
+  fallbackPrefix: string,
+  extraSecrets?: readonly string[],
+): Promise<T> {
+  if (!res.ok) {
+    const { detail, diagnosticHint, requestedFilename, availableFiles } =
+      await parseErrorResponseBody(res, extraSecrets);
     if (res.status === 404 && (requestedFilename || availableFiles.length > 0)) {
       throw new TngSpectraNotFoundError(
         detail || `${fallbackPrefix} (HTTP 404)`,
@@ -849,12 +1359,17 @@ async function parseJsonOrThrow<T>(res: Response, fallbackPrefix: string): Promi
       res.status === 503 ||
       res.status === 504
     ) {
-      const classified = classifyTngHttpError(res.status, detail || undefined, diagnosticHint || undefined);
+      const classified = classifyTngHttpError(
+        res.status,
+        detail || undefined,
+        diagnosticHint || undefined,
+        extraSecrets,
+      );
       throw new Error(classified.message);
     }
     throw new Error(detail || `${fallbackPrefix} (HTTP ${res.status})`);
   }
-  return (await res.json()) as T;
+  return readJsonPayload<T>(res, fallbackPrefix);
 }
 
 // ============================================================================
@@ -865,15 +1380,15 @@ export async function fetchTngSpectraCatalog(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCatalog> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/catalog`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
     },
     opts,
+    (res) => parseJsonOrThrow<TngSpectraCatalog>(res, 'Failed to fetch TNG SALSA catalog'),
   );
-  return parseJsonOrThrow<TngSpectraCatalog>(res, 'Failed to fetch TNG SALSA catalog');
 }
 
 export async function fetchTngSpectraFiles(
@@ -893,15 +1408,20 @@ export async function fetchTngSpectraFiles(
   if (query.include_integrals) params.set('include_integrals', 'true');
   if (query.source) params.set('source', query.source);
 
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/files?${params.toString()}`,
     {
       method: 'GET',
       headers: resolveHeaders(apiKey, false),
     },
     opts,
+    (res) =>
+      parseJsonOrThrow<TngSpectraFilesResponse>(
+        res,
+        'Failed to list TNG SALSA files',
+        extraSecretsForKey(apiKey),
+      ),
   );
-  return parseJsonOrThrow<TngSpectraFilesResponse>(res, 'Failed to list TNG SALSA files');
 }
 
 export async function fetchTngSpectrum(
@@ -910,7 +1430,7 @@ export async function fetchTngSpectrum(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectrumPayload> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/fetch`,
     {
       method: 'POST',
@@ -918,8 +1438,13 @@ export async function fetchTngSpectrum(
       body: JSON.stringify(req),
     },
     opts,
+    (res) =>
+      parseJsonOrThrow<TngSpectrumPayload>(
+        res,
+        'Failed to fetch TNG SALSA spectrum',
+        extraSecretsForKey(apiKey),
+      ),
   );
-  return parseJsonOrThrow<TngSpectrumPayload>(res, 'Failed to fetch TNG SALSA spectrum');
 }
 
 export async function fetchTngSightlines(
@@ -928,7 +1453,7 @@ export async function fetchTngSightlines(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraSightlinesResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/sightlines`,
     {
       method: 'POST',
@@ -936,8 +1461,13 @@ export async function fetchTngSightlines(
       body: JSON.stringify(req),
     },
     opts,
+    (res) =>
+      parseJsonOrThrow<TngSpectraSightlinesResponse>(
+        res,
+        'Failed to match TNG SALSA sightlines',
+        extraSecretsForKey(apiKey),
+      ),
   );
-  return parseJsonOrThrow<TngSpectraSightlinesResponse>(res, 'Failed to match TNG SALSA sightlines');
 }
 
 export async function loadLocalTngSpectra(
@@ -945,30 +1475,34 @@ export async function loadLocalTngSpectra(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectrumPayload | TngSpectraInspectLocalResponse | TngSpectraSightlinesResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/load-local`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(req),
-  });
-  return parseJsonOrThrow<
-    TngSpectrumPayload | TngSpectraInspectLocalResponse | TngSpectraSightlinesResponse
-  >(res, 'Failed to load local SALSA HDF5 file');
+  return fetchSingleWithSignal(
+    `${base}/api/tng/spectra/load-local`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    },
+    opts,
+    (res) =>
+      parseJsonOrThrow<
+        TngSpectrumPayload | TngSpectraInspectLocalResponse | TngSpectraSightlinesResponse
+      >(res, 'Failed to load local SALSA HDF5 file'),
+  );
 }
 
 export async function fetchTngSpectraCache(
   opts?: TngSpectraClientOptions,
 ): Promise<TngSpectraCacheResponse> {
   const base = opts?.apiBase ?? API_BASE;
-  const res = await fetchWithRetryBackoff(
+  return fetchWithRetryBackoffAndConsume(
     `${base}/api/tng/spectra/cache`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
     },
     opts,
+    (res) => parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache'),
   );
-  return parseJsonOrThrow<TngSpectraCacheResponse>(res, 'Failed to read TNG SALSA cache');
 }
 
 export async function startTngArchiveDownload(
@@ -977,15 +1511,20 @@ export async function startTngArchiveDownload(
   opts?: TngSpectraClientOptions,
 ): Promise<TngArchiveDownloadJob> {
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/download-archive`, {
-    method: 'POST',
-    headers: resolveHeaders(apiKey, true),
-    body: JSON.stringify(req),
-  });
-  return parseJsonOrThrow<TngArchiveDownloadJob>(
-    res,
-    'Failed to start TNG SALSA HDF5 archive download',
+  return fetchSingleWithSignal(
+    `${base}/api/tng/spectra/download-archive`,
+    {
+      method: 'POST',
+      headers: resolveHeaders(apiKey, true),
+      body: JSON.stringify(req),
+    },
+    opts,
+    (res) =>
+      parseJsonOrThrow<TngArchiveDownloadJob>(
+        res,
+        'Failed to start TNG SALSA HDF5 archive download',
+        extraSecretsForKey(apiKey),
+      ),
   );
 }
 
@@ -993,22 +1532,23 @@ export async function pollTngArchiveDownload(
   jobId: string,
   opts?: TngSpectraClientOptions,
 ): Promise<TngArchiveDownloadJob> {
-  const trimmed = jobId.trim();
-  if (!trimmed) {
+  const trimmed = typeof jobId === 'string' ? jobId.trim() : '';
+  if (!trimmed || trimmed === '.' || trimmed === '..' || hasAsciiControlChar(trimmed)) {
     throw new Error('Archive download job ID is required');
   }
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(
+  return fetchSingleWithSignal(
     `${base}/api/tng/spectra/download-archive/${encodeURIComponent(trimmed)}`,
     {
       method: 'GET',
       headers: { Accept: 'application/json' },
     },
-  );
-  return parseJsonOrThrow<TngArchiveDownloadJob>(
-    res,
-    'Failed to poll TNG SALSA HDF5 archive download',
+    opts,
+    (res) =>
+      parseJsonOrThrow<TngArchiveDownloadJob>(
+        res,
+        'Failed to poll TNG SALSA HDF5 archive download',
+      ),
   );
 }
 
@@ -1072,55 +1612,56 @@ export async function exportTngSightlines(
 ): Promise<TngSightlinesExportResult> {
   const format: TngSightlineExportFormat = req.format === 'json' ? 'json' : 'csv';
   const base = opts?.apiBase ?? API_BASE;
-  const doFetch = opts?.fetchImpl ?? fetch;
-  const res = await doFetch(`${base}/api/tng/spectra/export-sightlines`, {
-    method: 'POST',
-    headers: resolveHeaders(apiKey, true),
-    body: JSON.stringify({ ...req, format }),
-  });
-
-  if (!res.ok) {
-    let detail = `Failed to export TNG SALSA sightlines (HTTP ${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string; message?: string };
-      if (typeof body.error === 'string' && body.error.trim()) {
-        detail = body.error.trim();
-      } else if (typeof body.message === 'string' && body.message.trim()) {
-        detail = body.message.trim();
+  const extraSecrets = extraSecretsForKey(apiKey);
+  return fetchSingleWithSignal(
+    `${base}/api/tng/spectra/export-sightlines`,
+    {
+      method: 'POST',
+      headers: resolveHeaders(apiKey, true),
+      body: JSON.stringify({ ...req, format }),
+    },
+    opts,
+    async (res) => {
+      if (!res.ok) {
+        const { detail } = await parseErrorResponseBody(res, extraSecrets);
+        throw new Error(
+          detail || `Failed to export TNG SALSA sightlines (HTTP ${res.status})`,
+        );
       }
-    } catch {
-      // keep HTTP status message
-    }
-    throw new Error(detail);
-  }
 
-  const text = await res.text();
-  const simTag = (req.sim ?? 'TNG50-1').replace(/[^A-Za-z0-9_-]/g, '_');
-  const fallbackName = `tng_salsa_sightlines_${simTag}.${format}`;
-  const filename = parseContentDispositionFilename(
-    res.headers.get('content-disposition'),
-    fallbackName,
+      const text = await res.text();
+      const simTag = (req.sim ?? 'TNG50-1').replace(/[^A-Za-z0-9_-]/g, '_');
+      const fallbackName = `tng_salsa_sightlines_${simTag}.${format}`;
+      const filename = parseContentDispositionFilename(
+        res.headers.get('content-disposition'),
+        fallbackName,
+      );
+      const contentType =
+        res.headers.get('content-type') ??
+        (format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8');
+
+      let parsedJson: TngSightlinesExportJson | null = null;
+      if (format === 'json') {
+        try {
+          const parsed: unknown = JSON.parse(text);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Server returned invalid JSON for sightline export');
+          }
+          parsedJson = parsed as TngSightlinesExportJson;
+        } catch {
+          throw new Error('Server returned invalid JSON for sightline export');
+        }
+      }
+
+      return {
+        format,
+        filename,
+        contentType,
+        text,
+        json: parsedJson,
+      };
+    },
   );
-  const contentType =
-    res.headers.get('content-type') ??
-    (format === 'json' ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8');
-
-  let parsedJson: TngSightlinesExportJson | null = null;
-  if (format === 'json') {
-    try {
-      parsedJson = JSON.parse(text) as TngSightlinesExportJson;
-    } catch {
-      throw new Error('Server returned invalid JSON for sightline export');
-    }
-  }
-
-  return {
-    format,
-    filename,
-    contentType,
-    text,
-    json: parsedJson,
-  };
 }
 
 // ============================================================================
@@ -1166,20 +1707,23 @@ export function salsaPayloadToIonSpectra(payload: TngSpectrumPayload): IonSpectr
   const usedIds = new Set<string>();
 
   for (const line of payload.lines) {
-    if (!Array.isArray(line.velocity_kms) || line.velocity_kms.length < 2) continue;
+    if (!line || typeof line !== 'object' || !Array.isArray(line.velocity_kms) || line.velocity_kms.length < 2) {
+      continue;
+    }
 
     const baseId = line.cgs_ion && !usedIds.has(line.cgs_ion) ? line.cgs_ion : line.line_name;
     usedIds.add(baseId);
 
     const velocity = Float32Array.from(line.velocity_kms);
-    const intrinsic =
-      Array.isArray(line.flux_true) && line.flux_true.length === velocity.length
-        ? Float32Array.from(line.flux_true)
-        : Float32Array.from(line.flux_lsf);
-    const lsf =
-      Array.isArray(line.flux_lsf) && line.flux_lsf.length === velocity.length
-        ? Float32Array.from(line.flux_lsf)
-        : new Float32Array(intrinsic);
+    const hasTrue = Array.isArray(line.flux_true) && line.flux_true.length === velocity.length;
+    const hasLsf = Array.isArray(line.flux_lsf) && line.flux_lsf.length === velocity.length;
+    if (!hasTrue && !hasLsf) continue;
+    const intrinsic = hasTrue
+      ? Float32Array.from(line.flux_true)
+      : Float32Array.from(line.flux_lsf);
+    const lsf = hasLsf
+      ? Float32Array.from(line.flux_lsf)
+      : new Float32Array(intrinsic);
 
     const logNTotal = Number.isFinite(line.log10_n_cm2) ? line.log10_n_cm2 : 0;
     const ewMilliA = Number.isFinite(line.ew_rest_a) ? Math.max(0, line.ew_rest_a * 1000) : 0;
@@ -1213,10 +1757,14 @@ export function salsaSightlinesToHostedEntries(
   context?: { sim?: string; config?: string; instrument?: string; ion?: string },
 ): HostedSightlineEntry[] {
   if (!Array.isArray(sightlines) || sightlines.length === 0) return [];
-  return sightlines.map((entry, idx) => {
+  const out: HostedSightlineEntry[] = [];
+  for (let idx = 0; idx < sightlines.length; idx += 1) {
+    const entry = sightlines[idx];
+    if (!entry || typeof entry !== 'object' || !entry.cutout_geometry) continue;
     const logNMap: Record<string, number> = {};
     const wKmsMap: Record<string, number> = {};
     for (const [lineName, metrics] of Object.entries(entry.lines ?? {})) {
+      if (!metrics || typeof metrics !== 'object') continue;
       if (typeof metrics.log10_n_cm2 === 'number' && Number.isFinite(metrics.log10_n_cm2)) {
         logNMap[lineName] = metrics.log10_n_cm2;
       }
@@ -1224,7 +1772,7 @@ export function salsaSightlinesToHostedEntries(
         wKmsMap[lineName] = metrics.v90_kms;
       }
     }
-    return {
+    out.push({
       id: `salsa_r${entry.ray_index}`,
       orientation: context?.config ?? 'n1000d2-fullbox',
       b_kpc: entry.b_kpc,
@@ -1235,9 +1783,10 @@ export function salsaSightlinesToHostedEntries(
       p1: entry.cutout_geometry.p1_kpc,
       logN: Object.keys(logNMap).length > 0 ? logNMap : undefined,
       W_kms: Object.keys(wKmsMap).length > 0 ? wKmsMap : undefined,
-      rank: idx + 1,
-    };
-  });
+      rank: out.length + 1,
+    });
+  }
+  return out;
 }
 
 /**
@@ -1675,14 +2224,19 @@ export function resolveActiveCutoutPosForSelection(
   activeCutout: ActiveTngCutoutPos | null | undefined,
   target: Pick<SalsaArchiveSelection, 'sim' | 'snap'>,
 ): [number, number, number] | null {
-  if (!activeCutout) return null;
-  if (activeCutout.sim.trim() !== target.sim.trim()) return null;
+  if (!activeCutout || !Array.isArray(activeCutout.posCkpcH) || activeCutout.posCkpcH.length !== 3) {
+    return null;
+  }
+  const [x, y, z] = activeCutout.posCkpcH;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  if (!target || typeof activeCutout.sim !== 'string' || typeof target.sim !== 'string') {
+    return null;
+  }
+  const activeSim = activeCutout.sim.trim();
+  const targetSim = target.sim.trim();
+  if (!activeSim || activeSim !== targetSim) return null;
   if (activeCutout.snap !== target.snap) return null;
-  return [
-    activeCutout.posCkpcH[0],
-    activeCutout.posCkpcH[1],
-    activeCutout.posCkpcH[2],
-  ];
+  return [x, y, z];
 }
 
 /**
@@ -1690,11 +2244,11 @@ export function resolveActiveCutoutPosForSelection(
  */
 export function salsaArchiveSelectionKey(sel: SalsaArchiveSelection): string {
   return [
-    sel.sim.trim(),
+    typeof sel.sim === 'string' ? sel.sim.trim() : '',
     String(sel.snap),
-    sel.config.trim(),
-    sel.instrument.trim(),
-    sel.ion.trim(),
+    typeof sel.config === 'string' ? sel.config.trim() : '',
+    typeof sel.instrument === 'string' ? sel.instrument.trim() : '',
+    typeof sel.ion === 'string' ? sel.ion.trim() : '',
   ].join('|');
 }
 

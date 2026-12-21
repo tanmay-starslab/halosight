@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import {
   buildSalsaProvenanceLabel,
   buildSalsaSpectraOnlyProvenance,
+  classifyTngHttpError,
   exportTngSightlines,
   FALLBACK_SALSA_CATALOG,
   FALLBACK_SALSA_CONFIGS,
@@ -1260,5 +1261,463 @@ describe('PR #459 follow-up: stale SALSA local path and matched sightline invali
     assert.equal(res.status, 200);
     assert.equal(calls, 3);
     assert.ok(Date.now() - t0 >= 15, 'Retry-After header must delay backoff');
+  });
+});
+
+describe('R8 hardening: abort/timeout cleanup, secret redaction, safe JSON parsing, and corrupt payloads', () => {
+  it('aborts promptly during Retry-After sleep, rejects pre-aborted signals, handles NaN retries, and times out hanging attempts', async () => {
+    // Pre-aborted opts.signal never calls fetch
+    const pre = new AbortController();
+    pre.abort();
+    let preCalls = 0;
+    await assert.rejects(
+      () =>
+        fetchWithRetryBackoff(
+          'http://127.0.0.1:19150/api/tng/spectra/catalog',
+          { method: 'GET' },
+          {
+            signal: pre.signal,
+            fetchImpl: async () => {
+              preCalls += 1;
+              return new Response('{}', { status: 200 });
+            },
+          },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+    assert.equal(preCalls, 0);
+
+    // Partial-abort linking cleans up listener on unaborted signal
+    const unaborted = new AbortController();
+    const aborted = new AbortController();
+    aborted.abort();
+    let removed = 0;
+    const origRemove = unaborted.signal.removeEventListener.bind(unaborted.signal);
+    unaborted.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+      removed += 1;
+      origRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+    await assert.rejects(
+      () =>
+        fetchWithRetryBackoff(
+          'http://127.0.0.1:19150/api/tng/spectra/catalog',
+          { method: 'GET', signal: unaborted.signal },
+          { signal: aborted.signal, fetchImpl: async () => new Response('{}', { status: 200 }) },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'AbortError',
+    );
+    assert.ok(removed >= 1, 'listener on unaborted signal must be removed when a sibling signal is already aborted');
+
+    // Aborting during a 10s Retry-After backoff cancels sleep immediately and stops retrying
+    const ctrl = new AbortController();
+    let retryCalls = 0;
+    const t0 = Date.now();
+    const cancelTimer = setTimeout(() => ctrl.abort(), 25);
+    try {
+      await assert.rejects(
+        () =>
+          fetchWithRetryBackoff(
+            'http://127.0.0.1:19150/api/tng/spectra/catalog',
+            { method: 'GET' },
+            {
+              maxRetries: 2,
+              retryDelayMs: 5000,
+              signal: ctrl.signal,
+              fetchImpl: async () => {
+                retryCalls += 1;
+                return new Response('busy', { status: 429, headers: { 'Retry-After': '10' } });
+              },
+            },
+          ),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+    } finally {
+      clearTimeout(cancelTimer);
+    }
+    assert.equal(retryCalls, 1);
+    assert.ok(Date.now() - t0 < 1000, 'backoff sleep must abort promptly');
+
+    // NaN maxRetries/retryDelayMs safely executes one attempt
+    let nanCalls = 0;
+    const nanRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET' },
+      {
+        maxRetries: Number.NaN,
+        retryDelayMs: Number.NaN,
+        fetchImpl: async () => {
+          nanCalls += 1;
+          return new Response('{}', { status: 200 });
+        },
+      },
+    );
+    assert.equal(nanRes.status, 200);
+    assert.equal(nanCalls, 1);
+
+    // Per-attempt timeout aborts hanging fetchImpl with TimeoutError
+    await assert.rejects(
+      () =>
+        fetchWithRetryBackoff(
+          'http://127.0.0.1:19150/api/tng/spectra/catalog',
+          { method: 'GET' },
+          {
+            timeoutMs: 25,
+            fetchImpl: async (_url, init) =>
+              new Promise<Response>((_res, reject) => {
+                init?.signal?.addEventListener(
+                  'abort',
+                  () => reject(init.signal?.reason ?? new Error('aborted')),
+                  { once: true },
+                );
+              }),
+          },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    );
+  });
+
+  it('redacts API keys/tokens in non-2xx JSON and plain-text errors and suppresses HTML bodies', async () => {
+    const customKey = 'tng_custom_key_abc123456';
+    const bearer = 'Bearer super_secret_bearer_token_99';
+
+    // classifyTngHttpError redacts secrets directly
+    const classified = classifyTngHttpError(
+      403,
+      `Bad header ${bearer} key=${customKey}`,
+      `Retry with x-tng-api-key=${customKey}`,
+      [customKey],
+    );
+    assert.ok(!classified.message.includes('super_secret_bearer_token_99'));
+    assert.ok(!classified.message.includes(customKey));
+    assert.ok(!classified.hint.includes(customKey));
+
+    // fetchTngSpectrum redacts caller apiKey from JSON error
+    await assert.rejects(
+      () =>
+        fetchTngSpectrum(
+          { sim: 'TNG50-1', snap: 99, ion: 'OVI', index: 0 },
+          customKey,
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({ error: `Invalid key ${customKey} (${bearer})` }),
+                { status: 401, headers: { 'Content-Type': 'application/json' } },
+              ),
+          },
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes(customKey), `API key leaked: ${msg}`);
+        assert.ok(!msg.includes('super_secret_bearer_token_99'), `bearer leaked: ${msg}`);
+        assert.ok(msg.includes('[redacted]'));
+        return true;
+      },
+    );
+
+    // HTML error body is suppressed rather than echoed raw
+    await assert.rejects(
+      () =>
+        fetchTngSpectraCatalog({
+          apiBase: 'http://127.0.0.1:19150',
+          fetchImpl: async () =>
+            new Response('<html><body>Internal Oops</body></html>', {
+              status: 503,
+              headers: { 'Content-Type': 'text/html' },
+            }),
+        }),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes('<html>'));
+        assert.ok(msg.includes('HTTP 503'));
+        return true;
+      },
+    );
+
+    // 2xx HTML or malformed JSON rejected safely
+    await assert.rejects(
+      () =>
+        fetchTngSpectraCatalog({
+          apiBase: 'http://127.0.0.1:19150',
+          fetchImpl: async () =>
+            new Response('<html>login</html>', {
+              status: 200,
+              headers: { 'Content-Type': 'text/html' },
+            }),
+        }),
+      /Expected JSON but received HTML/,
+    );
+    await assert.rejects(
+      () =>
+        loadLocalTngSpectra(
+          { path: '/tmp/test.hdf5', action: 'inspect' },
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            fetchImpl: async () =>
+              new Response('{broken', {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+          },
+        ),
+      /Malformed JSON response/,
+    );
+
+    // exportTngSightlines redacts custom key on error, rejects non-object JSON 2xx, and supports abort
+    await assert.rejects(
+      () =>
+        exportTngSightlines(
+          { format: 'csv', sim: 'TNG50-1', sightlines: makeSampleSightlines() },
+          customKey,
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            fetchImpl: async () =>
+              new Response(`Proxy rejected ${customKey}`, {
+                status: 403,
+                headers: { 'Content-Type': 'text/plain' },
+              }),
+          },
+        ),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.ok(!msg.includes(customKey), `API key leaked in export error: ${msg}`);
+        assert.ok(msg.includes('[redacted]'));
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        exportTngSightlines(
+          { format: 'json', sim: 'TNG50-1', sightlines: makeSampleSightlines() },
+          '',
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            fetchImpl: async () =>
+              new Response('[]', {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+          },
+        ),
+      /invalid JSON/i,
+    );
+
+    await assert.rejects(() => pollTngArchiveDownload('job\n123'), /job ID is required/i);
+    await assert.rejects(() => pollTngArchiveDownload('.'), /job ID is required/i);
+    await assert.rejects(() => pollTngArchiveDownload('..'), /job ID is required/i);
+  });
+
+  it('keeps timeout and caller abort signals active through streaming response body consumption', async () => {
+    const encoder = new TextEncoder();
+    const makeSlowStreamFetch = (delayMs: number, onAbortSeen: () => void): typeof fetch =>
+      (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let done = false;
+            const timer = setTimeout(() => {
+              if (done) return;
+              done = true;
+              controller.enqueue(encoder.encode(JSON.stringify({ ok: true, lines: [] })));
+              controller.close();
+            }, delayMs);
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                onAbortSeen();
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                controller.error(init.signal?.reason ?? new Error('aborted'));
+              },
+              { once: true },
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+    // 1) timeoutMs must abort stalled body reads for both fetchTngSpectrum and direct fetchWithRetryBackoff
+    let wrapperTimeoutAbortSeen = false;
+    await assert.rejects(
+      () =>
+        fetchTngSpectrum(
+          { sim: 'TNG50-1', snap: 99, ion: 'OVI', index: 0 },
+          '',
+          {
+            apiBase: 'http://127.0.0.1:19150',
+            timeoutMs: 25,
+            fetchImpl: makeSlowStreamFetch(80, () => {
+              wrapperTimeoutAbortSeen = true;
+            }),
+          },
+        ),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    );
+    assert.equal(wrapperTimeoutAbortSeen, true);
+
+    let directTimeoutAbortSeen = false;
+    const directTimeoutRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET' },
+      {
+        timeoutMs: 25,
+        fetchImpl: makeSlowStreamFetch(80, () => {
+          directTimeoutAbortSeen = true;
+        }),
+      },
+    );
+    await assert.rejects(
+      () => directTimeoutRes.json(),
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+    );
+    assert.equal(directTimeoutAbortSeen, true);
+
+    // 2) Caller abort via opts.signal (wrapper) and init.signal (direct fetchWithRetryBackoff) during body read
+    const wrapperCtrl = new AbortController();
+    let wrapperAbortSeen = false;
+    const wrapperTimer = setTimeout(() => wrapperCtrl.abort(), 10);
+    try {
+      await assert.rejects(
+        () =>
+          fetchTngSpectrum(
+            { sim: 'TNG50-1', snap: 99, ion: 'OVI', index: 0 },
+            '',
+            {
+              apiBase: 'http://127.0.0.1:19150',
+              signal: wrapperCtrl.signal,
+              fetchImpl: makeSlowStreamFetch(80, () => {
+                wrapperAbortSeen = true;
+              }),
+            },
+          ),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+    } finally {
+      clearTimeout(wrapperTimer);
+    }
+    assert.equal(wrapperAbortSeen, true);
+
+    const directCtrl = new AbortController();
+    let directAbortSeen = false;
+    const directRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET', signal: directCtrl.signal },
+      {
+        fetchImpl: makeSlowStreamFetch(80, () => {
+          directAbortSeen = true;
+        }),
+      },
+    );
+    const directTimer = setTimeout(() => directCtrl.abort(), 10);
+    try {
+      await assert.rejects(
+        () => directRes.json(),
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+    } finally {
+      clearTimeout(directTimer);
+    }
+    assert.equal(directAbortSeen, true);
+
+    // 3) Reader consumption on direct fetchWithRetryBackoff succeeds and cleans up listeners
+    const cleanCtrl = new AbortController();
+    const cleanRes = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/catalog',
+      { method: 'GET', signal: cleanCtrl.signal },
+      {
+        timeoutMs: 500,
+        fetchImpl: makeSlowStreamFetch(5, () => {}),
+      },
+    );
+    const reader = cleanRes.body!.getReader();
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) chunks.push(value);
+    }
+    const text = new TextDecoder().decode(Buffer.concat(chunks.map((c) => Buffer.from(c))));
+    assert.equal(JSON.parse(text).ok, true);
+  });
+
+  it('guards converters against corrupt lines, mismatched flux arrays, missing geometry, and non-finite coords', () => {
+    const payload = makeSamplePayload({
+      lines: [
+        null as unknown as TemetConvertedLine,
+        makeLine({
+          line_name: 'BAD_FLUX',
+          velocity_kms: [-100, 0, 100],
+          flux_true: undefined as unknown as number[],
+          flux_lsf: undefined as unknown as number[],
+        }),
+        makeLine({
+          line_name: 'BAD_LEN',
+          velocity_kms: [-100, 0, 100],
+          flux_true: [1],
+          flux_lsf: [1, 0.5],
+        }),
+        makeLine({
+          line_name: 'OVI_1031',
+          ion_key: 'OVI',
+          cgs_ion: 'OVI',
+          lambda0_a: 1031.9261,
+          velocity_kms: [-100, 0, 100],
+          flux_true: undefined as unknown as number[],
+          flux_lsf: [1, 0.4, 1],
+        }),
+      ],
+    });
+    const spectra = salsaPayloadToIonSpectra(payload);
+    assert.equal(spectra.length, 1);
+    assert.equal(spectra[0].ionId, 'OVI');
+
+    const badSightlines = [
+      null as unknown as TngSightlineEntry,
+      { ...makeSampleSightlines()[0], cutout_geometry: undefined as unknown as TngSightlineEntry['cutout_geometry'] },
+      {
+        ...makeSampleSightlines()[0],
+        lines: {
+          BAD: null as unknown as TngSightlineEntry['lines'][string],
+          OVI_1031: { ew_obs_a: 0.1, ew_rest_a: 0.1, n_cm2: 1e14, log10_n_cm2: 14.0, v90_kms: 80 },
+        },
+      },
+    ];
+    const hosted = salsaSightlinesToHostedEntries(badSightlines);
+    assert.equal(hosted.length, 1);
+    assert.equal(hosted[0].rank, 1);
+    assert.equal(hosted[0].logN?.OVI_1031, 14.0);
+
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 'TNG50-1', snap: 99, posCkpcH: [1, Number.NaN, 3] },
+        { sim: 'TNG50-1', snap: 99 },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 'TNG50-1', snap: 99, posCkpcH: [1, 2] as unknown as [number, number, number] },
+        { sim: 'TNG50-1', snap: 99 },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 123 as unknown as string, snap: 99, posCkpcH: [1, 2, 3] },
+        { sim: 'TNG50-1', snap: 99 },
+      ),
+      null,
+    );
+    assert.equal(
+      resolveActiveCutoutPosForSelection(
+        { sim: 'TNG50-1', snap: 99, posCkpcH: [1, 2, 3] },
+        { sim: undefined as unknown as string, snap: 99 },
+      ),
+      null,
+    );
   });
 });
