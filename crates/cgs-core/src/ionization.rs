@@ -30,10 +30,16 @@ static CLOUDY_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16.bin");
 /// [`CLOUDY_ION_LUT`] (`scripts/cloudy_c23_fg20_grid.py`, see `cloudy_ions_c23_fg20_meta.json`).
 static CLOUDY_C23_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16_c23_fg20.bin");
 
-/// Embedded CLOUDY c23.01 / FG20 `O II, O III, N II` fractions `(3, 5, 56, 6, 61)`, same
-/// per-ion layout and encoding as [`CLOUDY_C23_ION_LUT`], packed from the same HDF5 grid
+/// Embedded CLOUDY c23.01 / FG20 extra grid `(5, 5, 56, 6, 61)` = 512,400 bytes containing
+/// `O II, O III, N II, H II, NE` (`NE` stored as `n_e / (NE_NORM_C23 * n_H)`), same per-row
+/// layout and encoding as [`CLOUDY_C23_ION_LUT`], packed from the same HDF5 grid
 /// (`cloudy_ions_c23_fg20_meta.json` key `extra`).
 static CLOUDY_C23_EXTRA_LUT: &[u8] = include_bytes!("../data/cloudy_ions_extra_c23_fg20.bin");
+
+/// Normalization divisor for row 4 (`NE`) of [`CLOUDY_C23_EXTRA_LUT`] (`n_e / (NE_NORM_C23 * n_H)`),
+/// matching `NE_NORM` in `scripts/cloudy_c23_fg20_grid.py` and `extra.ne_norm` in
+/// `cloudy_ions_c23_fg20_meta.json`.
+const NE_NORM_C23: f64 = 1.5;
 
 pub const CLOUDY_ION_PROVENANCE: &str =
     "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)";
@@ -805,7 +811,8 @@ impl InterpCoords4D {
     }
 
     /// Evaluate exact 4D quadrilinear interpolation in `log10(f_ion)` for `ion_idx`.
-    /// Returns `None` when all 16 bounding grid corners are quantized zero (`q == 0`).
+    /// Returns `None` when all active bounding corners or the interpolated value sit at the
+    /// quantized zero floor (`<= LOGF_MIN + 1e-12`, matching [`Self::eval_fraction_in`]).
     #[inline]
     fn eval_log10_fraction(&self, ion_idx: usize) -> Option<f64> {
         self.eval_log10_fraction_in(CLOUDY_ION_LUT, ion_idx)
@@ -851,7 +858,8 @@ impl InterpCoords4D {
             let m110 = decode_u8_logf(q0110);
             let m11 = m110 + (decode_u8_logf(q0111) - m110) * ft;
             let nh01 = m10 + (m11 - m10) * fz;
-            return Some((nh00 + (nh01 - nh00) * fnh).clamp(LOGF_MIN, LOGF_MAX));
+            let val = (nh00 + (nh01 - nh00) * fnh).clamp(LOGF_MIN, LOGF_MAX);
+            return (val > LOGF_MIN + 1e-12).then_some(val);
         }
 
         let base1 = base0 + LUT_Z_RED_STRIDE;
@@ -864,9 +872,31 @@ impl InterpCoords4D {
         let q1101 = lut[b11 + 1];
         let q1110 = lut[b11 + LUT_Z_STRIDE];
         let q1111 = lut[b11 + LUT_Z_STRIDE + 1];
+        let mask1 = q1000 | q1001 | q1010 | q1011 | q1100 | q1101 | q1110 | q1111;
+
+        // Upper redshift grid node fast path (z >= REDSHIFT_GRID[last]): ignore inactive iz_r0
+        // slice so floor-only z = 3.0 cubes return None (-inf) consistently with fz_r == 0.0.
+        if self.fz_r == 1.0 {
+            if mask1 == 0 {
+                return None;
+            }
+            let n000 = decode_u8_logf(q1000);
+            let n00 = n000 + (decode_u8_logf(q1001) - n000) * ft;
+            let n010 = decode_u8_logf(q1010);
+            let n01 = n010 + (decode_u8_logf(q1011) - n010) * ft;
+            let nh10 = n00 + (n01 - n00) * fz;
+
+            let n100 = decode_u8_logf(q1100);
+            let n10 = n100 + (decode_u8_logf(q1101) - n100) * ft;
+            let n110 = decode_u8_logf(q1110);
+            let n11 = n110 + (decode_u8_logf(q1111) - n110) * ft;
+            let nh11 = n10 + (n11 - n10) * fz;
+            let val = (nh10 + (nh11 - nh10) * fnh).clamp(LOGF_MIN, LOGF_MAX);
+            return (val > LOGF_MIN + 1e-12).then_some(val);
+        }
 
         // Fast-path exit when all 16 corners are at the quantized zero floor (common outside ion peak).
-        if (mask0 | q1000 | q1001 | q1010 | q1011 | q1100 | q1101 | q1110 | q1111) == 0 {
+        if (mask0 | mask1) == 0 {
             return None;
         }
 
@@ -896,7 +926,8 @@ impl InterpCoords4D {
         let nh11 = n10 + (n11 - n10) * fz;
         let z1 = nh10 + (nh11 - nh10) * fnh;
 
-        Some((z0 + (z1 - z0) * self.fz_r).clamp(LOGF_MIN, LOGF_MAX))
+        let val = (z0 + (z1 - z0) * self.fz_r).clamp(LOGF_MIN, LOGF_MAX);
+        (val > LOGF_MIN + 1e-12).then_some(val)
     }
 
     #[inline]
@@ -1017,8 +1048,9 @@ pub fn hii_fraction_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshi
 /// electrons from He and the metals, which the `1.16 f(H II) + 1e-4 f(H I)` closure misses in
 /// cool dense gas (#2783).
 pub fn ne_over_nh_c23(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
-    1.5 * InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
-        .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
+    NE_NORM_C23
+        * InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
+            .map_or(0.0, |c| c.eval_fraction_in(CLOUDY_C23_EXTRA_LUT, 4))
 }
 
 /// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
@@ -1599,6 +1631,9 @@ pub struct CloudyIonSlice {
     pub f_max: f64,
     pub cie_peak_log_t: f64,
     pub pie_peak_log_nh: f64,
+    /// `true` if `z` was non-finite or outside `REDSHIFT_GRID` and was clamped/sanitized.
+    #[serde(default)]
+    pub z_clamped: bool,
 }
 
 /// Query the exact embedded CLOUDY c17.03 `cloudy_ions_16.bin` LUT across the full
@@ -1622,10 +1657,11 @@ pub fn ion_fraction_slice_with_model(
     model: IonizationModel,
 ) -> Option<CloudyIonSlice> {
     let ion = IonId::from_name(ion_name)?;
-    let z_eff = if z.is_finite() {
-        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+    let (z_eff, z_clamped) = if z.is_finite() {
+        let v = z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        (v, v != z)
     } else {
-        0.0
+        (REDSHIFT_GRID[0], true)
     };
 
     let log_nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
@@ -1727,6 +1763,7 @@ pub fn ion_fraction_slice_with_model(
         f_max,
         cie_peak_log_t,
         pie_peak_log_nh,
+        z_clamped,
     })
 }
 
@@ -1758,6 +1795,12 @@ pub struct CloudyIonRatio {
     pub pie_log_ratio_max: f64,
     pub pie_peak_log_ratio: f64,
     pub pie_peak_log_nh: f64,
+    /// `true` if `z` or `log_z_sun` was non-finite or clamped by the 4D LUT / abundance limits.
+    #[serde(default)]
+    pub clamped: bool,
+    /// Names of any clamped or sanitized axes (subset of `["z", "log_z"]`).
+    #[serde(default)]
+    pub clamped_axes: Vec<String>,
 }
 
 use crate::math_util::sorted_percentile;
@@ -1797,16 +1840,29 @@ pub fn compute_cloudy_ion_ratio_with_model(
     let den_spec = den_id.spec();
     let is_identity = num_id == den_id;
 
+    let mut clamped_axes = Vec::new();
     let z_eff = if z.is_finite() {
-        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+        let v = z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        if v != z {
+            clamped_axes.push("z".to_string());
+        }
+        v
     } else {
-        0.0
+        clamped_axes.push("z".to_string());
+        REDSHIFT_GRID[0]
     };
     let log_z_eff = if log_z_sun.is_finite() {
-        log_z_sun.clamp(-4.0, 2.0)
+        let v = log_z_sun.clamp(-4.0, 2.0);
+        if !(Z_MIN..=Z_MAX).contains(&log_z_sun) {
+            // Flag when either abundance scaling [-4, 2] or the 4D LUT [Z_MIN, Z_MAX] clamps.
+            clamped_axes.push("log_z".to_string());
+        }
+        v
     } else {
-        -0.5
+        clamped_axes.push("log_z".to_string());
+        Z_MIN
     };
+    let clamped = !clamped_axes.is_empty();
 
     let log_nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
     let mut nh_coords = [(0usize, 0.0_f64); NH_LEN];
@@ -2026,6 +2082,8 @@ pub fn compute_cloudy_ion_ratio_with_model(
         pie_log_ratio_max: pie_ratio_max,
         pie_peak_log_ratio: pie_ratio_peak,
         pie_peak_log_nh,
+        clamped,
+        clamped_axes,
     })
 }
 
@@ -2052,6 +2110,13 @@ pub struct CloudyIonFractionsResponse {
     #[serde(default = "default_model_provenance")]
     pub provenance: String,
     pub fractions: Vec<IonFractionPoint>,
+    /// `true` if any input coordinate (`log_nh`, `log_t`, `log_z`, `z`) was non-finite or
+    /// outside the embedded grid bounds and was clamped/sanitized to a table boundary.
+    #[serde(default)]
+    pub clamped: bool,
+    /// Names of any clamped or sanitized axes (subset of `["log_nh", "log_t", "log_z", "z"]`).
+    #[serde(default)]
+    pub clamped_axes: Vec<String>,
 }
 
 /// Evaluate all 16 CLOUDY c17.03 ionization fractions at `(log10 nH, log10 T, z)` (at solar
@@ -2075,26 +2140,48 @@ pub fn evaluate_all_ion_fractions_with_model(
     z: f64,
     model: IonizationModel,
 ) -> CloudyIonFractionsResponse {
+    let mut clamped_axes = Vec::new();
     let log_nh_eff = if log_nh.is_finite() {
-        log_nh.clamp(NH_MIN, NH_MAX)
+        let v = log_nh.clamp(NH_MIN, NH_MAX);
+        if v != log_nh {
+            clamped_axes.push("log_nh".to_string());
+        }
+        v
     } else {
+        clamped_axes.push("log_nh".to_string());
         NH_MIN
     };
     let log_t_eff = if log_t.is_finite() {
-        log_t.clamp(T_MIN, T_MAX)
+        let v = log_t.clamp(T_MIN, T_MAX);
+        if v != log_t {
+            clamped_axes.push("log_t".to_string());
+        }
+        v
     } else {
+        clamped_axes.push("log_t".to_string());
         T_MIN
     };
     let log_z_eff = if log_z_sun.is_finite() {
-        log_z_sun.clamp(Z_MIN, Z_MAX)
+        let v = log_z_sun.clamp(Z_MIN, Z_MAX);
+        if v != log_z_sun {
+            clamped_axes.push("log_z".to_string());
+        }
+        v
     } else {
-        0.0
+        clamped_axes.push("log_z".to_string());
+        Z_MIN
     };
     let z_eff = if z.is_finite() {
-        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+        let v = z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        if v != z {
+            clamped_axes.push("z".to_string());
+        }
+        v
     } else {
-        0.0
+        clamped_axes.push("z".to_string());
+        REDSHIFT_GRID[0]
     };
+    let clamped = !clamped_axes.is_empty();
 
     let coords = InterpCoords4D::from_log(log_nh_eff, log_z_eff, log_t_eff, z_eff);
     let lut = model.lut();
@@ -2125,6 +2212,8 @@ pub fn evaluate_all_ion_fractions_with_model(
         model_label: model.label().to_string(),
         provenance: model.provenance().to_string(),
         fractions,
+        clamped,
+        clamped_axes,
     }
 }
 
@@ -2418,7 +2507,8 @@ impl ExternalCloudyGridTable {
         let c11 = c110 + (c111 - c110) * fmet;
         let z1 = c10 + (c11 - c10) * fnh;
 
-        (z0 + (z1 - z0) * fz_r).clamp(LOGF_MIN, LOGF_MAX)
+        let val = if fz_r == 1.0 { z1 } else { z0 + (z1 - z0) * fz_r };
+        val.clamp(LOGF_MIN, LOGF_MAX)
     }
 
     /// Exact linear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
@@ -4613,8 +4703,44 @@ mod tests {
         let rust: Vec<String> = ALL_IONS.iter().map(|i| format!("{i:?}")).collect();
         assert_eq!(ions, rust);
         assert!(ALL_IONS.iter().enumerate().all(|(k, i)| i.index() == k));
+        assert_eq!(meta["source"].as_str().unwrap(), CLOUDY_C23_FG20_PROVENANCE);
+        assert!(meta["encoding"].as_str().unwrap().contains("u8"));
         assert_eq!(meta["provenance"]["cloudy_version"], "c23.01");
+        assert!(meta["provenance"]["uvb_file"].as_str().unwrap().contains("fg20"));
         assert!(meta["provenance"]["cloudy_trim"].as_str().unwrap().contains("trim"));
+        let expected_sha = meta["raw_sha256"].as_str().unwrap();
+        let actual_sha = crate::derived_cache::sha256_hex(CLOUDY_C23_ION_LUT);
+        assert_eq!(
+            actual_sha, expected_sha,
+            "cloudy_ions_16_c23_fg20.bin sha256 mismatch against cloudy_ions_c23_fg20_meta.json"
+        );
+        let extra = &meta["extra"];
+        assert_eq!(extra["file"], "cloudy_ions_extra_c23_fg20.bin");
+        let extra_shape: Vec<usize> = extra["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(extra_shape, [5, Z_RED_LEN, NH_LEN, Z_LEN, T_LEN]);
+        assert_eq!(
+            extra_shape.iter().product::<usize>(),
+            CLOUDY_C23_EXTRA_LUT.len()
+        );
+        let extra_ions: Vec<&str> = extra["ions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(extra_ions, ["OII", "OIII", "NII", "HII", "NE"]);
+        assert_eq!(extra["ne_norm"].as_f64().unwrap(), NE_NORM_C23);
+        let expected_extra_sha = extra["raw_sha256"].as_str().unwrap();
+        let actual_extra_sha = crate::derived_cache::sha256_hex(CLOUDY_C23_EXTRA_LUT);
+        assert_eq!(
+            actual_extra_sha, expected_extra_sha,
+            "cloudy_ions_extra_c23_fg20.bin sha256 mismatch against cloudy_ions_c23_fg20_meta.json"
+        );
     }
 
     #[test]
@@ -6197,5 +6323,439 @@ with h5py.File(out_path, "w") as hf:
             let ovi = evaluate_line_emissivity(AtomicEmissionLine::Ovi1032_1038, nh, t, zs, z, 1.0, None, IonizationModel::Cloudy17Fg11);
             assert_eq!(ovi.ion_fraction_source, ION_FRACTION_SOURCE_CLOUDY);
         }
+    }
+
+    #[test]
+    fn test_cloudy_grid_axes_monotonic_finite_and_values_bounded() {
+        let assert_strict_axis = |name: &str, axis: &[f64], min: f64, max: f64| {
+            assert!(axis.len() >= 2, "{name} len < 2");
+            assert_eq!(axis[0], min, "{name} min mismatch");
+            assert_eq!(*axis.last().unwrap(), max, "{name} max mismatch");
+            for (i, &v) in axis.iter().enumerate() {
+                assert!(v.is_finite(), "{name}[{i}] non-finite: {v}");
+                if i > 0 {
+                    assert!(
+                        v > axis[i - 1],
+                        "{name} not strictly increasing at {i}: {} <= {}",
+                        v,
+                        axis[i - 1]
+                    );
+                }
+            }
+        };
+        assert_strict_axis("REDSHIFT_GRID", &REDSHIFT_GRID, 0.0, 3.0);
+        let nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
+        let z_axis = embedded_axis(Z_MIN, Z_MAX, Z_LEN);
+        let t_axis = embedded_axis(T_MIN, T_MAX, T_LEN);
+        assert_strict_axis("log_nh", &nh_axis, NH_MIN, NH_MAX);
+        assert_strict_axis("log_z", &z_axis, Z_MIN, Z_MAX);
+        assert_strict_axis("log_t", &t_axis, T_MIN, T_MAX);
+        for w in nh_axis.windows(2) {
+            assert!(((w[1] - w[0]) - 0.2).abs() < 1e-12);
+        }
+        for w in z_axis.windows(2) {
+            assert!(((w[1] - w[0]) - 0.8).abs() < 1e-12);
+        }
+        for w in t_axis.windows(2) {
+            assert!(((w[1] - w[0]) - 0.1).abs() < 1e-12);
+        }
+
+        // Half a u8 quantization step: 12 dex / 255 / 2 => 10^(half_step) = 1.05567.
+        let half_step_factor = 10.0_f64.powf((LOGF_MAX - LOGF_MIN) / 255.0 / 2.0);
+        let decode_lin = |q: u8| -> f64 {
+            if q == 0 {
+                0.0
+            } else {
+                10.0_f64.powf(decode_u8_logf(q))
+            }
+        };
+        for (name, lut) in [
+            ("c17-fg11", CLOUDY_ION_LUT),
+            ("c23-fg20", CLOUDY_C23_ION_LUT),
+            ("c23-extra", CLOUDY_C23_EXTRA_LUT),
+        ] {
+            for &q in lut {
+                let lf = decode_u8_logf(q);
+                assert!(
+                    lf.is_finite() && (LOGF_MIN..=LOGF_MAX).contains(&lf),
+                    "{name} decoded logf out of bounds: {lf}"
+                );
+            }
+        }
+
+        let n_cells = LUT_ION_STRIDE;
+        assert_eq!(CLOUDY_C23_EXTRA_LUT.len(), 5 * n_cells);
+        for c in 0..n_cells {
+            let hi23 = decode_lin(CLOUDY_C23_ION_LUT[IonId::HI.index() * n_cells + c]);
+            let hii23 = decode_lin(CLOUDY_C23_EXTRA_LUT[3 * n_cells + c]);
+            let q_ne = CLOUDY_C23_EXTRA_LUT[4 * n_cells + c];
+            assert!(
+                CLOUDY_C23_EXTRA_LUT[3 * n_cells + c] > 0,
+                "c23 HII row must stay above floor at cell {c}"
+            );
+            assert!(q_ne > 0, "c23 NE row must stay above floor at cell {c}");
+            let h_sum = hi23 + hii23;
+            assert!(
+                h_sum >= 1.0 / half_step_factor - 1e-6 && h_sum <= half_step_factor + 1e-6,
+                "c23 HI+HII balance out of quantization bound at cell {c}: {h_sum}"
+            );
+            let ne_over_nh = NE_NORM_C23 * decode_lin(q_ne);
+            assert!(
+                ne_over_nh.is_finite() && ne_over_nh > 0.0 && ne_over_nh <= NE_NORM_C23,
+                "c23 ne/nH out of range at cell {c}: {ne_over_nh}"
+            );
+
+            // Oxygen stage conservation including O II and O III from the extra table.
+            let o23_sum = decode_lin(CLOUDY_C23_ION_LUT[IonId::OI.index() * n_cells + c])
+                + decode_lin(CLOUDY_C23_EXTRA_LUT[c])
+                + decode_lin(CLOUDY_C23_EXTRA_LUT[n_cells + c])
+                + decode_lin(CLOUDY_C23_ION_LUT[IonId::OVI.index() * n_cells + c])
+                + decode_lin(CLOUDY_C23_ION_LUT[IonId::OVII.index() * n_cells + c])
+                + decode_lin(CLOUDY_C23_ION_LUT[IonId::OVIII.index() * n_cells + c]);
+            assert!(
+                o23_sum <= half_step_factor + 1e-6,
+                "c23 O stage sum exceeded bound at cell {c}: {o23_sum}"
+            );
+
+            for (name, lut) in [("c17-fg11", CLOUDY_ION_LUT), ("c23-fg20", CLOUDY_C23_ION_LUT)] {
+                let c_sum = [IonId::CII, IonId::CIII, IonId::CIV]
+                    .iter()
+                    .map(|ion| decode_lin(lut[ion.index() * n_cells + c]))
+                    .sum::<f64>();
+                let si_sum = [IonId::SiII, IonId::SiIII, IonId::SiIV]
+                    .iter()
+                    .map(|ion| decode_lin(lut[ion.index() * n_cells + c]))
+                    .sum::<f64>();
+                let o_sum = [IonId::OI, IonId::OVI, IonId::OVII, IonId::OVIII]
+                    .iter()
+                    .map(|ion| decode_lin(lut[ion.index() * n_cells + c]))
+                    .sum::<f64>();
+                assert!(
+                    c_sum <= half_step_factor + 1e-6
+                        && si_sum <= half_step_factor + 1e-6
+                        && o_sum <= half_step_factor + 1e-6,
+                    "{name} element stage sum exceeded bound at cell {c}: C={c_sum} Si={si_sum} O={o_sum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cloudy_c17_and_c23_exact_corners_clamping_and_continuity() {
+        let nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
+        let z_axis = embedded_axis(Z_MIN, Z_MAX, Z_LEN);
+        let t_axis = embedded_axis(T_MIN, T_MAX, T_LEN);
+
+        for model in ALL_IONIZATION_MODELS {
+            let lut = model.lut();
+            let ext = ExternalCloudyGridTable::from_embedded_fallback(model);
+            // Exact corners across all 5 redshift nodes and outer (nH, Z, T) endpoints.
+            for (iz, &z) in REDSHIFT_GRID.iter().enumerate() {
+                let fixed = FixedRedshiftCloudyLut::new(z, model, &ALL_IONS);
+                for &inh in &[0usize, NH_LEN - 1] {
+                    for &imet in &[0usize, Z_LEN - 1] {
+                        for &it in &[0usize, T_LEN - 1] {
+                            let lnh = nh_axis[inh];
+                            let lz = z_axis[imet];
+                            let lt = t_axis[it];
+                            for ion in ALL_IONS {
+                                let idx = ion.index() * LUT_ION_STRIDE
+                                    + iz * LUT_Z_RED_STRIDE
+                                    + inh * LUT_NH_STRIDE
+                                    + imet * LUT_Z_STRIDE
+                                    + it;
+                                let q = lut[idx];
+                                let got = log10_ion_fraction_with_model(ion, lnh, lz, lt, z, model);
+                                let got_ext = ext.eval_log10_fraction(ion, lnh, lz, lt, z);
+                                let got_fix = fixed.log10_ion_fraction_clamped(ion, lnh, lz, lt);
+                                if q == 0 {
+                                    assert_eq!(
+                                        got,
+                                        f64::NEG_INFINITY,
+                                        "{model:?} {ion:?} zero corner ({z},{lnh},{lz},{lt})"
+                                    );
+                                    assert_eq!(got_ext, LOGF_MIN);
+                                    assert_eq!(got_fix, LOGF_MIN);
+                                    assert_eq!(
+                                        ion_fraction_cloudy_with_model(
+                                            ion,
+                                            10.0_f64.powf(lnh),
+                                            10.0_f64.powf(lt),
+                                            10.0_f64.powf(lz),
+                                            z,
+                                            model
+                                        ),
+                                        0.0
+                                    );
+                                } else {
+                                    let want = decode_u8_logf(q);
+                                    assert!(
+                                        (got - want).abs() <= 1e-12,
+                                        "{model:?} {ion:?} corner ({z},{lnh},{lz},{lt}): got={got} want={want}"
+                                    );
+                                    assert!((got_ext - want).abs() <= 1e-12);
+                                    assert!((got_fix - want).abs() <= 1e-12);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Regression: upper redshift node (fz_r == 1.0) must return -inf when all 8 active
+            // z = 3.0 corners are quantized zero, even when an inactive z = 2.0 neighbor is > 0.
+            let mut checked_z3_floor = false;
+            'search: for ion in ALL_IONS {
+                for inh in 0..NH_LEN - 1 {
+                    for imet in 0..Z_LEN - 1 {
+                        for it in 0..T_LEN - 1 {
+                            let z2_base = ion.index() * LUT_ION_STRIDE
+                                + (Z_RED_LEN - 2) * LUT_Z_RED_STRIDE
+                                + inh * LUT_NH_STRIDE
+                                + imet * LUT_Z_STRIDE
+                                + it;
+                            let z3_base = z2_base + LUT_Z_RED_STRIDE;
+                            let cube_any = |base: usize| -> bool {
+                                (0..2).any(|a| {
+                                    (0..2).any(|b| {
+                                        (0..2).any(|c| {
+                                            lut[base + a * LUT_NH_STRIDE + b * LUT_Z_STRIDE + c] > 0
+                                        })
+                                    })
+                                })
+                            };
+                            if !cube_any(z3_base) && cube_any(z2_base) {
+                                let lnh = 0.5 * (nh_axis[inh] + nh_axis[inh + 1]);
+                                let lz = 0.5 * (z_axis[imet] + z_axis[imet + 1]);
+                                let lt = 0.5 * (t_axis[it] + t_axis[it + 1]);
+                                assert_eq!(
+                                    log10_ion_fraction_with_model(ion, lnh, lz, lt, 3.0, model),
+                                    f64::NEG_INFINITY,
+                                    "{model:?} {ion:?} z=3.0 floor cube leaked z=2.0 neighbor"
+                                );
+                                assert_eq!(
+                                    log10_ion_fraction_with_model(ion, lnh, lz, lt, 4.5, model),
+                                    f64::NEG_INFINITY
+                                );
+                                assert_eq!(
+                                    ion_fraction_cloudy_with_model(
+                                        ion,
+                                        10.0_f64.powf(lnh),
+                                        10.0_f64.powf(lt),
+                                        10.0_f64.powf(lz),
+                                        3.0,
+                                        model
+                                    ),
+                                    0.0
+                                );
+                                checked_z3_floor = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked_z3_floor, "{model:?}: expected at least one z=3.0 floor cube with nonzero z=2.0 neighbor");
+
+            // Out-of-bounds clamping equality across every axis edge.
+            for ion in [IonId::HI, IonId::CIV, IonId::OVI, IonId::OVII] {
+                let cases = [
+                    ((-12.0, 0.0, 4.5, 0.5), (NH_MIN, 0.0, 4.5, 0.5)),
+                    ((9.0, 0.0, 4.5, 0.5), (NH_MAX, 0.0, 4.5, 0.5)),
+                    ((-3.0, -8.0, 4.5, 0.5), (-3.0, Z_MIN, 4.5, 0.5)),
+                    ((-3.0, 6.0, 4.5, 0.5), (-3.0, Z_MAX, 4.5, 0.5)),
+                    ((-3.0, 0.0, 1.0, 0.5), (-3.0, 0.0, T_MIN, 0.5)),
+                    ((-3.0, 0.0, 12.0, 0.5), (-3.0, 0.0, T_MAX, 0.5)),
+                    ((-3.0, 0.0, 4.5, -2.0), (-3.0, 0.0, 4.5, REDSHIFT_GRID[0])),
+                    ((-3.0, 0.0, 4.5, 9.0), (-3.0, 0.0, 4.5, REDSHIFT_GRID[Z_RED_LEN - 1])),
+                ];
+                for ((a, b, c, d), (ca, cb, cc, cd)) in cases {
+                    assert_eq!(
+                        log10_ion_fraction_with_model(ion, a, b, c, d, model).to_bits(),
+                        log10_ion_fraction_with_model(ion, ca, cb, cc, cd, model).to_bits()
+                    );
+                }
+            }
+
+            // Continuity across interior redshift nodes and axis grid nodes (eps = 1e-6).
+            let eps = 1e-6;
+            for &z_node in &REDSHIFT_GRID[1..Z_RED_LEN - 1] {
+                let f_lo = ion_fraction_cloudy_with_model(IonId::OVI, 1e-4, 3e5, 0.5, z_node - eps, model);
+                let f_at = ion_fraction_cloudy_with_model(IonId::OVI, 1e-4, 3e5, 0.5, z_node, model);
+                let f_hi = ion_fraction_cloudy_with_model(IonId::OVI, 1e-4, 3e5, 0.5, z_node + eps, model);
+                assert!((f_lo - f_at).abs() < 1e-4 && (f_hi - f_at).abs() < 1e-4);
+            }
+            let f_nh_lo = ion_fraction_cloudy_with_model(IonId::CIV, 10.0_f64.powf(-3.0 - eps), 1e5, 0.5, 1.0, model);
+            let f_nh_hi = ion_fraction_cloudy_with_model(IonId::CIV, 10.0_f64.powf(-3.0 + eps), 1e5, 0.5, 1.0, model);
+            assert!((f_nh_lo - f_nh_hi).abs() < 1e-4);
+            let f_z_lo = ion_fraction_cloudy_with_model(IonId::CIV, 1e-3, 1e5, 10.0_f64.powf(-0.6 - eps), 1.0, model);
+            let f_z_hi = ion_fraction_cloudy_with_model(IonId::CIV, 1e-3, 1e5, 10.0_f64.powf(-0.6 + eps), 1.0, model);
+            assert!((f_z_lo - f_z_hi).abs() < 1e-4);
+            let f_t_lo = ion_fraction_cloudy_with_model(IonId::CIV, 1e-3, 10.0_f64.powf(5.0 - eps), 0.5, 1.0, model);
+            let f_t_hi = ion_fraction_cloudy_with_model(IonId::CIV, 1e-3, 10.0_f64.powf(5.0 + eps), 0.5, 1.0, model);
+            assert!((f_t_lo - f_t_hi).abs() < 1e-4);
+        }
+
+        // Extra c23 LUT clamping parity for out-of-range metallicity and redshift.
+        assert_eq!(
+            oii_oiii_nii_fractions_c23(1e-3, 2e4, 1e-9, -1.0),
+            oii_oiii_nii_fractions_c23(1e-3, 2e4, 10.0_f64.powf(Z_MIN), 0.0)
+        );
+        assert_eq!(
+            hii_fraction_c23(1e-3, 2e4, 1e3, 9.0),
+            hii_fraction_c23(1e-3, 2e4, 10.0_f64.powf(Z_MAX), 3.0)
+        );
+        assert_eq!(
+            ne_over_nh_c23(1e-12, 5.0, 0.5, 9.0),
+            ne_over_nh_c23(10.0_f64.powf(NH_MIN), 10.0_f64.powf(T_MIN), 0.5, 3.0)
+        );
+    }
+
+    #[test]
+    fn test_cloudy_clamp_reporting_and_nan_semantics() {
+        for model in ALL_IONIZATION_MODELS {
+            // Exact corners (and -0.0) are in-bounds and must NOT report clamping.
+            let lo = evaluate_all_ion_fractions_with_model(NH_MIN, T_MIN, Z_MIN, 0.0, model);
+            assert!(!lo.clamped && lo.clamped_axes.is_empty());
+            let hi = evaluate_all_ion_fractions_with_model(NH_MAX, T_MAX, Z_MAX, 3.0, model);
+            assert!(!hi.clamped && hi.clamped_axes.is_empty());
+            let neg_zero = evaluate_all_ion_fractions_with_model(-0.0, 4.0, -0.0, -0.0, model);
+            assert!(!neg_zero.clamped && neg_zero.clamped_axes.is_empty());
+
+            // Out-of-bounds clamping flags every affected axis.
+            let oob = evaluate_all_ion_fractions_with_model(-99.0, 15.0, 5.0, 9.0, model);
+            assert!(oob.clamped);
+            assert_eq!(oob.clamped_axes, ["log_nh", "log_t", "log_z", "z"]);
+            assert_eq!((oob.log_nh, oob.log_t, oob.log_z, oob.z), (NH_MIN, T_MAX, Z_MAX, 3.0));
+
+            // Non-finite log_z sanitizes to Z_MIN (not solar 0.0) and flags "log_z".
+            let nan_z = evaluate_all_ion_fractions_with_model(-4.0, 5.0, f64::NAN, 0.5, model);
+            assert!(nan_z.clamped);
+            assert_eq!(nan_z.clamped_axes, ["log_z"]);
+            assert_eq!(nan_z.log_z, Z_MIN);
+            let ref_zmin = evaluate_all_ion_fractions_with_model(-4.0, 5.0, Z_MIN, 0.5, model);
+            for (a, b) in nan_z.fractions.iter().zip(ref_zmin.fractions.iter()) {
+                assert_eq!(a.f_ion.to_bits(), b.f_ion.to_bits());
+            }
+
+            let nan_all = evaluate_all_ion_fractions_with_model(
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+                model,
+            );
+            assert!(nan_all.clamped);
+            assert_eq!(nan_all.clamped_axes, ["log_nh", "log_t", "log_z", "z"]);
+            assert_eq!((nan_all.log_nh, nan_all.log_t, nan_all.log_z, nan_all.z), (NH_MIN, T_MIN, Z_MIN, 0.0));
+
+            // Slice & ratio clamp reporting.
+            let slice_ok = ion_fraction_slice_with_model("OVI", 3.0, model).unwrap();
+            assert!(!slice_ok.z_clamped);
+            let slice_oob = ion_fraction_slice_with_model("OVI", 4.5, model).unwrap();
+            assert!(slice_oob.z_clamped && slice_oob.z == 3.0);
+            let slice_nan = ion_fraction_slice_with_model("OVI", f64::NAN, model).unwrap();
+            assert!(slice_nan.z_clamped && slice_nan.z == 0.0);
+
+            let ratio_ok = compute_cloudy_ion_ratio_with_model("OVI", "HI", 1.0, -0.5, model).unwrap();
+            assert!(!ratio_ok.clamped && ratio_ok.clamped_axes.is_empty());
+            let ratio_z = compute_cloudy_ion_ratio_with_model("OVI", "HI", 4.0, -0.5, model).unwrap();
+            assert!(ratio_z.clamped && ratio_z.clamped_axes == ["z"] && ratio_z.z == 3.0);
+            // -3.5 stays within abundance scaling [-4, 2] but clamps the 4D LUT at Z_MIN = -3.0.
+            let ratio_lut_z = compute_cloudy_ion_ratio_with_model("OVI", "HI", 1.0, -3.5, model).unwrap();
+            assert!(ratio_lut_z.clamped && ratio_lut_z.clamped_axes == ["log_z"]);
+            assert_eq!(ratio_lut_z.log_z_sun_assumed, -3.5);
+            let ratio_nan_z = compute_cloudy_ion_ratio_with_model("OVI", "HI", 1.0, f64::NAN, model).unwrap();
+            assert!(ratio_nan_z.clamped && ratio_nan_z.clamped_axes == ["log_z"]);
+            assert_eq!(ratio_nan_z.log_z_sun_assumed, Z_MIN);
+        }
+
+        // Legacy JSON without clamp fields still deserializes cleanly.
+        let legacy: CloudyIonFractionsResponse = serde_json::from_str(
+            r#"{"log_nh":-3.0,"log_t":5.0,"z":0.0,"fractions":[]}"#,
+        )
+        .unwrap();
+        assert!(!legacy.clamped && legacy.clamped_axes.is_empty());
+
+        // c23 extra LUT guards non-finite and non-positive physical states.
+        for &(nh, t) in &[
+            (f64::NAN, 1e4),
+            (1e-3, f64::NAN),
+            (f64::INFINITY, 1e4),
+            (1e-3, f64::NEG_INFINITY),
+            (0.0, 1e4),
+            (-1e-3, 1e4),
+            (1e-3, 0.0),
+        ] {
+            assert_eq!(oii_oiii_nii_fractions_c23(nh, t, 1.0, 0.0), [0.0; 3]);
+            assert_eq!(hii_fraction_c23(nh, t, 1.0, 0.0), 0.0);
+            assert_eq!(ne_over_nh_c23(nh, t, 1.0, 0.0), 0.0);
+        }
+        assert_eq!(
+            oii_oiii_nii_fractions_c23(1e-3, 2e4, f64::NAN, f64::NAN),
+            oii_oiii_nii_fractions_c23(1e-3, 2e4, 0.0, 0.0)
+        );
+        assert_eq!(
+            hii_fraction_c23(1e-3, 2e4, f64::NAN, f64::NAN),
+            hii_fraction_c23(1e-3, 2e4, 0.0, 0.0)
+        );
+        assert_eq!(
+            ne_over_nh_c23(1e-3, 2e4, f64::NAN, f64::NAN),
+            ne_over_nh_c23(1e-3, 2e4, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn test_external_cloudy_grid_table_rejects_bad_axes_and_sanitizes_payload() {
+        let prov = || CloudyGridProvenance {
+            table_source: TABLE_SOURCE_EXTERNAL_C23_FG20.to_string(),
+            source_path: None,
+            cloudy_version: "c23.01".to_string(),
+            uvb_model: "FG20".to_string(),
+            is_external: true,
+        };
+        let n_ok = NUM_IONS * 2 * 2 * 2 * 2;
+        assert!(ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![0.0], vec![-5.0, -1.0], vec![-2.0, 0.0], vec![4.0, 6.0], vec![-3.0; NUM_IONS * 8], prov()
+        ).is_err());
+        assert!(ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![0.0, 0.0], vec![-5.0, -1.0], vec![-2.0, 0.0], vec![4.0, 6.0], vec![-3.0; n_ok], prov()
+        ).is_err());
+        assert!(ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![1.0, 0.0], vec![-5.0, -1.0], vec![-2.0, 0.0], vec![4.0, 6.0], vec![-3.0; n_ok], prov()
+        ).is_err());
+        assert!(ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![0.0, f64::NAN], vec![-5.0, -1.0], vec![-2.0, 0.0], vec![4.0, 6.0], vec![-3.0; n_ok], prov()
+        ).is_err());
+        assert!(ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![0.0, 1.0], vec![-5.0, -1.0], vec![-2.0, 0.0], vec![4.0, 6.0], vec![-3.0; n_ok - 1], prov()
+        ).is_err());
+
+        // Payload sanitization (NaN/inf -> LOGF_MIN, > 0 -> LOGF_MAX) and exact z = max corner.
+        let mut payload = vec![-2.0; n_ok];
+        payload[0] = f64::NAN;
+        payload[1] = f64::INFINITY;
+        payload[2] = 5.0;
+        payload[3] = -25.0;
+        // Set upper z slice (iz = 1) for HI to distinct exact value -3.25
+        let z_stride = 2 * 2 * 2;
+        for v in &mut payload[z_stride..2 * z_stride] {
+            *v = -3.25;
+        }
+        let table = ExternalCloudyGridTable::from_axes_and_log10_fractions(
+            vec![0.0, 1.0],
+            vec![-5.0, -1.0],
+            vec![-2.0, 0.0],
+            vec![4.0, 6.0],
+            payload,
+            prov(),
+        )
+        .unwrap();
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -5.0, -2.0, 4.0, 0.0), LOGF_MIN);
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -5.0, -2.0, 6.0, 0.0), LOGF_MIN);
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -5.0, 0.0, 4.0, 0.0), LOGF_MAX);
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -5.0, 0.0, 6.0, 0.0), LOGF_MIN);
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -3.0, -1.0, 5.0, 1.0), -3.25);
+        assert_eq!(table.eval_log10_fraction(IonId::HI, -3.0, -1.0, 5.0, 5.0), -3.25);
     }
 }
