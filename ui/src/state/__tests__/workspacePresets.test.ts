@@ -326,12 +326,18 @@ describe('state/workspacePresets', () => {
     mem.setItem('cgs_workspace_presets_v1', '{corrupt');
     assert.equal(getActiveWorkspacePresetId(), null);
 
-    // setActiveWorkspacePresetId clears storage on invalid/forbidden ids
+    // setActiveWorkspacePresetId clears storage on invalid/forbidden/unknown ids
     setActiveWorkspacePresetId('cluster-icm-xray');
     assert.equal(mem.getItem('cgs_active_workspace_preset_v1'), 'cluster-icm-xray');
     setActiveWorkspacePresetId('__proto__');
     assert.equal(mem.getItem('cgs_active_workspace_preset_v1'), null);
     setActiveWorkspacePresetId('constructor');
+    assert.equal(mem.getItem('cgs_active_workspace_preset_v1'), null);
+    setActiveWorkspacePresetId('cluster-icm-xray');
+    setActiveWorkspacePresetId('toString');
+    assert.equal(mem.getItem('cgs_active_workspace_preset_v1'), null);
+    setActiveWorkspacePresetId('cluster-icm-xray');
+    setActiveWorkspacePresetId('does-not-exist');
     assert.equal(mem.getItem('cgs_active_workspace_preset_v1'), null);
 
     // Throwing localStorage does not crash any API

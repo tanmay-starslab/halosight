@@ -33,6 +33,10 @@ const FORBIDDEN_PRESET_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
   'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+  'isprototypeof',
 ]);
 
 const VALID_FIELD_ID_MAP: Readonly<Record<FieldId, true>> = {
@@ -147,16 +151,30 @@ function hasForbiddenOwnKey(obj: object): boolean {
   return false;
 }
 
+function isControlCharCode(code: number): boolean {
+  return (code >= 0 && code <= 0x1f) || code === 0x7f;
+}
+
 function hasControlChars(raw: string): boolean {
-  return /[\x00-\x1f\x7f]/.test(raw);
+  for (let i = 0; i < raw.length; i += 1) {
+    if (isControlCharCode(raw.charCodeAt(i))) return true;
+  }
+  return false;
+}
+
+function stripControlChars(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    if (!isControlCharCode(raw.charCodeAt(i))) {
+      out += raw[i];
+    }
+  }
+  return out;
 }
 
 function sanitizePresetText(raw: unknown, maxLen: number): string {
   if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/[\x00-\x1f\x7f]+/g, '')
-    .trim()
-    .slice(0, maxLen);
+  return stripControlChars(raw).trim().slice(0, maxLen);
 }
 
 function isSafePresetId(raw: unknown): raw is string {
@@ -294,7 +312,7 @@ export function getActiveWorkspacePresetId(): string | null {
 export function setActiveWorkspacePresetId(id: string | null): void {
   try {
     const trimmed = typeof id === 'string' ? id.trim() : '';
-    if (isSafePresetId(trimmed)) {
+    if (isSafePresetId(trimmed) && getWorkspacePresetById(trimmed) !== null) {
       localStorage.setItem(ACTIVE_PRESET_STORAGE_KEY, trimmed);
     } else {
       localStorage.removeItem(ACTIVE_PRESET_STORAGE_KEY);

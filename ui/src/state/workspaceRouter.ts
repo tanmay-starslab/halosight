@@ -752,7 +752,7 @@ export class WorkspaceRouter {
       });
     }
     if (changed) {
-      for (const fn of [...this.workspaceListeners]) {
+      for (const fn of Array.from(this.workspaceListeners)) {
         try {
           fn(resolved);
         } catch {
@@ -784,7 +784,7 @@ export class WorkspaceRouter {
       );
     }
     if (changed) {
-      for (const fn of [...this.toolkitListeners]) {
+      for (const fn of Array.from(this.toolkitListeners)) {
         try {
           fn(normalized);
         } catch {
@@ -949,7 +949,7 @@ export class WorkspaceRouter {
   }
 
   private notifyPeerListeners(): void {
-    for (const fn of [...this.peerListeners]) {
+    for (const fn of Array.from(this.peerListeners)) {
       try {
         fn(this.peers.size);
       } catch {
@@ -961,7 +961,7 @@ export class WorkspaceRouter {
   private applyRemotePayload(payload: WorkspaceSyncPayload): void {
     this.applyingRemote = true;
     try {
-      for (const fn of [...this.syncListeners]) {
+      for (const fn of Array.from(this.syncListeners)) {
         try {
           fn(payload);
         } catch {
