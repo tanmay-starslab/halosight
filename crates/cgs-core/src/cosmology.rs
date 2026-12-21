@@ -167,7 +167,7 @@ impl FlatLcdmCosmology {
         })
     }
 
-    /// Hubble time $t_H = 1/H_0$ in Gyr (Hogg 1999, Eq. 2).
+    /// Hubble time $t_H = 1/H_0$ in Gyr (Hogg 1999, Eq. 3).
     /// Returns `0.0` for non-finite, non-positive, or overflow-inducing $H_0$.
     #[inline]
     pub fn t_hubble_gyr(self) -> f64 {
@@ -195,7 +195,7 @@ impl FlatLcdmCosmology {
         self.e_z_sq(z).max(0.0).sqrt()
     }
 
-    /// Hubble parameter $H(z) = H_0 E(z)$ in $\mathrm{km\,s^{-1}\,Mpc^{-1}}$ (Hogg 1999, Eq. 14).
+    /// Hubble parameter $H(z) = H_0 E(z)$ in $\mathrm{km\,s^{-1}\,Mpc^{-1}}$ ($E(z)$ from Hogg 1999, Eq. 14).
     /// Returns `0.0` for non-finite/overflowing results or non-positive $H_0$.
     #[inline]
     pub fn hubble_kms_mpc(self, z: f64) -> f64 {
@@ -299,7 +299,8 @@ impl FlatLcdmCosmology {
     ///
     /// Note: intentionally floors `z` at `1.0e-5` so downstream flux / distance-modulus callers
     /// do not hit a $d_L = 0$ singularity at $z \le 0$. Etherington duality
-    /// $d_L(z) = (1+z) D_C(z) = (1+z)^2 D_A(z)$ holds for all finite $z \ge 10^{-5}$.
+    /// $d_L(z) = (1+z) D_C(z) = (1+z)^2 D_A(z)$ holds for all finite $z \ge 10^{-5}$
+    /// where $(1+z) D_C(z)$ does not overflow `f64`.
     pub fn luminosity_distance_mpc(self, z: f64) -> f64 {
         self.luminosity_distance_kernel(z, C_KMS / self.h0_kms_mpc)
     }
@@ -403,14 +404,26 @@ impl FlatLcdmCosmology {
                     prefactor,
                     sqrt_ol_over_om,
                 } => {
-                    let u = sqrt_ol_over_om;
-                    let u2 = self.omega_l / self.omega_m;
-                    let v = u / zp1_3_2;
-                    let v2 = v * v;
                     let zp1_3 = zp1 * zp1 * zp1;
-                    let diff_sq = u2 * z_poly / zp1_3;
-                    let denom = u * (1.0 + v2).sqrt() + v * (1.0 + u2).sqrt();
-                    prefactor * (diff_sq / denom).asinh()
+                    let arg = if self.omega_l >= self.omega_m {
+                        // Rescale numerator and denominator by 1 / u^2 = omega_m / omega_l so
+                        // vacuum-dominated cosmologies (e.g. omega_m = 1e-308, omega_l = 1.0)
+                        // never overflow the denominator to +Inf.
+                        let inv_u2 = self.omega_m / self.omega_l;
+                        let num = z_poly / zp1_3;
+                        let denom =
+                            (inv_u2 + 1.0 / zp1_3).sqrt() + (inv_u2 + 1.0).sqrt() / zp1_3_2;
+                        num / denom
+                    } else {
+                        let u = sqrt_ol_over_om;
+                        let u2 = self.omega_l / self.omega_m;
+                        let v = u / zp1_3_2;
+                        let v2 = v * v;
+                        let diff_sq = u2 * z_poly / zp1_3;
+                        let denom = u * (1.0 + v2).sqrt() + v * (1.0 + u2).sqrt();
+                        diff_sq / denom
+                    };
+                    prefactor * arg.asinh()
                 }
                 CosmicAgeKernel::EinsteinDeSitter { prefactor } => {
                     prefactor * (z_poly / (zp1_3_2 * (zp1_3_2 + 1.0)))
@@ -1385,6 +1398,24 @@ mod tests {
         let neg_om = FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.1, omega_l: 1.1 };
         assert_eq!(neg_om.r_vir_bryan_norman_kpc(1.0e12, 0.0), 0.0);
         assert_eq!(neg_om.bryan_norman_delta_vir(0.0), eighteen_pi2);
+        // Vacuum-dominated cosmology near the de Sitter limit (Codex P2 regression):
+        // must not overflow the low-z denominator when omega_l / omega_m ~ 1e308.
+        let vac_dom = FlatLcdmCosmology::from_h0_om_ol(70.0, 1.0e-308, 1.0)
+            .expect("from_h0_om_ol must accept vacuum-dominated flat cosmology");
+        let z_vac = 1.0e-5_f64;
+        let tlb_vac = vac_dom.lookback_time_gyr(z_vac);
+        let tlb_vac_exact = vac_dom.t_hubble_gyr() * z_vac.ln_1p();
+        assert!(
+            (tlb_vac - tlb_vac_exact).abs() / tlb_vac_exact < 1.0e-14,
+            "vacuum-dominated low-z lookback_time_gyr regression: got={tlb_vac:.16e}, exact={tlb_vac_exact:.16e}"
+        );
+        let tlb_vac_lo = vac_dom.lookback_time_gyr(1.0e-4 * (1.0 - 1.0e-9));
+        let tlb_vac_hi = vac_dom.lookback_time_gyr(1.0e-4);
+        assert!(
+            (tlb_vac_lo - tlb_vac_hi).abs() / tlb_vac_hi < 1.0e-8,
+            "vacuum-dominated lookback_time_gyr discontinuity across z=1e-4: lo={tlb_vac_lo:.16e}, hi={tlb_vac_hi:.16e}"
+        );
+
         // Non-finite redshift_from_cosmic_age guards.
         assert_eq!(planck.redshift_from_cosmic_age(f64::INFINITY), 0.0);
         assert_eq!(planck.redshift_from_cosmic_age(f64::NEG_INFINITY), 0.0);

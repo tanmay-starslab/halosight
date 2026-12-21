@@ -142,7 +142,9 @@ pub(crate) fn build_orthonormal_frame(l_vec: [f64; 3], x_hint: Option<[f64; 3]>)
         let x1 = normalize3(orth)?;
         if dot3(x1, lhat).abs() > 1.0e-12 {
             // One modified Gram-Schmidt re-orthogonalization pass restores machine-precision
-            // orthogonality when `x_hint` is nearly collinear with `lhat` (Bjorck 1994, BIT 34, 461).
+            // orthogonality when `x_hint` is nearly collinear with `lhat`
+            // (Daniel, Gragg, Kaufman & Stewart 1976, Math. Comp. 30, 772;
+            // Bjorck 1967, BIT 7, 1; Bjorck 1994, Linear Algebra Appl. 197-198, 297).
             let p2 = dot3(x1, lhat);
             normalize3([
                 x1[0] - p2 * lhat[0],

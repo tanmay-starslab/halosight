@@ -1236,6 +1236,7 @@ mod tests {
 
     #[test]
     fn r6_t1w5_orthonormal_basis_degenerate_and_collinear_axes() {
+        type BasisCase = (&'static str, [f64; 3], Option<[f64; 3]>);
         let tilted = [1.0_f64, 2.0, 3.0];
         let perp = [-2.0_f64, 1.0, 0.0];
         let near_collinear = [
@@ -1243,7 +1244,7 @@ mod tests {
             tilted[1] + 1.0e-11 * perp[1],
             tilted[2] + 1.0e-11 * perp[2],
         ];
-        let cases: &[(&str, [f64; 3], Option<[f64; 3]>)] = &[
+        let cases: &[BasisCase] = &[
             ("zero_l_none", [0.0, 0.0, 0.0], None),
             ("tiny_l_none", [1.0e-15, 0.0, 0.0], None),
             ("nan_l_none", [f64::NAN, 0.0, 0.0], None),
@@ -1357,7 +1358,7 @@ mod tests {
         assert!(f_mixed.vsys_kms.iter().all(|v| v.is_finite()));
         assert_right_handed_orthonormal([f_mixed.xhat, f_mixed.yhat, f_mixed.lhat], "mixed_nan");
 
-        // 5. All particles coincident with NaN velocities and huge-coordinate snapshot.
+        // 5. All particles coincident with non-finite velocities.
         let mut coincident = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
         coincident.stars = None;
         coincident.x_kpc.fill(5.0);
@@ -1414,11 +1415,13 @@ mod tests {
             ..Default::default()
         });
         let orig_x = s.x_kpc.clone();
+        let orig_y = s.y_kpc.clone();
+        let orig_z = s.z_kpc.clone();
         let orig_vx = s.vx_kms.clone();
-        let orig_sx = s.stars.as_ref().unwrap().x_kpc.clone();
-        let orig_svz = s.stars.as_ref().unwrap().vz_kms.clone();
-        let orig_bx = s.black_holes.as_ref().unwrap().x_kpc.clone();
-        let orig_bvy = s.black_holes.as_ref().unwrap().vy_kms.clone();
+        let orig_vy = s.vy_kms.clone();
+        let orig_vz = s.vz_kms.clone();
+        let st0 = s.stars.as_ref().unwrap().clone();
+        let bh0 = s.black_holes.as_ref().unwrap().clone();
 
         let f = solve_galaxy_frame(&s, &FrameOpts::default()).unwrap();
         assert_right_handed_orthonormal([f.xhat, f.yhat, f.lhat], "tilted_disk_frame");
@@ -1432,22 +1435,45 @@ mod tests {
         s.apply_frame(&inv);
 
         for i in 0..s.len() {
-            assert!(
-                (s.x_kpc[i] - orig_x[i]).abs() <= 1.0e-4 * orig_x[i].abs().max(1.0),
-                "gas x round-trip mismatch at {i}"
-            );
-            assert!(
-                (s.vx_kms[i] - orig_vx[i]).abs() <= 1.0e-4 * orig_vx[i].abs().max(1.0),
-                "gas vx round-trip mismatch at {i}"
-            );
+            for (comp, got, exp) in [
+                ("x", s.x_kpc[i], orig_x[i]),
+                ("y", s.y_kpc[i], orig_y[i]),
+                ("z", s.z_kpc[i], orig_z[i]),
+                ("vx", s.vx_kms[i], orig_vx[i]),
+                ("vy", s.vy_kms[i], orig_vy[i]),
+                ("vz", s.vz_kms[i], orig_vz[i]),
+            ] {
+                assert!(
+                    (got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0),
+                    "gas {comp} round-trip mismatch at {i}: got={got}, exp={exp}"
+                );
+            }
         }
         let st = s.stars.as_ref().unwrap();
         for i in 0..st.len() {
-            assert!((st.x_kpc[i] - orig_sx[i]).abs() <= 1.0e-4 * orig_sx[i].abs().max(1.0));
-            assert!((st.vz_kms[i] - orig_svz[i]).abs() <= 1.0e-4 * orig_svz[i].abs().max(1.0));
+            for (got, exp) in [
+                (st.x_kpc[i], st0.x_kpc[i]),
+                (st.y_kpc[i], st0.y_kpc[i]),
+                (st.z_kpc[i], st0.z_kpc[i]),
+                (st.vx_kms[i], st0.vx_kms[i]),
+                (st.vy_kms[i], st0.vy_kms[i]),
+                (st.vz_kms[i], st0.vz_kms[i]),
+            ] {
+                assert!((got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0));
+            }
         }
         let bh = s.black_holes.as_ref().unwrap();
-        assert!((bh.x_kpc[0] - orig_bx[0]).abs() <= 1.0e-4 * orig_bx[0].abs().max(1.0));
-        assert!((bh.vy_kms[0] - orig_bvy[0]).abs() <= 1.0e-4 * orig_bvy[0].abs().max(1.0));
+        for i in 0..bh.len() {
+            for (got, exp) in [
+                (bh.x_kpc[i], bh0.x_kpc[i]),
+                (bh.y_kpc[i], bh0.y_kpc[i]),
+                (bh.z_kpc[i], bh0.z_kpc[i]),
+                (bh.vx_kms[i], bh0.vx_kms[i]),
+                (bh.vy_kms[i], bh0.vy_kms[i]),
+                (bh.vz_kms[i], bh0.vz_kms[i]),
+            ] {
+                assert!((got - exp).abs() <= 1.0e-4 * exp.abs().max(1.0));
+            }
+        }
     }
 }
