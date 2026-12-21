@@ -401,11 +401,22 @@ test('Live2DSyncController stale async request guards, subscriptions, and dispos
   assert.deepEqual(afterUnsub, ['HI:EM']);
 
   const t5 = ctrl.beginRequest();
+  const disposedSnap = ctrl.getSnapshot();
   ctrl.dispose();
   assert.equal(ctrl.isRequestCurrent(t5), false);
   assert.equal(ctrl.beginRequest(), 0);
   assert.equal(ctrl.isRequestCurrent(0), false);
-  ctrl.setField('T');
+  assert.deepEqual(ctrl.setField('T'), { changed: false, returnedFromFits: false, shouldFetch: false });
+  assert.deepEqual(ctrl.setAxis('yz'), { changed: false, returnedFromFits: false, shouldFetch: false });
+  ctrl.setDataSource('live-backend');
+  ctrl.onFitsLoaded('post-dispose.fits');
+  assert.deepEqual(ctrl.toggleSyncWith3D('OVI'), {
+    syncWith3D: disposedSnap.syncWith3D,
+    returnedFromFits: false,
+    shouldFetch: false,
+  });
+  assert.deepEqual(ctrl.onStoreFieldChanged('OVI'), { changed: false, shouldFetch: false });
+  assert.deepEqual(ctrl.getSnapshot(), disposedSnap);
   assert.deepEqual(afterUnsub, ['HI:EM']);
 
   const postDispose: string[] = [];

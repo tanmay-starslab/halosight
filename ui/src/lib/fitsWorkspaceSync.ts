@@ -493,6 +493,7 @@ export class Live2DSyncController {
 
   /** Invalidate all in-flight async requests without changing axis, field, or sync mode. */
   invalidateRequests(): void {
+    if (this.disposed) return;
     this.requestSeq += 1;
   }
 
@@ -519,6 +520,7 @@ export class Live2DSyncController {
   }
 
   setDataSource(source: Map2DDataSource): void {
+    if (this.disposed) return;
     if (typeof source !== 'string' || !VALID_MAP_DATA_SOURCES.has(source)) return;
     if (this.dataSource === source) return;
     this.dataSource = source;
@@ -526,6 +528,7 @@ export class Live2DSyncController {
   }
 
   onFitsLoaded(path: string): void {
+    if (this.disposed) return;
     if (typeof path !== 'string' || path.trim().length === 0) return;
     this.loadedFitsPath = path;
     this.syncWith3D = false;
@@ -535,7 +538,7 @@ export class Live2DSyncController {
   }
 
   setAxis(nextAxis: Map2DAxisId): { changed: boolean; returnedFromFits: boolean; shouldFetch: boolean } {
-    if (!isMap2DAxisId(nextAxis)) {
+    if (this.disposed || !isMap2DAxisId(nextAxis)) {
       return { changed: false, returnedFromFits: false, shouldFetch: false };
     }
     const returnedFromFits = this.loadedFitsPath !== null;
@@ -557,7 +560,7 @@ export class Live2DSyncController {
   }
 
   setField(nextField: Map2DFieldId): { changed: boolean; returnedFromFits: boolean; shouldFetch: boolean } {
-    if (!isMap2DFieldId(nextField)) {
+    if (this.disposed || !isMap2DFieldId(nextField)) {
       return { changed: false, returnedFromFits: false, shouldFetch: false };
     }
     const returnedFromFits = this.loadedFitsPath !== null;
@@ -583,6 +586,13 @@ export class Live2DSyncController {
     returnedFromFits: boolean;
     shouldFetch: boolean;
   } {
+    if (this.disposed) {
+      return {
+        syncWith3D: this.syncWith3D,
+        returnedFromFits: false,
+        shouldFetch: false,
+      };
+    }
     if (this.loadedFitsPath !== null) {
       this.loadedFitsPath = null;
       this.syncWith3D = true;
@@ -612,7 +622,7 @@ export class Live2DSyncController {
   }
 
   onStoreFieldChanged(nextStoreField: FieldId): { changed: boolean; shouldFetch: boolean } {
-    if (!this.isLiveSynced() || typeof nextStoreField !== 'string' || nextStoreField.length === 0) {
+    if (this.disposed || !this.isLiveSynced() || typeof nextStoreField !== 'string' || nextStoreField.length === 0) {
       return { changed: false, shouldFetch: false };
     }
     const prev = this.field;
@@ -636,7 +646,7 @@ export class Live2DSyncController {
   private emit(): void {
     if (this.disposed || this.listeners.size === 0) return;
     const snapshot = this.getSnapshot();
-    for (const listener of [...this.listeners]) {
+    for (const listener of Array.from(this.listeners)) {
       if (this.disposed || !this.listeners.has(listener)) continue;
       try {
         listener(snapshot);

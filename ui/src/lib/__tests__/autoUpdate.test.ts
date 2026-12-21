@@ -20,6 +20,7 @@ import {
   startAutoUpdate,
   type UpdateOffer,
 } from '../autoUpdate';
+import { requestUpdateCheck } from '../updateBus';
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const mem = () => {
@@ -652,6 +653,15 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
       },
     );
 
+    // Shell returns enabled:true with non-boolean available -> unverified, no offer
+    await desktop(
+      async () => ({ enabled: true, available: 'true', version: '9.9.9', notes: null }),
+      releaseJson(),
+      async () => {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      },
+    );
+
     // Shell returns valid version with non-string notes -> coerced to empty string
     await desktop(
       async () => ({ enabled: true, available: true, version: '9.9.9', notes: { bad: true } }),
@@ -683,12 +693,33 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
       },
     );
 
-    // HTTP returns null/incomplete asset items and non-https/credentialed URLs
+    // HTTP returns null/incomplete asset items, invalid earlier asset URL before valid later match, and non-https/credentialed URLs
     await desktop(
       async () => ({ enabled: false, available: false, version: null, notes: null }),
       releaseJson({
         notes: 42,
-        assets: [null, { name: 123 }, { name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://user:pw@evil.test/app.AppImage' }],
+        assets: [
+          null,
+          { name: 123 },
+          { name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://user:pw@evil.test/app.AppImage' },
+          { name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://good.test/app\t.AppImage' },
+        ],
+        release_url: 'https://',
+      }),
+      async () => {
+        const res = await checkRelease();
+        assert.equal(res.verified, true);
+        assert.equal(res.offer?.notes, '');
+        assert.equal(res.offer?.href, 'https://good.test/app.AppImage');
+        assert.equal(res.offer?.label, 'Download');
+      },
+    );
+
+    await desktop(
+      async () => ({ enabled: false, available: false, version: null, notes: null }),
+      releaseJson({
+        notes: 42,
+        assets: [{ name: 'HaloSight_9.9.9_amd64.AppImage', url: 'https://user:pw@evil.test/app.AppImage' }],
         release_url: 'https://',
       }),
       async () => {
@@ -705,6 +736,14 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
     await withDom(async () => {
       const real = globalThis.fetch;
       globalThis.fetch = (async () => new Response('[]', { status: 200 })) as typeof fetch;
+      try {
+        assert.deepEqual(await checkRelease(), { offer: null, verified: false });
+      } finally {
+        globalThis.fetch = real;
+      }
+      globalThis.fetch = (async () => {
+        throw new Error('network down');
+      }) as typeof fetch;
       try {
         assert.deepEqual(await checkRelease(), { offer: null, verified: false });
       } finally {
@@ -800,6 +839,36 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
       await ctl4.check(true);
       assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
       ctl4.dispose();
+
+      // Invalid offer.kind fails closed; blank offer.label falls back cleanly
+      const pill5 = mkPill(document);
+      const ctl5 = createUpdateController(
+        pill5,
+        fakeDeps({
+          res: {
+            offer: { ...DL, kind: 'bogus' as unknown as 'download' },
+            verified: true,
+          },
+        }).deps,
+      );
+      await ctl5.check(true);
+      assert.match(document.querySelector('.cgs-update-title')!.textContent!, /Could not check/);
+      ctl5.dispose();
+
+      const pill6 = mkPill(document);
+      const ctl6 = createUpdateController(
+        pill6,
+        fakeDeps({
+          res: {
+            offer: { ...DL, label: '   ' },
+            verified: true,
+          },
+        }).deps,
+      );
+      await ctl6.check(false);
+      pill6.click();
+      assert.equal(document.querySelector<HTMLAnchorElement>('.cgs-update-pop a.primary-btn')!.textContent, 'Download');
+      ctl6.dispose();
     });
   });
 
@@ -822,10 +891,43 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
       finishDownload();
       await tick();
       assert.equal(ctl.view().s, 'downloading', 'state does not advance after dispose');
+      assert.equal((ctl.view() as { pct: number | null }).pct, null);
 
-      const stop = startAutoUpdate(pill, fakeDeps().deps);
+      const pill2 = mkPill(document);
+      let emitStartProgress!: (p: { stage: 'downloading'; downloaded_bytes: number; total_bytes: number }) => void;
+      let finishStartDownload!: () => void;
+      const stop = startAutoUpdate(
+        pill2,
+        fakeDeps({
+          res: { offer: INST, verified: true },
+          download: (_v, onProgress) => {
+            emitStartProgress = onProgress as typeof emitStartProgress;
+            return new Promise<void>((r) => (finishStartDownload = r));
+          },
+        }).deps,
+      );
+      requestUpdateCheck();
+      await tick();
+      assert.equal(label(pill2), 'Downloading');
       stop();
       stop();
+      emitStartProgress({ stage: 'downloading', downloaded_bytes: 99, total_bytes: 100 });
+      finishStartDownload();
+      await tick();
+      assert.equal(label(pill2), 'Downloading', 'disposer suppresses late progress and completion');
     });
+  });
+
+  it('clamps huge scheduler delays to 32-bit setTimeout limit without spinning', async () => {
+    let runs = 0;
+    const s = createUpdateScheduler({
+      run: async () => void runs++,
+      firstDelayMs: 1e12,
+      intervalMs: 1e12,
+    });
+    s.start();
+    await tick(30);
+    s.stop();
+    assert.equal(runs, 0);
   });
 });

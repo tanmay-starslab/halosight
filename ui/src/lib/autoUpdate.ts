@@ -52,8 +52,12 @@ function normalizeVersion(raw: unknown): string | null {
   return VERSION_RE.test(trimmed) ? trimmed : null;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 function sanitizeDelayMs(raw: number | undefined, fallback: number): number {
-  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0
+    ? Math.min(raw, MAX_TIMEOUT_MS)
+    : fallback;
 }
 
 /** Skip applies to exactly one version, so any newer release is offered again. */
@@ -84,7 +88,7 @@ function httpsOr(href: unknown, fallback: string): string {
     if (parsed.protocol !== 'https:' || !parsed.hostname || parsed.username || parsed.password) {
       return fallback;
     }
-    return trimmed;
+    return parsed.href;
   } catch {
     return fallback;
   }
@@ -113,7 +117,8 @@ export async function checkRelease(): Promise<ReleaseCheck> {
   }
   const st = desk.status;
   if (st?.enabled === true) {
-    if (st.available !== true) return { offer: null, verified: true };
+    if (typeof st.available !== 'boolean') return { offer: null, verified: false };
+    if (!st.available) return { offer: null, verified: true };
     const version = normalizeVersion(st.version);
     if (!version) return { offer: null, verified: false };
     const notes = typeof st.notes === 'string' ? st.notes : '';
@@ -147,13 +152,12 @@ export async function checkRelease(): Promise<ReleaseCheck> {
     return { offer: null, verified: false };
   }
   const safeAssets = Array.isArray(res.assets)
-    ? res.assets.filter(
-        (a): a is { name: string; url: string } =>
-          Boolean(a) &&
-          typeof a === 'object' &&
-          typeof (a as { name?: unknown }).name === 'string' &&
-          typeof (a as { url?: unknown }).url === 'string',
-      )
+    ? res.assets.flatMap((a) => {
+        if (!a || typeof a !== 'object') return [];
+        const name = (a as { name?: unknown }).name;
+        const url = httpsOr((a as { url?: unknown }).url, '');
+        return typeof name === 'string' && url ? [{ name, url }] : [];
+      })
     : [];
   const safePlatform = typeof res.platform === 'string' ? res.platform : '';
   const safeArch = typeof res.arch === 'string' ? res.arch : '';
@@ -565,17 +569,25 @@ export function createUpdateController(
         if (!raw || typeof raw !== 'object') {
           res = { offer: null, verified: false };
         } else if (raw.offer) {
-          const version =
-            typeof raw.offer === 'object' ? normalizeVersion(raw.offer.version) : null;
-          if (!version) {
+          const rawOffer =
+            typeof raw.offer === 'object' && !Array.isArray(raw.offer) ? raw.offer : null;
+          const version = rawOffer ? normalizeVersion(rawOffer.version) : null;
+          const kind =
+            rawOffer && (rawOffer.kind === 'install' || rawOffer.kind === 'download')
+              ? rawOffer.kind
+              : null;
+          if (!rawOffer || !version || !kind) {
             res = { offer: null, verified: false };
           } else {
+            const fallbackLabel = kind === 'install' ? 'Restart to update' : 'Download';
+            const rawLabel = typeof rawOffer.label === 'string' ? rawOffer.label.trim() : '';
             res = {
               offer: {
-                ...raw.offer,
                 version,
-                notes: typeof raw.offer.notes === 'string' ? raw.offer.notes : '',
-                href: raw.offer.kind === 'download' ? httpsOr(raw.offer.href, RELEASES_URL) : '',
+                notes: typeof rawOffer.notes === 'string' ? rawOffer.notes : '',
+                kind,
+                href: kind === 'download' ? httpsOr(rawOffer.href, RELEASES_URL) : '',
+                label: rawLabel.length > 0 ? rawLabel : fallbackLabel,
               },
               verified: Boolean(raw.verified),
             };
