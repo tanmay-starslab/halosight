@@ -269,6 +269,17 @@ const PREFERRED_METAL_PARTNERS: ReadonlyArray<string> = [
 ];
 
 const THERMAL_ISO_LOG_T: ReadonlyArray<number> = [4.0, 4.5, 5.0, 5.5];
+const VALID_THERMAL_REGIMES: ReadonlySet<ThermalRegime> = new Set<ThermalRegime>([
+  'thermally_dominated',
+  'mixed',
+  'turbulence_dominated',
+  'upper_limit_thermal',
+  'multiphase_unresolved',
+]);
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
 
 interface LsfComparePreset {
   id: string;
@@ -749,7 +760,9 @@ function interpolateCogTrack(track: CogTrack, targetLogN: number): { ewMa: numbe
   const span = track.logN[lo + 1] - track.logN[lo];
   const frac = span > 1e-12 ? Math.max(0, Math.min(1, (targetLogN - track.logN[lo]) / span)) : 0;
   const logEw = track.logEwMa[lo] + frac * (track.logEwMa[lo + 1] - track.logEwMa[lo]);
-  return { ewMa: Math.pow(10, logEw), logEw };
+  const ewMa = Math.pow(10, logEw);
+  if (!Number.isFinite(logEw) || !Number.isFinite(ewMa)) return null;
+  return { ewMa, logEw };
 }
 
 function fetchCogDataset(ionKey: string, atom: AtomicParams): Promise<CogDataset> {
@@ -1889,7 +1902,7 @@ function convolveFineToGrid(
   if (!(R > 0) || !Number.isFinite(R)) {
     for (let k = 0; k < m; k++) {
       const x = vOut[k];
-      if (x < u0 || x > vLast) {
+      if (!Number.isFinite(x) || x < u0 || x > vLast) {
         out[k] = 1;
         continue;
       }
@@ -1943,7 +1956,16 @@ function evaluateComponentsOnGrid(
   }
   const vStart = vGrid[0];
   const vEnd = vGrid[m - 1];
-  const padV = Math.max(65, (C_KMS / Math.max(300, R)) * 3.0);
+  const safeR = Number.isFinite(R) && R > 0 ? Math.max(300, R) : 18000;
+  if (!Number.isFinite(vStart) || !Number.isFinite(vEnd) || !(vEnd > vStart)) {
+    const ones = new Float32Array(m).fill(1);
+    return {
+      composite: ones,
+      perCompFlux: comps.map(() => new Float32Array(m).fill(1)),
+      perCompEwMa: comps.map(() => 0),
+    };
+  }
+  const padV = Math.max(65, (C_KMS / safeR) * 3.0);
   const fineMin = vStart - padV;
   const fineMax = vEnd + padV;
   const fineDu = Math.max(0.5, Math.min(1.8, (fineMax - fineMin) / 1800));
@@ -2022,12 +2044,16 @@ function runLiveVoigtFitter(
   }
 
   const dv = Math.abs(vGrid[n - 1] - vGrid[0]) / Math.max(1, n - 1);
-  const sigLsf = (C_KMS / Math.max(300, R)) * FWHM_TO_SIGMA;
+  if (!Number.isFinite(dv) || !(dv > 0)) {
+    return { components: [], modelFlux: new Float32Array(fluxObs), reducedChi2: 0 };
+  }
+  const safeR = Number.isFinite(R) && R > 0 ? Math.max(300, R) : 18000;
+  const sigLsf = (C_KMS / safeR) * FWHM_TO_SIGMA;
   const fwhmLsf = sigLsf * 2.35482;
   const lamCm = atom.lam0A * 1e-8;
   const kTau = (SIGMA0 * atom.fOsc * lamCm) / (SQPI * 1e5);
   const a0 = (atom.gammaS * lamCm) / (4 * Math.PI * 1e5);
-  const sigSafe = Math.max(0.005, sigmaNoise);
+  const sigSafe = Math.max(0.005, Number.isFinite(sigmaNoise) ? sigmaNoise : 0.04);
 
   // Precompute discrete Gaussian LSF kernel directly on vGrid for rapid optimization sweeps
   const halfK = sigLsf > 0.25 * dv ? Math.min(80, Math.ceil((3.5 * sigLsf) / Math.max(0.25, dv))) : 0;
@@ -2449,7 +2475,7 @@ export class IonZoomModal {
   private computingPillEl!: HTMLElement;
   private computingTextEl!: HTMLElement;
   private coldSkeletonEl!: HTMLElement;
-  private ctx!: CanvasRenderingContext2D;
+  private ctx: CanvasRenderingContext2D | null = null;
   private hudEl!: HTMLElement;
   private resetZoomBtn!: HTMLButtonElement;
   private activeAsyncTasks = new Map<string, string>();
@@ -2492,9 +2518,11 @@ export class IonZoomModal {
 
   private xAxisMode: 'vel' | 'wave' = 'vel';
   private viewMode: IonZoomViewMode = 'voigt';
-  private copyResetTimer: number | null = null;
-  private caliperCopyResetTimer: number | null = null;
-  private thermalCopyResetTimer: number | null = null;
+  private tempLabelTimers = new Map<HTMLButtonElement, { timer: number; label: string }>();
+  private revokeTimers = new Map<number, string>();
+  private openRafId: number | null = null;
+  private refitRafId: number | null = null;
+  private destroyed = false;
 
   private showObs = true;
   private showIntrinsic = true;
@@ -2549,6 +2577,7 @@ export class IonZoomModal {
   private thermalHoverIdx: number | null = null;
   private lastThermalLayout: ThermalCanvasLayout | null = null;
   private thermalFetchToken = 0;
+  private thermalAbortCtrl: AbortController | null = null;
   private partnerFitCache = new Map<string, ThermalComponentInput[]>();
 
   private ro: ResizeObserver | null = null;
@@ -2595,6 +2624,7 @@ export class IonZoomModal {
 
     this.syncContinuumDegreeButtons();
     this.unsubscribeSettings = settingsStore.subscribe((settings, changed) => {
+      if (this.destroyed) return;
       if (changed.has('continuumOrder')) {
         this.continuumDegree = settings.continuumOrder;
         this.syncContinuumDegreeButtons();
@@ -2705,7 +2735,8 @@ export class IonZoomModal {
   clearCaliper(): void {
     this.caliperWindow = null;
     this.caliperKinematics = null;
-    this.canvas.classList.remove('is-handle-hover');
+    this.caliperKinematicsSS = null;
+    this.canvas?.classList.remove('is-handle-hover');
     this.syncCaliperReadout();
     this.syncCompareLsfReadout();
     if (this.openState) {
@@ -3222,7 +3253,7 @@ export class IonZoomModal {
     this.computingPillEl = this.el.querySelector('[data-slot="zoom-computing-pill"]')!;
     this.computingTextEl = this.el.querySelector('[data-slot="zoom-computing-text"]')!;
     this.coldSkeletonEl = this.el.querySelector('[data-slot="zoom-cold-skeleton"]')!;
-    this.ctx = this.canvas.getContext('2d')!;
+    this.ctx = this.canvas.getContext('2d');
     this.hudEl = this.el.querySelector('[data-slot="hud"]')!;
     this.resetZoomBtn = this.el.querySelector('[data-action="reset-zoom"]')!;
     this.tableTitleEl = this.el.querySelector('[data-slot="table-title"]')!;
@@ -3362,11 +3393,13 @@ export class IonZoomModal {
     });
 
     this.sliderDrawScheduler = createRafScheduler(() => {
+      if (this.destroyed || !this.openState) return;
       this.syncLineOverlayControls();
       this.draw();
     });
 
     this.linesZInputEl.addEventListener('input', () => {
+      if (this.destroyed) return;
       const parsed = Number.parseFloat(this.linesZInputEl.value);
       if (!Number.isFinite(parsed)) return;
       const clamped = Math.max(0, Math.min(15, parsed));
@@ -3378,9 +3411,18 @@ export class IonZoomModal {
       this.sliderDrawScheduler.schedule();
     });
 
+    const syncZInputOnBlur = () => {
+      if (this.destroyed) return;
+      const zEff = effectiveLineRedshift(this.lineOverlayZList, this.lineOverlayScrubDvKms);
+      this.linesZInputEl.value = (Number.isFinite(zEff) ? Math.max(0, Math.min(15, zEff)) : 0).toFixed(4);
+    };
+    this.linesZInputEl.addEventListener('blur', syncZInputOnBlur);
+    this.linesZInputEl.addEventListener('change', syncZInputOnBlur);
+
     this.linesSliderEl.addEventListener('input', () => {
+      if (this.destroyed) return;
       const dv = Number.parseFloat(this.linesSliderEl.value);
-      this.lineOverlayScrubDvKms = Number.isFinite(dv) ? dv : 0;
+      this.lineOverlayScrubDvKms = Number.isFinite(dv) ? Math.max(-500, Math.min(500, dv)) : 0;
       this.sliderDrawScheduler.schedule();
     });
 
@@ -3627,6 +3669,7 @@ export class IonZoomModal {
     };
 
     this.pointerMoveScheduler = createRafScheduler(() => {
+      if (this.destroyed || !this.openState) return;
       const ev = this.pendingPointerEv;
       this.pendingPointerEv = null;
       if (ev) processPointerMove(ev);
@@ -3678,7 +3721,7 @@ export class IonZoomModal {
         const curVel = pixelToVel(l, curX);
         const v0 = anchorVel !== null ? Math.min(anchorVel, curVel) : pixelToVel(l, x0);
         const v1 = anchorVel !== null ? Math.max(anchorVel, curVel) : pixelToVel(l, x1);
-        if (x1 - x0 >= 6 && v1 - v0 >= 2) {
+        if (Number.isFinite(v0) && Number.isFinite(v1) && x1 - x0 >= 6 && v1 - v0 >= 2) {
           this.caliperWindow = [v0, v1];
           this.recomputeCaliperKinematics();
           this.syncCaliperReadout();
@@ -3688,7 +3731,7 @@ export class IonZoomModal {
       } else if (mode === 'continuum') {
         const v0 = pixelToVel(l, x0);
         const v1 = pixelToVel(l, x1);
-        if (x1 - x0 >= 6 && v1 - v0 >= 4) {
+        if (Number.isFinite(v0) && Number.isFinite(v1) && x1 - x0 >= 6 && v1 - v0 >= 4) {
           const nextWins = this.continuumWindows.length >= 4
             ? [...this.continuumWindows.slice(1), [v0, v1] as ContinuumWindow]
             : [...this.continuumWindows, [v0, v1] as ContinuumWindow];
@@ -3702,7 +3745,7 @@ export class IonZoomModal {
       } else if (x1 - x0 >= 14) {
         const v0 = pixelToVel(l, x0);
         const v1 = pixelToVel(l, x1);
-        if (v1 - v0 >= 16) {
+        if (Number.isFinite(v0) && Number.isFinite(v1) && v1 - v0 >= 16) {
           this.zoomRange = [v0, v1];
           this.resetZoomBtn.hidden = false;
           uisfx.play('select');
@@ -3754,20 +3797,24 @@ export class IonZoomModal {
     this.canvas.addEventListener(
       'wheel',
       (e) => {
-        if (this.viewMode !== 'voigt') return;
-        if (!this.lastLayout || !this.context) return;
+        if (this.destroyed || this.viewMode !== 'voigt') return;
+        if (!this.lastLayout || !this.context || !Number.isFinite(e.deltaY)) return;
         e.preventDefault();
         const rect = this.canvas.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const l = this.lastLayout;
-        if (x < l.plotX || x > l.plotX + l.plotW) return;
+        if (!Number.isFinite(x) || x < l.plotX || x > l.plotX + l.plotW) return;
         const vWin = this.getFullVelocityBounds();
         const fullSpan = vWin[1] - vWin[0];
+        if (!Number.isFinite(fullSpan) || !(fullSpan > 0)) return;
         const frac = (x - l.plotX) / Math.max(1, l.plotW);
-        const pivot = l.vMin + frac * (l.vMax - l.vMin);
+        const curSpan = l.vMax - l.vMin;
+        if (!Number.isFinite(curSpan) || !(curSpan > 0)) return;
+        const pivot = l.vMin + frac * curSpan;
         const zoomFactor = e.deltaY > 0 ? 1.24 : 0.80;
-        const nextSpan = Math.max(40, Math.min(fullSpan, (l.vMax - l.vMin) * zoomFactor));
-        if (nextSpan >= fullSpan * 0.985) {
+        const minSpan = Math.min(40, fullSpan);
+        const nextSpan = Math.max(minSpan, Math.min(fullSpan, curSpan * zoomFactor));
+        if (!Number.isFinite(nextSpan) || nextSpan >= fullSpan * 0.985) {
           this.zoomRange = null;
           this.resetZoomBtn.hidden = true;
         } else {
@@ -3781,8 +3828,10 @@ export class IonZoomModal {
             nextMax = vWin[1];
             nextMin = nextMax - nextSpan;
           }
-          this.zoomRange = [nextMin, nextMax];
-          this.resetZoomBtn.hidden = false;
+          if (Number.isFinite(nextMin) && Number.isFinite(nextMax) && nextMax > nextMin) {
+            this.zoomRange = [nextMin, nextMax];
+            this.resetZoomBtn.hidden = false;
+          }
         }
         this.draw();
       },
@@ -3803,7 +3852,8 @@ export class IonZoomModal {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
       this.close();
@@ -3821,7 +3871,14 @@ export class IonZoomModal {
         return;
       }
       // Keyboard velocity-cursor probing when canvas itself holds focus
-      if (target === this.canvas && this.viewMode === 'voigt' && this.lastLayout && this.context) {
+      if (
+        target === this.canvas &&
+        this.viewMode === 'voigt' &&
+        this.lastLayout &&
+        Number.isFinite(this.lastLayout.vMin) &&
+        Number.isFinite(this.lastLayout.vMax) &&
+        this.context
+      ) {
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -3866,8 +3923,8 @@ export class IonZoomModal {
   }
 
   open(ctx: IonZoomContext, opts?: { preserveView?: boolean }): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (!this.el.isConnected) {
+    if (this.destroyed || !ctx || !ctx.spec) return;
+    if (!this.el.isConnected && document.body) {
       document.body.appendChild(this.el);
     }
     if (ctx.ionList) {
@@ -3937,21 +3994,33 @@ export class IonZoomModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (!wasOpen) {
-      this.el.querySelector<HTMLElement>('.ion-zoom-card')?.focus({ preventScroll: true });
+      try {
+        this.el.querySelector<HTMLElement>('.ion-zoom-card')?.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus errors in mock DOMs
+      }
       uisfx.play('popover-open');
     }
 
     // Synchronously redraw immediately so switching theme or ion never flashes stale canvas pixels
     this.resizeCanvas();
-    requestAnimationFrame(() => {
-      if (!this.openState) return;
-      this.resizeCanvas();
-    });
+    if (this.openRafId !== null) {
+      window.cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.destroyed || !this.openState) return;
+        this.resizeCanvas();
+      });
+    }
   }
 
   update(ctx: IonZoomContext, opts?: { preserveView?: boolean }): void {
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState || !ctx || !ctx.spec) return;
     if (ctx.ionList) {
       this.ionList = [...ctx.ionList];
     }
@@ -4005,12 +4074,73 @@ export class IonZoomModal {
     this.draw();
   }
 
+  private setTempButtonLabel(
+    btn: HTMLButtonElement | null | undefined,
+    tempLabel: string,
+    idleLabel: string,
+    delayMs: number,
+    withActiveClass = true,
+  ): void {
+    if (!btn) return;
+    const prev = this.tempLabelTimers.get(btn);
+    if (prev) {
+      window.clearTimeout(prev.timer);
+      this.tempLabelTimers.delete(btn);
+    }
+    if (this.destroyed || !btn.isConnected) return;
+    btn.textContent = tempLabel;
+    if (withActiveClass) btn.classList.add('active');
+    const timer = window.setTimeout(() => {
+      this.tempLabelTimers.delete(btn);
+      if (!this.destroyed && btn.isConnected) {
+        btn.textContent = idleLabel;
+        if (withActiveClass) btn.classList.remove('active');
+      }
+    }, delayMs);
+    this.tempLabelTimers.set(btn, { timer, label: idleLabel });
+  }
+
+  private clearTempButtonTimers(resetLabels: boolean): void {
+    for (const [btn, entry] of this.tempLabelTimers.entries()) {
+      window.clearTimeout(entry.timer);
+      if (resetLabels && btn.isConnected) {
+        btn.textContent = entry.label;
+        btn.classList.remove('active');
+      }
+    }
+    this.tempLabelTimers.clear();
+  }
+
+  private cancelThermalRequest(): void {
+    this.thermalFetchToken += 1;
+    if (this.thermalAbortCtrl) {
+      const ctrl = this.thermalAbortCtrl;
+      this.thermalAbortCtrl = null;
+      ctrl.abort();
+    }
+    this.endAsyncTask('thermal');
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
+    if (!this.openState) {
+      this.openerEl = null;
+      return;
+    }
+    if (this.openRafId !== null) {
+      window.cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    if (this.refitRafId !== null) {
+      window.cancelAnimationFrame(this.refitRafId);
+      this.refitRafId = null;
+    }
     this.pointerMoveScheduler?.cancel();
     this.sliderDrawScheduler?.cancel();
     this.pendingPointerEv = null;
+    this.cogFetchToken += 1;
+    this.cancelThermalRequest();
+    this.clearTempButtonTimers(true);
     this.canvasWrapCssW = 0;
     this.canvasWrapCssH = 0;
     this.openState = false;
@@ -4031,10 +4161,16 @@ export class IonZoomModal {
     this.syncLoadingUi();
     const opener = this.openerEl;
     this.openerEl = null;
-    if (opener && document.contains(opener)) {
-      opener.focus();
+    if (!opts?.silent && !this.destroyed && opener && opener.isConnected) {
+      try {
+        opener.focus();
+      } catch {
+        // Ignore focus restoration errors in mock DOMs
+      }
     }
-    uisfx.play('popover-close');
+    if (!opts?.silent && !this.destroyed) {
+      uisfx.play('popover-close');
+    }
   }
 
   private setViewMode(mode: IonZoomViewMode): void {
@@ -4255,7 +4391,7 @@ export class IonZoomModal {
     this.beginAsyncTask('cog', 'Syncing Curve of Growth…');
     void fetchCogDataset(ionKey, atom)
       .then((dataset) => {
-        if (token !== this.cogFetchToken || !this.openState || !this.context) return;
+        if (this.destroyed || token !== this.cogFetchToken || !this.openState || !this.context) return;
         if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
         this.cogDataset = dataset;
         if (this.viewMode === 'cog') {
@@ -4263,7 +4399,7 @@ export class IonZoomModal {
         }
       })
       .finally(() => {
-        if (token === this.cogFetchToken) {
+        if (!this.destroyed && token === this.cogFetchToken) {
           this.endAsyncTask('cog');
         }
       });
@@ -4401,26 +4537,29 @@ export class IonZoomModal {
   }
 
   dispose(): void {
-    this.pointerMoveScheduler?.cancel();
-    this.sliderDrawScheduler?.cancel();
-    this.pendingPointerEv = null;
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.close({ silent: true });
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
     this.unsubscribeObservatory();
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
-    if (this.copyResetTimer !== null) {
-      window.clearTimeout(this.copyResetTimer);
-      this.copyResetTimer = null;
+    this.clearTempButtonTimers(false);
+    for (const [timerId, url] of this.revokeTimers.entries()) {
+      window.clearTimeout(timerId);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revocation errors in torn-down environments
+      }
     }
-    if (this.caliperCopyResetTimer !== null) {
-      window.clearTimeout(this.caliperCopyResetTimer);
-      this.caliperCopyResetTimer = null;
-    }
-    if (this.thermalCopyResetTimer !== null) {
-      window.clearTimeout(this.thermalCopyResetTimer);
-      this.thermalCopyResetTimer = null;
-    }
+    this.revokeTimers.clear();
+    this.partnerFitCache.clear();
+    this.voigtStaticLayer = null;
+    this.context = null;
     this.ro?.disconnect();
     this.ro = null;
     this.el.remove();
@@ -4430,16 +4569,24 @@ export class IonZoomModal {
   private pixelSnr(R: number): number {
     const v = this.context?.spec.velocity;
     const dv = v && v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
-    return snrPerPixel(Math.max(2, this.context?.state.spectraControls.snr ?? 25), dv, R);
+    const rawSnr = this.context?.state.spectraControls.snr;
+    const safeSnr = typeof rawSnr === 'number' && Number.isFinite(rawSnr) ? Math.max(2, rawSnr) : 25;
+    const safeR = Number.isFinite(R) && R > 0 ? R : 18000;
+    return snrPerPixel(safeSnr, Number.isFinite(dv) ? dv : 0, safeR);
   }
 
   private getFullVelocityBounds(): [number, number] {
-    if (!this.context) return [-600, 600];
+    const wRaw = this.context?.state.spectraControls.velWindow;
+    const w = typeof wRaw === 'number' && Number.isFinite(wRaw) && wRaw > 0 ? wRaw : 600;
+    if (!this.context) return [-w, w];
     const v = this.context.spec.velocity;
     if (v.length >= 2) {
-      return [v[0], v[v.length - 1]];
+      const a = Number(v[0]);
+      const b = Number(v[v.length - 1]);
+      if (Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) > 1e-6) {
+        return a < b ? [a, b] : [b, a];
+      }
     }
-    const w = this.context.state.spectraControls.velWindow;
     return [-w, w];
   }
 
@@ -4810,18 +4957,10 @@ export class IonZoomModal {
 
     const row = `${spec.label}, Window [${v1Str}, ${v2Str}] km/s, W_r = ${ewFmt} mÅ, log N_AOD ${aodOp} ${aodVal}, Δv₉₀ = ${dv90Fmt} km/s`;
     uisfx.play('click');
-    await copyTextToClipboard(row);
+    const ok = await copyTextToClipboard(row);
+    if (this.destroyed || !this.openState || !ok) return;
 
-    this.copyCaliperBtn.textContent = 'Copied ✓';
-    this.copyCaliperBtn.classList.add('active');
-    if (this.caliperCopyResetTimer !== null) {
-      window.clearTimeout(this.caliperCopyResetTimer);
-    }
-    this.caliperCopyResetTimer = window.setTimeout(() => {
-      this.caliperCopyResetTimer = null;
-      this.copyCaliperBtn.textContent = 'Copy Row';
-      this.copyCaliperBtn.classList.remove('active');
-    }, 1800);
+    this.setTempButtonLabel(this.copyCaliperBtn, 'Copied ✓', 'Copy Row', 1800, true);
   }
 
   private syncBlinkControls(): void {
@@ -4889,16 +5028,10 @@ export class IonZoomModal {
     );
 
     uisfx.play('click');
-    await copyTextToClipboard(latex);
+    const ok = await copyTextToClipboard(latex);
+    if (this.destroyed || !this.openState || !ok) return;
 
-    this.copyLatexBtn.textContent = 'Copied ✓';
-    this.copyLatexBtn.classList.add('active');
-    if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
-    this.copyResetTimer = window.setTimeout(() => {
-      this.copyResetTimer = null;
-      this.copyLatexBtn.textContent = 'LaTeX';
-      this.copyLatexBtn.classList.remove('active');
-    }, 1800);
+    this.setTempButtonLabel(this.copyLatexBtn, 'Copied ✓', 'LaTeX', 1800, true);
   }
 
   private computeResidualsAndTable(
@@ -4961,16 +5094,17 @@ export class IonZoomModal {
   }
 
   private triggerVoigtRefit(): void {
-    if (!this.context) return;
+    if (this.destroyed || !this.openState || !this.context || this.refitRafId !== null) return;
     uisfx.play('ray');
     this.refitBtn.classList.add('ion-zoom-btn-busy');
     const origHtml = this.refitBtn.innerHTML;
     this.refitBtn.innerHTML = '<span>Refitting…</span>';
     this.beginAsyncTask('refit', 'Refitting Voigt profile…');
 
-    requestAnimationFrame(() => {
+    this.refitRafId = requestAnimationFrame(() => {
+      this.refitRafId = null;
       try {
-        if (!this.context) return;
+        if (this.destroyed || !this.openState || !this.context) return;
         const t0 = performance.now();
         const { spec, state } = this.context;
         const atom = getAtomicParams(spec);
@@ -4992,19 +5126,24 @@ export class IonZoomModal {
         // Compute total log10 N and total EW from refitted composite
         let sumN = 0;
         for (const c of fit.components) {
-          if (Number.isFinite(c.logN) && c.logN > 0) sumN += Math.pow(10, c.logN);
+          if (Number.isFinite(c.logN) && c.logN > 0) sumN += Math.pow(10, Math.min(24, c.logN));
         }
-        this.activeLogNTotal = sumN > 0 ? Math.log10(sumN) : spec.logNTotal;
+        const computedLogN = sumN > 0 ? Math.log10(sumN) : spec.logNTotal;
+        this.activeLogNTotal = Number.isFinite(computedLogN) ? computedLogN : 0;
 
         let ewKmS = 0;
         const v = spec.velocity;
         if (v.length > 1) {
           const dv = Math.abs(v[v.length - 1] - v[0]) / (v.length - 1);
-          for (let i = 0; i < v.length; i++) {
-            ewKmS += (1 - Math.max(0, Math.min(1, this.activeModelFlux[i]))) * dv;
+          if (Number.isFinite(dv) && dv > 0) {
+            for (let i = 0; i < v.length; i++) {
+              const fm = finiteOr(this.activeModelFlux[i], 1);
+              ewKmS += (1 - Math.max(0, Math.min(1, fm))) * dv;
+            }
           }
         }
-        this.activeEwMilliA = Math.max(0, (ewKmS / C_KMS) * atom.lam0A * 1000);
+        const computedEw = (ewKmS / C_KMS) * atom.lam0A * 1000;
+        this.activeEwMilliA = Number.isFinite(computedEw) ? Math.max(0, computedEw) : 0;
         this.fitSourceBadge = `Live Refit (${fit.components.length}c, ${elapsedMs.toFixed(1)} ms)`;
 
         this.context.onVoigtRefit?.(spec.ionId, {
@@ -5061,9 +5200,13 @@ export class IonZoomModal {
     if (!this.context) return;
     const { spec, state, sourceLabel } = this.context;
     const pal = readZoomPalette(store.get().theme === 'light');
-    const bandCol = pal.bandColor[spec.band];
-    const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
-    const ewStr = this.activeEwMilliA >= 10 ? this.activeEwMilliA.toFixed(1) : this.activeEwMilliA.toFixed(2);
+    const bandCol = pal.bandColor[spec.band] ?? pal.gold;
+    const safeWave = finiteOr(spec.wavelengthA, 0);
+    const waveStr = safeWave >= 100 ? safeWave.toFixed(2) : safeWave.toFixed(3);
+    const safeEwTotal = finiteOr(this.activeEwMilliA, 0);
+    const safeLogNTotal = finiteOr(this.activeLogNTotal, 0);
+    const safeChi2Global = finiteOr(this.globalChi2Red, 0);
+    const ewStr = safeEwTotal >= 10 ? safeEwTotal.toFixed(1) : safeEwTotal.toFixed(2);
     const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
 
     this.titleDotEl.style.background = bandCol;
@@ -5073,11 +5216,13 @@ export class IonZoomModal {
     this.wavePillEl.textContent = `λ ${waveStr} Å`;
 
     const obsState = getObservatoryState();
-    const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
-    const inBand = isInObservatoryBand(lamObsA, obsState.preset);
-    if (obsState.zObs > 0.001) {
+    const safeZObs = finiteOr(obsState.zObs, 0);
+    const lamObsA = observedWavelengthA(safeWave, safeZObs);
+    const safeLamObsA = finiteOr(lamObsA, safeWave);
+    const inBand = isInObservatoryBand(safeLamObsA, obsState.preset);
+    if (safeZObs > 0.001) {
       this.obsWavePillEl.hidden = false;
-      this.obsWavePillEl.innerHTML = `λ<sub>obs</sub> ${formatObservedWavelengthA(lamObsA)} Å (z = ${obsState.zObs.toFixed(2)})`;
+      this.obsWavePillEl.innerHTML = `λ<sub>obs</sub> ${formatObservedWavelengthA(safeLamObsA)} Å (z = ${safeZObs.toFixed(2)})`;
     } else {
       this.obsWavePillEl.hidden = true;
       this.obsWavePillEl.textContent = '';
@@ -5087,13 +5232,13 @@ export class IonZoomModal {
     this.obsStatusPillEl.setAttribute('data-obs-in-band', String(inBand));
     this.obsStatusPillEl.classList.toggle('is-in', inBand);
     this.obsStatusPillEl.classList.toggle('is-out', !inBand);
-    this.obsStatusPillEl.dataset.tooltip = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
+    this.obsStatusPillEl.dataset.tooltip = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(safeLamObsA)} Å`;
 
     this.subtitleEl.innerHTML = `<span>${escapeHtml(state.activeObject.name)}</span> <span>${escapeHtml(this.formatImpactForContext())}</span> <span>${escapeHtml(cleanSource)}</span>`;
     this.statusPillEl.textContent = this.fitSourceBadge;
 
     const chiCol =
-      this.globalChi2Red <= 1.6 ? pal.emerald : this.globalChi2Red <= 3.0 ? pal.gold : pal.outlierDot;
+      safeChi2Global <= 1.6 ? pal.emerald : safeChi2Global <= 3.0 ? pal.gold : pal.outlierDot;
     const cap = this.context.provenanceCapsule;
     const anomalies = this.context.anomalies ?? [];
     const matchingAnomalies = anomalies.filter(
@@ -5105,12 +5250,15 @@ export class IonZoomModal {
     );
     const isSynthCap = Boolean(cap && /^synthetic$/i.test(cap.snapshot_format));
     const lutAxes = cap ? formatLutOutOfRangeAxes(cap.lut_out_of_range) : [];
+    const lutFrac = cap
+      ? finiteOr(cap.lut_out_of_range?.frac_path_any, finiteOr(cap.lut_clamped_fraction, 0))
+      : 0;
     const lutTip = cap
       ? lutAxes.length > 0
-        ? `${((cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction) * 100).toFixed(1)}% path (${lutAxes.join(', ')})`
+        ? `${(lutFrac * 100).toFixed(1)}% path (${lutAxes.join(', ')})`
         : cap.lut_z_clamped
-          ? `${(cap.lut_clamped_fraction * 100).toFixed(1)}% (z-clamped)`
-          : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`
+          ? `${(finiteOr(cap.lut_clamped_fraction, 0) * 100).toFixed(1)}% (z-clamped)`
+          : `${(finiteOr(cap.lut_clamped_fraction, 0) * 100).toFixed(1)}%`
       : '';
     const provTag = cap
       ? `<span data-tooltip="Format: ${escapeHtml(cap.snapshot_format)}, CLOUDY table: ${escapeHtml(cap.cloudy_table)}, Stars: ${escapeHtml(cap.stars_source)}, eEOS: ${cap.eeos_applied ? 'on' : 'off'}, LUT clamped: ${escapeHtml(lutTip)}">Src <strong>${isSynthCap ? 'Procedural' : cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
@@ -5120,11 +5268,11 @@ export class IonZoomModal {
         ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" data-tooltip="${escapeHtml(matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n'))}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
         : '';
     this.metricsEl.innerHTML = `
-      <span>${formatMathHtml('R')} <strong>${this.activeR.toLocaleString()}</strong></span>
-      <span>S/N <strong>${state.spectraControls.snr}</strong></span>
-      <span>${formatMathHtml('log10 N')} <strong>${this.activeLogNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
+      <span>${formatMathHtml('R')} <strong>${finiteOr(this.activeR, 0).toLocaleString()}</strong></span>
+      <span>S/N <strong>${escapeHtml(String(finiteOr(state.spectraControls.snr, 0)))}</strong></span>
+      <span>${formatMathHtml('log10 N')} <strong>${safeLogNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
       <span>EW <strong>${ewStr}</strong> mÅ</span>
-      <span>${formatMathHtml('chi^2_nu')} <strong style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</strong></span>
+      <span>${formatMathHtml('chi^2_nu')} <strong style="color:${chiCol};">${safeChi2Global.toFixed(2)}</strong></span>
       <span>Comps <strong>${this.decomposed.length}</strong></span>
       ${provTag}
       ${anomalyTag}
@@ -5207,9 +5355,9 @@ export class IonZoomModal {
           <td>Total (0)</td>
           <td>—</td>
           <td>—</td>
-          <td>${this.activeLogNTotal.toFixed(2)}</td>
+          <td>${safeLogNTotal.toFixed(2)}</td>
           <td>${ewStr}</td>
-          <td style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</td>
+          <td style="color:${chiCol};">${safeChi2Global.toFixed(2)}</td>
         </tr>
       `;
       return;
@@ -5218,14 +5366,23 @@ export class IonZoomModal {
     this.tableBodyEl.innerHTML = this.decomposed
       .map((comp, idx) => {
         const col = pal.compColors[idx % pal.compColors.length];
-        const vStr = `${comp.vCenter >= 0 ? '+' : ''}${comp.vCenter.toFixed(1)}${comp.dv !== null ? ` ± ${comp.dv.toFixed(1)}` : ''}`;
-        const bStr = `${comp.bDoppler.toFixed(1)}${comp.db !== null ? ` ± ${comp.db.toFixed(1)}` : ''}`;
+        const vCen = finiteOr(comp.vCenter, 0);
+        const dvErr = comp.dv !== null && Number.isFinite(comp.dv) ? comp.dv : null;
+        const bDop = finiteOr(comp.bDoppler, 0);
+        const dbErr = comp.db !== null && Number.isFinite(comp.db) ? comp.db : null;
+        const logNVal = finiteOr(comp.logN, 0);
+        const dlogNErr = comp.dlogN !== null && Number.isFinite(comp.dlogN) ? comp.dlogN : null;
+        const logNLoVal = comp.logNLo !== null && Number.isFinite(comp.logNLo) ? comp.logNLo : null;
+        const ewVal = finiteOr(comp.ewMilliA, 0);
+        const locChi = finiteOr(comp.localChi2Red, 0);
+        const vStr = `${vCen >= 0 ? '+' : ''}${vCen.toFixed(1)}${dvErr !== null ? ` ± ${dvErr.toFixed(1)}` : ''}`;
+        const bStr = `${bDop.toFixed(1)}${dbErr !== null ? ` ± ${dbErr.toFixed(1)}` : ''}`;
         const logNStr = comp.isLowerLimit
-          ? `&gt;${(comp.logNLo !== null ? Math.min(comp.logN, comp.logNLo) : comp.logN).toFixed(2)}<span class="ion-sat-tag">SAT</span>`
-          : `${comp.logN.toFixed(2)}${comp.dlogN !== null ? ` ± ${comp.dlogN.toFixed(2)}` : ''}`;
-        const cEw = comp.ewMilliA >= 10 ? comp.ewMilliA.toFixed(1) : comp.ewMilliA.toFixed(2);
+          ? `&gt;${(logNLoVal !== null ? Math.min(logNVal, logNLoVal) : logNVal).toFixed(2)}<span class="ion-sat-tag">SAT</span>`
+          : `${logNVal.toFixed(2)}${dlogNErr !== null ? ` ± ${dlogNErr.toFixed(2)}` : ''}`;
+        const cEw = ewVal >= 10 ? ewVal.toFixed(1) : ewVal.toFixed(2);
         const cChiCol =
-          comp.localChi2Red <= 1.6 ? pal.emerald : comp.localChi2Red <= 3.0 ? pal.gold : pal.outlierDot;
+          locChi <= 1.6 ? pal.emerald : locChi <= 3.0 ? pal.gold : pal.outlierDot;
         return `
           <tr data-comp-idx="${idx}">
             <td><span class="ion-comp-swatch" style="color:${col};"></span>#${comp.index}</td>
@@ -5233,7 +5390,7 @@ export class IonZoomModal {
             <td>${bStr}</td>
             <td>${logNStr}</td>
             <td>${cEw}</td>
-            <td style="color:${cChiCol};">${comp.localChi2Red.toFixed(2)}</td>
+            <td style="color:${cChiCol};">${locChi.toFixed(2)}</td>
           </tr>
         `;
       })
@@ -5263,11 +5420,11 @@ export class IonZoomModal {
     this.tableFootEl.innerHTML = `
       <tr>
         <td>Total (${this.decomposed.length})</td>
-        <td>${vMean >= 0 ? '+' : ''}${vMean.toFixed(1)}</td>
-        <td>${bEff.toFixed(1)} (b<sub>eff</sub>)</td>
-        <td>${this.activeLogNTotal.toFixed(2)}</td>
+        <td>${vMean >= 0 ? '+' : ''}${finiteOr(vMean, 0).toFixed(1)}</td>
+        <td>${finiteOr(bEff, 0).toFixed(1)} (b<sub>eff</sub>)</td>
+        <td>${safeLogNTotal.toFixed(2)}</td>
         <td>${ewStr}</td>
-        <td style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</td>
+        <td style="color:${chiCol};">${safeChi2Global.toFixed(2)}</td>
       </tr>
     `;
 
@@ -5287,32 +5444,40 @@ export class IonZoomModal {
   }
 
   private updateHoverHud(vKms: number): void {
-    if (!this.context) return;
+    if (!this.context || !this.hudEl || !Number.isFinite(vKms)) return;
     const { spec } = this.context;
     const v = spec.velocity;
     const n = v.length;
     if (n === 0) return;
 
-    const frac = (vKms - v[0]) / Math.max(1e-6, v[n - 1] - v[0]);
+    const vSpan = v[n - 1] - v[0];
+    if (!Number.isFinite(vSpan)) return;
+    const frac = (vKms - v[0]) / Math.max(1e-6, vSpan);
     const idx = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
-    const fObs = spec.noisy.length === n ? spec.noisy[idx] : spec.intrinsic[idx] ?? 1;
-    const fMod = this.activeModelFlux[idx] ?? 1;
-    const cmpSuffix =
+    const fObsRaw = spec.noisy.length === n ? spec.noisy[idx] : spec.intrinsic[idx];
+    const fObs = finiteOr(fObsRaw, 1);
+    const fMod = finiteOr(this.activeModelFlux[idx], 1);
+    const cmpVal =
       this.compareLsfStats && this.compareLsfFlux.length === n
-        ? `   ${this.compareLsfStats.preset.shortLabel} = ${this.compareLsfFlux[idx].toFixed(3)}`
+        ? finiteOr(this.compareLsfFlux[idx], fMod)
+        : null;
+    const cmpSuffix =
+      cmpVal !== null && this.compareLsfStats
+        ? `   ${this.compareLsfStats.preset.shortLabel} = ${cmpVal.toFixed(3)}`
         : '';
     const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
-    const res = this.residualsNorm[idx] ?? 0;
+    const res = finiteOr(this.residualsNorm[idx], 0);
 
     const isObsFrame = settingsStore.get().velocityFrame === 'observed';
-    const zFrame = isObsFrame ? (getObservatoryState().zObs || this.getHostRedshift() || 0) : 0;
+    const zFrameRaw = isObsFrame ? (getObservatoryState().zObs || this.getHostRedshift() || 0) : 0;
+    const zFrame = Number.isFinite(zFrameRaw) ? zFrameRaw : 0;
     const vDisp = isObsFrame ? vKms * (1 + zFrame) : vKms;
     const vTag = isObsFrame ? 'v_obs' : 'v';
 
     if (this.xAxisMode === 'wave') {
       const atom = getAtomicParams(spec);
       const lamRest = velocityToRestWavelength(vKms, atom.lam0A);
-      const lam = isObsFrame ? lamRest * (1 + zFrame) : lamRest;
+      const lam = finiteOr(isObsFrame ? lamRest * (1 + zFrame) : lamRest, atom.lam0A);
       const lamTag = isObsFrame ? 'λ_obs' : 'λ_rest';
       const lamDec = atom.lam0A >= 100 ? 3 : 4;
       this.hudEl.textContent = `${lamTag} = ${lam.toFixed(lamDec)} Å (${vTag} = ${vDisp >= 0 ? '+' : ''}${vDisp.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
@@ -5345,12 +5510,14 @@ export class IonZoomModal {
   }
 
   private resizeCanvas(): void {
+    if (this.destroyed || !this.ctx || !this.canvasWrap) return;
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
-    if (w <= 0 || h <= 0) return;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     this.canvasWrapCssW = w;
     this.canvasWrapCssH = h;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawDpr = window.devicePixelRatio || 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -5461,7 +5628,7 @@ export class IonZoomModal {
   }
 
   private draw(hoverOnly = false): void {
-    if (!this.context) return;
+    if (this.destroyed || !this.context || !this.ctx) return;
     if (this.canvasWrapCssW <= 0 || this.canvasWrapCssH <= 0) {
       const mw = this.canvasWrap.clientWidth;
       const mh = this.canvasWrap.clientHeight;
@@ -5472,7 +5639,7 @@ export class IonZoomModal {
     }
     const w = this.canvasWrapCssW;
     const h = this.canvasWrapCssH;
-    if (w <= 0 || h <= 0) return;
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
     if (this.viewMode === 'cog') {
       if (!this.cogDataset || this.cogDataset.ionKey !== getCanonicalIonKey(this.context.spec)) {
         this.ensureCogDataForActiveIon();
@@ -5693,8 +5860,7 @@ export class IonZoomModal {
     }
 
     if (!chosen || activeMass === null) {
-      ++this.thermalFetchToken;
-      this.endAsyncTask('thermal');
+      this.cancelThermalRequest();
       this.thermalMatches = [];
       this.thermalLightLabel = activeSpec.label;
       this.thermalHeavyLabel = 'Partner';
@@ -5714,13 +5880,17 @@ export class IonZoomModal {
     if (chosen.matches.length > 0) {
       this.syncThermalDecompWithRust(chosen.matches);
     } else {
-      ++this.thermalFetchToken;
-      this.endAsyncTask('thermal');
+      this.cancelThermalRequest();
     }
   }
 
   private syncThermalDecompWithRust(matches: ReadonlyArray<ThermalMatchedComponent>): void {
-    const token = ++this.thermalFetchToken;
+    if (this.destroyed) return;
+    this.cancelThermalRequest();
+    const token = this.thermalFetchToken;
+    const controller = new AbortController();
+    this.thermalAbortCtrl = controller;
+    const timer = window.setTimeout(() => controller.abort(), 5000);
     const payload = {
       pairs: matches.map((m) => ({
         ion_light: this.thermalLightLabel,
@@ -5741,37 +5911,45 @@ export class IonZoomModal {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
+      .then((data: unknown) => {
         if (
+          this.destroyed ||
           token !== this.thermalFetchToken ||
           !this.openState ||
           this.viewMode !== 'thermal' ||
           !data ||
-          !Array.isArray(data.results) ||
-          data.results.length !== this.thermalMatches.length
+          typeof data !== 'object'
         ) {
           return;
         }
+        const results = (data as { results?: unknown }).results;
+        if (!Array.isArray(results) || results.length !== this.thermalMatches.length) {
+          return;
+        }
         let changed = false;
-        for (let i = 0; i < data.results.length; i++) {
-          const r = data.results[i];
-          if (!r || typeof r.regime !== 'string') continue;
+        for (let i = 0; i < results.length; i++) {
+          const r = results[i] as Record<string, unknown> | null;
+          if (!r || typeof r !== 'object' || typeof r.regime !== 'string') continue;
+          if (!VALID_THERMAL_REGIMES.has(r.regime as ThermalRegime)) continue;
           const prev = this.thermalMatches[i].decomp;
+          const finiteOrNull = (val: unknown): number | null =>
+            typeof val === 'number' && Number.isFinite(val) ? val : null;
           const next = {
-            temperatureK: typeof r.temperature_k === 'number' ? r.temperature_k : null,
-            logTK: typeof r.log_t_k === 'number' ? r.log_t_k : null,
-            errLogT: typeof r.err_log_t === 'number' ? r.err_log_t : null,
-            bThLightKms: typeof r.b_th_light_kms === 'number' ? r.b_th_light_kms : 0,
-            bThHeavyKms: typeof r.b_th_heavy_kms === 'number' ? r.b_th_heavy_kms : 0,
-            bNtKms: typeof r.b_nt_kms === 'number' ? r.b_nt_kms : null,
-            errBNtKms: typeof r.err_b_nt_kms === 'number' ? r.err_b_nt_kms : null,
-            fThermal: typeof r.f_thermal === 'number' ? r.f_thermal : 0,
+            temperatureK: finiteOrNull(r.temperature_k),
+            logTK: finiteOrNull(r.log_t_k),
+            errLogT: finiteOrNull(r.err_log_t),
+            bThLightKms: finiteOr(r.b_th_light_kms, 0),
+            bThHeavyKms: finiteOr(r.b_th_heavy_kms, 0),
+            bNtKms: finiteOrNull(r.b_nt_kms),
+            errBNtKms: finiteOrNull(r.err_b_nt_kms),
+            fThermal: finiteOr(r.f_thermal, 0),
             regime: r.regime as ThermalRegime,
             isUpperLimitT: Boolean(r.is_upper_limit_t),
-            massLightAmu: typeof r.mass_light_amu === 'number' ? r.mass_light_amu : prev.massLightAmu,
-            massHeavyAmu: typeof r.mass_heavy_amu === 'number' ? r.mass_heavy_amu : prev.massHeavyAmu,
+            massLightAmu: finiteOr(r.mass_light_amu, prev.massLightAmu),
+            massHeavyAmu: finiteOr(r.mass_heavy_amu, prev.massHeavyAmu),
           };
           if (
             prev.regime !== next.regime ||
@@ -5791,7 +5969,11 @@ export class IonZoomModal {
         // Offline / client-only fallback is already exact
       })
       .finally(() => {
-        if (token === this.thermalFetchToken) {
+        window.clearTimeout(timer);
+        if (this.thermalAbortCtrl === controller) {
+          this.thermalAbortCtrl = null;
+        }
+        if (!this.destroyed && token === this.thermalFetchToken) {
           this.endAsyncTask('thermal');
         }
       });
@@ -5893,7 +6075,7 @@ export class IonZoomModal {
             bNtStr = d.bNtKms.toFixed(1);
           }
         }
-        const regLabel = formatThermalRegimeLabel(d.regime);
+        const regLabel = escapeHtml(formatThermalRegimeLabel(d.regime));
         const regCls = regimeClass(d.regime);
         return `
           <tr data-thermal-idx="${idx}">
@@ -5980,18 +6162,12 @@ export class IonZoomModal {
     );
 
     uisfx.play('click');
-    await copyTextToClipboard(latex);
+    const ok = await copyTextToClipboard(latex);
+    if (this.destroyed || !this.openState || !ok) return;
 
     const btn = targetBtn ?? this.copyThermalLatexBtn;
     const idleText = btn === this.copyLatexBtn ? 'LaTeX' : 'Copy LaTeX';
-    btn.textContent = 'Copied ✓';
-    btn.classList.add('active');
-    if (this.thermalCopyResetTimer !== null) window.clearTimeout(this.thermalCopyResetTimer);
-    this.thermalCopyResetTimer = window.setTimeout(() => {
-      this.thermalCopyResetTimer = null;
-      btn.textContent = idleText;
-      btn.classList.remove('active');
-    }, 1800);
+    this.setTempButtonLabel(btn, 'Copied ✓', idleText, 1800, true);
   }
 
   private handleThermalPointerMove(x: number, y: number): void {
@@ -6142,8 +6318,10 @@ export class IonZoomModal {
     // 2. Coordinate gridlines
     const tickStep = bMax <= 60 ? 10 : bMax <= 140 ? 20 : 40;
     const ticks: number[] = [];
-    for (let t = 0; t <= bMax + 1e-6; t += tickStep) {
-      ticks.push(Math.round(t));
+    if (Number.isFinite(bMax) && Number.isFinite(tickStep) && tickStep > 0) {
+      for (let t = 0; t <= bMax + 1e-6 && ticks.length < 64; t += tickStep) {
+        ticks.push(Math.round(t));
+      }
     }
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
@@ -6823,14 +7001,18 @@ export class IonZoomModal {
     // 5. Coordinate gridlines
     const xTickStep = xMax - xMin > 9 ? 2 : 1;
     const xTicks: number[] = [];
-    for (let tx = Math.ceil(xMin / xTickStep) * xTickStep; tx <= xMax + 1e-6; tx += xTickStep) {
-      xTicks.push(Math.round(tx * 10) / 10);
+    if (Number.isFinite(xMin) && Number.isFinite(xMax) && xTickStep > 0) {
+      for (let tx = Math.ceil(xMin / xTickStep) * xTickStep; tx <= xMax + 1e-6 && xTicks.length < 64; tx += xTickStep) {
+        xTicks.push(Math.round(tx * 10) / 10);
+      }
     }
     const ySpan = yMax - yMin;
     const yTickStep = ySpan <= 3.2 ? 0.5 : 1.0;
     const yTicks: number[] = [];
-    for (let ty = Math.ceil(yMin / yTickStep) * yTickStep; ty <= yMax + 1e-6; ty += yTickStep) {
-      yTicks.push(Math.round(ty * 10) / 10);
+    if (Number.isFinite(yMin) && Number.isFinite(yMax) && yTickStep > 0) {
+      for (let ty = Math.ceil(yMin / yTickStep) * yTickStep; ty <= yMax + 1e-6 && yTicks.length < 64; ty += yTickStep) {
+        yTicks.push(Math.round(ty * 10) / 10);
+      }
     }
 
     ctx.strokeStyle = pal.gridLine;
@@ -7562,31 +7744,40 @@ export class IonZoomModal {
 
     // X-axis tick positions (shared by both flux and residual panels) in active velocity frame
     const vf = this.getVelocityFrameInfo();
+    const safeVfScale = Number.isFinite(vf.scale) && vf.scale > 0 ? vf.scale : 1;
     const xTicks: Array<{ vel: number; label: string }> = [];
     if (isWaveAxis) {
-      const lamMin = velocityToRestWavelength(vMin, lam0A) * vf.scale;
-      const lamMax = velocityToRestWavelength(vMax, lam0A) * vf.scale;
-      const { step, decimals } = chooseNiceWaveStep(
-        lamMax - lamMin,
-        Math.max(4, Math.floor(plotW / 118)),
-      );
-      const firstLam = Math.ceil(lamMin / step) * step;
-      for (let lam = firstLam; lam <= lamMax + step * 1e-6; lam += step) {
-        const rounded = Math.round(lam / step) * step;
-        const vel = restWavelengthToVelocity(rounded / vf.scale, lam0A);
-        xTicks.push({ vel, label: `${rounded.toFixed(decimals)} Å` });
+      const lamMin = velocityToRestWavelength(vMin, lam0A) * safeVfScale;
+      const lamMax = velocityToRestWavelength(vMax, lam0A) * safeVfScale;
+      if (Number.isFinite(lamMin) && Number.isFinite(lamMax) && lamMax > lamMin) {
+        const { step, decimals } = chooseNiceWaveStep(
+          lamMax - lamMin,
+          Math.max(4, Math.floor(plotW / 118)),
+        );
+        if (Number.isFinite(step) && step > 0) {
+          const firstLam = Math.ceil(lamMin / step) * step;
+          for (let lam = firstLam; lam <= lamMax + step * 1e-6 && xTicks.length < 64; lam += step) {
+            const rounded = Math.round(lam / step) * step;
+            const vel = restWavelengthToVelocity(rounded / safeVfScale, lam0A);
+            xTicks.push({ vel, label: `${rounded.toFixed(decimals)} Å` });
+          }
+        }
       }
     } else {
-      const vMinDisp = vMin * vf.scale;
-      const vMaxDisp = vMax * vf.scale;
-      const tickStep = chooseNiceStep(vMaxDisp - vMinDisp, Math.max(4, Math.floor(plotW / 95)));
-      const firstTick = Math.ceil(vMinDisp / tickStep) * tickStep;
-      for (let tv = firstTick; tv <= vMaxDisp + 1e-6; tv += tickStep) {
-        const rounded = Math.round(tv * 100) / 100;
-        xTicks.push({
-          vel: rounded / vf.scale,
-          label: rounded > 0 ? `+${rounded}` : String(rounded),
-        });
+      const vMinDisp = vMin * safeVfScale;
+      const vMaxDisp = vMax * safeVfScale;
+      if (Number.isFinite(vMinDisp) && Number.isFinite(vMaxDisp) && vMaxDisp > vMinDisp) {
+        const tickStep = chooseNiceStep(vMaxDisp - vMinDisp, Math.max(4, Math.floor(plotW / 95)));
+        if (Number.isFinite(tickStep) && tickStep > 0) {
+          const firstTick = Math.ceil(vMinDisp / tickStep) * tickStep;
+          for (let tv = firstTick; tv <= vMaxDisp + 1e-6 && xTicks.length < 64; tv += tickStep) {
+            const rounded = Math.round(tv * 100) / 100;
+            xTicks.push({
+              vel: rounded / safeVfScale,
+              label: rounded > 0 ? `+${rounded}` : String(rounded),
+            });
+          }
+        }
       }
     }
 
@@ -8469,7 +8660,7 @@ export class IonZoomModal {
   }
 
   private exportPng(): void {
-    if (!this.context) return;
+    if (this.destroyed || !this.context || !document.body) return;
     const logicalW = 960;
     const logicalH = 580;
     const dpr = 2; // 2x Retina publication export (1920x1160 px)
@@ -8479,35 +8670,55 @@ export class IonZoomModal {
     const offCtx = offscreen.getContext('2d');
     if (!offCtx) return;
 
-    offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (this.viewMode === 'cog') {
-      this.renderCogFigure(offCtx, logicalW, logicalH, { forExport: true });
-    } else if (this.viewMode === 'thermal') {
-      this.renderThermalFigure(offCtx, logicalW, logicalH, { forExport: true });
-    } else {
-      this.renderFigure(offCtx, logicalW, logicalH, { forExport: true });
-    }
+    let a: HTMLAnchorElement | null = null;
+    try {
+      offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (this.viewMode === 'cog') {
+        this.renderCogFigure(offCtx, logicalW, logicalH, { forExport: true });
+      } else if (this.viewMode === 'thermal') {
+        this.renderThermalFigure(offCtx, logicalW, logicalH, { forExport: true });
+      } else {
+        this.renderFigure(offCtx, logicalW, logicalH, { forExport: true });
+      }
+      if (typeof offscreen.toDataURL !== 'function') return;
+      const url = offscreen.toDataURL('image/png');
+      if (typeof url !== 'string' || !url) return;
 
-    const safeObj = this.context.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const safeIon = this.context.spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const suffix =
-      this.viewMode === 'cog'
-        ? 'cog'
-        : this.viewMode === 'thermal'
-          ? 'thermal_decomp'
-          : 'voigt';
-    const url = offscreen.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_${safeObj}_${safeIon}_${suffix}_2x.png`;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+      const safeObj = this.context.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeIon = this.context.spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const suffix =
+        this.viewMode === 'cog'
+          ? 'cog'
+          : this.viewMode === 'thermal'
+            ? 'thermal_decomp'
+            : 'voigt';
+      a = document.createElement('a');
+      a.href = url;
+      a.download = `halosight_${safeObj}_${safeIon}_${suffix}_2x.png`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+    } catch {
+      // Ignore export errors in headless/tainted canvas environments
+    } finally {
+      a?.remove();
+    }
+  }
+
+  private scheduleRevokeUrl(url: string, delayMs: number): void {
+    const timer = window.setTimeout(() => {
+      this.revokeTimers.delete(timer);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revocation errors in torn-down environments
+      }
+    }, delayMs);
+    this.revokeTimers.set(timer, url);
   }
 
   private exportCsv(): void {
-    if (!this.context) return;
+    if (this.destroyed || !this.context || !document.body) return;
     const { spec, state } = this.context;
     const n = spec.velocity.length;
     if (n === 0) return;
@@ -8526,16 +8737,16 @@ export class IonZoomModal {
     ].join(',');
 
     const rows: string[] = [header];
-    const sig = Math.max(0.005, this.activeSigma);
+    const sig = Math.max(0.005, finiteOr(this.activeSigma, 0.04));
     for (let i = 0; i < n; i++) {
-      const vel = spec.velocity[i];
-      const fInt = spec.intrinsic[i] ?? 1;
-      const fObs = spec.noisy[i] ?? fInt;
-      const fMod = this.activeModelFlux[i] ?? 1;
+      const vel = finiteOr(spec.velocity[i], 0);
+      const fInt = finiteOr(spec.intrinsic[i], 1);
+      const fObs = finiteOr(spec.noisy[i], fInt);
+      const fMod = finiteOr(this.activeModelFlux[i], 1);
       const diff = fObs - fMod;
-      const rNorm = this.residualsNorm[i] ?? diff / sig;
+      const rNorm = finiteOr(this.residualsNorm[i], diff / sig);
       const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
-      const compVals = this.decomposed.map((c) => (c.flux[i] ?? 1).toFixed(5));
+      const compVals = this.decomposed.map((c) => finiteOr(c.flux[i], 1).toFixed(5));
       rows.push(
         [
           vel.toFixed(3),
@@ -8551,22 +8762,29 @@ export class IonZoomModal {
       );
     }
 
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
     const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const safeObj = state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const safeIon = spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    a.href = url;
-    a.download = `halosight_${safeObj}_${safeIon}_voigt.csv`;
-    a.style.display = 'none';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    let a: HTMLAnchorElement | null = null;
+    try {
+      a = document.createElement('a');
+      const safeObj = state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const safeIon = spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      a.href = url;
+      a.download = `halosight_${safeObj}_${safeIon}_voigt.csv`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+    } catch {
+      // Ignore download errors in headless environments
+    } finally {
+      a?.remove();
+      this.scheduleRevokeUrl(url, 1000);
+    }
   }
 
   private async exportServerSpectrum(format: 'fits' | 'ascii'): Promise<void> {
-    if (!this.context) return;
+    if (this.destroyed || !this.context) return;
     const { spec, state } = this.context;
     const n = spec.velocity.length;
     if (n < 2) return;
@@ -8579,18 +8797,19 @@ export class IonZoomModal {
 
     try {
       const obsState = getObservatoryState();
-      const redshift =
+      const redshiftRaw =
         obsState.zObs > 0 ? obsState.zObs : state.activeObject.redshift || 0;
-      const sig = Math.max(0.005, this.activeSigma);
+      const redshift = finiteOr(redshiftRaw, 0);
+      const sig = Math.max(0.005, finiteOr(this.activeSigma, 0.04));
       const fluxArr = new Float64Array(n);
       const errArr = new Float64Array(n);
       const tauArr = new Float64Array(n);
 
       for (let i = 0; i < n; i++) {
         const fObs = state.spectraControls.showNoise
-          ? (spec.noisy[i] ?? spec.intrinsic[i] ?? 1)
-          : (spec.intrinsic[i] ?? 1);
-        const fMod = this.activeModelFlux[i] ?? fObs;
+          ? finiteOr(spec.noisy[i], finiteOr(spec.intrinsic[i], 1))
+          : finiteOr(spec.intrinsic[i], 1);
+        const fMod = finiteOr(this.activeModelFlux[i], fObs);
         fluxArr[i] = fObs;
         errArr[i] = sig;
         tauArr[i] = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
@@ -8600,51 +8819,50 @@ export class IonZoomModal {
         format,
         object: state.activeObject.id,
         ion: spec.label || spec.ionId,
-        lambda_rest_a: spec.wavelengthA,
+        lambda_rest_a: finiteOr(spec.wavelengthA, 1215.67),
         redshift,
-        resolving_power: this.activeR,
-        snr: state.spectraControls.snr,
+        resolving_power: finiteOr(this.activeR, 18000),
+        snr: finiteOr(state.spectraControls.snr, 25),
         vel_kms: spec.velocity,
         flux: fluxArr,
         error: errArr,
         tau: tauArr,
       });
+      if (this.destroyed) return;
 
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+      if (document.body && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const url = URL.createObjectURL(blob);
+        let a: HTMLAnchorElement | null = null;
+        try {
+          a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+        } finally {
+          a?.remove();
+          this.scheduleRevokeUrl(url, 1200);
+        }
+      }
 
-      btn.textContent = `${idleLabel} ✓`;
-      window.setTimeout(() => {
-        btn.textContent = idleLabel;
-      }, 1400);
+      if (!this.destroyed && this.openState) {
+        this.setTempButtonLabel(btn, `${idleLabel} ✓`, idleLabel, 1400, false);
+      }
     } catch {
-      btn.textContent = `${idleLabel} !`;
-      window.setTimeout(() => {
-        btn.textContent = idleLabel;
-      }, 1600);
+      if (!this.destroyed && this.openState) {
+        this.setTempButtonLabel(btn, `${idleLabel} !`, idleLabel, 1600, false);
+      }
     } finally {
-      btn.disabled = false;
-      btn.classList.remove('ion-zoom-btn-busy');
-      this.endAsyncTask('export');
+      if (!this.destroyed) {
+        btn.disabled = false;
+        btn.classList.remove('ion-zoom-btn-busy');
+        this.endAsyncTask('export');
+      }
     }
   }
 
   destroy(): void {
-    this.close();
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.ro?.disconnect();
-    this.ro = null;
-    this.unsubscribeStore?.();
-    this.unsubscribeSettings?.();
-    this.unsubscribeSettings = null;
-    this.el.remove();
+    this.dispose();
   }
 }
