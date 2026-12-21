@@ -25,7 +25,13 @@ const MAX_FPS = 30, SCALE = 0.5, SPEED = 0.72, STATIC_T = 23.0, SLOW_MS = 20;
 
 /* Theme palettes (linear-ish sRGB 0..1). low = the "black" end, flat = the colour the contrast is pulled towards (the page
    background), amt = how much of the shaded field survives (1 = the original look), calm = amt inside the calm rect. */
-const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+const hex = h => {
+  if (typeof h !== "string") return [0, 0, 0];
+  const s = h.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16) / 255);
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) return [1, 2, 3].map(i => parseInt(s[i] + s[i], 16) / 255);
+  return [0, 0, 0];
+};
 export const hexRGB = hex;
 export const PALETTES = {
   dark: {low: hex("#07080b"), base: hex("#0a0b0e"), metal: hex("#2a2f3a"), high: hex("#aab1bf"), flat: hex("#07090f"),
@@ -72,23 +78,42 @@ void main(){
   gl_FragColor = vec4(col, 1.0);
 }`;
 
+const mqMatches = query => {
+  try { return typeof matchMedia === "function" && !!matchMedia(query)?.matches; } catch { return false; }
+};
+const nowMs = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+const isVec3 = v => Array.isArray(v) && v.length === 3 && v.every(n => typeof n === "number" && Number.isFinite(n));
+
+const getLoc = () => {
+  try { return (typeof window !== "undefined" && window.location) || (typeof location !== "undefined" ? location : null); } catch { return null; }
+};
+
 /* the constrained GPU profile; keep in sync with viewer3d.js isMobile() (not imported: that module pulls in the 3D stack).
    With the page's device tier (html[data-tier], js/tier.js) it is every tier below high; without it the old signals */
 export function gpuLite() {
-  try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
+  try { const loc = getLoc(); const q = loc ? new URLSearchParams(loc.search).get("gpu") : null; if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   const t = tier(); if (t) return t !== "high";
-  try { if (window.tngLost || (v => v === "1" || Date.now() - Number(v) < 9e5)(sessionStorage.getItem("tng50.gpuLite"))) return true; } catch { /* private mode */ }
-  if (matchMedia("(max-width: 720px)").matches) return true;
-  if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
-  if (navigator.userAgentData?.mobile) return true;
-  if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(navigator.userAgent || "")) return true;
-  if (/Macintosh/.test(navigator.userAgent || "") && (navigator.maxTouchPoints || 0) > 1) return true;
-  if ((navigator.deviceMemory ?? 8) <= 4) return true;
+  try {
+    const lost = typeof window !== "undefined" && window.tngLost;
+    const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("tng50.gpuLite") : null;
+    if (lost || raw === "1" || Date.now() - Number(raw) < 9e5) return true;
+  } catch { /* private mode */ }
+  if (mqMatches("(max-width: 720px)")) return true;
+  if (mqMatches("(pointer: coarse)") && !mqMatches("(any-pointer: fine)")) return true;
+  const nav = typeof navigator !== "undefined" ? navigator : null;
+  if (!nav) return false;
+  if (nav.userAgentData?.mobile) return true;
+  if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(nav.userAgent || "")) return true;
+  if (/Macintosh/.test(nav.userAgent || "") && (nav.maxTouchPoints || 0) > 1) return true;
+  if ((nav.deviceMemory ?? 8) <= 4) return true;
   return false;
 }
-export const bgOff = () => { try { return new URLSearchParams(location.search).get("bg") === "off"; } catch { return false; } };
-const prefersReduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("reduced");
-const pageTheme = () => { const t = document.documentElement.dataset.theme; return t === "light" || t === "dark" ? t : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"); };
+export const bgOff = () => { try { const loc = getLoc(); return !!loc && new URLSearchParams(loc.search).get("bg") === "off"; } catch { return false; } };
+const prefersReduced = () => mqMatches("(prefers-reduced-motion: reduce)") || !!(typeof document !== "undefined" && document.documentElement?.classList?.contains("reduced"));
+const pageTheme = () => {
+  const t = typeof document !== "undefined" ? document.documentElement?.dataset?.theme : null;
+  return t === "light" || t === "dark" ? t : (mqMatches("(prefers-color-scheme: dark)") ? "dark" : "light");
+};
 
 /**
  * Mount the background. opts: {host (element the canvas goes into; default document.body, fixed full screen behind the
@@ -99,71 +124,161 @@ const pageTheme = () => { const t = document.documentElement.dataset.theme; retu
  * {pause(reason), resume(reason), destroy(), state()} or null when switched off.
  */
 export function initLiquidBg(opts = {}) {
-  if (bgOff()) return null;
-  const host = opts.host || document.body, name = opts.name || "explorer", fixed = !opts.host;
+  const cfg = opts && typeof opts === "object" ? opts : {};
+  if (bgOff() || typeof document === "undefined" || typeof document.createElement !== "function") return null;
+  const host = cfg.host || document.body;
+  if (!host) return null;
+  const name = cfg.name || "explorer", fixed = !cfg.host;
   let lite = gpuLite();   // re-read once the device tier is final (start)
   const cv = document.createElement("canvas");
-  cv.className = "lmbg" + (opts.className ? " " + opts.className : ""); cv.setAttribute("aria-hidden", "true"); cv.dataset.testid = "liquid-bg";
+  cv.className = "lmbg" + (cfg.className ? " " + cfg.className : ""); cv.setAttribute("aria-hidden", "true"); cv.dataset.testid = "liquid-bg";
   if (fixed) Object.assign(cv.style, {position: "fixed", inset: "0", width: "100%", height: "100%", zIndex: "-1"});
   else Object.assign(cv.style, {position: "absolute", inset: "0", width: "100%", height: "100%"});
   Object.assign(cv.style, {pointerEvents: "none", display: "block", opacity: "0", transition: prefersReduced() ? "none" : "opacity .9s ease"});
   const S = {mode: "init", running: false, visible: true, slow: false, slowMs: 0, paused: new Set(), fps: 0, frames: 0, theme: null, w: 0, h: 0, scale: SCALE, lite, lost: false, destroyed: false};
-  let gl = null, prog = null, U = {}, raf = 0, last = 0, lastRaf = 0, t = 0, fpsT = 0, fpsN = 0;
+  let gl = null, prog = null, buf = null, U = {}, raf = 0, last = 0, lastRaf = 0, t = 0, fpsT = 0, fpsN = 0;
   const mouse = {x: 0, y: 0, tx: 0, ty: 0, push: 0, tpush: 0};
-  const reg = (window.__liquidBg = window.__liquidBg || {}); reg[name] = {state: () => ({...S, paused: [...S.paused]}), handle: null};
+  const snapshot = () => ({...S, paused: Array.from(S.paused)});
+  const win = typeof window !== "undefined" ? window : null;
+  const reg = win ? (win.__liquidBg = win.__liquidBg || {}) : null;
+  if (reg) reg[name] = {state: snapshot, handle: null};
 
-  function fallback() { S.mode = "fallback"; S.running = false; cancelAnimationFrame(raf);
-    (fixed ? document.documentElement : host).classList.add("lmbg-fallback"); cv.remove(); }
+  /* listeners (all removed by destroy or fallback) */
+  const offs = [];
+  const cleanupListeners = () => { while (offs.length) offs.pop()(); };
+  const cancelRaf = () => { if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf); raf = 0; };
+
+  function fallback() {
+    S.mode = "fallback"; S.running = false; S.fps = 0; cancelRaf(); cleanupListeners();
+    (fixed ? document.documentElement : host)?.classList?.add("lmbg-fallback");
+    cv.remove();
+  }
+
+  function releaseGl() {
+    if (!gl) return;
+    try {
+      if (!gl.isContextLost?.()) {
+        if (buf) gl.deleteBuffer?.(buf);
+        if (prog) gl.deleteProgram?.(prog);
+      }
+    } catch { /* already gone */ }
+    buf = null; prog = null; U = {};
+  }
 
   function setup() {
     try { gl = cv.getContext("webgl", {alpha: false, antialias: false, depth: false, stencil: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: "low-power"}); } catch { gl = null; }
     if (!gl) { fallback(); return false; }
-    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
-    try { prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG)); gl.linkProgram(prog);
-      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); }
-    catch (x) { if (!gl.isContextLost()) console.warn("liquid background disabled:", x.message); fallback(); return false; }
+    let vs = null, fs = null;
+    const sh = (type, src) => {
+      const s = gl.createShader(type);
+      if (!s) throw new Error("shader allocation failed");
+      gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        const msg = gl.getShaderInfoLog(s) || "shader compile failed";
+        gl.deleteShader?.(s);
+        throw new Error(msg);
+      }
+      return s;
+    };
+    try {
+      prog = gl.createProgram();
+      if (!prog) throw new Error("program allocation failed");
+      vs = sh(gl.VERTEX_SHADER, VERT);
+      fs = sh(gl.FRAGMENT_SHADER, FRAG);
+      gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) || "program link failed");
+      gl.deleteShader?.(vs); gl.deleteShader?.(fs); vs = fs = null;
+    } catch (x) {
+      if (vs) try { gl.deleteShader?.(vs); } catch { /* ignore */ }
+      if (fs) try { gl.deleteShader?.(fs); } catch { /* ignore */ }
+      if (prog) try { gl.deleteProgram?.(prog); } catch { /* ignore */ }
+      prog = null;
+      if (!gl.isContextLost?.()) console.warn("liquid background disabled:", x?.message || x);
+      gl = null;
+      fallback(); return false;
+    }
     gl.useProgram(prog);
-    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
-    const a = gl.getAttribLocation(prog, "aPos"); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+    buf = gl.createBuffer();
+    if (!buf) { releaseGl(); gl = null; fallback(); return false; }
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const a = gl.getAttribLocation(prog, "aPos");
+    if (a < 0) { releaseGl(); gl = null; fallback(); return false; }
+    gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
     for (const k of ["uRes", "uTime", "uMouse", "uPush", "uLow", "uBase", "uMetal", "uHigh", "uFlat", "uAmt", "uCalmAmt", "uBand", "uGrain", "uVig", "uCalm"]) U[k] = gl.getUniformLocation(prog, k);
     S.theme = null; applyTheme(); size();
     return true;
   }
-  function applyTheme() { const th = opts.theme && opts.theme !== "auto" ? opts.theme : pageTheme(); if (th === S.theme && S.mode !== "init") return; S.theme = th;
-    if (!gl) return; const P = {...(PALETTES[th] || PALETTES.dark), ...(opts.palette || {})};
-    gl.uniform3fv(U.uLow, P.low); gl.uniform3fv(U.uBase, P.base); gl.uniform3fv(U.uMetal, P.metal); gl.uniform3fv(U.uHigh, P.high); gl.uniform3fv(U.uFlat, P.flat);
-    gl.uniform1f(U.uAmt, P.amt); gl.uniform1f(U.uCalmAmt, P.calm); gl.uniform1f(U.uBand, P.band); gl.uniform1f(U.uGrain, P.grain); gl.uniform1f(U.uVig, P.vig); }
+  function resolvePalette(th) {
+    const base = PALETTES[th] || PALETTES.dark;
+    const ov = cfg.palette && typeof cfg.palette === "object" ? cfg.palette : {};
+    return {
+      low: isVec3(ov.low) ? ov.low : base.low,
+      base: isVec3(ov.base) ? ov.base : base.base,
+      metal: isVec3(ov.metal) ? ov.metal : base.metal,
+      high: isVec3(ov.high) ? ov.high : base.high,
+      flat: isVec3(ov.flat) ? ov.flat : base.flat,
+      amt: typeof ov.amt === "number" && Number.isFinite(ov.amt) ? ov.amt : base.amt,
+      calm: typeof ov.calm === "number" && Number.isFinite(ov.calm) ? ov.calm : base.calm,
+      band: typeof ov.band === "number" && Number.isFinite(ov.band) ? ov.band : base.band,
+      grain: typeof ov.grain === "number" && Number.isFinite(ov.grain) ? ov.grain : base.grain,
+      vig: typeof ov.vig === "number" && Number.isFinite(ov.vig) ? ov.vig : base.vig,
+    };
+  }
+  function applyTheme() { const th = cfg.theme && cfg.theme !== "auto" ? cfg.theme : pageTheme(); if (th === S.theme && S.mode !== "init") return; S.theme = th;
+    if (!gl || gl.isContextLost?.()) return; const P = resolvePalette(th);
+    if (U.uLow != null) gl.uniform3fv(U.uLow, P.low); if (U.uBase != null) gl.uniform3fv(U.uBase, P.base);
+    if (U.uMetal != null) gl.uniform3fv(U.uMetal, P.metal); if (U.uHigh != null) gl.uniform3fv(U.uHigh, P.high);
+    if (U.uFlat != null) gl.uniform3fv(U.uFlat, P.flat);
+    if (U.uAmt != null) gl.uniform1f(U.uAmt, P.amt); if (U.uCalmAmt != null) gl.uniform1f(U.uCalmAmt, P.calm);
+    if (U.uBand != null) gl.uniform1f(U.uBand, P.band); if (U.uGrain != null) gl.uniform1f(U.uGrain, P.grain);
+    if (U.uVig != null) gl.uniform1f(U.uVig, P.vig); }
   let rect = null;
-  function size() { const r = rect = cv.getBoundingClientRect(), w = Math.max(1, Math.round(r.width * SCALE)), h = Math.max(1, Math.round(r.height * SCALE));
-    if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; } S.w = w; S.h = h; if (gl) { gl.viewport(0, 0, w, h); gl.uniform2f(U.uRes, w, h); calm(); } }
-  function calm() { if (!gl) return; const el = opts.calm && opts.calm(), cr = rect = cv.getBoundingClientRect();
-    if (!el || !el.getClientRects().length) { gl.uniform4f(U.uCalm, 0, 0, 0, 0); return; }
+  function size() {
+    const r = typeof cv.getBoundingClientRect === "function" ? cv.getBoundingClientRect() : null;
+    rect = r;
+    const rw = r && Number.isFinite(r.width) ? r.width : 0, rh = r && Number.isFinite(r.height) ? r.height : 0;
+    const w = Math.max(1, Math.round(rw * SCALE)), h = Math.max(1, Math.round(rh * SCALE));
+    if (w !== cv.width || h !== cv.height) { cv.width = w; cv.height = h; }
+    S.w = w; S.h = h;
+    if (gl && !gl.isContextLost?.()) { gl.viewport(0, 0, w, h); if (U.uRes != null) gl.uniform2f(U.uRes, w, h); calm(); }
+  }
+  function calm() {
+    if (!gl || gl.isContextLost?.() || U.uCalm == null) return;
+    const el = typeof cfg.calm === "function" ? cfg.calm() : null;
+    const cr = (rect = typeof cv.getBoundingClientRect === "function" ? cv.getBoundingClientRect() : null);
+    if (!cr || !el || typeof el.getClientRects !== "function" || !el.getClientRects().length || typeof el.getBoundingClientRect !== "function") {
+      gl.uniform4f(U.uCalm, 0, 0, 0, 0); return;
+    }
     const r = el.getBoundingClientRect(), k = SCALE;
-    gl.uniform4f(U.uCalm, (r.left - cr.left) * k, (cr.bottom - r.bottom) * k, (r.right - cr.left) * k, (cr.bottom - r.top) * k); }
-  function draw() { if (!gl || gl.isContextLost()) return;
+    if (!r || !Number.isFinite(r.left) || !Number.isFinite(r.right) || !Number.isFinite(r.top) || !Number.isFinite(r.bottom)) {
+      gl.uniform4f(U.uCalm, 0, 0, 0, 0); return;
+    }
+    gl.uniform4f(U.uCalm, (r.left - cr.left) * k, (cr.bottom - r.bottom) * k, (r.right - cr.left) * k, (cr.bottom - r.top) * k);
+  }
+  function draw() { if (!gl || gl.isContextLost?.()) return;
     mouse.x += (mouse.tx - mouse.x) * 0.08; mouse.y += (mouse.ty - mouse.y) * 0.08; mouse.push += (mouse.tpush - mouse.push) * 0.06; mouse.tpush *= 0.96;
-    gl.uniform1f(U.uTime, t); gl.uniform2f(U.uMouse, mouse.x, mouse.y); gl.uniform1f(U.uPush, mouse.push);
+    if (U.uTime != null) gl.uniform1f(U.uTime, t); if (U.uMouse != null) gl.uniform2f(U.uMouse, mouse.x, mouse.y); if (U.uPush != null) gl.uniform1f(U.uPush, mouse.push);
     gl.drawArrays(gl.TRIANGLES, 0, 3); S.frames++; if (cv.style.opacity !== "1") cv.style.opacity = "1"; }
   /* frame budget: if the page's own frames slow down (median rAF interval over the last 40 frames > SLOW_MS: the 3D
      ray-marcher or anything else is busy) or the host reports a heavy view (opts.heavy(): the explorer passes the 3D
      view's measured frame time), the background drops to a static frame, so it never competes. Re-armed on a tab change. */
-  const IDLE_MS = Math.max(2000, Number(opts.idleMs) || 12000);
+  const IDLE_MS = Math.max(2000, Number(cfg.idleMs) || 12000);
   const ivBuf = new Float64Array(40), ivSort = new Float64Array(40);
-  let ivCount = 0, lastActivity = performance.now();
-  const animated = () => !lite && !prefersReduced() && !S.slow && !(opts.heavy && opts.heavy());
-  const shown = () => !opts.showWhen || !!opts.showWhen();
+  let ivCount = 0, lastActivity = nowMs();
+  const animated = () => !lite && !prefersReduced() && !S.slow && !(typeof cfg.heavy === "function" && cfg.heavy()) && typeof requestAnimationFrame === "function";
+  const shown = () => typeof cfg.showWhen !== "function" || !!cfg.showWhen();
   const shouldPause = () => { if (document.hidden) S.paused.add("hidden"); else S.paused.delete("hidden");
-    if ((opts.pauseWhen && opts.pauseWhen()) || !shown()) S.paused.add("host"); else S.paused.delete("host");
+    if ((typeof cfg.pauseWhen === "function" && cfg.pauseWhen()) || !shown()) S.paused.add("host"); else S.paused.delete("host");
     return S.paused.size > 0; };
   function vis() { const on = shown(); S.visible = on; cv.style.visibility = on ? "visible" : "hidden"; if (on) calm(); return on; }
   function markActive() {
-    lastActivity = performance.now();
+    lastActivity = nowMs();
     if (S.paused.has("idle")) { S.paused.delete("idle"); kick(); }
   }
   function loop(now) { raf = 0; if (S.destroyed || S.mode !== "anim") return;
     if (now - lastActivity >= IDLE_MS) { S.paused.add("idle"); S.running = false; S.fps = 0; return; }
     if (shouldPause()) { S.running = false; S.fps = 0; return; }
-    if (lastRaf) {
+    if (lastRaf && Number.isFinite(now)) {
       ivBuf[ivCount++] = now - lastRaf;
       if (ivCount === 40) {
         ivSort.set(ivBuf); ivSort.sort();
@@ -172,67 +287,134 @@ export function initLiquidBg(opts = {}) {
         if (med > SLOW_MS) { S.slow = true; S.slowMs = Math.round(med); }
       }
     }
-    lastRaf = now;
+    if (Number.isFinite(now)) lastRaf = now;
     if (!animated()) { kick(); return; }
     raf = requestAnimationFrame(loop);
     if (now - last < 1000 / MAX_FPS - 1.5) return;
     const dt = last ? Math.min(0.1, (now - last) / 1000) : 0; last = now; t += dt * SPEED;
     draw(); fpsN++; if (now - fpsT >= 1000) { S.fps = Math.round(fpsN * 1000 / (now - fpsT)); fpsN = 0; fpsT = now; } }
   function kick() { if (S.destroyed || S.lost || !gl) return;
-    if (!vis()) { cancelAnimationFrame(raf); raf = 0; S.running = false; S.fps = 0; shouldPause(); return; }
+    cv.style.transition = prefersReduced() ? "none" : "opacity .9s ease";
+    if (!vis()) { cancelRaf(); S.running = false; S.fps = 0; shouldPause(); return; }
     const want = animated() ? "anim" : "static";
-    if (want === "static") { cancelAnimationFrame(raf); raf = 0; S.mode = "static"; S.running = false; S.fps = 0; t = STATIC_T; mouse.push = mouse.tpush = 0; draw(); return; }
+    if (want === "static") { cancelRaf(); S.mode = "static"; S.running = false; S.fps = 0; t = STATIC_T; mouse.push = mouse.tpush = 0; draw(); return; }
     if (S.mode === "static") t = Math.max(t, STATIC_T);
-    S.mode = "anim"; if (shouldPause()) { S.running = false; S.fps = 0; return; }
-    if (!raf) { last = 0; lastRaf = 0; ivCount = 0; fpsT = performance.now(); fpsN = 0; S.running = true; raf = requestAnimationFrame(loop); } }
-  const redraw = () => { if (S.mode === "static") draw(); else kick(); };
+    S.mode = "anim"; if (shouldPause()) { cancelRaf(); S.running = false; S.fps = 0; return; }
+    if (!raf) { last = 0; lastRaf = 0; ivCount = 0; fpsT = nowMs(); fpsN = 0; S.running = true; raf = requestAnimationFrame(loop); } }
+  const redraw = () => { if (S.destroyed || S.lost || !gl || !S.visible) return; if (S.mode === "static") draw(); else kick(); };
 
-  /* listeners (all removed by destroy) */
-  const offs = [];
-  const on = (tgt, ev, f, o) => { tgt.addEventListener(ev, f, o); offs.push(() => tgt.removeEventListener(ev, f, o)); };
-  const mo = (tgt, f, o) => { const m = new MutationObserver(f); m.observe(tgt, o); offs.push(() => m.disconnect()); };
+  const on = (tgt, ev, f, o) => { if (!tgt || typeof tgt.addEventListener !== "function") return; tgt.addEventListener(ev, f, o); offs.push(() => { if (typeof tgt.removeEventListener === "function") tgt.removeEventListener(ev, f, o); }); };
+  const onMQ = (query, f) => {
+    if (typeof matchMedia !== "function") return;
+    let mql = null;
+    try { mql = matchMedia(query); } catch { return; }
+    if (!mql) return;
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", f);
+      offs.push(() => { if (typeof mql.removeEventListener === "function") mql.removeEventListener("change", f); });
+    } else if (typeof mql.addListener === "function") {
+      mql.addListener(f);
+      offs.push(() => { if (typeof mql.removeListener === "function") mql.removeListener(f); });
+    }
+  };
+  const mo = (tgt, f, o) => { if (!tgt || typeof MutationObserver !== "function") return; const m = new MutationObserver(f); m.observe(tgt, o); offs.push(() => m.disconnect()); };
   function listen() {
-    on(document, "visibilitychange", () => { if (!document.hidden) { lastActivity = performance.now(); S.paused.delete("idle"); } kick(); });
-    on(cv, "webglcontextlost", e => { e.preventDefault(); S.lost = true; fallback(); });
-    on(window, "scroll", () => { rect = null; markActive(); }, {passive: true});
-    on(window, "pointerdown", markActive, {passive: true});
-    on(window, "keydown", markActive, {passive: true});
-    on(window, "wheel", markActive, {passive: true});
-    on(window, "pointermove", e => { markActive(); if (S.mode !== "anim") return; const r = rect || (rect = cv.getBoundingClientRect());
-      mouse.tx = (e.clientX - r.left) * SCALE; mouse.ty = (r.bottom - e.clientY) * SCALE; mouse.tpush = 1; if (!mouse.seen) { mouse.x = mouse.tx; mouse.y = mouse.ty; mouse.seen = true; } }, {passive: true});
-    const rmq = matchMedia("(prefers-reduced-motion: reduce)"), dmq = matchMedia("(prefers-color-scheme: dark)");
-    on(rmq, "change", kick); on(dmq, "change", () => { applyTheme(); redraw(); });
+    on(document, "visibilitychange", () => { if (!document.hidden) { lastActivity = nowMs(); S.paused.delete("idle"); } kick(); });
+    on(cv, "webglcontextlost", e => { if (e && typeof e.preventDefault === "function") e.preventDefault(); S.lost = true; fallback(); });
+    if (win) {
+      on(win, "scroll", () => { rect = null; markActive(); }, {passive: true});
+      on(win, "pointerdown", markActive, {passive: true});
+      on(win, "keydown", markActive, {passive: true});
+      on(win, "wheel", markActive, {passive: true});
+      on(win, "pointermove", e => { markActive(); if (S.mode !== "anim" || !e || !Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return; const r = rect || (rect = typeof cv.getBoundingClientRect === "function" ? cv.getBoundingClientRect() : null);
+        if (!r) return;
+        mouse.tx = (e.clientX - r.left) * SCALE; mouse.ty = (r.bottom - e.clientY) * SCALE; mouse.tpush = 1; if (!mouse.seen) { mouse.x = mouse.tx; mouse.y = mouse.ty; mouse.seen = true; } }, {passive: true});
+    }
+    onMQ("(prefers-reduced-motion: reduce)", kick);
+    onMQ("(prefers-color-scheme: dark)", () => { applyTheme(); redraw(); });
     mo(document.documentElement, () => { applyTheme(); kick(); redraw(); }, {attributes: true, attributeFilter: ["data-theme", "class"]});
     mo(document.body, () => { S.slow = false; markActive(); kick(); }, {attributes: true, attributeFilter: ["data-tab"]});
-    if (typeof ResizeObserver === "function") { const ro = new ResizeObserver(() => { size(); redraw(); }); ro.observe(cv); const c = opts.calm && opts.calm(); if (c) ro.observe(c);
-      for (const el of opts.observe || []) ro.observe(el); offs.push(() => ro.disconnect()); }
-    else on(window, "resize", () => { size(); redraw(); });
-    if (typeof IntersectionObserver === "function") { const io = new IntersectionObserver(es => { for (const e of es) { if (e.isIntersecting) S.paused.delete("offscreen"); else S.paused.add("offscreen"); } kick(); });
-      io.observe(cv); offs.push(() => io.disconnect()); }
+    if (typeof ResizeObserver === "function") {
+      const ro = new ResizeObserver(() => { if (S.destroyed) return; size(); redraw(); });
+      ro.observe(cv);
+      const c = typeof cfg.calm === "function" ? cfg.calm() : null;
+      if (c && typeof c === "object") ro.observe(c);
+      if (Array.isArray(cfg.observe)) { for (const el of cfg.observe) { if (el && typeof el === "object") ro.observe(el); } }
+      offs.push(() => ro.disconnect());
+    } else if (win) {
+      on(win, "resize", () => { size(); redraw(); });
+    }
+    if (typeof IntersectionObserver === "function") {
+      const io = new IntersectionObserver(es => {
+        if (S.destroyed) return;
+        for (const e of es || []) { if (!e) continue; if (e.isIntersecting) S.paused.delete("offscreen"); else S.paused.add("offscreen"); }
+        kick();
+      });
+      io.observe(cv); offs.push(() => io.disconnect());
+    }
   }
   /* "hidden" and "host" are recomputed on every check; "offscreen" (the observer) and pause() reasons persist */
   const H = {
-    pause(reason = "api") { S.paused.add(reason); },
-    resume(reason = "api") { S.paused.delete(reason); kick(); },
-    destroy() { if (S.destroyed) return; S.destroyed = true; S.running = false; S.mode = "off"; cancelAnimationFrame(raf); for (const f of offs) f();
-      try { gl && gl.getExtension("WEBGL_lose_context")?.loseContext(); } catch { /* already gone */ } cv.remove(); delete reg[name]; },
-    state: () => ({...S, paused: [...S.paused]}),
+    pause(reason = "api") { if (S.destroyed) return; S.paused.add(reason); cancelRaf(); S.running = false; S.fps = 0; },
+    resume(reason = "api") { if (S.destroyed) return; S.paused.delete(reason); kick(); },
+    destroy() {
+      if (S.destroyed) return;
+      S.destroyed = true; S.running = false; S.fps = 0; S.mode = "off";
+      cancelRaf(); cleanupListeners();
+      releaseGl();
+      try { if (gl) gl.getExtension?.("WEBGL_lose_context")?.loseContext?.(); } catch { /* already gone */ }
+      gl = null;
+      cv.remove();
+      if (reg && reg[name]?.handle === H) delete reg[name];
+    },
+    state: snapshot,
     kick: () => kick(),
     canvas: cv,
   };
-  reg[name].handle = H;
+  if (reg) reg[name].handle = H;
 
   /* create lazily, after first paint, when the browser is idle */
   /* not shown yet (the explorer's Spectra tab with SPECTRA_BG off): no context at all until it is wanted */
   const start = () => { if (S.destroyed) return;
     if (tier() === "low") { fallback(); return; }   // perf R5: the low tier keeps the static CSS gradient, no WebGL context
     S.lite = lite = gpuLite();
-    if (!shown()) { S.visible = false; const m = new MutationObserver(() => { if (shown()) { m.disconnect(); start(); } });
-      m.observe(document.body, {attributes: true, attributeFilter: ["data-tab"]}); offs.push(() => m.disconnect()); return; }
-    if (opts.before && opts.before.parentNode === host) host.insertBefore(cv, opts.before); else host.appendChild(cv); if (!setup()) return; listen(); kick(); };
-  const idle = window.requestIdleCallback ? f => requestIdleCallback(f, {timeout: 1200}) : f => setTimeout(f, 200);
-  const afterPaint = () => requestAnimationFrame(() => setTimeout(() => idle(start), 0));
+    if (!shown()) {
+      S.visible = false;
+      if (typeof MutationObserver === "function" && document.body) {
+        const m = new MutationObserver(() => { if (S.destroyed) { m.disconnect(); return; } if (shown()) { m.disconnect(); start(); } });
+        m.observe(document.body, {attributes: true, attributeFilter: ["data-tab"]});
+        offs.push(() => m.disconnect());
+      }
+      return;
+    }
+    if (cfg.before && cfg.before.parentNode === host && typeof host.insertBefore === "function") host.insertBefore(cv, cfg.before);
+    else if (typeof host.appendChild === "function") host.appendChild(cv);
+    else { fallback(); return; }
+    if (!setup()) return;
+    listen(); kick();
+  };
+  const idle = f => {
+    if (win && typeof win.requestIdleCallback === "function") {
+      const id = win.requestIdleCallback(() => { if (!S.destroyed) f(); }, {timeout: 1200});
+      offs.push(() => { if (typeof win.cancelIdleCallback === "function") win.cancelIdleCallback(id); });
+    } else {
+      const id = setTimeout(() => { if (!S.destroyed) f(); }, 200);
+      offs.push(() => clearTimeout(id));
+    }
+  };
+  const afterPaint = () => {
+    if (S.destroyed) return;
+    const go = () => { const tid = setTimeout(() => { if (!S.destroyed) idle(start); }, 0); offs.push(() => clearTimeout(tid)); };
+    if (typeof requestAnimationFrame === "function") {
+      const rid = requestAnimationFrame(() => { if (!S.destroyed) go(); });
+      offs.push(() => { if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rid); });
+    } else {
+      go();
+    }
+  };
   const ready = () => tierReady().then(afterPaint, afterPaint);
-  if (document.readyState === "complete") ready(); else addEventListener("load", ready, {once: true});
+  if (document.readyState === "complete") ready();
+  else if (win && typeof win.addEventListener === "function") on(win, "load", ready, {once: true});
+  else ready();
   return H;
 }
