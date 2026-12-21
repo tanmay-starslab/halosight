@@ -443,7 +443,13 @@ def covariance_to_scale_and_quat(
     eigvecs = eigvecs[:, order]
     if np.linalg.det(eigvecs) < 0.0:
         eigvecs[:, 2] *= -1.0
-    min_var = max(min_s_arg, MIN_SCALE_KPC) ** 2
+    min_s = max(min_s_arg, MIN_SCALE_KPC)
+    try:
+        min_var = min_s ** 2
+    except OverflowError as exc:
+        raise SplatFormatError("min_scale_kpc squared overflowed") from exc
+    if not math.isfinite(min_var):
+        raise SplatFormatError("min_scale_kpc squared overflowed to non-finite value")
     scales = np.sqrt(np.maximum(eigvals, min_var))
     if not np.all(np.isfinite(scales)):
         raise SplatFormatError("Covariance principal scales must be finite")
@@ -989,6 +995,15 @@ def write_splat_pack_bytes(
     return header, header_bytes + payload_bytes
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def write_splat_pack(
     target: str | Path | BinaryIO,
     splats: Sequence[AstroGaussianSplat],
@@ -1003,6 +1018,7 @@ def write_splat_pack(
             raise SplatFormatError("output path must not be empty")
         if path.exists() and path.is_dir():
             raise IsADirectoryError(f"output path is a directory: {path}")
+        target_mode = _target_file_mode(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: str | None = None
         try:
@@ -1015,6 +1031,7 @@ def write_splat_pack(
                 tmp_path = tmp.name
                 tmp.write(raw)
                 tmp.flush()
+            os.chmod(tmp_path, target_mode)
             os.replace(tmp_path, path)
             tmp_path = None
         finally:
@@ -1109,7 +1126,15 @@ def read_splat_pack_header(
 
 
 def _remaining_regular_file_bytes(stream: BinaryIO) -> int | None:
-    """Return remaining bytes if ``stream`` is backed by a regular seekable file."""
+    """Return remaining bytes if ``stream`` is an untransformed regular OS file stream."""
+    if not (
+        isinstance(stream, io.FileIO)
+        or (
+            isinstance(stream, (io.BufferedReader, io.BufferedRandom))
+            and isinstance(getattr(stream, "raw", None), io.FileIO)
+        )
+    ):
+        return None
     try:
         fd = stream.fileno()
         st = os.fstat(fd)

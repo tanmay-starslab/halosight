@@ -36,6 +36,7 @@ import io
 import json
 import math
 import os
+import stat
 import sys
 import tempfile
 import time
@@ -81,7 +82,13 @@ def _validate_api_path(path: str) -> str:
     if path.startswith(("/", "@")) or "\\" in path:
         raise ValueError(f"API path must be relative without backslashes: {path!r}")
     path_only = path.split("?", 1)[0].split("#", 1)[0]
-    if ".." in path_only.split("/"):
+    decoded_path = urllib.parse.unquote(path_only)
+    if (
+        any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
+        or "\\" in decoded_path
+        or ".." in path_only.split("/")
+        or ".." in decoded_path.replace("\\", "/").split("/")
+    ):
         raise ValueError(f"API path contains path traversal: {path!r}")
     url = API + path
     parts = urllib.parse.urlsplit(url)
@@ -101,7 +108,17 @@ def _cache_path(cache_dir: Path, path: str) -> Path:
     return candidate
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _atomic_write_bytes(path: Path, raw: bytes) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
@@ -114,6 +131,7 @@ def _atomic_write_bytes(path: Path, raw: bytes) -> None:
             tmp_path = tmp.name
             tmp.write(raw)
             tmp.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -123,6 +141,7 @@ def _atomic_write_bytes(path: Path, raw: bytes) -> None:
 
 
 def _atomic_write_json_gz(path: Path, doc: dict) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
@@ -135,6 +154,7 @@ def _atomic_write_json_gz(path: Path, doc: dict) -> None:
             tmp_path = tmp.name
         with gzip.open(tmp_path, "wt", encoding="utf-8") as f:
             json.dump(doc, f, separators=(",", ":"), allow_nan=False)
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -560,7 +580,7 @@ def main() -> int:
             print("no pinned indices; run with --select first", file=sys.stderr)
             return 2
         build(args.snapdir, indices, key, args.out)
-    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     return 0

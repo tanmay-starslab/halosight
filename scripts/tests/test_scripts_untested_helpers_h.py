@@ -7,6 +7,8 @@ import importlib.util
 import io
 import json
 import math
+import os
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -211,6 +213,8 @@ def test_bsp_quaternion_and_covariance_edge_cases() -> None:
     for bad_cov in (np.eye(2), np.full((3, 3), float("nan")), np.full((3, 3), 1.0e308)):
         with pytest.raises(bsp.SplatFormatError):
             bsp.covariance_to_scale_and_quat(bad_cov)
+    with pytest.raises(bsp.SplatFormatError):
+        bsp.covariance_to_scale_and_quat(np.eye(3), min_scale_kpc=1.0e200)
     scales, quat = bsp.covariance_to_scale_and_quat(-np.eye(3), min_scale_kpc=0.0)
     assert scales == (bsp.MIN_SCALE_KPC, bsp.MIN_SCALE_KPC, bsp.MIN_SCALE_KPC)
     assert math.isclose(sum(v * v for v in quat), 1.0, rel_tol=1e-12)
@@ -333,14 +337,49 @@ def test_bsp_binary_io_guards_atomic_write_and_cli_errors(tmp_path: Path, capsys
     with pytest.raises(bsp.SplatFormatError, match="bounding_radius_kpc"):
         bsp.write_splat_pack_bytes([huge_sp])
 
-    # Atomic write leaves no .tmp files and rejects directory or empty path.
-    out_file = tmp_path / "nested" / "ok.cgs-splat"
-    bsp.write_splat_pack(out_file, [sp])
-    assert out_file.exists() and _no_tmp_files(out_file.parent) == []
+    # Atomic write leaves no .tmp files, preserves existing mode, uses umask for new files, and rejects dir/empty path.
+    old_umask = os.umask(0o022)
+    try:
+        out_file = tmp_path / "nested" / "ok.cgs-splat"
+        bsp.write_splat_pack(out_file, [sp])
+        assert out_file.exists() and _no_tmp_files(out_file.parent) == []
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o644
+
+        out_file.chmod(0o640)
+        bsp.write_splat_pack(out_file, [sp])
+        assert stat.S_IMODE(out_file.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
     with pytest.raises(IsADirectoryError):
         bsp.write_splat_pack(out_file.parent, [sp])
     with pytest.raises(bsp.SplatFormatError):
         bsp.write_splat_pack("", [sp])
+
+    # Compressed BinaryIO streams (gzip.open / BufferedReader over GzipFile) work for full and prefix reads.
+    many_splats = [
+        bsp.AstroGaussianSplat.isotropic((float(i), 0.0, 0.0), 0.5, float(i + 1), 100.0, 0.2)
+        for i in range(30)
+    ]
+    expected_hdr, raw_many = bsp.write_splat_pack_bytes(many_splats)
+    gz_path = tmp_path / "many.cgs-splat.gz"
+    with gzip.open(gz_path, "wb") as gz_out:
+        gz_out.write(raw_many)
+    assert gz_path.stat().st_size < len(raw_many)
+    with gzip.open(gz_path, "rb") as gz_in:
+        got_hdr, got_splats = bsp.read_splat_pack(gz_in)
+    assert got_hdr == expected_hdr and len(got_splats) == 30
+    with gzip.open(gz_path, "rb") as gz_in:
+        got_pref_hdr, got_pref_splats = bsp.read_splat_pack_prefix(gz_in, 25)
+    assert got_pref_hdr == expected_hdr and len(got_pref_splats) == 25
+    with gzip.open(gz_path, "rb") as gz_in, io.BufferedReader(gz_in) as wrapped_gz:
+        _, got_wrapped = bsp.read_splat_pack(wrapped_gz)
+    assert len(got_wrapped) == 30
+    trunc_gz_path = tmp_path / "trunc.cgs-splat.gz"
+    with gzip.open(trunc_gz_path, "wb") as gz_out:
+        gz_out.write(raw_many[:-10])
+    with gzip.open(trunc_gz_path, "rb") as gz_in:
+        with pytest.raises(bsp.SplatFormatError, match="Truncated CGSSPLT1 payload"):
+            bsp.read_splat_pack(gz_in)
 
     # Regular-file truncation guard rejects huge forged splat_count immediately without large read.
     forged_path = tmp_path / "forged.cgs-splat"
@@ -377,13 +416,32 @@ def test_bsp_binary_io_guards_atomic_write_and_cli_errors(tmp_path: Path, capsys
             assert rc == 1
             assert "ERROR:" in cap.err and "Traceback" not in cap.err
 
-    # CLI verify catches non-finite total_mass overflow without JSON crash.
+    # write_splat_pack_bytes and CLI verify both catch non-finite total_mass overflow without JSON crash.
     two_huge = [
         bsp.AstroGaussianSplat.isotropic((0.0, 0.0, 0.0), 1.0, 1.0e308, 10.0, 0.1),
         bsp.AstroGaussianSplat.isotropic((1.0, 0.0, 0.0), 1.0, 1.0e308, 10.0, 0.1),
     ]
     with pytest.raises(bsp.SplatFormatError):
         bsp.write_splat_pack_bytes(two_huge)
+    overflow_payload = b"".join(bsp.encode_splat_record(s) for s in two_huge)
+    overflow_hdr_body = bsp._HEADER_BODY_STRUCT.pack(
+        bsp.SPLAT_PACK_MAGIC,
+        bsp.SPLAT_PACK_VERSION,
+        0,
+        2,
+        bsp.SPLAT_RECORD_BYTES,
+        bsp.crc32_ieee(overflow_payload),
+        1.0e308,
+        1.0,
+    )
+    overflow_pack = tmp_path / "overflow_verify.cgs-splat"
+    overflow_pack.write_bytes(
+        overflow_hdr_body + bsp.struct.pack("<I", bsp.crc32_ieee(overflow_hdr_body)) + overflow_payload
+    )
+    rc_verify = bsp.main(["verify", str(overflow_pack)])
+    cap_verify = capsys.readouterr()
+    assert rc_verify == 1
+    assert "ERROR:" in cap_verify.err and "Traceback" not in cap_verify.err
 
     # Subprocess smoke test confirms no unexpected warnings/tracebacks on corrupt .npz.
     proc = subprocess.run(
@@ -425,6 +483,10 @@ def test_bsf_api_url_cache_and_ray_index_guards(tmp_path: Path, monkeypatch: pyt
         "bad space.hdf5",
         "bad\npath.hdf5",
         "file.hdf5\x00.txt",
+        "%2e%2e/secret",
+        "foo/%2e%2e%2fsecret",
+        "a%5cb.hdf5",
+        "bad%0apath.hdf5",
     ):
         with pytest.raises(ValueError):
             bsf.api_get(bad_path, "key", tries=1)
@@ -471,6 +533,25 @@ def test_bsf_api_url_cache_and_ray_index_guards(tmp_path: Path, monkeypatch: pyt
     assert first == b"HDF5PAYLOAD" and second == b"HDF5PAYLOAD"
     assert calls == 1
     assert _no_tmp_files(tmp_path / "cache") == []
+
+    # Atomic writers preserve existing file permissions and use umask-respecting mode for new files.
+    old_umask = os.umask(0o022)
+    try:
+        perm_bytes = tmp_path / "perm_bytes.bin"
+        bsf._atomic_write_bytes(perm_bytes, b"abc")
+        assert stat.S_IMODE(perm_bytes.stat().st_mode) == 0o644
+        perm_bytes.chmod(0o640)
+        bsf._atomic_write_bytes(perm_bytes, b"def")
+        assert stat.S_IMODE(perm_bytes.stat().st_mode) == 0o640
+
+        perm_gz = tmp_path / "perm_doc.json.gz"
+        bsf._atomic_write_json_gz(perm_gz, {"ok": True})
+        assert stat.S_IMODE(perm_gz.stat().st_mode) == 0o644
+        perm_gz.chmod(0o640)
+        bsf._atomic_write_json_gz(perm_gz, {"ok": False})
+        assert stat.S_IMODE(perm_gz.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
     # h5_from_bytes rejects empty bytes.
     with pytest.raises(ValueError, match="empty HDF5"):
@@ -687,7 +768,10 @@ def test_salsa_live_index_validation_and_error_hygiene(
         "https://evil.example/data/spectra/",
         "https://www.tng-project.org@evil.example/data/spectra/",
         "https://www.tng-project.org/api/../secret",
+        "https://www.tng-project.org/api/%2e%2e/secret",
+        "https://www.tng-project.org/api/%2e%2e%2fsecret",
         "https://www.tng-project.org/a\\b",
+        "https://www.tng-project.org/a%5cb",
         "https://www.tng-project.org/a\nb",
     ):
         with pytest.raises(ValueError):

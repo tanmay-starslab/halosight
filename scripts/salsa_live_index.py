@@ -31,7 +31,13 @@ def _validate_url(url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.netloc != _ALLOWED_NETLOC:
         raise ValueError(f"disallowed URL: {url!r}")
-    if ".." in parts.path.split("/"):
+    decoded_path = urllib.parse.unquote(parts.path)
+    if (
+        any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
+        or "\\" in decoded_path
+        or ".." in parts.path.split("/")
+        or ".." in decoded_path.replace("\\", "/").split("/")
+    ):
         raise ValueError(f"URL path contains traversal: {url!r}")
     return url
 
