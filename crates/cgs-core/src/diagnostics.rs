@@ -13,7 +13,6 @@ use crate::raycast::RayCellSample;
 use crate::snapshot::{GasSnapshot, SfGasModel};
 use crate::voigt::IonSpectrum;
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::time::Instant;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
@@ -244,12 +243,16 @@ impl LutOutOfRangeAcc {
             };
         }
         let ratio = |w: f64, c: usize| -> f32 {
-            let v = if self.w_total > 0.0 {
+            let v = if self.w_total.is_finite() && self.w_total > 0.0 && w.is_finite() {
                 (w / self.w_total) as f32
             } else {
                 (c as f32) / (self.n_cells as f32)
             };
-            v.clamp(0.0, 1.0)
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         };
         LutOutOfRange {
             z_clamped: self.z_clamped,
@@ -291,7 +294,17 @@ pub fn lut_boundary_anomaly(
     cell_clamped_fraction: f32,
     model: IonizationModel,
 ) -> Option<AnomalyFlag> {
-    let eff_frac = lut.frac_path_any.max(cell_clamped_fraction);
+    let p_frac = if lut.frac_path_any.is_finite() {
+        lut.frac_path_any.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let c_frac = if cell_clamped_fraction.is_finite() {
+        cell_clamped_fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eff_frac = p_frac.max(c_frac);
     if eff_frac <= 0.05 && !lut.z_clamped {
         return None;
     }
@@ -469,8 +482,10 @@ fn median_log10_of_positive(vals: &mut [f64]) -> Option<f64> {
         return None;
     }
     let mid = n / 2;
-    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(Ordering::Equal);
-    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, cmp);
+    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
+    if !hi.is_finite() || hi <= 0.0 {
+        return None;
+    }
     if n % 2 == 1 {
         Some(hi.log10())
     } else {
@@ -481,6 +496,9 @@ fn median_log10_of_positive(vals: &mut [f64]) -> Option<f64> {
             if v > lo {
                 lo = v;
             }
+        }
+        if !lo.is_finite() || lo <= 0.0 {
+            return None;
         }
         Some(0.5 * (lo.log10() + hi.log10()))
     }
@@ -527,7 +545,7 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
             .copied()
             .unwrap_or(0.0);
         let nh_floor = model.sf_nh_floor_cm3(cell.z_zsun);
-        sfr > 0.0 && nh >= nh_floor
+        sfr.is_finite() && sfr > 0.0 && nh >= nh_floor
     } else {
         model.is_nosfr_cold_phase(nh, cell.temp_k, eeos_applied)
     }
@@ -652,30 +670,39 @@ fn flag_anomalies_impl(
         let z_i = sample_redshifts
             .and_then(|zs| zs.get(i).copied())
             .unwrap_or(z_eval);
-        let dl_cm = cell.dl_kpc.max(0.0) * KPC_TO_CM;
+        let dl_cm = if cell.dl_kpc.is_finite() && cell.dl_kpc > 0.0 {
+            cell.dl_kpc * KPC_TO_CM
+        } else {
+            0.0
+        };
         let nh = cell.nh_cm3;
         let temp = cell.temp_k;
         let z_met = cell.z_zsun;
 
         if nh.is_finite() && nh > 0.0 {
             nh_vals.push(nh);
-            let cell_col = nh * dl_cm;
-            total_nh_cm2 += cell_col;
+            let cell_col = if dl_cm.is_finite() { nh * dl_cm } else { 0.0 };
+            let cell_col_ok = cell_col.is_finite() && cell_col >= 0.0;
+            if cell_col_ok {
+                total_nh_cm2 += cell_col;
+            }
 
             if format_uses_eeos {
                 let is_eeos = if has_sfr {
                     let sfr = sfr_slice.get(cell.cell_index).copied().unwrap_or(0.0);
-                    sfr > 0.0 && nh >= sf_model.sf_nh_floor_cm3(z_met)
+                    sfr.is_finite() && sfr > 0.0 && nh >= sf_model.sf_nh_floor_cm3(z_met)
                 } else {
                     sf_model.is_nosfr_cold_phase(nh, temp, eeos_applied)
                 };
                 if is_eeos {
                     eeos_cells += 1;
-                    eeos_nh_cm2 += cell_col;
+                    if cell_col_ok {
+                        eeos_nh_cm2 += cell_col;
+                    }
                 }
             }
 
-            if cell_col >= 1e18 && cell.v_los_kms.is_finite() {
+            if cell_col_ok && cell_col >= 1e18 && cell.v_los_kms.is_finite() {
                 max_hvc_cell_v = max_hvc_cell_v.max(cell.v_los_kms.abs());
             }
         }
@@ -691,7 +718,12 @@ fn flag_anomalies_impl(
     let eeos_sightline_fraction = if n_cells > 0 {
         (eeos_cells as f32) / (n_cells as f32)
     } else if format_uses_eeos {
-        snapshot.meta.eeos_cold_fraction as f32
+        let f = snapshot.meta.eeos_cold_fraction as f32;
+        if f.is_finite() {
+            f.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -713,8 +745,13 @@ fn flag_anomalies_impl(
         None
     };
 
-    let (log10_total_nh_cm2, log10_total_nh_reason) = if total_nh_cm2 > 0.0 {
+    let (log10_total_nh_cm2, log10_total_nh_reason) = if total_nh_cm2.is_finite() && total_nh_cm2 > 0.0 {
         (Some(total_nh_cm2.log10()), None)
+    } else if !total_nh_cm2.is_finite() {
+        (
+            None,
+            Some("non-finite integrated hydrogen column along sightline".to_string()),
+        )
     } else {
         (
             None,
@@ -749,8 +786,8 @@ fn flag_anomalies_impl(
     let mut anomalies: Vec<AnomalyFlag> = Vec::with_capacity(6);
 
     // 1. EeosDominated: >= 25% of sightline N_H or >= 20% of intersected cells on eEOS cold floor
-    let eeos_col_frac = if total_nh_cm2 > 0.0 {
-        eeos_nh_cm2 / total_nh_cm2
+    let eeos_col_frac = if total_nh_cm2.is_finite() && total_nh_cm2 > 0.0 && eeos_nh_cm2.is_finite() {
+        (eeos_nh_cm2 / total_nh_cm2).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -802,6 +839,7 @@ fn flag_anomalies_impl(
         let aod_deficit = kin
             .filter(|k| k.log_n_aod.is_finite() && sp.log10_n_cm2.is_finite() && sp.log10_n_cm2 > 0.0)
             .map(|k| sp.log10_n_cm2 - k.log_n_aod)
+            .filter(|d| d.is_finite())
             .unwrap_or(0.0);
         let kin_sat = kin.is_some_and(|k| k.saturated);
         if tau_max >= 3.0 || (kin_sat && aod_deficit >= 0.20) {
@@ -827,14 +865,23 @@ fn flag_anomalies_impl(
         }
 
         // 5. HighVelocityCloud & 6. MultiphaseKinematicOffset tracking
-        let ew_ma = sp.ew_angstrom * 1000.0;
-        let detected = ew_ma >= 10.0 || sp.log10_n_cm2 >= 12.5;
+        let ew_ma = if sp.ew_angstrom.is_finite() {
+            sp.ew_angstrom * 1000.0
+        } else {
+            0.0
+        };
+        let detected =
+            ew_ma >= 10.0 || (sp.log10_n_cm2.is_finite() && sp.log10_n_cm2 >= 12.5);
         if detected && sp.v_centroid_kms.is_finite() {
             let abs_v = sp.v_centroid_kms.abs();
             if abs_v >= 100.0 && strongest_hvc.is_none_or(|(_, v)| abs_v > v.abs()) {
                 strongest_hvc = Some((sp.name.as_str(), sp.v_centroid_kms));
             }
-            let weight = ew_ma.max(1.0);
+            let weight = if ew_ma.is_finite() {
+                ew_ma.max(1.0)
+            } else {
+                1.0
+            };
             if is_low_ion(sp.ion) {
                 low_v_weighted += sp.v_centroid_kms * weight;
                 low_w_sum += weight;
@@ -857,11 +904,11 @@ fn flag_anomalies_impl(
         });
     }
 
-    if low_w_sum > 0.0 && high_w_sum > 0.0 {
+    if low_w_sum.is_finite() && low_w_sum > 0.0 && high_w_sum.is_finite() && high_w_sum > 0.0 {
         let v_low = low_v_weighted / low_w_sum;
         let v_high = high_v_weighted / high_w_sum;
         let offset = (v_high - v_low).abs();
-        if offset >= 40.0 {
+        if offset.is_finite() && offset >= 40.0 {
             anomalies.push(AnomalyFlag {
                 kind: AnomalyKind::MultiphaseKinematicOffset,
                 severity: AnomalySeverity::Info,
@@ -1612,5 +1659,76 @@ mod tests {
         assert_eq!(flag.severity, AnomalySeverity::Warning);
         assert!((flag.metric_value.unwrap() - 20.0).abs() < 1e-6);
         assert!(flag.summary.contains("800.0 of 4000.0 kpc covered"));
+    }
+
+    #[test]
+    fn test_diagnostics_guards_non_finite_dl_ew_weights_and_fractions() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 91);
+        snap.meta.format = crate::snapshot::SimFormat::ArepoTng;
+        snap.sfr_msun_yr.copy_from_slice(&[f32::INFINITY, 1e-2, 0.0, 0.0]);
+        snap.meta.eeos_cold_fraction = f64::NAN;
+
+        // Empty ray with NaN eeos_cold_fraction must sanitize to 0.0.
+        let empty = flag_sightline_anomalies(&snap, &[], &[], None, Some(f64::NAN));
+        assert_eq!(empty.provenance.eeos_sightline_fraction, 0.0);
+        assert!(empty.provenance.redshift.is_none());
+        assert!(empty.provenance.lut_z_clamped);
+
+        // Inf/NaN/negative dl_kpc must not poison total N_H, eeos_col_frac, or HVC flags;
+        // Inf SFR must not flag a cell as eEOS.
+        let mk = |idx: usize, dl: f64, nh: f64, temp: f64, v: f64| RayCellSample {
+            s_kpc: idx as f64,
+            dl_kpc: dl,
+            v_los_kms: v,
+            nh_cm3: nh,
+            temp_k: temp,
+            z_zsun: 0.5,
+            cell_index: idx,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let samples = vec![
+            mk(0, f64::INFINITY, 0.5, 1000.0, 400.0), // inf dl & inf sfr -> skipped from N_H, not eEOS
+            mk(1, 1.0, 1e-3, 1e5, 0.0),
+            mk(2, f64::NAN, 1e-2, 1e4, -500.0),
+            mk(3, -5.0, 1e-2, 1e4, 500.0),
+        ];
+        assert!(!is_eeos_cell(&snap, &samples[0], true));
+        let spectra = [
+            make_dummy_spectrum(IonId::HI, 15.0, f64::INFINITY, 0.0, 0.5, None),
+            make_dummy_spectrum(IonId::OVI, f64::NAN, f64::NAN, 60.0, 0.5, None),
+        ];
+        let spec_refs: Vec<&IonSpectrum> = spectra.iter().collect();
+        let diag = flag_sightline_anomalies(&snap, &samples, &spec_refs, None, Some(0.2));
+        let tot = diag.provenance.log10_total_nh_cm2.unwrap();
+        let expected_tot = (1e-3 * KPC_TO_CM).log10();
+        assert!((tot - expected_tot).abs() < 1e-12, "got {tot} vs {expected_tot}");
+        assert!(diag.anomalies.iter().all(|a| a.kind != AnomalyKind::HighVelocityCloud));
+        assert!(diag.anomalies.iter().all(|a| a.kind != AnomalyKind::MultiphaseKinematicOffset));
+
+        // Overflowing column sum must return None with explicit reason (never Some(inf)).
+        let overflow_samples = vec![mk(1, 1e290, 1e10, 1e5, 0.0), mk(2, 1e290, 1e10, 1e5, 0.0)];
+        let ov = flag_sightline_anomalies(&snap, &overflow_samples, &[], None, Some(0.2));
+        assert!(ov.provenance.log10_total_nh_cm2.is_none());
+        assert!(ov.provenance.log10_total_nh_reason.is_some());
+
+        // LutOutOfRangeAcc::finish with overflowing f64::MAX weights falls back cleanly to counts.
+        let mut acc = LutOutOfRangeAcc::new();
+        acc.push(f64::MAX, 0.2, 1e-3, 1e5, 0.3);
+        acc.push(f64::MAX, 0.2, 1e-9, 1e5, 0.3);
+        let oor = acc.finish(false);
+        assert!(oor.frac_path_any.is_finite());
+        assert!((oor.frac_path_any - 0.5).abs() < 1e-6);
+
+        // lut_boundary_anomaly sanitizes NaN and >1.0 fractions.
+        let mut bad_oor = LutOutOfRange::default();
+        bad_oor.frac_path_any = f32::NAN;
+        assert!(lut_boundary_anomaly(&bad_oor, f32::NAN, IonizationModel::Cloudy23Fg20).is_none());
+        let clamped_flag =
+            lut_boundary_anomaly(&bad_oor, 1.8, IonizationModel::Cloudy23Fg20).unwrap();
+        assert_eq!(clamped_flag.metric_value, Some(100.0));
+
+        // median_log10_of_positive rejects non-positive / non-finite elements.
+        assert!(median_log10_of_positive(&mut [0.0, -1.0]).is_none());
+        assert!(median_log10_of_positive(&mut [f64::NAN, 10.0]).is_none());
     }
 }

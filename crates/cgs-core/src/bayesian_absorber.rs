@@ -578,6 +578,9 @@ impl Rng64 {
 /// across all real $x$, exact asymptotic tail for large positive $x$).
 #[inline]
 pub fn erfc_approx(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if !x.is_finite() {
         return if x.is_sign_positive() { 0.0 } else { 2.0 };
     }
@@ -612,6 +615,9 @@ pub fn erfc_approx(x: f64) -> f64 {
 /// even at $100\sigma$ limit violations.
 #[inline]
 pub fn ln_half_erfc(u: f64) -> f64 {
+    if u.is_nan() {
+        return f64::NAN;
+    }
     if !u.is_finite() {
         return if u.is_sign_positive() { -1.0e12 } else { 0.0 };
     }
@@ -636,7 +642,12 @@ pub fn ln_half_erfc(u: f64) -> f64 {
     let r_u = (1.0 / cf).max(1.0e-12);
     // ln(0.5 * erfc(u)) = -u^2 - ln(2 * sqrt(pi)) - ln(u) + ln(R(u))
     let ln_2_sqrt_pi = LN_2 + 0.5 * PI.ln();
-    -u * u - ln_2_sqrt_pi - u.ln() + r_u.ln()
+    let val = -u * u - ln_2_sqrt_pi - u.ln() + r_u.ln();
+    if !val.is_finite() || val < -1.0e12 {
+        -1.0e12
+    } else {
+        val
+    }
 }
 
 /// Evaluate censored log-likelihood contribution for a single ion observation
@@ -648,19 +659,11 @@ pub fn censored_ion_log_likelihood(
     sigma: f64,
     flag: ObsCensorFlag,
 ) -> f64 {
-    if !log_n_obs.is_finite() {
+    if !log_n_obs.is_finite() || !log_n_model.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
         return -1.0e12;
     }
-    let sig = if sigma.is_finite() {
-        sigma.max(0.01)
-    } else {
-        0.1
-    };
-    let model = if log_n_model.is_finite() {
-        log_n_model.clamp(4.0, 26.0)
-    } else {
-        4.0
-    };
+    let sig = sigma.max(0.01);
+    let model = log_n_model.clamp(4.0, 26.0);
     match flag {
         ObsCensorFlag::Detection => {
             let z = (model - log_n_obs) / sig;
@@ -670,12 +673,14 @@ pub fn censored_ion_log_likelihood(
         ObsCensorFlag::UpperLimit => {
             // P(y_obs < y_lim | model) = Phi((y_lim - model)/sig) = 0.5 * erfc((model - y_lim)/(sqrt(2)*sig))
             let u = (model - log_n_obs) / (SQRT_2 * sig);
-            ln_half_erfc(u)
+            let val = ln_half_erfc(u);
+            if val.is_finite() { val } else { -1.0e12 }
         }
         ObsCensorFlag::LowerLimit => {
             // P(y_obs > y_lim | model) = 1 - Phi((y_lim - model)/sig) = 0.5 * erfc((y_lim - model)/(sqrt(2)*sig))
             let u = (log_n_obs - model) / (SQRT_2 * sig);
-            ln_half_erfc(u)
+            let val = ln_half_erfc(u);
+            if val.is_finite() { val } else { -1.0e12 }
         }
     }
 }
@@ -683,23 +688,25 @@ pub fn censored_ion_log_likelihood(
 /// Fast censored log-likelihood using precomputed sigma constants in `ParsedObs`.
 #[inline]
 fn censored_ion_log_likelihood_precomputed(log_n_model: f64, o: &ParsedObs) -> f64 {
-    let model = if log_n_model.is_finite() {
-        log_n_model.clamp(4.0, 26.0)
-    } else {
-        4.0
-    };
+    if !log_n_model.is_finite() {
+        return -1.0e12;
+    }
+    let model = log_n_model.clamp(4.0, 26.0);
     match o.flag {
         ObsCensorFlag::Detection => {
             let z = (model - o.log_n) * o.inv_sigma;
-            -0.5 * (z * z + o.ln_2pi_sigma2)
+            let val = -0.5 * (z * z + o.ln_2pi_sigma2);
+            if val.is_finite() { val } else { -1.0e12 }
         }
         ObsCensorFlag::UpperLimit => {
             let u = (model - o.log_n) * o.inv_sqrt2_sigma;
-            ln_half_erfc(u)
+            let val = ln_half_erfc(u);
+            if val.is_finite() { val } else { -1.0e12 }
         }
         ObsCensorFlag::LowerLimit => {
             let u = (o.log_n - model) * o.inv_sqrt2_sigma;
-            ln_half_erfc(u)
+            let val = ln_half_erfc(u);
+            if val.is_finite() { val } else { -1.0e12 }
         }
     }
 }
@@ -707,11 +714,17 @@ fn censored_ion_log_likelihood_precomputed(log_n_model: f64, o: &ParsedObs) -> f
 /// Stable $\log_{10}(10^a + 10^b)$.
 #[inline]
 fn log10_add(a: f64, b: f64) -> f64 {
-    if !a.is_finite() {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    if a == f64::NEG_INFINITY {
         return b;
     }
-    if !b.is_finite() {
+    if b == f64::NEG_INFINITY {
         return a;
+    }
+    if a == f64::INFINITY || b == f64::INFINITY {
+        return f64::INFINITY;
     }
     let hi = a.max(b);
     let lo = a.min(b);
@@ -726,11 +739,17 @@ fn log10_add(a: f64, b: f64) -> f64 {
 /// Stable $\ln(e^a + e^b)$.
 #[inline]
 fn ln_add(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
     if a == f64::NEG_INFINITY {
         return b;
     }
     if b == f64::NEG_INFINITY {
         return a;
+    }
+    if a == f64::INFINITY || b == f64::INFINITY {
+        return f64::INFINITY;
     }
     let hi = a.max(b);
     let lo = a.min(b);
@@ -985,7 +1004,7 @@ impl ForwardModel {
                     latex_label: "\\log(T_1/\\mathrm{K})",
                     unit: "K",
                     lo: t_lo,
-                    hi: t_hi.min(4.85).max(t_lo + 0.3),
+                    hi: t_hi.min(4.85).max(t_lo + 0.3).min(t_hi),
                 });
                 params.push(ParamDef {
                     key: "log_n_hi",
@@ -1276,7 +1295,11 @@ impl ForwardModel {
                 let log_t = theta[2];
                 let log_n_hi = theta[3];
                 let lf_hi = self.lut.log10_ion_fraction_clamped(IonId::HI, log_nh, log_z, log_t);
-                let f_hi = 10.0_f64.powf(lf_hi).clamp(0.0, 1.0);
+                let f_hi = if lf_hi.is_finite() {
+                    10.0_f64.powf(lf_hi).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let log_n_h = log_n_hi - lf_hi;
                 let log_u = log10_ionization_param(log_nh, self.redshift, self.cloudy_model);
                 let log_l_kpc = log_n_h - log_nh - LOG10_CM_PER_KPC;
@@ -1637,6 +1660,23 @@ where
     F: Fn(&[f64]) -> f64 + Sync,
 {
     let d = bounds.len();
+    if d == 0
+        || max_iter == 0
+        || bounds
+            .iter()
+            .any(|&(lo, hi)| !lo.is_finite() || !hi.is_finite() || hi < lo)
+    {
+        return (
+            GenericNestedOutput {
+                ln_z: f64::NAN,
+                ln_z_err: f64::NAN,
+                information_h: f64::NAN,
+                log_l_max: f64::NAN,
+                n_iterations: 0,
+            },
+            Vec::new(),
+        );
+    }
     let nl = n_live.clamp(32, 600);
     let mut rng = Rng64::from_seed(seed);
 
@@ -1684,8 +1724,21 @@ where
         }
     }
 
-    // Defense-in-depth: never let an out-of-domain point contribute finite likelihood.
-    let mut live_l: Vec<f64> = live_x
+    if valid_indices.is_empty() {
+        return (
+            GenericNestedOutput {
+                ln_z: f64::NEG_INFINITY,
+                ln_z_err: 0.0,
+                information_h: 0.0,
+                log_l_max: f64::NEG_INFINITY,
+                n_iterations: 0,
+            },
+            Vec::new(),
+        );
+    }
+
+    // Defense-in-depth: never let an out-of-domain or NaN point contribute finite likelihood.
+    let raw_live_l: Vec<f64> = live_x
         .par_chunks_exact(d)
         .map(|pt| {
             if in_domain(pt) {
@@ -1695,6 +1748,34 @@ where
             }
         })
         .collect();
+    if raw_live_l.iter().all(|v| v.is_nan()) {
+        return (
+            GenericNestedOutput {
+                ln_z: f64::NAN,
+                ln_z_err: f64::NAN,
+                information_h: f64::NAN,
+                log_l_max: f64::NAN,
+                n_iterations: 0,
+            },
+            Vec::new(),
+        );
+    }
+    let mut live_l: Vec<f64> = raw_live_l
+        .into_iter()
+        .map(|v| if v.is_nan() { f64::NEG_INFINITY } else { v })
+        .collect();
+    if live_l.iter().all(|&v| v == f64::NEG_INFINITY) {
+        return (
+            GenericNestedOutput {
+                ln_z: f64::NEG_INFINITY,
+                ln_z_err: 0.0,
+                information_h: 0.0,
+                log_l_max: f64::NEG_INFINITY,
+                n_iterations: 0,
+            },
+            live_x.chunks_exact(d).map(|c| c.to_vec()).collect(),
+        );
+    }
 
     let mut ln_z = f64::NEG_INFINITY;
     let mut h_info = 0.0_f64;
@@ -1718,7 +1799,11 @@ where
     let inv_mcmc_steps = 1.0 / (mcmc_steps as f64);
     let de_base_gamma = 2.38 / ((2.0 * d as f64).sqrt());
     let rw_base_step = (2.38 / (d as f64).sqrt()) * 0.65;
-    let ln_tol_remaining = tol_remaining.ln();
+    let ln_tol_remaining = if tol_remaining.is_finite() && tol_remaining > 0.0 {
+        tol_remaining.ln()
+    } else {
+        f64::NEG_INFINITY
+    };
 
     let recompute_moments = |pts: &[f64], ref_m: &mut [f64], sx: &mut [f64], sx2: &mut [f64]| {
         ref_m.fill(0.0);
@@ -2003,6 +2088,9 @@ fn split_gelman_rubin(walker_series: &[Vec<f64>]) -> f64 {
     let mut split_chains: Vec<&[f64]> = Vec::with_capacity(walker_series.len() * 2);
     for ch in walker_series {
         if ch.len() >= 8 {
+            if ch.iter().any(|v| !v.is_finite()) {
+                return f64::NAN;
+            }
             let mid = ch.len() / 2;
             split_chains.push(&ch[..mid]);
             split_chains.push(&ch[mid..mid * 2]);
@@ -2018,6 +2106,9 @@ fn split_gelman_rubin(walker_series: &[Vec<f64>]) -> f64 {
     for ch in &split_chains {
         let mu = ch.iter().sum::<f64>() / n;
         let var = ch.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / (n - 1.0).max(1.0);
+        if !mu.is_finite() || !var.is_finite() {
+            return f64::NAN;
+        }
         means.push(mu);
         vars.push(var);
     }
@@ -2028,10 +2119,16 @@ fn split_gelman_rubin(walker_series: &[Vec<f64>]) -> f64 {
             .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
             .sum::<f64>();
     let w = vars.iter().sum::<f64>() / (m as f64);
+    if !grand_mean.is_finite() || !b.is_finite() || !w.is_finite() {
+        return f64::NAN;
+    }
     if w <= 1e-15 {
         return 1.0;
     }
     let var_hat = ((n - 1.0) / n) * w + (1.0 / n) * b;
+    if !var_hat.is_finite() {
+        return f64::NAN;
+    }
     (var_hat / w).max(1.0).sqrt()
 }
 
@@ -2046,12 +2143,12 @@ fn integrated_autocorr_time(walker_series: &[Vec<f64>]) -> f64 {
     let mut chain_stats: Vec<(&[f64], f64, f64)> = Vec::with_capacity(walker_series.len());
 
     for ch in walker_series {
-        if ch.len() < n {
+        if ch.len() < n || ch[..n].iter().any(|v| !v.is_finite()) {
             continue;
         }
         let mu = ch[..n].iter().sum::<f64>() / (n as f64);
         let var = ch[..n].iter().map(|&v| (v - mu) * (v - mu)).sum::<f64>() / (n as f64);
-        if var <= 1e-15 {
+        if !mu.is_finite() || !var.is_finite() || var <= 1e-15 {
             continue;
         }
         chain_stats.push((&ch[..n], mu, 1.0 / var));
@@ -2095,9 +2192,33 @@ fn build_parameter_posterior(
     walker_series: &[Vec<f64>],
     map_value: f64,
 ) -> ParameterPosterior {
+    if samples.is_empty() {
+        return ParameterPosterior {
+            key: key.to_string(),
+            label: label.to_string(),
+            latex_label: latex_label.to_string(),
+            unit: unit.to_string(),
+            is_derived,
+            median: f64::NAN,
+            mean: f64::NAN,
+            std: f64::NAN,
+            p16: f64::NAN,
+            p84: f64::NAN,
+            p025: f64::NAN,
+            p975: f64::NAN,
+            map_value,
+            r_hat: f64::NAN,
+            ess: 0.0,
+            tau_int: f64::NAN,
+            kde_x: Vec::new(),
+            kde_y: Vec::new(),
+            hist_edges: Vec::new(),
+            hist_counts: Vec::new(),
+        };
+    }
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len().max(1);
+    let n = sorted.len();
     let mean = sorted.iter().sum::<f64>() / (n as f64);
     let var = sorted.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (n as f64);
     let std = var.sqrt();
@@ -2120,6 +2241,31 @@ fn build_parameter_posterior(
 
     // 28-bin histogram
     const N_BINS: usize = 28;
+    const N_KDE: usize = 48;
+    if !x_min.is_finite() || !x_max.is_finite() || x_max <= x_min {
+        return ParameterPosterior {
+            key: key.to_string(),
+            label: label.to_string(),
+            latex_label: latex_label.to_string(),
+            unit: unit.to_string(),
+            is_derived,
+            median,
+            mean,
+            std,
+            p16,
+            p84,
+            p025,
+            p975,
+            map_value,
+            r_hat,
+            ess,
+            tau_int,
+            kde_x: Vec::new(),
+            kde_y: Vec::new(),
+            hist_edges: Vec::new(),
+            hist_counts: Vec::new(),
+        };
+    }
     let mut hist_edges = Vec::with_capacity(N_BINS + 1);
     for i in 0..=N_BINS {
         hist_edges.push(x_min + (x_max - x_min) * (i as f64) / (N_BINS as f64));
@@ -2127,7 +2273,7 @@ fn build_parameter_posterior(
     let mut hist_counts = vec![0.0_f64; N_BINS];
     let inv_w = (N_BINS as f64) / (x_max - x_min).max(1e-9);
     for &v in samples {
-        if v >= x_min && v <= x_max {
+        if v.is_finite() && v >= x_min && v <= x_max {
             let idx = (((v - x_min) * inv_w).floor() as usize).min(N_BINS - 1);
             hist_counts[idx] += 1.0;
         }
@@ -2139,7 +2285,6 @@ fn build_parameter_posterior(
     }
 
     // 48-point smooth 1D Gaussian KDE (Silverman bandwidth on binned samples for O(N_grid^2) speed)
-    const N_KDE: usize = 48;
     let iqr = (quantile_sorted(&sorted, 0.75) - quantile_sorted(&sorted, 0.25)).max(1e-6);
     let sigma_rob = std.min(iqr / 1.349).max(span * 0.03);
     let bw = (1.06 * sigma_rob * (n as f64).powf(-0.2)).max((x_max - x_min) / 28.0);
@@ -2150,7 +2295,7 @@ fn build_parameter_posterior(
     let mut fine = [0.0_f64; N_FINE];
     let inv_fine = (N_FINE as f64) / (x_max - x_min).max(1e-9);
     for &v in samples {
-        if v >= x_min && v <= x_max {
+        if v.is_finite() && v >= x_min && v <= x_max {
             let idx = (((v - x_min) * inv_fine).floor() as usize).min(N_FINE - 1);
             fine[idx] += 1.0;
         }
@@ -2222,37 +2367,70 @@ fn build_corner_pair_2d(
 
     // 2D histogram on NX × NY (stack-allocated scratch, zero per-pair heap allocs)
     let mut hist = [0.0_f64; NX * NY];
+    let n = xs.len().min(ys.len());
+    if n == 0 || !x_min.is_finite() || !x_max.is_finite() || !y_min.is_finite() || !y_max.is_finite() {
+        return CornerPair2D {
+            row_idx,
+            col_idx,
+            x_key: x_param.key.clone(),
+            y_key: y_param.key.clone(),
+            nx: NX,
+            ny: NY,
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+            density: vec![0.0_f64; NX * NY],
+            level_68: 0.0,
+            level_95: 0.0,
+            corr_r: 0.0,
+        };
+    }
     let inv_wx = (NX as f64) / (x_max - x_min).max(1e-9);
     let inv_wy = (NY as f64) / (y_max - y_min).max(1e-9);
 
     let mut sum_x = 0.0;
     let mut sum_y = 0.0;
-    let n = xs.len().min(ys.len()).max(1);
+    let mut n_finite = 0usize;
     for i in 0..n {
         let x = xs[i];
         let y = ys[i];
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
         sum_x += x;
         sum_y += y;
+        n_finite += 1;
         if x >= x_min && x <= x_max && y >= y_min && y <= y_max {
             let ix = (((x - x_min) * inv_wx).floor() as usize).min(NX - 1);
             let iy = (((y - y_min) * inv_wy).floor() as usize).min(NY - 1);
             hist[iy * NX + ix] += 1.0;
         }
     }
-    let mx = sum_x / (n as f64);
-    let my = sum_y / (n as f64);
-    let mut cov = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
-        cov += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    let corr_r = if vx > 1e-15 && vy > 1e-15 {
-        (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+    let corr_r = if n_finite > 0 {
+        let inv_nf = 1.0 / (n_finite as f64);
+        let mx = sum_x * inv_nf;
+        let my = sum_y * inv_nf;
+        let mut cov = 0.0;
+        let mut vx = 0.0;
+        let mut vy = 0.0;
+        for i in 0..n {
+            let x = xs[i];
+            let y = ys[i];
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            let dx = x - mx;
+            let dy = y - my;
+            cov += dx * dy;
+            vx += dx * dx;
+            vy += dy * dy;
+        }
+        if vx > 1e-15 && vy > 1e-15 {
+            (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
@@ -2745,12 +2923,18 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         })
         .collect();
 
-    // Convergence metrics over sampled parameters
+    // Convergence metrics over sampled parameters (propagate NaN instead of masking it)
     let max_r_hat = parameters
         .iter()
         .filter(|p| !p.is_derived)
         .map(|p| p.r_hat)
-        .fold(1.0_f64, f64::max);
+        .fold(1.0_f64, |acc, r| {
+            if acc.is_nan() || r.is_nan() {
+                f64::NAN
+            } else {
+                acc.max(r)
+            }
+        });
     let min_ess = parameters
         .iter()
         .filter(|p| !p.is_derived)
@@ -2760,7 +2944,13 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         .iter()
         .filter(|p| !p.is_derived)
         .map(|p| p.tau_int)
-        .fold(1.0_f64, f64::max);
+        .fold(1.0_f64, |acc, t| {
+            if acc.is_nan() || t.is_nan() {
+                f64::NAN
+            } else {
+                acc.max(t)
+            }
+        });
 
     let diagnostics = McmcDiagnostics {
         n_walkers,
@@ -2944,6 +3134,20 @@ fn finalize_model_comparison(
     mut models: Vec<NestedEvidenceResult>,
     elapsed_ms: f64,
 ) -> ModelComparisonResult {
+    if models.is_empty() {
+        return ModelComparisonResult {
+            system_name: system_name.to_string(),
+            redshift,
+            reference_model_id: String::new(),
+            best_model_id: String::new(),
+            best_model_label: String::new(),
+            delta_ln_z_two_vs_one: None,
+            delta_ln_z_two_vs_one_err: None,
+            verdict_summary: "No models evaluated".to_string(),
+            models,
+            elapsed_ms,
+        };
+    }
     // Reference = primary single-phase PIE model (prefer FG20 or first model)
     let ref_idx = models
         .iter()
@@ -2958,18 +3162,19 @@ fn finalize_model_comparison(
         log_norm = ln_add(log_norm, m.ln_z);
     }
 
-    let n_models = models.len().max(1);
     let mut best_idx = 0usize;
     let mut best_ln_z = f64::NEG_INFINITY;
     for (i, m) in models.iter_mut().enumerate() {
         m.delta_ln_z = m.ln_z - ref_ln_z;
-        m.posterior_prob = if log_norm.is_finite() {
+        m.posterior_prob = if log_norm.is_finite() && m.ln_z.is_finite() {
             (m.ln_z - log_norm).exp().clamp(0.0, 1.0)
+        } else if log_norm.is_finite() && m.ln_z == f64::NEG_INFINITY {
+            0.0
         } else {
-            1.0 / (n_models as f64)
+            f64::NAN
         };
         m.jeffreys_verdict = jeffreys_scale_label(m.delta_ln_z.abs()).to_string();
-        if m.ln_z > best_ln_z {
+        if m.ln_z.is_finite() && m.ln_z > best_ln_z {
             best_ln_z = m.ln_z;
             best_idx = i;
         }
@@ -2984,13 +3189,17 @@ fn finalize_model_comparison(
         if let (Some(two), Some(one)) = (two_opt, one_opt) {
             let dz = two.ln_z - one.ln_z;
             let err = (two.ln_z_err * two.ln_z_err + one.ln_z_err * one.ln_z_err).sqrt();
-            let scale = jeffreys_scale_label(dz.abs());
-            let dir = if dz >= 1.0 {
-                format!("{scale} evidence for 2-phase absorber (Δln Z = {dz:+.2} ± {err:.2})")
-            } else if dz <= -1.0 {
-                format!("{scale} evidence favoring 1-phase PIE (Δln Z = {dz:+.2} ± {err:.2})")
+            let dir = if !dz.is_finite() || !err.is_finite() {
+                "Inconclusive: non-finite marginal likelihood difference".to_string()
             } else {
-                format!("Inconclusive between 1-phase and 2-phase (Δln Z = {dz:+.2} ± {err:.2})")
+                let scale = jeffreys_scale_label(dz.abs());
+                if dz >= 1.0 {
+                    format!("{scale} evidence for 2-phase absorber (Δln Z = {dz:+.2} ± {err:.2})")
+                } else if dz <= -1.0 {
+                    format!("{scale} evidence favoring 1-phase PIE (Δln Z = {dz:+.2} ± {err:.2})")
+                } else {
+                    format!("Inconclusive between 1-phase and 2-phase (Δln Z = {dz:+.2} ± {err:.2})")
+                }
             };
             (Some(dz), Some(err), dir)
         } else {
@@ -3038,7 +3247,7 @@ pub fn synthesize_single_phase_columns(
                 let lf = log10_ion_fraction_with_model(ion, log_nh, log_z, log_t, redshift, cloudy_model)
                     .max(LOGF_MIN);
                 let val = log_n_h
-                    + spec.solar_abundance.log10()
+                    + spec.solar_abundance.max(1e-12).log10()
                     + if spec.scales_with_z { log_z } else { 0.0 }
                     + lf;
                 (ion, val)
@@ -3087,7 +3296,7 @@ pub fn synthesize_two_phase_columns(
                 )
                 .max(LOGF_MIN);
                 log_n_h_1
-                    + spec.solar_abundance.log10()
+                    + spec.solar_abundance.max(1e-12).log10()
                     + if spec.scales_with_z { log_z } else { 0.0 }
                     + lf1
             };
@@ -3101,7 +3310,7 @@ pub fn synthesize_two_phase_columns(
             )
             .max(LOGF_MIN);
             let log_n_2 = log_n_h_2
-                + spec.solar_abundance.log10()
+                + spec.solar_abundance.max(1e-12).log10()
                 + if spec.scales_with_z { log_z } else { 0.0 }
                 + lf2;
             (ion, log10_add(log_n_1, log_n_2))
@@ -4787,5 +4996,177 @@ mod tests {
             tau > 165.0 && tau < 320.0,
             "AR(1) phi=0.992 tau_int should exceed old 161 cap, got {tau}"
         );
+    }
+
+    #[test]
+    fn test_special_functions_and_log_sum_exp_handle_nan_and_inf_honestly() {
+        assert!(erfc_approx(f64::NAN).is_nan());
+        assert!(erfc_approx(-f64::NAN).is_nan());
+        assert_eq!(erfc_approx(f64::INFINITY), 0.0);
+        assert_eq!(erfc_approx(f64::NEG_INFINITY), 2.0);
+
+        assert!(ln_half_erfc(f64::NAN).is_nan());
+        assert!(ln_half_erfc(-f64::NAN).is_nan());
+        assert_eq!(ln_half_erfc(f64::INFINITY), -1.0e12);
+        assert_eq!(ln_half_erfc(f64::NEG_INFINITY), 0.0);
+        assert!(ln_half_erfc(1.0e200).is_finite());
+        assert_eq!(ln_half_erfc(1.0e200), -1.0e12);
+
+        // Censored likelihood rejects non-finite model/obs and non-finite or non-positive sigma
+        // with the finite sentinel -1.0e12 (never silently substituting model=4.0 or sigma=0.1).
+        for flag in [
+            ObsCensorFlag::Detection,
+            ObsCensorFlag::UpperLimit,
+            ObsCensorFlag::LowerLimit,
+        ] {
+            for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(censored_ion_log_likelihood(bad, 14.0, 0.1, flag), -1.0e12);
+                assert_eq!(censored_ion_log_likelihood(14.0, bad, 0.1, flag), -1.0e12);
+                assert_eq!(censored_ion_log_likelihood(14.0, 14.0, bad, flag), -1.0e12);
+            }
+            for bad_sig in [0.0, -0.05] {
+                assert_eq!(censored_ion_log_likelihood(14.0, 14.0, bad_sig, flag), -1.0e12);
+            }
+        }
+        let dummy_obs = ParsedObs::from_constraint(&IonConstraint {
+            ion: "HI".into(),
+            log_n: 14.0,
+            sigma: 0.1,
+            flag: ObsCensorFlag::UpperLimit,
+        })
+        .unwrap();
+        assert_eq!(censored_ion_log_likelihood_precomputed(f64::NAN, &dummy_obs), -1.0e12);
+        assert_eq!(censored_ion_log_likelihood_precomputed(f64::INFINITY, &dummy_obs), -1.0e12);
+
+        // log10_add / ln_add must propagate NaN and handle +/-Inf properly.
+        assert!(log10_add(f64::NAN, 14.0).is_nan());
+        assert!(log10_add(14.0, f64::NAN).is_nan());
+        assert_eq!(log10_add(f64::NEG_INFINITY, 14.0), 14.0);
+        assert_eq!(log10_add(f64::INFINITY, 14.0), f64::INFINITY);
+        assert_eq!(log10_add(f64::INFINITY, f64::INFINITY), f64::INFINITY);
+
+        assert!(ln_add(f64::NAN, 1.0).is_nan());
+        assert!(ln_add(1.0, f64::NAN).is_nan());
+        assert_eq!(ln_add(f64::NEG_INFINITY, 1.0), 1.0);
+        assert_eq!(ln_add(f64::INFINITY, 1.0), f64::INFINITY);
+        assert_eq!(ln_add(f64::INFINITY, f64::INFINITY), f64::INFINITY);
+    }
+
+    #[test]
+    fn test_nested_sample_box_handles_empty_invalid_and_degenerate_inputs() {
+        // Empty bounds must not panic in par_chunks_exact(0) or divide by zero.
+        let empty = nested_sample_box(&[], |_| true, |_| 0.0, 32, 100, 1e-2, 1);
+        assert!(empty.ln_z.is_nan());
+        assert_eq!(empty.n_iterations, 0);
+
+        // Inverted or non-finite bounds.
+        let inv = nested_sample_box(&[(2.0, 1.0)], |_| true, |_| 0.0, 32, 100, 1e-2, 1);
+        assert!(inv.ln_z.is_nan());
+        let nan_b = nested_sample_box(&[(f64::NAN, 1.0)], |_| true, |_| 0.0, 32, 100, 1e-2, 1);
+        assert!(nan_b.ln_z.is_nan());
+
+        // Zero max_iter.
+        let zero_it = nested_sample_box(&[(0.0, 1.0)], |_| true, |_| 0.0, 32, 0, 1e-2, 1);
+        assert!(zero_it.ln_z.is_nan());
+
+        // Empty valid domain (in_domain always false) yields ln_z = -inf cleanly.
+        let empty_dom = nested_sample_box(&[(0.0, 1.0)], |_| false, |_| 0.0, 32, 50, 1e-2, 1);
+        assert_eq!(empty_dom.ln_z, f64::NEG_INFINITY);
+        assert_eq!(empty_dom.n_iterations, 0);
+
+        // All-NaN likelihood yields NaN; all-NEG_INFINITY likelihood exits cleanly at -inf.
+        let all_nan = nested_sample_box(&[(0.0, 1.0)], |_| true, |_| f64::NAN, 32, 50, 1e-2, 1);
+        assert!(all_nan.ln_z.is_nan());
+        let all_ninf =
+            nested_sample_box(&[(0.0, 1.0)], |_| true, |_| f64::NEG_INFINITY, 32, 50, 1e-2, 1);
+        assert_eq!(all_ninf.ln_z, f64::NEG_INFINITY);
+        assert_eq!(all_ninf.n_iterations, 0);
+
+        // Negative/NaN tolerance runs without NaN stopping comparison panics.
+        let neg_tol = nested_sample_box(&[(0.0, 1.0)], |_| true, |_| -3.0, 32, 60, -1.0, 1);
+        assert!(neg_tol.ln_z.is_finite());
+    }
+
+    #[test]
+    fn test_diagnostics_kde_and_finalize_handle_empty_and_non_finite_inputs() {
+        // Empty sample slice must not panic in build_parameter_posterior or build_corner_pair_2d.
+        let empty_p = build_parameter_posterior("x", "x", "x", "", false, &[], &[], f64::NAN);
+        assert!(empty_p.median.is_nan());
+        assert!(empty_p.r_hat.is_nan());
+        assert!(empty_p.hist_edges.is_empty());
+
+        let pair = build_corner_pair_2d(1, 0, &empty_p, &empty_p, &[], &[]);
+        assert_eq!(pair.corr_r, 0.0);
+        assert_eq!(pair.level_68, 0.0);
+        assert!(pair.density.iter().all(|&d| d == 0.0));
+
+        // split_gelman_rubin must return NaN (not 1.0) on non-finite chains.
+        let bad_chain = vec![
+            vec![1.0, 2.0, f64::NAN, 4.0, 5.0, 6.0, 7.0, 8.0],
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        ];
+        assert!(split_gelman_rubin(&bad_chain).is_nan());
+
+        // integrated_autocorr_time skips corrupted chains without poisoning tau.
+        let mut mixed = vec![vec![f64::NAN; 32]];
+        mixed.push((0..32).map(|i| (i as f64 * 0.7).sin()).collect());
+        assert!(integrated_autocorr_time(&mixed).is_finite());
+
+        // finalize_model_comparison on empty slice must not panic; NaN evidence must not get uniform prob.
+        let empty_cmp = finalize_model_comparison("empty", 0.2, Vec::new(), 0.0);
+        assert!(empty_cmp.models.is_empty());
+        assert!(empty_cmp.delta_ln_z_two_vs_one.is_none());
+
+        let mk_ev = |id: &str, kind: AbsorberModelKind, ln_z: f64| NestedEvidenceResult {
+            model_id: id.into(),
+            model_label: id.into(),
+            cloudy_model: "c23-fg20".into(),
+            model_kind: kind,
+            n_params: 4,
+            n_live: 48,
+            n_iterations: 10,
+            ln_z,
+            ln_z_err: 0.2,
+            information_h: 1.0,
+            log_l_max: ln_z,
+            delta_ln_z: 0.0,
+            posterior_prob: 0.0,
+            jeffreys_verdict: String::new(),
+        };
+        let nan_cmp = finalize_model_comparison(
+            "nan",
+            0.2,
+            vec![
+                mk_ev("single_phase_pie", AbsorberModelKind::SinglePhasePie, -5.0),
+                mk_ev("two_phase_pie_cie", AbsorberModelKind::TwoPhasePieCie, f64::NAN),
+            ],
+            0.0,
+        );
+        assert!(nan_cmp.models.iter().all(|m| m.posterior_prob.is_nan()));
+        assert!(nan_cmp.verdict_summary.contains("non-finite"));
+
+        // TwoPhasePieCie cool-phase upper bound must not expand past caller's priors.log_t[1].
+        let obs = vec![ParsedObs::from_constraint(&IonConstraint {
+            ion: "HI".into(),
+            log_n: 15.0,
+            sigma: 0.1,
+            flag: ObsCensorFlag::Detection,
+        })
+        .unwrap()];
+        let priors = PriorBounds {
+            log_t: [4.6, 4.75],
+            log_t_warm: [5.0, 5.6],
+            ..Default::default()
+        };
+        let fwd = ForwardModel::new(
+            obs,
+            0.2,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::TwoPhasePieCie,
+            false,
+            &priors,
+        )
+        .unwrap();
+        assert!(fwd.params[2].hi <= 4.75);
     }
 }
