@@ -3,8 +3,21 @@
  * (`Bagpipes`, `Prospector`, `DSPS`, `GalaPy`, `grizli`, `PIANISTpy`).
  */
 
-import { API_BASE } from '../api/client';
+import {
+  isAbortError,
+  readJsonPayload,
+  sanitizeApiErrorText,
+} from '../api/client';
+import {
+  createScopedAbort,
+  hasControlChars,
+  normalizeApiBase,
+  raceWithAbort,
+  redactInstallLogLine,
+  rethrowScopedAbort,
+} from './backendInstall';
 import { fetchEnvs } from './managedEnvs';
+import { readRealToolsErrorMessage } from './mcmcSimRealTools';
 import {
   findMatchingColumn,
   type EngineProvenanceMode,
@@ -86,6 +99,178 @@ export interface UpstreamPianistpyResult {
   error: string | null;
 }
 
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi;
+const DANGEROUS_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_STDOUT_TAIL_CHARS = 16_384;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeJobId(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.trim() === value &&
+    value !== '.' &&
+    value !== '..' &&
+    !value.includes('/') &&
+    !value.includes('\\') &&
+    !hasControlChars(value)
+  );
+}
+
+function sanitizeSedError(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  return sanitizeApiErrorText(raw.replace(URL_USERINFO_RE, '$1[redacted]@'));
+}
+
+function redactMultiLineLog(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw) return '';
+  const bounded =
+    raw.length > MAX_STDOUT_TAIL_CHARS * 2
+      ? raw.slice(0, MAX_STDOUT_TAIL_CHARS * 2)
+      : raw;
+  const lines = bounded.split(/\r?\n/).map((line) => redactInstallLogLine(line));
+  const joined = lines.join('\n');
+  return joined.length > MAX_STDOUT_TAIL_CHARS
+    ? `${joined.slice(0, MAX_STDOUT_TAIL_CHARS - 3)}...`
+    : joined;
+}
+
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function normalizeSedBestFit(raw: unknown): UpstreamSedBestFit | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.z !== 'number' || !Number.isFinite(raw.z)) return null;
+  return {
+    z: raw.z,
+    log_mstar: finiteOrNull(raw.log_mstar),
+    av_mag: finiteOrNull(raw.av_mag),
+    log_age_gyr: finiteOrNull(raw.log_age_gyr),
+    log_z_zsun: finiteOrNull(raw.log_z_zsun),
+    sfr_msun_yr: finiteOrNull(raw.sfr_msun_yr),
+    m_uv: finiteOrNull(raw.m_uv),
+  };
+}
+
+function normalizeSedCurve(raw: unknown): UpstreamSedExecutionResult['sed_curve'] {
+  if (!Array.isArray(raw)) return [];
+  const out: UpstreamSedExecutionResult['sed_curve'] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    const waveUm = item.wave_um;
+    const modelUjy = item.model_ujy;
+    const continuumUjy = item.continuum_ujy;
+    if (
+      typeof waveUm === 'number' && Number.isFinite(waveUm) &&
+      typeof modelUjy === 'number' && Number.isFinite(modelUjy) &&
+      typeof continuumUjy === 'number' && Number.isFinite(continuumUjy)
+    ) {
+      out.push({ wave_um: waveUm, model_ujy: modelUjy, continuum_ujy: continuumUjy });
+    }
+  }
+  return out;
+}
+
+function normalizeObsResiduals(raw: unknown): UpstreamSedExecutionResult['obs_residuals'] {
+  if (!Array.isArray(raw)) return [];
+  const out: UpstreamSedExecutionResult['obs_residuals'] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    if (
+      typeof item.wave_um === 'number' && Number.isFinite(item.wave_um) &&
+      typeof item.obs_ujy === 'number' && Number.isFinite(item.obs_ujy) &&
+      typeof item.err_ujy === 'number' && Number.isFinite(item.err_ujy) &&
+      typeof item.model_ujy === 'number' && Number.isFinite(item.model_ujy) &&
+      typeof item.residual_sigma === 'number' && Number.isFinite(item.residual_sigma)
+    ) {
+      out.push({
+        label: typeof item.label === 'string' ? item.label : '',
+        wave_um: item.wave_um,
+        obs_ujy: item.obs_ujy,
+        err_ujy: item.err_ujy,
+        model_ujy: item.model_ujy,
+        residual_sigma: item.residual_sigma,
+      });
+    }
+  }
+  return out;
+}
+
+function normalizePosteriorSummary(raw: unknown): UpstreamSedPosteriorItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UpstreamSedPosteriorItem[] = [];
+  for (const item of raw) {
+    if (!isPlainRecord(item)) continue;
+    if (
+      typeof item.name === 'string' &&
+      typeof item.p16 === 'number' && Number.isFinite(item.p16) &&
+      typeof item.p50 === 'number' && Number.isFinite(item.p50) &&
+      typeof item.p84 === 'number' && Number.isFinite(item.p84) &&
+      typeof item.best_fit === 'number' && Number.isFinite(item.best_fit)
+    ) {
+      out.push({
+        name: item.name,
+        label: typeof item.label === 'string' ? item.label : item.name,
+        unit: typeof item.unit === 'string' ? item.unit : '',
+        p16: item.p16,
+        p50: item.p50,
+        p84: item.p84,
+        best_fit: item.best_fit,
+      });
+    }
+  }
+  return out;
+}
+
+function makeSedFailure(engine: string, errMsg: string): UpstreamSedExecutionResult {
+  const clean = sanitizeSedError(errMsg) || 'Upstream SED request failed';
+  return {
+    ok: false,
+    engine,
+    engine_mode: 'analytical_preview',
+    engine_version: null,
+    sampler_used: 'analytical_preview',
+    provenance_note: clean,
+    fallback_reason: clean,
+    env_group: null,
+    chi2: Number.NaN,
+    reduced_chi2: Number.NaN,
+    best_fit: null,
+    sed_curve: [],
+    obs_residuals: [],
+    posterior_summary: [],
+    reproducible_script: '',
+    bibtex: '',
+    error: clean,
+  };
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    return new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Extract finite broadband photometry or 1D spectrum points in `(wave_um, flux_ujy, err_ujy)`
  * from an uploaded CSV/TSV/ECSV/JSON/FITS table. Returns `null` when required columns are absent.
@@ -93,7 +278,8 @@ export interface UpstreamPianistpyResult {
 export function extractPhotometryPointsFromDataset(
   dataset: UploadedToolkitDataset,
 ): SedPhotometryInputPoint[] | null {
-  if (dataset.rows.length === 0) return null;
+  if (!dataset || !Array.isArray(dataset.rows) || dataset.rows.length === 0) return null;
+  const numericColumns = Array.isArray(dataset.numericColumns) ? dataset.numericColumns : [];
 
   const waveCol = findMatchingColumn(dataset, [
     'wave_um',
@@ -109,7 +295,7 @@ export function extractPhotometryPointsFromDataset(
     'wave',
     'lambda',
     'wavelength',
-  ]) ?? dataset.numericColumns[0] ?? null;
+  ]) ?? numericColumns[0] ?? null;
 
   const fluxCol = findMatchingColumn(dataset, [
     'flux_ujy',
@@ -125,7 +311,7 @@ export function extractPhotometryPointsFromDataset(
     'f_nu',
     'flux_flam_1e19',
     'f_lambda',
-  ]) ?? dataset.numericColumns.find((c) => c !== waveCol) ?? null;
+  ]) ?? numericColumns.find((c) => c !== waveCol) ?? null;
 
   if (!waveCol || !fluxCol) return null;
 
@@ -150,19 +336,24 @@ export function extractPhotometryPointsFromDataset(
   const out: SedPhotometryInputPoint[] = [];
   for (let i = 0; i < dataset.rows.length && out.length < 4096; i += 1) {
     const row = dataset.rows[i];
+    if (!row || typeof row !== 'object') continue;
     const wRaw = row[waveCol];
     const fRaw = row[fluxCol];
     if (typeof wRaw !== 'number' || !Number.isFinite(wRaw) || wRaw <= 0) continue;
     if (typeof fRaw !== 'number' || !Number.isFinite(fRaw)) continue;
 
     const waveUm = waveIsAngstrom || wRaw > 500 ? wRaw / 1e4 : wRaw;
+    if (!Number.isFinite(waveUm) || waveUm <= 0) continue;
     const fluxScale = fluxIsMjy ? 1e3 : fluxIsJy ? 1e6 : 1;
     const fluxUjy = fRaw * fluxScale;
+    if (!Number.isFinite(fluxUjy)) continue;
     const eRaw = errCol ? row[errCol] : null;
-    const errUjy =
-      typeof eRaw === 'number' && Number.isFinite(eRaw) && eRaw > 0
-        ? eRaw * fluxScale
-        : Math.max(Math.abs(fluxUjy) * 0.1, 1e-3);
+    const hasExplicitPosErr = typeof eRaw === 'number' && Number.isFinite(eRaw) && eRaw > 0;
+    const scaledErr = hasExplicitPosErr ? eRaw * fluxScale : NaN;
+    if (hasExplicitPosErr && (!Number.isFinite(scaledErr) || scaledErr <= 0)) continue;
+    const fallbackErr = Math.max(Math.abs(fluxUjy) * 0.1, 1e-3);
+    const errUjy = hasExplicitPosErr ? scaledErr : fallbackErr;
+    if (!Number.isFinite(errUjy) || errUjy <= 0) continue;
 
     const lblRaw = labelCol ? row[labelCol] : null;
     const label =
@@ -195,32 +386,37 @@ export function extractSpectrum1dFromDataset(
  */
 export async function probeUpstreamSedPackage(
   engineName: string,
-  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<UpstreamSedAvailability | null> {
+  if (typeof engineName !== 'string' || !engineName.trim()) return null;
+  const safeOpts = opts ?? {};
+  const scoped = createScopedAbort(safeOpts.signal, safeOpts.timeoutMs);
   try {
-    const fetcher = opts.fetchImpl ?? fetch;
-    const resp = await fetcher(`${opts.apiBase ?? API_BASE}/api/upstream-sed/status`, {
-      signal: opts.signal,
+    const fetcher = safeOpts.fetchImpl ?? fetch;
+    const resp = await fetcher(`${normalizeApiBase(safeOpts.apiBase)}/api/upstream-sed/status`, {
+      signal: scoped.signal,
     });
     if (!resp.ok) return null;
-    const data = (await resp.json()) as {
-      packages?: Array<{
-        name: string;
-        installed: boolean;
-        version: string | null;
-        env_group?: string | null;
-      }>;
-    };
-    const needle = engineName.toLowerCase();
-    const row = data.packages?.find((p) => p.name.toLowerCase() === needle) ?? null;
+    const data = await raceWithAbort(
+      readJsonPayload<unknown>(resp, 'Upstream SED status'),
+      scoped.signal,
+    );
+    if (!isPlainRecord(data) || !Array.isArray(data.packages)) return null;
+    const needle = engineName.trim().toLowerCase();
+    const row = data.packages.find(
+      (p): p is Record<string, unknown> =>
+        isPlainRecord(p) && typeof p.name === 'string' && p.name.toLowerCase() === needle,
+    );
     if (!row) return null;
     return {
-      installed: Boolean(row.installed),
-      version: row.version ?? null,
-      env_group: row.env_group ?? null,
+      installed: row.installed === true,
+      version: typeof row.version === 'string' ? row.version : null,
+      env_group: typeof row.env_group === 'string' ? row.env_group : null,
     };
   } catch {
     return null;
+  } finally {
+    scoped.cleanup();
   }
 }
 
@@ -229,11 +425,12 @@ export async function probeUpstreamSedPackage(
  */
 export async function isManagedEnvReady(
   envGroup: string,
-  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<boolean> {
+  if (typeof envGroup !== 'string' || !envGroup.trim()) return false;
   try {
     const status = await fetchEnvs(false, opts);
-    return status.groups.some((g) => g.id === envGroup && g.state === 'ready');
+    return Array.isArray(status?.groups) && status.groups.some((g) => g.id === envGroup && g.state === 'ready');
   } catch {
     return false;
   }
@@ -258,51 +455,87 @@ export async function runUpstreamSedEngine(opts: {
   apiBase?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<UpstreamSedExecutionResult> {
+  if (opts.signal?.aborted) {
+    return makeSedFailure(opts.engine, 'Aborted');
+  }
+  const safePoints: SedPhotometryInputPoint[] = [];
+  if (Array.isArray(opts.points)) {
+    for (const p of opts.points) {
+      if (safePoints.length >= 4096) break;
+      if (!p || typeof p !== 'object') continue;
+      if (
+        typeof p.wave_um !== 'number' || !Number.isFinite(p.wave_um) || p.wave_um <= 0 ||
+        typeof p.flux_ujy !== 'number' || !Number.isFinite(p.flux_ujy) ||
+        typeof p.err_ujy !== 'number' || !Number.isFinite(p.err_ujy) || p.err_ujy <= 0
+      ) {
+        continue;
+      }
+      safePoints.push({
+        label: typeof p.label === 'string' ? p.label : `PT_${safePoints.length + 1}`,
+        wave_um: p.wave_um,
+        flux_ujy: p.flux_ujy,
+        err_ujy: p.err_ujy,
+      });
+    }
+  }
+  const safePriors: Record<string, [number, number]> = {};
+  if (isPlainRecord(opts.priors)) {
+    for (const [k, v] of Object.entries(opts.priors)) {
+      if (DANGEROUS_RECORD_KEYS.has(k)) continue;
+      if (
+        Array.isArray(v) &&
+        v.length === 2 &&
+        typeof v[0] === 'number' && Number.isFinite(v[0]) &&
+        typeof v[1] === 'number' && Number.isFinite(v[1])
+      ) {
+        safePriors[k] = [v[0], v[1]];
+      }
+    }
+  }
   const fetcher = opts.fetchImpl ?? fetch;
   const body: Record<string, unknown> = {
     engine: opts.engine,
     sampler: opts.sampler ?? 'auto',
     data_kind: opts.dataKind ?? 'photometry',
-    points: opts.points.slice(0, 4096),
-    priors: opts.priors,
-    n_walkers: opts.nWalkers ?? 16,
-    n_steps: opts.nSteps ?? 80,
-    seed: opts.seed ?? 42,
+    points: safePoints,
+    priors: safePriors,
+    n_walkers: typeof opts.nWalkers === 'number' && Number.isFinite(opts.nWalkers) && opts.nWalkers > 0 ? opts.nWalkers : 16,
+    n_steps: typeof opts.nSteps === 'number' && Number.isFinite(opts.nSteps) && opts.nSteps > 0 ? opts.nSteps : 80,
+    seed: typeof opts.seed === 'number' && Number.isFinite(opts.seed) ? opts.seed : 42,
   };
   if (opts.sfhModel) body.sfh_model = opts.sfhModel;
   if (opts.dustLaw) body.dust_law = opts.dustLaw;
   if (opts.sspFile?.trim()) body.ssp_file = opts.sspFile.trim();
 
+  const scoped = createScopedAbort(opts.signal, opts.timeoutMs);
   try {
-    const resp = await fetcher(`${opts.apiBase ?? API_BASE}/api/upstream-sed/run`, {
+    const resp = await fetcher(`${normalizeApiBase(opts.apiBase)}/api/upstream-sed/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: opts.signal,
+      signal: scoped.signal,
     });
-    const raw = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
     if (!resp.ok) {
-      const errMsg = typeof raw.error === 'string' ? raw.error : `HTTP ${resp.status}`;
-      return {
-        ok: false,
-        engine: opts.engine,
-        engine_mode: 'analytical_preview',
-        engine_version: null,
-        sampler_used: 'analytical_preview',
-        provenance_note: errMsg,
-        fallback_reason: errMsg,
-        env_group: null,
-        chi2: 0,
-        reduced_chi2: 0,
-        best_fit: null,
-        sed_curve: [],
-        obs_residuals: [],
-        posterior_summary: [],
-        reproducible_script: '',
-        bibtex: '',
-        error: errMsg,
-      };
+      const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
+      const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
+      const errMsg = await readRealToolsErrorMessage(resp, fallback, scoped.signal);
+      return makeSedFailure(opts.engine, errMsg);
+    }
+
+    const raw = await raceWithAbort(
+      readJsonPayload<unknown>(resp, 'Upstream SED run'),
+      scoped.signal,
+    );
+    if (!isPlainRecord(raw)) {
+      return makeSedFailure(opts.engine, 'Malformed upstream SED response');
+    }
+    if (raw.ok === false) {
+      return makeSedFailure(
+        opts.engine,
+        typeof raw.error === 'string' ? raw.error : 'Upstream SED run failed',
+      );
     }
 
     const mode: EngineProvenanceMode =
@@ -314,47 +547,32 @@ export async function runUpstreamSedEngine(opts: {
       engine_mode: mode,
       engine_version: typeof raw.engine_version === 'string' ? raw.engine_version : null,
       sampler_used: typeof raw.sampler_used === 'string' ? raw.sampler_used : 'auto',
-      provenance_note: typeof raw.provenance_note === 'string' ? raw.provenance_note : '',
-      fallback_reason: typeof raw.fallback_reason === 'string' ? raw.fallback_reason : null,
+      provenance_note: typeof raw.provenance_note === 'string' ? sanitizeSedError(raw.provenance_note) : '',
+      fallback_reason: typeof raw.fallback_reason === 'string' ? sanitizeSedError(raw.fallback_reason) : null,
       env_group: typeof raw.env_group === 'string' ? raw.env_group : null,
-      chi2: typeof raw.chi2 === 'number' ? raw.chi2 : 0,
-      reduced_chi2: typeof raw.reduced_chi2 === 'number' ? raw.reduced_chi2 : 0,
-      best_fit: (raw.best_fit as UpstreamSedBestFit | undefined) ?? null,
-      sed_curve: Array.isArray(raw.sed_curve)
-        ? (raw.sed_curve as UpstreamSedExecutionResult['sed_curve'])
-        : [],
-      obs_residuals: Array.isArray(raw.obs_residuals)
-        ? (raw.obs_residuals as UpstreamSedExecutionResult['obs_residuals'])
-        : [],
-      posterior_summary: Array.isArray(raw.posterior_summary)
-        ? (raw.posterior_summary as UpstreamSedExecutionResult['posterior_summary'])
-        : [],
+      chi2: typeof raw.chi2 === 'number' ? raw.chi2 : Number.NaN,
+      reduced_chi2: typeof raw.reduced_chi2 === 'number' ? raw.reduced_chi2 : Number.NaN,
+      best_fit: normalizeSedBestFit(raw.best_fit),
+      sed_curve: normalizeSedCurve(raw.sed_curve),
+      obs_residuals: normalizeObsResiduals(raw.obs_residuals),
+      posterior_summary: normalizePosteriorSummary(raw.posterior_summary),
       reproducible_script:
         typeof raw.reproducible_script === 'string' ? raw.reproducible_script : '',
       bibtex: typeof raw.bibtex === 'string' ? raw.bibtex : '',
       error: null,
     };
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      engine: opts.engine,
-      engine_mode: 'analytical_preview',
-      engine_version: null,
-      sampler_used: 'analytical_preview',
-      provenance_note: errMsg,
-      fallback_reason: errMsg,
-      env_group: null,
-      chi2: 0,
-      reduced_chi2: 0,
-      best_fit: null,
-      sed_curve: [],
-      obs_residuals: [],
-      posterior_summary: [],
-      reproducible_script: '',
-      bibtex: '',
-      error: errMsg,
-    };
+    try {
+      rethrowScopedAbort(err, scoped, 'Upstream SED request timed out');
+    } catch (normalizedErr) {
+      if (isAbortError(normalizedErr) || opts.signal?.aborted) {
+        return makeSedFailure(opts.engine, 'Aborted');
+      }
+      const errMsg = normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr);
+      return makeSedFailure(opts.engine, errMsg);
+    }
+  } finally {
+    scoped.cleanup();
   }
 }
 
@@ -367,16 +585,33 @@ export async function runUpstreamPianistpyProfile(opts: {
   apiBase?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<UpstreamPianistpyResult> {
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      engine_mode: 'analytical_preview',
+      job_id: null,
+      stdout_tail: '',
+      elapsed_ms: null,
+      error: 'Aborted',
+    };
+  }
   const fetcher = opts.fetchImpl ?? fetch;
-  const base = opts.apiBase ?? API_BASE;
+  const base = normalizeApiBase(opts.apiBase);
   const method =
     opts.profile === 'dehnen' ? 'DoublePowerLaw' : `DoublePowerLaw.${opts.profile}`;
+  const safeGamma =
+    typeof opts.dehnenGamma === 'number' && Number.isFinite(opts.dehnenGamma)
+      ? opts.dehnenGamma
+      : 1.0;
   const kwargs =
     opts.profile === 'dehnen'
-      ? { rho_alpha: 1.0, rho_beta: 4.0, rho_gamma: opts.dehnenGamma ?? 1.0 }
+      ? { rho_alpha: 1.0, rho_beta: 4.0, rho_gamma: safeGamma }
       : {};
 
+  let activeJobId: string | null = null;
+  const scoped = createScopedAbort(opts.signal, opts.timeoutMs);
   try {
     const startResp = await fetcher(`${base}/api/upstream/run`, {
       method: 'POST',
@@ -387,67 +622,111 @@ export async function runUpstreamPianistpyProfile(opts: {
         kwargs,
         timeout_secs: 30,
       }),
-      signal: opts.signal,
+      signal: scoped.signal,
     });
-    const startJson = (await startResp.json().catch(() => ({}))) as {
-      job_id?: string;
-      error?: string;
-    };
-    if (!startResp.ok || !startJson.job_id) {
+    if (!startResp.ok) {
+      const status = typeof startResp.status === 'number' && Number.isFinite(startResp.status) ? startResp.status : 0;
+      const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
+      const errMsg = await readRealToolsErrorMessage(startResp, fallback, scoped.signal);
       return {
         ok: false,
         engine_mode: 'analytical_preview',
         job_id: null,
         stdout_tail: '',
         elapsed_ms: null,
-        error: startJson.error ?? `HTTP ${startResp.status}`,
+        error: errMsg,
+      };
+    }
+    const startJson = await raceWithAbort(
+      readJsonPayload<unknown>(startResp, 'Upstream pianistpy start'),
+      scoped.signal,
+    );
+    if (!isPlainRecord(startJson) || !isSafeJobId(startJson.job_id)) {
+      return {
+        ok: false,
+        engine_mode: 'analytical_preview',
+        job_id: null,
+        stdout_tail: '',
+        elapsed_ms: null,
+        error: 'Invalid job id from server',
       };
     }
 
     const jobId = startJson.job_id;
+    activeJobId = jobId;
     for (let attempt = 0; attempt < 30; attempt += 1) {
-      if (opts.signal?.aborted) {
+      if (scoped.signal?.aborted) {
         return {
           ok: false,
           engine_mode: 'analytical_preview',
           job_id: jobId,
           stdout_tail: '',
           elapsed_ms: null,
-          error: 'Aborted',
+          error: scoped.timedOut() ? 'Timed out waiting for upstream pianistpy job' : 'Aborted',
         };
       }
       const pollResp = await fetcher(`${base}/api/upstream/jobs/${encodeURIComponent(jobId)}`, {
-        signal: opts.signal,
+        signal: scoped.signal,
       });
-      if (!pollResp.ok) break;
-      const job = (await pollResp.json()) as {
-        status?: string;
-        stdout_tail?: string;
-        stderr_tail?: string;
-        elapsed_ms?: number;
-        error?: string | null;
-      };
+      if (!pollResp.ok) {
+        const status = typeof pollResp.status === 'number' && Number.isFinite(pollResp.status) ? pollResp.status : 0;
+        const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
+        const pollErr = await readRealToolsErrorMessage(pollResp, fallback, scoped.signal);
+        return {
+          ok: false,
+          engine_mode: 'analytical_preview',
+          job_id: jobId,
+          stdout_tail: '',
+          elapsed_ms: null,
+          error: pollErr,
+        };
+      }
+      const job = await raceWithAbort(
+        readJsonPayload<unknown>(pollResp, 'Upstream pianistpy job status'),
+        scoped.signal,
+      );
+      if (!isPlainRecord(job)) {
+        return {
+          ok: false,
+          engine_mode: 'analytical_preview',
+          job_id: jobId,
+          stdout_tail: '',
+          elapsed_ms: null,
+          error: 'Malformed upstream pianistpy job response',
+        };
+      }
+      const elapsedMs =
+        typeof job.elapsed_ms === 'number' && Number.isFinite(job.elapsed_ms) && job.elapsed_ms >= 0
+          ? job.elapsed_ms
+          : null;
+      const stdoutTail = redactMultiLineLog(job.stdout_tail);
       if (job.status === 'succeeded') {
         return {
           ok: true,
           engine_mode: 'upstream',
           job_id: jobId,
-          stdout_tail: job.stdout_tail ?? '',
-          elapsed_ms: typeof job.elapsed_ms === 'number' ? job.elapsed_ms : null,
+          stdout_tail: stdoutTail,
+          elapsed_ms: elapsedMs,
           error: null,
         };
       }
       if (job.status === 'failed' || job.status === 'cancelled' || job.status === 'timed_out') {
+        const rawErr =
+          typeof job.error === 'string' && job.error.trim()
+            ? job.error
+            : typeof job.stderr_tail === 'string' && job.stderr_tail.trim()
+              ? job.stderr_tail
+              : '';
         return {
           ok: false,
           engine_mode: 'analytical_preview',
           job_id: jobId,
-          stdout_tail: job.stdout_tail ?? '',
-          elapsed_ms: typeof job.elapsed_ms === 'number' ? job.elapsed_ms : null,
-          error: job.error || job.stderr_tail || `Upstream job ${job.status}`,
+          stdout_tail: stdoutTail,
+          elapsed_ms: elapsedMs,
+          error: sanitizeSedError(rawErr) || `Upstream job ${job.status}`,
         };
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await sleepWithAbort(250, scoped.signal);
     }
 
     return {
@@ -456,16 +735,45 @@ export async function runUpstreamPianistpyProfile(opts: {
       job_id: jobId,
       stdout_tail: '',
       elapsed_ms: null,
-      error: 'Timed out waiting for upstream pianistpy job',
+      error: scoped.signal?.aborted && !scoped.timedOut()
+        ? 'Aborted'
+        : 'Timed out waiting for upstream pianistpy job',
     };
   } catch (err) {
-    return {
-      ok: false,
-      engine_mode: 'analytical_preview',
-      job_id: null,
-      stdout_tail: '',
-      elapsed_ms: null,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    try {
+      rethrowScopedAbort(err, scoped, 'Timed out waiting for upstream pianistpy job');
+    } catch (normalizedErr) {
+      if (scoped.timedOut()) {
+        return {
+          ok: false,
+          engine_mode: 'analytical_preview',
+          job_id: activeJobId,
+          stdout_tail: '',
+          elapsed_ms: null,
+          error: 'Timed out waiting for upstream pianistpy job',
+        };
+      }
+      if (isAbortError(normalizedErr) || opts.signal?.aborted) {
+        return {
+          ok: false,
+          engine_mode: 'analytical_preview',
+          job_id: activeJobId,
+          stdout_tail: '',
+          elapsed_ms: null,
+          error: 'Aborted',
+        };
+      }
+      const rawMsg = normalizedErr instanceof Error ? normalizedErr.message : String(normalizedErr);
+      return {
+        ok: false,
+        engine_mode: 'analytical_preview',
+        job_id: activeJobId,
+        stdout_tail: '',
+        elapsed_ms: null,
+        error: sanitizeSedError(rawMsg) || 'Upstream pianistpy request failed',
+      };
+    }
+  } finally {
+    scoped.cleanup();
   }
 }

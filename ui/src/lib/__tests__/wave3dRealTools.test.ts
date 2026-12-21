@@ -21,6 +21,14 @@ import {
   type Wave3dToolkitId,
 } from '../wave3dRealTools';
 
+function stalledErrorResponse(status = 500): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start() {},
+    cancel() {},
+  });
+  return new Response(body, { status, headers: { 'Content-Type': 'application/json' } });
+}
+
 describe('wave3dRealTools pure helpers', () => {
   it('validates allowed extensions and rejects unsafe ones', () => {
     const exts = ['.csv', '.tsv', '.fits', '.hdf5', '.json'];
@@ -156,6 +164,123 @@ describe('wave3dRealTools network helpers', () => {
     assert.equal(res.upstream_available, false);
     assert.ok(res.warnings.includes('linetools not installed'));
   });
+
+  it('guards malformed/empty/HTML/non-finite responses, script header newlines, timeouts, and secret errors', async () => {
+    const header = buildWave3dScriptHeader({
+      toolkit: 'galpy',
+      engineMode: 'analytical_preview',
+      envGroup: 'dyn\nimport sys',
+      inputFilename: 'orb.csv\n#injected',
+    });
+    assert.equal(header.trimEnd().split('\n').length, 4);
+    assert.ok(!header.includes('\nimport sys'));
+
+    const fakeBearer = ['Bea', 'rer ', 'demo_tok_w3d1'].join('');
+    const fakeQuery = ['to', 'ken=', 'demo_val_w3d2'].join('');
+    const file = new File(['r_kpc,vt_kms\n8.2,232.2\n'], 'orbits.csv', { type: 'text/csv' });
+
+    for (const bad of [
+      new Response('', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response('<html>bad</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+      new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    ]) {
+      await assert.rejects(() =>
+        inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080/', (async () => bad.clone()) as typeof fetch),
+      );
+      await assert.rejects(() =>
+        runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080/', (async () => bad.clone()) as typeof fetch),
+      );
+    }
+
+    const secretFail = (async () =>
+      new Response(JSON.stringify({ error: `Unauthorized ${fakeBearer} ?${fakeQuery}` }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('pyneb', file, 'http://localhost:8080', secretFail),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /demo_tok_w3d1|demo_val_w3d2/);
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => runUpstreamWave3d('pyneb', null, {}, 'http://localhost:8080', secretFail),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /demo_tok_w3d1|demo_val_w3d2/);
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+
+    const badNorm = (async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'Content-Type': 'application/json' }),
+      json: async () => ({
+        filename: 'orbits.csv',
+        format: 'csv',
+        byte_size: Number.POSITIVE_INFINITY,
+        row_count: Number.NaN,
+        shape: [8, '4'],
+        header_cards: ['bad'],
+        preview_rows: [null, { r_kpc: 8.2 }],
+        warnings: [`Warn ${fakeBearer}`],
+      }),
+    }) as unknown as Response) as typeof fetch;
+    const norm = await inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080///', badNorm);
+    assert.equal(norm.byte_size, file.size);
+    assert.equal(norm.row_count, 0);
+    assert.deepEqual(norm.shape, [8, 4]);
+    assert.deepEqual(norm.header_cards, {});
+    assert.deepEqual(norm.preview_rows, [{ r_kpc: '8.2' }]);
+    assert.doesNotMatch(norm.warnings[0] ?? '', /demo_tok_w3d1/);
+
+    const invalidSizeFile = {
+      name: 'bad.csv',
+      size: -5,
+      arrayBuffer: async () => new Uint8Array(0).buffer,
+    } as unknown as File;
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', invalidSizeFile, 'http://localhost:8080', badNorm),
+      /invalid size/,
+    );
+
+    const hanging = ((_url: string | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })) as typeof fetch;
+    await assert.rejects(
+      () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', hanging, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const stalledFetch = (async () => stalledErrorResponse(500)) as typeof fetch;
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+    await assert.rejects(
+      () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', stalledFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+
+    const inspectAbort = new AbortController();
+    setTimeout(() => inspectAbort.abort(), 15);
+    await assert.rejects(
+      () => inspectWave3dUploadedFile('galpy', file, 'http://localhost:8080', stalledFetch, inspectAbort.signal),
+      (err: Error) => err.name === 'AbortError',
+    );
+
+    const runAbort = new AbortController();
+    setTimeout(() => runAbort.abort(), 15);
+    await assert.rejects(
+      () => runUpstreamWave3d('galpy', null, {}, 'http://localhost:8080', stalledFetch, runAbort.signal),
+      (err: Error) => err.name === 'AbortError',
+    );
+  });
 });
 
 describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
@@ -250,6 +375,122 @@ describe('Wave3dRealToolsBar DOM component and Wave 3d modal wiring', () => {
         assert.equal(bar.el.querySelector('[data-rt-toggle-results]')?.textContent, 'Expand');
 
         bar.dispose();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('renders N/A for non-finite numbers, bounds large arrays, aborts on dispose, and redacts errors', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let aborted = 0;
+      let phase: 'upstream-nan' | 'secret-err' | 'upload-preview' | 'hang' = 'upstream-nan';
+      const fakeBearer = ['Bea', 'rer ', 'demo_tok_w3d3'].join('');
+
+      globalThis.fetch = ((url: string | URL, init?: RequestInit) => {
+        if (String(url).endsWith('/api/wave3d/inspect-upload')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                filename: 'preview.csv',
+                format: 'csv',
+                byte_size: 16,
+                columns: ['val', 'toString'],
+                row_count: 2,
+                preview_rows: [['not', 'a', 'record'], { val: '1.25' }],
+                warnings: [],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (phase === 'upstream-nan') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'Content-Type': 'application/json' }),
+            json: async () => ({
+              engine_mode: 'upstream',
+              upstream_available: true,
+              env_group: 'dyn',
+              packages: [{ name: 'galpy', installed: true, version: '1.10' }],
+              warnings: [],
+              result: {
+                engine: 'galpy',
+                energy: null,
+                bad_num: Number.POSITIVE_INFINITY,
+                vec: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+                rows: [{ r: 8.2, label: 'sun' }, null],
+              },
+            }),
+          } as unknown as Response);
+        }
+        if (phase === 'secret-err') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: `Bad ${fakeBearer}` }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              aborted += 1;
+              reject(new DOMException('Aborted', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      }) as typeof fetch;
+
+      try {
+        const bar = new Wave3dRealToolsBar({
+          toolkit: 'galpy',
+          envGroup: 'dyn',
+          upstreamLabel: 'galpy + gala',
+          acceptExtensions: ['.csv'],
+          uploadHint: 'CSV',
+          getParams: () => ({}),
+          getScriptExport: () => null,
+          getJsonExport: () => null,
+          getCsvExport: () => null,
+        });
+        document.body.appendChild(bar.el);
+        const runBtn = bar.el.querySelector('[data-rt-run-upstream]') as HTMLButtonElement;
+        const summaryEl = bar.el.querySelector('[data-rt-summary]') as HTMLElement;
+        const resultsEl = bar.el.querySelector('[data-rt-results]') as HTMLElement;
+
+        phase = 'upstream-nan';
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(resultsEl.textContent?.includes('N/A'));
+        assert.ok(resultsEl.textContent?.includes('(+2 more)'));
+        assert.ok(resultsEl.textContent?.includes('8.2'));
+
+        phase = 'secret-err';
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.doesNotMatch(summaryEl.textContent ?? '', /demo_tok_w3d3/);
+        assert.match(summaryEl.textContent ?? '', /\[redacted\]/);
+
+        const fileInput = bar.el.querySelector('[data-rt-file]') as HTMLInputElement;
+        const previewFile = new File(['val\n1.25\n'], 'preview.csv', { type: 'text/csv' });
+        Object.defineProperty(fileInput, 'files', { value: [previewFile], configurable: true });
+        fileInput.dispatchEvent(new Event('change'));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(resultsEl.textContent?.includes('1.25'));
+        assert.ok(!resultsEl.textContent?.includes('function toString'));
+
+        phase = 'hang';
+        const refreshPromise = bar.refreshEnvStatus();
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 10));
+        bar.dispose();
+        await refreshPromise;
+        assert.ok(aborted >= 2);
       } finally {
         globalThis.fetch = origFetch;
       }
