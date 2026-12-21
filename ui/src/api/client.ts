@@ -2,6 +2,8 @@ export * from './coreClient';
 import {
   API_BASE,
   foldAzimuthDeg,
+  readApiErrorMessage,
+  readJsonPayload,
 } from './coreClient';
 import {
   cleanTngApiKey,
@@ -76,13 +78,7 @@ export async function exportSpectrumFile(
   });
 
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const j = (await res.json()) as { error?: string };
-      if (j.error) detail = j.error;
-    } catch {
-      // ignore
-    }
+    const detail = await readApiError(res);
     throw new Error(`Spectrum export failed: ${detail}`);
   }
 
@@ -369,8 +365,8 @@ export async function fetchAzimuthalProfile(params: {
       signal: params.signal,
     });
     if (res.ok) {
-      const json = (await res.json()) as AzimuthalProfileResult;
-      if (Array.isArray(json.bins) && typeof json.p_value === 'number') {
+      const json = (await res.json()) as AzimuthalProfileResult | null;
+      if (json && typeof json === 'object' && Array.isArray(json.bins) && typeof json.p_value === 'number') {
         return json;
       }
     }
@@ -422,8 +418,11 @@ export async function fetchColumnStats(params: {
     body: JSON.stringify(payload),
     signal: params.signal,
   });
-  if (!res.ok) throw new Error(`column-stats HTTP ${res.status}`);
-  return (await res.json()) as ColumnStatsResponse;
+  if (!res.ok) {
+    const detail = await readApiErrorMessage(res, { includeStatusPrefix: true });
+    throw new Error(`column-stats ${detail}`);
+  }
+  return readJsonPayload<ColumnStatsResponse>(res, 'column-stats');
 }
 
 /* ============================================================================
@@ -588,15 +587,8 @@ function emitCatalogOverview(overview: CatalogColumnsOverview): void {
   }
 }
 
-async function readApiError(res: Response): Promise<string> {
-  let detail = `HTTP ${res.status}`;
-  try {
-    const json = (await res.json()) as { error?: string };
-    if (json.error) detail = json.error;
-  } catch {
-    // ignore JSON parse errors
-  }
-  return detail;
+async function readApiError(res: Response, extraSecrets: readonly string[] = []): Promise<string> {
+  return readApiErrorMessage(res, { extraSecrets });
 }
 
 export async function inspectCatalogPath(path: string): Promise<CatalogInspectResponse> {
@@ -608,7 +600,7 @@ export async function inspectCatalogPath(path: string): Promise<CatalogInspectRe
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as CatalogInspectResponse;
+  return readJsonPayload<CatalogInspectResponse>(res);
 }
 
 export async function loadSupplementaryCatalogs(req: {
@@ -628,7 +620,7 @@ export async function loadSupplementaryCatalogs(req: {
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  const overview = (await res.json()) as CatalogColumnsOverview;
+  const overview = await readJsonPayload<CatalogColumnsOverview>(res);
   emitCatalogOverview(overview);
   return overview;
 }
@@ -638,7 +630,7 @@ export async function fetchCatalogColumns(): Promise<CatalogColumnsOverview> {
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  const overview = (await res.json()) as CatalogColumnsOverview;
+  const overview = await readJsonPayload<CatalogColumnsOverview>(res);
   emitCatalogOverview(overview);
   return overview;
 }
@@ -654,7 +646,7 @@ export async function queryCatalogScatter(
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as CatalogScatterQueryResponse;
+  return readJsonPayload<CatalogScatterQueryResponse>(res);
 }
 
 export async function fetchSubhaloDossier(subhaloId: number, signal?: AbortSignal): Promise<SubhaloDossier> {
@@ -662,7 +654,7 @@ export async function fetchSubhaloDossier(subhaloId: number, signal?: AbortSigna
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as SubhaloDossier;
+  return readJsonPayload<SubhaloDossier>(res);
 }
 
 export async function clearSupplementaryCatalogs(): Promise<void> {
@@ -965,8 +957,10 @@ function buildTngHeaders(apiKey?: string): Record<string, string> {
   return headers;
 }
 
-async function parseTngError(res: Response): Promise<string> {
-  return readApiError(res);
+async function parseTngError(res: Response, apiKey?: string): Promise<string> {
+  const sessionKey = getTngSessionApiKey() ?? '';
+  const secrets = [apiKey ?? '', cleanTngApiKey(apiKey ?? ''), sessionKey, cleanTngApiKey(sessionKey)];
+  return readApiError(res, secrets);
 }
 
 /**
@@ -978,9 +972,9 @@ export async function verifyTngApiKey(apiKey?: string): Promise<TngVerifyKeyResp
     headers: buildTngHeaders(apiKey),
   });
   if (!res.ok) {
-    throw new Error(await parseTngError(res));
+    throw new Error(await parseTngError(res, apiKey));
   }
-  return (await res.json()) as TngVerifyKeyResponse;
+  return readJsonPayload<TngVerifyKeyResponse>(res);
 }
 
 /**
@@ -992,7 +986,7 @@ export async function fetchTngSimulations(): Promise<TngSimulationsResponse> {
   if (!res.ok) {
     throw new Error(await parseTngError(res));
   }
-  return (await res.json()) as TngSimulationsResponse;
+  return readJsonPayload<TngSimulationsResponse>(res);
 }
 
 /**
@@ -1009,9 +1003,9 @@ export async function searchTngSubhalos(
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    throw new Error(await parseTngError(res));
+    throw new Error(await parseTngError(res, apiKey));
   }
-  return (await res.json()) as TngSearchResponse;
+  return readJsonPayload<TngSearchResponse>(res);
 }
 
 /**
@@ -1027,9 +1021,9 @@ export async function fetchTngCutout(
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    throw new Error(await parseTngError(res));
+    throw new Error(await parseTngError(res, apiKey));
   }
-  return (await res.json()) as TngFetchCutoutResponse;
+  return readJsonPayload<TngFetchCutoutResponse>(res);
 }
 
 /**
@@ -1046,9 +1040,9 @@ export async function fetchTngTree(
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    throw new Error(await parseTngError(res));
+    throw new Error(await parseTngError(res, apiKey));
   }
-  return (await res.json()) as TngFetchTreeResponse;
+  return readJsonPayload<TngFetchTreeResponse>(res);
 }
 
 /**
@@ -1060,7 +1054,7 @@ export async function fetchTngCache(): Promise<TngCacheListResponse> {
   if (!res.ok) {
     throw new Error(await parseTngError(res));
   }
-  return (await res.json()) as TngCacheListResponse;
+  return readJsonPayload<TngCacheListResponse>(res);
 }
 
 /**
@@ -1079,7 +1073,7 @@ export async function deleteTngCacheEntry(
   if (!res.ok) {
     throw new Error(await parseTngError(res));
   }
-  return (await res.json()) as TngCacheDeleteResponse;
+  return readJsonPayload<TngCacheDeleteResponse>(res);
 }
 
 /**
@@ -1095,9 +1089,9 @@ export async function batchFetchTngCutouts(
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    throw new Error(await parseTngError(res));
+    throw new Error(await parseTngError(res, apiKey));
   }
-  return (await res.json()) as TngBatchFetchResponse;
+  return readJsonPayload<TngBatchFetchResponse>(res);
 }
 
 // ============================================================================
@@ -1211,7 +1205,7 @@ export async function fetchActiveAssemblyHistory(): Promise<AssemblyHistory> {
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as AssemblyHistory;
+  return readJsonPayload<AssemblyHistory>(res);
 }
 
 export async function loadAssemblyHistory(req: HistoryLoadRequest): Promise<AssemblyHistory> {
@@ -1223,7 +1217,7 @@ export async function loadAssemblyHistory(req: HistoryLoadRequest): Promise<Asse
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as AssemblyHistory;
+  return readJsonPayload<AssemblyHistory>(res);
 }
 
 // ============================================================================
@@ -1361,7 +1355,7 @@ export async function fetchMorphologyAnalysis(req: {
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as MorphologyAnalysisResponse;
+  return readJsonPayload<MorphologyAnalysisResponse>(res);
 }
 
 export async function fetchEnvironmentAnalysis(req: {
@@ -1379,7 +1373,7 @@ export async function fetchEnvironmentAnalysis(req: {
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as EnvironmentAnalysisResponse;
+  return readJsonPayload<EnvironmentAnalysisResponse>(res);
 }
 
 // ============================================================================
@@ -1551,7 +1545,7 @@ export async function fetchGalaxyKinematics(
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as GalaxyKinematicsResponse;
+  return readJsonPayload<GalaxyKinematicsResponse>(res);
 }
 
 export async function fetchHiH2Analysis(
@@ -1573,7 +1567,7 @@ export async function fetchHiH2Analysis(
   if (!res.ok) {
     throw new Error(await readApiError(res));
   }
-  return (await res.json()) as HiH2AnalysisResponse;
+  return readJsonPayload<HiH2AnalysisResponse>(res);
 }
 
 // ============================================================================
@@ -1686,8 +1680,8 @@ export async function fetchRadialProfiles(
       signal,
     });
     if (res.ok) {
-      const json = (await res.json()) as RadialProfilesResponse;
-      if (Array.isArray(json.bins) && json.scorecard) {
+      const json = (await res.json()) as RadialProfilesResponse | null;
+      if (json && typeof json === 'object' && Array.isArray(json.bins) && json.scorecard) {
         return json;
       }
     }
@@ -2000,10 +1994,10 @@ export async function fetchObsSurveys(force = false): Promise<ObsSurvey[]> {
     try {
       const res = await fetch(`${API_BASE}/api/obs/surveys`);
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        throw new Error(await readApiError(res));
       }
-      const json = (await res.json()) as { surveys?: ObsSurvey[] };
-      const list = Array.isArray(json.surveys) ? json.surveys : [];
+      const json = await readJsonPayload<{ surveys?: ObsSurvey[] }>(res);
+      const list = json && typeof json === 'object' && Array.isArray(json.surveys) ? json.surveys : [];
       notifyObsSurveySubscribers(list);
       return [...list];
     } finally {
@@ -2021,16 +2015,12 @@ export async function uploadObsSurvey(req: ObsUploadRequest): Promise<ObsSurvey>
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) msg = errJson.error;
-    } catch {
-      // ignore JSON parse error
-    }
-    throw new Error(msg);
+    throw new Error(await readApiError(res));
   }
-  const json = (await res.json()) as { survey: ObsSurvey };
+  const json = await readJsonPayload<{ survey?: ObsSurvey }>(res);
+  if (!json || typeof json !== 'object' || !json.survey || typeof json.survey !== 'object') {
+    throw new Error('Malformed survey upload response');
+  }
   const uploaded = json.survey;
   const prev = obsSurveysCache ? [...obsSurveysCache] : [];
   const idx = prev.findIndex((s) => s.id === uploaded.id);
@@ -2051,16 +2041,9 @@ export async function runObsCrossmatch(
     signal,
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) msg = errJson.error;
-    } catch {
-      // ignore JSON parse error
-    }
-    throw new Error(msg);
+    throw new Error(await readApiError(res));
   }
-  return (await res.json()) as ObsCrossmatchResult;
+  return readJsonPayload<ObsCrossmatchResult>(res);
 }
 
 /** Instrument preset from `GET /api/science/synthetic-ifu/instruments` (values cite the preset `reference`). */
@@ -2107,7 +2090,11 @@ export async function fetchPpvFits(req: PpvCubeRequest, signal?: AbortSignal): P
 export async function fetchSyntheticIfuInstruments(signal?: AbortSignal): Promise<SyntheticIfuInstrument[]> {
   const res = await fetch(`${API_BASE}/api/science/synthetic-ifu/instruments`, { signal });
   if (!res.ok) throw new Error(await readApiError(res));
-  return ((await res.json()) as { instruments: SyntheticIfuInstrument[] }).instruments;
+  const json = await readJsonPayload<{ instruments?: SyntheticIfuInstrument[] }>(res);
+  if (!json || typeof json !== 'object' || !Array.isArray(json.instruments)) {
+    throw new Error('Malformed synthetic IFU instruments response');
+  }
+  return json.instruments;
 }
 
 /** Synthesize the cube server-side and return it as a FITS file with WCS. */
