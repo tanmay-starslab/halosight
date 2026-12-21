@@ -849,19 +849,20 @@ def detect_env_info() -> tuple[str, str | None]:
     mamba_root = os.environ.get("MAMBA_ROOT_PREFIX", "").strip()
     conda_env = os.environ.get("CONDA_DEFAULT_ENV", "").strip()
     virtual_env = os.environ.get("VIRTUAL_ENV", "").strip()
-    prefix_lower = sys.prefix.lower()
-    exe_lower = sys.executable.lower()
+    prefix = sys.prefix or ""
+    prefix_lower = prefix.lower()
+    exe_lower = (sys.executable or "").lower()
 
     if mamba_root or "mamba" in conda_prefix.lower() or "mamba" in prefix_lower or "mamba" in exe_lower:
-        name = conda_env or os.path.basename(conda_prefix or sys.prefix) or "mamba"
+        name = conda_env or os.path.basename(os.path.normpath(conda_prefix or prefix)) or "mamba"
         return "mamba", name
 
-    if conda_prefix or os.path.isdir(os.path.join(sys.prefix, "conda-meta")):
-        name = conda_env or os.path.basename(conda_prefix or sys.prefix) or "conda"
+    if conda_prefix or (prefix and os.path.isdir(os.path.join(prefix, "conda-meta"))):
+        name = conda_env or os.path.basename(os.path.normpath(conda_prefix or prefix)) or "conda"
         return "conda", name
 
-    if virtual_env or (getattr(sys, "base_prefix", sys.prefix) != sys.prefix):
-        name = os.path.basename(virtual_env or sys.prefix) or "venv"
+    if virtual_env or (getattr(sys, "base_prefix", prefix) != prefix):
+        name = os.path.basename(os.path.normpath(virtual_env or prefix)) or "venv"
         return "venv", name
 
     return "system", None
@@ -877,8 +878,10 @@ def _lookup_dist_version(spec: BackendSpec) -> str | None:
         seen.add(key.lower())
         try:
             ver = importlib_metadata.version(key)
-            if ver:
-                return ver.strip()[:48]
+            if isinstance(ver, str):
+                stripped = ver.strip()
+                if stripped:
+                    return stripped[:48]
         except importlib_metadata.PackageNotFoundError:
             continue
         except Exception:
@@ -887,6 +890,8 @@ def _lookup_dist_version(spec: BackendSpec) -> str | None:
 
 
 def _probe_binary_version(binary_path: str) -> str | None:
+    if not isinstance(binary_path, str) or not binary_path or "\x00" in binary_path:
+        return None
     for flag in ("--version", "-v"):
         try:
             proc = subprocess.run(
@@ -894,10 +899,12 @@ def _probe_binary_version(binary_path: str) -> str | None:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=0.75,
                 check=False,
             )
-            combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
             match = _VERSION_TOKEN_RE.search(combined)
             if match:
                 return match.group(1)[:48]
@@ -907,20 +914,38 @@ def _probe_binary_version(binary_path: str) -> str | None:
 
 
 def _is_executable_file(path: str) -> bool:
-    return os.path.isfile(path) and os.access(path, os.X_OK)
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    try:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_which(name: str) -> str | None:
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return None
+    try:
+        return shutil.which(name)
+    except (OSError, ValueError):
+        return None
 
 
 def _probe_binary_banner(binary_path: str) -> str:
+    if not isinstance(binary_path, str) or not binary_path or "\x00" in binary_path:
+        return ""
     try:
         proc = subprocess.run(
             [binary_path, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=0.75,
             check=False,
         )
-        return f"{proc.stdout}\n{proc.stderr}".strip()
+        return f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
     except Exception:
         return ""
 
@@ -955,29 +980,37 @@ def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | Non
     env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
     for env_var in env_candidates:
         env_val = os.environ.get(env_var, "").strip()
-        if not env_val:
+        if not env_val or "\x00" in env_val:
             continue
         if _is_executable_file(env_val):
             if _validate_binary_identity(spec, env_val, from_env=True):
                 return env_val, _probe_binary_version(env_val) or "installed"
             continue
         if os.path.sep not in env_val and (os.altsep is None or os.altsep not in env_val):
-            resolved = shutil.which(env_val)
+            resolved = _safe_which(env_val)
             if resolved and _validate_binary_identity(spec, resolved, from_env=True):
                 return resolved, _probe_binary_version(resolved) or "installed"
 
     bin_names = spec.binary_names or ((spec.id,) if spec.kind == "binary" else ())
     for dir_var in spec.env_bin_dirs:
         root = os.environ.get(dir_var, "").strip()
-        if not root:
+        if not root or "\x00" in root:
             continue
         for bin_name in bin_names:
+            if (
+                not bin_name
+                or "\x00" in bin_name
+                or os.path.sep in bin_name
+                or (os.altsep is not None and os.altsep in bin_name)
+                or bin_name in (".", "..")
+            ):
+                continue
             candidate = os.path.join(root, "bin", bin_name)
             if _is_executable_file(candidate) and _validate_binary_identity(spec, candidate, from_env=True):
                 return candidate, _probe_binary_version(candidate) or "installed"
 
     for bin_name in bin_names:
-        found = shutil.which(bin_name)
+        found = _safe_which(bin_name)
         if found and _validate_binary_identity(spec, found, from_env=False):
             return found, _probe_binary_version(found) or "installed"
 
@@ -1052,8 +1085,8 @@ def probe_all(package_filter: str | None = None) -> dict[str, Any]:
     t0 = time.monotonic()
     env_type, env_name = detect_env_info()
     specs = BACKEND_CATALOG
-    if package_filter:
-        needle = package_filter.strip().lower()
+    needle = package_filter.strip().lower() if isinstance(package_filter, str) else ""
+    if needle:
         specs = tuple(
             s
             for s in BACKEND_CATALOG
@@ -1063,7 +1096,7 @@ def probe_all(package_filter: str | None = None) -> dict[str, Any]:
     packages = [probe_spec(spec) for spec in specs]
     installed_count = sum(1 for p in packages if p["installed"])
     toolkit_ids = {s.toolkit_id for s in BACKEND_CATALOG if s.toolkit_id != "core"}
-    duration_ms = int(round((time.monotonic() - t0) * 1000.0))
+    duration_ms = max(0, int(round((time.monotonic() - t0) * 1000.0)))
 
     return {
         "ok": True,

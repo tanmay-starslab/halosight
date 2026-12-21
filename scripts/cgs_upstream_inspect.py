@@ -170,11 +170,49 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
 
 ALLOWED_UPSTREAM_MODULES: frozenset[str] = frozenset(UPSTREAM_MODULE_TO_TOOLKIT.keys())
 
-_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_IDENT_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_TILDE_USER_RE = re.compile(r"\A~[A-Za-z0-9._-]+/")
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}"), r"\1 [REDACTED]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"(://)[^\s/@:]+:[^\s/@]+@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)"
+            r"(\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s'\",&;]+)"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
 MAX_IDENTIFIER_LEN = 128
 MAX_DOCSTRING_CHARS = 8192
 MAX_SYMBOLS_CAP = 500
 MAX_RESULT_JSON_BYTES = 1024 * 1024  # 1 MiB
+
+
+def _redact_secrets(text: str) -> str:
+    """Redact common bearer tokens, API keys, and credential pairs from diagnostic output."""
+    if not text:
+        return text
+    redacted = text
+    for pattern, repl in _SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
+def _safe_repr(obj: Any, limit: int) -> str:
+    try:
+        return repr(obj)[:limit]
+    except Exception:
+        return f"<unrepresentable {type(obj).__name__}>"
+
+
+def _safe_find_spec(root_pkg: str) -> Any:
+    try:
+        return importlib.util.find_spec(root_pkg)
+    except (ImportError, ValueError):
+        return None
 
 
 class ValidationError(ValueError):
@@ -225,7 +263,7 @@ def validate_symbol_name(symbol: str) -> list[str]:
 
 
 def _truncate_doc(doc: str | None) -> str | None:
-    if not doc:
+    if not isinstance(doc, str) or not doc:
         return None
     if len(doc) <= MAX_DOCSTRING_CHARS:
         return doc
@@ -297,7 +335,7 @@ def _format_annotation(ann: Any) -> str | None:
 def _serialize_signature(obj: Any) -> dict[str, Any] | None:
     try:
         sig = inspect.signature(obj)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError, RuntimeError):
         return None
 
     params: list[dict[str, Any]] = []
@@ -359,8 +397,8 @@ def _resolve_version(root_pkg: str, root_mod: Any | None = None) -> str | None:
     for dist_name in (root_pkg, root_pkg.replace("_", "-"), root_pkg.lower()):
         try:
             ver = importlib.metadata.version(dist_name)
-            if ver:
-                return ver
+            if isinstance(ver, str) and ver.strip():
+                return ver.strip()
         except importlib.metadata.PackageNotFoundError:
             continue
         except Exception:
@@ -406,10 +444,14 @@ def _collect_public_symbols(target: Any, max_symbols: int) -> list[dict[str, Any
         sig_text = None
         try:
             sig_text = str(inspect.signature(obj))[:256]
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError, RuntimeError):
             sig_text = None
-        doc = inspect.getdoc(obj) or ""
-        summary = doc.splitlines()[0][:240] if doc else ""
+        try:
+            doc = inspect.getdoc(obj) or ""
+        except Exception:
+            doc = ""
+        lines = doc.splitlines() if isinstance(doc, str) else []
+        summary = lines[0][:240] if lines else ""
         entries.append(
             {
                 "name": name,
@@ -429,9 +471,11 @@ def inspect_upstream(
     """Introspect an allowlisted upstream package (and optional symbol)."""
     norm_module, root_pkg, toolkit_id = validate_module_name(module)
     symbol_parts = validate_symbol_name(symbol) if symbol else None
-    max_symbols = max(1, min(int(max_symbols), MAX_SYMBOLS_CAP))
+    if isinstance(max_symbols, bool) or not isinstance(max_symbols, int):
+        raise ValidationError("max_symbols must be an integer")
+    max_symbols = max(1, min(max_symbols, MAX_SYMBOLS_CAP))
 
-    spec = importlib.util.find_spec(root_pkg)
+    spec = _safe_find_spec(root_pkg)
     if spec is None:
         return {
             "ok": True,
@@ -499,7 +543,7 @@ def inspect_upstream(
 
 def _to_json_safe(obj: Any, depth: int = 0) -> Any:
     if depth > 6:
-        return repr(obj)[:512]
+        return _safe_repr(obj, 512)
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
     if isinstance(obj, float):
@@ -520,7 +564,7 @@ def _to_json_safe(obj: Any, depth: int = 0) -> Any:
     if callable(tolist):
         try:
             size = getattr(obj, "size", None)
-            if size is None or (isinstance(size, int) and size <= 1024):
+            if size is None or (isinstance(size, int) and not isinstance(size, bool) and size <= 1024):
                 return _to_json_safe(tolist(), depth + 1)
             shape = getattr(obj, "shape", None)
             dtype = getattr(obj, "dtype", None)
@@ -532,7 +576,7 @@ def _to_json_safe(obj: Any, depth: int = 0) -> Any:
             }
         except Exception:
             pass
-    return repr(obj)[:1024]
+    return _safe_repr(obj, 1024)
 
 
 _OUTPUT_PATH_KEYS: frozenset[str] = frozenset(
@@ -670,7 +714,7 @@ def _parse_allowed_roots(allowed_roots: list[Path] | None = None) -> list[Path]:
         if entry:
             try:
                 roots.append(Path(entry).resolve())
-            except OSError:
+            except (OSError, RuntimeError):
                 continue
     return roots
 
@@ -704,41 +748,54 @@ def _confine_kwarg_value(
             _confine_kwarg_value(key, item, allowed_roots, output_dir, depth + 1)
             for item in val
         ]
+    if isinstance(val, tuple):
+        return tuple(
+            _confine_kwarg_value(key, item, allowed_roots, output_dir, depth + 1)
+            for item in val
+        )
     if isinstance(val, str):
         trimmed = val.strip()
         if "\x00" in trimmed:
             raise ValidationError("kwargs string contains NUL byte")
+        norm_parts = Path(trimmed.replace("\\", "/")).parts
         if key and _is_output_path_key(key):
             if not trimmed:
                 raise ValidationError(f"Output path kwarg {key!r} cannot be empty")
             if (
                 trimmed.startswith(("/", "\\", "~"))
                 or (len(trimmed) >= 2 and trimmed[1] == ":")
-                or ".." in Path(trimmed).parts
+                or ".." in norm_parts
             ):
                 raise ValidationError(
                     f"Output path kwarg {key!r} must be a relative path confined to the job artifact directory",
                     code="path_not_confined",
                 )
             if output_dir is not None:
-                resolved_out = (output_dir / trimmed).resolve()
-                if not _is_within_roots(resolved_out, [output_dir.resolve()]):
+                try:
+                    resolved_out = (output_dir / trimmed).resolve()
+                    resolved_root = output_dir.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise ValidationError(
+                        f"Output path kwarg {key!r} could not be resolved safely",
+                        code="path_not_confined",
+                    ) from exc
+                if not _is_within_roots(resolved_out, [resolved_root]):
                     raise ValidationError(
                         f"Output path kwarg {key!r} escapes the job artifact directory",
                         code="path_not_confined",
                     )
             return trimmed
         if key and _is_input_path_key(key) and trimmed:
-            if ".." in Path(trimmed).parts:
+            if ".." in norm_parts:
                 raise ValidationError(
                     f"Path traversal ('..') is not permitted in kwarg {key!r}",
                     code="path_not_confined",
                 )
             if allowed_roots:
-                expanded = Path(trimmed).expanduser()
                 try:
+                    expanded = Path(trimmed).expanduser()
                     resolved = expanded.resolve(strict=True)
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     raise ValidationError(
                         f"Input path kwarg {key!r} does not exist",
                         code="path_not_confined",
@@ -755,16 +812,24 @@ def _confine_kwarg_value(
                 "Path traversal ('..') is not permitted in kwargs",
                 code="path_not_confined",
             )
-        if allowed_roots and (trimmed == "~" or trimmed.startswith(("~/", "/"))):
-            expanded = Path(trimmed).expanduser()
-            resolved = expanded.resolve(strict=False)
+        if allowed_roots and (
+            trimmed == "~"
+            or trimmed.startswith(("~/", "/"))
+            or _TILDE_USER_RE.match(trimmed) is not None
+        ):
+            try:
+                expanded = Path(trimmed).expanduser()
+                resolved = expanded.resolve(strict=False)
+            except (OSError, RuntimeError) as exc:
+                raise ValidationError(
+                    "Path argument in kwargs could not be resolved safely",
+                    code="path_not_confined",
+                ) from exc
             if not _is_within_roots(resolved, allowed_roots):
                 raise ValidationError(
                     "Path argument in kwargs is outside allowed user data roots",
                     code="path_not_confined",
                 )
-            if expanded.exists():
-                return str(resolved)
             return str(resolved)
     return val
 
@@ -782,7 +847,7 @@ def run_upstream(
 
     try:
         kwargs = json.loads(kwargs_json) if kwargs_json else {}
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError) as exc:
         raise ValidationError(f"Invalid kwargs JSON: {exc}") from exc
 
     if kwargs is None:
@@ -791,7 +856,14 @@ def run_upstream(
         raise ValidationError("kwargs must be a JSON object")
 
     allowed_roots = _parse_allowed_roots()
-    out_path_obj = Path(output_dir).resolve() if output_dir else None
+    out_path_obj: Path | None = None
+    if output_dir is not None:
+        if not isinstance(output_dir, str) or "\x00" in output_dir:
+            raise ValidationError("Invalid output_dir", code="path_not_confined")
+        try:
+            out_path_obj = Path(output_dir).resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValidationError(f"Invalid output_dir: {exc}", code="path_not_confined") from exc
     kwargs = _confine_kwarg_value(None, kwargs, allowed_roots, out_path_obj)
     if dataset_path is not None:
         if not isinstance(dataset_path, str):
@@ -807,7 +879,7 @@ def run_upstream(
         else:
             dataset_path = None
 
-    spec = importlib.util.find_spec(root_pkg)
+    spec = _safe_find_spec(root_pkg)
     if spec is None:
         raise ValidationError(
             f"Package '{root_pkg}' is not installed in the active Python environment",
@@ -829,43 +901,60 @@ def run_upstream(
 
     call_args: list[Any] = []
     call_kwargs = dict(kwargs)
-    if dataset_path:
-        os.environ["CGS_DATASET_PATH"] = dataset_path
-        bound = False
-        try:
-            sig = inspect.signature(target)
-            for candidate_param in ("dataset_path", "filename", "fn", "path", "input_path"):
-                if candidate_param in sig.parameters and candidate_param not in call_kwargs:
-                    call_kwargs[candidate_param] = dataset_path
-                    bound = True
-                    break
-            if not bound and sig.parameters:
-                first_name, first_param = next(iter(sig.parameters.items()))
-                if first_name not in call_kwargs and first_param.kind in (
-                    inspect.Parameter.POSITIONAL_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                ):
-                    call_args.append(dataset_path)
-        except (TypeError, ValueError):
-            pass
-
+    prev_ds_env = os.environ.get("CGS_DATASET_PATH")
+    prev_out_env = os.environ.get("CGS_OUTPUT_DIR")
+    changed_ds_env = False
+    changed_out_env = False
     prev_cwd: Path | None = None
-    if out_path_obj is not None:
-        out_path_obj.mkdir(parents=True, exist_ok=True)
-        os.environ["CGS_OUTPUT_DIR"] = str(out_path_obj)
-        prev_cwd = Path.cwd()
-        os.chdir(out_path_obj)
-
-    print(
-        f"[halosight] invoking {norm_module}.{'.'.join(symbol_parts)} (toolkit={toolkit_id})",
-        file=sys.stderr,
-        flush=True,
-    )
     try:
+        if dataset_path:
+            os.environ["CGS_DATASET_PATH"] = dataset_path
+            changed_ds_env = True
+            bound = False
+            try:
+                sig = inspect.signature(target)
+                for candidate_param in ("dataset_path", "filename", "fn", "path", "input_path"):
+                    if candidate_param in sig.parameters and candidate_param not in call_kwargs:
+                        call_kwargs[candidate_param] = dataset_path
+                        bound = True
+                        break
+                if not bound and sig.parameters:
+                    first_name, first_param = next(iter(sig.parameters.items()))
+                    if first_name not in call_kwargs and first_param.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    ):
+                        call_args.append(dataset_path)
+            except (TypeError, ValueError, AttributeError, RuntimeError):
+                pass
+
+        if out_path_obj is not None:
+            out_path_obj.mkdir(parents=True, exist_ok=True)
+            os.environ["CGS_OUTPUT_DIR"] = str(out_path_obj)
+            changed_out_env = True
+            cwd_before = Path.cwd()
+            os.chdir(out_path_obj)
+            prev_cwd = cwd_before
+
+        print(
+            f"[halosight] invoking {norm_module}.{'.'.join(symbol_parts)} (toolkit={toolkit_id})",
+            file=sys.stderr,
+            flush=True,
+        )
         result = target(*call_args, **call_kwargs)
     finally:
         if prev_cwd is not None:
             os.chdir(prev_cwd)
+        if changed_ds_env:
+            if prev_ds_env is None:
+                os.environ.pop("CGS_DATASET_PATH", None)
+            else:
+                os.environ["CGS_DATASET_PATH"] = prev_ds_env
+        if changed_out_env:
+            if prev_out_env is None:
+                os.environ.pop("CGS_OUTPUT_DIR", None)
+            else:
+                os.environ["CGS_OUTPUT_DIR"] = prev_out_env
     safe_result = _to_json_safe(result)
 
     payload: dict[str, Any] = {
@@ -884,7 +973,7 @@ def run_upstream(
         result_file = out_path_obj / "result.json"
         encoded = json.dumps(payload, indent=2, default=str, allow_nan=False)
         if len(encoded.encode("utf-8")) > MAX_RESULT_JSON_BYTES:
-            payload["result"] = repr(result)[:1024]
+            payload["result"] = _safe_repr(result, 1024)
             payload["result_truncated"] = True
             encoded = json.dumps(payload, indent=2, default=str, allow_nan=False)
         result_file.write_text(encoded, encoding="utf-8")
@@ -965,7 +1054,10 @@ def main(argv: list[str] | None = None) -> int:
         raise ValidationError(f"Unknown mode: {args.mode}")
     except ValidationError as exc:
         print(
-            json.dumps({"ok": False, "error": str(exc), "code": exc.code}, allow_nan=False),
+            json.dumps(
+                {"ok": False, "error": _redact_secrets(str(exc)), "code": exc.code},
+                allow_nan=False,
+            ),
             file=sys.stderr,
         )
         return 2
@@ -974,9 +1066,9 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "ok": False,
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": _redact_secrets(f"{type(exc).__name__}: {exc}"),
                     "code": "execution_error",
-                    "traceback": traceback.format_exc(limit=8),
+                    "traceback": _redact_secrets(traceback.format_exc(limit=8)),
                 },
                 allow_nan=False,
             ),
