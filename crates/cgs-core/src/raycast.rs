@@ -1332,51 +1332,51 @@ impl SpatialIndex {
         let Some((box_origin, l_box)) = period else {
             return self.trace_voronoi_bisector(snapshot, origin, dir, length_kpc);
         };
-        if !length_kpc.is_finite() || length_kpc <= 0.0 || !l_box.is_finite() || l_box <= 0.0 {
+        let dir_norm_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if !length_kpc.is_finite()
+            || length_kpc <= 0.0
+            || !l_box.is_finite()
+            || l_box <= 0.0
+            || !origin.iter().all(|v| v.is_finite())
+            || !dir.iter().all(|v| v.is_finite())
+            || !dir_norm_sq.is_finite()
+            || dir_norm_sq <= 1e-24
+            || !box_origin.iter().all(|&lo| lo.is_finite() && (lo + l_box).is_finite())
+        {
             return Vec::new();
         }
         let mut pos: [f64; 3] = std::array::from_fn(|a| {
             box_origin[a] + (origin[a] - box_origin[a]).rem_euclid(l_box)
         });
+        if !pos.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
         let max_wraps = (((length_kpc / l_box).ceil() as usize)
             .saturating_mul(4)
             .saturating_add(64))
         .min(MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+        let rem_tol = (1e-12 * length_kpc).min(1e-12);
 
         let mut out: Vec<(usize, f64, f64)> = Vec::new();
-        let mut s_cum = 0.0_f64;
+        let mut s_sum = 0.0_f64;
+        let mut s_comp = 0.0_f64;
 
         for _ in 0..max_wraps {
-            let remaining = length_kpc - s_cum;
-            if remaining <= 1e-12 {
+            let remaining = (length_kpc - s_sum) - s_comp;
+            if remaining <= rem_tol {
                 break;
             }
-            let mut t_exit = f64::INFINITY;
-            for a in 0..3 {
-                let da = dir[a];
-                if da > 1e-15 {
-                    if pos[a] >= box_origin[a] + l_box - 1e-14 {
-                        pos[a] = box_origin[a];
-                    }
-                    let t_a = (box_origin[a] + l_box - pos[a]) / da;
-                    if t_a < t_exit {
-                        t_exit = t_a;
-                    }
-                } else if da < -1e-15 {
-                    if pos[a] <= box_origin[a] + 1e-14 {
-                        pos[a] = box_origin[a] + l_box;
-                    }
-                    let t_a = (box_origin[a] - pos[a]) / da;
-                    if t_a < t_exit {
-                        t_exit = t_a;
-                    }
-                }
-            }
-            if !t_exit.is_finite() || t_exit <= 0.0 {
+            let pos_before = pos;
+            let Some((seg_origin, seg_len, _seg_exit)) =
+                step_periodic_slab(&mut pos, dir, box_origin, l_box, remaining)
+            else {
+                break;
+            };
+            let s_comp_before = s_comp;
+            let (s_start, s_end) = neumaier_add(&mut s_sum, &mut s_comp, seg_len);
+            if s_end <= s_start && pos == pos_before {
                 break;
             }
-            let seg_len = t_exit.min(remaining);
-            let seg_origin = pos;
             let mut seg_cells =
                 self.trace_voronoi_bisector_unclipped(snapshot, seg_origin, dir, seg_len, period);
             let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
@@ -1388,18 +1388,7 @@ impl SpatialIndex {
                 }
             }
             for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
-                out.push((cell_idx, s_cum + local_s_mid, dl_kpc));
-            }
-            s_cum += seg_len;
-            for a in 0..3 {
-                let next_coord = seg_origin[a] + dir[a] * seg_len;
-                if dir[a] > 1e-15 && next_coord >= box_origin[a] + l_box - 1e-12 {
-                    pos[a] = box_origin[a];
-                } else if dir[a] < -1e-15 && next_coord <= box_origin[a] + 1e-12 {
-                    pos[a] = box_origin[a] + l_box;
-                } else {
-                    pos[a] = box_origin[a] + (next_coord - box_origin[a]).rem_euclid(l_box);
-                }
+                out.push((cell_idx, s_start + (s_comp_before + local_s_mid), dl_kpc));
             }
         }
         out
@@ -2227,6 +2216,97 @@ pub struct CompoundRayResult {
     pub elapsed_ms: f64,
 }
 
+/// Neumaier compensated summation step: adds `delta` to `sum + comp` without losing sub-ULP
+/// increments, returning `(prev_sum, next_sum)`.
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, delta: f64) -> (f64, f64) {
+    let prev = *sum;
+    let y = delta + *comp;
+    let next = prev + y;
+    *comp = if prev.abs() >= y.abs() {
+        (prev - next) + y
+    } else {
+        (y - next) + prev
+    };
+    *sum = next;
+    (prev, next)
+}
+
+/// Coordinate tolerance for snapping a periodic ray coordinate to a cubic box face
+/// `[box_origin_a, box_origin_a + l_box)`. Scales with IEEE 754 `f64` rounding at the
+/// boundary coordinates (so 100–300 Mpc or shifted-origin boxes never emit phantom sub-ULP
+/// micro-segments) while staying bounded by `1e-6 * l_box` (so sub-pc boxes never collapse).
+#[inline]
+fn periodic_face_snap_tol(box_origin_a: f64, l_box: f64) -> f64 {
+    let scale = box_origin_a
+        .abs()
+        .max((box_origin_a + l_box).abs())
+        .max(l_box);
+    (64.0 * f64::EPSILON * scale).min(1e-6 * l_box)
+}
+
+/// Compute the next exact slab-intersection segment `(seg_origin, seg_len, seg_exit)` and wrap
+/// `pos` across the periodic cubic boundary `[box_origin, box_origin + l_box)^3`.
+/// Returns `None` if no strictly positive finite exit distance exists.
+#[inline]
+fn step_periodic_slab(
+    pos: &mut [f64; 3],
+    dir: [f64; 3],
+    box_origin: [f64; 3],
+    l_box: f64,
+    remaining: f64,
+) -> Option<([f64; 3], f64, [f64; 3])> {
+    let mut t_exit = f64::INFINITY;
+    for a in 0..3 {
+        let da = dir[a];
+        let lo = box_origin[a];
+        let hi = lo + l_box;
+        let tol = periodic_face_snap_tol(lo, l_box);
+        if da > 1e-15 {
+            if pos[a] >= hi - tol {
+                pos[a] = lo;
+            }
+            let t_a = (hi - pos[a]) / da;
+            if t_a < t_exit {
+                t_exit = t_a;
+            }
+        } else if da < -1e-15 {
+            if pos[a] <= lo + tol {
+                pos[a] = hi;
+            }
+            let t_a = (lo - pos[a]) / da;
+            if t_a < t_exit {
+                t_exit = t_a;
+            }
+        }
+    }
+    if !t_exit.is_finite() || t_exit <= 0.0 {
+        return None;
+    }
+    let seg_len = t_exit.min(remaining);
+    if !seg_len.is_finite() || seg_len <= 0.0 {
+        return None;
+    }
+    let seg_origin = *pos;
+    let seg_exit: [f64; 3] = std::array::from_fn(|a| {
+        (seg_origin[a] + dir[a] * seg_len).clamp(box_origin[a], box_origin[a] + l_box)
+    });
+    for a in 0..3 {
+        let lo = box_origin[a];
+        let hi = lo + l_box;
+        let tol = periodic_face_snap_tol(lo, l_box);
+        let next_coord = seg_origin[a] + dir[a] * seg_len;
+        if dir[a] > 1e-15 && next_coord >= hi - tol {
+            pos[a] = lo;
+        } else if dir[a] < -1e-15 && next_coord <= lo + tol {
+            pos[a] = hi;
+        } else {
+            pos[a] = lo + (next_coord - lo).rem_euclid(l_box);
+        }
+    }
+    Some((seg_origin, seg_len, seg_exit))
+}
+
 /// Resolve the periodic cubic box `(box_origin, l_box)` for a snapshot.
 /// Uses canonical `[0, L_box)^3` when cell support lies in `[0, L_box]^3`;
 /// otherwise centers `[center - L_box/2, center + L_box/2)^3` around `index.center_kpc`.
@@ -2236,8 +2316,10 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
         .fold(0.0_f64, f64::max);
     let l_box = if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
         snapshot.meta.box_size_kpc
-    } else {
+    } else if support_span.is_finite() {
         support_span.max(1.0)
+    } else {
+        1.0
     };
     let tol = 0.05 * l_box;
     let is_zero_origin = (0..3).all(|a| {
@@ -2262,7 +2344,12 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
 /// tiled with a guessed box (#1460).
 pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Option<([f64; 3], f64)> {
     let l_box = snapshot.meta.box_size_kpc;
-    if !snapshot.meta.periodic || !l_box.is_finite() || l_box <= 0.0 {
+    if snapshot.is_empty()
+        || index.num_cells == 0
+        || !snapshot.meta.periodic
+        || !l_box.is_finite()
+        || l_box <= 0.0
+    {
         return None;
     }
     let origin = match snapshot.meta.periodic_origin_kpc {
@@ -2271,8 +2358,22 @@ pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Op
         None => [0.0; 3],
     };
     let tol = 0.05 * l_box;
+    if !tol.is_finite() {
+        return None;
+    }
     (0..3)
-        .all(|a| index.seed_min[a] >= origin[a] - tol && index.seed_max[a] <= origin[a] + l_box + tol)
+        .all(|a| {
+            let lo = origin[a];
+            let hi = lo + l_box;
+            lo.is_finite()
+                && hi.is_finite()
+                && (lo - tol).is_finite()
+                && (hi + tol).is_finite()
+                && index.seed_min[a].is_finite()
+                && index.seed_max[a].is_finite()
+                && index.seed_min[a] >= lo - tol
+                && index.seed_max[a] <= hi + tol
+        })
         .then_some((origin, l_box))
 }
 
@@ -2429,10 +2530,15 @@ pub fn cast_compound_periodic_ray_cancellable(
     let dir_norm_sq = direction[0] * direction[0]
         + direction[1] * direction[1]
         + direction[2] * direction[2];
+    let initial_wrapped_pos: Option<[f64; 3]> = verified_box.map(|(bo, lb)| {
+        std::array::from_fn(|a| bo[a] + (origin_kpc[a] - bo[a]).rem_euclid(lb))
+    });
+    let wrap_overflow = initial_wrapped_pos.is_some_and(|p| !p.iter().all(|v| v.is_finite()));
     let invalid_ray = !origin_kpc.iter().all(|v| v.is_finite())
         || !direction.iter().all(|v| v.is_finite())
         || !dir_norm_sq.is_finite()
-        || dir_norm_sq <= 1e-24;
+        || dir_norm_sq <= 1e-24
+        || wrap_overflow;
 
     if snapshot.is_empty() || effective_length_kpc <= 0.0 || invalid_ray {
         return Some(CompoundRayResult {
@@ -2482,10 +2588,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     ];
 
     let periodic = verified_box.is_some();
-    // Wrap starting position into [box_origin, box_origin + l_box)
-    let mut pos: [f64; 3] = std::array::from_fn(|a| {
-        box_origin[a] + (origin_kpc[a] - box_origin[a]).rem_euclid(l_box)
-    });
+    let mut pos: [f64; 3] = initial_wrapped_pos.unwrap_or([0.0; 3]);
 
     let max_wraps = if periodic {
         (((effective_length_kpc / l_box).ceil() as usize)
@@ -2495,6 +2598,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     } else {
         0
     };
+    let rem_tol = (1e-12 * effective_length_kpc).min(1e-12);
 
     // 1. Precompute periodic slab-intersection segment geometry sequentially (O(N_wraps) arithmetic).
     struct WrapSpec {
@@ -2507,7 +2611,8 @@ pub fn cast_compound_periodic_ray_cancellable(
     }
 
     let mut wrap_specs: Vec<WrapSpec> = Vec::new();
-    let mut s_cum = 0.0_f64;
+    let mut s_sum = 0.0_f64;
+    let mut s_comp = 0.0_f64;
 
     if !periodic {
         // Crops, cutouts and synthetic halos have no periodic images: trace only the one chord of
@@ -2523,82 +2628,48 @@ pub fn cast_compound_periodic_ray_cancellable(
                 s_end_kpc: t1 - t0,
                 length_kpc: t1 - t0,
             });
-            s_cum = t1 - t0;
+            s_sum = t1 - t0;
         }
     }
 
     for wrap_idx in 0..max_wraps {
-        let remaining = effective_length_kpc - s_cum;
-        if remaining <= 1e-12 {
+        let remaining = (effective_length_kpc - s_sum) - s_comp;
+        if remaining <= rem_tol {
             break;
         }
 
         // Exact slab intersection with periodic cube [box_origin, box_origin + l_box)
-        let mut t_exit = f64::INFINITY;
-        for a in 0..3 {
-            let da = dir[a];
-            if da > 1e-15 {
-                if pos[a] >= box_origin[a] + l_box - 1e-14 {
-                    pos[a] = box_origin[a];
-                }
-                let t_a = (box_origin[a] + l_box - pos[a]) / da;
-                if t_a < t_exit {
-                    t_exit = t_a;
-                }
-            } else if da < -1e-15 {
-                if pos[a] <= box_origin[a] + 1e-14 {
-                    pos[a] = box_origin[a] + l_box;
-                }
-                let t_a = (box_origin[a] - pos[a]) / da;
-                if t_a < t_exit {
-                    t_exit = t_a;
-                }
-            }
-        }
-        if !t_exit.is_finite() || t_exit <= 0.0 {
+        let pos_before = pos;
+        let Some((seg_origin, seg_len, seg_exit)) =
+            step_periodic_slab(&mut pos, dir, box_origin, l_box, remaining)
+        else {
+            break;
+        };
+        let (s_start, s_end) = neumaier_add(&mut s_sum, &mut s_comp, seg_len);
+        if s_end <= s_start && pos == pos_before {
             break;
         }
-
-        let seg_len = t_exit.min(remaining);
-        let seg_origin = pos;
-        let seg_exit: [f64; 3] = std::array::from_fn(|a| {
-            (seg_origin[a] + dir[a] * seg_len).clamp(box_origin[a], box_origin[a] + l_box)
-        });
-        let s_end = s_cum + seg_len;
 
         wrap_specs.push(WrapSpec {
             wrap_index: wrap_idx,
             origin_kpc: seg_origin,
             exit_kpc: seg_exit,
-            s_start_kpc: s_cum,
+            s_start_kpc: s_start,
             s_end_kpc: s_end,
             length_kpc: seg_len,
         });
-
-        s_cum = s_end;
-
-        // Advance and wrap across periodic boundary for the next segment
-        for a in 0..3 {
-            let next_coord = seg_origin[a] + dir[a] * seg_len;
-            if dir[a] > 1e-15 && next_coord >= box_origin[a] + l_box - 1e-12 {
-                pos[a] = box_origin[a];
-            } else if dir[a] < -1e-15 && next_coord <= box_origin[a] + 1e-12 {
-                pos[a] = box_origin[a] + l_box;
-            } else {
-                pos[a] = box_origin[a] + (next_coord - box_origin[a]).rem_euclid(l_box);
-            }
-        }
     }
 
-    // Use the actual traced cumulative length `s_cum` for cosmology and summary metrics so that
+    // Use the actual traced cumulative length `s_sum` for cosmology and summary metrics so that
     // if `MAX_COMPOUND_RAY_SLAB_SEGMENTS` caps a direct core call, `total_length_kpc`, `z_end`,
     // `delta_z`, `delta_x`, and `multi_messenger.path_length_kpc` stay consistent with the
     // segments and column densities actually integrated.
-    let actual_length_kpc = s_cum;
+    let actual_length_kpc = s_sum;
     if periodic && actual_length_kpc < effective_length_kpc - 1e-9 * effective_length_kpc.max(1.0) {
         truncated = true;
         warnings.push(format!(
-            "Ray stopped after {MAX_COMPOUND_RAY_SLAB_SEGMENTS} box segments: {actual_length_kpc:.1} of {effective_length_kpc:.1} kpc"
+            "Ray stopped after {} box segments: {actual_length_kpc:.1} of {effective_length_kpc:.1} kpc",
+            wrap_specs.len()
         ));
     }
 
@@ -5998,5 +6069,350 @@ mod tests {
         );
         let rel_err = (res.total_nh_cm2 - expected_nh).abs() / expected_nh;
         assert!(rel_err < 1e-12, "CGM 300 kpc rel_err={rel_err:.3e}");
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_wrap_boundary_continuity_and_no_microsegments() {
+        let (m, h, nh) = (4usize, 25.0_f32, 1.0e-3_f32);
+        let side = m as f64 * h as f64; // 100 kpc
+        let snap = lattice_snapshot(m, h, nh, |_| true);
+        let index = SpatialIndex::build(&snap);
+
+        // Face, edge, corner, negative/multi-box outside origins, and sub-1e-12 near-face origins
+        let cases: &[([f64; 3], [f64; 3], f64, usize)] = &[
+            ([0.0, 50.0, 50.0], [1.0, 0.0, 0.0], 3.0 * side, 3),
+            ([side, 50.0, 50.0], [-1.0, 0.0, 0.0], 3.0 * side, 3),
+            ([side - 1e-13, 50.0, 50.0], [1.0, 0.0, 0.0], 3.0 * side, 3),
+            ([1e-13, 50.0, 50.0], [-1.0, 0.0, 0.0], 3.0 * side, 3),
+            ([-1e-17, 50.0, 50.0], [1.0, 0.0, 0.0], 3.0 * side, 3),
+            ([0.0, side, 0.0], [0.0, 1.0, 0.0], 4.0 * side, 4),
+            ([side, side, 0.0], [0.0, 0.0, -1.0], 4.0 * side, 4),
+            ([-10.0, 110.0, 250.0], [1.0, 0.0, 0.0], 3.0 * side, 4),
+            ([50.0, 50.0, 50.0], [1.0, 1.0, 0.0], 2.5 * side * std::f64::consts::SQRT_2, 3),
+        ];
+
+        for &(origin, dir, len, expected_wraps) in cases {
+            let res = cast_compound_periodic_ray(&snap, &index, origin, dir, len, 0.1, true);
+            assert!(res.periodic && !res.truncated, "case {origin:?} {dir:?}");
+            assert_eq!(
+                res.n_wraps, expected_wraps,
+                "wrap count mismatch for origin={origin:?} dir={dir:?}: got {}, expected {expected_wraps}",
+                res.n_wraps
+            );
+            assert!(
+                (res.covered_length_kpc - len).abs() < 1e-9,
+                "path length mismatch for origin={origin:?} dir={dir:?}: {} vs {len}",
+                res.covered_length_kpc
+            );
+            let expected_nh = nh as f64 * len * KPC_TO_CM;
+            assert!(
+                ((res.ray.total_nh_cm2 - expected_nh) / expected_nh).abs() < 1e-10,
+                "N_H mismatch for origin={origin:?} dir={dir:?}"
+            );
+            for (i, seg) in res.segments.iter().enumerate() {
+                assert_eq!(seg.wrap_index, i);
+                assert!(
+                    seg.length_kpc > 1e-6,
+                    "phantom micro-segment detected for origin={origin:?} dir={dir:?}: seg {i} len={}",
+                    seg.length_kpc
+                );
+                assert!(seg.origin_kpc.iter().chain(&seg.exit_kpc).all(|v| v.is_finite()));
+            }
+            let dx_sum: f64 = res.segments.iter().map(|s| s.delta_x).sum();
+            assert!((dx_sum - res.delta_x).abs() < 1e-12);
+            for w in res.segments.windows(2) {
+                assert!((w[0].s_end_kpc - w[1].s_start_kpc).abs() < 1e-12);
+                assert!((w[0].z_end - w[1].z_start).abs() < 1e-12);
+                for a in 0..3 {
+                    let delta = (w[0].exit_kpc[a] - w[1].origin_kpc[a]).abs();
+                    assert!(
+                        delta < 1e-9 || (delta - side).abs() < 1e-9,
+                        "torus discontinuity axis {a}: exit={} next_origin={} side={side}",
+                        w[0].exit_kpc[a],
+                        w[1].origin_kpc[a]
+                    );
+                }
+            }
+        }
+
+        // Large cosmological box (300 Mpc, TNG300 scale) and shifted origin:
+        // scaled face-snap tolerance must suppress sub-ULP phantom micro-segments.
+        let big_l = 300_000.0_f64;
+        let big_snap = lattice_snapshot(2, (big_l * 0.5) as f32, 1.0e-6, |_| true);
+        let big_idx = SpatialIndex::build(&big_snap);
+        let big_len = 3.5 * big_l;
+        let big_res = cast_compound_periodic_ray(
+            &big_snap,
+            &big_idx,
+            [big_l - 1e-10, 0.25 * big_l, 0.5 * big_l],
+            [0.6, 0.8, 0.0],
+            big_len,
+            0.0,
+            false,
+        );
+        assert!(big_res.periodic && !big_res.truncated);
+        assert!(
+            big_res.segments.iter().all(|s| s.length_kpc > 1.0),
+            "unexpected sub-ULP micro-segment in 300 Mpc box: {:?}",
+            big_res.segments.iter().map(|s| s.length_kpc).collect::<Vec<_>>()
+        );
+        assert!((big_res.covered_length_kpc - big_len).abs() < 1e-6);
+
+        // Shifted periodic box [100_000, 100_100) x [-200_000, -199_900) x [50_000, 50_100)
+        let shift = [100_000.0_f64, -200_000.0_f64, 50_000.0_f64];
+        let mut shifted_snap = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        shifted_snap.meta.periodic_origin_kpc = Some(shift);
+        for i in 0..shifted_snap.len() {
+            shifted_snap.x_kpc[i] += shift[0] as f32;
+            shifted_snap.y_kpc[i] += shift[1] as f32;
+            shifted_snap.z_kpc[i] += shift[2] as f32;
+        }
+        let shifted_idx = SpatialIndex::build(&shifted_snap);
+        assert_eq!(verified_periodic_box(&shifted_snap, &shifted_idx), Some((shift, 100.0)));
+        let shifted_len = 500.0;
+        let shifted_res = cast_compound_periodic_ray(
+            &shifted_snap,
+            &shifted_idx,
+            [shift[0] + 100.0 - 1e-11, shift[1] + 25.0, shift[2] + 25.0],
+            [1.0, 0.0, 0.0],
+            shifted_len,
+            0.0,
+            false,
+        );
+        assert_eq!(shifted_res.n_wraps, 5);
+        assert!(shifted_res.segments.iter().all(|s| (s.length_kpc - 100.0).abs() < 1e-9));
+        assert!((shifted_res.covered_length_kpc - shifted_len).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_256_wrap_ceiling_and_degenerate_axis_parallel_termination() {
+        let l_box = 100.0_f64;
+        let snap = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        let index = SpatialIndex::build(&snap);
+
+        // Exact MAX_COMPOUND_RAY_BOX_WRAPS (256) axis-parallel wraps complete without truncation.
+        let len_256 = (MAX_COMPOUND_RAY_BOX_WRAPS as f64) * l_box;
+        for (origin, dir) in [
+            ([0.0, 50.0, 50.0], [1.0, 0.0, 0.0]),
+            ([l_box, l_box, 0.0], [-1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([50.0, l_box, l_box], [0.0, 0.0, -1.0]),
+        ] {
+            let res = cast_compound_periodic_ray(&snap, &index, origin, dir, len_256, 0.0, false);
+            assert!(res.periodic && !res.truncated);
+            assert_eq!(res.n_wraps, MAX_COMPOUND_RAY_BOX_WRAPS);
+            assert!((res.covered_length_kpc - len_256).abs() < 1e-6);
+            assert!(res.segments.iter().all(|s| (s.length_kpc - l_box).abs() < 1e-9));
+        }
+
+        // 256.5 box lengths along oblique 3D diagonal stays below MAX_COMPOUND_RAY_SLAB_SEGMENTS.
+        let diag_len = 256.5 * l_box;
+        let diag = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [12.0, 34.0, 56.0],
+            [1.0, 1.0, 1.0],
+            diag_len,
+            0.0,
+            false,
+        );
+        assert!(diag.periodic && !diag.truncated);
+        assert!(diag.n_wraps > MAX_COMPOUND_RAY_BOX_WRAPS);
+        assert!(diag.n_wraps < MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+        assert!((diag.covered_length_kpc - diag_len).abs() < 1e-6);
+
+        // Degenerate face/edge/corner axis-parallel and near-axis-parallel rays requesting 2,000 wraps
+        // terminate cleanly at MAX_COMPOUND_RAY_SLAB_SEGMENTS with consistent metrics.
+        let huge_len = 2_000.0 * l_box;
+        for (origin, dir) in [
+            ([0.0, l_box, 0.0], [1.0, 0.0, 0.0]),
+            ([l_box, l_box, l_box], [-1.0, 0.0, 0.0]),
+            ([0.0, 0.0, 0.0], [1.0, 1e-14, 0.0]),
+            ([0.0, l_box - 1e-15, 0.0], [1.0, 1e-16, 0.0]),
+            ([l_box, 0.0, l_box], [-1.0, -1e-15, 1e-16]),
+        ] {
+            let res = cast_compound_periodic_ray(&snap, &index, origin, dir, huge_len, 0.0, false);
+            assert!(res.truncated);
+            assert_eq!(res.n_wraps, MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+            let seg_sum: f64 = res.segments.iter().map(|s| s.length_kpc).sum();
+            assert!((res.total_length_kpc - seg_sum).abs() < 1e-6);
+            assert!((res.covered_length_kpc - res.total_length_kpc).abs() < 1e-6);
+            assert!(res.z_end.is_finite() && res.delta_x.is_finite());
+            assert!(res.segments.windows(2).all(|w| w[1].s_start_kpc >= w[0].s_start_kpc));
+        }
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_degenerate_direction_overflow_and_negative_box_size() {
+        let snap = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        let index = SpatialIndex::build(&snap);
+
+        // Zero, signed-zero, sub-threshold, overflow, NaN, and Inf directions
+        let bad_dirs = [
+            [0.0, 0.0, 0.0],
+            [-0.0, 0.0, 0.0],
+            [1e-13, 0.0, 0.0],
+            [f64::MIN_POSITIVE, 0.0, 0.0],
+            [1e200, 0.0, 0.0],
+            [1e154, 1e154, 0.0],
+            [f64::NAN, 0.0, 0.0],
+            [f64::INFINITY, 1.0, 0.0],
+            [f64::NEG_INFINITY, 0.0, 0.0],
+        ];
+        for dir in bad_dirs {
+            let res = cast_compound_periodic_ray(&snap, &index, [25.0, 25.0, 25.0], dir, 500.0, 0.0, false);
+            assert_eq!(res.n_wraps, 0, "dir={dir:?}");
+            assert_eq!(res.covered_length_kpc, 0.0, "dir={dir:?}");
+            assert!(res.segments.is_empty(), "dir={dir:?}");
+            assert!(res.ray.samples.is_empty(), "dir={dir:?}");
+            assert!(res.z_end.is_finite() && res.delta_x.is_finite());
+        }
+
+        // Zero, negative, NaN, and Inf requested lengths
+        for bad_len in [0.0, -100.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let res = cast_compound_periodic_ray(&snap, &index, [25.0, 25.0, 25.0], [1.0, 0.0, 0.0], bad_len, 0.0, false);
+            assert_eq!(res.n_wraps, 0, "len={bad_len}");
+            assert_eq!(res.total_length_kpc, 0.0, "len={bad_len}");
+            assert_eq!(res.covered_length_kpc, 0.0, "len={bad_len}");
+            assert!(res.segments.is_empty(), "len={bad_len}");
+        }
+
+        // Origin subtraction overflow: box passes verified_periodic_box, then origin - box_origin
+        // overflows to +Inf -> rem_euclid yields NaN -> wrap_overflow rejects the ray.
+        let mut ovf_snap = snap.clone();
+        ovf_snap.meta.box_size_kpc = 1.7e308;
+        ovf_snap.meta.periodic_origin_kpc = Some([-1e307, 0.0, 0.0]);
+        assert!(verified_periodic_box(&ovf_snap, &index).is_some());
+        let res_ovf = cast_compound_periodic_ray(
+            &ovf_snap,
+            &index,
+            [1.7e308, 25.0, 25.0],
+            [0.6, 0.8, 0.0],
+            500.0,
+            0.0,
+            false,
+        );
+        assert!(res_ovf.periodic);
+        assert_eq!(res_ovf.n_wraps, 0);
+        assert!(res_ovf.segments.is_empty());
+        assert!(res_ovf.ray.samples.is_empty());
+        assert_eq!(res_ovf.covered_length_kpc, 0.0);
+
+        // Negative, zero, NaN, Inf, and overflow box_size_kpc never wrap/tile
+        for bad_box in [-100.0, -0.0, 0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            let mut bad_snap = snap.clone();
+            bad_snap.meta.box_size_kpc = bad_box;
+            assert!(
+                verified_periodic_box(&bad_snap, &index).is_none(),
+                "box_size_kpc={bad_box} must fail verified_periodic_box"
+            );
+            let resolved_box = periodic_box_size_kpc(&bad_snap, &index);
+            assert!(resolved_box.is_finite() && resolved_box > 0.0, "box_size_kpc={bad_box}");
+            let res = cast_compound_periodic_ray(
+                &bad_snap,
+                &index,
+                [10.0, 25.0, 25.0],
+                [1.0, 0.0, 0.0],
+                500.0,
+                0.0,
+                false,
+            );
+            assert!(!res.periodic, "box_size_kpc={bad_box}");
+            assert!(res.n_wraps <= 1, "box_size_kpc={bad_box} must not wrap, got {}", res.n_wraps);
+            assert!(res.warnings.iter().any(|w| w.contains("not wrapped")));
+            assert!(res.covered_length_kpc.is_finite() && res.z_end.is_finite());
+        }
+
+        // Empty snapshot marked periodic must not pass verified_periodic_box
+        let mut empty = lattice_snapshot(0, 10.0, 1.0e-3, |_| true);
+        empty.meta.periodic = true;
+        empty.meta.box_size_kpc = 100.0;
+        let empty_idx = SpatialIndex::build(&empty);
+        assert!(verified_periodic_box(&empty, &empty_idx).is_none());
+        let empty_res = cast_compound_periodic_ray(&empty, &empty_idx, [10.0, 10.0, 10.0], [1.0, 0.0, 0.0], 500.0, 0.0, false);
+        assert!(!empty_res.periodic && empty_res.n_wraps == 0 && empty_res.segments.is_empty());
+
+        // Direct trace_voronoi_bisector_periodic guards
+        assert!(index.trace_voronoi_bisector_periodic(&snap, [10.0, 10.0, 10.0], [1.0, 0.0, 0.0], 100.0, Some(([0.0; 3], -50.0))).is_empty());
+        assert!(index.trace_voronoi_bisector_periodic(&snap, [10.0, 10.0, 10.0], [1.0, 0.0, 0.0], 100.0, Some(([f64::NAN, 0.0, 0.0], 100.0))).is_empty());
+        assert!(index.trace_voronoi_bisector_periodic(&snap, [1e308, 10.0, 10.0], [1.0, 0.0, 0.0], 100.0, Some(([-1e308, 0.0, 0.0], 100.0))).is_empty());
+        assert!(index.trace_voronoi_bisector_periodic(&snap, [10.0, 10.0, 10.0], [0.0, 0.0, 0.0], 100.0, Some(([0.0; 3], 100.0))).is_empty());
+        assert!(index.trace_voronoi_bisector_periodic(&snap, [10.0, 10.0, 10.0], [1.0, 0.0, 0.0], 100.0, Some(([1e308, 0.0, 0.0], 100.0))).is_empty());
+
+        // Tiny sub-pc periodic box does not collapse under face-snap tolerance
+        let tiny_l = 0.002_f64;
+        let tiny_snap = lattice_snapshot(2, (tiny_l * 0.5) as f32, 1.0e2, |_| true);
+        let tiny_idx = SpatialIndex::build(&tiny_snap);
+        let tiny_res = cast_compound_periodic_ray(
+            &tiny_snap,
+            &tiny_idx,
+            [0.0, 0.5 * tiny_l, 0.5 * tiny_l],
+            [1.0, 0.0, 0.0],
+            3.5 * tiny_l,
+            0.0,
+            false,
+        );
+        assert!(tiny_res.periodic && tiny_res.n_wraps == 4);
+        assert!((tiny_res.covered_length_kpc - 3.5 * tiny_l).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_compound_periodic_ray_sub_ulp_grazing_slab_continues() {
+        // Regression for sub-ULP corner/edge slabs rounding away in s_cum + seg_len:
+        // both cast_compound_periodic_ray and trace_voronoi_bisector_periodic must continue
+        // wrapping across the periodic box instead of truncating prematurely.
+        let l_100 = 100.0_f64;
+        let snap_100 = lattice_snapshot(2, 50.0, 1.0e-3, |_| true);
+        let idx_100 = SpatialIndex::build(&snap_100);
+        let origin_100 = [0.0, 3.0000000000000003e-13, 50.0];
+        let dir_raw: [f64; 3] = [1.0, 0.2, 0.0];
+        let norm = (dir_raw[0] * dir_raw[0] + dir_raw[1] * dir_raw[1]).sqrt();
+        let dir_unit = [dir_raw[0] / norm, dir_raw[1] / norm, 0.0];
+        let len_100 = 25_600.0_f64;
+
+        let res_100 = cast_compound_periodic_ray(
+            &snap_100,
+            &idx_100,
+            origin_100,
+            dir_raw,
+            len_100,
+            0.0,
+            false,
+        );
+        assert!(res_100.periodic && !res_100.truncated);
+        assert!((res_100.total_length_kpc - len_100).abs() < 1e-9);
+        assert!((res_100.covered_length_kpc - len_100).abs() < 1e-6);
+
+        let vor_100 = idx_100.trace_voronoi_bisector_periodic(
+            &snap_100,
+            origin_100,
+            dir_unit,
+            len_100,
+            Some(([0.0; 3], l_100)),
+        );
+        let vor_100_len: f64 = vor_100.iter().map(|c| c.2).sum();
+        assert!(
+            (vor_100_len - len_100).abs() < 1e-6,
+            "100 kpc Voronoi grazing ray truncated: {vor_100_len} vs {len_100}"
+        );
+
+        // Large 300 Mpc box case where sub-ULP slab occurs around 67.3 Mpc.
+        let l_300m = 300_000.0_f64;
+        let snap_300m = lattice_snapshot(2, (l_300m * 0.5) as f32, 1.0e-6, |_| true);
+        let idx_300m = SpatialIndex::build(&snap_300m);
+        let origin_300m = [0.0, 1e-9, 150_000.0];
+        let len_300m = 76_800_000.0_f64;
+        let vor_300m = idx_300m.trace_voronoi_bisector_periodic(
+            &snap_300m,
+            origin_300m,
+            dir_unit,
+            len_300m,
+            Some(([0.0; 3], l_300m)),
+        );
+        let vor_300m_len: f64 = vor_300m.iter().map(|c| c.2).sum();
+        assert!(
+            (vor_300m_len - len_300m).abs() < 1e-2,
+            "300 Mpc Voronoi grazing ray truncated: {vor_300m_len} vs {len_300m}"
+        );
     }
 }
