@@ -28,8 +28,10 @@ import dataclasses
 import json
 import mmap
 import os
+import stat
 import struct
 import sys
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -339,8 +341,34 @@ def canonical_key(object_id: str, level: int = 0, field: str = "density") -> str
     return f"{obj}/L{lvl}/{fld}"
 
 
+def _atomic_write_bytes(path: Path, chunks: Sequence[bytes]) -> None:
+    """Atomically write ``chunks`` to ``path`` via a unique sibling temp file + fsync."""
+    raw_path = str(path)
+    if not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError(f"invalid output path: {path!r}")
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for chunk in chunks:
+                fh.write(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def parse_canonical_key(key: str) -> tuple[str, int, str]:
     """Parse ``{object_id}/L{level}/{field}`` into ``(object_id, level, field)``."""
+    if not isinstance(key, str):
+        raise ValueError(f"canonical key must be a string, got {type(key).__name__}")
     parts = key.rsplit("/", 2)
     if (
         len(parts) != 3
@@ -409,7 +437,7 @@ def downsample_volume(cube: np.ndarray, target_dim: int = DEFAULT_TARGET_DIM) ->
     ``2x2x2`` spatial block-averaging stages (``256 -> 128 -> 64``).
     If the input is already ``target_dim^3``, returns a contiguous uint8 copy.
     """
-    if target_dim <= 0 or target_dim > 0xFFFF:
+    if isinstance(target_dim, bool) or not isinstance(target_dim, int) or target_dim <= 0 or target_dim > 0xFFFF:
         raise ValueError(f"target_dim must be in [1, 65535], got {target_dim}")
     arr, channels = _validate_cube(cube)
     dx, dy, dz = arr.shape[:3]
@@ -453,8 +481,14 @@ def downsample_volume(cube: np.ndarray, target_dim: int = DEFAULT_TARGET_DIM) ->
 
 def compress_payload(raw_bytes: bytes, codec: int, level: int = DEFAULT_COMPRESSION_LEVEL) -> bytes:
     """Deterministically compress ``raw_bytes`` using the selected codec."""
+    if not isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+        raise ValueError(f"raw_bytes must be bytes-like, got {type(raw_bytes).__name__}")
+    if isinstance(codec, bool) or not isinstance(codec, int):
+        raise ValueError(f"unsupported codec id: {codec!r}")
+    if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 9):
+        raise ValueError(f"compression_level must be an integer in [0, 9], got {level!r}")
     if codec == CODEC_NONE:
-        return raw_bytes
+        return bytes(raw_bytes)
     if codec == CODEC_ZLIB:
         return zlib.compress(raw_bytes, level=level)
     raise ValueError(f"unsupported codec id: {codec}")
@@ -462,12 +496,22 @@ def compress_payload(raw_bytes: bytes, codec: int, level: int = DEFAULT_COMPRESS
 
 def decompress_payload(compressed_bytes: bytes, codec: int, expected_raw_len: int) -> bytes:
     """Decompress payload with bounded output length and trailing-byte rejection."""
+    if not isinstance(compressed_bytes, (bytes, bytearray, memoryview)):
+        raise PackFormatError(f"compressed_bytes must be bytes-like, got {type(compressed_bytes).__name__}")
+    if isinstance(codec, bool) or not isinstance(codec, int):
+        raise PackFormatError(f"unsupported codec id: {codec!r}")
+    if isinstance(expected_raw_len, bool) or not isinstance(expected_raw_len, int):
+        raise PackFormatError(f"expected_raw_len must be an integer, got {expected_raw_len!r}")
+    if len(compressed_bytes) > MAX_ENTRY_COMPRESSED_BYTES:
+        raise PackFormatError(
+            f"entry compressed_len {len(compressed_bytes)} exceeds safety limit {MAX_ENTRY_COMPRESSED_BYTES}"
+        )
     if expected_raw_len < 0 or expected_raw_len > MAX_ENTRY_RAW_BYTES:
         raise PackFormatError(
             f"entry raw_len {expected_raw_len} exceeds safety limit {MAX_ENTRY_RAW_BYTES}"
         )
     if codec == CODEC_NONE:
-        raw = compressed_bytes
+        raw = bytes(compressed_bytes)
     elif codec == CODEC_ZLIB:
         try:
             decompressor = zlib.decompressobj()
@@ -540,10 +584,15 @@ def build_pack(
     """Downsample ``items`` to ``target_dim^3`` and write a deterministic CGSPACK1 archive."""
     if codec not in CODEC_NAME_TO_ID:
         raise ValueError(f"unknown codec {codec!r}; expected one of {sorted(CODEC_NAME_TO_ID)}")
-    if not (0 <= compression_level <= 9):
+    if isinstance(target_dim, bool) or not isinstance(target_dim, int) or not (1 <= target_dim <= 0xFFFF):
+        raise ValueError(f"target_dim must be in [1, 65535], got {target_dim!r}")
+    if isinstance(compression_level, bool) or not isinstance(compression_level, int) or not (0 <= compression_level <= 9):
         raise ValueError(f"compression_level must be in [0, 9], got {compression_level}")
     if len(items) > MAX_ENTRIES:
         raise ValueError(f"entry count {len(items)} exceeds MAX_ENTRIES={MAX_ENTRIES}")
+    raw_out = str(output_path)
+    if not raw_out.strip() or "\x00" in raw_out:
+        raise ValueError(f"invalid output_path: {output_path!r}")
 
     codec_id = CODEC_NAME_TO_ID[codec]
 
@@ -644,17 +693,11 @@ def build_pack(
         toc_crc32,
         0,  # reserved
     )
-    assert len(header_bytes) == HEADER_SIZE
+    if len(header_bytes) != HEADER_SIZE:
+        raise PackFormatError(f"internal error: header size {len(header_bytes)} != {HEADER_SIZE}")
 
-    out_path = Path(output_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
-    with tmp_path.open("wb") as fh:
-        fh.write(header_bytes)
-        for chunk in payload_chunks:
-            fh.write(chunk)
-        fh.write(toc_bytes)
-    os.replace(tmp_path, out_path)
+    out_path = Path(raw_out)
+    _atomic_write_bytes(out_path, [header_bytes, *payload_chunks, toc_bytes])
 
     total_src = sum(o.source_raw_bytes for o in object_reports)
     total_prev = sum(o.preview_raw_bytes for o in object_reports)
@@ -689,17 +732,26 @@ class PackReader:
     """Zero-copy mmap reader for canonical CGSPACK1 archives with O(log N) binary-search TOC."""
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
-        self.path = Path(path)
+        raw_path = str(path)
+        if not raw_path.strip() or "\x00" in raw_path:
+            raise ValueError(f"invalid pack path: {path!r}")
+        self.path = Path(raw_path)
+        if not stat.S_ISREG(self.path.stat().st_mode):
+            raise PackFormatError(f"pack path is not a regular file: {self.path}")
         self._fh = self.path.open("rb")
-        self._file_size = os.fstat(self._fh.fileno()).st_size
-        if self._file_size < HEADER_SIZE:
-            self._fh.close()
-            raise PackFormatError(
-                f"file too small ({self._file_size} bytes) to contain {HEADER_SIZE}-byte CGSPACK1 header"
-            )
-        self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
-        self._buf = memoryview(self._mm)
+        self._mm = None
+        self._buf = None
         try:
+            st = os.fstat(self._fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise PackFormatError(f"pack path is not a regular file: {self.path}")
+            self._file_size = st.st_size
+            if self._file_size < HEADER_SIZE:
+                raise PackFormatError(
+                    f"file too small ({self._file_size} bytes) to contain {HEADER_SIZE}-byte CGSPACK1 header"
+                )
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            self._buf = memoryview(self._mm)
             self.header = self._parse_and_validate_header()
             self._entries: list[TocEntry] = self._parse_and_validate_toc()
             self._sort_keys: list[tuple[bytes, int, bytes]] = [e.sort_key for e in self._entries]
@@ -916,13 +968,23 @@ class PackReader:
         field: str | None = None,
     ) -> TocEntry | None:
         """O(log N) binary-search lookup by ``(object_id, level, field)`` or ``object_id/L{level}/field``."""
+        if (level is None) != (field is None):
+            raise ValueError("level and field must both be provided or both omitted")
         if level is not None and field is not None:
-            if not isinstance(key_or_object_id, str):
-                raise TypeError("object_id must be str when level and field are provided")
-            target = (key_or_object_id.encode("utf-8"), int(level), field.encode("utf-8"))
+            if not isinstance(key_or_object_id, str) or not isinstance(field, str):
+                raise TypeError("object_id and field must be str when level and field are provided")
+            if isinstance(level, bool) or not isinstance(level, int) or not (0 <= level <= 0xFFFF):
+                raise ValueError(f"level must be an integer in [0, 65535], got {level!r}")
+            target = (key_or_object_id.encode("utf-8"), level, field.encode("utf-8"))
         elif isinstance(key_or_object_id, tuple):
+            if len(key_or_object_id) != 3:
+                raise ValueError(f"key tuple must have 3 elements (object_id, level, field), got {len(key_or_object_id)}")
             obj, lvl, fld = key_or_object_id
-            target = (obj.encode("utf-8"), int(lvl), fld.encode("utf-8"))
+            if not isinstance(obj, str) or not isinstance(fld, str):
+                raise TypeError("object_id and field in key tuple must be str")
+            if isinstance(lvl, bool) or not isinstance(lvl, int) or not (0 <= lvl <= 0xFFFF):
+                raise ValueError(f"level must be an integer in [0, 65535], got {lvl!r}")
+            target = (obj.encode("utf-8"), lvl, fld.encode("utf-8"))
         else:
             obj, lvl, fld = parse_canonical_key(key_or_object_id)
             target = (obj.encode("utf-8"), lvl, fld.encode("utf-8"))
@@ -1019,6 +1081,8 @@ def verify_pack(
     lookup_iterations: int = 200,
 ) -> PackVerifyReport:
     """Validate header, sorted TOC, non-overlapping ranges, all CRCs, and TOC lookup speed."""
+    if isinstance(lookup_iterations, bool) or not isinstance(lookup_iterations, int) or lookup_iterations < 0:
+        raise ValueError(f"lookup_iterations must be a non-negative integer, got {lookup_iterations!r}")
     with PackReader(path) as reader:
         entries = list(reader.iter_entries())
         total_raw = 0
@@ -1098,6 +1162,12 @@ def verify_pack(
 
 def _infer_raw_shape(byte_len: int, raw_shape: tuple[int, ...] | None) -> tuple[int, ...]:
     if raw_shape is not None:
+        if len(raw_shape) not in (3, 4):
+            raise ValueError(f"invalid raw_shape {raw_shape!r}; expected (D,H,W) or (D,H,W,C)")
+        if any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in raw_shape):
+            raise ValueError(f"invalid raw_shape {raw_shape!r}; dimensions must be positive integers")
+        if len(raw_shape) == 4 and raw_shape[3] not in (2, 3, 4):
+            raise ValueError(f"invalid raw_shape {raw_shape!r}; 4D channel count must be 2, 3, or 4")
         expected = 1
         for d in raw_shape:
             expected *= d
@@ -1130,20 +1200,39 @@ def load_volume_file(
     raw_shape: tuple[int, ...] | None = None,
 ) -> list[VolumeItem]:
     """Load one or more uint8 volume cubes from ``.npy``, ``.npz``, or ``.raw``/``.bin``."""
-    p = Path(path)
+    raw_path = str(path)
+    if not raw_path.strip() or "\x00" in raw_path:
+        raise ValueError(f"invalid volume path: {path!r}")
+    p = Path(raw_path)
+    st = p.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"volume path is not a regular file: {p}")
     obj_name = object_id or p.stem
     suffix = p.suffix.lower()
 
     if suffix == ".npy":
+        if st.st_size > MAX_ENTRY_RAW_BYTES + 1024 * 1024:
+            raise ValueError(f"npy file {p} size {st.st_size} exceeds safety limit")
         arr = np.load(p, allow_pickle=False)
         return [VolumeItem(object_id=obj_name, cube=arr, level=level, field=field)]
     if suffix == ".npz":
         items: list[VolumeItem] = []
         with np.load(p, allow_pickle=False) as zf:
+            zf_zip = getattr(zf, "zip", None)
+            if zf_zip is not None:
+                for info in zf_zip.infolist():
+                    if info.file_size > MAX_ENTRY_RAW_BYTES + 1024 * 1024:
+                        raise ValueError(
+                            f"npz member {info.filename!r} uncompressed size {info.file_size} exceeds safety limit"
+                        )
             for key in sorted(zf.files):
                 items.append(VolumeItem(object_id=obj_name, cube=zf[key], level=level, field=key))
         return items
     if suffix in (".raw", ".bin", ".u8"):
+        if st.st_size > MAX_ENTRY_RAW_BYTES:
+            raise ValueError(
+                f"raw volume file {p} size {st.st_size} exceeds safety limit {MAX_ENTRY_RAW_BYTES}"
+            )
         data = p.read_bytes()
         shape = _infer_raw_shape(len(data), raw_shape)
         arr = np.frombuffer(data, dtype=np.uint8).reshape(shape).copy()
@@ -1158,8 +1247,12 @@ def generate_synthetic_halo_cube(
     seed: int = 42,
 ) -> np.ndarray:
     """Generate a deterministic, realistic sparse radial halo u8/RGBA volume cube."""
-    if isinstance(dim, bool) or dim <= 0:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
         raise ValueError(f"synthetic cube dim must be positive, got {dim}")
+    if isinstance(channels, bool) or channels not in (1, 4):
+        raise ValueError(f"synthetic generator supports channels=1 or 4, got {channels}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"synthetic seed must be an integer, got {seed!r}")
     rng = np.random.default_rng(seed)
     axis = np.linspace(-1.0, 1.0, dim, dtype=np.float32)
     zz, yy, xx = np.meshgrid(axis, axis, axis, indexing="ij")
@@ -1172,8 +1265,6 @@ def generate_synthetic_halo_cube(
     base_u8 = np.rint(field * 255.0).astype(np.uint8)
     if channels == 1:
         return np.ascontiguousarray(base_u8)
-    if channels != 4:
-        raise ValueError(f"synthetic generator supports channels=1 or 4, got {channels}")
     rgba = np.zeros((dim, dim, dim, 4), dtype=np.uint8)
     rgba[..., 0] = base_u8
     rgba[..., 1] = np.clip((base_u8.astype(np.uint16) * 3) // 4, 0, 255).astype(np.uint8)
@@ -1239,7 +1330,10 @@ def format_verify_summary(report: PackVerifyReport) -> str:
 def _parse_raw_shape(spec: str | None) -> tuple[int, ...] | None:
     if not spec:
         return None
-    parts = [int(x.strip()) for x in spec.split(",") if x.strip()]
+    tokens = [x.strip() for x in spec.split(",")]
+    if any(not tok for tok in tokens):
+        raise ValueError(f"invalid --raw-shape {spec!r}; expected D,H,W or D,H,W,C")
+    parts = [int(tok) for tok in tokens]
     if len(parts) not in (3, 4) or any(p <= 0 for p in parts):
         raise ValueError(f"invalid --raw-shape {spec!r}; expected D,H,W or D,H,W,C")
     if len(parts) == 4 and parts[3] not in (2, 3, 4):
@@ -1346,22 +1440,44 @@ def _collect_inputs(args: argparse.Namespace) -> list[VolumeItem]:
     items: list[VolumeItem] = []
 
     if args.manifest:
+        if "\x00" in args.manifest:
+            raise ValueError("manifest path must not contain NUL bytes")
         manifest_path = Path(args.manifest)
+        manifest_root = manifest_path.parent.resolve()
         entries = json.loads(manifest_path.read_text(encoding="utf-8"))
         if not isinstance(entries, list):
             raise ValueError("manifest JSON must be a list of object entries")
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].strip():
                 raise ValueError("each manifest entry must be an object with a non-empty string 'path'")
-            p = Path(entry["path"])
+            entry_path_str = entry["path"]
+            if "\x00" in entry_path_str:
+                raise ValueError("manifest entry 'path' must not contain NUL bytes")
+            p = Path(entry_path_str)
             if not p.is_absolute():
-                p = manifest_path.parent / p
+                resolved = (manifest_path.parent / p).resolve()
+                try:
+                    resolved.relative_to(manifest_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"manifest entry path escapes manifest directory: {entry_path_str!r}"
+                    ) from exc
+                p = resolved
+            raw_obj_id = entry.get("object_id")
+            if raw_obj_id is not None and not isinstance(raw_obj_id, str):
+                raise ValueError("manifest entry 'object_id' must be a string")
+            raw_field = entry.get("field")
+            if raw_field is not None and not isinstance(raw_field, str):
+                raise ValueError("manifest entry 'field' must be a string")
+            raw_level = entry.get("level") if "level" in entry and entry["level"] is not None else args.lod_level
+            if isinstance(raw_level, bool) or not isinstance(raw_level, int):
+                raise ValueError(f"manifest entry 'level' must be an integer, got {raw_level!r}")
             items.extend(
                 load_volume_file(
                     p,
-                    object_id=str(entry.get("object_id") or p.stem),
-                    level=int(entry.get("level", args.lod_level)),
-                    field=str(entry.get("field", args.field)),
+                    object_id=raw_obj_id or p.stem,
+                    level=raw_level,
+                    field=raw_field if raw_field is not None else args.field,
                     raw_shape=raw_shape,
                 )
             )
@@ -1422,7 +1538,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         payload = report.to_dict()
         if args.json_report:
-            Path(args.json_report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            try:
+                _atomic_write_bytes(Path(args.json_report), [(json.dumps(payload, indent=2) + "\n").encode("utf-8")])
+            except (OSError, ValueError) as exc:
+                print(f"CGSPACK1 verify FAILED: {exc}", file=sys.stderr)
+                return 2
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -1460,8 +1580,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         payload = report.to_dict()
         if args.json_report:
-            Path(args.json_report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    except (PackFormatError, OSError, ValueError) as exc:
+            _atomic_write_bytes(Path(args.json_report), [(json.dumps(payload, indent=2) + "\n").encode("utf-8")])
+    except (PackFormatError, OSError, ValueError, TypeError) as exc:
         print(f"CGSPACK1 build FAILED: {exc}", file=sys.stderr)
         return 2
     if args.json:
