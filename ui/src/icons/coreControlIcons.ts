@@ -261,5 +261,6 @@ export function renderCoreControlGlassIcon(
   size = 16,
   className = '',
 ): string {
+  if (!Object.prototype.hasOwnProperty.call(CORE_CONTROL_GLASS_ICONS, name)) return '';
   return scopeControlGlassIconSvg(name, CORE_CONTROL_GLASS_ICONS[name], size, className);
 }

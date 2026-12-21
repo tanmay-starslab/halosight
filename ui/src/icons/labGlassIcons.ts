@@ -1129,8 +1129,8 @@ let labIconInstanceSeq = 0;
  * containers or across repeated sections) never collide on `url(#...)` resolution.
  */
 export function getLabGlassIcon(id: string, size = 28, scope?: string): string | null {
+  if (!Object.prototype.hasOwnProperty.call(LAB_GLASS_SPECS, id)) return null;
   const spec = LAB_GLASS_SPECS[id];
-  if (!spec) return null;
   const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 28;
   const safeScope = scope ? scope.replace(/[^a-zA-Z0-9_-]/g, '') : '';
   const instanceScope = safeScope ? `${safeScope}-i${++labIconInstanceSeq}` : `i${++labIconInstanceSeq}`;

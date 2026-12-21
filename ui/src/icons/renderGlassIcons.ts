@@ -655,5 +655,6 @@ export function renderControlGlassIcon(
   size = 16,
   className = '',
 ): string {
+  if (!Object.prototype.hasOwnProperty.call(RENDER_GLASS_ICONS, name)) return '';
   return scopeControlGlassIconSvg(name, RENDER_GLASS_ICONS[name], size, className);
 }
