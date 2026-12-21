@@ -390,6 +390,7 @@ impl SlurmBackend for SystemSlurmBackend {
     fn query_sacct(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
         let job_id = job_id.to_string();
         Box::pin(async move {
+            let job_id = validate_job_id(&job_id)?;
             let Some(bin) = find_executable_in_path("sacct") else {
                 return Err("sacct binary not found".to_string());
             };
@@ -440,6 +441,9 @@ impl SlurmBackend for SystemSlurmBackend {
             let script_str = script
                 .to_str()
                 .ok_or_else(|| "Script path is not valid UTF-8".to_string())?;
+            if script_str.starts_with('-') || has_disallowed_raw_char(script_str) {
+                return Err("Invalid sbatch script path".to_string());
+            }
             run_argv_command(bin, &["--parsable", script_str], SLURM_SUBMIT_TIMEOUT).await
         })
     }
@@ -447,6 +451,7 @@ impl SlurmBackend for SystemSlurmBackend {
     fn cancel_job(&self, job_id: &str) -> BoxFuture<'_, Result<String, String>> {
         let job_id = job_id.to_string();
         Box::pin(async move {
+            let job_id = validate_job_id(&job_id)?;
             let Some(bin) = find_executable_in_path("scancel") else {
                 return Err("scancel binary not found".to_string());
             };
@@ -693,7 +698,34 @@ fn contains_shell_metachar(s: &str) -> bool {
     contains_shell_metachar_with_options(s, false)
 }
 
+fn has_disallowed_raw_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || c == '\0' || (c.is_whitespace() && c != ' '))
+}
+
+fn normalize_optional_field<'a>(field: &str, raw: Option<&'a str>) -> Result<Option<&'a str>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if has_disallowed_raw_char(s) {
+        return Err(format!(
+            "Invalid {field}: control characters, null bytes, and non-space whitespace are not permitted"
+        ));
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
 fn validate_identifier(field: &str, raw: &str, max_len: usize, allow_dot: bool) -> Result<String, String> {
+    if has_disallowed_raw_char(raw) {
+        return Err(format!(
+            "Invalid {field}: control characters, null bytes, and non-space whitespace are not permitted"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err(format!(
@@ -702,6 +734,9 @@ fn validate_identifier(field: &str, raw: &str, max_len: usize, allow_dot: bool) 
     }
     if trimmed.starts_with('-') {
         return Err(format!("Invalid {field}: leading '-' is not permitted"));
+    }
+    if trimmed.contains("..") {
+        return Err(format!("Invalid {field}: '..' is not permitted"));
     }
     let valid = trimmed.chars().all(|c| {
         c.is_ascii_alphanumeric() || c == '-' || c == '_' || (allow_dot && c == '.')
@@ -717,11 +752,17 @@ fn validate_identifier(field: &str, raw: &str, max_len: usize, allow_dot: bool) 
 
 /// Validate Slurm walltime string: `HH:MM:SS` or `D-HH:MM:SS`.
 pub fn validate_walltime(raw: &str) -> Result<String, String> {
+    if has_disallowed_raw_char(raw) {
+        return Err("Invalid walltime: expected HH:MM:SS or D-HH:MM:SS".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 16 || contains_shell_metachar(trimmed) {
         return Err("Invalid walltime: expected HH:MM:SS or D-HH:MM:SS".to_string());
     }
     let (days, hms) = if let Some((d_str, rest)) = trimmed.split_once('-') {
+        if d_str.is_empty() || !d_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Invalid walltime day component".to_string());
+        }
         let d: u32 = d_str
             .parse()
             .map_err(|_| "Invalid walltime day component".to_string())?;
@@ -736,6 +777,12 @@ pub fn validate_walltime(raw: &str) -> Result<String, String> {
     let parts: Vec<&str> = hms.split(':').collect();
     if parts.len() != 3 {
         return Err("Invalid walltime: expected HH:MM:SS or D-HH:MM:SS".to_string());
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("Invalid walltime: components must contain only ASCII digits".to_string());
     }
     let hours: u32 = parts[0]
         .parse()
@@ -770,6 +817,11 @@ pub fn validate_walltime(raw: &str) -> Result<String, String> {
 }
 
 fn validate_safe_path_token(field: &str, raw: &str) -> Result<String, String> {
+    if has_disallowed_raw_char(raw) {
+        return Err(format!(
+            "Invalid {field}: shell metacharacters, control characters, and whitespace are not permitted"
+        ));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return Err(format!("Invalid {field}: must be 1..=256 characters"));
@@ -803,6 +855,9 @@ fn validate_sbatch_dir_path_for(field: &str, path: &Path) -> Result<String, Stri
         .ok_or_else(|| format!("Invalid {field}: path must be valid UTF-8"))?;
     if s.is_empty() {
         return Err(format!("Invalid {field}: path cannot be empty"));
+    }
+    if s.starts_with('-') {
+        return Err(format!("Invalid {field}: leading '-' is not permitted"));
     }
     if contains_shell_metachar_with_options(s, true)
         || s.chars()
@@ -1155,6 +1210,12 @@ fn validate_extra_args_with_roots(
     }
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
+        if has_disallowed_raw_char(arg) {
+            return Err(
+                "Invalid extra_args entry: shell metacharacters, control characters, and whitespace are not permitted"
+                    .to_string(),
+            );
+        }
         let trimmed = arg.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_EXTRA_ARG_LEN {
             return Err(format!(
@@ -1204,6 +1265,12 @@ fn validate_custom_python_tokens_with_roots(
     working_dir: &Path,
     allowed: &[PathBuf],
 ) -> Result<Vec<String>, String> {
+    if has_disallowed_raw_char(raw) {
+        return Err(
+            "Invalid python_command: shell metacharacters and control characters are not permitted"
+                .to_string(),
+        );
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PYTHON_CMD_LEN {
         return Err(format!(
@@ -1304,6 +1371,12 @@ fn validate_modules(raw: Option<&[String]>) -> Result<Vec<String>, String> {
     }
     let mut out = Vec::with_capacity(mods.len());
     for m in mods {
+        if has_disallowed_raw_char(m) {
+            return Err(
+                "Invalid module name: shell metacharacters and whitespace are not permitted"
+                    .to_string(),
+            );
+        }
         let trimmed = m.trim();
         if trimmed.is_empty() {
             continue;
@@ -1380,22 +1453,22 @@ fn validate_sbatch_spec_with_data_roots(
     }
 
     let default_name = format!("halosight_{toolkit}");
-    let job_name = match req.job_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let job_name = match normalize_optional_field("job_name", req.job_name.as_deref())? {
         Some(n) => validate_identifier("job_name", n, 64, false)?,
         None => default_name,
     };
 
-    let partition = match req.partition.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let partition = match normalize_optional_field("partition", req.partition.as_deref())? {
         Some(p) => validate_identifier("partition", p, 64, true)?,
         None => "public".to_string(),
     };
 
-    let account = match req.account.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let account = match normalize_optional_field("account", req.account.as_deref())? {
         Some(a) => Some(validate_identifier("account", a, 64, false)?),
         None => None,
     };
 
-    let qos = match req.qos.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let qos = match normalize_optional_field("qos", req.qos.as_deref())? {
         Some(q) => Some(validate_identifier("qos", q, 64, false)?),
         None => None,
     };
@@ -1425,7 +1498,7 @@ fn validate_sbatch_spec_with_data_roots(
         return Err("Invalid gpus: must be between 0 and 16".to_string());
     }
 
-    let gpu_type = match req.gpu_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let gpu_type = match normalize_optional_field("gpu_type", req.gpu_type.as_deref())? {
         Some(gt) => {
             if gpus == 0 {
                 return Err("Invalid gpu_type: set gpus >= 1 when specifying a GPU type".to_string());
@@ -1435,20 +1508,23 @@ fn validate_sbatch_spec_with_data_roots(
         None => None,
     };
 
-    let walltime = match req.walltime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let walltime = match normalize_optional_field("walltime", req.walltime.as_deref())? {
         Some(wt) => validate_walltime(wt)?,
         None => "02:00:00".to_string(),
     };
 
-    let output_dir =
-        resolve_safe_output_dir_with_roots(req.output_dir.as_deref(), default_jobs_dir, &allowed)?;
-    let working_dir = match req.working_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let output_dir = resolve_safe_output_dir_with_roots(
+        normalize_optional_field("output_dir", req.output_dir.as_deref())?,
+        default_jobs_dir,
+        &allowed,
+    )?;
+    let working_dir = match normalize_optional_field("working_dir", req.working_dir.as_deref())? {
         Some(wd) => resolve_safe_output_dir_with_roots(Some(wd), default_jobs_dir, &allowed)
             .map_err(|e| e.replace("output_dir", "working_dir"))?,
         None => output_dir.clone(),
     };
 
-    let input_path = match req.input_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let input_path = match normalize_optional_field("input_path", req.input_path.as_deref())? {
         Some(ip) => Some(validate_confined_input_path_with_roots(
             "input_path",
             ip,
@@ -1460,7 +1536,7 @@ fn validate_sbatch_spec_with_data_roots(
     };
 
     let modules = validate_modules(req.modules.as_deref())?;
-    let conda_env = match req.conda_env.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let conda_env = match normalize_optional_field("conda_env", req.conda_env.as_deref())? {
         Some(env) => Some(validate_identifier("conda_env", env, 64, true)?),
         None => None,
     };
@@ -1475,12 +1551,7 @@ fn validate_sbatch_spec_with_data_roots(
     let custom_python_tokens = if toolkit == "custom_python" {
         let raw_cmd = req.python_command.as_deref().unwrap_or("");
         validate_custom_python_tokens_with_roots(raw_cmd, default_jobs_dir, &working_dir, &allowed)?
-    } else if req
-        .python_command
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
+    } else if normalize_optional_field("python_command", req.python_command.as_deref())?.is_some() {
         return Err(
             "python_command is only permitted when toolkit is 'custom_python'".to_string(),
         );
@@ -2063,16 +2134,30 @@ pub fn parse_sbatch_job_id(stdout: &str) -> Result<String, String> {
 }
 
 pub fn validate_job_id(raw: &str) -> Result<String, String> {
+    if has_disallowed_raw_char(raw) {
+        return Err(
+            "Invalid job ID: control characters, null bytes, and non-space whitespace are not permitted"
+                .to_string(),
+        );
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 32 {
         return Err("Invalid job ID: must be 1..=32 characters".to_string());
     }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '_')
-        || !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        return Err("Invalid job ID: must contain only ASCII digits (and optional '_' array suffix)".to_string());
+    let valid_shape = match trimmed.split_once('_') {
+        None => trimmed.bytes().all(|b| b.is_ascii_digit()),
+        Some((job, task)) => {
+            !job.is_empty()
+                && !task.is_empty()
+                && job.bytes().all(|b| b.is_ascii_digit())
+                && task.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    if !valid_shape {
+        return Err(
+            "Invalid job ID: must contain only ASCII digits (and optional '_<task>' array suffix)"
+                .to_string(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -2817,6 +2902,23 @@ pub async fn query_slurm_job_live_status(
     cluster: &SlurmClusterState,
     job_id: &str,
 ) -> SlurmJobLiveStatus {
+    if let Err(msg) = validate_job_id(job_id) {
+        return SlurmJobLiveStatus {
+            job_id: job_id.to_string(),
+            slurm_available: false,
+            binaries: SlurmBinariesStatus::default(),
+            queue_state: "invalid_job_id".to_string(),
+            exit_code: None,
+            queue_job: None,
+            script_path: None,
+            log_available: false,
+            stdout_path: None,
+            stderr_path: None,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            warnings: vec![msg],
+        };
+    }
     let backend_for_probe = cluster.backend.clone();
     let binaries = tokio::task::spawn_blocking(move || backend_for_probe.probe_binaries())
         .await
@@ -3941,5 +4043,133 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn validators_reject_boundary_control_chars_option_injection_and_malformed_ids() {
+        let jobs_dir = std::env::temp_dir().join("halosight-slurm-r7-audit");
+        let base = SbatchPreviewRequest {
+            toolkit: "yt".to_string(),
+            job_name: Some("valid_job".to_string()),
+            partition: Some("public".to_string()),
+            account: Some("grp_astro".to_string()),
+            qos: Some("debug".to_string()),
+            walltime: Some("02:00:00".to_string()),
+            ..Default::default()
+        };
+        assert!(validate_sbatch_spec(&base, &jobs_dir).is_ok());
+
+        // Valid ASCII space trimming still works
+        let mut spaced = base.clone();
+        spaced.partition = Some(" public ".to_string());
+        spaced.job_name = Some(" my_job ".to_string());
+        assert!(validate_sbatch_spec(&spaced, &jobs_dir).is_ok());
+
+        // Reject boundary/embedded newlines, tabs, control chars, null bytes, U+2028
+        for bad in [
+            "public\n",
+            "\npublic",
+            "public\r\n",
+            "public\t",
+            "public\x0b",
+            "public\0",
+            "public\u{2028}",
+            "\n",
+            "\0",
+            "\t",
+            "-flag",
+            "a..b",
+        ] {
+            let mut r = base.clone();
+            r.partition = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "partition accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.job_name = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "job_name accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.account = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "account accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.qos = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "qos accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.conda_env = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "conda_env accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.gpus = Some(1);
+            r.gpu_type = Some(bad.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "gpu_type accepted {bad:?}");
+
+            let mut r = base.clone();
+            r.modules = Some(vec![bad.to_string()]);
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "module accepted {bad:?}");
+        }
+
+        for bad_opt in ["\n", "\0", "\t", "sub\n", "sub\0", "-out"] {
+            let mut r = base.clone();
+            r.output_dir = Some(bad_opt.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "output_dir accepted {bad_opt:?}");
+
+            let mut r = base.clone();
+            r.working_dir = Some(bad_opt.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "working_dir accepted {bad_opt:?}");
+
+            let mut r = base.clone();
+            r.input_path = Some(bad_opt.to_string());
+            assert!(validate_sbatch_spec(&r, &jobs_dir).is_err(), "input_path accepted {bad_opt:?}");
+        }
+
+        // Reject newline/null in extra_args, custom_python, and python_command on non-custom toolkit
+        let mut r_extra = base.clone();
+        r_extra.extra_args = Some(vec!["--flag\n".to_string()]);
+        assert!(validate_sbatch_spec(&r_extra, &jobs_dir).is_err());
+
+        let mut r_py = base.clone();
+        r_py.toolkit = "custom_python".to_string();
+        r_py.python_command = Some("scripts/run.py\n".to_string());
+        assert!(validate_sbatch_spec(&r_py, &jobs_dir).is_err());
+
+        let mut r_non_custom = base.clone();
+        r_non_custom.python_command = Some("\n".to_string());
+        assert!(validate_sbatch_spec(&r_non_custom, &jobs_dir).is_err());
+
+        // Signed / newline walltimes rejected
+        for bad_wt in ["+2:00:00", "+1-02:00:00", "02:+0:00", "02:00:00\n", "\n02:00:00", "02:00:00\0"] {
+            assert!(validate_walltime(bad_wt).is_err(), "walltime accepted {bad_wt:?}");
+        }
+
+        // Strict Slurm job ID shape
+        assert!(validate_job_id("123456").is_ok());
+        assert!(validate_job_id("123456_7").is_ok());
+        for bad_id in ["12345_", "_12345", "12345__0", "-12345", "12345\n", "12345\0", "123;id"] {
+            assert!(validate_job_id(bad_id).is_err(), "job_id accepted {bad_id:?}");
+        }
+
+        // Dir path helper rejects leading '-'
+        assert!(validate_sbatch_dir_path(Path::new("-bad_dir")).is_err());
+
+        // POSIX single-quote escaping helper neutralizes embedded single quotes
+        assert_eq!(shell_quote_safe("a'b"), "'a'\\''b'");
+    }
+
+    #[tokio::test]
+    async fn system_backend_and_live_status_reject_malformed_job_ids_and_paths() {
+        let backend = SystemSlurmBackend;
+        assert!(backend.cancel_job("-u root").await.is_err());
+        assert!(backend.cancel_job("123;id").await.is_err());
+        assert!(backend.query_sacct("-j 1").await.is_err());
+        assert!(backend.submit_sbatch(Path::new("-evil.sbatch")).await.is_err());
+
+        let dir = crate::test_temp::unique_test_dir("cgs-slurm-invalid-live");
+        let cluster = SlurmClusterState::new(dir.clone());
+        let live = query_slurm_job_live_status(&cluster, "123;id").await;
+        assert_eq!(live.queue_state, "invalid_job_id");
+        assert!(!live.warnings.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
