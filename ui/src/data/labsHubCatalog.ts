@@ -1315,18 +1315,24 @@ export function filterLabsHubEntries(
   query: string,
 ): LabHubEntry[] {
   const pool = Array.isArray(entries) ? entries : [];
+  if (category !== undefined && category !== null && typeof category !== 'string') {
+    return [];
+  }
+  const normalizedCategory = typeof category === 'string' ? category.trim() : 'all';
   const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const tokens = normalizedQuery.length > 0 ? normalizedQuery.split(/\s+/).filter(Boolean) : [];
   const seenIds = new Set<string>();
   const out: LabHubEntry[] = [];
   for (const entry of pool) {
     if (!entry || typeof entry !== 'object') continue;
-    const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
+    const rawId = typeof entry.id === 'string' ? entry.id.trim().toLowerCase() : '';
     if (rawId) {
       if (seenIds.has(rawId)) continue;
       seenIds.add(rawId);
     }
-    if (category && category !== 'all' && entry.category !== category) continue;
+    if (normalizedCategory && normalizedCategory !== 'all' && entry.category !== normalizedCategory) {
+      continue;
+    }
     if (tokens.length === 0) {
       out.push(entry);
       continue;
@@ -1375,6 +1381,9 @@ export function resolveFocusTrapTarget<T>(
   }
   if (!shiftKey && active === last) {
     return first;
+  }
+  if (focusables.indexOf(active) === -1) {
+    return shiftKey ? last : first;
   }
   return null;
 }

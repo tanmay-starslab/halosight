@@ -10,34 +10,63 @@ import { normalizeToolkitId } from '../lib/toolkitIds';
 
 export const LAB_FAVORITES_STORAGE_KEY = 'halosight.starredLabs.v1';
 
+const MAX_FAVORITES_STORAGE_BYTES = 128 * 1024;
+
 type FavoritesListener = (ids: ReadonlySet<string>) => void;
 
 const listeners = new Set<FavoritesListener>();
 const boundWindows = new WeakSet<object>();
 let memoryFavorites: Set<string> | null = null;
 
-function parseFavoritesPayload(raw: string | null): Set<string> {
+interface ParsedFavoritesPayload {
+  favorites: Set<string>;
+  needsRepair: boolean;
+}
+
+function utf8ByteLength(value: string): number {
+  return typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(value).byteLength : value.length;
+}
+
+function parseFavoritesPayload(raw: string | null): ParsedFavoritesPayload {
   const next = new Set<string>();
-  if (!raw) return next;
+  if (raw === null) return { favorites: next, needsRepair: false };
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_FAVORITES_STORAGE_BYTES) {
+    return { favorites: next, needsRepair: true };
+  }
+  if (utf8ByteLength(raw) > MAX_FAVORITES_STORAGE_BYTES) {
+    return { favorites: next, needsRepair: true };
+  }
+  let needsRepair = false;
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      for (const item of parsed) {
-        if (typeof item === 'string' && item.trim().length > 0) {
-          const norm = normalizeFavoriteKey(item);
-          if (norm) next.add(norm);
-        }
+    if (!Array.isArray(parsed)) {
+      return { favorites: next, needsRepair: true };
+    }
+    for (const item of parsed) {
+      if (typeof item !== 'string') {
+        needsRepair = true;
+        continue;
       }
+      const norm = normalizeFavoriteKey(item);
+      if (!norm) {
+        needsRepair = true;
+        continue;
+      }
+      if (item !== norm || next.has(norm)) {
+        needsRepair = true;
+      }
+      next.add(norm);
     }
   } catch {
-    // Corrupted JSON: fall back cleanly to empty set.
+    // Corrupted JSON: fall back cleanly to empty set and flag storage for repair.
+    return { favorites: next, needsRepair: true };
   }
-  return next;
+  return { favorites: next, needsRepair };
 }
 
 function notifyListeners(next: ReadonlySet<string>): void {
   const snapshot: ReadonlySet<string> = new Set(next);
-  for (const fn of listeners) {
+  for (const fn of Array.from(listeners)) {
     try {
       fn(snapshot);
     } catch {
@@ -52,26 +81,35 @@ function notifyListeners(next: ReadonlySet<string>): void {
  * StudioWorkspace cards share identical starred state without double-counting.
  */
 export function normalizeFavoriteKey(id: string): string {
+  if (typeof id !== 'string') return '';
   const clean = id.trim();
   if (!clean) return '';
-  if (clean.startsWith('toolkit:')) {
-    const rawTk = clean.slice('toolkit:'.length);
+  if (clean.toLowerCase().startsWith('toolkit:')) {
+    const rawTk = clean.slice('toolkit:'.length).trim();
+    if (!rawTk) return '';
     const canonical = normalizeToolkitId(rawTk);
-    return canonical ? `toolkit:${canonical}` : clean;
+    return canonical ? `toolkit:${canonical}` : `toolkit:${rawTk}`;
   }
   const canonical = normalizeToolkitId(clean);
   return canonical ? `toolkit:${canonical}` : clean;
 }
 
 function handleStorageEvent(ev: StorageEvent): void {
+  try {
+    if (ev.storageArea && typeof localStorage !== 'undefined' && ev.storageArea !== localStorage) {
+      return;
+    }
+  } catch {
+    // Ignore restricted localStorage access errors.
+  }
   if (ev.key !== null && ev.key !== LAB_FAVORITES_STORAGE_KEY) return;
   if (typeof ev.newValue === 'string') {
-    memoryFavorites = parseFavoritesPayload(ev.newValue);
+    memoryFavorites = parseFavoritesPayload(ev.newValue).favorites;
     notifyListeners(memoryFavorites);
     return;
   }
-  memoryFavorites = null;
-  notifyListeners(readStorage());
+  memoryFavorites = new Set();
+  notifyListeners(memoryFavorites);
 }
 
 function ensureStorageSyncBound(): void {
@@ -81,6 +119,21 @@ function ensureStorageSyncBound(): void {
   window.addEventListener('storage', handleStorageEvent);
 }
 
+function repairStoredFavorites(next: Set<string>): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (next.size === 0) {
+      if (typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(LAB_FAVORITES_STORAGE_KEY);
+      }
+    } else if (typeof localStorage.setItem === 'function') {
+      localStorage.setItem(LAB_FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(next)));
+    }
+  } catch {
+    // Quota exceeded or private mode: keep recovered in-memory state.
+  }
+}
+
 function readStorage(): Set<string> {
   ensureStorageSyncBound();
   if (memoryFavorites !== null) {
@@ -88,9 +141,13 @@ function readStorage(): Set<string> {
   }
   let next = new Set<string>();
   try {
-    if (typeof localStorage !== 'undefined') {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
       const raw = localStorage.getItem(LAB_FAVORITES_STORAGE_KEY);
-      next = parseFavoritesPayload(raw);
+      const parsed = parseFavoritesPayload(raw);
+      next = parsed.favorites;
+      if (parsed.needsRepair) {
+        repairStoredFavorites(next);
+      }
     }
   } catch {
     // Storage disabled: fall back cleanly to empty set.
@@ -103,7 +160,7 @@ function writeStorage(next: Set<string>): void {
   ensureStorageSyncBound();
   memoryFavorites = new Set(next);
   try {
-    if (typeof localStorage !== 'undefined') {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
       localStorage.setItem(LAB_FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(next)));
     }
   } catch {
@@ -113,11 +170,17 @@ function writeStorage(next: Set<string>): void {
 }
 
 export function favoriteKeyForLab(labId: string): string {
+  if (typeof labId !== 'string') return '';
   return normalizeFavoriteKey(labId);
 }
 
 export function favoriteKeyForToolkit(toolkitId: string): string {
-  return normalizeFavoriteKey(`toolkit:${toolkitId}`);
+  if (typeof toolkitId !== 'string') return '';
+  const trimmed = toolkitId.trim();
+  if (!trimmed) return '';
+  return normalizeFavoriteKey(
+    trimmed.toLowerCase().startsWith('toolkit:') ? trimmed : `toolkit:${trimmed}`,
+  );
 }
 
 export function getLabFavorites(): ReadonlySet<string> {
@@ -133,6 +196,7 @@ export function setLabFavorite(id: string, starred: boolean): boolean {
   const clean = normalizeFavoriteKey(id);
   if (!clean) return false;
   const current = readStorage();
+  if (current.has(clean) === starred) return starred;
   if (starred) {
     current.add(clean);
   } else {
@@ -166,6 +230,7 @@ export function resetLabFavoritesCacheForTests(): void {
 }
 
 export function subscribeLabFavorites(listener: FavoritesListener): () => void {
+  if (typeof listener !== 'function') return () => {};
   ensureStorageSyncBound();
   listeners.add(listener);
   return () => {
@@ -182,7 +247,8 @@ export function sortWithFavoritesFirst<T>(
   getKey: (item: T) => string,
   favorites: ReadonlySet<string> = getLabFavorites(),
 ): T[] {
-  if (favorites.size === 0) return items.slice();
+  if (!Array.isArray(items) || items.length === 0) return [];
+  if (!favorites || favorites.size === 0) return items.slice();
   const pinned: T[] = [];
   const rest: T[] = [];
   for (const item of items) {

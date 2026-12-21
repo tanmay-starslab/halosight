@@ -21,8 +21,12 @@ import {
   type LabListEntry,
   type LabsListPayload,
 } from '../lib/labClient';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  ModalFocusTrap,
+  isElementFocusable,
+  resolveModalOpenerElement,
+} from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { renderShellGlassIcon, type ShellGlassIconName } from '../icons/shellGlassIcons';
 import { bindRovingTablist, resolveRovingTabIndex, syncRovingTablistState } from '../lib/rovingTablist';
 import {
@@ -90,6 +94,7 @@ import {
 export interface FocusRestoreCandidate {
   isConnected: boolean;
   hidden?: boolean | 'until-found';
+  disabled?: boolean;
   tagName?: string;
   closest?: (selector: string) => unknown;
   focus: () => void;
@@ -105,8 +110,8 @@ export function resolveLabsHubRestoreFocusTarget<T extends FocusRestoreCandidate
     if (!el || !el.isConnected) return false;
     const tag = (el.tagName ?? '').toUpperCase();
     if (tag === 'BODY' || tag === 'HTML') return false;
-    if (el.hidden) return false;
-    if (el.closest && el.closest('[hidden]')) return false;
+    if (el.hidden || el.disabled) return false;
+    if (el.closest && el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
     if (isInsideClosingModal && isInsideClosingModal(el)) return false;
     if (isVisible && !isVisible(el)) return false;
     return true;
@@ -245,6 +250,10 @@ export class LabsHubModal {
   private _unsubBackends: (() => void) | null = null;
   private _unsubLabsList: (() => void) | null = null;
   private _unsubSettings: (() => void) | null = null;
+  private _unsubTablist: (() => void) | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
+  private _boundWindow: (Window & typeof globalThis) | null = null;
+  private _boundDocument: Document | null = null;
   private toolkitCategoryMap: Map<string, LabHubScienceCategory> | null = null;
   private openRafId: number | null = null;
   readonly el: HTMLElement;
@@ -292,7 +301,8 @@ export class LabsHubModal {
         this.positionWindowMenu(this.activeWindowMenuTrigger);
       }
     };
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this._boundWindow = window;
       window.addEventListener('resize', this.resizeHandler);
     }
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
@@ -601,6 +611,7 @@ export class LabsHubModal {
     this.windowMenuEl = this.el.querySelector<HTMLElement>('[data-slot="window-menu"]')!;
 
     this.el.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       const target = e.target as HTMLElement | null;
       if (
         !this.windowMenuEl.hidden &&
@@ -609,7 +620,9 @@ export class LabsHubModal {
       ) {
         this.closeWindowMenu({ restoreFocus: false });
       }
-      if (e.target === this.el) {
+    });
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) {
         this.close();
       }
     });
@@ -626,16 +639,7 @@ export class LabsHubModal {
 
     this.el.querySelector('[data-action="clear-filter"]')?.addEventListener('click', () => {
       uisfx.play('click');
-      this.activeCategory = 'all';
-      this.toolkitsOnly = false;
-      this.starredOnly = false;
-      this.searchQuery = '';
-      this.searchInput.value = '';
-      this.syncStarredFilterBtn();
-      this.syncToolkitsFilterBtn();
-      this.syncTabs();
-      this.renderGrid();
-      this.searchInput.focus();
+      this.resetFilters({ focusSearch: true });
     });
 
     this.starredFilterBtn.addEventListener('click', () => {
@@ -724,18 +728,33 @@ export class LabsHubModal {
       }
     });
 
-    this.searchInput.addEventListener('input', () => {
+    const syncSearchFromInput = () => {
+      if (this.destroyed) return;
+      if (this.searchInput.value === this.searchQuery) return;
       this.searchQuery = this.searchInput.value;
       this.renderGrid();
-    });
+    };
+    this.searchInput.addEventListener('input', syncSearchFromInput);
+    this.searchInput.addEventListener('search', syncSearchFromInput);
 
     this.searchInput.addEventListener('keydown', (e) => {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey
+      ) {
+        return;
+      }
       if (e.key === 'Enter' || e.key === 'ArrowDown') {
         const firstTarget =
           (!this.toolkitsEl.hidden
             ? this.toolkitsGridEl.querySelector<HTMLButtonElement>('[data-action="open-toolkit"]')
             : null) ??
-          (!this.toolkitsOnly
+          (!this.toolkitsOnly && !this.gridEl.hidden
             ? this.gridEl.querySelector<HTMLButtonElement>('.labs-hub-card')
             : null);
         if (firstTarget) {
@@ -752,6 +771,17 @@ export class LabsHubModal {
     // Arrow keys walk the rows (toolkits first, then tools); ArrowUp from the first row returns to search.
     // ArrowDown / ArrowUp on a window-mode menu trigger opens its menu directly.
     this.bodyEl.addEventListener('keydown', (e) => {
+      if (
+        e.defaultPrevented ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey
+      ) {
+        return;
+      }
       const targetEl = e.target as HTMLElement | null;
       const menuTrigger = targetEl?.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
       if (menuTrigger && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
@@ -766,10 +796,12 @@ export class LabsHubModal {
       const rows = Array.from(this.bodyEl.querySelectorAll<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card')).filter(
         (el) => !el.closest('[hidden]'),
       );
-      const next = rows[rows.indexOf(cur) + (e.key === 'ArrowDown' ? 1 : -1)];
+      const curIdx = rows.indexOf(cur);
+      if (curIdx < 0) return;
+      const next = rows[curIdx + (e.key === 'ArrowDown' ? 1 : -1)];
       e.preventDefault();
       (next ?? (e.key === 'ArrowUp' ? this.searchInput : cur)).focus();
-      next?.scrollIntoView({ block: 'nearest' });
+      next?.scrollIntoView?.({ block: 'nearest' });
     });
 
     this.windowMenuEl.addEventListener('click', (e) => {
@@ -807,10 +839,7 @@ export class LabsHubModal {
     });
 
     this.windowMenuEl.addEventListener('keydown', (e) => {
-      const items = Array.from(
-        this.windowMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
-      );
-      if (items.length === 0) return;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       switch (e.key) {
         case 'Escape':
           consumeEscapeEvent(e);
@@ -824,6 +853,11 @@ export class LabsHubModal {
         default:
           break;
       }
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      const items = Array.from(
+        this.windowMenuEl.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+      );
+      if (items.length === 0) return;
       const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
       const nextIdx = resolveRovingTabIndex(activeIdx >= 0 ? activeIdx : 0, items.length, e.key, 'vertical');
       if (nextIdx !== null) {
@@ -834,7 +868,7 @@ export class LabsHubModal {
     });
 
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    bindRovingTablist(this.tabsWrap, '[role="tab"]');
+    this._unsubTablist = bindRovingTablist(this.tabsWrap, '[role="tab"]');
 
     for (const btn of tabButtons) {
       btn.addEventListener('click', () => {
@@ -932,7 +966,24 @@ export class LabsHubModal {
     this.syncPhysicalIntuition(store.get().uiMode);
   }
 
+  private resetFilters(opts?: { focusSearch?: boolean }): void {
+    this.activeCategory = 'all';
+    this.toolkitsOnly = false;
+    this.starredOnly = false;
+    this.searchQuery = '';
+    this.searchInput.value = '';
+    this.bodyEl.scrollTop = 0;
+    this.syncStarredFilterBtn();
+    this.syncToolkitsFilterBtn();
+    this.syncTabs();
+    this.renderGrid();
+    if (opts?.focusSearch && !this.destroyed) {
+      this.searchInput.focus();
+    }
+  }
+
   private syncPhysicalIntuition(uiMode: 'explorer' | 'research'): void {
+    if (this.destroyed) return;
     const showOverride = readShowExplanationsOverride();
     const visible = shouldDisplayPhysicalIntuition(uiMode, showOverride, store.get().experienceMode);
     this.intuitionStripEl.hidden = !visible;
@@ -1113,6 +1164,7 @@ export class LabsHubModal {
   }
 
   private positionWindowMenu(trigger: HTMLButtonElement): void {
+    if (this.destroyed) return;
     const rect = trigger.getBoundingClientRect();
     const winEl = this.el.querySelector<HTMLElement>('.labs-hub-window');
     const winRect = winEl?.getBoundingClientRect();
@@ -1143,6 +1195,7 @@ export class LabsHubModal {
   }
 
   private openWindowMenu(trigger: HTMLButtonElement, focusTarget: 'first' | 'last' = 'first'): void {
+    if (this.destroyed) return;
     if (this.activeWindowMenuTrigger === trigger && !this.windowMenuEl.hidden) {
       this.closeWindowMenu({ restoreFocus: true });
       return;
@@ -1206,8 +1259,12 @@ export class LabsHubModal {
       this.windowMenuEl.hidden = true;
       this.windowMenuEl.innerHTML = '';
     }
-    if (opts?.restoreFocus && prevTrigger?.isConnected) {
-      prevTrigger.focus();
+    if (opts?.restoreFocus) {
+      if (prevTrigger && prevTrigger.isConnected && isElementFocusable(prevTrigger)) {
+        prevTrigger.focus();
+      } else if (this.openState && !this.destroyed) {
+        this.searchInput.focus();
+      }
     }
   }
 
@@ -1291,6 +1348,7 @@ export class LabsHubModal {
   }
 
   private renderGrid(): void {
+    if (this.destroyed) return;
     const hadMenuFocus =
       !this.windowMenuEl.hidden &&
       typeof document !== 'undefined' &&
@@ -1424,7 +1482,8 @@ export class LabsHubModal {
   }
 
   private handleKeydown(e: KeyboardEvent): void {
-    if (!this.openState) return;
+    if (!this.openState || this.destroyed) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
       if (!this.windowMenuEl.hidden) {
@@ -1468,25 +1527,24 @@ export class LabsHubModal {
       this.searchInput.focus();
       return;
     }
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    this.activeCategory = 'all';
-    this.toolkitsOnly = false;
-    this.starredOnly = false;
-    this.searchQuery = '';
-    this.searchInput.value = '';
-    this.syncStarredFilterBtn();
-    this.syncTabs();
-    this.renderGrid();
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    this.previouslyFocused = resolveModalOpenerElement(activeEl);
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    this.resetFilters();
     this.syncPhysicalIntuition(store.get().uiMode);
     void this.probeBackendsStatus(false);
     void this.probeLabsList(false);
 
     this.openState = true;
-    this.el.classList.add('open');
-    this.el.setAttribute('aria-hidden', 'false');
     // Register before ModalFocusTrap so Escape/Tab on an open window menu run before focus-trap wrapping.
-    document.addEventListener('keydown', this.keydownHandler, true);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._boundDocument = document;
+      document.addEventListener('keydown', this.keydownHandler, true);
+    }
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('popover-open');
     if (this.openRafId !== null) {
@@ -1510,25 +1568,25 @@ export class LabsHubModal {
     disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
     const shouldRestoreFocus = opts?.restoreFocus !== false && !opts?.silent;
-    const fallback = shouldRestoreFocus
-      ? document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]')
-      : null;
+    const fallback =
+      shouldRestoreFocus && typeof document !== 'undefined'
+        ? document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]')
+        : null;
     const target = shouldRestoreFocus
       ? resolveLabsHubRestoreFocusTarget(
           this.previouslyFocused,
           fallback,
           (el) => this.el.contains(el),
-          (el) => {
-            const style = window.getComputedStyle(el);
-            return style.display !== 'none' && style.visibility !== 'hidden';
-          },
+          (el) => isElementFocusable(el),
         )
       : null;
     this.focusTrap?.deactivate({ restoreFocus: shouldRestoreFocus && !target });
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    document.removeEventListener('keydown', this.keydownHandler, true);
+    const doc = this._boundDocument ?? (typeof document !== 'undefined' ? document : null);
+    doc?.removeEventListener?.('keydown', this.keydownHandler, true);
+    this._boundDocument = null;
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -1542,15 +1600,25 @@ export class LabsHubModal {
 
   destroy(): void {
     this.destroyed = true;
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('resize', this.resizeHandler);
-    }
+    const win = this._boundWindow ?? (typeof window !== 'undefined' ? window : null);
+    win?.removeEventListener?.('resize', this.resizeHandler);
+    this._boundWindow = null;
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
     }
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     this.close({ silent: true, restoreFocus: false });
+    const doc = this._boundDocument ?? (typeof document !== 'undefined' ? document : null);
+    doc?.removeEventListener?.('keydown', this.keydownHandler, true);
+    this._boundDocument = null;
+    this._unsubTablist?.();
+    this._unsubTablist = null;
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
+    this.activeWindowMenuTrigger = null;
+    this.previouslyFocused = null;
     disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;
