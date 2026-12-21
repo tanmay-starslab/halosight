@@ -1058,7 +1058,7 @@ pub fn build_sidecar_index(
     if let Some(reason) = shard_set.incomplete_reason() {
         return Err(SnapshotError::InvalidFormat(reason));
     }
-    let chunk_size = brick_cells.max(1);
+    let chunk_size = brick_cells.clamp(1, u32::MAX as usize);
     match shard_set.format {
         FileFormat::Hdf5 => {
             let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
@@ -1172,13 +1172,21 @@ fn bbox_center_and_half_extent(
         }
         span[a] = s;
         half[a] = 0.5 * s;
-        let c = lo + 0.5 * s;
-        let c = if c.is_finite() {
-            c
+        if periodic {
+            let lo_mod = lo.rem_euclid(box_size_kpc);
+            let lo_mod = if lo_mod >= box_size_kpc { 0.0 } else { lo_mod };
+            let c = lo_mod + half[a];
+            let wrapped = if c.is_finite() {
+                c.rem_euclid(box_size_kpc)
+            } else {
+                let half_mod = half[a].rem_euclid(box_size_kpc);
+                (lo_mod - (box_size_kpc - half_mod)).rem_euclid(box_size_kpc)
+            };
+            center[a] = if wrapped >= box_size_kpc { 0.0 } else { wrapped };
         } else {
-            0.5 * lo + 0.5 * hi
-        };
-        center[a] = if periodic { c.rem_euclid(box_size_kpc) } else { c };
+            let c = lo + half[a];
+            center[a] = if c.is_finite() { c } else { 0.5 * lo + 0.5 * hi };
+        }
     }
     Ok(BboxGeometry { center, half, span })
 }
@@ -1591,7 +1599,7 @@ impl SubvolumeChunkAccumulator {
             if let (Some(r), Some(r2)) = (self.radius_kpc, self.radius_sq_kpc) {
                 let [dx, dy, dz] =
                     periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
-                let outside = if r2.is_finite() {
+                let outside = if r2.is_finite() && (r == 0.0 || r2 > 0.0) {
                     let dist2 = dx * dx + dy * dy + dz * dz;
                     !dist2.is_finite() || dist2 > r2
                 } else {
@@ -4931,11 +4939,41 @@ mod tests {
         );
         assert!(err.is_err());
 
-        // Periodic wrapped bbox with extreme values wraps safely without NaN
-        let mut per_snap = GasSnapshot::generate_synthetic_cgm(2, 20);
-        per_snap.meta.periodic = true;
-        per_snap.meta.box_size_kpc = 100.0;
-        assert!(bbox_center_and_half_extent([1e308, 0.0, 0.0, -1e308, 10.0, 10.0], 100.0).is_ok());
+        // Periodic wrapped bbox with extreme values wraps safely without NaN or precision loss
+        let geom = bbox_center_and_half_extent([1e308, 0.0, 0.0, -1e308, 10.0, 10.0], 100.0).unwrap();
+        assert_eq!(geom.center, [50.0, 5.0, 5.0]);
+        assert_eq!(geom.half, [14.0, 5.0, 5.0]);
+        assert_eq!(geom.span, [28.0, 10.0, 10.0]);
+
+        // Tiny positive radius_kpc (r^2 underflows to 0.0) still filters accurately via hypot
+        let tiny_filter_out = SubvolumeFilter {
+            center_kpc: Some([1e-170, 0.0, 0.0]),
+            radius_kpc: Some(1e-200),
+            max_cells: None,
+        };
+        let mut tiny_acc_out = SubvolumeChunkAccumulator::new(&tiny_filter_out, 0.0);
+        tiny_acc_out.push_chunk(
+            &[0.0], &[0.0], &[0.0], &[0.0], &[0.0], &[0.0],
+            &[1e-3], &[1e4], &[0.3], &[1.0], &[1e5], &[0.1],
+        );
+        let mut tiny_meta = GasSnapshot::generate_synthetic_cgm(2, 20).meta;
+        tiny_meta.box_size_kpc = 0.0;
+        let (tiny_out, _) = tiny_acc_out.finish(tiny_meta.clone(), None, 1, 1, 0, 0.0);
+        assert_eq!(tiny_out.len(), 0);
+
+        let tiny_filter_in = SubvolumeFilter {
+            center_kpc: Some([1e-250, 0.0, 0.0]),
+            radius_kpc: Some(1e-200),
+            max_cells: None,
+        };
+        let mut tiny_acc_in = SubvolumeChunkAccumulator::new(&tiny_filter_in, 0.0);
+        tiny_acc_in.push_chunk(
+            &[0.0, 1.0], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0],
+            &[1e-3, 1e-3], &[1e4, 1e4], &[0.3, 0.3], &[1.0, 1.0], &[1e5, 1e5], &[0.1, 0.1],
+        );
+        let (tiny_in, _) = tiny_acc_in.finish(tiny_meta, None, 1, 1, 0, 0.0);
+        assert_eq!(tiny_in.len(), 1);
+        assert_eq!(tiny_in.x_kpc, vec![0.0]);
     }
 
     #[test]

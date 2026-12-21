@@ -863,6 +863,7 @@ pub fn ckpc_h_to_physical_kpc(val_ckpc_h: f64, redshift: f64, little_h: f64) -> 
 }
 
 /// Convert physical kpc to comoving simulation length [`ckpc/h`].
+/// Finite positive/negative overflow saturates to `f64::MAX`/`f64::MIN` instead of returning `0.0`.
 #[inline]
 pub fn physical_kpc_to_ckpc_h(val_kpc: f64, redshift: f64, little_h: f64) -> f64 {
     let scale = (1.0 + redshift) * little_h;
@@ -870,7 +871,15 @@ pub fn physical_kpc_to_ckpc_h(val_kpc: f64, redshift: f64, little_h: f64) -> f64
         return 0.0;
     }
     let out = val_kpc * scale;
-    if out.is_finite() { out } else { 0.0 }
+    if out.is_finite() {
+        out
+    } else if val_kpc > 0.0 {
+        f64::MAX
+    } else if val_kpc < 0.0 {
+        f64::MIN
+    } else {
+        0.0
+    }
 }
 
 /// Minimum-image periodic displacement in `[-box_size/2, +box_size/2)`.
@@ -880,7 +889,15 @@ pub fn periodic_min_image(delta: f64, box_size: f64) -> f64 {
     if !delta.is_finite() || box_size <= 0.0 || !box_size.is_finite() {
         return delta;
     }
-    (delta + 0.5 * box_size).rem_euclid(box_size) - 0.5 * box_size
+    let half = 0.5 * box_size;
+    let r = delta.rem_euclid(box_size);
+    if r >= box_size || r == 0.0 {
+        0.0
+    } else if r >= half {
+        r - box_size
+    } else {
+        r
+    }
 }
 
 /// Normalize a 3D direction vector; defaults to `[0.0, 0.0, 1.0]` if degenerate.
@@ -1310,7 +1327,6 @@ pub fn match_uniform_fullbox_rays(
 
     let n = n_per_dim as isize;
     let dx = box_size_ckpc_h / (n_per_dim as f64);
-    let max_b_ckpc_h = physical_kpc_to_ckpc_h(max_b_kpc, redshift, little_h);
     let scale_denom = (1.0 + redshift) * little_h;
     if !dx.is_finite() || dx <= 0.0 || !scale_denom.is_finite() || scale_denom <= 0.0 {
         return Vec::new();
@@ -1319,6 +1335,7 @@ pub fn match_uniform_fullbox_rays(
     if !scale.is_finite() {
         return Vec::new();
     }
+    let max_b_ckpc_h = max_b_kpc * scale_denom;
     let norm_az = |dy_p: f64, dx_p: f64| -> f64 {
         let deg = dy_p.atan2(dx_p).to_degrees().rem_euclid(360.0);
         if !deg.is_finite() || deg >= 360.0 {
@@ -1801,9 +1818,6 @@ fn compute_absorbed_flux_kinematics(velocity_kms: &[f64], tau: &[f64]) -> (f64, 
     let mut found_05 = false;
     let mut prev_v = fallback_v0;
     for i in 0..n {
-        if weights[i] == 0.0 && !velocity_kms[i].is_finite() {
-            continue;
-        }
         let v_i = velocity_kms[i];
         if !v_i.is_finite() {
             continue;
@@ -2721,8 +2735,17 @@ mod tests {
         assert_eq!(physical_kpc_to_ckpc_h(10.0, -1.0, 0.7), 0.0);
         assert_eq!(physical_kpc_to_ckpc_h(10.0, 0.5, -0.7), 0.0);
         assert_eq!(physical_kpc_to_ckpc_h(f64::INFINITY, 0.5, 0.7), 0.0);
+        assert_eq!(physical_kpc_to_ckpc_h(1e308, 1.0, 1.0), f64::MAX);
+        assert_eq!(physical_kpc_to_ckpc_h(-1e308, 1.0, 1.0), f64::MIN);
 
         assert!(periodic_min_image(f64::INFINITY, 100.0).is_infinite());
+        assert_eq!(periodic_min_image(f64::MAX, f64::MAX), 0.0);
+        let p_pos = periodic_min_image(0.75 * f64::MAX, f64::MAX);
+        assert!(p_pos.is_finite() && (p_pos + 0.25 * f64::MAX).abs() <= 1e-15 * f64::MAX);
+        let p_neg = periodic_min_image(-0.75 * f64::MAX, f64::MAX);
+        assert!(p_neg.is_finite() && (p_neg - 0.25 * f64::MAX).abs() <= 1e-15 * f64::MAX);
+        assert_eq!(periodic_min_image(-1e-20, 100.0), 0.0);
+        assert_eq!(periodic_min_image(0.0, f64::from_bits(1)), 0.0);
         assert_eq!(uniform_fullbox_ray_pos(0, 0, 0, 35_000.0, false), [0.0, 0.0, 0.0]);
         assert_eq!(uniform_fullbox_ray_pos(1, 2, 10, f64::NAN, true), [0.0, 0.0, 0.0]);
 
@@ -2732,10 +2755,13 @@ mod tests {
         assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], 35_000.0, 0.5, 0.0, 100.0, 16, 4, false, 10).is_empty());
         assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], f64::from_bits(1), 0.5, 0.6774, 100.0, 16, 4, false, 10).is_empty());
         assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], 35_000.0, 0.5, 0.6774, 100.0, usize::MAX, 4, false, 10).is_empty());
-        // Huge max_b_kpc avoids squaring overflow
+        // Huge max_b_kpc avoids squaring overflow and conversion overflow (full-scan matches all 64)
         let all = match_uniform_fullbox_rays([0.0, 0.0, 0.0], 1000.0, 0.0, 1.0, 1e200, 4, 1, false, 100);
         assert_eq!(all.len(), 16);
         assert!(all.iter().all(|m| m.b_kpc.is_finite() && m.azimuth_deg < 360.0));
+        let all_overflow = match_uniform_fullbox_rays([0.0, 0.0, 0.0], 1000.0, 1.0, 1.0, 1e308, 8, 1, false, 100);
+        assert_eq!(all_overflow.len(), 64);
+        assert!(all_overflow.iter().all(|m| m.b_kpc.is_finite() && m.azimuth_deg < 360.0));
     }
 
     #[test]
