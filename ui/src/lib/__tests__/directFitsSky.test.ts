@@ -90,3 +90,68 @@ test('preserves source WCS projection (SIN / CAR) in directFitsSkyFields', () =>
   });
   assert.equal(car.wcs_projection, 'CAR');
 });
+
+test('rejects malformed, null, non-finite, and singular WCS inputs safely', () => {
+  assert.deepEqual(directFitsSkyFields(null as unknown as Parameters<typeof directFitsSkyFields>[0]), {
+    ra_increases_with_x: true,
+  });
+  assert.deepEqual(
+    directFitsSkyFields(undefined as unknown as Parameters<typeof directFitsSkyFields>[0]),
+    { ra_increases_with_x: true },
+  );
+
+  // Explicit NaN off-diagonal CD must reject the CD matrix rather than silently zeroing it
+  assert.deepEqual(
+    directFitsSkyFields({
+      ...sky,
+      redshift: 0,
+      wcs: { cd1_1: 1e-4, cd1_2: Number.NaN, cd2_1: 0, cd2_2: 1e-4 },
+    }),
+    { ra_increases_with_x: true },
+  );
+
+  // Explicit NaN/null PC or CROTA2 must reject instead of falling back to unrotated cdelt
+  assert.deepEqual(
+    directFitsSkyFields({
+      ...sky,
+      redshift: 0,
+      wcs: { cdelt1: -1e-4, cdelt2: 1e-4, pc1_1: 1, pc1_2: Number.NaN },
+    }),
+    { ra_increases_with_x: true },
+  );
+  assert.deepEqual(
+    directFitsSkyFields({
+      ...sky,
+      redshift: 0,
+      wcs: { cdelt1: -1e-4, cdelt2: 1e-4, crota2: Number.POSITIVE_INFINITY },
+    }),
+    { ra_increases_with_x: true },
+  );
+
+  // Singular determinant rejected
+  assert.deepEqual(
+    directFitsSkyFields({
+      ...sky,
+      redshift: 0,
+      wcs: { cd1_1: 1e-4, cd1_2: 1e-4, cd2_1: 1e-4, cd2_2: 1e-4 },
+    }),
+    { ra_increases_with_x: true },
+  );
+
+  // Non-string projection ignored, whitespace projectionAxis treated as unset
+  const res = directFitsSkyFields({
+    ...sky,
+    redshift: 0,
+    projectionAxis: '   ',
+    wcs: {
+      projection: 123 as unknown as string,
+      crpix1: 5,
+      crpix2: 5,
+      cdelt1: 1e-4,
+      cdelt2: 1e-4,
+    },
+  });
+  assert.equal(res.ra_deg, 150);
+  assert.equal(res.wcs_projection, undefined);
+  assert.deepEqual(res.cdelt_deg, [1e-4, 1e-4]);
+});
