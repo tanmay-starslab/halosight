@@ -1,6 +1,7 @@
 import '../styles/workflow-stepper.css';
 import {
   buildWorkflowShareUrl,
+  clampWorkflowStepIndex,
   workflowEngine,
   type ActiveWorkflowState,
   type ScienceWorkflowDef,
@@ -31,9 +32,13 @@ const SHARE_MINI_SVG = `
 </svg>
 `;
 
+const STRICT_STEP_INT_RE = /^[+-]?\d+$/;
+
 export class WorkflowStepper {
   readonly el: HTMLElement;
   private unsubWorkflow: (() => void) | null = null;
+  private shareLabelTimer: number | null = null;
+  private destroyed = false;
 
   constructor(private options: WorkflowStepperOptions) {
     this.el = document.createElement('aside');
@@ -47,20 +52,39 @@ export class WorkflowStepper {
     this.unsubWorkflow = workflowEngine.subscribe((st) => this.sync(st));
   }
 
+  private clearShareLabelTimer(): void {
+    if (this.shareLabelTimer !== null) {
+      window.clearTimeout(this.shareLabelTimer);
+      this.shareLabelTimer = null;
+    }
+  }
+
   private bindEvents(): void {
     this.el.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       const target = e.target as HTMLElement | null;
       if (!target) return;
 
       const stepBtn = target.closest<HTMLButtonElement>('[data-stepper-index]');
       if (stepBtn) {
-        const idx = Number.parseInt(stepBtn.dataset.stepperIndex ?? '0', 10);
+        if (stepBtn.disabled || stepBtn.getAttribute('aria-disabled') === 'true') return;
+        const rawIdx = (stepBtn.dataset.stepperIndex ?? '').trim();
+        if (!STRICT_STEP_INT_RE.test(rawIdx)) return;
+        const idx = Number.parseInt(rawIdx, 10);
         const wf = workflowEngine.getActiveWorkflow();
-        if (!wf || !Number.isFinite(idx)) return;
+        if (!wf || wf.steps.length === 0) {
+          this.sync(workflowEngine.getState());
+          return;
+        }
+        if (!Number.isFinite(idx)) return;
         const step = workflowEngine.goToStep(idx);
         if (step) {
+          const clampedIdx = clampWorkflowStepIndex(
+            wf.steps.length,
+            workflowEngine.getState().currentStepIndex,
+          );
           uisfx.play('select');
-          this.options.onLaunchStep(wf, step, idx);
+          this.options.onLaunchStep(wf, step, clampedIdx);
         }
         return;
       }
@@ -83,21 +107,27 @@ export class WorkflowStepper {
         return;
       }
 
-      if (!wf) return;
+      if (!wf || wf.steps.length === 0) {
+        this.sync(workflowEngine.getState());
+        return;
+      }
 
       if (action === 'launch-current') {
         const st = workflowEngine.getState();
+        const curIdx = clampWorkflowStepIndex(wf.steps.length, st.currentStepIndex);
         const step = workflowEngine.getCurrentStep();
         if (step) {
           uisfx.play('select');
-          this.options.onLaunchStep(wf, step, st.currentStepIndex);
+          this.options.onLaunchStep(wf, step, curIdx);
         }
       } else if (action === 'done-next') {
         if (actionBtn.disabled || actionBtn.getAttribute('aria-disabled') === 'true') return;
         const st = workflowEngine.getState();
-        const isLast = st.currentStepIndex >= wf.steps.length - 1;
-        const curStep = wf.steps[st.currentStepIndex];
-        const curDone = curStep ? workflowEngine.isStepCompleted(wf.id, curStep.id) : false;
+        const curIdx = clampWorkflowStepIndex(wf.steps.length, st.currentStepIndex);
+        const isLast = curIdx >= wf.steps.length - 1;
+        const curStep = wf.steps[curIdx];
+        if (!curStep) return;
+        const curDone = workflowEngine.isStepCompleted(wf.id, curStep.id);
         const allDone = workflowEngine.getCompletedCount(wf.id) >= wf.steps.length;
         if (isLast && curDone && allDone) return;
         uisfx.play('select');
@@ -109,20 +139,23 @@ export class WorkflowStepper {
         }
       } else if (action === 'share-url') {
         const st = workflowEngine.getState();
-        const url = buildWorkflowShareUrl(wf.id, st.currentStepIndex);
+        const curIdx = clampWorkflowStepIndex(wf.steps.length, st.currentStepIndex);
+        const url = buildWorkflowShareUrl(wf.id, curIdx);
         void this.options.onCopyText(url).then((ok) => {
+          if (this.destroyed) return;
           uisfx.play(ok ? 'select' : 'click');
           const lbl = actionBtn.querySelector<HTMLElement>('[data-share-lbl]');
-          if (lbl) {
-            const orig = lbl.textContent ?? 'Share';
+          if (lbl && lbl.isConnected) {
+            this.clearShareLabelTimer();
             lbl.textContent = ok ? 'Copied ✓' : 'Ready';
-            window.setTimeout(() => {
-              if (lbl.isConnected) lbl.textContent = orig;
+            this.shareLabelTimer = window.setTimeout(() => {
+              this.shareLabelTimer = null;
+              if (!this.destroyed && lbl.isConnected) lbl.textContent = 'Share';
             }, 1600);
           }
           this.options.onNotify?.(
             ok ? 'Copied shareable workflow URL' : 'Workflow deep-link ready',
-            `?workflow=${wf.id}&step=${st.currentStepIndex + 1}`,
+            `?workflow=${wf.id}&step=${curIdx + 1}`,
           );
         });
       }
@@ -130,18 +163,29 @@ export class WorkflowStepper {
   }
 
   private sync(state: ActiveWorkflowState): void {
+    if (this.destroyed) return;
     const wf = workflowEngine.getActiveWorkflow();
-    if (!wf || !state.activeWorkflowId) {
+    if (!wf || !state.activeWorkflowId || wf.steps.length === 0) {
+      this.clearShareLabelTimer();
       this.el.hidden = true;
       this.el.classList.remove('visible');
+      this.el.innerHTML = '';
       return;
     }
 
-    const curIdx = Math.max(0, Math.min(wf.steps.length - 1, state.currentStepIndex));
+    const curIdx = clampWorkflowStepIndex(wf.steps.length, state.currentStepIndex);
     const curStep = wf.steps[curIdx];
+    if (!curStep) {
+      this.clearShareLabelTimer();
+      this.el.hidden = true;
+      this.el.classList.remove('visible');
+      this.el.innerHTML = '';
+      return;
+    }
+    this.clearShareLabelTimer();
     const isLast = curIdx >= wf.steps.length - 1;
     const allDone = workflowEngine.getCompletedCount(wf.id) >= wf.steps.length;
-    const curDone = curStep ? workflowEngine.isStepCompleted(wf.id, curStep.id) : false;
+    const curDone = workflowEngine.isStepCompleted(wf.id, curStep.id);
 
     const pillsHtml = wf.steps
       .map((step, idx) => {
@@ -247,8 +291,13 @@ export class WorkflowStepper {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.clearShareLabelTimer();
     this.unsubWorkflow?.();
     this.unsubWorkflow = null;
+    this.el.hidden = true;
+    this.el.classList.remove('visible');
     this.el.remove();
   }
 }

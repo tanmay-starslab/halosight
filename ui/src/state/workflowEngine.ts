@@ -640,6 +640,41 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
   },
 ];
 
+export function clampWorkflowStepIndex(
+  stepCount: number,
+  stepIndex: number,
+  fallbackIndex = 0,
+): number {
+  if (!Number.isFinite(stepCount) || stepCount <= 0) return 0;
+  const maxIdx = Math.max(0, Math.trunc(stepCount) - 1);
+  let candidate: number;
+  if (typeof stepIndex !== 'number' || Number.isNaN(stepIndex)) {
+    if (typeof fallbackIndex !== 'number' || Number.isNaN(fallbackIndex)) {
+      candidate = 0;
+    } else if (fallbackIndex === Infinity) {
+      candidate = maxIdx;
+    } else if (fallbackIndex === -Infinity) {
+      candidate = 0;
+    } else {
+      candidate = Math.trunc(fallbackIndex);
+    }
+  } else if (stepIndex === Infinity) {
+    candidate = maxIdx;
+  } else if (stepIndex === -Infinity) {
+    candidate = 0;
+  } else {
+    candidate = Math.trunc(stepIndex);
+  }
+  const clamped = Math.max(0, Math.min(maxIdx, candidate));
+  return clamped === 0 ? 0 : clamped;
+}
+
+const STRICT_INT_RE = /^[+-]?\d+$/;
+
+function getValidStepIdSet(wf: ScienceWorkflowDef): Set<string> {
+  return new Set(wf.steps.map((s) => s.id));
+}
+
 export function getWorkflowById(id: string | null | undefined): ScienceWorkflowDef | null {
   if (!id) return null;
   const trimmed = id.trim();
@@ -657,16 +692,19 @@ export function parseWorkflowUrlParams(
     const wfParam = (params.get('workflow') ?? '').trim();
     if (!wfParam) return null;
     const wf = getWorkflowById(wfParam);
-    if (!wf) return null;
+    if (!wf || wf.steps.length === 0) return null;
     const rawStep = params.get('step');
     let stepIndex = 0;
     let explicitStep = false;
-    if (rawStep !== null && rawStep.trim() !== '') {
-      const parsed = Number.parseInt(rawStep.trim(), 10);
-      if (Number.isFinite(parsed)) {
-        explicitStep = true;
-        // 1-based URL parameter (?step=1 -> index 0)
-        stepIndex = Math.max(0, Math.min(wf.steps.length - 1, parsed - 1));
+    if (rawStep !== null) {
+      const trimmedStep = rawStep.trim();
+      if (STRICT_INT_RE.test(trimmedStep)) {
+        const parsed = Number.parseInt(trimmedStep, 10);
+        if (Number.isFinite(parsed)) {
+          explicitStep = true;
+          // 1-based URL parameter (?step=1 -> index 0)
+          stepIndex = clampWorkflowStepIndex(wf.steps.length, parsed - 1);
+        }
       }
     }
     return { workflowId: wf.id, stepIndex, explicitStep };
@@ -677,21 +715,22 @@ export function parseWorkflowUrlParams(
 
 export function buildWorkflowShareUrl(workflowId: string, stepIndex = 0): string {
   const wf = getWorkflowById(workflowId);
-  const clampedStep = wf ? Math.max(0, Math.min(wf.steps.length - 1, stepIndex)) : 0;
+  const canonicalId = wf ? wf.id : workflowId.trim();
+  const clampedStep = wf ? clampWorkflowStepIndex(wf.steps.length, stepIndex) : 0;
   const oneBasedStep = clampedStep + 1;
 
   if (typeof window === 'undefined') {
-    return `?workflow=${encodeURIComponent(workflowId)}&step=${oneBasedStep}`;
+    return `?workflow=${encodeURIComponent(canonicalId)}&step=${oneBasedStep}`;
   }
   try {
     const url = new URL(window.location.href);
     url.searchParams.delete('live_token');
     url.searchParams.delete('code');
-    url.searchParams.set('workflow', workflowId);
+    url.searchParams.set('workflow', canonicalId);
     url.searchParams.set('step', String(oneBasedStep));
     return url.toString();
   } catch {
-    return `${window.location.origin}${window.location.pathname}?workflow=${encodeURIComponent(workflowId)}&step=${oneBasedStep}`;
+    return `${window.location.origin}${window.location.pathname}?workflow=${encodeURIComponent(canonicalId)}&step=${oneBasedStep}`;
   }
 }
 
@@ -701,10 +740,10 @@ export function syncWorkflowUrl(workflowId: string | null, stepIndex = 0): void 
   }
   try {
     const url = new URL(window.location.href);
-    if (workflowId) {
-      const wf = getWorkflowById(workflowId);
-      const clamped = wf ? Math.max(0, Math.min(wf.steps.length - 1, stepIndex)) : 0;
-      url.searchParams.set('workflow', workflowId);
+    const wf = workflowId ? getWorkflowById(workflowId) : null;
+    if (wf && wf.steps.length > 0) {
+      const clamped = clampWorkflowStepIndex(wf.steps.length, stepIndex);
+      url.searchParams.set('workflow', wf.id);
       url.searchParams.set('step', String(clamped + 1));
     } else {
       url.searchParams.delete('workflow');
@@ -833,15 +872,12 @@ function readPersistedWorkflowState(): ActiveWorkflowState {
     const parsed = JSON.parse(raw) as Partial<ActiveWorkflowState> | null;
     if (!parsed || typeof parsed !== 'object') return empty;
 
-    const validActive =
-      typeof parsed.activeWorkflowId === 'string' && getWorkflowById(parsed.activeWorkflowId)
-        ? parsed.activeWorkflowId
-        : null;
-    const activeWf = validActive ? getWorkflowById(validActive) : null;
-    const maxIdx = activeWf ? activeWf.steps.length - 1 : 0;
+    const activeWf =
+      typeof parsed.activeWorkflowId === 'string' ? getWorkflowById(parsed.activeWorkflowId) : null;
+    const validActive = activeWf && activeWf.steps.length > 0 ? activeWf.id : null;
     const currentStepIndex =
-      typeof parsed.currentStepIndex === 'number' && Number.isFinite(parsed.currentStepIndex)
-        ? Math.max(0, Math.min(maxIdx, Math.trunc(parsed.currentStepIndex)))
+      validActive && activeWf && typeof parsed.currentStepIndex === 'number'
+        ? clampWorkflowStepIndex(activeWf.steps.length, parsed.currentStepIndex)
         : 0;
 
     const completedMap: Record<string, string[]> = {};
@@ -849,12 +885,16 @@ function readPersistedWorkflowState(): ActiveWorkflowState {
       for (const [wfId, stepIds] of Object.entries(parsed.completedStepsByWorkflow)) {
         const wf = getWorkflowById(wfId);
         if (!wf || !Array.isArray(stepIds)) continue;
-        const validSet = new Set(wf.steps.map((s) => s.id));
-        const filtered = Array.from(
-          new Set(stepIds.filter((s): s is string => typeof s === 'string' && validSet.has(s))),
+        const validSet = getValidStepIdSet(wf);
+        const existing = completedMap[wf.id] ?? [];
+        const merged = Array.from(
+          new Set([
+            ...existing,
+            ...stepIds.filter((s): s is string => typeof s === 'string' && validSet.has(s)),
+          ]),
         );
-        if (filtered.length > 0) {
-          completedMap[wfId] = filtered;
+        if (merged.length > 0) {
+          completedMap[wf.id] = merged;
         }
       }
     }
@@ -863,7 +903,10 @@ function readPersistedWorkflowState(): ActiveWorkflowState {
       activeWorkflowId: validActive,
       currentStepIndex,
       completedStepsByWorkflow: completedMap,
-      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+      updatedAt:
+        typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) && parsed.updatedAt >= 0
+          ? parsed.updatedAt
+          : Date.now(),
     };
   } catch {
     return empty;
@@ -908,18 +951,25 @@ export class WorkflowEngine {
   }
 
   getActiveWorkflow(): ScienceWorkflowDef | null {
-    return getWorkflowById(this.state.activeWorkflowId);
+    const wf = getWorkflowById(this.state.activeWorkflowId);
+    if (!wf || wf.steps.length === 0) return null;
+    return wf;
   }
 
   getCurrentStep(): WorkflowStepDef | null {
     const wf = this.getActiveWorkflow();
     if (!wf) return null;
-    const idx = Math.max(0, Math.min(wf.steps.length - 1, this.state.currentStepIndex));
+    const idx = clampWorkflowStepIndex(wf.steps.length, this.state.currentStepIndex);
     return wf.steps[idx] ?? null;
   }
 
   getCompletedStepIds(workflowId: string): string[] {
-    return this.state.completedStepsByWorkflow[workflowId] ?? [];
+    const wf = getWorkflowById(workflowId);
+    if (!wf) return [];
+    const raw = this.state.completedStepsByWorkflow[wf.id];
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const validSet = getValidStepIdSet(wf);
+    return Array.from(new Set(raw.filter((id): id is string => typeof id === 'string' && validSet.has(id))));
   }
 
   getCompletedCount(workflowId: string): number {
@@ -927,23 +977,24 @@ export class WorkflowEngine {
   }
 
   isStepCompleted(workflowId: string, stepId: string): boolean {
+    if (typeof stepId !== 'string') return false;
     return this.getCompletedStepIds(workflowId).includes(stepId);
   }
 
   getNextIncompleteStepIndex(workflowId: string): number {
     const wf = getWorkflowById(workflowId);
-    if (!wf) return 0;
-    const done = new Set(this.getCompletedStepIds(workflowId));
+    if (!wf || wf.steps.length === 0) return 0;
+    const done = new Set(this.getCompletedStepIds(wf.id));
     const idx = wf.steps.findIndex((s) => !done.has(s.id));
     return idx >= 0 ? idx : wf.steps.length - 1;
   }
 
   startWorkflow(workflowId: string, stepIndex?: number): ScienceWorkflowDef | null {
     const wf = getWorkflowById(workflowId);
-    if (!wf) return null;
+    if (!wf || wf.steps.length === 0) return null;
     const resolvedIdx =
-      typeof stepIndex === 'number' && Number.isFinite(stepIndex)
-        ? Math.max(0, Math.min(wf.steps.length - 1, Math.trunc(stepIndex)))
+      typeof stepIndex === 'number' && !Number.isNaN(stepIndex)
+        ? clampWorkflowStepIndex(wf.steps.length, stepIndex)
         : this.getNextIncompleteStepIndex(wf.id);
     this.state = {
       ...this.state,
@@ -957,8 +1008,31 @@ export class WorkflowEngine {
 
   goToStep(stepIndex: number): WorkflowStepDef | null {
     const wf = this.getActiveWorkflow();
-    if (!wf) return null;
-    const clamped = Math.max(0, Math.min(wf.steps.length - 1, Math.trunc(stepIndex)));
+    if (!wf) {
+      if (this.state.activeWorkflowId !== null) {
+        this.state = {
+          ...this.state,
+          activeWorkflowId: null,
+          currentStepIndex: 0,
+          updatedAt: Date.now(),
+        };
+        this.persistAndNotify(true);
+      }
+      return null;
+    }
+    if (typeof stepIndex !== 'number' || Number.isNaN(stepIndex)) {
+      const healed = clampWorkflowStepIndex(wf.steps.length, NaN, this.state.currentStepIndex);
+      if (healed !== this.state.currentStepIndex) {
+        this.state = {
+          ...this.state,
+          currentStepIndex: healed,
+          updatedAt: Date.now(),
+        };
+        this.persistAndNotify(true);
+      }
+      return null;
+    }
+    const clamped = clampWorkflowStepIndex(wf.steps.length, stepIndex, this.state.currentStepIndex);
     this.state = {
       ...this.state,
       currentStepIndex: clamped,
@@ -970,14 +1044,14 @@ export class WorkflowEngine {
 
   markStepCompleted(workflowId: string, stepId: string): void {
     const wf = getWorkflowById(workflowId);
-    if (!wf || !wf.steps.some((s) => s.id === stepId)) return;
-    const prev = this.getCompletedStepIds(workflowId);
+    if (!wf || typeof stepId !== 'string' || !wf.steps.some((s) => s.id === stepId)) return;
+    const prev = this.getCompletedStepIds(wf.id);
     if (prev.includes(stepId)) return;
     this.state = {
       ...this.state,
       completedStepsByWorkflow: {
         ...this.state.completedStepsByWorkflow,
-        [workflowId]: [...prev, stepId],
+        [wf.id]: [...prev, stepId],
       },
       updatedAt: Date.now(),
     };
@@ -992,9 +1066,18 @@ export class WorkflowEngine {
   } {
     const wf = this.getActiveWorkflow();
     if (!wf) {
+      if (this.state.activeWorkflowId !== null) {
+        this.state = {
+          ...this.state,
+          activeWorkflowId: null,
+          currentStepIndex: 0,
+          updatedAt: Date.now(),
+        };
+        this.persistAndNotify(true);
+      }
       return { workflow: null, completedWorkflow: false, nextStep: null, nextStepIndex: 0 };
     }
-    const curIdx = Math.max(0, Math.min(wf.steps.length - 1, this.state.currentStepIndex));
+    const curIdx = clampWorkflowStepIndex(wf.steps.length, this.state.currentStepIndex);
     const curStep = wf.steps[curIdx];
     const prevDone = this.getCompletedStepIds(wf.id);
     const nextDone = curStep && !prevDone.includes(curStep.id) ? [...prevDone, curStep.id] : prevDone;
@@ -1025,18 +1108,19 @@ export class WorkflowEngine {
     const wf = getWorkflowById(workflowId);
     if (!wf) return;
     const nextMap = { ...this.state.completedStepsByWorkflow };
-    delete nextMap[workflowId];
+    delete nextMap[wf.id];
+    const isActive = this.getActiveWorkflow()?.id === wf.id;
     this.state = {
       ...this.state,
-      currentStepIndex: this.state.activeWorkflowId === workflowId ? 0 : this.state.currentStepIndex,
+      currentStepIndex: isActive ? 0 : this.state.currentStepIndex,
       completedStepsByWorkflow: nextMap,
       updatedAt: Date.now(),
     };
-    this.persistAndNotify(this.state.activeWorkflowId === workflowId);
+    this.persistAndNotify(isActive);
   }
 
   closeActiveWorkflow(): void {
-    if (this.state.activeWorkflowId === null) return;
+    if (this.state.activeWorkflowId === null && this.state.currentStepIndex === 0) return;
     this.state = {
       ...this.state,
       activeWorkflowId: null,
@@ -1052,9 +1136,10 @@ export class WorkflowEngine {
   ): { workflow: ScienceWorkflowDef; stepIndex: number; explicitStep: boolean } | null {
     const parsed = parseWorkflowUrlParams(searchStr, hashStr);
     if (!parsed) return null;
+    const activeWf = this.getActiveWorkflow();
     const stepArg = parsed.explicitStep
       ? parsed.stepIndex
-      : this.state.activeWorkflowId === parsed.workflowId
+      : activeWf?.id === parsed.workflowId && Number.isFinite(this.state.currentStepIndex)
         ? this.state.currentStepIndex
         : undefined;
     const wf = this.startWorkflow(parsed.workflowId, stepArg);
