@@ -785,7 +785,7 @@ mod tests {
         for zero_val in [0.0_f32, -0.0_f32, -1.0e5_f32] {
             let mut cz = cfg(vec![-10.0, 13.5]);
             cz.n_radial_bins = 2;
-            let sz = column_statistics(&vec![zero_val; 16], 4, 4, &cz);
+            let sz = column_statistics(&[zero_val; 16], 4, 4, &cz);
             assert_eq!(sz.n_pixels, 16);
             assert!(sz.cddf.is_empty());
             assert!(sz.log_n_p16.iter().all(Option::is_none));
@@ -799,7 +799,7 @@ mod tests {
 
         // All-NaN / all-Inf maps
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            let sa = column_statistics(&vec![bad; 16], 4, 4, &c);
+            let sa = column_statistics(&[bad; 16], 4, 4, &c);
             assert_eq!(sa.n_pixels, 0);
             assert!(sa.cddf.is_empty());
             assert!(sa.pixels_per_bin.iter().all(|&n| n == 0));

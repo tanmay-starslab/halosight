@@ -1628,20 +1628,36 @@ pub fn compute_velocity_xcorr(
 
     // Pearson correlation is strictly invariant under positive rescaling; guard only when
     // extreme magnitudes (> 1e100) could overflow squared deviations (xa * xa) to Inf.
+    let mut scale_a = 1.0_f64;
+    let mut scale_b = 1.0_f64;
     if samples.iter().any(|s| s.1 > 1e100 || s.2 > 1e100) {
         let max_a = samples.iter().map(|s| s.1).fold(0.0_f64, f64::max);
         let max_b = samples.iter().map(|s| s.2).fold(0.0_f64, f64::max);
         if max_a > 1e100 && max_a.is_finite() {
+            scale_a = max_a;
             for s in &mut samples {
                 s.1 /= max_a;
             }
         }
         if max_b > 1e100 && max_b.is_finite() {
+            scale_b = max_b;
             for s in &mut samples {
                 s.2 /= max_b;
             }
         }
     }
+    // Scale variance guards consistently with rescaling while retaining exact 1e-12
+    // semantics when unscaled and rejecting f64 roundoff noise when rescaled.
+    let var_guard_a = if scale_a > 1.0 {
+        ((1e-12 / scale_a) / scale_a).max(1e-26)
+    } else {
+        1e-12
+    };
+    let var_guard_b = if scale_b > 1.0 {
+        ((1e-12 / scale_b) / scale_b).max(1e-26)
+    } else {
+        1e-12
+    };
 
     let dv = span / ((n - 1) as f64);
 
@@ -1692,7 +1708,7 @@ pub fn compute_velocity_xcorr(
     let mean_b_all = db.iter().sum::<f64>() / (n as f64);
     let var_a_all = da.iter().map(|&x| (x - mean_a_all).powi(2)).sum::<f64>();
     let var_b_all = db.iter().map(|&x| (x - mean_b_all).powi(2)).sum::<f64>();
-    if var_a_all <= 1e-12 || var_b_all <= 1e-12 {
+    if var_a_all <= var_guard_a || var_b_all <= var_guard_b {
         for k in -max_lag_pix..=max_lag_pix {
             lags_kms.push((k as f64) * dv);
             xi.push(0.0);
@@ -1757,7 +1773,7 @@ pub fn compute_velocity_xcorr(
             den_b += xb * xb;
         }
 
-        let r = if den_a > 1e-12 && den_b > 1e-12 {
+        let r = if den_a > var_guard_a && den_b > var_guard_b {
             let raw = num / (den_a.sqrt() * den_b.sqrt());
             if raw.is_finite() {
                 raw.clamp(-1.0, 1.0)
@@ -5170,19 +5186,19 @@ mod tests {
             assert!(val.is_finite(), "non-finite output leaked: {val}");
         }
 
-        // total_tau_dv finite ~1e308 where total_tau_dv * LN_10 overflows to Inf
+        // total_tau_dv finite ~1e308 where total_tau_dv * LN_10 overflows to Inf while n_aod stays finite
         let k_tau_ovf = compute_kinematics_with_continuum_err(
             &[0.0, 1.0e307],
             &[0.0, 0.0],
-            1031.9261,
-            0.1325,
+            1.0e16,
+            1.0,
             10.0,
             Some(&[1.0, 1.0]),
         );
-        assert!(k_tau_ovf.log_n_aod.is_finite());
-        assert!(k_tau_ovf.log_n_aod_err.is_finite());
-        assert!(k_tau_ovf.log_n_aod_err_stat.is_finite());
-        assert!(k_tau_ovf.log_n_aod_err_cont.is_finite());
+        assert!(k_tau_ovf.log_n_aod.is_finite() && k_tau_ovf.log_n_aod > 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err, 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err_stat, 0.0);
+        assert_eq!(k_tau_ovf.log_n_aod_err_cont, 0.0);
     }
 
     #[test]
@@ -5321,6 +5337,46 @@ mod tests {
             assert!(res.fwhm_kms.is_finite() && res.fwhm_kms >= 0.0);
             assert!(res.xi.iter().all(|x| x.is_finite()));
         }
+
+        // Small relative variation at > 1e100 magnitude must preserve correlation (not trigger unscaled 1e-12 guard)
+        for (base, peak) in [
+            (-1.0e101_f64, -1.00000001e101_f64),
+            (-1.0e200_f64, -1.00000001e200_f64),
+            (-1.0e308_f64, -1.00000001e308_f64),
+        ] {
+            let f_small_rel = [base, base, peak, base, base];
+            let res = compute_velocity_xcorr(&v, &f_small_rel, &f_small_rel, 250.0);
+            assert!(res.aligned, "base {base:e} should align");
+            assert!((res.r_max - 1.0).abs() < 1e-9, "base {base:e}: r_max={}", res.r_max);
+            assert!(res.dv_peak_kms.is_finite() && res.dv_peak_kms.abs() < 1e-9);
+
+            // Mixed scaling: extreme-magnitude flux_a paired with normal-magnitude flux_b
+            let f_norm = [1.0, 1.0, 0.5, 1.0, 1.0];
+            let res_mixed = compute_velocity_xcorr(&v, &f_small_rel, &f_norm, 250.0);
+            assert!(res_mixed.aligned, "mixed scale {base:e} should align");
+            assert!((res_mixed.r_max - 1.0).abs() < 1e-9, "mixed r_max={}", res_mixed.r_max);
+        }
+
+        // Constant extreme-magnitude signal (and constant sub-window) must remain flat/zero
+        let v50: Vec<f64> = (0..50).map(|i| -250.0 + (i as f64) * 10.0).collect();
+        let f_const_big = vec![-1.0e200_f64; 50];
+        let res_const_big = compute_velocity_xcorr(&v50, &f_const_big, &f_const_big, 250.0);
+        assert!(!res_const_big.aligned);
+        assert_eq!(res_const_big.r_max, 0.0);
+        assert!(res_const_big.xi.iter().all(|&x| x == 0.0));
+
+        let mut f_sub_a = vec![-1.0e200_f64; 50];
+        f_sub_a[0] = 1.0;
+        let mut f_sub_b = vec![-1.0e200_f64; 50];
+        f_sub_b[49] = 1.0;
+        let res_sub = compute_velocity_xcorr(&v50, &f_sub_a, &f_sub_b, 250.0);
+        // Lag k = -1 pairs f_sub_a[1..50] with f_sub_b[0..49] (both constant -1e200) -> must be 0.0
+        let k_neg1_idx = res_sub
+            .lags_kms
+            .iter()
+            .position(|&lag| (lag + 10.0).abs() < 1e-6)
+            .expect("lag -10 km/s present");
+        assert_eq!(res_sub.xi[k_neg1_idx], 0.0);
     }
 
     #[test]
