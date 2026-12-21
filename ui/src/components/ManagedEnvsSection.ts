@@ -1,4 +1,5 @@
 import { escapeHtml } from '../utils/mathFormat';
+import { redactInstallLogLine, sanitizeInstallError } from '../lib/backendInstall';
 import {
   cancelEnvOp,
   clearEnvCache,
@@ -47,8 +48,11 @@ export class ManagedEnvsSection {
   private loading: Promise<void> | null = null;
   private refreshAbort: AbortController | null = null;
   private readonly followAborts = new Map<string, AbortController>();
+  private readonly pendingActions = new Set<string>();
+  private clearingCache = false;
   private destroyed = false;
   private readonly onClickBound: (ev: Event) => void;
+  private readonly onKeyDownBound: (ev: KeyboardEvent) => void;
 
   constructor(
     private readonly host: HTMLElement,
@@ -56,29 +60,64 @@ export class ManagedEnvsSection {
   ) {
     this.onClickBound = (ev: Event) => {
       if (this.destroyed) return;
-      const btn = ev.target instanceof HTMLElement ? ev.target.closest<HTMLButtonElement>('[data-env-action]') : null;
+      const target = ev.target as { closest?: (sel: string) => Element | null } | null;
+      const rawBtn = target && typeof target.closest === 'function' ? target.closest('[data-env-action]') : null;
+      const btn = rawBtn as HTMLButtonElement | null;
       if (!btn || btn.disabled) return;
-      const group = btn.dataset.envGroup ?? '';
-      const action = btn.dataset.envAction ?? '';
+      const group = btn.dataset?.envGroup ?? '';
+      const action = btn.dataset?.envAction ?? '';
       void this.onAction(group, action);
     };
+    this.onKeyDownBound = (ev: KeyboardEvent) => {
+      if (this.destroyed || ev.key !== 'Escape' || ev.defaultPrevented || !this.confirmRemove) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const prevGroup = this.confirmRemove;
+      this.clearConfirmRemove();
+      this.render();
+      const row = this.findRowEl(prevGroup);
+      row?.querySelector<HTMLButtonElement>('[data-env-action="remove"]')?.focus();
+    };
     host.addEventListener('click', this.onClickBound);
+    host.addEventListener('keydown', this.onKeyDownBound);
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.host.removeEventListener('click', this.onClickBound);
-    if (this.confirmTimer) {
-      clearTimeout(this.confirmTimer);
-      this.confirmTimer = null;
-    }
+    this.host.removeEventListener('keydown', this.onKeyDownBound);
+    this.clearConfirmRemove();
     this.refreshAbort?.abort();
     this.refreshAbort = null;
     for (const ctrl of this.followAborts.values()) {
       ctrl.abort();
     }
     this.followAborts.clear();
+    this.pendingActions.clear();
+    this.clearingCache = false;
     this.runs.clear();
+  }
+
+  private clearConfirmRemove(): void {
+    this.confirmRemove = null;
+    if (this.confirmTimer !== null) {
+      clearTimeout(this.confirmTimer);
+      this.confirmTimer = null;
+    }
+  }
+
+  private safeError(err: unknown): string {
+    const raw = err instanceof Error ? err.message : String(err);
+    return sanitizeInstallError(raw) || 'Request failed';
+  }
+
+  private findRowEl(group: string): HTMLElement | null {
+    const rows = this.host.querySelectorAll<HTMLElement>('[data-env-row]');
+    for (const row of rows) {
+      if (row.dataset.envRow === group) return row;
+    }
+    return null;
   }
 
   refresh(force = false): Promise<void> {
@@ -100,7 +139,7 @@ export class ManagedEnvsSection {
         }
       } catch (err) {
         if (this.destroyed || ctrl.signal.aborted) return;
-        this.loadError = err instanceof Error ? err.message : String(err);
+        this.loadError = this.safeError(err);
       } finally {
         if (this.refreshAbort === ctrl) {
           this.refreshAbort = null;
@@ -113,38 +152,72 @@ export class ManagedEnvsSection {
   }
 
   private async onAction(group: string, action: string): Promise<void> {
+    if (this.destroyed) return;
     if (action === 'cancel') {
       const run = this.runs.get(group);
-      if (!run) return;
+      if (!run || run.cancelling) return;
       run.cancelling = true;
       this.render();
-      const err = await cancelEnvOp(run.opId);
-      if (err) this.notify?.('Cancel failed', err);
+      const err = await cancelEnvOp(run.opId).catch((e: unknown) => this.safeError(e));
+      if (this.destroyed) return;
+      if (err) {
+        const cleanErr = sanitizeInstallError(err) || 'Cancel failed';
+        if (this.runs.get(group) === run) {
+          run.cancelling = false;
+          this.render();
+        }
+        this.notify?.('Cancel failed', cleanErr);
+      }
       return;
     }
     if (action === 'clear-cache') {
-      const err = await clearEnvCache();
-      this.notify?.(err ? 'Could not clear the download cache' : 'Download cache cleared', err ?? undefined);
-      await this.refresh(true);
+      if (this.clearingCache || this.runs.size > 0) return;
+      this.clearConfirmRemove();
+      this.clearingCache = true;
+      this.render();
+      try {
+        const err = await clearEnvCache().catch((e: unknown) => this.safeError(e));
+        if (this.destroyed) return;
+        const cleanErr = err ? sanitizeInstallError(err) || 'Clear failed' : undefined;
+        this.notify?.(cleanErr ? 'Could not clear the download cache' : 'Download cache cleared', cleanErr);
+      } finally {
+        this.clearingCache = false;
+      }
+      if (!this.destroyed) await this.refresh(true);
       return;
     }
     if (action === 'remove' && this.confirmRemove !== group) {
+      if (!group) return;
+      this.clearConfirmRemove();
       this.confirmRemove = group;
-      if (this.confirmTimer) clearTimeout(this.confirmTimer);
       this.confirmTimer = setTimeout(() => {
+        this.confirmTimer = null;
+        if (this.destroyed) return;
         this.confirmRemove = null;
         this.render();
       }, 4000);
       this.render();
       return;
     }
-    this.confirmRemove = null;
-    if (action !== 'install' && action !== 'update' && action !== 'repair' && action !== 'remove') return;
+    this.clearConfirmRemove();
+    if (!group || (action !== 'install' && action !== 'update' && action !== 'repair' && action !== 'remove')) return;
+    if (this.pendingActions.has(group) || this.runs.has(group)) return;
+    this.pendingActions.add(group);
     this.lastLog.delete(group);
-    const res = await startEnvAction(group, action);
+    this.render();
+    let res: { opId?: string; freedBytes?: number; error?: string };
+    try {
+      res = await startEnvAction(group, action);
+    } catch (err) {
+      res = { error: this.safeError(err) };
+    } finally {
+      this.pendingActions.delete(group);
+    }
+    if (this.destroyed) return;
     if (res.error) {
-      this.lastLog.set(group, { error: res.error, log: [] });
-      this.notify?.(`${ACTION_LABEL[action as keyof typeof ACTION_LABEL] ?? 'Remove'} failed: ${group}`, res.error);
+      const cleanErr = sanitizeInstallError(res.error) || 'Action failed';
+      this.lastLog.set(group, { error: cleanErr, log: [] });
+      this.notify?.(`${ACTION_LABEL[action as keyof typeof ACTION_LABEL] ?? 'Remove'} failed: ${group}`, cleanErr);
       this.render();
       return;
     }
@@ -153,7 +226,11 @@ export class ManagedEnvsSection {
       await this.refresh(true);
       return;
     }
-    if (res.opId) await this.follow(group, res.opId);
+    if (res.opId) {
+      await this.follow(group, res.opId);
+    } else {
+      this.render();
+    }
   }
 
   private async follow(group: string, opId: string): Promise<void> {
@@ -182,34 +259,50 @@ export class ManagedEnvsSection {
         }
       },
       { signal: ctrl.signal },
-    ).catch((err: unknown) => ({ ok: false, cancelled: false, error: err instanceof Error ? err.message : String(err) }));
+    ).catch((err: unknown) => ({ ok: false, cancelled: false, error: this.safeError(err) }));
     if (this.followAborts.get(group) === ctrl) {
       this.followAborts.delete(group);
     }
-    this.runs.delete(group);
+    if (this.runs.get(group) === run) {
+      this.runs.delete(group);
+    }
     if (this.destroyed || ctrl.signal.aborted) return;
     if (result.ok) {
       this.notify?.(`Environment ${group} ready`);
     } else if (result.cancelled) {
       this.notify?.(`Cancelled ${group}`, 'The previous environment, if any, is unchanged.');
     } else {
-      this.lastLog.set(group, { error: result.error ?? 'Failed', log: run.log });
-      this.notify?.(`Install failed: ${group}`, result.error ?? undefined);
+      const cleanErr = sanitizeInstallError(result.error ?? '') || 'Failed';
+      this.lastLog.set(group, { error: cleanErr, log: run.log });
+      this.notify?.(`Install failed: ${group}`, cleanErr);
     }
     await this.refresh(true);
+  }
+
+  private progressPercent(run: RunState): number {
+    const { step, of } = run.progress;
+    if (!Number.isFinite(of) || of <= 0 || !Number.isFinite(step)) return 0;
+    return Math.max(0, Math.min(100, Math.round(((step - 1) / of) * 100)));
   }
 
   private progressText(run: RunState): string {
     const { phase, step, of, line } = run.progress;
     if (run.cancelling) return 'Cancelling';
-    const head = phase ? `Step ${step} of ${of}, ${phase}` : 'Starting';
-    return line ? `${head}: ${line}` : head;
+    const safePhase = phase ? redactInstallLogLine(phase) : '';
+    const safeLine = line ? redactInstallLogLine(line) : '';
+    const head = safePhase ? `Step ${step} of ${of}, ${safePhase}` : 'Starting';
+    return safeLine ? `${head}: ${safeLine}` : head;
   }
 
   private patchProgress(group: string, run: RunState): void {
-    const row = this.host.querySelector<HTMLElement>(`[data-env-row="${CSS.escape(group)}"]`);
+    const row = this.findRowEl(group);
     const text = row?.querySelector<HTMLElement>('[data-env-progress-text]');
     if (text) text.textContent = this.progressText(run);
+    const pct = this.progressPercent(run);
+    const bar = row?.querySelector<HTMLElement>('[data-env-progress-bar]');
+    if (bar) bar.setAttribute('aria-valuenow', String(pct));
+    const fill = row?.querySelector<HTMLElement>('[data-env-progress-fill]');
+    if (fill) fill.style.width = `${pct}%`;
     const pre = row?.querySelector<HTMLElement>('[data-env-log]');
     if (pre) pre.textContent = run.log.join('\n');
   }
@@ -220,7 +313,8 @@ export class ManagedEnvsSection {
     const badge = state === 'ready' ? 'is-native' : state === 'absent' ? 'is-preview' : 'is-warn';
     const id = escapeHtml(g.id);
     const primary = run ? null : primaryEnvAction(g);
-    const busy = Boolean(run) || this.loading !== null;
+    const pending = this.pendingActions.has(g.id);
+    const busy = Boolean(run) || pending || this.clearingCache || this.loading !== null;
     const buttons: string[] = [];
     if (primary) {
       const tip =
@@ -230,51 +324,59 @@ export class ManagedEnvsSection {
             ? 'Rebuild the environment from the bundled lock'
             : `Install ${g.locked_packages} pinned packages with uv into an isolated environment. Its toolkits run in it once installed`;
       buttons.push(
-        `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="${primary}" data-env-group="${id}" data-tooltip="${escapeHtml(uvMissing ? 'uv was not found on the server' : tip)}" ${uvMissing || busy ? 'disabled' : ''}>${ACTION_LABEL[primary]}</button>`,
+        `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="${primary}" data-env-group="${id}" aria-label="${ACTION_LABEL[primary]} ${id}" data-tooltip="${escapeHtml(uvMissing ? 'uv was not found on the server' : tip)}" ${uvMissing || busy ? 'disabled' : ''}>${ACTION_LABEL[primary]}</button>`,
       );
     }
     if (run) {
       buttons.push(
-        `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="cancel" data-env-group="${id}" data-tooltip="Stop and delete the partial build; the current environment is untouched" ${run.cancelling ? 'disabled' : ''}>Cancel</button>`,
+        `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="cancel" data-env-group="${id}" aria-label="Cancel ${id}" data-tooltip="Stop and delete the partial build; the current environment is untouched" ${run.cancelling ? 'disabled' : ''}>Cancel</button>`,
       );
     } else if (g.state !== 'absent') {
       const confirming = this.confirmRemove === g.id;
       buttons.push(
-        `<button type="button" class="mini-pill-btn settings-env-btn${confirming ? ' is-danger' : ''}" data-env-action="remove" data-env-group="${id}" data-tooltip="Delete this environment from disk" ${busy ? 'disabled' : ''}>${confirming ? 'Confirm' : 'Remove'}</button>`,
+        `<button type="button" class="mini-pill-btn settings-env-btn${confirming ? ' is-danger' : ''}" data-env-action="remove" data-env-group="${id}" aria-label="${confirming ? `Confirm remove ${id}` : `Remove ${id}`}" data-tooltip="Delete this environment from disk" ${busy ? 'disabled' : ''}>${confirming ? 'Confirm' : 'Remove'}</button>`,
       );
     }
     const sizes =
       g.size_bytes != null
         ? `${formatBytes(g.size_bytes)} on disk`
         : `up to ${formatBytes(g.download_estimate_bytes)} download`;
+    const pct = run ? this.progressPercent(run) : 0;
     const progress = run
       ? `<div class="settings-env-progress" role="status" aria-live="polite">
-           <div class="settings-env-bar" aria-hidden="true"><span style="width:${run.progress.of ? Math.round(((run.progress.step - 1) / run.progress.of) * 100) : 0}%"></span></div>
+           <div class="settings-env-bar" data-env-progress-bar role="progressbar" aria-label="Installing ${id}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span data-env-progress-fill style="width:${pct}%"></span></div>
            <div class="settings-backend-progress mono" data-env-progress-text>${escapeHtml(this.progressText(run))}</div>
          </div>`
       : '';
     const failed = !run ? envFailure(g, this.lastLog.get(g.id)) : undefined;
     const errorLine = failed ? `<div class="settings-env-error" role="alert">${escapeHtml(failed.error)}</div>` : '';
     const log = run?.log ?? failed?.log ?? [];
-    const pkgRows = g.packages
+    const pkgs = Array.isArray(g.packages) ? g.packages : [];
+    const pkgRows = pkgs
+      .filter((p) => p && typeof p.name === 'string')
       .map(
         (p) =>
           `<li><span>${escapeHtml(p.name)}</span><span class="mono">${escapeHtml(p.installed_version ?? p.version ?? '')}${p.git ? ' (git)' : ''}</span></li>`,
       )
       .join('');
-    const changes = g.changes.length
-      ? `<div class="settings-env-sub">Changes in this release</div><ul class="settings-env-pkgs">${g.changes
+    const changeList = Array.isArray(g.changes) ? g.changes.filter((c) => c && typeof c.name === 'string') : [];
+    const changes = changeList.length
+      ? `<div class="settings-env-sub">Changes in this release</div><ul class="settings-env-pkgs">${changeList
           .map(
             (c) =>
               `<li><span>${escapeHtml(c.name)}</span><span class="mono">${escapeHtml(c.from ?? 'new')} → ${escapeHtml(c.to ?? 'removed')}</span></li>`,
           )
           .join('')}</ul>`
       : '';
-    const selftest = g.selftest?.imports
-      ? `<div class="settings-env-sub">Self-test, Python ${escapeHtml(g.selftest.python ?? '')}</div><div class="settings-env-selftest mono">${Object.entries(
-          g.selftest.imports,
+    const selftestImports =
+      g.selftest?.imports && typeof g.selftest.imports === 'object' && !Array.isArray(g.selftest.imports)
+        ? g.selftest.imports
+        : null;
+    const selftest = selftestImports
+      ? `<div class="settings-env-sub">Self-test, Python ${escapeHtml(g.selftest?.python ?? '')}</div><div class="settings-env-selftest mono">${Object.entries(
+          selftestImports,
         )
-          .map(([m, r]) => `${escapeHtml(m)} ${r === 'ok' ? 'ok' : escapeHtml(r)}`)
+          .map(([m, r]) => `${escapeHtml(m)} ${r === 'ok' ? 'ok' : escapeHtml(sanitizeInstallError(String(r)) || 'error')}`)
           .join('<br>')}</div>`
       : '';
     const logBlock = log.length
@@ -285,10 +387,10 @@ export class ManagedEnvsSection {
         <div class="settings-backend-main">
           <div class="settings-backend-head">
             <span class="settings-backend-name">${id}</span>
-            <span class="settings-backend-badge ${badge}">${STATE_LABEL[state]}</span>
+            <span class="settings-backend-badge ${badge}">${STATE_LABEL[state] ?? 'Broken'}</span>
           </div>
           <div class="settings-backend-meta">
-            <span>${escapeHtml(g.description)}</span>
+            <span>${escapeHtml(g.description ?? '')}</span>
           </div>
         </div>
         <div class="settings-backend-actions">
@@ -298,7 +400,7 @@ export class ManagedEnvsSection {
         ${progress}
         ${errorLine}
         <details class="settings-env-details"${run || failed ? ' open' : ''}>
-          <summary>${g.packages.length} packages, ${g.locked_packages} locked</summary>
+          <summary>${pkgs.length} packages, ${Number.isFinite(g.locked_packages) ? g.locked_packages : 0} locked</summary>
           <ul class="settings-env-pkgs">${pkgRows}</ul>
           ${changes}
           ${selftest}
@@ -328,7 +430,8 @@ export class ManagedEnvsSection {
       return;
     }
     const uvMissing = !envsUvAvailable(s);
-    const ready = s.groups.filter((g) => g.state === 'ready' || g.state === 'update-available').length;
+    const groups = Array.isArray(s.groups) ? s.groups : [];
+    const ready = groups.filter((g) => g.state === 'ready' || g.state === 'update-available').length;
     const notes: string[] = [];
     if (!s.root) notes.push('No app data directory on the server. Set CGS_ENVS_DIR.');
     else if (uvMissing) notes.push('uv was not found on the server. Install uv or set CGS_UV.');
@@ -338,21 +441,23 @@ export class ManagedEnvsSection {
       s.python_bytes ? `Python ${formatBytes(s.python_bytes)}` : '',
       s.cache_bytes ? `Download cache ${formatBytes(s.cache_bytes)}` : '',
     ].filter(Boolean);
+    const cacheDisabled =
+      this.runs.size > 0 || this.clearingCache || this.pendingActions.size > 0 || this.loading !== null;
     this.host.innerHTML = `
       <div class="settings-backends-env-head">
         <div class="settings-backends-env-title">
           <span class="settings-row-title">Managed Environments</span>
-          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}${!s.uv && s.uv_bootstrap ? `. The first install fetches uv ${s.uv_bootstrap} (sha256-checked)` : ''}` : 'Not available')}">uv, Python ${escapeHtml(s.python)}</span>
+          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}${!s.uv && s.uv_bootstrap ? `. The first install fetches uv ${s.uv_bootstrap} (sha256-checked)` : ''}` : 'Not available')}">uv, Python ${escapeHtml(s.python ?? '')}</span>
         </div>
-        <div class="settings-backends-summary-pill" role="status">${ready} of ${s.groups.length} installed</div>
+        <div class="settings-backends-summary-pill" role="status">${ready} of ${groups.length} installed</div>
       </div>
       ${notes.length ? `<div class="settings-backends-error" role="alert">${notes.map(escapeHtml).join('<br>')}</div>` : ''}
       <div class="settings-envs-list" role="list" aria-label="Managed toolkit environments">
-        ${s.groups.map((g) => this.renderRow(g, uvMissing)).join('')}
+        ${groups.map((g) => this.renderRow(g, uvMissing)).join('')}
       </div>
       <div class="settings-envs-foot">
         <span class="mono">${escapeHtml(foot.join(' / '))}</span>
-        ${s.cache_bytes ? `<button type="button" class="mini-pill-btn" data-env-action="clear-cache" data-env-group="" data-tooltip="Delete downloaded packages; installed environments keep working" ${this.runs.size ? 'disabled' : ''}>Clear cache</button>` : ''}
+        ${s.cache_bytes ? `<button type="button" class="mini-pill-btn" data-env-action="clear-cache" data-env-group="" data-tooltip="Delete downloaded packages; installed environments keep working" ${cacheDisabled ? 'disabled' : ''}>Clear cache</button>` : ''}
       </div>`;
   }
 }

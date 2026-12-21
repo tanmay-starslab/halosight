@@ -1,5 +1,6 @@
 import '../styles/tng-salsa-banner.css';
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { sanitizeApiErrorText } from '../api/coreClient';
 import {
   batchFetchTngCutouts,
   cleanTngApiKey,
@@ -358,11 +359,20 @@ function formatSubfindLabelHtml(raw: string): string {
     'N_DM': '$N_{\\rm DM}$',
     'N_BH': '$N_{\\rm BH}$',
   };
-  const mapped = latexMap[raw];
+  const mapped = Object.prototype.hasOwnProperty.call(latexMap, raw) ? latexMap[raw] : undefined;
   if (mapped) {
     return `<span class="cgs-math">${formatInlineLatexHtml(mapped)}</span>`;
   }
   return formatMathHtml(raw);
+}
+
+let nextTngTabInstanceId = 0;
+
+function hasSelectOption(sel: HTMLSelectElement, value: string): boolean {
+  for (let i = 0; i < sel.options.length; i += 1) {
+    if (sel.options[i]?.value === value) return true;
+  }
+  return false;
 }
 
 function formatBytes(bytes: number): string {
@@ -518,8 +528,15 @@ export class TngApiTab {
   private salsaLocalPathSelection: SalsaArchiveSelection | null = null;
   private lastSalsaSelectionKey: string | null = null;
   private archivePolling = false;
-  private archivePollTimer: number | null = null;
+  private archivePollTimer: ReturnType<typeof setTimeout> | null = null;
   private archivePollEpoch = 0;
+  private pasteSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly revokeTimers = new Map<ReturnType<typeof setTimeout>, string>();
+  private metadataReqSeq = 0;
+  private salsaMetadataReqSeq = 0;
+  private destroyed = false;
+  private readonly salsaInfoPopoverId: string;
+  private readonly colsBarId: string;
   private onDocClickBound: ((e: MouseEvent) => void) | null = null;
   private onDocKeyDownBound: ((e: KeyboardEvent) => void) | null = null;
   private unsubApiKey: (() => void) | null = null;
@@ -615,6 +632,9 @@ export class TngApiTab {
     onOpenCutout: (payload: TngOpenCutoutPayload) => Promise<void>;
     onLoadSalsaSpectrum?: (event: TngLoadedSalsaEvent) => Promise<void> | void;
   }) {
+    const uid = ++nextTngTabInstanceId;
+    this.salsaInfoPopoverId = `tng-salsa-info-popover-${uid}`;
+    this.colsBarId = `tng-cols-bar-${uid}`;
     this.onOpenCutout = opts.onOpenCutout;
     this.onLoadSalsaSpectrum = opts.onLoadSalsaSpectrum;
     this.el = document.createElement('div');
@@ -625,29 +645,56 @@ export class TngApiTab {
     this.restoreSessionKey();
   }
 
+  private getApiKeySecrets(): string[] {
+    const raw = this.apiKeyInput?.value ?? '';
+    const cleaned = this.cleanApiKeyInput(raw);
+    const saved = getTngSessionApiKey() ?? '';
+    return [raw, raw.trim(), cleaned, saved, this.cleanApiKeyInput(saved)];
+  }
+
+  private formatSafeError(err: unknown, fallback = 'Request failed'): string {
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    return sanitizeApiErrorText(raw, this.getApiKeySecrets()) || fallback;
+  }
+
+  private sanitizeDetailText(raw: string, fallback = ''): string {
+    return sanitizeApiErrorText(raw, this.getApiKeySecrets()) || fallback;
+  }
+
   async refreshMetadata(): Promise<void> {
+    if (this.destroyed) return;
+    const seq = ++this.metadataReqSeq;
     try {
       const data = await fetchTngSimulations();
-      this.simulations = data.simulations.length > 0 ? data.simulations : FALLBACK_SIMULATIONS;
-      this.presets = data.redshift_presets.length > 0 ? data.redshift_presets : FALLBACK_PRESETS;
-      if (Array.isArray(data.search_categories) && data.search_categories.length > 0) {
+      if (this.destroyed || seq !== this.metadataReqSeq) return;
+      this.simulations =
+        Array.isArray(data?.simulations) && data.simulations.length > 0
+          ? data.simulations
+          : FALLBACK_SIMULATIONS;
+      this.presets =
+        Array.isArray(data?.redshift_presets) && data.redshift_presets.length > 0
+          ? data.redshift_presets
+          : FALLBACK_PRESETS;
+      if (Array.isArray(data?.search_categories) && data.search_categories.length > 0) {
         this.searchCategories = data.search_categories;
       }
-      if (Array.isArray(data.search_fields) && data.search_fields.length > 0) {
+      if (Array.isArray(data?.search_fields) && data.search_fields.length > 0) {
         this.searchFields = data.search_fields;
       }
-      this.hasServerKey = Boolean(data.has_server_key);
-      this.cachedCutouts = Array.isArray(data.cached_cutouts) ? data.cached_cutouts : [];
+      this.hasServerKey = Boolean(data?.has_server_key);
+      this.cachedCutouts = Array.isArray(data?.cached_cutouts) ? data.cached_cutouts : [];
       this.cachedTotalBytes = this.cachedCutouts.reduce((acc, c) => acc + (c.size_bytes || 0), 0);
       try {
         const cacheInfo = await fetchTngCache();
-        if (Array.isArray(cacheInfo.cached_cutouts)) {
+        if (this.destroyed || seq !== this.metadataReqSeq) return;
+        if (Array.isArray(cacheInfo?.cached_cutouts)) {
           this.cachedCutouts = cacheInfo.cached_cutouts;
           this.cachedTotalBytes = cacheInfo.total_bytes ?? this.cachedTotalBytes;
         }
       } catch {
         // Fallback to cached_cutouts from /api/tng/simulations
       }
+      if (this.destroyed || seq !== this.metadataReqSeq) return;
       this.metadataLoaded = true;
       this.populateSimulationsSelect();
       this.populatePresetsSelect();
@@ -659,6 +706,7 @@ export class TngApiTab {
         this.renderSearchRows();
       }
     } catch {
+      if (this.destroyed || seq !== this.metadataReqSeq) return;
       if (!this.metadataLoaded) {
         this.populateSimulationsSelect();
         this.populatePresetsSelect();
@@ -666,17 +714,23 @@ export class TngApiTab {
         this.renderCachedCutouts();
       }
     }
-    void this.refreshSalsaMetadata();
+    if (!this.destroyed && seq === this.metadataReqSeq) {
+      void this.refreshSalsaMetadata();
+    }
   }
 
   private async refreshSalsaMetadata(): Promise<void> {
+    if (this.destroyed) return;
+    const seq = ++this.salsaMetadataReqSeq;
     try {
       const [catalog, cache] = await Promise.all([
         fetchTngSpectraCatalog({ maxRetries: 2 }).catch(() => FALLBACK_SALSA_CATALOG),
         fetchTngSpectraCache({ maxRetries: 2 }).catch(() => null),
       ]);
-      this.salsaCatalog = catalog;
-      if (catalog.has_server_key) {
+      if (this.destroyed || seq !== this.salsaMetadataReqSeq) return;
+      this.salsaCatalog =
+        catalog && typeof catalog === 'object' ? catalog : FALLBACK_SALSA_CATALOG;
+      if (this.salsaCatalog.has_server_key) {
         this.hasServerKey = true;
         this.serverKeyBadgeEl.hidden = false;
       }
@@ -686,12 +740,14 @@ export class TngApiTab {
       this.populateSalsaControls();
       this.renderSalsaCachedList();
     } catch {
+      if (this.destroyed || seq !== this.salsaMetadataReqSeq) return;
       this.populateSalsaControls();
       this.renderSalsaCachedList();
     }
   }
 
   focusPrimaryInput(): void {
+    if (this.destroyed) return;
     this.subhaloIdInput?.focus();
   }
 
@@ -786,7 +842,7 @@ export class TngApiTab {
           </label>
         </div>
 
-        <div class="tng-key-status mono" data-slot="tng-key-status" hidden></div>
+        <div class="tng-key-status mono" data-slot="tng-key-status" role="status" aria-live="polite" hidden></div>
       </div>
 
       <div class="tng-mode-bar" data-slot="tng-load-mode-bar" role="tablist" aria-label="TNG data load mode">
@@ -827,8 +883,9 @@ export class TngApiTab {
                 data-action="tng-salsa-info"
                 aria-label="About IllustrisTNG SALSA spectra"
                 aria-expanded="false"
+                aria-controls="${escapeHtml(this.salsaInfoPopoverId)}"
               >i</button>
-              <div class="tng-info-popover" data-slot="tng-salsa-info-popover" hidden>
+              <div id="${escapeHtml(this.salsaInfoPopoverId)}" class="tng-info-popover" data-slot="tng-salsa-info-popover" role="region" aria-label="About IllustrisTNG SALSA spectra" hidden>
                 Official IllustrisTNG SALSA catalog (Nelson et al. 2026): 9 instruments, 22 ions, 3 sightline configs. Fetches single rays via TNG Web API or local SALSA HDF5 files, with write-through SSD cache.
               </div>
             </div>
@@ -967,7 +1024,7 @@ export class TngApiTab {
           </div>
         </div>
 
-        <div class="tng-status-box" data-slot="tng-salsa-status-box" hidden>
+        <div class="tng-status-box" data-slot="tng-salsa-status-box" role="status" aria-live="polite" hidden>
           <div class="tng-status-text mono" data-slot="tng-salsa-status-text"></div>
         </div>
 
@@ -1016,9 +1073,9 @@ export class TngApiTab {
 
         <div class="tng-profile-hint mono" data-slot="tng-profile-hint">${escapeHtml(CUTOUT_PROFILE_HINTS.cgm_minimal)}</div>
 
-        <div class="tng-status-box" data-slot="tng-status-box" hidden>
+        <div class="tng-status-box" data-slot="tng-status-box" role="status" aria-live="polite" hidden>
           <div class="tng-status-text mono" data-slot="tng-status-text"></div>
-          <div class="tng-progress-track" data-slot="tng-progress-bar" hidden>
+          <div class="tng-progress-track" data-slot="tng-progress-bar" aria-hidden="true" hidden>
             <div class="tng-progress-fill"></div>
           </div>
         </div>
@@ -1044,7 +1101,7 @@ export class TngApiTab {
           </button>
           <button type="button" class="mini-pill-btn" data-action="tng-batch-clear" disabled>Clear</button>
         </div>
-        <div class="tng-batch-progress" data-slot="tng-batch-progress" hidden>
+        <div class="tng-batch-progress" data-slot="tng-batch-progress" aria-hidden="true" hidden>
           <div class="tng-batch-progress-fill" data-slot="tng-batch-progress-fill"></div>
         </div>
         <div class="tng-batch-list" data-slot="tng-batch-list">
@@ -1094,10 +1151,10 @@ export class TngApiTab {
         <div class="tng-search-toolbar">
           <div class="tng-toolbar-left">
             <select class="studio-select tng-select tng-sort-select" data-slot="tng-sort-field" aria-label="Sort results by field"></select>
-            <button type="button" class="mini-pill-btn tng-sort-dir-btn" data-action="tng-sort-dir" data-tooltip="Toggle sort direction">
+            <button type="button" class="mini-pill-btn tng-sort-dir-btn" data-action="tng-sort-dir" aria-label="Sort direction: descending. Toggle sort direction" data-tooltip="Toggle sort direction">
               Desc
             </button>
-            <button type="button" class="mini-pill-btn tng-cols-toggle-btn" data-action="tng-cols-toggle" aria-expanded="false" data-tooltip="Choose visible result columns">
+            <button type="button" class="mini-pill-btn tng-cols-toggle-btn" data-action="tng-cols-toggle" aria-expanded="false" aria-controls="${escapeHtml(this.colsBarId)}" data-tooltip="Choose visible result columns">
               ${iconSvg('sliders', 12)}
               <span>Columns</span>
             </button>
@@ -1108,7 +1165,7 @@ export class TngApiTab {
           </button>
         </div>
 
-        <div class="tng-cols-bar" data-slot="tng-cols-bar" hidden></div>
+        <div id="${escapeHtml(this.colsBarId)}" class="tng-cols-bar" data-slot="tng-cols-bar" hidden></div>
 
         <div class="tng-table-wrap">
           <table class="tng-results-table" aria-label="IllustrisTNG catalog search results">
@@ -1331,7 +1388,7 @@ export class TngApiTab {
     });
 
     this.onDocClickBound = (e: MouseEvent) => {
-      if (this.salsaInfoPopoverEl.hidden) return;
+      if (this.destroyed || this.salsaInfoPopoverEl.hidden) return;
       const target = e.target as Node | null;
       if (
         target &&
@@ -1344,6 +1401,7 @@ export class TngApiTab {
     document.addEventListener('click', this.onDocClickBound);
 
     this.onDocKeyDownBound = (e: KeyboardEvent) => {
+      if (this.destroyed) return;
       if (e.key === 'Escape' && !e.defaultPrevented && !this.salsaInfoPopoverEl.hidden && !hasOpenModalOverlay()) {
         consumeEscapeEvent(e);
         this.closeSalsaInfoPopover();
@@ -1424,7 +1482,13 @@ export class TngApiTab {
     this.apiKeyInput.addEventListener('input', () => syncApiKey(false));
     this.apiKeyInput.addEventListener('change', () => syncApiKey(true));
     this.apiKeyInput.addEventListener('paste', () => {
-      window.setTimeout(() => syncApiKey(true), 0);
+      if (this.pasteSyncTimer !== null) {
+        clearTimeout(this.pasteSyncTimer);
+      }
+      this.pasteSyncTimer = setTimeout(() => {
+        this.pasteSyncTimer = null;
+        if (!this.destroyed) syncApiKey(true);
+      }, 0);
     });
     this.apiKeyInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -1462,6 +1526,7 @@ export class TngApiTab {
     });
 
     this.unsubApiKey = subscribeTngSessionApiKey((nextKey) => {
+      if (this.destroyed) return;
       if (this.apiKeyInput.value !== nextKey) {
         this.apiKeyInput.value = nextKey;
       }
@@ -1529,7 +1594,7 @@ export class TngApiTab {
     this.sortDirBtn.addEventListener('click', () => {
       uisfx.play('click');
       this.sortDesc = !this.sortDesc;
-      this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+      this.syncSortDirUi();
       if (this.searchRows.length > 0) {
         void this.runSearch(0);
       }
@@ -1560,8 +1625,10 @@ export class TngApiTab {
     });
 
     this.fieldsPresetSelect.addEventListener('change', () => {
-      const p = (this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile;
-      this.profileHintEl.textContent = CUTOUT_PROFILE_HINTS[p] ?? CUTOUT_PROFILE_HINTS.cgm_minimal;
+      const raw = this.fieldsPresetSelect.value || 'cgm_minimal';
+      this.profileHintEl.textContent = Object.prototype.hasOwnProperty.call(CUTOUT_PROFILE_HINTS, raw)
+        ? CUTOUT_PROFILE_HINTS[raw as TngCutoutProfile]
+        : CUTOUT_PROFILE_HINTS.cgm_minimal;
     });
 
     this.batchAddBtn.addEventListener('click', () => {
@@ -1593,6 +1660,14 @@ export class TngApiTab {
     });
   }
 
+  private syncSortDirUi(): void {
+    this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+    this.sortDirBtn.setAttribute(
+      'aria-label',
+      `Sort direction: ${this.sortDesc ? 'descending' : 'ascending'}. Toggle sort direction`,
+    );
+  }
+
   private renderSciencePresets(): void {
     this.presetsStripEl.innerHTML = '';
     const lbl = document.createElement('span');
@@ -1604,9 +1679,11 @@ export class TngApiTab {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tng-preset-pill';
-      if (this.activePresetId === preset.id) {
+      const active = this.activePresetId === preset.id;
+      if (active) {
         btn.classList.add('is-active');
       }
+      btn.setAttribute('aria-pressed', String(active));
       btn.dataset.presetId = preset.id;
       btn.textContent = preset.label;
       btn.addEventListener('click', () => {
@@ -1628,8 +1705,10 @@ export class TngApiTab {
       this.snapPresetSelect.value = matched ? String(matched.snap) : 'custom';
       this.syncSalsaSelectionState();
     }
-    this.sortFieldSelect.value = this.sortField;
-    this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+    if (hasSelectOption(this.sortFieldSelect, this.sortField)) {
+      this.sortFieldSelect.value = this.sortField;
+    }
+    this.syncSortDirUi();
 
     // Auto-enable relevant columns when presets filter on BH or metallicity
     if (preset.filters.some((f) => f.field === 'mass_bhs' || f.field === 'bhmass' || f.field === 'bhmdot')) {
@@ -1682,8 +1761,10 @@ export class TngApiTab {
         <option value="id">Sort: Subhalo ID</option>
       </optgroup>
     `;
-    this.sortFieldSelect.value = prevSort;
-    this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+    if (hasSelectOption(this.sortFieldSelect, prevSort)) {
+      this.sortFieldSelect.value = prevSort;
+    }
+    this.syncSortDirUi();
   }
 
   private populateFieldsForCategory(categoryId: string): void {
@@ -1823,7 +1904,11 @@ export class TngApiTab {
           this.populateFieldsForCategory(spec.category);
           this.filterFieldSelect.value = spec.key;
           this.syncBuilderInputsForField(spec.key);
-          this.filterMinInput.focus();
+          if (spec.value_kind === 'bool') {
+            this.filterBoolSelect.focus();
+          } else {
+            this.filterMinInput.focus();
+          }
         }
       });
 
@@ -1878,9 +1963,11 @@ export class TngApiTab {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'tng-col-chip';
-      if (this.visibleOptionalCols.has(col.id)) {
+      const isOn = this.visibleOptionalCols.has(col.id);
+      if (isOn) {
         btn.classList.add('is-on');
       }
+      btn.setAttribute('aria-pressed', String(isOn));
       btn.dataset.colId = col.id;
       btn.innerHTML = formatSubfindLabelHtml(col.label);
       btn.addEventListener('click', () => {
@@ -1967,7 +2054,9 @@ export class TngApiTab {
 
   private populateSimulationsSelect(): void {
     const prev = this.simSelect.value || 'TNG50-1';
-    const salsaSims = this.salsaCatalog.simulations;
+    const salsaSims = Array.isArray(this.salsaCatalog?.simulations)
+      ? this.salsaCatalog.simulations
+      : FALLBACK_SALSA_CATALOG.simulations;
     const selection = resolveSimulationSelectionForLoadMode(
       this.loadMode,
       this.simulations,
@@ -2086,16 +2175,18 @@ export class TngApiTab {
     message: string,
     kind: 'info' | 'loading' | 'success' | 'error' = 'info',
   ): void {
+    if (this.destroyed) return;
     this.keyStatusEl.hidden = false;
     this.keyStatusEl.dataset.statusKind = kind;
+    this.keyStatusEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     this.keyStatusEl.classList.toggle('is-success', kind === 'success');
     this.keyStatusEl.classList.toggle('is-error', kind === 'error');
     this.keyStatusEl.classList.toggle('is-loading', kind === 'loading');
-    this.keyStatusEl.textContent = message;
+    this.keyStatusEl.textContent = this.sanitizeDetailText(message, kind === 'error' ? 'Request failed' : '');
   }
 
   private async verifyCurrentApiKey(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const raw = this.apiKeyInput.value;
     const cleaned = this.cleanApiKeyInput(raw);
     if (raw.trim().length > 0 && !cleaned) {
@@ -2115,6 +2206,7 @@ export class TngApiTab {
 
     try {
       const res = await verifyTngApiKey(this.getSessionApiKey());
+      if (this.destroyed) return;
       if (res.valid) {
         const prefix = res.key_source === 'server' ? 'Server key valid' : 'Key valid';
         const simWord = res.simulation_count === 1 ? 'simulation' : 'simulations';
@@ -2127,13 +2219,17 @@ export class TngApiTab {
           'success',
         );
       } else {
-        this.setKeyStatus(res.detail || `API key rejected (HTTP ${res.status_code}).`, 'error');
+        const detail = this.sanitizeDetailText(
+          res.detail || `API key rejected (HTTP ${res.status_code}).`,
+          `API key rejected (HTTP ${res.status_code}).`,
+        );
+        this.setKeyStatus(detail, 'error');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setKeyStatus(msg, 'error');
+      if (this.destroyed) return;
+      this.setKeyStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -2141,11 +2237,13 @@ export class TngApiTab {
     message: string,
     kind: 'info' | 'loading' | 'success' | 'error' = 'info',
   ): void {
+    if (this.destroyed) return;
     this.statusBoxEl.hidden = false;
     this.statusBoxEl.dataset.statusKind = kind;
+    this.statusBoxEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
     this.statusBoxEl.classList.toggle('is-error', kind === 'error');
     this.statusBoxEl.classList.toggle('is-success', kind === 'success');
-    this.statusTextEl.textContent = message;
+    this.statusTextEl.textContent = this.sanitizeDetailText(message, kind === 'error' ? 'Request failed' : '');
     this.progressBarEl.hidden = kind !== 'loading';
   }
 
@@ -2157,7 +2255,7 @@ export class TngApiTab {
   }
 
   private async runSearch(offset = 0): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const sim = this.getSelectedSim();
     const snap = this.getSelectedSnap();
     const orderBy = `${this.sortDesc ? '-' : ''}${this.sortField || 'mass_stars'}`;
@@ -2178,23 +2276,26 @@ export class TngApiTab {
         },
         this.getSessionApiKey(),
       );
-      this.searchRows = res.results;
-      this.totalCount = res.count;
-      this.pageOffset = res.offset ?? offset;
-      this.searchCountEl.textContent = `${res.results.length} shown (${res.count.toLocaleString('en-US')} total), ${formatLatency(res.elapsed_ms)}`;
+      if (this.destroyed) return;
+      const results = Array.isArray(res?.results) ? res.results : [];
+      const count = typeof res?.count === 'number' && Number.isFinite(res.count) ? Math.max(0, res.count) : results.length;
+      this.searchRows = results;
+      this.totalCount = count;
+      this.pageOffset = typeof res?.offset === 'number' && Number.isFinite(res.offset) ? Math.max(0, res.offset) : offset;
+      this.searchCountEl.textContent = `${results.length} shown (${count.toLocaleString('en-US')} total), ${formatLatency(res?.elapsed_ms ?? 0)}`;
       this.renderSearchTableHeader();
       this.renderSearchRows();
       this.renderPagination();
       this.setStatus(
-        `Found ${res.count.toLocaleString('en-US')} subhalos in ${sim} Snap ${snap} (${formatLatency(res.elapsed_ms)}).`,
+        `Found ${count.toLocaleString('en-US')} subhalos in ${sim} Snap ${snap} (${formatLatency(res?.elapsed_ms ?? 0)}).`,
         'success',
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed) return;
       this.searchCountEl.textContent = 'Search failed';
-      this.setStatus(msg, 'error');
+      this.setStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -2292,7 +2393,12 @@ export class TngApiTab {
           if (col.id.startsWith('extra:')) {
             const key = col.id.slice('extra:'.length);
             const spec = this.getFieldSpec(key);
-            const val = row.extra_fields ? row.extra_fields[key] : undefined;
+            const val =
+              row.extra_fields &&
+              typeof row.extra_fields === 'object' &&
+              Object.prototype.hasOwnProperty.call(row.extra_fields, key)
+                ? row.extra_fields[key]
+                : undefined;
             return `<td class="mono">${escapeHtml(formatNumericValue(val, spec?.value_kind))}</td>`;
           }
           if (col.id === 'cache') {
@@ -2450,7 +2556,7 @@ export class TngApiTab {
       row.querySelector<HTMLButtonElement>('[data-action="tng-batch-open"]')?.addEventListener(
         'click',
         () => {
-          if (!item.cutoutPath) return;
+          if (this.destroyed || !item.cutoutPath) return;
           uisfx.play('select');
           this.setStatus(
             `Opening ${item.sim} Snap ${item.snap} Subhalo ${item.subhaloId}...`,
@@ -2466,7 +2572,7 @@ export class TngApiTab {
             bytes: item.bytes,
             elapsedMs: 1.0,
           }).catch((err) => {
-            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+            if (!this.destroyed) this.setStatus(this.formatSafeError(err), 'error');
           });
         },
       );
@@ -2476,7 +2582,7 @@ export class TngApiTab {
   }
 
   private async runBatchQueue(): Promise<void> {
-    if (this.busy || this.batchQueue.length === 0) return;
+    if (this.busy || this.destroyed || this.batchQueue.length === 0) return;
     const profile = (this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile;
     this.setBusy(true);
     this.batchProgressWrapEl.hidden = false;
@@ -2505,6 +2611,8 @@ export class TngApiTab {
 
     try {
       for (const entries of groups.values()) {
+        if (this.destroyed) return;
+        if (entries.length === 0) continue;
         const sim = entries[0].sim;
         const snap = entries[0].snap;
         const ids = entries.map((e) => e.subhaloId);
@@ -2512,7 +2620,9 @@ export class TngApiTab {
           { sim, snap, subhalo_ids: ids, cutout_profile: profile },
           this.getSessionApiKey(),
         );
-        const byId = new Map(res.items.map((it) => [it.subhalo_id, it]));
+        if (this.destroyed) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        const byId = new Map(items.map((it) => [it.subhalo_id, it]));
         for (const entry of entries) {
           const r = byId.get(entry.subhaloId);
           if (r && r.status === 'ok') {
@@ -2523,7 +2633,7 @@ export class TngApiTab {
             okCount += 1;
           } else {
             entry.status = 'error';
-            entry.error = r?.error || 'Cutout fetch failed';
+            entry.error = this.sanitizeDetailText(r?.error || 'Cutout fetch failed', 'Cutout fetch failed');
             errCount += 1;
           }
           completed += 1;
@@ -2533,12 +2643,14 @@ export class TngApiTab {
         this.renderBatchQueue();
       }
       await this.refreshMetadata();
+      if (this.destroyed) return;
       this.setStatus(
         `Batch prefetch finished (${profile}): ${okCount} ready, ${errCount} failed.`,
         errCount > 0 && okCount === 0 ? 'error' : 'success',
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed) return;
+      const msg = this.formatSafeError(err);
       for (const entry of this.batchQueue) {
         if (entry.status === 'fetching') {
           entry.status = 'error';
@@ -2548,7 +2660,7 @@ export class TngApiTab {
       this.renderBatchQueue();
       this.setStatus(msg, 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -2559,7 +2671,7 @@ export class TngApiTab {
     presetOverride?: TngCutoutProfile,
     forceRefresh = false,
   ): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const preset =
       presetOverride ??
       ((this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile);
@@ -2585,6 +2697,7 @@ export class TngApiTab {
         },
         this.getSessionApiKey(),
       );
+      if (this.destroyed) return;
 
       // cgm_minimal without GFM_Metals only comes from the mini-snapshot retry (#1628)
       const miniNote =
@@ -2597,6 +2710,7 @@ export class TngApiTab {
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
+      if (this.destroyed) return;
       this.setActiveCutoutPos(res.sim, res.snap, res.meta?.pos_ckpc_h ?? null);
       await this.onOpenCutout({
         path: res.cutout_path,
@@ -2608,20 +2722,21 @@ export class TngApiTab {
         bytes: res.bytes,
         elapsedMs: res.elapsed_ms,
       });
+      if (this.destroyed) return;
 
       if (this.loadMode === 'cutout_and_spectra') {
         await this.fetchSalsaForSubhalo(res.sim, res.snap, res.meta?.pos_ckpc_h ?? null);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus(msg, 'error');
+      if (this.destroyed) return;
+      this.setStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
   private async fetchSubhaloTree(sim: string, snap: number, subhaloId: number): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     this.setBusy(true);
     this.setStatus(
       `Fetching SubLink MPB tree (mpb.hdf5) for ${sim} Snap ${snap} Subhalo ${subhaloId}...`,
@@ -2633,16 +2748,17 @@ export class TngApiTab {
         { sim, snap, subhalo_id: subhaloId },
         this.getSessionApiKey(),
       );
+      if (this.destroyed) return;
       const summary = res.cached
         ? `MPB tree hit SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}): ${res.mpb_path}`
         : `Downloaded SubLink MPB tree (${formatBytes(res.bytes)}) in ${formatLatency(res.elapsed_ms)} and cached on SSD.`;
       this.setStatus(summary, 'success');
       await this.refreshMetadata();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.setStatus(msg, 'error');
+      if (this.destroyed) return;
+      this.setStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -2722,13 +2838,16 @@ export class TngApiTab {
         },
       );
 
-      chip.querySelector<HTMLButtonElement>('[data-action="tng-delete-cached"]')?.addEventListener(
+      const deleteBtn = chip.querySelector<HTMLButtonElement>('[data-action="tng-delete-cached"]');
+      deleteBtn?.addEventListener(
         'click',
         () => {
-          if (this.busy) return;
+          if (this.busy || this.destroyed || deleteBtn.disabled) return;
           uisfx.play('click');
+          deleteBtn.disabled = true;
           void deleteTngCacheEntry(item.sim, item.snap, item.subhalo_id)
             .then(async (delRes) => {
+              if (this.destroyed) return;
               this.setStatus(
                 `Removed cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} (freed ${formatBytes(delRes.freed_bytes)}).`,
                 'success',
@@ -2736,7 +2855,9 @@ export class TngApiTab {
               await this.refreshMetadata();
             })
             .catch((err) => {
-              this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+              if (this.destroyed) return;
+              deleteBtn.disabled = false;
+              this.setStatus(this.formatSafeError(err), 'error');
             });
         },
       );
@@ -2744,6 +2865,7 @@ export class TngApiTab {
       chip.querySelector<HTMLButtonElement>('[data-action="tng-open-cached"]')?.addEventListener(
         'click',
         () => {
+          if (this.destroyed) return;
           uisfx.play('select');
           this.setStatus(
             `Opening cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} from SSD...`,
@@ -2762,6 +2884,7 @@ export class TngApiTab {
             elapsedMs: 1.0,
           })
             .then(async () => {
+              if (this.destroyed) return;
               if (this.loadMode === 'cutout_and_spectra') {
                 await this.fetchSalsaForSubhalo(
                   item.sim,
@@ -2771,7 +2894,7 @@ export class TngApiTab {
               }
             })
             .catch((err) => {
-              this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+              if (!this.destroyed) this.setStatus(this.formatSafeError(err), 'error');
             });
         },
       );
@@ -2977,7 +3100,11 @@ export class TngApiTab {
     snap: number,
     pos: [number, number, number] | null,
   ): void {
-    this.activeCutoutPos = pos
+    const valid =
+      Array.isArray(pos) &&
+      pos.length === 3 &&
+      pos.every((v) => typeof v === 'number' && Number.isFinite(v));
+    this.activeCutoutPos = valid
       ? { sim, snap, posCkpcH: [pos[0], pos[1], pos[2]] }
       : null;
     this.clearMatchedSightlines();
@@ -3032,13 +3159,15 @@ export class TngApiTab {
   }
 
   private setSalsaStatus(message: string, kind: 'loading' | 'success' | 'error'): void {
+    if (this.destroyed) return;
     this.salsaStatusBoxEl.hidden = false;
     this.salsaStatusBoxEl.dataset.status = kind;
-    this.salsaStatusTextEl.textContent = message;
+    this.salsaStatusBoxEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    this.salsaStatusTextEl.textContent = this.sanitizeDetailText(message, kind === 'error' ? 'Request failed' : '');
   }
 
   private async handleLoadSalsaSpectrum(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const selection = this.getCurrentSalsaArchiveSelection();
     const { sim, snap, config, instrument, ion } = selection;
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
@@ -3082,7 +3211,8 @@ export class TngApiTab {
         this.getSessionApiKey(),
         { maxRetries: 2 },
       );
-      const firstLine = payload.lines[0];
+      if (this.destroyed) return;
+      const firstLine = Array.isArray(payload?.lines) ? payload.lines[0] : undefined;
       const summaryBit = firstLine
         ? (() => {
             const s = formatSalsaLineSummary(firstLine);
@@ -3094,18 +3224,20 @@ export class TngApiTab {
         'success',
       );
       await this.refreshSalsaMetadata();
+      if (this.destroyed) return;
       await this.onLoadSalsaSpectrum?.({
         mode: this.loadMode === 'cutout_and_spectra' ? 'cutout_and_spectra' : 'spectra_only',
         payload,
         sightlines: [],
       });
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
-      if (err instanceof TngSpectraNotFoundError && err.availableFiles.length > 0) {
+      if (this.destroyed) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
+      if (err instanceof TngSpectraNotFoundError && Array.isArray(err.availableFiles) && err.availableFiles.length > 0) {
         this.renderSalsaHostedFiles(err.availableFiles, `Available hosted alternatives for ${sim}`);
       }
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -3114,6 +3246,7 @@ export class TngApiTab {
     snap: number,
     subhaloPos: [number, number, number] | null,
   ): Promise<void> {
+    if (this.destroyed) return;
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
     const config = this.salsaConfigSelect.value || 'n1000d2-fullbox';
     const instrument = this.salsaInstrumentSelect.value || 'idealized';
@@ -3153,17 +3286,17 @@ export class TngApiTab {
           this.getSessionApiKey(),
           { maxRetries: 2 },
         );
-        sightlines = slRes.sightlines;
-        if (matchEpoch === this.sightlineMatchEpoch) {
-          this.lastMatchedSightlines = sightlines;
-          this.lastMatchedSightlinesContext = matchContext;
-        }
+        if (this.destroyed || matchEpoch !== this.sightlineMatchEpoch) return;
+        sightlines = Array.isArray(slRes?.sightlines) ? slRes.sightlines : [];
+        this.lastMatchedSightlines = sightlines;
+        this.lastMatchedSightlinesContext = matchContext;
         if (sightlines.length > 0) {
           selectedIndex = sightlines[0].ray_index;
         }
       } catch (err) {
+        if (this.destroyed || matchEpoch !== this.sightlineMatchEpoch) return;
         this.setSalsaStatus(
-          `Sightline geometry fallback: ${err instanceof Error ? err.message : String(err)}`,
+          `Sightline geometry fallback: ${this.formatSafeError(err)}`,
           'error',
         );
       }
@@ -3188,6 +3321,7 @@ export class TngApiTab {
         this.getSessionApiKey(),
         { maxRetries: 2 },
       );
+      if (this.destroyed || matchEpoch !== this.sightlineMatchEpoch) return;
       this.setSalsaStatus(
         `Matched ${sightlines.length} SALSA rays, Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
         'success',
@@ -3198,14 +3332,16 @@ export class TngApiTab {
         sightlines,
       });
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
-      if (err instanceof TngSpectraNotFoundError && err.availableFiles.length > 0) {
+      if (this.destroyed || matchEpoch !== this.sightlineMatchEpoch) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
+      if (err instanceof TngSpectraNotFoundError && Array.isArray(err.availableFiles) && err.availableFiles.length > 0) {
         this.renderSalsaHostedFiles(err.availableFiles, `Available hosted alternatives for ${sim}`);
       }
     }
   }
 
   private async handleInspectLocalSalsa(): Promise<void> {
+    if (this.busy || this.destroyed) return;
     const path = this.salsaLocalPathInput.value.trim();
     if (!path) {
       this.setSalsaStatus('Enter a local SALSA HDF5 file path to inspect.', 'error');
@@ -3218,22 +3354,25 @@ export class TngApiTab {
         path,
         action: 'inspect',
       })) as TngSpectraInspectLocalResponse;
-      const lines = Array.isArray(info.lineNames) ? info.lineNames.join(', ') : 'none';
-      const count = typeof info.count === 'number' ? info.count : '?';
-      const sim = info.simName ?? 'SALSA HDF5';
-      const inst = info.instrument ?? 'unknown';
+      if (this.destroyed) return;
+      const lines = Array.isArray(info?.lineNames) ? info.lineNames.join(', ') : 'none';
+      const count = typeof info?.count === 'number' ? info.count : '?';
+      const sim = info?.simName ?? 'SALSA HDF5';
+      const inst = info?.instrument ?? 'unknown';
       this.setSalsaStatus(
         `Inspected ${sim}, ${inst}, ${count} rays, Lines: ${lines}`,
         'success',
       );
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (this.destroyed) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
   private async handleLoadLocalSalsa(): Promise<void> {
+    if (this.busy || this.destroyed) return;
     const path = this.salsaLocalPathInput.value.trim();
     if (!path) {
       this.setSalsaStatus('Enter a local SALSA HDF5 file path to load.', 'error');
@@ -3248,6 +3387,7 @@ export class TngApiTab {
         action: 'extract',
         index: idx,
       })) as TngSpectrumPayload;
+      if (this.destroyed) return;
       this.setSalsaStatus(
         `Loaded local SALSA Ray #${payload.ray_index ?? idx} (${payload.sim} ${payload.instrument})`,
         'success',
@@ -3258,9 +3398,10 @@ export class TngApiTab {
         sightlines: [],
       });
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (this.destroyed) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -3271,7 +3412,7 @@ export class TngApiTab {
   stopArchivePolling(): void {
     this.archivePollEpoch += 1;
     if (this.archivePollTimer !== null) {
-      window.clearTimeout(this.archivePollTimer);
+      clearTimeout(this.archivePollTimer);
       this.archivePollTimer = null;
     }
     this.archivePolling = false;
@@ -3309,7 +3450,7 @@ export class TngApiTab {
   }
 
   private async handleDownloadSalsaArchive(): Promise<void> {
-    if (this.busy || this.archivePolling) return;
+    if (this.busy || this.destroyed || this.archivePolling) return;
     const selection = this.getCurrentSalsaArchiveSelection();
     const { sim, snap, config, instrument, ion } = selection;
     const zTag = zTagForSalsaSnapshot(snap, this.salsaCatalog.redshifts);
@@ -3330,7 +3471,7 @@ export class TngApiTab {
         { sim, snap, z_tag: zTag, config, instrument, ion },
         this.getSessionApiKey(),
       );
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
@@ -3339,21 +3480,21 @@ export class TngApiTab {
       }
       if (job.status === 'failed') {
         this.stopArchivePolling();
-        this.setSalsaStatus(job.error ?? 'Archive download failed.', 'error');
+        this.setSalsaStatus(this.sanitizeDetailText(job.error ?? '', 'Archive download failed.'), 'error');
         return;
       }
 
       this.updateActiveArchiveStatus(job);
       this.scheduleArchivePoll(job.job_id, epoch, selection);
     } catch (err) {
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     }
   }
 
   private async handleDownloadSalsaIntegral(): Promise<void> {
-    if (this.busy || this.archivePolling) return;
+    if (this.busy || this.destroyed || this.archivePolling) return;
     const sim = this.getSelectedSim();
     const supported = this.getSupportedSalsaIntegralFields();
     if (supported.length === 0) {
@@ -3381,7 +3522,7 @@ export class TngApiTab {
         { sim, snap, z_tag: zTag, config, integral_field: integralField },
         this.getSessionApiKey(),
       );
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
@@ -3390,21 +3531,21 @@ export class TngApiTab {
       }
       if (job.status === 'failed') {
         this.stopArchivePolling();
-        this.setSalsaStatus(job.error ?? 'LOS integral download failed.', 'error');
+        this.setSalsaStatus(this.sanitizeDetailText(job.error ?? '', 'LOS integral download failed.'), 'error');
         return;
       }
 
       this.updateActiveArchiveStatus(job);
       this.scheduleArchivePoll(job.job_id, epoch, null);
     } catch (err) {
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     }
   }
 
   private async handleBrowseHostedSalsaFiles(): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const sim = this.getSelectedSim();
     this.setBusy(true);
     this.setSalsaStatus(`Querying live hosted SALSA files for ${sim}...`, 'loading');
@@ -3414,18 +3555,22 @@ export class TngApiTab {
         this.getSessionApiKey(),
         { maxRetries: 2 },
       );
+      if (this.destroyed) return;
+      const files = Array.isArray(res?.files) ? res.files : [];
+      const totalFiles = typeof res?.total_files === 'number' ? res.total_files : files.length;
       this.renderSalsaHostedFiles(
-        res.files,
-        `${res.total_files} hosted SALSA files for ${res.sim}`,
+        files,
+        `${totalFiles} hosted SALSA files for ${res?.sim ?? sim}`,
       );
       this.setSalsaStatus(
-        `Found ${res.total_files} hosted SALSA files for ${res.sim}. Click any entry to apply it.`,
+        `Found ${totalFiles} hosted SALSA files for ${res?.sim ?? sim}. Click any entry to apply it.`,
         'success',
       );
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (this.destroyed) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -3495,7 +3640,9 @@ export class TngApiTab {
           const snap = file.snapshot ?? snapForSalsaRedshift(file.z_tag, this.salsaCatalog.redshifts);
           if (snap !== null) {
             this.snapNumInput.value = String(snap);
-            this.snapPresetSelect.value = String(snap);
+            this.snapPresetSelect.value = hasSelectOption(this.snapPresetSelect, String(snap))
+              ? String(snap)
+              : 'custom';
           }
           this.populateSalsaConfigsForSelectedSim(false);
           if (Array.from(this.salsaConfigSelect.options).some((o) => o.value === file.config)) {
@@ -3532,6 +3679,18 @@ export class TngApiTab {
     filterInput.addEventListener('input', () => {
       renderRows(filterInput.value);
     });
+    filterInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (filterInput.value.length > 0) {
+        filterInput.value = '';
+        renderRows('');
+      } else {
+        this.salsaFilesListEl.hidden = true;
+        this.salsaBrowseFilesBtn?.focus();
+      }
+    });
 
     renderRows('');
     this.salsaFilesListEl.appendChild(list);
@@ -3551,7 +3710,13 @@ export class TngApiTab {
     epoch: number,
     requestedSelection: SalsaArchiveSelection | null,
   ): void {
-    this.archivePollTimer = window.setTimeout(() => {
+    if (this.destroyed || epoch !== this.archivePollEpoch) return;
+    if (this.archivePollTimer !== null) {
+      clearTimeout(this.archivePollTimer);
+      this.archivePollTimer = null;
+    }
+    this.archivePollTimer = setTimeout(() => {
+      this.archivePollTimer = null;
       void this.pollArchiveJobOnce(jobId, epoch, requestedSelection);
     }, 750);
   }
@@ -3561,10 +3726,10 @@ export class TngApiTab {
     epoch: number,
     requestedSelection: SalsaArchiveSelection | null,
   ): Promise<void> {
-    if (epoch !== this.archivePollEpoch) return;
+    if (this.destroyed || epoch !== this.archivePollEpoch) return;
     try {
       const job = await pollTngArchiveDownload(jobId);
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.updateArchiveProgressUi(job);
 
       if (job.status === 'completed') {
@@ -3573,16 +3738,16 @@ export class TngApiTab {
       }
       if (job.status === 'failed') {
         this.stopArchivePolling();
-        this.setSalsaStatus(job.error ?? 'Archive download failed.', 'error');
+        this.setSalsaStatus(this.sanitizeDetailText(job.error ?? '', 'Archive download failed.'), 'error');
         return;
       }
 
       this.updateActiveArchiveStatus(job);
       this.scheduleArchivePoll(jobId, epoch, requestedSelection);
     } catch (err) {
-      if (epoch !== this.archivePollEpoch) return;
+      if (this.destroyed || epoch !== this.archivePollEpoch) return;
       this.stopArchivePolling();
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     }
   }
 
@@ -3614,6 +3779,7 @@ export class TngApiTab {
   }
 
   private triggerBrowserDownload(text: string, filename: string, contentType: string): void {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
     const blob = new Blob([text], { type: contentType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -3622,11 +3788,15 @@ export class TngApiTab {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const timer = setTimeout(() => {
+      this.revokeTimers.delete(timer);
+      URL.revokeObjectURL(url);
+    }, 1000);
+    this.revokeTimers.set(timer, url);
   }
 
   private async handleExportSalsaSightlines(format: TngSightlineExportFormat): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.destroyed) return;
     const selection = this.getCurrentSalsaArchiveSelection();
     const { sim, snap, config, instrument, ion } = selection;
     const activeCutoutPosForSelection = resolveActiveCutoutPosForSelection(
@@ -3684,6 +3854,7 @@ export class TngApiTab {
             },
         this.getSessionApiKey(),
       );
+      if (this.destroyed) return;
       this.triggerBrowserDownload(result.text, result.filename, result.contentType);
       const countBit =
         result.json?.summary?.total_sightlines !== undefined
@@ -3694,9 +3865,10 @@ export class TngApiTab {
         'success',
       );
     } catch (err) {
-      this.setSalsaStatus(err instanceof Error ? err.message : String(err), 'error');
+      if (this.destroyed) return;
+      this.setSalsaStatus(this.formatSafeError(err), 'error');
     } finally {
-      this.setBusy(false);
+      if (!this.destroyed) this.setBusy(false);
     }
   }
 
@@ -3714,7 +3886,7 @@ export class TngApiTab {
       chip.innerHTML = `
         <div class="tng-cached-chip-meta">
           <span class="tng-cached-sim">${escapeHtml(item.sim)}</span>
-          <span class="mono tng-cached-sub">${escapeHtml(item.instrument)} / ${escapeHtml(item.ion)} / Ray #${item.ray_index}</span>
+          <span class="mono tng-cached-sub">${escapeHtml(item.instrument)} / ${escapeHtml(item.ion)} / Ray #${escapeHtml(String(item.ray_index))}</span>
         </div>
         <div class="tng-cached-chip-right">
           <span class="mono tng-cached-size">${escapeHtml(formatBytes(item.size_bytes))}</span>
@@ -3724,12 +3896,28 @@ export class TngApiTab {
       chip
         .querySelector<HTMLButtonElement>('[data-action="tng-open-salsa-cached"]')
         ?.addEventListener('click', () => {
+          if (this.destroyed) return;
           uisfx.play('select');
-          this.simSelect.value = item.sim;
-          if (item.snap !== null) this.snapNumInput.value = String(item.snap);
-          this.salsaConfigSelect.value = item.config;
-          this.salsaInstrumentSelect.value = item.instrument;
-          this.salsaIonSelect.value = item.ion;
+          if (hasSelectOption(this.simSelect, item.sim)) {
+            this.simSelect.value = item.sim;
+            this.populateSalsaConfigsForSelectedSim(false);
+            this.populateSalsaIntegralFields();
+          }
+          if (item.snap !== null) {
+            this.snapNumInput.value = String(item.snap);
+            this.snapPresetSelect.value = hasSelectOption(this.snapPresetSelect, String(item.snap))
+              ? String(item.snap)
+              : 'custom';
+          }
+          if (hasSelectOption(this.salsaConfigSelect, item.config)) {
+            this.salsaConfigSelect.value = item.config;
+          }
+          if (hasSelectOption(this.salsaInstrumentSelect, item.instrument)) {
+            this.salsaInstrumentSelect.value = item.instrument;
+          }
+          if (hasSelectOption(this.salsaIonSelect, item.ion)) {
+            this.salsaIonSelect.value = item.ion;
+          }
           this.salsaPickModeSelect.value = 'index';
           this.salsaRayIndexWrapEl.hidden = false;
           this.salsaRayIndexInput.value = String(item.ray_index);
@@ -3742,7 +3930,27 @@ export class TngApiTab {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.metadataReqSeq += 1;
+    this.salsaMetadataReqSeq += 1;
     this.stopArchivePolling();
+    if (this.pasteSyncTimer !== null) {
+      clearTimeout(this.pasteSyncTimer);
+      this.pasteSyncTimer = null;
+    }
+    for (const [timer, url] of this.revokeTimers) {
+      clearTimeout(timer);
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    }
+    this.revokeTimers.clear();
+    if (this.apiKeyInput && this.keyVisible) {
+      this.keyVisible = false;
+      this.apiKeyInput.type = 'password';
+      this.toggleKeyVisBtn?.setAttribute('aria-pressed', 'false');
+    }
     if (this.onDocClickBound) {
       document.removeEventListener('click', this.onDocClickBound);
       this.onDocClickBound = null;
