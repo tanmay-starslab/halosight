@@ -177,6 +177,27 @@ describe('progressive LOD: HUD text comes from the bound level', () => {
     assert.equal(prior.progress, 0.08);
     assert.equal(prior.resolution, 0);
   });
+
+  test('rejects boolean resolution and progress instead of coercing to 1', () => {
+    const fullBool = formatLodStatusDescriptor(LOD_STAGE_FULL_256, { resolution: true as unknown as number });
+    assert.equal(fullBool.resolution, 0);
+    assert.equal(fullBool.label, 'Loaded');
+    assert.equal(fullBool.detail, 'Loaded');
+
+    const previewBool = formatLodStatusDescriptor(LOD_STAGE_PREVIEW_64, {
+      resolution: false as unknown as number,
+      progress: true as unknown as number,
+    });
+    assert.equal(previewBool.resolution, 0);
+    assert.equal(previewBool.progress, 0.25);
+    assert.equal(previewBool.label, 'Refining');
+
+    const priorBool = formatLodStatusDescriptor(LOD_STAGE_INSTANT_PRIOR, {
+      progress: true as unknown as number,
+    });
+    assert.equal(priorBool.progress, 0.08);
+    assert.equal(priorBool.label, 'Loading');
+  });
 });
 
 describe('progressive LOD: lodProgressState', () => {
@@ -236,6 +257,14 @@ describe('progressive LOD: lodProgressState', () => {
     const negProg = lodProgressState([it('L0', false)], -2);
     assert.equal(negProg.stage, LOD_STAGE_INSTANT_PRIOR);
     assert.equal(negProg.opts.progress, 0);
+
+    const boolN = lodProgressState([{ level: 'L0', n: true as unknown as number, real: true, own: true }], true as unknown as number);
+    assert.equal(boolN.stage, LOD_STAGE_FULL_256);
+    assert.equal(boolN.opts.resolution, 0);
+
+    const boolProg = lodProgressState([{ level: 'L0', n: 64, real: false, own: true }], true as unknown as number);
+    assert.equal(boolProg.stage, LOD_STAGE_INSTANT_PRIOR);
+    assert.equal(boolProg.opts.progress, 0);
   });
 });
 
@@ -423,6 +452,30 @@ describe('progressive LOD: viewer3d download queue (createLodQueue)', () => {
     await assert.rejects(waitNew, isCancelled);
     assert.deepEqual(loaded, []);
     assert.ok(cleared.length >= 1);
+  });
+
+  test('ignores boolean par and guards stale retry timers via planEpoch even when clearTimer is omitted', async () => {
+    const tx = fakeTextures();
+    const timers: Array<() => void> = [];
+    const q = createLodQueue({
+      par: true as unknown as number,
+      isReady: tx.isReady,
+      isPending: tx.isPending,
+      fetch: tx.fetch,
+      setTimer: (fn: () => void) => timers.push(fn),
+    });
+
+    q.setPlan(['gas|nH|L1', 'gas|nH|L2'], []);
+    assert.deepEqual(tx.calls, ['gas|nH|L1@1'], 'boolean par must fall back to 1 instead of coercing to 1 without validation');
+
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await tick();
+    assert.equal(timers.length, 1);
+
+    // Re-plan to advance planEpoch; since clearTimer was omitted, firing the stale timer must be a no-op.
+    q.setPlan(['gas|T|L1'], []);
+    timers[0]();
+    assert.equal(tx.calls.filter((c) => c === 'gas|nH|L1@1').length, 1);
   });
 });
 

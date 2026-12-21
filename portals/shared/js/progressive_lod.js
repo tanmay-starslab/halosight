@@ -17,6 +17,13 @@ function clampByte(v) {
   return v | 0;
 }
 
+function parseFiniteNumber(v) {
+  if (v == null || typeof v === "boolean") return NaN;
+  if (typeof v === "string" && v.trim() === "") return NaN;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
 function hashSeed(str) {
   const s = String(str || "halosight");
   let h = 2166136261 >>> 0;
@@ -41,12 +48,7 @@ function hashSeed(str) {
 export function generateInstantHaloPrior(opts = {}) {
   const t0 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
   const safeOpts = opts && typeof opts === "object" ? opts : {};
-  const rawN =
-    safeOpts.n == null ||
-    typeof safeOpts.n === "boolean" ||
-    (typeof safeOpts.n === "string" && safeOpts.n.trim() === "")
-      ? NaN
-      : Number(safeOpts.n);
+  const rawN = parseFiniteNumber(safeOpts.n);
   const n = Number.isFinite(rawN) && rawN > 0 ? Math.max(16, Math.min(64, Math.round(rawN))) : 32;
   const field = String(safeOpts.field || "nH").trim() || "nH";
   const scale = (String(safeOpts.scale || "CGM").trim() || "CGM").toUpperCase();
@@ -157,12 +159,12 @@ export function generateInstantHaloPrior(opts = {}) {
  */
 export function formatLodStatusDescriptor(stage, opts = {}) {
   const safeOpts = opts && typeof opts === "object" ? opts : {};
-  const rawN = Number(safeOpts.resolution);
+  const rawN = parseFiniteNumber(safeOpts.resolution);
   const n = Number.isFinite(rawN) && rawN > 0 ? Math.round(rawN) : 0;
   const size = n ? `${n}³` : "";
   const level = safeOpts.level ? String(safeOpts.level).trim() : "";
   const shown = [level, size].filter(Boolean).join(" ");
-  const rawProgress = Number(safeOpts.progress);
+  const rawProgress = parseFiniteNumber(safeOpts.progress);
   const safeProgress = Number.isFinite(rawProgress) ? Math.max(0, Math.min(1, rawProgress)) : 0;
   const pct = Math.round(safeProgress * 100);
   const rawField = safeOpts.fieldLabel ? String(safeOpts.fieldLabel).trim() : "";
@@ -211,14 +213,14 @@ export function lodProgressState(items, progress = 0) {
   if (!Array.isArray(items) || items.length === 0) return null;
   const valid = items.filter(x => x && typeof x === "object");
   if (!valid.length) return null;
-  const rawProgress = Number(progress);
+  const rawProgress = parseFiniteNumber(progress);
   const safeProgress = Number.isFinite(rawProgress) ? Math.max(0, Math.min(1, rawProgress)) : 0;
   const names = xs => [...new Set(xs.map(x => String(x.level ?? "").trim()).filter(Boolean))];
   const bound = valid.filter(x => x.own && x.real).sort((a, b) => levelIndex(a.level) - levelIndex(b.level));
   const top = bound[bound.length - 1];
   const pending = valid.filter(x => !x.real && !x.failed), bad = valid.filter(x => x.failed);
   if (!top) return pending.length ? {stage: LOD_STAGE_INSTANT_PRIOR, opts: {progress: safeProgress}} : null;
-  const rawN = Number(top.n);
+  const rawN = parseFiniteNumber(top.n);
   const resolution = Number.isFinite(rawN) && rawN > 0 ? Math.round(rawN) : 0;
   const at = {level: String(top.level ?? "").trim(), resolution};
   if (pending.length) return {stage: LOD_STAGE_PREVIEW_64, opts: {...at, progress: safeProgress, pending: names(pending)}};
@@ -239,13 +241,11 @@ export function lodProgressState(items, progress = 0) {
 export function createLodQueue(cfg) {
   const safeCfg = cfg && typeof cfg === "object" ? cfg : {};
   const {isReady, isPending, fetch, isStopped = () => false} = safeCfg;
-  const rawPar = Number(safeCfg.par);
+  const rawPar = parseFiniteNumber(safeCfg.par);
   const par = Number.isFinite(rawPar) && rawPar >= 1 ? Math.floor(rawPar) : 1;
   const toDelay = (v, fallback) => {
-    if (v === undefined || v === null || typeof v === "boolean") return fallback;
-    if (typeof v === "string" && v.trim() === "") return fallback;
-    const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? n : fallback;
+    const n = parseFiniteNumber(v);
+    return n >= 0 ? n : fallback;
   };
   const retryDelayMs = toDelay(safeCfg.retryDelayMs, 3000);
   const cooldownMs = toDelay(safeCfg.cooldownMs, 250);
@@ -341,11 +341,11 @@ export function createLodQueue(cfg) {
       : [];
     const nextPlanSet = new Set(nextPlan);
     const nextFirst = Array.isArray(firstKeys) ? firstKeys.filter(k => nextPlanSet.has(k)) : [];
-    for (const [key, ws] of [...waiters]) if (!nextPlanSet.has(key)) {
+    for (const [key, ws] of waiters) if (!nextPlanSet.has(key)) {
       waiters.delete(key);
       for (const w of ws) w[1](Object.assign(new Error("superseded by a newer view"), {cancelled: true}));
     }
-    for (const key of [...tries.keys()]) if (!nextPlanSet.has(key)) tries.delete(key);
+    for (const key of tries.keys()) if (!nextPlanSet.has(key)) tries.delete(key);
     clearScheduledTimers();
     planEpoch++;
     plan = nextPlan; planSet = nextPlanSet; first = new Set(nextFirst); failed.clear(); cool.clear(); spins.clear(); pump();

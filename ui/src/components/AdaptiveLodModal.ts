@@ -698,6 +698,11 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+function depthColor(colors: string[], rawDepth: unknown): string {
+  const d = typeof rawDepth === 'number' && Number.isFinite(rawDepth) ? Math.floor(rawDepth) : 0;
+  return colors[Math.max(0, Math.min(d, colors.length - 1))];
+}
+
 function parsePositiveFinite(value: unknown): number | null {
   if (value == null || typeof value === 'boolean') return null;
   if (typeof value === 'string' && value.trim() === '') return null;
@@ -1110,10 +1115,12 @@ export class AdaptiveLodModal {
       const target = ev.target as { closest?: (sel: string) => Element | null } | null;
       const btn = target?.closest?.('[data-inspect-hotspot]') as HTMLButtonElement | null;
       if (!btn || !this.hotspotTbodyEl.contains(btn)) return;
-      const nodeId = Number(btn.dataset.inspectHotspot);
+      const rawNodeId = btn.dataset.inspectHotspot?.trim() ?? '';
+      if (!rawNodeId) return;
+      const nodeId = Number(rawNodeId);
       if (!Number.isFinite(nodeId)) return;
       const hotspots = Array.isArray(this.manifest?.hotspots) ? this.manifest.hotspots : [];
-      const hotspot = hotspots.find((h) => h.node_id === nodeId);
+      const hotspot = hotspots.find((h) => h && h.node_id === nodeId);
       if (!hotspot) return;
       this.selectedHotspotId = hotspot.node_id;
       this.wireframe3dEnabled = true;
@@ -1257,7 +1264,7 @@ export class AdaptiveLodModal {
       this.manifest = parsed;
       if (
         this.selectedHotspotId !== null &&
-        (!Array.isArray(parsed.hotspots) || !parsed.hotspots.some((h) => h.node_id === this.selectedHotspotId))
+        (!Array.isArray(parsed.hotspots) || !parsed.hotspots.some((h) => h && h.node_id === this.selectedHotspotId))
       ) {
         this.selectedHotspotId = null;
       }
@@ -1301,7 +1308,7 @@ export class AdaptiveLodModal {
     const rayY = bKpc * Math.sin(azRad);
 
     const hotspots = Array.isArray(this.manifest?.hotspots) ? this.manifest.hotspots : [];
-    const hotspot = hotspots.find((h) => h.is_off_center) ?? hotspots[0];
+    const hotspot = hotspots.find((h) => Boolean(h?.is_off_center)) ?? hotspots.find(Boolean);
     const hasCenter =
       hotspot &&
       Array.isArray(hotspot.center_kpc) &&
@@ -1391,7 +1398,7 @@ export class AdaptiveLodModal {
     const p = this.bricksPlan;
     if (!p) return;
     const bricks = Array.isArray(p.bricks) ? p.bricks : [];
-    const sightlineCount = bricks.filter((b) => b.intersects_sightline).length;
+    const sightlineCount = bricks.filter((b) => Boolean(b?.intersects_sightline)).length;
     this.streamMetricsEl.innerHTML = `
       <span>Frustum Culled: <strong>${safeFixed(p.frustum_cull_pct, 1)}%</strong> (${p.frustum_culled_bricks}/${p.total_non_empty_bricks})</span>
       <span class="svo-sep" aria-hidden="true"></span>
@@ -1407,7 +1414,7 @@ export class AdaptiveLodModal {
 
   private renderHotspotsTable(): void {
     const m = this.manifest;
-    const hotspots = Array.isArray(m?.hotspots) ? m.hotspots : [];
+    const hotspots = Array.isArray(m?.hotspots) ? m.hotspots.filter((h): h is RefinementHotspot => Boolean(h)) : [];
     if (!m || hotspots.length === 0) {
       this.hotspotTbodyEl.innerHTML = `<tr><td colspan="8" style="text-align:center;opacity:0.7;">No refined hotspots detected at current threshold. Lower Gradient Threshold to capture subtle filaments.</td></tr>`;
       return;
@@ -1518,6 +1525,7 @@ export class AdaptiveLodModal {
       ctx.clip();
 
       for (const bx of boxes) {
+        if (!bx) continue;
         const x = px0 + bx.u0 * plotSide;
         const y = py0 + (1 - bx.v1) * plotSide;
         const bw = (bx.u1 - bx.u0) * plotSide;
@@ -1530,7 +1538,7 @@ export class AdaptiveLodModal {
           ctx.strokeRect(x, y, bw, bh);
           ctx.setLineDash([]);
         } else {
-          const dColor = pal.depthColors[Math.max(0, Math.min(bx.depth, pal.depthColors.length - 1))];
+          const dColor = depthColor(pal.depthColors, bx.depth);
           ctx.strokeStyle = dColor;
           ctx.lineWidth = bx.is_hotspot ? 1.8 : bx.depth >= 3 ? 1.15 : 0.85;
           ctx.globalAlpha = bx.is_hotspot ? 0.96 : 0.72;
@@ -1573,7 +1581,7 @@ export class AdaptiveLodModal {
     if (hw > 0) {
       for (let i = 0; i < Math.min(5, hotspots.length); i++) {
         const hs = hotspots[i];
-        if (!Array.isArray(hs.center_kpc) || hs.center_kpc.length < 2) continue;
+        if (!hs || !Array.isArray(hs.center_kpc) || hs.center_kpc.length < 2) continue;
         const u = ((hs.center_kpc[0] - c[0]) + hw) / (2 * hw);
         const v = ((hs.center_kpc[1] - c[1]) + hw) / (2 * hw);
         if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
@@ -1637,8 +1645,11 @@ export class AdaptiveLodModal {
     // Depth legend at top
     ctx.font = `600 10px ${UI_MONO}`;
     let lx = px0;
-    for (let d = 0; d <= m.max_depth; d++) {
-      ctx.fillStyle = pal.depthColors[Math.min(d, pal.depthColors.length - 1)];
+    const maxLegendDepth = Number.isFinite(m.max_depth)
+      ? Math.min(pal.depthColors.length - 1, Math.max(0, Math.floor(m.max_depth)))
+      : 0;
+    for (let d = 0; d <= maxLegendDepth; d++) {
+      ctx.fillStyle = pal.depthColors[d];
       ctx.fillRect(lx, 6, 8, 8);
       ctx.fillStyle = pal.muted;
       ctx.textAlign = 'left';
@@ -1705,6 +1716,7 @@ export class AdaptiveLodModal {
     const barW = Math.min(44, slotW * 0.58);
 
     levels.forEach((lvl, i) => {
+      if (!lvl) return;
       const cx = padL + (i + 0.5) * slotW;
       const x = cx - barW * 0.5;
       const activeCount = safeCount(lvl.non_empty_leaves);
@@ -1716,7 +1728,7 @@ export class AdaptiveLodModal {
       const emptyY = activeY - emptyH;
 
       // Active bricks bar
-      ctx.fillStyle = pal.depthColors[Math.max(0, Math.min(lvl.depth, pal.depthColors.length - 1))];
+      ctx.fillStyle = depthColor(pal.depthColors, lvl.depth);
       ctx.fillRect(x, activeY, barW, activeH);
 
       // Empty skipped bricks stacked on top
@@ -1738,10 +1750,11 @@ export class AdaptiveLodModal {
       }
 
       // Level + voxel size label
+      const safeLvlDepth = Number.isFinite(lvl.depth) ? Math.floor(lvl.depth) : 0;
       ctx.fillStyle = pal.text;
       ctx.font = `600 10.5px ${UI_MONO}`;
       ctx.textAlign = 'center';
-      ctx.fillText(`L${lvl.depth}`, cx, topY0 + topH + 13);
+      ctx.fillText(`L${safeLvlDepth}`, cx, topY0 + topH + 13);
       ctx.fillStyle = pal.muted;
       ctx.font = `9.5px ${UI_MONO}`;
       ctx.fillText(`${safeFixed(lvl.voxel_size_kpc, 1)} kpc`, cx, topY0 + topH + 24);

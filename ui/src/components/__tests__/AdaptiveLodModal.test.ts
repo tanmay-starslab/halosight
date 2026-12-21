@@ -351,9 +351,13 @@ describe('AdaptiveLodModal behavioral DOM tests (happy-dom)', () => {
         assert.equal(statusText.includes('NaN'), false);
         assert.equal(statusText.includes('SVO error'), false);
 
-        // Pressing Escape dismisses the modal, aborts pending fetches, and restores focus to opener.
+        // Start a fresh in-flight fetch (depth=3), then press Escape before it resolves to verify immediate abort.
+        modal.el.querySelector<HTMLButtonElement>('[data-depth="3"]')?.click();
+        const inFlightManifestSignal = manifestSignals[manifestSignals.length - 1];
+        assert.equal(inFlightManifestSignal.aborted, false);
         const esc = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
         document.dispatchEvent(esc as unknown as Event);
+        assert.equal(inFlightManifestSignal.aborted, true, 'Escape close must abort in-flight manifest fetch');
         assert.equal(modal.isOpen(), false);
         assert.equal(closeCount, 1);
         await new Promise((r) => setTimeout(r, 20));
@@ -389,6 +393,91 @@ describe('AdaptiveLodModal behavioral DOM tests (happy-dom)', () => {
         assert.equal(modal.isOpen(), false, 'open() after destroy() must be a no-op');
         assert.equal(fetchCount, fetchesBeforeDestroy, 'open() after destroy() must not start fetches');
         assert.ok(manifestSignals.length >= 2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('guards blank hotspot ids, huge/non-finite max_depth, fractional/NaN brick/level depths, and null hotspots', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const zeroHotspot = {
+        node_id: 0,
+        morton_key: 0,
+        depth: 2,
+        center_kpc: [12, -8, 0],
+        half_size_kpc: 10,
+        radius_kpc: 14.4,
+        voxel_size_kpc: 2.5,
+        peak_val: -1.1,
+        gradient_score: 1.9,
+        cell_count: 32,
+        is_off_center: true,
+        classification: 'Origin Satellite',
+      };
+      const malformedManifest = makeMockManifest({
+        max_depth: 1e9,
+        hotspots: [null, zeroHotspot],
+        level_histogram: [
+          { depth: Number.NaN, total_nodes: 1, leaf_nodes: 1, non_empty_leaves: 1, empty_leaves: 0, voxel_size_kpc: 20, vram_mb: 0.1 },
+          { depth: 2.7, total_nodes: 4, leaf_nodes: 4, non_empty_leaves: 3, empty_leaves: 1, voxel_size_kpc: 5, vram_mb: 0.2 },
+        ],
+        midplane_slice: {
+          axis: 'z',
+          resolution: 4,
+          domain_half_size_kpc: 160,
+          min_val: -6,
+          max_val: -1,
+          values: new Array(16).fill(-3),
+          bricks: [
+            null,
+            { node_id: 1, depth: Number.NaN, u0: 0, v0: 0, u1: 0.5, v1: 0.5, empty: false, gradient_score: 1, is_hotspot: false },
+            { node_id: 2, depth: 1.5, u0: 0.5, v0: 0.5, u1: 1, v1: 1, empty: false, gradient_score: 2, is_hotspot: true },
+          ],
+        },
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/volume/svo-manifest')) {
+          return new Response(JSON.stringify(malformedManifest), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(makeMockBricks()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      try {
+        const inspectedIds: number[] = [];
+        const modal = new AdaptiveLodModal({
+          onInspectHotspot: (hs) => inspectedIds.push(hs.node_id),
+        });
+        document.body.appendChild(modal.el);
+
+        modal.open();
+        await flushMicrotasks();
+
+        const statusText = modal.el.querySelector('[data-slot="status-text"]')?.textContent ?? '';
+        assert.match(statusText, /TNG50-1 Halo 472/, 'malformed manifest must render without throwing');
+
+        // Blank data-inspect-hotspot="" must NOT coerce to 0 and match node_id=0.
+        const tbody = modal.el.querySelector('[data-slot="hotspot-tbody"]')!;
+        const blankBtn = document.createElement('button');
+        blankBtn.dataset.inspectHotspot = '   ';
+        tbody.appendChild(blankBtn);
+        blankBtn.click();
+        assert.deepEqual(inspectedIds, []);
+
+        // Explicit data-inspect-hotspot="0" still selects node_id=0.
+        modal.el.querySelector<HTMLButtonElement>('[data-inspect-hotspot="0"]')?.click();
+        assert.deepEqual(inspectedIds, [0]);
+
+        modal.destroy();
       } finally {
         globalThis.fetch = origFetch;
       }
