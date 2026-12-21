@@ -184,8 +184,21 @@ export interface MacroStoreState {
 type MacroListener = (state: MacroStoreState) => void;
 
 const SESSION_STORAGE_KEY = 'cgs_macro_recorder_v1';
-const MAX_STEPS = 500;
+export const MAX_MACRO_STEPS = 500;
+export const MAX_MACRO_PARAMS = 200;
+export const MAX_MACRO_BUNDLE_BYTES = 2 * 1024 * 1024;
+const MAX_STEPS = MAX_MACRO_STEPS;
+const MAX_TITLE_CHARS = 512;
+const MAX_DESCRIPTION_CHARS = 16_384;
+const MAX_STEP_ID_CHARS = 256;
 const COALESCE_WINDOW_MS = 1400;
+
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
 
 const KNOWN_MACRO_STEP_TYPES: ReadonlySet<string> = new Set<MacroStepKind['type']>([
   'load_snapshot',
@@ -661,6 +674,32 @@ function validateMacroStep(
   if (!isPlainObject(raw)) {
     return { ok: false, error: `Malformed step at index ${idx}: expected a plain object` };
   }
+  if (raw.id !== undefined && raw.id !== null) {
+    if (typeof raw.id !== 'string' || !raw.id.trim()) {
+      return { ok: false, error: `Malformed step at index ${idx}: "id" must be a non-empty string` };
+    }
+    if (raw.id.length > MAX_STEP_ID_CHARS) {
+      return { ok: false, error: `Malformed step at index ${idx}: "id" exceeds ${MAX_STEP_ID_CHARS} characters` };
+    }
+  }
+  if (raw.label !== undefined && raw.label !== null) {
+    if (typeof raw.label !== 'string' || !raw.label.trim()) {
+      return { ok: false, error: `Malformed step at index ${idx}: "label" must be a non-empty string` };
+    }
+    if (raw.label.length > MAX_TITLE_CHARS) {
+      return { ok: false, error: `Malformed step at index ${idx}: "label" exceeds ${MAX_TITLE_CHARS} characters` };
+    }
+  }
+  if (raw.enabled !== undefined && raw.enabled !== null && typeof raw.enabled !== 'boolean') {
+    return { ok: false, error: `Malformed step at index ${idx}: "enabled" must be a boolean` };
+  }
+  if (
+    raw.timestamp_iso !== undefined &&
+    raw.timestamp_iso !== null &&
+    (typeof raw.timestamp_iso !== 'string' || raw.timestamp_iso.length > 128)
+  ) {
+    return { ok: false, error: `Malformed step at index ${idx}: "timestamp_iso" must be a valid timestamp string` };
+  }
   const kindRes = validateMacroStepKind(raw.kind);
   if (!kindRes.ok) {
     return { ok: false, error: `Malformed step at index ${idx}: ${kindRes.error}` };
@@ -677,11 +716,27 @@ function validateMacroStep(
   };
 }
 
-function sanitizeMacroParam(raw: unknown): MacroParam | null {
-  if (!isPlainObject(raw)) return null;
-  if (!isNonEmptyString(raw.name)) return null;
+function validateMacroParamEntry(
+  raw: unknown,
+  idx: number,
+): { ok: true; value: MacroParam | null } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `Malformed param at index ${idx}: expected a plain object` };
+  }
+  if (!isNonEmptyString(raw.name) || raw.name.trim().length > MAX_STEP_ID_CHARS) {
+    return { ok: false, error: `Malformed param at index ${idx}: missing or invalid "name"` };
+  }
   const name = raw.name.trim();
-  if (FORBIDDEN_PARAM_KEYS.has(name)) return null;
+  if (FORBIDDEN_PARAM_KEYS.has(name)) {
+    return { ok: true, value: null };
+  }
+  if (
+    raw.kind !== undefined &&
+    raw.kind !== null &&
+    (typeof raw.kind !== 'string' || !VALID_MACRO_PARAM_KINDS.has(raw.kind as MacroParamKind))
+  ) {
+    return { ok: false, error: `Malformed param "${name}": unsupported kind "${String(raw.kind)}"` };
+  }
   const kind: MacroParamKind =
     typeof raw.kind === 'string' && VALID_MACRO_PARAM_KINDS.has(raw.kind as MacroParamKind)
       ? (raw.kind as MacroParamKind)
@@ -692,23 +747,80 @@ function sanitizeMacroParam(raw: unknown): MacroParam | null {
             ? 'integer'
             : 'float'
           : 'string';
+
   let value: string | number | boolean;
   if (kind === 'boolean') {
-    value = Boolean(raw.value);
+    if (typeof raw.value !== 'boolean') {
+      return { ok: false, error: `Malformed param "${name}": expected boolean value` };
+    }
+    value = raw.value;
   } else if (kind === 'integer' || kind === 'float') {
-    if (!isFiniteNum(raw.value)) return null;
+    if (!isFiniteNum(raw.value)) {
+      return { ok: false, error: `Malformed param "${name}": expected finite ${kind} value` };
+    }
     value = kind === 'integer' ? Math.round(raw.value) : raw.value;
   } else {
-    value = typeof raw.value === 'string' ? raw.value : String(raw.value ?? '');
+    if (raw.value !== undefined && raw.value !== null && typeof raw.value !== 'string' && typeof raw.value !== 'number' && typeof raw.value !== 'boolean') {
+      return { ok: false, error: `Malformed param "${name}": expected string value` };
+    }
+    const strVal = typeof raw.value === 'string' ? raw.value : String(raw.value ?? '');
+    if (strVal.length > MAX_DESCRIPTION_CHARS) {
+      return { ok: false, error: `Malformed param "${name}": value exceeds maximum length` };
+    }
+    value = strVal;
   }
+
   return {
-    name,
-    label: isNonEmptyString(raw.label) ? raw.label.trim() : name,
-    kind,
-    value,
-    unit: typeof raw.unit === 'string' ? raw.unit : null,
-    description: typeof raw.description === 'string' ? raw.description : '',
+    ok: true,
+    value: {
+      name,
+      label: isNonEmptyString(raw.label) ? raw.label.trim().slice(0, MAX_TITLE_CHARS) : name,
+      kind,
+      value,
+      unit: typeof raw.unit === 'string' ? raw.unit : null,
+      description: typeof raw.description === 'string' ? raw.description : '',
+    },
   };
+}
+
+function sanitizeMacroParam(raw: unknown): MacroParam | null {
+  const checked = validateMacroParamEntry(raw, 0);
+  return checked.ok ? checked.value : null;
+}
+
+function validateParamOverrides(
+  raw: unknown,
+): { ok: true; value: Record<string, MacroParam> } | { ok: false; error: string } {
+  const overrides: Record<string, MacroParam> = Object.create(null);
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: overrides };
+  }
+  let entries: unknown[];
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (isPlainObject(raw)) {
+    entries = Object.entries(raw)
+      .filter(([k]) => !FORBIDDEN_PARAM_KEYS.has(k))
+      .map(([, v]) => v);
+  } else {
+    return { ok: false, error: 'Invalid "params" field: expected an array or object' };
+  }
+
+  if (entries.length > MAX_MACRO_PARAMS) {
+    return {
+      ok: false,
+      error: `Pipeline defines ${entries.length} params, exceeding maximum allowed (${MAX_MACRO_PARAMS})`,
+    };
+  }
+
+  for (let idx = 0; idx < entries.length; idx++) {
+    const checked = validateMacroParamEntry(entries[idx], idx);
+    if (!checked.ok) return checked;
+    if (checked.value) {
+      overrides[checked.value.name] = checked.value;
+    }
+  }
+  return { ok: true, value: overrides };
 }
 
 function sanitizeParamOverrides(raw: unknown): Record<string, MacroParam> {
@@ -720,7 +832,7 @@ function sanitizeParamOverrides(raw: unknown): Record<string, MacroParam> {
           .filter(([k]) => !FORBIDDEN_PARAM_KEYS.has(k))
           .map(([, v]) => v)
       : [];
-  for (const item of entries) {
+  for (const item of entries.slice(0, MAX_MACRO_PARAMS)) {
     const clean = sanitizeMacroParam(item);
     if (clean) {
       overrides[clean.name] = clean;
@@ -744,6 +856,9 @@ function nowIso(): string {
 }
 
 export function describeMacroStep(step: MacroStep): string {
+  if (!step || !isPlainObject(step.kind)) {
+    return 'Unknown macro step';
+  }
   const k = step.kind;
   switch (k.type) {
     case 'load_snapshot':
@@ -782,6 +897,8 @@ export function describeMacroStep(step: MacroStep): string {
       return `${k.kind} -> ${k.output_path}${k.broadcast_samp ? ' (+SAMP)' : ''}`;
     case 'generate_bibtex':
       return `${k.suite}, ${k.cloudy_model}`;
+    default:
+      return 'Unsupported macro step';
   }
 }
 
@@ -819,6 +936,8 @@ export function stepKindBadge(kind: MacroStepKind['type']): string {
       return 'VOTABLE';
     case 'generate_bibtex':
       return 'BIBTEX';
+    default:
+      return 'STEP';
   }
 }
 
@@ -962,8 +1081,10 @@ export class MacroStore {
 
   private emit(): void {
     this.persistToSession();
-    for (const listener of this.listeners) {
-      listener(this.state);
+    for (const listener of [...this.listeners]) {
+      if (this.listeners.has(listener)) {
+        listener(this.state);
+      }
     }
   }
 
@@ -993,7 +1114,7 @@ export class MacroStore {
     try {
       if (typeof sessionStorage === 'undefined') return;
       const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-      if (!raw) return;
+      if (!raw || utf8ByteLength(raw) > MAX_MACRO_BUNDLE_BYTES) return;
       const parsed = JSON.parse(raw) as Partial<MacroStoreState> | null;
       if (!isPlainObject(parsed)) return;
       if (typeof parsed.title === 'string' && parsed.title.trim()) {
@@ -1209,6 +1330,16 @@ export class MacroStore {
   }
 
   importBundle(rawJson: string): { ok: boolean; error?: string; stepCount?: number } {
+    if (typeof rawJson !== 'string' || !rawJson.trim()) {
+      return { ok: false, error: 'Macro bundle is empty or not valid text' };
+    }
+    const byteLength = utf8ByteLength(rawJson);
+    if (byteLength > MAX_MACRO_BUNDLE_BYTES) {
+      return {
+        ok: false,
+        error: `Macro bundle size (${byteLength} bytes) exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`,
+      };
+    }
     try {
       const parsed = JSON.parse(rawJson) as Partial<MacroPipeline> | null;
       if (!isPlainObject(parsed)) {
@@ -1219,6 +1350,35 @@ export class MacroStore {
           ok: false,
           error: `Unsupported or missing schema_version "${String(parsed.schema_version ?? '')}" (expected "1.0")`,
         };
+      }
+      if (parsed.title !== undefined) {
+        if (!isNonEmptyString(parsed.title)) {
+          return { ok: false, error: 'Invalid or empty "title" field in .cgs-macro.json bundle' };
+        }
+        if (parsed.title.trim().length > MAX_TITLE_CHARS) {
+          return { ok: false, error: `Pipeline "title" exceeds ${MAX_TITLE_CHARS} characters` };
+        }
+      }
+      if (parsed.description !== undefined && parsed.description !== null) {
+        if (typeof parsed.description !== 'string') {
+          return { ok: false, error: 'Invalid "description" field: expected a string' };
+        }
+        if (parsed.description.length > MAX_DESCRIPTION_CHARS) {
+          return { ok: false, error: `Pipeline "description" exceeds ${MAX_DESCRIPTION_CHARS} characters` };
+        }
+      }
+      if (parsed.active_object_summary !== undefined && parsed.active_object_summary !== null) {
+        if (typeof parsed.active_object_summary !== 'string') {
+          return { ok: false, error: 'Invalid "active_object_summary" field: expected a string' };
+        }
+        if (parsed.active_object_summary.length > MAX_TITLE_CHARS) {
+          return { ok: false, error: `Pipeline "active_object_summary" exceeds ${MAX_TITLE_CHARS} characters` };
+        }
+      }
+      if (parsed.sha256_fingerprint !== undefined && parsed.sha256_fingerprint !== null) {
+        if (typeof parsed.sha256_fingerprint !== 'string' || parsed.sha256_fingerprint.length > 256) {
+          return { ok: false, error: 'Invalid "sha256_fingerprint" field: expected a valid digest string' };
+        }
       }
       if (!Array.isArray(parsed.steps)) {
         return { ok: false, error: 'Missing "steps" array in .cgs-macro.json bundle' };
@@ -1237,7 +1397,10 @@ export class MacroStore {
         }
         cleanSteps.push(validated.value);
       }
-      const overrides = sanitizeParamOverrides(parsed.params);
+      const paramsCheck = validateParamOverrides(parsed.params);
+      if (!paramsCheck.ok) {
+        return { ok: false, error: paramsCheck.error };
+      }
       this.seq = cleanSteps.length + 1;
       this.state = {
         ...this.state,
@@ -1251,7 +1414,7 @@ export class MacroStore {
             ? parsed.active_object_summary.trim()
             : this.state.activeObjectSummary,
         steps: cleanSteps,
-        paramOverrides: overrides,
+        paramOverrides: paramsCheck.value,
         replayingStepId: null,
         lastSha256:
           typeof parsed.sha256_fingerprint === 'string' ? parsed.sha256_fingerprint : null,

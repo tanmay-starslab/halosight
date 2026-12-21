@@ -15,7 +15,9 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import {
   describeMacroStep,
   macroStore,
+  MAX_MACRO_BUNDLE_BYTES,
   stepKindBadge,
+  validateMacroStepKind,
   type MacroParam,
   type MacroPipeline,
   type MacroStep,
@@ -43,7 +45,12 @@ export interface MacroRecorderModalOptions {
   ) => Promise<MacroReplayStepResult | void> | MacroReplayStepResult | void;
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  stepTimeoutMs?: number;
+  stepDelayMs?: number;
 }
+
+const DEFAULT_REPLAY_STEP_TIMEOUT_MS = 15_000;
+const DEFAULT_REPLAY_STEP_DELAY_MS = 360;
 
 interface NotebookCellPreview {
   id: string;
@@ -480,6 +487,21 @@ function ensureMacroRecorderStyles(): void {
       background: var(--accent-soft);
       box-shadow: 0 0 0 1px var(--accent-border);
     }
+    .mrm-step-item.warning {
+      border-color: rgba(245, 158, 11, 0.72);
+      background: rgba(245, 158, 11, 0.1);
+    }
+    .mrm-step-warning {
+      font-size: 10.5px;
+      font-weight: 560;
+      color: #fbbf24;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .mrm-step-warning {
+      color: #b45309;
+    }
     .mrm-step-check {
       margin-top: 2px;
       accent-color: var(--gold, #d97706);
@@ -915,6 +937,7 @@ export class MacroRecorderModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
+  private destroyed = false;
   private activeTab: MacroPreviewTabId = 'ipynb';
   private batchFormat: 'python' | 'ipynb' = 'python';
   private batchSweepParam = 'subhalo_id';
@@ -929,8 +952,13 @@ export class MacroRecorderModal {
   private compiling = false;
   private replaying = false;
   private compileSeq = 0;
+  private importSeq = 0;
   private compileAbortCtrl: AbortController | null = null;
   private replayAbortCtrl: AbortController | null = null;
+  private shellAbortCtrl: AbortController | null = null;
+  private activeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private stepWarnings = new Map<string, string>();
+  private activeReplayStepId: string | null = null;
   private openerEl: HTMLElement | null = null;
   private unsubMacroStore: (() => void) | null = null;
 
@@ -956,7 +984,7 @@ export class MacroRecorderModal {
 
     let lastCompileKey = '';
     this.unsubMacroStore = macroStore.subscribe((state) => {
-      if (!this.openState) return;
+      if (!this.openState || this.destroyed) return;
       this.renderLeftColumn(state);
       const key = JSON.stringify([
         state.title,
@@ -972,46 +1000,69 @@ export class MacroRecorderModal {
     });
   }
 
+  private scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const id = setTimeout(() => {
+      this.activeTimers.delete(id);
+      fn();
+    }, ms);
+    this.activeTimers.add(id);
+    return id;
+  }
+
+  private cancelTrackedTimer(id: ReturnType<typeof setTimeout>): void {
+    clearTimeout(id);
+    this.activeTimers.delete(id);
+  }
+
+  private clearActiveTimers(): void {
+    for (const id of [...this.activeTimers]) {
+      clearTimeout(id);
+      this.activeTimers.delete(id);
+    }
+  }
+
   isOpen(): boolean {
     return this.openState;
   }
 
   open(tab?: MacroPreviewTabId): void {
+    if (this.destroyed) return;
     const wasOpen = this.openState;
     if (!wasOpen) {
       this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     }
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     if (tab) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.syncTabs();
     const activeObj = store.get().activeObject;
-    macroStore.setActiveObjectSummary(`${activeObj.name} (${activeObj.scale})`);
+    if (activeObj) {
+      macroStore.setActiveObjectSummary(`${activeObj.name} (${activeObj.scale})`);
+    }
     this.renderLeftColumn(macroStore.get());
     void this.refreshCompilation();
     if (!wasOpen) {
       this.el.querySelector<HTMLElement>('.mrm-card')?.focus({ preventScroll: true });
     }
     uisfx.play('popover-open');
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   cancelReplay(reason = 'Replay cancelled'): void {
+    this.clearActiveTimers();
     if (this.replayAbortCtrl && !this.replayAbortCtrl.signal.aborted) {
       this.replayAbortCtrl.abort();
     }
     this.replayAbortCtrl = null;
+    this.activeReplayStepId = null;
     if (this.replaying) {
       this.replaying = false;
       macroStore.setReplayingStepId(null);
-      if (this.replayBtn) {
-        this.replayBtn.disabled = false;
-        this.replayBtn.textContent = 'Replay Pipeline';
-        this.replayBtn.classList.remove('mrm-btn-rec');
-        this.replayBtn.classList.add('mrm-btn-primary');
-      }
+      this.setReplayButtonActive(false);
       if (this.statusEl) {
         this.statusEl.textContent = reason;
       }
@@ -1020,6 +1071,8 @@ export class MacroRecorderModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.importSeq += 1;
+    this.compileSeq += 1;
     this.cancelReplay('Replay cancelled (modal closed)');
     this.compileAbortCtrl?.abort();
     this.compileAbortCtrl = null;
@@ -1031,24 +1084,29 @@ export class MacroRecorderModal {
     if (!opts?.silent) uisfx.play('popover-close');
     const opener = this.openerEl;
     this.openerEl = null;
-    if (opener && document.contains(opener)) {
+    if (!opts?.silent && opener && document.contains(opener)) {
       opener.focus();
     }
-    this.opts.onClose?.();
+    if (!opts?.silent) {
+      this.opts.onClose?.();
+    }
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
-    this.cancelReplay('Replay cancelled');
-    this.compileAbortCtrl?.abort();
-    this.compileAbortCtrl = null;
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.close({ silent: true });
+    this.clearActiveTimers();
+    this.shellAbortCtrl?.abort();
+    this.shellAbortCtrl = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openState = false;
-    this.openerEl = null;
     this.unsubMacroStore?.();
     this.unsubMacroStore = null;
+    this.stepWarnings.clear();
+    if (this.stepListEl) this.stepListEl.innerHTML = '';
+    if (this.paramsBoxEl) this.paramsBoxEl.innerHTML = '';
+    if (this.previewScrollEl) this.previewScrollEl.innerHTML = '';
     this.el.remove();
   }
 
@@ -1202,107 +1260,195 @@ export class MacroRecorderModal {
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.fileInput = this.el.querySelector('[data-slot="file-input"]')!;
 
-    // Backdrop click closes
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.shellAbortCtrl?.abort();
+    const shellCtrl = new AbortController();
+    this.shellAbortCtrl = shellCtrl;
+    const listenerOpts = { signal: shellCtrl.signal };
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
+    // Backdrop click closes
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (e.target === this.el) {
+          this.close();
+        }
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
+        this.close();
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as MacroPreviewTabId;
-        if (tab === this.activeTab) return;
-        this.activeTab = tab;
-        uisfx.play('select');
-        this.syncTabs();
-        this.renderRightColumn();
-      });
-    });
-
-    this.titleInput.addEventListener('change', () => {
-      macroStore.setTitle(this.titleInput.value);
-    });
-
-    this.recordBtn.addEventListener('click', () => {
-      const obj = store.get().activeObject;
-      const nowRec = macroStore.toggleRecording(`${obj.name} (${obj.scale})`);
-      uisfx.play(nowRec ? 'toggle-on' : 'toggle-off');
-      this.opts.onNotify?.(
-        nowRec ? 'Macro recording started' : 'Macro recording stopped',
-        nowRec ? 'Perform 3D, sightline, or lab actions to record' : `${macroStore.get().steps.length} steps captured`,
+      btn.addEventListener(
+        'click',
+        () => {
+          const tab = btn.dataset.tab as MacroPreviewTabId;
+          if (tab === this.activeTab) return;
+          this.activeTab = tab;
+          uisfx.play('select');
+          this.syncTabs();
+          this.renderRightColumn();
+        },
+        listenerOpts,
       );
     });
 
-    this.el.querySelector('[data-action="load-demo"]')?.addEventListener('click', () => {
-      uisfx.play('select');
-      macroStore.loadDemoPipeline();
-      this.opts.onNotify?.('Loaded Sample CGM Pipeline', '7 steps ready for .ipynb / .py / Batch Sweep');
-    });
+    this.titleInput.addEventListener(
+      'change',
+      () => {
+        macroStore.setTitle(this.titleInput.value);
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="clear"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      macroStore.clear();
-      this.opts.onNotify?.('Cleared macro pipeline');
-    });
+    this.recordBtn.addEventListener(
+      'click',
+      () => {
+        const obj = store.get().activeObject;
+        const nowRec = macroStore.toggleRecording(`${obj.name} (${obj.scale})`);
+        uisfx.play(nowRec ? 'toggle-on' : 'toggle-off');
+        this.opts.onNotify?.(
+          nowRec ? 'Macro recording started' : 'Macro recording stopped',
+          nowRec ? 'Perform 3D, sightline, or lab actions to record' : `${macroStore.get().steps.length} steps captured`,
+        );
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="download-ipynb"]')?.addEventListener('click', () => {
-      this.downloadIpynb();
-    });
+    this.el.querySelector('[data-action="load-demo"]')?.addEventListener(
+      'click',
+      () => {
+        this.stepWarnings.clear();
+        uisfx.play('select');
+        macroStore.loadDemoPipeline();
+        this.opts.onNotify?.('Loaded Sample CGM Pipeline', '7 steps ready for .ipynb / .py / Batch Sweep');
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="download-py"]')?.addEventListener('click', () => {
-      this.downloadPython();
-    });
+    this.el.querySelector('[data-action="clear"]')?.addEventListener(
+      'click',
+      () => {
+        this.stepWarnings.clear();
+        uisfx.play('click');
+        macroStore.clear();
+        if (this.statusEl) {
+          this.statusEl.textContent = 'Ready';
+        }
+        this.opts.onNotify?.('Cleared macro pipeline');
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="copy-code"]')?.addEventListener('click', () => {
-      void this.copyCurrentOutput();
-    });
+    this.el.querySelector('[data-action="download-ipynb"]')?.addEventListener(
+      'click',
+      () => {
+        this.downloadIpynb();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="save-macro"]')?.addEventListener('click', () => {
-      const jsonText = this.getCanonicalMacroJson();
-      const slug = this.safeSlug(macroStore.get().title);
-      triggerDownload(jsonText, `${slug}.cgs-macro.json`, 'application/json');
-      uisfx.play('select');
-      this.opts.onNotify?.('Saved .cgs-macro.json', `${slug}.cgs-macro.json`);
-    });
+    this.el.querySelector('[data-action="download-py"]')?.addEventListener(
+      'click',
+      () => {
+        this.downloadPython();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="load-macro"]')?.addEventListener('click', () => {
-      this.fileInput.value = '';
-      this.fileInput.click();
-    });
+    this.el.querySelector('[data-action="copy-code"]')?.addEventListener(
+      'click',
+      () => {
+        void this.copyCurrentOutput();
+      },
+      listenerOpts,
+    );
 
-    this.fileInput.addEventListener('change', () => {
-      const file = this.fileInput.files?.[0];
-      if (!file) return;
-      void file
-        .text()
-        .then((raw) => {
-          const res = macroStore.importBundle(raw);
-          if (res.ok) {
-            uisfx.play('select');
-            this.opts.onNotify?.('Imported .cgs-macro.json', `${res.stepCount ?? 0} steps loaded`);
-          } else {
-            this.opts.onNotify?.('Import failed', res.error ?? 'Invalid bundle');
+    this.el.querySelector('[data-action="save-macro"]')?.addEventListener(
+      'click',
+      () => {
+        const jsonText = this.getCanonicalMacroJson();
+        const slug = this.safeSlug(macroStore.get().title);
+        triggerDownload(jsonText, `${slug}.cgs-macro.json`, 'application/json');
+        uisfx.play('select');
+        this.opts.onNotify?.('Saved .cgs-macro.json', `${slug}.cgs-macro.json`);
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-action="load-macro"]')?.addEventListener(
+      'click',
+      () => {
+        this.fileInput.value = '';
+        this.fileInput.click();
+      },
+      listenerOpts,
+    );
+
+    this.fileInput.addEventListener(
+      'change',
+      () => {
+        const file = this.fileInput.files?.[0];
+        if (!file) return;
+        const seq = ++this.importSeq;
+        if (file.size > MAX_MACRO_BUNDLE_BYTES) {
+          const msg = `Macro file size (${file.size} bytes) exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`;
+          if (this.statusEl) {
+            this.statusEl.textContent = `Import failed: ${msg}`;
           }
-        })
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.opts.onNotify?.('Failed to read macro file', msg);
-        });
-    });
+          this.opts.onNotify?.('Import failed', msg);
+          return;
+        }
+        void file
+          .text()
+          .then((raw) => {
+            if (this.destroyed || !this.openState || seq !== this.importSeq) return;
+            const res = macroStore.importBundle(raw);
+            if (res.ok) {
+              this.stepWarnings.clear();
+              uisfx.play('select');
+              if (this.statusEl) {
+                this.statusEl.textContent = `Imported ${res.stepCount ?? 0} steps`;
+              }
+              this.opts.onNotify?.('Imported .cgs-macro.json', `${res.stepCount ?? 0} steps loaded`);
+            } else {
+              const errMsg = res.error ?? 'Invalid bundle';
+              if (this.statusEl) {
+                this.statusEl.textContent = `Import failed: ${errMsg}`;
+              }
+              this.opts.onNotify?.('Import failed', errMsg);
+            }
+          })
+          .catch((err) => {
+            if (this.destroyed || !this.openState || seq !== this.importSeq) return;
+            const msg = err instanceof Error ? err.message : String(err);
+            if (this.statusEl) {
+              this.statusEl.textContent = `Failed to read macro file: ${msg}`;
+            }
+            this.opts.onNotify?.('Failed to read macro file', msg);
+          });
+      },
+      listenerOpts,
+    );
 
-    this.replayBtn.addEventListener('click', () => {
-      if (this.replaying) {
-        this.cancelReplay('Pipeline replay stopped by user');
-        this.opts.onNotify?.('Pipeline replay stopped', 'Cancelled remaining macro steps');
-        return;
-      }
-      void this.replayPipeline();
-    });
+    this.replayBtn.addEventListener(
+      'click',
+      () => {
+        if (this.replaying) {
+          this.cancelReplay('Pipeline replay stopped by user');
+          this.opts.onNotify?.('Pipeline replay stopped', 'Cancelled remaining macro steps');
+          return;
+        }
+        void this.replayPipeline();
+      },
+      listenerOpts,
+    );
   }
 
   private safeSlug(raw: string): string {
@@ -1319,14 +1465,17 @@ export class MacroRecorderModal {
   }
 
   private renderLeftColumn(state: MacroStoreState): void {
-    if (document.activeElement !== this.titleInput) {
+    if (this.destroyed || !this.stepListEl || !this.stepCountEl) return;
+    if (this.titleInput && document.activeElement !== this.titleInput) {
       this.titleInput.value = state.title;
     }
 
-    this.recordBtn.classList.toggle('recording', state.isRecording);
-    const recLabel = this.recordBtn.querySelector('[data-slot="rec-label"]');
-    if (recLabel) {
-      recLabel.textContent = state.isRecording ? 'Stop Recording' : 'Record';
+    if (this.recordBtn) {
+      this.recordBtn.classList.toggle('recording', state.isRecording);
+      const recLabel = this.recordBtn.querySelector('[data-slot="rec-label"]');
+      if (recLabel) {
+        recLabel.textContent = state.isRecording ? 'Stop Recording' : 'Record';
+      }
     }
 
     const enabledCount = state.steps.filter((s) => s.enabled).length;
@@ -1343,8 +1492,12 @@ export class MacroRecorderModal {
       this.stepListEl.innerHTML = state.steps
         .map((step, idx) => {
           const isReplaying = state.replayingStepId === step.id;
+          const warningMsg = this.stepWarnings.get(step.id);
+          const warningHtml = warningMsg
+            ? `<div class="mrm-step-warning" data-tooltip="${escapeHtml(warningMsg)}">${escapeHtml(warningMsg)}</div>`
+            : '';
           return `
-            <div class="mrm-step-item ${step.enabled ? '' : 'disabled'} ${isReplaying ? 'replaying' : ''}" data-step-id="${escapeHtml(step.id)}">
+            <div class="mrm-step-item ${step.enabled ? '' : 'disabled'} ${isReplaying ? 'replaying' : ''} ${warningMsg ? 'warning' : ''}" data-step-id="${escapeHtml(step.id)}">
               <input
                 type="checkbox"
                 class="mrm-step-check"
@@ -1359,6 +1512,7 @@ export class MacroRecorderModal {
                   <span class="mrm-step-label" data-tooltip="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
                 </div>
                 <div class="mrm-step-meta" data-tooltip="${escapeHtml(describeMacroStep(step))}">${escapeHtml(describeMacroStep(step))}</div>
+                ${warningHtml}
               </div>
               <div class="mrm-step-actions">
                 <button type="button" class="mrm-step-icon-btn" data-step-up="${escapeHtml(step.id)}" ${idx === 0 ? 'disabled' : ''} aria-label="Move step up" data-tooltip="Move up">↑</button>
@@ -1382,7 +1536,11 @@ export class MacroRecorderModal {
         btn.addEventListener('click', () => macroStore.moveStep(btn.dataset.stepDown!, 'down'));
       });
       this.stepListEl.querySelectorAll<HTMLButtonElement>('[data-step-del]').forEach((btn) => {
-        btn.addEventListener('click', () => macroStore.removeStep(btn.dataset.stepDel!));
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.stepDel!;
+          this.stepWarnings.delete(id);
+          macroStore.removeStep(id);
+        });
       });
     }
 
@@ -1454,6 +1612,7 @@ export class MacroRecorderModal {
   }
 
   private async refreshCompilation(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
     const seq = ++this.compileSeq;
     this.compileAbortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1461,7 +1620,9 @@ export class MacroRecorderModal {
     const payload = macroStore.buildPipelinePayload();
     this.compiling = true;
     this.compileError = null;
-    this.statusEl.textContent = 'Compiling via Rust core...';
+    if (this.statusEl) {
+      this.statusEl.textContent = 'Compiling via Rust core...';
+    }
 
     const targets = parseBatchTargets(this.batchTargetsRaw, this.batchSweepParam);
     const safeTargets = targets.length > 0 ? targets : [472, 1280, 488530];
@@ -1758,79 +1919,212 @@ export class MacroRecorderModal {
   }
 
   private sleepWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return Promise.resolve(false);
+    if (signal.aborted || this.destroyed) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(true);
-      }, ms);
+      let timer: ReturnType<typeof setTimeout>;
       const onAbort = () => {
-        clearTimeout(timer);
+        this.cancelTrackedTimer(timer);
         signal.removeEventListener('abort', onAbort);
         resolve(false);
       };
+      timer = this.scheduleTimer(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(!signal.aborted && !this.destroyed);
+      }, ms);
       signal.addEventListener('abort', onAbort, { once: true });
     });
   }
 
   private setReplayButtonActive(active: boolean): void {
+    if (!this.replayBtn) return;
     this.replayBtn.disabled = false;
     this.replayBtn.textContent = active ? 'Stop Replay' : 'Replay Pipeline';
     this.replayBtn.classList.toggle('mrm-btn-rec', active);
     this.replayBtn.classList.toggle('mrm-btn-primary', !active);
   }
 
+  private async runStepWithGuard(
+    step: MacroStep,
+    signal: AbortSignal,
+  ): Promise<MacroReplayStepResult | void> {
+    if (typeof this.opts?.onReplayStep !== 'function') {
+      throw new Error('Replay handler is unavailable');
+    }
+    const kindCheck = validateMacroStepKind(step.kind);
+    if (!kindCheck.ok) {
+      return { applied: false, detail: kindCheck.error };
+    }
+
+    const stepCtrl = new AbortController();
+    const timeoutMs =
+      typeof this.opts.stepTimeoutMs === 'number' &&
+      Number.isFinite(this.opts.stepTimeoutMs) &&
+      this.opts.stepTimeoutMs > 0
+        ? this.opts.stepTimeoutMs
+        : DEFAULT_REPLAY_STEP_TIMEOUT_MS;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const rawPromise = Promise.resolve().then(() => this.opts.onReplayStep(step, stepCtrl.signal));
+    // Prevent unhandled rejections if the callback settles after abort or timeout.
+    rawPromise.catch(() => {});
+
+    const racePromise = new Promise<MacroReplayStepResult | void>((resolve, reject) => {
+      if (signal.aborted || this.destroyed) {
+        stepCtrl.abort();
+        resolve({ applied: false, detail: 'Cancelled' });
+        return;
+      }
+
+      const cleanup = () => {
+        if (timer !== undefined) {
+          this.cancelTrackedTimer(timer);
+          timer = undefined;
+        }
+        if (onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
+
+      onAbort = () => {
+        cleanup();
+        stepCtrl.abort();
+        resolve({ applied: false, detail: 'Cancelled' });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      timer = this.scheduleTimer(() => {
+        cleanup();
+        stepCtrl.abort();
+        reject(new Error(`Step "${step.label}" timed out after ${timeoutMs}ms (stale target or unresponsive action)`));
+      }, timeoutMs);
+
+      rawPromise.then(
+        (res) => {
+          cleanup();
+          resolve(res);
+        },
+        (err) => {
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+
+    return racePromise;
+  }
+
   private async executeReplaySteps(
     enabledSteps: MacroStep[],
     signal: AbortSignal,
-  ): Promise<{ applied: number; skipped: number }> {
+  ): Promise<{ applied: number; skipped: number; issues: string[] }> {
     let applied = 0;
     let skipped = 0;
+    const issues: string[] = [];
+    const delayMs =
+      typeof this.opts.stepDelayMs === 'number' &&
+      Number.isFinite(this.opts.stepDelayMs) &&
+      this.opts.stepDelayMs >= 0
+        ? this.opts.stepDelayMs
+        : DEFAULT_REPLAY_STEP_DELAY_MS;
+
     for (let i = 0; i < enabledSteps.length; i += 1) {
-      if (signal.aborted || !this.openState) break;
-      const step = enabledSteps[i];
-      macroStore.setReplayingStepId(step.id);
-      this.statusEl.textContent = `Replaying ${i + 1}/${enabledSteps.length}: ${step.label}`;
-      const stepResult = await this.opts.onReplayStep(step, signal);
-      if (signal.aborted || !this.openState) break;
-      if (stepResult && stepResult.applied === false) skipped += 1;
-      else applied += 1;
-      const waited = await this.sleepWithSignal(360, signal);
-      if (!waited || signal.aborted || !this.openState) break;
+      if (signal.aborted || !this.openState || this.destroyed) break;
+      const snapshotStep = enabledSteps[i];
+      const liveStep = macroStore.get().steps.find((s) => s.id === snapshotStep.id);
+      if (!liveStep) {
+        const reason = 'Step removed during replay';
+        this.stepWarnings.set(snapshotStep.id, reason);
+        issues.push(`${snapshotStep.label}: ${reason}`);
+        skipped += 1;
+        continue;
+      }
+      if (!liveStep.enabled) {
+        continue;
+      }
+
+      this.activeReplayStepId = liveStep.id;
+      macroStore.setReplayingStepId(liveStep.id);
+      if (this.statusEl) {
+        this.statusEl.textContent = `Replaying ${i + 1}/${enabledSteps.length}: ${liveStep.label}`;
+      }
+      const stepResult = await this.runStepWithGuard(liveStep, signal);
+      if (signal.aborted || !this.openState || this.destroyed) break;
+      if (stepResult && typeof stepResult === 'object' && stepResult.applied === false) {
+        const reason =
+          typeof stepResult.detail === 'string' && stepResult.detail.trim()
+            ? stepResult.detail.trim()
+            : 'Target or selector unavailable';
+        this.stepWarnings.set(liveStep.id, reason);
+        issues.push(`${liveStep.label}: ${reason}`);
+        skipped += 1;
+      } else {
+        applied += 1;
+      }
+      const waited = await this.sleepWithSignal(delayMs, signal);
+      if (!waited || signal.aborted || !this.openState || this.destroyed) break;
     }
-    return { applied, skipped };
+    return { applied, skipped, issues };
+  }
+
+  private finishReplayResult(
+    applied: number,
+    skipped: number,
+    total: number,
+    issues: string[],
+  ): void {
+    if (applied === 0 && skipped > 0) {
+      const detail = issues.join('; ') || 'No steps could be applied';
+      if (this.statusEl) {
+        this.statusEl.textContent = `Pipeline replay failed: 0/${total} applied (${issues[0] ?? 'target unavailable'})`;
+      }
+      this.opts.onNotify?.('Pipeline replay failed', detail);
+      return;
+    }
+    if (skipped > 0) {
+      if (this.statusEl) {
+        this.statusEl.textContent = `Replayed ${applied}/${total} steps (${skipped} skipped: ${issues[0] ?? 'target unavailable'})`;
+      }
+      this.opts.onNotify?.(
+        'Pipeline replay completed with warnings',
+        `${applied} applied, ${skipped} skipped: ${issues.join('; ')}`,
+      );
+      return;
+    }
+    if (this.statusEl) this.statusEl.textContent = `Replayed ${applied} steps cleanly`;
+    this.opts.onNotify?.('Pipeline replay complete', `${applied} steps applied`);
   }
 
   private async replayPipeline(): Promise<void> {
-    if (this.replaying || !this.openState) return;
+    if (this.replaying || !this.openState || this.destroyed) return;
     const enabledSteps = macroStore.get().steps.filter((s) => s.enabled);
     if (enabledSteps.length === 0) {
+      if (this.statusEl) this.statusEl.textContent = 'Nothing to replay: enable at least one step';
       this.opts.onNotify?.('Nothing to replay', 'Enable at least one recorded step');
       return;
     }
     const ctrl = new AbortController();
     this.replayAbortCtrl = ctrl;
     this.replaying = true;
+    this.stepWarnings.clear();
+    this.activeReplayStepId = null;
     this.setReplayButtonActive(true);
     const wasRecording = macroStore.get().isRecording;
     if (wasRecording) macroStore.stop();
 
     try {
-      const { applied, skipped } = await this.executeReplaySteps(enabledSteps, ctrl.signal);
-      if (!ctrl.signal.aborted && this.openState) {
-        this.statusEl.textContent =
-          skipped > 0
-            ? `Replayed ${applied}/${enabledSteps.length} steps (${skipped} skipped)`
-            : `Replayed ${applied} steps cleanly`;
-        this.opts.onNotify?.(
-          'Pipeline replay complete',
-          skipped > 0 ? `${applied} applied, ${skipped} skipped` : `${applied} steps applied`,
-        );
+      const { applied, skipped, issues } = await this.executeReplaySteps(enabledSteps, ctrl.signal);
+      if (!ctrl.signal.aborted && this.openState && !this.destroyed) {
+        this.finishReplayResult(applied, skipped, enabledSteps.length, issues);
       }
     } catch (err) {
-      if (!ctrl.signal.aborted && this.openState) {
+      if (!ctrl.signal.aborted && this.openState && !this.destroyed) {
         const msg = err instanceof Error ? err.message : String(err);
-        this.statusEl.textContent = `Pipeline replay failed: ${msg}`;
+        if (this.activeReplayStepId) this.stepWarnings.set(this.activeReplayStepId, msg);
+        if (this.statusEl) this.statusEl.textContent = `Pipeline replay failed: ${msg}`;
         this.opts.onNotify?.('Pipeline replay failed', msg);
       }
     } finally {
@@ -1838,10 +2132,12 @@ export class MacroRecorderModal {
       const ownsReplay = this.replayAbortCtrl === ctrl;
       if (ownsReplay) {
         this.replayAbortCtrl = null;
+        this.activeReplayStepId = null;
         macroStore.setReplayingStepId(null);
         if (wasRecording && !wasAborted && this.openState) macroStore.start();
         this.replaying = false;
         this.setReplayButtonActive(false);
+        if (this.openState && !this.destroyed) this.renderLeftColumn(macroStore.get());
       }
     }
   }
