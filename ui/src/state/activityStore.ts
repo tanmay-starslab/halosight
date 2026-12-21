@@ -301,6 +301,35 @@ function isActiveTaskStatus(status: AgentTaskStatus): boolean {
   return status === 'running' || status === 'queued' || status === 'pending';
 }
 
+function shouldReplaceEntry<T extends { updatedAtMs: number; status: S }, S>(
+  prev: T | undefined,
+  next: T,
+  isActive: (status: S) => boolean,
+): boolean {
+  if (!prev) return true;
+  if (next.updatedAtMs !== prev.updatedAtMs) {
+    return next.updatedAtMs > prev.updatedAtMs;
+  }
+  // At identical timestamps, never let a stale active update revert a terminal entry.
+  return isActive(prev.status) || !isActive(next.status);
+}
+
+function partitionActiveAndTerminal<T extends { status: S }, S>(
+  entries: Iterable<T>,
+  isActive: (status: S) => boolean,
+): { active: T[]; terminal: T[] } {
+  const active: T[] = [];
+  const terminal: T[] = [];
+  for (const entry of entries) {
+    if (isActive(entry.status)) {
+      active.push(entry);
+    } else {
+      terminal.push(entry);
+    }
+  }
+  return { active, terminal };
+}
+
 function parseArchiveDownloadsPayload(
   raw: unknown,
   maxEntries = DEFAULT_MAX_ARCHIVE_DOWNLOADS,
@@ -346,15 +375,19 @@ function parseArchiveDownloadsPayload(
       updatedAtMs: updatedUnixS > 0 ? updatedUnixS * 1000 : 0,
     };
     const prev = byId.get(jobId);
-    if (!prev || next.updatedAtMs >= prev.updatedAtMs) {
+    if (shouldReplaceEntry(prev, next, isActiveArchiveStatus)) {
       byId.set(jobId, next);
     }
   }
-  const parsed = Array.from(byId.values());
-  parsed.sort(
-    (a, b) => Number(isActiveArchiveStatus(b.status)) - Number(isActiveArchiveStatus(a.status)),
-  );
-  return parsed.slice(0, maxEntries);
+  const { active, terminal } = partitionActiveAndTerminal(byId.values(), isActiveArchiveStatus);
+  const maxTerminal = Math.max(0, maxEntries - active.length);
+  // Preserve server order when no terminal entries are evicted; otherwise rank
+  // newest-first before capping so recent terminal history/failures are kept.
+  if (terminal.length > maxTerminal) {
+    terminal.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    return [...active, ...terminal.slice(0, maxTerminal)];
+  }
+  return [...active, ...terminal];
 }
 
 function parseAgentTasksPayload(
@@ -389,17 +422,15 @@ function parseAgentTasksPayload(
       updatedAtMs: Math.max(0, finiteNum(rec.updated_at_ms)),
     };
     const prev = byId.get(id);
-    if (!prev || next.updatedAtMs >= prev.updatedAtMs) {
+    if (shouldReplaceEntry(prev, next, isActiveTaskStatus)) {
       byId.set(id, next);
     }
   }
-  const parsed = Array.from(byId.values());
-  parsed.sort((a, b) => {
-    const activeDiff = Number(isActiveTaskStatus(b.status)) - Number(isActiveTaskStatus(a.status));
-    if (activeDiff !== 0) return activeDiff;
-    return b.updatedAtMs - a.updatedAtMs;
-  });
-  return parsed.slice(0, maxEntries);
+  const { active, terminal } = partitionActiveAndTerminal(byId.values(), isActiveTaskStatus);
+  active.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  terminal.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  const maxTerminal = Math.max(0, maxEntries - active.length);
+  return [...active, ...terminal.slice(0, maxTerminal)];
 }
 
 export function createActivityStore(options: ActivityStoreOptions = {}): ActivityStore {
@@ -624,7 +655,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
   const startPollingLoop = () => {
     stopPollingLoop();
     void pollNow();
-    if (disposed || !state.isOpen) return;
+    if (disposed || !state.isOpen || pollTimer !== null) return;
     pollTimer = setIntervalImpl(() => {
       if (disposed || !state.isOpen) {
         stopPollingLoop();

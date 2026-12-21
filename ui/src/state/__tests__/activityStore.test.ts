@@ -602,7 +602,7 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(snap.archiveDownloads.length, 4);
     assert.deepEqual(
       snap.archiveDownloads.map((j) => j.jobId),
-      ['active-1', 'active-2', 'done-0', 'done-1'],
+      ['active-1', 'active-2', 'done-7', 'done-6'],
     );
     assert.equal(snap.activeArchiveCount, 2);
     assert.equal(snap.failedArchiveCount, 1);
@@ -614,6 +614,114 @@ describe('activityStore lifecycle and polling', () => {
     );
     assert.equal(snap.activeTaskCount, 1);
     store.dispose();
+  });
+
+  it('preserves all active tasks and archive downloads past maxEntries caps and keeps active counts accurate', async () => {
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/telemetry')) {
+          return mockJsonResponse({ engine_mode: 'native', cpu_cores: 8 });
+        }
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              ...Array.from({ length: 10 }, (_, i) => ({
+                job_id: `arch-term-${i}`,
+                filename: `arch_term_${i}.hdf5`,
+                status: 'completed',
+                bytes_downloaded: 100,
+                total_bytes: 100,
+                updated_unix_s: 1_700_000_000 + i,
+              })),
+              ...Array.from({ length: 105 }, (_, i) => ({
+                job_id: `arch-active-${i}`,
+                filename: `arch_active_${i}.hdf5`,
+                status: i % 2 === 0 ? 'downloading' : 'pending',
+                bytes_downloaded: 25,
+                total_bytes: 100,
+                updated_unix_s: 1_700_001_000 + i,
+              })),
+            ],
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              ...Array.from({ length: 10 }, (_, i) => ({
+                id: `task-term-${i}`,
+                title: `Terminal ${i}`,
+                status: i % 2 === 0 ? 'completed' : 'failed',
+                progress: 100,
+                updated_at_ms: 1_700_000_000_000 + i,
+              })),
+              ...Array.from({ length: 105 }, (_, i) => ({
+                id: `task-active-${i}`,
+                title: `Active ${i}`,
+                status: i % 3 === 0 ? 'queued' : i % 3 === 1 ? 'pending' : 'running',
+                progress: 10,
+                updated_at_ms: 1_700_001_000_000 + i,
+              })),
+            ],
+          });
+        }
+        return mockJsonResponse({}, 404);
+      },
+    });
+
+    await store.pollNow();
+    const snap = store.get();
+    assert.equal(snap.archiveDownloads.length, 105);
+    assert.equal(snap.activeArchiveCount, 105);
+    assert.equal(snap.agentTasks.length, 105);
+    assert.equal(snap.activeTaskCount, 105);
+    assert.equal(snap.totalActiveCount, 210);
+    assert.equal(
+      snap.agentTasks.every((t) => t.id.startsWith('task-active-')),
+      true,
+    );
+    store.dispose();
+
+    const smallCapStore = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      maxArchiveDownloads: 2,
+      maxAgentTasks: 2,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              { job_id: 'a1', filename: 'a1.hdf5', status: 'downloading', updated_unix_s: 10 },
+              { job_id: 'a2', filename: 'a2.hdf5', status: 'pending', updated_unix_s: 11 },
+              { job_id: 'a3', filename: 'a3.hdf5', status: 'downloading', updated_unix_s: 12 },
+              { job_id: 't1', filename: 't1.hdf5', status: 'completed', updated_unix_s: 20 },
+            ],
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              { id: 'r1', title: 'R1', status: 'running', updated_at_ms: 10 },
+              { id: 'r2', title: 'R2', status: 'queued', updated_at_ms: 11 },
+              { id: 'r3', title: 'R3', status: 'pending', updated_at_ms: 12 },
+              { id: 'r4', title: 'R4', status: 'running', updated_at_ms: 13 },
+              { id: 'd1', title: 'D1', status: 'completed', updated_at_ms: 20 },
+            ],
+          });
+        }
+        return mockJsonResponse({});
+      },
+    });
+
+    await smallCapStore.pollNow();
+    const smallSnap = smallCapStore.get();
+    assert.equal(smallSnap.archiveDownloads.length, 3);
+    assert.equal(smallSnap.activeArchiveCount, 3);
+    assert.equal(smallSnap.agentTasks.length, 4);
+    assert.equal(smallSnap.activeTaskCount, 4);
+    assert.equal(smallSnap.totalActiveCount, 7);
+    smallCapStore.dispose();
   });
 
   it('deduplicates duplicate job/task IDs, keeps newer status over stale updates, drops blank IDs, handles unknown cancels, and rejects non-object telemetry arrays', async () => {
@@ -663,6 +771,23 @@ describe('activityStore lifecycle and polling', () => {
                 total_bytes: 100,
                 updated_unix_s: 300,
               },
+              // Equal-timestamp stale active update arriving AFTER terminal cancel must NOT revert it
+              {
+                job_id: 'dup-eq-term-first',
+                filename: 'eq-term.hdf5',
+                status: 'cancelled',
+                bytes_downloaded: 50,
+                total_bytes: 100,
+                updated_unix_s: 350,
+              },
+              {
+                job_id: 'dup-eq-term-first',
+                filename: 'eq-term.hdf5',
+                status: 'downloading',
+                bytes_downloaded: 10,
+                total_bytes: 100,
+                updated_unix_s: 350,
+              },
               // Cancel arriving for previously unseen job ID
               {
                 job_id: 'unknown-cancel',
@@ -684,6 +809,8 @@ describe('activityStore lifecycle and polling', () => {
               { id: 't1', title: 'Stale retry', status: 'running', progress: 50, updated_at_ms: 150 },
               { id: 't2', title: 'Negative ts', status: 'completed', progress: 100, updated_at_ms: -50 },
               { id: 't-ghost', title: 'Ghost cancel', status: 'canceled', progress: 0, updated_at_ms: 300 },
+              { id: 't-eq-term', title: 'Done first', status: 'completed', progress: 100, updated_at_ms: 400 },
+              { id: 't-eq-term', title: 'Stale same-ts run', status: 'running', progress: 40, updated_at_ms: 400 },
             ],
           });
         }
@@ -699,7 +826,7 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(snap.activeTaskCount, 0);
     assert.equal(snap.totalActiveCount, 0);
 
-    assert.equal(snap.archiveDownloads.length, 3);
+    assert.equal(snap.archiveDownloads.length, 4);
     const dup1 = snap.archiveDownloads.find((j) => j.jobId === 'dup-1')!;
     assert.equal(dup1.status, 'cancelled');
     assert.equal(dup1.bytesDownloaded, 40);
@@ -708,26 +835,55 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(dupEq.filename, 'dup-eq');
     assert.equal(dupEq.sim, 'TNG');
     assert.equal(
+      snap.archiveDownloads.find((j) => j.jobId === 'dup-eq-term-first')?.status,
+      'cancelled',
+    );
+    assert.equal(
       snap.archiveDownloads.find((j) => j.jobId === 'unknown-cancel')?.status,
       'cancelled',
     );
 
-    assert.equal(snap.agentTasks.length, 3);
+    assert.equal(snap.agentTasks.length, 4);
     const t1 = snap.agentTasks.find((t) => t.id === 't1')!;
     assert.equal(t1.status, 'cancelled');
     assert.equal(t1.title, 'New cancel');
     assert.equal(snap.agentTasks.find((t) => t.id === 't2')?.updatedAtMs, 0);
     assert.equal(snap.agentTasks.find((t) => t.id === 't-ghost')?.status, 'cancelled');
+    assert.equal(snap.agentTasks.find((t) => t.id === 't-eq-term')?.status, 'completed');
     store.dispose();
   });
 
-  it('sanitizes invalid option limits and recordApiTiming fields safely', () => {
+  it('sanitizes invalid option limits and recordApiTiming fields safely', async () => {
     const store = createActivityStore({
       maxApiTimings: Number.NaN,
       maxArchiveDownloads: Number.POSITIVE_INFINITY,
       maxAgentTasks: -5,
       pollIntervalMs: Number.NaN,
       nowImpl: () => 1_700_000_123_000,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: Array.from({ length: 105 }, (_, i) => ({
+              job_id: `inf-arch-${i}`,
+              filename: `inf_${i}.hdf5`,
+              status: 'completed',
+              updated_unix_s: 1_700_000_000 + i,
+            })),
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: Array.from({ length: 5 }, (_, i) => ({
+              id: `neg-task-${i}`,
+              title: `Neg ${i}`,
+              status: 'completed',
+              updated_at_ms: 1_700_000_000_000 + i,
+            })),
+          });
+        }
+        return mockJsonResponse({});
+      },
     });
 
     for (let i = 0; i < 30; i += 1) {
@@ -746,6 +902,18 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(timings[0].durationMs, 0);
     assert.equal(timings[0].ok, true);
     assert.equal(timings[0].timestampMs, 1_700_000_123_000);
+
+    await store.pollNow();
+    assert.equal(
+      store.get().archiveDownloads.length,
+      100,
+      'Infinity maxArchiveDownloads must fall back to default 100',
+    );
+    assert.equal(
+      store.get().agentTasks.length,
+      1,
+      'negative maxAgentTasks must clamp to minimum 1',
+    );
     store.dispose();
   });
 
@@ -836,6 +1004,41 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(intervalSets, 0);
 
     // Calling dispose() twice is a safe no-op
+    store.dispose();
+  });
+
+  it('does not leak an interval when a subscriber calls close() then open() synchronously during isPolling:true', async () => {
+    const activeHandles = new Set<number>();
+    let nextHandle = 1;
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      setIntervalImpl: () => {
+        const id = nextHandle++;
+        activeHandles.add(id);
+        return id as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: (handle) => {
+        activeHandles.delete(handle as unknown as number);
+      },
+      fetchImpl: async () => mockJsonResponse({}),
+    });
+
+    let triggered = false;
+    const unsub = store.subscribe((snap) => {
+      if (snap.isPolling && !triggered) {
+        triggered = true;
+        store.close();
+        store.open();
+      }
+    });
+
+    store.open();
+    await waitForPollIdle(store);
+    unsub();
+
+    assert.equal(activeHandles.size, 1, 'exactly one polling interval must remain active');
+    store.close();
+    assert.equal(activeHandles.size, 0, 'close() must clear the single active interval without leaking');
     store.dispose();
   });
 });
