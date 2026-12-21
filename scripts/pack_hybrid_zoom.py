@@ -58,6 +58,8 @@ def morton_keys(pos: np.ndarray) -> np.ndarray:
 
 def octree_bricks(keys: np.ndarray, max_cells: int = MAX_BRICK) -> list[tuple[int, int, int]]:
     """Split the sorted key range into octree nodes of <= max_cells. Returns (first_key, start, count)."""
+    if max_cells <= 0:
+        raise ValueError(f"max_cells must be positive, got {max_cells}")
     out = []
     stack = [(0, 0, len(keys))]  # (depth, start, stop)
     while stack:
@@ -80,6 +82,8 @@ def octree_bricks(keys: np.ndarray, max_cells: int = MAX_BRICK) -> list[tuple[in
 
 
 def quant_log(v: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    if not (np.isfinite(lo) and np.isfinite(hi) and hi > lo):
+        raise ValueError(f"quant_log requires finite lo < hi, got lo={lo!r}, hi={hi!r}")
     with np.errstate(divide="ignore", invalid="ignore"):
         lv = np.log10(v)
     q = 1 + np.round((np.clip(lv, lo, hi) - lo) / (hi - lo) * (QMAX - 1))
@@ -121,12 +125,25 @@ def load_cells(cells_dir: str, vel_path: str):
         return np.load(os.path.join(cells_dir, f"cells_{k}.npy"), mmap_mode="r")
 
     pos = np.asarray(ld("pos_disk"), dtype=np.float64)
-    vals = {k: np.asarray(ld(k), dtype=np.float64) for k in LOG_FIELDS}
-    vel = np.asarray(np.load(vel_path, mmap_mode="r"), dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"position cache {pos.shape} must have shape (N, 3)")
     n = len(pos)
-    assert vel.shape == (n, 3), f"velocity cache {vel.shape} does not match {n} cells"
-    return pos, np.asarray(ld("h"), np.float64), np.asarray(ld("m"), np.float64), vals, vel, \
-        np.asarray(ld("V_cm3"), np.float64)
+    vals = {}
+    for k in LOG_FIELDS:
+        arr = np.asarray(ld(k), dtype=np.float64)
+        if arr.shape != (n,):
+            raise ValueError(f"field cache {k!r} shape {arr.shape} does not match {n} cells")
+        vals[k] = arr
+    vel = np.asarray(np.load(vel_path, mmap_mode="r"), dtype=np.float64)
+    if vel.shape != (n, 3):
+        raise ValueError(f"velocity cache {vel.shape} does not match {n} cells")
+    h = np.asarray(ld("h"), np.float64)
+    m = np.asarray(ld("m"), np.float64)
+    V = np.asarray(ld("V_cm3"), np.float64)
+    for name, arr in (("h", h), ("m", m), ("V_cm3", V)):
+        if arr.shape != (n,):
+            raise ValueError(f"cache {name!r} shape {arr.shape} does not match {n} cells")
+    return pos, h, m, vals, vel, V
 
 
 def synthetic_cells(n: int, seed: int = 7):
@@ -147,10 +164,49 @@ def synthetic_cells(n: int, seed: int = 7):
 def pack(pos, h, m, vals, vel, V, out: str, manifest: dict | None, source: dict,
          max_brick: int = MAX_BRICK) -> dict:
     t0 = time.time()
+    if max_brick <= 0:
+        raise ValueError(f"max_brick must be positive, got {max_brick}")
+    pos = np.asarray(pos, dtype=np.float64)
+    h = np.asarray(h, dtype=np.float64)
+    m = np.asarray(m, dtype=np.float64)
+    vel = np.asarray(vel, dtype=np.float64)
+    V = np.asarray(V, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"pos must have shape (N, 3), got {pos.shape}")
     n = len(pos)
+    if n == 0:
+        raise ValueError("Cannot pack zero gas cells")
+    if h.shape != (n,) or m.shape != (n,) or V.shape != (n,) or vel.shape != (n, 3):
+        raise ValueError(f"input array shapes do not match {n} cells")
+    missing_fields = [k for k in LOG_FIELDS if k not in vals]
+    if missing_fields:
+        raise ValueError(f"missing required fields: {missing_fields}")
+    vals = {k: np.asarray(vals[k], dtype=np.float64) for k in LOG_FIELDS}
+    for k, arr in vals.items():
+        if arr.shape != (n,):
+            raise ValueError(f"field {k!r} shape {arr.shape} does not match {n} cells")
+        if not np.isfinite(arr).all():
+            raise ValueError(f"field {k!r} contains non-finite values")
+    for name, arr in (("pos", pos), ("h", h), ("m", m), ("vel", vel), ("V_cm3", V)):
+        if not np.isfinite(arr).all():
+            raise ValueError(f"input {name!r} contains non-finite values")
+    if not (h > 0).all():
+        raise ValueError("input 'h' must be strictly positive")
+    if not (V > 0).all():
+        raise ValueError("input 'V_cm3' must be strictly positive")
+    if not (m >= 0).all():
+        raise ValueError("input 'm' must be non-negative")
     h_vol = 2 * (3 * V / (4 * np.pi)) ** (1 / 3) / KPC_CM
     rel = np.max(np.abs(h_vol - h) / h)
-    assert rel < 1e-6, f"h != 2 (3V/4pi)^(1/3) (max rel {rel:.2e}); V is not stored, so this must hold"
+    if not np.isfinite(rel) or rel >= 1e-6:
+        raise ValueError(f"h != 2 (3V/4pi)^(1/3) (max rel {rel:.2e}); V is not stored, so this must hold")
+    with np.errstate(over="ignore"):
+        pos_f32 = pos.astype(np.float32)
+        h_f32 = h.astype(np.float32)
+        m_f32 = m.astype(np.float32)
+    if not (np.isfinite(pos_f32).all() and np.isfinite(h_f32).all() and (h_f32 > 0).all()
+            and np.isfinite(m_f32).all()):
+        raise ValueError("pos, h, or m overflowed/underflowed when encoded as float32")
     keys = morton_keys(pos)
     order = np.argsort(keys, kind="stable")
     keys = keys[order]
@@ -160,22 +216,24 @@ def pack(pos, h, m, vals, vel, V, out: str, manifest: dict | None, source: dict,
     fields = []
     rec = np.zeros(n, RECORD)
     rec["pos"], rec["h"], rec["m"] = pos, h, m
-    hosted = (manifest or {}).get("gas", {}).get("fields", {})
+    hosted = ((manifest or {}).get("gas") or {}).get("fields") or {}
     for i, k in enumerate(LOG_FIELDS):
         v = vals[k]
         pos_v = v[v > 0]
         lo = float(np.floor(np.log10(pos_v.min()) * 10) / 10) if len(pos_v) else 0.0
         hi = float(np.ceil(np.log10(pos_v.max()) * 10) / 10) if len(pos_v) else 1.0
         hi = max(hi, lo + 0.1)
+        fmeta = hosted.get(k) or {}
         rec["q"][:, i] = quant_log(v, lo, hi)
         fields.append({"name": k, "slot": i, "kind": "intensive" if k in INTENSIVE else "extensive",
                        "encoding": "log10-u16", "lo": lo, "hi": hi,
-                       "vmin": hosted.get(k, {}).get("vmin"), "vmax": hosted.get(k, {}).get("vmax")})
+                       "vmin": fmeta.get("vmin"), "vmax": fmeta.get("vmax")})
     for j, k in enumerate(VEL_FIELDS):
+        fmeta = hosted.get(k) or {}
         rec["q"][:, 15 + j] = quant_vel(vel[:, j])
         fields.append({"name": k, "slot": 15 + j, "kind": "velocity", "encoding": "linear-u16",
                        "lo": -VEL_LIM, "hi": VEL_LIM,
-                       "vmin": hosted.get(k, {}).get("vmin"), "vmax": hosted.get(k, {}).get("vmax")})
+                       "vmin": fmeta.get("vmin"), "vmax": fmeta.get("vmax")})
 
     # Round trip within one u16 step (and positions exactly f32).
     for f in fields[:15]:
@@ -232,8 +290,8 @@ def pack(pos, h, m, vals, vel, V, out: str, manifest: dict | None, source: dict,
                          "sha256": sha256(os.path.join(out, name))} for name in ("gas.cgsn", "gas.cgs-idx")},
         "pack_seconds": round(time.time() - t0, 2),
     }
-    with open(os.path.join(out, "pack.json"), "w") as f:
-        json.dump(meta, f, indent=1)
+    with open(os.path.join(out, "pack.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=1, allow_nan=False)
     return meta
 
 
@@ -246,19 +304,32 @@ def main(argv=None) -> int:
     ap.add_argument("--max-brick", type=int, default=MAX_BRICK, help="max cells per brick")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    manifest = json.load(open(a.manifest)) if a.manifest else None
-    if a.synthetic:
-        cells = synthetic_cells(a.synthetic)
-        source = {"kind": "synthetic", "n": a.synthetic, "seed": 7}
-    else:
-        if not (a.cells and a.vel):
-            ap.error("--cells and --vel are required unless --synthetic")
-        cells = load_cells(a.cells, a.vel)
-        source = {"kind": "cells_cache", "cells": os.path.abspath(a.cells), "vel": os.path.abspath(a.vel),
-                  "manifest": os.path.abspath(a.manifest) if a.manifest else None}
-        if manifest:
-            source["manifest_sha256"] = sha256(a.manifest)
-    meta = pack(*cells, out=a.out, manifest=manifest, source=source, max_brick=a.max_brick)
+    if a.synthetic < 0:
+        ap.error("--synthetic must be >= 0")
+    if a.max_brick <= 0:
+        ap.error("--max-brick must be positive")
+    try:
+        manifest = None
+        if a.manifest:
+            with open(a.manifest, encoding="utf-8") as mf:
+                manifest = json.load(mf)
+            if not isinstance(manifest, dict):
+                raise ValueError("manifest JSON must be an object")
+        if a.synthetic:
+            cells = synthetic_cells(a.synthetic)
+            source = {"kind": "synthetic", "n": a.synthetic, "seed": 7}
+        else:
+            if not (a.cells and a.vel):
+                ap.error("--cells and --vel are required unless --synthetic")
+            cells = load_cells(a.cells, a.vel)
+            source = {"kind": "cells_cache", "cells": os.path.abspath(a.cells), "vel": os.path.abspath(a.vel),
+                      "manifest": os.path.abspath(a.manifest) if a.manifest else None}
+            if manifest is not None:
+                source["manifest_sha256"] = sha256(a.manifest)
+        meta = pack(*cells, out=a.out, manifest=manifest, source=source, max_brick=a.max_brick)
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps({"n_cells": meta["n_cells"], "bricks": len(meta["brick_r10_kpc"]),
                       "files": meta["files"], "pack_seconds": meta["pack_seconds"]}, indent=1))
     return 0

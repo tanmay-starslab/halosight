@@ -444,9 +444,11 @@ def _flatten_and_normalize_dataset(
     lower = base.lower()
     h = float(header["HubbleParam"]) if "HubbleParam" in header else None
     a = float(header["Time"]) if "Time" in header else None
+    h_ok = h is not None and math.isfinite(h) and h > 0.1
+    a_ok = a is not None and math.isfinite(a) and a > 0.0
     is_tng_mass_fam = family in ("TngGroupCatalog", "TngStellarAssembly")
-    mass_scale = (1e10 / h) if (h and h > 0.1 and is_tng_mass_fam) else None
-    len_scale = (a / h) if (h and h > 0.1 and a and a > 0.0 and family == "TngGroupCatalog") else None
+    mass_scale = (1e10 / h) if (h_ok and is_tng_mass_fam) else None
+    len_scale = (a / h) if (h_ok and a_ok and family == "TngGroupCatalog") else None
     tng_mass_fallback_unit = "1e10 Msun/h" if is_tng_mass_fam else None
     tng_len_fallback_unit = "ckpc/h" if family == "TngGroupCatalog" else None
 
@@ -541,7 +543,7 @@ def _flatten_and_normalize_dataset(
                 (f"Phot_{b}", np.asarray(raw[:, idx], dtype=np.float64), "mag")
                 for idx, b in enumerate(bands)
             ]
-            cols.append(("g_minus_r", np.asarray(raw[:, 4] - raw[:, 5], dtype=np.float64), "mag"))
+            cols.append(("g_minus_r", np.asarray(raw[:, 4], dtype=np.float64) - np.asarray(raw[:, 5], dtype=np.float64), "mag"))
             return cols
         if "stellarphot" in lower and ncols >= 5:
             bands = ("u", "g", "r", "i", "z", "U", "V", "J")
@@ -550,7 +552,7 @@ def _flatten_and_normalize_dataset(
                 for idx in range(min(ncols, len(bands)))
             ]
             if ncols >= 3:
-                cols.append(("g_minus_r", np.asarray(raw[:, 1] - raw[:, 2], dtype=np.float64), "mag"))
+                cols.append(("g_minus_r", np.asarray(raw[:, 1], dtype=np.float64) - np.asarray(raw[:, 2], dtype=np.float64), "mag"))
             return cols
         if lower == "masstensoreigenvals" and ncols == 3:
             a_v = np.asarray(raw[:, 0], dtype=np.float64)
@@ -559,11 +561,12 @@ def _flatten_and_normalize_dataset(
             # Sort eigenvalues per row descending a >= b >= c
             stacked = np.sort(np.stack([a_v, b_v, c_v], axis=1), axis=1)[:, ::-1]
             ea, eb, ec = stacked[:, 0], stacked[:, 1], stacked[:, 2]
-            safe_a = np.where(ea > 0, ea, np.nan)
-            ba = eb / safe_a
-            ca = ec / safe_a
-            denom = np.where((1.0 - ca * ca) > 1e-6, 1.0 - ca * ca, np.nan)
-            triax = (1.0 - ba * ba) / denom
+            with np.errstate(divide="ignore", invalid="ignore"):
+                safe_a = np.where(ea > 0, ea, np.nan)
+                ba = eb / safe_a
+                ca = ec / safe_a
+                denom = np.where((1.0 - ca * ca) > 1e-6, 1.0 - ca * ca, np.nan)
+                triax = (1.0 - ba * ba) / denom
             return [
                 ("eig_a", ea, None),
                 ("eig_b", eb, None),
@@ -657,6 +660,8 @@ def extract_hdf5_catalog(
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"HDF5 catalog file not found: {raw_path}")
+    if isinstance(max_rows, bool) or max_rows <= 0:
+        raise ValueError(f"max_rows must be >= 1, got {max_rows}")
 
     with h5py.File(path, "r") as f:
         header = _read_header_meta(f)
@@ -723,7 +728,7 @@ def extract_hdf5_catalog(
                     seen_keys.add("log_mh2_mhi")
                     columns_out.append({"key": "log_mh2_mhi", "unit": "dex", "values": _to_json_float_list(ratio)})
                 if "f_h2" not in seen_keys:
-                    fh2 = np.where((hi + h2) > 0, h2 / (hi + h2), np.nan)
+                    fh2 = np.where((hi >= 0) & (h2 >= 0) & ((hi + h2) > 0), h2 / (hi + h2), np.nan)
                     seen_keys.add("f_h2")
                     columns_out.append({"key": "f_h2", "unit": "fraction", "values": _to_json_float_list(fh2)})
         if (
@@ -734,7 +739,7 @@ def extract_hdf5_catalog(
             ins = np.array([v if v is not None else np.nan for v in col_map["StellarMassInSitu"]], dtype=np.float64)
             exs = np.array([v if v is not None else np.nan for v in col_map["StellarMassExSitu"]], dtype=np.float64)
             with np.errstate(divide="ignore", invalid="ignore"):
-                fex = np.where((ins + exs) > 0, exs / (ins + exs), np.nan)
+                fex = np.where((ins >= 0) & (exs >= 0) & ((ins + exs) > 0), exs / (ins + exs), np.nan)
             seen_keys.add("ExSituFrac")
             columns_out.append({"key": "ExSituFrac", "unit": "fraction", "values": _to_json_float_list(fex)})
 
@@ -960,6 +965,8 @@ def extract_merger_tree(
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"Merger tree HDF5 file not found: {raw_path}")
+    if isinstance(max_nodes, bool) or max_nodes <= 0:
+        raise ValueError(f"max_nodes must be >= 1, got {max_nodes}")
 
     bh_egy_by_snap = _read_optional_bh_details(bh_details_path)
     bh_mergers = _read_optional_bh_mergers(bh_mergers_path)
@@ -967,7 +974,7 @@ def extract_merger_tree(
     with h5py.File(path, "r") as f:
         header = _read_header_meta(f)
         h = float(header.get("HubbleParam", 0.6774))
-        if not (0.3 <= h <= 1.2):
+        if not (math.isfinite(h) and 0.3 <= h <= 1.2):
             h = 0.6774
         mass_to_msun = 1e10 / h
         # TNG internal BHMdot: (1e10 Msun/h) / (0.9778 Gyr/h) = 10.227 Msun/yr
@@ -1110,7 +1117,12 @@ def extract_merger_tree(
         # Redshift (explicit if present, otherwise canonical TNG table)
         z_key = ds_map.get("redshift")
         if z_key is not None:
-            z_arr = np.asarray(grp[z_key][:], dtype=np.float64).ravel()[sel]
+            z_all = np.asarray(grp[z_key][:], dtype=np.float64).ravel()
+            if z_all.size < total_n:
+                raise ValueError(
+                    f"Merger tree dataset '{z_key}' length {z_all.size} is shorter than SnapNum length {total_n}"
+                )
+            z_arr = z_all[sel]
         else:
             z_arr = np.array([_snap_to_redshift_tng(int(s)) for s in snaps.tolist()], dtype=np.float64)
 
@@ -1121,6 +1133,10 @@ def extract_merger_tree(
 
         mtype_key = ds_map.get("subhalomasstype")
         if mtype_key is not None and grp[mtype_key].ndim == 2 and grp[mtype_key].shape[1] >= 6:
+            if grp[mtype_key].shape[0] < total_n:
+                raise ValueError(
+                    f"Merger tree dataset '{mtype_key}' rows {grp[mtype_key].shape[0]} < SnapNum length {total_n}"
+                )
             mtype = np.asarray(grp[mtype_key][:], dtype=np.float64)[sel]
             mgas_arr = mtype[:, 0] * mass_to_msun
             mstar_arr = mtype[:, 4] * mass_to_msun
@@ -1134,7 +1150,12 @@ def extract_merger_tree(
 
         bhmass_key = ds_map.get("subhalobhmass") or ds_map.get("mbh_msun")
         if bhmass_key is not None:
-            bh_raw = np.asarray(grp[bhmass_key][:], dtype=np.float64).ravel()[sel]
+            bh_all = np.asarray(grp[bhmass_key][:], dtype=np.float64).ravel()
+            if bh_all.size < total_n:
+                raise ValueError(
+                    f"Merger tree dataset '{bhmass_key}' length {bh_all.size} is shorter than SnapNum length {total_n}"
+                )
+            bh_raw = bh_all[sel]
             mbh_arr = np.where(bh_raw > 1e4, bh_raw, bh_raw * mass_to_msun)
 
         m200_raw = read_1d_f64(("Group_M_Crit200", "M_Crit200", "m200c_msun", "SubhaloMass"), total_n)[sel]
@@ -1148,6 +1169,10 @@ def extract_merger_tree(
         rhalf_arr = np.zeros(n_sel, dtype=np.float64)
         rht_key = ds_map.get("subhalohalfmassradtype")
         if rht_key is not None and grp[rht_key].ndim == 2 and grp[rht_key].shape[1] >= 5:
+            if grp[rht_key].shape[0] < total_n:
+                raise ValueError(
+                    f"Merger tree dataset '{rht_key}' rows {grp[rht_key].shape[0]} < SnapNum length {total_n}"
+                )
             rht = np.asarray(grp[rht_key][:], dtype=np.float64)[sel, 4]
             a_arr = 1.0 / (1.0 + np.maximum(z_arr, 0.0))
             rhalf_arr = rht * a_arr / h
@@ -1238,7 +1263,8 @@ def _normalize_length_kpc(arr: np.ndarray, unit_str: str, code_len_cm: float | N
     if "code_length" in u and code_len_cm and code_len_cm > 0:
         return vals * (code_len_cm / _KPC_TO_CM)
     # Heuristic fallback when units attr is missing: cm values are >> 1e12, kpc are ~1e-3..1e4
-    med = float(np.nanmedian(np.abs(vals))) if vals.size > 0 else 0.0
+    finite = np.isfinite(vals)
+    med = float(np.nanmedian(np.abs(vals[finite]))) if np.any(finite) else 0.0
     if med > 1e12:
         return vals / _KPC_TO_CM
     return vals
@@ -1254,7 +1280,8 @@ def _normalize_velocity_kms(arr: np.ndarray, unit_str: str) -> np.ndarray:
     if "km/s" in u or "km*s**-1" in u:
         return vals
     # Heuristic fallback: cm/s velocities are typically > 1e5
-    p90 = float(np.nanpercentile(np.abs(vals), 90)) if vals.size > 0 else 0.0
+    finite = np.isfinite(vals)
+    p90 = float(np.nanpercentile(np.abs(vals[finite]), 90)) if np.any(finite) else 0.0
     if p90 > 2.0e4:
         return vals * 1e-5
     return vals
@@ -1378,32 +1405,42 @@ def extract_trident_lightray(path_str: str) -> dict[str, Any]:
         nh_hit = find_ds("H_nuclei_density", "H_number_density", "nh_cm3", "nH", "NumberDensity")
         dens_hit = find_ds("density", "Density", "gas_density")
         if nh_hit is not None:
-            _, nh_ds = nh_hit
+            nh_name, nh_ds = nh_hit
             nh_cm3 = _normalize_nh_cm3(nh_ds[...], _read_units_attr(nh_ds), is_mass_density=False)
+            if nh_cm3.size != n:
+                raise ValueError(f"LightRay dataset '{nh_name}' length {nh_cm3.size} does not match dl length {n}")
         elif dens_hit is not None:
-            _, dens_ds = dens_hit
+            dens_name, dens_ds = dens_hit
             nh_cm3 = _normalize_nh_cm3(dens_ds[...], _read_units_attr(dens_ds), is_mass_density=True)
+            if nh_cm3.size != n:
+                raise ValueError(f"LightRay dataset '{dens_name}' length {nh_cm3.size} does not match dl length {n}")
         else:
             raise ValueError(f"No density dataset ('density' or 'H_nuclei_density') found in {path.name}")
 
         t_hit = find_ds("temperature", "Temperature", "temp_k", "T")
         if t_hit is not None:
-            _, t_ds = t_hit
+            t_name, t_ds = t_hit
             temp_k = np.maximum(np.asarray(t_ds[...], dtype=np.float64).ravel(), 10.0)
+            if temp_k.size != n:
+                raise ValueError(f"LightRay dataset '{t_name}' length {temp_k.size} does not match dl length {n}")
         else:
             temp_k = np.full(n, 1.0e5, dtype=np.float64)
 
         z_hit = find_ds("metallicity", "Metallicity", "z_zsun", "GFM_Metallicity")
         if z_hit is not None:
-            _, z_ds = z_hit
+            z_name, z_ds = z_hit
             z_zsun = _normalize_metallicity_zsun(z_ds[...], _read_units_attr(z_ds))
+            if z_zsun.size != n:
+                raise ValueError(f"LightRay dataset '{z_name}' length {z_zsun.size} does not match dl length {n}")
         else:
             z_zsun = np.full(n, 0.3, dtype=np.float64)
 
         v_hit = find_ds("velocity_los", "los_velocity", "v_los_kms", "v_los", "radial_velocity")
         if v_hit is not None:
-            _, v_ds = v_hit
+            v_name, v_ds = v_hit
             v_los_kms = _normalize_velocity_kms(v_ds[...], _read_units_attr(v_ds))
+            if v_los_kms.size != n:
+                raise ValueError(f"LightRay dataset '{v_name}' length {v_los_kms.size} does not match dl length {n}")
         else:
             v_los_kms = np.zeros(n, dtype=np.float64)
 
@@ -1504,6 +1541,10 @@ def main() -> int:
         help="Generate synthetic TNG supplementary + CAESAR HDF5 files in DIR",
     )
     args = parser.parse_args()
+    if args.max_rows <= 0:
+        parser.error("--max-rows must be >= 1")
+    if args.snapshot is not None and args.snapshot < 0:
+        parser.error("--snapshot must be >= 0")
 
     try:
         if args.inspect:
@@ -1513,7 +1554,7 @@ def main() -> int:
                 args.extract,
                 snapshot=args.snapshot,
                 group_name=args.group,
-                max_rows=max(1, args.max_rows),
+                max_rows=args.max_rows,
             )
         elif args.extract_tree:
             payload = extract_merger_tree(
