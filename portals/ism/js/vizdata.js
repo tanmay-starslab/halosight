@@ -1,16 +1,53 @@
 // Pure data helpers for the Phase-2b 3D viewer (design §5.1): the tng50-viz/2 manifest, WebP atlas -> raw cube
 // bytes, gzip, SHA-256, u8 decoding, the LOD policy and the Lupton et al. (2004) asinh composite.
 // No DOM and no three.js: everything here also runs in node (tests/js/viz_decode.mjs, lod_policy.mjs, lupton_parity.mjs).
-import {
-  initFastVizWasm, wasmReady, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions,
-  wasm_decode_lut_volume, wasm_pack_velocity
-} from "./fast_viz_wasm.js?v=20261124c";
-export {initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
+let _fw = null, _fwPromise = null;
+function _loadFw() {
+  if (!_fwPromise) _fwPromise = import("./fast_viz_wasm.js?v=20261124c").then(m => (_fw = m)).catch(() => null);
+  return _fwPromise;
+}
+export async function initFastVizWasm(customUrl = null) {
+  const m = _fw || await _loadFw();
+  return m ? m.initFastVizWasm(customUrl) : null;
+}
+export const wasmReady = () => !!(_fw && _fw.wasmReady());
+export const wasm_cast_cube_ray = (...a) => {
+  if (!_fw) throw new Error("fast_viz_wasm not initialized; await initFastVizWasm() first");
+  return _fw.wasm_cast_cube_ray(...a);
+};
+export const wasm_synthesize_voigt_12ions = (...a) => {
+  if (!_fw) throw new Error("fast_viz_wasm not initialized; await initFastVizWasm() first");
+  return _fw.wasm_synthesize_voigt_12ions(...a);
+};
+export const wasm_decode_lut_volume = (...a) => {
+  if (!_fw) throw new Error("fast_viz_wasm not initialized; await initFastVizWasm() first");
+  return _fw.wasm_decode_lut_volume(...a);
+};
+export const wasm_pack_velocity = (...a) => {
+  if (!_fw) throw new Error("fast_viz_wasm not initialized; await initFastVizWasm() first");
+  return _fw.wasm_pack_velocity(...a);
+};
 export const SCHEMA = "tng50-viz/2";
 /* Phase 3: the gas fields are nH, T, Z plus the 12 registry ions in ladder order (tngsight.vizpack.VOL_KEYS) */
 export const ION_KEYS = ["HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII"];
 export const GAS_KEYS = ["nH", "T", "Z"];
 export const VOL_KEYS = [...GAS_KEYS, ...ION_KEYS];
+export const MM_FIELDS = [
+  {key: "Bmag", label: "|B|", spoken: "magnetic field strength", html: "|B|", long: "magnetic field magnitude log10(|B| / μG)"},
+  {key: "PlasmaBeta", label: "Plasma β", spoken: "plasma beta", html: "Plasma β", long: "plasma beta log10(P_th / P_B)"},
+  {key: "ComptonY", label: "Compton-y", spoken: "Compton y", html: "Compton-y", long: "thermal SZ Compton-y rate log10(dy/dl [kpc⁻¹])"},
+  {key: "Ksz", label: "kSZ", spoken: "kinetic SZ", html: "kSZ", long: "kinetic SZ electron momentum density n_e v_los"},
+];
+export const MM_KEYS = MM_FIELDS.map(x => x.key);
+
+/* Local/demo multi-messenger fields: returns only fields explicitly present in manifest.gas.fields
+   so hosted HF static cubes remain strictly unchanged. */
+export function multiMessengerList(manifest) {
+  const F = manifest?.gas?.fields || {};
+  return MM_FIELDS
+    .filter(x => !!F[x.key]?.cubes)
+    .map(x => ({...x, group: "mm", color: null, color_dark: null, available: true, reason: ""}));
+}
 /* Zero-storage TEMET multiphase ISM thermodynamic fields derived on-the-fly from nH, T, Z and (vx, vy, vz) */
 export const DERIVED_KEYS = ["Pth", "K", "EM", "tcool", "Mach"];
 export const DERIVED_META = {
@@ -310,8 +347,10 @@ export function validateManifestV2(m) {
     ["Lhat", x => isVec(x, 3)], ["xhat", x => isVec(x, 3)], ["yhat", x => isVec(x, 3)]]);
   need(m.frame, "frame", [["name", isStr], ["rows", x => Array.isArray(x) && x.length === 3 && x.every(r => isVec(r, 3))]]);
   need(m.encoding, "encoding", [["type", x => x === "log10-u8"], ["empty", x => x === 0], ["q_min", x => x === 1], ["q_max", x => x === 255]]);
-  need(m.formats, "formats", [["webp", isObj], ["gz", isObj]]);
-  need(m.formats.webp, "formats.webp", [["parts", x => x === 4], ["slices_per_part", x => x === 64], ["cols", x => x === 16], ["rows", x => x === 4]]);
+  need(m.formats, "formats", [["gz", isObj]]);
+  if (m.formats.webp !== undefined) {
+    need(m.formats.webp, "formats.webp", [["parts", x => x === 4], ["slices_per_part", x => x === 64], ["cols", x => x === 16], ["rows", x => x === 4]]);
+  }
   const levelKeys = Object.keys(m.levels);
   for (const L of levelKeys) {
     if (!/^[LS][0-4]$/.test(L)) bad(`levels.${L}`, "unknown level");
@@ -320,17 +359,30 @@ export function validateManifestV2(m) {
     const v = m.levels[L]; if (Math.abs(v.voxel_kpc - 2 * v.half_kpc / v.n) > 1e-9 * v.half_kpc) bad(`levels.${L}.voxel_kpc`, "≠ 2*half_kpc/n");
   }
   const cube = (c, where, kind, L, vmin, vmax) => {
-    need(c, where, [["vmin", isNum], ["vmax", isNum], ["raw_bytes", isInt], ["raw_sha256", x => isHex(x, 64)], ["webp", isObj], ["gz", isObj], ["stats", isObj], ["deposit", isObj]]);
+    need(c, where, [["vmin", isNum], ["vmax", isNum], ["raw_bytes", isInt], ["gz", isObj]]);
     if (!(c.vmax > c.vmin)) bad(where, "vmax ≤ vmin");
     if (vmin !== undefined && (c.vmin !== vmin || c.vmax !== vmax)) bad(where, "cube vmin/vmax differ from the field's");
     const n = m.levels[L]?.n; if (!n) bad(where, `level ${L} not in levels`);
     if (c.raw_bytes !== (kind === "stars" ? 4 : 1) * n * n * n) bad(`${where}.raw_bytes`, `expected ${(kind === "stars" ? "4*" : "") + n}³`);
-    need(c.webp, `${where}.webp`, [["paths", x => Array.isArray(x) && x.length === 4 && x.every(isStr)], ["bytes", x => Array.isArray(x) && x.length === 4 && x.every(isInt)],
-      ["sha256", x => Array.isArray(x) && x.length === 4 && x.every(s => isHex(s, 64))]]);
-    need(c.gz, `${where}.gz`, [["path", isStr], ["bytes", isInt], ["sha256", x => isHex(x, 64)]]);
-    const id12 = c.raw_sha256.slice(0, 12), stem = where.startsWith("gas") ? `gas/${L}/${where.split(".")[2]}` : `stars/${L}/gri`;
-    c.webp.paths.forEach((p, i) => { if (p !== `${stem}.${id12}.p${i}.webp`) bad(`${where}.webp.paths[${i}]`, `expected ${stem}.${id12}.p${i}.webp`); });
-    if (c.gz.path !== `${stem}.${id12}.${kind === "stars" ? "rgba" : "u8"}.gz`) bad(`${where}.gz.path`, "does not follow the §2.6 naming");
+    const hasHash = isHex(c.raw_sha256, 64);
+    const stem = where.startsWith("gas") ? `gas/${L}/${where.split(".")[2]}` : `stars/${L}/gri`;
+    const ext = kind === "stars" ? "rgba" : "u8";
+    if (c.webp !== undefined && c.webp !== null) {
+      if (!hasHash) bad(`${where}.raw_sha256`, "missing or wrong type");
+      need(c.webp, `${where}.webp`, [["paths", x => Array.isArray(x) && x.length === 4 && x.every(isStr)], ["bytes", x => Array.isArray(x) && x.length === 4 && x.every(isInt)],
+        ["sha256", x => Array.isArray(x) && x.length === 4 && x.every(s => isHex(s, 64))]]);
+      const id12 = c.raw_sha256.slice(0, 12);
+      c.webp.paths.forEach((p, i) => { if (p !== `${stem}.${id12}.p${i}.webp`) bad(`${where}.webp.paths[${i}]`, `expected ${stem}.${id12}.p${i}.webp`); });
+    }
+    need(c.gz, `${where}.gz`, [["path", isStr]]);
+    const gzBase = c.gz.path.split("?")[0];
+    if (hasHash) {
+      need(c.gz, `${where}.gz`, [["bytes", isInt], ["sha256", x => isHex(x, 64)]]);
+      const id12 = c.raw_sha256.slice(0, 12);
+      if (gzBase !== `${stem}.${id12}.${ext}.gz` && gzBase !== `${stem}.${ext}.gz`) bad(`${where}.gz.path`, "does not follow the §2.6 naming");
+    } else if (gzBase !== `${stem}.${ext}.gz`) {
+      bad(`${where}.gz.path`, `expected ${stem}.${ext}.gz`);
+    }
   };
   need(m.gas, "gas", [["levels", x => Array.isArray(x) && x.every(L => /^[LS][0-4]$/.test(L) && L[0] === "L")], ["fields", isObj]]);
   for (const [k, f] of Object.entries(m.gas.fields)) {
@@ -344,7 +396,7 @@ export function validateManifestV2(m) {
       continue;
     }
     /* a field this viewer cannot draw (e.g. rho, OVIII, Pth, K, sigv*) is dropped, not fatal: the rest of the 3D view still works */
-    if (!VOL_KEYS.includes(k)) { if (!SKIPPED.has(k)) { SKIPPED.add(k); console.warn(`viz manifest: skipping unknown gas field "${k}"`); } delete m.gas.fields[k]; continue; }
+    if (!VOL_KEYS.includes(k) && !MM_KEYS.includes(k)) { if (!SKIPPED.has(k)) { SKIPPED.add(k); console.warn(`viz manifest: skipping unknown gas field "${k}"`); } delete m.gas.fields[k]; continue; }
     if (f.encoding !== undefined && !["log", "log10-u8"].includes(f.encoding)) bad(`${w}.encoding`, "unknown encoding");   // missing = log
     need(f, w, [["label", isStr], ["units", isStr], ["kind", x => ["density", "mass_weighted"].includes(x)], ["vmin", isNum], ["vmax", isNum],
       ["cmap", isStr], ["proj", isObj], ["vol_window", x => isVec(x, 2)], ["cubes", isObj]]);
@@ -376,7 +428,10 @@ export function cubeRef(manifest, kind, key, level) {
   if (!c) throw new Error(`no ${kind === "stars" ? "star" : key} cube at ${level}`);
   return c;
 }
-export function cubeUrls(cube, base) { return {webp: cube.webp.paths.map(p => base + p), gz: base + cube.gz.path}; }
+export function cubeUrls(cube, base) {
+  const webp = Array.isArray(cube?.webp?.paths) ? cube.webp.paths.map(p => base + p) : [];
+  return {webp, gz: base + cube.gz.path};
+}
 
 /* §2.4 inverse. parts: 4 RGBA image-data arrays (16n × 4n px each). Gas -> n³ bytes (R channel); stars -> 4n³ RGBA,
    A = 255 if any of R, G, B > 0. Slice k lives in part k >> 6, tile (column s % 16, row s >> 4) with s = k & 63. */

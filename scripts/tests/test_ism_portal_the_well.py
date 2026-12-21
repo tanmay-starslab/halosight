@@ -109,9 +109,13 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             rcb_json["upstream_zenodo_records"],
             ["10.5281/zenodo.4744917", "10.5281/zenodo.24602201", "10.5281/zenodo.8176097"],
         )
+        self.assertEqual(
+            rcb_json["viz_cubes_base"],
+            "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/",
+        )
         self.assertEqual(rcb_json["license"], "CC-BY-4.0")
         self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
-        self.assertIn("no 3D viz cubes", rcb_json["provenance_note"])
+        self.assertIn("L0 gz-only 3D viz cubes now hosted on HF (pending picker promotion)", rcb_json["provenance_note"])
 
         bundles_by_id = {b["id"]: b for b in rcb_json["list"]}
         self.assertEqual(list(bundles_by_id), EXPECTED_WELL_IDS)
@@ -163,6 +167,12 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                     self.assertEqual(b["flags"], 3075 if "mhd" in oid else 3074)
             self.assertEqual(b["license"], "CC-BY-4.0")
             self.assertFalse(b["viz"])
+            expected_viz_dir = rcb_json["viz_cubes_base"].replace("{id}", oid)
+            self.assertEqual(b["viz_manifest_url"], f"{expected_viz_dir}manifest_v2.json")
+            self.assertRegex(b["viz_manifest_sha256"], r"^[0-9a-f]{64}$")
+            self.assertIn(b["viz_resolution"], (64, 128))
+            expected_fields = ["nH", "T", "vx", "vy", "vz", "Bmag"] if oid == "wibking_mhd570_solar_circle" else ["nH", "T", "vx", "vy", "vz"]
+            self.assertEqual(b["viz_fields"], expected_fields)
 
     def test_cc_by_4_attribution_and_honest_caveats_present(self) -> None:
         rcb = self.galaxies_json["real_cell_bundles"]
