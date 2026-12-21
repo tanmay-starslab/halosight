@@ -128,6 +128,17 @@ def _reject_non_finite_json(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant in pack.json: {token!r}")
 
 
+def _check_finite_json(value: Any, label: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{label} contains non-finite number: {value!r}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _check_finite_json(v, f"{label}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_finite_json(item, f"{label}[{idx}]")
+
+
 def sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -163,6 +174,7 @@ def check_pack(pack: str) -> list[dict]:
     try:
         with open(pack_json, encoding="utf-8") as fh:
             meta = json.loads(fh.read(), parse_constant=_reject_non_finite_json)
+        _check_finite_json(meta, "pack.json")
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise SystemExit(f"invalid pack.json: {exc}")
     if not isinstance(meta, dict):
@@ -177,9 +189,9 @@ def check_pack(pack: str) -> list[dict]:
         raise SystemExit("invalid files manifest in pack.json: expected an object")
     if isinstance(files_meta, dict):
         for r in rows:  # the pack.json manifest must match the files being uploaded
-            want = files_meta.get(r["file"])
-            if want is None:
+            if r["file"] not in files_meta:
                 continue
+            want = files_meta[r["file"]]
             if not isinstance(want, dict):
                 raise SystemExit(f"invalid files[{r['file']!r}] entry in pack.json")
             want_bytes = want.get("bytes")

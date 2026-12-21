@@ -6,10 +6,13 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import socket
+import stat
 import subprocess
 import sys
 import types
+import warnings
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -98,7 +101,7 @@ def test_cloudy_model_params_and_scalar_validation(monkeypatch: pytest.MonkeyPat
     jnu = np.array([[1e-21], [5e-22], [1e-23]])
     monkeypatch.setitem(g._FG20_CACHE, "tab", (np.array([0.0]), freq, jnu))
 
-    for bad_val in (float("nan"), float("inf"), float("-inf"), True, "0"):
+    for bad_val in (float("nan"), float("inf"), float("-inf"), True, "0", np.complex128(1 + 0j)):
         with pytest.raises(ValueError):
             g.load_fg20(bad_val)  # type: ignore[arg-type]
         with pytest.raises(ValueError):
@@ -145,6 +148,25 @@ def test_cloudy_load_fg20_malformed_and_valid_tables(tmp_path: Path, monkeypatch
     monkeypatch.setitem(g._FG20_CACHE, "tab", (np.array([0.0]), np.array([1.0, 2.0]), np.array([[1.0, 2.0]])))
     with pytest.raises(ValueError, match="malformed"):
         g.load_fg20(0.0)
+
+    # Finite j=1e308 must not overflow 4*pi*j with RuntimeWarning.
+    monkeypatch.setitem(g._FG20_CACHE, "tab", (np.array([0.0]), np.array([1.0]), np.array([[1e308]])))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        _, jnu_huge = g.load_fg20(0.0)
+    assert np.isfinite(jnu_huge[0])
+
+    # _atomic_write_bytes applies 0o666 & ~umask for new files and preserves existing file modes.
+    perm_file = tmp_path / "perm_test.bin"
+    old_umask = os.umask(0o022)
+    try:
+        g._atomic_write_bytes(perm_file, b"first")
+        assert stat.S_IMODE(perm_file.stat().st_mode) == 0o644
+        os.chmod(perm_file, 0o640)
+        g._atomic_write_bytes(perm_file, b"second")
+        assert stat.S_IMODE(perm_file.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
 
 def test_cloudy_cross_section_rahmati_and_uvb_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -319,6 +341,18 @@ def test_cloudy_cmd_run_gather_pack_and_cli_hardening(tmp_path: Path, monkeypatc
 
     np.savez_compressed(
         bad_inf,
+        ids=np.array([0], dtype=np.int64),
+        ions=np.full((1, len(g.ELEMENTS), g.MAX_STAGES), "bad", dtype="U4"),
+        em=np.zeros((1, len(g.EMISSION_LABELS)), dtype=np.float64),
+        cpu=np.zeros(1, dtype=np.float32),
+        trim=np.array(g.TRIM),
+        shielding=np.array(g.DEFAULT_SHIELDING),
+    )
+    with pytest.raises(SystemExit, match="real numeric dtype"):
+        g._load_shard(bad_inf)
+
+    np.savez_compressed(
+        bad_inf,
         ids=np.array([g.N_MODELS], dtype=np.int64),
         ions=np.zeros((1, len(g.ELEMENTS), g.MAX_STAGES), dtype=np.float32),
         em=np.zeros((1, len(g.EMISSION_LABELS)), dtype=np.float64),
@@ -472,7 +506,9 @@ def test_upload_hybrid_zoom_repo_and_pack_validation(tmp_path: Path, monkeypatch
         ('{"schema":"cgs-native-pack/1","n_cells":-1}', "n_cells"),
         ('{"schema":"cgs-native-pack/1","n_cells":1.0}', "n_cells"),
         ('{"schema":"cgs-native-pack/1","n_cells":1,"files":[]}', "files manifest"),
+        ('{"schema":"cgs-native-pack/1","n_cells":1,"files":{"gas.cgsn":null}}', "entry"),
         ('{"schema":"cgs-native-pack/1","n_cells":1,"files":{"gas.cgsn":"bad"}}', "entry"),
+        ('{"schema":"cgs-native-pack/1","n_cells":1,"files":{"gas.cgsn":1e309}}', "non-finite"),
         ('{"schema":"cgs-native-pack/1","n_cells":1,"files":{"gas.cgsn":{"bytes":true,"sha256":"a"}}}', "metadata"),
         (
             '{"schema":"cgs-native-pack/1","n_cells":1,"files":{"gas.cgsn":{"bytes":1,"sha256":"wrong"}}}',
@@ -590,6 +626,7 @@ def test_upload_hybrid_zoom_main_dry_run_and_mocked_hub(
         [sys.executable, str(SCRIPTS_DIR / "upload_hybrid_zoom_hf.py"), str(pack), "--repo", "tanmay-starslab/../evil"],
         capture_output=True,
         text=True,
+        timeout=30,
         check=False,
     )
     assert proc.returncode != 0
@@ -807,6 +844,7 @@ def test_reproduce_paper_benchmarks_runner_schema_and_reports(
 
     for bad_stdout, match in (
         ('PAPER_BENCHMARK_JSON:{"id":"b1","val":NaN}\n', "Malformed"),
+        ('PAPER_BENCHMARK_JSON:{"id":"b1","val":1e309}\n', "Malformed"),
         ('PAPER_BENCHMARK_JSON:{"id":123}\n', "non-empty string"),
         ('PAPER_BENCHMARK_JSON:{"id":" "}\n', "non-empty string"),
         ('PAPER_BENCHMARK_JSON:{"id":"b1"}\nPAPER_BENCHMARK_JSON:{"id":"b1"}\n', "Duplicate benchmark id"),
@@ -866,6 +904,18 @@ def test_reproduce_paper_benchmarks_runner_schema_and_reports(
     written = json.loads(json_out.read_text(encoding="utf-8"))
     assert written["git_sha"] == "a" * 40
     assert "B1" in md_out.read_text(encoding="utf-8")
+
+    # _atomic_write_text applies 0o666 & ~umask for new files and preserves existing file modes.
+    perm_txt = tmp_path / "perm_test.txt"
+    old_umask = os.umask(0o022)
+    try:
+        rpb._atomic_write_text(perm_txt, "first")
+        assert stat.S_IMODE(perm_txt.stat().st_mode) == 0o644
+        os.chmod(perm_txt, 0o640)
+        rpb._atomic_write_text(perm_txt, "second")
+        assert stat.S_IMODE(perm_txt.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
     with pytest.raises(ValueError, match="non-finite"):
         rpb.write_summary_reports([{**bench[0], "measured_value": float("nan")}], cff_info, paper_info)

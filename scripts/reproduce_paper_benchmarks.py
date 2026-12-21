@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,7 +76,17 @@ def _check_finite_json(value: Any, label: str) -> None:
             _check_finite_json(item, f"{label}[{idx}]")
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -90,6 +101,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             tmp_path = Path(fh.name)
             fh.write(text)
             fh.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -318,6 +330,7 @@ def run_rust_benchmarks(timeout_sec: int = 600) -> list[dict[str, Any]]:
             payload = line.split(prefix, 1)[1].strip()
             try:
                 rec = json.loads(payload, parse_constant=_reject_non_finite_json)
+                _check_finite_json(rec, f"{prefix} record")
             except ValueError as exc:
                 raise ValueError(f"Malformed {prefix} record: {exc}") from exc
             if not isinstance(rec, dict) or "id" not in rec:

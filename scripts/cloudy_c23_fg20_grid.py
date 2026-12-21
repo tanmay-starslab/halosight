@@ -60,6 +60,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -145,7 +146,7 @@ TRIM_DEFAULT_NOTE = (
 
 
 def _require_finite_scalar(value: float, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise ValueError(f"{name} must be a finite real number, got {value!r}")
     out = float(value)
     if not math.isfinite(out):
@@ -153,7 +154,17 @@ def _require_finite_scalar(value: float, name: str) -> float:
     return out
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -163,6 +174,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             tmp_path = Path(fh.name)
             fh.write(data)
             fh.flush()
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -224,7 +236,7 @@ def load_fg20(redshift: float) -> tuple[np.ndarray, np.ndarray]:
         raise ValueError("FG20 table contains non-finite J_nu values")
     out = np.full_like(j, HIGH_FREQ_JNU)
     pos = j > 0
-    out[pos] = np.log10(4.0 * np.pi * j[pos]) - 21.0
+    out[pos] = np.log10(4.0 * np.pi) + np.log10(j[pos]) - 21.0
     return freq.astype(np.float64), out
 
 
@@ -443,6 +455,9 @@ def _validate_shard_arrays(name: str, ids: np.ndarray, ions: np.ndarray, em: np.
         raise ValueError(f"{name}: unexpected 'em' shape {em.shape}")
     if cpu.shape != (n,):
         raise ValueError(f"{name}: unexpected 'cpu' shape {cpu.shape}")
+    for arr_name, arr in (("ions", ions), ("em", em), ("cpu", cpu)):
+        if not (np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer)):
+            raise ValueError(f"{name}: '{arr_name}' must have a real numeric dtype, got {arr.dtype}")
     if np.isinf(ions).any() or np.isinf(em).any() or np.isinf(cpu).any():
         raise ValueError(f"{name}: shard contains infinite values")
 
