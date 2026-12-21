@@ -80,7 +80,17 @@ export const COLORMAP_2D_LIST: readonly Colormap2DEntry[] = COLORMAP_2D_CATEGORI
 
 const COLORMAP_2D_ID_SET = new Set<string>(COLORMAP_2D_LIST.map((m) => m.id));
 
+const ANALYTICAL_COLORMAP_SET = new Set<string>([
+  'cubehelix',
+  'afmhot',
+  'bone',
+  'gist_heat',
+  'RdBu',
+  'bwr',
+]);
+
 function isEngineBackedMap(name: string): boolean {
+  if (typeof name !== 'string' || name.length === 0) return false;
   return (
     Object.prototype.hasOwnProperty.call(ALIASES, name) ||
     Object.prototype.hasOwnProperty.call(STOPS, name) ||
@@ -88,8 +98,15 @@ function isEngineBackedMap(name: string): boolean {
   );
 }
 
+function resolveBaseColormapName(base: string): string {
+  if (typeof base === 'string' && (ANALYTICAL_COLORMAP_SET.has(base) || isEngineBackedMap(base))) {
+    return base;
+  }
+  return 'inferno';
+}
+
 export function isColormap2DId(name: string): name is Colormap2DId {
-  return COLORMAP_2D_ID_SET.has(name);
+  return typeof name === 'string' && COLORMAP_2D_ID_SET.has(name);
 }
 
 /** Parse optional `_r` suffix and combine with explicit `inverted` flag via XOR. */
@@ -97,7 +114,8 @@ export function parseColormap2DSpec(
   name: string,
   inverted = false,
 ): { base: string; inverted: boolean } {
-  const trimmed = (name || 'inferno').trim();
+  const raw = typeof name === 'string' ? name.trim() : '';
+  const trimmed = raw || 'inferno';
   if (trimmed.endsWith('_r') && trimmed.length > 2) {
     return { base: trimmed.slice(0, -2), inverted: !inverted };
   }
@@ -291,11 +309,12 @@ export function getColormap2DLut(
   const count = Number.isFinite(n) ? Math.floor(n) : 0;
   if (count <= 0) return new Uint8Array(0);
   const spec = parseColormap2DSpec(name, inverted);
-  const cacheKey = `${spec.base}|${spec.inverted ? 'r' : 'n'}|${count}`;
+  const resolvedBase = resolveBaseColormapName(spec.base);
+  const cacheKey = `${resolvedBase}|${spec.inverted ? 'r' : 'n'}|${count}`;
   const cached = lutCache.get(cacheKey);
   if (cached) return cached;
 
-  const baseLut = buildBaseLut(spec.base, count);
+  const baseLut = buildBaseLut(resolvedBase, count);
   let result: Uint8Array<ArrayBuffer>;
   if (!spec.inverted) {
     result = baseLut;
@@ -333,6 +352,9 @@ export function computeDataRange(values: ArrayLike<number | null>): {
   max: number;
   finiteCount: number;
 } {
+  if (!values || !Number.isFinite(values.length) || values.length <= 0) {
+    return { min: 0, max: 1, finiteCount: 0 };
+  }
   let min = Infinity;
   let max = -Infinity;
   let finiteCount = 0;
@@ -358,15 +380,21 @@ export function computePercentileRange(
   pLo = 1,
   pHi = 99,
 ): [number, number] {
+  if (!values || !Number.isFinite(values.length) || values.length <= 0) return [0, 1];
   const len = values.length;
-  if (len === 0) return [0, 1];
   const stride = len > 65536 ? Math.ceil(len / 65536) : 1;
   const sample: number[] = [];
   for (let i = 0; i < len; i += stride) {
     const v = values[i];
     if (v !== null && Number.isFinite(v)) sample.push(v);
   }
-  if (sample.length === 0) return [0, 1];
+  if (sample.length === 0) {
+    if (stride > 1) {
+      const raw = computeDataRange(values);
+      return raw.finiteCount > 0 ? clampVminVmax(raw.min, raw.max, 0, 1) : [0, 1];
+    }
+    return [0, 1];
+  }
   sample.sort((a, b) => a - b);
   const safeLo = Number.isFinite(pLo) ? pLo : 1;
   const safeHi = Number.isFinite(pHi) ? pHi : 99;
@@ -392,6 +420,7 @@ export function computePercentileRange(
  * Compute symmetric `[-max(|v|), +max(|v|)]` bounds for velocity, kinematic, or residual maps.
  */
 export function computeSymmetricMaxRange(values: ArrayLike<number | null>): [number, number] {
+  if (!values || !Number.isFinite(values.length) || values.length <= 0) return [-1, 1];
   let maxAbs = 0;
   let hasFinite = false;
   for (let i = 0; i < values.length; i++) {
@@ -416,8 +445,12 @@ export function clampVminVmax(
   fallbackHi = 1,
 ): [number, number] {
   const safeFallbackLo = Number.isFinite(fallbackLo) ? fallbackLo : 0;
-  const safeFallbackHi =
-    Number.isFinite(fallbackHi) && fallbackHi > safeFallbackLo ? fallbackHi : safeFallbackLo + 1;
+  let safeFallbackHi = Number.isFinite(fallbackHi) ? fallbackHi : safeFallbackLo + 1;
+  if (!Number.isFinite(safeFallbackHi) || !(safeFallbackHi > safeFallbackLo)) {
+    const eps = Math.max(Math.abs(safeFallbackLo) * 1e-6, 1e-12);
+    const nextHi = safeFallbackLo + eps;
+    safeFallbackHi = Number.isFinite(nextHi) && nextHi > safeFallbackLo ? nextHi : safeFallbackLo;
+  }
 
   let lo = Number.isFinite(vmin) ? vmin : safeFallbackLo;
   let hi = Number.isFinite(vmax) ? vmax : safeFallbackHi;
@@ -429,7 +462,12 @@ export function clampVminVmax(
   }
   if (!(hi > lo)) {
     const eps = Math.max(Math.abs(lo) * 1e-6, 1e-12);
-    hi = lo + eps;
+    const nextHi = lo + eps;
+    if (Number.isFinite(nextHi) && nextHi > lo) {
+      hi = nextHi;
+    } else {
+      lo = lo - eps;
+    }
   }
   return [lo, hi];
 }
