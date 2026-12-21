@@ -121,6 +121,37 @@ class WorkerError(Exception):
         self.detail = detail
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _validated_bounded_int(raw: Any, label: str, lo: int, hi: int, code: str = "PLOT_ERROR") -> int:
+    if isinstance(raw, bool):
+        raise WorkerError(code, f"{label} must be an integer, not boolean")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise WorkerError(code, f"{label} must be a finite integer")
+        val = int(raw)
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise WorkerError(code, f"{label} must be an integer") from exc
+    return max(lo, min(hi, val))
+
+
+def _validated_finite_float(raw: Any, label: str, code: str = "INVALID_CONTAINER") -> float:
+    if isinstance(raw, bool):
+        raise WorkerError(code, f"{label} must be a finite number, not boolean")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise WorkerError(code, f"{label} must be a finite number") from exc
+    if not math.isfinite(val):
+        raise WorkerError(code, f"{label} must be finite")
+    return val
+
+
 def _pkg_version(name: str) -> Optional[str]:
     if importlib.util.find_spec(name) is None:
         return None
@@ -190,8 +221,15 @@ def validate_confined_path(
     roots: List[Path] = []
     confinement_requested = False
     if allowed_roots is not None:
+        if not isinstance(allowed_roots, (list, tuple)):
+            raise WorkerError(
+                "PATH_CONFINEMENT",
+                "allowed_roots must be a list of directory paths",
+            )
         confinement_requested = True
         for r in allowed_roots:
+            if not isinstance(r, str) or not r.strip() or "\x00" in r:
+                continue
             try:
                 rc = Path(os.path.expanduser(r)).resolve(strict=True)
                 if rc.is_dir():
@@ -296,7 +334,13 @@ def validate_derived_field_ast(
                     "INVALID_FIELD",
                     f"Only numeric constants are permitted (got {type(node.value).__name__})",
                 )
-            if not math.isfinite(float(node.value)):
+            try:
+                fval = float(node.value)
+            except OverflowError as exc:
+                raise WorkerError(
+                    "INVALID_FIELD", "Numeric constant overflows float64"
+                ) from exc
+            if not math.isfinite(fval):
                 raise WorkerError("INVALID_FIELD", "Non-finite numeric constant")
         elif isinstance(node, ast.Name):
             if node.id.startswith("__") or node.id not in valid_names:
@@ -469,11 +513,12 @@ def _ensure_yt() -> Tuple[Any, Any, Any]:
             "Python packages 'yt' and 'unyt' are not installed in the active Python environment. "
             "Install them with: pip install yt unyt",
         )
-    import numpy as np
-    import unyt
-    import yt
+    with contextlib.redirect_stdout(sys.stderr):
+        import numpy as np
+        import unyt
+        import yt
 
-    yt.set_log_level(40)
+        yt.set_log_level(40)
     return yt, unyt, np
 
 
@@ -586,9 +631,7 @@ def _resolve_center(
                 return ds.domain_center
         return ds.domain_center
     if isinstance(center_spec, (list, tuple)) and len(center_spec) == 3:
-        vals = [float(v) for v in center_spec]
-        if not all(math.isfinite(v) for v in vals):
-            raise WorkerError("INVALID_CONTAINER", "Center coordinates must be finite")
+        vals = [_validated_finite_float(v, "Center coordinate") for v in center_spec]
         if units and units != "code_length":
             return ds.arr(vals, units)
         return vals
@@ -597,18 +640,20 @@ def _resolve_center(
 
 def _in_plane_axes(axis: Any) -> Tuple[int, int, str, str]:
     """Return (ax_x_idx, ax_y_idx, x_label, y_label) for a slice/projection/particle axis."""
-    if axis in ("x", 0):
+    if not isinstance(axis, bool) and axis in ("x", 0):
         return (1, 2, "y", "z")
-    if axis in ("y", 1):
+    if not isinstance(axis, bool) and axis in ("y", 1):
         return (2, 0, "z", "x")
     return (0, 1, "x", "y")
 
 
 def _resolve_quantity(ds: Any, value: Any, units: Optional[str]) -> Any:
-    v = float(value)
-    if not math.isfinite(v) or v <= 0.0:
+    v = _validated_finite_float(value, "Container size")
+    if v <= 0.0:
         raise WorkerError("INVALID_CONTAINER", "Container size must be a positive finite number")
-    u = (units or "code_length").strip()
+    u = (units or "code_length").strip() if isinstance(units, (str, type(None))) else ""
+    if not u:
+        raise WorkerError("INVALID_CONTAINER", "Container units must be a non-empty string")
     return (v, u)
 
 
@@ -637,8 +682,8 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
         normal = node.get("normal", [0.0, 0.0, 1.0])
         if not isinstance(normal, (list, tuple)) or len(normal) != 3:
             raise WorkerError("INVALID_CONTAINER", "Disk normal must be a 3-vector")
-        nvec = [float(x) for x in normal]
-        if not all(math.isfinite(x) for x in nvec) or sum(x * x for x in nvec) <= 0.0:
+        nvec = [_validated_finite_float(x, "Disk normal component") for x in normal]
+        if sum(x * x for x in nvec) <= 0.0:
             raise WorkerError("INVALID_CONTAINER", "Disk normal must be finite and non-zero")
         radius = _resolve_quantity(
             ds, node.get("radius", 0.25), node.get("radius_units", node.get("units", "code_length"))
@@ -659,10 +704,8 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
             or len(right) != 3
         ):
             raise WorkerError("INVALID_CONTAINER", "Box edges must be 3-vectors")
-        lv = [float(x) for x in left]
-        rv = [float(x) for x in right]
-        if not all(math.isfinite(x) for x in lv + rv):
-            raise WorkerError("INVALID_CONTAINER", "Box edges must be finite")
+        lv = [_validated_finite_float(x, "Box left_edge component") for x in left]
+        rv = [_validated_finite_float(x, "Box right_edge component") for x in right]
         if any(l >= r for l, r in zip(lv, rv)):
             raise WorkerError("INVALID_CONTAINER", "Box left_edge must be strictly less than right_edge")
         if units and units != "code_length":
@@ -680,25 +723,21 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
             or len(end) != 3
         ):
             raise WorkerError("INVALID_CONTAINER", "Ray start/end must be 3-vectors")
-        sv = [float(x) for x in start]
-        ev = [float(x) for x in end]
-        if not all(math.isfinite(x) for x in sv + ev):
-            raise WorkerError("INVALID_CONTAINER", "Ray endpoints must be finite")
+        sv = [_validated_finite_float(x, "Ray start_point component") for x in start]
+        ev = [_validated_finite_float(x, "Ray end_point component") for x in end]
         if units and units != "code_length":
             return ds.ray(ds.arr(sv, units), ds.arr(ev, units))
         return ds.ray(sv, ev)
 
     if kind == "ortho_ray":
         axis = node.get("axis", "x")
-        if axis not in ("x", "y", "z", 0, 1, 2):
+        if isinstance(axis, bool) or axis not in ("x", "y", "z", 0, 1, 2):
             raise WorkerError("INVALID_CONTAINER", f"Invalid ortho_ray axis: {axis!r}")
         coords = node.get("coords", [0.5, 0.5])
         units = node.get("units", "code_length")
         if not isinstance(coords, (list, tuple)) or len(coords) != 2:
             raise WorkerError("INVALID_CONTAINER", "ortho_ray coords must be a 2-vector")
-        cv = [float(x) for x in coords]
-        if not all(math.isfinite(x) for x in cv):
-            raise WorkerError("INVALID_CONTAINER", "ortho_ray coords must be finite")
+        cv = [_validated_finite_float(x, "ortho_ray coordinate") for x in coords]
         if units and units != "code_length":
             return ds.ortho_ray(axis, ds.arr(cv, units))
         return ds.ortho_ray(axis, cv)
@@ -729,9 +768,7 @@ def _build_container(ds: Any, node: Dict[str, Any], unyt: Any) -> Any:
             op = str(cond.get("op", ">")).strip()
             if op not in ALLOWED_COMPARISON_OPS:
                 raise WorkerError("INVALID_CONTAINER", f"Disallowed comparison operator: {op!r}")
-            val = float(cond.get("value", 0.0))
-            if not math.isfinite(val):
-                raise WorkerError("INVALID_CONTAINER", "cut_region threshold must be finite")
+            val = _validated_finite_float(cond.get("value", 0.0), "cut_region threshold")
             units = str(cond.get("units", "")).strip()
             if units:
                 try:
@@ -1244,7 +1281,9 @@ def _emit_container_python(node: Dict[str, Any], var_name: str = "ad") -> Tuple[
             for cond in conds:
                 ft, fn = _validate_field_tuple(cond.get("field"))
                 op = str(cond.get("op", ">"))
-                val = float(cond.get("value", 0.0))
+                if op not in ALLOWED_COMPARISON_OPS:
+                    raise WorkerError("INVALID_CONTAINER", f"Disallowed comparison operator: {op!r}")
+                val = _validated_finite_float(cond.get("value", 0.0), "cut_region threshold")
                 u = str(cond.get("units", "")).strip()
                 if u:
                     clauses.append(f"(obj[{ft!r}, {fn!r}].in_units({u!r}) {op} {val!r})")
@@ -1281,11 +1320,12 @@ def generate_reproducible_script(
     yt_version: Optional[str] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Generate a deterministic, injection-safe PEP 8 `import yt` script and .ipynb JSON."""
+    safe_yt_ver = re.sub(r"[\r\n\"]+", " ", str(yt_version or "4.x")).strip() or "4.x"
     lines: List[str] = [
         '"""Reproducible yt analysis script exported by HaloSight Native yt Workbench.',
         "",
         "Citation: Turk et al. (2011), ApJS, 192, 9 (doi:10.1088/0067-0049/192/1/9)",
-        f"yt version: {yt_version or '4.x'}",
+        f"yt version: {safe_yt_ver}",
         '"""',
         "",
         "import numpy as np",
@@ -1305,14 +1345,21 @@ def generate_reproducible_script(
             stype = str(df.get("sampling_type", "local"))
             formula = str(df.get("formula", "1.0"))
             aliases = df.get("aliases", {})
+            if not isinstance(aliases, dict):
+                raise WorkerError("INVALID_FIELD", "Derived field aliases must be a dict")
+            validated_aliases: Dict[str, Tuple[str, str]] = {}
+            for alias, fspec in aliases.items():
+                if not isinstance(alias, str) or not ALIAS_IDENT_RE.match(alias):
+                    raise WorkerError("INVALID_FIELD", f"Invalid alias name: {alias!r}")
+                validated_aliases[alias] = _validate_field_tuple(fspec)
+            validate_derived_field_ast(formula, list(validated_aliases.keys()))
             lines.append(
                 f"@yt.derived_field(name=({ft!r}, {fn!r}), units={units!r}, "
                 f"sampling_type={stype!r}, force_override=True)"
             )
             safe_fn = re.sub(r"[^A-Za-z0-9_]", "_", fn)
             lines.append(f"def _{safe_fn}(field, data):")
-            for alias, fspec in aliases.items():
-                aft, afn = _validate_field_tuple(fspec)
+            for alias, (aft, afn) in validated_aliases.items():
                 lines.append(f"    {alias} = data[({aft!r}, {afn!r})]")
             lines.append("    k_B, m_p, m_e = unyt.kb_cgs, unyt.mp_cgs, unyt.me_cgs")
             lines.append("    G, c, M_sun = unyt.G_cgs, unyt.c_cgs, unyt.Msun_cgs")
@@ -1459,7 +1506,12 @@ class YtWorkbenchWorker:
             collections.OrderedDict()
         )
         self._user_derived_fields: Dict[str, List[Tuple[str, str]]] = {}
-        self.max_rss_mb = int(os.environ.get("CGS_YT_MAX_RSS_MB", str(DEFAULT_MAX_RSS_MB)))
+        raw_max_rss = os.environ.get("CGS_YT_MAX_RSS_MB", str(DEFAULT_MAX_RSS_MB)).strip()
+        try:
+            parsed_rss = int(raw_max_rss)
+            self.max_rss_mb = parsed_rss if parsed_rss > 0 else DEFAULT_MAX_RSS_MB
+        except ValueError:
+            self.max_rss_mb = DEFAULT_MAX_RSS_MB
 
     def _evict_if_needed(self) -> None:
         while len(self._datasets) >= self.lru_capacity:
@@ -1644,7 +1696,10 @@ class YtWorkbenchWorker:
         return self._extract_metadata(ds_id, ds, label)
 
     def op_close(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        ds_id = str(params.get("dataset_id", "")).strip()
+        raw_id = params.get("dataset_id", "")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise WorkerError("BAD_JSON", "dataset_id must be a string")
+        ds_id = (raw_id or "").strip()
         if ds_id in self._datasets:
             ds, _, _ = self._datasets.pop(ds_id)
             self._user_derived_fields.pop(ds_id, None)
@@ -1657,7 +1712,10 @@ class YtWorkbenchWorker:
     def op_execute(self, params: Dict[str, Any]) -> Dict[str, Any]:
         yt, unyt, np = _ensure_yt()
 
-        ds_id = str(params.get("dataset_id", "")).strip()
+        raw_id = params.get("dataset_id", "")
+        if raw_id is not None and not isinstance(raw_id, str):
+            raise WorkerError("BAD_JSON", "dataset_id must be a string")
+        ds_id = (raw_id or "").strip()
         ds: Any = None
         label = "dataset"
         export_path = "dataset"
@@ -1679,7 +1737,10 @@ class YtWorkbenchWorker:
                 "Either a loaded dataset_id or a confined local path must be provided",
             )
 
-        derived_fields = params.get("derived_fields") or []
+        raw_derived = params.get("derived_fields")
+        if raw_derived is not None and not isinstance(raw_derived, (list, tuple)):
+            raise WorkerError("INVALID_FIELD", "derived_fields must be a list")
+        derived_fields = list(raw_derived) if raw_derived is not None else []
         prev_user_fields = self._user_derived_fields.get(ds_id, [])
         # Validate new derived fields against non-user built-in/on-disk fields before mutating ds.
         registered_fields = _register_derived_fields(
@@ -1703,7 +1764,10 @@ class YtWorkbenchWorker:
         _validate_container_ast_limits(container_ast)
         data_source = _build_container(ds, container_ast, unyt)
 
-        plot_spec = params.get("plot") or {}
+        raw_plot = params.get("plot")
+        if raw_plot is not None and not isinstance(raw_plot, dict):
+            raise WorkerError("PLOT_ERROR", "plot specification must be a JSON object")
+        plot_spec = raw_plot if raw_plot is not None else {}
         mode = str(plot_spec.get("mode", "slice")).strip().lower()
         if mode not in (
             "slice",
@@ -1729,13 +1793,21 @@ class YtWorkbenchWorker:
             )
 
         axis = plot_spec.get("axis", "z")
-        if axis not in ("x", "y", "z", 0, 1, 2):
+        if isinstance(axis, bool) or axis not in ("x", "y", "z", 0, 1, 2):
             raise WorkerError("PLOT_ERROR", f"Invalid plot axis: {axis!r}")
         colormap = str(plot_spec.get("colormap", "viridis")).strip() or "viridis"
         log_scale = bool(plot_spec.get("log_scale", True))
         zlim = plot_spec.get("zlim")
-        resolution = max(64, min(1024, int(plot_spec.get("resolution", 256))))
-        n_bins = max(8, min(256, int(plot_spec.get("n_bins", 64))))
+        if zlim is not None:
+            if not isinstance(zlim, (list, tuple)) or len(zlim) != 2:
+                raise WorkerError("PLOT_ERROR", "zlim must be a 2-element [min, max] array")
+            z_lo = _validated_finite_float(zlim[0], "zlim[0]", code="PLOT_ERROR")
+            z_hi = _validated_finite_float(zlim[1], "zlim[1]", code="PLOT_ERROR")
+            if z_hi <= z_lo:
+                raise WorkerError("PLOT_ERROR", "zlim[1] must be greater than zlim[0]")
+            zlim = [z_lo, z_hi]
+        resolution = _validated_bounded_int(plot_spec.get("resolution", 256), "resolution", 64, 1024)
+        n_bins = _validated_bounded_int(plot_spec.get("n_bins", 64), "n_bins", 8, 256)
         weight_field = (
             _validate_field_tuple(plot_spec["weight_field"])
             if plot_spec.get("weight_field")
@@ -1747,7 +1819,13 @@ class YtWorkbenchWorker:
 
         width_val = plot_spec.get("width")
         width_units = str(plot_spec.get("width_units", "code_length")).strip() or "code_length"
-        width_arg = (float(width_val), width_units) if width_val is not None else None
+        if width_val is not None:
+            wv = _validated_finite_float(width_val, "plot width", code="PLOT_ERROR")
+            if wv <= 0.0:
+                raise WorkerError("PLOT_ERROR", "plot width must be positive")
+            width_arg = (wv, width_units)
+        else:
+            width_arg = None
         center_arg = (
             _resolve_center(ds, plot_spec.get("center"), plot_spec.get("center_units"), fallback_field=field)
             if plot_spec.get("center") is not None
@@ -2128,21 +2206,39 @@ class YtWorkbenchWorker:
         }
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        req_id = str(req.get("id", ""))
-        op = str(req.get("op", "")).strip().lower()
-        params = req.get("params") or {}
+        if not isinstance(req, dict):
+            return {
+                "id": "",
+                "ok": False,
+                "elapsed_ms": 0.0,
+                "error": {"code": "BAD_JSON", "message": "Request must be a JSON object"},
+            }
+        raw_req_id = req.get("id", "")
+        req_id = "" if raw_req_id is None else str(raw_req_id)
+        raw_op = req.get("op", "")
         t0 = time.monotonic()
         try:
-            if op in ("ping", "status"):
-                result = self.op_status()
-            elif op == "load":
-                result = self.op_load(params)
-            elif op == "execute":
-                result = self.op_execute(params)
-            elif op == "close":
-                result = self.op_close(params)
+            if not isinstance(raw_op, str):
+                raise WorkerError("UNKNOWN_OP", f"Unsupported worker op: {raw_op!r}")
+            op = raw_op.strip().lower()
+            raw_params = req.get("params")
+            if raw_params is None:
+                params: Dict[str, Any] = {}
+            elif not isinstance(raw_params, dict):
+                raise WorkerError("BAD_JSON", "Request 'params' must be a JSON object")
             else:
-                raise WorkerError("UNKNOWN_OP", f"Unsupported worker op: {op!r}")
+                params = raw_params
+            with contextlib.redirect_stdout(sys.stderr):
+                if op in ("ping", "status"):
+                    result = self.op_status()
+                elif op == "load":
+                    result = self.op_load(params)
+                elif op == "execute":
+                    result = self.op_execute(params)
+                elif op == "close":
+                    result = self.op_close(params)
+                else:
+                    raise WorkerError("UNKNOWN_OP", f"Unsupported worker op: {op!r}")
             return {
                 "id": req_id,
                 "ok": True,
@@ -2162,6 +2258,7 @@ class YtWorkbenchWorker:
             }
         except Exception as exc:
             tb = traceback.format_exc()[-1800:]
+            tb_sanitized = re.sub(r'(File ")(?:[^"]*[\\/])?([^"\\/]+")', r"\1\2", tb)
             return {
                 "id": req_id,
                 "ok": False,
@@ -2169,13 +2266,15 @@ class YtWorkbenchWorker:
                 "error": {
                     "code": "INTERNAL_ERROR",
                     "message": str(exc),
-                    "traceback_summary": tb,
+                    "traceback_summary": tb_sanitized,
                 },
             }
 
 
 def _sanitize_json_strict(obj: Any) -> Any:
     """Recursively replace non-finite floats (NaN/Inf) with None for strict JSON."""
+    if isinstance(obj, bool):
+        return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
@@ -2188,14 +2287,15 @@ def _sanitize_json_strict(obj: Any) -> Any:
 
 
 def serve_stdio() -> int:
+    real_stdout = sys.stdout
     worker = YtWorkbenchWorker()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
+            req = json.loads(line, parse_constant=_reject_non_finite)
+        except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
             resp = {
                 "id": "",
                 "ok": False,
@@ -2203,9 +2303,17 @@ def serve_stdio() -> int:
                 "error": {"code": "BAD_JSON", "message": f"Malformed JSON request: {exc}"},
             }
         else:
-            resp = worker.handle_request(req)
-        sys.stdout.write(json.dumps(_sanitize_json_strict(resp), separators=(",", ":"), allow_nan=False) + "\n")
-        sys.stdout.flush()
+            if not isinstance(req, dict):
+                resp = {
+                    "id": "",
+                    "ok": False,
+                    "elapsed_ms": 0.0,
+                    "error": {"code": "BAD_JSON", "message": "Request must be a JSON object"},
+                }
+            else:
+                resp = worker.handle_request(req)
+        real_stdout.write(json.dumps(_sanitize_json_strict(resp), separators=(",", ":"), allow_nan=False) + "\n")
+        real_stdout.flush()
     return 0
 
 

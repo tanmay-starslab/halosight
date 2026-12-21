@@ -48,6 +48,7 @@ SUPPORTED_ENGINES = ("cloudy", "pyneb", "radmc3d", "rascas", "powderday", "thor"
 SUPPORTED_CLOUDY_VERSIONS = ("c25", "c23", "c17")
 SUPPORTED_RADIATION_FIELDS = ("hm12", "fg20", "agn", "blackbody", "starburst")
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+PRESET_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 MAX_DECK_BYTES = 128 * 1024
 UPSTREAM_EXEC_TIMEOUT_SECS = 25
@@ -373,7 +374,7 @@ def _finite_float(params: Dict[str, Any], key: str, default: float, lo: float, h
         raise ValueError(f"Parameter '{key}' must be a finite number, not boolean")
     try:
         val = float(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Parameter '{key}' must be a valid number") from exc
     if not math.isfinite(val):
         raise ValueError(f"Parameter '{key}' must be finite")
@@ -388,33 +389,102 @@ def _bounded_int(params: Dict[str, Any], key: str, default: int, lo: int, hi: in
         return default
     if isinstance(raw, bool):
         raise ValueError(f"Parameter '{key}' must be an integer, not boolean")
-    try:
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
         val = int(raw)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    else:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
     if val < lo or val > hi:
         raise ValueError(f"Parameter '{key}'={val} outside allowed range [{lo}, {hi}]")
     return val
 
 
+def _validate_str_param(payload: Dict[str, Any], key: str, default: str) -> str:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"Parameter '{key}' must be a string")
+    return raw
+
+
+def _validate_smart_params(raw_smart: Any, p: Dict[str, Any]) -> Dict[str, Any]:
+    if raw_smart is None:
+        return {
+            "preset_id": p["model_name"],
+            "redshift": p["redshift"],
+            "n_walkers": 16,
+            "n_steps": 320,
+            "burn_in_frac": 0.35,
+            "seed": 42,
+            "tau_v": p["tau_dust"],
+            "inclination_deg": p["inclination_deg"],
+            "log10_m_star": 10.65,
+            "log10_sfr": 2.05,
+            "f_agn": 0.42,
+            "photometry": [],
+            "initial_params": {},
+        }
+    if not isinstance(raw_smart, dict):
+        raise ValueError("Parameter 'smart_params' must be a JSON object")
+    raw_init = raw_smart.get("initial_params")
+    if raw_init is not None and not isinstance(raw_init, dict):
+        raise ValueError("Parameter 'smart_params.initial_params' must be a JSON object")
+    init_p: Dict[str, Any] = raw_init if raw_init is not None else {}
+    raw_phot = raw_smart.get("photometry")
+    if raw_phot is not None and not isinstance(raw_phot, list):
+        raise ValueError("Parameter 'smart_params.photometry' must be a list")
+    phot_list: List[Any] = raw_phot if raw_phot is not None else []
+    raw_preset = raw_smart.get("preset_id")
+    if raw_preset is None or raw_preset == "":
+        preset_id = p["model_name"]
+    elif not isinstance(raw_preset, str):
+        raise ValueError("Parameter 'smart_params.preset_id' must be a string")
+    else:
+        preset_id = raw_preset.strip()
+        if not PRESET_ID_RE.fullmatch(preset_id):
+            raise ValueError(
+                "Parameter 'smart_params.preset_id' must be 1-64 characters matching [A-Za-z0-9_.:-]"
+            )
+    return {
+        "preset_id": preset_id,
+        "redshift": _finite_float(raw_smart, "redshift", p["redshift"], 0.0, 20.0),
+        "n_walkers": _bounded_int(raw_smart, "n_walkers", 16, 2, 1024),
+        "n_steps": _bounded_int(raw_smart, "n_steps", 320, 1, 100000),
+        "burn_in_frac": _finite_float(raw_smart, "burn_in_frac", 0.35, 0.0, 0.9),
+        "seed": _bounded_int(raw_smart, "seed", 42, 0, 2**31 - 1),
+        "tau_v": _finite_float(init_p, "tau_v", p["tau_dust"], 0.0, 100.0),
+        "inclination_deg": _finite_float(init_p, "inclination_deg", p["inclination_deg"], 0.0, 90.0),
+        "log10_m_star": _finite_float(init_p, "log10_m_star", 10.65, 4.0, 14.0),
+        "log10_sfr": _finite_float(init_p, "log10_sfr", 2.05, -5.0, 6.0),
+        "f_agn": _finite_float(init_p, "f_agn", 0.42, 0.0, 1.0),
+        "photometry": phot_list,
+        "initial_params": init_p,
+    }
+
+
 def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Strictly validate all interactive GUI parameters before generating decks or running."""
-    engine = str(payload.get("engine", "cloudy")).strip().lower()
+    engine = _validate_str_param(payload, "engine", "cloudy").strip().lower()
     if engine not in SUPPORTED_ENGINES:
         raise ValueError(f"Unsupported engine '{engine}'; expected one of {SUPPORTED_ENGINES}")
 
-    cloudy_version = str(payload.get("cloudy_version", "c23")).strip().lower()
+    cloudy_version = _validate_str_param(payload, "cloudy_version", "c23").strip().lower()
     if cloudy_version not in SUPPORTED_CLOUDY_VERSIONS:
         raise ValueError(f"Unsupported cloudy_version '{cloudy_version}'; expected c23 or c17")
 
-    radiation_field = str(payload.get("radiation_field", "hm12")).strip().lower()
+    radiation_field = _validate_str_param(payload, "radiation_field", "hm12").strip().lower()
     if radiation_field not in SUPPORTED_RADIATION_FIELDS:
         raise ValueError(
             f"Unsupported radiation_field '{radiation_field}'; expected one of {SUPPORTED_RADIATION_FIELDS}"
         )
 
-    model_name = str(payload.get("model_name", "halosight_rt_model")).strip()
-    if not MODEL_NAME_RE.match(model_name):
+    model_name = _validate_str_param(payload, "model_name", "halosight_rt_model").strip()
+    if not MODEL_NAME_RE.fullmatch(model_name):
         raise ValueError(
             "Parameter 'model_name' must be 1-48 characters matching [A-Za-z0-9_-] (zero shell metacharacters)"
         )
@@ -428,10 +498,14 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
         "civ": "CIV-1548/1551",
         "civ-1548/1551": "CIV-1548/1551",
     }
-    if raw_line is None or str(raw_line).strip() == "":
+    if raw_line is None:
+        thor_line = "HI-Lya"
+    elif not isinstance(raw_line, str):
+        raise ValueError("Parameter 'line' must be a string")
+    elif raw_line.strip() == "":
         thor_line = "HI-Lya"
     else:
-        key = str(raw_line).strip().lower()
+        key = raw_line.strip().lower()
         if key not in line_map:
             raise ValueError(
                 f"Unsupported line '{raw_line}'; expected one of lya, mgii, civ, HI-Lya, MgII-2796/2803, CIV-1548/1551"
@@ -759,19 +833,18 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     else:  # smart
-        smart_p = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else {}
-        init_p = smart_p.get("initial_params") if isinstance(smart_p.get("initial_params"), dict) else {}
-        preset_id = str(smart_p.get("preset_id") or name)
-        z_val = float(smart_p.get("redshift", p["redshift"]))
-        n_walkers = int(smart_p.get("n_walkers", 16))
-        n_steps = int(smart_p.get("n_steps", 320))
-        seed = int(smart_p.get("seed", 42))
-        tau_v = float(init_p.get("tau_v", p["tau_dust"]))
-        inc_deg = float(init_p.get("inclination_deg", p["inclination_deg"]))
-        log_mstar = float(init_p.get("log10_m_star", 10.65))
-        log_sfr = float(init_p.get("log10_sfr", 2.05))
-        f_agn = float(init_p.get("f_agn", 0.42))
-        phot_list = smart_p.get("photometry") if isinstance(smart_p.get("photometry"), list) else []
+        sp = _validate_smart_params(payload.get("smart_params"), p)
+        preset_id = sp["preset_id"]
+        z_val = sp["redshift"]
+        n_walkers = sp["n_walkers"]
+        n_steps = sp["n_steps"]
+        seed = sp["seed"]
+        tau_v = sp["tau_v"]
+        inc_deg = sp["inclination_deg"]
+        log_mstar = sp["log10_m_star"]
+        log_sfr = sp["log10_sfr"]
+        f_agn = sp["f_agn"]
+        phot_list = sp["photometry"]
         deck_text = (
             f"# HaloSight Reproducible SMART RT-SED Config ({preset_id})\n"
             f"model_name: {name}\n"
@@ -1099,9 +1172,16 @@ def _parse_cloudy_cool_file(cool_file: Path) -> List[Dict[str, Any]]:
         if len(parts) >= 4:
             try:
                 t_k = float(parts[1])
-                htot = max(float(parts[2]), 1.0e-30)
-                ctot = max(float(parts[3]), 1.0e-30)
-                if t_k > 0 and math.isfinite(t_k):
+                htot_raw = float(parts[2])
+                ctot_raw = float(parts[3])
+                if (
+                    t_k > 0
+                    and math.isfinite(t_k)
+                    and math.isfinite(htot_raw)
+                    and math.isfinite(ctot_raw)
+                ):
+                    htot = max(htot_raw, 1.0e-30)
+                    ctot = max(ctot_raw, 1.0e-30)
                     c_h_he, c_metals = _cloudy_coolant_split(parts, t_k, ctot)
                     rows.append(
                         {
@@ -1360,7 +1440,7 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                     try:
                         te_v = float(parts[1])
                         ne_v = float(parts[4])
-                        if te_v > 0 and ne_v > 0:
+                        if te_v > 0 and ne_v > 0 and math.isfinite(te_v) and math.isfinite(ne_v):
                             tes.append(te_v)
                             nes.append(ne_v)
                     except ValueError:
@@ -1383,10 +1463,15 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                     try:
                         lam_aa = float(parts[0])
                         lam_um = lam_aa * 1.0e-4
-                        inc = max(float(parts[1]), 0.0)
-                        tot = max(float(parts[6]), 0.0)
-                        if 0.09 <= lam_um <= 1000.0 and math.isfinite(tot):
-                            pairs.append((lam_um, inc, tot))
+                        inc_raw = float(parts[1])
+                        tot_raw = float(parts[6])
+                        if (
+                            0.09 <= lam_um <= 1000.0
+                            and math.isfinite(lam_um)
+                            and math.isfinite(inc_raw)
+                            and math.isfinite(tot_raw)
+                        ):
+                            pairs.append((lam_um, max(inc_raw, 0.0), max(tot_raw, 0.0)))
                     except ValueError:
                         continue
             if pairs:
@@ -1625,8 +1710,13 @@ def _normalize_powderday_sed_rows(
     """Convert wavelength [um] and SED flux/luminosity arrays into emergent_spectrum rows."""
     pairs: List[Tuple[float, float]] = []
     for lam_raw, flux_raw in zip(wavelengths_um, fluxes):
-        lam = float(lam_raw)
-        val = max(float(flux_raw), 0.0)
+        if isinstance(lam_raw, bool) or isinstance(flux_raw, bool):
+            continue
+        try:
+            lam = float(lam_raw)
+            val = max(float(flux_raw), 0.0)
+        except (TypeError, ValueError, OverflowError):
+            continue
         if lam > 0.0 and math.isfinite(lam) and math.isfinite(val):
             pairs.append((lam, val))
     if not pairs:
@@ -1689,18 +1779,16 @@ def _try_run_real_powderday(
         pd_cli_ok, pd_cli_full, _ = _find_binary(("pd_front_end.py",), env_var="POWDERDAY_EXE")
         if pd_cli_ok and pd_cli_full:
             try:
-                proc = subprocess.run(
+                proc_res = _run_isolated_subprocess(
                     [sys.executable, pd_cli_full, ".", "parameters_master", "parameters_model"],
                     cwd=str(tmp),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
                     timeout=18.0,
-                    check=False,
-                    text=True,
                 )
+                if proc_res is None:
+                    return None
+                returncode, proc_stdout, proc_stderr = proc_res
                 sed_files = sorted(tmp.glob("*.sed")) + sorted(tmp.glob("rtout*.rtout"))
-                if proc.returncode == 0 and sed_files:
+                if returncode == 0 and sed_files:
                     hyp_ok, _ = _pkg_version("hyperion", ("Hyperion",))
                     if hyp_ok:
                         hyp_model = importlib.import_module("hyperion.model")
@@ -1717,7 +1805,7 @@ def _try_run_real_powderday(
                                 "inclination_deg": p["inclination_deg"],
                                 "redshift": p["redshift"],
                             }
-                            tail = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
+                            tail = (proc_stdout + "\n" + proc_stderr).strip()[-400:]
                             return ver, rows, tail or f"pd_front_end.py produced {len(rows)} SED points.", diag
             except Exception:
                 pass
@@ -1818,6 +1906,12 @@ def _try_run_real_radmc3d(
 
     if not radmc_py_ok and not radmc_bin_ok:
         return None
+
+    if observed_spectrum_text is not None:
+        if "\x00" in observed_spectrum_text:
+            raise ValueError("Observed spectrum text contains forbidden NUL byte")
+        if len(observed_spectrum_text.encode("utf-8")) > MAX_DECK_BYTES:
+            raise ValueError(f"Observed spectrum text exceeds maximum size of {MAX_DECK_BYTES} bytes")
 
     with tempfile.TemporaryDirectory(prefix="halosight_radmc3d_") as tmpdir:
         tmp = Path(tmpdir)
@@ -1997,12 +2091,17 @@ def handle_upload_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     if len(content.encode("utf-8")) > MAX_DECK_BYTES:
         raise ValueError(f"Uploaded file exceeds maximum size of {MAX_DECK_BYTES} bytes")
 
-    raw_name = str(payload.get("file_name", "uploaded_input.txt")).strip()
-    safe_name = Path(raw_name).name or "uploaded_input.txt"
-    kind = str(payload.get("kind", "auto")).strip().lower()
+    raw_name = _validate_str_param(payload, "file_name", "uploaded_input.txt").strip()
+    raw_name = re.sub(r"[\x00-\x1f\x7f]+", "", raw_name)
+    safe_name = Path(raw_name).name
+    if not safe_name or safe_name in (".", ".."):
+        safe_name = "uploaded_input.txt"
+    kind = _validate_str_param(payload, "kind", "auto").strip().lower()
     ext = Path(safe_name).suffix.lower().lstrip(".")
 
     lines = [ln for ln in content.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        raise ValueError("Uploaded file contains no non-comment data lines")
     if kind == "observed_lines" or (kind == "auto" and ext in ("csv", "tsv")):
         delim = "\t" if ext == "tsv" or ("\t" in lines[0] and "," not in lines[0]) else ","
         reader = csv.DictReader(lines, delimiter=delim)
@@ -2074,15 +2173,16 @@ def _run_upstream_smart(
     if smart_mod is None:
         return None
 
+    sp = _validate_smart_params(smart_params, params)
     cfg: Dict[str, Any] = {
-        "preset_id": (smart_params or {}).get("preset_id") or params.get("model_name", "smart_run"),
-        "redshift": float((smart_params or {}).get("redshift", params.get("redshift", 2.4))),
-        "initial_params": (smart_params or {}).get("initial_params") or {},
-        "photometry": (smart_params or {}).get("photometry") or [],
-        "n_walkers": int((smart_params or {}).get("n_walkers", 16)),
-        "n_steps": int((smart_params or {}).get("n_steps", 320)),
-        "burn_in_frac": float((smart_params or {}).get("burn_in_frac", 0.35)),
-        "seed": int((smart_params or {}).get("seed", 42)),
+        "preset_id": sp["preset_id"],
+        "redshift": sp["redshift"],
+        "initial_params": sp["initial_params"],
+        "photometry": sp["photometry"],
+        "n_walkers": sp["n_walkers"],
+        "n_steps": sp["n_steps"],
+        "burn_in_frac": sp["burn_in_frac"],
+        "seed": sp["seed"],
         "deck_text": deck_text,
     }
 
@@ -2107,9 +2207,14 @@ def _run_upstream_smart(
                 flux_in = pt.get("flux_intrinsic", flux_em)
                 if coord is None or flux_em is None:
                     continue
-                cf = float(coord)
-                ef = float(flux_em)
-                inf = float(flux_in) if flux_in is not None else ef
+                if isinstance(coord, bool) or isinstance(flux_em, bool) or isinstance(flux_in, bool):
+                    continue
+                try:
+                    cf = float(coord)
+                    ef = float(flux_em)
+                    inf = float(flux_in) if flux_in is not None else ef
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 if math.isfinite(cf) and math.isfinite(ef) and math.isfinite(inf):
                     spectrum_pts.append(
                         {
@@ -2149,26 +2254,46 @@ def _run_upstream_smart(
 def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run upstream RT/photoionization engine or deterministic analytical preview."""
     t0 = time.monotonic()
-    params_in = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+    if "params" in payload and payload["params"] is not None and not isinstance(payload["params"], dict):
+        raise ValueError("Parameter 'params' must be a JSON object")
+    params_in = payload["params"] if isinstance(payload.get("params"), dict) else payload
     merged = dict(params_in)
     if "engine" in payload:
         merged["engine"] = payload["engine"]
     p = validate_params(merged)
     eng = p["engine"]
-    prefer_upstream = bool(payload.get("prefer_upstream", True))
-    observed_lines = payload.get("observed_lines") if isinstance(payload.get("observed_lines"), list) else None
-    observed_spectrum_text = (
-        payload.get("observed_spectrum_text")
-        if isinstance(payload.get("observed_spectrum_text"), str)
-        else None
-    )
+    raw_prefer = payload.get("prefer_upstream", True)
+    if raw_prefer is None:
+        prefer_upstream = True
+    elif not isinstance(raw_prefer, bool):
+        raise ValueError("Parameter 'prefer_upstream' must be a boolean")
+    else:
+        prefer_upstream = raw_prefer
+    raw_obs_lines = payload.get("observed_lines")
+    if raw_obs_lines is not None and not isinstance(raw_obs_lines, list):
+        raise ValueError("Parameter 'observed_lines' must be a list")
+    observed_lines = raw_obs_lines if isinstance(raw_obs_lines, list) else None
+    raw_obs_spec = payload.get("observed_spectrum_text")
+    if raw_obs_spec is not None and not isinstance(raw_obs_spec, str):
+        raise ValueError("Parameter 'observed_spectrum_text' must be a string")
+    if raw_obs_spec is not None:
+        if "\x00" in raw_obs_spec:
+            raise ValueError("Observed spectrum text contains forbidden NUL byte")
+        if len(raw_obs_spec.encode("utf-8")) > MAX_DECK_BYTES:
+            raise ValueError(f"Observed spectrum text exceeds maximum size of {MAX_DECK_BYTES} bytes")
+    observed_spectrum_text = raw_obs_spec
 
-    smart_params = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else None
+    raw_smart = payload.get("smart_params")
+    if raw_smart is not None and not isinstance(raw_smart, dict):
+        raise ValueError("Parameter 'smart_params' must be a JSON object")
+    smart_params = raw_smart if isinstance(raw_smart, dict) else None
     deck_input = dict(p)
     if smart_params is not None:
         deck_input["smart_params"] = smart_params
     deck_bundle = generate_deck(deck_input)
     deck_text = payload.get("deck_text")
+    if deck_text is not None and not isinstance(deck_text, str):
+        raise ValueError("Parameter 'deck_text' must be a string")
     custom_deck_provided = isinstance(deck_text, str) and bool(deck_text.strip())
     if custom_deck_provided:
         assert isinstance(deck_text, str)
@@ -2442,7 +2567,7 @@ def main(argv: List[str]) -> int:
         real_stdout.write(json.dumps(result, allow_nan=False))
         real_stdout.flush()
         return 0
-    except ValueError as exc:
+    except (ValueError, RecursionError, UnicodeDecodeError) as exc:
         err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(err, allow_nan=False))
         real_stdout.flush()

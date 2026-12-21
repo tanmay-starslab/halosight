@@ -430,7 +430,7 @@ def _load_fits_spectrum(path: Path, requested_hdu: Any = None) -> Tuple[np.ndarr
 
         candidate_indices: List[int] = []
         if requested_hdu is not None:
-            if isinstance(requested_hdu, int) and 0 <= requested_hdu < len(hdul):
+            if isinstance(requested_hdu, int) and not isinstance(requested_hdu, bool) and 0 <= requested_hdu < len(hdul):
                 candidate_indices = [requested_hdu]
             elif isinstance(requested_hdu, str) and requested_hdu in hdul:
                 candidate_indices = [hdul.index_of(requested_hdu)]
@@ -867,10 +867,14 @@ def _validate_confined_path(
     roots: List[Path] = []
     confinement_requested = False
     if allowed_roots is not None:
+        if not isinstance(allowed_roots, (list, tuple)):
+            raise ValueError("`allowed_roots` must be a list of directory paths")
         confinement_requested = True
         for r in allowed_roots:
+            if not isinstance(r, str) or not r.strip() or "\x00" in r:
+                continue
             try:
-                rc = Path(os.path.expanduser(str(r))).resolve(strict=True)
+                rc = Path(os.path.expanduser(r)).resolve(strict=True)
                 if rc.is_dir():
                     roots.append(rc)
             except OSError:
@@ -909,14 +913,25 @@ def _validate_confined_path(
 
 
 def handle_load_spectrum(payload: Dict[str, Any]) -> Dict[str, Any]:
-    raw_path = str(payload.get("path", "")).strip()
+    raw_path_in = payload.get("path", "")
+    if raw_path_in is None:
+        raw_path_in = ""
+    if not isinstance(raw_path_in, str):
+        raise ValueError("`path` must be a string")
+    raw_path = raw_path_in.strip()
     if not raw_path:
         raise ValueError("Missing 'path' in load-spectrum request")
     path = _validate_confined_path(raw_path, payload.get("allowed_roots"))
 
-    max_points = max(128, min(int(payload.get("max_points", 4096)), 16384))
+    hdu_arg = payload.get("hdu")
+    if hdu_arg is not None and (
+        isinstance(hdu_arg, bool) or not isinstance(hdu_arg, (int, str))
+    ):
+        raise ValueError("`hdu` must be an integer index or string extension name")
+
+    max_points = max(128, min(_opt_int(payload, "max_points", 4096), 16384))
     wave, flux, err, cont, meta, has_file_error, has_file_continuum = _load_clean_spectrum_from_path(
-        path, payload.get("hdu")
+        path, hdu_arg
     )
 
     original_n = int(wave.size)
@@ -968,11 +983,12 @@ flux = spec.flux.value
 print(f"Loaded {{wave_a.size}} pixels via specutils ({{wave_a[0]:.2f}} - {{wave_a[-1]:.2f}} A)")
 '''
     else:
+        safe_comment_name = re.sub(r"[\x00-\x1f\x7f]+", " ", path.name)
         load_script = f'''"""Reproducible Spectrum Loader Script ({engine_package})."""
 from pathlib import Path
 import numpy as np
 
-# Loaded from {path.name} ({meta.get("format", "ascii")})
+# Loaded from {safe_comment_name} ({meta.get("format", "ascii")})
 print("Loaded spectrum:", {json.dumps(path.name)}, "pixels:", {int(wave.size)})
 '''
 
@@ -992,13 +1008,38 @@ print("Loaded spectrum:", {json.dumps(path.name)}, "pixels:", {int(wave.size)})
     }
 
 
+def _to_1d_float_array(raw: Any, key: str) -> np.ndarray:
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"`{key}` must be a JSON array of finite numbers")
+    vals: List[float] = []
+    for item in raw:
+        if isinstance(item, bool):
+            raise ValueError(f"`{key}` must contain numeric values, not booleans")
+        try:
+            f = float(item)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"`{key}` must contain numeric values") from exc
+        if not math.isfinite(f):
+            raise ValueError(f"`{key}` must contain only finite numbers")
+        vals.append(f)
+    return np.asarray(vals, dtype=np.float64)
+
+
 def _extract_arrays(
     payload: Dict[str, Any], allow_full_res_source: bool = True
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    source_path = str(payload.get("source_path") or "").strip()
+    raw_source = payload.get("source_path")
+    if raw_source is not None and not isinstance(raw_source, str):
+        raise ValueError("`source_path` must be a string")
+    source_path = (raw_source or "").strip()
     if allow_full_res_source and source_path:
         path = _validate_confined_path(source_path, payload.get("allowed_roots"))
-        wave, flux, err, cont, _, _, _ = _load_clean_spectrum_from_path(path, payload.get("hdu"))
+        hdu_arg = payload.get("hdu")
+        if hdu_arg is not None and (
+            isinstance(hdu_arg, bool) or not isinstance(hdu_arg, (int, str))
+        ):
+            raise ValueError("`hdu` must be an integer index or string extension name")
+        wave, flux, err, cont, _, _, _ = _load_clean_spectrum_from_path(path, hdu_arg)
         # Preserve any user-fitted continuum passed from the client by interpolating onto full-res wave
         raw_w = payload.get("wave_a")
         raw_c = payload.get("continuum")
@@ -1008,31 +1049,43 @@ def _extract_arrays(
             and len(raw_w) >= 4
             and len(raw_w) == len(raw_c)
         ):
-            pw = np.asarray(raw_w, dtype=np.float64)
-            pc = np.asarray(raw_c, dtype=np.float64)
+            pw = _to_1d_float_array(raw_w, "wave_a")
+            pc = _to_1d_float_array(raw_c, "continuum")
             ok = np.isfinite(pw) & np.isfinite(pc) & (pc > 0)
             if int(np.sum(ok)) >= 4:
                 ord_p = np.argsort(pw[ok])
                 cont = np.interp(wave, pw[ok][ord_p], pc[ok][ord_p])
         return wave, flux, err, cont
 
-    wave = np.asarray(payload.get("wave_a", []), dtype=np.float64)
-    flux = np.asarray(payload.get("flux", []), dtype=np.float64)
+    wave = _to_1d_float_array(payload.get("wave_a", []), "wave_a")
+    flux = _to_1d_float_array(payload.get("flux", []), "flux")
     if wave.size < 4 or wave.size != flux.size:
         raise ValueError("`wave_a` and `flux` must be equal-length arrays with at least 4 pixels")
+    if np.any(wave <= 0.0):
+        raise ValueError("`wave_a` values must be strictly positive")
     raw_err = payload.get("err")
-    if raw_err is not None and len(raw_err) == wave.size:
-        err = np.asarray(raw_err, dtype=np.float64)
-        pos = err[np.isfinite(err) & (err > 0)]
-        fallback_e = float(np.median(pos)) if pos.size else 0.05
-        err = np.where(np.isfinite(err) & (err > 0), err, fallback_e)
+    if raw_err is not None:
+        if not isinstance(raw_err, (list, tuple)):
+            raise ValueError("`err` must be a JSON array of finite numbers")
+        if len(raw_err) == wave.size:
+            err = _to_1d_float_array(raw_err, "err")
+            pos = err[np.isfinite(err) & (err > 0)]
+            fallback_e = float(np.median(pos)) if pos.size else 0.05
+            err = np.where(np.isfinite(err) & (err > 0), err, fallback_e)
+        else:
+            err = _estimate_error_mad(flux)
     else:
         err = _estimate_error_mad(flux)
 
     raw_cont = payload.get("continuum")
-    if raw_cont is not None and len(raw_cont) == wave.size:
-        cont = np.asarray(raw_cont, dtype=np.float64)
-        if not np.all(np.isfinite(cont) & (cont > 0)):
+    if raw_cont is not None:
+        if not isinstance(raw_cont, (list, tuple)):
+            raise ValueError("`continuum` must be a JSON array of finite numbers")
+        if len(raw_cont) == wave.size:
+            cont = _to_1d_float_array(raw_cont, "continuum")
+            if not np.all(np.isfinite(cont) & (cont > 0)):
+                cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
+        else:
             cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
     else:
         cont, _, _, _, _ = _sigma_clipped_continuum(wave, flux, err)
@@ -1092,7 +1145,13 @@ def _convolve_lsf_kms(vel_kms: np.ndarray, flux: np.ndarray, fwhm_kms: float) ->
 
 
 def _safe_filename(payload: Dict[str, Any]) -> str:
-    raw = str(payload.get("filename", "spectrum.fits") or "spectrum.fits")
+    raw_in = payload.get("filename", "spectrum.fits")
+    if raw_in is None:
+        raw = "spectrum.fits"
+    elif not isinstance(raw_in, str):
+        raise ValueError("`filename` must be a string")
+    else:
+        raw = raw_in or "spectrum.fits"
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", Path(raw).name)
     return cleaned or "spectrum.fits"
 
@@ -1135,17 +1194,42 @@ def _validate_physics_bounds(
 
 def _opt_int(payload: Dict[str, Any], key: str, default: int) -> int:
     val = payload.get(key)
-    return default if val is None else int(val)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"`{key}` must be an integer, not boolean")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"`{key}` must be a finite integer")
+        return int(val)
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"`{key}` must be an integer") from exc
 
 
 def _opt_float(payload: Dict[str, Any], key: str, default: float) -> float:
     val = payload.get(key)
-    return default if val is None else float(val)
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"`{key}` must be a finite number, not boolean")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"`{key}` must be a finite number") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"`{key}` must be finite")
+    return out
 
 
 def _opt_str(payload: Dict[str, Any], key: str, default: str) -> str:
     val = payload.get(key)
-    return default if val is None else str(val)
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"`{key}` must be a string")
+    return val
 
 
 def _step_continuum_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1780,8 +1864,6 @@ def _step_voigt_fit(payload: Dict[str, Any]) -> Dict[str, Any]:
     n_comp = max(1, min(_opt_int(payload, "n_components", 1), 3))
     fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
     ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
-    fname = _safe_filename(payload)  # noqa: F841  (unused here; left for review rather than deleted)
-
     _validate_physics_bounds(gamma_s_inv=gamma_s_inv)
     if rest_wave_a <= 0 or f_osc <= 0:
         raise ValueError("`rest_wave_a` and `f_osc` must be positive")
@@ -1950,8 +2032,28 @@ def _parse_ray_endpoints(payload: Dict[str, Any]) -> Tuple[List[float], List[flo
     """Parse and validate fractional [0, 1]^3 start/end coordinates for a simulation ray."""
     raw_start = payload.get("ray_start")
     raw_end = payload.get("ray_end")
-    start = [0.1, 0.5, 0.5] if raw_start is None else [float(v) for v in raw_start]
-    end = [0.9, 0.5, 0.5] if raw_end is None else [float(v) for v in raw_end]
+    if raw_start is not None and not isinstance(raw_start, (list, tuple)):
+        raise ValueError("`ray_start` must be a 3-element array")
+    if raw_end is not None and not isinstance(raw_end, (list, tuple)):
+        raise ValueError("`ray_end` must be a 3-element array")
+    if raw_start is None:
+        start = [0.1, 0.5, 0.5]
+    else:
+        if any(isinstance(v, bool) for v in raw_start):
+            raise ValueError("`ray_start` elements must be finite numbers, not booleans")
+        try:
+            start = [float(v) for v in raw_start]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("`ray_start` elements must be finite numbers") from exc
+    if raw_end is None:
+        end = [0.9, 0.5, 0.5]
+    else:
+        if any(isinstance(v, bool) for v in raw_end):
+            raise ValueError("`ray_end` elements must be finite numbers, not booleans")
+        try:
+            end = [float(v) for v in raw_end]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("`ray_end` elements must be finite numbers") from exc
     if len(start) != 3 or len(end) != 3:
         raise ValueError("`ray_start` and `ray_end` must each be 3-element fractional coordinates")
     if not all(math.isfinite(v) and 0.0 <= v <= 1.0 for v in (*start, *end)):
@@ -2005,7 +2107,15 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
     fwhm_kms = max(0.0, min(_opt_float(payload, "fwhm_kms", 17.0), 250.0))
     dlambda_a = max(0.005, min(_opt_float(payload, "dlambda_a", 0.05), 5.0))
     snr_opt = payload.get("snr")
-    snr_val = float(snr_opt) if snr_opt is not None else None
+    if snr_opt is None:
+        snr_val: Optional[float] = None
+    elif isinstance(snr_opt, bool):
+        raise ValueError("`snr` must be a finite number, not boolean")
+    else:
+        try:
+            snr_val = float(snr_opt)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("`snr` must be a finite number") from exc
     if snr_val is not None and (not math.isfinite(snr_val) or snr_val <= 0.0 or snr_val > 1e5):
         raise ValueError("`snr` must be finite and within (0, 1e5]")
 
@@ -2026,9 +2136,9 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
     trident_lines_matched = 0
     trident_ion_query = " ".join(ion_name.split()[:2])
 
-    raw_snap = str(payload.get("snapshot_path") or "").strip()
-    raw_ray = str(payload.get("ray_path") or "").strip()
-    raw_ion_table = str(payload.get("ionization_table") or "").strip()
+    raw_snap = _opt_str(payload, "snapshot_path", "").strip()
+    raw_ray = _opt_str(payload, "ray_path", "").strip()
+    raw_ion_table = _opt_str(payload, "ionization_table", "").strip()
     snap_canon: Optional[Path] = None
     ray_canon: Optional[Path] = None
     ion_table_canon: Optional[Path] = None
@@ -2352,9 +2462,9 @@ def _step_salsa_absorbers(payload: Dict[str, Any]) -> Dict[str, Any]:
     tr_ok, _ = _probe_module("trident", "trident")
     warnings: List[str] = []
 
-    raw_snap = str(payload.get("snapshot_path") or "").strip()
-    raw_ray = str(payload.get("ray_path") or "").strip()
-    raw_ion_table = str(payload.get("ionization_table") or "").strip()
+    raw_snap = _opt_str(payload, "snapshot_path", "").strip()
+    raw_ray = _opt_str(payload, "ray_path", "").strip()
+    raw_ion_table = _opt_str(payload, "ionization_table", "").strip()
     allowed_roots = payload.get("allowed_roots")
 
     snap_canon = _validate_confined_path(raw_snap, allowed_roots) if raw_snap else None
@@ -2555,6 +2665,10 @@ print(catalog)
     f_osc = _opt_float(payload, "f_osc", 0.4164)
     v_min = _opt_float(payload, "v_min_kms", -200.0)
     v_max = _opt_float(payload, "v_max_kms", 200.0)
+    if rest_wave_a <= 0 or f_osc <= 0:
+        raise ValueError("`rest_wave_a` and `f_osc` must be positive")
+    if v_min >= v_max:
+        raise ValueError("`v_min_kms` must be strictly less than `v_max_kms`")
     vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
     depth = 1.0 - nf
     sig = np.maximum(ne, 1e-4)
@@ -2660,6 +2774,11 @@ def _step_ew_limit(payload: Dict[str, Any]) -> Dict[str, Any]:
     ion_name = _validate_ion_name(_opt_str(payload, "ion_name", "H I 1215.67"))
     fname = _safe_filename(payload)
 
+    if rest_wave_a <= 0 or f_osc <= 0:
+        raise ValueError("`rest_wave_a` and `f_osc` must be positive")
+    if v_min >= v_max:
+        raise ValueError("`v_min_kms` must be strictly less than `v_max_kms`")
+
     warnings: List[str] = ["Built-in EW and 3-sigma upper-limit estimator (NumPy); no upstream package is involved."]
     engine_mode = "builtin_preview"
     engine_version: Optional[str] = None
@@ -2741,7 +2860,7 @@ print(f"{ion_name}: W_r = {{ew_ma:.2f}} +/- {{ew_err_ma:.2f}} mA, 3-sigma log N 
 
 
 def handle_run_step(payload: Dict[str, Any]) -> Dict[str, Any]:
-    step = str(payload.get("step", "")).strip().lower()
+    step = _opt_str(payload, "step", "").strip().lower()
     handlers = {
         "continuum_fit": _step_continuum_fit,
         "line_id": _step_line_id,
