@@ -31,6 +31,7 @@ DEFAULT_REPO = f"{ORG}/tng50-sub488530-native"
 MAX_UPLOAD_ATTEMPTS = 8
 RETRY_BASE_SEC = 30
 RETRY_MAX_WAIT_SEC = 600
+MAX_PACK_JSON_BYTES = 64 * 1024 * 1024
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
 _BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
@@ -49,14 +50,26 @@ def _validate_repo(repo: str) -> str:
         raise ValueError(f"repo must be under {prefix}")
     name = repo[len(prefix):]
     if not _SAFE_SEGMENT_RE.fullmatch(name) or name in (".", "..") or ".." in name:
-        raise ValueError(f"repo must be under {prefix} with a valid dataset name: {repo!r}")
+        raise ValueError(_redact_secrets(f"repo must be under {prefix} with a valid dataset name: {repo!r}"))
     return name
 
 
 def _redact_secrets(text: str) -> str:
     out = str(text)
-    env_secrets = [os.environ.get(k, "") for k in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_API_TOKEN")]
-    for secret in sorted({s for s in env_secrets if len(s) >= 4}, key=len, reverse=True):
+    env_keys = (
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HF_API_TOKEN",
+        "HUGGINGFACE_TOKEN",
+        "HF_HUB_TOKEN",
+    )
+    secrets: set[str] = set()
+    for key in env_keys:
+        raw = os.environ.get(key, "")
+        for candidate in (raw, raw.strip()):
+            if len(candidate) >= 4:
+                secrets.add(candidate)
+    for secret in sorted(secrets, key=len, reverse=True):
         out = out.replace(secret, "***REDACTED***")
     out = _HF_TOKEN_RE.sub("hf_***REDACTED***", out)
     out = _BEARER_RE.sub(r"\1***REDACTED***", out)
@@ -151,13 +164,17 @@ def check_pack(pack: str) -> list[dict]:
     if not isinstance(pack, (str, os.PathLike)):
         raise SystemExit(f"invalid pack directory: {pack!r}")
     pack_str = os.fspath(pack)
-    if not pack_str or "\x00" in pack_str:
+    if not isinstance(pack_str, str) or not pack_str or "\x00" in pack_str:
         raise SystemExit(f"invalid pack directory: {pack_str!r}")
     pack_path = Path(pack_str)
     if not pack_path.is_dir():
         raise SystemExit(f"pack directory not found: {pack_str}")
-    pack_root = pack_path.resolve()
+    try:
+        pack_root = pack_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise SystemExit(f"invalid pack directory {pack_str}: {exc}")
     rows = []
+    pack_json_resolved: Path | None = None
     for name in FILES:
         p = pack_path / name
         if p.is_symlink():
@@ -165,13 +182,22 @@ def check_pack(pack: str) -> list[dict]:
         try:
             resolved = p.resolve()
             resolved.relative_to(pack_root)
-        except ValueError:
+        except (ValueError, OSError, RuntimeError):
             raise SystemExit(f"pack entry escapes pack directory: {p}")
         if not resolved.is_file():
             raise SystemExit(f"missing {p}")
-        rows.append({"file": name, "bytes": resolved.stat().st_size, "sha256": sha256(str(resolved))})
-    pack_json = pack_root / "pack.json"
+        try:
+            file_bytes = resolved.stat().st_size
+            file_sha = sha256(str(resolved))
+        except OSError as exc:
+            raise SystemExit(f"cannot read {p}: {exc}")
+        if name == "pack.json":
+            pack_json_resolved = resolved
+        rows.append({"file": name, "bytes": file_bytes, "sha256": file_sha})
+    pack_json = pack_json_resolved if pack_json_resolved is not None else (pack_root / "pack.json")
     try:
+        if pack_json.stat().st_size > MAX_PACK_JSON_BYTES:
+            raise SystemExit(f"invalid pack.json: exceeds {MAX_PACK_JSON_BYTES} byte limit")
         with open(pack_json, encoding="utf-8") as fh:
             meta = json.loads(fh.read(), parse_constant=_reject_non_finite_json)
         _check_finite_json(meta, "pack.json")
@@ -200,7 +226,7 @@ def check_pack(pack: str) -> list[dict]:
                 raise SystemExit(f"invalid files[{r['file']!r}] metadata in pack.json")
             if want_bytes != r["bytes"] or want_sha != r["sha256"]:
                 raise SystemExit(f"{r['file']} does not match pack.json (re-run pack_hybrid_zoom.py)")
-    if rows[0]["bytes"] != 56 * n_cells:
+    if n_cells > rows[0]["bytes"] or rows[0]["bytes"] != 56 * n_cells:
         raise SystemExit("gas.cgsn size != 56 * n_cells")
     return rows
 
@@ -214,10 +240,13 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-conformance", action="store_true", help="upload to a repo that has no registry record (loud warning)")
     a = ap.parse_args(argv)
     try:
-        _validate_repo(a.repo)
+        dataset_name = _validate_repo(a.repo)
     except ValueError as exc:
         raise SystemExit(str(exc))
+    if a.public and "dreams" in dataset_name.lower():
+        raise SystemExit("DREAMS datasets must remain private; refusing --public")
     rows = check_pack(a.pack)
+    pack_dir = str(Path(a.pack).resolve())
     for r in rows:
         print(f"{r['file']:12s} {r['bytes']:>12,d} B  {r['sha256']}")
     if a.dry_run:
@@ -230,10 +259,11 @@ def main(argv=None) -> int:
         from huggingface_hub import HfApi
     except ImportError:
         raise SystemExit("pip install huggingface_hub")
-    api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+    token = os.environ.get("HF_TOKEN", "").strip() or None
+    api = HfApi(token=token)
     try:
         who = _call_with_retry(lambda: api.whoami())
-    except Exception as e:  # noqa: BLE001 - any auth failure means: log in first
+    except Exception as e:
         msg = _redact_secrets(f"not logged in to Hugging Face ({e}); run `huggingface-cli login` or set HF_TOKEN")
         raise SystemExit(msg)
     who_name = who.get("name") if isinstance(who, dict) else None
@@ -242,7 +272,7 @@ def main(argv=None) -> int:
         _call_with_retry(lambda: api.create_repo(a.repo, repo_type="dataset", private=not a.public, exist_ok=True))
         _call_with_retry(
             lambda: api.upload_folder(
-                folder_path=a.pack,
+                folder_path=pack_dir,
                 repo_id=a.repo,
                 repo_type="dataset",
                 allow_patterns=list(FILES),

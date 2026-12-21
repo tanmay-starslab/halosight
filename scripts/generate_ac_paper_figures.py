@@ -54,6 +54,7 @@ QUICK_SEED = 42
 # Float64 machine epsilon floor for log-scale plotting of exact 0.0 errors
 F64_PLOT_FLOOR = 1.0e-16
 F64_EPS = float(np.finfo(np.float64).eps)  # ~2.22e-16
+MAX_BENCH_JSON_BYTES = 128 * 1024 * 1024
 
 # Colorblind-safe Okabe-Ito palette
 OKABE_ITO: dict[str, str] = {
@@ -143,29 +144,51 @@ def _save_figure(fig: plt.Figure, out_dir: Path, stem: str) -> tuple[Path, Path]
     out_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = out_dir / f"{stem}.pdf"
     png_path = out_dir / f"{stem}.png"
-    fig.savefig(
-        pdf_path,
-        format="pdf",
-        bbox_inches="tight",
-        pad_inches=0.06,
-        metadata={
-            "CreationDate": None,
-            "Creator": "HaloSight Astro-3DGS Figure Generator",
-            "Producer": "Matplotlib",
-        },
-    )
-    fig.savefig(
-        png_path,
-        format="png",
-        dpi=FIGURE_DPI,
-        bbox_inches="tight",
-        pad_inches=0.06,
-        metadata={
-            "Software": "HaloSight Astro-3DGS Figure Generator",
-        },
-    )
-    plt.close(fig)
+    try:
+        fig.savefig(
+            pdf_path,
+            format="pdf",
+            bbox_inches="tight",
+            pad_inches=0.06,
+            metadata={
+                "CreationDate": None,
+                "Creator": "HaloSight Astro-3DGS Figure Generator",
+                "Producer": "Matplotlib",
+            },
+        )
+        fig.savefig(
+            png_path,
+            format="png",
+            dpi=FIGURE_DPI,
+            bbox_inches="tight",
+            pad_inches=0.06,
+            metadata={
+                "Software": "HaloSight Astro-3DGS Figure Generator",
+            },
+        )
+    finally:
+        plt.close(fig)
     return pdf_path, png_path
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant in benchmark JSON: {token!r}")
+
+
+def _require_positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"Benchmark JSON {label} must be a positive integer, got {value!r}")
+    return value
+
+
+def _require_finite_nonneg(value: Any, label: str, *, strict: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Benchmark JSON {label} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval) or (fval <= 0.0 if strict else fval < 0.0):
+        kind = "positive" if strict else "non-negative"
+        raise ValueError(f"Benchmark JSON {label} must be finite and {kind}, got {value!r}")
+    return fval
 
 
 def validate_benchmark_report(report: dict[str, Any]) -> None:
@@ -175,6 +198,19 @@ def validate_benchmark_report(report: dict[str, Any]) -> None:
     for key in ("config", "summary", "results"):
         if key not in report:
             raise ValueError(f"Benchmark JSON missing required top-level key: {key!r}")
+    cfg = report["config"]
+    if not isinstance(cfg, dict):
+        raise ValueError("Benchmark JSON 'config' must be a JSON object.")
+    if not isinstance(report["summary"], dict):
+        raise ValueError("Benchmark JSON 'summary' must be a JSON object.")
+    for cfg_key in ("grid_256_f32_mb", "grid_256_u8_mb", "fov_kpc"):
+        if cfg_key in cfg and cfg[cfg_key] is not None:
+            _require_finite_nonneg(cfg[cfg_key], f"config.{cfg_key}", strict=True)
+    if "seed" in cfg and cfg["seed"] is not None:
+        if isinstance(cfg["seed"], bool) or not isinstance(cfg["seed"], int):
+            raise ValueError(f"Benchmark JSON config.seed must be an integer, got {cfg['seed']!r}")
+    if "grid_size" in cfg and cfg["grid_size"] is not None:
+        _require_positive_int(cfg["grid_size"], "config.grid_size")
     results = report["results"]
     if not isinstance(results, list) or len(results) == 0:
         raise ValueError("Benchmark JSON 'results' must be a non-empty list.")
@@ -190,9 +226,56 @@ def validate_benchmark_report(report: dict[str, Any]) -> None:
         "memory",
     )
     for idx, row in enumerate(results):
+        if not isinstance(row, dict):
+            raise ValueError(f"Benchmark JSON results[{idx}] must be a JSON object.")
         for rk in required_row_keys:
             if rk not in row:
                 raise ValueError(f"Benchmark JSON results[{idx}] missing required key {rk!r}")
+        _require_positive_int(row["n_particles"], f"results[{idx}].n_particles")
+        _require_positive_int(row["n_splats"], f"results[{idx}].n_splats")
+        _require_finite_nonneg(row["target_ratio"], f"results[{idx}].target_ratio", strict=True)
+        _require_finite_nonneg(row["achieved_ratio"], f"results[{idx}].achieved_ratio", strict=True)
+        _require_finite_nonneg(row["build_time_ms"], f"results[{idx}].build_time_ms")
+
+        moments = row["moments"]
+        if not isinstance(moments, dict):
+            raise ValueError(f"Benchmark JSON results[{idx}].moments must be a JSON object.")
+        for mk in ("mass_rel_err", "com_rel_err", "cov_rel_err"):
+            if mk not in moments:
+                raise ValueError(f"Benchmark JSON results[{idx}].moments missing required key {mk!r}")
+            _require_finite_nonneg(moments[mk], f"results[{idx}].moments.{mk}")
+        if moments.get("max_moment_rel_err") is not None:
+            _require_finite_nonneg(moments["max_moment_rel_err"], f"results[{idx}].moments.max_moment_rel_err")
+
+        rt_moments = row["cgssplt1_moments"]
+        if not isinstance(rt_moments, dict):
+            raise ValueError(f"Benchmark JSON results[{idx}].cgssplt1_moments must be a JSON object.")
+        for mk in ("com_rel_err", "cov_rel_err"):
+            if mk not in rt_moments:
+                raise ValueError(f"Benchmark JSON results[{idx}].cgssplt1_moments missing required key {mk!r}")
+            _require_finite_nonneg(rt_moments[mk], f"results[{idx}].cgssplt1_moments.{mk}")
+
+        proj = row["projection_2d"]
+        if not isinstance(proj, dict):
+            raise ValueError(f"Benchmark JSON results[{idx}].projection_2d must be a JSON object.")
+        if "rel_l2" not in proj:
+            raise ValueError(f"Benchmark JSON results[{idx}].projection_2d missing required key 'rel_l2'")
+        _require_finite_nonneg(proj["rel_l2"], f"results[{idx}].projection_2d.rel_l2")
+        psnr = proj.get("psnr_db")
+        if psnr is not None:
+            if isinstance(psnr, bool) or not isinstance(psnr, (int, float)) or math.isnan(float(psnr)):
+                raise ValueError(
+                    f"Benchmark JSON results[{idx}].projection_2d.psnr_db must be null or non-NaN number, got {psnr!r}"
+                )
+
+        mem = row["memory"]
+        if not isinstance(mem, dict):
+            raise ValueError(f"Benchmark JSON results[{idx}].memory must be a JSON object.")
+        if "splat_mb" not in mem:
+            raise ValueError(f"Benchmark JSON results[{idx}].memory missing required key 'splat_mb'")
+        _require_finite_nonneg(mem["splat_mb"], f"results[{idx}].memory.splat_mb")
+        if mem.get("vs_grid_256_f32_ratio") is not None:
+            _require_finite_nonneg(mem["vs_grid_256_f32_ratio"], f"results[{idx}].memory.vs_grid_256_f32_ratio")
 
 
 def load_or_run_benchmark(
@@ -205,9 +288,19 @@ def load_or_run_benchmark(
 ) -> dict[str, Any]:
     """Load an existing benchmark JSON or run benchmark_astro_3dgs in quick mode."""
     if bench_json is not None:
-        if not bench_json.is_file():
-            raise FileNotFoundError(f"Benchmark JSON not found: {bench_json}")
-        report = json.loads(bench_json.read_text(encoding="utf-8"))
+        raw_path = str(bench_json)
+        if not raw_path or "\x00" in raw_path:
+            raise ValueError(f"Invalid benchmark JSON path: {bench_json!r}")
+        bench_path = Path(raw_path)
+        if not bench_path.is_file():
+            raise FileNotFoundError(f"Benchmark JSON not found: {bench_path}")
+        if bench_path.stat().st_size > MAX_BENCH_JSON_BYTES:
+            raise ValueError(f"Benchmark JSON exceeds {MAX_BENCH_JSON_BYTES} byte limit: {bench_path}")
+        try:
+            text = bench_path.read_text(encoding="utf-8")
+            report = json.loads(text, parse_constant=_reject_non_finite_json)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid benchmark JSON in {bench_path}: {exc}") from exc
     else:
         report = bench.run_benchmark(
             counts=quick_counts,
@@ -348,7 +441,7 @@ def generate_fig1_moment_conservation_lod(
 
     x_min = max(0.8, float(np.min(ratios)) * 0.82)
     x_max = max(2.0, float(np.max(ratios)) * 1.25)
-    y_top = max(8.0e-4, float(np.max(err_rt_f32)) * 10.0)
+    y_top = max(8.0e-4, float(np.max(np.concatenate([err_0, err_1, err_2, err_rt_f32]))) * 10.0)
     ax.set_xlim(x_min, x_max)
     ax.set_ylim(5.0e-17, y_top)
 
@@ -836,16 +929,20 @@ def render_latex_table(report: dict[str, Any]) -> str:
         key=lambda r: (int(r["n_particles"]), float(r["target_ratio"])),
     )
 
-    grid_f32_mb = float(cfg.get("grid_256_f32_mb", 64.0))
+    raw_grid_f32 = cfg.get("grid_256_f32_mb")
+    grid_f32_mb = float(raw_grid_f32) if raw_grid_f32 is not None else 64.0
 
-    seed_val = int(cfg.get("seed", QUICK_SEED))
-    grid_size_val = int(cfg.get("grid_size", QUICK_GRID_SIZE))
-    fov_kpc_val = float(cfg.get("fov_kpc", 70.0))
+    raw_seed = cfg.get("seed")
+    seed_val = int(raw_seed) if raw_seed is not None else QUICK_SEED
+    raw_grid_size = cfg.get("grid_size")
+    grid_size_val = int(raw_grid_size) if raw_grid_size is not None else QUICK_GRID_SIZE
+    raw_fov = cfg.get("fov_kpc")
+    fov_kpc_val = float(raw_fov) if raw_fov is not None else 70.0
 
     snap = report.get("snapshot")
     if isinstance(snap, dict):
-        snap_name = _latex_escape(Path(str(snap.get("path", "snapshot.hdf5"))).name)
-        sim_code = _latex_escape(str(snap.get("sim_code", "HDF5")))
+        snap_name = _latex_escape(Path(str(snap.get("path") or "snapshot.hdf5")).name or "snapshot.hdf5")
+        sim_code = _latex_escape(str(snap.get("sim_code") or "HDF5"))
         source_desc = (
             f"HDF5 snapshot \\texttt{{{snap_name}}} ({sim_code}; "
             f"seed {seed_val}, {grid_size_val}$\\times${grid_size_val} "
@@ -858,36 +955,33 @@ def render_latex_table(report: dict[str, Any]) -> str:
             f"projection over {fov_kpc_val:.1f}~kpc FOV)"
         )
 
-    worst_f64_mom = float(
-        summary.get(
-            "max_moment_rel_err",
-            max(
-                float(
-                    r["moments"].get(
-                        "max_moment_rel_err",
-                        max(
-                            float(r["moments"]["mass_rel_err"]),
-                            float(r["moments"]["com_rel_err"]),
-                            float(r["moments"]["cov_rel_err"]),
-                        ),
-                    )
+    raw_worst_f64 = summary.get("max_moment_rel_err")
+    if raw_worst_f64 is not None:
+        worst_f64_mom = float(raw_worst_f64)
+    else:
+        worst_f64_mom = max(
+            float(
+                r["moments"]["max_moment_rel_err"]
+                if r["moments"].get("max_moment_rel_err") is not None
+                else max(
+                    float(r["moments"]["mass_rel_err"]),
+                    float(r["moments"]["com_rel_err"]),
+                    float(r["moments"]["cov_rel_err"]),
                 )
-                for r in rows
-            ),
+            )
+            for r in rows
         )
-    )
-    worst_f32_mom = float(
-        summary.get(
-            "cgssplt1_max_f32_moment_rel_err",
+    raw_worst_f32 = summary.get("cgssplt1_max_f32_moment_rel_err")
+    if raw_worst_f32 is not None:
+        worst_f32_mom = float(raw_worst_f32)
+    else:
+        worst_f32_mom = max(
             max(
-                max(
-                    float(r["cgssplt1_moments"]["com_rel_err"]),
-                    float(r["cgssplt1_moments"]["cov_rel_err"]),
-                )
-                for r in rows
-            ),
+                float(r["cgssplt1_moments"]["com_rel_err"]),
+                float(r["cgssplt1_moments"]["cov_rel_err"]),
+            )
+            for r in rows
         )
-    )
 
     caption = (
         f"Training-free moment-conserving hierarchical Astro-3DGS benchmark results for the "
@@ -929,13 +1023,12 @@ def render_latex_table(report: dict[str, Any]) -> str:
         target_ratio = float(row["target_ratio"])
         n_splats = int(row["n_splats"])
         max_mom_err = float(
-            row["moments"].get(
-                "max_moment_rel_err",
-                max(
-                    float(row["moments"]["mass_rel_err"]),
-                    float(row["moments"]["com_rel_err"]),
-                    float(row["moments"]["cov_rel_err"]),
-                ),
+            row["moments"]["max_moment_rel_err"]
+            if row["moments"].get("max_moment_rel_err") is not None
+            else max(
+                float(row["moments"]["mass_rel_err"]),
+                float(row["moments"]["com_rel_err"]),
+                float(row["moments"]["cov_rel_err"]),
             )
         )
         rt_f32_err = max(
@@ -943,12 +1036,20 @@ def render_latex_table(report: dict[str, Any]) -> str:
             float(row["cgssplt1_moments"]["cov_rel_err"]),
         )
         rel_l2 = float(row["projection_2d"]["rel_l2"])
-        psnr = row["projection_2d"]["psnr_db"]
-        psnr_tex = r"$\infty$" if psnr is None else f"{float(psnr):.2f}"
+        psnr = row["projection_2d"].get("psnr_db")
+        if psnr is None:
+            psnr_tex = r"$\infty$"
+        else:
+            psnr_val = float(psnr)
+            if math.isnan(psnr_val):
+                psnr_tex = r"$\mathrm{NaN}$"
+            elif math.isinf(psnr_val):
+                psnr_tex = r"$\infty$"
+            else:
+                psnr_tex = f"{psnr_val:.2f}"
         splat_mb = float(row["memory"]["splat_mb"])
-        vs_f32 = float(
-            row["memory"].get("vs_grid_256_f32_ratio", grid_f32_mb / max(splat_mb, 1.0e-12))
-        )
+        raw_vs_f32 = row["memory"].get("vs_grid_256_f32_ratio")
+        vs_f32 = float(raw_vs_f32) if raw_vs_f32 is not None else (grid_f32_mb / max(splat_mb, 1.0e-12))
         build_ms = float(row["build_time_ms"])
 
         lines.append(
@@ -981,14 +1082,17 @@ def generate_all_artifacts(
 ) -> dict[str, Path]:
     """Generate all 3 publication figures (.pdf + .png) and Table 1 (.tex)."""
     validate_benchmark_report(report)
+    out_path = Path(out_dir)
+    if out_path.exists() and not out_path.is_dir():
+        raise ValueError(f"Output path exists and is not a directory: {out_path}")
     configure_publication_style()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path.mkdir(parents=True, exist_ok=True)
 
-    fig1_pdf, fig1_png = generate_fig1_moment_conservation_lod(report, out_dir)
-    fig2_pdf, fig2_png = generate_fig2_psnr_vs_prefix_budget(report, out_dir)
-    fig3_pdf, fig3_png = generate_fig3_build_and_render_scaling(report, out_dir)
+    fig1_pdf, fig1_png = generate_fig1_moment_conservation_lod(report, out_path)
+    fig2_pdf, fig2_png = generate_fig2_psnr_vs_prefix_budget(report, out_path)
+    fig3_pdf, fig3_png = generate_fig3_build_and_render_scaling(report, out_path)
 
-    table_tex_path = out_dir / "table1_benchmarks.tex"
+    table_tex_path = out_path / "table1_benchmarks.tex"
     table_tex_path.write_text(render_latex_table(report), encoding="utf-8")
 
     return {
@@ -1034,8 +1138,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    report = load_or_run_benchmark(args.bench_json)
-    artifacts = generate_all_artifacts(report, args.out_dir)
+    try:
+        report = load_or_run_benchmark(args.bench_json)
+        artifacts = generate_all_artifacts(report, args.out_dir)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if not args.quiet:
         print(f"Generated {len(artifacts)} Astronomy & Computing artifacts in {args.out_dir}:")
